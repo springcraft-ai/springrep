@@ -2218,14 +2218,17 @@ solid never pinches.
      moves to the least move from the file's that meets the middle of each stack of touching sheets
      (the minimum-norm solution of at most three equations), each of its edges ends on its own two
      faces as near it as they meet, and an edge along touching faces is the curve midway between
-     them. Each carries 1.5 times its widest gap, within the stated uncertainty, `MAX_HEAL` and a
-     quarter of its shortest edge; the surfaces stay as the file has them. A hold is kept only where
-     the vertex, its edges' ends and the curves it gave them stay within those bounds of where the
-     file has them, since an edge at it whose faces cross ends on the far sheet; a hold that fails
-     is left as the file has it, and a heal, exact or loose, that held something and still moves
-     the geometry further is set aside and runs again holding nothing. Faces whose normals
-     agree within that sine but that cross near the edge, at a shallow angle, are refitted first
-     and held only where that fails. A file that states no uncertainty holds nothing.
+     them: the file's line or circle through a point midway where both faces are carried onto
+     themselves along it (parallel planes, a round against its wall, coaxial sheets at a circle),
+     else a B-spline through points midway. Each carries 1.5 times its widest gap, within the
+     stated uncertainty, `MAX_HEAL` and a quarter of its shortest edge; the surfaces stay as the
+     file has them. A hold is kept only where the vertex, its edges' ends and the curves it gave
+     them stay within those bounds of where the file has them, since an edge at it whose faces cross
+     ends on the far sheet; a hold that fails is left as the file has it, and a heal, exact or
+     loose, that held something and still moves the geometry further is set aside and runs again
+     holding nothing. Faces whose normals agree within that sine but that cross near the edge, at a
+     shallow angle, are refitted first and held only where that fails. A file that states no
+     uncertainty holds nothing.
   2. Where faces miss each other, so that step fails (three surfaces with no common point at a
      vertex, two faces that touch rather than cross, a B-spline face that stops short of its
      corner), the surfaces of the faces involved move too ([`adjust.rs`](../src/step/adjust.rs)).
