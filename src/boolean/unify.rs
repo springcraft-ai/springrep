@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use super::{
     coedge_uv_at,
-    domain::{Trim, UvMap},
+    domain::{Sampler, Trim, UvMap},
     sew::{self, OutFace, PieceGeom},
     solids_of,
 };
@@ -50,7 +50,7 @@ fn unify_solid(b: &Brep) -> Result<Option<Brep>> {
     let (faces, pool, vtol, pieces) = sewing_parts(b);
     let n = faces.len();
     let partners = sew::pair_uses(&faces, &pieces)?;
-    let merged = sew::merge_same_domain(faces, &pieces, &vtol, &partners);
+    let merged = sew::merge_same_domain(faces, &pieces, &vtol, &partners, &Sampler::default());
     if merged.len() == n {
         return Ok(None);
     }

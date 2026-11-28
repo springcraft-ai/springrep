@@ -338,14 +338,16 @@ pub(crate) fn split(
         }
     }
     // Chords compared reach equally far, so departures along one tangent are ordered by how they
-    // bend, not by how long they are; a straight trim's chord is the whole of it.
-    let lengths: Vec<f64> = hs
-        .iter()
-        .map(|h| match h.map {
-            UvMap::Projected | UvMap::Spline(_) => trim_length(h),
+    // bend, not by how long they are; a straight trim's chord is the whole of it. Each is
+    // measured when a node with more than one way on first asks for it.
+    let measured: Vec<std::cell::OnceCell<f64>> =
+        hs.iter().map(|_| std::cell::OnceCell::new()).collect();
+    let length = |h: usize| {
+        *measured[h].get_or_init(|| match hs[h].map {
+            UvMap::Projected | UvMap::Spline(_) => trim_length(&hs[h]),
             UvMap::Affine { .. } => f64::INFINITY,
         })
-        .collect();
+    };
     let next = |h: usize| -> Option<usize> {
         let outs = &out_of[end[h]];
         // A boundary only turns straight back along the edge it came by at a dead end: a cut's
@@ -364,6 +366,10 @@ pub(crate) fn split(
         } else {
             others
         };
+        // One way on needs no turn read.
+        if let [only] = pool[..] {
+            return Some(only);
+        }
         // Each turn from the arrival is read with chords a twentieth of the shorter of the two
         // trims, so a sliver trim elsewhere at the node cannot shorten them until rounding
         // outweighs how two trims leaving along nearly one tangent part. Turns that come out
@@ -374,7 +380,7 @@ pub(crate) fn split(
         let own: Vec<(usize, f64, f64)> = pool
             .into_iter()
             .map(|c| {
-                let r = 0.05 * lengths[h].min(lengths[c]);
+                let r = 0.05 * length(h).min(length(c));
                 (c, turn(c, r), bend(dep(&hs[c], r)))
             })
             .collect();
@@ -388,11 +394,11 @@ pub(crate) fn split(
                 // Two turning well away from the arrival are ordered between themselves; the
                 // arrival's length has no say in their reach.
                 let clear = |k: f64| k > 1e-3 && k < TAU - 1e-3;
-                let pair = 0.05 * lengths[a].min(lengths[b]);
+                let pair = 0.05 * length(a).min(length(b));
                 let r = if clear(ka) && clear(kb) {
                     pair
                 } else {
-                    pair.min(0.05 * lengths[h])
+                    pair.min(0.05 * length(h))
                 };
                 let back_h = dep(&hs[h].reversed(), r);
                 let (la, lb) = (dep(&hs[a], r), dep(&hs[b], r));
@@ -468,10 +474,18 @@ pub(crate) fn split(
         .collect();
     let loops_of = |cyc: &[usize]| -> Vec<Trim> { cyc.iter().map(|&h| hs[h].clone()).collect() };
     let outers: Vec<usize> = (0..cycles.len()).filter(|&i| areas[i] > 0.0).collect();
-    let outer_domains: Vec<Domain> = outers
-        .iter()
-        .map(|&i| Domain::new(surface.clone(), reversed, vec![loops_of(&cycles[i])]))
-        .collect();
+    // Only a hole asks which region holds it.
+    let outer_domains: Vec<std::cell::OnceCell<Domain>> =
+        outers.iter().map(|_| std::cell::OnceCell::new()).collect();
+    let outer_domain = |k: usize| {
+        outer_domains[k].get_or_init(|| {
+            Domain::new(
+                surface.clone(),
+                reversed,
+                vec![loops_of(&cycles[outers[k]])],
+            )
+        })
+    };
     let mut pieces: Vec<Vec<Vec<Trim>>> =
         outers.iter().map(|&i| vec![loops_of(&cycles[i])]).collect();
     for (i, cyc) in cycles.iter().enumerate() {
@@ -490,7 +504,7 @@ pub(crate) fn split(
                     .any(|p| mine.contains(p))
             })
             // A region winding past a period holds the probe at one of its images.
-            .filter(|&k| outer_domains[k].inside_image(probe).is_some())
+            .filter(|&k| outer_domain(k).inside_image(probe).is_some())
             .min_by(|&a, &b| areas[outers[a]].total_cmp(&areas[outers[b]]));
         match host {
             Some(k) => pieces[k].push(loops_of(cyc)),

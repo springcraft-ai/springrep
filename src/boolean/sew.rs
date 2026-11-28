@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use super::{
     classify,
-    domain::{Domain, Trim, polygon_area},
+    domain::{Domain, Sampler, Trim, polygon_area},
     ssi::{same_domain, same_domain_faces},
 };
 use crate::{
@@ -57,8 +57,13 @@ impl OutFace {
         }
     }
 
-    fn domain(&self) -> Domain {
-        Domain::new(self.surface.clone(), self.reversed, self.loops.clone())
+    fn domain(&self, sampler: &Sampler) -> Domain {
+        Domain::sampled(
+            self.surface.clone(),
+            self.reversed,
+            self.loops.clone(),
+            sampler,
+        )
     }
 }
 
@@ -418,11 +423,12 @@ pub(super) fn merge_same_domain(
     pieces: &[PieceGeom],
     vtol: &[f64],
     partners: &HashMap<Use, Use>,
+    sampler: &Sampler,
 ) -> Vec<OutFace> {
     let n = faces.len();
     let mut parent: Vec<usize> = (0..n).collect();
     let domains: Vec<std::cell::OnceCell<Domain>> = (0..n).map(|_| Default::default()).collect();
-    let domain = |i: usize| domains[i].get_or_init(|| faces[i].domain());
+    let domain = |i: usize| domains[i].get_or_init(|| faces[i].domain(sampler));
     let same = |f: usize, g: usize| {
         same_domain(&faces[f].surface, &faces[g].surface) || same_domain_faces(domain(f), domain(g))
     };
@@ -658,7 +664,19 @@ pub(crate) fn assemble(
     vtol: &[f64],
     pieces: &[PieceGeom],
 ) -> Result<Brep> {
-    assemble_checked(faces, pool, vtol, pieces, false)
+    assemble_checked(faces, pool, vtol, pieces, false, &Sampler::default())
+}
+
+/// As [`assemble`], the faces' domains built with `sampler`, which built domains of the faces'
+/// trims before.
+pub(crate) fn assemble_sampled(
+    faces: Vec<OutFace>,
+    pool: &[Point3],
+    vtol: &[f64],
+    pieces: &[PieceGeom],
+    sampler: &Sampler,
+) -> Result<Brep> {
+    assemble_checked(faces, pool, vtol, pieces, false, sampler)
 }
 
 /// As [`assemble`], for a caller that builds the solid another way where this one is refused: an
@@ -669,7 +687,7 @@ pub(crate) fn assemble_or_refuse(
     vtol: &[f64],
     pieces: &[PieceGeom],
 ) -> Result<Brep> {
-    assemble_checked(faces, pool, vtol, pieces, true)
+    assemble_checked(faces, pool, vtol, pieces, true, &Sampler::default())
 }
 
 fn assemble_checked(
@@ -678,6 +696,7 @@ fn assemble_checked(
     vtol: &[f64],
     pieces: &[PieceGeom],
     to_first: bool,
+    sampler: &Sampler,
 ) -> Result<Brep> {
     if faces.is_empty() {
         return Ok(Brep::new());
@@ -687,7 +706,7 @@ fn assemble_checked(
     // Pair first: faces on one surface that meet only where pieces of the result touch must not
     // merge across the contact.
     let partners = pair_uses(&faces, pieces)?;
-    let mut faces = merge_same_domain(faces, pieces, vtol, &partners);
+    let mut faces = merge_same_domain(faces, pieces, vtol, &partners, sampler);
     let (partners, beside) = around_uses(&faces, pieces)?;
     check_uses(&faces, pieces, &partners)?;
     let n = faces.len();
@@ -764,7 +783,7 @@ fn assemble_checked(
                 .filter(|(i, _)| !flat[sheet_of[*i]])
                 .map(|(_, f)| f)
                 .collect();
-            return assemble(kept, pool, vtol, pieces);
+            return assemble_checked(kept, pool, vtol, pieces, false, sampler);
         }
         volumes
     };
@@ -812,7 +831,7 @@ fn assemble_checked(
     }
     // A void touching nothing lies in the smallest solid whose outer sheets hold it.
     let doms: Vec<std::cell::OnceCell<Domain>> = (0..n).map(|_| Default::default()).collect();
-    let dom = |i: usize| doms[i].get_or_init(|| faces[i].domain());
+    let dom = |i: usize| doms[i].get_or_init(|| faces[i].domain(sampler));
     let size = |plan: &SolidPlan| -> f64 {
         plan.0[..plan.1]
             .iter()

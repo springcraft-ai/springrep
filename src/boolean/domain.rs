@@ -1,6 +1,8 @@
 //! A face's trimmed domain: its loops as trims (directed curve pieces with their parameter-plane
 //! images), point-in-face classification by an exact winding number, and interior points.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::f64::consts::TAU;
 use std::rc::Rc;
 
@@ -482,6 +484,151 @@ pub(crate) struct Domain {
     tols: Option<Vec<Vec<f64>>>,
 }
 
+/// The polylines and boxes of the trims of the domains one operation builds, each worked out once.
+/// Pieces of faces share their trims, and the operation builds a domain of the same loops at more
+/// than one step. A polyline is a function of the trim's curve, ends, map and surface alone, and a
+/// box of its curve and range, so what is kept is what [`Domain::new`] would work out again.
+#[derive(Default)]
+pub(crate) struct Sampler {
+    /// Each distinct surface, by the point it puts at fixed parameters.
+    surfaces: RefCell<HashMap<[u64; 3], Vec<Rc<Surface>>>>,
+    polylines: RefCell<HashMap<TrimKey, Vec<Kept>>>,
+    /// Boxes of spline curves' ranges, each with its curve, held as a polyline's is.
+    boxes: RefCell<HashMap<RangeKey, Vec<KeptBox>>>,
+}
+
+/// A trim's curve, by address, its range and its ends in the parameter plane.
+type TrimKey = (usize, [u64; 2], [u64; 4]);
+
+/// A curve, by address, and the least and greatest parameter of a range of it.
+type RangeKey = (usize, u64, u64);
+
+/// A box kept, with its curve.
+type KeptBox = (Rc<Curve>, Aabb);
+
+/// A polyline kept, with what besides its key it was worked out from. The curve is held so its
+/// address, part of the key, is not given to another curve while the sampler lives.
+struct Kept {
+    surface: Rc<Surface>,
+    curve: Option<Rc<Curve>>,
+    pole: Point3,
+    map: UvMap,
+    polyline: Vec<Vec2>,
+}
+
+fn curve_address(c: &Option<Rc<Curve>>) -> usize {
+    c.as_ref().map_or(0, |c| Rc::as_ptr(c) as usize)
+}
+
+fn same_curve(a: &Option<Rc<Curve>>, b: &Option<Rc<Curve>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl Sampler {
+    /// The sampler's copy of `s`, the same one for every surface equal to it.
+    fn surface(&self, s: &Surface) -> Rc<Surface> {
+        // The closed forms evaluate anywhere; the rest are told apart by comparison alone.
+        let key = match s {
+            Surface::Plane(_)
+            | Surface::Cylinder(_)
+            | Surface::Cone(_)
+            | Surface::Sphere(_)
+            | Surface::Torus(_) => {
+                let p = s.eval(0.375, 0.625);
+                [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
+            }
+            _ => [0; 3],
+        };
+        let mut map = self.surfaces.borrow_mut();
+        let bucket = map.entry(key).or_default();
+        if let Some(found) = bucket.iter().find(|k| ***k == *s) {
+            return found.clone();
+        }
+        let made = Rc::new(s.clone());
+        bucket.push(made.clone());
+        made
+    }
+
+    /// [`Trim::polyline`] at [`Trim::steps`], on `s`, a surface of [`Sampler::surface`].
+    fn polyline(&self, s: &Rc<Surface>, tr: &Trim) -> Vec<Vec2> {
+        // A straight trim's points cost less than looking them up.
+        if matches!(tr.map, UvMap::Affine { .. }) {
+            return tr.polyline(s, tr.steps());
+        }
+        let key = (
+            curve_address(&tr.curve),
+            [tr.t0.to_bits(), tr.t1.to_bits()],
+            [
+                tr.uv0.x.to_bits(),
+                tr.uv0.y.to_bits(),
+                tr.uv1.x.to_bits(),
+                tr.uv1.y.to_bits(),
+            ],
+        );
+        let same = |k: &Kept| {
+            Rc::ptr_eq(&k.surface, s)
+                && same_curve(&k.curve, &tr.curve)
+                && k.pole == tr.pole
+                && k.map == tr.map
+        };
+        if let Some(k) = self
+            .polylines
+            .borrow()
+            .get(&key)
+            .and_then(|b| b.iter().find(|k| same(k)))
+        {
+            return k.polyline.clone();
+        }
+        let polyline = tr.polyline(s, tr.steps());
+        self.polylines
+            .borrow_mut()
+            .entry(key)
+            .or_default()
+            .push(Kept {
+                surface: s.clone(),
+                curve: tr.curve.clone(),
+                pole: tr.pole,
+                map: tr.map.clone(),
+                polyline: polyline.clone(),
+            });
+        polyline
+    }
+
+    /// [`Trim::bbox`].
+    fn bbox(&self, tr: &Trim) -> Aabb {
+        // So does a conic's box.
+        let Some(c) = tr.curve.as_ref().filter(|c| {
+            matches!(
+                ***c,
+                Curve::BSpline(_) | Curve::Intersection(_) | Curve::Nurbs(_)
+            )
+        }) else {
+            return tr.bbox();
+        };
+        let (lo, hi) = (tr.t0.min(tr.t1), tr.t0.max(tr.t1));
+        let key = (Rc::as_ptr(c) as usize, lo.to_bits(), hi.to_bits());
+        if let Some(k) = self
+            .boxes
+            .borrow()
+            .get(&key)
+            .and_then(|b| b.iter().find(|k| Rc::ptr_eq(&k.0, c)))
+        {
+            return k.1;
+        }
+        let bb = tr.bbox();
+        self.boxes
+            .borrow_mut()
+            .entry(key)
+            .or_default()
+            .push((c.clone(), bb));
+        bb
+    }
+}
+
 /// The fewest steps a domain samples each trim's parameter-plane image at.
 pub(crate) const SAMPLES: usize = 8;
 
@@ -498,6 +645,26 @@ impl Domain {
         let boxes = loops
             .iter()
             .map(|l| l.iter().map(Trim::bbox).collect())
+            .collect();
+        Domain::from_samples(surface, reversed, loops, samples, boxes)
+    }
+
+    /// As [`Domain::new`], each trim's polyline and box taken from `sampler` where a domain built
+    /// with it before held the same trim on the same surface.
+    pub(crate) fn sampled(
+        surface: Surface,
+        reversed: bool,
+        loops: Vec<Vec<Trim>>,
+        sampler: &Sampler,
+    ) -> Domain {
+        let on = sampler.surface(&surface);
+        let samples = loops
+            .iter()
+            .map(|l| l.iter().map(|tr| sampler.polyline(&on, tr)).collect())
+            .collect();
+        let boxes = loops
+            .iter()
+            .map(|l| l.iter().map(|tr| sampler.bbox(tr)).collect())
             .collect();
         Domain::from_samples(surface, reversed, loops, samples, boxes)
     }
@@ -832,15 +999,24 @@ impl Domain {
     /// A point well inside the domain: the candidate on a grid of scan lines farthest from the
     /// boundary that the exact winding number confirms is inside.
     pub(crate) fn interior_point(&self) -> Option<Vec2> {
-        self.interior_points()
-            .first()
-            .copied()
+        self.candidates()
+            .into_iter()
+            .find(|&c| self.winding(c) != 0)
             .or_else(|| self.interior_point_from_boundary())
     }
 
     /// Points inside the domain, farthest from the boundary first: the candidates of
     /// [`Domain::interior_point`] that the exact winding number confirms.
     pub(crate) fn interior_points(&self) -> Vec<Vec2> {
+        self.candidates()
+            .into_iter()
+            .filter(|&c| self.winding(c) != 0)
+            .collect()
+    }
+
+    /// The points [`Domain::interior_points`] tries, farthest from the boundary first, before the
+    /// exact winding number has confirmed any.
+    pub(crate) fn candidates(&self) -> Vec<Vec2> {
         let polys = self.polygons(48);
         let sc = self.scale();
         let scaled = |p: Vec2| Vec2::new(p.x * sc.x, p.y * sc.y);
@@ -889,18 +1065,13 @@ impl Domain {
         }
         let mut scored: Vec<(f64, Vec2)> = cands.into_iter().map(|c| (clearance(c), c)).collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        scored
-            .into_iter()
-            .take(8)
-            .filter(|&(_, c)| self.winding(c) != 0)
-            .map(|(_, c)| c)
-            .collect()
+        scored.into_iter().take(8).map(|(_, c)| c).collect()
     }
 
     /// An interior point found from the exact boundary rather than its polygon, for a domain
     /// thinner than the polygon's sagitta: from the middle of each trim, the deepest point along
     /// its normal that the exact winding number places inside.
-    fn interior_point_from_boundary(&self) -> Option<Vec2> {
+    pub(crate) fn interior_point_from_boundary(&self) -> Option<Vec2> {
         let sc = self.scale();
         let extent = ((self.hi.x - self.lo.x) * sc.x).hypot((self.hi.y - self.lo.y) * sc.y);
         let mut best: Option<(f64, Vec2)> = None;
@@ -1048,6 +1219,71 @@ mod tests {
         assert!(matches!(dom.locate(at(0.539, 1.46)), Where::Inside(_)));
         assert!(matches!(dom.locate(at(6.0, 1.46)), Where::Inside(_)));
         assert_eq!(dom.locate(at(0.3, 1.46)), Where::Outside);
+    }
+
+    /// A domain built with a sampler holds the polylines and boxes [`Domain::new`] works out, to
+    /// the bit: on first use, when a later domain takes them from the sampler, the other way
+    /// round, and on another surface, which takes nothing from the first.
+    #[test]
+    fn a_sampled_domain_is_the_domain_new_builds() {
+        let pts: Vec<Vec3> = (0..40)
+            .map(|i| {
+                let a = TAU * i as f64 / 40.0;
+                let r = 10.0 + (3.0 * a).cos();
+                Vec3::new(r * a.cos(), r * a.sin(), 0.0)
+            })
+            .collect();
+        let spline = crate::geom::BSpline::interpolate_periodic(&pts).unwrap();
+        let (t0, t1) = spline.domain();
+        let curve = Rc::new(Curve::BSpline(spline));
+        let tm = 0.5 * (t0 + t1);
+        let at = |t: f64| {
+            let p = curve.eval(t);
+            Vec2::new(p.x, p.y)
+        };
+        let half = |a: f64, b: f64, v0: usize, v1: usize| Trim {
+            piece: v0,
+            forward: true,
+            curve: Some(curve.clone()),
+            pole: Vec3::ZERO,
+            t0: a,
+            t1: b,
+            map: UvMap::Projected,
+            uv0: at(a),
+            uv1: at(b),
+            v0,
+            v1,
+        };
+        let lp = vec![half(t0, tm, 0, 1), half(tm, t1, 1, 0)];
+        let plane = |z: f64| {
+            Surface::Plane(crate::geom::Plane {
+                frame: Frame::new(Vec3::new(0.0, 0.0, z), Vec3::Z, Vec3::X).unwrap(),
+            })
+        };
+        let same = |a: &Domain, b: &Domain| {
+            assert_eq!(a.samples(), b.samples());
+            assert_eq!(a.boxes(), b.boxes());
+            assert_eq!((a.lo, a.hi), (b.lo, b.hi));
+        };
+        let sampler = Sampler::default();
+        let new = Domain::new(plane(0.0), false, vec![lp.clone()]);
+        same(
+            &Domain::sampled(plane(0.0), false, vec![lp.clone()], &sampler),
+            &new,
+        );
+        same(
+            &Domain::sampled(plane(0.0), false, vec![lp.clone()], &sampler),
+            &new,
+        );
+        let back: Vec<Trim> = lp.iter().rev().map(Trim::reversed).collect();
+        same(
+            &Domain::sampled(plane(0.0), true, vec![back.clone()], &sampler),
+            &Domain::new(plane(0.0), true, vec![back]),
+        );
+        same(
+            &Domain::sampled(plane(1.0), false, vec![lp.clone()], &sampler),
+            &Domain::new(plane(1.0), false, vec![lp]),
+        );
     }
 
     #[test]
