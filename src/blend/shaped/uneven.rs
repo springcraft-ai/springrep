@@ -25,7 +25,7 @@ use crate::{
     step::{PartFace, Parts, parts_of, solid_of},
     sweep::extrude,
     tol,
-    topo::{Brep, EdgeId, FaceName, VertexId},
+    topo::{Brep, EdgeId, FaceId, FaceName, VertexId},
 };
 
 /// A corner of three planes whose three edges are rounded at radii not all equal. Edge `j` lies
@@ -459,6 +459,181 @@ fn closed(parts: Parts, c: &Corner, at: usize) -> Result<Option<Parts>> {
     Ok(Some(b.parts))
 }
 
+/// What is cut from `s` at corner `c`: the box about the corner reaching four times as far as
+/// any fillet starts from it, short of each edge's fillet's start.
+///
+/// Short of all three starts is the cone of three planes, each square to its edge through its
+/// start, from the point where they meet along the lines where each two meet. That cone is a
+/// parallelepiped out to as far along each line as any corner of the box reaches, a linear
+/// measure being greatest over a box at one of its corners, and the box is only needed where
+/// it does not hold all of `s`.
+fn cell(s: &Brep, c: &Corner) -> Result<Brep> {
+    let reach = 4.0 * (0..3).map(|j| c.start(j)).fold(0.0, f64::max);
+    let frame = Frame::new(c.at - Vec3::Z * reach, Vec3::Z, Vec3::X)?;
+    let cube = || {
+        extrude(
+            &Profile::rect(Vec2::ZERO, 2.0 * reach, 2.0 * reach),
+            &frame,
+            2.0 * reach,
+            "\u{1}corner",
+        )
+    };
+    let start = |j: usize| c.at + c.e[j] * c.start(j);
+    let rows = c.e.map(|e| [e.x, e.y, e.z]);
+    let tip = blend::solve3(rows, [0, 1, 2].map(|j| c.e[j].dot(start(j))))
+        .map(|x| Point3::new(x[0], x[1], x[2]));
+    // Each line where two planes meet, pointing back from the third's start.
+    let lines = [0, 1, 2].map(|k| {
+        let d = c.e[(k + 1) % 3].cross(c.e[(k + 2) % 3]);
+        if d.dot(c.e[k]) > 0.0 { -d } else { d }
+    });
+    let cols = [0, 1, 2].map(|i| [lines[0][i], lines[1][i], lines[2][i]]);
+    let far = tip.and_then(|tip| {
+        let mut far = [0.0f64; 3];
+        for k in 0..8 {
+            let sign = |b: usize| if k >> b & 1 == 1 { reach } else { -reach };
+            let corner = c.at + Vec3::new(sign(0), sign(1), sign(2)) - tip;
+            let along = blend::solve3(cols, [corner.x, corner.y, corner.z])?;
+            for i in 0..3 {
+                far[i] = far[i].max(along[i]);
+            }
+        }
+        far.iter().all(|&f| f > tol::LINEAR).then_some((tip, far))
+    });
+    let Some((tip, far)) = far else {
+        let mut cell = cube()?;
+        for j in 0..3 {
+            let side = half_space(s, start(j), -c.e[j])?;
+            cell = boolean::intersection(&cell, &side)?;
+        }
+        return Ok(cell);
+    };
+    let cone = blend::parallelepiped(tip, [0, 1, 2].map(|k| lines[k] * (2.0 * far[k])))?;
+    let held = measure::loose_bbox(s);
+    let margin = 10.0 * tol::LINEAR;
+    let within = (0..3).all(|i| {
+        let (lo, hi) = (c.at[i] - reach + margin, c.at[i] + reach - margin);
+        held.min[i] >= lo && held.max[i] <= hi
+    });
+    if within {
+        Ok(cone)
+    } else {
+        boolean::intersection(&cube()?, &cone)
+    }
+}
+
+/// One of the edges to round: its straight run grown at both ends by as far as its round can
+/// reach past them, how far the round reaches from that run, and its radius.
+struct Reach {
+    run: [Point3; 2],
+    side: f64,
+    radius: f64,
+}
+
+/// How far the round of radius `r` on edge `e` of `s` can reach; `None` unless `e` is straight
+/// between two planes, ends at vertices of three edges where it is the only one of `rounded`,
+/// and meets a plane at each end well away from square to it.
+///
+/// A round of radius `r` between planes whose normals are `α` apart touches each a distance
+/// `r·tan(α/2)` from the edge, and takes no more than the triangle between the edge and those
+/// two lines, so nothing farther than that from the edge. At an end the round ends on the plane
+/// there, which runs past the vertex by at most that distance times the tangent of the plane's
+/// lean from square to the edge.
+fn reach(s: &Brep, e: EdgeId, r: f64, rounded: &[EdgeId]) -> Option<Reach> {
+    let x = s.edge(e);
+    let Some(Curve::Line(_)) = x.curve else {
+        return None;
+    };
+    let normal = |f: FaceId| {
+        let face = s.face(f);
+        let Surface::Plane(p) = &face.surface else {
+            return None;
+        };
+        Some(if face.reversed { -p.frame.z } else { p.frame.z })
+    };
+    let faces: Vec<FaceId> = s.edge_uses(e).iter().map(|&u| s.coedge_face(u)).collect();
+    let [f, g] = faces[..] else { return None };
+    let (n, m) = (normal(f)?, normal(g)?);
+    let half = 0.5 * n.dot(m).clamp(-1.0, 1.0).acos();
+    if half > 0.45 * std::f64::consts::PI {
+        return None;
+    }
+    let side = r * half.tan();
+    let (p, q) = (s.vertex(x.start).point, s.vertex(x.end).point);
+    let along = (q - p).unit()?;
+    let mut run = [p, q];
+    for (k, v) in [x.start, x.end].into_iter().enumerate() {
+        let here: Vec<EdgeId> = s
+            .edge_ids()
+            .filter(|&d| {
+                let y = s.edge(d);
+                !y.is_degenerate() && (y.start == v || y.end == v)
+            })
+            .collect();
+        if here.len() != 3 || here.iter().any(|&d| d != e && rounded.contains(&d)) {
+            return None;
+        }
+        let mut ends: Vec<FaceId> = here
+            .iter()
+            .flat_map(|&d| s.edge_uses(d).iter().map(|&u| s.coedge_face(u)))
+            .filter(|&h| h != f && h != g)
+            .collect();
+        ends.sort_unstable();
+        ends.dedup();
+        let [h] = ends[..] else { return None };
+        let cos = normal(h)?.dot(along).abs();
+        if cos < 0.5 {
+            return None;
+        }
+        let past = side * (1.0 - cos * cos).sqrt() / cos;
+        run[k] += along * if k == 0 { -past } else { past };
+    }
+    Some(Reach {
+        run,
+        side,
+        radius: r,
+    })
+}
+
+/// `cut` with the edges at `marks` rounded, those of each of `radii` in turn, each round cut
+/// from the last result; `None` where a round fails, or unless every two rounds of different
+/// radii lie farther apart than both reach together ([`reach`]), so that none touches what
+/// another takes.
+fn one_after_another(cut: &Brep, marks: &[(Point3, f64)], radii: &[f64]) -> Option<Brep> {
+    let found = |b: &Brep, p: Point3| {
+        measure::edge_at(b, p)
+            .filter(|&(_, d)| d <= 10.0 * tol::LINEAR)
+            .map(|(e, _)| e)
+    };
+    let edges: Vec<EdgeId> = marks
+        .iter()
+        .map(|&(p, _)| found(cut, p))
+        .collect::<Option<_>>()?;
+    let reaches: Vec<Reach> = edges
+        .iter()
+        .zip(marks)
+        .map(|(&e, &(_, r))| reach(cut, e, r, &edges))
+        .collect::<Option<_>>()?;
+    for (i, a) in reaches.iter().enumerate() {
+        for b in &reaches[i + 1..] {
+            let gap = crate::mesh::bvh::segments(a.run[0], a.run[1], b.run[0], b.run[1]).0;
+            if a.radius != b.radius && gap <= a.side + b.side + 10.0 * tol::LINEAR {
+                return None;
+            }
+        }
+    }
+    let mut out = cut.clone();
+    for &r in radii {
+        let these: Vec<EdgeId> = marks
+            .iter()
+            .filter(|m| m.1 == r)
+            .map(|&(p, _)| found(&out, p))
+            .collect::<Option<_>>()?;
+        out = blend::fillet_edges(&out, &these, r, "\u{1}fil").ok()?;
+    }
+    Some(out)
+}
+
 /// `s` with each of `edges` rounded at its own radius and every corner where three of them meet
 /// at unequal radii closed without a crease; `None` where it has no such corner, or one does not
 /// come out as this module builds it.
@@ -488,25 +663,16 @@ pub(super) fn rounded(s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Option<Brep>>
     }
     let mut cut = s.clone();
     for c in &corners {
-        let reach = 4.0 * (0..3).map(|j| c.start(j)).fold(0.0, f64::max);
-        let frame = Frame::new(c.at - Vec3::Z * reach, Vec3::Z, Vec3::X)?;
-        let mut cell = extrude(
-            &Profile::rect(Vec2::ZERO, 2.0 * reach, 2.0 * reach),
-            &frame,
-            2.0 * reach,
-            "\u{1}corner",
-        )?;
-        for j in 0..3 {
-            let side = half_space(s, c.at + c.e[j] * c.start(j), -c.e[j])?;
-            cell = boolean::intersection(&cell, &side)?;
-        }
-        cut = boolean::difference(&cut, &cell)?;
+        cut = boolean::difference(&cut, &cell(s, c)?)?;
     }
     let mut radii: Vec<f64> = edges.iter().map(|e| e.1).collect();
     radii.sort_by(|a, b| b.total_cmp(a));
     radii.dedup();
+    // Rounds too far apart to touch are each cut from the last result in turn: what each takes
+    // is what it would take from `cut`, so the result is that of taking them all from `cut`.
+    let apart = one_after_another(&cut, &marks, &radii);
     let mut out: Option<Brep> = None;
-    for r in radii {
+    for &r in radii.iter().filter(|_| apart.is_none()) {
         let mut these = Vec::new();
         for &(p, _) in marks.iter().filter(|m| m.1 == r) {
             let Some((e, d)) = measure::edge_at(&cut, p) else {
@@ -523,7 +689,9 @@ pub(super) fn rounded(s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Option<Brep>>
             Some(o) => boolean::intersection(&o, &round)?,
         });
     }
-    let Some(out) = out else { return Ok(None) };
+    let Some(out) = apart.or(out) else {
+        return Ok(None);
+    };
     let mut parts = parts_of(&out)?;
     for (at, c) in corners.iter().enumerate() {
         let Some(next) = closed(parts, c, at)? else {
@@ -558,6 +726,106 @@ mod tests {
             (at(12.0, 12.0, 6.0), radii[2]),
         ];
         fillet_radii(&b, &edges).unwrap()
+    }
+
+    /// A box `x` long and 12 square, with its three edges at the corner (x, 12, 12) and their
+    /// radii.
+    fn long_corner(x: f64, radii: [f64; 3]) -> (Brep, Vec<(EdgeId, f64)>) {
+        let b = extrude(
+            &Profile::rect(Vec2::new(x / 2.0, 6.0), x, 12.0),
+            &Frame::WORLD,
+            12.0,
+            "p",
+        )
+        .unwrap();
+        let at = |p, q, r| measure::edge_at(&b, Point3::new(p, q, r)).unwrap().0;
+        let edges = vec![
+            (at(x / 2.0, 12.0, 12.0), radii[0]),
+            (at(x, 6.0, 12.0), radii[1]),
+            (at(x, 12.0, 6.0), radii[2]),
+        ];
+        (b, edges)
+    }
+
+    /// Faces' names, as a sorted list.
+    fn names(b: &Brep) -> Vec<String> {
+        let mut out: Vec<String> = b
+            .face_ids()
+            .map(|f| {
+                let n: Vec<String> = b.face(f).names.iter().map(|n| n.to_string()).collect();
+                n.join("|")
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_corners_cell_cuts_what_the_box_short_of_each_start_cuts() {
+        // Cut once by the cell built outright and once by the box about the corner cut by the
+        // three planes, the same solid is left: on a box the corner's box holds, and on one it
+        // does not.
+        for x in [12.0, 60.0] {
+            let (b, edges) = long_corner(x, [2.0, 1.5, 1.0]);
+            let c = corners(&b, &edges).remove(0);
+            let reach = 4.0 * (0..3).map(|j| c.start(j)).fold(0.0, f64::max);
+            let frame = Frame::new(c.at - Vec3::Z * reach, Vec3::Z, Vec3::X).unwrap();
+            let rect = Profile::rect(Vec2::ZERO, 2.0 * reach, 2.0 * reach);
+            let mut old = extrude(&rect, &frame, 2.0 * reach, "k").unwrap();
+            for j in 0..3 {
+                let side = half_space(&b, c.at + c.e[j] * c.start(j), -c.e[j]).unwrap();
+                old = boolean::intersection(&old, &side).unwrap();
+            }
+            let want = boolean::difference(&b, &old).unwrap();
+            let got = boolean::difference(&b, &cell(&b, &c).unwrap()).unwrap();
+            assert!(check(&got).is_empty(), "{x}: {:?}", check(&got));
+            let (v, w) = (measure::volume(&got), measure::volume(&want));
+            assert!((v - w).abs() < 1e-9 * w, "{x}: {v} against {w}");
+            assert_eq!(got.face_ids().count(), want.face_ids().count(), "{x}");
+        }
+    }
+
+    #[test]
+    fn rounds_apart_cut_in_turn_leave_what_they_leave_taken_together() {
+        // The corner cut away, the three rounds cut one after another leave the solid that
+        // taking each from the cut solid and keeping what all three leave does: the same
+        // volume, area and faces by name.
+        for (x, radii) in [(12.0, [2.0, 1.5, 1.0]), (40.0, [1.0, 2.5, 1.8])] {
+            let (b, edges) = long_corner(x, radii);
+            let c = corners(&b, &edges).remove(0);
+            let cut = boolean::difference(&b, &cell(&b, &c).unwrap()).unwrap();
+            let marks: Vec<(Point3, f64)> = edges
+                .iter()
+                .map(|&(e, r)| {
+                    let y = b.edge(e);
+                    let (p, q) = (b.vertex(y.start).point, b.vertex(y.end).point);
+                    let j = (0..3).find(|&j| c.edges[j] == e).unwrap();
+                    let from = if y.start == c.vertex { p } else { q };
+                    let to = if y.start == c.vertex { q } else { p };
+                    let mid = from + (to - from).unit_or_zero() * (0.5 * (c.start(j) + p.dist(q)));
+                    (mid, r)
+                })
+                .collect();
+            let mut radii = radii.to_vec();
+            radii.sort_by(|a, b| b.total_cmp(a));
+            let got = one_after_another(&cut, &marks, &radii).expect("rounds apart");
+            let mut want: Option<Brep> = None;
+            for &(p, r) in &marks {
+                let e = measure::edge_at(&cut, p).unwrap().0;
+                let round = blend::fillet_edges(&cut, &[e], r, "\u{1}fil").unwrap();
+                want = Some(match want {
+                    None => round,
+                    Some(o) => boolean::intersection(&o, &round).unwrap(),
+                });
+            }
+            let want = want.unwrap();
+            assert!(check(&got).is_empty(), "{x}: {:?}", check(&got));
+            let (v, w) = (measure::volume(&got), measure::volume(&want));
+            assert!((v - w).abs() < 1e-9 * w, "{x}: volume {v} against {w}");
+            let (a, z) = (measure::area(&got), measure::area(&want));
+            assert!((a - z).abs() < 1e-9 * z, "{x}: area {a} against {z}");
+            assert_eq!(names(&got), names(&want), "{x}");
+        }
     }
 
     #[test]
