@@ -627,7 +627,21 @@ impl Domain {
         if off > tol::LINEAR {
             return Where::Outside;
         }
-        self.inside_image(uv).map_or(Where::Outside, Where::Inside)
+        if let Some(inside) = self.inside_image(uv) {
+            return Where::Inside(inside);
+        }
+        // A surface of revolution whose meridian crosses its axis covers a point twice, once from
+        // each half: the face is on one half, and the point is on it if that half's pair is inside.
+        if matches!(self.surface, Surface::Revolution(_)) {
+            for other in self.surface.project_all(p) {
+                if self.surface.eval(other.x, other.y).dist(p) <= tol::LINEAR
+                    && let Some(inside) = self.inside_image(other)
+                {
+                    return Where::Inside(inside);
+                }
+            }
+        }
+        Where::Outside
     }
 
     /// The image of `uv`, moved by whole periods, that the loops enclose. A face that winds along

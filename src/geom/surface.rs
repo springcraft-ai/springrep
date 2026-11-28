@@ -516,6 +516,36 @@ impl Surface {
         }
     }
 
+    /// Every parameter pair of the point of the surface nearest `p`: one, but on a surface of
+    /// revolution whose meridian crosses its axis, where each half of the meridian turned about the
+    /// axis may cover the same points, one for each half that comes as near. A face on such a
+    /// surface uses one half, and a point of it is told by the pair that half gives it.
+    pub(crate) fn project_all(&self, p: Point3) -> Vec<Vec2> {
+        let Surface::Revolution(s) = self else {
+            return vec![self.project(p)];
+        };
+        let m = Meridian::of(s);
+        let seeds = meridian_seeds(s, &m, p);
+        let found: Vec<(f64, Vec2)> = seeds
+            .into_iter()
+            .map(|v| {
+                let uv = self.refine_projection(p, std::iter::once(m.seed(s, p, v)));
+                (self.eval(uv.x, uv.y).dist(p), uv)
+            })
+            .collect();
+        let least = found.iter().map(|f| f.0).fold(f64::INFINITY, f64::min);
+        let mut out: Vec<Vec2> = Vec::new();
+        for (d, uv) in found {
+            if d <= least + tol::LINEAR && !out.iter().any(|o| o.dist(uv) <= 1e-12) {
+                out.push(uv);
+            }
+        }
+        if out.is_empty() {
+            out.push(self.project(p));
+        }
+        out
+    }
+
     /// [`Surface::project`] onto a surface of revolution whose meridian `m` holds, for many points
     /// in turn: the same seeds and the same point. A seed turned to the angle of `p` lies as far
     /// from `p` as its place in the meridian plane lies from that of `p`, so only the seeds within
