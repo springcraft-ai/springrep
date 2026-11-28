@@ -2376,3 +2376,40 @@ fn rim_rounds_of_a_hole_whose_contact_lies_along_the_seam_of_its_ball_are_built(
     assert_rims(Vec2::new(16.0, 6.0), Vec2::new(30.0, 8.0), 2.0);
     assert_rims(Vec2::new(16.0, -6.0), Vec2::new(30.0, 8.0), 2.0);
 }
+
+#[test]
+fn a_rim_round_whose_strip_runs_off_its_wall_below_the_floor_of_its_hole_is_refused_by_name() {
+    // A hole 28.5 square at (−12, −6) cut down to the ball's middle plane, its rim rounded at
+    // 5.92: the round of the wall `v_min`, at y = −20.25, touches that wall 23.7 from the line
+    // through the ball's centre square to it, so at the wall's end x = −26.25 its contact would lie
+    // 11 below the hole's floor, off the wall. No ball rolls there; the round is refused, alone
+    // and where it crosses the round of `u_max` past their corner, rather than cut on into the
+    // solid under the floor.
+    let ball = sphere(&at_z(0.0), BALL, "ball").unwrap();
+    let post = extrude(
+        &Profile::rect(Vec2::new(-12.0, -6.0), POST.x, POST.y),
+        &at_z(0.0),
+        TOP,
+        "post",
+    )
+    .unwrap();
+    let body = difference(&ball, &post).unwrap();
+    let rim = Foot {
+        a: wall_place(Vec2::new(-12.0, -6.0), POST, 0).0,
+        size: Size::Rim(5.92),
+        stops: [Stop::Wall(0.0); 2],
+    };
+    assert!(rim.section(0.0)[0] < 26.25);
+    for walls in [&[0][..], &[0, 1]] {
+        let pairs: Vec<(&str, &str)> = walls.iter().map(|&w| (WALLS[w].0, "ball.skin")).collect();
+        let Err(Error::Unsupported(why)) = fillet(&body, &pairs, 5.92, "rim") else {
+            panic!("a rim round off its wall, walls {walls:?}");
+        };
+        assert!(
+            why.ends_with(
+                "a blend whose strip runs off the face it rolls on, past the edges beyond its end"
+            ),
+            "{why}"
+        );
+    }
+}

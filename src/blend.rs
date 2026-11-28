@@ -1026,9 +1026,13 @@ fn blend_settled(
         return match outright {
             Some(Ok(out)) => Ok(out),
             Some(Err(why)) => Err(Error::Unsupported(format!("{corner}: {why}"))),
-            None => Err(Error::Unsupported(format!(
-                "{corner}, beside an end or a corner that is cut and not sewn"
-            ))),
+            // An end that cannot be built at all says why, before what the corner lacks.
+            None => Err(Error::Unsupported(
+                match beyonds.iter().flatten().find_map(|b| b.as_ref().err()) {
+                    Some(why) => format!("{corner}: {why}"),
+                    None => format!("{corner}, beside an end or a corner that is cut and not sewn"),
+                },
+            )),
         };
     }
     let outright = match outright {

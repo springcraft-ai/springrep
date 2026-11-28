@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     geom::Surface,
-    math::Point3,
+    math::{Point3, Vec3},
     tol,
     topo::{Brep, CoedgeId, EdgeId, FaceId, VertexId},
 };
@@ -68,6 +68,55 @@ fn rises_off(
         .map(|i| (curve.eval(near + (far - near) * i as f64 / samples as f64) - at).dot(n))
         .collect();
     off.iter().all(|&x| x >= -tol::LINEAR) && off.iter().any(|&x| x > tol::LINEAR)
+}
+
+/// Whether the face of the loop holding coedges `a` and `b`, which meet at a vertex, goes on past
+/// that vertex straight along `a`'s edge: whether the edge's direction there, away from `a`, lies
+/// within the angle the face takes between the two. A strip that covers `a` wholly lies on the
+/// face past the vertex only where it does; where the face turns away there, as a hole's wall
+/// does at its floor, the strip runs off it.
+fn runs_on(body: &Brep, a: CoedgeId, b: CoedgeId) -> bool {
+    let (first, second) = if body.coedge_end(a) == body.coedge_start(b) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let w = body.coedge_end(first);
+    let at = body.vertex(w).point;
+    // A coedge's direction along its loop at its start or its end.
+    let heading = |c: CoedgeId, at_end: bool| -> Option<Vec3> {
+        let co = body.coedge(c);
+        let edge = body.edge(co.edge);
+        let curve = edge.curve.as_ref()?;
+        let t = if at_end != co.reversed {
+            edge.range.1
+        } else {
+            edge.range.0
+        };
+        let d = curve.d1(t).1;
+        (if co.reversed { -d } else { d }).unit()
+    };
+    let (Some(back), Some(out)) = (heading(first, true).map(|d| -d), heading(second, false)) else {
+        return true;
+    };
+    // Straight on past `w` along `a`'s edge, away from the end the strip comes from.
+    let ahead = if first == a { -back } else { -out };
+    let n = outward(body, body.coedge_face(a), at);
+    let flat = |d: Vec3| (d - n * d.dot(n)).unit_or_zero();
+    // The turn from `out` about the outward normal, counterclockwise: the face lies on the loop's
+    // left, from `out` round to `back`.
+    let turn = |d: Vec3| {
+        let (o, d) = (flat(out), flat(d));
+        let t = n.dot(o.cross(d)).atan2(o.dot(d));
+        if t < 0.0 {
+            t + std::f64::consts::TAU
+        } else {
+            t
+        }
+    };
+    let sector = turn(back);
+    let x = turn(ahead);
+    x > tol::ANGULAR && x < sector - tol::ANGULAR
 }
 
 /// The one face at `v` other than `pk`'s own two.
@@ -258,6 +307,13 @@ pub(super) fn beyond(
                 break;
             }
             if step > 1 && rises_off(body, *end_face, v, curve, (near, far), SAMPLES) {
+                if !runs_on(body, *walked.last().expect("a step past the first"), c) {
+                    return Err(
+                        "a blend whose strip runs off the face it rolls on, past the \
+                                edges beyond its end"
+                            .into(),
+                    );
+                }
                 out.overhung = true;
                 break;
             }
