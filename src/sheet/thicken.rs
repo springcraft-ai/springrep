@@ -98,7 +98,30 @@ fn one_side(sheet: &Brep, d: f64, corners: Corners, feature: &str) -> Result<Bre
                     "a sheet whose faces the solid behind it lost".into(),
                 ));
             }
-            edit::thicken(&behind, &faces, d)
+            // A surface with no exact offset is moved onto one fitted over its face's parameters
+            // with a margin; where the sharp corner carries the moved face further than that, or
+            // past the end of a B-spline surface's domain, the move fails. That is the limit of
+            // the fit, not a fault in the sheet, and is refused as unsupported.
+            edit::thicken(&behind, &faces, d).map_err(|e| match e {
+                Error::InvalidInput(_) | Error::InvalidResult(_) if fitted(sheet) => {
+                    Error::Unsupported(format!(
+                        "sharp corners of a sheet with a face whose offset is fitted, where its \
+                         moved face is not built: {e}"
+                    ))
+                }
+                e => e,
+            })
         }
     }
+}
+
+/// Whether a face of `sheet` lies on a surface with no exact offset of its own kind, whose offset
+/// [`edit::thicken`] fits.
+fn fitted(sheet: &Brep) -> bool {
+    sheet.face_ids().any(|f| {
+        matches!(
+            edit::tweak::offset_surface(&sheet.face(f).surface, 1.0),
+            Err(Error::Unsupported(_))
+        )
+    })
 }

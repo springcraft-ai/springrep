@@ -679,7 +679,11 @@ fn folds(s: &Surface, d: f64, (u, v): ((f64, f64), (f64, f64))) -> bool {
 /// curve's offset and a revolution's the revolution of its meridian's, so only that curve is
 /// fitted; any other surface is fitted as a bicubic through a grid. Every fit is checked against
 /// the true offset `p + d·n` at the middle of each span and refined until within [`OFFSET_FIT`].
-fn offset_fitted(s: &Surface, d: f64, (u, v): ((f64, f64), (f64, f64))) -> Result<Surface> {
+pub(crate) fn offset_fitted(
+    s: &Surface,
+    d: f64,
+    (u, v): ((f64, f64), (f64, f64)),
+) -> Result<Surface> {
     let at = |a: f64, b: f64| s.eval(a, b) + s.normal(a, b) * d;
     if folds(s, d, (u, v)) {
         return unsupported(
@@ -885,7 +889,7 @@ fn fit_blocks(
 /// them, so a face closing on one spans all of it), each side grown by a tenth of its span so the
 /// moved edges stay inside. Along a period the face wraps whole, it is that one period; along one
 /// it does not, it may run past the period's ends; otherwise it is held to the surface's domain.
-fn face_box(b: &Brep, f: FaceId) -> ((f64, f64), (f64, f64)) {
+pub(crate) fn face_box(b: &Brep, f: FaceId) -> ((f64, f64), (f64, f64)) {
     let face = b.face(f);
     let s = &face.surface;
     let (mut lo, mut hi) = (

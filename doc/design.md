@@ -1727,19 +1727,33 @@ two sides are united along the sheet.
 
 - **Rounded.** One side thickened by `d` is the points within `d` of the sheet on that side, the
   union of a piece for each face, crease and corner (Rossignac and Requicha 1986)
-  ([`sheet/near.rs`](../src/sheet/near.rs)): each face's slab ([Growing a solid](#growing-a-solid));
+  ([`sheet/near.rs`](../src/sheet/near.rs)): each face's slab ([Growing a solid](#growing-a-solid)),
+  or on a surface of revolution, a ruled surface or a B-spline surface the slab sewn from the face,
+  the face moved onto its fitted offset and the walls its edges sweep along the normals
+  ([`sheet/slab.rs`](../src/sheet/slab.rs));
   at each crease the side turns convex at, the sector of the tube about the crease between its two
   faces' normals (a straight crease's extruded, a circle's turned, each while the normals keep
   their angle to the crease along it); and at each corner where two or more such creases meet other
   than running on tangentially, the part of the ball about it inside the cone its faces' normals
   span, the ball cut by each plane through two normals that has the rest on one side. Where the side
-  turns concave the slabs overlap, and two faces that meet tangentially share a slab's side. A
-  corner on the boundary or beside a crease turned the other way is refused.
+  turns concave the slabs overlap, cut at the plane bisecting a crease closed to an acute wedge,
+  and two faces that meet tangentially share a slab's side. A corner on the boundary or beside a
+  crease turned the other way is refused.
+
+  A straight crease's sector and bisecting plane are each one prism along it, so both faces must
+  keep their tangent planes along it. That is decided from each surface's definition, not from
+  points along the line: always on a plane, a cylinder, a cone or an extrusion; on a surface of
+  revolution where the line lies in a half plane bounded by the axis; on a ruled surface where it
+  is a ruling along which the two curves' derivatives and the ruling lie in one plane; on a B-spline
+  surface where it is a parameter line whose control points, and those of the derivative across it,
+  lie in the tangent plane (Piegl and Tiller 1997, §4.2 and §4.5). Any other straight crease, and a
+  sphere's or torus's, which hold no straight line, is refused.
 - **Sharp.** The moved faces extended until they meet, as `edit::thicken` moves a solid's faces:
   the rounded thickening of the sheet's back by `d` is a solid whose faces beside the sheet's
   boundary lie along the sheet's normals there, so the sheet's faces in it moved `d` out
   ([Moving faces](#moving-faces)), less it, is the sheet thickened to its front with every crease
-  sharp.
+  sharp. A face whose offset is fitted is moved onto the offset fitted over its own parameters;
+  where the sharp corner carries it further, the move is refused as unsupported.
 
 The faces on the sheet and those moved from it keep the sheet's faces' names; the walls at its
 boundary are `<feature>.side` and the rounds `<feature>.round`.

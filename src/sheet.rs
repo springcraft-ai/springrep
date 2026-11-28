@@ -4,6 +4,7 @@
 
 mod copy;
 mod near;
+mod slab;
 mod thicken;
 
 pub use copy::{flipped, from_faces};

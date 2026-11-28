@@ -258,3 +258,496 @@ fn a_spherical_sheet_with_a_pole_crossing_keeps_its_area_when_flipped() {
     let area = PI * radius * radius;
     assert!((measure::area(&turned) - area).abs() <= TAU * radius * tol::LINEAR);
 }
+
+/// Whether `surface` keeps its tangent plane along the segment from `p0` to `p1` on it, the plane
+/// taken at `p0`.
+fn keeps_plane(surface: &Surface, p0: Vec3, p1: Vec3) -> bool {
+    let uv = surface.project(p0);
+    near::plane_fixed(surface, p0, p1, surface.normal(uv.x, uv.y))
+}
+
+/// The B-spline surface of `degrees` over the clamped knots with no inner knot, its net given
+/// row by row along u.
+fn bezier_patch(degrees: (usize, usize), ctrl: Vec<Vec3>, weights: Option<Vec<f64>>) -> Surface {
+    let clamped = |p: usize| [vec![0.0; p + 1], vec![1.0; p + 1]].concat();
+    Surface::Nurbs(Box::new(
+        crate::geom::NurbsSurface::new(
+            degrees,
+            (clamped(degrees.0), clamped(degrees.1)),
+            (degrees.0 + 1, degrees.1 + 1),
+            ctrl,
+            weights,
+        )
+        .unwrap(),
+    ))
+}
+
+#[test]
+fn a_b_spline_plane_or_cylinder_keeps_its_tangent_plane_along_an_isoparametric_line() {
+    let v = Vec3::new;
+    // A bilinear patch of the plane z = 0 and a biquadratic one of the plane z = x + y, their
+    // control points spaced unevenly: every boundary line keeps the plane, a diagonal is no
+    // isoparametric line and is refused.
+    let flat = bezier_patch(
+        (1, 1),
+        vec![v(0., 0., 0.), v(0., 8., 0.), v(10., 0., 0.), v(10., 8., 0.)],
+        None,
+    );
+    assert!(keeps_plane(&flat, v(0., 0., 0.), v(0., 8., 0.)));
+    assert!(keeps_plane(&flat, v(0., 8., 0.), v(10., 8., 0.)));
+    assert!(!keeps_plane(&flat, v(0., 0., 0.), v(10., 8., 0.)));
+    let tilted = |x: f64, y: f64| v(x, y, x + y);
+    let net = [0.0, 1.0, 4.0]
+        .iter()
+        .flat_map(|&x| [0.0, 3.0, 5.0].map(|y| tilted(x, y)))
+        .collect();
+    let tilted_patch = bezier_patch((2, 2), net, None);
+    assert!(keeps_plane(&tilted_patch, tilted(0., 0.), tilted(0., 5.)));
+    assert!(keeps_plane(&tilted_patch, tilted(4., 0.), tilted(4., 5.)));
+    // A quarter of the cylinder of radius 1 about z, rational across, straight along: each of its
+    // straight boundary lines is a ruling.
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let quarter = bezier_patch(
+        (2, 1),
+        vec![
+            v(1., 0., 0.),
+            v(1., 0., 5.),
+            v(1., 1., 0.),
+            v(1., 1., 5.),
+            v(0., 1., 0.),
+            v(0., 1., 5.),
+        ],
+        Some(vec![1.0, 1.0, h, h, 1.0, 1.0]),
+    );
+    assert!(keeps_plane(&quarter, v(1., 0., 0.), v(1., 0., 5.)));
+    assert!(keeps_plane(&quarter, v(0., 1., 0.), v(0., 1., 5.)));
+    // A twisted bilinear patch, a hyperbolic paraboloid: along its boundary line the normal
+    // turns from +z to (−1, 0, 1)/√2.
+    let saddle = bezier_patch(
+        (1, 1),
+        vec![v(0., 0., 0.), v(0., 1., 0.), v(1., 0., 0.), v(1., 1., 1.)],
+        None,
+    );
+    assert!(!keeps_plane(&saddle, v(0., 0., 0.), v(0., 1., 0.)));
+}
+
+#[test]
+fn a_turned_or_ruled_surface_keeps_its_tangent_plane_only_along_a_developable_line() {
+    use crate::geom::{Line, Revolution, Ruled};
+    let v = Vec3::new;
+    let turned = |origin: Vec3, dir: Vec3| {
+        Surface::Revolution(Box::new(Revolution {
+            curve: Curve::Line(Line {
+                origin,
+                dir: dir.unit().unwrap(),
+            }),
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+        }))
+    };
+    // A cone, along a meridian; a hyperboloid of one sheet, along the skew line that turned it.
+    let cone = turned(v(1., 0., 0.), v(1., 0., 1.));
+    assert!(keeps_plane(&cone, v(1., 0., 0.), v(2., 0., 1.)));
+    let hyperboloid = turned(v(1., 0., 0.), v(0., 1., 1.));
+    assert!(!keeps_plane(&hyperboloid, v(1., 0., 0.), v(1., 1., 1.)));
+    // A plane turned about its normal, along a radius, through the axis, and off the axis.
+    let disk = turned(v(1., 0., 0.), v(1., 0., 0.));
+    assert!(keeps_plane(&disk, v(1., 0., 0.), v(5., 0., 0.)));
+    assert!(!keeps_plane(&disk, v(-3., 0., 0.), v(5., 0., 0.)));
+    assert!(!keeps_plane(&disk, v(1., 1., 0.), v(5., 1., 0.)));
+    // Rulings between two parallel lines, a plane; between two skew ones, a hyperbolic paraboloid.
+    let ruled = |b: Line, b_range: (f64, f64)| {
+        Surface::Ruled(Box::new(Ruled {
+            a: Curve::Line(Line {
+                origin: Vec3::ZERO,
+                dir: Vec3::X,
+            }),
+            a_range: (0.0, 1.0),
+            b: Curve::Line(b),
+            b_range,
+        }))
+    };
+    let strip = ruled(
+        Line {
+            origin: v(0., 1., 0.),
+            dir: Vec3::X,
+        },
+        (0.0, 1.0),
+    );
+    assert!(keeps_plane(&strip, v(0.5, 0., 0.), v(0.5, 1., 0.)));
+    let skew = ruled(
+        Line {
+            origin: v(0., 1., 0.),
+            dir: v(1., 0., 1.).unit().unwrap(),
+        },
+        (0.0, 2f64.sqrt()),
+    );
+    assert!(!keeps_plane(&skew, v(0.5, 0., 0.), v(0.5, 1., 0.5)));
+}
+
+/// The sheet of `faces`, each a surface and the polygon of `points` it is bounded by, its edges
+/// straight and shared where two faces run between the same two points; each face's front is the
+/// side its polygon runs counter-clockwise about.
+fn polygon_sheet(points: &[Vec3], faces: Vec<(Surface, Vec<usize>)>) -> Brep {
+    use std::collections::HashMap;
+
+    use crate::{
+        geom::Line,
+        topo::{CoedgeSpec, PCurve},
+    };
+    let mut sheet = Brep::new();
+    let vs: Vec<_> = points.iter().map(|&p| sheet.add_vertex(p)).collect();
+    let mut edges = HashMap::new();
+    let mut ids = Vec::new();
+    for (surface, poly) in faces {
+        let ring: Vec<Vec3> = poly.iter().map(|&i| points[i]).collect();
+        let centre = ring.iter().fold(Vec3::ZERO, |a, &p| a + p) / ring.len() as f64;
+        let mut newell = Vec3::ZERO;
+        for (k, &p) in ring.iter().enumerate() {
+            newell += (p - centre).cross(ring[(k + 1) % ring.len()] - centre);
+        }
+        let uv = surface.project_near(centre, surface.project(ring[0]));
+        let reversed = surface.normal(uv.x, uv.y).dot(newell) < 0.0;
+        let mut coedges = Vec::new();
+        for k in 0..poly.len() {
+            let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+            let (edge, start) = *edges.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                let (line, len) = Line::through(points[a], points[b]).unwrap();
+                (
+                    sheet.add_edge(Curve::Line(line), (0.0, len), vs[a], vs[b]),
+                    a,
+                )
+            });
+            coedges.push(CoedgeSpec {
+                edge,
+                reversed: start != a,
+                pcurve: PCurve::Projected {
+                    seed: surface.project(points[a]),
+                },
+            });
+        }
+        let face = sheet.add_face(surface, reversed, []);
+        sheet.add_loop(face, coedges);
+        ids.push(face);
+    }
+    sheet.add_shell(ids);
+    assert!(
+        check::check_sheet(&sheet).is_empty(),
+        "{:?}",
+        check::check_sheet(&sheet)
+    );
+    sheet
+}
+
+/// The crease's run along x, from 2 to 10, and the width of each face across it.
+const RUN: (f64, f64) = (2.0, 10.0);
+const WIDTH: f64 = 8.0;
+
+/// The direction across the crease in the tilted face, 60° up from the floor's +y.
+fn up_wall() -> Vec3 {
+    Vec3::new(0.0, 0.5, 0.75f64.sqrt())
+}
+
+/// The floor, z = 0 over x in [`RUN`] and 0 ≤ y ≤ [`WIDTH`], and the wall rising from the x axis
+/// at 60° over it, as polygons: their fronts face into the 60° wedge between them.
+fn wedge_points() -> Vec<Vec3> {
+    let (x0, x1) = RUN;
+    let up = up_wall() * WIDTH;
+    vec![
+        Vec3::new(x0, 0.0, 0.0),
+        Vec3::new(x1, 0.0, 0.0),
+        Vec3::new(x1, WIDTH, 0.0),
+        Vec3::new(x0, WIDTH, 0.0),
+        Vec3::new(x1, 0.0, 0.0) + up,
+        Vec3::new(x0, 0.0, 0.0) + up,
+    ]
+}
+
+/// The wedge of [`wedge_points`] with the floor on `floor` and the wall on `wall`.
+fn wedge(floor: Surface, wall: Surface) -> Brep {
+    polygon_sheet(
+        &wedge_points(),
+        vec![(floor, vec![0, 1, 2, 3]), (wall, vec![1, 0, 5, 4])],
+    )
+}
+
+/// The wedge thickened by 1 into it, rounded and out of it, against its closed forms: each face's
+/// strip of 8 × 1 over the run of 8; inside, less the two triangles past the bisector of the 60°
+/// wedge, each of area t²·cot 30° / 2; outside, the sector of 120° between the normals of area
+/// t²·π/3, or the kite of the moved faces' meeting of area t²·cot 30°, each to within 1e-9 of
+/// itself. Unless `sharp_outside`, the sharp corner outside is expected refused as
+/// unsupported: it carries each moved face 1·cot 30° past its edge, further than the offset fitted
+/// over the face's parameters reaches.
+fn thickened_wedge(sheet: &Brep, sharp_outside: bool) {
+    let (t, run) = (1.0, RUN.1 - RUN.0);
+    let strips = 2.0 * WIDTH * t;
+    let s3 = 3f64.sqrt();
+    for (front, back, corners, want) in [
+        (t, 0.0, Corners::Rounded, run * (strips - t * t * s3)),
+        (t, 0.0, Corners::Sharp, run * (strips - t * t * s3)),
+        (0.0, t, Corners::Rounded, run * (strips + t * t * PI / 3.0)),
+        (0.0, t, Corners::Sharp, run * (strips + t * t * s3)),
+    ] {
+        if back > 0.0 && corners == Corners::Sharp && !sharp_outside {
+            let refused = thicken(sheet, front, back, corners, "t");
+            assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
+            continue;
+        }
+        let out = thicken(sheet, front, back, corners, "t")
+            .unwrap_or_else(|e| panic!("{front} {back} {corners:?}: {e}"));
+        let issues = check::check(&out);
+        assert!(issues.is_empty(), "{front} {back} {corners:?}: {issues:?}");
+        let v = measure::volume(&out);
+        let err = (v - want).abs() / want;
+        assert!(
+            err <= 1e-9,
+            "{front} {back} {corners:?}: {v} against {want}"
+        );
+    }
+}
+
+/// The segment from `foot + x` to `foot + 20·x`, a degree-1 B-spline, turned about `axis` through
+/// `foot`, `x` square to it: the plane through `foot` square to the axis, as a surface of
+/// revolution.
+fn turned_plane_about(foot: Vec3, axis: Vec3, x: Vec3) -> Surface {
+    let segment =
+        crate::geom::BSpline::new(1, vec![0.0, 0.0, 1.0, 1.0], vec![foot + x, foot + x * 20.0])
+            .unwrap();
+    Surface::Revolution(Box::new(crate::geom::Revolution {
+        curve: Curve::BSpline(segment),
+        origin: foot,
+        axis,
+    }))
+}
+
+/// [`turned_plane_about`] the origin, from the x axis.
+fn turned_plane(axis: Vec3) -> Surface {
+    turned_plane_about(Vec3::ZERO, axis, Vec3::X)
+}
+
+#[test]
+fn a_wedge_of_turned_planes_thickens_across_its_crease_on_a_meridian() {
+    // Each face is a plane square to the axis it is turned about, and the crease, the x axis,
+    // passes through both axes: it is a meridian of each.
+    let floor = turned_plane(Vec3::Z);
+    let wall = turned_plane(Vec3::X.cross(up_wall()));
+    let sheet = wedge(floor, wall);
+    thickened_wedge(&sheet, true);
+}
+
+/// The ruled surface between the lines from (2, 0, 0) and (10, 0, 0) along `across`, each run 8:
+/// the plane through the x axis holding `across`, its rulings parallel to the crease.
+fn ruled_plane(across: Vec3) -> Surface {
+    use crate::geom::{Line, Ruled};
+    let line = |x: f64| {
+        Curve::Line(Line {
+            origin: Vec3::new(x, 0.0, 0.0),
+            dir: across,
+        })
+    };
+    Surface::Ruled(Box::new(Ruled {
+        a: line(RUN.0),
+        a_range: (0.0, WIDTH),
+        b: line(RUN.1),
+        b_range: (0.0, WIDTH),
+    }))
+}
+
+#[test]
+fn a_wedge_of_ruled_planes_thickens_across_its_crease_on_a_ruling() {
+    let sheet = wedge(ruled_plane(Vec3::Y), ruled_plane(up_wall()));
+    thickened_wedge(&sheet, false);
+}
+
+/// The biquadratic Bézier patch of the plane through the x axis holding `across`, its net at
+/// x = 2, 3, 10 along u and 0, 5, 8 along `across` along v: spaced unevenly, so neither parameter
+/// runs at a constant rate. The crease is its line v = 0.
+fn b_spline_plane(across: Vec3) -> Surface {
+    let net = [RUN.0, 3.0, RUN.1]
+        .iter()
+        .flat_map(|&x| [0.0, 5.0, WIDTH].map(|s| Vec3::new(x, 0.0, 0.0) + across * s))
+        .collect();
+    bezier_patch((2, 2), net, None)
+}
+
+#[test]
+fn a_wedge_of_b_spline_planes_thickens_across_its_crease_on_an_isoparametric_line() {
+    let sheet = wedge(b_spline_plane(Vec3::Y), b_spline_plane(up_wall()));
+    thickened_wedge(&sheet, false);
+}
+
+/// `sheet` thickened 1 to either side, rounded or sharp, is refused as unsupported every way.
+fn refused_every_way(sheet: &Brep) {
+    for (front, back) in [(1.0, 0.0), (0.0, 1.0)] {
+        for corners in [Corners::Rounded, Corners::Sharp] {
+            match thicken(sheet, front, back, corners, "t") {
+                Err(Error::Unsupported(_)) => {}
+                other => panic!("{front} {back} {corners:?}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// The plane through `p` holding `a` and `b`, as a plane surface.
+fn plane_through(p: Vec3, a: Vec3, b: Vec3) -> Surface {
+    Surface::Plane(crate::geom::Plane {
+        frame: Frame::new(p, a.cross(b), a).unwrap(),
+    })
+}
+
+/// The flat face at 60° to `surface` across the straight segment from `p` to `q` on it, at `p`,
+/// run `WIDTH` from the segment, the face on `surface` lying toward `inside`: the wall's surface
+/// and its far corners, from `q`'s side.
+fn wall_beside(surface: &Surface, p: Vec3, q: Vec3, inside: Vec3) -> (Surface, [Vec3; 2]) {
+    let uv = surface.project(p);
+    let n = surface.normal(uv.x, uv.y);
+    let c = (q - p).unit().unwrap();
+    // In the tangent plane, square to the crease, toward the face's inside.
+    let m = n.cross(c);
+    let m = if m.dot(inside - p) > 0.0 { m } else { -m };
+    let up = (m * 0.5 + n * 0.75f64.sqrt()) * WIDTH;
+    (plane_through(p, c, up), [q + up, p + up])
+}
+
+#[test]
+fn a_wedge_creased_along_a_hyperboloids_skew_line_is_refused() {
+    // The hyperboloid x² + y² − z² = 1, a skew line turned about z. Through each point (x, y, z) runs one line of each family, along
+    // (−sin α, cos α, 1) with α = atan2(y, x) − atan z and (sin β, −cos β, 1) with β = atan2(y, x)
+    // + atan z. The face is the skew quadrilateral of two lines of each from (cos 1, sin 1, 0),
+    // the crease along the first.
+    let phi = 1.0f64;
+    let p = Vec3::new(phi.cos(), phi.sin(), 0.0);
+    let first = |x: Vec3| {
+        let a = x.y.atan2(x.x) - x.z.atan();
+        Vec3::new(-a.sin(), a.cos(), 1.0)
+    };
+    let second = |x: Vec3| {
+        let b = x.y.atan2(x.x) + x.z.atan();
+        Vec3::new(b.sin(), -b.cos(), 1.0)
+    };
+    // Turned from the line through (1, 0, 0), so the face lies clear of the seam.
+    let seam = Vec3::X;
+    let meridian = crate::geom::BSpline::new(
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![seam - first(seam) * 3.0, seam + first(seam) * 3.0],
+    )
+    .unwrap();
+    let hyperboloid = Surface::Revolution(Box::new(crate::geom::Revolution {
+        curve: Curve::BSpline(meridian),
+        origin: Vec3::ZERO,
+        axis: Vec3::Z,
+    }));
+    let (q1, q2) = (p + first(p), p + second(p) * 0.5);
+    // Where the second family's line through q1 meets the first's through q2.
+    let (d1, d2) = (second(q1), first(q2));
+    let w = q1 - q2;
+    let (a, b, c, d, e) = (d1.dot(d1), d1.dot(d2), d2.dot(d2), d1.dot(w), d2.dot(w));
+    let s = (b * e - c * d) / (a * c - b * b);
+    let r = q1 + d1 * s;
+    let on = |x: Vec3| x.x * x.x + x.y * x.y - x.z * x.z - 1.0;
+    for x in [p, q1, q2, r] {
+        assert!(on(x).abs() < 1e-12, "{x:?} off the hyperboloid");
+    }
+    // Its normal turns along the crease: the segment leaves every plane through the axis.
+    assert!(!keeps_plane(&hyperboloid, p, q1));
+    let (wall, [w1, w2]) = wall_beside(&hyperboloid, p, q1, q2);
+    let sheet = polygon_sheet(
+        &[p, q1, r, q2, w1, w2],
+        vec![(hyperboloid, vec![0, 1, 2, 3]), (wall, vec![1, 0, 5, 4])],
+    );
+    refused_every_way(&sheet);
+}
+
+#[test]
+fn a_wedge_creased_along_a_twisted_ruling_is_refused() {
+    use crate::geom::{Line, Ruled};
+    // Between the line from (2, 0, 0) along y and that from (10, 0, 0) along (0, 1, 1)/√2: a
+    // hyperbolic paraboloid, whose normal turns along each ruling, the crease among them.
+    let twist = (Vec3::Y + Vec3::Z).unit().unwrap();
+    let saddle = Surface::Ruled(Box::new(Ruled {
+        a: Curve::Line(Line {
+            origin: Vec3::new(RUN.0, 0.0, 0.0),
+            dir: Vec3::Y,
+        }),
+        a_range: (0.0, WIDTH),
+        b: Curve::Line(Line {
+            origin: Vec3::new(RUN.1, 0.0, 0.0),
+            dir: twist,
+        }),
+        b_range: (0.0, WIDTH),
+    }));
+    let (p, q) = (Vec3::new(RUN.0, 0.0, 0.0), Vec3::new(RUN.1, 0.0, 0.0));
+    assert!(!keeps_plane(&saddle, p, q));
+    let (far_a, far_b) = (p + Vec3::Y * WIDTH, q + twist * WIDTH);
+    let (wall, [w1, w2]) = wall_beside(&saddle, p, q, far_a);
+    let sheet = polygon_sheet(
+        &[p, q, far_b, far_a, w1, w2],
+        vec![(saddle, vec![0, 1, 2, 3]), (wall, vec![1, 0, 5, 4])],
+    );
+    refused_every_way(&sheet);
+}
+
+#[test]
+fn a_wedge_creased_across_a_b_splines_parameter_lines_is_refused() {
+    // The bilinear patch of z = 0 over [2, 10] × [0, 8], creased along its diagonal: flat, but
+    // along no line of one parameter, which is all the decision reads.
+    let v = Vec3::new;
+    let flat = bezier_patch(
+        (1, 1),
+        vec![v(2., 0., 0.), v(2., 8., 0.), v(10., 0., 0.), v(10., 8., 0.)],
+        None,
+    );
+    let (p, q, corner) = (v(2., 0., 0.), v(10., 8., 0.), v(2., 8., 0.));
+    assert!(!keeps_plane(&flat, p, q));
+    let (wall, [w1, w2]) = wall_beside(&flat, p, q, corner);
+    let sheet = polygon_sheet(
+        &[p, q, corner, w1, w2],
+        vec![(flat, vec![0, 1, 2]), (wall, vec![1, 0, 4, 3])],
+    );
+    refused_every_way(&sheet);
+}
+
+#[test]
+fn a_wedge_of_turned_planes_creased_off_their_axes_is_refused() {
+    // The wedge of turned planes with each axis moved 1 back from the crease within its face's
+    // plane: the crease, the x axis, lies in no plane through either axis. Flat as the faces are,
+    // the decision reads only where the segment lies against the axis, and refuses it.
+    let floor = turned_plane_about(-Vec3::Y, Vec3::Z, Vec3::X);
+    let across = Vec3::X.cross(up_wall());
+    let wall = turned_plane_about(-up_wall(), across, Vec3::X);
+    let (p, q) = (Vec3::new(RUN.0, 0.0, 0.0), Vec3::new(RUN.1, 0.0, 0.0));
+    assert!(!keeps_plane(&floor, p, q) && !keeps_plane(&wall, p, q));
+    refused_every_way(&wedge(floor, wall));
+}
+
+#[test]
+fn a_b_spline_creased_at_an_inner_knot_keeps_no_tangent_plane_along_the_crease() {
+    // Bilinear across u's knot at 1/2: the plane z = 0 up to x = 5, then rising to z = 5 at
+    // x = 10. Along the line u = 1/4 the plane z = 0 is kept; along the crease at the knot the
+    // derivative across leaves it on the far side, and both sides are held to it.
+    let v = Vec3::new;
+    let creased = crate::geom::NurbsSurface::new(
+        (1, 1),
+        (vec![0.0, 0.0, 0.5, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]),
+        (3, 2),
+        vec![
+            v(0., 0., 0.),
+            v(0., 8., 0.),
+            v(5., 0., 0.),
+            v(5., 8., 0.),
+            v(10., 0., 5.),
+            v(10., 8., 5.),
+        ],
+        None,
+    )
+    .unwrap();
+    let kept = |at: f64, p: Vec3, dir: Vec3| {
+        creased.tangent_plane_fixed(true, at, (0.0, 1.0), p, dir, Vec3::Z)
+    };
+    assert!(kept(0.25, v(2.5, 0., 0.), Vec3::Y));
+    assert!(!kept(0.5, v(5., 0., 0.), Vec3::Y));
+    // The line must start at the point given and run along the direction given.
+    assert!(!kept(0.25, v(2.5, 1., 0.), Vec3::Y));
+    assert!(!kept(0.25, v(2.5, 0., 0.), Vec3::X));
+}

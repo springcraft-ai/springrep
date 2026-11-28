@@ -1386,6 +1386,115 @@ impl NurbsSurface {
         (1..free.n).all(|f| point(f).dist(first) <= tol::LINEAR)
     }
 
+    /// Whether the surface's line along one parameter with the other held at `at` (as
+    /// [`NurbsSurface::iso_curve`] names it), over `range` of the free parameter, is the line
+    /// through `p` along `dir` and keeps one tangent plane, the plane through `p` normal to `n`.
+    /// Where `at` is a knot inside the held parameter's domain the derivative across may differ on
+    /// its two sides, and both are held to the plane: the stricter test, which needs no knowledge
+    /// of the side a face lies on.
+    ///
+    /// Both are decided on the control points, as [`NurbsSurface::line_is_point`] decides its
+    /// question. The line is `Σ_f N_f(t)·Q_f`, `Q_f` the net's rows blended by the held basis
+    /// (Piegl & Tiller, *The NURBS Book*, §4.2), so it lies on the line through `p` when every
+    /// `Q_f` whose function is nonzero over `range` does. Across it the homogeneous derivative is
+    /// `A' − S·W'`, `A' = Σ_f N_f(t)·Σ_k N'_k(at)·w_kf·P_kf` and `W'` its weights alike (§4.5),
+    /// and with `S` in the plane its part along `n` is `Σ_f N_f(t)·Σ_k N'_k(at)·w_kf·(P_kf − p)·n`:
+    /// a B-spline function of `t`, zero on `range` exactly when its coefficients there are, the
+    /// functions being independent (de Boor, *A Practical Guide to Splines*, ch. IX). Then the
+    /// derivative across stays in the plane, which holds `dir`, the derivative along. Each
+    /// coefficient is held to `LINEAR` times the sum of its terms' weights. A periodic free
+    /// parameter has every coefficient tested, the stricter test.
+    pub(crate) fn tangent_plane_fixed(
+        &self,
+        along_v: bool,
+        at: f64,
+        range: (f64, f64),
+        p: Point3,
+        dir: Vec3,
+        n: Vec3,
+    ) -> bool {
+        let (held, period) = if along_v {
+            (&self.bu, self.u_period)
+        } else {
+            (&self.bv, self.v_period)
+        };
+        // The line starts at `p` and is no single point, the range a span of the free parameter.
+        let at_free = |t: f64| {
+            if along_v {
+                self.eval(at, t)
+            } else {
+                self.eval(t, at)
+            }
+        };
+        let (e0, e1) = (at_free(range.0), at_free(range.1));
+        if e0.dist(p) > tol::LINEAR || e1.dist(e0) <= tol::LINEAR {
+            return false;
+        }
+        let at = held.wrap(at, period);
+        let i = held.span(at);
+        // The span ending at `at`, where `at` is a knot past the domain's start.
+        let mut below = i;
+        if at > held.knots[held.degree] {
+            while below > held.degree && held.knots[below] >= at {
+                below -= 1;
+            }
+        }
+        self.plane_kept_on_span(along_v, at, i, range, p, dir, n)
+            && (below == i || self.plane_kept_on_span(along_v, at, below, range, p, dir, n))
+    }
+
+    /// [`NurbsSurface::tangent_plane_fixed`] with the held parameter's basis taken on its span `i`.
+    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+    fn plane_kept_on_span(
+        &self,
+        along_v: bool,
+        at: f64,
+        i: usize,
+        range: (f64, f64),
+        p: Point3,
+        dir: Vec3,
+        n: Vec3,
+    ) -> bool {
+        let (held, free, free_period) = if along_v {
+            (&self.bu, &self.bv, self.v_period)
+        } else {
+            (&self.bv, &self.bu, self.u_period)
+        };
+        let (Some(dir), Some(n)) = (dir.unit(), n.unit()) else {
+            return false;
+        };
+        let deg = held.degree;
+        let funs = held.ders::<M>(i, at, 1);
+        let index = |h: usize, f: usize| {
+            if along_v {
+                h * self.bv.n + f
+            } else {
+                f * self.bv.n + h
+            }
+        };
+        let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+        let q = free.degree;
+        (0..free.n)
+            .filter(|&f| {
+                free_period.is_some() || (free.knots[f] <= hi && free.knots[f + q + 1] >= lo)
+            })
+            .all(|f| {
+                let (mut row, mut w) = (Vec3::ZERO, 0.0);
+                let (mut across, mut scale) = (0.0, 0.0);
+                for k in 0..=deg {
+                    let idx = index(i - deg + k, f);
+                    let wk = self.weights.as_ref().map_or(1.0, |ws| ws[idx]);
+                    row += (self.ctrl[idx] - p) * (wk * funs[0][k]);
+                    w += wk * funs[0][k];
+                    across += wk * funs[1][k] * (self.ctrl[idx] - p).dot(n);
+                    scale += (wk * funs[1][k]).abs();
+                }
+                let off = row / w;
+                (off - dir * off.dot(dir)).norm() <= tol::LINEAR
+                    && across.abs() <= tol::LINEAR * scale.max(f64::MIN_POSITIVE)
+            })
+    }
+
     /// The surface along one parameter with the other held at `at`: [`IsoLine::d1`] gives what
     /// [`NurbsSurface::d1`] does there, the held parameter's basis worked out once.
     #[allow(clippy::needless_range_loop)]

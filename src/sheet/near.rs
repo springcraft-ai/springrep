@@ -9,6 +9,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::{PI, TAU};
 
+use super::slab::sewn_slab;
 use crate::{
     boolean,
     edit::near::{ball, slab_of},
@@ -70,9 +71,17 @@ pub(super) fn front(sheet: &Brep, d: f64, feature: &str) -> Result<Brep> {
     boolean::union_all(&refs)
 }
 
-/// The slab sheet face `f` sweeps moving `d` along its normal, its faces named as [`front`] says.
+/// The slab sheet face `f` sweeps moving `d` along its normal, its faces named as [`front`] says:
+/// swept from a profile where the face's surface is a plane, an analytic surface of revolution or
+/// an extrusion ([`slab_of`]), sewn from the face, its fitted offset and the walls its edges sweep
+/// on a surface of revolution, a ruled surface or a B-spline surface ([`sewn_slab`]).
 fn face_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Result<Brep> {
-    let mut out = slab_of(sheet, f, d, feature)?;
+    let mut out = match &sheet.face(f).surface {
+        Surface::Revolution(_) | Surface::Ruled(_) | Surface::Nurbs(_) => {
+            sewn_slab(sheet, f, d, feature)?
+        }
+        _ => slab_of(sheet, f, d, feature)?,
+    };
     let surface = &sheet.face(f).surface;
     let side: BTreeSet<FaceName> = std::iter::once(FaceName::new(feature, "side")).collect();
     for g in out.face_ids().collect::<Vec<_>>() {
@@ -178,24 +187,86 @@ fn mitred(
 }
 
 /// The outward normals of faces `f` and `g` along straight crease `e`, if each keeps its
-/// direction along it: where its surface is a plane, or a cylinder, a cone or an extrusion, whose
-/// every straight line is a ruling (or lies in a flat strip) along which the tangent plane is
-/// fixed. On other surfaces a line's normals may turn, and none are given; a sphere or a torus
-/// holds no straight line, and a face on any other surface has no slab ([`slab_of`]), so its sheet
-/// is refused before its creases are looked at.
+/// direction along it, as [`plane_fixed`] decides: then the plane bisecting an acute wedge
+/// ([`mitred`]) and the sector about a convex crease ([`sector`]) are each one prism along it.
+/// Otherwise none are given, and the crease is refused.
 fn line_normals(sheet: &Brep, e: EdgeId, f: FaceId, g: FaceId) -> Option<(Vec3, Vec3)> {
     let x = sheet.edge(e);
     let Some(Curve::Line(l)) = &x.curve else {
         return None;
     };
-    let fixed = |h: FaceId| {
-        matches!(
-            sheet.face(h).surface,
-            Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) | Surface::Extrusion(_)
-        )
-    };
     let p0 = l.origin + l.dir * x.range.0;
-    (fixed(f) && fixed(g)).then(|| (outward(sheet, f, p0), outward(sheet, g, p0)))
+    let p1 = l.origin + l.dir * x.range.1;
+    let (nf, ng) = (outward(sheet, f, p0), outward(sheet, g, p0));
+    (plane_fixed(&sheet.face(f).surface, p0, p1, nf)
+        && plane_fixed(&sheet.face(g).surface, p0, p1, ng))
+    .then_some((nf, ng))
+}
+
+/// Whether `surface` keeps one tangent plane, normal to `n`, along the straight segment from `p0`
+/// to `p1` on it, decided from the surface's definition rather than from points along the line.
+///
+/// - A plane always does; so do a cylinder, a cone and an extrusion, each of whose straight lines
+///   is a ruling (or lies in a flat strip) along which the tangent plane is fixed.
+/// - A surface of revolution does where the segment lies in a half plane bounded by the axis: it
+///   is then part of a meridian, the profile straight there, and the normal lies in the meridian's
+///   plane square to it. A line off every such plane (a hyperboloid's) turns the normal; one
+///   crossing the axis passes from one meridian to the other through a point where the normal is
+///   not defined. Both are refused, as is a line on a plane turned about its normal that misses
+///   the axis, whose normal is in fact fixed: the decision reads only the line against the axis.
+/// - A ruled surface does where the segment is a ruling and the surface is developable along it:
+///   the ruling `b − a` and the two curves' derivatives `a′`, `b′` there lie in one plane, which
+///   then holds the derivative across, `(1 − v)·a′ + v·b′`, all along the ruling.
+/// - A B-spline surface does where the segment is an isoparametric line whose control points, and
+///   those of the derivative across it, lie in the plane (`NurbsSurface::tangent_plane_fixed`).
+///   A straight crease along no isoparametric line is refused.
+/// - A sphere and a torus hold no straight line.
+pub(super) fn plane_fixed(surface: &Surface, p0: Point3, p1: Point3, n: Vec3) -> bool {
+    let Some(dir) = (p1 - p0).unit() else {
+        return false;
+    };
+    match surface {
+        Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) | Surface::Extrusion(_) => true,
+        Surface::Revolution(r) => {
+            let Some(axis) = r.axis.unit() else {
+                return false;
+            };
+            // Each end out from the axis; the segment lies in the half plane through the axis
+            // and the end further out where the other end does, the plane's points being their
+            // straight combinations.
+            let radial = |p: Point3| {
+                let q = p - r.origin;
+                q - axis * q.dot(axis)
+            };
+            let (a, b) = (radial(p0), radial(p1));
+            let (far, near) = if a.norm() >= b.norm() { (a, b) } else { (b, a) };
+            let Some(out) = far.unit() else {
+                return false;
+            };
+            near.dot(axis.cross(out)).abs() <= tol::LINEAR && near.dot(out) >= -tol::LINEAR
+        }
+        Surface::Ruled(r) => {
+            let u = surface.project(p0.lerp(p1, 0.5)).x;
+            let along = |c: &Curve, range: (f64, f64)| {
+                let (q, d) = c.d1(range.0 + u * (range.1 - range.0));
+                (q, d * (range.1 - range.0))
+            };
+            let ((a, da), (b, db)) = (along(&r.a, r.a_range), along(&r.b, r.b_range));
+            let Some(rule) = (b - a).unit() else {
+                return false;
+            };
+            let off = |p: Point3| (p - a) - rule * (p - a).dot(rule);
+            off(p0).norm() <= tol::LINEAR
+                && off(p1).norm() <= tol::LINEAR
+                && rule.dot(da.cross(db)).abs() <= tol::ANGULAR * da.norm() * db.norm()
+        }
+        Surface::Nurbs(s) => {
+            let (a, b) = (surface.project(p0), surface.project(p1));
+            s.tangent_plane_fixed(true, (a.x + b.x) / 2.0, (a.y, b.y), p0, dir, n)
+                || s.tangent_plane_fixed(false, (a.y + b.y) / 2.0, (a.x, b.x), p0, dir, n)
+        }
+        Surface::Sphere(_) | Surface::Torus(_) => false,
+    }
 }
 
 /// The two faces using edge `e`.
