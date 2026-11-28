@@ -2413,3 +2413,45 @@ fn a_rim_round_whose_strip_runs_off_its_wall_below_the_floor_of_its_hole_is_refu
         );
     }
 }
+
+#[test]
+fn chamfers_crossing_past_a_corner_beside_an_end_over_an_overhang_are_cut_as_tools() {
+    // The post 28.5 square at (16, 16) overhangs the ball at its far corner: the foot of its wall
+    // `u_max` runs down to the ball's middle plane at y = 28.0, where a chamfer of 5.92 runs on past
+    // that short edge and over the corner onto `v_max`. No blend face can be sewn there, so the
+    // pieces are cut as tools, and so is the corner they cross past at (30.25, 1.75): what the
+    // two, run on past each other's wall, share. The solid gains the hand-worked strip of
+    // `v_min`, the strip of `u_max` as cut alone, and the hand-worked corner.
+    let (c, s, d) = (Vec2::new(16.0, 16.0), POST, 5.92);
+    let body = post_on_ball(c, s);
+    let pairs = |w: &[usize]| -> Vec<(&str, &str)> {
+        w.iter().map(|&w| (WALLS[w].0, "ball.skin")).collect()
+    };
+    let alone = chamfer(&body, &pairs(&[1]), d, "foot").unwrap();
+    assert!(check::check(&alone).is_empty());
+    let both = chamfer(&body, &pairs(&[0, 1]), d, "foot").unwrap();
+    assert!(check::check(&both).is_empty(), "{:?}", check::check(&both));
+    let m = mesh::tessellate(&both, &COARSE).unwrap();
+    for sl in both.solid_ids() {
+        assert!(mesh::report(&both, &m, sl).watertight());
+    }
+    let foot = |w: usize, stops| Foot {
+        a: wall_place(c, s, w).0,
+        size: Size::Bevel(d),
+        stops,
+    };
+    let near = foot(0, [free(c, s, 0)[0], under(c, s, 0)[1]]);
+    let far = foot(1, [under(c, s, 1)[0], free(c, s, 1)[1]]);
+    let corner = Crossing {
+        far: &far,
+        near: &near,
+    }
+    .volume_by_columns();
+    let v0 = measure::volume(&body);
+    let volume = v0 + near.volume() + (measure::volume(&alone) - v0) + corner;
+    let v = measure::volume(&both);
+    assert!(
+        (v - volume).abs() <= 1e-9 * volume,
+        "volume {v} vs {volume}"
+    );
+}

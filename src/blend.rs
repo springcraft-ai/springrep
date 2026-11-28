@@ -752,6 +752,8 @@ fn blend_settled(
     // the corner two pieces cross past, which can be built no other way.
     let mut closes: Vec<[Option<strip::Close>; 2]> = vec![[None; 2]; picked.len()];
     let mut crossed: Option<String> = None;
+    // The ends of each two pieces that cross past a corner.
+    let mut crossings: Vec<[(usize, usize); 2]> = Vec::new();
     let mut beyonds: Vec<[std::result::Result<run::Beyond, String>; 2]> =
         vec![[Ok(run::Beyond::default()), Ok(run::Beyond::default())]; picked.len()];
     let mut cornered = false;
@@ -872,6 +874,7 @@ fn blend_settled(
                     ends[*j][ej] = free_end(body, &picked[*j], &outlines[*j], v)?;
                     closes[*i][ei] = cross(0, None);
                     closes[*j][ej] = cross(1, None);
+                    crossings.push([(*i, ei), (*j, ej)]);
                     let at = body.vertex(v).point;
                     crossed.get_or_insert(format!(
                         "{} that cross past the corner at ({:.3}, {:.3}, {:.3})",
@@ -1022,18 +1025,20 @@ fn blend_settled(
             sew::sewn_strips(body, &picked, strips, &hosts, &convex, &names, feature)
         })
     });
-    if let Some(corner) = crossed {
-        return match outright {
-            Some(Ok(out)) => Ok(out),
-            Some(Err(why)) => Err(Error::Unsupported(format!("{corner}: {why}"))),
-            // An end that cannot be built at all says why, before what the corner lacks.
-            None => Err(Error::Unsupported(
-                match beyonds.iter().flatten().find_map(|b| b.as_ref().err()) {
-                    Some(why) => format!("{corner}: {why}"),
-                    None => format!("{corner}, beside an end or a corner that is cut and not sewn"),
-                },
-            )),
-        };
+    // A corner two pieces cross past is built outright where every end beside it can be. Beside
+    // an end or a corner that is cut, each piece is cut as a tool, and so is the corner: what the
+    // two pieces, run on past each other's wall, share there.
+    if let Some(corner) = &crossed {
+        match outright {
+            Some(Ok(out)) => return Ok(out),
+            Some(Err(why)) => return Err(Error::Unsupported(format!("{corner}: {why}"))),
+            None => {
+                // An end that cannot be built at all says why.
+                if let Some(why) = beyonds.iter().flatten().find_map(|b| b.as_ref().err()) {
+                    return Err(Error::Unsupported(format!("{corner}: {why}")));
+                }
+            }
+        }
     }
     let outright = match outright {
         Some(Ok(out)) if !verifying() => {
@@ -1118,6 +1123,10 @@ fn blend_settled(
         .collect();
     let convex: Vec<bool> = sections.iter().map(|s| s.convex).collect();
     let balls: Vec<(Vec<usize>, Ball)> = corners;
+    let crossed_tools = crossings
+        .iter()
+        .map(|&pair| crossing_tool(&sections, &outlines, &ends, &names, pair, kind, feature))
+        .collect::<Result<Vec<_>>>();
 
     // Each corner tool, the pieces it lies between, and whether it joins the first of them.
     let mut corner_tools: Vec<(usize, usize, Brep, bool)> = Vec::new();
@@ -1158,7 +1167,9 @@ fn blend_settled(
         corner_tools.push((i, j, tool, sw.arc.is_some()));
     }
     // The corner tools only join the straight pieces as tools: sewing has no corner patch.
-    let sewn = if balls.iter().any(|(_, b)| !b.convex) {
+    let sewn = if crossed.is_some() {
+        Err("a corner two blends cross past".to_string())
+    } else if balls.iter().any(|(_, b)| !b.convex) {
         Err("a fillet with a concave corner ball".to_string())
     } else if let Kind::Fillet { radius } = kind
         && rounds_meet(body, &picked, &sections, &ends, radius)
@@ -1202,6 +1213,7 @@ fn blend_settled(
                 &balls,
                 &ridges,
                 &corner_tools,
+                &crossed_tools?,
                 feature,
             ));
         }
@@ -1209,18 +1221,27 @@ fn blend_settled(
     }
     let verify = verifying();
     let tooled = |tools| {
-        saddled(by_tools(
-            body,
-            &picked,
-            &sections,
-            tools,
-            &names,
-            &joints,
-            &balls,
-            &ridges,
-            &corner_tools,
-            feature,
-        ))
+        let out = crossed_tools.clone().and_then(|crossed_tools| {
+            saddled(by_tools(
+                body,
+                &picked,
+                &sections,
+                tools,
+                &names,
+                &joints,
+                &balls,
+                &ridges,
+                &corner_tools,
+                &crossed_tools,
+                feature,
+            ))
+        });
+        match (&crossed, out) {
+            (Some(corner), Err(Error::Unsupported(why) | Error::Numerical(why))) => {
+                Err(Error::Unsupported(format!("{corner}: {why}")))
+            }
+            (_, out) => out,
+        }
     };
     match sewn {
         Ok(out) if !verify => Ok(out),
@@ -1321,6 +1342,66 @@ fn compare(
     Ok(sewn)
 }
 
+/// The tool for the corner two pieces cross past, `[(i, end of i), (j, end of j)]`: each piece
+/// run on past its end on the other's wall, by more than the other's strip is wide, and kept past
+/// that wall; the corner is what the two share. Past the corner the lower of two blends adding
+/// material bounds it, as the higher of two taking it away does, and each lies within the other
+/// piece's run there.
+#[allow(clippy::too_many_arguments)]
+fn crossing_tool(
+    sections: &[Section],
+    outlines: &[Outline],
+    ends: &[[End; 2]],
+    names: &[BTreeSet<FaceName>],
+    [(i, ei), (j, ej)]: [(usize, usize); 2],
+    kind: Kind,
+    feature: &str,
+) -> Result<(usize, Brep)> {
+    let width = |k: usize| {
+        outlines[k]
+            .reach
+            .iter()
+            .map(|r| r.1)
+            .fold(outlines[k].radius, f64::max)
+    };
+    let run_on = |a: usize, ea: usize, b: usize| -> Result<Brep> {
+        let End::Trim(Clip::Plane { origin, keep }) = ends[a][ea] else {
+            return Err(Error::Unsupported(format!(
+                "{} that cross past a corner off a wall's plane",
+                plural(kind)
+            )));
+        };
+        let far = 2.0 * (width(a) + width(b));
+        // The other end square at its vertex: trimmed on its own neighbour's wall, a short piece
+        // could be cut back into this corner.
+        let mut run = [End::Exact; 2];
+        run[ea] = End::Short(-far);
+        let tool = piece(&sections[a], &outlines[a], run, feature)?;
+        // Kept past the wall alone: the whole tool lies within the box about the corner.
+        let mut bb = crate::math::Aabb::EMPTY;
+        for f in tool.face_ids() {
+            let fb = crate::measure::face_box(&tool, f);
+            bb.add(fb.min);
+            bb.add(fb.max);
+        }
+        let reach = 2.0 * (bb.max - bb.min).norm() + far;
+        let past = clipped(
+            &tool,
+            &Clip::Plane {
+                origin,
+                keep: -keep,
+            },
+            origin,
+            reach,
+            feature,
+        )?;
+        Ok(marked(past, a, &names[a]))
+    };
+    let (a, b) = (run_on(i, ei, j)?, run_on(j, ej, i)?);
+    let corner = boolean::boolean(&a, &b, boolean::Op::Intersection)?;
+    Ok((i, corner))
+}
+
 /// The blend made by cutting each piece from the body, or adding it, with a boolean. A piece with
 /// no tool ([`vanishes`]) takes nothing.
 #[allow(clippy::too_many_arguments)]
@@ -1334,6 +1415,7 @@ fn by_tools(
     balls: &[(Vec<usize>, Ball)],
     ridges: &[Brep],
     corners: &[(usize, usize, Brep, bool)],
+    crossed: &[(usize, Brep)],
     feature: &str,
 ) -> Result<Brep> {
     let mut cut_pieces: Vec<(usize, Brep)> = Vec::new();
@@ -1371,6 +1453,22 @@ fn by_tools(
         let facts = shared_edges(&pieces[pi].1, corner);
         pieces[pi].1 = boolean::boolean_with(&pieces[pi].1, corner, boolean::Op::Union, &facts)?;
     }
+    // The corner two pieces cross past joins the first of them, which it meets face to face on
+    // the other's wall.
+    for (i, corner) in crossed {
+        let pieces = if sections[*i].convex {
+            &mut cut_pieces
+        } else {
+            &mut add_pieces
+        };
+        let Some(pi) = pieces.iter().position(|p| p.0 == *i) else {
+            return Err(Error::Numerical(
+                "a corner two blends cross past lost its piece".into(),
+            ));
+        };
+        let facts = shared_edges(&pieces[pi].1, corner);
+        pieces[pi].1 = boolean::boolean_with(&pieces[pi].1, corner, boolean::Op::Union, &facts)?;
+    }
     let mut cuts = joined(joints, cut_pieces)?;
     let mut adds = joined(joints, add_pieces)?;
     // First: on the body as it is, the patch's point lies on the concave edge alone, where once
@@ -1383,6 +1481,7 @@ fn by_tools(
         }
     }
     cuts.extend(ridges.iter().cloned());
+
     for (_, ball) in balls {
         let tool = corner_tool(ball, feature)?;
         if ball.convex {
