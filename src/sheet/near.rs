@@ -180,7 +180,9 @@ fn mitred(
 /// The outward normals of faces `f` and `g` along straight crease `e`, if each keeps its
 /// direction along it: where its surface is a plane, or a cylinder, a cone or an extrusion, whose
 /// every straight line is a ruling (or lies in a flat strip) along which the tangent plane is
-/// fixed. On other surfaces a line's normals may turn, and none are given.
+/// fixed. On other surfaces a line's normals may turn, and none are given; a sphere or a torus
+/// holds no straight line, and a face on any other surface has no slab ([`slab_of`]), so its sheet
+/// is refused before its creases are looked at.
 fn line_normals(sheet: &Brep, e: EdgeId, f: FaceId, g: FaceId) -> Option<(Vec3, Vec3)> {
     let x = sheet.edge(e);
     let Some(Curve::Line(l)) = &x.curve else {
