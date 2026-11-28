@@ -203,6 +203,74 @@ fn coarsen(curve: &Curve, dense: &[f64], opt: &MeshOptions) -> Vec<f64> {
     out
 }
 
+/// A bound on how far `curve` strays from its chord from `t0` to `t1`: no point of it between
+/// lies farther from the segment between its ends. A line's is nothing, a circle's its sagitta, an
+/// ellipse's the sagitta of its major circle (the ellipse is that circle's affine image, which
+/// stretches no distance by more than the major radius over the minor), and a spline's the farthest
+/// of the control points of that stretch, which hold it in their convex hull (Piegl and Tiller,
+/// The NURBS Book, 2nd ed., sections 2.2 and 5.2: the stretch's points by knot insertion, and the
+/// hull for positive weights). An intersection curve is meshed as its fitted spline, and is that.
+/// Where the stretch is half a turn or more of a conic, or wraps a periodic spline's seam, or a
+/// weight is not positive, the bound is infinite.
+fn sag_bound(curve: &Curve, t0: f64, t1: f64) -> f64 {
+    let (a, b) = (curve.eval(t0), curve.eval(t1));
+    let conic = |r: f64| {
+        let half = 0.5 * (t1 - t0).abs();
+        if half < 0.5 * std::f64::consts::PI {
+            r * (1.0 - half.cos())
+        } else {
+            f64::INFINITY
+        }
+    };
+    let hull = |degree: usize, knots: &[f64], pts: Vec<[f64; 4]>, period: Option<f64>| {
+        if pts.iter().any(|h| h[3] <= 0.0) {
+            return f64::INFINITY;
+        }
+        let (lo, hi) = (knots[degree], knots[knots.len() - 1 - degree]);
+        let (mut s0, mut s1) = (t0.min(t1), t0.max(t1));
+        if let Some(p) = period {
+            let k = ((s0 - lo) / p).floor();
+            (s0, s1) = (s0 - k * p, s1 - k * p);
+        }
+        if !(s0 >= lo && s1 <= hi && s0 < s1) {
+            return f64::INFINITY;
+        }
+        let (_, stretch) = crate::geom::spline_piece(degree, knots, &pts, (s0, s1));
+        stretch
+            .iter()
+            .map(|h| segment_dist(Point3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]), a, b))
+            .fold(0.0, f64::max)
+    };
+    let polynomial = |s: &crate::geom::BSpline| {
+        let pts = s
+            .control_points()
+            .iter()
+            .map(|c| [c.x, c.y, c.z, 1.0])
+            .collect();
+        hull(s.degree(), s.knots(), pts, s.period())
+    };
+    match curve {
+        Curve::Line(_) => 0.0,
+        Curve::Circle(c) => conic(c.radius),
+        Curve::Ellipse(e) => conic(e.major.max(e.minor)),
+        Curve::BSpline(s) => polynomial(s),
+        Curve::Intersection(i) => polynomial(&i.approx),
+        Curve::Nurbs(n) => {
+            let w = n.weights();
+            let pts = n
+                .control_points()
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let w = w.map_or(1.0, |w| w[i]);
+                    [c.x * w, c.y * w, c.z * w, w]
+                })
+                .collect();
+            hull(n.degree(), n.knots(), pts, n.period())
+        }
+    }
+}
+
 fn segment_dist(p: Point3, a: Point3, b: Point3) -> f64 {
     let ab = b - a;
     let len2 = ab.dot(ab);
@@ -391,8 +459,8 @@ fn held_points_on_edges(b: &Brep, samples: &mut [Vec<(f64, u32)>]) {
 /// Splits boundary segments that cross another of the same face's segments in its parameter
 /// plane. Two edges that leave nearly one point at a small angle, or run beside each other closer
 /// than their chords' sag, can have chords that cross where the curves do not; halving the curved
-/// one's chords there separates them. A chord already within the tolerance of its curve is the
-/// curve as far as the kernel can tell, and is not halved: so edges whose images overlap, which
+/// one's chords there separates them. A chord whose curve is bound to keep within the tolerance of
+/// it ([`sag_bound`]) is the curve as far as the kernel can tell, and is not halved: so edges whose images overlap, which
 /// halving never parts, stop being halved once their chords lie on them, after a few rounds and
 /// none at all for a straight edge, and the work is bounded by the boundary's own sag. Segments
 /// that still cross after the rounds are left for the face to refuse.
@@ -422,16 +490,15 @@ fn uncross(
             let Some(curve) = &b.edge(edges[e]).curve else {
                 continue;
             };
-            // A chord within the edge's tolerance (an imported edge's own, else the linear one)
-            // of its curve, at its middle, cannot be told apart from the curve by halving it: its
-            // image in the face is known no better, and below the linear tolerance a curve's
+            // A chord whose curve keeps within the edge's tolerance (an imported edge's own, else
+            // the linear one) of it cannot be told apart from the curve by halving it: its image
+            // in the face is known no better, and below the linear tolerance a curve's
             // parameter-plane points are rounding, whose wobble halving would chase down to
-            // coincident samples. The sag at the middle quarters with each halving, so a chord is
-            // halved only as often as its sag takes to come within the tolerance.
+            // coincident samples. A smooth curve's bound on its sag quarters with each halving, so
+            // a chord is halved only as often as that takes to come within the tolerance.
             let within = b.edge_tolerance(edges[e]).max(crate::tol::LINEAR);
             let resolved = |a: f64, z: f64| {
-                let (p, q) = (curve.eval(a), curve.eval(z));
-                p.dist(q) > within && segment_dist(curve.eval(0.5 * (a + z)), p, q) > within
+                curve.eval(a).dist(curve.eval(z)) > within && sag_bound(curve, a, z) > within
             };
             let old = std::mem::take(&mut samples[e]);
             let mut new = Vec::with_capacity(old.len() + ks.len());

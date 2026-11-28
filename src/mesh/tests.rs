@@ -557,3 +557,37 @@ fn a_small_solid_of_flat_faces_is_meshed_alone_as_it_is_on_every_thread() {
         assert_eq!(one, tessellate(solid, &opt).unwrap());
     }
 }
+
+#[test]
+fn a_chords_sag_bound_is_a_circles_sagitta_and_a_splines_hull() {
+    use super::sag_bound;
+    use crate::geom::{BSpline, Circle, Curve};
+
+    // A circle's: its sagitta, r(1 − cos(Δ/2)), and none bounded at half a turn.
+    let circle = Curve::Circle(Circle {
+        frame: Frame::WORLD,
+        radius: 3.0,
+    });
+    let s = sag_bound(&circle, 0.2, 1.4);
+    assert!((s - 3.0 * (1.0 - 0.6f64.cos())).abs() <= 1e-15, "{s}");
+    assert!(sag_bound(&circle, 0.0, PI).is_infinite());
+
+    // A cubic that crosses its chord at its middle, (1.5, 0): its middle lies on the chord, but its
+    // control points stand 1 off it, and so does the bound.
+    let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let s = BSpline::new(3, knots, vec![p(0., 0.), p(1., 1.), p(2., -1.), p(3., 0.)]).unwrap();
+    let s = Curve::BSpline(s);
+    assert!(s.eval(0.5).dist(p(1.5, 0.0)) <= 1e-15);
+    assert!((sag_bound(&s, 0.0, 1.0) - 1.0).abs() <= 1e-15);
+
+    // The parabola through (0, 0), (1, h) and (2, 0) as control points, over its first half: the
+    // stretch's control points are (0, 0), (1/2, h/2) and (1, h/2), the middle one
+    // (h/4) / √(1 + h²/4) from the chord.
+    let h = 0.8;
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let s = BSpline::new(2, knots, vec![p(0., 0.), p(1., h), p(2., 0.)]).unwrap();
+    let got = sag_bound(&Curve::BSpline(s), 0.0, 0.5);
+    let want = (h / 4.0) / (1.0 + h * h / 4.0).sqrt();
+    assert!((got - want).abs() <= 1e-15, "{got} vs {want}");
+}
