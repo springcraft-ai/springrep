@@ -2346,3 +2346,33 @@ fn fillets_at_the_foot_of_a_leaning_wall_and_an_upright_one_cross_past_their_cor
     assert_eq!(names(&b, "f.round_0"), 1);
     assert_eq!(names(&b, "f.round_1"), 1);
 }
+
+#[test]
+fn foot_rounds_whose_contact_lies_along_the_seam_of_their_ball_take_that_stretch_of_it() {
+    // The post 30 by 8 at (16, 6) has its wall `v_min` at y = 2, and a round of 2 there touches
+    // the ball on the plane y = 0: past the wall `u_min`, at x = 1, its contact lies along the
+    // ball's seam, and with the round of `u_min` beside it runs on through the pole. Where the
+    // two coincide the contact is the seam's edge, and the seam from there to the pole goes.
+    let (c, s, r) = (Vec2::new(16.0, 6.0), Vec2::new(30.0, 8.0), Size::Round(2.0));
+    let reach = Foot {
+        a: wall_place(c, s, 0).0,
+        size: r,
+        stops: free(c, s, 0),
+    };
+    assert!(reach.section(reach.last())[1].abs() <= 1e-12);
+    let all = [0, 1, 2, 3].map(|w| under(c, s, w));
+    let round = [[0, 1], [1, 2], [2, 3], [3, 0]];
+    assert_foot((c, s), r, &[0], &[free(c, s, 0)], &[]);
+    assert_foot((c, s), r, &[0, 1, 2, 3], &all, &round);
+    // Mirrored, the wall `v_max` at y = −2.
+    let c = Vec2::new(16.0, -6.0);
+    let all = [0, 1, 2, 3].map(|w| under(c, s, w));
+    assert_foot((c, s), r, &[2], &[free(c, s, 2)], &[]);
+    assert_foot((c, s), r, &[0, 1, 2, 3], &all, &round);
+}
+
+#[test]
+fn rim_rounds_of_a_hole_whose_contact_lies_along_the_seam_of_its_ball_are_built() {
+    assert_rims(Vec2::new(16.0, 6.0), Vec2::new(30.0, 8.0), 2.0);
+    assert_rims(Vec2::new(16.0, -6.0), Vec2::new(30.0, 8.0), 2.0);
+}
