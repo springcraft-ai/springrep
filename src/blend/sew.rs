@@ -537,7 +537,7 @@ fn sewn_parts(
         .collect();
     let mut fmap: Vec<Option<FaceId>> = Vec::with_capacity(body.face_count());
     let mut sides: Vec<Option<usize>> = Vec::new();
-    let mut seamed: Vec<(FaceId, Vec<Crossing>)> = Vec::new();
+    let mut seamed: Vec<Seamed> = Vec::new();
     for f in body.face_ids() {
         let face = body.face(f);
         let mut touched = false;
@@ -581,9 +581,15 @@ fn sewn_parts(
             }
         }
         if touched {
-            let hits = crossings(&out, nf, &|x| !kept.contains(&x));
-            if !hits.is_empty() {
-                seamed.push((nf, hits));
+            let fresh = |x: EdgeId| !kept.contains(&x);
+            let hits = crossings(&out, nf, &fresh);
+            let runs = along_seams(&out, nf, &fresh);
+            if !hits.is_empty() || !runs.is_empty() {
+                seamed.push(Seamed {
+                    face: nf,
+                    hits,
+                    runs,
+                });
             }
         }
         sides.push((!touched).then_some(0));
@@ -691,6 +697,90 @@ fn sewn_parts(
 /// cut back, and a point where they meet.
 type Crossing = (EdgeId, EdgeId, Point3);
 
+/// A face whose fresh edges cross its seams, or run along them.
+struct Seamed {
+    face: FaceId,
+    hits: Vec<Crossing>,
+    runs: Vec<Run>,
+}
+
+/// A fresh edge of a face lying along a stretch of one of its seams, as a foot round's contact
+/// does on a ball's meridian: the seam, and its parameters at the stretch's two ends, in its own
+/// order, each with the edge's vertex there; none where the stretch runs on to the seam's end,
+/// which the edge passes through, as at a pole.
+#[derive(Clone, Copy)]
+struct Run {
+    seam: EdgeId,
+    ends: [(f64, Option<VertexId>); 2],
+}
+
+/// The fresh edges of face `f` that lie along a stretch of one of its seams. Such an edge does not
+/// cross the seam, but where the two coincide the seam's coedge on the edge's far side and the
+/// edge's own coedge bound nothing between them, and the edge stands for the seam's other.
+fn along_seams(out: &Brep, f: FaceId, fresh: &dyn Fn(EdgeId) -> bool) -> Vec<Run> {
+    let mut edges: Vec<EdgeId> = Vec::new();
+    for &lp in &out.face(f).loops {
+        for &c in &out.lp(lp).coedges {
+            let e = out.coedge(c).edge;
+            if out.edge(e).curve.is_some() && !edges.contains(&e) {
+                edges.push(e);
+            }
+        }
+    }
+    let mut runs = Vec::new();
+    for &b in edges.iter().filter(|&&b| is_seam(out, f, b)) {
+        let eb = out.edge(b);
+        let cb = eb.curve.as_ref().expect("kept above");
+        let on_b = |p: Point3| curve_distance(cb, eb.range, p).0 <= tol::LINEAR;
+        let seam_ends = [eb.start, eb.end].map(|v| out.vertex(v).point);
+        for &a in edges.iter().filter(|&&a| a != b && fresh(a)) {
+            let ea = out.edge(a);
+            let ca = ea.curve.as_ref().expect("kept above");
+            let at = |t: f64| ca.eval(t);
+            // The edge's stretch along the seam, in its own parameters, with its vertex at each
+            // end of the stretch that is one.
+            let mut stretch: Vec<(f64, Option<VertexId>)> = Vec::new();
+            for (t, v) in [(ea.range.0, ea.start), (ea.range.1, ea.end)] {
+                let p = out.vertex(v).point;
+                if on_b(p) && seam_ends.iter().all(|q| q.dist(p) > tol::LINEAR) {
+                    stretch.push((t, Some(v)));
+                }
+            }
+            if stretch.len() == 1 {
+                // The edge leaves the seam where the seam ends, passing through its pole.
+                for q in seam_ends {
+                    let (d, t) = curve_distance(ca, ea.range, q);
+                    let inner =
+                        (t - ea.range.0).min(ea.range.1 - t) * ca.d1(t).1.norm() > tol::LINEAR;
+                    if d <= tol::LINEAR && inner {
+                        stretch.push((t, None));
+                        break;
+                    }
+                }
+            }
+            let [(t0, _), (t1, _)] = stretch[..] else {
+                continue;
+            };
+            if !(1..8).all(|k| on_b(at(t0 + (t1 - t0) * k as f64 / 8.0))) {
+                continue;
+            }
+            let mut ends = [stretch[0], stretch[1]].map(|(t, v)| {
+                let tb = match v {
+                    Some(_) => curve_distance(cb, eb.range, at(t)).1,
+                    None if at(t).dist(seam_ends[0]) <= tol::LINEAR => eb.range.0,
+                    None => eb.range.1,
+                };
+                (tb, v)
+            });
+            if ends[0].0 > ends[1].0 {
+                ends.swap(0, 1);
+            }
+            runs.push(Run { seam: b, ends });
+        }
+    }
+    runs
+}
+
 /// Where an edge of face `f` that is `fresh`, one the blend made or cut back, meets another edge
 /// of the face away from a vertex the two share, once for each pair of edges. A contact curve
 /// that reaches over an edge of its face (a ball's seam beside the post) would leave the face's
@@ -768,19 +858,46 @@ fn is_seam(out: &Brep, f: FaceId, e: EdgeId) -> bool {
 /// are kept. `Err` with a crossing the face cannot be sewn through: of two edges neither of
 /// which is a seam of it, at the end of either, or leaving a seam's stretch under the blend
 /// running to a vertex other edges meet.
-fn cut_at_seams(
-    out: &Brep,
-    seamed: &[(FaceId, Vec<Crossing>)],
-    kept: &BTreeSet<EdgeId>,
-) -> Result<Brep, Point3> {
+fn cut_at_seams(out: &Brep, seamed: &[Seamed], kept: &BTreeSet<EdgeId>) -> Result<Brep, Point3> {
     // Each cut edge's parameters at its crossings, each with the crossing's point and, for a
     // seam, whether the stretch after it along the seam is the face's.
     let mut cuts: HashMap<EdgeId, Vec<(f64, usize, bool)>> = HashMap::new();
     let mut points: Vec<Point3> = Vec::new();
+    // The vertex a crossing is, where it is the end of an edge along a seam.
+    let mut at_vertex: Vec<Option<VertexId>> = Vec::new();
+    let mut seams: BTreeSet<EdgeId> = BTreeSet::new();
     let mut retrace: BTreeSet<FaceId> = BTreeSet::new();
-    for (f, hits) in seamed {
+    for Seamed {
+        face: f,
+        hits,
+        runs,
+    } in seamed
+    {
         let face = out.face(*f);
+        // An edge along a seam: the seam is cut at the stretch's ends, and the stretch between
+        // goes, the edge standing for it. Where the stretch runs on to the seam's end, that end
+        // goes with it as a crossed stretch's does.
+        for run in runs {
+            seams.insert(run.seam);
+            for (k, &(t, v)) in run.ends.iter().enumerate() {
+                let Some(v) = v else { continue };
+                let x = out.vertex(v).point;
+                if points.iter().any(|q| q.dist(x) <= tol::LINEAR) {
+                    return Err(x);
+                }
+                points.push(x);
+                at_vertex.push(Some(v));
+                cuts.entry(run.seam)
+                    .or_default()
+                    .push((t, points.len() - 1, k == 1));
+            }
+        }
+        let along_ends = points.clone();
         for &(a, b, p) in hits {
+            // Edges that end where an edge along the seam leaves it meet the seam there.
+            if along_ends.iter().any(|q| q.dist(p) <= tol::LINEAR) {
+                continue;
+            }
             if !is_seam(out, *f, b) || is_seam(out, *f, a) {
                 return Err(p);
             }
@@ -818,6 +935,8 @@ fn cut_at_seams(
             let ours = cb.d1(tb).1.dot(n.cross(along)) > 0.0;
             let k = points.len();
             points.push(x);
+            at_vertex.push(None);
+            seams.insert(b);
             cuts.entry(a).or_default().push((ta, k, true));
             cuts.entry(b).or_default().push((tb, k, ours));
         }
@@ -830,7 +949,7 @@ fn cut_at_seams(
     for (&e, at) in &mut cuts {
         at.sort_by(|x, y| x.0.total_cmp(&y.0));
         let edge = out.edge(e);
-        let seam = !at.iter().all(|x| x.2);
+        let seam = seams.contains(&e);
         let mut list = Vec::with_capacity(at.len() + 1);
         for k in 0..=at.len() {
             let from = if k == 0 { None } else { Some(at[k - 1]) };
@@ -876,7 +995,12 @@ fn cut_at_seams(
     let mut vmap: HashMap<VertexId, VertexId> = HashMap::new();
     let mut xmap: Vec<Option<VertexId>> = vec![None; points.len()];
     let mut vertex = |nb: &mut Brep, v: Option<VertexId>, x: Option<usize>| match (v, x) {
-        (_, Some(k)) => *xmap[k].get_or_insert_with(|| nb.add_vertex(points[k])),
+        (_, Some(k)) => match at_vertex[k] {
+            Some(v) => *vmap
+                .entry(v)
+                .or_insert_with(|| nb.add_vertex(out.vertex(v).point)),
+            None => *xmap[k].get_or_insert_with(|| nb.add_vertex(points[k])),
+        },
         (Some(v), None) => *vmap
             .entry(v)
             .or_insert_with(|| nb.add_vertex(out.vertex(v).point)),

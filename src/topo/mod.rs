@@ -767,6 +767,15 @@ impl Brep {
                             pcurve::follow(surface, curve, (b, t), hint, &past_pole)
                         }
                         (Some(curve), Some(&b)) => {
+                            // An end reached from a point before it is reached along the curve,
+                            // which may pass a pole on the way, up to just short of it, where the
+                            // curve may meet a pole itself.
+                            let hint = if i > 0 && b != t {
+                                let short = b + (t - b) * (1.0 - 1.0 / 1048576.0);
+                                pcurve::follow(surface, curve, (b, short), hint, &past_pole)
+                            } else {
+                                hint
+                            };
                             let uv = pcurve::project_on(surface, curve, t, b, hint);
                             let p = curve.eval(t);
                             self.exact_beside(c, i == 0, p, uv).unwrap_or(uv)

@@ -274,13 +274,20 @@ pub(crate) fn follow(
     let turned = jumps(s.u_period(), uv.x - hint.x) || jumps(s.v_period(), uv.y - hint.y);
     let mid = 0.5 * (t0 + t1);
     if !turned || mid == t0 || mid == t1 {
-        if let Some(half) = s.u_period().map(|p| 0.5 * p)
+        // A step that cannot be halved and still turns `u` by over a quarter passes the pole
+        // within rounding, on whichever side rounding put it: it turns the way the face needs.
+        // Taking the other image of the step's end turns the whole passage by the other half.
+        if let Some(period) = s.u_period()
             && turned
-            && ((uv.x - hint.x).abs() - half).abs() <= 1e-6 * half
+            && (uv.x - hint.x).abs() > 0.25 * period
         {
+            let (half, d) = (0.5 * period, uv.x - hint.x);
             let way = side(hint);
-            if way != 0.0 {
+            if (d.abs() - half).abs() <= 1e-6 * half && way != 0.0 {
                 return Vec2::new(hint.x + half * way, uv.y);
+            }
+            if way != 0.0 && d.signum() != way {
+                return Vec2::new(uv.x - period * d.signum(), uv.y);
             }
         }
         return uv;
