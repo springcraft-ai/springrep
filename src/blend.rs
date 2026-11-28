@@ -3350,6 +3350,68 @@ fn meridian_past(
     Some(if k == 0 { -past } else { past })
 }
 
+/// Why a blend on a circle cannot end on a plane its section passes by: nearer the axis than the
+/// plane comes, the blend would run on round its circle under the face it ends on.
+const UNDER_END: &str = "a blend on a circle whose section runs on round it under the face it \
+                         ends on";
+
+/// How far a ring's section must turn past end `k` of its arc, from `t0` through `span` about
+/// `circle`, for every point of `profile` to lie `past` beyond the plane through `origin` square
+/// to `normal`, which points to the side the piece keeps. A point at `ρ` from the axis and `h`
+/// along it lies off the plane by `A + ρ·M·cos(θ − α)` at the turn `θ`, so the turn it needs is
+/// where that first falls to `−past`; the section needs the most of these, with a margin for the
+/// points between samples. `None` where a point's circle never gets that far past the plane.
+///
+/// The run on past an end bounded by the section's nearest point to the axis alone grows without
+/// limit as that point nears the axis, as a hole's large rim round's does; this one does not.
+fn ring_turn(
+    circle: &Frame,
+    (t0, span): (f64, f64),
+    k: usize,
+    profile: &Profile,
+    (origin, normal): (Point3, Vec3),
+    past: f64,
+) -> Option<f64> {
+    const SAMPLES: usize = 64;
+    let (b, c) = (circle.x.dot(normal), circle.y.dot(normal));
+    let m = b.hypot(c);
+    let alpha = c.atan2(b);
+    let end = if k == 0 { t0 } else { t0 + span };
+    // Turning on past the end runs `θ` down from the start, up from the end.
+    let way = if k == 0 { -1.0 } else { 1.0 };
+    let mut most: f64 = 0.0;
+    for sg in profile.loops.iter().flat_map(|l| &l.segments) {
+        for i in 0..=SAMPLES {
+            let q = sg.segment.at(i as f64 / SAMPLES as f64);
+            let a = (circle.origin + circle.z * q.y - origin).dot(normal);
+            let reach = q.x * m;
+            let turn = if a + reach <= -past {
+                0.0
+            } else {
+                if reach <= tol::LINEAR {
+                    return None;
+                }
+                let w = (-past - a) / reach;
+                if w < -1.0 {
+                    return None;
+                }
+                // Past the plane while `θ − α` lies within `gap` of a half turn.
+                let gap = w.min(1.0).acos();
+                let delta = (way * (end - alpha)).rem_euclid(TAU);
+                if delta >= gap && delta <= TAU - gap {
+                    0.0
+                } else if delta < gap {
+                    gap - delta
+                } else {
+                    TAU - delta + gap
+                }
+            };
+            most = most.max(turn);
+        }
+    }
+    Some(1.05 * most + 1e-2)
+}
+
 /// The solid of one picked edge's blend material, finished at both ends.
 fn piece(s: &Section, o: &Outline, ends: [End; 2], feature: &str) -> Result<Brep> {
     let mut ext = [0.0; 2];
@@ -3400,6 +3462,21 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], feature: &str) -> Result<Brep
                 for (k, m) in meridians.iter().enumerate() {
                     if let Some(m) = m {
                         turn[k] = *m;
+                    }
+                }
+                // Where the bound by the nearest point would go most of the way round, the turn
+                // each plane end needs.
+                if span + turn[0] + turn[1] >= TAU - 1e-3 {
+                    for k in 0..2 {
+                        if let (End::Trim(Clip::Plane { origin, keep }), None) =
+                            (ends[k], meridians[k])
+                        {
+                            match ring_turn(&circle, (t0, span), k, &o.profile, (origin, keep), 0.0)
+                            {
+                                Some(t) => turn[k] = turn[k].min(t),
+                                None => return Err(Error::Unsupported(UNDER_END.into())),
+                            }
+                        }
                     }
                 }
                 (t0 - turn[0], span + turn[0] + turn[1])

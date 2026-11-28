@@ -1474,9 +1474,14 @@ impl Crossing<'_> {
         ]
     }
 
+    /// Where `f` changes sign over `[lo, hi]`; `hi` where it keeps the sign it starts with all
+    /// the way, as where a large round of a hole's rim stays the higher over a whole line across
+    /// the other's strip.
     fn bisect(f: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> f64 {
         let rising = f(hi) > 0.0;
-        assert!(f(lo) * f(hi) < 0.0);
+        if f(lo) * f(hi) >= 0.0 {
+            return hi;
+        }
         for _ in 0..60 {
             let mid = 0.5 * (lo + hi);
             if (f(mid) < 0.0) == rising {
@@ -2454,4 +2459,140 @@ fn chamfers_crossing_past_a_corner_beside_an_end_over_an_overhang_are_cut_as_too
         (v - volume).abs() <= 1e-9 * volume,
         "volume {v} vs {volume}"
     );
+}
+
+/// The hole of the post's outline at `c` cut into the ball, the rims of `walls` rounded at `r`,
+/// each pair of them beside each other crossing past their corner, against the hand-worked volume
+/// and area.
+fn assert_some_rims(c: Vec2, s: Vec2, r: f64, walls: &[usize]) {
+    let ball = sphere(&at_z(0.0), BALL, "ball").unwrap();
+    let post = extrude(&Profile::rect(c, s.x, s.y), &at_z(0.0), TOP, "post").unwrap();
+    let body = difference(&ball, &post).unwrap();
+    let crossed = |w: usize, k: usize| {
+        let other = if k == 0 { (w + 3) % 4 } else { (w + 1) % 4 };
+        walls.contains(&other)
+    };
+    let foot = |w: usize| Foot {
+        a: wall_place(c, s, w).0,
+        size: Size::Rim(r),
+        stops: [0, 1].map(|k| {
+            if crossed(w, k) {
+                under(c, s, w)[k]
+            } else {
+                free(c, s, w)[k]
+            }
+        }),
+    };
+    let (mut volume, mut area) = hole_in_ball_measures(c, s);
+    let mut corners = false;
+    for &w in walls {
+        volume -= foot(w).volume();
+        area += foot(w).area();
+        if crossed(w, 1) {
+            let (i, j) = (foot(w), foot((w + 1) % 4));
+            let (far, near) = if i.a < j.a { (&i, &j) } else { (&j, &i) };
+            volume -= Crossing { far, near }.rim_volume();
+            corners = true;
+        }
+    }
+    let pairs: Vec<(&str, &str)> = walls.iter().map(|&w| (WALLS[w].0, "ball.skin")).collect();
+    let b = fillet(&body, &pairs, r, "rim").unwrap();
+    if !corners {
+        assert_solid(&b, volume, area);
+        return;
+    }
+    // Where the higher round stays the higher across the whole of the other's strip, the corner's
+    // patches and steps are not the ones [`Crossing::rim_area`] works by hand. The area is
+    // checked against meshes instead: a mesh's shortfall shrinks with its deflection, here in
+    // proportion, so two of them extrapolate to the exact area well within 1e-5.
+    let meshed = |linear: f64| -> f64 {
+        let m = mesh::tessellate(&b, &MeshOptions::new(linear, 0.05)).unwrap();
+        m.triangles
+            .iter()
+            .map(|t| {
+                let [p, q, w] = t.map(|k| m.positions[k as usize]);
+                0.5 * (q - p).cross(w - p).norm()
+            })
+            .sum()
+    };
+    let (coarse, fine) = (meshed(0.01), meshed(0.002));
+    let area = fine + (fine - coarse) / 4.0;
+    assert_solid(&b, volume, measure::area(&b));
+    let exact = measure::area(&b);
+    assert!(
+        (exact - area).abs() <= 1e-5 * area,
+        "area {exact} vs meshed {area}"
+    );
+}
+
+#[test]
+fn large_rim_rounds_whose_section_nears_its_axis_run_past_their_ends_only_as_far_as_they_need() {
+    // A hole 30 by 8 at (0, ±6), its rim rounded at 12: the round of the wall `u_max`, at x = 15,
+    // rolls a ball whose centre is 11.2 from the line through the ball's centre square to the
+    // wall, so its section comes within 11.2 of the axis of its circle. Run on past each end by
+    // its reach over that, it would go most of the way round; it need only turn until each point
+    // of its section is past the end's plane.
+    for cy in [-6.0, 6.0] {
+        let (c, s) = (Vec2::new(0.0, cy), Vec2::new(30.0, 8.0));
+        assert_some_rims(c, s, 12.0, &[1]);
+    }
+    assert_some_rims(Vec2::new(0.0, 6.0), Vec2::new(30.0, 8.0), 12.0, &[0, 1]);
+    assert_some_rims(Vec2::new(-6.0, 0.0), Vec2::new(8.0, 30.0), 12.0, &[0, 1]);
+}
+
+#[test]
+fn a_large_rim_round_whose_section_never_reaches_its_end_walls_is_refused_by_name() {
+    // A hole 8 by 30 at (12, 0), its rim rounded at 12: the round of the wall `u_max`, at x = 16,
+    // touches that wall on a circle of radius 8.4, inside the hole's walls at y = ±15. Nearer the
+    // axis than 15 its section never reaches their planes: the round would run on round its
+    // circle down the wall to the floor.
+    let ball = sphere(&at_z(0.0), BALL, "ball").unwrap();
+    let post = extrude(
+        &Profile::rect(Vec2::new(12.0, 0.0), 8.0, 30.0),
+        &at_z(0.0),
+        TOP,
+        "post",
+    )
+    .unwrap();
+    let body = difference(&ball, &post).unwrap();
+    let Err(Error::Unsupported(why)) = fillet(&body, &[("post.u_max", "ball.skin")], 12.0, "rim")
+    else {
+        panic!("a rim round under its end walls");
+    };
+    assert_eq!(
+        why,
+        "a blend on a circle whose section runs on round it under the face it ends on"
+    );
+}
+#[test]
+fn rim_rounds_whose_crease_bows_out_beside_a_second_one_follow_their_own() {
+    // Where two rounds of a hole's rim cross past a corner, a line across one's strip can meet
+    // the other's surface three times near the crease's end: the crease bows out of the box its
+    // two ends span, and a second curve runs through the far end. Each point of the crease is
+    // the crossing nearest the one before, so the fit follows the crease alone. Volumes are
+    // hand-worked, areas hand-worked or meshed.
+    // The hole's middle, its size, the radius and the walls rounded.
+    type Case = (f64, f64, f64, f64, f64, &'static [usize]);
+    let cases: [Case; 17] = [
+        (-12.0, -6.0, 28.5, 28.5, 2.0, &[0, 1, 2, 3]),
+        (-12.0, 6.0, 28.5, 28.5, 2.0, &[0, 1, 2, 3]),
+        (-2.0, 16.0, 28.5, 28.5, 2.0, &[0, 1, 2, 3]),
+        (-5.0, -2.0, 28.5, 28.5, 5.92, &[0, 1, 2, 3]),
+        (-6.0, 6.0, 28.5, 28.5, 12.0, &[0, 1]),
+        (0.0, 16.0, 30.0, 8.0, 5.92, &[0, 1, 2, 3]),
+        (12.0, -6.0, 28.5, 28.5, 2.0, &[0, 1, 2, 3]),
+        (12.0, -6.0, 28.5, 28.5, 2.0, &[0, 1]),
+        (12.0, 6.0, 28.5, 28.5, 2.0, &[0, 1, 2, 3]),
+        (16.0, -2.0, 28.5, 28.5, 2.0, &[0, 1, 2, 3]),
+        (16.0, -2.0, 28.5, 28.5, 2.0, &[0, 1]),
+        (16.0, 0.0, 8.0, 30.0, 5.92, &[0, 1, 2, 3]),
+        (16.0, 0.0, 8.0, 30.0, 5.92, &[0, 1]),
+        (16.0, 16.0, 30.0, 8.0, 2.0, &[0, 1]),
+        (3.0, 3.0, 28.5, 28.5, 5.92, &[0, 1, 2, 3]),
+        (5.0, -2.0, 28.5, 28.5, 5.92, &[0, 1, 2, 3]),
+        (5.0, -2.0, 28.5, 28.5, 5.92, &[0, 1]),
+    ];
+    for (x, y, w, h, r, walls) in cases {
+        assert_some_rims(Vec2::new(x, y), Vec2::new(w, h), r, walls);
+    }
 }

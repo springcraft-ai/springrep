@@ -22,7 +22,7 @@ use std::f64::consts::{PI, TAU};
 
 use super::{
     Outline, Path, Picked, SIDES, Section, angle, end_reach, meridian_past, nearest_axis,
-    ring_frame, sew::Use,
+    ring_frame, ring_turn, sew::Use,
 };
 use crate::{
     boolean::{
@@ -107,6 +107,7 @@ impl Lane {
         o: &Outline,
         closes: [Close; 2],
         reach: [f64; 2],
+        walls: [Option<(Point3, Vec3, f64)>; 2],
         feature: &str,
     ) -> Result<Lane, String> {
         let blend = o
@@ -145,6 +146,39 @@ impl Lane {
                         && let Some(past) = meridian_past(&circle, t0, span, k, origin, normal)
                     {
                         turn[k] = past;
+                    }
+                }
+                // Where the bound by the nearest point would go most of the way round, the turn
+                // each plane end needs.
+                if span + turn[0] + turn[1] >= TAU - 1e-3 {
+                    for k in 0..2 {
+                        let plane = match closes[k] {
+                            Close::Plane { origin, normal } => Some((origin, normal, 0.0)),
+                            Close::Cross { .. } => walls[k],
+                            Close::Square => None,
+                        };
+                        let Some((origin, normal, past)) = plane else {
+                            continue;
+                        };
+                        if meridian_past(&circle, t0, span, k, origin, normal).is_some() {
+                            continue;
+                        }
+                        // Past a corner's wall the strip runs as far on as its section can, up to
+                        // its reach there; one that cannot reach the plane at all runs on under it.
+                        let turned = [1.0, 0.5, 0.25, 0.0].into_iter().find_map(|f| {
+                            ring_turn(
+                                &circle,
+                                (t0, span),
+                                k,
+                                &o.profile,
+                                (origin, normal),
+                                f * past,
+                            )
+                        });
+                        match turned {
+                            Some(t) => turn[k] = turn[k].min(t),
+                            None => return Err(super::UNDER_END.into()),
+                        }
                     }
                 }
                 let total = span + turn[0] + turn[1];
@@ -295,6 +329,29 @@ impl Lane {
 /// The root of `h` between `lo` and `hi`, where it changes sign: false position, halving the
 /// kept end's weight when it is kept twice (the Illinois rule; G. Dahlquist and Å. Björck,
 /// "Numerical Methods", 1974, section 6.4).
+/// The root of `h` within `(lo, hi)` nearest `u`, in steps out from it either way that start at
+/// four times `h(u)` over its slope's scale (`size`) and double, so of two roots on either side
+/// the nearer is taken, where one wide bracket holding three roots gives any of them.
+fn nearest_root(h: impl Fn(f64) -> f64, u: f64, (lo, hi): (f64, f64), size: f64) -> Option<f64> {
+    let u = u.clamp(lo, hi);
+    let mut step = (4.0 * h(u).abs()).max(1e-9 * size);
+    let (mut below, mut above) = (u, u);
+    while below > lo || above < hi {
+        let (b, a) = ((below - step).max(lo), (above + step).min(hi));
+        let up = (a > above).then(|| root(&h, above, a)).flatten();
+        let down = (b < below).then(|| root(&h, b, below)).flatten();
+        match (down, up) {
+            (Some(d), Some(x)) => return Some(if u - d <= x - u { d } else { x }),
+            (Some(d), None) => return Some(d),
+            (None, Some(x)) => return Some(x),
+            (None, None) => {}
+        }
+        (below, above) = (b, a);
+        step *= 2.0;
+    }
+    None
+}
+
 fn root(h: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> Option<f64> {
     let (mut a, mut b) = (h(lo), h(hi));
     if a == 0.0 {
@@ -355,13 +412,19 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
     let on_contact = |q: Vec2| q.x.abs() <= tol::LINEAR || (q.x - across).abs() <= tol::LINEAR;
     let cornered = on_contact(fa) && on_contact(fb) && (fa.x - fb.x).abs() > 0.5 * across;
     let lost = Cell::new(false);
+    // The point last taken: one asked for with no seed starts from it, so the first points, taken
+    // in order from `a`, follow the curve through `a` where a line across the strip meets the
+    // other surface twice.
+    let last = Cell::new(None::<Point3>);
     let sample = |s: f64, near: Option<Point3>| -> Point3 {
         if s <= 0.0 {
+            last.set(Some(a));
             return a;
         }
         if s >= 1.0 {
             return b;
         }
+        let near = near.or(last.get());
         let base = fa + chord * s;
         let at = |u: f64| {
             let q = base + square * u;
@@ -383,15 +446,12 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
             }
             // The one crossing in the box is bracketed first about a point known to be near it,
             // as far out as that point is off the other surface, and then further.
-            let beside = near.filter(|_| lo <= hi).and_then(|q| {
-                let u = (flat(q) - base).dot(square).clamp(lo, hi);
-                let mut pad = 4.0 * gap(u).abs() + 1e-12 * length;
-                (0..3).find_map(|_| {
-                    let found = root(gap, (u - pad).max(lo), (u + pad).min(hi));
-                    pad *= 16.0;
-                    found
-                })
-            });
+            // Seeded, the root nearest the seed, which may bow out of the box near `a`: taken
+            // nearest, a second curve through `b` is not mistaken for it.
+            let wide = (lo.min(-length), hi.max(length));
+            let beside = near
+                .filter(|_| lo <= hi)
+                .and_then(|q| nearest_root(gap, (flat(q) - base).dot(square), wide, length));
             beside.or_else(|| root(gap, lo, hi))
         });
         // A curve that bows out of the box, or stops inside the strip, is taken at the nearest
@@ -404,15 +464,18 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
                 u
             })
         });
-        found.map(at).unwrap_or_else(|| {
+        let p = found.map(at).unwrap_or_else(|| {
             lost.set(true);
             a.lerp(b, s)
-        })
+        });
+        last.set(Some(p));
+        p
     };
     let middle = sample(0.5, None);
     if lost.get() {
         return Err("a blend whose end no section of it crosses".into());
     }
+    last.set(None);
     let reach = a.dist(b) + a.dist(middle) + tol::LINEAR;
     let pad = Vec3::new(reach, reach, reach);
     let region = Aabb {
@@ -601,6 +664,34 @@ fn corner(
 }
 
 /// The direction piece `i`'s edge runs on in past its end `k`.
+/// The wall a piece's end `k` crosses past at a corner: the other piece's, as a point and a
+/// normal toward the side the piece's edge lies on, and how far past it the strip runs, the
+/// piece's reach there seen square to the wall. None for an end that crosses nothing.
+fn cross_wall(
+    body: &Brep,
+    picked: &[Picked],
+    sections: &[Section],
+    closes: &[[Close; 2]],
+    i: usize,
+    k: usize,
+    reach: f64,
+) -> Option<(Point3, Vec3, f64)> {
+    let Close::Cross { other, end, .. } = closes[i][k] else {
+        return None;
+    };
+    let Close::Cross { wall, .. } = closes[other][end] else {
+        return None;
+    };
+    let middle = sections[i].path.place_along(sections[i].p, 0.5);
+    let normal = if (middle - wall.0).dot(wall.1) >= 0.0 {
+        wall.1
+    } else {
+        -wall.1
+    };
+    let along = onward(body, picked, i, k).ok()?;
+    Some((wall.0, normal, reach * normal.dot(along).abs()))
+}
+
 fn onward(body: &Brep, picked: &[Picked], i: usize, k: usize) -> Result<Vec3, String> {
     let edge = body.edge(picked[i].edge);
     let v = if k == 0 { edge.start } else { edge.end };
@@ -798,11 +889,14 @@ pub(super) fn strips(
             reaches(body, picked, sections, outlines, closes, a)?[0],
             reaches(body, picked, sections, outlines, closes, b)?[1],
         ];
+        let walls = [(a, 0), (b, 1)]
+            .map(|(i, k)| cross_wall(body, picked, sections, closes, i, k, reach[k]));
         lanes.push(Lane::swept(
             &run.section,
             &outlines[a],
             [closes[a][0], closes[b][1]],
             reach,
+            walls,
             feature,
         )?);
     }
