@@ -190,3 +190,25 @@ fn a_window_grown_past_its_corners_radius_keeps_its_corners_rims_on_both_faces()
                 + (2.0 * PI - 8.0) * d * (r * (r / d).asin() - (d - q)));
     assert_solid(&grown, volume, area);
 }
+
+#[test]
+fn a_dimple_over_a_hole_stops_where_a_neighbours_edge_is_near() {
+    // The plate (−10, −10, 0)–(10, 10, 4) drilled through by a hole of radius 3 about the z axis,
+    // with a boss (3.5, −2, 4)–(6, 2, 10) standing beside the hole, grown by 4.
+    let plate = block(&at(-10.0, -10.0, 0.0), Vec3::new(20.0, 20.0, 4.0), "plate").unwrap();
+    let boss = block(&at(3.5, -2.0, 4.0), Vec3::new(2.5, 4.0, 6.0), "boss").unwrap();
+    let hole = cylinder(&at(0.0, 0.0, -1.0), 3.0, 6.0, "hole").unwrap();
+    let part = difference(&springrep::boolean::union(&plate, &boss).unwrap(), &hole).unwrap();
+    let grown = edit::offset(&part, 4.0, "grown").unwrap();
+    let issues = check::check(&grown);
+    assert!(issues.is_empty(), "{issues:?}");
+    let rays = springrep::rays::Rays::new(&grown).unwrap();
+    // (0.5, 2.6, 8): ρ = √7.01, 4.015 from the hole's rim and so in its dimple, but 3.06 from the
+    // boss's vertical edge through (3.5, 2) and on no face's slab: within 4 of the part.
+    let p = springrep::math::Point3::new(0.5, 2.6, 8.0);
+    assert!((3.0 - 7.01f64.sqrt()).hypot(4.0) > 4.0 && 3.0f64.hypot(0.6) < 4.0);
+    assert_eq!(rays.holds(p), Some(true));
+    // (−1, 0, 7.9): 4.38 from the rim, 4.5 from the boss's side, 4.92 from its edges: outside.
+    let q = springrep::math::Point3::new(-1.0, 0.0, 7.9);
+    assert_eq!(rays.holds(q), Some(false));
+}

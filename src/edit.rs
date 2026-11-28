@@ -371,7 +371,7 @@ fn moved_and_rounded(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
                 }
                 let (_, up) = plane_of(s, g)?;
                 let hollow = dimple(rim.frame.origin, up, radius, distance, feature)?;
-                let hollow = not_near_others(s, hollow, &[g], &walls, distance, feature)?;
+                let hollow = not_near_others(s, hollow, &[g], &walls, &convex, distance, feature)?;
                 if hollow.face_count() > 0 {
                     out = boolean::difference(&out, &hollow)?;
                 }
@@ -389,30 +389,71 @@ fn moved_and_rounded(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
     Ok(out)
 }
 
-/// `hollow` less the points within `distance` of a face of `s` other than those of `skip` and
-/// `walls`: what of a dimple is near no other face, as a shallow recess's floor, stays open.
+/// `hollow` less the points within `distance` of `s` other than near its faces `skip` and `walls`
+/// and the edges of `walls`: what of a dimple is near nothing else, as a shallow recess's floor or
+/// a boss's edge beside the hole, stays open. The points near the rest are the slabs of its faces,
+/// the tubes about its convex edges `convex` and the balls about its corners (Rossignac and
+/// Requicha 1986), each taken where its box meets the dimple's.
 fn not_near_others(
     s: &Brep,
     mut hollow: Brep,
     skip: &[FaceId],
     walls: &[FaceId],
+    convex: &[EdgeId],
     distance: f64,
     feature: &str,
 ) -> Result<Brep> {
     let reach = measure::bbox(&hollow);
+    let grown = |mut b: Aabb| {
+        b.min -= Vec3::new(distance, distance, distance);
+        b.max += Vec3::new(distance, distance, distance);
+        b
+    };
+    let mut near = Vec::new();
     for h in s.face_ids() {
-        if skip.contains(&h) || walls.contains(&h) {
-            continue;
+        if !skip.contains(&h)
+            && !walls.contains(&h)
+            && overlap(&grown(measure::face_bbox(s, h)), &reach)
+        {
+            near.push(near::slab(s, h, distance, feature)?);
         }
-        let mut near_h = measure::face_bbox(s, h);
-        near_h.min -= Vec3::new(distance, distance, distance);
-        near_h.max += Vec3::new(distance, distance, distance);
-        if !overlap(&near_h, &reach) {
+    }
+    let on_wall = |e: EdgeId| {
+        s.coedge_ids()
+            .any(|co| s.coedge(co).edge == e && walls.contains(&s.coedge_face(co)))
+    };
+    for &e in convex {
+        let Some((f, g)) = edge_faces(s, e) else {
             continue;
+        };
+        // The edge lies on both its faces, so in both their boxes.
+        let (a, b) = (measure::face_bbox(s, f), measure::face_bbox(s, g));
+        let mut both = a;
+        both.min = Point3::new(
+            a.min.x.max(b.min.x),
+            a.min.y.max(b.min.y),
+            a.min.z.max(b.min.z),
+        );
+        both.max = Point3::new(
+            a.max.x.min(b.max.x),
+            a.max.y.min(b.max.y),
+            a.max.z.min(b.max.z),
+        );
+        if !on_wall(e) && overlap(&grown(both), &reach) {
+            near.push(near::tube(s, e, distance, feature)?);
         }
-        let slab = near::slab(s, h, distance, feature)?;
-        if overlap(&measure::bbox(&slab), &reach) {
-            hollow = boolean::difference(&hollow, &slab)?;
+    }
+    for v in near::corners(s, convex, |f| convex_apex(s, f)) {
+        let p = s.vertex(v).point;
+        let mut at = Aabb::EMPTY;
+        at.add(p);
+        if overlap(&grown(at), &reach) {
+            near.push(near::ball(p, distance, feature)?);
+        }
+    }
+    for piece in &near {
+        if overlap(&measure::bbox(piece), &reach) {
+            hollow = boolean::difference(&hollow, piece)?;
             if hollow.face_count() == 0 {
                 break;
             }
