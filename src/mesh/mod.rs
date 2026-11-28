@@ -389,12 +389,13 @@ fn held_points_on_edges(b: &Brep, samples: &mut [Vec<(f64, u32)>]) {
 }
 
 /// Splits boundary segments that cross another of the same face's segments in its parameter
-/// plane. Two edges that leave nearly one point at a small angle can have chords that cross where
-/// the curves do not; halving the curved one's chords near there separates them, a few samples
-/// for each such place. Segments that still cross after the rounds are left for the face to
-/// refuse, and so are those of edges whose images overlap, which halving never parts: it would
-/// double their samples every round. The rounds stop once they have added as many samples as
-/// the edges had, so the work is bounded whatever the boundary.
+/// plane. Two edges that leave nearly one point at a small angle, or run beside each other closer
+/// than their chords' sag, can have chords that cross where the curves do not; halving the curved
+/// one's chords there separates them. A chord already within the tolerance of its curve is the
+/// curve as far as the kernel can tell, and is not halved: so edges whose images overlap, which
+/// halving never parts, stop being halved once their chords lie on them, after a few rounds and
+/// none at all for a straight edge, and the work is bounded by the boundary's own sag. Segments
+/// that still cross after the rounds are left for the face to refuse.
 fn uncross(
     threads: usize,
     b: &Brep,
@@ -404,12 +405,8 @@ fn uncross(
 ) {
     let faces: Vec<FaceId> = b.face_ids().collect();
     let count = |samples: &[Vec<(f64, u32)>]| samples.iter().map(Vec::len).sum::<usize>();
-    let budget = 2 * count(samples);
     for _ in 0..32 {
         let before = count(samples);
-        if before >= budget {
-            return;
-        }
         let found = par_map(threads, faces.len(), |i| {
             crossing_segments(b, faces[i], samples)
         });
@@ -425,12 +422,17 @@ fn uncross(
             let Some(curve) = &b.edge(edges[e]).curve else {
                 continue;
             };
-            // A chord no longer than the edge's tolerance (an imported edge's own, else the linear
-            // one) cannot be told apart from one it crosses by halving it: its image in the face
-            // is known no better, and below the linear tolerance a curve's parameter-plane points
-            // are rounding, whose wobble halving would chase down to coincident samples.
+            // A chord within the edge's tolerance (an imported edge's own, else the linear one)
+            // of its curve, at its middle, cannot be told apart from the curve by halving it: its
+            // image in the face is known no better, and below the linear tolerance a curve's
+            // parameter-plane points are rounding, whose wobble halving would chase down to
+            // coincident samples. The sag at the middle quarters with each halving, so a chord is
+            // halved only as often as its sag takes to come within the tolerance.
             let within = b.edge_tolerance(edges[e]).max(crate::tol::LINEAR);
-            let resolved = |a: f64, z: f64| curve.eval(a).dist(curve.eval(z)) > within;
+            let resolved = |a: f64, z: f64| {
+                let (p, q) = (curve.eval(a), curve.eval(z));
+                p.dist(q) > within && segment_dist(curve.eval(0.5 * (a + z)), p, q) > within
+            };
             let old = std::mem::take(&mut samples[e]);
             let mut new = Vec::with_capacity(old.len() + ks.len());
             for k in 0..old.len() {
@@ -443,8 +445,8 @@ fn uncross(
             }
             samples[e] = new;
         }
-        // Every crossing left is between chords too short to halve: the next round would find
-        // the same.
+        // Every crossing left is between chords that lie on their curves: the next round would
+        // find the same.
         if count(samples) == before {
             return;
         }

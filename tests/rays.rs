@@ -372,3 +372,75 @@ fn a_cone_offset_about_its_apex_grows_the_same_wherever_it_is_placed() {
         );
     }
 }
+
+/// The prism of the periodic cubic spline through `ctrl` (knots 0, 1, …, 16) from `z` up `height`.
+fn spline_prism(ctrl: &[[f64; 2]], z: f64, height: f64) -> Brep {
+    let knots: Vec<f64> = (0..17).map(f64::from).collect();
+    let points = ctrl.iter().map(|p| Vec3::new(p[0], p[1], 0.0)).collect();
+    let curve = springrep::geom::BSpline::periodic_cubic(knots, points).unwrap();
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![seg(
+                Segment::Spline {
+                    curve,
+                    reversed: false,
+                },
+                "side",
+            )],
+        }],
+    };
+    let at = Frame::new(Vec3::new(0.0, 0.0, z), Vec3::Z, Vec3::X).unwrap();
+    extrude(&outline, &at, height, "ext").unwrap()
+}
+
+#[test]
+fn rays_cross_a_union_of_spline_prisms_whose_sides_run_a_micrometre_apart() {
+    // Two prisms on one outline, the second turned by about 1e-6 about the axis and raised: the
+    // union's end faces are slivers between the two splines, a few micrometres apart, whose
+    // chords cross until they are halved well below the mesh's own sag.
+    let a = [
+        [4.7037838893619695, 0.0],
+        [3.7605097497779063, 2.732170260192447],
+        [1.4863056140978108, 4.574378319719987],
+        [-1.5104511147993, 4.648690529725815],
+        [-3.360795939317256, 2.441761177861711],
+        [-4.188774078295128, 5.129768767335534e-16],
+        [-3.1449374113512034, -2.284930777261738],
+        [-1.4230590175636781, -4.3797253107845195],
+        [1.4858251499627229, -4.572899603161227],
+        [4.663852854933873, -3.388487443468678],
+        [4.7037838893619695, 0.0],
+        [3.7605097497779063, 2.732170260192447],
+        [1.4863056140978108, 4.574378319719987],
+    ];
+    let b = [
+        [4.7037838893596176, 4.703783889361185e-06],
+        [3.760507017605766, 2.732174020700831],
+        [1.486301039718748, 4.574379806023313],
+        [-1.5104557634890743, 4.648689019272377],
+        [-3.360798381076753, 2.441757817064551],
+        [-4.188774078293034, -4.1887740777814534e-06],
+        [-3.1449351264188534, -2.284933922198007],
+        [-1.4230546378376556, -4.379726733841347],
+        [1.485829722861583, -4.57289811733379],
+        [4.6638562434189845, -3.3884827796141286],
+        [4.7037838893596176, 4.703783889361185e-06],
+        [3.760507017605766, 2.732174020700831],
+        [1.486301039718748, 4.574379806023313],
+    ];
+    let (height, raised) = (8.067024648085315, 1.95054161052103);
+    let u = union(
+        &spline_prism(&a, 0.0, height),
+        &spline_prism(&b, raised, height),
+    )
+    .unwrap();
+    let rays = Rays::new(&u).unwrap();
+    // Up the axis, inside both outlines: in at a's bottom, out at b's top.
+    let hits = rays
+        .cast(Point3::new(0.0, 0.0, -5.0), Vec3::Z, (0.0, 30.0))
+        .unwrap();
+    let ts: Vec<f64> = hits.iter().map(|h| h.t).collect();
+    assert_eq!(ts.len(), 2, "{ts:?}");
+    assert!((ts[0] - 5.0).abs() <= 1e-9, "{ts:?}");
+    assert!((ts[1] - (5.0 + raised + height)).abs() <= 1e-9, "{ts:?}");
+}
