@@ -999,7 +999,24 @@ impl Writer {
         }
         let form = self.form(b, f);
         let id = match &form.surface {
-            None => self.surface(&b.face(f).surface)?,
+            // A torus whose tube crosses its axis is written as a degenerate one, which says which
+            // of its two sheets the face lies on: the outer, where a point inside the face stands
+            // on the near side of the axis, `major + minor·cos v ≥ 0`, or the inner past it.
+            None => match &b.face(f).surface {
+                Surface::Torus(t) if t.minor > t.major => {
+                    let outer = crate::boolean::face_domain(b, f)
+                        .interior_point()
+                        .is_none_or(|uv| t.major + t.minor * uv.y.cos() >= 0.0);
+                    let a = self.placement(&t.frame)?;
+                    self.add(format!(
+                        "DEGENERATE_TOROIDAL_SURFACE('',#{a},{},{},{})",
+                        real(t.major),
+                        real(t.minor),
+                        if outer { ".T." } else { ".F." }
+                    ))
+                }
+                s => self.surface(s)?,
+            },
             Some(Rebased::Extrusion { curve, dir }) => {
                 let c = self.spline_curve(curve)?;
                 let d = self.direction(*dir);

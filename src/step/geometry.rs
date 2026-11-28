@@ -674,6 +674,55 @@ impl<'a> Geometry<'a> {
                 major: self.length(id, a.get(2))?,
                 minor: self.length(id, a.get(3))?,
             })),
+            // A torus whose tube crosses its axis, and a flag for the sheet its faces lie on: the
+            // outer, where a tube circle's points stand on the near side of the axis (an apple's
+            // skin), or the inner, where they have passed it (a lemon's). The outer sheet is read
+            // as the torus. A torus finds a point's parameters on the tube circle on the point's
+            // own side of the axis, which holds no point of the inner sheet; so the inner sheet is
+            // read as the same points turned another way, the surface of revolution of the tube
+            // circle on the far side, whose centre lies `major` across the axis from the point's
+            // half-plane, as springrep turns a lemon from its lens. Its meridian circle runs so
+            // that its natural normal is the torus's, away from the tube's centre circle and out of
+            // the lemon: at the point `major − minor` along the frame's x, both point along −x.
+            "DEGENERATE_TOROIDAL_SURFACE" => {
+                let major = self.length(id, a.get(2))?;
+                let minor = self.length(id, a.get(3))?;
+                let Some(outer) = a.get(4).and_then(Param::as_bool) else {
+                    return bad(id, "a degenerate toroidal surface without its sheet's flag");
+                };
+                let frame = frame(self)?;
+                if outer {
+                    return Ok(Surface::Torus(Torus {
+                        frame,
+                        major,
+                        minor,
+                    }));
+                }
+                if minor <= major {
+                    return bad(
+                        id,
+                        "the inner sheet of a torus whose tube does not cross its axis",
+                    );
+                }
+                let turned = |up: Vec3| -> Result<Surface> {
+                    Ok(Surface::Revolution(Box::new(Revolution {
+                        curve: Curve::Circle(Circle {
+                            frame: Frame::new(frame.origin - frame.x * major, up, frame.x)?,
+                            radius: minor,
+                        }),
+                        origin: frame.origin,
+                        axis: frame.z,
+                    })))
+                };
+                let s = turned(-frame.y)?;
+                let p = frame.origin + frame.x * (major - minor);
+                let uv = s.project(p);
+                Ok(if s.normal(uv.x, uv.y).dot(frame.x) < 0.0 {
+                    s
+                } else {
+                    turned(frame.y)?
+                })
+            }
             "SURFACE_OF_LINEAR_EXTRUSION" => {
                 let curve = self.curve(self.reference(id, a.get(1))?)?;
                 let (dir, _) = self.vector(self.reference(id, a.get(2))?)?;

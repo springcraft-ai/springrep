@@ -6299,3 +6299,176 @@ fn faces_that_cross_at_a_shallow_angle_meet_where_they_cross_rather_than_being_h
         }
     }
 }
+
+/// The apple and the lemon of the torus whose tube, of radius `r`, is wider than its centre
+/// circle, of radius `R`: the solid inside the tube's outer sheet, the spindle torus, and the one
+/// inside its inner sheet, the lens between the axis and the tube's far arc turned about the axis.
+/// With α = acos(R/r), h = √(r² − R²) and A = r²α − Rh, the circular segment beyond the chord the
+/// axis cuts from the tube's circle, Pappus gives the lemon 2π(2h³/3 − RA) and 4πr(h − Rα), and the
+/// apple, the disc less that segment, 2π(πr²R − AR + 2h³/3) and 4πr((π − α)R + h).
+fn apple_and_lemon(major: f64, minor: f64) -> [(&'static str, Brep, f64, f64); 2] {
+    let (big_r, r) = (major, minor);
+    let alpha = (big_r / r).acos();
+    let h = (r * r - big_r * big_r).sqrt();
+    let seg_area = r * r * alpha - big_r * h;
+    let apple = crate::primitive::spindle_torus(&Frame::WORLD, big_r, r, "apple").unwrap();
+    let lens = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                seg(
+                    Segment::Arc {
+                        center: Vec2::new(-big_r, 0.0),
+                        radius: r,
+                        start: -alpha,
+                        sweep: 2.0 * alpha,
+                    },
+                    "skin",
+                ),
+                seg(
+                    Segment::Line {
+                        a: Vec2::new(0.0, h),
+                        b: Vec2::new(0.0, -h),
+                    },
+                    "axis",
+                ),
+            ],
+        }],
+    };
+    let xz = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let lemon = revolve(&lens, &xz, Point3::ZERO, Vec3::Z, TAU, "lemon").unwrap();
+    [
+        (
+            "apple",
+            apple,
+            2.0 * PI * (PI * r * r * big_r - seg_area * big_r + 2.0 * h.powi(3) / 3.0),
+            4.0 * PI * r * ((PI - alpha) * big_r + h),
+        ),
+        (
+            "lemon",
+            lemon,
+            2.0 * PI * (2.0 * h.powi(3) / 3.0 - big_r * seg_area),
+            4.0 * PI * r * (h - big_r * alpha),
+        ),
+    ]
+}
+
+/// `b` is valid and of `volume` and `area`, to a part in 10⁹.
+fn assert_measures(b: &Brep, name: &str, volume: f64, area: f64) {
+    assert!(check::check(b).is_empty(), "{name}");
+    let (v, a) = (measure::volume(b), measure::area(b));
+    assert!(
+        (v - volume).abs() <= 1e-9 * volume,
+        "{name}: volume {v} vs {volume}"
+    );
+    assert!(
+        (a - area).abs() <= 1e-9 * area,
+        "{name}: area {a} vs {area}"
+    );
+}
+
+/// The one degenerate toroidal surface `text` holds, flagged `flag`, and no plain one.
+fn assert_one_degenerate_torus(text: &str, flag: &str) {
+    assert_eq!(instances(text, "TOROIDAL_SURFACE"), 0, "{text}");
+    assert_eq!(instances(text, "DEGENERATE_TOROIDAL_SURFACE"), 1, "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.contains("=DEGENERATE_TOROIDAL_SURFACE(")
+                && l.ends_with(&format!("{flag});"))),
+        "{text}"
+    );
+}
+
+/// The apple, the spindle torus, is written on a degenerate toroidal surface flagged for its outer
+/// sheet, and reads back as the same solid, against its closed-form volume and area.
+#[test]
+fn an_apple_is_written_on_a_degenerate_torus_flagged_for_its_outer_sheet() {
+    let [(name, apple, volume, area), _] = apple_and_lemon(2.0, 3.0);
+    assert_measures(&apple, name, volume, area);
+    assert_one_degenerate_torus(&write(&apple, "part").unwrap(), ".T.");
+    round_trip(&apple);
+}
+
+/// A lemon whose skin a file puts on the inner sheet of a degenerate torus reads as that solid,
+/// against its closed-form volume and area, its skin on the surface springrep turns a lemon on,
+/// the tube circle across the axis turned about it, and reads back the same once written. The
+/// file is the lemon springrep turns from its lens, its surface of revolution swapped for the
+/// degenerate torus about the z axis whose inner sheet it is.
+#[test]
+fn a_lemon_on_a_degenerate_tori_inner_sheet_reads_as_the_lemon() {
+    let [_, (name, lemon, volume, area)] = apple_and_lemon(2.0, 3.0);
+    assert_measures(&lemon, name, volume, area);
+    let bare = write_with(&lemon, "part", &WriteOptions::default().pcurves(false)).unwrap();
+    let mut text = String::new();
+    for line in bare.lines() {
+        match line.split_once("=SURFACE_OF_REVOLUTION(") {
+            Some((id, _)) => {
+                text.push_str(&format!(
+                    "{id}=DEGENERATE_TOROIDAL_SURFACE('',#900001,2.,3.,.F.);\n"
+                ));
+            }
+            None if line == "ENDSEC;" && text.contains("DATA;") => {
+                text.push_str(
+                    "#900001=AXIS2_PLACEMENT_3D('',#900002,#900003,#900004);\n\
+                     #900002=CARTESIAN_POINT('',(0.,0.,0.));\n\
+                     #900003=DIRECTION('',(0.,0.,1.));\n\
+                     #900004=DIRECTION('',(1.,0.,0.));\nENDSEC;\n",
+                );
+            }
+            None => text.push_str(&format!("{line}\n")),
+        }
+    }
+    assert_one_degenerate_torus(&text, ".F.");
+    let imp = read(text.as_bytes(), "imp").unwrap();
+    assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+    let read = imp.brep;
+    assert_measures(&read, "read", volume, area);
+    assert!(
+        read.face_ids()
+            .any(|f| matches!(read.face(f).surface, Surface::Revolution(_))),
+        "the lemon's skin is read on the tube circle turned"
+    );
+    round_trip(&read);
+}
+
+/// The degenerate torus's flag names a sheet the torus has, or the file is refused; written as a
+/// plain toroidal surface, as springrep once wrote it, the same solid reads as well.
+#[test]
+fn a_degenerate_toroidal_surface_needs_a_sheet_it_has_and_a_plain_one_reads_too() {
+    let [(_, apple, volume, area), _] = apple_and_lemon(2.0, 3.0);
+    let text = write(&apple, "part").unwrap();
+    let plain = text
+        .replace("=DEGENERATE_TOROIDAL_SURFACE(", "=TOROIDAL_SURFACE(")
+        .replace(",.T.)", ")");
+    reads_exactly(&plain, "plain", volume, area);
+    let unflagged = text.replace(",.T.)", ")");
+    let imp = read(unflagged.as_bytes(), "imp").unwrap();
+    assert!(
+        imp.rejected
+            .iter()
+            .any(|r| r.contains("without its sheet's flag")),
+        "{:?}",
+        imp.rejected
+    );
+
+    // A ring torus has no inner sheet to flag.
+    let ring = crate::primitive::torus(&Frame::WORLD, 3.0, 1.0, "ring").unwrap();
+    let inner: String = write(&ring, "part")
+        .unwrap()
+        .lines()
+        .map(|l| match l.split_once("=TOROIDAL_SURFACE(") {
+            Some((id, rest)) => format!(
+                "{id}=DEGENERATE_TOROIDAL_SURFACE({},.F.);\n",
+                rest.trim_end_matches(");")
+            ),
+            None => format!("{l}\n"),
+        })
+        .collect();
+    let imp = read(inner.as_bytes(), "imp").unwrap();
+    assert!(
+        imp.rejected
+            .iter()
+            .any(|r| r.contains("does not cross its axis")),
+        "{:?}",
+        imp.rejected
+    );
+}
