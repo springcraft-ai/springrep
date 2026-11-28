@@ -503,6 +503,96 @@ pub(crate) fn plane_meets(
     plane_zeros(c, range, plane, tau, true)
 }
 
+/// Where curve `c` turns about the axis through `o` along unit `z` over `[t0, t1]`: the parameters
+/// where its azimuth about the axis, the angle of its point's projection on a plane square to it,
+/// is stationary, so a half-plane bounded by the axis touches it there; with, for a spline, its
+/// knots inside the range, where the azimuth may turn at a kink. A half-plane turning about the
+/// axis meets the curve at points that come and go only there and at the curve's ends. The
+/// azimuth's rate has the sign of `x·y′ − y·x′`, the cross of the point's offset from the axis with
+/// its tangent along `z`: constant along a line, so a line never turns; `A + B cos t + C sin t`
+/// along a conic, solved in closed form; and along a spline span, with `x` and `y` the weighted
+/// offsets `wᵢ(Pᵢ − o)·x̂` and `wᵢ(Pᵢ − o)·ŷ` (whose ratio a positive weight leaves as it is), a
+/// polynomial of degree `2p − 1` whose Bernstein coefficients are those of `x` times those of `y′`
+/// less `y` times `x′`, and whose sign changes [`bernstein_crossings`] finds.
+pub(crate) fn azimuth_turns(c: &Curve, (t0, t1): (f64, f64), o: Point3, z: Vec3) -> Vec<f64> {
+    let cross = |p: Vec3, q: Vec3| z.dot(p.cross(q));
+    let mut out = Vec::new();
+    match c {
+        Curve::Line(_) => {}
+        Curve::Circle(_) | Curve::Ellipse(_) => {
+            let (frame, rx, ry) = match c {
+                Curve::Circle(k) => (&k.frame, k.radius, k.radius),
+                Curve::Ellipse(k) => (&k.frame, k.major, k.minor),
+                _ => unreachable!("a conic"),
+            };
+            // The point c + rx cos t u + ry sin t v, its tangent −rx sin t u + ry cos t v.
+            let off = frame.origin - o;
+            let a = rx * ry * cross(frame.x, frame.y);
+            let b = ry * cross(off, frame.y);
+            let s = -rx * cross(off, frame.x);
+            let r = b.hypot(s);
+            if r > 0.0 && a.abs() < r {
+                let phase = s.atan2(b);
+                let half = (-a / r).acos();
+                for root in [phase - half, phase + half] {
+                    let mut k = ((t0 - root) / TAU).ceil();
+                    while root + k * TAU <= t1 {
+                        out.push(root + k * TAU);
+                        k += 1.0;
+                    }
+                }
+            }
+        }
+        _ => {
+            let parts = spline_parts(c).expect("a spline");
+            let (p, _, ctrl, weights, _) = parts;
+            let frame = crate::math::Frame::from_axis(o, z).expect("a unit axis");
+            let weight = |j: usize| weights.map_or(1.0, |w| w[j]);
+            let xs: Vec<f64> = (0..ctrl.len())
+                .map(|j| weight(j) * frame.x.dot(ctrl[j] - o))
+                .collect();
+            let ys: Vec<f64> = (0..ctrl.len())
+                .map(|j| weight(j) * frame.y.dot(ctrl[j] - o))
+                .collect();
+            let rate = |b: &[f64]| -> Vec<f64> {
+                b.windows(2).map(|w| p as f64 * (w[1] - w[0])).collect()
+            };
+            for (i, shift, a, e) in spline_spans(parts, (t0, t1)) {
+                let x = span_bernstein(parts, &xs, i, (a - shift, e - shift));
+                let y = span_bernstein(parts, &ys, i, (a - shift, e - shift));
+                let g = bernstein_product(&x, &rate(&y))
+                    .iter()
+                    .zip(bernstein_product(&y, &rate(&x)))
+                    .map(|(u, v)| u - v)
+                    .collect::<Vec<f64>>();
+                let mut roots = Vec::new();
+                bernstein_crossings(&g, (0.0, 1.0), 0.0, 0, &mut roots);
+                out.extend(roots.into_iter().map(|u| a + (e - a) * u));
+                if a > t0 {
+                    out.push(a);
+                }
+            }
+        }
+    }
+    out.retain(|&t| t >= t0 && t <= t1);
+    out.sort_by(f64::total_cmp);
+    out
+}
+
+/// The Bernstein coefficients of the product of the polynomials with coefficients `a` and `b` on
+/// one interval: `cₖ = Σ C(m, i) C(n, j) / C(m + n, k) aᵢ bⱼ` over `i + j = k`.
+fn bernstein_product(a: &[f64], b: &[f64]) -> Vec<f64> {
+    use crate::geom::bernstein::binomial;
+    let (m, n) = (a.len() - 1, b.len() - 1);
+    let mut c = vec![0.0; m + n + 1];
+    for (i, &ai) in a.iter().enumerate() {
+        for (j, &bj) in b.iter().enumerate() {
+            c[i + j] += binomial(m, i) * binomial(n, j) / binomial(m + n, i + j) * ai * bj;
+        }
+    }
+    c
+}
+
 /// A conic's distance from the plane through `o` with unit normal `n` as `a + b cos t + s sin t`:
 /// `(a, b, s)`.
 fn conic_terms(c: &Curve, o: Point3, n: Vec3) -> (f64, f64, f64) {
@@ -703,6 +793,76 @@ mod tests {
             .collect();
         let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
         Curve::BSpline(BSpline::new(3, knots, ctrl).unwrap())
+    }
+
+    /// A circle of radius 2 about (5, 0, 0) in the plane z = 0 turns about the z axis where the
+    /// half-plane through the axis touches it, at the azimuths ±asin(2/5): as a circle in closed
+    /// form, and as the exact rational quadratic circle of nine control points (Piegl and Tiller,
+    /// The NURBS Book, section 7.5) by its Bernstein coefficients. A line never turns.
+    #[test]
+    fn a_circle_turns_about_an_axis_where_a_half_plane_through_it_touches_it() {
+        use crate::geom::{Circle, Line, NurbsCurve};
+        use crate::math::Frame;
+        let want = (2.0f64 / 5.0).asin();
+        let centre = Vec3::new(5.0, 0.0, 0.0);
+        let azimuths = |c: &Curve, range: (f64, f64)| -> Vec<f64> {
+            let mut a: Vec<f64> = azimuth_turns(c, range, Point3::ZERO, Vec3::Z)
+                .into_iter()
+                .map(|t| {
+                    let p = c.eval(t);
+                    p.y.atan2(p.x)
+                })
+                .collect();
+            a.sort_by(f64::total_cmp);
+            a.dedup_by(|x, y| (*x - *y).abs() <= 1e-12);
+            a
+        };
+        let circle = Curve::Circle(Circle {
+            frame: Frame::WORLD.translated(centre),
+            radius: 2.0,
+        });
+        let got = azimuths(&circle, (0.0, TAU));
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            (got[0] + want).abs() <= 1e-14 && (got[1] - want).abs() <= 1e-14,
+            "{got:?}"
+        );
+
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let square = [
+            (1., 0.),
+            (1., 1.),
+            (0., 1.),
+            (-1., 1.),
+            (-1., 0.),
+            (-1., -1.),
+            (0., -1.),
+        ];
+        let ctrl = square
+            .iter()
+            .chain(&[(1., -1.), (1., 0.)])
+            .map(|&(x, y)| centre + Vec3::new(2.0 * x, 2.0 * y, 0.0))
+            .collect();
+        let knots = vec![0., 0., 0., 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1., 1., 1.];
+        let weights = vec![1., w, 1., w, 1., w, 1., w, 1.];
+        let spline = Curve::Nurbs(Box::new(
+            NurbsCurve::new(2, knots, ctrl, Some(weights)).unwrap(),
+        ));
+        let got: Vec<f64> = azimuths(&spline, (0.0, 1.0))
+            .into_iter()
+            .filter(|a| (a.abs() - want).abs() <= 1e-6)
+            .collect();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            (got[0] + want).abs() <= 1e-12 && (got[1] - want).abs() <= 1e-12,
+            "{got:?}"
+        );
+
+        let line = Curve::Line(Line {
+            origin: Point3::new(1.0, -3.0, 0.0),
+            dir: Vec3::Y,
+        });
+        assert!(azimuth_turns(&line, (0.0, 6.0), Point3::ZERO, Vec3::Z).is_empty());
     }
 
     #[test]

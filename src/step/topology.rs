@@ -15,7 +15,7 @@ use crate::{
     Error, Result,
     boolean::classify,
     check,
-    geom::{Circle, Cone, Curve, Line, Surface, plane_meets},
+    geom::{Circle, Cone, Curve, Line, Surface, azimuth_turns, plane_meets},
     math::{Frame, Point3, Transform, Vec2},
     tol,
     topo::{Brep, CoedgeSpec, EdgeId, FaceId, PCurve, ShellId, SolidId, VertexId, project_on},
@@ -1947,8 +1947,11 @@ const NO_SEAM: &str =
 /// `k` ([`first_met`]), so it meets no loop of the face, holes included, anywhere else. Of such
 /// half-planes, the first that serves: one through the loop's first vertex, where the point it
 /// first meets is that vertex, an end of an edge at it, as the vertex's curves have it
-/// ([`from_vertex`]); the one through the loop's point nearest the pole; else, of 64 evenly spaced
-/// about the axis, the middle one of the longest run that serve. `None` where none serves. The
+/// ([`from_vertex`]); the one through the loop's point nearest the pole; else the middle of the
+/// widest run of those that serve. That run is found exactly: whether a half-plane serves can
+/// change only at an edge's end or where it turns about the axis ([`azimuth_turns`]), so one
+/// test between each two such azimuths settles every half-plane, and no window between them is
+/// missed however narrow. `None` where none serves. The
 /// vertex is told by the edge it ends, not by its distance from the point: a file's vertex may lie
 /// off its curves by as much as healing moves it ([`heal::MAX_HEAL`]), and the seam then starts at
 /// it as on a vertex on them.
@@ -1981,30 +1984,69 @@ fn seam_point(
         nearest.and_then(|(_, q)| met(angle(q)))
     });
     found.or_else(|| {
-        let n = 64;
-        let ats: Vec<f64> = (0..n)
-            .map(|j| angle(p) + std::f64::consts::TAU * j as f64 / n as f64)
+        // Every azimuth about the axis where what a half-plane meets can change: each edge's ends
+        // and the points where it turns about the axis. Between two neighbours the half-plane
+        // meets the same edges, each at a point that moves with it, and a meeting with loop `k`
+        // never passes one with another loop, as no two loops of a face cross; so whether the
+        // half-plane serves is the same all the way between them, and one test tells it.
+        let base = angle(p);
+        let from_base = |q: Point3| (angle(q) - base).rem_euclid(std::f64::consts::TAU);
+        let mut cuts = vec![0.0];
+        for (_, uses) in bounds {
+            for u in uses {
+                let e = &raw.edges[u.edge];
+                let (ps, pe) = (raw.points[e.start], raw.points[e.end]);
+                let (t0, t1) = edge_range(&e.curve, ps, pe, e.start == e.end)?;
+                let turns = azimuth_turns(&e.curve, (t0, t1), frame.origin, frame.z);
+                for t in [t0, t1].into_iter().chain(turns) {
+                    cuts.push(from_base(e.curve.eval(t)));
+                }
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|a, b| *a - *b <= tol::ANGULAR);
+        let n = cuts.len();
+        let span = |j: usize| {
+            let end = if j + 1 < n {
+                cuts[j + 1]
+            } else {
+                std::f64::consts::TAU
+            };
+            (cuts[j], end)
+        };
+        let serves: Vec<bool> = (0..n)
+            .map(|j| {
+                let (a, z) = span(j);
+                met(base + 0.5 * (a + z)).is_some()
+            })
             .collect();
-        let serves: Vec<Option<(usize, f64)>> = ats.iter().map(|&at| met(at)).collect();
-        // The longest run of half-planes that serve, round the axis, and its middle.
-        let mut best: Option<(usize, usize)> = None;
+        // The widest run of spans that serve, round the axis, and the middle of it.
+        let mut best: Option<(usize, usize, f64)> = None;
         for j in 0..n {
-            let starts = serves[j].is_some() && serves[(j + n - 1) % n].is_none();
-            if !starts {
+            if !serves[j] || (serves[(j + n - 1) % n] && serves.iter().any(|&s| !s)) {
                 continue;
             }
-            let len = (0..n)
-                .take_while(|&i| serves[(j + i) % n].is_some())
-                .count();
-            if best.is_none_or(|b| len > b.1) {
-                best = Some((j, len));
+            let len = (0..n).take_while(|&i| serves[(j + i) % n]).count();
+            let width: f64 = (0..len)
+                .map(|i| {
+                    let (a, z) = span((j + i) % n);
+                    z - a
+                })
+                .sum();
+            if best.is_none_or(|b| width > b.2) {
+                best = Some((j, len, width));
             }
         }
-        match best {
-            Some((j, len)) => serves[(j + len / 2) % n],
-            // Every one serves, or none does.
-            None => serves[0],
-        }
+        let (j, len, width) = best?;
+        let middle = cuts[j] + 0.5 * width;
+        // The middle may fall where two spans meet, on a vertex's azimuth; the middle of the
+        // widest span of the run serves wherever it falls.
+        met(base + middle).or_else(|| {
+            let widest = (0..len)
+                .map(|i| span((j + i) % n))
+                .max_by(|x, y| (x.1 - x.0).total_cmp(&(y.1 - y.0)))?;
+            met(base + 0.5 * (widest.0 + widest.1))
+        })
     })
 }
 

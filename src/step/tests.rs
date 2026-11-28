@@ -2281,6 +2281,51 @@ fn a_caps_seam_passes_between_holes_through_a_gap_wider_than_its_search_steps() 
     reads_exactly(&text, "gap", volume, area);
 }
 
+/// Where holes leave the seam one window narrower than the spacing the read once searched at,
+/// 5.625°, the read finds it wherever it lies: on one of those directions or between two, the loop's
+/// vertex staying at φ = 0. The holes of
+/// `a_caps_seam_passes_between_holes_through_a_gap_wider_than_its_search_steps`, with the fourth at
+/// 80° covering from the window's far side to 90° − α + 1° of its quarter, and all turned by the
+/// window's start less α, so the window runs from `start` to `start + w`.
+#[test]
+fn a_caps_seam_passes_through_a_window_narrower_than_any_search_step_wherever_it_lies() {
+    let deg = PI / 180.0;
+    let d = |beta: f64| 5.0 * beta.cos();
+    let alpha = ((20.0 * deg).sin() / (35.0 * deg).sin()).asin();
+    // Windows from the issue's table, as (width, start) in degrees; and windows starting on the old
+    // directions 39.375° and 45°, and between them.
+    let a = alpha / deg;
+    let cases = [
+        (3.0, a),
+        (3.0, a + 3.0),
+        (4.0, a + 3.0),
+        (4.0, a + 5.0),
+        (5.0, a + 3.0),
+        (5.0, a + 4.0),
+        (2.0, 39.375),
+        (1.0, 45.0),
+        (1.0, 42.1875),
+    ];
+    for (w, start) in cases {
+        let turn = start * deg - alpha;
+        let mut holes: Vec<Hole> = (0..4)
+            .map(|k| Hole::at(35.0 * deg, turn + k as f64 * PI / 2.0, d(20.0 * deg)))
+            .collect();
+        holes.extend((1..4).map(|k| {
+            Hole::at(
+                80.0 * deg,
+                turn + PI / 4.0 + k as f64 * PI / 2.0,
+                d(20.0 * deg),
+            )
+        }));
+        let (lo, hi) = (alpha + w * deg, PI / 2.0 - alpha + deg);
+        let beta = ((80.0 * deg).sin() * (0.5 * (hi - lo)).sin()).asin();
+        holes.push(Hole::at(80.0 * deg, turn + 0.5 * (lo + hi), d(beta)));
+        let (text, volume, area) = holed_ball(4.0, &holes, false);
+        reads_exactly(&text, &format!("{w}° from {start}°"), volume, area);
+    }
+}
+
 /// The cone of half-angle 45° on the disc of radius 4 at z = 0, apex (0, 0, 4), with a window cut
 /// into its side over the quarter turn 0 ≤ φ ≤ π/2 between z = 1 and z = 2, down to the cylinder
 /// of radius 1: the cone face has the base circle for its loop round the apex, with one vertex at
