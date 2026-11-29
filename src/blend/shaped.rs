@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod corner;
+mod sewn;
 mod uneven;
 
 /// `out` with the faces an operation here made named for its caller: `<feature>.bevel` for a
@@ -304,11 +305,51 @@ fn section_blend(
             })
         })
         .collect();
+    // Blend faces that each take only the sliver along their edge, and come nowhere near each
+    // other, are sewn in together.
+    let pieces: Option<Vec<sewn::Piece>> = marks
+        .iter()
+        .map(|&p| section_tool(s, p, None, setback, blend).ok()?.piece(s))
+        .collect();
+    if let Some(out) = pieces.and_then(|pieces| sewn::sewn(s, pieces, BLEND)) {
+        return Ok(out);
+    }
     let mut out = s.clone();
     for p in marks {
         out = section_cut(&out, p, None, setback, blend)?;
     }
     Ok(out)
+}
+
+/// The feature a section blend's tool and faces are named under until [`named_made`].
+const BLEND: &str = "\u{1}blend";
+
+/// The tool a section blend cuts from its edge: the edge, the section, the tool's loop on it,
+/// the loop's corners, and the edge's corner and its two contacts on the section.
+struct SectionTool {
+    edge: EdgeId,
+    sec: Section,
+    lp: ProfileLoop,
+    held: Vec<Vec2>,
+    sliver: [Vec2; 3],
+}
+
+impl SectionTool {
+    /// The blend face this tool leaves, ready to sew where it takes only the sliver along its
+    /// edge ([`sewn::piece`]).
+    fn piece(&self, s: &Brep) -> Option<sewn::Piece> {
+        let sec = &self.sec;
+        sewn::piece(
+            s,
+            self.edge,
+            &sec.frame,
+            sec.len,
+            &self.lp,
+            &self.held,
+            self.sliver,
+            BLEND,
+        )
+    }
 }
 
 /// `s` with its straight convex edge through `mark`, between planes, rounded as [`section_blend`]
@@ -320,6 +361,24 @@ fn section_cut(
     setback: &dyn Fn(f64) -> f64,
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<Brep> {
+    let tool = section_tool(s, mark, from, setback, blend)?;
+    // Where the tool would take only the sliver along the edge, the blend face is sewn in.
+    if from.is_none()
+        && let Some(out) = tool.piece(s).and_then(|p| sewn::sewn(s, vec![p], BLEND))
+    {
+        return Ok(out);
+    }
+    tool.sec.cut(s, tool.lp)
+}
+
+/// The tool [`section_cut`] cuts.
+fn section_tool(
+    s: &Brep,
+    mark: Point3,
+    from: Option<Point3>,
+    setback: &dyn Fn(f64) -> f64,
+    blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
+) -> Result<SectionTool> {
     let e = s
         .edge_ids()
         .filter_map(|e| {
@@ -376,7 +435,15 @@ fn section_cut(
             .map(|(i, seg)| named(seg, &format!("s{i}")))
             .collect(),
     };
-    sec.cut(s, lp)
+    let mut held = pts.to_vec();
+    held.push(corner);
+    Ok(SectionTool {
+        edge: e,
+        sec,
+        lp,
+        held,
+        sliver: [corner, ta, tb],
+    })
 }
 
 /// `s` with each of `edges`, a straight convex edge between planes, rounded by a conic: the
@@ -1055,6 +1122,97 @@ mod tests {
             (got - want).abs() < 1e-7 * want.max(1.0),
             "{got} against {want}"
         );
+    }
+
+    /// `s` with each edge at `marks` blended by cutting its section's tool, one after another.
+    fn cut_one_by_one(
+        s: &Brep,
+        marks: &[Point3],
+        setback: &dyn Fn(f64) -> f64,
+        blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
+    ) -> Brep {
+        let mut out = s.clone();
+        for &p in marks {
+            let tool = section_tool(&out, p, None, setback, blend).unwrap();
+            out = tool.sec.cut(&out, tool.lp).unwrap();
+        }
+        out
+    }
+
+    /// Faces' names, sorted.
+    fn names(b: &Brep) -> Vec<String> {
+        let mut out: Vec<String> = b
+            .face_ids()
+            .map(|f| {
+                let n: Vec<String> = b.face(f).names.iter().map(|n| n.to_string()).collect();
+                n.join("|")
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn section_blends_sewn_in_leave_what_cutting_their_tools_leaves() {
+        // A hexagonal prism, tilted, with every side edge blended by a conic and by a G2
+        // section: sewn in where the blends lie apart, and cut where the setback brings
+        // neighbours together, the result is the solid the tools cut one after another leave,
+        // with the same faces by name.
+        let ring: Vec<[f64; 2]> = (0..6)
+            .map(|k| {
+                let a = PI / 3.0 * k as f64 + 0.2 * (k % 2) as f64;
+                [5.0 * a.cos(), 4.0 * a.sin()]
+            })
+            .collect();
+        let frame = Frame::new(
+            Point3::new(1.0, -2.0, 3.0),
+            Vec3::new(0.3, -0.4, 1.0),
+            Vec3::new(1.0, 0.2, 0.0),
+        )
+        .unwrap();
+        let pts: Vec<Vec2> = ring.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        let labels: Vec<String> = (0..pts.len()).map(|i| format!("e{i}")).collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let b = extrude(&Profile::polygon(&pts, &labels), &frame, 4.0, "p").unwrap();
+        let sides: Vec<EdgeId> = b
+            .edge_ids()
+            .filter(|&e| {
+                let x = b.edge(e);
+                let run = b.vertex(x.end).point - b.vertex(x.start).point;
+                run.cross(frame.z).norm() < 1e-9 * run.norm()
+            })
+            .collect();
+        assert_eq!(sides.len(), 6);
+        let marks: Vec<Point3> = sides
+            .iter()
+            .map(|&e| {
+                let x = b.edge(e);
+                b.vertex(x.start).point.lerp(b.vertex(x.end).point, 0.5)
+            })
+            .collect();
+        let conic = |w: f64| {
+            move |a: Vec2, apex: Vec2, z: Vec2| Segment::Bezier {
+                ctrl: vec![a, apex, z],
+                weights: vec![1.0, w, 1.0],
+            }
+        };
+        let g2 = |a: Vec2, apex: Vec2, z: Vec2| g2_section(a, apex, z, 0.6);
+        type Shape = dyn Fn(Vec2, Vec2, Vec2) -> Segment;
+        let cases: [(f64, &Shape); 4] = [
+            (0.8, &conic(1.6)),
+            (0.8, &g2),
+            (1.6, &conic(0.7)),
+            (2.3, &conic(1.6)),
+        ];
+        for (setback, blend) in cases {
+            let back = move |_: f64| setback;
+            let got = section_blend(&b, &sides, &back, blend).unwrap();
+            let want = cut_one_by_one(&b, &marks, &back, blend);
+            assert!(crate::check::check(&got).is_empty(), "{setback}");
+            close(measure::volume(&got), measure::volume(&want));
+            close(measure::area(&got), measure::area(&want));
+            assert_eq!(names(&got), names(&want), "{setback}");
+        }
     }
 
     #[test]

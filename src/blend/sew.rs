@@ -831,6 +831,9 @@ fn crossings(out: &Brep, f: FaceId, fresh: &dyn Fn(EdgeId) -> bool) -> Vec<Cross
             let (Some(ca), Some(cb)) = (&ea.curve, &eb.curve) else {
                 continue;
             };
+            if leave_apart(out, a, b) || leave_apart(out, b, a) {
+                continue;
+            }
             let at_pole = |p: Point3| poles.iter().any(|q| q.dist(p) <= tol::LINEAR);
             let shared = |p: Point3| at_shared_vertex(out, a, b, p);
             let hits = curve_curve(ca, ea.range, cb, eb.range);
@@ -841,6 +844,68 @@ fn crossings(out: &Brep, f: FaceId, fresh: &dyn Fn(EdgeId) -> bool) -> Vec<Cross
         }
     }
     out_hits
+}
+
+/// Whether the straight edge `a` and the edge `b`, a whole rational quadratic of positive weights
+/// (a conic's arc), leave a vertex they share at angles that keep them apart everywhere else.
+/// The arc lies within the triangle of its control points (L. Piegl and W. Tiller, The NURBS
+/// Book, 2nd ed., 1997, section 4.2, the convex hull property), which lies within the wedge at
+/// the shared end between its two sides; a straight edge leaving that end well clear of the
+/// wedge is ever farther from it, so the two come within the tolerance only beside the vertex.
+fn leave_apart(out: &Brep, a: EdgeId, b: EdgeId) -> bool {
+    let (ea, eb) = (out.edge(a), out.edge(b));
+    let (Some(Curve::Line(_)), Some(Curve::Nurbs(n))) = (&ea.curve, &eb.curve) else {
+        return false;
+    };
+    let ctrl = n.control_points();
+    let whole =
+        (eb.range.0 - n.domain().0).abs() <= 1e-12 && (eb.range.1 - n.domain().1).abs() <= 1e-12;
+    if n.degree() != 2
+        || ctrl.len() != 3
+        || !whole
+        || n.weights().is_some_and(|w| w.iter().any(|&w| w <= 0.0))
+    {
+        return false;
+    }
+    let shared: Vec<VertexId> = [ea.start, ea.end]
+        .into_iter()
+        .filter(|v| [eb.start, eb.end].contains(v))
+        .collect();
+    let [v] = shared[..] else { return false };
+    let at = out.vertex(v).point;
+    let (tip, sides) = if ctrl[0].dist(at) <= tol::LINEAR {
+        (ctrl[0], [ctrl[1], ctrl[2]])
+    } else if ctrl[2].dist(at) <= tol::LINEAR {
+        (ctrl[2], [ctrl[1], ctrl[0]])
+    } else {
+        return false;
+    };
+    let far = out
+        .vertex(if ea.start == v { ea.end } else { ea.start })
+        .point;
+    let (Some(u), Some(p), Some(q)) = (
+        (far - at).unit(),
+        (sides[0] - tip).unit(),
+        (sides[1] - tip).unit(),
+    ) else {
+        return false;
+    };
+    // How far the unit `u` is from the wedge between the rays along `p` and `q`.
+    let from_ray = |r: Vec3| {
+        if u.dot(r) > 0.0 {
+            (u - r * u.dot(r)).norm()
+        } else {
+            1.0
+        }
+    };
+    let mut gap = from_ray(p).min(from_ray(q));
+    if let Some(n) = p.cross(q).unit() {
+        let flat = u - n * u.dot(n);
+        if p.cross(flat).dot(n) >= 0.0 && flat.cross(q).dot(n) >= 0.0 {
+            gap = gap.min(u.dot(n).abs());
+        }
+    }
+    gap > 0.01
 }
 
 /// Whether edge `e` is a seam of face `f`: run by two of its coedges, one each way.
