@@ -1095,7 +1095,8 @@ fn blend_settled(
             }
         }
     }
-    let sewing = std::time::Instant::now();
+    let verify = verifying();
+    let sewing_start = verify.then(std::time::Instant::now);
     let sew_tools = if spills.iter().any(|s| !s.is_empty()) {
         Err("a concave blend that runs over the edge of its face".to_string())
     } else if outlines.iter().any(|o| o.pole) {
@@ -1203,7 +1204,7 @@ fn blend_settled(
         }
         flat_corner::cut(out, &flats, feature)
     };
-    let sewing = sewing.elapsed();
+    let sewing = sewing_start.map_or(std::time::Duration::ZERO, |t| t.elapsed());
     #[cfg(test)]
     match FORCE.get() {
         Some(Method::Sewn) => return sewn.map_err(Error::Unsupported),
@@ -1224,7 +1225,6 @@ fn blend_settled(
         }
         None => {}
     }
-    let verify = verifying();
     let tooled = |tools| {
         let out = crossed_tools.clone().and_then(|crossed_tools| {
             saddled(by_tools(
@@ -1302,9 +1302,17 @@ thread_local! {
 }
 
 /// Whether blends run both ways and compare (`SPRINGREP_BLEND_VERIFY` set), for a run by hand.
+/// Disabled on `wasm32-unknown-unknown`, where `std::time::Instant::now` panics.
 fn verifying() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPRINGREP_BLEND_VERIFY").is_some())
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        false
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("SPRINGREP_BLEND_VERIFY").is_some())
+    }
 }
 
 /// The sewn result, when it equals the tools' to 1e-9 of its area and volume with the same faces
