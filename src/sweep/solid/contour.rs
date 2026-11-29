@@ -63,9 +63,14 @@ pub(super) struct Closed<'a> {
 }
 
 impl Closed<'_> {
-    /// `(n, d)` of a linear form at `u`, from the rate at the window's two ends in `v`.
+    /// `(n, d)` of a linear form at `u`, from the rate at two places across the window in `v`.
     fn linear(&self, u: f64) -> (f64, f64) {
-        let (v0, v1) = (self.lo.y, self.hi.y.max(self.lo.y + 1.0));
+        // Read inside the window: a cone's face may run to its apex at either end, where the
+        // radius rounds to either sign and the natural normal, which turns over with it, may be
+        // read reversed.
+        let w = self.hi.y - self.lo.y;
+        let w = if w > 0.0 { w } else { 1.0 };
+        let (v0, v1) = (self.lo.y + 0.25 * w, self.lo.y + 0.75 * w);
         let (g0, g1) = (
             self.rate.at(Vec2::new(u, v0)),
             self.rate.at(Vec2::new(u, v1)),

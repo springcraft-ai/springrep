@@ -1412,3 +1412,281 @@ fn a_bar_end_turned_into_a_floor_cuts_it_to_its_shadow() {
     assert!(rel(got_v, volume) < 1e-9, "{got_v} {volume}");
     assert!(rel(got_a, area) < 1e-9, "{got_a} {area}");
 }
+
+// A cone whose apex lies 2 below the origin along w = (cos 30°, 0, sin 30°), 7 high with a half
+// angle α of 25°, turned about the z axis, which passes through it. Its side's outward normal at
+// the point a along the ruling u = cos α·w + sin α·e from the apex, e a unit vector square to w,
+// is cos α·e − sin α·w, and the rate n·(z × p) with p = −2w + a·u is (a − 2 cos α)·(z × w)·e:
+// the side grazes along its two rulings in the plane y = 0, and along the circle a = 2 cos α, of
+// radius sin 2α, where the normal passes through the origin. So the side is cut in four, and the
+// pieces the motion carries outward meet only where the circle crosses the rulings. Returned with
+// the apex and the top and bottom of the base's rim, all in the plane y = 0.
+fn cone_across_z() -> (Brep, [Vec3; 3]) {
+    let (s, c) = 30f64.to_radians().sin_cos();
+    let w = Vec3::new(c, 0.0, s);
+    let alpha = 25f64.to_radians();
+    let frame = Frame::from_axis(w * -2.0, w).unwrap();
+    let body = crate::primitive::cone(&frame, 0.0, 7.0 * alpha.tan(), 7.0, "cone").unwrap();
+    let rim = |sign: f64| w * 5.0 + Vec3::new(-s, 0.0, c) * (sign * 7.0 * alpha.tan());
+    (body, [w * -2.0, rim(1.0), rim(-1.0)])
+}
+
+// The side's grazing circle is found whole, though the side's window in v runs to the apex, where
+// its radius rounds below zero and its natural normal reads turned over.
+#[test]
+fn a_cone_turned_about_a_line_through_it_grazes_along_a_circle() {
+    let (body, _) = cone_across_z();
+    let motion = about_z(1.0);
+    let twist = motion.steady().unwrap();
+    let held = sheet::Steady::of(&motion).unwrap().held();
+    let cut = cut::cut(&body, &move |p| twist.at(p), held).unwrap();
+    let alpha = 25f64.to_radians();
+    let (s, c) = 30f64.to_radians().sin_cos();
+    let centre = Vec3::new(c, 0.0, s) * (2.0 * alpha.cos().powi(2) - 2.0);
+    let swept: f64 = cut
+        .pieces
+        .iter()
+        .filter_map(|pg| match pg.curve.as_deref() {
+            Some(crate::geom::Curve::Circle(k))
+                if (k.radius - (2.0 * alpha).sin()).abs() < 1e-12
+                    && k.frame.origin.dist(centre) < 1e-12 =>
+            {
+                Some(pg.range.1 - pg.range.0)
+            }
+            _ => None,
+        })
+        .sum();
+    assert!((swept - 2.0 * PI).abs() < 1e-9, "{swept}");
+}
+
+// A whole turn sweeps the cone's shadow on a half-plane through the axis, turned (Pappus): the
+// region ρ_min(z) ≤ ρ ≤ ρ_max(z) of the distances from the axis to the cone's level section,
+// which is convex. The section is symmetric about y = 0, where the axis meets its plane, so its
+// nearest point is on that line, on the cone's triangle in y = 0, unless the axis passes through
+// it. Its farthest point is on the triangle or the base's rim: the section is an ellipse longest
+// along x, cut by a line x = const where it meets the base, and the square distance from a point
+// on its long axis to its point at angle t is convex in cos t. Each of those squares is a
+// quadratic in z: the triangle's sides move straight as z does, and the rim's point at height z
+// has cos t linear in z. So the volume π∫(ρ_max² − ρ_min²) dz is exact by Simpson's rule between
+// the heights where one quadratic overtakes another, and the area is 2π∫ρ ds along both curves.
+#[test]
+fn a_cone_turned_a_whole_turn_about_a_line_through_it_is_its_shadow_turned() {
+    let (body, [apex, top, bottom]) = cone_across_z();
+    let swept = solid(&body, &about_z(2.0 * PI), "spin").unwrap();
+    let issues = check::check(&swept);
+    assert!(issues.is_empty(), "{issues:?}");
+
+    // a z² + b z + c, and the heights it holds over.
+    let at = |q: &[f64; 3], z: f64| (q[0] * z + q[1]) * z + q[2];
+    // The triangle's sides, x = m z + x0, and the squares of their x.
+    let sides: Vec<(f64, f64, (f64, f64))> = [(apex, top), (apex, bottom), (bottom, top)]
+        .iter()
+        .map(|&(p, q)| {
+            let m = (q.x - p.x) / (q.z - p.z);
+            (m, p.x - m * p.z, (p.z.min(q.z), p.z.max(q.z)))
+        })
+        .collect();
+    let mut quads: Vec<([f64; 3], (f64, f64))> = sides
+        .iter()
+        .map(|&(m, x0, span)| ([m * m, 2.0 * m * x0, x0 * x0], span))
+        .collect();
+    // The rim's point at angle t is o + r(cos t·e + sin t·y), e = (−sin 30°, 0, cos 30°): cos t is
+    // k(z − o.z), x = o.x − sin 30°·r cos t, and ρ² = x² + r² sin² t.
+    let (s, c) = 30f64.to_radians().sin_cos();
+    let (o, r) = ((top + bottom) * 0.5, top.dist(bottom) * 0.5);
+    let k = 1.0 / (r * c);
+    let (x1, x0) = (-s * r * k, o.x + s * r * k * o.z);
+    let rim = [
+        x1 * x1 - r * r * k * k,
+        2.0 * x1 * x0 + 2.0 * r * r * k * k * o.z,
+        x0 * x0 + r * r * (1.0 - k * k * o.z * o.z),
+    ];
+    quads.push((rim, (bottom.z, top.z)));
+    // Where the section's shape changes, where a side crosses the axis, and where one square
+    // overtakes another.
+    let mut stops = vec![apex.z, bottom.z, top.z];
+    for &(m, x0, (z0, z1)) in &sides {
+        let z = -x0 / m;
+        if z > z0 && z < z1 {
+            stops.push(z);
+        }
+    }
+    for (i, (p, sp)) in quads.iter().enumerate() {
+        for (q, sq) in &quads[i + 1..] {
+            let d = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+            let disc = d[1] * d[1] - 4.0 * d[0] * d[2];
+            let roots = if d[0].abs() < 1e-14 {
+                vec![-d[2] / d[1]]
+            } else if disc >= 0.0 {
+                let e = disc.sqrt();
+                vec![(-d[1] + e) / (2.0 * d[0]), (-d[1] - e) / (2.0 * d[0])]
+            } else {
+                vec![]
+            };
+            let (lo, hi) = (sp.0.max(sq.0), sp.1.min(sq.1));
+            stops.extend(roots.into_iter().filter(|&z| z > lo && z < hi));
+        }
+    }
+    stops.sort_by(f64::total_cmp);
+    let (mut volume, mut area) = (0.0, 0.0);
+    for win in stops.windows(2) {
+        let (z0, z1) = (win[0], win[1]);
+        let mid = 0.5 * (z0 + z1);
+        let holds = |sp: (f64, f64)| sp.0 <= mid && mid <= sp.1;
+        let largest = |qs: &mut dyn Iterator<Item = &[f64; 3]>, sign: f64| {
+            qs.max_by(|p, q| (sign * at(p, mid)).total_cmp(&(sign * at(q, mid))))
+                .copied()
+                .unwrap()
+        };
+        let far = largest(&mut quads.iter().filter(|q| holds(q.1)).map(|q| &q.0), 1.0);
+        let xs: Vec<f64> = sides
+            .iter()
+            .filter(|s| holds(s.2))
+            .map(|&(m, x0, _)| m * mid + x0)
+            .collect();
+        let through = xs.iter().any(|&x| x <= 0.0) && xs.iter().any(|&x| x >= 0.0);
+        let near = (!through).then(|| {
+            largest(
+                &mut quads[..3].iter().filter(|q| holds(q.1)).map(|q| &q.0),
+                -1.0,
+            )
+        });
+        let f = |z: f64| at(&far, z) - near.map_or(0.0, |q| at(&q, z));
+        volume += PI * (z1 - z0) / 6.0 * (f(z0) + 4.0 * f(mid) + f(z1));
+        for q in std::iter::once(far).chain(near) {
+            // ρ ds = √(ρ² + (ρρ′)²) dz, and ρρ′ is half the square's rate.
+            let mut g = |z: f64| {
+                let half = q[0] * z + 0.5 * q[1];
+                (at(&q, z) + half * half).max(0.0).sqrt()
+            };
+            area += 2.0 * PI * crate::numeric::integrate(&mut g, z0, z1, 1e-14);
+        }
+    }
+    let (got_v, got_a) = (measure::volume(&swept), measure::area(&swept));
+    assert!(rel(got_v, volume) < 1e-9, "{got_v} {volume}");
+    assert!(rel(got_a, area) < 1e-9, "{got_a} {area}");
+}
+
+// Turned through θ = 150°, the cone sweeps the point at (ρ, φ, z) about the axis where it holds one
+// at (ρ, φ − τ, z) for some τ in [0, θ]. So the swept volume is ∫∫ρ·|Ψ ⊕ [0, θ]| dρ dz, Ψ(ρ, z)
+// the angles at which the circle of radius ρ about the axis at height z lies in the cone, and the
+// measure of Ψ swept on through θ is Ψ's own plus each gap between its arcs, up to θ. On the circle
+// the cone's conditions are on X = cos ψ alone, the cone being symmetric about y = 0: a quadratic
+// q(X) ≤ 0 for its side, and X between two bounds for its nappe and its base. So Ψ is at most two
+// pairs of arcs, ψ = ±acos X over the solutions, exact for each ρ and z. It changes its arcs only
+// where a root of q or a bound reaches ±1 or another, or q's roots meet, each at a ρ from a
+// quadratic; between those, the integrand is continuous.
+#[test]
+fn a_cone_turned_partway_about_a_line_through_it_sweeps_each_circle_on() {
+    let (body, [apex, top, bottom]) = cone_across_z();
+    let theta = 150f64.to_radians();
+    let swept = solid(&body, &about_z(theta), "spin").unwrap();
+    let issues = check::check(&swept);
+    assert!(issues.is_empty(), "{issues:?}");
+
+    let (s, c) = 30f64.to_radians().sin_cos();
+    let cos2 = 25f64.to_radians().cos().powi(2);
+    let a = apex;
+    // The base is (p − o)·w ≤ 0 with o its centre, so ρX ≤ (o·w − s z)/c.
+    let ow = (top + bottom).dot(Vec3::new(c, 0.0, s)) * 0.5;
+    // With k = (p − a)·w at X = 0, q(X) = cos²α·|p − a|² − (cρX + k)² is
+    // −c²ρ²X² + ρ·l·X + cos²α·ρ² + g, and the bounds on ρX are −k/c and (o·w − s z)/c.
+    let coefficients = |z: f64| {
+        let k = s * (z - a.z) - c * a.x;
+        let l = -2.0 * a.x * cos2 - 2.0 * c * k;
+        let g = cos2 * (a.x * a.x + (z - a.z).powi(2)) - k * k;
+        (k, l, g, [-k / c, (ow - s * z) / c])
+    };
+    // The solutions in X of the circle of radius ρ at height z.
+    let solutions = |rho: f64, z: f64| -> Vec<(f64, f64)> {
+        let (_, l, g, bounds) = coefficients(z);
+        let (lo, hi) = ((bounds[0] / rho).max(-1.0), (bounds[1] / rho).min(1.0));
+        if rho <= 0.0 || lo >= hi {
+            return Vec::new();
+        }
+        let (q2, q1, q0) = (-c * c * rho * rho, rho * l, cos2 * rho * rho + g);
+        let disc = q1 * q1 - 4.0 * q2 * q0;
+        if disc <= 0.0 {
+            return vec![(lo, hi)];
+        }
+        let (r0, r1) = (
+            (-q1 + disc.sqrt()) / (2.0 * q2),
+            (-q1 - disc.sqrt()) / (2.0 * q2),
+        );
+        [(lo, hi.min(r0.min(r1))), (lo.max(r0.max(r1)), hi)]
+            .into_iter()
+            .filter(|x| x.0 < x.1)
+            .collect()
+    };
+    // |Ψ ⊕ [0, θ]|.
+    let measure_on = |rho: f64, z: f64| -> f64 {
+        let mut arcs: Vec<(f64, f64)> = solutions(rho, z)
+            .into_iter()
+            .flat_map(|(u, v)| {
+                let (p, q) = (v.min(1.0).acos(), u.max(-1.0).acos());
+                [(p, q), (-q, -p)]
+            })
+            .collect();
+        if arcs.is_empty() {
+            return 0.0;
+        }
+        arcs.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for (p, q) in arcs {
+            match merged.last_mut() {
+                Some(last) if p <= last.1 => last.1 = last.1.max(q),
+                _ => merged.push((p, q)),
+            }
+        }
+        let own: f64 = merged.iter().map(|x| x.1 - x.0).sum();
+        if own >= 2.0 * PI {
+            return 2.0 * PI;
+        }
+        let n = merged.len();
+        let gaps = (0..n).map(|i| (merged[(i + 1) % n].0 - merged[i].1).rem_euclid(2.0 * PI));
+        own + gaps.map(|gap| gap.min(theta)).sum::<f64>()
+    };
+    // The radii at height z where Ψ changes its arcs.
+    let changes = |z: f64| -> Vec<f64> {
+        let (k, l, g, bounds) = coefficients(z);
+        let mut out = Vec::new();
+        // A root of q at X = ±1: (cos²α − c²)ρ² ± lρ + g = 0.
+        for sign in [1.0, -1.0] {
+            let (p2, p1) = (cos2 - c * c, sign * l);
+            let disc = p1 * p1 - 4.0 * p2 * g;
+            if disc >= 0.0 {
+                out.push((-p1 + disc.sqrt()) / (2.0 * p2));
+                out.push((-p1 - disc.sqrt()) / (2.0 * p2));
+            }
+        }
+        // q's roots meeting.
+        out.push((-(l * l + 4.0 * c * c * g) / (4.0 * c * c * cos2)).sqrt());
+        // A bound at ±1, and a root of q at a bound, ρX = b.
+        for b in bounds {
+            out.push(b.abs());
+            out.push(
+                ((c * b + k).powi(2) / cos2 + 2.0 * a.x * b - a.x * a.x - (z - a.z).powi(2)).sqrt(),
+            );
+        }
+        out
+    };
+    let reach = 7.0;
+    let mut layer = |z: f64| {
+        let mut radii: Vec<f64> = changes(z)
+            .into_iter()
+            .filter(|r| r.is_finite() && *r > 0.0 && *r < reach)
+            .collect();
+        radii.extend([0.0, reach]);
+        radii.sort_by(f64::total_cmp);
+        radii
+            .windows(2)
+            .map(|w| {
+                let mut f = |rho: f64| rho * measure_on(rho, z);
+                crate::numeric::integrate(&mut f, w[0], w[1], 1e-12)
+            })
+            .sum::<f64>()
+    };
+    let volume = crate::numeric::integrate(&mut layer, a.z, top.z, 1e-9);
+    let got = measure::volume(&swept);
+    assert!(rel(got, volume) < 1e-8, "{got} {volume}");
+}

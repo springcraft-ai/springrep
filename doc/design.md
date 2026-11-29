@@ -1815,7 +1815,12 @@ cylinder, cone or extrusion, whose normal is the same all along `v`, so the curv
 `v = −n(u)/d(u)`; and `a(u) cos v + b(u) sin v` on a sphere or torus, so it is the two angles
 `atan2(b, a) ± π/2` (on a sphere one of them, a great circle). Where both coefficients vanish at
 one `u`, the whole line `u = const` is a curve (a ball's meridian under a turn about its polar
-axis, a generator of a cylinder under a slide). Each solution's points are exact. A branch is
+axis, a generator of a cylinder under a slide). On a linear form, `n` and `d` are read from `g` a
+quarter and three quarters of the way across the face's window in `v`, not at its ends: at the end
+of a cone's face that runs to its apex the radius rounds below zero, and the natural normal, which
+turns over with it, gives `g` the wrong sign there; read so, a cone turned about a line through it
+lost its grazing circle and was cut along its two grazing rulings alone. Each solution's points are
+exact. A branch is
 clipped to the face by the face's winding number along it, each run inside the face ends at the
 root the branch passes through there, and runs that cross inside the face (a whole line across
 another branch) end at a vertex there. The winding number is read at even steps along the branch
