@@ -1243,41 +1243,7 @@ impl Domain {
             segs.iter().map(|&(a, b)| (scaled(a), scaled(b))).collect();
         let grid = SegmentGrid::new(&lengths);
         let clearance = |p: Vec2| grid.nearest(scaled(p));
-        let mut cands: Vec<Vec2> = Vec::new();
-        let n = 17;
-        for axis in 0..2 {
-            let (lo, hi) = if axis == 0 {
-                (self.lo.y, self.hi.y)
-            } else {
-                (self.lo.x, self.hi.x)
-            };
-            for k in 0..n {
-                let f = (k as f64 + 0.5 + 0.1234 * (k % 3) as f64) / (n as f64 + 0.5);
-                let level = lo + (hi - lo) * f;
-                let mut xs: Vec<f64> = Vec::new();
-                for &(a, b) in &segs {
-                    let (ay, by, ax, bx) = if axis == 0 {
-                        (a.y, b.y, a.x, b.x)
-                    } else {
-                        (a.x, b.x, a.y, b.y)
-                    };
-                    if (ay <= level) != (by <= level) {
-                        xs.push(ax + (bx - ax) * (level - ay) / (by - ay));
-                    }
-                }
-                xs.sort_by(f64::total_cmp);
-                for w in xs.chunks(2) {
-                    if w.len() == 2 {
-                        let m = 0.5 * (w[0] + w[1]);
-                        cands.push(if axis == 0 {
-                            Vec2::new(m, level)
-                        } else {
-                            Vec2::new(level, m)
-                        });
-                    }
-                }
-            }
-        }
+        let cands = scan_candidates(&segs, self.lo, self.hi);
         let mut scored: Vec<(f64, Vec2)> = cands.into_iter().map(|c| (clearance(c), c)).collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         scored.into_iter().take(8).map(|(_, c)| c).collect()
@@ -1398,6 +1364,69 @@ impl Domain {
         // A step not at most the floor, NaN included, is taken for inside, as the search takes it.
         (s.is_nan() || s > 1e-6 * tol::LINEAR).then_some(s)
     }
+}
+
+/// The middles of the spans inside the polygon `segs` along 17 scan lines across each axis of the
+/// box from `lo` to `hi`: [`Domain::candidates`] before they are ranked.
+fn scan_candidates(segs: &[(Vec2, Vec2)], lo: Vec2, hi: Vec2) -> Vec<Vec2> {
+    let mut cands: Vec<Vec2> = Vec::new();
+    const N: usize = 17;
+    let mut crossings: Vec<Vec<f64>> = vec![Vec::new(); N];
+    for axis in 0..2 {
+        let (lo, hi) = if axis == 0 {
+            (lo.y, hi.y)
+        } else {
+            (lo.x, hi.x)
+        };
+        let levels: [f64; N] = std::array::from_fn(|k| {
+            let f = (k as f64 + 0.5 + 0.1234 * (k % 3) as f64) / (N as f64 + 0.5);
+            lo + (hi - lo) * f
+        });
+        // A segment from `ay` to `by` crosses the levels from the least of them up to before
+        // the greatest; the levels rise with `k`, so those are a run of them, and only the run
+        // is asked. Where the levels do not rise or an end is not a number, every level is.
+        let rising = levels.windows(2).all(|w| w[0] <= w[1]);
+        for list in &mut crossings {
+            list.clear();
+        }
+        for &(a, b) in segs {
+            let (ay, by, ax, bx) = if axis == 0 {
+                (a.y, b.y, a.x, b.x)
+            } else {
+                (a.x, b.x, a.y, b.y)
+            };
+            let bounded = rising && !ay.is_nan() && !by.is_nan();
+            let from = if bounded {
+                levels.partition_point(|&l| l < ay.min(by))
+            } else {
+                0
+            };
+            for (k, &level) in levels.iter().enumerate().skip(from) {
+                // At a level up to both ends, and at every level above it, it crosses none.
+                if bounded && level >= ay.max(by) {
+                    break;
+                }
+                if (ay <= level) != (by <= level) {
+                    crossings[k].push(ax + (bx - ax) * (level - ay) / (by - ay));
+                }
+            }
+        }
+        for (k, xs) in crossings.iter_mut().enumerate() {
+            let level = levels[k];
+            xs.sort_by(f64::total_cmp);
+            for w in xs.chunks(2) {
+                if w.len() == 2 {
+                    let m = 0.5 * (w[0] + w[1]);
+                    cands.push(if axis == 0 {
+                        Vec2::new(m, level)
+                    } else {
+                        Vec2::new(level, m)
+                    });
+                }
+            }
+        }
+    }
+    cands
 }
 
 /// The signed area of a closed polygon, positive counter-clockwise.
@@ -1625,6 +1654,113 @@ mod tests {
             }
             let nan = Vec2::new(f64::NAN, at.y);
             assert_eq!(grid.least_square(nan).to_bits(), all(&segs, nan).to_bits());
+        }
+    }
+
+    /// Asking each segment only for the scan lines its ends span finds the candidates every scan
+    /// line asked of every segment finds, in the same order and to the bit: for outlines placed
+    /// and stretched at random, with segments along a scan line, of no length, and with ends that
+    /// are not numbers or are infinite, in boxes that are empty or not numbers.
+    #[test]
+    fn scanning_the_lines_a_segment_spans_finds_what_scanning_all_finds() {
+        // The scan as every line asking every segment, as it was written first.
+        fn every_line(segs: &[(Vec2, Vec2)], lo: Vec2, hi: Vec2) -> Vec<Vec2> {
+            let mut cands: Vec<Vec2> = Vec::new();
+            let n = 17;
+            for axis in 0..2 {
+                let (lo, hi) = if axis == 0 {
+                    (lo.y, hi.y)
+                } else {
+                    (lo.x, hi.x)
+                };
+                for k in 0..n {
+                    let f = (k as f64 + 0.5 + 0.1234 * (k % 3) as f64) / (n as f64 + 0.5);
+                    let level = lo + (hi - lo) * f;
+                    let mut xs: Vec<f64> = Vec::new();
+                    for &(a, b) in segs {
+                        let (ay, by, ax, bx) = if axis == 0 {
+                            (a.y, b.y, a.x, b.x)
+                        } else {
+                            (a.x, b.x, a.y, b.y)
+                        };
+                        if (ay <= level) != (by <= level) {
+                            xs.push(ax + (bx - ax) * (level - ay) / (by - ay));
+                        }
+                    }
+                    xs.sort_by(f64::total_cmp);
+                    for w in xs.chunks(2) {
+                        if w.len() == 2 {
+                            let m = 0.5 * (w[0] + w[1]);
+                            cands.push(if axis == 0 {
+                                Vec2::new(m, level)
+                            } else {
+                                Vec2::new(level, m)
+                            });
+                        }
+                    }
+                }
+            }
+            cands
+        }
+        let bits = |v: &[Vec2]| -> Vec<(u64, u64)> {
+            v.iter().map(|p| (p.x.to_bits(), p.y.to_bits())).collect()
+        };
+        // A fixed-seed linear congruential generator (Knuth's MMIX constants).
+        let seed = std::cell::Cell::new(0x5ca7_7e12_u64);
+        let next = || {
+            seed.set(
+                seed.get()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407),
+            );
+            (seed.get() >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for case in 0..400 {
+            let n = 3 + (next() * 150.0) as usize;
+            let at = Vec2::new(100.0 * next() - 50.0, 100.0 * next() - 50.0);
+            let size = [1e-4, 1.0, 30.0][case % 3];
+            let mut pts: Vec<Vec2> = (0..n)
+                .map(|k| {
+                    let t = std::f64::consts::TAU * k as f64 / n as f64;
+                    let r = size * (0.5 + next());
+                    at + Vec2::new(r * t.cos(), r * t.sin())
+                })
+                .collect();
+            if case % 4 == 1 {
+                // Points snapped to a coarse lattice: segments along scan lines and of no length.
+                for p in &mut pts {
+                    *p = Vec2::new((p.x * 4.0 / size).round(), (p.y * 4.0 / size).round())
+                        * (size / 4.0);
+                }
+            }
+            let special = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+            if case % 9 == 2 {
+                let k = (next() * n as f64) as usize;
+                pts[k].y = special[case % 3];
+            }
+            let segs: Vec<(Vec2, Vec2)> = (0..n).map(|i| (pts[i], pts[(i + 1) % n])).collect();
+            let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
+            let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for p in &pts {
+                lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+                hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+            }
+            let boxes = [
+                (lo, hi),
+                (hi, lo),
+                (Vec2::new(f64::NAN, lo.y), hi),
+                (lo, Vec2::new(hi.x, f64::INFINITY)),
+            ];
+            for (b, &(lo, hi)) in boxes.iter().enumerate() {
+                if b > 0 && case % 5 != 0 {
+                    continue;
+                }
+                assert_eq!(
+                    bits(&scan_candidates(&segs, lo, hi)),
+                    bits(&every_line(&segs, lo, hi)),
+                    "case {case}, box {b}"
+                );
+            }
         }
     }
 
