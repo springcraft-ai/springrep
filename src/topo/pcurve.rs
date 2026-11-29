@@ -241,7 +241,35 @@ pub(crate) fn project_on(s: &Surface, curve: &Curve, t: f64, toward: f64, hint: 
     {
         return s.project(curve.d2(t).0);
     }
+    // Nor has a cylinder whose radius is not far below the tolerance: `pole_param` returns `None`
+    // at its first test there too, at any `u` that is a number, and the answer is `project_near`'s,
+    // found from the same point.
+    if let Surface::Cylinder(c) = s
+        && cylinder_derivatives_clear(&c.frame, c.radius)
+    {
+        let uv = s.project_near(curve.d2(t).0, hint);
+        if uv.x.is_finite() {
+            return uv;
+        }
+    }
     project_on_poles(s, curve, t, toward, hint)
+}
+
+/// Whether a cylinder's derivatives `su = radius·(y cos u − x sin u)` and `sv = z`, as the surface
+/// works them out, are longer than the tolerance at every `u`, so that no line of it is a pole.
+/// `sv` is `z` itself, whose length is measured as `pole_param` measures it. With `c` and `s` the
+/// cosine and sine found for `u`, `|y c − x s|² = c²|y|² + s²|x|² − 2cs·x·y`, which is at least
+/// `(c² + s²)(m − |x·y|)`, `m` the lesser of `|x|²` and `|y|²`, as `2|cs| ≤ c² + s²`; and `c² + s²`
+/// is within a few units in the last place of 1 for any sine and cosine of a working maths
+/// library, so certainly above ½. Rounding moves each part of `su` by a few `ε(|x| + |y|)·radius`
+/// and its length by a few `ε` more (Higham, *Accuracy and Stability of Numerical Algorithms*,
+/// 2nd ed., 2002, §3.1), which `1e-14·(|x| + |y|)` and the factor 2 on the tolerance cover. A
+/// frame that is not numbers fails the test.
+fn cylinder_derivatives_clear(f: &crate::math::Frame, radius: f64) -> bool {
+    let (xx, yy) = (f.x.dot(f.x), f.y.dot(f.y));
+    let spread = 0.5 * (xx.min(yy) - f.x.dot(f.y).abs());
+    let least = radius.abs() * (spread.max(0.0).sqrt() - 1e-14 * (xx.sqrt() + yy.sqrt()));
+    least > 2.0 * tol::LINEAR && f.z.norm() > tol::LINEAR
 }
 
 /// [`project_on`] on any surface, with the pole tests asked.
@@ -651,6 +679,96 @@ mod tests {
             }
         }
         assert_eq!(same, 1600);
+    }
+
+    // On a cylinder `project_on` skips the pole tests where the radius rules poles out: it must
+    // give the general path's parameters to the bit, for lines, circles and a spline round the
+    // axis, on cylinders placed at random with radii from far below the tolerance to large, some
+    // with a frame stretched or sheared, with hints whole turns away. Where the test says no line
+    // is a pole, the surface's own `u` derivative is longer than the tolerance at every angle.
+    #[test]
+    fn a_curve_on_a_cylinder_projects_as_the_general_path_does() {
+        use crate::geom::{Circle, Cylinder, Line};
+        // A fixed-seed linear congruential generator (Knuth's MMIX constants).
+        let seed = std::cell::Cell::new(0xc71d_e45e_u64);
+        let next = || {
+            seed.set(
+                seed.get()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407),
+            );
+            (seed.get() >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let vec = |scale: f64| {
+            Vec3::new(
+                scale * (2.0 * next() - 1.0),
+                scale * (2.0 * next() - 1.0),
+                scale * (2.0 * next() - 1.0),
+            )
+        };
+        let (mut fast, mut general) = (0, 0);
+        for case in 0..400 {
+            let frame = Frame::new(vec(50.0), vec(1.0), vec(1.0)).unwrap();
+            let frame = match case % 6 {
+                4 => Frame {
+                    x: frame.x * 3.0,
+                    y: (frame.y + frame.x * 0.9) * 0.5,
+                    ..frame
+                },
+                5 => Frame {
+                    y: frame.x * 0.999_999_999,
+                    ..frame
+                },
+                _ => frame,
+            };
+            let radius = [1e-8, 1.5e-7, 1e-3, 1.0, 7.0, 300.0][case % 6 / 2 + (case / 6) % 4];
+            let s = Surface::Cylinder(Cylinder { frame, radius });
+            if cylinder_derivatives_clear(&frame, radius) {
+                for k in 0..64 {
+                    let u = -40.0 + 80.0 * k as f64 / 63.0;
+                    assert!(s.d1(u, 0.0).1.norm() > tol::LINEAR, "case {case} at {u}");
+                }
+                fast += 1;
+            } else {
+                general += 1;
+            }
+            let on = |u: f64, v: f64| s.eval(u, v);
+            let pts: Vec<Vec3> = (0..6)
+                .map(|k| on(1.1 * k as f64, 0.3 * k as f64) + vec(1e-4 * radius))
+                .collect();
+            let curves = [
+                Curve::Line(Line {
+                    origin: on(0.4, -1.0),
+                    dir: frame.z * 2.0 + vec(0.01),
+                }),
+                Curve::Circle(Circle {
+                    frame: Frame::new(frame.origin, frame.z, frame.x).unwrap(),
+                    radius: radius * (1.0 + 0.01 * next()),
+                }),
+                Curve::BSpline(BSpline::interpolate(&pts).unwrap()),
+                Curve::Line(Line {
+                    origin: vec(10.0),
+                    dir: vec(3.0),
+                }),
+            ];
+            for c in &curves {
+                let t = 4.0 * next() - 1.0;
+                let toward = if next() < 0.5 { t - 0.1 } else { t + 0.1 };
+                let turns = (10.0 * next()).floor() - 5.0;
+                let hint = Vec2::new(
+                    std::f64::consts::TAU * (turns + next()),
+                    20.0 * next() - 10.0,
+                );
+                let a = project_on(&s, c, t, toward, hint);
+                let b = project_on_poles(&s, c, t, toward, hint);
+                assert_eq!(
+                    (a.x.to_bits(), a.y.to_bits()),
+                    (b.x.to_bits(), b.y.to_bits()),
+                    "case {case}: {c:?} at {t}"
+                );
+            }
+        }
+        assert!(fast > 100 && general > 50, "{fast} fast, {general} general");
     }
 
     // The sheet S(s, t) = (s, t·(s² + δ), s²) on [-1, 1]² moves δ along t at s = 0: there its map
