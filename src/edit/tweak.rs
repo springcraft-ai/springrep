@@ -341,16 +341,15 @@ fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
     for (surface, natural, faces) in shared {
         let moved = match offset_surface(surface, natural) {
             Err(Error::Unsupported(_)) => {
-                let boxes: Vec<_> = faces.iter().map(|&f| face_box(b, f)).collect();
-                let span = |pick: fn(&((f64, f64), (f64, f64))) -> (f64, f64)| {
-                    boxes
-                        .iter()
-                        .map(pick)
-                        .fold((f64::INFINITY, f64::NEG_INFINITY), |a, r| {
-                            (a.0.min(r.0), a.1.max(r.1))
-                        })
-                };
-                offset_fitted(surface, natural, (span(|b| b.0), span(|b| b.1)))?
+                // The union of the faces' parameter boxes.
+                let wide = (f64::INFINITY, f64::NEG_INFINITY);
+                let (mut u, mut v) = (wide, wide);
+                for &f in &faces {
+                    let (fu, fv) = face_box(b, f);
+                    u = (u.0.min(fu.0), u.1.max(fu.1));
+                    v = (v.0.min(fv.0), v.1.max(fv.1));
+                }
+                offset_fitted(surface, natural, (u, v))?
             }
             r => r?,
         };

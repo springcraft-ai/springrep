@@ -356,7 +356,7 @@ fn moved_and_rounded_by(
     // two, still meet so, though their moved surfaces, each fitted on its own, may meet at a kink
     // past the angular tolerance, which the moved solid's own convexity would take for an edge to
     // round. Where the topology changed, the moved solid's convex edges are all there is to go by.
-    let edges: Vec<EdgeId> = if kept {
+    let edges: Vec<EdgeId> = if same_topology {
         convex.clone()
     } else {
         convex_edges(&moved)?
