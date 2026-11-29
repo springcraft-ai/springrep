@@ -2341,7 +2341,14 @@ reaches it, is a point of both: the distance is zero, and no mesh is made.
 [`rays`](../src/rays.rs) meshes an arena once, at the same scale, and casts rays at it. The mesh
 says where to look and no more: a ray's candidate faces are those with a mesh triangle within twice
 the deflection of it, so no crossing is missed, and each is searched over the stretches of the ray
-that pass its triangles. What is found there is every meeting of the line with the face's exact
+that pass its triangles. An arena whose faces all lie on planes, cylinders, cones, spheres and tori,
+with no rational edge, is not meshed: each face's box stands for its triangles, and the face is
+searched over the whole stretch of the ray through the box, which the closed forms below solve
+exactly at no more cost. The box holds the face's edges, at their ends and coordinate extremes or,
+for a spline, its control points, and a sphere's or torus's whole extent: a plane face lies in the
+convex hull of its edges, and a cylinder or cone face is ruled by lines along which each coordinate
+peaks at the face's boundary. Each face's exact domain is worked out when a ray or a point first
+asks about the face. What is found there is every meeting of the line with the face's exact
 surface, by the intersection the booleans use (`csi::curve_surface`), which never steps along the
 line looking for a change of sign: two crossings closer than any step would be stepped over, as at a
 gear's root. A plane, cylinder, cone, sphere and torus have closed forms, a torus whose tube reaches
@@ -2365,11 +2372,38 @@ surface, are still sampled. A crossing counts inside its face and range, by the 
 grazing ray stays within the tolerance of the surface along a stretch; the touch is where the
 surface's normal turns square to the ray, found by bisection.
 
-Whether a solid holds a point (`Rays::holds`) is the parity of a ray's crossings. A ray that passes
-through an edge, grazes a face or starts on one does not say, and the next of a fixed set of
-directions is tried; a point no ray decides is on the boundary. There is one such query: the
-booleans' own classifier (`boolean::classify`) follows the same rules on the same intersection,
-without the mesh, for the few points a boolean asks about.
+Whether a solid holds a point (`Rays::holds`) is the parity of a ray's crossings. A point that a
+face holds within the tolerance, on its surface inside its loops or on its boundary by the face's
+exact domain, is on the boundary, and is asked before any ray is cast: every ray from it starts on
+the face. Only a face with a cell (a triangle, or its box) within the deflection and the tolerance
+of the point can hold it, and the first ray's own search, along the segment from the point, already
+finds every such cell. A ray that passes through an edge, grazes a face or starts on one does not
+say, and the next of a fixed set of directions is tried; a point no ray decides is on the boundary.
+There is one such query: the booleans' own classifier (`boolean::classify`) follows the same rules
+on the same intersection, without the mesh, for the few points a boolean asks about.
+
+A convex solid is settled by its faces' surfaces instead, once the arena is proved convex
+([`rays/convex.rs`](../src/rays/convex.rs)). Each face lies on a plane, or on a sphere, cylinder or
+cone with the solid inside it, and bounds a convex region: the half-space, the ball, the tube, or the
+solid cone of the nappe it lies on. A solid that is the closure of its interior and whose boundary
+lies in the intersection `K` of the regions is `K`: it lies in the convex hull of its boundary, so in
+`K`; its faces lie on the boundary of `K`, so its interior is open and closed in the connected
+interior of `K`, and the two are equal. The boundary is proved to lie in every region but a face's
+own. A distance outside a convex region is convex, so a straight edge peaks at its ends; any other
+edge is bounded piece by piece, by the function's slope (Piyavskii 1972) and by the chord between a
+piece's ends plus the function's bend, from the curve's speed and acceleration (a B-spline's from its
+derivatives' control points, Piegl and Tiller 1997, §3.3), halving pieces within a budget. A plane
+face lies in its edges' hull; a cylinder or cone face is ruled by lines, so peaks on its edges; a
+sphere face peaks on its edges or at the one maximum of the function on its sphere, which counts
+where the face holds it. A cone face's edges also stay on its apex's side. Only one solid of one
+shell without local tolerances or vertex loops is tried, and a proof the budget does not finish
+leaves the solid to rays. The edges lie within the tolerance of their faces' surfaces, so the
+boundary lies in `K` grown by it, and the regions settle only a point more than three times the
+tolerance outside every region, or inside, which then lies more than twice the tolerance from every
+face and edge: no face holds it, and every ray that decides it agrees. The inside set is convex and
+misses the boundary, so it lies wholly in the solid or wholly out; rays decide which once, from the
+first such point asked, and the answer is kept with the arena. A point nearer the boundary goes the
+way of any other.
 
 The normal and curvature at a point of the boundary ask whether a point of a face's surface lies on
 the face through `measure::Outline`. The face's loops, drawn as polygons in its parameters, decide,
@@ -2529,6 +2563,8 @@ The papers this document and the source cite by author and year.
 - **Peternell et al. 2005.** M. Peternell, H. Pottmann, T. Steiner and H. Zhao, "Swept volumes",
   _Computer-Aided Design and Applications_ 2(5), 2005, pp. 599–608.
 - **Piegl and Tiller 1997.** L. Piegl and W. Tiller, _The NURBS Book_, 2nd ed., Springer, 1997.
+- **Piyavskii 1972.** S. A. Piyavskii, "An algorithm for finding the absolute extremum of a
+  function", _USSR Computational Mathematics and Mathematical Physics_ 12(4), 1972, pp. 57–67.
 - **Piessens et al. 1983.** R. Piessens, E. de Doncker-Kapenga, C. W. Überhuber and D. K. Kahaner,
   _QUADPACK: A Subroutine Package for Automatic Integration_, Springer, 1983.
 - **Pottmann and Wallner 2001.** H. Pottmann and J. Wallner, _Computational Line Geometry_,

@@ -4,12 +4,19 @@
 //! twice the mesh deflection of it: a face's exact surface lies within the deflection of its mesh,
 //! so no crossing is missed. On each, over the stretches of the ray that pass those triangles, the
 //! line is intersected with the face's surface exactly, in closed form on a plane, cylinder, cone,
-//! sphere and torus. A crossing counts where it lies inside the face and its `t` in the ray's
-//! range. One crossing on an edge between two faces counts once, as does a ray that touches a
-//! surface without crossing it.
+//! sphere and torus. An arena whose faces all lie on those five is not meshed: a face's box stands
+//! for its triangles, and the face is searched over the whole stretch of the ray through it. A
+//! crossing counts where it lies inside the face and its `t` in the ray's range. One crossing on an
+//! edge between two faces counts once, as does a ray that touches a surface without crossing it.
+//!
+//! Whether a solid holds a point is the parity of a ray's crossings, except where the point lies
+//! on a face within the tolerance, which is on the boundary, and in a solid proved convex (see
+//! [`convex`]), where its faces' surfaces decide.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::{
     boolean::{
@@ -19,15 +26,19 @@ use crate::{
         face_domain,
     },
     error::{Error, Result},
-    geom::{Curve, Line},
+    geom::{Curve, Line, Surface},
     math::{Aabb, Point3, Vec3},
     mesh::{
         self,
-        bvh::{Bvh, segment_triangle},
+        bvh::{Bvh, box_gap, on_triangle, segment_triangle},
     },
     tol,
     topo::{Brep, FaceId},
 };
+
+mod convex;
+
+use convex::Region;
 
 /// Where a ray crosses a face: `t` along its unit direction, the point, the face and the face's
 /// outward normal there. `on_edge` where the point lies on the face's boundary: the ray passes
@@ -60,21 +71,112 @@ pub enum Side {
 pub struct Rays<'a> {
     b: &'a Brep,
     seeds: Arc<Seeds>,
-    domains: Vec<Domain>,
+    /// Each face's trimmed domain, worked out when a ray or a point first asks about the face,
+    /// and shared with the arena's other rays on this thread.
+    domains: Domains,
+    /// For a convex solid, the region each face's surface bounds: the solid is where every one
+    /// holds the point. `None` for any other arena.
+    convex: Option<Arc<Convex>>,
 }
 
-/// Where a ray's search starts: the arena's seed mesh, triangle by triangle.
+/// A convex solid's faces' regions (see [`convex`]), and what they settle.
+///
+/// Let `outside(p)` be the greatest signed distance of `p` outside a region. The proof puts every
+/// face and edge within [`tol::LINEAR`] of every region, so the solid, which lies in the convex
+/// hull of its boundary, lies where `outside` is at most that. A point where `outside` exceeds
+/// [`CLEAR`] is then more than twice the tolerance from every face and edge, so no face holds it
+/// within the tolerance, and every ray from it that decides, decides it is outside: rays alone
+/// give that answer or none.
+///
+/// Each face lies on its own region's surface, and each edge within the tolerance of its faces'
+/// surfaces, so the boundary lies where `outside` is at least minus the tolerance. The set where
+/// `outside` is below minus [`CLEAR`] is convex, so connected, and a point of it is more than
+/// twice the tolerance from every face and edge: it meets no point of the boundary, and lies
+/// wholly in the solid or wholly out of it. The first point of it that rays decide says which
+/// for all of it, and any ray from a point of it that decides agrees. Between the two, rays and
+/// the faces decide as for any solid.
+#[derive(Debug)]
+pub(crate) struct Convex {
+    regions: Vec<Region>,
+    /// Whether the solid holds the points deeper than [`CLEAR`] inside every region, once rays
+    /// have said.
+    deep: OnceLock<bool>,
+}
+
+/// How far outside every region, or inside, a convex solid's regions settle a point: three times
+/// the tolerance, which leaves a point that far more than the tolerance from the boundary even
+/// where an edge strays the tolerance from its faces' surfaces.
+const CLEAR: f64 = 3.0 * tol::LINEAR;
+
+impl Convex {
+    fn outside(&self, p: Point3) -> f64 {
+        self.regions
+            .iter()
+            .map(|r| r.outside(p))
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+}
+
+/// Where a ray's search starts: for each face, the cells it lies in or near, which a box tree
+/// holds. A cell is a triangle of the arena's seed mesh, which the face lies within the mesh's
+/// deflection of; or, where every face's surface meets a line in closed form, so that a face is
+/// searched along the whole stretch of a ray through its box at no more cost, the face's box.
 #[derive(Debug)]
 pub(crate) struct Seeds {
-    tris: Vec<(FaceId, [Point3; 3])>,
+    /// Each cell and its face, at the index the tree names it by.
+    cells: Vec<(FaceId, Cell)>,
     tree: Bvh,
+    /// How far a face may lie from its cells: the mesh's deflection, or none for boxes.
     deflection: f64,
-    /// The mesh's box: the arena lies within the deflection of it.
+    /// How far from its cells a ray may meet a face: twice the mesh's deflection, or twice the
+    /// widest tolerance for boxes.
+    pad: f64,
+    /// The widest tolerance of any edge or vertex: the linear one but on imported geometry.
+    widest: f64,
+    /// The cells' box: the arena lies within the deflection of it.
     reach: Aabb,
+    /// The regions of a convex solid's faces, proved once for the arena.
+    convex: OnceLock<Option<Arc<Convex>>>,
+}
+
+/// A place a face lies in or near.
+#[derive(Clone, Copy, Debug)]
+enum Cell {
+    /// A triangle of the face's mesh.
+    Tri([Point3; 3]),
+    /// The face's box.
+    Box(Aabb),
 }
 
 impl Seeds {
     fn new(b: &Brep) -> Result<Arc<Seeds>> {
+        let (vertices, edges) = b.tolerant();
+        let widest = vertices
+            .iter()
+            .map(|v| v.1)
+            .chain(edges.iter().map(|e| e.1))
+            .fold(tol::LINEAR, f64::max);
+        if let Some(boxes) = closed_form_boxes(b) {
+            let mut reach = Aabb::EMPTY;
+            boxes.iter().for_each(|(_, bb)| reach.union(bb));
+            return Ok(Arc::new(Seeds {
+                tree: Bvh::of_boxes(boxes.iter().map(|(_, bb)| *bb).collect()),
+                cells: boxes
+                    .into_iter()
+                    .map(|(f, bb)| (f, Cell::Box(bb)))
+                    .collect(),
+                deflection: 0.0,
+                pad: 2.0 * widest,
+                widest,
+                reach,
+                convex: OnceLock::new(),
+            }));
+        }
+        Seeds::meshed(b, widest)
+    }
+
+    /// The seeds from the arena's seed mesh, its triangles the cells.
+    fn meshed(b: &Brep, widest: f64) -> Result<Arc<Seeds>> {
         let seed = mesh::seed_mesh(b)?;
         let m = &seed.mesh;
         let tree = Bvh::new(m);
@@ -84,14 +186,14 @@ impl Seeds {
                 face_of[k] = Some(*f);
             }
         }
-        let tris = m
+        let cells = m
             .triangles
             .iter()
             .zip(face_of)
             // The tree names triangles by index, so each keeps its place.
             .map(|(t, f)| {
                 let f = f.expect("every mesh triangle lies in its face's range");
-                (f, t.map(|i| m.positions[i as usize]))
+                (f, Cell::Tri(t.map(|i| m.positions[i as usize])))
             })
             .collect();
         let mut reach = Aabb::EMPTY;
@@ -99,40 +201,262 @@ impl Seeds {
             reach.add(q);
         }
         Ok(Arc::new(Seeds {
-            tris,
+            cells,
             tree,
             deflection: seed.options.linear,
+            pad: 2.0 * seed.options.linear,
+            widest,
             reach,
+            convex: OnceLock::new(),
         }))
     }
 }
 
+/// Each face's box, where every face lies on a plane, cylinder, cone, sphere or torus, whose
+/// meeting with a line has a closed form, and no edge is a rational spline; `None` for any other
+/// arena. The box holds the face's edges, at their ends and coordinate extremes or, for a spline,
+/// its control points, and for a sphere or a torus the whole surface: a plane face lies in the
+/// convex hull of its edges, and a cylinder or cone face is ruled by lines along which each
+/// coordinate peaks at the face's boundary.
+fn closed_form_boxes(b: &Brep) -> Option<Vec<(FaceId, Aabb)>> {
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    b.face_ids()
+        .map(|f| {
+            let face = b.face(f);
+            let mut bb = Aabb::EMPTY;
+            match &face.surface {
+                Surface::Plane(_) | Surface::Cylinder(_) => {}
+                Surface::Cone(c) if c.half_angle.cos().abs() > 1e-9 => {}
+                Surface::Sphere(s) => {
+                    let r = Vec3::new(s.radius, s.radius, s.radius);
+                    bb.add(s.frame.origin - r);
+                    bb.add(s.frame.origin + r);
+                }
+                Surface::Torus(t) => {
+                    // Across its axis as far as the outer equator, along it the tube's radius.
+                    let z = t.frame.z;
+                    let k = [z.x, z.y, z.z].map(|a| {
+                        (t.major + t.minor) * (1.0 - a * a).max(0.0).sqrt() + t.minor * a.abs()
+                    });
+                    let r = Vec3::new(k[0], k[1], k[2]);
+                    bb.add(t.frame.origin - r);
+                    bb.add(t.frame.origin + r);
+                }
+                _ => return None,
+            }
+            for &lp in &face.loops {
+                for &co in &b.lp(lp).coedges {
+                    let edge = b.edge(b.coedge(co).edge);
+                    bb.add(b.vertex(edge.start).point);
+                    bb.add(b.vertex(edge.end).point);
+                    let Some(c) = &edge.curve else { continue };
+                    if matches!(c, Curve::Nurbs(_)) {
+                        return None;
+                    }
+                    // A spline lies in the convex hull of its control points.
+                    if let Some(s) = c.spline() {
+                        s.control_points().iter().for_each(|&q| bb.add(q));
+                        continue;
+                    }
+                    let (t0, t1) = edge.range;
+                    bb.add(c.eval(t0));
+                    bb.add(c.eval(t1));
+                    for ax in axes {
+                        for t in c.extremes(ax, t0, t1) {
+                            bb.add(c.eval(t));
+                        }
+                    }
+                }
+            }
+            Some((f, bb))
+        })
+        .collect()
+}
+
+/// Each face's trimmed domain, worked out when first asked for.
+type Domains = Rc<[OnceCell<Domain>]>;
+
+thread_local! {
+    /// The face domains of the arena this thread last cast rays at, with a weak hold on that
+    /// arena's seeds, which name it: an arena's seeds are its own, made afresh whenever it
+    /// changes, and while the weak hold lasts their allocation stays, so no other arena's seeds
+    /// can lie at their address. The seeds themselves still go with the arena. A domain does not
+    /// cross threads, so it is kept here and not with the arena.
+    static KEPT: RefCell<Option<(Weak<Seeds>, Domains)>> = const { RefCell::new(None) };
+}
+
 impl<'a> Rays<'a> {
     pub fn new(b: &'a Brep) -> Result<Rays<'a>> {
-        Ok(Rays {
+        let seeds = b.arena().rays.get_or_init(|| Seeds::new(b)).clone()?;
+        let domains = KEPT.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            match &*kept {
+                Some((s, d)) if s.ptr_eq(&Arc::downgrade(&seeds)) && d.len() == b.face_count() => {
+                    d.clone()
+                }
+                _ => {
+                    let d: Domains = b.face_ids().map(|_| OnceCell::new()).collect();
+                    *kept = Some((Arc::downgrade(&seeds), d.clone()));
+                    d
+                }
+            }
+        });
+        let mut rays = Rays {
             b,
-            seeds: b.arena().rays.get_or_init(|| Seeds::new(b)).clone()?,
-            domains: b.face_ids().map(|f| face_domain(b, f)).collect(),
-        })
+            seeds,
+            domains,
+            convex: None,
+        };
+        rays.convex = rays
+            .seeds
+            .convex
+            .get_or_init(|| rays.convex_regions())
+            .clone();
+        Ok(rays)
+    }
+
+    /// Face `f`'s trimmed domain.
+    pub(crate) fn domain(&self, f: FaceId) -> &Domain {
+        self.domains[f.index()].get_or_init(|| face_domain(self.b, f))
+    }
+
+    /// The regions of the solid's faces, where it is proved convex.
+    fn convex_regions(&self) -> Option<Arc<Convex>> {
+        let regions = convex::regions(self.b, |f| self.domain(f))?;
+        Some(Arc::new(Convex {
+            regions,
+            deep: OnceLock::new(),
+        }))
+    }
+
+    /// Whether the convex solid holds the points deeper than [`CLEAR`] inside its faces' regions,
+    /// `p` being one of them: rays decide it once, from the first such point they decide. `None`
+    /// until then.
+    fn deep_inside(&self, convex: &Convex, p: Point3) -> Option<bool> {
+        if let Some(&held) = convex.deep.get() {
+            return Some(held);
+        }
+        let held = self.by_rays(p)?;
+        Some(*convex.deep.get_or_init(|| held))
     }
 
     /// Whether a solid of the arena holds `p`, by the parity of a ray's crossings of its faces: a
-    /// point in a void, or between solids, is held by none. A ray that passes through an edge,
-    /// grazes a face or starts on one does not say, and the next direction is tried. `None` where
-    /// none says: the point is on the boundary.
+    /// point in a void, or between solids, is held by none. A point within the tolerance of a
+    /// face is on its boundary, and so is one from which no ray says: a ray that passes through
+    /// an edge, grazes a face or starts on one does not say, and the next direction is tried.
+    /// `None` on the boundary.
+    ///
+    /// A convex solid answers from its faces' regions, away from its boundary, as rays would (see
+    /// [`Convex`]).
     pub fn holds(&self, p: Point3) -> Option<bool> {
-        if self.seeds.tris.is_empty() {
+        self.decide(p, true)
+    }
+
+    fn decide(&self, p: Point3, faces_hold: bool) -> Option<bool> {
+        if self.seeds.cells.is_empty() {
             return Some(false);
         }
         let reach = &self.seeds.reach;
+        // The arena lies within the deflection of its cells' box.
+        let pad = self.seeds.deflection + self.seeds.widest;
+        if (0..3).any(|k| p[k] < reach.min[k] - pad || p[k] > reach.max[k] + pad) {
+            return Some(false);
+        }
+        if let Some(convex) = &self.convex {
+            let out = convex.outside(p);
+            if out > CLEAR {
+                return Some(false);
+            }
+            if out < -CLEAR {
+                // Rays decide the deep set's side from `p` itself, or have from another point.
+                if let Some(held) = self.deep_inside(convex, p) {
+                    return Some(held);
+                }
+            }
+        }
+        self.cast_from(p, faces_hold)
+    }
+
+    /// Whether `p` lies on a face, within the tolerance: on its surface and inside its loops, or
+    /// on its boundary, by the face's exact domain. Every ray from such a point starts on the
+    /// face, and none would say. A face lies within the deflection of its cells, so only a face
+    /// with a cell that near `p`, and the tolerance more, can hold it; `near` holds every such
+    /// cell, among others.
+    fn on_a_face(&self, p: Point3, near: &[usize]) -> bool {
+        let pad = self.on_face_reach();
+        let boxes = self.seeds.tree.boxes();
+        let point = Aabb { min: p, max: p };
+        // Each face once, at its first cell that near, until one holds the point.
+        let mut asked: Vec<FaceId> = Vec::new();
+        for &k in near {
+            let (f, cell) = &self.seeds.cells[k];
+            if asked.contains(f) || box_gap(&boxes[k], &point) > pad {
+                continue;
+            }
+            if let Cell::Tri(tri) = cell
+                && p.dist(on_triangle(p, tri)) > pad
+            {
+                continue;
+            }
+            asked.push(*f);
+            if !matches!(self.domain(*f).locate(p), Where::Outside) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// How near its cells a point a face holds within the tolerance can lie.
+    fn on_face_reach(&self) -> f64 {
+        self.seeds.deflection + self.seeds.widest
+    }
+
+    /// [`Rays::holds`] by rays alone.
+    fn by_rays(&self, p: Point3) -> Option<bool> {
+        self.cast_from(p, false)
+    }
+
+    /// Whether the arena's solids hold `p`, by the parity of a ray's crossings, the first
+    /// direction that says; with `faces_hold`, `None` first where a face holds `p` within the
+    /// tolerance. The first ray's cells are those its search finds along the segment from `p`,
+    /// within the search's pad of it, and so hold every cell as near `p` as a face holding it can
+    /// be, wherever that reach is no wider than the pad: the faces are asked among them, with no
+    /// search of their own.
+    fn cast_from(&self, p: Point3, faces_hold: bool) -> Option<bool> {
+        let reach = &self.seeds.reach;
         let far = reach.min.dist(p).max(reach.max.dist(p)) + reach.diagonal() + 1.0;
-        DIRECTIONS.iter().find_map(|d| {
-            let d = Vec3::from_array(*d).unit()?;
-            let hits = self.crossings(p, d, (0.0, far));
+        let mut ask_faces = faces_hold;
+        if ask_faces && self.on_face_reach() > self.seeds.pad {
+            let mut near = Vec::new();
+            let pad = self.on_face_reach();
+            self.seeds
+                .tree
+                .within(&Aabb { min: p, max: p }, pad, &mut near);
+            if self.on_a_face(p, &near) {
+                return None;
+            }
+            ask_faces = false;
+        }
+        for d in &DIRECTIONS {
+            let Some(d) = Vec3::from_array(*d).unit() else {
+                continue;
+            };
+            let range = (0.0, far);
+            let near = self.cells_along(p, d, range);
+            if ask_faces {
+                if self.on_a_face(p, &near) {
+                    return None;
+                }
+                ask_faces = false;
+            }
+            let hits = self.crossings_among(p, d, range, &near);
             let unclear =
                 |h: &Hit| h.on_edge || h.t <= tol::LINEAR || h.normal.dot(d).abs() < tol::TANGENT;
-            (!hits.iter().any(unclear)).then_some(hits.len() % 2 == 1)
-        })
+            if !hits.iter().any(unclear) {
+                return Some(hits.len() % 2 == 1);
+            }
+        }
+        None
     }
 
     /// Where `p` lies against the arena's solids. A point no ray decides is one every ray leaves
@@ -160,27 +484,56 @@ impl<'a> Rays<'a> {
 
     /// Every crossing of the ray, nearest first, a crossing on an edge once for each face.
     ///
-    /// The mesh says where to look, and no more: each face is searched over the stretches of the
-    /// ray that pass one of its triangles, and what is found there is every meeting of the line
-    /// with the face's exact surface, by the intersection the booleans use. A chord across a
-    /// curved face shallower than the mesh resolves is two crossings, as any other chord is.
-    fn crossings(&self, o: Point3, d: Vec3, (t0, t1): (f64, f64)) -> Vec<Hit> {
-        let pad = 2.0 * self.seeds.deflection;
-        let (s0, s1) = (t0 - pad, t1 + pad);
+    /// The cells say where to look, and no more: each face is searched over the stretches of the
+    /// ray that pass one of its cells, and what is found there is every meeting of the line with
+    /// the face's exact surface, by the intersection the booleans use. A chord across a curved
+    /// face shallower than the mesh resolves is two crossings, as any other chord is.
+    fn crossings(&self, o: Point3, d: Vec3, range: (f64, f64)) -> Vec<Hit> {
+        let near = self.cells_along(o, d, range);
+        self.crossings_among(o, d, range, &near)
+    }
+
+    /// The cells whose boxes, widened by the search's pad, the ray's range, as widened, passes.
+    fn cells_along(&self, o: Point3, d: Vec3, (t0, t1): (f64, f64)) -> Vec<usize> {
+        let pad = self.seeds.pad;
         let mut near = Vec::new();
-        self.seeds.tree.along(o, d, (s0, s1), pad, &mut near);
+        self.seeds
+            .tree
+            .along(o, d, (t0 - pad, t1 + pad), pad, &mut near);
+        near
+    }
+
+    /// [`Rays::crossings`], given the cells the ray's search finds.
+    fn crossings_among(
+        &self,
+        o: Point3,
+        d: Vec3,
+        (t0, t1): (f64, f64),
+        near: &[usize],
+    ) -> Vec<Hit> {
+        let pad = self.seeds.pad;
+        let (s0, s1) = (t0 - pad, t1 + pad);
         let (a, z) = (o + d * s0, o + d * s1);
         let mut stretches: BTreeMap<FaceId, Vec<(f64, f64)>> = BTreeMap::new();
-        for &k in &near {
-            let (f, tri) = &self.seeds.tris[k];
-            if segment_triangle(a, z, tri).0 > pad {
-                continue;
-            }
-            // The surface over this triangle lies within the deflection of it, so the ray can
-            // meet it only this far past the triangle's own reach along the ray.
-            let along = tri.map(|v| (v - o).dot(d));
-            let lo = along.iter().copied().fold(f64::INFINITY, f64::min) - pad;
-            let hi = along.iter().copied().fold(f64::NEG_INFINITY, f64::max) + pad;
+        for &k in near {
+            let (f, cell) = &self.seeds.cells[k];
+            let (lo, hi) = match cell {
+                Cell::Tri(tri) => {
+                    if segment_triangle(a, z, tri).0 > pad {
+                        continue;
+                    }
+                    // The surface over this triangle lies within the deflection of it, so the ray
+                    // can meet it only this far past the triangle's own reach along the ray.
+                    let along = tri.map(|v| (v - o).dot(d));
+                    let lo = along.iter().copied().fold(f64::INFINITY, f64::min) - pad;
+                    let hi = along.iter().copied().fold(f64::NEG_INFINITY, f64::max) + pad;
+                    (lo, hi)
+                }
+                Cell::Box(bb) => match through_box(o, d, bb, pad) {
+                    Some(span) => span,
+                    None => continue,
+                },
+            };
             stretches
                 .entry(*f)
                 .or_default()
@@ -207,7 +560,7 @@ impl<'a> Rays<'a> {
                         continue;
                     }
                     let q = o + d * t;
-                    let dom = &self.domains[f.index()];
+                    let dom = self.domain(f);
                     let (uv, on_edge) = match dom.locate(q) {
                         Where::Outside => continue,
                         Where::Inside(uv) => (uv, false),
@@ -285,6 +638,25 @@ impl<'a> Rays<'a> {
     }
 }
 
+/// The stretch of the line `o + t·d` inside box `bb` widened by `pad` on every side, from the
+/// slabs between each pair of its faces; `None` where it misses.
+fn through_box(o: Point3, d: Vec3, bb: &Aabb, pad: f64) -> Option<(f64, f64)> {
+    let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+    for k in 0..3 {
+        let (a, z) = (bb.min[k] - pad - o[k], bb.max[k] + pad - o[k]);
+        if d[k] == 0.0 {
+            if a > 0.0 || z < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let (u, v) = (a / d[k], z / d[k]);
+        lo = lo.max(u.min(v));
+        hi = hi.min(u.max(v));
+    }
+    (lo <= hi).then_some((lo, hi))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,7 +667,325 @@ mod tests {
         sweep::extrude,
         sweep::{Helix, helix},
     };
+    use crate::{measure, primitive};
     use std::f64::consts::{PI, TAU};
+
+    fn frame(origin: [f64; 3], z: [f64; 3], x: [f64; 3]) -> Frame {
+        Frame::new(
+            Vec3::from_array(origin),
+            Vec3::from_array(z),
+            Vec3::from_array(x),
+        )
+        .unwrap()
+    }
+
+    /// Points spread through `b`'s box grown by a tenth each way, by the Halton sequence in
+    /// bases 2, 3 and 5.
+    fn spread(b: &Brep, n: usize) -> Vec<Point3> {
+        let bb = measure::bbox(b);
+        let grow = (bb.max - bb.min) * 0.1;
+        let (lo, hi) = (bb.min - grow, bb.max + grow);
+        let radical = |mut i: usize, base: usize| {
+            let (mut f, mut r) = (1.0, 0.0);
+            while i > 0 {
+                f /= base as f64;
+                r += f * (i % base) as f64;
+                i /= base;
+            }
+            r
+        };
+        (1..=n)
+            .map(|i| {
+                let u = Vec3::new(radical(i, 2), radical(i, 3), radical(i, 5));
+                Vec3::new(
+                    lo.x + (hi.x - lo.x) * u.x,
+                    lo.y + (hi.y - lo.y) * u.y,
+                    lo.z + (hi.z - lo.z) * u.z,
+                )
+            })
+            .collect()
+    }
+
+    /// Points of the boundary, the seed mesh's corners on edges and inside faces, each with
+    /// points stepped off it along its face's outward normal by each of `steps`.
+    fn about_the_boundary(rays: &Rays, most: usize, steps: &[f64]) -> Vec<Point3> {
+        let seed = mesh::seed_mesh(rays.b).unwrap();
+        let m = &seed.mesh;
+        let tris: Vec<(FaceId, [Point3; 3])> = m
+            .faces
+            .iter()
+            .flat_map(|(f, range)| {
+                m.triangles[range.clone()]
+                    .iter()
+                    .map(|t| (*f, t.map(|i| m.positions[i as usize])))
+            })
+            .collect();
+        let every = (tris.len() / most).max(1);
+        let mut out = Vec::new();
+        for (f, tri) in tris.iter().step_by(every) {
+            let dom = rays.domain(*f);
+            for &q in tri {
+                let n = dom.outward(dom.surface.project(q));
+                out.extend(steps.iter().map(|&s| q + n * s));
+            }
+        }
+        out
+    }
+
+    /// Whether the convex solid `b` takes the regions' way and answers as rays alone do, at
+    /// points through its box and at and about its boundary, near its edges and corners too, on
+    /// both sides of where the regions stop settling points.
+    fn agrees_with_rays(b: &Brep, name: &str) {
+        let fast = Rays::new(b).unwrap();
+        assert!(fast.convex.is_some(), "{name} is proved convex");
+        let mut slow = Rays::new(b).unwrap();
+        slow.convex = None;
+        let steps = [
+            0.0, 5e-8, -5e-8, 2e-7, -2e-7, 4e-7, -4e-7, 1e-5, -1e-5, 1e-2, -1e-2,
+        ];
+        let mut points = spread(b, 600);
+        points.extend(about_the_boundary(&fast, 60, &steps));
+        for p in points {
+            assert_eq!(fast.holds(p), slow.holds(p), "{name} at {p:?}");
+        }
+    }
+
+    #[test]
+    fn convex_solids_answer_from_their_faces_regions_as_rays_do() {
+        let tilted = frame([1.0, -2.0, 0.5], [0.3, -0.4, 0.87], [1.0, 0.2, 0.0]);
+        let block = primitive::block(&tilted, Vec3::new(3.0, 2.0, 1.5), "b").unwrap();
+        agrees_with_rays(&block, "a turned block");
+        let rod = primitive::cylinder(&tilted, 1.25, 4.0, "c").unwrap();
+        agrees_with_rays(&rod, "a turned cylinder");
+        let ball = primitive::sphere(
+            &frame([2.0, 1.0, -1.0], [0.0, 0.6, 0.8], [1.0, 0.0, 0.0]),
+            1.5,
+            "s",
+        )
+        .unwrap();
+        agrees_with_rays(&ball, "a ball");
+        let frustum = primitive::cone(&tilted, 2.0, 0.75, 3.0, "k").unwrap();
+        agrees_with_rays(&frustum, "a frustum");
+        let tip = primitive::cone(&tilted, 1.5, 0.0, 2.5, "k").unwrap();
+        agrees_with_rays(&tip, "a cone to an apex");
+
+        // A rod through a block at a slant: elliptic arcs where it leaves the block's sides.
+        let base = primitive::block(&Frame::WORLD, Vec3::new(4.0, 4.0, 3.0), "b").unwrap();
+        let slant = frame([1.6, 2.2, -3.0], [0.25, 0.2, 1.0], [1.0, 0.0, 0.0]);
+        let through = primitive::cylinder(&slant, 1.7, 6.0, "c").unwrap();
+        let cut = boolean::intersection(&base, &through).unwrap();
+        agrees_with_rays(&cut, "a block and a slanted rod in common");
+
+        // Two balls' lens.
+        let a = primitive::sphere(&Frame::WORLD, 2.0, "a").unwrap();
+        let b = primitive::sphere(
+            &frame([2.5, 0.3, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            1.6,
+            "b",
+        )
+        .unwrap();
+        let lens = boolean::intersection(&a, &b).unwrap();
+        agrees_with_rays(&lens, "a lens");
+
+        // Two rods crossing, their sides meeting along spline curves.
+        let x = primitive::cylinder(
+            &frame([-3.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            1.0,
+            6.0,
+            "x",
+        )
+        .unwrap();
+        let y = primitive::cylinder(
+            &frame([0.2, -3.0, 0.1], [0.1, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            1.2,
+            6.0,
+            "y",
+        )
+        .unwrap();
+        let crossed = boolean::intersection(&x, &y).unwrap();
+        agrees_with_rays(&crossed, "two crossing rods in common");
+
+        // A block mirrored, whose frames turn left-handed if the mirror keeps their axes.
+        let mut mirrored = block.clone();
+        mirrored
+            .transform_similar(
+                [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                Vec3::new(0.5, 0.0, 0.0),
+            )
+            .unwrap();
+        agrees_with_rays(&mirrored, "a mirrored block");
+        let mut mirrored = frustum.clone();
+        mirrored
+            .transform_similar(
+                [[0.0, 2.0, 0.0], [2.0, 0.0, 0.0], [0.0, 0.0, 2.0]],
+                Vec3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap();
+        agrees_with_rays(&mirrored, "a frustum mirrored and doubled");
+    }
+
+    #[test]
+    fn faces_found_by_their_boxes_are_crossed_where_their_mesh_finds_them() {
+        let ring = primitive::torus(
+            &frame([0.5, 0.0, 0.2], [0.2, 0.1, 1.0], [1.0, 0.0, 0.0]),
+            3.0,
+            1.0,
+            "t",
+        )
+        .unwrap();
+        let block = primitive::block(&Frame::WORLD, Vec3::new(4.0, 4.0, 2.0), "b").unwrap();
+        let bore = primitive::cylinder(
+            &frame([2.3, 2.0, -2.0], [0.1, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            0.8,
+            6.0,
+            "c",
+        )
+        .unwrap();
+        let bored = boolean::difference(&block, &bore).unwrap();
+        let tilted = frame([1.0, -2.0, 0.5], [0.3, -0.4, 0.87], [1.0, 0.2, 0.0]);
+        let a = primitive::sphere(&Frame::WORLD, 2.0, "a").unwrap();
+        let b = primitive::sphere(
+            &frame([2.5, 0.3, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            1.6,
+            "b",
+        )
+        .unwrap();
+        let x = primitive::cylinder(
+            &frame([-3.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            1.0,
+            6.0,
+            "x",
+        )
+        .unwrap();
+        let y = primitive::cylinder(
+            &frame([0.2, -3.0, 0.1], [0.1, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            1.2,
+            6.0,
+            "y",
+        )
+        .unwrap();
+        let shapes = [
+            (ring, "a torus"),
+            (bored, "a bored block"),
+            (
+                primitive::cone(&tilted, 2.0, 0.75, 3.0, "k").unwrap(),
+                "a frustum",
+            ),
+            (
+                primitive::cone(&tilted, 1.5, 0.0, 2.5, "k").unwrap(),
+                "a cone",
+            ),
+            (boolean::intersection(&a, &b).unwrap(), "a lens"),
+            (boolean::union(&a, &b).unwrap(), "two balls joined"),
+            (boolean::union(&x, &y).unwrap(), "two rods crossed"),
+        ];
+        for (b, name) in shapes {
+            let mut boxed = Rays::new(&b).unwrap();
+            boxed.convex = None;
+            assert!(
+                matches!(boxed.seeds.cells[0].1, Cell::Box(_)),
+                "{name} is searched by boxes"
+            );
+            let mut meshed = Rays::new(&b).unwrap();
+            meshed.seeds = Seeds::meshed(&b, tol::LINEAR).unwrap();
+            meshed.convex = None;
+            let bb = measure::bbox(&b);
+            let middle = (bb.min + bb.max) * 0.5;
+            for (k, o) in spread(&b, 200).into_iter().enumerate() {
+                let d = DIRECTIONS[k % DIRECTIONS.len()];
+                let d = (middle - o + Vec3::from_array(d)).unit().unwrap();
+                let (x, y) = (
+                    boxed.cast(o, d, (0.0, 100.0)),
+                    meshed.cast(o, d, (0.0, 100.0)),
+                );
+                let ts = |h: &[Hit]| h.iter().map(|h| h.t).collect::<Vec<f64>>();
+                let (x, y) = (ts(&x.unwrap()), ts(&y.unwrap()));
+                assert_eq!(x.len(), y.len(), "{name} from {o:?}: {x:?} {y:?}");
+                assert!(
+                    x.iter().zip(&y).all(|(a, b)| (a - b).abs() <= 1e-9),
+                    "{name}: {x:?} {y:?}"
+                );
+                assert_eq!(boxed.holds(o), meshed.holds(o), "{name} at {o:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_point_within_the_tolerance_of_a_face_is_on_the_boundary() {
+        // A torus about z, tube 1 about the circle of radius 3: the point at angles `u` round
+        // the axis and `v` round the tube, and the tube's outward normal there.
+        let ring = primitive::torus(&Frame::WORLD, 3.0, 1.0, "t").unwrap();
+        let rays = Rays::new(&ring).unwrap();
+        for k in 0..40 {
+            let (u, v) = (0.37 + 0.71 * k as f64, 0.13 + 1.31 * k as f64);
+            let radial = Vec3::new(u.cos(), u.sin(), 0.0);
+            let n = radial * v.cos() + Vec3::Z * v.sin();
+            let q = radial * 3.0 + n;
+            for (step, side) in [
+                (0.0, Side::On),
+                (0.5 * tol::LINEAR, Side::On),
+                (-0.5 * tol::LINEAR, Side::On),
+                (1e-4, Side::Outside),
+                (-1e-4, Side::Inside),
+            ] {
+                assert_eq!(
+                    rays.side(q + n * step),
+                    side,
+                    "{step} off the torus at ({u}, {v})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn solids_that_are_not_convex_are_left_to_rays() {
+        let ell = Profile::polygon(
+            &[
+                Vec2::new(0.0, 0.0),
+                Vec2::new(3.0, 0.0),
+                Vec2::new(3.0, 1.0),
+                Vec2::new(1.0, 1.0),
+                Vec2::new(1.0, 2.0),
+                Vec2::new(0.0, 2.0),
+            ],
+            &["a", "b", "c", "d", "e", "f"],
+        );
+        let prism = extrude(&ell, &Frame::WORLD, 1.0, "l").unwrap();
+        let block = primitive::block(&Frame::WORLD, Vec3::new(4.0, 4.0, 2.0), "b").unwrap();
+        let bore = primitive::cylinder(
+            &frame([2.3, 2.0, -2.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            0.8,
+            4.0,
+            "c",
+        )
+        .unwrap();
+        let bored = boolean::difference(&block, &bore).unwrap();
+        let ring = primitive::torus(&Frame::WORLD, 3.0, 1.0, "t").unwrap();
+        // Two blocks that touch along an edge alone are one solid, not a convex one.
+        let pair = boolean::union(
+            &primitive::block(&Frame::WORLD, Vec3::new(2.0, 2.0, 2.0), "a").unwrap(),
+            &primitive::block(
+                &frame([2.0, 2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+                Vec3::new(2.0, 2.0, 2.0),
+                "b",
+            )
+            .unwrap(),
+        );
+        let mut shapes = vec![
+            (prism, "an L prism"),
+            (bored, "a bored block"),
+            (ring, "a torus"),
+        ];
+        if let Ok(pair) = pair {
+            shapes.push((pair, "two blocks along an edge"));
+        }
+        for (b, name) in shapes {
+            assert!(
+                Rays::new(&b).unwrap().convex.is_none(),
+                "{name} is not convex"
+            );
+        }
+    }
 
     #[test]
     fn a_ray_up_a_threaded_bore_meets_its_wall() {
