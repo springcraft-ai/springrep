@@ -416,6 +416,10 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
     // in order from `a`, follow the curve through `a` where a line across the strip meets the
     // other surface twice.
     let last = Cell::new(None::<Point3>);
+    // Every point taken, by its place along the chord: a point asked for between two of them
+    // starts from the chord between those, which lies on the crease's own side where a seed off
+    // the fit so far, swinging between its points, can fall nearer another curve.
+    let taken = std::cell::RefCell::new(vec![(0.0, a), (1.0, b)]);
     let sample = |s: f64, near: Option<Point3>| -> Point3 {
         if s <= 0.0 {
             last.set(Some(a));
@@ -424,7 +428,25 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
         if s >= 1.0 {
             return b;
         }
-        let near = near.or(last.get());
+        let between = {
+            let t = taken.borrow();
+            let below = t
+                .iter()
+                .filter(|x| x.0 < s)
+                .max_by(|x, y| x.0.total_cmp(&y.0));
+            let above = t
+                .iter()
+                .filter(|x| x.0 > s)
+                .min_by(|x, y| x.0.total_cmp(&y.0));
+            match (below, above) {
+                // Only where the two are close enough that the chord between follows the crease.
+                (Some(&(s0, p0)), Some(&(s1, p1))) if s1 - s0 < 0.2 => {
+                    Some(p0.lerp(p1, (s - s0) / (s1 - s0)))
+                }
+                _ => None,
+            }
+        };
+        let near = between.or(near).or(last.get());
         let base = fa + chord * s;
         let at = |u: f64| {
             let q = base + square * u;
@@ -469,6 +491,9 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
             a.lerp(b, s)
         });
         last.set(Some(p));
+        if !lost.get() {
+            taken.borrow_mut().push((s, p));
+        }
         p
     };
     let middle = sample(0.5, None);
@@ -476,6 +501,7 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
         return Err("a blend whose end no section of it crosses".into());
     }
     last.set(None);
+    taken.borrow_mut().retain(|x| x.0 == 0.0 || x.0 == 1.0);
     let reach = a.dist(b) + a.dist(middle) + tol::LINEAR;
     let pad = Vec3::new(reach, reach, reach);
     let region = Aabb {
@@ -528,6 +554,23 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
     if lost.get() {
         return Err("a blend whose end no section of it crosses".into());
     }
+    // Where the crease leaves an end nearly along the lines across the strip, a point's place
+    // along the chord barely moves it there and the fit by those places does not settle: the
+    // points taken, refined onto both surfaces as they lie, are fitted instead.
+    let fitted = fitted.or_else(|e| {
+        let mut pts = taken.borrow().clone();
+        pts.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut along: Vec<Point3> = Vec::with_capacity(pts.len());
+        for (_, p) in pts {
+            if along.last().is_none_or(|q| q.dist(p) > 1e3 * tol::LINEAR) {
+                along.push(p);
+            }
+        }
+        if along.last().is_some_and(|q| q.dist(b) > tol::LINEAR) {
+            along.push(b);
+        }
+        IntersectionCurve::fit(&along, lane.surface().clone(), other.clone(), false).map_err(|_| e)
+    });
     let curve = fitted.map_err(|e| e.to_string())?;
     let t = curve.approx.domain();
     Ok(Run {

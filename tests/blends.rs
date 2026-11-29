@@ -2596,3 +2596,42 @@ fn rim_rounds_whose_crease_bows_out_beside_a_second_one_follow_their_own() {
         assert_some_rims(Vec2::new(x, y), Vec2::new(w, h), r, walls);
     }
 }
+#[test]
+fn rim_rounds_whose_crease_leaves_its_end_along_the_strip_are_fitted_through_their_points() {
+    // A crease between two rim rounds that leaves its end nearly along the lines across the
+    // strip, by which its points are taken, moves far for little change of their place: the fit
+    // by those places does not settle there. The points, refined onto both rounds, are fitted
+    // instead. Volumes hand-worked, areas hand-worked or meshed.
+    // The hole's middle, its size, the radius and the walls rounded.
+    type Case = (f64, f64, f64, f64, f64, &'static [usize]);
+    let cases: [Case; 25] = [
+        (-12.0, -6.0, 8.0, 30.0, 5.92, &[0, 1, 2, 3]),
+        (-12.0, 16.0, 30.0, 8.0, 2.0, &[0, 1, 2, 3]),
+        (-12.0, 16.0, 8.0, 30.0, 2.0, &[0, 1, 2, 3]),
+        (-12.0, 6.0, 8.0, 30.0, 5.92, &[0, 1, 2, 3]),
+        (-2.0, -6.0, 28.5, 28.5, 5.92, &[0, 1, 2, 3]),
+        (-2.0, 16.0, 28.5, 28.5, 5.92, &[0, 1]),
+        (-2.0, 16.0, 30.0, 8.0, 5.92, &[0, 1, 2, 3]),
+        (-2.0, 6.0, 28.5, 28.5, 5.92, &[0, 1, 2, 3]),
+        (-5.0, 3.0, 28.5, 28.5, 5.92, &[0, 1, 2, 3]),
+        (-6.0, -2.0, 28.5, 28.5, 5.92, &[0, 1, 2, 3]),
+        (-6.0, 3.0, 28.5, 28.5, 5.92, &[0, 1, 2, 3]),
+        (12.0, -6.0, 8.0, 30.0, 5.92, &[0, 1, 2, 3]),
+        (12.0, -6.0, 8.0, 30.0, 5.92, &[0, 1]),
+        (12.0, 16.0, 30.0, 8.0, 2.0, &[0, 1, 2, 3]),
+        (12.0, 16.0, 8.0, 30.0, 2.0, &[0, 1, 2, 3]),
+        (12.0, 6.0, 8.0, 30.0, 5.92, &[0, 1, 2, 3]),
+        (16.0, -2.0, 8.0, 30.0, 5.92, &[0, 1, 2, 3]),
+        (16.0, -2.0, 8.0, 30.0, 5.92, &[0, 1]),
+        (16.0, 16.0, 8.0, 30.0, 2.0, &[0, 1]),
+        (16.0, 3.0, 28.5, 28.5, 2.0, &[0, 1, 2, 3]),
+        (3.0, -6.0, 28.5, 28.5, 5.92, &[0, 1, 2, 3]),
+        (3.0, -6.0, 28.5, 28.5, 5.92, &[0, 1]),
+        (3.0, 16.0, 28.5, 28.5, 2.0, &[0, 1, 2, 3]),
+        (3.0, 6.0, 28.5, 28.5, 5.92, &[0, 1, 2, 3]),
+        (5.0, 3.0, 28.5, 28.5, 5.92, &[0, 1, 2, 3]),
+    ];
+    for (x, y, w, h, r, walls) in cases {
+        assert_some_rims(Vec2::new(x, y), Vec2::new(w, h), r, walls);
+    }
+}
