@@ -155,7 +155,17 @@ pub(crate) fn refine_on_contour(
         sv.dot(step),
     )?;
     // Past a bounded surface's parameter range its evaluation extrapolates, which no projection
-    // onto it would return.
+    // onto it would return. A periodic parameter runs on across its seam instead: taken back into
+    // its range, it is inside.
+    let wrap = |uv: Vec2| match a {
+        Surface::Nurbs(s) => {
+            let ((u0, _), (v0, _)) = s.domain();
+            let back =
+                |x: f64, lo: f64, per: Option<f64>| per.map_or(x, |p| lo + (x - lo).rem_euclid(p));
+            Vec2::new(back(uv.x, u0, s.u_period()), back(uv.y, v0, s.v_period()))
+        }
+        _ => uv,
+    };
     let inside = |uv: Vec2| match a {
         Surface::Nurbs(s) => {
             let ((u0, u1), (v0, v1)) = s.domain();
@@ -163,7 +173,7 @@ pub(crate) fn refine_on_contour(
         }
         _ => true,
     };
-    let mut uv = Vec2::new(ua.x + du, ua.y + dv);
+    let mut uv = wrap(Vec2::new(ua.x + du, ua.y + dv));
     let mut hb = ub;
     // The gap is settled to rounding, not to the tolerance: across the contour a point is placed
     // only to the gap's error over its slope, the sine between the surfaces, which here is tiny.
@@ -191,7 +201,7 @@ pub(crate) fn refine_on_contour(
         if g2 <= f64::MIN_POSITIVE {
             break;
         }
-        uv = Vec2::new(uv.x - grad.x * g / g2, uv.y - grad.y * g / g2);
+        uv = wrap(Vec2::new(uv.x - grad.x * g / g2, uv.y - grad.y * g / g2));
     }
     best.filter(|b| b.0 <= 1e-3 * tol::LINEAR)
         .map(|b| (b.1, b.2))
