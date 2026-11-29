@@ -368,7 +368,12 @@ struct SegmentGrid<'a> {
     cell: f64,
     nx: usize,
     ny: usize,
-    cells: Vec<Vec<u32>>,
+    /// Cell `c` holds the segments `held[starts[c]..starts[c + 1]]`, cells row by row; empty with
+    /// no cells.
+    starts: Vec<usize>,
+    held: Vec<u32>,
+    /// With no cells, the box of the ends of each run of [`SegmentGrid::RUN`] segments in turn.
+    runs: Vec<(Vec2, Vec2)>,
 }
 
 impl SegmentGrid<'_> {
@@ -377,15 +382,38 @@ impl SegmentGrid<'_> {
     /// The most segments that are searched one by one, with no cells: a ring search costs more.
     const FEW: usize = 128;
 
+    /// The segments, in their order, that one bound with no cells stands for: a face's boundary
+    /// sampled along a trim runs on in one place.
+    const RUN: usize = 16;
+
     fn new(segs: &[(Vec2, Vec2)]) -> SegmentGrid<'_> {
         if segs.len() <= Self::FEW {
+            let runs = segs
+                .chunks(Self::RUN)
+                .map(|run| {
+                    run.iter().flat_map(|&(a, b)| [a, b]).fold(
+                        (
+                            Vec2::new(f64::INFINITY, f64::INFINITY),
+                            Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+                        ),
+                        |(lo, hi), p| {
+                            (
+                                Vec2::new(lo.x.min(p.x), lo.y.min(p.y)),
+                                Vec2::new(hi.x.max(p.x), hi.y.max(p.y)),
+                            )
+                        },
+                    )
+                })
+                .collect();
             return SegmentGrid {
                 segs,
                 lo: Vec2::ZERO,
                 cell: 1.0,
                 nx: 0,
                 ny: 0,
-                cells: Vec::new(),
+                starts: Vec::new(),
+                held: Vec::new(),
+                runs,
             };
         }
         let ends = || segs.iter().flat_map(|&(a, b)| [a, b]);
@@ -410,17 +438,40 @@ impl SegmentGrid<'_> {
             cell,
             nx,
             ny,
-            cells: vec![Vec::new(); nx * ny],
+            starts: vec![0; nx * ny + 1],
+            held: Vec::new(),
+            runs: Vec::new(),
         };
-        for (i, &(a, b)) in segs.iter().enumerate() {
-            let (x0, y0) = grid.cell_of(Vec2::new(a.x.min(b.x), a.y.min(b.y)));
-            let (x1, y1) = grid.cell_of(Vec2::new(a.x.max(b.x), a.y.max(b.y)));
+        // The cells each segment's box covers are counted, then filled in, into one list for all.
+        let span = |g: &SegmentGrid, (a, b): (Vec2, Vec2)| {
+            let (x0, y0) = g.cell_of(Vec2::new(a.x.min(b.x), a.y.min(b.y)));
+            let (x1, y1) = g.cell_of(Vec2::new(a.x.max(b.x), a.y.max(b.y)));
+            (x0, y0, x1, y1)
+        };
+        for &seg in segs {
+            let (x0, y0, x1, y1) = span(&grid, seg);
             for y in y0..=y1 {
                 for x in x0..=x1 {
-                    grid.cells[y * nx + x].push(i as u32);
+                    grid.starts[y * nx + x + 1] += 1;
                 }
             }
         }
+        for c in 0..nx * ny {
+            grid.starts[c + 1] += grid.starts[c];
+        }
+        let mut fill: Vec<usize> = grid.starts[..nx * ny].to_vec();
+        let mut held = vec![0; grid.starts[nx * ny]];
+        for (i, &seg) in segs.iter().enumerate() {
+            let (x0, y0, x1, y1) = span(&grid, seg);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let at = &mut fill[y * nx + x];
+                    held[*at] = i as u32;
+                    *at += 1;
+                }
+            }
+        }
+        grid.held = held;
         grid
     }
 
@@ -429,37 +480,92 @@ impl SegmentGrid<'_> {
         (at(p.x - self.lo.x, self.nx), at(p.y - self.lo.y, self.ny))
     }
 
+    /// The least [`segment_distance_squared`] from `p` over all the segments, run by run of
+    /// [`SegmentGrid::RUN`] in the order of their boxes' bounds, nearest first. A run whose bound
+    /// exceeds the least square found so far is passed over with every run after it: none of its
+    /// squares can be the least, and the least of a set of squares is the same whichever are
+    /// visited first, as `min` passes over a NaN in any order.
+    ///
+    /// The bound is that of the box of the run's ends, less a margin for rounding. A segment's
+    /// square is `|q|²`, `q = p − (a + d·t)` with `d = b − a` and `t` clamped to `[0, 1]`. The foot
+    /// `a + d·t` falls within the segment's own box but for at most `4ε(|a| + |b|) ≤ 8εM` along
+    /// each axis, `M` the greatest magnitude of the box's ends and `p` along it, and `p`'s gap to
+    /// the box along the axis is found to within `2εM`; so `|q|` along the axis is at least the gap
+    /// found less `45εM` (`1e-14·M`) wherever that is positive, and rounding in squaring and
+    /// summing, which moves `|q|²` and the bound by a few `ε` each, is covered by taking the bound
+    /// `1e-14` short and `1e-300` lower besides, for squares near underflow (Higham, *Accuracy and
+    /// Stability of Numerical Algorithms*, 2nd ed., 2002, §2.2–2.3). A bound that is not a number
+    /// is taken as no bound.
+    fn least_square(&self, p: Vec2) -> f64 {
+        let mut order = [(0.0, 0); Self::FEW.div_ceil(Self::RUN)];
+        let ranked = &mut order[..self.runs.len()];
+        for (k, (lo, hi)) in self.runs.iter().enumerate() {
+            let gap = |lo: f64, hi: f64, x: f64| {
+                let margin = 1e-14 * lo.abs().max(hi.abs()).max(x.abs());
+                ((lo - x).max(x - hi).max(0.0) - margin).max(0.0)
+            };
+            let (gx, gy) = (gap(lo.x, hi.x, p.x), gap(lo.y, hi.y, p.y));
+            let bound = (gx * gx + gy * gy) * (1.0 - 1e-14) - 1e-300;
+            ranked[k] = (if bound.is_nan() { 0.0 } else { bound }, k);
+        }
+        ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut best = f64::INFINITY;
+        for &(bound, k) in ranked.iter() {
+            if bound > best {
+                break;
+            }
+            let end = ((k + 1) * Self::RUN).min(self.segs.len());
+            for &(a, b) in &self.segs[k * Self::RUN..end] {
+                best = best.min(segment_distance_squared(p, a, b));
+            }
+        }
+        best
+    }
+
+    /// The segments of the cell at `(x, y)`.
+    fn in_cell(&self, x: usize, y: usize) -> &[u32] {
+        let c = y * self.nx + x;
+        &self.held[self.starts[c]..self.starts[c + 1]]
+    }
+
     /// The distance from `p` to the nearest segment, infinite when there is none.
     fn nearest(&self, p: Vec2) -> f64 {
-        if self.cells.is_empty() {
+        if self.starts.is_empty() {
             // The least of the same distances the cells would give: the root of the least square,
             // the root being correctly rounded and never decreasing.
-            return self
-                .segs
-                .iter()
-                .map(|&(a, b)| segment_distance_squared(p, a, b))
-                .fold(f64::INFINITY, f64::min)
-                .sqrt();
+            return self.least_square(p).sqrt();
         }
         let (cx, cy) = self.cell_of(p);
         let mut best = f64::INFINITY;
-        for r in 0..self.nx.max(self.ny) {
+        let visit = |x: usize, y: usize, best: &mut f64| {
+            for &i in self.in_cell(x, y) {
+                let (a, b) = self.segs[i as usize];
+                *best = best.min(segment_distance(p, a, b));
+            }
+        };
+        visit(cx, cy, &mut best);
+        for r in 1..self.nx.max(self.ny) {
             // A cell in ring `r` or beyond lies at least `r − 1` cells from `p`, wherever `p` is
             // in its own cell.
-            if r > 0 && best <= (r - 1) as f64 * self.cell {
+            if best <= (r - 1) as f64 * self.cell {
                 break;
             }
+            // Ring `r` is the cells `r` from `p`'s own along `x` or `y`, whichever is more: the
+            // rows `r` below and above, as far as the ring reaches along them, and the columns `r`
+            // left and right between those rows. The least distance is the same whatever order
+            // the cells are visited in, as `min` passes over a NaN distance in any order.
             let (x0, x1) = (cx.saturating_sub(r), (cx + r).min(self.nx - 1));
-            let (y0, y1) = (cy.saturating_sub(r), (cy + r).min(self.ny - 1));
-            for y in y0..=y1 {
+            let rows = [cy.checked_sub(r), Some(cy + r).filter(|&y| y < self.ny)];
+            for y in rows.into_iter().flatten() {
                 for x in x0..=x1 {
-                    if x.abs_diff(cx).max(y.abs_diff(cy)) != r {
-                        continue;
-                    }
-                    for &i in &self.cells[y * self.nx + x] {
-                        let (a, b) = self.segs[i as usize];
-                        best = best.min(segment_distance(p, a, b));
-                    }
+                    visit(x, y, &mut best);
+                }
+            }
+            let (y0, y1) = ((cy + 1).saturating_sub(r), (cy + r - 1).min(self.ny - 1));
+            let cols = [cx.checked_sub(r), Some(cx + r).filter(|&x| x < self.nx)];
+            for x in cols.into_iter().flatten() {
+                for y in y0..=y1 {
+                    visit(x, y, &mut best);
                 }
             }
         }
@@ -1376,6 +1482,145 @@ mod tests {
         let flat = [(Vec2::new(1.0, 2.0), Vec2::new(1.0, 2.0))];
         assert_eq!(SegmentGrid::new(&flat).nearest(Vec2::new(4.0, 6.0)), 5.0);
         assert_eq!(SegmentGrid::new(&[]).nearest(Vec2::ZERO), f64::INFINITY);
+    }
+
+    /// The ring search gives the least distance over every segment to the bit, for outlines of
+    /// many short segments (a face's boundary sampled finely) placed and stretched at random, and
+    /// points inside, on and well outside them.
+    #[test]
+    fn the_segment_grid_finds_the_nearest_of_random_outlines() {
+        // A fixed-seed linear congruential generator (Knuth's MMIX constants).
+        let seed = std::cell::Cell::new(0x0bad_5eed_u64);
+        let next = || {
+            seed.set(
+                seed.get()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407),
+            );
+            (seed.get() >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for case in 0..60 {
+            let (w, h) = (0.01 + 50.0 * next(), 0.01 + 50.0 * next());
+            let at = Vec2::new(200.0 * next() - 100.0, 200.0 * next() - 100.0);
+            let corners =
+                [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| at + Vec2::new(x, y));
+            let per = 33 + case % 40;
+            let mut pts = Vec::new();
+            for k in 0..4 {
+                for j in 0..per {
+                    let f = j as f64 / per as f64;
+                    pts.push(corners[k].lerp(corners[(k + 1) % 4], f));
+                }
+            }
+            // A hole of a few segments, wherever it falls.
+            let c = at + Vec2::new(w * next(), h * next());
+            let r = 0.2 * w.min(h) * next();
+            let mut segs: Vec<(Vec2, Vec2)> = (0..pts.len())
+                .map(|i| (pts[i], pts[(i + 1) % pts.len()]))
+                .collect();
+            for k in 0..7 {
+                let a = |k: usize| {
+                    let t = std::f64::consts::TAU * k as f64 / 7.0;
+                    c + Vec2::new(r * t.cos(), r * t.sin())
+                };
+                segs.push((a(k), a(k + 1)));
+            }
+            let grid = SegmentGrid::new(&segs);
+            assert!(!grid.starts.is_empty(), "case {case} has cells");
+            for _ in 0..50 {
+                let p = at + Vec2::new(w * (3.0 * next() - 1.0), h * (3.0 * next() - 1.0));
+                let all = segs
+                    .iter()
+                    .map(|&(a, b)| segment_distance(p, a, b))
+                    .fold(f64::INFINITY, f64::min);
+                assert_eq!(
+                    grid.nearest(p).to_bits(),
+                    all.to_bits(),
+                    "case {case} at {p:?}"
+                );
+            }
+            let p = pts[(next() * pts.len() as f64) as usize];
+            assert_eq!(grid.nearest(p), 0.0, "case {case} on the outline");
+        }
+    }
+
+    /// With few segments, passing over runs whose bound exceeds the least square found gives the
+    /// least square over every segment to the bit: for outlines sampled finely and coarsely, far
+    /// from the origin and near it, with segments of no length, for points inside, outside, on a
+    /// run's box and a hair off it, and for a point that is not a number.
+    #[test]
+    fn few_segments_give_the_least_square_of_them_all() {
+        // A fixed-seed linear congruential generator (Knuth's MMIX constants).
+        let seed = std::cell::Cell::new(0x7e57_f00d_u64);
+        let next = || {
+            seed.set(
+                seed.get()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407),
+            );
+            (seed.get() >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let all = |segs: &[(Vec2, Vec2)], p: Vec2| {
+            segs.iter()
+                .map(|&(a, b)| segment_distance_squared(p, a, b))
+                .fold(f64::INFINITY, f64::min)
+        };
+        for case in 0..300 {
+            let far = [0.0, 1.0, 1e3, 1e6, 1e9][case % 5];
+            let at = Vec2::new(far * (2.0 * next() - 1.0), far * (2.0 * next() - 1.0));
+            let size = [1e-6, 1e-3, 1.0, 40.0][(case / 5) % 4];
+            let n = 1 + (next() * SegmentGrid::FEW as f64) as usize;
+            // A wobbling closed outline, the first segments kept of no length now and then.
+            let pts: Vec<Vec2> = (0..n)
+                .map(|k| {
+                    let t = std::f64::consts::TAU * k as f64 / n as f64;
+                    let r = size * (1.0 + 0.3 * (3.0 * t).sin() + 0.01 * next());
+                    at + Vec2::new(r * t.cos(), 0.6 * r * t.sin())
+                })
+                .collect();
+            let segs: Vec<(Vec2, Vec2)> = (0..n)
+                .map(|i| {
+                    let a = pts[i];
+                    let b = if case % 7 == 0 && i < 3 {
+                        a
+                    } else {
+                        pts[(i + 1) % n]
+                    };
+                    (a, b)
+                })
+                .collect();
+            let grid = SegmentGrid::new(&segs);
+            assert!(grid.starts.is_empty(), "case {case} has no cells");
+            let mut points: Vec<Vec2> = (0..40)
+                .map(|_| {
+                    at + Vec2::new(
+                        3.0 * size * (2.0 * next() - 1.0),
+                        3.0 * size * (2.0 * next() - 1.0),
+                    )
+                })
+                .collect();
+            for &(lo, hi) in &grid.runs {
+                let ulp = |x: f64| f64::from_bits(x.to_bits() + 1) - x;
+                let mid = (lo + hi) * 0.5;
+                points.extend([
+                    lo,
+                    hi,
+                    Vec2::new(lo.x - ulp(lo.x.abs()), mid.y),
+                    Vec2::new(mid.x, hi.y + ulp(hi.y.abs())),
+                    Vec2::new(hi.x + 4.0 * ulp(hi.x.abs()), hi.y + 4.0 * ulp(hi.y.abs())),
+                ]);
+            }
+            points.extend(pts.iter().copied());
+            for p in points {
+                assert_eq!(
+                    grid.least_square(p).to_bits(),
+                    all(&segs, p).to_bits(),
+                    "case {case} at {p:?}"
+                );
+            }
+            let nan = Vec2::new(f64::NAN, at.y);
+            assert_eq!(grid.least_square(nan).to_bits(), all(&segs, nan).to_bits());
+        }
     }
 
     #[test]
