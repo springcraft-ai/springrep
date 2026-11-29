@@ -1034,3 +1034,62 @@ fn a_hyperboloid_turned_from_a_skew_line_is_offset_along_its_own_normal() {
     }
     assert!(meridian_worst > 100.0 * tol::LINEAR, "{meridian_worst:e}");
 }
+
+// Random L-shaped prisms with one or two side faces carried by a random shift: the faces the move
+// leaves as they were keep their memos, and each move gives what it gives with every face's memo
+// fresh, the same solid or the same refusal.
+#[test]
+fn faces_a_move_leaves_as_they_were_keep_their_memos_and_change_nothing() {
+    use std::sync::Arc;
+    let mut seed: u64 = 0x1a7e_5eed;
+    let mut next = move || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((seed >> 33) as f64) / f64::from(1u32 << 31)
+    };
+    let (mut kept, mut made, mut refused) = (0, 0, 0);
+    for case in 0..60 {
+        let (w, d) = (4.0 + 6.0 * next(), 4.0 + 6.0 * next());
+        let (a, c) = (1.0 + (w - 2.0) * next(), 1.0 + (d - 2.0) * next());
+        let pts = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(w, 0.0),
+            Vec2::new(w, c),
+            Vec2::new(a, c),
+            Vec2::new(a, d),
+            Vec2::new(0.0, d),
+        ];
+        let names = ["s0", "s1", "s2", "s3", "s4", "s5"];
+        let p = Profile::polygon(&pts, &names);
+        let b = sweep::extrude(&p, &Frame::WORLD, 2.0 + 4.0 * next(), "box").unwrap();
+        let count = 1 + usize::from(next() < 0.4);
+        let faces: Vec<FaceId> = (0..count)
+            .map(|_| face(&b, names[(next() * 6.0) as usize % 6]))
+            .collect();
+        let shift = Vec3::new(8.0 * next() - 4.0, 8.0 * next() - 4.0, 0.0);
+        let motion = Transform::translation(shift);
+        FRESH.set(true);
+        let fresh = move_faces_by(&b, &faces, &motion);
+        FRESH.set(false);
+        let shared = move_faces_by(&b, &faces, &motion);
+        match (&shared, &fresh) {
+            (Ok(s), Ok(f)) => {
+                assert_eq!(s, f, "case {case}");
+                assert!(check::check(s).is_empty(), "case {case}");
+                made += 1;
+                kept += s
+                    .face_ids()
+                    .filter(|&g| Arc::ptr_eq(&s.shared_memo(g), &b.shared_memo(g)))
+                    .count();
+            }
+            (Err(s), Err(f)) => {
+                assert_eq!(s.to_string(), f.to_string(), "case {case}");
+                refused += 1;
+            }
+            _ => panic!("case {case}: {shared:?} against {fresh:?}"),
+        }
+    }
+    assert!(made >= 20 && refused >= 5, "{made} made, {refused} refused");
+    assert!(kept >= 20, "{kept} faces kept their memos");
+}

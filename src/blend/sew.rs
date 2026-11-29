@@ -583,6 +583,13 @@ fn sewn_parts(
                 out.continue_loop(lp);
             }
         }
+        // A face the blend leaves as it was is the body's face exactly: its loops' coedges in
+        // their order, on edges of the same curves and ranges between vertices at the same
+        // points, with the same pcurves. So it keeps what was worked out about it, and the check
+        // below reads that as it does for a face a boolean passes through uncut.
+        if !touched && keep_memos() {
+            out.share_memo(nf, body.shared_memo(f));
+        }
         if touched {
             let fresh = |x: EdgeId| !kept.contains(&x);
             let hits = crossings(&out, nf, &fresh);
@@ -694,6 +701,25 @@ fn sewn_parts(
         return unify(&out).map_err(|e| format!("merging the sewn faces: {e}"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Sews this thread's blends with fresh memos on every face, in tests, so the faces a blend
+    /// leaves as they were can be held to what they give without the memos they keep.
+    static FRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a face of the body the blend leaves as it was keeps its memo.
+fn keep_memos() -> bool {
+    #[cfg(test)]
+    {
+        !FRESH.get()
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
 }
 
 /// Two edges of a face that meet away from a vertex they share, the first one the blend made or
@@ -1961,6 +1987,59 @@ mod tests {
         }
         assert!(passed >= 100, "{passed} passed over");
         assert!(crossed >= 30, "{crossed} with crossings");
+    }
+
+    #[test]
+    fn faces_a_blend_leaves_as_they_were_keep_their_memos_and_change_nothing() {
+        // Random blocks with one to three random edges rounded at a random radius, some too large
+        // to fit: the faces each round leaves as they were keep their memos, and each round gives
+        // what it gives with every face's memo fresh, the same solid or the same refusal.
+        use std::sync::Arc;
+        let mut seed: u64 = 0xb1e4_d5ee;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as f64) / f64::from(1u32 << 31)
+        };
+        let (mut kept, mut made, mut refused) = (0, 0, 0);
+        for case in 0..40 {
+            let b = block(2.0 + 8.0 * next(), 2.0 + 8.0 * next(), 2.0 + 8.0 * next());
+            let all: Vec<_> = b.edge_ids().collect();
+            let mut edges = Vec::new();
+            for _ in 0..1 + (next() * 3.0) as usize {
+                let e = all[(next() * all.len() as f64) as usize % all.len()];
+                if !edges.contains(&e) {
+                    edges.push(e);
+                }
+            }
+            let radius = 0.2 + 3.0 * next();
+            super::FRESH.set(true);
+            let fresh = crate::blend::fillet_edges(&b, &edges, radius, "fil");
+            super::FRESH.set(false);
+            let shared = crate::blend::fillet_edges(&b, &edges, radius, "fil");
+            match (&shared, &fresh) {
+                (Ok(s), Ok(f)) => {
+                    assert_eq!(s, f, "case {case}");
+                    assert!(check::check(s).is_empty(), "case {case}");
+                    made += 1;
+                    kept += s
+                        .face_ids()
+                        .filter(|&g| {
+                            b.face_ids()
+                                .any(|o| Arc::ptr_eq(&s.shared_memo(g), &b.shared_memo(o)))
+                        })
+                        .count();
+                }
+                (Err(s), Err(f)) => {
+                    assert_eq!(s.to_string(), f.to_string(), "case {case}");
+                    refused += 1;
+                }
+                _ => panic!("case {case}: {shared:?} against {fresh:?}"),
+            }
+        }
+        assert!(made >= 20 && refused >= 3, "{made} made, {refused} refused");
+        assert!(kept >= 20, "{kept} faces kept their memos");
     }
 
     fn prism(profile: &Profile, h: f64, id: &str) -> Brep {

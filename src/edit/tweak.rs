@@ -1639,6 +1639,7 @@ fn move_faces_carried(
                     .any(|&c| rebuilt[b.coedge(c).edge.index()])
             });
         let nf = out.add_face(surface.clone(), face.reversed, face.names.clone());
+        let mut same = !changed;
         for &lp in &face.loops {
             // The loop starts where it did: a moved surface keeps its parameters, so the old
             // start places a periodic u on the right side of the period.
@@ -1706,8 +1707,23 @@ fn move_faces_carried(
                         pcurve,
                     }
                 })
-                .collect();
+                .collect::<Vec<CoedgeSpec>>();
+            same = same
+                && specs.iter().zip(&b.lp(lp).coedges).all(|(spec, &c)| {
+                    let x = b.edge(b.coedge(c).edge);
+                    spec.pcurve == b.coedge(c).pcurve
+                        && !shifted[x.start.index()]
+                        && !shifted[x.end.index()]
+                });
             out.add_loop(nf, specs);
+        }
+        // A face neither moved nor beside an edge rebuilt is the old face exactly: its surface,
+        // its loops' coedges in their order and sense on edges of the same curves and ranges
+        // between vertices that, as compared, did not move, with the same pcurves. So it keeps
+        // what was worked out about it, and the check below reads that as it does for a face a
+        // boolean passes through uncut.
+        if same && keep_memos() {
+            out.share_memo(nf, b.shared_memo(f));
         }
         faces.push((f, nf));
     }
@@ -1731,6 +1747,25 @@ fn move_faces_carried(
         Err(Error::InvalidResult(
             issues.into_iter().map(|i| i.to_string()).collect(),
         ))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Builds this thread's moved faces with fresh memos, in tests, so the faces a move leaves as
+    /// they were can be held to what they give without the memos they keep.
+    static FRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a face the move leaves as it was keeps its memo.
+fn keep_memos() -> bool {
+    #[cfg(test)]
+    {
+        !FRESH.get()
+    }
+    #[cfg(not(test))]
+    {
+        true
     }
 }
 
