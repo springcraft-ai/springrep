@@ -93,6 +93,31 @@ fn a_torus_slid_along_its_axis_adds_the_prism_of_its_annulus() {
     );
 }
 
+// A ring of radii R and r lying flat, slid square to its axis by L, farther than its hole is wide
+// (L ≥ 2R). At height z its section is the annulus out to R + w, w = √(r² − z²), slid past its hole:
+// the stadium of radius R + w and length L, of area π(R + w)² + 2L(R + w). Over z that is
+// 2πrR² + π²Rr² + 4πr³/3 + 2L(2rR + πr²/2). Its top and bottom circles stay in their planes and
+// sweep the two flat stadiums πR² + 2RL, the outer half of the tube is left at either end,
+// 2πr(πR + 2r) in all, and its outermost circle's two sides sweep 2πrL between them.
+#[test]
+fn a_ring_slid_flat_past_its_hole_fills_it() {
+    let (big, small, l) = (6.0, 2.0, 15.0);
+    let ring = crate::primitive::torus(&Frame::WORLD, big, small, "ring").unwrap();
+    let b = solid(&ring, &Motion::Slide(Vec3::new(l, 0.0, 0.0)), "sw").unwrap();
+    let issues = check::check(&b);
+    assert!(issues.is_empty(), "{issues:?}");
+    let volume = 2.0 * PI * small * big * big
+        + PI * PI * big * small * small
+        + 4.0 / 3.0 * PI * small.powi(3)
+        + 2.0 * l * (2.0 * small * big + PI * small * small / 2.0);
+    let area = 2.0 * (PI * big * big + 2.0 * big * l)
+        + 2.0 * PI * small * (PI * big + 2.0 * small)
+        + 2.0 * PI * small * l;
+    let (got_v, got_a) = (measure::volume(&b), measure::area(&b));
+    assert!(rel(got_v, volume) < 1e-9, "{got_v} {volume}");
+    assert!(rel(got_a, area) < 1e-9, "{got_a} {area}");
+}
+
 // A leaning drum pushed straight down through a level plane: the parts of its sweep below and
 // above the plane, each cut off by the plane across its swept rims, make up the whole.
 #[test]
