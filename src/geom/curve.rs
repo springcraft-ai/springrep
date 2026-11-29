@@ -333,14 +333,68 @@ impl Curve {
                 if ds[k] > before || ds[k] > after {
                     continue;
                 }
-                let t = self.refine_nearest(p, a + (b - a) * k as f64 / n as f64, t0, t1, wrap);
-                let dt = self.eval(t).dist(p);
+                let mut t = self.refine_nearest(p, a + (b - a) * k as f64 / n as f64, t0, t1, wrap);
+                let mut dt = self.eval(t).dist(p);
+                // A piece whose parameter runs at very different rates along it (a rational
+                // piece of a long ellipse round its narrow end) can throw Newton's step out of
+                // the sample's neighbourhood, to a point farther than the sample: the least
+                // between the neighbours is then found where the distance's rate changes sign.
+                if dt > ds[k] {
+                    let at = |j: usize| a + (b - a) * j as f64 / n as f64;
+                    let (lo, hi) = (at(k.saturating_sub(1)), at((k + 1).min(n)));
+                    if let Some(s) = self.nearest_between(p, lo, hi) {
+                        let near = self.eval(s).dist(p);
+                        if near < dt {
+                            (t, dt) = (s, near);
+                        }
+                    }
+                }
                 if dt < best.0 {
                     best = (dt, t);
                 }
             }
         }
         best.1
+    }
+
+    /// The parameter in [lo, hi] where the distance to `p` stops falling and starts rising, the
+    /// root of (C(t) − p)·C′(t) between ends at which it is negative and positive: Newton's step
+    /// while it stays inside the bracket, halving it otherwise. `None` if the rate does not change
+    /// sign between the ends.
+    fn nearest_between(&self, p: Point3, mut lo: f64, mut hi: f64) -> Option<f64> {
+        let rate = |t: f64| {
+            let (c, d1) = self.d1(t);
+            (c - p).dot(d1)
+        };
+        if !(rate(lo) < 0.0 && rate(hi) > 0.0) {
+            return None;
+        }
+        let mut t = 0.5 * (lo + hi);
+        for _ in 0..200 {
+            let (c, d1, d2) = self.d2(t);
+            let r = c - p;
+            let f = r.dot(d1);
+            if f == 0.0 {
+                return Some(t);
+            }
+            if f < 0.0 {
+                lo = t;
+            } else {
+                hi = t;
+            }
+            let df = d1.norm2() + r.dot(d2);
+            let step = t - f / df;
+            let next = if df > 0.0 && step > lo && step < hi {
+                step
+            } else {
+                0.5 * (lo + hi)
+            };
+            if next == t || hi - lo <= 1e-15 * (1.0 + t.abs()) {
+                return Some(next);
+            }
+            t = next;
+        }
+        Some(t)
     }
 
     /// Newton's method on the squared distance to `p` from `t`, held to [t0, t1] or wrapped

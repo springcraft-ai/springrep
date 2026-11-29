@@ -460,7 +460,7 @@ fn a_cone_below_a_steep_plane_round_its_apex_measures_exactly_at_any_turn() {
         let skin = 2f64.sqrt() * (phi0 + d * d * g);
         let top = phi0 - e * (1.0 - e * e).max(0.0).sqrt();
         let face = (1.0 + c * c).sqrt() * (e * e * phi0.tan() + d * d * g);
-        for turn in [0.0f64, 0.3, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 5.5, 6.0] {
+        for turn in [0.0, 0.3, PI / 4.0, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 5.5, 6.0] {
             let (s, t) = turn.sin_cos();
             let n = Vec3::new(c * t, c * s, -1.0).unit().unwrap();
             let below = past(Vec3::new(0.0, 0.0, d), n, 2.0);
