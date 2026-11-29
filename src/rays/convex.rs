@@ -298,6 +298,68 @@ pub(crate) fn regions<'d>(b: &Brep, domain: impl Fn(FaceId) -> &'d Domain) -> Op
     Some(regions)
 }
 
+/// A solid torus: the points within `minor` of the circle of radius `major` about `axis` through
+/// `centre`, `major` more than `minor`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Ring {
+    pub centre: Point3,
+    /// A unit vector.
+    pub axis: Vec3,
+    pub major: f64,
+    pub minor: f64,
+}
+
+/// The solid torus the arena is, where it is one solid of one shell whose every face lies on one
+/// ring torus, with its outward normal pointing away from the tube's core circle; `None` for any
+/// other arena.
+///
+/// The surface `Σ` of a ring torus (its major radius more than its minor) splits space in two: the
+/// open solid torus `T` and an unbounded rest. A solid `S` that is the closure of its interior and
+/// whose boundary lies on `Σ` is the closure of `T`, as a convex solid is `K` in the module's
+/// notes: the points of its interior off `Σ` are open in space less `Σ`, and closed there too,
+/// since a limit of them off `Σ` lies in `S` and off its boundary; so they are all of `T`, all of
+/// the rest, both or none. The rest is unbounded and the solid is not; and none would leave the
+/// interior, an open set, inside `Σ`, which has none. So `S`'s interior holds `T`, and a point of
+/// `Σ` inside it would bring points of the rest, which lie beside every point of `Σ`. The interior
+/// is `T`, and `S` its closure. Unlike a convex solid's, no edge enters: the faces lie on `Σ`.
+pub(crate) fn ring(b: &Brep) -> Option<Ring> {
+    let mut solids = b.solid_ids();
+    let s = solids.next()?;
+    if solids.next().is_some() || b.has_tolerances() {
+        return None;
+    }
+    let shells = &b.solid(s).shells;
+    if shells.len() != 1 || b.shell(shells[0]).faces.len() != b.face_count() {
+        return None;
+    }
+    let mut ring: Option<(Frame, f64, f64)> = None;
+    for f in b.face_ids() {
+        let face = b.face(f);
+        let Surface::Torus(t) = &face.surface else {
+            return None;
+        };
+        let (.., right) = axes(&t.frame)?;
+        // The natural normal points away from the core circle in a right-handed frame, as a
+        // sphere's from its centre.
+        if !(t.minor > 0.0 && t.major > t.minor) || right == face.reversed {
+            return None;
+        }
+        // Faces cut from one torus share it exactly.
+        match ring {
+            None => ring = Some((t.frame, t.major, t.minor)),
+            Some(r) if r == (t.frame, t.major, t.minor) => {}
+            Some(_) => return None,
+        }
+    }
+    let (frame, major, minor) = ring?;
+    Some(Ring {
+        centre: frame.origin,
+        axis: frame.z.unit()?,
+        major,
+        minor,
+    })
+}
+
 /// The faces using edge `e`, one for each coedge: a seam's face twice.
 fn edge_faces(b: &Brep, e: EdgeId) -> Vec<FaceId> {
     b.edge_uses(e).iter().map(|&c| b.coedge_face(c)).collect()

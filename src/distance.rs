@@ -30,7 +30,7 @@ use crate::{
         self,
         bvh::{Bvh, on_segment, on_triangle, segment_triangle, segments},
     },
-    rays::Rays,
+    rays::{Rays, Region, Ring},
     tol,
     topo::{Brep, EdgeId, FaceId, SolidId, VertexId},
 };
@@ -766,6 +766,9 @@ const SEEDS_PER_PAIR: usize = 32;
 
 /// The closest distance between selection `sa` of `a` and `sb` of `b`, and a point of each at it.
 pub fn closest(a: &Brep, sa: &Selection, b: &Brep, sb: &Selection) -> Result<Closest> {
+    if let Some(c) = closed_form(a, sa, b, sb) {
+        return Ok(c);
+    }
     let (on_a, on_b) = (Extent::new(a, sa), Extent::new(b, sb));
     let (kept_a, kept_b) = (Domains::new(), Domains::new());
     // Solids that share a point are no distance apart, whatever else of them lies where.
@@ -787,13 +790,388 @@ pub fn closest(a: &Brep, sa: &Selection, b: &Brep, sb: &Selection) -> Result<Clo
     )
 }
 
+/// Where `sa` of `a` and `sb` of `b` are each a whole arena that is one solid in closed form (see
+/// [`Form`]), one of them a ball, the closest distance between them and a point of each at it;
+/// `None` otherwise, for the search.
+///
+/// A ball about `c` of radius `r` is the points within `r` of `c`, so a point of a solid `X` lies
+/// within `t` of the ball exactly where it lies within `t + r` of `c`: the distance between the
+/// two is the distance of `c` from `X` less `r`, or nothing where that is no more than `r`. The
+/// search's least result is that distance, the exact minimum over the two solids' points, and
+/// so is this. Where the nearest points are not alone (a ball about a torus's axis), the search
+/// gives one pair of them and this maybe another, each at the distance.
+pub(crate) fn closed_form(a: &Brep, sa: &Selection, b: &Brep, sb: &Selection) -> Option<Closest> {
+    // Only a ball's faces all lie on spheres, and a polyhedron's on planes; a form takes a proof,
+    // which is not sought for a pair that cannot be one of the two kinds.
+    let all = |x: &Brep, on: fn(&Surface) -> bool| x.face_ids().all(|f| on(&x.face(f).surface));
+    let sphere = |s: &Surface| matches!(s, Surface::Sphere(_));
+    let plane = |s: &Surface| matches!(s, Surface::Plane(_));
+    let balls = all(a, sphere) || all(b, sphere);
+    if !balls && !(all(a, plane) && all(b, plane)) {
+        return None;
+    }
+    let (fa, fb) = (Form::of(a, sa)?, Form::of(b, sb)?);
+    if !balls {
+        let (distance, on_a, on_b) = polyhedra_gap(&fa, &fb)?;
+        return Some(Closest {
+            distance,
+            on_a,
+            on_b,
+        });
+    }
+    if let Some((c, r)) = fa.ball() {
+        let (distance, on_b, on_a) = fb.ball_gap(c, r);
+        return Some(Closest {
+            distance,
+            on_a,
+            on_b,
+        });
+    }
+    let (c, r) = fb.ball()?;
+    let (distance, on_a, on_b) = fa.ball_gap(c, r);
+    Some(Closest {
+        distance,
+        on_a,
+        on_b,
+    })
+}
+
+/// The distance between two convex polyhedra that a plane parts by more than the tolerance, and a
+/// nearest point of each; `None` where either is not a convex polyhedron, or no such plane is
+/// found, for the search.
+///
+/// Two convex polyhedra are apart exactly where a plane parts them, and then one square to a face
+/// normal of one of them or to the cross product of an edge direction of each does (the theorem
+/// of the separating axis: Gottschalk, Lin and Manocha, "OBBTree: A Hierarchical Structure for
+/// Rapid Interference Detection", SIGGRAPH 1996); their vertices' extents along it then leave a
+/// gap. Apart, their nearest points `x` and `y` include a vertex of one or lie on an edge of each:
+/// were `x` inside a face or an edge of `A` and `y` inside a face of `B`, the distance, affine
+/// along any segment of `A`'s face or edge through `x` while `y` keeps its foot in `B`'s face,
+/// would fall one way or stay level, and level it slides `x` to an edge or a vertex, or `y` to an
+/// edge, at the same distance. So the least of each vertex's distance from the other solid (see
+/// [`convex_nearest`]) and of the distances between their edges is the distance.
+fn polyhedra_gap(fa: &Form, fb: &Form) -> Option<(f64, Point3, Point3)> {
+    let (ra, ea, va) = fa.polyhedron()?;
+    let (rb, eb, vb) = fb.polyhedron()?;
+    let normal = |r: &Region| match *r {
+        Region::Half { out, .. } => out,
+        _ => unreachable!("a polyhedron's regions are half-spaces"),
+    };
+    let direction = |(c, ..): &(Curve, f64, f64)| match c {
+        Curve::Line(l) => l.dir,
+        _ => unreachable!("a polyhedron's edges are straight"),
+    };
+    let mut axes: Vec<Vec3> = ra.iter().chain(rb).map(normal).collect();
+    for x in ea {
+        for y in eb {
+            axes.extend(direction(x).cross(direction(y)).unit());
+        }
+    }
+    let span = |vs: &[Point3], n: Vec3| {
+        vs.iter()
+            .map(|v| v.dot(n))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                (lo.min(x), hi.max(x))
+            })
+    };
+    let parted = axes.iter().any(|&n| {
+        let ((a0, a1), (b0, b1)) = (span(va, n), span(vb, n));
+        b0 - a1 > tol::LINEAR || a0 - b1 > tol::LINEAR
+    });
+    if !parted {
+        return None;
+    }
+    let mut best = (f64::INFINITY, Point3::ZERO, Point3::ZERO);
+    let mut offer = |(d, x, y): (f64, Point3, Point3)| {
+        if d < best.0 {
+            best = (d, x, y);
+        }
+    };
+    for &v in va {
+        let (d, q) = fb.nearest(v);
+        offer((d, v, q));
+    }
+    for &v in vb {
+        let (d, q) = fa.nearest(v);
+        offer((d, q, v));
+    }
+    for (x, x0, x1) in ea {
+        for (y, y0, y1) in eb {
+            offer(segments(x.eval(*x0), x.eval(*x1), y.eval(*y0), y.eval(*y1)));
+        }
+    }
+    Some(best)
+}
+
+/// How far a foot on one of a convex solid's regions may stand outside the others and still count
+/// as a point of the solid: a hair above rounding, far below the tolerance.
+const IN_REGIONS: f64 = 1e-3 * tol::LINEAR;
+
+/// A whole arena that is one solid in closed form: its nearest point to any point is worked out
+/// directly, where the search meshes it and seeds Newton's method from the mesh.
+#[derive(Debug)]
+enum Form {
+    /// A solid torus (see [`crate::rays::ring`]), which is exactly the points within the minor
+    /// radius of the core circle.
+    Ring(Ring),
+    /// A solid proved convex, which is the intersection `K` of its faces' regions, to within the
+    /// tolerance its edges keep to its faces (see [`crate::rays::convex_regions`]).
+    Convex {
+        regions: Vec<Region>,
+        /// Each edge, a straight segment or an arc of a circle, as its curve and range.
+        edges: Vec<(Curve, f64, f64)>,
+        vertices: Vec<Point3>,
+    },
+}
+
+impl Form {
+    /// The form of selection `sel` of `b`, where it names the arena's one solid and nothing
+    /// else, and that solid is of a form.
+    fn of(b: &Brep, sel: &Selection) -> Option<Form> {
+        let whole = sel.faces.is_empty()
+            && sel.edges.is_empty()
+            && sel.vertices.is_empty()
+            && sel.solids.len() == 1
+            && b.solid_ids().eq(sel.solids.iter().copied());
+        if !whole {
+            return None;
+        }
+        // Only the surfaces a form's faces lie on: a torus's, or those a convex solid's can.
+        let mut seen = 0;
+        for f in b.face_ids() {
+            seen |= match b.face(f).surface {
+                Surface::Torus(_) => 1,
+                Surface::Plane(_)
+                | Surface::Sphere(_)
+                | Surface::Cylinder(_)
+                | Surface::Cone(_) => 2,
+                _ => return None,
+            };
+        }
+        match seen {
+            1 => crate::rays::ring(b).map(Form::Ring),
+            2 => Form::convex(b),
+            _ => None,
+        }
+    }
+
+    fn convex(b: &Brep) -> Option<Form> {
+        let mut edges = Vec::new();
+        for e in b.edge_ids() {
+            let edge = b.edge(e);
+            // A pole has no curve, and its vertex stands for it.
+            let Some(c) = &edge.curve else { continue };
+            match c {
+                Curve::Line(_) => {}
+                Curve::Circle(ci) if orthonormal(&ci.frame) && ci.radius > 0.0 => {}
+                _ => return None,
+            }
+            let (t0, t1) = edge.range;
+            edges.push((c.clone(), t0.min(t1), t0.max(t1)));
+        }
+        let regions = crate::rays::convex_regions(b)?;
+        let vertices = b.vertex_ids().map(|v| b.vertex(v).point).collect();
+        Some(Form::Convex {
+            regions,
+            edges,
+            vertices,
+        })
+    }
+
+    /// The regions, edges and vertices of a convex polyhedron: a convex solid whose regions are
+    /// all half-spaces and whose edges are all straight.
+    #[allow(clippy::type_complexity)]
+    fn polyhedron(&self) -> Option<(&[Region], &[(Curve, f64, f64)], &[Point3])> {
+        let Form::Convex {
+            regions,
+            edges,
+            vertices,
+        } = self
+        else {
+            return None;
+        };
+        let flat = regions.iter().all(|r| matches!(r, Region::Half { .. }))
+            && edges.iter().all(|(c, ..)| matches!(c, Curve::Line(_)));
+        flat.then_some((regions, edges, vertices))
+    }
+
+    /// The ball's centre and radius, where the solid is a ball: convex, with one region.
+    fn ball(&self) -> Option<(Point3, f64)> {
+        match self {
+            Form::Convex { regions, .. } => match regions[..] {
+                [Region::Ball { centre, radius }] => Some((centre, radius)),
+                _ => None,
+            },
+            Form::Ring(_) => None,
+        }
+    }
+
+    /// The distance between this solid and the ball about `c` of radius `r`, and a nearest point
+    /// of this solid and one of the ball; where they meet, a point of both, twice.
+    fn ball_gap(&self, c: Point3, r: f64) -> (f64, Point3, Point3) {
+        let (d, q) = self.nearest(c);
+        if d <= r {
+            // `q` lies in this solid and within `r` of `c`: in both.
+            return (0.0, q, q);
+        }
+        (d - r, q, c + (q - c) * (r / d))
+    }
+
+    /// The point of the solid nearest `p`, and its distance: `p` itself, at none, inside.
+    fn nearest(&self, p: Point3) -> (f64, Point3) {
+        match self {
+            Form::Ring(t) => {
+                // The core circle's point nearest `p`, in the half-plane through the axis and `p`;
+                // from a point on the axis every point of the circle is as near, and one is taken.
+                let (.., out) = across(t.axis, p - t.centre);
+                let core = t.centre + out * t.major;
+                let d = p.dist(core);
+                if d <= t.minor {
+                    return (0.0, p);
+                }
+                (d - t.minor, core + (p - core) * (t.minor / d))
+            }
+            Form::Convex {
+                regions,
+                edges,
+                vertices,
+            } => convex_nearest(regions, edges, vertices, p),
+        }
+    }
+}
+
+/// `w` split along the unit `axis` and across it: its length along it, its distance from it, and
+/// the unit direction square to the axis toward it. Taking off the share along the axis leaves
+/// rounding of `w`'s size in every coordinate, the share along the axis among them, so it is taken
+/// off again; where what is left is no more than rounding, `w` lies on the axis, from which every
+/// direction square to it is as near, and one is taken.
+fn across(axis: Vec3, w: Vec3) -> (f64, f64, Vec3) {
+    let along = w.dot(axis);
+    let mut radial = w - axis * along;
+    radial = radial - axis * radial.dot(axis);
+    let x = radial.norm();
+    if x <= 1e-12 * w.norm() {
+        return (along, x, axis.any_perpendicular());
+    }
+    (along, x, radial * (1.0 / x))
+}
+
+/// Whether a frame's x and y are unit and square to each other, within rounding.
+fn orthonormal(f: &crate::math::Frame) -> bool {
+    (f.x.norm() - 1.0).abs() <= 1e-9
+        && (f.y.norm() - 1.0).abs() <= 1e-9
+        && f.x.dot(f.y).abs() <= 1e-9
+}
+
+/// The point of the convex solid with faces' regions `regions`, edges `edges` and vertices
+/// `vertices` nearest `p`, and its distance.
+///
+/// Inside every region, `p` is in the solid. Otherwise the nearest point `q` of `K` lies on its
+/// boundary, the solid's faces, edges and vertices. Inside a face, on the surface of region `R`,
+/// `K` is `R` near `q`, so `p − q` points along `R`'s outward normal, which makes `q` the nearest
+/// point of the convex `R` to `p` (the projection onto a convex set, which that normal fixes): the
+/// foot on a plane; the point of a sphere toward `p`; of a cylinder straight out from its axis
+/// toward `p`; of a cone, on the generator in the half-plane through its axis and `p`, or its
+/// apex behind that. Each foot all the regions hold, to within [`IN_REGIONS`], is a candidate, and
+/// so is the point of each edge nearest `p` and each vertex. Each candidate is a point of the
+/// solid, to within the tolerance, and `q` is one of them, so the nearest candidate is the answer.
+fn convex_nearest(
+    regions: &[Region],
+    edges: &[(Curve, f64, f64)],
+    vertices: &[Point3],
+    p: Point3,
+) -> (f64, Point3) {
+    if regions.iter().all(|r| r.outside(p) <= 0.0) {
+        return (0.0, p);
+    }
+    let mut best = (f64::INFINITY, p);
+    let mut offer = |q: Point3| {
+        let d = p.dist(q);
+        if d < best.0 {
+            best = (d, q);
+        }
+    };
+    for r in regions {
+        if r.outside(p) <= 0.0 {
+            continue;
+        }
+        let Some(q) = foot(r, p) else { continue };
+        if regions.iter().all(|other| other.outside(q) <= IN_REGIONS) {
+            offer(q);
+        }
+    }
+    for (c, t0, t1) in edges {
+        offer(on_edge(c, *t0, *t1, p));
+    }
+    for &v in vertices {
+        offer(v);
+    }
+    best
+}
+
+/// The nearest point of a region to `p`, which lies outside it: on its surface, or a cone's apex.
+fn foot(r: &Region, p: Point3) -> Option<Point3> {
+    Some(match *r {
+        Region::Half { origin, out } => p - out * (p - origin).dot(out),
+        Region::Ball { centre, radius } => centre + (p - centre).unit()? * radius,
+        Region::Tube {
+            origin,
+            axis,
+            radius,
+        } => {
+            let (along, _, out) = across(axis, p - origin);
+            origin + axis * along + out * radius
+        }
+        Region::Cone {
+            apex,
+            axis,
+            cos,
+            sin,
+        } => {
+            // In the half-plane through the axis and `p`: `a` along the axis, `x` across it, and
+            // the generator running from the apex along `(cos, sin)`.
+            let (a, x, out) = across(axis, p - apex);
+            let s = a * cos + x * sin;
+            if s <= 0.0 {
+                return Some(apex);
+            }
+            apex + axis * (s * cos) + out * (s * sin)
+        }
+    })
+}
+
+/// The point of the segment or circular arc `c` over `[t0, t1]` nearest `p`. Round a circle the
+/// squared distance is a constant less a multiple of `cos(t − θ)`, `θ` the angle of `p`'s foot in
+/// the circle's plane, so it falls toward `θ` from either side: the arc's nearest point is at `θ`
+/// where the arc holds it, else at the nearer end.
+fn on_edge(c: &Curve, t0: f64, t1: f64, p: Point3) -> Point3 {
+    match c {
+        Curve::Circle(ci) => {
+            let w = p - ci.frame.origin;
+            let (x, y) = (w.dot(ci.frame.x), w.dot(ci.frame.y));
+            if x != 0.0 || y != 0.0 {
+                let theta = t0 + (y.atan2(x) - t0).rem_euclid(std::f64::consts::TAU);
+                if theta <= t1 {
+                    return c.eval(theta);
+                }
+            }
+            let (a, z) = (c.eval(t0), c.eval(t1));
+            if p.dist(a) <= p.dist(z) { a } else { z }
+        }
+        _ => on_segment(p, c.eval(t0), c.eval(t1)),
+    }
+}
+
 /// An arena prepared for asking which of its points is nearest a point: its faces, edges and
-/// vertices, meshed once.
+/// vertices, meshed once; or, for a solid in closed form, that form alone.
 pub struct Nearest<'a> {
-    side: Side<'a>,
+    /// The selection, meshed; none for a solid in closed form.
+    side: Option<Side<'a>>,
     /// Whether the selection's solids are every face of the arena, so that whether they hold a
     /// point is asked of the arena's rays, whose search is kept with the arena.
     by_rays: bool,
+    /// The closed form of the arena's one solid, where the selection is all of it.
+    form: Option<Form>,
 }
 
 impl<'a> Nearest<'a> {
@@ -813,8 +1191,19 @@ impl<'a> Nearest<'a> {
     }
 
     /// The arena's solids, insides counted in: a point a solid holds is its own nearest point.
+    ///
+    /// A solid in closed form (see [`Form`]) is neither meshed nor given rays: its nearest point
+    /// to any point is worked out directly (see [`Form::nearest`]).
     pub fn solid(b: &'a Brep) -> Result<Nearest<'a>> {
-        Nearest::new(Side::new(b, &Selection::body(b))?)
+        let selection = Selection::body(b);
+        if let Some(form) = Form::of(b, &selection) {
+            return Ok(Nearest {
+                side: None,
+                by_rays: false,
+                form: Some(form),
+            });
+        }
+        Nearest::new(Side::new(b, &selection)?)
     }
 
     fn new(side: Side<'a>) -> Result<Nearest<'a>> {
@@ -822,22 +1211,38 @@ impl<'a> Nearest<'a> {
         let whole = !on.solid_faces.is_empty() && on.solid_faces.len() == on.b.face_count();
         // Prepared once here: each query then finds the arena's search kept.
         let by_rays = whole && Rays::new(on.b).is_ok();
-        Ok(Nearest { side, by_rays })
+        Ok(Nearest {
+            side: Some(side),
+            by_rays,
+            form: None,
+        })
     }
 
     /// The nearest point to `p`, as `on_b`, and its distance; `on_a` is `p`.
     pub fn to(&self, p: Point3) -> Result<Closest> {
+        let side_b = match (&self.side, &self.form) {
+            (Some(side), _) => side,
+            (None, Some(form)) => {
+                let (distance, on_b) = form.nearest(p);
+                return Ok(Closest {
+                    distance,
+                    on_a: p,
+                    on_b,
+                });
+            }
+            (None, None) => unreachable!("a nearest query has a mesh or a closed form"),
+        };
         let mut point = Brep::new();
         let v = point.add_vertex(p);
         let side = Side::new(&point, &Selection::vertex(v))?;
         let rays = if self.by_rays {
-            Some(Rays::new(self.side.on.b)?)
+            Some(Rays::new(side_b.on.b)?)
         } else {
             None
         };
         between(
             &side,
-            &self.side,
+            side_b,
             [&Domains::new(), &Domains::new()],
             rays.as_ref(),
         )
@@ -1081,8 +1486,22 @@ mod tests {
         ] {
             let b = block([1.0, 1.0, 4.0 + lift], [2.0; 3]);
             let (sa, sb) = (Selection::body(&a), Selection::body(&b));
-            assert_eq!(bodies(&a, &b), searched(&a, &sa, &b, &sb), "lift {lift}");
-            assert_eq!(bodies(&b, &a), searched(&b, &sb, &a, &sa), "lift {lift}");
+            // A plane parts the blocks lifted a hair, which their closed form answers; nearer, no
+            // plane parts them by the tolerance, and the search does.
+            let parted = lift > tol::LINEAR;
+            assert_eq!(
+                closed_form(&a, &sa, &b, &sb).is_some(),
+                parted,
+                "lift {lift}"
+            );
+            for (x, sx, y, sy) in [(&a, &sa, &b, &sb), (&b, &sb, &a, &sa)] {
+                let (got, want) = (closest(x, sx, y, sy).unwrap(), searched(x, sx, y, sy));
+                if parted {
+                    assert_eq!(got.distance, want.distance, "lift {lift}");
+                } else {
+                    assert_eq!(got, want, "lift {lift}");
+                }
+            }
             assert!(is_meshed(&b), "lift {lift}");
         }
         let b = block([1.0, 1.0, 4.0 + hair], [2.0; 3]);
@@ -1215,7 +1634,9 @@ mod tests {
         .unwrap();
         let bored = boolean::difference(&block([0.0; 3], [4.0, 4.0, 3.0]), &bore).unwrap();
         for b in [&plain, &bored] {
-            let nearest = Nearest::solid(b).unwrap();
+            // Meshed and asked of rays, as `Nearest::solid` prepares a solid of no closed form:
+            // the plain block has one, which it would answer from instead.
+            let nearest = Nearest::new(Side::new(b, &Selection::body(b)).unwrap()).unwrap();
             assert!(nearest.by_rays);
             let bb = crate::measure::bbox(b);
             let n = 120;
@@ -1240,6 +1661,256 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A fixed sequence of numbers in `[0, 1)`, a linear congruential generator's (Knuth's MMIX
+    /// constants), so a randomized test draws the same cases on every platform.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        fn within(&mut self, bb: &Aabb, grow: f64) -> Point3 {
+            let d = bb.max - bb.min;
+            let mut at =
+                |k: usize| bb.min[k] - grow * d[k] + (1.0 + 2.0 * grow) * d[k] * self.next();
+            Vec3::new(at(0), at(1), at(2))
+        }
+    }
+
+    /// Solids each of a closed form, turned every way: a block, a cylinder, a frustum, a cone to
+    /// its apex, a ball and a torus.
+    fn forms() -> Vec<Brep> {
+        let turned = |o: [f64; 3], z: [f64; 3]| {
+            Frame::new(
+                Vec3::from_array(o),
+                Vec3::from_array(z),
+                Vec3::new(0.3, -0.8, 0.5),
+            )
+            .unwrap()
+        };
+        vec![
+            primitive::block(
+                &turned([0.5, -1.0, 0.25], [0.2, 0.3, 0.9]),
+                Vec3::new(3.0, 2.0, 1.5),
+                "b",
+            )
+            .unwrap(),
+            primitive::cylinder(&turned([1.0, 2.0, -0.5], [-0.4, 0.1, 0.8]), 1.25, 3.0, "c")
+                .unwrap(),
+            primitive::cone(
+                &turned([-1.0, 0.5, 2.0], [0.7, 0.7, 0.1]),
+                1.5,
+                0.5,
+                2.5,
+                "f",
+            )
+            .unwrap(),
+            primitive::cone(
+                &turned([2.0, -2.0, 1.0], [0.1, -0.2, -1.0]),
+                1.0,
+                0.0,
+                2.0,
+                "k",
+            )
+            .unwrap(),
+            primitive::sphere(&turned([0.25, 0.75, -1.5], [0.6, -0.3, 0.5]), 1.75, "s").unwrap(),
+            primitive::torus(
+                &turned([-0.5, -0.25, 0.75], [0.3, 0.9, -0.2]),
+                2.0,
+                0.6,
+                "t",
+            )
+            .unwrap(),
+        ]
+    }
+
+    /// The distance from `p` to `b`'s solid by the search, which a vertex's selection asks.
+    fn searched_from(p: Point3, b: &Brep) -> Closest {
+        let mut point = Brep::new();
+        let v = point.add_vertex(p);
+        let c = closest(&point, &Selection::vertex(v), b, &Selection::body(b)).unwrap();
+        assert!(Form::of(&point, &Selection::vertex(v)).is_none());
+        c
+    }
+
+    #[test]
+    fn the_nearest_point_of_a_solid_in_closed_form_is_the_searchs() {
+        let mut lcg = Lcg(0x5eed_0001);
+        for b in &forms() {
+            let nearest = Nearest::solid(b).unwrap();
+            assert!(nearest.form.is_some() && nearest.side.is_none());
+            let bb = crate::measure::bbox(b);
+            // Points on the axis of a solid of revolution, where the nearest points may run
+            // round a circle, or along a line through its middle.
+            let axis = b.face_ids().find_map(|f| match &b.face(f).surface {
+                Surface::Torus(t) => Some(t.frame),
+                Surface::Cylinder(c) => Some(c.frame),
+                Surface::Cone(c) => Some(c.frame),
+                Surface::Sphere(s) => Some(s.frame),
+                _ => None,
+            });
+            let on_axis: Vec<Point3> = match axis {
+                Some(f) => [-3.0, -1.0, -0.25, 0.0, 0.5, 2.0, 4.0]
+                    .iter()
+                    .map(|&t| f.origin + f.z * t)
+                    .collect(),
+                None => Vec::new(),
+            };
+            let drawn: Vec<Point3> = (0..40).map(|_| lcg.within(&bb, 0.5)).collect();
+            for p in on_axis.into_iter().chain(drawn) {
+                let got = nearest.to(p).unwrap();
+                let want = searched_from(p, b);
+                assert!(
+                    (got.distance - want.distance).abs() <= 1e-9,
+                    "{p:?}: {} for {}",
+                    got.distance,
+                    want.distance
+                );
+                assert_eq!(got.on_a, p);
+                assert!((p.dist(got.on_b) - got.distance).abs() <= 1e-12);
+                // The point given lies in the solid.
+                assert!(searched_from(got.on_b, b).distance <= 1e-9, "{p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_ball_is_as_far_from_a_solid_in_closed_form_as_the_search_finds() {
+        let mut lcg = Lcg(0x5eed_0002);
+        let all = forms();
+        let ball = |c: Point3, r: f64| {
+            let frame = Frame::new(c, Vec3::new(0.2, 0.5, 0.8), Vec3::X).unwrap();
+            primitive::sphere(&frame, r, "ball").unwrap()
+        };
+        for b in &all {
+            let bb = crate::measure::bbox(b);
+            for k in 0..8 {
+                let r = 0.25 + lcg.next();
+                let c = lcg.within(&bb, 0.75);
+                // Every other ball is moved to touch the solid, or to stand a hair off it.
+                let c = match k % 4 {
+                    1 | 2 => {
+                        let (d, q) = Form::of(b, &Selection::body(b)).unwrap().nearest(c);
+                        if d <= 0.0 {
+                            continue;
+                        }
+                        let gap = if k % 4 == 1 { 0.0 } else { 1e-4 };
+                        q + (c - q) * ((r + gap) / d)
+                    }
+                    _ => c,
+                };
+                let a = ball(c, r);
+                let (sa, sb) = (Selection::body(&a), Selection::body(b));
+                for (x, sx, y, sy) in [(&a, &sa, b, &sb), (b, &sb, &a, &sa)] {
+                    let got = closest(x, sx, y, sy).unwrap();
+                    let want = searched(x, sx, y, sy);
+                    assert!(
+                        (got.distance - want.distance).abs() <= 1e-9,
+                        "ball {c:?} {r}: {} for {}",
+                        got.distance,
+                        want.distance
+                    );
+                    assert!((got.on_a.dist(got.on_b) - got.distance).abs() <= 1e-12);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn convex_polyhedra_a_plane_parts_are_as_far_apart_as_the_search_finds() {
+        // Pairs of blocks turned every way, the second moved off along a random direction until
+        // a plane parts them by a gap from a hair to a block's size, or left where it lands.
+        let mut lcg = Lcg(0x5eed_0003);
+        let turned = |lcg: &mut Lcg| {
+            let mut v = || Vec3::new(lcg.next() - 0.5, lcg.next() - 0.5, lcg.next() - 0.5);
+            let (o, z, x) = (v() * 4.0, v(), v());
+            Frame::new(o, z, x).unwrap()
+        };
+        let (mut parted, mut met) = (0, 0);
+        for k in 0..24 {
+            let a = primitive::block(&turned(&mut lcg), Vec3::new(2.0, 1.5, 1.0), "a").unwrap();
+            let size = Vec3::new(0.5 + lcg.next(), 0.5 + lcg.next(), 0.5 + 2.0 * lcg.next());
+            let b = primitive::block(&turned(&mut lcg), size, "b").unwrap();
+            let (sa, sb) = (Selection::body(&a), Selection::body(&b));
+            let fast = closed_form(&a, &sa, &b, &sb);
+            let want = searched(&a, &sa, &b, &sb);
+            match fast {
+                Some(got) => {
+                    parted += 1;
+                    assert!(
+                        (got.distance - want.distance).abs() <= 1e-9,
+                        "pair {k}: {} for {}",
+                        got.distance,
+                        want.distance
+                    );
+                    assert!((got.on_a.dist(got.on_b) - got.distance).abs() <= 1e-12);
+                    assert_eq!(closest(&a, &sa, &b, &sb).unwrap(), got);
+                }
+                None => {
+                    met += 1;
+                    // No plane parts them by the tolerance: they meet, or nearly.
+                    assert!(want.distance <= 1e-6, "pair {k}: {}", want.distance);
+                }
+            }
+        }
+        assert!(parted >= 8 && met >= 2, "{parted} parted, {met} met");
+        // Blocks a hair apart face to face, and touching.
+        let a = block([0.0; 3], [3.0; 3]);
+        for (gap, apart) in [(1e-6, true), (1e-3, true), (0.0, false)] {
+            let b = block([3.0 + gap, 0.5, 0.5], [1.0; 3]);
+            let (sa, sb) = (Selection::body(&a), Selection::body(&b));
+            let fast = closed_form(&a, &sa, &b, &sb);
+            assert_eq!(fast.is_some(), apart);
+            if let Some(got) = fast {
+                assert!((got.distance - gap).abs() <= 1e-12, "{}", got.distance);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_whole_solid_of_a_closed_form_has_one() {
+        let all = forms();
+        for b in &all {
+            assert!(Form::of(b, &Selection::body(b)).is_some());
+            let one = Selection::face(b.face_ids().next().unwrap());
+            assert!(Form::of(b, &one).is_none());
+        }
+        let ball =
+            matches!(Form::of(&all[4], &Selection::body(&all[4])), Some(f) if f.ball().is_some());
+        assert!(ball);
+        assert!(matches!(
+            Form::of(&all[5], &Selection::body(&all[5])),
+            Some(Form::Ring(_))
+        ));
+        // Not convex, or not one surface: a drilled block, a torus whose tube reaches its axis,
+        // and a ball with a block cut from it.
+        let rod = primitive::cylinder(
+            &Frame::new(Vec3::new(1.0, 1.0, -1.0), Vec3::Z, Vec3::X).unwrap(),
+            0.5,
+            5.0,
+            "r",
+        )
+        .unwrap();
+        let drilled = boolean::difference(&block([0.0; 3], [2.0; 3]), &rod).unwrap();
+        let horn = primitive::horn_torus(&Frame::WORLD, 1.0, "h").unwrap();
+        let ball = primitive::sphere(&Frame::WORLD, 1.0, "s").unwrap();
+        let bitten = boolean::difference(&ball, &block([0.0; 3], [2.0; 3])).unwrap();
+        for b in [&drilled, &horn, &bitten] {
+            assert!(Form::of(b, &Selection::body(b)).is_none());
+        }
+    }
+
+    #[test]
+    fn a_nearest_query_stays_send_sync_and_unwind_safe() {
+        fn traits<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        traits::<Nearest<'static>>();
     }
 
     #[test]

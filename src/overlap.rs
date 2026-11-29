@@ -322,7 +322,32 @@ pub fn meeting(a: &Body, b: &Body, rel: &Transform) -> Result<Meeting> {
 }
 
 /// How two solids meet as they stand, each in the one frame.
+///
+/// Two solids known to stand more than the tolerance apart before either is meshed meet as
+/// [`meeting`] finds they do, from their distance alone: either their exact boxes are that far
+/// apart, or their closed forms say how far (see `distance::closed_form`). Two such solids share
+/// no material, which is the one answer of [`overlap`] that [`meeting`] does not pass over: their
+/// meshes, each within its deflection of its solid, either stay apart by more than both
+/// deflections, so that neither mesh holds a point of the other, which lies outside the other
+/// solid and farther than its deflection from its mesh; or come near, and the intersection of the
+/// two is empty. [`meeting`] then asks for the distance between the solid and the other placed by
+/// the identity, which is asked here of the same two.
 pub fn between(a: &Brep, b: &Brep) -> Result<Meeting> {
+    let mut placed = b.clone();
+    placed.transform(&Transform::IDENTITY);
+    let (sa, sb) = (Selection::body(a), Selection::body(&placed));
+    let gap = match distance::closed_form(a, &sa, &placed, &sb) {
+        Some(c) => Some(c.distance),
+        None if crate::mesh::bvh::box_gap(&measure::bbox(a), &measure::bbox(&placed))
+            > tol::LINEAR =>
+        {
+            Some(distance::closest(a, &sa, &placed, &sb)?.distance)
+        }
+        None => None,
+    };
+    if let Some(gap) = gap.filter(|&g| g > tol::LINEAR) {
+        return Ok(Meeting::Apart(gap));
+    }
     meeting(
         &Body::new(a.clone())?,
         &Body::new(b.clone())?,
@@ -898,6 +923,62 @@ mod tests {
             panic!("an overlapping pair read as {shared:?}");
         };
         assert!((v - 24.0).abs() < 1e-9, "{v}");
+    }
+
+    /// How two solids meet by meshing both, the way [`between`] does where nothing stands them
+    /// apart first.
+    fn meshed_meeting(a: &Brep, b: &Brep) -> Meeting {
+        let (x, y) = (Body::new(a.clone()).unwrap(), Body::new(b.clone()).unwrap());
+        meeting(&x, &y, &Transform::IDENTITY).unwrap()
+    }
+
+    #[test]
+    fn solids_stood_apart_before_meshing_meet_as_their_meshes_say() {
+        // Balls, blocks turned every way and a ball against a block, placed from overlapping to
+        // well apart and a hair off one another; and blocks whose boxes stand apart.
+        let mut seed: u64 = 0x5eed_0004;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut shown = 0;
+        for k in 0..30 {
+            let mut v = || Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5);
+            let (z, x) = (v(), v());
+            let frame = Frame::new(Vec3::ZERO, z, x).unwrap();
+            let (dir, at) = (v().unit().unwrap(), v());
+            let reach = [0.5, 1.5, 2.0 + 1e-5, 4.0][k % 4];
+            let offset = at * 0.1 + dir * reach;
+            let ball = |o: Vec3, r: f64| {
+                crate::primitive::sphere(&Frame::new(o, z, x).unwrap(), r, "s").unwrap()
+            };
+            let cube = |o: Vec3| {
+                let f = Frame { origin: o, ..frame };
+                crate::primitive::block(&f, Vec3::new(2.0, 1.5, 1.0), "b").unwrap()
+            };
+            let (a, b) = match k % 3 {
+                0 => (ball(Vec3::ZERO, 1.0), ball(offset, 1.0)),
+                1 => (cube(Vec3::ZERO), cube(offset)),
+                _ => (cube(Vec3::ZERO), ball(offset, 0.75)),
+            };
+            let got = between(&a, &b).unwrap();
+            assert_eq!(got, meshed_meeting(&a, &b), "pair {k}");
+            shown += usize::from(matches!(got, Meeting::Apart(_)));
+        }
+        assert!(shown >= 10, "{shown} apart");
+        // Boxes apart by a hair along x, and blocks turned the same way a hair apart face to face.
+        let a = solid([0.0; 3], [2.0; 3]);
+        for gap in [2e-7, 1e-4, 3.0] {
+            let b = solid([2.0 + gap, 0.5, 0.5], [3.0 + gap, 1.5, 1.5]);
+            let got = between(&a, &b).unwrap();
+            assert_eq!(got, meshed_meeting(&a, &b), "gap {gap}");
+            let Meeting::Apart(d) = got else {
+                panic!("a clear pair read as {got:?}");
+            };
+            assert!((d - gap).abs() <= 1e-9, "{d} for {gap}");
+        }
     }
 
     #[test]

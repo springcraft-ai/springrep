@@ -38,7 +38,19 @@ use crate::{
 
 mod convex;
 
-use convex::Region;
+pub(crate) use convex::{Region, Ring};
+
+/// The regions of the faces of a convex solid, where the arena is one proved convex (see
+/// [`convex`]), its faces' domains worked out here for the proof alone; `None` otherwise.
+pub(crate) fn convex_regions(b: &Brep) -> Option<Vec<Region>> {
+    let domains: Vec<OnceCell<Domain>> = b.face_ids().map(|_| OnceCell::new()).collect();
+    convex::regions(b, |f| domains[f.index()].get_or_init(|| face_domain(b, f)))
+}
+
+/// The solid torus the arena is, where it is one (see [`convex::ring`]).
+pub(crate) fn ring(b: &Brep) -> Option<Ring> {
+    convex::ring(b)
+}
 
 /// Where a ray crosses a face: `t` along its unit direction, the point, the face and the face's
 /// outward normal there. `on_edge` where the point lies on the face's boundary: the ray passes
