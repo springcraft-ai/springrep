@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::{
     geom::{
         BSpline, Circle, Cone, Curve, Cylinder, Ellipse, Extrusion, IntersectionCurve, Line,
-        NurbsCurve, NurbsSurface, Pipe, Plane, Revolution, Ruled, Sphere, Surface, Torus,
+        NurbsCurve, NurbsSurface, Plane, Revolution, Ruled, Sphere, Surface, Torus,
     },
     math::{Aabb, Frame, Vec2, Vec3},
     topo::{Brep, FaceMemo},
@@ -284,12 +284,6 @@ fields!(Ruled {
     b,
     b_range
 });
-fields!(Pipe {
-    spine,
-    range,
-    radius,
-    normal
-});
 
 impl Codec for BSpline {
     fn put(&self, w: &mut Writer) {
@@ -389,7 +383,6 @@ impl Codec for Surface {
             Surface::Revolution(s) => (6u8, s).put_pair(w),
             Surface::Ruled(s) => (7u8, s).put_pair(w),
             Surface::Nurbs(s) => (8u8, s).put_pair(w),
-            Surface::Pipe(s) => (9u8, s).put_pair(w),
         }
     }
     fn get(r: &mut Reader) -> Option<Surface> {
@@ -403,7 +396,6 @@ impl Codec for Surface {
             6 => Surface::Revolution(Codec::get(r)?),
             7 => Surface::Ruled(Codec::get(r)?),
             8 => Surface::Nurbs(Codec::get(r)?),
-            9 => Surface::Pipe(Codec::get(r)?),
             _ => return None,
         })
     }

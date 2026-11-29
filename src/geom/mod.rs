@@ -24,8 +24,10 @@ pub use nurbs::{IsoLine, NurbsCurve, NurbsSurface, Patch};
 pub(crate) use plane_cut::{
     azimuth_turns, plane_crossings, plane_meets, revolution_poles, side_leaving, spline_plane_hits,
 };
+mod pipe;
+#[cfg(test)]
+pub(crate) use pipe::PIPE_FIT;
+pub(crate) use pipe::Pipe;
 pub(crate) use steady::{Steady, Swept};
 pub(crate) use surface::Meridian;
-pub use surface::{
-    Cone, Cylinder, Extrusion, Pipe, Plane, Revolution, Ruled, Sphere, Surface, Torus,
-};
+pub use surface::{Cone, Cylinder, Extrusion, Plane, Revolution, Ruled, Sphere, Surface, Torus};

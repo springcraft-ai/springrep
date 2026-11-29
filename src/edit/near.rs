@@ -756,7 +756,7 @@ fn clipped(region: &Region) -> Result<Vec<Profile>> {
 
 /// The solid of the points within `r` of edge `e`'s curve, its ends cut square: a cylinder about
 /// a line, about a circle the disk of radius `r` turned along it, clipped at its axis, and about
-/// any other plane curve the exact pipe ([`crate::sweep::tube_along`]).
+/// any other plane curve the pipe ([`crate::sweep::tube_along`]).
 pub(crate) fn tube(s: &Brep, e: EdgeId, r: f64, feature: &str) -> Result<Brep> {
     let x = s.edge(e);
     let mut out = match &x.curve {
@@ -797,7 +797,7 @@ pub(crate) fn tube(s: &Brep, e: EdgeId, r: f64, feature: &str) -> Result<Brep> {
             let refs: Vec<&Brep> = parts.iter().collect();
             boolean::union_all(&refs)?
         }
-        // Any other plane curve: the exact pipe about it, capped square at its ends.
+        // Any other plane curve: the pipe about it, capped square at its ends.
         Some(other) => crate::sweep::tube_along(other, x.range, r, feature)?,
         None => return unsupported("the tube of an edge with no curve"),
     };

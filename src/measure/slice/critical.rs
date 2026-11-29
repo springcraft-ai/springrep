@@ -92,7 +92,7 @@ pub(super) fn crossers(dom: &Domain, n: Vec3) -> Vec<Crosser> {
         ))
     };
     match s {
-        Surface::Plane(_) | Surface::Ruled(_) | Surface::Pipe(_) => {}
+        Surface::Plane(_) | Surface::Ruled(_) => {}
         Surface::Cylinder(c) => {
             let f = &c.frame;
             out.extend(line(

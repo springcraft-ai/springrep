@@ -327,8 +327,8 @@ pub(crate) fn fillet_edges_mitred(
 }
 
 /// [`fillet_edges_mitred`], told of `spines`: curves the ball's centres run along beside some of
-/// the edges, as an offset knows them, so the rolling ball's surface there is the exact pipe
-/// about them ([`Spine`]).
+/// the edges, as an offset knows them, so the rolling ball's surface there is the pipe about
+/// them, fitted from its exact form ([`Spine`]).
 pub(crate) fn fillet_edges_mitred_about(
     body: &Brep,
     edges: &[EdgeId],

@@ -179,11 +179,12 @@ fn traversal(s: &PlacedSegment) -> (f64, f64) {
     }
 }
 
-/// The solid of the points within `radius` of `spine` over `range`, its ends cut square: a
-/// [`Pipe`] face about the spine, exact, and where the spine is open a flat cap across each end.
-/// The face is bounded by the circle about the spine's start, the circle about its end (the same
-/// circle where the spine closes on itself over its period), and a seam along `v = 0`, which is
-/// the spine moved by `radius` along its plane's normal, exactly. Every face is named
+/// The solid of the points within `radius` of `spine` over `range`, its ends cut square: the pipe
+/// about the spine, as its B-spline surface, exact round it and within a tenth of the tolerance
+/// along it ([`Pipe::fitted`]), and where the spine is open a flat cap across each end. The face
+/// is bounded by the circle about the spine's start, the circle about its end (the same circle
+/// where the spine closes on itself over its period), and a seam along `v = 0`, the spine moved
+/// by `radius` along its plane's normal. Every face is named
 /// `<feature>.round`. An error for a spine off every plane, or one whose pipe is not a valid
 /// solid, as where the radius passes the spine's radius of curvature and the pipe folds.
 pub(crate) fn tube_along(
@@ -229,8 +230,8 @@ pub(crate) fn tube_along(
     };
     let (c0, a0) = ends(t0)?;
     let (c1, a1) = ends(t1)?;
-    // The circle about the spine at a point, its angle the pipe's `v`: `x = n`, `y = n × T`, so
-    // its frame's `z` is `x × y = −T`.
+    // The circle about the spine at a point, turning as the pipe's `v` does: `x = n`, `y = n × T`,
+    // so its frame's `z` is `x × y = −T`.
     let ring = |c: Point3, along: Vec3| -> Result<Curve> {
         Ok(Curve::Circle(Circle {
             frame: Frame::new(c, -along, n)?,
@@ -253,14 +254,27 @@ pub(crate) fn tube_along(
     } else {
         b.add_edge(ring(c1, a1)?, (0.0, TAU), z, z)
     };
-    let side = b.add_face(Surface::Pipe(Box::new(pipe)), false, names.clone());
+    // The side is the pipe's B-spline surface, `u` the spine's parameter and `v` running once
+    // round from `n` over `[0, 1]`: the seam is its line `v = 0` and `v = 1`, within the fit of
+    // the spine's translate, and the rings, exact circles on it, are found on it by projection.
+    let Some(surface) = pipe.fitted(0.0) else {
+        return Err(Error::Unsupported(
+            "the points near an edge whose pipe no B-spline surface follows within the tolerance: \
+             its tube is not built"
+                .into(),
+        ));
+    };
+    let side = b.add_face(Surface::Nurbs(Box::new(surface)), false, names.clone());
+    let seed = |u: f64, v: f64| PCurve::Projected {
+        seed: Vec2::new(u, v),
+    };
     b.add_loop(
         side,
         vec![
             coedge(seam, false, affine(Vec2::ZERO, Vec2::new(1.0, 0.0))),
-            coedge(last, false, affine(Vec2::new(t1, 0.0), Vec2::new(0.0, 1.0))),
-            coedge(seam, true, affine(Vec2::new(0.0, TAU), Vec2::new(1.0, 0.0))),
-            coedge(first, true, affine(Vec2::new(t0, 0.0), Vec2::new(0.0, 1.0))),
+            coedge(last, false, seed(t1, 0.0)),
+            coedge(seam, true, affine(Vec2::new(0.0, 1.0), Vec2::new(1.0, 0.0))),
+            coedge(first, true, seed(t0, 1.0)),
         ],
     );
     let mut faces = vec![side];

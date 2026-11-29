@@ -156,7 +156,7 @@ struct Roll<'a> {
     domains: HashMap<FaceId, Domain>,
     /// The curves the ball's centres run along beside some edges, as the caller knows them.
     spines: &'a [Spine],
-    /// The exact pipe the ball's centres sweep, where the chain runs along one of `spines` and
+    /// The pipe the ball's centres sweep, where the chain runs along one of `spines` and
     /// the part of the pipe the blend takes is certified not to fold ([`exact_spine`]).
     exact: Option<Pipe>,
 }
@@ -730,8 +730,8 @@ fn fit(roll: &Roll, a: f64, b: f64) -> Result<Segment> {
         if worst <= FIT * tol::LINEAR {
             return Ok(segment(splines, surface));
         }
-        // Where the blend's face is the exact pipe about a known spine, the fit only places its
-        // edges, the contact curves, which need the tolerance alone.
+        // Where the blend's face is the pipe about a known spine, fitted from its exact form, this
+        // fit only places its edges, the contact curves, which need the tolerance alone.
         if roll.exact.is_some() && worst <= tol::LINEAR && best.as_ref().is_none_or(|b| worst < b.0)
         {
             best = Some((worst, segment(splines, surface)));
@@ -1678,19 +1678,31 @@ fn rolled(
     for so in body.solid_ids() {
         out.add_solid_of(body.solid(so).shells.clone(), body.solid(so).outer);
     }
-    // Where the centres run along a known spine, each blend face is the exact pipe about it: its
-    // fitted surface gives way to the pipe, its edges (the contact curves and section arcs, on the
-    // pipe within the tolerance) stay, and its pcurves are found on the pipe from seeds placed
-    // within half a period of the face's middle, so a face across the pipe's seam stays whole.
+    // Where the centres run along a known spine, each blend face is the pipe about it: its fitted
+    // surface gives way to the pipe's own B-spline surface, exact round the pipe and within
+    // a tenth of the tolerance of it along the spine, its circles started half a turn from the face's middle
+    // so the face keeps clear of the surface's seam; its edges (the contact curves and section
+    // arcs, on the pipe within the tolerance) stay, and its pcurves are found on the surface from
+    // seeds placed within half a period of the face's middle.
     if let Some(pipe) = &roll.exact {
-        let surface = Surface::Pipe(Box::new(pipe.clone()));
         let near = |x: f64, to: f64, period: Option<f64>| match period {
             Some(p) => to + (x - to + 0.5 * p).rem_euclid(p) - 0.5 * p,
             None => x,
         };
         for &bf in &blends {
             let old = out.face(bf).surface.clone();
-            let middle = surface.project(old.eval(0.5 * (old_u(&old).0 + old_u(&old).1), 0.5));
+            let (u0, u1) = old_u(&old);
+            let p = old.eval(0.5 * (u0 + u1), 0.5);
+            let t = pipe.spine.project(p, pipe.range.0, pipe.range.1);
+            let (c, _, m, _) = pipe.frame(t);
+            let angle = (p - c).dot(m).atan2((p - c).dot(pipe.normal));
+            let Some(fitted) = pipe.fitted(angle + std::f64::consts::PI) else {
+                return unsupported(
+                    "whose round about an edge no B-spline surface follows within the tolerance",
+                );
+            };
+            let surface = Surface::Nurbs(Box::new(fitted));
+            let middle = surface.project(p);
             let coedges: Vec<CoedgeId> = out
                 .face(bf)
                 .loops
@@ -1709,7 +1721,7 @@ fn rolled(
                 })
                 .collect();
             let face = out.face_mut(bf);
-            face.surface = surface.clone();
+            face.surface = surface;
             // The pipe's natural normal points away from the spine, the centres: out of the body
             // round a convex chain.
             face.reversed = !convex;

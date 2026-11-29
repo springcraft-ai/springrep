@@ -1,14 +1,16 @@
-//! The exact pipe about a plane curve, and the tube of the points near an edge built on it. A tube
-//! whose radius is below its spine's radius of curvature has, by Pappus and Guldin's theorem, the
-//! disc's area times the spine's length for its volume, and the circle's length times the spine's
-//! for its side's area; the lengths are found by Gauss–Legendre quadrature in the test.
+//! The pipe about a plane curve, its B-spline surface, and the tube of the points near an edge
+//! built on it. A tube whose radius is below its spine's radius of curvature has, by Pappus and
+//! Guldin's theorem, the disc's area times the spine's length for its volume, and the circle's
+//! length times the spine's for its side's area; the lengths are found by Gauss–Legendre
+//! quadrature in the test. The side is fitted along the spine, so the volume is held to what the
+//! fit allows; the area, which the fit's distance alone does not bound, to a part in 10⁹, as found.
 
 use std::f64::consts::{PI, TAU};
 
 use super::tube_along;
 use crate::{
     Error, check,
-    geom::{BSpline, Curve, Ellipse, Pipe, Surface},
+    geom::{BSpline, Curve, Ellipse, PIPE_FIT, Pipe, Surface},
     math::{Frame, Point3, Vec3},
     measure, step,
 };
@@ -63,6 +65,20 @@ fn ellipse(a: f64, b: f64) -> Curve {
     })
 }
 
+/// That `tube`'s volume is the disc's area times the spine's length `len`, to within what its
+/// side's fit allows: the side lies within [`PIPE_FIT`] of the pipe, so the tube holds the one of
+/// radius `r − PIPE_FIT` and lies in the one of `r + PIPE_FIT`, whose volumes differ from its own
+/// by `πL(2r·PIPE_FIT ± PIPE_FIT²)`; and a part in 10¹² for the measure's own quadrature.
+fn assert_tube_volume(tube: &crate::topo::Brep, r: f64, len: f64) {
+    let (got, want) = (measure::volume(tube), PI * r * r * len);
+    let fit = PI * len * (2.0 * r * PIPE_FIT + PIPE_FIT * PIPE_FIT);
+    assert!(
+        (got - want).abs() <= fit + 1e-12 * want,
+        "volume: {got} vs {want}, off by {:e}, the fit allowing {fit:e}",
+        (got - want).abs()
+    );
+}
+
 fn assert_close(got: f64, want: f64, rel: f64, what: &str) {
     assert!(
         (got - want).abs() <= rel * want.abs(),
@@ -70,38 +86,42 @@ fn assert_close(got: f64, want: f64, rel: f64, what: &str) {
     );
 }
 
+/// How far `p` is from the pipe of radius `r` about `spine`, a closed curve of period 2π: its
+/// distance from the spine's nearest point less the radius, the pipe being regular where `r` is
+/// below the spine's least radius of curvature and half its least distance from itself.
+fn off_pipe(spine: &Curve, r: f64, p: Point3) -> f64 {
+    let t = spine.project(p, 0.0, TAU);
+    (p.dist(spine.eval(t)) - r).abs()
+}
+
 #[test]
-fn a_pipes_points_lie_at_its_radius_and_project_back_to_their_parameters() {
+fn a_pipes_surface_is_round_exactly_and_within_its_fit_along_the_spine() {
     let spine = ellipse(10.0, 6.0);
-    let pipe = Surface::Pipe(Box::new(Pipe::new(spine.clone(), (0.0, TAU), 1.5).unwrap()));
-    for i in 0..7 {
-        for j in 0..9 {
-            let (u, v) = (0.3 + i as f64 * 0.8, 0.1 + j as f64 * 0.7);
-            let p = pipe.eval(u, v);
-            let (c, d) = spine.d1(u);
-            // At the radius from the spine's point, in the plane square to it there.
-            assert!((p.dist(c) - 1.5).abs() <= 1e-12);
-            assert!((p - c).dot(d).abs() <= 1e-12 * d.norm());
-            // Its normal is the radial direction, out from the spine.
-            let n = pipe.normal(u, v);
-            assert!(n.dist((p - c) * (1.0 / 1.5)) <= 1e-12);
-            let uv = pipe.project(p);
-            assert!(
-                (uv.x - u).abs() <= 1e-9 && (uv.y - v).abs() <= 1e-9,
-                "({u}, {v}) → {uv:?}"
-            );
-            // A point off the pipe along its normal projects to the same parameters.
-            let off = pipe.project(p + n * 0.4);
-            assert!((off.x - u).abs() <= 1e-9 && (off.y - v).abs() <= 1e-9);
+    let r = 1.5;
+    let pipe = Pipe::new(spine.clone(), (0.0, TAU), r).unwrap();
+    let start = 0.7;
+    let surface = Surface::Nurbs(Box::new(pipe.fitted(start).unwrap()));
+    // Closed round the ellipse and round the pipe.
+    assert!((surface.u_period().unwrap() - TAU).abs() <= 1e-12);
+    assert!((surface.v_period().unwrap() - 1.0).abs() <= 1e-12);
+    // Points off the fit's nodes, which fall at whole steps, at every eighth of a turn and
+    // between: within the fit of the pipe, measured by the exact distance to it; outward-facing;
+    // starting each circle at the angle asked.
+    for i in 0..97 {
+        let u = TAU * (i as f64 + 0.37) / 97.0;
+        let (c, d) = spine.d1(u);
+        for j in 0..=32 {
+            let v = j as f64 / 32.0;
+            let p = surface.eval(u, v);
+            let off = off_pipe(&spine, r, p);
+            assert!(off <= PIPE_FIT, "({u}, {v}): {off}");
+            let radial = (p - c) * (1.0 / r);
+            assert!(surface.normal(u, v).dot(radial) >= 1.0 - 1e-6);
+            // Each section is a circle about a point near the spine's, square to it.
+            assert!((p - c).dot(d).abs() <= 2.0 * PIPE_FIT * d.norm() + 1e-12);
         }
-    }
-    // Its derivatives are the point's rates of change.
-    let h = 1e-6;
-    for (u, v) in [(0.4, 1.1), (2.0, 4.0), (5.5, 0.3)] {
-        let (_, su, sv) = pipe.d1(u, v);
-        let du = (pipe.eval(u + h, v) - pipe.eval(u - h, v)) * (0.5 / h);
-        let dv = (pipe.eval(u, v + h) - pipe.eval(u, v - h)) * (0.5 / h);
-        assert!(su.dist(du) <= 1e-6 * su.norm() && sv.dist(dv) <= 1e-6 * sv.norm());
+        assert!(surface.eval(u, 0.0).dist(pipe.at(u, start)) <= PIPE_FIT);
+        assert!(surface.eval(u, 0.25).dist(pipe.at(u, start + 0.5 * PI)) <= PIPE_FIT);
     }
 }
 
@@ -113,7 +133,7 @@ fn a_tube_about_an_elliptic_arc_holds_the_disc_along_its_length() {
     let tube = tube_along(&spine, range, r, "t").unwrap();
     assert!(check::check(&tube).is_empty(), "{:?}", check::check(&tube));
     let len = length(&spine, range);
-    assert_close(measure::volume(&tube), PI * r * r * len, 1e-9, "volume");
+    assert_tube_volume(&tube, r, len);
     assert_close(
         measure::area(&tube),
         2.0 * PI * r * len + 2.0 * PI * r * r,
@@ -138,7 +158,7 @@ fn a_tube_about_a_whole_ellipse_closes_on_itself() {
     assert!(check::check(&tube).is_empty(), "{:?}", check::check(&tube));
     assert_eq!(tube.face_count(), 1);
     let len = length(&spine, (0.0, TAU));
-    assert_close(measure::volume(&tube), PI * r * r * len, 1e-9, "volume");
+    assert_tube_volume(&tube, r, len);
     assert_close(measure::area(&tube), 2.0 * PI * r * len, 1e-9, "area");
 }
 
@@ -153,7 +173,7 @@ fn a_tube_about_a_plane_spline_holds_the_disc_along_its_length() {
     let tube = tube_along(&spine, (0.0, 1.0), r, "t").unwrap();
     assert!(check::check(&tube).is_empty(), "{:?}", check::check(&tube));
     let len = length(&spine, (0.0, 1.0));
-    assert_close(measure::volume(&tube), PI * r * r * len, 1e-9, "volume");
+    assert_tube_volume(&tube, r, len);
 }
 
 #[test]
@@ -220,7 +240,7 @@ fn a_tube_about_a_spine_that_comes_back_near_itself_is_built_only_clear_of_itsel
     let tube = tube_along(&spine, range, r, "t").unwrap();
     assert!(check::check(&tube).is_empty(), "{:?}", check::check(&tube));
     let len = length(&spine, range);
-    assert_close(measure::volume(&tube), PI * r * r * len, 1e-9, "volume");
+    assert_tube_volume(&tube, r, len);
 }
 
 /// An Ω in the plane z = 0: legs coming in from (∓12, −6), pinching to `gap` apart at the origin,

@@ -1,16 +1,17 @@
 //! An elliptic cylinder grown past its ellipse's least radius of curvature: its rims are rounded
-//! by the pipe of the distance about each rim's ellipse, exactly, on the outside of the bend, though
-//! a whole tube about the rim would fold. Checked against Steiner's formula for a convex body moved
-//! out by `d`: volume V + Sd + Md² + 4πd³/3 and area S + 2Md + 4πd², where for the cylinder of
-//! ellipse `a × b` and height `h`, V = πabh, S = 2πab + ph and M = πh + πp/2, `p` the ellipse's
-//! perimeter (each rim adds its length times half its turning angle, π/4 a side, to the side's
-//! πh).
+//! by the pipe of the distance about each rim's ellipse, fitted from its exact form, on the outside
+//! of the bend, though a whole tube about the rim would fold. Checked against Steiner's formula for
+//! a convex body moved out by `d`: volume V + Sd + Md² + 4πd³/3 and area S + 2Md + 4πd², where for
+//! the cylinder of ellipse `a × b` and height `h`, V = πabh, S = 2πab + ph and M = πh + πp/2, `p`
+//! the ellipse's perimeter (each rim adds its length times half its turning angle, π/4 a side, to
+//! the side's πh).
 
 use std::f64::consts::PI;
 
 use springrep::{
     boolean::unify,
     check, edit,
+    geom::{Curve, Ellipse, Surface},
     math::{Frame, Vec2, Vec3},
     measure,
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
@@ -50,7 +51,7 @@ fn an_ellipses_perimeter_by_the_agm_is_a_circles_and_its_known_bounds() {
 }
 
 #[test]
-fn a_flat_elliptic_cylinder_grown_past_its_ellipses_bend_has_exact_pipe_rims() {
+fn a_flat_elliptic_cylinder_grown_past_its_ellipses_bend_has_pipe_rims() {
     // The ellipse x²/100 + y²/4 ≤ 1, drawn as two halves, extruded from z = 0 to 10 and unified, so
     // its side and each rim are one face and one edge; its least radius of curvature is b²/a = 0.4.
     let (a, b, h, d) = (10.0f64, 2.0f64, 10.0f64, 1.0f64);
@@ -75,11 +76,43 @@ fn a_flat_elliptic_cylinder_grown_past_its_ellipses_bend_has_exact_pipe_rims() {
     let grown = edit::offset(&drum, d, "grown").unwrap();
     let issues = check::check(&grown);
     assert!(issues.is_empty(), "{issues:?}");
-    // The rims are pipes, not fitted surfaces.
-    let pipes = grown
-        .face_ids()
-        .filter(|&f| matches!(grown.face(f).surface, springrep::geom::Surface::Pipe(_)))
-        .count();
+    // The rims are rounded by the pipes about the rims' ellipses: B-spline surfaces exact round
+    // the pipe and fitted along it to a tenth of the tolerance, each circle a whole turn over
+    // `v` in [0, 1] from half a turn behind the round's middle. The round's own quarter turn, `v`
+    // in [3/8, 5/8], lies on the outside of the rim's bend, where a point's nearest on the rim is
+    // the one it stands off: its points, on a grid, are within the fit of the pipe, measured
+    // exactly, by their distance from the rim's nearest point less the distance grown. (Inside
+    // the bend, past its least radius of curvature, the whole pipe folds through itself.)
+    let mut pipes = 0;
+    for f in grown.face_ids() {
+        let Surface::Nurbs(s) = &grown.face(f).surface else {
+            continue;
+        };
+        let ((u0, u1), (v0, v1)) = s.domain();
+        // The side, the ellipse's offset fitted and extruded, is a B-spline surface too: the
+        // rims' rounds are the faces past the drum's top and bottom.
+        let z = s.eval(0.5 * (u0 + u1), 0.5 * (v0 + v1)).z;
+        if (0.0..=h).contains(&z) {
+            continue;
+        }
+        let mut worst = 0.0f64;
+        for i in 0..=64 {
+            for j in 0..=32 {
+                let v = v0 + (v1 - v0) * (0.375 + 0.25 * j as f64 / 32.0);
+                let p = s.eval(u0 + (u1 - u0) * i as f64 / 64.0, v);
+                let rim = if p.z < 0.5 * h { 0.0 } else { h };
+                let ellipse = Curve::Ellipse(Ellipse {
+                    frame: Frame::new(Vec3::new(0.0, 0.0, rim), Vec3::Z, Vec3::X).unwrap(),
+                    major: a,
+                    minor: b,
+                });
+                let t = ellipse.project(p, 0.0, 2.0 * PI);
+                worst = worst.max((p.dist(ellipse.eval(t)) - d).abs());
+            }
+        }
+        assert!(worst <= 1e-8, "a rim strays {worst} from its pipe");
+        pipes += 1;
+    }
     assert!(pipes >= 2, "{pipes} pipe faces");
 
     let p = perimeter(a, b);
@@ -90,7 +123,7 @@ fn a_flat_elliptic_cylinder_grown_past_its_ellipses_bend_has_exact_pipe_rims() {
     let (v, ar) = (measure::volume(&grown), measure::area(&grown));
     // The side is the ellipse's offset curve fitted to a tenth of the tolerance and extruded, and
     // the rims' edges the contacts fitted to the tolerance, so the measures are within about a
-    // part in 10⁹; the pipes themselves are exact.
+    // part in 10⁹.
     assert!(
         (v - volume).abs() <= 1e-9 * volume,
         "volume {v} vs {volume}"
