@@ -519,8 +519,8 @@ pub(crate) struct Domain {
 /// box of its curve and range, so what is kept is what [`Domain::new`] would work out again.
 #[derive(Default)]
 pub(crate) struct Sampler {
-    /// Each distinct surface, by the point it puts at fixed parameters.
-    surfaces: RefCell<HashMap<[u64; 3], Vec<Rc<Surface>>>>,
+    /// Each distinct surface, by [`surface_key`].
+    surfaces: RefCell<HashMap<[u64; 4], Vec<Rc<Surface>>>>,
     polylines: RefCell<HashMap<TrimKey, Vec<Kept>>>,
     /// Boxes of spline curves' ranges, each with its curve, held as a polyline's is.
     boxes: RefCell<HashMap<RangeKey, Vec<KeptBox>>>,
@@ -545,6 +545,35 @@ struct Kept {
     polyline: Vec<Vec2>,
 }
 
+/// A surface's kind and the point it puts at fixed fractions of its parameter ranges (each
+/// closed form's at fixed parameters): equal surfaces have the same key, and different ones almost
+/// never do, so a lookup by it compares a surface with itself alone.
+fn surface_key(s: &Surface) -> [u64; 4] {
+    let at = |(a, b): (f64, f64), f: f64| {
+        if a.is_finite() && b.is_finite() {
+            a + (b - a) * f
+        } else {
+            f
+        }
+    };
+    let (kind, u, v) = match s {
+        Surface::Plane(_) => (0, 0.375, 0.625),
+        Surface::Cylinder(_) => (1, 0.375, 0.625),
+        Surface::Cone(_) => (2, 0.375, 0.625),
+        Surface::Sphere(_) => (3, 0.375, 0.625),
+        Surface::Torus(_) => (4, 0.375, 0.625),
+        Surface::Extrusion(e) => (5, at(e.curve.domain(), 0.375), 0.625),
+        Surface::Revolution(r) => (6, 0.375, at(r.curve.domain(), 0.625)),
+        Surface::Ruled(_) => (7, 0.375, 0.625),
+        Surface::Nurbs(n) => {
+            let (du, dv) = n.domain();
+            (8, at(du, 0.375), at(dv, 0.625))
+        }
+    };
+    let p = s.eval(u, v);
+    [kind, p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
+}
+
 fn curve_address(c: &Option<Rc<Curve>>) -> usize {
     c.as_ref().map_or(0, |c| Rc::as_ptr(c) as usize)
 }
@@ -560,18 +589,7 @@ fn same_curve(a: &Option<Rc<Curve>>, b: &Option<Rc<Curve>>) -> bool {
 impl Sampler {
     /// The sampler's copy of `s`, the same one for every surface equal to it.
     fn surface(&self, s: &Surface) -> Rc<Surface> {
-        // The closed forms evaluate anywhere; the rest are told apart by comparison alone.
-        let key = match s {
-            Surface::Plane(_)
-            | Surface::Cylinder(_)
-            | Surface::Cone(_)
-            | Surface::Sphere(_)
-            | Surface::Torus(_) => {
-                let p = s.eval(0.375, 0.625);
-                [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
-            }
-            _ => [0; 3],
-        };
+        let key = surface_key(s);
         let mut map = self.surfaces.borrow_mut();
         let bucket = map.entry(key).or_default();
         if let Some(found) = bucket.iter().find(|k| ***k == *s) {
@@ -580,11 +598,6 @@ impl Sampler {
         let made = Rc::new(s.clone());
         bucket.push(made.clone());
         made
-    }
-
-    /// The polyline a domain on `s` built with the sampler holds for `tr`.
-    pub(crate) fn polyline_on(&self, s: &Surface, tr: &Trim) -> Vec<Vec2> {
-        self.polyline(&self.surface(s), tr)
     }
 
     /// [`Trim::polyline`] at [`Trim::steps`], on `s`, a surface of [`Sampler::surface`].
@@ -1106,29 +1119,17 @@ impl Domain {
     /// thinner than the polygon's sagitta: from the middle of each trim, the deepest point along
     /// its normal that the exact winding number places inside.
     pub(crate) fn interior_point_from_boundary(&self) -> Option<Vec2> {
-        let sc = self.scale();
-        let extent = ((self.hi.x - self.lo.x) * sc.x).hypot((self.hi.y - self.lo.y) * sc.y);
+        let (sc, extent) = self.reach();
         let mut best: Option<(f64, Vec2)> = None;
         for tr in self.trims() {
-            let pl = tr.polyline(&self.surface, 16);
-            let (m, a, b) = (pl[8], pl[7], pl[9]);
-            let t = Vec2::new((b.x - a.x) * sc.x, (b.y - a.y) * sc.y);
-            let n = t.norm();
-            if n <= 0.0 {
+            let Some((m, dirs)) = self.normals_at_middle(tr, sc) else {
                 continue;
-            }
-            let t = t * (1.0 / n);
-            for side in [1.0, -1.0] {
-                // Along the normal in true lengths, mapped back to parameters.
-                let dir = Vec2::new(-t.y * side / sc.x, t.x * side / sc.y);
+            };
+            for dir in dirs {
                 let at = |s: f64| m + dir * s;
-                let mut s = 0.5 * extent;
-                while s > 1e-6 * tol::LINEAR && self.winding(at(s)) == 0 {
-                    s *= 0.5;
-                }
-                if s <= 1e-6 * tol::LINEAR {
+                let Some(s) = self.first_inside(&at, extent) else {
                     continue;
-                }
+                };
                 // Inside at s; find where the normal leaves the domain and take the middle.
                 let (mut lo, mut hi) = (s, (2.0 * s).min(extent));
                 if self.winding(at(hi)) != 0 {
@@ -1155,6 +1156,79 @@ impl Domain {
             }
         }
         best.map(|(_, c)| c)
+    }
+
+    /// Whether [`Domain::interior_point_from_boundary`] finds a point, asking no more than it
+    /// takes to know: it finds one exactly where some trim's normal at its middle has a step
+    /// inside, and keeps the deepest of all.
+    ///
+    /// Whether one is found does not turn on the order the trims, sides and steps are tried in, so
+    /// each trim's left side, where its loop keeps the face (the right on a reversed face), is
+    /// tried first, and of its steps first the one a thousandth of the extent in.
+    pub(crate) fn has_interior_point_from_boundary(&self) -> bool {
+        let (sc, extent) = self.reach();
+        let s0 = 0.5 * extent;
+        if s0.is_nan() {
+            // No step is tried, and the search takes the start for inside.
+            return self
+                .trims()
+                .any(|tr| self.normals_at_middle(tr, sc).is_some());
+        }
+        // The steps `first_inside` tries; one that never ends at an infinite extent stops here.
+        let steps: Vec<f64> = std::iter::successors(Some(s0), |s| Some(s * 0.5))
+            .take_while(|&s| s > 1e-6 * tol::LINEAR)
+            .take(4096)
+            .collect();
+        let likeliest = steps.len().min(11).saturating_sub(1);
+        let order: Vec<usize> = std::iter::once(likeliest)
+            .chain((0..steps.len()).filter(|&k| k != likeliest))
+            .collect();
+        self.trims().any(|tr| {
+            self.normals_at_middle(tr, sc)
+                .is_some_and(|(m, [left, right])| {
+                    let sides = if self.reversed {
+                        [right, left]
+                    } else {
+                        [left, right]
+                    };
+                    sides
+                        .into_iter()
+                        .any(|dir| order.iter().any(|&k| self.winding(m + dir * steps[k]) != 0))
+                })
+        })
+    }
+
+    /// The parameter-plane scale and the domain's diagonal in true lengths.
+    fn reach(&self) -> (Vec2, f64) {
+        let sc = self.scale();
+        let extent = ((self.hi.x - self.lo.x) * sc.x).hypot((self.hi.y - self.lo.y) * sc.y);
+        (sc, extent)
+    }
+
+    /// The middle of `tr` and its two normals there, in true lengths mapped back to parameters;
+    /// `None` where its chord there has no length.
+    fn normals_at_middle(&self, tr: &Trim, sc: Vec2) -> Option<(Vec2, [Vec2; 2])> {
+        let pl = tr.polyline(&self.surface, 16);
+        let (m, a, b) = (pl[8], pl[7], pl[9]);
+        let t = Vec2::new((b.x - a.x) * sc.x, (b.y - a.y) * sc.y);
+        let n = t.norm();
+        if n <= 0.0 {
+            return None;
+        }
+        let t = t * (1.0 / n);
+        let dir = |side: f64| Vec2::new(-t.y * side / sc.x, t.x * side / sc.y);
+        Some((m, [dir(1.0), dir(-1.0)]))
+    }
+
+    /// The first of the steps half the extent, a quarter, … down to a millionth of the tolerance
+    /// at which `at` is inside.
+    fn first_inside(&self, at: &dyn Fn(f64) -> Vec2, extent: f64) -> Option<f64> {
+        let mut s = 0.5 * extent;
+        while s > 1e-6 * tol::LINEAR && self.winding(at(s)) == 0 {
+            s *= 0.5;
+        }
+        // A step not at most the floor, NaN included, is taken for inside, as the search takes it.
+        (s.is_nan() || s > 1e-6 * tol::LINEAR).then_some(s)
     }
 }
 
@@ -1324,6 +1398,32 @@ mod tests {
             &Domain::sampled(plane(1.0), false, vec![lp.clone()], &sampler),
             &Domain::new(plane(1.0), false, vec![lp]),
         );
+    }
+
+    /// The sampler finds a surface of any kind by its key: a copy of an extrusion is the surface
+    /// kept, and an extrusion of a moved curve, or along another direction, is a surface of its
+    /// own, each in a bucket of its own.
+    #[test]
+    fn the_sampler_tells_surfaces_of_any_kind_apart_by_key() {
+        use crate::geom::{Circle, Extrusion};
+        let extrusion = |x: f64, dir: Vec3| {
+            Surface::Extrusion(Box::new(Extrusion {
+                curve: Curve::Circle(Circle {
+                    frame: Frame::new(Vec3::new(x, 0.0, 0.0), Vec3::Z, Vec3::X).unwrap(),
+                    radius: 2.0,
+                }),
+                dir,
+            }))
+        };
+        let sampler = Sampler::default();
+        let a = sampler.surface(&extrusion(0.0, Vec3::Z));
+        assert!(Rc::ptr_eq(&a, &sampler.surface(&extrusion(0.0, Vec3::Z))));
+        let b = sampler.surface(&extrusion(1.0, Vec3::Z));
+        let c = sampler.surface(&extrusion(0.0, Vec3::new(0.0, 0.6, 0.8)));
+        assert!(!Rc::ptr_eq(&a, &b) && !Rc::ptr_eq(&a, &c) && !Rc::ptr_eq(&b, &c));
+        let buckets = sampler.surfaces.borrow();
+        assert_eq!(buckets.len(), 3);
+        assert!(buckets.values().all(|k| k.len() == 1));
     }
 
     #[test]

@@ -2763,21 +2763,33 @@ impl<'a> Work<'a> {
                     kept.push(out);
                     continue;
                 }
-                // A piece of a face with no coincident partner that one of its cuts decides
-                // needs no domain: its interior point would only be read once the cut had not.
+                let dom = Domain::sampled(
+                    face.dom.surface.clone(),
+                    face.dom.reversed,
+                    loops,
+                    &self.sampler,
+                );
+                let other = &solids[1 - face.side];
+                // A piece of a face with no coincident partner that one of its cuts decides is
+                // classified by the cut alone, as `classify` would: its interior point is not
+                // read. A piece with no interior point is refused all the same, and whether it has
+                // one is asked first of the trims' normals, whose answer is one step of finding
+                // it (Domain::interior_point takes a point from there where the scan lines find
+                // none), and of the scan lines only where the normals find nothing.
                 let decided = (!self.coincident.iter().any(|&(fa, fb)| fa == fi || fb == fi))
-                    .then(|| self.local_class_of(fi, &face.dom.surface, face.dom.reversed, &loops))
+                    .then(|| self.local_class(fi, &dom))
                     .flatten();
-                let (class, loops) = if let Some(inside) = decided {
-                    (if inside { Class::In } else { Class::Out }, loops)
+                let no_point =
+                    || Error::Numerical("a piece of a face has no interior point".into());
+                if decided.is_some()
+                    && !dom.has_interior_point_from_boundary()
+                    && dom.interior_point().is_none()
+                {
+                    return Err(no_point());
+                }
+                let class = if let Some(inside) = decided {
+                    if inside { Class::In } else { Class::Out }
                 } else {
-                    let dom = Domain::sampled(
-                        face.dom.surface.clone(),
-                        face.dom.reversed,
-                        loops,
-                        &self.sampler,
-                    );
-                    let other = &solids[1 - face.side];
                     // Ranked once: the first the winding number confirms is the interior point,
                     // and the rest are confirmed only where it touches the other solid.
                     let ranked = dom.candidates();
@@ -2786,9 +2798,7 @@ impl<'a> Work<'a> {
                     let uv = first
                         .map(|i| ranked[i])
                         .or_else(|| dom.interior_point_from_boundary())
-                        .ok_or_else(|| {
-                            Error::Numerical("a piece of a face has no interior point".into())
-                        })?;
+                        .ok_or_else(no_point)?;
                     // Where a piece touches the other solid without crossing it (a tangent line
                     // is not a cut), a point on the contact is on both sides at once; any other
                     // point of the piece stands for it.
@@ -2811,9 +2821,9 @@ impl<'a> Work<'a> {
                         uv
                     };
                     let p = dom.surface.eval(at.x, at.y);
-                    let class = self.classify(fi, &dom, at, p, other)?;
-                    (class, dom.loops)
+                    self.classify(fi, &dom, at, p, other)?
                 };
+                let loops = dom.loops;
                 if let Some(g) = group
                     && !matches!(class, Class::On { .. })
                 {
@@ -2916,40 +2926,7 @@ impl<'a> Work<'a> {
     /// direction into it, square to the cut along its surface, opposes that face's outward
     /// normal. `None` when no cut crosses a face cleanly, so a ray must decide.
     fn local_class(&self, fi: usize, dom: &Domain) -> Option<bool> {
-        let at = |li: usize, k: usize| {
-            let pl = &dom.samples()[li][k];
-            pl[pl.len() / 2]
-        };
-        self.local_class_at(fi, &dom.surface, dom.reversed, &dom.loops, &at)
-    }
-
-    /// [`Work::local_class`] of the piece of face `fi` with `loops`, with no domain built: each
-    /// cut's polyline that is read is the one its domain would hold, from the sampler.
-    fn local_class_of(
-        &self,
-        fi: usize,
-        surface: &Surface,
-        reversed: bool,
-        loops: &[Vec<Trim>],
-    ) -> Option<bool> {
-        let at = |li: usize, k: usize| {
-            let pl = self.sampler.polyline_on(surface, &loops[li][k]);
-            pl[pl.len() / 2]
-        };
-        self.local_class_at(fi, surface, reversed, loops, &at)
-    }
-
-    /// [`Work::local_class`], the parameters of the middle of the `k`th trim of loop `li` given
-    /// by `at`.
-    fn local_class_at(
-        &self,
-        fi: usize,
-        surface: &Surface,
-        reversed: bool,
-        loops: &[Vec<Trim>],
-        at: &dyn Fn(usize, usize) -> Vec2,
-    ) -> Option<bool> {
-        for (li, l) in loops.iter().enumerate() {
+        for (li, l) in dom.loops.iter().enumerate() {
             for (k, tr) in l.iter().enumerate() {
                 let Some(piece) = self.pieces.get(tr.piece) else {
                     continue;
@@ -2974,12 +2951,11 @@ impl<'a> Work<'a> {
                 let Where::Inside(uvg) = self.faces[g].dom.locate(q) else {
                     continue;
                 };
-                let uv = at(li, k);
+                let pl = &dom.samples()[li][k];
+                let uv = pl[pl.len() / 2];
                 let travel = if tr.t1 >= tr.t0 { dq } else { -dq };
-                let normal = surface.normal(uv.x, uv.y);
-                let outward = if reversed { -normal } else { normal };
                 // The loops keep the material on their left, seen from outside.
-                let into = outward.cross(travel).unit_or_zero();
+                let into = dom.outward(uv).cross(travel).unit_or_zero();
                 let s = into.dot(self.faces[g].dom.outward(uvg));
                 if s.abs() >= LOCAL_SINE {
                     return Some(s < 0.0);

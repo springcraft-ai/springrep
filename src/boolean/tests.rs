@@ -426,6 +426,82 @@ fn a_piece_read_at_its_cut_lies_where_a_ray_puts_it() {
     assert!(local >= 6, "{local}");
 }
 
+/// A piece a clean cut would decide but that has no interior point (here a cut and its way back,
+/// which bound nothing) is refused, as before the cut was asked first: its class is not read off
+/// the cut.
+#[test]
+fn a_piece_its_cut_decides_with_no_interior_point_is_refused() {
+    let a = block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let b = rod([-2.0, 3.0, 2.0], [1.0, 0.3, 0.4], 2.0, 20.0);
+    let (w, frags) = staged(&a, &b);
+    let (fi, slit) = frags
+        .iter()
+        .enumerate()
+        .find_map(|(fi, pieces)| {
+            let face = &w.faces[fi];
+            pieces.iter().flatten().flatten().find_map(|tr| {
+                let slit = vec![vec![tr.clone(), tr.reversed()]];
+                let dom = Domain::new(face.dom.surface.clone(), face.dom.reversed, slit.clone());
+                w.local_class(fi, &dom).map(|_| (fi, slit))
+            })
+        })
+        .expect("a cut that decides a piece");
+    let face = &w.faces[fi];
+    let dom = Domain::new(face.dom.surface.clone(), face.dom.reversed, slit.clone());
+    assert!(dom.interior_point().is_none());
+    let mut only = vec![Vec::new(); frags.len()];
+    only[fi] = vec![slit];
+    let intact = vec![false; frags.len()];
+    for op in [Op::Union, Op::Difference, Op::Intersection] {
+        match w.select(only.clone(), &intact, op) {
+            Err(Error::Numerical(m)) => assert_eq!(m, "a piece of a face has no interior point"),
+            other => panic!("{:?}", other.map(|k| k.len())),
+        }
+    }
+}
+
+/// Whether the trims' normals find an interior point is what the search along them answers, on
+/// every piece of a box cut by a rod and of a rod cut by a box (planes and a cylinder, straight
+/// and curved trims), on each such piece turned inside out, and on a slit of each trim, which
+/// holds none.
+#[test]
+fn the_normals_find_an_interior_point_where_the_search_along_them_does() {
+    let a = block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let b = rod([-2.0, 3.0, 2.0], [1.0, 0.3, 0.4], 2.0, 20.0);
+    let (w, frags) = staged(&a, &b);
+    let (mut found, mut none) = (0, 0);
+    for (fi, pieces) in frags.iter().enumerate() {
+        let face = &w.faces[fi];
+        for loops in pieces {
+            let turned: Vec<Vec<Trim>> = loops
+                .iter()
+                .map(|l| l.iter().rev().map(Trim::reversed).collect())
+                .collect();
+            let slits = loops
+                .iter()
+                .flatten()
+                .map(|tr| vec![vec![tr.clone(), tr.reversed()]]);
+            let all = [
+                (loops.clone(), face.dom.reversed),
+                (turned, !face.dom.reversed),
+            ]
+            .into_iter()
+            .chain(slits.map(|l| (l, face.dom.reversed)));
+            for (l, reversed) in all {
+                let dom = Domain::new(face.dom.surface.clone(), reversed, l);
+                let want = dom.interior_point_from_boundary().is_some();
+                assert_eq!(dom.has_interior_point_from_boundary(), want);
+                if want {
+                    found += 1;
+                } else {
+                    none += 1;
+                }
+            }
+        }
+    }
+    assert!(found >= 20 && none >= 20, "{found} {none}");
+}
+
 /// The plane `z = 0` and the surface `z = y·(x² − a²)` over `[-1, 1]²`: both hold the x axis, and
 /// they touch only at `x = ±a`, crossing along the axis in between.
 fn saddle_pair(a: f64) -> (Surface, Surface) {
