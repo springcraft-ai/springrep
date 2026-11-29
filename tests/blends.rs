@@ -2542,6 +2542,10 @@ fn large_rim_rounds_whose_section_nears_its_axis_run_past_their_ends_only_as_far
     }
     assert_some_rims(Vec2::new(0.0, 6.0), Vec2::new(30.0, 8.0), 12.0, &[0, 1]);
     assert_some_rims(Vec2::new(-6.0, 0.0), Vec2::new(8.0, 30.0), 12.0, &[0, 1]);
+    // Past the corner a strip runs on as far as its section can go past the other's wall, so its
+    // contact reaches the other's where the two meet, 3 above the hole's floor, though the
+    // section nearest its axis cannot get as far past the wall as its reach.
+    assert_some_rims(Vec2::new(-5.0, 0.0), Vec2::new(8.0, 30.0), 12.0, &[0, 1]);
 }
 
 #[test]

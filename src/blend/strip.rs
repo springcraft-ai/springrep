@@ -169,16 +169,15 @@ impl Lane {
                         }
                         // Past a corner's wall the strip runs as far on as its section can, up to
                         // its reach there; one that cannot reach the plane at all runs on under it.
-                        let turned = [1.0, 0.5, 0.25, 0.0].into_iter().find_map(|f| {
-                            ring_turn(
-                                &circle,
-                                (t0, span),
-                                k,
-                                &o.profile,
-                                (origin, normal),
-                                f * past,
-                            )
-                        });
+                        let turned = ring_turn(
+                            &circle,
+                            (t0, span),
+                            k,
+                            &o.profile,
+                            (origin, normal),
+                            past,
+                            true,
+                        );
                         match turned {
                             Some(t) => turn[k] = turn[k].min(t),
                             None => return Err(super::UNDER_END.into()),

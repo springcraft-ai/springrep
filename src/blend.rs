@@ -3365,7 +3365,9 @@ const UNDER_END: &str = "a blend on a circle whose section runs on round it unde
 /// to `normal`, which points to the side the piece keeps. A point at `ρ` from the axis and `h`
 /// along it lies off the plane by `A + ρ·M·cos(θ − α)` at the turn `θ`, so the turn it needs is
 /// where that first falls to `−past`; the section needs the most of these, with a margin for the
-/// points between samples. `None` where a point's circle never gets that far past the plane.
+/// points between samples. `None` where a point's circle never gets that far past the plane; with
+/// `deepest`, a point that reaches the plane but not `past` it turns to its deepest past it, and
+/// `None` only where one never reaches the plane.
 ///
 /// The run on past an end bounded by the section's nearest point to the axis alone grows without
 /// limit as that point nears the axis, as a hole's large rim round's does; this one does not.
@@ -3376,6 +3378,7 @@ fn ring_turn(
     profile: &Profile,
     (origin, normal): (Point3, Vec3),
     past: f64,
+    deepest: bool,
 ) -> Option<f64> {
     const SAMPLES: usize = 64;
     let (b, c) = (circle.x.dot(normal), circle.y.dot(normal));
@@ -3396,9 +3399,12 @@ fn ring_turn(
                 if reach <= tol::LINEAR {
                     return None;
                 }
-                let w = (-past - a) / reach;
+                let mut w = (-past - a) / reach;
                 if w < -1.0 {
-                    return None;
+                    if !deepest || -a / reach < -1.0 {
+                        return None;
+                    }
+                    w = -1.0;
                 }
                 // Past the plane while `θ − α` lies within `gap` of a half turn.
                 let gap = w.min(1.0).acos();
@@ -3477,7 +3483,15 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], feature: &str) -> Result<Brep
                 for k in 0..2 {
                     if let (End::Trim(Clip::Plane { origin, keep }), None) = (ends[k], meridians[k])
                     {
-                        match ring_turn(&circle, (t0, span), k, &o.profile, (origin, keep), 0.0) {
+                        match ring_turn(
+                            &circle,
+                            (t0, span),
+                            k,
+                            &o.profile,
+                            (origin, keep),
+                            0.0,
+                            false,
+                        ) {
                             Some(t) if wide => turn[k] = turn[k].min(t),
                             Some(_) => {}
                             None => return Err(Error::Unsupported(UNDER_END.into())),
