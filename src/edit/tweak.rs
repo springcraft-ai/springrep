@@ -966,9 +966,11 @@ pub(crate) fn offset_surface(s: &Surface, d: f64) -> Result<Surface> {
 
 /// The seam `old` over `range` of a surface of revolution `from` moved to the revolution `to`,
 /// where it is a meridian, a line of one `u`: the same parameter line of `to`, which keeps the
-/// parameters, as its meridian curve turned to that `u` over the seam's run of `v`. `None` where
-/// the seam is no meridian, either surface is no revolution, or the run turns the other way and
-/// the moved meridian is not a spline that can be run backwards exactly.
+/// parameters, as its meridian curve turned to that `u` over the seam's run of `v`. Where the old
+/// meridian crosses the axis the seam's points have parameters from either half, and the run is
+/// taken on the half the moved meridian holds. `None` where the seam is no meridian, either surface
+/// is no revolution, or the run turns the other way and the moved meridian is not a spline that can
+/// be run backwards exactly.
 fn moved_meridian(
     from: &Surface,
     to: &Surface,
@@ -982,31 +984,42 @@ fn moved_meridian(
     if closed {
         return None;
     }
-    let uvs: Vec<Vec2> = [0.0, 0.5, 1.0]
+    // Every pair of parameters each of the seam's ends and middle has: on a meridian that crosses
+    // the axis a point has one from each half ([`Surface::project_all`]), and the seam is the run
+    // of one `u` (wherever it is off the axis; at a pole every `u` names the point) along which
+    // `v` goes one way through the middle.
+    let pairs: Vec<Vec<Vec2>> = [0.0, 0.5, 1.0]
         .iter()
-        .map(|&k| from.project(old.eval(t0 + (t1 - t0) * k)))
+        .map(|&k| from.project_all(old.eval(t0 + (t1 - t0) * k)))
         .collect();
-    // One `u`, wherever the seam is off the axis: at a pole every `u` names the point.
-    let off = |k: usize| uvs[k].y;
-    let u = uvs[1].x;
-    let turn = |a: f64| (a - u + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI;
-    let pole = |k: usize| from.line_is_point(uvs[k], false);
-    if (0..3).any(|k| !pole(k) && turn(uvs[k].x).abs() > tol::ANGULAR) {
-        return None;
-    }
-    // The run of `v` through the middle, each end taken a period nearer it: the old surface's
-    // period, as the moved one keeps its parameters but may be fitted over less than a turn.
-    let mut v = [off(0), off(1), off(2)];
-    if let Some(p) = from.v_period() {
-        for k in [0, 2] {
-            while v[k] - v[1] > 0.5 * p {
-                v[k] -= p;
+    let pole = |uv: Vec2| from.line_is_point(uv, false);
+    let (u, v) = pairs[1].iter().filter(|&&m| !pole(m)).find_map(|&m| {
+        let turn = |a: f64| (a - m.x + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI;
+        let on = |uv: &&Vec2| pole(**uv) || turn(uv.x).abs() <= tol::ANGULAR;
+        // Each end taken a period nearer the middle: the old surface's period, as the moved one
+        // keeps its parameters but may be fitted over less than a turn.
+        let near = |mut x: f64| {
+            if let Some(p) = from.v_period() {
+                while x - m.y > 0.5 * p {
+                    x -= p;
+                }
+                while m.y - x > 0.5 * p {
+                    x += p;
+                }
             }
-            while v[1] - v[k] > 0.5 * p {
-                v[k] += p;
-            }
-        }
-    }
+            x
+        };
+        pairs[0].iter().filter(on).find_map(|a| {
+            pairs[2].iter().filter(on).find_map(|z| {
+                let v = [near(a.y), m.y, near(z.y)];
+                let one_way = (v[0] < v[1] && v[1] < v[2]) || (v[0] > v[1] && v[1] > v[2]);
+                // On the half of the meridian the moved one was fitted over.
+                let (lo, hi) = r.curve.domain();
+                let held = v.iter().all(|&x| x >= lo - 1e-12 && x <= hi + 1e-12);
+                (one_way && held).then_some((m.x, v))
+            })
+        })
+    })?;
     let curve = r
         .curve
         .transformed(&Transform::rotation(r.origin, r.axis, u));

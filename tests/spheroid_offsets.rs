@@ -165,3 +165,40 @@ fn a_cube_with_a_spheroidal_cavity_grows_and_shrinks_as_both_do() {
         6.0 * side * side + cavity_s,
     );
 }
+
+#[test]
+fn a_spheroid_drawn_from_anywhere_on_its_ellipse_offsets_the_same() {
+    // The oblate spheroid of `an_oblate_spheroid_grows_and_shrinks_by_its_parallel_bodies`, its
+    // half ellipse drawn from the same pole but with its ellipse's parameters a whole turn on, or
+    // the ellipse turned a half turn: the seam's points then have their parameters on either half
+    // of the meridian, and the seam is still found on the half the face uses.
+    let m = spheroid_measures(6.0, 3.0);
+    for (rotation, start) in [(0.0, TAU - FRAC_PI_2), (PI, FRAC_PI_2)] {
+        let arc = Segment::Ellipse {
+            center: Vec2::ZERO,
+            rotation,
+            major: 6.0,
+            minor: 3.0,
+            start,
+            sweep: PI,
+        };
+        let axis = Segment::Line {
+            a: Vec2::new(0.0, 3.0),
+            b: Vec2::new(0.0, -3.0),
+        };
+        let outline = Profile {
+            loops: vec![ProfileLoop {
+                segments: vec![
+                    NamedSegment::new(arc, "skin"),
+                    NamedSegment::new(axis, "axis"),
+                ],
+            }],
+        };
+        let xz = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+        let s = revolve(&outline, &xz, Vec3::ZERO, Vec3::Z, TAU, "spheroid").unwrap();
+        for d in [1.0, -1.0] {
+            let (volume, area) = parallel(m, d);
+            assert_solid(&edit::offset(&s, d, "moved").unwrap(), volume, area);
+        }
+    }
+}
