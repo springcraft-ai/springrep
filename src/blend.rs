@@ -1403,8 +1403,42 @@ fn crossing_tool(
         Ok(marked(past, a, &names[a]))
     };
     let (a, b) = (run_on(i, ei, j)?, run_on(j, ej, i)?);
-    let corner = boolean::boolean(&a, &b, boolean::Op::Intersection)?;
+    let corner = ended_at_vertices(boolean::boolean(&a, &b, boolean::Op::Intersection)?);
     Ok((i, corner))
+}
+
+/// `tool` with each of its edges on a curve of intersection that misses one of its own vertices
+/// by more than a hundredth of the tolerance fitted again through its points, ending at those
+/// vertices exactly. Where two blends cross past a corner, their crease ends where both are
+/// tangent to the face they cross over: the intersection is singular there, and traced it ends
+/// only within the square root of its gap, where the two contacts that meet there are exact.
+fn ended_at_vertices(mut tool: Brep) -> Brep {
+    const POINTS: usize = 64;
+    for e in tool.edge_ids().collect::<Vec<_>>() {
+        let edge = tool.edge(e);
+        let Some(Curve::Intersection(ic)) = &edge.curve else {
+            continue;
+        };
+        let (p, q) = (tool.vertex(edge.start).point, tool.vertex(edge.end).point);
+        let (t0, t1) = edge.range;
+        let curve = edge.curve.as_ref().expect("matched above");
+        let off = curve.eval(t0).dist(p).max(curve.eval(t1).dist(q));
+        if off <= 1e-2 * tol::LINEAR {
+            continue;
+        }
+        let mut pts: Vec<Point3> = (0..=POINTS)
+            .map(|k| curve.eval(t0 + (t1 - t0) * k as f64 / POINTS as f64))
+            .collect();
+        pts[0] = p;
+        pts[POINTS] = q;
+        let [sa, sb] = ic.surfaces.clone();
+        let Ok(fitted) = crate::geom::IntersectionCurve::fit(&pts, sa, sb, false) else {
+            continue;
+        };
+        let range = fitted.approx.domain();
+        tool.recurve_edge(e, Curve::Intersection(Box::new(fitted)), range);
+    }
+    tool
 }
 
 /// The blend made by cutting each piece from the body, or adding it, with a boolean. A piece with

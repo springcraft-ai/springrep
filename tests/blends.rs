@@ -2424,45 +2424,53 @@ fn a_rim_round_whose_strip_runs_off_its_wall_below_the_floor_of_its_hole_is_refu
 }
 
 #[test]
-fn chamfers_crossing_past_a_corner_beside_an_end_over_an_overhang_are_cut_as_tools() {
+fn blends_crossing_past_a_corner_beside_an_end_over_an_overhang_are_cut_as_tools() {
     // The post 28.5 square at (16, 16) overhangs the ball at its far corner: the foot of its wall
-    // `u_max` runs down to the ball's middle plane at y = 28.0, where a chamfer of 5.92 runs on past
-    // that short edge and over the corner onto `v_max`. No blend face can be sewn there, so the
-    // pieces are cut as tools, and so is the corner they cross past at (30.25, 1.75): what the
-    // two, run on past each other's wall, share. The solid gains the hand-worked strip of
-    // `v_min`, the strip of `u_max` as cut alone, and the hand-worked corner.
-    let (c, s, d) = (Vec2::new(16.0, 16.0), POST, 5.92);
+    // `u_max` runs down to the ball's middle plane at y = 28.0, where a chamfer of 5.92, or a
+    // round of 12, runs on past that short edge and over the corner onto `v_max`. No blend face
+    // can be sewn there, so the pieces are cut as tools, and so is the corner they cross past at
+    // (30.25, 1.75): what the two, run on past each other's wall, share. The solid gains the
+    // hand-worked strip of `v_min`, the strip of `u_max` as cut alone, and the hand-worked corner.
+    // The round's crease ends where both rounds are tangent to the ball, and is fitted to end
+    // exactly on the vertex where their contacts meet (#155).
+    let (c, s) = (Vec2::new(16.0, 16.0), POST);
     let body = post_on_ball(c, s);
     let pairs = |w: &[usize]| -> Vec<(&str, &str)> {
         w.iter().map(|&w| (WALLS[w].0, "ball.skin")).collect()
     };
-    let alone = chamfer(&body, &pairs(&[1]), d, "foot").unwrap();
-    assert!(check::check(&alone).is_empty());
-    let both = chamfer(&body, &pairs(&[0, 1]), d, "foot").unwrap();
-    assert!(check::check(&both).is_empty(), "{:?}", check::check(&both));
-    let m = mesh::tessellate(&both, &COARSE).unwrap();
-    for sl in both.solid_ids() {
-        assert!(mesh::report(&both, &m, sl).watertight());
+    for size in [Size::Bevel(5.92), Size::Round(12.0)] {
+        let blend = |w: &[usize]| match size {
+            Size::Bevel(d) => chamfer(&body, &pairs(w), d, "foot"),
+            Size::Round(r) | Size::Rim(r) => fillet(&body, &pairs(w), r, "foot"),
+        };
+        let alone = blend(&[1]).unwrap();
+        assert!(check::check(&alone).is_empty());
+        let both = blend(&[0, 1]).unwrap();
+        assert!(check::check(&both).is_empty(), "{:?}", check::check(&both));
+        let m = mesh::tessellate(&both, &COARSE).unwrap();
+        for sl in both.solid_ids() {
+            assert!(mesh::report(&both, &m, sl).watertight());
+        }
+        let foot = |w: usize, stops| Foot {
+            a: wall_place(c, s, w).0,
+            size,
+            stops,
+        };
+        let near = foot(0, [free(c, s, 0)[0], under(c, s, 0)[1]]);
+        let far = foot(1, [under(c, s, 1)[0], free(c, s, 1)[1]]);
+        let corner = Crossing {
+            far: &far,
+            near: &near,
+        }
+        .volume_by_columns();
+        let v0 = measure::volume(&body);
+        let volume = v0 + near.volume() + (measure::volume(&alone) - v0) + corner;
+        let v = measure::volume(&both);
+        assert!(
+            (v - volume).abs() <= 1e-9 * volume,
+            "volume {v} vs {volume}"
+        );
     }
-    let foot = |w: usize, stops| Foot {
-        a: wall_place(c, s, w).0,
-        size: Size::Bevel(d),
-        stops,
-    };
-    let near = foot(0, [free(c, s, 0)[0], under(c, s, 0)[1]]);
-    let far = foot(1, [under(c, s, 1)[0], free(c, s, 1)[1]]);
-    let corner = Crossing {
-        far: &far,
-        near: &near,
-    }
-    .volume_by_columns();
-    let v0 = measure::volume(&body);
-    let volume = v0 + near.volume() + (measure::volume(&alone) - v0) + corner;
-    let v = measure::volume(&both);
-    assert!(
-        (v - volume).abs() <= 1e-9 * volume,
-        "volume {v} vs {volume}"
-    );
 }
 
 /// The hole of the post's outline at `c` cut into the ball, the rims of `walls` rounded at `r`,
@@ -2722,4 +2730,70 @@ fn a_foot_round_whose_contact_never_reaches_the_wall_it_ends_on_is_refused_by_na
             "a blend on a circle whose section runs on round it under the face it ends on"
         );
     }
+}
+#[test]
+fn rounds_crossing_past_corners_beside_the_pole_between_their_pieces_are_cut_as_tools_all_round() {
+    // The posts 8 by 30 at (16, y) rounded at 12 all round: each wall `u_min`'s round touches
+    // the ball through its pole, where the section between its two pieces meets it, and both its
+    // corners are cut as tools. Each corner's crease ends where both rounds are tangent to the
+    // ball, fitted to end exactly on the vertex where their contacts meet (#155). Given in either
+    // order, the two walls of one corner give the same solid.
+    let round = [[0, 1], [1, 2], [2, 3], [3, 0]];
+    for y in [-6.0, -2.0, 0.0, 3.0, 6.0] {
+        let (c, s) = (Vec2::new(16.0, y), Vec2::new(8.0, 30.0));
+        let all = [0, 1, 2, 3].map(|w| under(c, s, w));
+        assert_foot((c, s), Size::Round(12.0), &[0, 1, 2, 3], &all, &round);
+    }
+    let (c, s) = (Vec2::new(16.0, 0.0), Vec2::new(8.0, 30.0));
+    let two = [
+        [free(c, s, 3)[0], under(c, s, 3)[1]],
+        [under(c, s, 0)[0], free(c, s, 0)[1]],
+    ];
+    assert_foot((c, s), Size::Round(12.0), &[3, 0], &two, &[[0, 1]]);
+}
+
+#[test]
+fn rounds_all_round_a_post_that_overhangs_its_ball_are_cut_beside_its_overhangs() {
+    // The post 28.5 square at (16, 16) rounded at 12 all round: `v_min` and `u_min` mitre on the
+    // plane x = y; each crosses past its corner with the wall beside it, whose far end runs on
+    // past the short edge where the post overhangs the ball. The solid gains those two strips as
+    // cut alone, the hand-worked strips of `v_min` and `u_min`, and the two hand-worked corners.
+    let (c, s, r) = (Vec2::new(16.0, 16.0), POST, 12.0);
+    let body = post_on_ball(c, s);
+    let pairs = |w: &[usize]| -> Vec<(&str, &str)> {
+        w.iter().map(|&w| (WALLS[w].0, "ball.skin")).collect()
+    };
+    let v0 = measure::volume(&body);
+    let alone = |w: usize| measure::volume(&fillet(&body, &pairs(&[w]), r, "foot").unwrap()) - v0;
+    let all = fillet(&body, &pairs(&[0, 1, 2, 3]), r, "foot").unwrap();
+    assert!(check::check(&all).is_empty());
+    let m = mesh::tessellate(&all, &COARSE).unwrap();
+    for sl in all.solid_ids() {
+        assert!(mesh::report(&all, &m, sl).watertight());
+    }
+    let foot = |w: usize, stops| Foot {
+        a: wall_place(c, s, w).0,
+        size: Size::Round(r),
+        stops,
+    };
+    let v_min = foot(0, [Stop::Mitre(-1.0), under(c, s, 0)[1]]);
+    let u_min = foot(3, [under(c, s, 3)[0], Stop::Mitre(1.0)]);
+    let u_max = foot(1, [under(c, s, 1)[0], free(c, s, 1)[1]]);
+    let v_max = foot(2, [free(c, s, 2)[0], under(c, s, 2)[1]]);
+    let corner = |f: &Foot, g: &Foot| {
+        let (far, near) = if f.a > g.a { (f, g) } else { (g, f) };
+        Crossing { far, near }.volume_by_columns()
+    };
+    let volume = v0
+        + alone(1)
+        + alone(2)
+        + v_min.volume()
+        + u_min.volume()
+        + corner(&v_min, &u_max)
+        + corner(&v_max, &u_min);
+    let v = measure::volume(&all);
+    assert!(
+        (v - volume).abs() <= 1e-9 * volume,
+        "volume {v} vs {volume}"
+    );
 }

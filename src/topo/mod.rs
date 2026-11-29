@@ -200,6 +200,30 @@ impl Brep {
         EdgeId::at(self.edges.len() - 1)
     }
 
+    /// Edge `e` given `curve` over `range` in place of its own, between the same vertices. Each of
+    /// its coedges' parameter curves, which may follow the old curve's parameter, is projected
+    /// from the new one instead, starting where it started.
+    pub(crate) fn recurve_edge(&mut self, e: EdgeId, curve: Curve, range: (f64, f64)) {
+        let uses = self.edge_uses(e).to_vec();
+        let seeds: Vec<(CoedgeId, Vec2)> = uses
+            .iter()
+            .map(|&c| {
+                let co = &self.coedges[c.index()];
+                let (t0, t1) = self.edges[e.index()].range;
+                let t = if co.reversed { t1 } else { t0 };
+                (c, self.coedge_uvs(c, &[t])[0])
+            })
+            .collect();
+        self.changed();
+        self.edges[e.index()].curve = Some(curve);
+        self.edges[e.index()].range = range;
+        for (c, seed) in seeds {
+            self.coedges[c.index()].pcurve = PCurve::Projected { seed };
+            let f = self.coedge_face(c);
+            self.memos.0[f.index()] = Arc::default();
+        }
+    }
+
     pub(crate) fn add_degenerate_edge(&mut self, vertex: VertexId, range: (f64, f64)) -> EdgeId {
         self.changed();
         self.edges.push(Edge {
