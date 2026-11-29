@@ -2403,6 +2403,26 @@ zero. Before either side is meshed, a vertex of one side or the middle of one of
 solid of the other holds, farther than the tolerance from the surface of every face whose box
 reaches it, is a point of both: the distance is zero, and no mesh is made.
 
+A whole arena that is one solid of a closed form is not meshed at all where the answer has a closed
+form. A ball, a ring torus (every face on one torus whose tube stays clear of its axis, which
+bounds the points within the tube's radius of its core circle) and a solid proved convex (see
+below, with straight and circular edges) each give their nearest point to any point directly. Inside
+a convex solid's regions the point is its own nearest; outside, the nearest point lies inside a
+face, where it is the foot of the point on that face's region (the projection onto a convex set),
+or on an edge or at a vertex. So the candidates are the feet that every region holds, each edge's
+nearest point and the vertices, and the nearest of them is the answer, to within the tolerance the
+convexity proof allows. A ball lies the distance of its centre from a solid, less its radius, from
+it, or touches it, so `Nearest::solid` and a distance with a ball on either side need no search. Two
+convex polyhedra are apart exactly where a plane parts them, and then one square to a face normal
+of either or to the cross product of an edge direction of each does (the separating axis theorem:
+Gottschalk, Lin and Manocha, "OBBTree: A Hierarchical Structure for Rapid Interference Detection",
+SIGGRAPH 1996); where such a plane parts them by more than the tolerance, their distance is the
+least of each vertex's distance from the other solid and of their edges' distances from each other.
+Any other pair, and polyhedra nearer than that, goes to the search. [`overlap::between`](../src/overlap.rs)
+meshes two solids only to see whether they share material: where a closed form, or their exact
+boxes, put them more than the tolerance apart, they share none, and it goes straight to the distance
+the meshed path would measure.
+
 [`rays`](../src/rays.rs) meshes an arena once, at the same scale, and casts rays at it. The mesh
 says where to look and no more: a ray's candidate faces are those with a mesh triangle within twice
 the deflection of it, so no crossing is missed, and each is searched over the stretches of the ray
