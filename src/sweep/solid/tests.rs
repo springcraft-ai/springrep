@@ -1690,3 +1690,44 @@ fn a_cone_turned_partway_about_a_line_through_it_sweeps_each_circle_on() {
     let got = measure::volume(&swept);
     assert!(rel(got, volume) < 1e-8, "{got} {volume}");
 }
+
+// A drum's end disc screwed about the z axis: the sheet its rim sweeps crosses itself, the rim
+// turned a fifth of a radian on passing back through the rim where it started. The start body's rim
+// lies on the sheet's first turn, where the sheet's later turn passes through it, so the end disc's
+// piece meets the start there on a sheet the rim does not lie on. The union of the two is the
+// first two less what they share.
+#[test]
+fn a_drum_end_screwed_on_unites_with_its_start_where_its_sheet_crosses_the_rim() {
+    let end = Frame::new(Vec3::new(4.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+    let mill = cylinder(&end, 1.2, 8.0, "mill").unwrap();
+    let motion = Motion::Screw {
+        screw: screw_z(6.0),
+        from: -0.5 * PI,
+        to: 7.5 * PI,
+    };
+    let (steady, twist) = (
+        sheet::Steady::of(&motion).unwrap(),
+        motion.steady().unwrap(),
+    );
+    let cut = cut::cut(&mill, &move |p| twist.at(p), steady.held()).unwrap();
+    let mut out = product::start(&cut, &steady).unwrap();
+    for (i, part) in cut.parts.iter().enumerate() {
+        if !part.front {
+            continue;
+        }
+        let piece = product::product(&cut, &steady, "sw", Some(&[i]), None).unwrap();
+        let facts = crate::blend::shared_edges(&out, &piece);
+        if part.names.iter().any(|n| n.face == "end") {
+            let both = boolean::boolean_with(&out, &piece, boolean::Op::Union, &facts).unwrap();
+            assert!(check::check(&both).is_empty());
+            let common = boolean::intersection(&out, &piece).unwrap();
+            assert!(check::check(&common).is_empty());
+            let (va, vb) = (measure::volume(&out), measure::volume(&piece));
+            let (vu, vi) = (measure::volume(&both), measure::volume(&common));
+            assert!(rel(vu + vi, va + vb) < 1e-9, "{vu} {vi} {va} {vb}");
+            return;
+        }
+        out = boolean::boolean_with(&out, &piece, boolean::Op::Union, &facts).unwrap();
+    }
+    panic!("no end disc's piece");
+}

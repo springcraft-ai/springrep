@@ -441,6 +441,11 @@ impl Bezier {
         &self.net
     }
 
+    /// How many control points it has along u and along v.
+    pub(crate) fn shape(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
     /// The least and greatest slope of homogeneous coordinate `c` across u and across v, each
     /// over the patch's own unit square: its derivative is a Bézier patch whose control values
     /// are the steps between neighbouring control points, so it lies between their extremes.

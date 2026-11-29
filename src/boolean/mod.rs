@@ -19,6 +19,7 @@ pub(crate) mod classify;
 mod contact;
 pub(crate) mod csi;
 pub(crate) mod domain;
+mod fold;
 mod hulls;
 mod march;
 mod near;
@@ -40,6 +41,7 @@ use std::rc::Rc;
 
 use self::{
     domain::{Domain, Sampler, Trim, UvMap, Where},
+    fold::Part,
     sew::{OutFace, PieceGeom},
     ssi::Ssi,
 };
@@ -1517,6 +1519,7 @@ impl<'a> Work<'a> {
     /// intersection curves are known.
     fn meet(&mut self) -> Result<()> {
         self.pierce();
+        self.sheet_hits()?;
         self.cross_edges();
         self.intersect_faces()?;
         self.place_hits();
@@ -2033,6 +2036,61 @@ impl<'a> Work<'a> {
                 });
             }
         }
+        Ok(())
+    }
+
+    /// Where an edge lying on the spline surface of a face of the other solid passes through the
+    /// face on another sheet of that surface, where it crosses itself: meetings the edge's lying
+    /// on the surface hides from [`Work::pierce`], which a point of the edge projects to the sheet
+    /// it lies on.
+    fn sheet_hits(&mut self) -> Result<()> {
+        let mut found = Vec::new();
+        for &(bi, fi) in &self.on_face {
+            let dom = &self.faces[fi].dom;
+            let base = &self.bases[bi];
+            let (Surface::Nurbs(n), Some(curve)) = (&dom.surface, &base.curve) else {
+                continue;
+            };
+            let reach = padded(&base.bbox, base.tol);
+            let (lo, hi) = (dom.lo, dom.hi);
+            // A patch the curve passes through: the curve within its box's half diagonal of
+            // its middle.
+            let on_edge = Part {
+                patch: &|b: &fold::Bezier| {
+                    let bb = b.bbox();
+                    overlap(&bb, &reach)
+                        && csi::curve_distance(curve, base.range, bb.center()).0
+                            <= 0.5 * bb.diagonal() + base.tol
+                },
+                at: &|uv: Vec2| {
+                    csi::curve_distance(curve, base.range, dom.surface.eval(uv.x, uv.y)).0
+                        <= base.tol
+                },
+                curve: Some((curve, base.range)),
+            };
+            let in_face = Part {
+                patch: &|b: &fold::Bezier| {
+                    b.lo.x <= hi.x && lo.x <= b.hi.x && b.lo.y <= hi.y && lo.y <= b.hi.y
+                },
+                at: &|uv: Vec2| dom.winding(uv) != 0,
+                curve: None,
+            };
+            let crossings = fold::crossings(n, &on_edge, &in_face, true)
+                .map_err(|u| undecided("an edge lying on a face's spline surface", u))?;
+            for x in crossings {
+                let (_, t) = csi::curve_distance(curve, base.range, x.p);
+                let tangent = curve.d1(t).1.unit_or_zero();
+                let normal = dom.surface.normal(x.second.x, x.second.y);
+                found.push(Hit {
+                    p: x.p,
+                    t,
+                    base: bi,
+                    face: fi,
+                    sine: tangent.dot(normal).abs(),
+                });
+            }
+        }
+        self.hits.extend(found);
         Ok(())
     }
 
@@ -3072,6 +3130,16 @@ pub(crate) fn split_poles(
         }
     }
     made
+}
+
+/// The refusal where the search for a spline surface's self-crossings could not decide whether it
+/// crosses itself through `what`.
+fn undecided(what: &str, u: fold::Undecided) -> Error {
+    Error::Unsupported(format!(
+        "could not decide whether the surface under {what} crosses itself there, near \
+         ({:.6}, {:.6}, {:.6})",
+        u.at.x, u.at.y, u.at.z
+    ))
 }
 
 /// The known vertices in `region` where `a` and `b` touch and share nothing else nearby.
