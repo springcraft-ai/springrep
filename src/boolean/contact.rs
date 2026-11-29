@@ -155,10 +155,12 @@ fn pole_turn(s: &Surface, uv: Vec2, e: [Vec3; 2]) -> Option<[Vec3; 2]> {
     Some([along(e[0]), along(e[1])])
 }
 
-/// The eigenvalues, least first, of the gap form at `p` between tangent surfaces: the difference of
-/// their normals' turn along the tangent plane, `b`'s normal taken the way `a`'s points. `a`'s
-/// height over `b` along `a`'s normal is `−½ wᵀMw` for a step `w`. Also `a`'s normal at `p`.
-fn gap_form(a: &Surface, b: &Surface, p: Point3) -> Option<((f64, f64), Vec3, Vec3)> {
+/// The gap form at `p` between tangent surfaces: the difference of their normals' turn along the
+/// tangent plane, `b`'s normal taken the way `a`'s points, as its entries `[m11, m12, m22]` on the
+/// tangent directions `e`. `a`'s height over `b` along `a`'s normal is `−½ wᵀMw` for a step `w`.
+/// Also both normals at `p`.
+#[allow(clippy::type_complexity)]
+fn gap_matrix(a: &Surface, b: &Surface, p: Point3) -> Option<([f64; 3], [Vec3; 2], Vec3, Vec3)> {
     let (ua, ub) = (a.project(p), b.project(p));
     let (na, nb) = (a.normal(ua.x, ua.y), b.normal(ub.x, ub.y));
     if na.cross(nb).norm() > tol::TANGENT {
@@ -169,10 +171,21 @@ fn gap_form(a: &Surface, b: &Surface, p: Point3) -> Option<((f64, f64), Vec3, Ve
     let ta = normal_turn(a, p, e, false)?;
     let tb = normal_turn(b, p, e, na.dot(nb) < 0.0)?;
     let m = |i: usize, j: usize| (ta[i] - tb[i]).dot(e[j]);
-    let (m11, m22, m12) = (m(0, 0), m(1, 1), 0.5 * (m(0, 1) + m(1, 0)));
+    Some(([m(0, 0), 0.5 * (m(0, 1) + m(1, 0)), m(1, 1)], e, na, nb))
+}
+
+/// The eigenvalues, least first, of the symmetric form `[m11, m12, m22]`.
+fn eigenvalues([m11, m12, m22]: [f64; 3]) -> (f64, f64) {
     let mean = 0.5 * (m11 + m22);
     let spread = (0.25 * (m11 - m22) * (m11 - m22) + m12 * m12).sqrt();
-    Some(((mean - spread, mean + spread), na, nb))
+    (mean - spread, mean + spread)
+}
+
+/// The eigenvalues, least first, of the gap form at `p` between tangent surfaces
+/// ([`gap_matrix`]). Also both normals at `p`.
+fn gap_form(a: &Surface, b: &Surface, p: Point3) -> Option<((f64, f64), Vec3, Vec3)> {
+    let (m, _, na, nb) = gap_matrix(a, b, p)?;
+    Some((eigenvalues(m), na, nb))
 }
 
 /// How far either side of `q`, a point of both surfaces on a curve along `dir` where they are
@@ -250,24 +263,46 @@ pub(crate) fn side_of(a: &Surface, b: &Surface, p: Point3) -> Option<bool> {
 }
 
 /// The touch at `p`, which lies on both surfaces: `Some` where their normals are parallel within
-/// [`tol::TANGENT`] and their gap is a definite quadratic form.
+/// [`tol::TANGENT`] and their gap is a definite quadratic form, reaching as far as the gap is
+/// that form within the tolerance.
 pub(crate) fn touch_at(a: &Surface, b: &Surface, p: Point3) -> Option<Touch> {
     for (s, other) in [(a, b), (b, a)] {
         if let Some(lines) = pole_lines(s, p) {
             return pole_touch(s, other, p, &lines);
         }
     }
-    let ((l1, l2), _, _) = gap_form(a, b, p)?;
+    let (m, e, _, _) = gap_matrix(a, b, p)?;
+    let (l1, l2) = eigenvalues(m);
     // Nearer zero than the guard the form may be only semidefinite, the surfaces touching along a
     // curve.
     let small = l1.abs().min(l2.abs());
     if l1 * l2 <= 0.0 || small <= ROUNDING * l1.abs().max(l2.abs()) {
         return None;
     }
-    Some(Touch {
-        p,
-        reach: (2.0 * tol::LINEAR / small).sqrt(),
-    })
+    // The form is the gap only as far as the terms past the second leave it so. Where the surfaces
+    // lie along each other, as the pieces of one envelope do where they meet, it is the rounding of
+    // their normals, and the reach read off it can take in both faces and every place they cross.
+    // So the reach is halved until, a reach off the point on each of eight bearings, the gap from
+    // `a` to `b` is the form's within the tolerance.
+    let ua = a.project(p);
+    let holds = |r: f64| {
+        (0..8).all(|k| {
+            let (s, c) = (k as f64 * std::f64::consts::FRAC_PI_4).sin_cos();
+            let uv = a.project_near(p + (e[0] * c + e[1] * s) * r, ua);
+            let q = a.eval(uv.x, uv.y);
+            let (x, y) = ((q - p).dot(e[0]), (q - p).dot(e[1]));
+            let form = 0.5 * (m[0] * x * x + 2.0 * m[1] * x * y + m[2] * y * y);
+            (csi::signed_distance(b, q).abs() - form.abs()).abs() <= tol::LINEAR
+        })
+    };
+    let mut reach = (2.0 * tol::LINEAR / small).sqrt();
+    while !holds(reach) {
+        reach *= 0.5;
+        if reach <= tol::LINEAR {
+            return None;
+        }
+    }
+    Some(Touch { p, reach })
 }
 
 #[cfg(test)]
@@ -323,6 +358,87 @@ mod tests {
             frame: Frame::from_axis(Point3::ZERO, Vec3::Z).unwrap(),
         });
         assert!(touch_at(&a, &b, Point3::ZERO).is_none());
+    }
+
+    // A ball of radius 1 inside a ball of radius 2, touching it at the point: the gap is
+    // (1 − ½)·|w|²/2, which it stays to well within the tolerance out to √(4·tol).
+    #[test]
+    fn a_ball_inside_a_ball_touches_it_within_the_reach_of_its_form() {
+        let ball = |r: f64| {
+            Surface::Sphere(Sphere {
+                frame: Frame::from_axis(Vec3::new(0.0, 0.0, r), Vec3::X).unwrap(),
+                radius: r,
+            })
+        };
+        let t = touch_at(&ball(1.0), &ball(2.0), Point3::ZERO).expect("a point touch");
+        let want = (4.0 * tol::LINEAR).sqrt();
+        assert!((t.reach - want).abs() <= 1e-4 * want, "{}", t.reach);
+    }
+
+    /// The polynomial `Σ a_k·x^k` on `[−1, 1]` as its Bernstein coefficients in `s = (x + 1)/2`.
+    fn bernstein(a: &[f64]) -> Vec<f64> {
+        let n = a.len() - 1;
+        let choose =
+            |n: usize, k: usize| (0..k).fold(1.0, |c, i| c * (n - i) as f64 / (i + 1) as f64);
+        // Its coefficients in s, from x = 2s − 1.
+        let mut m = vec![0.0; n + 1];
+        for (k, &ak) in a.iter().enumerate() {
+            for (j, mj) in m.iter_mut().enumerate().take(k + 1) {
+                *mj += ak * choose(k, j) * 2f64.powi(j as i32) * (-1f64).powi((k - j) as i32);
+            }
+        }
+        (0..=n)
+            .map(|i| (0..=i).map(|j| choose(i, j) / choose(n, j) * m[j]).sum())
+            .collect()
+    }
+
+    // The patch z = ε·(x² + y²) + c·x³ over the plane z = 0, which it touches at the origin: the
+    // form, 2ε both ways, gives a reach of √(tol/ε), but the cubic term parts the patch from the
+    // form by c·r³ a distance r off, more than the tolerance past (tol/c)^⅓. The reach is cut to
+    // where the form holds: between half that and that.
+    #[test]
+    fn a_touch_reaches_only_as_far_as_its_form_holds() {
+        let (eps, c) = (1e-6, 1e-3);
+        let gx = bernstein(&[0.0, 0.0, eps, c]);
+        let hy = bernstein(&[0.0, 0.0, eps]);
+        let mut ctrl = Vec::new();
+        for (i, g) in gx.iter().enumerate() {
+            for (j, h) in hy.iter().enumerate() {
+                ctrl.push(Point3::new(
+                    -1.0 + 2.0 * i as f64 / 3.0,
+                    -1.0 + j as f64,
+                    g + h,
+                ));
+            }
+        }
+        let patch = Surface::Nurbs(Box::new(
+            crate::geom::NurbsSurface::new(
+                (3, 2),
+                (
+                    vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                ),
+                (4, 3),
+                ctrl,
+                None,
+            )
+            .unwrap(),
+        ));
+        let at = |x: f64, y: f64| patch.eval(0.5 * (x + 1.0), 0.5 * (y + 1.0));
+        let p = at(0.3, -0.2);
+        let want = eps * (0.09 + 0.04) + c * 0.027;
+        assert!(p.dist(Point3::new(0.3, -0.2, want)) <= 1e-14, "{p:?}");
+        let floor = Surface::Plane(Plane {
+            frame: Frame::from_axis(Point3::ZERO, Vec3::Z).unwrap(),
+        });
+        let t = touch_at(&patch, &floor, Point3::ZERO).expect("a point touch");
+        let holds = (tol::LINEAR / c).cbrt();
+        assert!(
+            t.reach <= holds && t.reach > 0.5 * holds,
+            "{} {holds}",
+            t.reach
+        );
+        assert!((tol::LINEAR / eps).sqrt() > 6.0 * holds);
     }
 
     #[test]
