@@ -25,6 +25,9 @@ use crate::{
     topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, PCurve, VertexId},
 };
 
+/// Why a blend cannot be sewn where one of its vertices lands on one of the body's.
+pub(super) const ON_BODY_VERTEX: &str = "a blend that ends on a vertex of the body";
+
 /// What a face of a piece's tool is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Role {
@@ -321,7 +324,7 @@ fn sewn_parts(
             .flatten()
             .any(|&v| out.vertex(v).point.dist(p) <= tol::LINEAR)
         {
-            return Err("a blend that ends on a vertex of the body".into());
+            return Err(ON_BODY_VERTEX.into());
         }
     }
 

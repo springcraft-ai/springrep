@@ -1031,8 +1031,13 @@ fn blend_settled(
     if let Some(corner) = &crossed {
         match outright {
             Some(Ok(out)) => return Ok(out),
-            Some(Err(why)) => return Err(Error::Unsupported(format!("{corner}: {why}"))),
-            None => {
+            // Sewing cannot put a blend's vertex on one of the body's, as where a round's contact
+            // through a ball's pole meets the section between two pieces of its edge there; the
+            // tools can.
+            Some(Err(why)) if why != sew::ON_BODY_VERTEX => {
+                return Err(Error::Unsupported(format!("{corner}: {why}")));
+            }
+            Some(Err(_)) | None => {
                 // An end that cannot be built at all says why.
                 if let Some(why) = beyonds.iter().flatten().find_map(|b| b.as_ref().err()) {
                     return Err(Error::Unsupported(format!("{corner}: {why}")));
@@ -3464,18 +3469,18 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], feature: &str) -> Result<Brep
                         turn[k] = *m;
                     }
                 }
-                // Where the bound by the nearest point would go most of the way round, the turn
-                // each plane end needs.
-                if span + turn[0] + turn[1] >= TAU - 1e-3 {
-                    for k in 0..2 {
-                        if let (End::Trim(Clip::Plane { origin, keep }), None) =
-                            (ends[k], meridians[k])
-                        {
-                            match ring_turn(&circle, (t0, span), k, &o.profile, (origin, keep), 0.0)
-                            {
-                                Some(t) => turn[k] = turn[k].min(t),
-                                None => return Err(Error::Unsupported(UNDER_END.into())),
-                            }
+                // A plane end every point of the section reaches: where the bound by the nearest
+                // point would go most of the way round, it turns only as far as that end needs.
+                // Where some point never reaches it, the blend would run on round under the face
+                // it ends on, and cutting the tool there leaves no blend.
+                let wide = span + turn[0] + turn[1] >= TAU - 1e-3;
+                for k in 0..2 {
+                    if let (End::Trim(Clip::Plane { origin, keep }), None) = (ends[k], meridians[k])
+                    {
+                        match ring_turn(&circle, (t0, span), k, &o.profile, (origin, keep), 0.0) {
+                            Some(t) if wide => turn[k] = turn[k].min(t),
+                            Some(_) => {}
+                            None => return Err(Error::Unsupported(UNDER_END.into())),
                         }
                     }
                 }

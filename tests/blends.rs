@@ -2410,9 +2410,13 @@ fn a_rim_round_whose_strip_runs_off_its_wall_below_the_floor_of_its_hole_is_refu
         let Err(Error::Unsupported(why)) = fillet(&body, &pairs, 5.92, "rim") else {
             panic!("a rim round off its wall, walls {walls:?}");
         };
+        // Its contact on the wall, 23.7 from the line through the ball's centre square to it,
+        // never reaches the end wall's plane 26.25 out either: said either way, it is true.
         assert!(
             why.ends_with(
                 "a blend whose strip runs off the face it rolls on, past the edges beyond its end"
+            ) || why.ends_with(
+                "a blend on a circle whose section runs on round it under the face it ends on"
             ),
             "{why}"
         );
@@ -2676,5 +2680,42 @@ fn rim_rounds_whose_crease_sampling_follows_another_curve_trace_the_crease_from_
     ];
     for (x, y, w, h, r, walls) in cases {
         assert_some_rims(Vec2::new(x, y), Vec2::new(w, h), r, walls);
+    }
+}
+#[test]
+fn rounds_crossing_past_a_corner_whose_contact_meets_their_pieces_at_the_pole_are_cut_as_tools() {
+    // The post 8 by 30 at (16, 0): the ball's seam parts the foot of its wall `u_min`, at x = 12,
+    // and a round of 12 there touches the ball on the plane x = 0, through the pole, where the
+    // section between its two pieces meets it. Sewing cannot put that vertex on the ball's pole,
+    // so beside the corner it crosses past with `v_min`, the pieces and the corner are cut as
+    // tools.
+    let (c, s) = (Vec2::new(16.0, 0.0), Vec2::new(8.0, 30.0));
+    assert!(wall_place(c, s, 3).0 + 12.0 == 0.0);
+    let two = [
+        [under(c, s, 0)[0], free(c, s, 0)[1]],
+        [free(c, s, 3)[0], under(c, s, 3)[1]],
+    ];
+    assert_foot((c, s), Size::Round(12.0), &[0, 3], &two, &[[0, 1]]);
+}
+
+#[test]
+fn a_foot_round_whose_contact_never_reaches_the_wall_it_ends_on_is_refused_by_name() {
+    // The post 28.5 square at (12, 16): a round of 5.92 or 12 at the foot of its wall `u_max`, at
+    // x = 26.25, touches the ball on the plane x = 28.1 or 29.6, where the ball is 30.1 or 28.7
+    // across, short of the wall `v_max` at y = 30.25 it would end on. No ball rolls to that end;
+    // the round is refused, alone, rather than cut where its section never reaches.
+    let (c, s) = (Vec2::new(12.0, 16.0), POST);
+    let body = post_on_ball(c, s);
+    for r in [5.92, 12.0] {
+        let plane = (wall_place(c, s, 1).0 + r) * BALL / (BALL + r);
+        assert!((BALL * BALL - plane * plane).sqrt() < 30.25);
+        let Err(Error::Unsupported(why)) = fillet(&body, &[("post.u_max", "ball.skin")], r, "foot")
+        else {
+            panic!("a round that never reaches its end, at {r}");
+        };
+        assert_eq!(
+            why,
+            "a blend on a circle whose section runs on round it under the face it ends on"
+        );
     }
 }
