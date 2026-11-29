@@ -1985,12 +1985,12 @@ impl<'a> Work<'a> {
                     })
                 })
             });
-            // So is a trace along an edge the faces are tangent along that runs on past both faces,
-            // where the surfaces stay tangent along the edge's curve beyond its ends: the region it
-            // traces in reaches beyond the faces.
+            // So is a trace along an edge the faces are tangent along that runs on past its ends
+            // along its curve, where the surfaces stay tangent beyond them: the region it traces in
+            // reaches beyond the faces, and a point off either face is no meeting of the two.
             let off = |p: Point3| {
                 self.faces[fa].dom.locate(p) == Where::Outside
-                    && self.faces[fb].dom.locate(p) == Where::Outside
+                    || self.faces[fb].dom.locate(p) == Where::Outside
             };
             curves.retain(|c| {
                 let at = |k: usize| {
