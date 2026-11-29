@@ -2,6 +2,7 @@
 //! edge lies on both its faces within tolerance, and each loop closes in its face's parameters.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use std::fmt;
 
@@ -24,6 +25,90 @@ use crate::{
     },
 };
 
+/// The hasher of the checker's own maps and sets, keyed by entity ids and small tuples of them:
+/// the multiply-and-rotate word hash of the Rust compiler's own maps, a few instructions a key
+/// where the standard library's keyed SipHash takes dozens. Nothing the checker reports depends on
+/// its maps' order: the standard maps it replaces are seeded at random in each process, so any
+/// result that hung on their order would already differ from run to run. Every pass over one of
+/// these maps either fills another map or set, or asks whether any entry passes a test that does
+/// not depend on the others.
+#[derive(Clone, Copy)]
+struct IdHasher(u64);
+
+impl Default for IdHasher {
+    #[inline]
+    fn default() -> IdHasher {
+        IdHasher(hash_start())
+    }
+}
+
+#[cfg(not(test))]
+#[inline]
+fn hash_start() -> u64 {
+    0
+}
+
+// The tests start the hash from other words, which moves every key to another place in every
+// map and so takes the maps through their entries in other orders, to show that no issue the
+// checker finds depends on that order.
+#[cfg(test)]
+thread_local! {
+    static HASH_START: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn hash_start() -> u64 {
+    HASH_START.with(|s| s.get())
+}
+
+impl IdHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+impl Hasher for IdHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for &w in words {
+            self.add(u64::from_le_bytes(w));
+        }
+        if !rest.is_empty() {
+            let mut word = [0u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.add(n.into());
+    }
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.add(n.into());
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.add(n);
+    }
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        // The product's low bits hold only the input's low bits, and the maps place a key by its
+        // hash's low bits: turned, they hold the product's high bits, which every input bit
+        // reaches.
+        self.0.rotate_left(26)
+    }
+}
+
+type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
+type IdSet<K> = HashSet<K, BuildHasherDefault<IdHasher>>;
+
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Issue {
@@ -34,7 +119,7 @@ pub struct Issue {
 /// asked for once per edge round it.
 struct Domains<'a> {
     b: &'a Brep,
-    built: std::cell::RefCell<HashMap<FaceId, std::rc::Rc<Domain>>>,
+    built: std::cell::RefCell<IdMap<FaceId, std::rc::Rc<Domain>>>,
 }
 
 impl<'a> Domains<'a> {
@@ -89,6 +174,21 @@ fn spaced(a: f64, z: f64, n: usize) -> Vec<f64> {
             _ => a + (z - a) * i as f64 / n as f64,
         })
         .collect()
+}
+
+/// The length of the chords between [`SAMPLES`] + 1 even samples of `c` over `range`, each
+/// sample evaluated once: the sum, in order, of the chords from each sample to the next.
+fn chords_length(c: &Curve, range: (f64, f64)) -> f64 {
+    let at = |i: usize| c.eval(range.0 + (range.1 - range.0) * i as f64 / SAMPLES as f64);
+    let mut prev = at(0);
+    (1..=SAMPLES)
+        .map(|i| {
+            let p = at(i);
+            let d = prev.dist(p);
+            prev = p;
+            d
+        })
+        .sum()
 }
 
 /// Where an intersection curve turns back on itself over `range`: its direction at two
@@ -253,8 +353,8 @@ pub(crate) fn check_to_first(b: &Brep) -> Vec<Issue> {
 }
 
 /// The shell each vertex belongs to, by the faces whose edges end there.
-fn vertex_shells(b: &Brep) -> HashMap<VertexId, ShellId> {
-    let mut out = HashMap::new();
+fn vertex_shells(b: &Brep) -> IdMap<VertexId, ShellId> {
+    let mut out = IdMap::default();
     for f in b.face_ids() {
         let Some(sh) = b.face(f).shell else { continue };
         for &lp in &b.face(f).loops {
@@ -351,10 +451,7 @@ fn checked(
     for e in b.edge_ids() {
         let edge = b.edge(e);
         let Some(c) = &edge.curve else { continue };
-        let ts: Vec<f64> = (0..=SAMPLES)
-            .map(|i| edge.range.0 + (edge.range.1 - edge.range.0) * i as f64 / SAMPLES as f64)
-            .collect();
-        let len: f64 = ts.windows(2).map(|w| c.eval(w[0]).dist(c.eval(w[1]))).sum();
+        let len = chords_length(c, edge.range);
         if len.is_nan() || len <= tol::LINEAR {
             issue(format!(
                 "edge {} is {len:e} mm long, within the tolerance",
@@ -592,7 +689,7 @@ fn checked(
     // A solid of one sheet is settled by a ray where one settles it; the volume integral settles
     // every other solid, and any the ray leaves open. The ray's proof needs the search below to
     // find no two faces passing through each other, so it is used only where that search runs.
-    let mut outward: HashSet<SolidId> = HashSet::new();
+    let mut outward: IdSet<SolidId> = IdSet::default();
     if out.is_empty() {
         for s in b.solid_ids() {
             if rays && crossing && faces_outward(b, &domains, &mut cache, s) {
@@ -646,7 +743,7 @@ fn checked(
                         || overlaps(x.b, x.a)))
         };
         cache.domains.extend(domains.built());
-        let mut open: HashSet<SolidId> = HashSet::new();
+        let mut open: IdSet<SolidId> = IdSet::default();
         let found = crossings(b, each, &mut cache, Some(&mut open), &|x| {
             first && !touching(x)
         });
@@ -1103,11 +1200,11 @@ fn stray_voids(b: &Brep, domains: &Domains) -> Vec<(SolidId, ShellId)> {
 /// The shells, with their solids and whether each is an outer sheet, whose faces enclose volume of
 /// the wrong sign: an outer sheet's is positive, a void's negative.
 pub(crate) fn turned_shells(b: &Brep) -> Vec<(SolidId, ShellId, bool)> {
-    turned_shells_but(b, &HashSet::new())
+    turned_shells_but(b, &IdSet::default())
 }
 
 /// [`turned_shells`] of every solid but those of `settled`.
-fn turned_shells_but(b: &Brep, settled: &HashSet<SolidId>) -> Vec<(SolidId, ShellId, bool)> {
+fn turned_shells_but(b: &Brep, settled: &IdSet<SolidId>) -> Vec<(SolidId, ShellId, bool)> {
     let mut out = Vec::new();
     for s in b.solid_ids().filter(|s| !settled.contains(s)) {
         let solid = b.solid(s);
@@ -1171,7 +1268,7 @@ fn faces_outward(b: &Brep, domains: &Domains, cache: &mut PairCache, s: SolidId)
         order.extend((0..faces.len()).max_by(most));
     }
     order.extend(0..faces.len());
-    let mut tried: HashSet<EdgeId> = HashSet::new();
+    let mut tried: IdSet<EdgeId> = IdSet::default();
     let mut rays: Vec<EdgeRay> = Vec::new();
     let coedges = order
         .iter()
@@ -1449,9 +1546,9 @@ fn curve_is_simple(curve: &Curve, (t0, t1): (f64, f64)) -> bool {
 /// pass through.
 fn boundaries_simple(b: &Brep, faces: &[FaceId]) -> bool {
     let plain = |c: &Curve| matches!(c, Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_));
-    let mut simple: HashSet<EdgeId> = HashSet::new();
+    let mut simple: IdSet<EdgeId> = IdSet::default();
     for &f in faces {
-        let mut by_other: HashMap<Option<FaceId>, Vec<EdgeId>> = HashMap::new();
+        let mut by_other: IdMap<Option<FaceId>, Vec<EdgeId>> = IdMap::default();
         for (_, e) in face_edges(b, f) {
             if b.edge(e).curve.is_none() {
                 continue;
@@ -1523,6 +1620,14 @@ fn face_edges(b: &Brep, f: FaceId) -> Vec<PlacedEdge> {
     out
 }
 
+/// The places of the coedges of `mine`, in order, whose edges are among `theirs`, sorted.
+fn shared_places(mine: &[PlacedEdge], theirs: &[EdgeId]) -> Vec<(usize, usize)> {
+    mine.iter()
+        .filter(|(_, e)| theirs.binary_search(e).is_ok())
+        .map(|(at, _)| *at)
+        .collect()
+}
+
 /// The pairs of `faces` that share an edge and are not yet recorded, in both faces' memos, as
 /// meeting nowhere else, each with a hash of the places of their shared edges in the two: the
 /// record holds while both keep their geometry and share the same edges. `None` where such a pair
@@ -1534,11 +1639,20 @@ fn sharers_to_search(
     faces: &[FaceId],
     cache: &mut PairCache,
 ) -> Option<Vec<(FaceId, FaceId, u64)>> {
-    use std::hash::{Hash, Hasher};
-    let own: HashSet<FaceId> = faces.iter().copied().collect();
-    let edges: HashMap<FaceId, Vec<PlacedEdge>> =
+    use std::hash::Hash;
+    let own: IdSet<FaceId> = faces.iter().copied().collect();
+    let edges: IdMap<FaceId, Vec<PlacedEdge>> =
         faces.iter().map(|&f| (f, face_edges(b, f))).collect();
-    let mut seen: HashSet<(FaceId, FaceId)> = HashSet::new();
+    // Each face's edges sorted, to ask whether it has one by a binary search.
+    let sorted: IdMap<FaceId, Vec<EdgeId>> = edges
+        .iter()
+        .map(|(&f, placed)| {
+            let mut es: Vec<EdgeId> = placed.iter().map(|&(_, e)| e).collect();
+            es.sort_unstable();
+            (f, es)
+        })
+        .collect();
+    let mut seen: IdSet<(FaceId, FaceId)> = IdSet::default();
     let mut out = Vec::new();
     for &f in faces {
         for &(_, e) in &edges[&f] {
@@ -1548,11 +1662,7 @@ fn sharers_to_search(
                     continue;
                 }
                 let (mf, mg) = (b.memo(f), b.memo(g));
-                let places = |x: FaceId, y: FaceId| -> Vec<(usize, usize)> {
-                    let shared =
-                        |(_, e): &&PlacedEdge| edges[&y].iter().any(|(_, other)| other == e);
-                    edges[&x].iter().filter(shared).map(|(at, _)| *at).collect()
-                };
+                let places = |x: FaceId, y: FaceId| shared_places(&edges[&x], &sorted[&y]);
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 if mf.id <= mg.id {
                     (places(f, g), places(g, f)).hash(&mut hasher);
@@ -1589,8 +1699,8 @@ fn sharers_apart(
     cache: &mut PairCache,
     pairs: &[(FaceId, FaceId, u64)],
 ) -> bool {
-    let index: HashMap<FaceId, usize> = faces.iter().enumerate().map(|(i, &f)| (f, i)).collect();
-    let mut held: HashMap<FaceId, (Vec<EdgeId>, Vec<VertexId>)> = HashMap::new();
+    let index: IdMap<FaceId, usize> = faces.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+    let mut held: IdMap<FaceId, (Vec<EdgeId>, Vec<VertexId>)> = IdMap::default();
     for &(f, g, _) in pairs {
         for x in [f, g] {
             held.entry(x).or_insert_with(|| {
@@ -1696,7 +1806,7 @@ fn one_sheet(b: &Brep, faces: &[FaceId]) -> bool {
     let Some(&first) = faces.first() else {
         return false;
     };
-    let mut seen: HashSet<FaceId> = HashSet::from([first]);
+    let mut seen: IdSet<FaceId> = IdSet::from_iter([first]);
     let mut stack = vec![first];
     while let Some(f) = stack.pop() {
         for &lp in &b.face(f).loops {
@@ -1956,11 +2066,11 @@ struct PairCache {
         Option<std::rc::Rc<crate::boolean::ssi::Ssi>>,
     )>,
     reach: Option<Aabb>,
-    domains: HashMap<FaceId, std::rc::Rc<Domain>>,
-    face_boxes: HashMap<FaceId, Aabb>,
-    edge_boxes: HashMap<EdgeId, Aabb>,
-    curve_boxes: HashMap<EdgeId, CurveBoxes>,
-    meetings: HashMap<(EdgeId, FaceId), Option<Point3>>,
+    domains: IdMap<FaceId, std::rc::Rc<Domain>>,
+    face_boxes: IdMap<FaceId, Aabb>,
+    edge_boxes: IdMap<EdgeId, Aabb>,
+    curve_boxes: IdMap<EdgeId, CurveBoxes>,
+    meetings: IdMap<(EdgeId, FaceId), Option<Point3>>,
 }
 
 impl PairCache {
@@ -2067,7 +2177,7 @@ fn crossings(
     b: &Brep,
     each: bool,
     cache: &mut PairCache,
-    mut open: Option<&mut HashSet<SolidId>>,
+    mut open: Option<&mut IdSet<SolidId>>,
     enough: &dyn Fn(&Crossing) -> bool,
 ) -> Vec<Crossing> {
     let hidden = open.is_some();
@@ -2077,8 +2187,8 @@ fn crossings(
     let mut order: Vec<usize> = (0..faces.len()).collect();
     order.sort_by(|&i, &j| boxes[i].min.x.total_cmp(&boxes[j].min.x));
 
-    let mut by_edge: HashMap<EdgeId, Vec<FaceId>> = HashMap::new();
-    let mut verts: HashMap<FaceId, Vec<VertexId>> = HashMap::new();
+    let mut by_edge: IdMap<EdgeId, Vec<FaceId>> = IdMap::default();
+    let mut verts: IdMap<FaceId, Vec<VertexId>> = IdMap::default();
     for &f in &faces {
         let vs = verts.entry(f).or_default();
         for &lp in &b.face(f).loops {
@@ -2090,7 +2200,7 @@ fn crossings(
             }
         }
     }
-    let adjacent: HashSet<(FaceId, FaceId)> = by_edge
+    let adjacent: IdSet<(FaceId, FaceId)> = by_edge
         .values()
         .flat_map(|fs| fs.iter().flat_map(|&x| fs.iter().map(move |&y| (x, y))))
         .collect();
@@ -2131,7 +2241,7 @@ fn crossings(
             // curves the surfaces meet in may be known, and otherwise left open.
             let taken = ma.apart.lock().is_ok_and(|s| s.contains(&mb.id));
             let searched = hidden && analytic(sa) && analytic(sb);
-            let leave_open = |open: &mut Option<&mut HashSet<SolidId>>| {
+            let leave_open = |open: &mut Option<&mut IdSet<SolidId>>| {
                 if let (Some(open), Some(s)) = (open.as_mut(), solid_of(fa))
                     && solid_of(fb) == Some(s)
                 {
@@ -2520,7 +2630,7 @@ fn crossing_from_shared_vertex(
 /// Pairs of distinct vertices closer than the linear tolerance.
 fn coincident_vertices(b: &Brep) -> Vec<(VertexId, VertexId)> {
     let cell = |x: f64| (x / (4.0 * tol::LINEAR)).floor() as i64;
-    let mut grid: HashMap<[i64; 3], Vec<VertexId>> = HashMap::new();
+    let mut grid: IdMap<[i64; 3], Vec<VertexId>> = IdMap::default();
     let mut out = Vec::new();
     for v in b.vertex_ids() {
         let p = b.vertex(v).point;
@@ -3304,7 +3414,7 @@ mod tests {
         // faces that share no edge meet: only the volume's sign is wrong.
         let faces: Vec<FaceId> = b.face_ids().collect();
         assert!(one_sheet(&b, &faces));
-        let mut open = HashSet::new();
+        let mut open = IdSet::default();
         let found = crossings(
             &b,
             false,
@@ -3534,7 +3644,7 @@ mod tests {
             &b,
             false,
             &mut PairCache::default(),
-            Some(&mut HashSet::new()),
+            Some(&mut IdSet::default()),
             &|_| false,
         );
         assert_eq!(found.len(), 1);
@@ -4081,5 +4191,192 @@ mod tests {
         // vertex to the same side.
         let issues = ice_cream_issues(RIM, -9.0 * PI / 16.0, false, &[17.0 * PI / 16.0]);
         assert!(!crosses_seam(&issues), "{issues:?}");
+    }
+
+    /// Everything the checker reports of `b`, by each of its entry points, twice: the second time
+    /// from what the faces' memos kept of the first.
+    fn everything_found(b: &Brep) -> Vec<String> {
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            out.push(format!("{:?}", check(b)));
+            out.push(format!("{:?}", check_each(b)));
+            out.push(format!("{:?}", check_to_first(b)));
+            out.push(format!("{:?}", check_structure(b)));
+            out.push(format!("{:?}", check_sheet(b)));
+            out.push(format!("{:?}", self_crossings(b)));
+            out.push(format!(
+                "{:?}",
+                checked(b, false, true, false, false, false)
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn what_the_checker_finds_does_not_depend_on_the_order_of_its_maps() {
+        use crate::boolean::{difference, union};
+        type Made = (&'static str, fn() -> Brep);
+        let solids: Vec<Made> = vec![
+            ("cube", || block([0.0; 3], [10.0; 3])),
+            ("grown cube", || {
+                crate::edit::offset(&block([0.0; 3], [2.3, 6.4, 5.0]), 1.02, "g").unwrap()
+            }),
+            ("shrunk cube", || {
+                crate::edit::offset(&block([0.0; 3], [4.0, 6.0, 5.0]), -1.0, "s").unwrap()
+            }),
+            ("rounded edge", || {
+                let cube = block([0.0; 3], [10.0; 3]);
+                crate::blend::fillet(&cube, &[("b.end", "b.u_min")], 2.0, "r").unwrap()
+            }),
+            ("bored", || {
+                let bore = crate::primitive::cylinder(&at(5.0, 5.0, -1.0), 3.0, 12.0, "h").unwrap();
+                difference(&block([0.0; 3], [10.0; 3]), &bore).unwrap()
+            }),
+            ("hollow", || {
+                difference(&block([0.0; 3], [10.0; 3]), &block([3.0; 3], [4.0; 3])).unwrap()
+            }),
+            ("joined", || {
+                union(&block([0.0; 3], [10.0; 3]), &block([5.0; 3], [10.0; 3])).unwrap()
+            }),
+            ("crossed rods", || {
+                let a = crate::primitive::cylinder(&at(0.0, 0.0, -5.0), 2.0, 10.0, "a").unwrap();
+                let frame = Frame::new(Vec3::new(-5.0, 0.5, 0.0), Vec3::X, Vec3::Y).unwrap();
+                let b = crate::primitive::cylinder(&frame, 1.5, 10.0, "b").unwrap();
+                union(&a, &b).unwrap()
+            }),
+            ("turned inside out", || {
+                rebuilt(&block([0.0; 3], [10.0; 3]), |_| true, false)
+            }),
+            ("passing through", || {
+                let mut b = block([0.0; 3], [10.0; 3]);
+                b.append(&block([5.0; 3], [10.0; 3]));
+                b
+            }),
+            ("inside", || {
+                let mut b = block([0.0; 3], [10.0; 3]);
+                b.append(&block([3.0; 3], [4.0; 3]));
+                b
+            }),
+            ("two lobes", two_lobes),
+            ("two balls", two_balls),
+            ("spline ball", spline_ball),
+            ("rim over the seam", || {
+                ice_cream(0.0, -FRAC_PI_2, false, &[])
+            }),
+            ("rim on the seam", || {
+                ice_cream(RIM, -9.0 * PI / 16.0, false, &[17.0 * PI / 16.0])
+            }),
+        ];
+        let set = |start: u64| HASH_START.with(|s| s.set(start));
+        for (name, make) in &solids {
+            set(0);
+            let want = everything_found(&make());
+            for start in [1, 0x9e37_79b9_7f4a_7c15, u64::MAX, 0x0123_4567_89ab_cdef] {
+                set(start);
+                assert_eq!(
+                    everything_found(&make()),
+                    want,
+                    "{name}, starting at {start:#x}"
+                );
+            }
+        }
+        set(0);
+    }
+
+    /// A small linear congruential generator, so that the randomized tests below draw the same
+    /// numbers on every platform (Knuth's MMIX constants).
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 11
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        fn unit(&mut self) -> f64 {
+            self.next() as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    #[test]
+    fn the_places_of_shared_edges_by_a_binary_search_are_those_of_a_scan() {
+        let mut rng = Lcg(7);
+        let pool: Vec<EdgeId> = block([0.0; 3], [1.0; 3]).edge_ids().collect();
+        let edge = |rng: &mut Lcg| pool[rng.below(pool.len() as u64) as usize];
+        for _ in 0..2000 {
+            let n = rng.below(12) as usize;
+            let mine: Vec<PlacedEdge> = (0..n)
+                .map(|k| {
+                    let at = (rng.below(3) as usize, k);
+                    (at, edge(&mut rng))
+                })
+                .collect();
+            let other: Vec<PlacedEdge> = (0..rng.below(12) as usize)
+                .map(|k| ((0, k), edge(&mut rng)))
+                .collect();
+            // The scan the checker made before.
+            let scanned: Vec<(usize, usize)> = mine
+                .iter()
+                .filter(|(_, e)| other.iter().any(|(_, o)| o == e))
+                .map(|(at, _)| *at)
+                .collect();
+            let mut theirs: Vec<EdgeId> = other.iter().map(|&(_, e)| e).collect();
+            theirs.sort_unstable();
+            assert_eq!(shared_places(&mine, &theirs), scanned);
+        }
+    }
+
+    #[test]
+    fn an_edge_s_chords_each_sampled_once_sum_to_the_bit_what_each_chord_sampled_apart_does() {
+        let mut rng = Lcg(11);
+        let point = |rng: &mut Lcg| {
+            Vec3::new(
+                20.0 * rng.unit() - 10.0,
+                20.0 * rng.unit() - 10.0,
+                20.0 * rng.unit() - 10.0,
+            )
+        };
+        for k in 0..600 {
+            let curve = match k % 3 {
+                0 => {
+                    let (a, b) = (point(&mut rng), point(&mut rng));
+                    Curve::Line(crate::geom::Line::through(a, b).unwrap().0)
+                }
+                1 => {
+                    let z = point(&mut rng).unit().unwrap();
+                    let frame = Frame::from_axis(point(&mut rng), z).unwrap();
+                    Curve::Circle(crate::geom::Circle {
+                        frame,
+                        radius: 0.01 + 5.0 * rng.unit(),
+                    })
+                }
+                _ => fitted(&(0..5).map(|_| point(&mut rng)).collect::<Vec<_>>()),
+            };
+            let (lo, hi) = match &curve {
+                Curve::Intersection(ic) => {
+                    let ks = ic.approx.knots();
+                    (ks[0], ks[ks.len() - 1])
+                }
+                _ => (-3.0 * rng.unit(), 3.0 * rng.unit()),
+            };
+            let a = lo + (hi - lo) * 0.5 * rng.unit();
+            let z = hi - (hi - lo) * 0.5 * rng.unit();
+            // The sum the checker made before: every sample but the ends evaluated twice.
+            let ts: Vec<f64> = (0..=SAMPLES)
+                .map(|i| a + (z - a) * i as f64 / SAMPLES as f64)
+                .collect();
+            let before: f64 = ts
+                .windows(2)
+                .map(|w| curve.eval(w[0]).dist(curve.eval(w[1])))
+                .sum();
+            assert_eq!(chords_length(&curve, (a, z)).to_bits(), before.to_bits());
+        }
     }
 }
