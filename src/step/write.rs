@@ -895,6 +895,17 @@ impl Writer {
                 n.control_points(),
                 n.weights(),
             ),
+            // A pipe has no exact form in the file, and is written as the bicubic through it,
+            // fitted to a tenth of the tolerance over its spine's range and the whole turn about
+            // it, with the pipe's own parameters, so its faces' curves keep their places on it.
+            Surface::Pipe(p) => {
+                let fit = crate::edit::tweak::offset_fitted(
+                    s,
+                    0.0,
+                    (p.range, (0.0, std::f64::consts::TAU)),
+                )?;
+                self.surface(&fit)
+            }
         }
     }
 

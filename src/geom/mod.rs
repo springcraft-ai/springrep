@@ -26,4 +26,6 @@ pub(crate) use plane_cut::{
 };
 pub(crate) use steady::{Steady, Swept};
 pub(crate) use surface::Meridian;
-pub use surface::{Cone, Cylinder, Extrusion, Plane, Revolution, Ruled, Sphere, Surface, Torus};
+pub use surface::{
+    Cone, Cylinder, Extrusion, Pipe, Plane, Revolution, Ruled, Sphere, Surface, Torus,
+};

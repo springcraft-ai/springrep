@@ -40,7 +40,10 @@ use crate::{
 fn inner_start(b: &Brep, f: FaceId) -> Option<(bool, f64, (f64, f64))> {
     let face = b.face(f);
     let inner_v = match &face.surface {
-        Surface::Extrusion(_) | Surface::Ruled(_) => true,
+        // Round a pipe's spine, at one `u`, the integrands are trigonometric of low degree in `v`,
+        // which the inner rule takes exactly; along the spine they are not polynomial, and the
+        // outer integral, which follows the face's edges to its own tolerance, takes them.
+        Surface::Extrusion(_) | Surface::Ruled(_) | Surface::Pipe(_) => true,
         // The inner rule runs once per knot span, so it runs along the parameter with fewer.
         Surface::Nurbs(n) => n.span_counts().1 < n.span_counts().0,
         _ => false,
@@ -2077,7 +2080,7 @@ fn stationary(s: &Surface, polys: &[Vec<Vec2>], e: Vec3, starts: Option<Vec<Vec2
                 }
             }
         }
-        Surface::Revolution(_) | Surface::Ruled(_) | Surface::Nurbs(_) => {
+        Surface::Revolution(_) | Surface::Ruled(_) | Surface::Pipe(_) | Surface::Nurbs(_) => {
             let (lo, hi) = uv_bounds(polys);
             let n = 12;
             let starts = starts.unwrap_or_else(|| {
@@ -2236,7 +2239,11 @@ fn face_loose_box(b: &Brep, f: FaceId) -> Aabb {
                 bb.union(&q.bbox);
             }
         }
-        Surface::Sphere(_) | Surface::Torus(_) | Surface::Revolution(_) | Surface::Ruled(_) => {
+        Surface::Sphere(_)
+        | Surface::Torus(_)
+        | Surface::Revolution(_)
+        | Surface::Ruled(_)
+        | Surface::Pipe(_) => {
             let polys = uv_polygons(b, f);
             for ax in axes {
                 for uv in stationary(s, &polys, ax, None) {
@@ -2295,7 +2302,7 @@ pub(crate) fn face_hull_box(b: &Brep, f: FaceId) -> Aabb {
             bb.add(t.frame.origin - r);
             bb.add(t.frame.origin + r);
         }
-        Surface::Revolution(_) | Surface::Ruled(_) => bb.union(&face_box(b, f)),
+        Surface::Revolution(_) | Surface::Ruled(_) | Surface::Pipe(_) => bb.union(&face_box(b, f)),
         _ => {}
     }
     // Knot insertion and the rational division round; the box gives that rounding room.
@@ -2347,6 +2354,7 @@ fn tight_or_loose_bbox(b: &Brep, tight: bool) -> Aabb {
                 | Surface::Torus(_)
                 | Surface::Revolution(_)
                 | Surface::Ruled(_)
+                | Surface::Pipe(_)
                 | Surface::Nurbs(_)
         ) {
             let polys = uv_polygons(b, f);

@@ -7,7 +7,7 @@ use super::{Brep, PCurve, pcurve};
 use crate::{
     Error, Result,
     geom::{Circle, Cone, Curve, Cylinder, Ellipse, Line, Plane, Sphere, Surface, Torus},
-    geom::{Extrusion, Revolution, Ruled},
+    geom::{Extrusion, Pipe, Revolution, Ruled},
     math::{Frame, Transform, Vec2, Vec3},
 };
 
@@ -144,7 +144,22 @@ fn mirror_surface(s: &Surface, r: &[[f64; 3]; 3]) -> (Surface, bool) {
             false,
         ),
         Surface::Nurbs(n) => (Surface::Nurbs(Box::new(n.transformed(&t))), false),
+        // A pipe keeps its spine's parameters, but its frame `m = n × T` turns over with the
+        // reflection, so its `v` runs the other way: the caller tells it by `v`'s period.
+        Surface::Pipe(v) => (
+            Surface::Pipe(Box::new(Pipe {
+                spine: mirror_curve(&v.spine, r),
+                normal: apply(r, v.normal),
+                ..v.as_ref().clone()
+            })),
+            false,
+        ),
     }
+}
+
+/// Whether `s` reflected by [`mirror_surface`] has its `v` run the other way.
+fn mirror_flips_v(s: &Surface) -> bool {
+    matches!(s, Surface::Pipe(_))
 }
 
 fn scaled_frame(f: &Frame, s: f64) -> Frame {
@@ -275,6 +290,19 @@ fn scale_surface(f: &Surface, s: f64) -> (Surface, Vec2) {
             Surface::Nurbs(Box::new(n.transformed(&t))),
             Vec2::new(1.0, 1.0),
         ),
+        // `v` is an angle about the spine.
+        Surface::Pipe(v) => {
+            let (spine, k) = scale_curve(&v.spine, s);
+            (
+                Surface::Pipe(Box::new(Pipe {
+                    spine,
+                    range: (v.range.0 * k, v.range.1 * k),
+                    radius: v.radius * s,
+                    normal: v.normal,
+                })),
+                Vec2::new(k, 1.0),
+            )
+        }
     }
 }
 
@@ -340,30 +368,41 @@ impl Brep {
         }
         // Where u runs the other way, the period it does so over: u becomes the period less u,
         // the same reflection of the angle kept in the period's range.
+        // A pipe's v runs the other way instead, over its period alike.
         let mut turned: Vec<Option<f64>> = vec![None; self.faces.len()];
+        let mut turned_v: Vec<Option<f64>> = vec![None; self.faces.len()];
         for (i, f) in self.faces.iter_mut().enumerate() {
+            let flips_v = mirror_flips_v(&f.surface);
             let (surface, flips_u) = mirror_surface(&f.surface, r);
             turned[i] = flips_u.then(|| surface.u_period().unwrap_or(0.0));
+            turned_v[i] = flips_v.then(|| surface.v_period().unwrap_or(0.0));
             f.surface = surface;
             // A surface that keeps its parameters has its natural normal reflected and turned
-            // over; one whose u runs the other way has it reflected only.
-            if !flips_u {
+            // over; one whose u or v runs the other way has it reflected only.
+            if !flips_u && !flips_v {
                 f.reversed = !f.reversed;
             }
         }
-        let at = |uv: Vec2, on: Option<f64>| on.map_or(uv, |p| Vec2::new(p - uv.x, uv.y));
-        let along = |d: Vec2, on: Option<f64>| on.map_or(d, |_| Vec2::new(-d.x, d.y));
+        let at = |uv: Vec2, on: Option<f64>, on_v: Option<f64>| {
+            let uv = on.map_or(uv, |p| Vec2::new(p - uv.x, uv.y));
+            on_v.map_or(uv, |p| Vec2::new(uv.x, p - uv.y))
+        };
+        let along = |d: Vec2, on: Option<f64>, on_v: Option<f64>| {
+            let d = on.map_or(d, |_| Vec2::new(-d.x, d.y));
+            on_v.map_or(d, |_| Vec2::new(d.x, -d.y))
+        };
         for (i, c) in self.coedges.iter_mut().enumerate() {
-            let on = turned[self.loops[c.lp.index()].face.index()];
+            let face = self.loops[c.lp.index()].face.index();
+            let (on, on_v) = (turned[face], turned_v[face]);
             c.pcurve = match &c.pcurve {
                 PCurve::Affine { origin, dir } => PCurve::Affine {
-                    origin: at(*origin, on),
-                    dir: along(*dir, on),
+                    origin: at(*origin, on, on_v),
+                    dir: along(*dir, on, on_v),
                 },
                 PCurve::Projected { .. } => PCurve::Projected {
-                    seed: at(ends[i], on),
+                    seed: at(ends[i], on, on_v),
                 },
-                spline @ PCurve::Spline { .. } => spline.mapped(&|uv| at(uv, on)),
+                spline @ PCurve::Spline { .. } => spline.mapped(&|uv| at(uv, on, on_v)),
             };
             c.reversed = !c.reversed;
         }

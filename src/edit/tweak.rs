@@ -653,7 +653,11 @@ fn folds(s: &Surface, d: f64, (u, v): ((f64, f64), (f64, f64))) -> bool {
 /// curve's offset and a revolution's the revolution of its meridian's, so only that curve is
 /// fitted; any other surface is fitted as a bicubic through a grid. Every fit is checked against
 /// the true offset `p + d·n` at the middle of each span and refined until within [`OFFSET_FIT`].
-fn offset_fitted(s: &Surface, d: f64, (u, v): ((f64, f64), (f64, f64))) -> Result<Surface> {
+pub(crate) fn offset_fitted(
+    s: &Surface,
+    d: f64,
+    (u, v): ((f64, f64), (f64, f64)),
+) -> Result<Surface> {
     let at = |a: f64, b: f64| s.eval(a, b) + s.normal(a, b) * d;
     if folds(s, d, (u, v)) {
         return unsupported(

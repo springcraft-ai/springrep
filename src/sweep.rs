@@ -22,7 +22,10 @@ use std::f64::consts::TAU;
 use crate::{
     Error, Result, boolean, check,
     error::invalid,
-    geom::{Cone, Curve, Cylinder, Extrusion, Line, Plane, Revolution, Sphere, Surface, Torus},
+    geom::{
+        Circle, Cone, Curve, Cylinder, Extrusion, Line, Pipe, Plane, Revolution, Sphere, Surface,
+        Torus,
+    },
     math::{Frame, Point3, Transform, Vec2, Vec3},
     profile::{
         PlacedSegment, Profile,
@@ -174,6 +177,208 @@ fn traversal(s: &PlacedSegment) -> (f64, f64) {
     } else {
         (s.range.1, s.range.0)
     }
+}
+
+/// The solid of the points within `radius` of `spine` over `range`, its ends cut square: a
+/// [`Pipe`] face about the spine, exact, and where the spine is open a flat cap across each end.
+/// The face is bounded by the circle about the spine's start, the circle about its end (the same
+/// circle where the spine closes on itself over its period), and a seam along `v = 0`, which is
+/// the spine moved by `radius` along its plane's normal, exactly. Every face is named
+/// `<feature>.round`. An error for a spine off every plane, or one whose pipe is not a valid
+/// solid, as where the radius passes the spine's radius of curvature and the pipe folds.
+pub(crate) fn tube_along(
+    spine: &Curve,
+    range: (f64, f64),
+    radius: f64,
+    feature: &str,
+) -> Result<Brep> {
+    let (t0, t1) = range;
+    let Some(pipe) = Pipe::new(spine.clone(), range, radius) else {
+        return Err(Error::Unsupported(
+            "the points near an edge off every plane: its tube is not built".into(),
+        ));
+    };
+    // Past the spine's radius of curvature the pipe folds through itself on the inside of the
+    // bend: the points within `radius` are then no pipe, and the tube is not built.
+    match least_bend_radius(spine, range, pipe.normal) {
+        Some(least) if radius < least => {}
+        _ => {
+            return Err(Error::Unsupported(
+                "the points near an edge bent tighter than their distance, or by no known bound: \
+                 its tube is not built"
+                    .into(),
+            ));
+        }
+    }
+    let closed = spine.period().is_some_and(|p| t1 - t0 >= p - 1e-12);
+    let n = pipe.normal;
+    let ends = |t: f64| -> Result<(Point3, Vec3)> {
+        let (c, d) = spine.d1(t);
+        let Some(along) = d.unit() else {
+            return invalid("a tube about a spine that stops");
+        };
+        Ok((c, along))
+    };
+    let (c0, a0) = ends(t0)?;
+    let (c1, a1) = ends(t1)?;
+    // The circle about the spine at a point, its angle the pipe's `v`: `x = n`, `y = n × T`, so
+    // its frame's `z` is `x × y = −T`.
+    let ring = |c: Point3, along: Vec3| -> Result<Curve> {
+        Ok(Curve::Circle(Circle {
+            frame: Frame::new(c, -along, n)?,
+            radius,
+        }))
+    };
+    let names = [FaceName::new(feature, "round")];
+    let mut b = Brep::new();
+    let a = b.add_vertex(c0 + n * radius);
+    let z = if closed {
+        a
+    } else {
+        b.add_vertex(c1 + n * radius)
+    };
+    let seam_curve = spine.transformed(&Transform::translation(n * radius));
+    let seam = b.add_edge(seam_curve, range, a, z);
+    let first = b.add_edge(ring(c0, a0)?, (0.0, TAU), a, a);
+    let last = if closed {
+        first
+    } else {
+        b.add_edge(ring(c1, a1)?, (0.0, TAU), z, z)
+    };
+    let side = b.add_face(Surface::Pipe(Box::new(pipe)), false, names.clone());
+    b.add_loop(
+        side,
+        vec![
+            coedge(seam, false, affine(Vec2::ZERO, Vec2::new(1.0, 0.0))),
+            coedge(last, false, affine(Vec2::new(t1, 0.0), Vec2::new(0.0, 1.0))),
+            coedge(seam, true, affine(Vec2::new(0.0, TAU), Vec2::new(1.0, 0.0))),
+            coedge(first, true, affine(Vec2::new(t0, 0.0), Vec2::new(0.0, 1.0))),
+        ],
+    );
+    let mut faces = vec![side];
+    if !closed {
+        // The start cap faces back along the spine, the end cap on along it; each circle runs
+        // round `−T`, so the start cap's loop takes it forward and the end cap's backward.
+        for (c, along, edge, back) in [(c0, a0, first, false), (c1, a1, last, true)] {
+            let frame = Frame::new(c, if back { along } else { -along }, n)?;
+            let cap = b.add_face(Surface::Plane(Plane { frame }), false, names.clone());
+            let start = c + n * radius;
+            let circle = ring(c, along)?;
+            b.add_loop(
+                cap,
+                vec![coedge(edge, back, plane_pcurve(&frame, &circle, start))],
+            );
+            faces.push(cap);
+        }
+    }
+    let shell = b.add_shell(faces);
+    b.add_solid(vec![shell]);
+    finish(b)
+}
+
+#[cfg(test)]
+mod pipe_tests;
+
+/// A bound below the radius of curvature of plane curve `c`, in the plane of unit normal `n`,
+/// over `range`, exactly: none for a line; the circle's radius; an ellipse's least, `b²/a`, at
+/// the ends of its long axis; for a polynomial spline, on each knot span its Bézier form's, from
+/// its curvature `|c′ × c″| / |c′|³`: the cross is no more than the largest cross of a control
+/// point of `c′` with one of `c″`, as both are weighted means of theirs, and `|c′|` no less than
+/// the distance from the origin to its control points' hull (Farin, *Curves and Surfaces for
+/// CAGD*, 5th ed., chapters 4 and 5: the derivatives' Bézier forms and the convex hull). `None`
+/// where no bound is known: a rational spline, or a span whose hull of `c′` holds the origin.
+fn least_bend_radius(c: &Curve, (t0, t1): (f64, f64), n: Vec3) -> Option<f64> {
+    let spline = match c {
+        Curve::Line(_) => return Some(f64::INFINITY),
+        Curve::Circle(k) => return Some(k.radius),
+        Curve::Ellipse(e) => return Some(e.minor * e.minor / e.major),
+        Curve::BSpline(s) => s.clone(),
+        Curve::Intersection(x) => x.approx.clone(),
+        Curve::Nurbs(_) => return None,
+    };
+    let x = Frame::from_axis(Point3::ZERO, n).ok()?;
+    let flat = |v: Vec3| Vec2::new(v.dot(x.x), v.dot(x.y));
+    let p = spline.degree();
+    if p < 2 {
+        return None;
+    }
+    let knots = spline.knots();
+    let homogeneous: Vec<[f64; 4]> = spline
+        .control_points()
+        .iter()
+        .map(|q| [q.x, q.y, q.z, 1.0])
+        .collect();
+    let (lo, hi) = spline.domain();
+    // A closed spline's range may run past its domain by whole periods: its spans are the same.
+    let (a, b) = match spline.period() {
+        Some(per) if t1 - t0 >= per - 1e-12 => (lo, hi),
+        _ => (t0.max(lo), t1.min(hi)),
+    };
+    let mut least = f64::INFINITY;
+    let mut cuts: Vec<f64> = vec![a];
+    cuts.extend(knots.iter().copied().filter(|&k| k > a && k < b));
+    cuts.push(b);
+    cuts.dedup();
+    for w in cuts.windows(2) {
+        if w[1] - w[0] <= 1e-12 {
+            continue;
+        }
+        let (_, pts) = crate::geom::spline_piece(p, knots, &homogeneous, (w[0], w[1]));
+        let q: Vec<Vec2> = pts
+            .iter()
+            .map(|h| flat(Vec3::new(h[0], h[1], h[2])))
+            .collect();
+        let span = w[1] - w[0];
+        let d: Vec<Vec2> = q
+            .windows(2)
+            .map(|z| (z[1] - z[0]) * (p as f64 / span))
+            .collect();
+        let e: Vec<Vec2> = d
+            .windows(2)
+            .map(|z| (z[1] - z[0]) * ((p - 1) as f64 / span))
+            .collect();
+        let most_cross = d
+            .iter()
+            .flat_map(|di| e.iter().map(move |ej| di.cross(*ej).abs()))
+            .fold(0.0, f64::max);
+        let least_speed = hull_distance(&d)?;
+        if most_cross > 0.0 {
+            least = least.min(least_speed.powi(3) / most_cross);
+        }
+    }
+    Some(least)
+}
+
+/// The distance from the origin to the convex hull of `pts`, or `None` where the hull holds it:
+/// it lies outside only if the points' directions from it leave a gap of more than half a turn,
+/// and then the nearest point of the hull is on a segment between two of them.
+fn hull_distance(pts: &[Vec2]) -> Option<f64> {
+    let mut angles: Vec<f64> = pts
+        .iter()
+        .map(|q| (q.norm() > 0.0).then(|| q.y.atan2(q.x)))
+        .collect::<Option<_>>()?;
+    angles.sort_by(f64::total_cmp);
+    let mut widest = angles[0] + TAU - angles[angles.len() - 1];
+    for w in angles.windows(2) {
+        widest = widest.max(w[1] - w[0]);
+    }
+    if widest <= std::f64::consts::PI {
+        return None;
+    }
+    let seg = |a: Vec2, b: Vec2| {
+        let ab = b - a;
+        let t = if ab.dot(ab) > 0.0 {
+            (-a.dot(ab) / ab.dot(ab)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (a + ab * t).norm()
+    };
+    Some(
+        pts.iter()
+            .flat_map(|&a| pts.iter().map(move |&b| seg(a, b)))
+            .fold(f64::INFINITY, f64::min),
+    )
 }
 
 fn finish(b: Brep) -> Result<Brep> {

@@ -147,6 +147,7 @@ fn sample_window(s: &Surface) -> Option<(Vec2, Vec2)> {
             (Vec2::new(0.0, lo), Vec2::new(TAU, hi))
         }
         Surface::Ruled(_) => (Vec2::ZERO, Vec2::new(1.0, 1.0)),
+        Surface::Pipe(p) => (Vec2::new(p.range.0, 0.0), Vec2::new(p.range.1, TAU)),
         Surface::Nurbs(ns) => {
             let ((u0, u1), (v0, v1)) = ns.domain();
             (Vec2::new(u0, v0), Vec2::new(u1, v1))

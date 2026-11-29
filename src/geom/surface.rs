@@ -72,6 +72,100 @@ pub struct Ruled {
     pub b_range: (f64, f64),
 }
 
+/// The points at `radius` from a plane curve, its spine, over the spine's parameters `range`:
+/// `c(u) + r·(cos v·n + sin v·m(u))`, with `n` the unit normal of the spine's plane and `m(u) =
+/// n × T(u)` square to the spine's unit tangent `T` in that plane. A pipe's points are the same
+/// whatever frame turns about its spine, but its parameters are not: a frame got by integrating
+/// along the spine, as one that turns as little as it can (Wang, Jüttler, Zheng and Liu,
+/// *Computation of rotation minimizing frames*, ACM Transactions on Graphics 27(1), 2008), is
+/// known only as nearly as the integration goes. A plane curve's frame is exact in closed form:
+/// `n` is fixed and `m` is the tangent turned a quarter turn in the plane, defined wherever the
+/// spine is regular, and the pipe is exact as the spine is. A spine off every plane has no such
+/// frame and is not made a pipe. The natural normal, `∂u × ∂v`, is the radial direction `cos v·n
+/// + sin v·m` while the radius is less than the spine's radius of curvature.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pipe {
+    pub spine: Curve,
+    pub range: (f64, f64),
+    pub radius: f64,
+    pub normal: Vec3,
+}
+
+impl Pipe {
+    /// The pipe of `radius` about `spine` over `range`, if the spine lies in a plane: a line in
+    /// every plane through it, a circle or an ellipse in its frame's, a spline in its control
+    /// points' when they are coplanar (it lies in their hull). `None` for a spine off every plane
+    /// or a radius not above the tolerance.
+    pub fn new(spine: Curve, range: (f64, f64), radius: f64) -> Option<Pipe> {
+        if !(radius > crate::tol::LINEAR && radius.is_finite()) {
+            return None;
+        }
+        let normal = plane_normal(&spine, range)?;
+        Some(Pipe {
+            spine,
+            range,
+            radius,
+            normal,
+        })
+    }
+
+    /// The unit vectors `n` and `m(u)` and `m`'s derivative along `u`, at the spine's point `u`.
+    fn frame(&self, u: f64) -> (Point3, Vec3, Vec3, Vec3, Vec3) {
+        let (c, d, dd) = self.spine.d2(u);
+        let n = self.normal;
+        let w = n.cross(d);
+        let len = w.norm().max(1e-300);
+        let m = w * (1.0 / len);
+        let dw = n.cross(dd);
+        let dm = dw * (1.0 / len) - w * (w.dot(dw) / (len * len * len));
+        (c, d, n, m, dm)
+    }
+}
+
+/// The unit normal of a plane `c` lies in over `range`, exactly: the frame's for a conic, the
+/// normal of its control points' plane for a spline, which lies in their hull; for a line, any
+/// direction square to it. `None` where no plane holds it.
+fn plane_normal(c: &Curve, (t0, t1): (f64, f64)) -> Option<Vec3> {
+    let coplanar = |pts: &[Point3]| -> Option<Vec3> {
+        let o = *pts.first()?;
+        let mut n: Option<Vec3> = None;
+        let size = pts.iter().map(|p| p.dist(o)).fold(0.0, f64::max).max(1.0);
+        for a in pts {
+            for b in pts {
+                if let Some(k) = (*a - o).cross(*b - o).unit()
+                    && (*a - o).cross(*b - o).norm() > 1e-9 * size * size
+                {
+                    n = Some(k);
+                    break;
+                }
+            }
+            if n.is_some() {
+                break;
+            }
+        }
+        let n = n?;
+        pts.iter()
+            .all(|p| n.dot(*p - o).abs() <= crate::tol::LINEAR)
+            .then_some(n)
+    };
+    match c {
+        Curve::Line(l) => {
+            let hint = if l.dir.x.abs() < 0.9 {
+                Vec3::X
+            } else {
+                Vec3::Y
+            };
+            l.dir.cross(hint).unit()
+        }
+        Curve::Circle(k) => Some(k.frame.z),
+        Curve::Ellipse(k) => Some(k.frame.z),
+        Curve::BSpline(s) => coplanar(s.control_points()),
+        Curve::Intersection(x) => coplanar(x.approx.control_points()),
+        Curve::Nurbs(s) => coplanar(s.control_points()),
+    }
+    .filter(|_| t1 > t0)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Surface {
     Plane(Plane),
@@ -82,6 +176,8 @@ pub enum Surface {
     Extrusion(Box<Extrusion>),
     Revolution(Box<Revolution>),
     Ruled(Box<Ruled>),
+    /// The points at a fixed distance from a plane curve, exactly: [`Pipe`].
+    Pipe(Box<Pipe>),
     /// A rational B-spline surface of any degree, as STEP files carry them.
     Nurbs(Box<NurbsSurface>),
 }
@@ -109,6 +205,7 @@ impl Surface {
             Surface::Extrusion(_) => "extrusion",
             Surface::Revolution(_) => "revolution",
             Surface::Ruled(_) => "ruled",
+            Surface::Pipe(_) => "pipe",
             Surface::Nurbs(_) => "nurbs",
         }
     }
@@ -190,6 +287,16 @@ impl Surface {
                     pb - pa,
                 )
             }
+            Surface::Pipe(s) => {
+                let (c, d, n, m, dm) = s.frame(u);
+                let (sv, cv) = v.sin_cos();
+                let r = s.radius;
+                (
+                    c + (n * cv + m * sv) * r,
+                    d + dm * (r * sv),
+                    (m * cv - n * sv) * r,
+                )
+            }
             Surface::Nurbs(s) => s.d1(u, v),
         }
     }
@@ -214,6 +321,11 @@ impl Surface {
                 let (sv, cv) = v.sin_cos();
                 let n = s.frame.radial(u) * cv + s.frame.z * sv;
                 if s.major + s.minor * cv < 0.0 { -n } else { n }
+            }
+            Surface::Pipe(s) => {
+                let (_, _, n, m, _) = s.frame(u);
+                let (sv, cv) = v.sin_cos();
+                n * cv + m * sv
             }
             _ => {
                 let (_, su, sv) = self.d1(u, v);
@@ -312,6 +424,7 @@ impl Surface {
             | Surface::Torus(_)
             | Surface::Revolution(_) => Some(TAU),
             Surface::Extrusion(s) => s.curve.period(),
+            Surface::Pipe(s) => s.spine.period(),
             Surface::Nurbs(s) => s.u_period(),
             Surface::Plane(_) | Surface::Ruled(_) => None,
         }
@@ -319,7 +432,7 @@ impl Surface {
 
     pub fn v_period(&self) -> Option<f64> {
         match self {
-            Surface::Torus(_) => Some(TAU),
+            Surface::Torus(_) | Surface::Pipe(_) => Some(TAU),
             Surface::Revolution(s) => s.curve.period(),
             Surface::Nurbs(s) => s.v_period(),
             _ => None,
@@ -330,6 +443,7 @@ impl Surface {
     pub fn u_breakpoints(&self, u0: f64, u1: f64) -> Vec<f64> {
         match self {
             Surface::Extrusion(s) => s.curve.breakpoints(u0, u1),
+            Surface::Pipe(s) => s.spine.breakpoints(u0, u1),
             Surface::Ruled(s) => {
                 let map = |r: (f64, f64), c: &Curve| -> Vec<f64> {
                     let (lo, hi) = (r.0 + u0 * (r.1 - r.0), r.0 + u1 * (r.1 - r.0));
@@ -392,6 +506,11 @@ impl Surface {
             Surface::Ruled(s) => Surface::Ruled(Box::new(Ruled {
                 a: s.a.transformed(t),
                 b: s.b.transformed(t),
+                ..(**s).clone()
+            })),
+            Surface::Pipe(s) => Surface::Pipe(Box::new(Pipe {
+                spine: s.spine.transformed(t),
+                normal: t.vector(s.normal),
                 ..(**s).clone()
             })),
             Surface::Nurbs(s) => Surface::Nurbs(Box::new(s.transformed(t))),
@@ -506,6 +625,19 @@ impl Surface {
                 let seeds = meridian_seeds(s, &m, p);
                 let seeds = seeds.into_iter().map(|v| m.seed(s, p, v));
                 self.refine_projection(p, seeds)
+            }
+            // The nearest point of a pipe lies on the circle about the spine's point nearest
+            // `p`, in the plane square to the spine there, so at `p`'s angle about that point.
+            Surface::Pipe(s) => {
+                let (t0, t1) = match s.spine.period() {
+                    Some(per) => (s.range.0, s.range.0 + per),
+                    None => s.range,
+                };
+                let u = s.spine.project(p, t0, t1);
+                let (c, _, n, m, _) = s.frame(u);
+                let r = p - c;
+                let v = r.dot(m).atan2(r.dot(n)).rem_euclid(TAU);
+                Vec2::new(u, v)
             }
             Surface::Ruled(_) => {
                 let seeds = (0..=16)
@@ -649,7 +781,10 @@ impl Surface {
                     _ => self.project(p),
                 }
             }
-            Surface::Extrusion(_) | Surface::Revolution(_) | Surface::Ruled(_) => {
+            Surface::Extrusion(_)
+            | Surface::Revolution(_)
+            | Surface::Ruled(_)
+            | Surface::Pipe(_) => {
                 let local = self.refine_projection(p, std::iter::once(hint));
                 if self.eval(local.x, local.y).dist(p) <= tol::LINEAR {
                     local

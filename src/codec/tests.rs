@@ -142,6 +142,12 @@ fn surfaces() -> Vec<Surface> {
             b_range: spline().domain(),
         })),
         Surface::Nurbs(Box::new(patch)),
+        Surface::Pipe(Box::new(Pipe {
+            spine: Curve::BSpline(spline()),
+            range: spline().domain(),
+            radius: 0.25,
+            normal: p(0.0, 0.0, 1.0),
+        })),
     ]
 }
 
@@ -168,6 +174,7 @@ fn surface_kind(s: &Surface) -> usize {
         Surface::Revolution(_) => 6,
         Surface::Ruled(_) => 7,
         Surface::Nurbs(_) => 8,
+        Surface::Pipe(_) => 9,
     }
 }
 
@@ -178,7 +185,7 @@ fn every_curve_and_surface_kind_reads_back_exactly() {
     assert_eq!(cs.iter().map(curve_kind).collect::<BTreeSet<_>>().len(), 6);
     assert_eq!(
         ss.iter().map(surface_kind).collect::<BTreeSet<_>>().len(),
-        9
+        10
     );
     for c in &cs {
         round_trips(c);

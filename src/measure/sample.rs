@@ -72,6 +72,7 @@ pub fn face_extent(b: &Brep, f: FaceId, dir: Vec3) -> (f64, f64) {
             | Surface::Torus(_)
             | Surface::Revolution(_)
             | Surface::Ruled(_)
+            | Surface::Pipe(_)
             | Surface::Nurbs(_)
     );
     if bulges {
