@@ -243,8 +243,8 @@ pub fn overlap(a: &Body, b: &Body, rel: &Transform) -> Result<Overlap> {
     let boxes_meet = crate::mesh::bvh::box_gap(&a.bbox, &moved) <= margin;
     let near = boxes_meet
         && a.bvh.any_within(&b.bvh, rel, margin, |i, j| {
-            let tb = b.triangle(j).map(|p| rel.point(p));
-            triangles(&a.triangle(i), &tb) <= margin
+            let (ta, tb) = (a.triangle(i), b.triangle(j).map(|p| rel.point(p)));
+            !planes_part(&ta, &tb, margin) && triangles(&ta, &tb) <= margin
         });
     if !near {
         if !boxes_meet {
@@ -286,6 +286,25 @@ pub fn overlap(a: &Body, b: &Body, rel: &Transform) -> Result<Overlap> {
     } else {
         Overlap::Touching
     })
+}
+
+/// Whether the plane of one triangle has the other wholly on one side of it, farther than `d`
+/// and a hair more: then every point of the one lies that far from the other, which lies in the
+/// plane, so the two are farther apart than `d`, as [`triangles`] would find. The hair, a
+/// billionth of `d`, keeps rounding in the heights from parting two triangles that distance
+/// finds within `d`. Most pairs of triangles whose boxes come within `d` of each other on two
+/// surfaces close and nearly parallel (a shaft a hair larger than its bore) are parted so, with
+/// three heights a side where the distance takes six segments against triangles.
+fn planes_part(a: &[Point3; 3], b: &[Point3; 3], d: f64) -> bool {
+    let beyond = d * (1.0 + 1e-9) + 1e-300;
+    let parts = |s: &[Point3; 3], t: &[Point3; 3]| {
+        let Some(n) = (s[1] - s[0]).cross(s[2] - s[0]).unit() else {
+            return false;
+        };
+        let h = t.map(|q| (q - s[0]).dot(n));
+        h.iter().all(|&x| x > beyond) || h.iter().all(|&x| x < -beyond)
+    };
+    parts(a, b) || parts(b, a)
 }
 
 /// How two solids meet, with the gap between them where they do not.
@@ -923,6 +942,42 @@ mod tests {
             panic!("an overlapping pair read as {shared:?}");
         };
         assert!((v - 24.0).abs() < 1e-9, "{v}");
+    }
+
+    #[test]
+    fn triangles_parted_by_a_plane_are_farther_apart_than_it_says() {
+        // Pairs of triangles drawn by a fixed generator, a few of them nearly parallel and close,
+        // against reaches from a hair to their size: a pair a plane parts is farther apart.
+        let mut seed: u64 = 0x5eed_0007;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut parted, mut kept) = (0, 0);
+        for k in 0..4000 {
+            let mut v = || Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5);
+            let a = [v(), v(), v()];
+            let b = if k % 2 == 0 {
+                [v(), v(), v()]
+            } else {
+                // Nearly parallel to `a`, a little way off it along its normal.
+                let n = (a[1] - a[0]).cross(a[2] - a[0]).unit().unwrap();
+                let lift = 0.05 * v().x;
+                a.map(|p| p + n * lift + v() * 0.01)
+            };
+            let gap = triangles(&a, &b);
+            for d in [1e-6, 1e-3, 0.02, 0.05, 0.3] {
+                if planes_part(&a, &b, d) {
+                    parted += 1;
+                    assert!(gap > d, "pair {k}: {gap} within {d}");
+                } else {
+                    kept += 1;
+                }
+            }
+        }
+        assert!(parted > 1000 && kept > 1000, "{parted} parted, {kept} kept");
     }
 
     /// How two solids meet by meshing both, the way [`between`] does where nothing stands them
