@@ -1308,8 +1308,8 @@ domain (where none does, past an open chain's end, the ball rolls on the link's 
 crossing is where the foot on the face before reaches the curve between the two, found exactly, and
 that edge is cut back to it.
 
-The blend is cut into segments at every chain vertex and every such crossing, so each is smooth.
-Across, a segment is the exact circular arc between the contacts, a rational quadratic; along, its
+The blend is cut into segments at every inner chain vertex and every such crossing, so each is
+smooth; an open chain's own ends cut nothing. Across, a segment is the exact circular arc between the contacts, a rational quadratic; along, its
 rows are interpolated by a cubic, sampled twice as finely until every midway section and both
 contact curves lie within a tenth of the linear tolerance of the true ones. The contact curves are
 the surface's own edge rows, exact lines in its parameters. Neighbouring segments share their
@@ -1320,7 +1320,9 @@ the crossings at its two ends. A closed chain of several edges that a face's loo
 need not be the chain's own start.
 
 An open chain ends where one other face meets each end, a plane or any curved face. Past the end the
-chain runs on straight along its tangent, so the ball keeps rolling between the same two surfaces (a
+chain runs on along its end edge's own curve, continued past the edge's range as the same line,
+conic or end span's polynomial, so the sections turn smoothly through the end and one segment runs
+on across it to the trim, one face, and the ball keeps rolling between the same two surfaces (a
 spline surface runs on past the edge of its parameters as its end spans' polynomials, the foot found
 there by Gauss–Newton steps, so the contact stays smooth instead of stopping at that edge),
 and the blend is trimmed by that face's surface: `s*(v)` is where each true section crosses it,
@@ -1329,6 +1331,11 @@ across several segments, leaving a crescent of one where it touches a section ar
 loses the corner the blend takes: along its boundary on each side, its edges are dropped up to the
 one the contact ends on, which is cut back; where the face turns past a half turn at the vertex, its
 first edge (a line, circle or ellipse) runs on past the vertex instead, and the face gains the area.
+Where the chain run on along its end edges' curves refuses (a curve carried on past its range can
+curl too sharply, within the reach of the trim, for the sections to fit), the fillet is made again
+running on straight along the tangent at each end, the ends cut, as it was made before it followed
+the curves: that run is the earlier one step for step, so such a chain gives exactly what it gave
+then, a blend with a face of its own past each end, or the same refusal.
 Forced onto a circular rim, the rolling ball gives the exact torus's volume and area to 1e-9. A
 design that picks several such chains has them filleted one after another.
 

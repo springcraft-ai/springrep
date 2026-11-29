@@ -12,16 +12,20 @@
 //! and a foot counts only on its own face's side of the edge between them.
 //!
 //! An open chain ends where one other face, a plane, meets each end. Past an end the chain runs on
-//! straight along its tangent there, so the ball keeps rolling between the same two surfaces, and
-//! the blend is trimmed by that plane: for each `v` across it, `s*(v)` is where the true section
-//! meets the plane, and the trim curve through those points is fitted like the blend.
+//! along its end edge's own curve, continued past the edge's range as the same line, conic or end
+//! span's polynomial, so the ball keeps rolling smoothly between the same two surfaces, and the
+//! blend is trimmed by that plane: for each `v` across it, `s*(v)` is where the true section
+//! meets the plane, and the trim curve through those points is fitted like the blend. Where an end
+//! edge's curve carried on curls too sharply for that to fit, the chain runs on straight along its
+//! tangent instead, as it did before it followed the curve, and its ends are cut ([`Past`]).
 //!
-//! The blend is cut into segments at every chain vertex and wherever a contact curve crosses onto
-//! the next face or over a face's seam, so each segment is smooth. Across, a segment is the exact
-//! circular arc between the contacts, a rational quadratic; along, its control rows are interpolated
-//! by a cubic in `s`, sampled more finely until every midway section and both contact curves lie
-//! within a tenth of the linear tolerance of the true ones. Neighbouring segments share the section
-//! arc between them, and a trim cuts each segment it reaches.
+//! The blend is cut into segments at every inner chain vertex and wherever a contact curve crosses
+//! onto the next face or over a face's seam, so each segment is smooth. An open chain's ends cut
+//! nothing: the blend runs smoothly on past each one to its trim, one face across it. Across, a
+//! segment is the exact circular arc between the contacts, a rational quadratic; along, its control
+//! rows are interpolated by a cubic in `s`, sampled more finely until every midway section and both
+//! contact curves lie within a tenth of the linear tolerance of the true ones. Neighbouring
+//! segments share the section arc between them, and a trim cuts each segment it reaches.
 //!
 //! The result is sewn by surgery: each face gives up the strip between the chain and its contact
 //! curve, the edges and seams at the chain's vertices are cut back to where the contact curves cross
@@ -138,6 +142,21 @@ impl End {
     }
 }
 
+/// How an open chain runs on past each of its ends, out to the trim there. A closed chain has no
+/// end, and both are the same for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Past {
+    /// Along the end edge's own curve continued past the edge's range, the same line, conic or end
+    /// span's polynomial. The sections turn smoothly through the end, so the end cuts nothing and
+    /// one face runs on across it to the trim.
+    Curve,
+    /// Straight along the unit tangent at the end, `s` past it taken as length, and the end a cut:
+    /// the sections' turning kinks there, so the blend past it is a face of its own. This is how
+    /// the rolling ball ran on before [`Past::Curve`], kept as the fallback where a curve carried
+    /// on past its end curls too sharply for its sections to fit.
+    Straight,
+}
+
 /// The chain and the ball.
 struct Roll<'a> {
     body: &'a Brep,
@@ -150,6 +169,8 @@ struct Roll<'a> {
     /// Whether each section lies square to the centres' path, the two contact normals' cross
     /// product, rather than to the chain.
     spine: bool,
+    /// How an open chain runs on past its ends.
+    past: Past,
     /// `joints[i][k]`: the junction on side `k` where link `i` ends and the next begins.
     joints: Vec<[Option<Junction>; 2]>,
     /// The trimmed domain of every face a side has, to tell whether a foot lies in the face.
@@ -266,7 +287,8 @@ impl Roll<'_> {
             .unwrap_or(0)
     }
 
-    /// The point and unit tangent of link `i`'s edge `d` along it from its start in `s`.
+    /// The point and unit tangent of link `i`'s edge `d` along it from its start in `s`; `d` past
+    /// either end reads the edge's curve continued past its range.
     fn on_link(&self, i: usize, d: f64) -> Result<(Point3, Vec3)> {
         let l = &self.links[i];
         let e = self.body.edge(l.edge);
@@ -283,17 +305,36 @@ impl Roll<'_> {
     }
 
     /// The chain's point and unit tangent at `s`, and the link it lies on. Past an open chain's
-    /// end it runs on straight along its tangent there.
+    /// end it runs on as [`Roll::past`] says: along its end edge's curve continued past the edge's
+    /// range, so the sections turn smoothly through the end and one cubic follows them across it,
+    /// or straight along its tangent there.
     fn chain_at(&self, s: f64) -> Result<(Point3, Vec3, usize)> {
         let s = self.wrap(s);
         let last = self.links.len() - 1;
         if !self.closed && s < 0.0 {
-            let (p, d) = self.on_link(0, 0.0)?;
-            return Ok((p + d * s, d, 0));
+            return match self.past {
+                Past::Curve => {
+                    let (p, d) = self.on_link(0, s)?;
+                    Ok((p, d, 0))
+                }
+                Past::Straight => {
+                    let (p, d) = self.on_link(0, 0.0)?;
+                    Ok((p + d * s, d, 0))
+                }
+            };
         }
         if !self.closed && s > self.total {
-            let (p, d) = self.on_link(last, self.links[last].len)?;
-            return Ok((p + d * (s - self.total), d, last));
+            let len = self.links[last].len;
+            return match self.past {
+                Past::Curve => {
+                    let (p, d) = self.on_link(last, len + (s - self.total))?;
+                    Ok((p, d, last))
+                }
+                Past::Straight => {
+                    let (p, d) = self.on_link(last, len)?;
+                    Ok((p + d * (s - self.total), d, last))
+                }
+            };
         }
         let i = self.link_at(s);
         let l = &self.links[i];
@@ -831,6 +872,21 @@ fn chain(body: &Brep, picked: &[Picked]) -> Option<(Vec<Link>, bool)> {
 /// the ball's path (a ball larger than the chain's bend, whose square planes cross before they
 /// reach the centres), in the plane square to the centres' path through the chain's point
 /// instead, the plane the ball's circle of contact lies in.
+///
+/// Past an open chain's ends the ball rolls on along the end edges' curves ([`Past::Curve`]). Where
+/// that refuses, the chain is made again running on straight with its ends cut
+/// ([`Past::Straight`]), and that result or refusal is the answer. The usual cause is an end edge's
+/// curve that, carried on past its range, curls too sharply within the trim's reach for the
+/// sections to fit; but any refusal falls back, since a curve carried on can as well keep a ball
+/// from settling or a trim from fitting.
+///
+/// The straight run is the whole of how the fillet was made before the chain ran on along its
+/// curves: [`Past`] is read only in [`Roll::chain_at`] and in the segment cuts, and the arms for
+/// [`Past::Straight`] there are the steps taken before, so [`fillet_past`] with it takes the same
+/// steps in the same order on the same input. So a chain that falls back gives exactly the solid
+/// or the refusal it gave before, and every chain gives either a blend along its curves that fits
+/// within the tolerance and passes the checker, or that. A closed chain has no end, [`Past`]
+/// changes nothing for it, and it is made once.
 pub(super) fn fillet(
     body: &Brep,
     picked: &[Picked],
@@ -838,11 +894,40 @@ pub(super) fn fillet(
     names: &[BTreeSet<FaceName>],
     spines: &[Spine],
 ) -> Result<Brep> {
-    rolled(body, picked, radius, names, false, spines)
-        .or_else(|e| rolled(body, picked, radius, names, true, spines).map_err(|_| e))
+    #[cfg(test)]
+    if let Some(past) = PAST.get() {
+        return fillet_past(body, picked, radius, names, spines, past);
+    }
+    let open = chain(body, picked).is_some_and(|(_, closed)| !closed);
+    match fillet_past(body, picked, radius, names, spines, Past::Curve) {
+        Err(_) if open => fillet_past(body, picked, radius, names, spines, Past::Straight),
+        made => made,
+    }
 }
 
-/// [`fillet`], its sections square to the centres' path where `spine`, else to the chain.
+#[cfg(test)]
+thread_local! {
+    /// The one way past an open chain's ends this thread's rolling balls run, in tests, in place
+    /// of along the curves with straight to fall back on.
+    static PAST: std::cell::Cell<Option<Past>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`fillet`] with the chain run on past its ends as `past` says: sections square to the chain,
+/// and where that refuses, square to the centres' path, the first refusal kept.
+fn fillet_past(
+    body: &Brep,
+    picked: &[Picked],
+    radius: f64,
+    names: &[BTreeSet<FaceName>],
+    spines: &[Spine],
+    past: Past,
+) -> Result<Brep> {
+    rolled(body, picked, radius, names, false, spines, past)
+        .or_else(|e| rolled(body, picked, radius, names, true, spines, past).map_err(|_| e))
+}
+
+/// [`fillet`], its sections square to the centres' path where `spine`, else to the chain, and the
+/// chain run on past an open chain's ends as `past` says.
 fn rolled(
     body: &Brep,
     picked: &[Picked],
@@ -850,6 +935,7 @@ fn rolled(
     names: &[BTreeSet<FaceName>],
     spine: bool,
     spines: &[Spine],
+    past: Past,
 ) -> Result<Brep> {
     if body.has_tolerances() {
         return unsupported("on a body with local tolerances");
@@ -950,6 +1036,7 @@ fn rolled(
         radius,
         side: if convex { -1.0 } else { 1.0 },
         spine,
+        past,
         domains: picked
             .iter()
             .flat_map(|pk| pk.faces)
@@ -1085,14 +1172,19 @@ fn rolled(
         last.push([found[0], found[1]]);
     }
 
-    // Segment boundaries: every chain vertex, every crossing, and an open chain's two ends past
-    // its trims.
-    // An open chain's ends bound segments too: past them it runs on straight, a kink in the
-    // sections' turning that no one cubic follows.
-    let mut cuts: Vec<f64> = roll.links.iter().map(|l| l.s0).collect();
-    if !closed {
-        cuts.push(total);
-    }
+    // Segment boundaries: every inner chain vertex, every crossing, and an open chain's two ends
+    // past its trims. Running on along its end edges' curves, an open chain's own ends are none:
+    // the blend runs on smoothly to the trims, one face across each end. Running on straight, they
+    // are: the sections' turning kinks there, which no one cubic follows.
+    let mut cuts: Vec<f64> = match (closed, past) {
+        (true, _) => roll.links.iter().map(|l| l.s0).collect(),
+        (false, Past::Curve) => roll.links[1..].iter().map(|l| l.s0).collect(),
+        (false, Past::Straight) => {
+            let mut c: Vec<f64> = roll.links.iter().map(|l| l.s0).collect();
+            c.push(total);
+            c
+        }
+    };
     let mut crossing: Vec<[Option<f64>; 2]> = Vec::with_capacity(inner);
     for i in 0..inner {
         let mut c = [None, None];
@@ -1798,5 +1890,122 @@ fn nearest_param(c: &Curve, p: Point3, range: (f64, f64)) -> Result<f64> {
             }
             Ok(t)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{math::Frame, measure, primitive::slab};
+
+    /// `body`'s top and front edge rounded `r`, the chain run on past its ends as `past` says, or
+    /// as [`fillet`] chooses where `None`.
+    fn rounded(body: &Brep, r: f64, past: Option<Past>) -> Result<Brep> {
+        PAST.set(past);
+        let out = crate::blend::fillet(body, &[("s.top", "s.front")], r, "r");
+        PAST.set(None);
+        out
+    }
+
+    fn counts(b: &Brep) -> (usize, usize, usize, usize) {
+        let rounds = b
+            .face_ids()
+            .filter(|&f| b.face(f).names.iter().any(|n| n.feature == "r"))
+            .count();
+        (
+            rounds,
+            b.face_count(),
+            b.edge_ids().count(),
+            b.vertex_ids().count(),
+        )
+    }
+
+    /// A slab on the square 20 × 20 whose top is the spline on `knots` along x, bicubic Bézier
+    /// along y, with heights `rows[i][j]`.
+    fn slab_of(knots: &[f64], rows: &[Vec<f64>]) -> Brep {
+        let bezier = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        slab(&Frame::WORLD, [20.0, 20.0], (knots, &bezier), rows, "s").unwrap()
+    }
+
+    #[test]
+    fn a_round_along_an_open_spline_edge_runs_on_its_curve_to_each_trim_in_one_face() {
+        // A slab whose top is a bicubic Bézier dome, its edge on the front rounded 1. Run on along
+        // the edge's own cubic past each side, the sections turn smoothly through the ends, and
+        // the round is one face from the trim on one side to the trim on the other: the slab's six
+        // faces and it. Run on straight with the ends cut, as before, the round past each side was
+        // a face of its own, which split the side's and the front's edges again where its arc met
+        // them.
+        let rows = [
+            vec![4.0, 6.0, 7.0, 5.0],
+            vec![6.0, 14.0, 12.0, 7.0],
+            vec![5.0, 13.0, 16.0, 8.0],
+            vec![3.0, 6.0, 8.0, 6.0],
+        ];
+        let body = slab_of(&[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], &rows);
+        let made = rounded(&body, 1.0, None).unwrap();
+        assert!(check::check(&made).is_empty());
+        assert_eq!(counts(&made), (1, 7, 15, 10));
+        // Made along the curve, not fallen back to straight.
+        assert!(made == rounded(&body, 1.0, Some(Past::Curve)).unwrap());
+        let straight = rounded(&body, 1.0, Some(Past::Straight)).unwrap();
+        assert!(check::check(&straight).is_empty());
+        assert_eq!(counts(&straight), (3, 9, 21, 14));
+        // The two take the same material to within the fit's tolerance.
+        let (a, b) = (measure::volume(&made), measure::volume(&straight));
+        assert!((a - b).abs() < 1e-3, "{a} against {b}");
+    }
+
+    #[test]
+    fn a_round_on_a_top_level_across_runs_on_its_curve_where_straight_does_not_check() {
+        // A Bézier slab whose top does not vary across, its front edge's heights 10, 10, 10, 40,
+        // rounded 1. Run on along the edge's cubic, the round is one face to each trim, the slab's
+        // six faces and it. Run on straight with the ends cut, as before, the pieces past the cuts
+        // leave an edge with one face on it, so the solid fails the checker and the round refused.
+        let rows: Vec<Vec<f64>> = [10.0, 10.0, 10.0, 40.0].map(|h| vec![h; 4]).to_vec();
+        let body = slab_of(&[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], &rows);
+        let made = rounded(&body, 1.0, None).unwrap();
+        assert!(check::check(&made).is_empty());
+        assert_eq!(counts(&made), (1, 7, 15, 10));
+        assert!(made == rounded(&body, 1.0, Some(Past::Curve)).unwrap());
+        match rounded(&body, 1.0, Some(Past::Straight)) {
+            Err(Error::Unsupported(m)) => {
+                assert!(
+                    m.contains("does not check") && m.contains("used by 1 coedges"),
+                    "{m}"
+                )
+            }
+            other => panic!("straight: {:?}", other.map(|b| counts(&b))),
+        }
+    }
+
+    #[test]
+    fn a_round_whose_edge_curls_past_its_end_runs_on_straight_as_before() {
+        // A Bézier slab whose front edge's heights 10, 16, 4, 10 bend it down hard at x = 0: its
+        // cubic carried on past that side curls down, and a ball of radius 2 rolled along it there
+        // has sections that turn too fast to fit. The round falls back to running on straight with
+        // its ends cut, the way it was made before, and is that solid exactly: the slab's six
+        // faces, the round and a piece of it past an end's cut, split from the round by the section
+        // arc there.
+        let rows = [
+            vec![10.0, 6.0, 7.0, 5.0],
+            vec![16.0, 14.0, 12.0, 7.0],
+            vec![4.0, 13.0, 16.0, 8.0],
+            vec![10.0, 6.0, 8.0, 6.0],
+        ];
+        let body = slab_of(&[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], &rows);
+        assert!(rounded(&body, 2.0, Some(Past::Curve)).is_err());
+        let straight = rounded(&body, 2.0, Some(Past::Straight)).unwrap();
+        let made = rounded(&body, 2.0, None).unwrap();
+        assert!(made == straight);
+        assert!(check::check(&made).is_empty());
+        assert_eq!(counts(&made), (2, 8, 18, 12));
+        assert_eq!(
+            measure::volume(&made).to_bits(),
+            measure::volume(&straight).to_bits()
+        );
+        assert_eq!(
+            measure::area(&made).to_bits(),
+            measure::area(&straight).to_bits()
+        );
     }
 }

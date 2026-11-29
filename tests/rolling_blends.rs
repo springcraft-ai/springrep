@@ -404,6 +404,13 @@ fn a_rolling_ball_past_the_edge_of_a_spline_face_rolls_on_its_continuation() {
     let body = slab(&Frame::WORLD, [20.0, 20.0], (&knots, &knots), &heights, "s").unwrap();
     let b = fillet(&body, &[("s.top", "s.front")], 1.0, "r").unwrap();
     assert!(check::check(&b).is_empty());
+    // The round runs on past each side to its trim there in one face: the six faces and it.
+    let rounds = b
+        .face_ids()
+        .filter(|&f| b.face(f).names.iter().any(|n| n.feature == "r"))
+        .count();
+    assert_eq!((rounds, b.face_count()), (1, 7));
+    assert_eq!((b.edge_ids().count(), b.vertex_ids().count()), (15, 10));
     let phi = (0.05 / 1.0125f64.sqrt()).acos();
     let section = (phi / 2.0).tan() - phi / 2.0;
     let length = 20.0 * 1.01f64.sqrt();
