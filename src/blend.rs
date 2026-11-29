@@ -1042,6 +1042,14 @@ fn blend_settled(
                 if let Some(why) = beyonds.iter().flatten().find_map(|b| b.as_ref().err()) {
                     return Err(Error::Unsupported(format!("{corner}: {why}")));
                 }
+                // A corner of two blends that take material away is not cut as a tool: what the
+                // two runs share there is not yet shown to be what the higher of them bounds
+                // (#155).
+                if crossings.iter().any(|[(i, _), _]| sections[*i].convex) {
+                    return Err(Error::Unsupported(format!(
+                        "{corner}, beside an end or a corner that is cut and not sewn"
+                    )));
+                }
             }
         }
     }
