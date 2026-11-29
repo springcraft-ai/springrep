@@ -4,7 +4,7 @@
 use std::f64::consts::PI;
 
 use springrep::{
-    boolean::union,
+    boolean::{intersection, union},
     check,
     math::{Frame, Point3, Vec3},
     measure,
@@ -96,19 +96,34 @@ fn valid(b: &Brep, what: &str) {
 // where they meet, and their envelopes continue each other there, tangent along the ring's grazing
 // curve; they cross elsewhere at a shallow angle, across the seams of their parameters, and an edge
 // of one pierces the other a few hundredths of a micrometre from an edge of the other's. Both hold
-// the ring where they meet, so their union holds each and no more than both less the ring.
+// the ring where they meet, so their union holds each and no more than both less the ring; and
+// their union and intersection together measure what the halves do, to the fit of their faces,
+// each fitted to a tenth of the tolerance.
 #[test]
 fn halves_of_a_ring_tumbling_about_nearly_square_axes_unite() {
     let (a, b) = SQUARE.halves();
     let u = union(&a, &b).unwrap();
     valid(&u, "union");
-    let (va, vb, vu) = (
+    let i = intersection(&a, &b).unwrap();
+    valid(&i, "intersection");
+    let (va, vb, vu, vi) = (
         measure::volume(&a),
         measure::volume(&b),
         measure::volume(&u),
+        measure::volume(&i),
     );
     assert!(
         vu >= va.max(vb) && vu <= va + vb - SQUARE.ring_volume(),
         "{vu} {va} {vb}"
     );
+    let books = (vu + vi - va - vb).abs() / (va + vb);
+    assert!(books <= 1e-8, "volume off by {books}");
+    let (sa, sb, su, si) = (
+        measure::area(&a),
+        measure::area(&b),
+        measure::area(&u),
+        measure::area(&i),
+    );
+    let books = (su + si - sa - sb).abs() / (sa + sb);
+    assert!(books <= 1e-8, "area off by {books}");
 }
