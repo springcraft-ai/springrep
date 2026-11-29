@@ -27,7 +27,7 @@ use super::{
 use crate::{
     boolean::{
         csi::{curve_distance, curve_surface, signed_distance},
-        ssi::{Ssi, intersect_closed},
+        ssi::{Ssi, intersect, intersect_closed},
     },
     geom::{Curve, IntersectionCurve, Plane, Surface},
     math::{Aabb, Frame, Point3, Vec2, Vec3},
@@ -574,9 +574,20 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
     let fitted = fitted.or_else(|e| {
         let mut pts = taken.borrow().clone();
         pts.sort_by(|x, y| x.0.total_cmp(&y.0));
+        // Near the far end, where the two blends and the face they cross over are tangent, a
+        // line across the strip can miss the crease and meet another curve: only points in a
+        // chain from `a`, none farther from the last kept than a few steps of the chain, are kept.
+        let steps: Vec<f64> = pts.windows(2).map(|w| w[0].1.dist(w[1].1)).collect();
+        let mut sorted = steps.clone();
+        sorted.sort_by(f64::total_cmp);
+        let typical = sorted.get(sorted.len() / 2).copied().unwrap_or(length);
         let mut along: Vec<Point3> = Vec::with_capacity(pts.len());
         for (_, p) in pts {
-            if along.last().is_none_or(|q| q.dist(p) > 1e3 * tol::LINEAR) {
+            let Some(q) = along.last() else {
+                along.push(p);
+                continue;
+            };
+            if q.dist(p) > 1e3 * tol::LINEAR && q.dist(p) <= 8.0 * typical {
                 along.push(p);
             }
         }
@@ -585,6 +596,16 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
         }
         IntersectionCurve::fit(&along, lane.surface().clone(), other.clone(), false).map_err(|_| e)
     });
+    // Where neither settles, the samples have followed another curve of the two surfaces out
+    // of `a`, which the crease leaves where the two blends turn tangent toward `b`: the crease
+    // is traced from `a` along the two surfaces instead, the branch that reaches `b`.
+    let fitted = match fitted {
+        Ok(c) => Ok(c),
+        Err(e) => match traced_crease(lane.surface(), other, a, b, &region) {
+            Some(run) => return Ok(run),
+            None => Err(e),
+        },
+    };
     let curve = fitted.map_err(|e| e.to_string())?;
     let t = curve.approx.domain();
     Ok(Run {
@@ -592,6 +613,37 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
         t,
         from: a,
         to: b,
+    })
+}
+
+/// The curve where surfaces `s` and `other` cross from `a` to `b`, traced along them from `a`
+/// within `region`: the branch that passes within the tolerance of both, run from one to the other.
+fn traced_crease(s: &Surface, other: &Surface, a: Point3, b: Point3, region: &Aabb) -> Option<Run> {
+    let Ok(Ssi::Curves { curves, .. }) = intersect(s, other, region, &mut || vec![a]) else {
+        return None;
+    };
+    curves.into_iter().find_map(|c| {
+        let on = |p: Point3| {
+            let (d, t) = curve_distance(&c.curve, c.range, p);
+            (d <= tol::LINEAR).then_some(t)
+        };
+        let (t0, t1) = (on(a)?, on(b)?);
+        // Fitted again through points of the branch to end exactly at `a` and `b`: traced, it
+        // ends only near `b`, where it runs on tangent to the contacts that meet there.
+        const POINTS: usize = 64;
+        let mut pts: Vec<Point3> = (0..POINTS)
+            .map(|k| c.curve.eval(t0 + (t1 - t0) * k as f64 / POINTS as f64))
+            .collect();
+        pts[0] = a;
+        pts.push(b);
+        let fitted = IntersectionCurve::fit(&pts, s.clone(), other.clone(), false).ok()?;
+        let t = fitted.approx.domain();
+        Some(Run {
+            curve: Curve::Intersection(Box::new(fitted)),
+            t,
+            from: a,
+            to: b,
+        })
     })
 }
 

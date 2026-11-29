@@ -2655,3 +2655,26 @@ fn rim_rounds_whose_contacts_pass_without_meeting_are_refused_so_however_far_one
     };
     assert!(why.ends_with("pass without meeting"), "{why}");
 }
+#[test]
+fn rim_rounds_whose_crease_sampling_follows_another_curve_trace_the_crease_from_its_start() {
+    // Where two rim rounds cross past a corner, a second curve of their two surfaces leaves the
+    // crease's near end and runs down past the hole's floor, while the crease bends out to its far
+    // end, where the two rounds turn tangent and lines across the strip lose it. The crease is
+    // traced along the two rounds from its near end, and fitted through the branch that reaches
+    // the far one, ending there exactly. Volumes hand-worked, areas meshed.
+    // The hole's middle, its size, the radius and the walls rounded.
+    type Case = (f64, f64, f64, f64, f64, &'static [usize]);
+    let cases: [Case; 8] = [
+        (16.0, -6.0, 28.5, 28.5, 2.0, &[0, 1]),
+        (16.0, -6.0, 28.5, 28.5, 2.0, &[0, 1, 2, 3]),
+        (-6.0, 16.0, 28.5, 28.5, 2.0, &[0, 1, 2, 3]),
+        (-5.0, 16.0, 28.5, 28.5, 2.0, &[0, 1, 2, 3]),
+        (5.0, 16.0, 28.5, 28.5, 2.0, &[0, 1, 2, 3]),
+        (16.0, 6.0, 28.5, 28.5, 2.0, &[0, 1, 2, 3]),
+        (16.0, 3.0, 8.0, 30.0, 5.92, &[0, 1, 2, 3]),
+        (3.0, 16.0, 30.0, 8.0, 5.92, &[0, 1, 2, 3]),
+    ];
+    for (x, y, w, h, r, walls) in cases {
+        assert_some_rims(Vec2::new(x, y), Vec2::new(w, h), r, walls);
+    }
+}
