@@ -97,3 +97,46 @@ fn a_flat_elliptic_cylinder_grown_past_its_ellipses_bend_has_exact_pipe_rims() {
     );
     assert!((ar - area).abs() <= 1e-9 * area, "area {ar} vs {area}");
 }
+
+#[test]
+fn an_elliptic_cylinder_grown_within_its_bend_has_steiners_measures() {
+    // The ellipse x²/25 + y²/9 ≤ 1, drawn as two halves, extruded 10 and unified, so its side and
+    // each rim are one face and one edge, grown by 1, below its least radius of curvature
+    // b²/a = 1.8, so its whole rim tube is regular.
+    let (a, b, h, d) = (5.0f64, 3.0f64, 10.0f64, 1.0f64);
+    let half = |start: f64| Segment::Ellipse {
+        center: Vec2::ZERO,
+        rotation: 0.0,
+        major: a,
+        minor: b,
+        start,
+        sweep: PI,
+    };
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                NamedSegment::new(half(0.0), "side"),
+                NamedSegment::new(half(PI), "side"),
+            ],
+        }],
+    };
+    let at = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+    let drawn = extrude(&outline, &at, h, "drum").unwrap();
+    let p = perimeter(a, b);
+    let s = 2.0 * PI * a * b + p * h;
+    let m = PI * h + PI * p / 2.0;
+    let volume = PI * a * b * h + s * d + m * d * d + 4.0 * PI * d * d * d / 3.0;
+    let area = s + 2.0 * m * d + 4.0 * PI * d * d;
+    {
+        let drum = unify(&drawn).unwrap();
+        let grown = edit::offset(&drum, d, "grown").unwrap();
+        let issues = check::check(&grown);
+        assert!(issues.is_empty(), "{issues:?}");
+        let (v, ar) = (measure::volume(&grown), measure::area(&grown));
+        assert!(
+            (v - volume).abs() <= 1e-9 * volume,
+            "volume {v} vs {volume}"
+        );
+        assert!((ar - area).abs() <= 1e-9 * area, "area {ar} vs {area}");
+    }
+}
