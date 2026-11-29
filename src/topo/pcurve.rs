@@ -230,14 +230,16 @@ fn settle(s: &Surface, p: Point3, mut uv: Vec2, held: Option<bool>) -> Option<Ve
 pub(crate) fn project_on(s: &Surface, curve: &Curve, t: f64, toward: f64, hint: Vec2) -> Vec2 {
     // A plane has no pole. Its derivatives are its frame's `x` and `y` at every `uv`, so where
     // both are longer than the tolerance, `pole_param` returns `None` at its first test, for `u`
-    // and for `v` alike, and [`project_on_poles`] answers the projection itself: that is returned
-    // without the curve's derivatives and the tests that cannot apply. A frame whose axes are not
-    // that long (or not numbers) takes the general path.
+    // and for `v` alike, and [`project_on_poles`] answers `project_near` itself. On a plane that is
+    // `project` moved toward the hint, which moves nothing: a plane has no period, and its `u` is
+    // the hint's only where its `x` is no longer than the tolerance. So `project` is returned,
+    // without the curve's derivatives, the surface's, or the tests that cannot apply. A frame
+    // whose axes are not that long (or not numbers) takes the general path.
     if let Surface::Plane(plane) = s
         && plane.frame.x.norm() > tol::LINEAR
         && plane.frame.y.norm() > tol::LINEAR
     {
-        return s.project_near(curve.d2(t).0, hint);
+        return s.project(curve.d2(t).0);
     }
     project_on_poles(s, curve, t, toward, hint)
 }
