@@ -319,17 +319,44 @@ fn slabbed(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
 fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
     let mut planes = HashMap::new();
     let mut surfaces = HashMap::new();
+    // Faces on one surface moved by one distance share one moved surface: fitted on their own,
+    // two halves of a curve drawn in two would each get a fit of their own, which meet at a kink
+    // where the faces met tangentially. One fit over all their parameter boxes keeps them
+    // meeting as they did; where the boxes run round a whole period, it closes on itself.
+    let mut shared: Vec<(&Surface, f64, Vec<FaceId>)> = Vec::new();
     for (&f, &d) in by {
         let face = b.face(f);
         let natural = if face.reversed { -d } else { d };
         if let Some(fr) = plane_of(&face.surface) {
             planes.insert(f, fr.translated(fr.z * natural));
         }
-        let moved = match offset_surface(&face.surface, natural) {
-            Err(Error::Unsupported(_)) => offset_fitted(&face.surface, natural, face_box(b, f))?,
+        match shared
+            .iter_mut()
+            .find(|(s, n, _)| *s == &face.surface && *n == natural)
+        {
+            Some((_, _, faces)) => faces.push(f),
+            None => shared.push((&face.surface, natural, vec![f])),
+        }
+    }
+    for (surface, natural, faces) in shared {
+        let moved = match offset_surface(surface, natural) {
+            Err(Error::Unsupported(_)) => {
+                let boxes: Vec<_> = faces.iter().map(|&f| face_box(b, f)).collect();
+                let span = |pick: fn(&((f64, f64), (f64, f64))) -> (f64, f64)| {
+                    boxes
+                        .iter()
+                        .map(pick)
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |a, r| {
+                            (a.0.min(r.0), a.1.max(r.1))
+                        })
+                };
+                offset_fitted(surface, natural, (span(|b| b.0), span(|b| b.1)))?
+            }
             r => r?,
         };
-        surfaces.insert(f, moved);
+        for f in faces {
+            surfaces.insert(f, moved.clone());
+        }
     }
     if planes.len() == surfaces.len() {
         return planes_or_faces(b, &planes);

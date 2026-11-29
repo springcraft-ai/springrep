@@ -350,7 +350,17 @@ fn moved_and_rounded_by(
         &closed,
         "an offset whose faces close past a convex edge",
     )?;
-    let edges = convex_edges(&moved)?;
+    // The edges to round are those convex before the move. Where the move kept the solid's
+    // topology, a moved edge is its edge before the move, one for one, and is rounded only where
+    // that edge was convex: two faces that met tangentially, as the halves of an ellipse drawn in
+    // two, still meet so, though their moved surfaces, each fitted on its own, may meet at a kink
+    // past the angular tolerance, which the moved solid's own convexity would take for an edge to
+    // round. Where the topology changed, the moved solid's convex edges are all there is to go by.
+    let edges: Vec<EdgeId> = if kept {
+        convex.clone()
+    } else {
+        convex_edges(&moved)?
+    };
     // The round about a convex edge of the moved faces is the ball of the distance rolled between
     // them, whose centre runs along the edge before the move: the pipe about that edge, which the
     // fillet takes exactly where it is told the edge. Where the move kept the solid's topology, a
