@@ -332,6 +332,28 @@ fn sampled_roots(f: &mut impl FnMut(f64) -> f64, cuts: &[f64], n: usize) -> (Vec
             }
         }
     }
+    // A sample on the surface (an end of an edge whose vertex lies on the face) shows no change of
+    // sign to the next, though the curve may leave it to the far side and cross back before the
+    // next sample: the extremum between them on the far side is such a crossing's other bracket.
+    for k in 0..samples.len() {
+        let (t, v) = samples[k];
+        if v.abs() > tol::LINEAR {
+            continue;
+        }
+        for j in [k.wrapping_sub(1), k + 1] {
+            let Some(&(tj, vj)) = samples.get(j) else {
+                continue;
+            };
+            if vj.abs() <= tol::LINEAR {
+                continue;
+            }
+            let s = vj.signum();
+            let tm = minimise(&mut |x: f64| s * f(x), t.min(tj), t.max(tj));
+            if s * f(tm) < -tol::LINEAR {
+                ts.push(numeric::bisect(f, tm, tj));
+            }
+        }
+    }
     // A touch is reached from the sign changes either side of it and from the extremum between.
     ts.sort_by(f64::total_cmp);
     ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * (1.0 + a.abs().max(b.abs())));
@@ -2577,6 +2599,33 @@ mod tests {
         for t in h.ts {
             assert!(signed_distance(&cylinder(5.0), c.eval(t)).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn a_curve_leaving_a_surface_and_crossing_back_before_a_sample_meets_it_again() {
+        // A circle of radius 12 starts on the cylinder x² + y² = 1.2² at (0, −1.2, 0), running
+        // across it at the angle a to the plane y = −1.2 square to its radius there:
+        // x = 12·sin t·cos a, y = −1.2 + 12·sin t·sin a. Then x² + y² − 1.2² = 144·s² − 28.8·s·sin a,
+        // s = sin t, so the circle dips inside and crosses back out at sin t = 0.2·sin a, here
+        // within the first of the samples along its quarter.
+        let a: f64 = 0.08;
+        let frame = Frame::new(
+            Vec3::new(0.0, -1.2, 12.0),
+            Vec3::new(a.sin(), -a.cos(), 0.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        )
+        .unwrap();
+        let c = Curve::Circle(Circle {
+            frame,
+            radius: 12.0,
+        });
+        let want = (0.2 * a.sin()).asin();
+        let h = curve_surface(&c, (0.0, TAU / 4.0), &cylinder(1.2));
+        assert!(
+            h.ts.iter().any(|&t| (t - want).abs() <= 1e-12),
+            "{:?} vs {want}",
+            h.ts
+        );
     }
 
     #[test]
