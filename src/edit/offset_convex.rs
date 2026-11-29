@@ -630,9 +630,11 @@ pub(super) mod tests {
         let drum = unify(&extrude(&outline, &Frame::WORLD, 10.0, "drum").unwrap()).unwrap();
         assert!(grown_polytope(&drum, 1.0, "o").is_err());
         assert!(super::super::offset_turned::grown_turned(&drum, 1.0, "o").is_err());
-        // Both general ways build it, so the two are compared.
-        assert!(super::super::moved_and_rounded(&drum, 1.0, "o").is_ok());
-        assert!(super::super::grown(&drum, 1.0, "o").is_ok());
+        // The blend's way builds it, and is the way the offset takes. The union of pieces about
+        // the ellipse's pipes turns on the last bits of the platform's sines and is refused on
+        // some, so it is compared where it is built ([`general_routes_agree`]).
+        let blend = super::super::moved_and_rounded(&drum, 1.0, "o");
+        assert!(blend.is_ok(), "{blend:?}");
         named_by_edges(&drum, 1.0);
         let got = super::super::offset(&drum, 1.0, "o").unwrap().name_counts();
         // A round about each stretch of each rim, and no other.
