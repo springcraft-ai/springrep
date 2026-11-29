@@ -790,6 +790,17 @@ fn along_seams(out: &Brep, f: FaceId, fresh: &dyn Fn(EdgeId) -> bool) -> Vec<Run
 /// boundary crossing itself, which the faces' integrals do not show. At a pole a face may touch
 /// itself: a contact through the pole meets the seam's end there and crosses nothing.
 fn crossings(out: &Brep, f: FaceId, fresh: &dyn Fn(EdgeId) -> bool) -> Vec<Crossing> {
+    crossings_by(out, f, fresh, true)
+}
+
+/// [`crossings`], passing over the pairs [`leave_apart`] shows meet only where they are discarded
+/// where `shortcut`.
+fn crossings_by(
+    out: &Brep,
+    f: FaceId,
+    fresh: &dyn Fn(EdgeId) -> bool,
+    shortcut: bool,
+) -> Vec<Crossing> {
     let mut edges: Vec<EdgeId> = Vec::new();
     let mut poles: Vec<Point3> = Vec::new();
     for &lp in &out.face(f).loops {
@@ -831,7 +842,7 @@ fn crossings(out: &Brep, f: FaceId, fresh: &dyn Fn(EdgeId) -> bool) -> Vec<Cross
             let (Some(ca), Some(cb)) = (&ea.curve, &eb.curve) else {
                 continue;
             };
-            if leave_apart(out, a, b) || leave_apart(out, b, a) {
+            if shortcut && leave_apart(out, a, b) {
                 continue;
             }
             let at_pole = |p: Point3| poles.iter().any(|q| q.dist(p) <= tol::LINEAR);
@@ -846,15 +857,32 @@ fn crossings(out: &Brep, f: FaceId, fresh: &dyn Fn(EdgeId) -> bool) -> Vec<Cross
     out_hits
 }
 
-/// Whether the straight edge `a` and the edge `b`, a whole rational quadratic of positive weights
-/// (a conic's arc), leave a vertex they share at angles that keep them apart everywhere else.
-/// The arc lies within the triangle of its control points (L. Piegl and W. Tiller, The NURBS
-/// Book, 2nd ed., 1997, section 4.2, the convex hull property), which lies within the wedge at
-/// the shared end between its two sides; a straight edge leaving that end well clear of the
-/// wedge is ever farther from it, so the two come within the tolerance only beside the vertex.
+/// Whether every meeting [`curve_curve`] can report between the straight edge `a` and the edge
+/// `b`, a whole rational quadratic of positive weights (a conic's arc), is one [`crossings`]
+/// discards at the vertex they share, so the search may be passed over. That holds where the
+/// line leaves the vertex square to or back from every direction into the arc's control
+/// triangle, and the line's end and the vertex lie within an eighth of the tolerance of the
+/// arc's end. In what follows `L` is the tolerance, `O` the line's end, `T` the arc's end and
+/// `s` the distance along the line from `O`.
+///
+/// The arc lies within its control triangle (L. Piegl and W. Tiller, The NURBS Book, 2nd ed.,
+/// 1997, section 4.2, the convex hull property), so within `T + K`, `K` the wedge of the
+/// triangle's two sides from `T`. The line's direction `u` has `u·w ≤ 0` for every `w` in `K`,
+/// so `|s·u − w| ≥ s` and the line's point at `s` is at least `s − |O − T| ≥ s − L/8` from
+/// the arc.
+///
+/// A line and an arc meet only through the sampled search, which reports the midpoint `q` of a
+/// point `p` on the line and a point of the arc at most `L` from it; so `p` lies at
+/// `s ≤ L + L/8`, and `q` within `L/2` of the line, its foot at most `s + L/2` from `O`.
+/// [`at_shared_vertex`] then walks the line from the vertex's foot, at most
+/// `|vertex − O| ≤ L/4` from `O`, to `q`'s foot, and asks that each of four points along the
+/// way lie within `2L` of the arc. Each lies at most `s + L/2` from `O`, so at most
+/// `L + L/8 + L/2 + L/8 = 1.75L` from `T`, and the arc's projection, which tries the arc's
+/// ends, finds a point of it no farther. So every meeting is discarded, as it would be after the
+/// search: the old answer, with no search.
 fn leave_apart(out: &Brep, a: EdgeId, b: EdgeId) -> bool {
     let (ea, eb) = (out.edge(a), out.edge(b));
-    let (Some(Curve::Line(_)), Some(Curve::Nurbs(n))) = (&ea.curve, &eb.curve) else {
+    let (Some(Curve::Line(line)), Some(Curve::Nurbs(n))) = (&ea.curve, &eb.curve) else {
         return false;
     };
     let ctrl = n.control_points();
@@ -864,6 +892,7 @@ fn leave_apart(out: &Brep, a: EdgeId, b: EdgeId) -> bool {
         || ctrl.len() != 3
         || !whole
         || n.weights().is_some_and(|w| w.iter().any(|&w| w <= 0.0))
+        || ea.start == ea.end
     {
         return false;
     }
@@ -873,39 +902,24 @@ fn leave_apart(out: &Brep, a: EdgeId, b: EdgeId) -> bool {
         .collect();
     let [v] = shared[..] else { return false };
     let at = out.vertex(v).point;
-    let (tip, sides) = if ctrl[0].dist(at) <= tol::LINEAR {
+    let near = 0.125 * tol::LINEAR;
+    let (tip, sides) = if ctrl[0].dist(at) <= near {
         (ctrl[0], [ctrl[1], ctrl[2]])
-    } else if ctrl[2].dist(at) <= tol::LINEAR {
+    } else if ctrl[2].dist(at) <= near {
         (ctrl[2], [ctrl[1], ctrl[0]])
     } else {
         return false;
     };
-    let far = out
-        .vertex(if ea.start == v { ea.end } else { ea.start })
-        .point;
-    let (Some(u), Some(p), Some(q)) = (
-        (far - at).unit(),
-        (sides[0] - tip).unit(),
-        (sides[1] - tip).unit(),
-    ) else {
+    // The line's end at the vertex, and its direction away from there.
+    let (end, u) = if ea.start == v {
+        (ea.range.0, line.dir)
+    } else {
+        (ea.range.1, -line.dir)
+    };
+    if Curve::Line(line.clone()).eval(end).dist(tip) > near {
         return false;
-    };
-    // How far the unit `u` is from the wedge between the rays along `p` and `q`.
-    let from_ray = |r: Vec3| {
-        if u.dot(r) > 0.0 {
-            (u - r * u.dot(r)).norm()
-        } else {
-            1.0
-        }
-    };
-    let mut gap = from_ray(p).min(from_ray(q));
-    if let Some(n) = p.cross(q).unit() {
-        let flat = u - n * u.dot(n);
-        if p.cross(flat).dot(n) >= 0.0 && flat.cross(q).dot(n) >= 0.0 {
-            gap = gap.min(u.dot(n).abs());
-        }
     }
-    gap > 0.01
+    sides.iter().all(|&side| u.dot(side - tip) <= 0.0)
 }
 
 /// Whether edge `e` is a seam of face `f`: run by two of its coedges, one each way.
@@ -1780,6 +1794,61 @@ mod tests {
 
     fn up() -> Frame {
         Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap()
+    }
+
+    #[test]
+    fn a_line_leaving_a_conics_end_is_passed_over_only_where_the_search_finds_nothing_kept() {
+        // A flat face: a line from (0, 0) out at angle `a`, a conic's arc from there through the
+        // control point (1, 1) to (2, 0), and two lines closing it. The line leaves square to
+        // the arc's first side at 135°: just past that the pair is passed over, just short of it
+        // searched, and either way the face's crossings are those the full search gives.
+        use super::{CoedgeSpec, EdgeId, PCurve, crossings_by, leave_apart};
+        use crate::geom::{Curve, Line, NurbsCurve, Plane, Surface};
+        for (a, passed) in [
+            (0.75 * PI + 1e-9, true),
+            (0.75 * PI + 0.3, true),
+            (0.75 * PI - 1e-9, false),
+        ] {
+            let mut b = Brep::new();
+            let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+            let (v, tip_end, corner) = (at(0.0, 0.0), at(2.0, 0.0), at(2.0, 2.0));
+            let out = at(a.cos(), a.sin());
+            let ids = [out, v, tip_end, corner].map(|p| b.add_vertex(p));
+            let straight = |b: &mut Brep, i: usize, j: usize| {
+                let (p, q) = (b.vertex(ids[i]).point, b.vertex(ids[j]).point);
+                let (l, len) = Line::through(p, q).unwrap();
+                b.add_edge(Curve::Line(l), (0.0, len), ids[i], ids[j])
+            };
+            let line = straight(&mut b, 0, 1);
+            let conic = NurbsCurve::new(
+                2,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![v, at(1.0, 1.0), tip_end],
+                Some(vec![1.0, 0.7, 1.0]),
+            )
+            .unwrap();
+            let arc = b.add_edge(Curve::Nurbs(Box::new(conic)), (0.0, 1.0), ids[1], ids[2]);
+            let side = straight(&mut b, 2, 3);
+            let back = straight(&mut b, 3, 0);
+            let surface = Surface::Plane(Plane { frame: up() });
+            let f = b.add_face(surface.clone(), false, []);
+            let specs = [line, arc, side, back]
+                .into_iter()
+                .map(|e| CoedgeSpec {
+                    edge: e,
+                    reversed: false,
+                    pcurve: PCurve::Projected {
+                        seed: surface.project(b.vertex(b.edge(e).start).point),
+                    },
+                })
+                .collect();
+            b.add_loop(f, specs);
+            assert_eq!(leave_apart(&b, line, arc), passed, "{a}");
+            let fresh = |_: EdgeId| true;
+            let full = crossings_by(&b, f, &fresh, false);
+            assert_eq!(crossings_by(&b, f, &fresh, true), full, "{a}");
+            assert!(full.is_empty(), "{a}: {full:?}");
+        }
     }
 
     fn prism(profile: &Profile, h: f64, id: &str) -> Brep {
