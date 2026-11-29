@@ -395,12 +395,13 @@ pub(crate) fn split_sampled(
         // close are read again with one reach, a twentieth of the shortest of the three.
         let at = nodes[end[h]].1;
         let dep = |t: &Trim, r: f64| g.departure(t, r.min(1e300), at);
-        let turn = |c: usize, r: f64| clockwise_turn(dep(&hs[h].reversed(), r), dep(&hs[c], r));
+        let back_of_h = hs[h].reversed();
         let own: Vec<(usize, f64, f64)> = pool
             .into_iter()
             .map(|c| {
                 let r = 0.05 * length(h).min(length(c));
-                (c, turn(c, r), bend(dep(&hs[c], r)))
+                let dc = dep(&hs[c], r);
+                (c, clockwise_turn(dep(&back_of_h, r), dc), bend(dc))
             })
             .collect();
         own.into_iter()
@@ -419,7 +420,7 @@ pub(crate) fn split_sampled(
                 } else {
                     pair.min(0.05 * length(h))
                 };
-                let back_h = dep(&hs[h].reversed(), r);
+                let back_h = dep(&back_of_h, r);
                 let (la, lb) = (dep(&hs[a], r), dep(&hs[b], r));
                 turn_order(
                     clockwise_turn(back_h, la),

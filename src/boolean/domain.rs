@@ -288,13 +288,19 @@ fn pole_rate(
 }
 
 fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    segment_distance_squared(p, a, b).sqrt()
+}
+
+fn segment_distance_squared(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     let d = b - a;
     let l2 = d.dot(d);
-    if l2 <= 0.0 {
-        return p.dist(a);
-    }
-    let t = ((p - a).dot(d) / l2).clamp(0.0, 1.0);
-    p.dist(a + d * t)
+    let q = if l2 <= 0.0 {
+        p - a
+    } else {
+        let t = ((p - a).dot(d) / l2).clamp(0.0, 1.0);
+        p - (a + d * t)
+    };
+    q.dot(q)
 }
 
 /// Segments hashed into the square cells their boxes touch, for the distance from a point to the
@@ -369,12 +375,14 @@ impl SegmentGrid<'_> {
     /// The distance from `p` to the nearest segment, infinite when there is none.
     fn nearest(&self, p: Vec2) -> f64 {
         if self.cells.is_empty() {
-            // The least of the same distances the cells would give.
+            // The least of the same distances the cells would give: the root of the least square,
+            // the root being correctly rounded and never decreasing.
             return self
                 .segs
                 .iter()
-                .map(|&(a, b)| segment_distance(p, a, b))
-                .fold(f64::INFINITY, f64::min);
+                .map(|&(a, b)| segment_distance_squared(p, a, b))
+                .fold(f64::INFINITY, f64::min)
+                .sqrt();
         }
         let (cx, cy) = self.cell_of(p);
         let mut best = f64::INFINITY;
@@ -572,6 +580,11 @@ impl Sampler {
         let made = Rc::new(s.clone());
         bucket.push(made.clone());
         made
+    }
+
+    /// The polyline a domain on `s` built with the sampler holds for `tr`.
+    pub(crate) fn polyline_on(&self, s: &Surface, tr: &Trim) -> Vec<Vec2> {
+        self.polyline(&self.surface(s), tr)
     }
 
     /// [`Trim::polyline`] at [`Trim::steps`], on `s`, a surface of [`Sampler::surface`].

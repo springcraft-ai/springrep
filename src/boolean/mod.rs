@@ -2726,7 +2726,6 @@ impl<'a> Work<'a> {
             bb
         });
         let mut kept: Vec<OutFace> = Vec::new();
-        let mut kept_doms: Vec<(usize, Domain)> = Vec::new();
         let groups = self.clear_groups();
         let mut group_class: HashMap<usize, Class> = HashMap::new();
         for (fi, pieces) in frags.into_iter().enumerate() {
@@ -2764,23 +2763,20 @@ impl<'a> Work<'a> {
                     kept.push(out);
                     continue;
                 }
-                let dom = Domain::sampled(
-                    face.dom.surface.clone(),
-                    face.dom.reversed,
-                    loops,
-                    &self.sampler,
-                );
                 // A piece of a face with no coincident partner that one of its cuts decides
-                // needs no interior point: the point would only be read once the cut had not.
-                let decided = (!apart
-                    && !self.coincident.iter().any(|&(fa, fb)| fa == fi || fb == fi))
-                .then(|| self.local_class(fi, &dom))
-                .flatten();
-                let class = if apart {
-                    Class::Out
-                } else if let Some(inside) = decided {
-                    if inside { Class::In } else { Class::Out }
+                // needs no domain: its interior point would only be read once the cut had not.
+                let decided = (!self.coincident.iter().any(|&(fa, fb)| fa == fi || fb == fi))
+                    .then(|| self.local_class_of(fi, &face.dom.surface, face.dom.reversed, &loops))
+                    .flatten();
+                let (class, loops) = if let Some(inside) = decided {
+                    (if inside { Class::In } else { Class::Out }, loops)
                 } else {
+                    let dom = Domain::sampled(
+                        face.dom.surface.clone(),
+                        face.dom.reversed,
+                        loops,
+                        &self.sampler,
+                    );
                     let other = &solids[1 - face.side];
                     // Ranked once: the first the winding number confirms is the interior point,
                     // and the rest are confirmed only where it touches the other solid.
@@ -2815,7 +2811,8 @@ impl<'a> Work<'a> {
                         uv
                     };
                     let p = dom.surface.eval(at.x, at.y);
-                    self.classify(fi, &dom, at, p, other)?
+                    let class = self.classify(fi, &dom, at, p, other)?;
+                    (class, dom.loops)
                 };
                 if let Some(g) = group
                     && !matches!(class, Class::On { .. })
@@ -2831,10 +2828,10 @@ impl<'a> Work<'a> {
                     all_names.extend(self.breps[gf.side].face(gf.id).names.iter().cloned());
                 }
                 let mut out = OutFace {
-                    surface: dom.surface.clone(),
-                    reversed: dom.reversed,
+                    surface: face.dom.surface.clone(),
+                    reversed: face.dom.reversed,
                     names: all_names,
-                    loops: dom.loops.clone(),
+                    loops,
                     memo: intact[fi].then(|| b.shared_memo(face.id)),
                     side: Some(face.side),
                 };
@@ -2842,7 +2839,6 @@ impl<'a> Work<'a> {
                     out.flip();
                 }
                 kept.push(out);
-                kept_doms.push((fi, dom));
             }
         }
         Ok(kept)
@@ -2920,7 +2916,40 @@ impl<'a> Work<'a> {
     /// direction into it, square to the cut along its surface, opposes that face's outward
     /// normal. `None` when no cut crosses a face cleanly, so a ray must decide.
     fn local_class(&self, fi: usize, dom: &Domain) -> Option<bool> {
-        for (li, l) in dom.loops.iter().enumerate() {
+        let at = |li: usize, k: usize| {
+            let pl = &dom.samples()[li][k];
+            pl[pl.len() / 2]
+        };
+        self.local_class_at(fi, &dom.surface, dom.reversed, &dom.loops, &at)
+    }
+
+    /// [`Work::local_class`] of the piece of face `fi` with `loops`, with no domain built: each
+    /// cut's polyline that is read is the one its domain would hold, from the sampler.
+    fn local_class_of(
+        &self,
+        fi: usize,
+        surface: &Surface,
+        reversed: bool,
+        loops: &[Vec<Trim>],
+    ) -> Option<bool> {
+        let at = |li: usize, k: usize| {
+            let pl = self.sampler.polyline_on(surface, &loops[li][k]);
+            pl[pl.len() / 2]
+        };
+        self.local_class_at(fi, surface, reversed, loops, &at)
+    }
+
+    /// [`Work::local_class`], the parameters of the middle of the `k`th trim of loop `li` given
+    /// by `at`.
+    fn local_class_at(
+        &self,
+        fi: usize,
+        surface: &Surface,
+        reversed: bool,
+        loops: &[Vec<Trim>],
+        at: &dyn Fn(usize, usize) -> Vec2,
+    ) -> Option<bool> {
+        for (li, l) in loops.iter().enumerate() {
             for (k, tr) in l.iter().enumerate() {
                 let Some(piece) = self.pieces.get(tr.piece) else {
                     continue;
@@ -2945,11 +2974,12 @@ impl<'a> Work<'a> {
                 let Where::Inside(uvg) = self.faces[g].dom.locate(q) else {
                     continue;
                 };
-                let pl = &dom.samples()[li][k];
-                let uv = pl[pl.len() / 2];
+                let uv = at(li, k);
                 let travel = if tr.t1 >= tr.t0 { dq } else { -dq };
+                let normal = surface.normal(uv.x, uv.y);
+                let outward = if reversed { -normal } else { normal };
                 // The loops keep the material on their left, seen from outside.
-                let into = dom.outward(uv).cross(travel).unit_or_zero();
+                let into = outward.cross(travel).unit_or_zero();
                 let s = into.dot(self.faces[g].dom.outward(uvg));
                 if s.abs() >= LOCAL_SINE {
                     return Some(s < 0.0);
