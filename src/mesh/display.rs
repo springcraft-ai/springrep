@@ -857,6 +857,72 @@ mod tests {
     }
 
     #[test]
+    fn a_turned_spline_draws_its_tip_facing_out() {
+        // A spline from (2, 0) to the axis at (0, 3.2), turned about the axis on frames away from
+        // the origin: the tip is a pole of the surface of revolution, which the spline leaves along
+        // its end tangent (−a, b), a, b > 0. Each node there faces out along the axis by a / |t|,
+        // the end tangent's turn from the axis, however the meridian's end rounds about the axis.
+        use crate::{
+            geom::BSpline,
+            profile::{NamedSegment, ProfileLoop, Segment},
+            sweep::revolve,
+        };
+        let mut nodes = 0;
+        for j in 0..6 {
+            let pts = [
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(1.8, 1.5, 0.0),
+                Vec3::new(1.0, 2.6 + 0.01 * j as f64, 0.0),
+                Vec3::new(0.0, 3.2, 0.0),
+            ];
+            let side = BSpline::interpolate(&pts).unwrap();
+            let (_, hi) = side.domain();
+            let t = side.eval_ders(hi, 1)[1];
+            let want = t.x.abs() / t.x.hypot(t.y);
+            let line =
+                |a: Vec2, b: Vec2, name: &str| NamedSegment::new(Segment::Line { a, b }, name);
+            let profile = Profile {
+                loops: vec![ProfileLoop {
+                    segments: vec![
+                        line(Vec2::ZERO, Vec2::new(2.0, 0.0), "base"),
+                        NamedSegment::new(
+                            Segment::Spline {
+                                curve: side,
+                                reversed: false,
+                            },
+                            "side",
+                        ),
+                        line(Vec2::new(0.0, 3.2), Vec2::ZERO, "axis"),
+                    ],
+                }],
+            };
+            let at = Vec3::new(1.0, -2.0, 0.5) * (0.61 * j as f64);
+            let axis = Vec3::new(0.1 * j as f64, 0.2, 1.0).unit().unwrap();
+            let frame = Frame::from_axis(at, axis).unwrap();
+            let sketch = Frame::new(at, -frame.y, frame.x).unwrap();
+            let b = revolve(&profile, &sketch, at, axis, std::f64::consts::TAU, "r").unwrap();
+            let d = display_within(&b, 0.01, 0.01).unwrap();
+            for f in &d.faces {
+                for (p, n) in f.positions.iter().zip(&f.normals) {
+                    let p = Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+                    let l = frame.to_local(p);
+                    if l.x.hypot(l.y) > 1e-5 || (l.z - 3.2).abs() > 1e-5 {
+                        continue;
+                    }
+                    nodes += 1;
+                    let n = Vec3::new(n[0] as f64, n[1] as f64, n[2] as f64);
+                    let along = n.dot(frame.z);
+                    assert!(
+                        (along - want).abs() < 1e-5,
+                        "tip {j}: {n:?} has {along} along the axis, not {want}"
+                    );
+                }
+            }
+        }
+        assert!(nodes >= 6 * 8, "{nodes} nodes at the tips");
+    }
+
+    #[test]
     fn a_ball_keeps_one_normal_at_each_pole() {
         let frame = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
         let b = crate::primitive::sphere(&frame, 3.0, "ball").unwrap();

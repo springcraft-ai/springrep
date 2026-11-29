@@ -2,17 +2,18 @@
 //! there the longitude is free, or the parameter plane is cut, and the pieces' outlines in it
 //! must still close and run their faces' way. And the boundary's normal read at a pole.
 
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 use springrep::{
     boolean::{difference, intersection},
     check,
+    geom::BSpline,
     math::{Frame, Vec2, Vec3},
     measure,
     mesh::{self, MeshOptions},
     primitive::{cone, cylinder, sphere, spindle_torus, torus},
-    profile::Profile,
-    sweep::extrude,
+    profile::{NamedSegment, Profile, ProfileLoop, Segment},
+    sweep::{extrude, revolve},
     topo::Brep,
 };
 
@@ -148,9 +149,11 @@ fn a_cylinder_and_a_torus_cut_through_their_axes_along_their_seams_keep_their_ha
     }
 }
 
-/// Cones and spindle tori on frames away from the origin, each with a pole and the cosine of the
-/// angle its outward normal makes with the frame's axis there: −sin α at a cone's apex below its
-/// base, tan α = r/h, and sin α at one above; h/r at a spindle torus's top dimple, h² = r² − R².
+/// Cones, spindle tori and turned splines on frames away from the origin, each with a pole and
+/// the cosine of the angle its outward normal makes with the frame's axis there: −sin α at a
+/// cone's apex below its base, tan α = r/h, and sin α at one above; h/r at a spindle torus's top
+/// dimple, h² = r² − R²; and at the tip of a meridian that ends on the axis, the end tangent's turn
+/// from the axis, |t·ρ| / |t|.
 fn poles() -> Vec<(String, Brep, Vec3, Vec3, f64)> {
     let mut out = Vec::new();
     for (k, z) in [
@@ -189,12 +192,46 @@ fn poles() -> Vec<(String, Brep, Vec3, Vec3, f64)> {
             out.push((what, b, at + f.z * h, f.z, h / minor));
         }
     }
+    for j in 0..6 {
+        let pts = [
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(1.8, 1.5, 0.0),
+            Vec3::new(1.0, 2.6 + 0.01 * j as f64, 0.0),
+            Vec3::new(0.0, 3.2, 0.0),
+        ];
+        let side = BSpline::interpolate(&pts).unwrap();
+        let t = side.eval_ders(side.domain().1, 1)[1];
+        let line = |a: Vec2, b: Vec2, name: &str| NamedSegment::new(Segment::Line { a, b }, name);
+        let profile = Profile {
+            loops: vec![ProfileLoop {
+                segments: vec![
+                    line(Vec2::ZERO, Vec2::new(2.0, 0.0), "base"),
+                    NamedSegment::new(
+                        Segment::Spline {
+                            curve: side,
+                            reversed: false,
+                        },
+                        "side",
+                    ),
+                    line(Vec2::new(0.0, 3.2), Vec2::ZERO, "axis"),
+                ],
+            }],
+        };
+        let at = Vec3::new(1.0, -2.0, 0.5) * (0.61 * j as f64);
+        let axis = Vec3::new(0.1 * j as f64, 0.2, 1.0).unit().unwrap();
+        let f = Frame::from_axis(at, axis).unwrap();
+        let sketch = Frame::new(at, -f.y, f.x).unwrap();
+        let b = revolve(&profile, &sketch, at, axis, TAU, "tip").unwrap();
+        let want = t.x.abs() / t.x.hypot(t.y);
+        out.push((format!("tip {j}"), b, at + axis * 3.2, axis, want));
+    }
     out
 }
 
-/// At a cone's apex and a spindle torus's dimple, the boundary's normal leans out of the solid
-/// along the axis by the closed form, however the pole's parameter rounds: it is the limit from
-/// inside each face, not from past its pole, where the surface's natural normal turns over.
+/// At a cone's apex, a spindle torus's dimple and the tip of a turned spline, the boundary's
+/// normal leans out of the solid along the axis by the closed form, however the pole's parameter
+/// rounds: it is the limit from inside each face, not from past its pole, where the surface's
+/// natural normal turns over.
 #[test]
 fn normal_at_a_pole_faces_out_of_the_solid() {
     for (what, b, pole, axis, want) in poles() {

@@ -219,6 +219,9 @@ impl Surface {
     /// rounded where the cone was made, and its radius lands some ulps of those figures either
     /// side of zero, its `v` up to a hundred ulps either side of `−R / sin a`. So a radius within
     /// rounding of zero, sixteen ulps of the figures it is computed from, is the apex.
+    ///
+    /// On a surface of revolution whose meridian ends on the axis, the pole there is the limit from
+    /// inside the meridian's domain, at the end and wherever the point is the end's.
     pub fn normal(&self, u: f64, v: f64) -> Vec3 {
         match self {
             Surface::Plane(s) => s.frame.z,
@@ -281,17 +284,21 @@ impl Surface {
                 }
                 // A revolution's `su` is `z × (p − o)`, which off its pole grows as `(z × sv)·(v −
                 // v_pole)`: the normal is the limit of `(z × sv) × sv` taken from inside the curve's
-                // domain, not from past its end, where the curve runs on across the axis.
+                // domain, not from past its end, where the curve runs on across the axis. That
+                // holds at the end and anywhere so near it that the point is the end's, where the
+                // meridian may already have crossed the axis by its rounding: a step of `v` from
+                // there, as below, could land past the end and read the normal turned over.
                 if let Surface::Revolution(r) = self
                     && let Some(z) = r.axis.unit()
                 {
                     let (lo, hi) = r.curve.domain();
-                    let inside = if v >= hi { -1.0 } else { 1.0 };
-                    if v <= lo || v >= hi {
-                        let (_, _, sv) = self.d1(u, v);
-                        if let Some(n) = z.cross(sv).cross(sv).unit() {
-                            return n * inside;
-                        }
+                    let top = v - lo > hi - v;
+                    let end = if top { hi } else { lo };
+                    let at_end = v <= lo
+                        || v >= hi
+                        || r.curve.eval(v).dist(r.curve.eval(end)) <= tol::LINEAR;
+                    if at_end && let Some(n) = z.cross(sv).cross(sv).unit() {
+                        return if top { -n } else { n };
                     }
                 }
                 for (du, dv) in [(0.0, 1e-6), (0.0, -1e-6), (1e-6, 0.0), (-1e-6, 0.0)] {
@@ -1466,6 +1473,58 @@ mod tests {
                             assert!(s.normal(u, v).dist(natural) <= 1e-9, "{at} {d}");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_revolutions_normal_beside_a_pole_at_its_meridians_end_is_the_limit_from_inside() {
+        // A meridian that starts off the axis and ends on it, turned about an axis away from the
+        // origin. Within rounding of the end the point is the pole, where `∂u` vanishes; the
+        // normal is the limit of `(z × ∂v) × ∂v` from inside the meridian's domain, the unit
+        // `∂u × ∂v` a step in from the end, and not the one past the end, where the meridian runs
+        // on across the axis.
+        let axis = Vec3::new(0.1, 0.2, 1.0).unit().unwrap();
+        let f = Frame::from_axis(Vec3::new(1.2, -2.4, 0.6), axis).unwrap();
+        let meridian = BSpline::interpolate(&[
+            f.origin + f.x * 2.0,
+            f.origin + f.x * 1.8 + f.z * 1.5,
+            f.origin + f.x + f.z * 2.6,
+            f.origin + f.z * 3.2,
+        ])
+        .unwrap();
+        for reversed in [false, true] {
+            let mut pts = meridian.clone();
+            if reversed {
+                pts = BSpline::interpolate(&[
+                    f.origin + f.z * 3.2,
+                    f.origin + f.x + f.z * 2.6,
+                    f.origin + f.x * 1.8 + f.z * 1.5,
+                    f.origin + f.x * 2.0,
+                ])
+                .unwrap();
+            }
+            let (lo, hi) = pts.domain();
+            let s = Surface::Revolution(Box::new(Revolution {
+                curve: Curve::BSpline(pts),
+                origin: f.origin,
+                axis,
+            }));
+            let (pole, inward) = if reversed { (lo, 1.0) } else { (hi, -1.0) };
+            for u in [0.0, 0.3, 2.0, 5.5] {
+                let (_, su, sv) = s.d1(u, pole + inward * 1e-6 * (hi - lo));
+                let inside = su.cross(sv).unit().unwrap();
+                let (_, _, sv) = s.d1(u, pole);
+                let limit = axis.cross(sv).cross(sv).unit().unwrap() * inward;
+                assert!(limit.dot(inside) > 1.0 - 1e-9, "{reversed} u {u}");
+                for d in [0.0, 1e-15, 1e-14, 1e-13] {
+                    let v = pole + inward * d;
+                    let got = s.normal(u, v);
+                    assert!(
+                        got.dist(limit) <= 1e-12,
+                        "{reversed} u {u} {d}: {got:?} against {limit:?}"
+                    );
                 }
             }
         }
