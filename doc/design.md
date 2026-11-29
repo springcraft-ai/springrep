@@ -812,8 +812,10 @@ change to a face and `transform` drop memos; `append` and `clone` share them. Si
 of a closed shell sum to zero, the volume sign is the sum of the memoed shares moved to one centre.
 
 An arena also keeps what queries derive from the whole of it: the mesh that seeds
-[`distance`](../src/distance.rs) and [`rays`](../src/rays.rs), that mesh's triangles under a box
-tree, and the mesh pieces and box tree of every solid and of every face. A `clone` shares them. Any
+[`distance`](../src/distance.rs), the cells where [`rays`](../src/rays.rs) start their search
+under a box tree (that mesh's triangles, or each face's box where every face meets a line in
+closed form) with the regions of a solid proved convex, and the mesh pieces and box tree of every
+solid and of every face. A `clone` shares them. Any
 method that adds an entity, or changes one's geometry, tolerance or place in the topology, drops
 them (`transform` and `transform_similar` among them), so nothing kept outlives the geometry it was
 made from.
