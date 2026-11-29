@@ -30,7 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::{Picked, outward, run};
+use super::{Picked, Spine, outward, run};
 use crate::{
     Error, Result,
     boolean::{
@@ -154,58 +154,53 @@ struct Roll<'a> {
     joints: Vec<[Option<Junction>; 2]>,
     /// The trimmed domain of every face a side has, to tell whether a foot lies in the face.
     domains: HashMap<FaceId, Domain>,
-    /// The exact pipe the ball's centres sweep, where the chain's centres are known to run along
-    /// a spine ([`with_spines`]) and the part of the pipe the blend takes is certified not to fold.
+    /// The curves the ball's centres run along beside some edges, as the caller knows them.
+    spines: &'a [Spine],
+    /// The exact pipe the ball's centres sweep, where the chain runs along one of `spines` and
+    /// the part of the pipe the blend takes is certified not to fold ([`exact_spine`]).
     exact: Option<Pipe>,
 }
 
-thread_local! {
-    /// The curves the ball's centres may run along, as an offset knows them: the convex edges of
-    /// the solid before its faces were moved by the ball's radius ([`with_spines`]).
-    static SPINES: std::cell::RefCell<Vec<(Curve, (f64, f64))>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Runs `f` with `spines` as the curves a fillet's ball centres may run along, and none after.
-/// An offset moves every face by a distance and rounds each convex edge with a ball of that
-/// radius; the ball touching both moved faces has its centre on the edge before the move, so its
-/// round is the pipe of that radius about that edge, exactly. A fillet with no spines, as every
-/// other fillet is, fits its sections as before.
-pub(crate) fn with_spines<T>(spines: Vec<(Curve, (f64, f64))>, f: impl FnOnce() -> T) -> T {
-    SPINES.with(|s| *s.borrow_mut() = spines);
-    let out = f();
-    SPINES.with(|s| s.borrow_mut().clear());
-    out
-}
-
-/// The pipe about the spine of [`with_spines`] the ball's centres run along over `roll`'s chain,
-/// where the part of it a convex chain's blend takes is certified not to fold: the radius below
-/// the spine's least radius of curvature, so the whole pipe is regular; or a conic spine with the
-/// blend on the outside of its bend, between a plane through the spine (its contact along the
-/// plane's normal, the pipe's `n`) and an extrusion along `n` (its contact square to both, along
-/// `±m`), on the side away from the conic's centre of curvature, where the pipe's rate along the
-/// spine is the spine's own times `1 + r·κ`, never less. The centres are matched at the chain's
-/// middle and at its quarters, where they are found by the sections; `None` where no spine holds
-/// them or none is certified.
+/// The pipe about the spine `roll`'s chain runs along, where the part of it a convex chain's blend
+/// takes is certified not to fold. Which spine is a lookup, not a judgement of the geometry: the
+/// caller names each spine by the edge it lies beside, that edge's curve and range as they are in
+/// the solid filleted ([`Spine`]), and every edge of the chain must be named, all by one spine.
+/// The geometry is the caller's to vouch for: an offset's ball, touching both faces moved by its
+/// radius, has its centre on the edge as it was before the move.
+///
+/// The fold is certified where the radius is below the spine's least radius of curvature, so the
+/// whole pipe is regular; or for a conic spine with the blend on the outside of its bend, between
+/// a plane through the spine (its contact along the plane's normal, the pipe's `n`) and an
+/// extrusion along `n` (its contact square to both, along `±m`), on the side away from the
+/// conic's centre of curvature, where the pipe's rate along the spine is the spine's own times
+/// `1 + r·κ`, never less. The extrusion's contact is `±m` all along, never nothing, so which side
+/// it is on is the same everywhere, and is read at the chain's middle. `None` otherwise.
 fn exact_spine(roll: &Roll) -> Option<Pipe> {
-    let spines = SPINES.with(|s| s.borrow().clone());
-    if spines.is_empty() || roll.side > 0.0 {
+    if roll.spines.is_empty() || roll.side > 0.0 || roll.links.is_empty() {
         return None;
     }
-    let at = [0.25, 0.5, 0.75].map(|k| k * roll.total);
-    let centres: Vec<Point3> = at
-        .iter()
-        .map(|&s| roll.section(s, None).ok().map(|x| x.centre))
-        .collect::<Option<_>>()?;
-    let (curve, range) = spines.into_iter().find(|(c, (t0, t1))| {
-        let (t0, t1) = match c.period() {
-            Some(p) => (*t0, *t0 + p),
-            None => (*t0, *t1),
-        };
-        centres
+    let named = |e: EdgeId| {
+        let x = roll.body.edge(e);
+        roll.spines
             .iter()
-            .all(|&q| c.eval(c.project(q, t0, t1)).dist(q) <= 10.0 * tol::LINEAR)
-    })?;
+            .find(|s| x.curve.as_ref() == Some(&s.along) && x.range == s.along_range)
+    };
+    // Every edge of the chain named, by stretches of one spine curve: the pipe runs over them all,
+    // round the spine's whole period where the chain closes on a periodic spine.
+    let first = named(roll.links[0].edge)?;
+    let (mut lo, mut hi) = first.spine_range;
+    for l in &roll.links {
+        let s = named(l.edge)?;
+        if s.spine != first.spine {
+            return None;
+        }
+        (lo, hi) = (lo.min(s.spine_range.0), hi.max(s.spine_range.1));
+    }
+    let curve = first.spine.clone();
+    let range = match (roll.closed, curve.period()) {
+        (true, Some(p)) => (lo, lo + p),
+        _ => (lo, hi),
+    };
     let pipe = Pipe::new(curve.clone(), range, roll.radius)?;
     let regular = crate::sweep::least_bend_radius(&curve, range, pipe.normal)
         .is_some_and(|least| roll.radius < least);
@@ -243,7 +238,7 @@ fn exact_spine(roll: &Roll) -> Option<Pipe> {
     }
     // A conic turns about its centre of curvature on the side of `m = n × T`, its frame's normal
     // being `n`: the extrusion's contact must lie on the other side.
-    let mid = roll.section(at[1], None).ok()?;
+    let mid = roll.section(0.5 * roll.total, None).ok()?;
     let u = curve.project(
         mid.centre,
         range.0,
@@ -841,9 +836,10 @@ pub(super) fn fillet(
     picked: &[Picked],
     radius: f64,
     names: &[BTreeSet<FaceName>],
+    spines: &[Spine],
 ) -> Result<Brep> {
-    rolled(body, picked, radius, names, false)
-        .or_else(|e| rolled(body, picked, radius, names, true).map_err(|_| e))
+    rolled(body, picked, radius, names, false, spines)
+        .or_else(|e| rolled(body, picked, radius, names, true, spines).map_err(|_| e))
 }
 
 /// [`fillet`], its sections square to the centres' path where `spine`, else to the chain.
@@ -853,6 +849,7 @@ fn rolled(
     radius: f64,
     names: &[BTreeSet<FaceName>],
     spine: bool,
+    spines: &[Spine],
 ) -> Result<Brep> {
     if body.has_tolerances() {
         return unsupported("on a body with local tolerances");
@@ -968,6 +965,7 @@ fn rolled(
             .map(|f| (f, face_domain(body, f)))
             .collect(),
         joints,
+        spines,
         exact: None,
     };
     roll.exact = exact_spine(&roll);
