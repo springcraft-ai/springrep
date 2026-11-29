@@ -886,8 +886,8 @@ fn fit_faces(
                 // but the triangles on it can only follow the surface's turn if it is sampled.
                 // The middle counts too: a loft side's normal can turn away and back between
                 // two corners that face the same way.
-                // Each end's normal a hair in from the end: on a cone's apex the radius is zero
-                // to rounding, and the normal there takes its sign from that radius.
+                // Each end's normal a hair in from the end, along the edge: at a pole, which has
+                // no one normal, it is the one along the edge's own way in.
                 let inward = |uv: Vec2| {
                     let at = uv + (mid - uv) * 1e-6;
                     surface.normal(at.x, at.y)

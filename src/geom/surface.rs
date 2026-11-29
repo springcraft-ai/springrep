@@ -90,6 +90,15 @@ fn d_radial(f: &Frame, u: f64) -> Vec3 {
     f.y * u.cos() - f.x * u.sin()
 }
 
+/// Whether a cone's or a torus's signed radius `rho` at a point puts it past the apex or the axis,
+/// on the part of the surface no face lies on, where the natural normal turns over. `scale` bounds
+/// the size of the figures the point is placed from (the frame's origin, the radii, the
+/// parameter), and where `rho` is within the rounding of those, sixteen ulps of `scale`, the
+/// point is the apex, or the pole, itself: rounding alone puts it on either side.
+fn past_axis(rho: f64, scale: f64) -> bool {
+    rho < -16.0 * f64::EPSILON * scale
+}
+
 fn angle_of(local: Vec3) -> f64 {
     if local.x.abs() < 1e-300 && local.y.abs() < 1e-300 {
         0.0
@@ -195,17 +204,37 @@ impl Surface {
     }
 
     /// The unit natural normal. At a pole, where the derivatives' cross product vanishes, it is
-    /// the limit from inside the parameter domain.
+    /// the limit from inside the parameter domain: from the side of the pole the surface's faces
+    /// lie on.
+    ///
+    /// A cone's faces lie on its own nappe, where its radius `R + v·sin a` is not negative, and a
+    /// torus's on its outer sheet, where `major + minor·cos v` is not (springrep turns and reads a
+    /// spindle torus's inner sheet as a surface of revolution). The natural normal of each is that
+    /// radius times a unit vector, so it turns over past the apex, or past the axis, where no face
+    /// lies but a projection or an intersection curve through the apex may land; there it is the
+    /// natural normal, turned over, so that a curve traced across the apex finds it continuous on
+    /// each side. At the apex or pole itself it is the limit from the faces' side. The sign of the
+    /// radius there cannot tell which side that is, nor can an exact comparison of `v` with the
+    /// apex's parameter: a face's apex is placed from a frame, a radius and an angle that were each
+    /// rounded where the cone was made, and its radius lands some ulps of those figures either
+    /// side of zero, its `v` up to a hundred ulps either side of `−R / sin a`. So a radius within
+    /// rounding of zero, sixteen ulps of the figures it is computed from, is the apex.
     pub fn normal(&self, u: f64, v: f64) -> Vec3 {
         match self {
             Surface::Plane(s) => s.frame.z,
             Surface::Cylinder(s) => s.frame.radial(u),
             Surface::Cone(s) => {
                 let (sa, ca) = s.half_angle.sin_cos();
-                let rho = s.radius + v * sa;
                 let n = s.frame.radial(u) * ca - s.frame.z * sa;
-                if rho < 0.0 { -n } else { n }
+                let scale = s.frame.origin.norm() + s.radius.abs() + v.abs();
+                if past_axis(s.radius + v * sa, scale) {
+                    -n
+                } else {
+                    n
+                }
             }
+            // The sphere's outward normal: the natural normal's limit from inside at each pole,
+            // the same from either side of it, so no rounding of the pole's latitude turns it.
             Surface::Sphere(s) => {
                 let (sv, cv) = v.sin_cos();
                 s.frame.radial(u) * cv + s.frame.z * sv
@@ -213,7 +242,12 @@ impl Surface {
             Surface::Torus(s) => {
                 let (sv, cv) = v.sin_cos();
                 let n = s.frame.radial(u) * cv + s.frame.z * sv;
-                if s.major + s.minor * cv < 0.0 { -n } else { n }
+                let scale = s.frame.origin.norm() + s.major.abs() + s.minor.abs();
+                if past_axis(s.major + s.minor * cv, scale) {
+                    -n
+                } else {
+                    n
+                }
             }
             _ => {
                 let (_, su, sv) = self.d1(u, v);
@@ -1297,5 +1331,190 @@ mod tests {
             assert!(off <= 1e-9, "{uv:?}: {got:?} is {off} off");
             assert!((got - uv).norm() <= 1e-9, "{uv:?}: {got:?}");
         }
+    }
+
+    /// `x` moved `k` representable numbers up, or down where `k` is negative.
+    fn ulps(x: f64, k: i32) -> f64 {
+        (0..k.abs()).fold(x, |y, _| if k > 0 { y.next_up() } else { y.next_down() })
+    }
+
+    /// Cones on frames near and far from the origin, of radius 4, 0.1, none and −2 at `v = 0`,
+    /// and half angles wide and narrow, opening along their axis and against it.
+    fn cones() -> Vec<Cone> {
+        let far = Frame::new(
+            Vec3::new(310.0, -1270.0, 45.5),
+            Vec3::new(-0.6, 0.3, 0.2),
+            Vec3::Y,
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        for f in [frame(), far] {
+            for radius in [4.0, 0.1, 0.0, -2.0] {
+                for half_angle in [0.4, -0.4, 0.011, 1.2, -1.2] {
+                    out.push(Cone {
+                        frame: f,
+                        radius,
+                        half_angle,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// The closed-form unit normal of the nappe of `c` where its radius `R + v·sin a` is positive,
+    /// `cos a·e(u) − sin a·z`, and the step in `v` that leads onto that nappe from the apex.
+    fn own_nappe(c: &Cone, u: f64) -> (Vec3, f64) {
+        let (sa, ca) = c.half_angle.sin_cos();
+        let e = c.frame.x * u.cos() + c.frame.y * u.sin();
+        (e * ca - c.frame.z * sa, sa.signum())
+    }
+
+    #[test]
+    fn a_cones_normal_at_its_apex_is_the_limit_from_its_own_nappe() {
+        // The apex `v = −R / sin a`, and every parameter within a few ulps of it, whose radius is
+        // zero to rounding: each reads the own nappe's closed-form normal. It is the natural
+        // normal's limit from that side, the unit `∂u × ∂v` a step onto the nappe.
+        let mut worst: f64 = 0.0;
+        for c in cones() {
+            let s = Surface::Cone(c.clone());
+            let apex = -c.radius / c.half_angle.sin();
+            for u in [0.0, 0.7, 2.5, 4.4] {
+                let (n, onto) = own_nappe(&c, u);
+                for k in -8..=8 {
+                    let v = ulps(apex, k);
+                    let got = s.normal(u, v);
+                    worst = worst.max(got.dist(n));
+                    assert!(
+                        got.dist(n) <= 1e-15,
+                        "{c:?} at {k} ulps: {got:?}, not {n:?}"
+                    );
+                }
+                let (_, su, sv) = s.d1(u, apex + onto * 1e-6);
+                let limit = su.cross(sv).unit().unwrap();
+                assert!(s.normal(u, apex).dist(limit) <= 1e-15, "{c:?} at u {u}");
+            }
+        }
+        assert!(worst <= 1e-15, "{worst:e}");
+    }
+
+    #[test]
+    fn a_cones_normal_near_its_apex_is_the_natural_normal_of_the_side_it_is_on() {
+        // On the own nappe the closed-form normal, which `∂u × ∂v` points along; past the apex,
+        // where only a projection or a curve through the apex lands, the natural normal turns
+        // over with the radius, and the normal turns with it however near the apex the point is
+        // beyond rounding: from a radius of 1e-12 of the figures the point is placed from on.
+        for c in cones() {
+            let s = Surface::Cone(c.clone());
+            let sa = c.half_angle.sin();
+            let apex = -c.radius / sa;
+            let size = c.frame.origin.norm() + c.radius.abs() + apex.abs();
+            for u in [0.3, 3.9] {
+                let (n, onto) = own_nappe(&c, u);
+                for r in [1e-12, 1e-9, 1e-6, 1e-3, 1.0, 10.0] {
+                    for (side, want) in [(1.0, n), (-1.0, -n)] {
+                        let d = r * size / sa.abs();
+                        let v = apex + onto * side * d;
+                        let got = s.normal(u, v);
+                        assert!(got.dist(want) <= 1e-15, "{c:?} {side} {d}: {got:?}");
+                        let (_, su, sv) = s.d1(u, v);
+                        let natural = su.cross(sv).unit().unwrap();
+                        assert!(got.dist(natural) <= 1e-9, "{c:?} {side} {d}: {natural:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_spindle_torus_normal_at_its_poles_is_the_limit_from_its_outer_sheet() {
+        // The tube crosses the axis where `major + minor·cos v = 0`, at `v = ±acos(−major/minor)`.
+        // There, and within a few ulps, the normal is the outer sheet's closed form `cos v·e(u) +
+        // sin v·z`, the natural normal's limit from that sheet; a step past the axis onto the
+        // inner sheet turns it over with the natural normal.
+        let far = Frame::new(
+            Vec3::new(-830.0, 95.0, 2210.0),
+            Vec3::new(0.1, -0.9, 0.3),
+            Vec3::X,
+        )
+        .unwrap();
+        for f in [frame(), far] {
+            for (major, minor) in [(2.0, 5.0), (1.1, 1.3), (0.3, 1.7)] {
+                let s = Surface::Torus(Torus {
+                    frame: f,
+                    major,
+                    minor,
+                });
+                let pole = (-major / minor).acos();
+                for u in [0.0f64, 1.3, 4.1] {
+                    let e = f.x * u.cos() + f.y * u.sin();
+                    for (at, outer) in [(pole, -1.0), (-pole, 1.0)] {
+                        let n = |v: f64| e * v.cos() + f.z * v.sin();
+                        for k in -8..=8 {
+                            let v = ulps(at, k);
+                            let got = s.normal(u, v);
+                            assert!(got.dist(n(v)) <= 1e-15, "{major} {minor} {at} {k}: {got:?}");
+                        }
+                        for d in [1e-9, 1e-6, 1e-3] {
+                            let (_, su, sv) = s.d1(u, at + outer * d);
+                            let limit = su.cross(sv).unit().unwrap();
+                            assert!(s.normal(u, at).dist(limit) <= 2.0 * d, "{at} {d}");
+                            let v = at - outer * d;
+                            let (_, su, sv) = s.d1(u, v);
+                            let natural = su.cross(sv).unit().unwrap();
+                            assert!(s.normal(u, v).dist(-n(v)) <= 1e-15, "{at} {d}");
+                            assert!(s.normal(u, v).dist(natural) <= 1e-9, "{at} {d}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cone_faces_normal_at_its_apex_faces_its_own_way() {
+        // A face's apex is placed from rounded figures and lands up to a hundred ulps either side
+        // of `−R / sin a`, most often past it on these frames: read there, the normal is still the
+        // one along the generator into the face, the own nappe's closed form.
+        let mut checked = 0;
+        for (k, z) in [
+            Vec3::Z,
+            Vec3::new(0.3, 0.1, 0.9),
+            Vec3::new(0.866, 0.0, 0.5),
+            Vec3::new(0.2, -0.7, 0.3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (j, (bottom, top, height)) in [(2.0, 0.0, 5.0), (3.3, 0.0, 1.1), (0.0, 0.1, 9.0)]
+                .into_iter()
+                .enumerate()
+            {
+                let at = Vec3::new(1.0, -2.0, 0.5) * (0.37 * (3 * k + j) as f64);
+                let f = Frame::from_axis(at, z.unit().unwrap()).unwrap();
+                let b = crate::primitive::cone(&f, bottom, top, height, "c").unwrap();
+                for g in b.face_ids() {
+                    let Surface::Cone(c) = &b.face(g).surface else {
+                        continue;
+                    };
+                    let s = &b.face(g).surface;
+                    for &lp in &b.face(g).loops {
+                        for &co in &b.lp(lp).coedges {
+                            let e = b.edge(b.coedge(co).edge);
+                            if !e.is_degenerate() {
+                                continue;
+                            }
+                            for uv in b.coedge_uvs(co, &[e.range.0, e.range.1]) {
+                                let (n, _) = own_nappe(c, uv.x);
+                                let got = s.normal(uv.x, uv.y);
+                                assert!(got.dist(n) <= 1e-15, "{k} {j}: {got:?}, not {n:?}");
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 24);
     }
 }

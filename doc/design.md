@@ -74,7 +74,15 @@ closed form, and extrusion, revolution and ruled surfaces of any curve. On every
 an axis, `u` is the angle about it from the frame's `x`; `v` is height (cylinder), arc length along
 a generator (cone), latitude (sphere), tube angle (torus), or the profile curve's own parameter
 (revolution). Every curve and surface has evaluation, first derivatives, projection (closest point)
-and its periods; curves also have second derivatives, breakpoints and coordinate extremes.
+and its periods; curves also have second derivatives, breakpoints and coordinate extremes. A
+surface's normal is its natural normal, and at a pole, where that vanishes, the limit from the side
+its faces lie on. A cone's faces lie on its own nappe, where `R + v·sin a ≥ 0`, and a torus's on its
+outer sheet; past the apex or the axis, where a projection or a curve through the apex may land, the
+natural normal turns over with the radius and so does the normal. The apex is where the radius is
+zero to rounding (sixteen ulps of the frame's origin, the radius and the parameter it is computed
+from): a face's own apex parameter, placed from rounded figures, lands up to a hundred ulps either
+side of `−R / sin a`, so neither the sign of the rounded radius nor an exact comparison with that
+parameter tells the side.
 Projection onto a B-spline searches only the knot spans whose control points' bounding ball could
 hold a nearer point, so its cost does not grow with the span count; an extrusion of one projects
 along its direction onto the curve. A B-spline's coordinate extremes are each span's quadratic
@@ -1832,11 +1840,12 @@ cylinder, cone or extrusion, whose normal is the same all along `v`, so the curv
 `atan2(b, a) ± π/2` (on a sphere one of them, a great circle). Where both coefficients vanish at
 one `u`, the whole line `u = const` is a curve (a ball's meridian under a turn about its polar
 axis, a generator of a cylinder under a slide). On a linear form, `n` and `d` are read from `g` a
-quarter and three quarters of the way across the face's window in `v`, not at its ends: at the end
-of a cone's face that runs to its apex the radius rounds below zero, and the natural normal, which
-turns over with it, gives `g` the wrong sign there; read so, a cone turned about a line through it
-lost its grazing circle and was cut along its two grazing rulings alone. Each solution's points are
-exact. A branch is
+quarter and three quarters of the way across the face's window in `v`, not at its ends: inside the
+window `g` is the face's own however the face ends. (While a cone's normal at its apex took its sign
+from the radius there, which rounds to either sign, a cone turned about a line through it read `g`
+turned over at its apex, lost its grazing circle and was cut along its two grazing rulings alone;
+the normal at a pole is now the limit from the faces' side, as under Geometry.) Each solution's
+points are exact. A branch is
 clipped to the face by the face's winding number along it, each run inside the face ends at the
 root the branch passes through there, and runs that cross inside the face (a whole line across
 another branch) end at a vertex there. The winding number is read at even steps along the branch

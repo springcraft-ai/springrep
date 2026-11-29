@@ -760,6 +760,103 @@ mod tests {
     }
 
     #[test]
+    fn a_cone_apex_node_faces_out_wherever_the_cone_stands() {
+        // As above, on cones standing on frames away from the origin, their apex up or down. The
+        // apex's parameter there is rounded from the frame, and on most of these lands past the
+        // apex: its normal must still face out of the cone, cos α along the triangle's middle
+        // away from the axis and sin α along the axis away from the base, tan α = r / h.
+        let mut fans = 0;
+        for (k, z) in [
+            Vec3::Z,
+            Vec3::new(0.3, 0.1, 0.9),
+            Vec3::new(0.866, 0.0, 0.5),
+            Vec3::new(0.2, -0.7, 0.3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (j, (bottom, top, height)) in [(0.0, 1.7, 2.3), (2.0, 0.0, 5.0), (3.3, 0.0, 1.1)]
+                .into_iter()
+                .enumerate()
+            {
+                let at = Vec3::new(1.0, -2.0, 0.5) * (0.37 * (3 * k + j + 1) as f64);
+                let frame = Frame::from_axis(at, z.unit().unwrap()).unwrap();
+                let b = crate::primitive::cone(&frame, bottom, top, height, "cone").unwrap();
+                let d = display_within(&b, 0.01, 0.01).unwrap();
+                let (radius, up) = if top > bottom {
+                    (top, -1.0)
+                } else {
+                    (bottom, 1.0)
+                };
+                let apex = frame.origin + frame.z * if top > bottom { 0.0 } else { height };
+                let alpha = f64::atan2(radius, height);
+                for f in &d.faces {
+                    let local = |i: u32| {
+                        let p = f.positions[i as usize];
+                        let p = Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+                        frame.to_local(p - apex + frame.origin)
+                    };
+                    for t in &f.triangles {
+                        let Some(i) = (0..3).find(|&i| local(t[i]).norm() < 1e-5) else {
+                            continue;
+                        };
+                        fans += 1;
+                        let (p, q) = (local(t[(i + 1) % 3]), local(t[(i + 2) % 3]));
+                        let mid = (p.y + q.y).atan2(p.x + q.x);
+                        let want = frame.x * (alpha.cos() * mid.cos())
+                            + frame.y * (alpha.cos() * mid.sin())
+                            + frame.z * (up * alpha.sin());
+                        let n = f.normals[t[i] as usize];
+                        let n = Vec3::new(n[0] as f64, n[1] as f64, n[2] as f64);
+                        assert!(
+                            n.dist(want) < 1e-5,
+                            "cone {k} {j}: apex normal {n:?} against {want:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(fans >= 8 * 12, "{fans} triangles at the apexes");
+    }
+
+    #[test]
+    fn a_spindle_torus_draws_its_dimples_facing_out() {
+        // A spindle torus of centre circle `R` and tube `r > R` meets its axis in a dimple at the
+        // height ±h, h² = r² − R², where the tube's outer arc reaches the axis at the angle whose
+        // cosine is −R/r. Each node there faces out of the solid along the axis by h/r: up at the
+        // top dimple, down at the bottom one, on frames where the pole's radius rounds either way.
+        let mut nodes = 0;
+        for (k, (major, minor)) in [(2.0, 3.0), (1.1, 1.3), (0.3, 1.7)].into_iter().enumerate() {
+            for j in 0..4 {
+                let at = Vec3::new(1.0, -2.0, 0.5) * (0.73 * j as f64);
+                let axis = Vec3::new(0.2 * j as f64, -0.1, 1.0).unit().unwrap();
+                let frame = Frame::from_axis(at, axis).unwrap();
+                let b = crate::primitive::spindle_torus(&frame, major, minor, "t").unwrap();
+                let d = display_within(&b, 0.01, 0.01).unwrap();
+                let h = (minor * minor - major * major).sqrt();
+                for f in &d.faces {
+                    for (p, n) in f.positions.iter().zip(&f.normals) {
+                        let p = Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+                        let l = frame.to_local(p);
+                        if l.x.hypot(l.y) > 1e-5 || (l.z.abs() - h).abs() > 1e-5 {
+                            continue;
+                        }
+                        nodes += 1;
+                        let n = Vec3::new(n[0] as f64, n[1] as f64, n[2] as f64);
+                        let along = n.dot(frame.z);
+                        let want = l.z.signum() * h / minor;
+                        assert!(
+                            (along - want).abs() < 1e-5,
+                            "torus {k} {j}: {n:?} at {l:?} has {along} along the axis, not {want}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(nodes >= 12 * 16, "{nodes} nodes at the dimples");
+    }
+
+    #[test]
     fn a_ball_keeps_one_normal_at_each_pole() {
         let frame = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
         let b = crate::primitive::sphere(&frame, 3.0, "ball").unwrap();

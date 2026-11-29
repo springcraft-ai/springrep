@@ -1,6 +1,6 @@
 //! Plain solids cut by a plane through a pole, an apex or a seam of a face on a periodic surface:
 //! there the longitude is free, or the parameter plane is cut, and the pieces' outlines in it
-//! must still close and run their faces' way.
+//! must still close and run their faces' way. And the boundary's normal read at a pole.
 
 use std::f64::consts::PI;
 
@@ -10,7 +10,7 @@ use springrep::{
     math::{Frame, Vec2, Vec3},
     measure,
     mesh::{self, MeshOptions},
-    primitive::{cone, cylinder, sphere, torus},
+    primitive::{cone, cylinder, sphere, spindle_torus, torus},
     profile::Profile,
     sweep::extrude,
     topo::Brep,
@@ -144,6 +144,65 @@ fn a_cylinder_and_a_torus_cut_through_their_axes_along_their_seams_keep_their_ha
             half_ring,
             half_ring,
             &format!("torus, round {round}"),
+        );
+    }
+}
+
+/// Cones and spindle tori on frames away from the origin, each with a pole and the cosine of the
+/// angle its outward normal makes with the frame's axis there: −sin α at a cone's apex below its
+/// base, tan α = r/h, and sin α at one above; h/r at a spindle torus's top dimple, h² = r² − R².
+fn poles() -> Vec<(String, Brep, Vec3, Vec3, f64)> {
+    let mut out = Vec::new();
+    for (k, z) in [
+        Vec3::Z,
+        Vec3::new(0.3, 0.1, 0.9),
+        Vec3::new(0.866, 0.0, 0.5),
+        Vec3::new(0.2, -0.7, 0.3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (j, (bottom, top, height)) in [(0.0, 1.7, 2.3), (2.0, 0.0, 5.0), (3.3, 0.0, 1.1)]
+            .into_iter()
+            .enumerate()
+        {
+            let at = Vec3::new(1.0, -2.0, 0.5) * (0.37 * (3 * k + j + 1) as f64);
+            let f = Frame::from_axis(at, z.unit().unwrap()).unwrap();
+            let b = cone(&f, bottom, top, height, "cone").unwrap();
+            let sin = f64::atan2(f64::max(bottom, top), height).sin();
+            let (apex, want) = if top > bottom {
+                (at, -sin)
+            } else {
+                (at + f.z * height, sin)
+            };
+            out.push((format!("cone {k} {j}"), b, apex, f.z, want));
+        }
+    }
+    for (major, minor) in [(2.0f64, 3.0f64), (0.3, 1.7)] {
+        for j in 0..4 {
+            let at = Vec3::new(1.0, -2.0, 0.5) * (0.73 * j as f64);
+            let axis = Vec3::new(0.2 * j as f64, -0.1, 1.0).unit().unwrap();
+            let f = Frame::from_axis(at, axis).unwrap();
+            let b = spindle_torus(&f, major, minor, "spindle").unwrap();
+            let h = (minor * minor - major * major).sqrt();
+            let what = format!("spindle {major} {minor} {j}");
+            out.push((what, b, at + f.z * h, f.z, h / minor));
+        }
+    }
+    out
+}
+
+/// At a cone's apex and a spindle torus's dimple, the boundary's normal leans out of the solid
+/// along the axis by the closed form, however the pole's parameter rounds: it is the limit from
+/// inside each face, not from past its pole, where the surface's natural normal turns over.
+#[test]
+fn normal_at_a_pole_faces_out_of_the_solid() {
+    for (what, b, pole, axis, want) in poles() {
+        let n = measure::normal_at(&b, pole, 1e-6).unwrap_or_else(|| panic!("{what}: no normal"));
+        let along = n.dot(axis);
+        assert!(
+            (along - want).abs() <= 1e-14,
+            "{what}: {along} along the axis, not {want}"
         );
     }
 }

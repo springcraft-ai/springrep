@@ -415,8 +415,8 @@ impl FaceMesh {
 
     fn corner_normal(&mut self, surf: &Surface, v: u32, at: Vec2, toward: Vec2) -> Vec3 {
         if self.pole[v as usize].is_some() {
-            // A hair in from the pole, towards the triangle: on the pole itself a cone's radius is
-            // zero to rounding, and its normal takes its sign from that radius.
+            // A hair in from the pole, towards the triangle: the pole has no one normal, and the
+            // triangle's corner takes the one along its own way into the face.
             let at = at + (toward - at) * 1e-6;
             return surf.normal(at.x, at.y);
         }
