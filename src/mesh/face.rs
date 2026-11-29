@@ -45,6 +45,50 @@ pub(super) struct FaceMesh {
     normal: Vec<Option<Vec3>>,
     scale: Vec2,
     curved: bool,
+    /// How far the surface strays from the middle of the side between two corners, by the pair,
+    /// lower corner first: refinement weighs a side again from each triangle on it, and each time
+    /// one of them is weighed afresh, and the answer is the same each time (see
+    /// [`FaceMesh::side_stray`]).
+    strays: HashMap<(u32, u32), f64, Keyed>,
+}
+
+/// A hasher for the mesher's memos, whose keys are a few corner indices: a multiply and a rotate
+/// per index, where the standard hasher's keyed rounds cost as much as the work saved.
+#[derive(Clone, Copy, Default)]
+struct Keyed;
+
+impl std::hash::BuildHasher for Keyed {
+    type Hasher = KeyHash;
+    fn build_hasher(&self) -> KeyHash {
+        KeyHash(0)
+    }
+}
+
+/// The state of [`Keyed`]'s hasher.
+struct KeyHash(u64);
+
+impl std::hash::Hasher for KeyHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u32(&mut self, x: u32) {
+        self.write_u64(u64::from(x));
+    }
+
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(26) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
 }
 
 /// A face's boundary samples, loop by loop, as (parameters, global point).
@@ -123,6 +167,7 @@ pub(super) fn mesh_face(
         normal: vec![None; BOX as usize],
         scale,
         curved,
+        strays: HashMap::default(),
     };
     let all = loops.iter().flatten();
     let (mut lo, mut hi) = (
@@ -420,10 +465,7 @@ impl FaceMesh {
             if self.same_point(c[i], c[j]) {
                 continue;
             }
-            let ui = self.facing(c[i], self.uv[c[j] as usize]);
-            let uj = self.facing(c[j], self.uv[c[i] as usize]);
-            let mid = (ui + uj) * 0.5;
-            let dev = surf.eval(mid.x, mid.y).dist((p[i] + p[j]) * 0.5);
+            let (dev, mid) = self.side_stray(surf, c[i], c[j]);
             if on_boundary {
                 allow = allow.max(dev);
                 continue;
@@ -446,7 +488,7 @@ impl FaceMesh {
             }
         }
         let cuv = (s[0] + s[1] + s[2]) / 3.0;
-        let cdev = surf.eval(cuv.x, cuv.y).dist((p[0] + p[1] + p[2]) / 3.0);
+        let cdev = super::point(surf, cuv.x, cuv.y).dist((p[0] + p[1] + p[2]) / 3.0);
         if cdev > opt.linear + allow {
             bad = true;
             if worst.is_none_or(|w| cdev - allow > w.0) {
@@ -461,6 +503,25 @@ impl FaceMesh {
             return Verdict::Shape;
         }
         Verdict::Fine
+    }
+
+    /// How far the surface strays from the middle of the side between corners `a` and `b`, and the
+    /// parameters it is weighed at. Both are the same whichever way round the side is taken: the
+    /// middle is half the sum of the two ends' parameters (each a pole's moved to face the other)
+    /// and the side's middle half the sum of their points, and a sum does not depend on its order.
+    /// So the distance is worked out for a side once and kept, and is what working it out again
+    /// would give.
+    fn side_stray(&mut self, surf: &Surface, a: u32, b: u32) -> (f64, Vec2) {
+        let ua = self.facing(a, self.uv[b as usize]);
+        let ub = self.facing(b, self.uv[a as usize]);
+        let mid = (ua + ub) * 0.5;
+        let key = (a.min(b), a.max(b));
+        let (pa, pb) = (self.pos[a as usize], self.pos[b as usize]);
+        let dev = *self
+            .strays
+            .entry(key)
+            .or_insert_with(|| super::point(surf, mid.x, mid.y).dist((pa + pb) * 0.5));
+        (dev, mid)
     }
 
     /// Badly shaped in the scaled plane and larger than one unit there.
@@ -485,6 +546,8 @@ impl FaceMesh {
         }
         let m = self.m(uv);
         let loc = self.cdt.locate(t, m);
+        // The point at `uv`, once: the test below and the insertion take the same one.
+        let mut at = None;
         if let Located::Inside(x) | Located::OnEdge(x, _) = loc {
             if !self.inside[x as usize] {
                 return None;
@@ -502,7 +565,7 @@ impl FaceMesh {
             // triangle that no flip may mend (a pole's narrowing spline face, past the stretch the
             // scaled plane sees).
             let tri = self.cdt.tri[x as usize];
-            let q = surf.eval(uv.x, uv.y);
+            let q = *at.insert(super::point(surf, uv.x, uv.y));
             let flat = (0..3).any(|k| {
                 let (a, b) = (
                     self.pos[tri[k] as usize],
@@ -516,7 +579,8 @@ impl FaceMesh {
         }
         let n_before = self.cdt.tri.len();
         let v = self.cdt.insert_at(m, loc).ok()?;
-        self.push(uv, surf.eval(uv.x, uv.y), None, None);
+        let q = at.unwrap_or_else(|| super::point(surf, uv.x, uv.y));
+        self.push(uv, q, None, None);
         self.inside.resize(self.cdt.tri.len(), true);
         debug_assert!(self.cdt.tri.len() >= n_before);
         Some(v)
@@ -642,7 +706,7 @@ impl FaceMesh {
         let v = self.cdt.p.len() as u32;
         self.cdt.push_point(m, t);
         self.cdt.split_edge(t, k, v);
-        self.push(uv, surf.eval(uv.x, uv.y), None, None);
+        self.push(uv, super::point(surf, uv.x, uv.y), None, None);
         self.inside.resize(self.cdt.tri.len(), true);
     }
 

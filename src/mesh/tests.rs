@@ -591,3 +591,55 @@ fn a_chords_sag_bound_is_a_circles_sagitta_and_a_splines_hull() {
     let want = (h / 4.0) / (1.0 + h * h / 4.0).sqrt();
     assert!((got - want).abs() <= 1e-15, "{got} vs {want}");
 }
+
+#[test]
+fn the_mesher_takes_a_spline_surfaces_point_as_its_derivatives_give_it() {
+    // An ellipsoid's rational face and a sheared cylinder's, at parameters drawn by a fixed
+    // generator over their domains and past them: the point alone is the point of the first
+    // derivatives, to the last bit, as the mesher's `point` relies on.
+    let ellipsoid = crate::primitive::ellipsoid(
+        &Frame::new(
+            Vec3::new(0.5, -0.25, 1.0),
+            Vec3::new(0.3, 0.2, 0.9),
+            Vec3::X,
+        )
+        .unwrap(),
+        Vec3::new(3.0, 1.0, 1.5),
+        "e",
+    )
+    .unwrap();
+    let rod = crate::primitive::cylinder(&Frame::WORLD, 1.0, 4.0, "c").unwrap();
+    let shear = crate::edit::Affine {
+        m: [[1.0, 0.0, 0.6], [0.0, 2.0, 0.0], [0.0, 0.3, 1.0]],
+        t: Vec3::new(0.25, 0.0, -1.0),
+    };
+    let sheared = crate::edit::affine(&rod, &shear).unwrap();
+    let mut seed: u64 = 0x5eed_0006;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut splines = 0;
+    for b in [&ellipsoid, &sheared] {
+        for f in b.face_ids() {
+            let s = &b.face(f).surface;
+            let crate::geom::Surface::Nurbs(n) = s else {
+                continue;
+            };
+            splines += 1;
+            let ((u0, u1), (v0, v1)) = n.domain();
+            for _ in 0..500 {
+                let u = u0 + (u1 - u0) * (1.4 * next() - 0.2);
+                let v = v0 + (v1 - v0) * (1.4 * next() - 0.2);
+                let (a, b) = (super::point(s, u, v), s.d1(u, v).0);
+                assert_eq!(
+                    a.to_array().map(f64::to_bits),
+                    b.to_array().map(f64::to_bits)
+                );
+            }
+        }
+    }
+    assert!(splines >= 2);
+}

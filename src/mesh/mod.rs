@@ -271,6 +271,18 @@ fn sag_bound(curve: &Curve, t0: f64, t1: f64) -> f64 {
     }
 }
 
+/// The point of surface `s` at `(u, v)`, as [`Surface::eval`] gives it. That takes the point of
+/// [`Surface::d1`], which on a spline surface sums the derivatives too; the spline's own `eval`
+/// sums the point alone, from the same basis values in the same order, so it gives the same
+/// point to the last bit at about half the cost. The mesher asks for a point at every corner it
+/// adds and every middle it weighs.
+fn point(s: &Surface, u: f64, v: f64) -> Point3 {
+    match s {
+        Surface::Nurbs(n) => n.eval(u, v),
+        _ => s.eval(u, v),
+    }
+}
+
 fn segment_dist(p: Point3, a: Point3, b: Point3) -> f64 {
     let ab = b - a;
     let len2 = ab.dot(ab);
@@ -884,7 +896,7 @@ fn fit_faces(
                 let nb = inward(uvs[k + 1]);
                 let turn = na.angle(nb).max(na.angle(nm)).max(nm.angle(nb));
                 if !short
-                    && (surface.eval(mid.x, mid.y).dist(on_curve) > opt.linear
+                    && (point(surface, mid.x, mid.y).dist(on_curve) > opt.linear
                         || turn > opt.angular)
                 {
                     split[if reversed { n - 1 - k } else { k }] = true;
