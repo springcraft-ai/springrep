@@ -21,7 +21,9 @@ pub use motion::Motion;
 
 use std::f64::consts::{PI, TAU};
 
-use crate::{Error, Result, boolean, error::invalid, math::Transform, tol, topo::Brep};
+use crate::{
+    Error, Result, boolean, error::invalid, math::Transform, sweep::Helix, tol, topo::Brep,
+};
 
 #[cfg(test)]
 thread_local! {
@@ -41,6 +43,14 @@ pub fn solid(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
     if body.solid(s).shells.len() != 1 {
         return Err(Error::Unsupported("a sweep of a solid with a void".into()));
     }
+    sweep(body, motion, feature, 0)
+}
+
+/// Most halvings of a slide, a turn or a screw whose sweep in parts is refused.
+const HALVINGS: usize = 3;
+
+/// The sweep of [`solid`], `depth` halvings of the motion down.
+fn sweep(body: &Brep, motion: &Motion, feature: &str, depth: usize) -> Result<Brep> {
     // A whole turn ends where it starts, so its two ends would be one; it is two half turns. Turns
     // about one line compose, so the second half's sweep is the first's turned half a turn.
     if let Motion::Turn {
@@ -58,13 +68,13 @@ pub fn solid(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
             from: a,
             to: a + step,
         };
-        let a = solid(body, &half(from), feature)?;
+        let a = sweep(body, &half(from), feature, depth)?;
         #[cfg(test)]
         let again = SWEEP_BOTH_HALVES.get();
         #[cfg(not(test))]
         let again = false;
         let b = if again {
-            solid(body, &half(from + step), feature)?
+            sweep(body, &half(from + step), feature, depth)?
         } else {
             let mut b = a.clone();
             b.transform(&Transform::rotation(origin, axis, step));
@@ -85,8 +95,63 @@ pub fn solid(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
         return product::product(&cut, &steady, feature, None, Some(&reach));
     }
     match product::product(&cut, &steady, feature, None, None) {
-        Err(Error::InvalidResult(_)) => in_parts(&cut, &steady, feature),
+        Err(Error::InvalidResult(_)) => match in_parts(&cut, &steady, feature) {
+            // The longer the motion, the more of what one piece sweeps the others' sweeps overlap,
+            // and the unions of the parts can be refused where those of a shorter motion are not.
+            // The motion is a one-parameter group, so the sweep over its second half is the
+            // first's moved on by half the motion, and the whole is their union, as for a whole
+            // turn.
+            Err(Error::InvalidResult(why)) if depth < HALVINGS => {
+                let Some((first, on)) = halves(motion) else {
+                    return Err(Error::InvalidResult(why));
+                };
+                let a = sweep(body, &first, feature, depth + 1)
+                    .map_err(|_| Error::InvalidResult(why))?;
+                let mut b = a.clone();
+                b.transform(&on);
+                let facts = crate::blend::shared_edges(&a, &b);
+                boolean::boolean_with(&a, &b, boolean::Op::Union, &facts)
+            }
+            other => other,
+        },
         other => other,
+    }
+}
+
+/// The first half of a slide, a turn or a screw, and the move that carries its sweep onto the
+/// second half's.
+fn halves(motion: &Motion) -> Option<(Motion, Transform)> {
+    match *motion {
+        Motion::Slide(d) => Some((Motion::Slide(d * 0.5), Transform::translation(d * 0.5))),
+        Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } => {
+            let mid = 0.5 * (from + to);
+            let first = Motion::Turn {
+                origin,
+                axis,
+                from,
+                to: mid,
+            };
+            Some((first, Transform::rotation(origin, axis.unit()?, mid - from)))
+        }
+        Motion::Screw { screw, from, to } => {
+            let mid = 0.5 * (from + to);
+            let unit = Helix {
+                axis: screw.axis.unit()?,
+                ..screw
+            };
+            let first = Motion::Screw {
+                screw,
+                from,
+                to: mid,
+            };
+            Some((first, unit.transform(mid - from)))
+        }
+        _ => None,
     }
 }
 

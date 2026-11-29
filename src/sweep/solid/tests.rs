@@ -1252,3 +1252,138 @@ fn a_path_that_ends_shallow_on_its_own_cap_does_not_pass_through_it() {
     let piece = product::product(&cut, &steady, "sw", Some(&[side]), None).unwrap();
     assert!(check::check(&piece).is_empty());
 }
+
+// A leaning bar whose end, a 3 × 4 rectangle turned 5° in its plane, faces down and toward the z
+// axis, turned from −140° to 140° about the axis through the curved block of radii 8 to 12, heights
+// −1 to 1 and angles 0° to 60°. In parts, the union of the piece its far side sweeps with the rest
+// is refused over the whole turn, and over its half and its quarter; the sweep is the union of the
+// sweeps over the eighths of the turn, each the first turned on.
+//
+// The bar's corners lie within 40° of the x axis, and the polar angles of a convex body clear of
+// the axis lie between its corners', so every circle about the axis the bar meets at the start is
+// swept over all of the block's angles: the turn cuts from the block everything within the bar's
+// shadow on a half-plane through the axis. At height z that shadow runs from ρ_min(z), the bar's
+// level section's distance from the axis, to its farthest corner, beyond 12 at every height of the
+// block. So the cut block is, at each height, the annular sector from 8 to m(z) = min(ρ_min, 12):
+// its volume is (π/3)∫(m² − 64)/2 dz, and its faces are the block's inner wall, its top and bottom
+// out to m(±1), its two flat ends, ∫(m − 8) dz each, and the floor and what is left of the outer
+// wall, which the curve ρ = m(z) sweeps through 60°: (π/3)∫m√(1 + m′²) dz. ρ_min and its rate are
+// read exactly from the sides of the section, each a segment whose ends move straight as z does.
+#[test]
+fn a_bar_end_turned_into_a_floor_cuts_it_to_its_shadow() {
+    use crate::math::{Point3, Vec2};
+    let deg = |a: f64| a.to_radians();
+    let (lean, twist) = (deg(20.0), deg(5.0));
+    let (u, v) = (Vec3::new(lean.cos(), 0.0, -lean.sin()), Vec3::Y);
+    let n = Vec3::new(lean.sin(), 0.0, lean.cos());
+    let along = u * twist.cos() + v * twist.sin();
+    let across = v * twist.cos() - u * twist.sin();
+    let corner = Vec3::new(10.0, 0.0, 0.0) - across * 2.0;
+    let end = Frame::new(corner, n, along).unwrap();
+    let bar = block(&end, Vec3::new(3.0, 4.0, 3.0), "bar").unwrap();
+    let turn = Motion::Turn {
+        origin: Point3::ZERO,
+        axis: Vec3::Z,
+        from: deg(-140.0),
+        to: deg(140.0),
+    };
+    let swept = solid(&bar, &turn, "turn").unwrap();
+    assert!(check::check(&swept).is_empty());
+    let sketch = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let section = crate::profile::Profile::rect(Vec2::new(10.0, 0.0), 4.0, 2.0);
+    let sector =
+        crate::sweep::revolve(&section, &sketch, Point3::ZERO, Vec3::Z, deg(60.0), "block")
+            .unwrap();
+    let cut = crate::boolean::difference(&sector, &swept).unwrap();
+    let issues = check::check(&cut);
+    assert!(issues.is_empty(), "{issues:?}");
+
+    // The bar's corners, and its edges, each a corner and the way to the next.
+    let at = |i: usize| {
+        let bit = |b: usize| f64::from(u8::from(i & b != 0));
+        corner + along * (3.0 * bit(1)) + across * (4.0 * bit(2)) + n * (3.0 * bit(4))
+    };
+    let corners: Vec<Point3> = (0..8).map(at).collect();
+    assert!(corners.iter().all(|c| c.y.atan2(c.x).abs() < deg(40.0)));
+    let mut edges = Vec::new();
+    for i in 0..8usize {
+        for bit in [1, 2, 4] {
+            if i & bit == 0 {
+                edges.push((corners[i], corners[i | bit] - corners[i]));
+            }
+        }
+    }
+    // The bar's level section at height z: its corners in turn round it, with their rates in z.
+    let level = |z: f64| {
+        let mut pts: Vec<(Vec2, Vec2)> = edges
+            .iter()
+            .filter(|(a, d)| d.z != 0.0 && (0.0..=1.0).contains(&((z - a.z) / d.z)))
+            .map(|&(a, d)| {
+                let p = a + d * ((z - a.z) / d.z);
+                (Vec2::new(p.x, p.y), Vec2::new(d.x / d.z, d.y / d.z))
+            })
+            .collect();
+        let c = pts.iter().fold(Vec2::ZERO, |s, p| s + p.0) / pts.len() as f64;
+        let angle = |p: &(Vec2, Vec2)| (p.0 - c).y.atan2((p.0 - c).x);
+        pts.sort_by(|a, b| angle(a).total_cmp(&angle(b)));
+        pts
+    };
+    // m(z) and its rate: the least distance from the axis to a side of the section, at most 12.
+    let near = |z: f64| {
+        let pts = level(z);
+        let far = pts.iter().map(|p| p.0.norm()).fold(0.0, f64::max);
+        assert!(far > 12.0, "{z} {far}");
+        let mut best = (f64::INFINITY, 0.0);
+        for i in 0..pts.len() {
+            let ((p, dp), (q, dq)) = (pts[i], pts[(i + 1) % pts.len()]);
+            let (w, dw) = (q - p, dq - dp);
+            let t = -p.dot(w) / w.dot(w);
+            let here = if t <= 0.0 {
+                (p.norm(), p.dot(dp) / p.norm())
+            } else if t >= 1.0 {
+                (q.norm(), q.dot(dq) / q.norm())
+            } else {
+                // |p × w| / |w|
+                let (c, len) = (p.cross(w), w.norm());
+                let dc = dp.cross(w) + p.cross(dw);
+                let dlen = w.dot(dw) / len;
+                let rate = (c.signum() * dc * len - c.abs() * dlen) / (len * len);
+                (c.abs() / len, rate)
+            };
+            if here.0 < best.0 {
+                best = here;
+            }
+        }
+        assert!(best.0 > 8.0, "{z} {best:?}");
+        if best.0 >= 12.0 { (12.0, 0.0) } else { best }
+    };
+    // Integrals over the block's heights, split where a corner of the bar lies, where the section
+    // changes its sides.
+    let mut stops: Vec<f64> = corners
+        .iter()
+        .map(|c| c.z)
+        .filter(|z| z.abs() < 1.0)
+        .collect();
+    stops.extend([-1.0, 1.0]);
+    stops.sort_by(f64::total_cmp);
+    let over = |f: &dyn Fn(f64) -> f64| {
+        stops
+            .windows(2)
+            .map(|w| crate::numeric::integrate(&mut |z| f(z), w[0], w[1], 1e-13))
+            .sum::<f64>()
+    };
+    let third = PI / 3.0;
+    let volume = over(&|z| third * (near(z).0.powi(2) - 64.0) / 2.0);
+    let (top, bottom) = (near(1.0).0, near(-1.0).0);
+    let area = third * 16.0
+        + third * (top * top - 64.0) / 2.0
+        + third * (bottom * bottom - 64.0) / 2.0
+        + 2.0 * over(&|z| near(z).0 - 8.0)
+        + over(&|z| {
+            let (m, dm) = near(z);
+            third * m * (1.0 + dm * dm).sqrt()
+        });
+    let (got_v, got_a) = (measure::volume(&cut), measure::area(&cut));
+    assert!(rel(got_v, volume) < 1e-9, "{got_v} {volume}");
+    assert!(rel(got_a, area) < 1e-9, "{got_a} {area}");
+}

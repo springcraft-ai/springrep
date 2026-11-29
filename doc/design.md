@@ -1906,6 +1906,13 @@ sweeps). Each part starts on a face of the body and grazes it along its curves t
 is told so (each such edge lies on the other's face), as a blend tells it of a round's tangent
 edges.
 
+The longer the motion, the more of what one part sweeps the others' sweeps overlap, and a union of
+the parts can be refused where those of a shorter motion are not: a leaning bar turned 280° about a
+line beside it, the union with what its far side sweeps refused over the whole turn, its half and
+its quarter, and not over its eighth. A slide, a turn or a screw is a one-parameter group of motions, so the sweep over its second
+half is the first half's moved on by half the motion. Where the parts are refused, the sweep is the
+union of the first half's sweep and that copy, as for a whole turn, halved at most three times.
+
 The checker pairs only faces that share no edge, and never a face with itself, so it cannot see a
 swept face that passes through itself or through a swept face beside it: a body screwed about a
 line close by turns back through what it swept. Those are found before the faces are sewn
