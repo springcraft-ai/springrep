@@ -12,7 +12,10 @@ use std::f64::consts::TAU;
 use crate::{
     Error, Result, check,
     error::invalid,
-    geom::{Circle, Cone, Curve, Cylinder, Line, Plane, Sphere, Surface, Torus, revolution_poles},
+    geom::{
+        Circle, Cone, Curve, Cylinder, Line, Plane, Revolution, Sphere, Surface, Torus,
+        revolution_poles,
+    },
     math::{Frame, Point3, Transform, Vec2, Vec3},
     numeric::solve_dense,
     tol,
@@ -665,7 +668,9 @@ fn folds(s: &Surface, d: f64, (u, v): ((f64, f64), (f64, f64))) -> bool {
         |(lo, hi): (f64, f64), n: usize| (0..=n).map(move |k| lo + (hi - lo) * k as f64 / n as f64);
     match s {
         Surface::Extrusion(_) => steps(u, FOLD_SAMPLES).any(|a| backwards(a, v.0, true)),
-        Surface::Revolution(_) => steps(v, FOLD_SAMPLES).any(|b| backwards(u.0, b, false)),
+        Surface::Revolution(r) if in_meridian_plane(r) => {
+            steps(v, FOLD_SAMPLES).any(|b| backwards(u.0, b, false))
+        }
         _ => {
             let n = FOLD_SAMPLES / 8;
             steps(u, n)
@@ -674,11 +679,60 @@ fn folds(s: &Surface, d: f64, (u, v): ((f64, f64), (f64, f64))) -> bool {
     }
 }
 
+/// Whether the curve `r` turns lies in one plane through its axis, decided on the points that
+/// span it: a line's two, a conic's centre and axes, a spline's control points (it lies in their
+/// hull). Then the surface's normal along the curve lies in that plane, square to the curve, and
+/// the offset is the revolution of the curve moved along its normal in the plane. A curve off
+/// every such plane, as the skew line turned to a hyperboloid, has the surface's normal leave the
+/// plane the curve is moved in.
+pub(crate) fn in_meridian_plane(r: &Revolution) -> bool {
+    let Some(axis) = r.axis.unit() else {
+        return false;
+    };
+    let points: Vec<Point3> = match &r.curve {
+        Curve::Line(l) => vec![l.origin, l.origin + l.dir],
+        Curve::Circle(c) => vec![
+            c.frame.origin,
+            c.frame.origin + c.frame.x,
+            c.frame.origin + c.frame.y,
+        ],
+        Curve::Ellipse(e) => vec![
+            e.frame.origin,
+            e.frame.origin + e.frame.x,
+            e.frame.origin + e.frame.y,
+        ],
+        Curve::BSpline(b) => b.control_points().to_vec(),
+        Curve::Nurbs(n) => n.control_points().to_vec(),
+        Curve::Intersection(_) => return false,
+    };
+    let radial = |p: Point3| {
+        let q = p - r.origin;
+        q - axis * q.dot(axis)
+    };
+    let Some(far) = points
+        .iter()
+        .map(|&p| radial(p))
+        .max_by(|a, b| a.norm().total_cmp(&b.norm()))
+    else {
+        return false;
+    };
+    let Some(across) = axis.cross(far).unit() else {
+        return false;
+    };
+    points
+        .iter()
+        .all(|&p| radial(p).dot(across).abs() <= tol::LINEAR)
+}
+
 /// The offset of a surface with no exact offset of its own kind, `d` along its natural normal,
 /// over `(u, v)` (a face's parameter box, with room): an extrusion's is the extrusion of its
-/// curve's offset and a revolution's the revolution of its meridian's, so only that curve is
-/// fitted; any other surface is fitted as a bicubic through a grid. Every fit is checked against
-/// the true offset `p + d·n` at the middle of each span and refined until within [`OFFSET_FIT`].
+/// curve's offset and a revolution whose turned curve lies in one plane through its axis
+/// ([`in_meridian_plane`]) the revolution of its meridian's, so only that curve is fitted; any
+/// other surface, a revolution of a curve off every such plane among them (a hyperboloid turned
+/// from a skew line), is fitted as a bicubic through a grid. Every fit is checked against the true
+/// offset `p + d·n` at the middle of each span and refined until within [`OFFSET_FIT`]: the
+/// meridian's against its own offset, which is the surface's only where the meridian lies in its
+/// plane.
 pub(crate) fn offset_fitted(
     s: &Surface,
     d: f64,
@@ -699,7 +753,7 @@ pub(crate) fn offset_fitted(
                 dir: e.dir,
             })))
         }
-        Surface::Revolution(r) => {
+        Surface::Revolution(r) if in_meridian_plane(r) => {
             // The meridian moved along its own normal in its plane, which the surface's normal is
             // along every parallel: at a pole, where the parallels shrink to a point, the surface's
             // normal is not defined by its parameters, but the meridian's still is.

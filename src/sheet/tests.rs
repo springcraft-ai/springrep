@@ -576,12 +576,14 @@ fn a_wedge_of_b_spline_planes_thickens_across_its_crease_on_an_isoparametric_lin
     thickened_wedge(&sheet, false);
 }
 
-/// `sheet` thickened 1 to either side, rounded or sharp, is refused as unsupported every way.
+/// `sheet` thickened 1 to either side, rounded or sharp, is refused as unsupported every way, for
+/// a crease along which a face's normal turns: the acute wedge's bisecting plane on the side it
+/// closes to, the round's sector on the other.
 fn refused_every_way(sheet: &Brep) {
     for (front, back) in [(1.0, 0.0), (0.0, 1.0)] {
         for corners in [Corners::Rounded, Corners::Sharp] {
             match thicken(sheet, front, back, corners, "t") {
-                Err(Error::Unsupported(_)) => {}
+                Err(Error::Unsupported(why)) if why.contains("normals turn") => {}
                 other => panic!("{front} {back} {corners:?}: {other:?}"),
             }
         }
@@ -649,7 +651,8 @@ fn a_wedge_creased_along_a_hyperboloids_skew_line_is_refused() {
     for x in [p, q1, q2, r] {
         assert!(on(x).abs() < 1e-12, "{x:?} off the hyperboloid");
     }
-    // Its normal turns along the crease: the segment leaves every plane through the axis.
+    // Its normal turns along the crease: the segment leaves every plane through the axis. The face's
+    // slab is built, its offset fitted over the face as a bicubic, and the crease refused.
     assert!(!keeps_plane(&hyperboloid, p, q1));
     let (wall, [w1, w2]) = wall_beside(&hyperboloid, p, q1, q2);
     let sheet = polygon_sheet(
@@ -750,4 +753,143 @@ fn a_b_spline_creased_at_an_inner_knot_keeps_no_tangent_plane_along_the_crease()
     // The line must start at the point given and run along the direction given.
     assert!(!kept(0.25, v(2.5, 1., 0.), Vec3::Y));
     assert!(!kept(0.25, v(2.5, 0., 0.), Vec3::X));
+}
+
+#[test]
+fn half_a_band_of_a_hyperboloid_turned_from_a_skew_line_thickens_to_half_its_ring() {
+    use std::f64::consts::TAU;
+
+    use crate::{
+        geom::{BSpline, Circle, Line, Revolution},
+        topo::{CoedgeSpec, PCurve},
+    };
+    // x² + y² − z² = 1 turned from the skew line through (1, 0, 0) along (0, 1, 1), so a line of
+    // one u is that line turned by u. The face runs from the line turned by α to the one turned by
+    // α + π, between the parallels z = 0 and z = h: every parallel is cut by the two lines half way
+    // round, so as the slab along the normals is the same about the axis at every height, its
+    // volume is half that of the whole band's.
+    let (alpha, h, t) = (0.3f64, 1.0f64, 0.25f64);
+    let curve = BSpline::new(
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![Vec3::new(1.0, -3.0, -3.0), Vec3::new(1.0, 3.0, 3.0)],
+    )
+    .unwrap();
+    let surface = Surface::Revolution(Box::new(Revolution {
+        curve: Curve::BSpline(curve),
+        origin: Vec3::ZERO,
+        axis: Vec3::Z,
+    }));
+    let at = |u: f64, z: f64| {
+        let (s, c) = u.sin_cos();
+        Vec3::new(c - z * s, s + z * c, z)
+    };
+    let (v0, v1) = (0.5, (3.0 + h) / 6.0);
+    let mut sheet = Brep::new();
+    let corners = [
+        at(alpha, 0.0),
+        at(alpha + PI, 0.0),
+        at(alpha + PI, h),
+        at(alpha, h),
+    ];
+    let vs: Vec<_> = corners.iter().map(|&p| sheet.add_vertex(p)).collect();
+    let low = sheet.add_edge(
+        Curve::Circle(Circle {
+            frame: Frame::WORLD,
+            radius: 1.0,
+        }),
+        (alpha, alpha + PI),
+        vs[0],
+        vs[1],
+    );
+    let lean = h.atan();
+    let high = sheet.add_edge(
+        Curve::Circle(Circle {
+            frame: Frame::WORLD.translated(Vec3::Z * h),
+            radius: (1.0 + h * h).sqrt(),
+        }),
+        (alpha + lean, alpha + PI + lean),
+        vs[3],
+        vs[2],
+    );
+    let ruling = |sheet: &mut Brep, a: usize, b: usize| {
+        let (line, len) = Line::through(corners[a], corners[b]).unwrap();
+        sheet.add_edge(Curve::Line(line), (0.0, len), vs[a], vs[b])
+    };
+    let right = ruling(&mut sheet, 1, 2);
+    let left = ruling(&mut sheet, 0, 3);
+    let face = sheet.add_face(surface.clone(), false, []);
+    let uv = Vec2::new;
+    let coedges = [
+        (low, false, uv(alpha, v0)),
+        (right, false, uv(alpha + PI, v0)),
+        (high, true, uv(alpha + PI, v1)),
+        (left, true, uv(alpha, v1)),
+    ]
+    .map(|(edge, reversed, seed)| CoedgeSpec {
+        edge,
+        reversed,
+        pcurve: PCurve::Projected { seed },
+    });
+    sheet.add_loop(face, coedges.to_vec());
+    sheet.add_shell(vec![face]);
+    assert!(
+        check::check_sheet(&sheet).is_empty(),
+        "{:?}",
+        check::check_sheet(&sheet)
+    );
+
+    // The meridian is the hyperbola (ρ, z) = (cosh s, sinh s), its unit normal (cosh s, −sinh s)
+    // over √cosh 2s, turned toward the face's front. The band's slab is the region that normal
+    // sweeps over 0 ≤ s ≤ asinh h, turned whole: 2π ∫∫ ρ dA (Pappus), the integrand linear across
+    // and smooth along, summed by 5-point Gauss-Legendre over 64 pieces along and two points
+    // across.
+    let n = surface.normal(alpha, 0.5);
+    let out = Vec3::new(alpha.cos(), alpha.sin(), 0.0);
+    let side = n.dot(out).signum();
+    let point = |s: f64, w: f64| {
+        let k = (2.0 * s).cosh().sqrt();
+        let (q, m) = ((s.cosh(), s.sinh()), (s.cosh() / k, -s.sinh() / k));
+        let dq = (s.sinh(), s.cosh());
+        let dk = (2.0 * s).sinh() / k;
+        let dm = (
+            (s.sinh() * k - s.cosh() * dk) / (k * k),
+            (-s.cosh() * k + s.sinh() * dk) / (k * k),
+        );
+        let w = w * side;
+        let (pt, ps) = ((dq.0 + w * dm.0, dq.1 + w * dm.1), m);
+        let rho = q.0 + w * m.0;
+        rho * (pt.0 * ps.1 - pt.1 * ps.0).abs()
+    };
+    let gauss = [
+        (0.0, 128.0 / 225.0),
+        (0.538_469_310_105_683_1, 0.478_628_670_499_366_5),
+        (-0.538_469_310_105_683_1, 0.478_628_670_499_366_5),
+        (0.906_179_845_938_664, 0.236_926_885_056_189_1),
+        (-0.906_179_845_938_664, 0.236_926_885_056_189_1),
+    ];
+    let (top, pieces) = (h.asinh(), 64);
+    let step = top / pieces as f64;
+    let across = [0.5 - 0.5 / 3f64.sqrt(), 0.5 + 0.5 / 3f64.sqrt()];
+    let mut integral = 0.0;
+    for k in 0..pieces {
+        for (x, w) in gauss {
+            let s = step * (k as f64 + 0.5 + 0.5 * x);
+            for a in across {
+                integral += w * step / 2.0 * t / 2.0 * point(s, a * t);
+            }
+        }
+    }
+    let want = 0.5 * TAU * integral;
+    for corners in [Corners::Rounded, Corners::Sharp] {
+        let out = thicken(&sheet, t, 0.0, corners, "t").unwrap();
+        let issues = check::check(&out);
+        assert!(issues.is_empty(), "{corners:?}: {issues:?}");
+        let v = measure::volume(&out);
+        assert!(
+            (v - want).abs() <= 1e-6 * want,
+            "{corners:?}: {v} against {want}, {:.1e}",
+            (v - want).abs() / want
+        );
+    }
 }

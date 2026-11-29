@@ -8,7 +8,7 @@ use super::near::plane_fixed;
 use crate::{
     edit::tweak::{face_box, fit_offset_curve, offset_fitted},
     error::{Error, Result},
-    geom::{Curve, Line, Revolution, Ruled, Surface},
+    geom::{Curve, Line, Ruled, Surface},
     math::{Point3, Vec3},
     sew::{Piece, Span, sew},
     tol,
@@ -33,20 +33,11 @@ fn unsupported<T>(why: &str) -> Result<T> {
 ///   wall is a flat rectangle.
 ///
 /// A face with a seam or a pole is refused: its sewn slab would be bounded by a wall of no width.
-/// So is a face of revolution whose turned curve leaves every plane through the axis
-/// ([`in_meridian_plane`]), and a slab whose pieces do not sew into a valid solid.
+/// So is a slab whose pieces do not sew into a valid solid.
 pub(super) fn sewn_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Result<Brep> {
     let face = sheet.face(f);
     let surface = &face.surface;
     let natural = if face.reversed { -d } else { d };
-    if let Surface::Revolution(r) = surface
-        && !in_meridian_plane(r)
-    {
-        return unsupported(
-            "the slab of a face of revolution whose turned curve leaves every plane through its \
-             axis",
-        );
-    }
     let moved = offset_fitted(surface, natural, face_box(sheet, f))?;
     let mut uses: HashMap<EdgeId, usize> = HashMap::new();
     for &lp in &face.loops {
@@ -117,50 +108,6 @@ pub(super) fn sewn_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Resul
         )),
         e => e,
     })
-}
-
-/// Whether the curve `r` turns lies in one plane through its axis, decided on the points that
-/// span it: a line's two, a conic's centre and axes, a spline's control points (it lies in their
-/// hull). [`offset_fitted`] moves such a curve along its normal in that plane, which is the
-/// surface's normal there; a curve off every such plane, as the skew line turned to a
-/// hyperboloid, has a normal out of its own plane, and its offset is not built that way.
-fn in_meridian_plane(r: &Revolution) -> bool {
-    let Some(axis) = r.axis.unit() else {
-        return false;
-    };
-    let points: Vec<Point3> = match &r.curve {
-        Curve::Line(l) => vec![l.origin, l.origin + l.dir],
-        Curve::Circle(c) => vec![
-            c.frame.origin,
-            c.frame.origin + c.frame.x,
-            c.frame.origin + c.frame.y,
-        ],
-        Curve::Ellipse(e) => vec![
-            e.frame.origin,
-            e.frame.origin + e.frame.x,
-            e.frame.origin + e.frame.y,
-        ],
-        Curve::BSpline(b) => b.control_points().to_vec(),
-        Curve::Nurbs(n) => n.control_points().to_vec(),
-        Curve::Intersection(_) => return false,
-    };
-    let radial = |p: Point3| {
-        let q = p - r.origin;
-        q - axis * q.dot(axis)
-    };
-    let Some(far) = points
-        .iter()
-        .map(|&p| radial(p))
-        .max_by(|a, b| a.norm().total_cmp(&b.norm()))
-    else {
-        return false;
-    };
-    let Some(across) = axis.cross(far).unit() else {
-        return false;
-    };
-    points
-        .iter()
-        .all(|&p| radial(p).dot(across).abs() <= tol::LINEAR)
 }
 
 /// Edge `curve` of coedge `c` over `range` moved `d` along its face's outward normal at each of

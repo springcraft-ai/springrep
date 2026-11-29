@@ -979,3 +979,58 @@ fn a_move_no_edge_closes_on_is_bracketed() {
     assert_eq!(stops, 0);
     assert_same(&fast, &general(|| offset_faces(&ring, &by)).unwrap());
 }
+
+#[test]
+fn a_hyperboloid_turned_from_a_skew_line_is_offset_along_its_own_normal() {
+    // x² + y² − z² = 1, turned from the line through (1, 0, 0) along (0, 1, 1): its normal at
+    // (x, y, z) is along (x, y, −z), out of the plane through the axis and the line's point, so the
+    // line moved along its own normal in that plane is not the offset. The offset is fitted as a
+    // bicubic and checked against p + d·n off the fit's nodes.
+    let curve = crate::geom::BSpline::new(
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![Vec3::new(1.0, -3.0, -3.0), Vec3::new(1.0, 3.0, 3.0)],
+    )
+    .unwrap();
+    let r = Revolution {
+        curve: Curve::BSpline(curve),
+        origin: Vec3::ZERO,
+        axis: Vec3::Z,
+    };
+    assert!(!in_meridian_plane(&r));
+    let s = Surface::Revolution(Box::new(r.clone()));
+    let d = 0.25;
+    let (u, v) = ((0.2, 2.0), (0.4, 0.75));
+    let off = offset_fitted(&s, d, (u, v)).unwrap();
+    assert!(matches!(off, Surface::Nurbs(_)));
+    let (mut worst, mut meridian_worst) = (0.0f64, 0.0f64);
+    for i in 0..=37 {
+        for j in 0..=37 {
+            let (a, b) = (
+                u.0 + (u.1 - u.0) * (i as f64 + 0.3) / 38.0,
+                v.0 + (v.1 - v.0) * (j as f64 + 0.7) / 38.0,
+            );
+            let p = s.eval(a, b);
+            // The closed form: the gradient of x² + y² − z², turned to the surface's side.
+            let g = Vec3::new(p.x, p.y, -p.z).unit().unwrap();
+            let n = s.normal(a, b);
+            assert!(n.cross(g).norm() <= 1e-12, "{n:?} against {g:?}");
+            let exact = p + g * (d * g.dot(n).signum());
+            worst = worst.max(off.eval(a, b).dist(exact));
+        }
+    }
+    assert!(worst <= OFFSET_FIT, "{worst:e}");
+    // The meridian moved in the plane through the axis and its middle, the route taken for a
+    // curve in such a plane, misses the offset by far more than the tolerance.
+    let mid = r.curve.eval(0.5 * (v.0 + v.1));
+    let across = Vec3::Z.cross(Vec3::new(mid.x, mid.y, 0.0)).unit().unwrap();
+    for j in 0..=8 {
+        let b = v.0 + (v.1 - v.0) * j as f64 / 8.0;
+        let (q, dq) = r.curve.d1(b);
+        let m = dq.cross(across).unit().unwrap();
+        let m = if m.dot(s.normal(0.0, b)) < 0.0 { -m } else { m };
+        meridian_worst =
+            meridian_worst.max((q + m * d).dist(s.eval(0.0, b) + s.normal(0.0, b) * d));
+    }
+    assert!(meridian_worst > 100.0 * tol::LINEAR, "{meridian_worst:e}");
+}

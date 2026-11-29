@@ -1424,11 +1424,13 @@ and the union removes them, and each piece keeps its face's names.
 
 A surface with no exact offset of its own kind gets a certified one: a spline within a tenth of the
 linear tolerance of the true offset `p + d·n` at the middle of every span, refined until it is or
-refused. An extrusion's offset is the extrusion of its curve's offset and a revolution's the
+refused. An extrusion's offset is the extrusion of its curve's offset and a revolution's, where
+its turned curve lies in one plane through the axis (decided on the curve's control points), the
 revolution of its meridian's, so only that curve is fitted: a C¹ cubic through the true offset and
 its derivative at nodes that include the curve's own knots (where the offset's curvature jumps, so a
 C² interpolant would converge only as h²), with a double knot at each node. Any other surface
-(ruled, a spline) is fitted as a bicubic through a grid over the face's parameter box. The box is
+(ruled, a spline, a revolution of a curve off every plane through its axis, as a hyperboloid turned
+from a skew line, whose normal leaves the plane its curve would be moved in) is fitted as a bicubic through a grid over the face's parameter box. The box is
 read from the face's pcurves, poles among them, so a face that wraps a whole period (a spline ball,
 closed on its seam) spans that period, where projecting its edges' points reads only a sliver round
 the seam; along a period it does not wrap the box may run past the period's ends. The surface's
