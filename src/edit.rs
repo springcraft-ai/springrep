@@ -250,6 +250,11 @@ fn hollowed(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
 /// or a cone's apex is convex), the union of `s` with a slab for each face, a tube about each
 /// convex edge and a ball about each corner; an error where a piece of that is not built.
 ///
+/// Grown, the result's faces are named whichever way it is built: each face of `s` moved out
+/// keeps its names, the round about the `i`th of `s`'s convex edges (in [`convex_edges`]' order)
+/// is `<feature>.round_<i>`, and the ball's patch at a corner or a cone's convex apex is
+/// `<feature>.corner`.
+///
 /// A negative `distance` shrinks `s`: the points of `s` at least `-distance` from its outside,
 /// each face moved in and each concave edge rounded, or where a face beside a concave edge closes
 /// on the way, `s` less a slab for each face, a tube about each concave edge and a ball about each
@@ -296,10 +301,10 @@ fn grown(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
     let mut parts = vec![s.clone()];
     parts.extend(near::slabs(s, s.face_ids(), distance, feature)?);
     for &e in &edges {
-        parts.push(near::tube(s, e, distance, feature)?);
+        parts.push(round_tube(s, &edges, e, distance, feature)?);
     }
     for v in near::corners(s, &edges, |f| convex_apex(s, f)) {
-        parts.push(near::ball(s.vertex(v).point, distance, feature)?);
+        parts.push(corner_ball(s.vertex(v).point, distance, feature)?);
     }
     let refs: Vec<&Brep> = parts.iter().collect();
     boolean::union_all(&refs)
@@ -307,6 +312,21 @@ fn grown(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
 
 /// [`offset`] by moving the faces and rounding the convex edges.
 fn moved_and_rounded(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
+    moved_and_rounded_by(s, distance, feature, round_spine)
+}
+
+/// What finds the edge of the solid a blend round rolls along, where the move did not keep the
+/// topology: [`round_spine`], or in a test, one that finds none.
+type SpineFinder = fn(&Brep, &[EdgeId], &Brep, FaceId, f64) -> Option<usize>;
+
+/// [`moved_and_rounded`], each round's edge found by `spine` where the move did not keep the
+/// topology; an error where it finds none, which leaves the offset to [`grown`].
+fn moved_and_rounded_by(
+    s: &Brep,
+    distance: f64,
+    feature: &str,
+    spine: SpineFinder,
+) -> Result<Brep> {
     let apex = s
         .coedge_ids()
         .any(|c| s.edge(s.coedge(c).edge).curve.is_none() && convex_apex(s, s.coedge_face(c)));
@@ -316,7 +336,7 @@ fn moved_and_rounded(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
         ));
     }
     let by: HashMap<FaceId, f64> = s.face_ids().map(|f| (f, distance)).collect();
-    let (moved, closed, kept) = tweak::offset_faces_traced(s, &by)?;
+    let (moved, closed, same_topology) = tweak::offset_faces_traced(s, &by)?;
     // A hole's rim is rounded by the dimple below; any other convex edge beside a face that
     // closed would leave its round missing.
     let closed: Vec<FaceId> = closed
@@ -336,7 +356,7 @@ fn moved_and_rounded(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
     // fillet takes exactly where it is told the edge. Where the move kept the solid's topology, a
     // moved edge is its edge before the move, one for one; a line's and a circle's rounds are
     // swept in closed form already.
-    let spines: Vec<blend::Spine> = if kept {
+    let spines: Vec<blend::Spine> = if same_topology {
         convex
             .iter()
             .filter_map(|&e| {
@@ -359,7 +379,17 @@ fn moved_and_rounded(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
     let mut out = if edges.is_empty() {
         moved
     } else {
-        blend::fillet_edges_mitred_about(&moved, &edges, distance, &spines, feature)?
+        // The blend names its faces under a feature of its own, renamed below after the convex
+        // edges of `s`, so a face of `s` that already carries `<feature>.round_<i>` keeps it.
+        let rounded = blend::fillet_edges_mitred_about(&moved, &edges, distance, &spines, BLEND)?;
+        let index = |g: FaceId, j: usize| -> Option<usize> {
+            // A move that kept the topology keeps every edge's id.
+            if same_topology && let Some(i) = convex.iter().position(|&e| e == edges[j]) {
+                return Some(i);
+            }
+            spine(s, &convex, &rounded, g, distance)
+        };
+        renamed(&rounded, feature, index)?
     };
     let walls: Vec<FaceId> = s
         .face_ids()
@@ -396,7 +426,7 @@ fn moved_and_rounded(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
                     // A round's arc, not a whole hole's rim: the faces beside the round, moved
                     // until they meet square where it closed, leave out points near the arc and
                     // over the part of the face beside it that the round bounded.
-                    kept.push(near::tube(s, e, distance, feature)?);
+                    kept.push(round_tube(s, &convex, e, distance, feature)?);
                     if !beside.contains(&g) {
                         beside.push(g);
                     }
@@ -404,6 +434,7 @@ fn moved_and_rounded(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
                 }
                 let (_, up) = plane_of(s, g)?;
                 let hollow = dimple(rim.frame.origin, up, radius, distance, feature)?;
+                let hollow = rim_named(hollow, &convex, e, feature);
                 let hollow = not_near_others(s, hollow, &[g], &walls, &convex, distance, feature)?;
                 if hollow.face_count() > 0 {
                     out = boolean::difference(&out, &hollow)?;
@@ -473,7 +504,7 @@ fn not_near_others(
             a.max.z.min(b.max.z),
         );
         if !on_wall(e) && overlap(&grown(both), &reach) {
-            near.push(near::tube(s, e, distance, feature)?);
+            near.push(round_tube(s, convex, e, distance, feature)?);
         }
     }
     for v in near::corners(s, convex, |f| convex_apex(s, f)) {
@@ -481,7 +512,7 @@ fn not_near_others(
         let mut at = Aabb::EMPTY;
         at.add(p);
         if overlap(&grown(at), &reach) {
-            near.push(near::ball(p, distance, feature)?);
+            near.push(corner_ball(p, distance, feature)?);
         }
     }
     for piece in &near {
@@ -504,6 +535,109 @@ fn overlap(a: &Aabb, b: &Aabb) -> bool {
         && b.min.y <= a.max.y + t
         && a.min.z <= b.max.z + t
         && b.min.z <= a.max.z + t
+}
+
+/// The tube about convex edge `e` of `s`, every face of it named as the round about that edge:
+/// `<feature>.round_<i>` for the `i`th edge of `convex`, the convex edges of `s`.
+fn round_tube(s: &Brep, convex: &[EdgeId], e: EdgeId, d: f64, feature: &str) -> Result<Brep> {
+    let tube = near::tube(s, e, d, feature)?;
+    Ok(match convex.iter().position(|&c| c == e) {
+        Some(i) => all_named(tube, FaceName::new(feature, format!("round_{i}"))),
+        None => tube,
+    })
+}
+
+/// The ball about `p`, its face named as a corner's patch: `<feature>.corner`.
+fn corner_ball(p: Point3, d: f64, feature: &str) -> Result<Brep> {
+    Ok(all_named(
+        near::ball(p, d, feature)?,
+        FaceName::new(feature, "corner"),
+    ))
+}
+
+/// `b` with every face named `name` alone.
+fn all_named(mut b: Brep, name: FaceName) -> Brep {
+    for g in b.face_ids().collect::<Vec<_>>() {
+        b.set_face_names(g, [name.clone()].into());
+    }
+    b
+}
+
+/// A dimple about the rim `e` of a hole, its ring, the round about the rim, named as that round
+/// is: `<feature>.round_<i>` for the `i`th edge of `convex`.
+fn rim_named(mut hollow: Brep, convex: &[EdgeId], e: EdgeId, feature: &str) -> Brep {
+    if let Some(i) = convex.iter().position(|&c| c == e) {
+        let round = FaceName::new(feature, format!("round_{i}"));
+        for t in hollow.face_ids().collect::<Vec<_>>() {
+            if hollow.face(t).names.iter().any(|n| n.face == "ring") {
+                hollow.set_face_names(t, [round.clone()].into());
+            }
+        }
+    }
+    hollow
+}
+
+/// The feature the blend of an offset names its faces under before they are renamed after the
+/// offset's own: no design's feature.
+const BLEND: &str = "\u{1}offset";
+
+/// `b` with each face the blend named under [`BLEND`] named under `feature` instead: the round
+/// `round_<j>` about the blend's `j`th edge as `round_<i>`, `i` what `index` gives for the face and
+/// `j`, and the corners as they are. An error where `index` gives nothing.
+fn renamed(
+    b: &Brep,
+    feature: &str,
+    index: impl Fn(FaceId, usize) -> Option<usize>,
+) -> Result<Brep> {
+    let mut out = b.clone();
+    for g in b.face_ids() {
+        let mut names = std::collections::BTreeSet::new();
+        for n in &b.face(g).names {
+            if n.feature != BLEND {
+                names.insert(n.clone());
+                continue;
+            }
+            let face = match n.face.strip_prefix("round_").and_then(|j| j.parse().ok()) {
+                Some(j) => {
+                    let i = index(g, j).ok_or_else(|| {
+                        Error::Unsupported("a round whose edge of the solid is not found".into())
+                    })?;
+                    format!("round_{i}")
+                }
+                None => n.face.clone(),
+            };
+            names.insert(FaceName::new(feature, face));
+        }
+        out.set_face_names(g, names);
+    }
+    Ok(out)
+}
+
+/// The position in `convex` (edges of `s`) of the edge round face `g` of `b` rolls along at
+/// distance `d`: the one edge a point inside the face lies `d` from, every other edge farther.
+fn round_spine(s: &Brep, convex: &[EdgeId], b: &Brep, g: FaceId, d: f64) -> Option<usize> {
+    let uv = boolean::face_domain(b, g).interior_point()?;
+    let p = b.face(g).surface.eval(uv.x, uv.y);
+    let mut far: Vec<(f64, usize)> = convex
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &e)| {
+            let edge = s.edge(e);
+            let c = edge.curve.as_ref()?;
+            let q = c.eval(c.project(p, edge.range.0, edge.range.1));
+            Some((q.dist(p), i))
+        })
+        .collect();
+    far.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let slack = 1e-6 * d.max(1.0);
+    match far[..] {
+        [(near, i), ..]
+            if (near - d).abs() <= slack && far.get(1).is_none_or(|n| n.0 > near + slack) =>
+        {
+            Some(i)
+        }
+        _ => None,
+    }
 }
 
 /// The radius of face `f` where it is a hole's cylindrical wall that an offset by `distance`

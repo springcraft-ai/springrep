@@ -10,8 +10,8 @@
 //! an arc about each point where a segment leaves the axis at an angle, as a cone's apex does; the
 //! boundary of a convex set's parallel body (Schneider, *Convex Bodies: The Brunn–Minkowski
 //! Theory*, 2nd ed., 2014, §4.2). Turned, they are the faces the general offset makes: each face
-//! moved out, a torus about each convex edge and a sphere about a convex apex, each carrying the
-//! names that one gives it.
+//! moved out, a torus about each convex edge and a sphere about a convex apex, named as every
+//! grown solid is (see [`super::offset`]).
 //!
 //! A whole torus whose tube grows past its axis is the spindle torus about the same centre circle.
 
@@ -334,10 +334,9 @@ fn meridian(s: &Brep, ax: &Axis) -> Result<Vec<(FaceId, Piece, End, End)>> {
 
 /// `s` grown by `d > 0` where it is a convex solid of revolution whose meridian runs from the axis
 /// back to it through bands and caps of planes, cylinders, cones, spheres and tori, as the general
-/// offset builds it: each face moved out keeps its names, and the round about each convex edge and
-/// a convex apex is named as that one names it, `<feature>.round_<i>` for the `i`th convex edge,
-/// or `<feature>.round` for every one where an apex is convex. An error where `s` is not such a
-/// solid or the revolve fails.
+/// offset names it: each face moved out keeps its names, the round about the `i`th convex edge of
+/// `s` is `<feature>.round_<i>` and the ball's cap about a convex apex `<feature>.corner`. An error
+/// where `s` is not such a solid or the revolve fails.
 pub(super) fn grown_turned(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
     if s.solid_ids().count() != 1 || s.shell_ids().count() != 1 || s.has_tolerances() {
         return unsupported("not one solid of one shell held to the tolerance");
@@ -354,7 +353,6 @@ pub(super) fn grown_turned(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
     // The normal turns counter-clockwise along the meridian, from below the axis's square to
     // above it: the meridian and its mirror bound a convex region.
     let mut segments: Vec<(Segment, Role)> = Vec::new();
-    let mut apex = false;
     let (first_normal, _) = chain[0].1.normal_angles();
     let mut normal = first_normal;
     if normal < -FRAC_PI_2 - tol::ANGULAR {
@@ -365,7 +363,6 @@ pub(super) fn grown_turned(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
         End::Ring(_) => unreachable!("the meridian starts on the axis"),
     };
     if (normal + FRAC_PI_2) * d > 0.1 * tol::LINEAR {
-        apex = true;
         segments.push((
             Segment::Arc {
                 center: start,
@@ -405,7 +402,6 @@ pub(super) fn grown_turned(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
                 return unsupported("the meridian meets the axis outward of square");
             }
             if (FRAC_PI_2 - normal) * d > 0.1 * tol::LINEAR {
-                apex = true;
                 segments.push((
                     Segment::Arc {
                         center: end,
@@ -428,15 +424,13 @@ pub(super) fn grown_turned(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
     if normal - first_normal > PI + tol::ANGULAR {
         return unsupported("the meridian turns more than a half turn");
     }
-    // A convex apex sends the general offset to the union of the pieces near each face, edge and
-    // corner, whose tubes and balls are all `<feature>.round`.
     let wanted: Vec<Vec<FaceName>> = segments
         .iter()
         .map(|(_, role)| match *role {
             Role::Face(f) => s.face(f).names.iter().cloned().collect(),
-            Role::Edge(_) | Role::Apex if apex => vec![FaceName::new(feature, "round")],
             Role::Edge(i) => vec![FaceName::new(feature, format!("round_{i}"))],
-            Role::Apex | Role::Axis => Vec::new(),
+            Role::Apex => vec![FaceName::new(feature, "corner")],
+            Role::Axis => Vec::new(),
         })
         .collect();
     let profile = Profile {
@@ -501,40 +495,12 @@ pub(super) fn grown_torus(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
-    use crate::{check, math::Transform, measure};
+    use crate::math::Transform;
 
-    /// Each face's names with its surface's kind, counted.
-    fn faces(b: &Brep) -> BTreeMap<(String, Vec<String>), usize> {
-        let mut out = BTreeMap::new();
-        for f in b.face_ids() {
-            let face = b.face(f);
-            let names = face.names.iter().map(|n| n.to_string()).collect();
-            *out.entry((face.surface.kind().to_string(), names))
-                .or_insert(0) += 1;
-        }
-        out
-    }
-
-    /// What the general offset makes of `s` grown by `d`.
-    fn general(s: &Brep, d: f64) -> Brep {
-        super::super::moved_and_rounded(s, d, "o")
-            .or_else(|_| super::super::grown(s, d, "o"))
-            .unwrap()
-    }
-
-    /// The closed form agrees with the general offset: the same faces, named alike, and the same
-    /// volume and area.
+    /// The closed form agrees with every general way of growing `s`.
     fn same_as_general(fast: &Brep, s: &Brep, d: f64) {
-        assert!(check::check(fast).is_empty(), "{:?}", check::check(fast));
-        let general = general(s, d);
-        assert_eq!(faces(fast), faces(&general));
-        let (vf, vg) = (measure::volume(fast), measure::volume(&general));
-        assert!((vf - vg).abs() <= 1e-8 * vg, "{vf} against {vg}");
-        let (af, ag) = (measure::area(fast), measure::area(&general));
-        assert!((af - ag).abs() <= 1e-8 * ag, "{af} against {ag}");
+        crate::edit::offset_convex::tests::assert_routes_agree(fast, s, d);
     }
 
     fn turned(s: &Brep, d: f64) {

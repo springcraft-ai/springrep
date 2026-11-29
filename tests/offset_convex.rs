@@ -284,9 +284,10 @@ fn a_cone_grows_round_its_apex_by_steiner_s_polynomial() {
         measure::area(&out),
         s + 2.0 * m * d + 4.0 * PI * d * d,
     );
-    // The rim's tube and the apex's ball, as the union of the pieces near each names them.
+    // The round about the rim, the cone's one convex edge, and the ball's cap about the apex.
     let got = names(&out);
-    assert_eq!(got.get("o.round"), Some(&2));
+    assert_eq!(got.get("o.round_0"), Some(&1));
+    assert_eq!(got.get("o.corner"), Some(&1));
     assert_eq!(
         (got.get("c.bottom"), got.get("c.side")),
         (Some(&1), Some(&1))

@@ -5,11 +5,7 @@
 //! polyhedron its boundary is made of three kinds of piece: each face moved out by `d` along its
 //! normal, a strip of the cylinder of radius `d` about each edge between the two moved faces, and
 //! a patch of the sphere of radius `d` about each vertex between its edges' cylinders. These are
-//! the faces the general offset makes by moving the faces and rounding the convex edges, so each
-//! carries the names that one gives it.
-//!
-//! Shrinking a convex polyhedron moves each face in and leaves its edges sharp: the result is the
-//! intersection of the faces' half-spaces moved in, with the topology kept while no edge closes.
+//! the faces the general offset makes, named as every grown solid is.
 
 use std::collections::HashMap;
 
@@ -28,22 +24,22 @@ fn unsupported<T>(why: &str) -> Result<T> {
 }
 
 /// A convex polyhedron read from a solid: every face a plane with one loop, every edge a line
-/// between two faces, and three faces at every vertex.
+/// between two faces, and three faces or more at every vertex.
 struct Polytope {
     /// Each face's outward unit normal and its plane's offset `n · p`.
     normal: HashMap<FaceId, (Vec3, f64)>,
     /// Each edge's two coedges' faces: the face whose loop runs it from its start to its end, and
     /// the other.
     sides: HashMap<EdgeId, (FaceId, FaceId)>,
-    /// Each vertex's three faces.
+    /// Each vertex's faces.
     corner: HashMap<VertexId, Vec<FaceId>>,
     /// The edges, in the order the general offset numbers its rounds.
     edges: Vec<EdgeId>,
 }
 
 /// The polyhedron `s` is, where it is a convex one this module builds: one solid of one shell,
-/// planar faces each bounded by one loop of lines, three faces at each vertex, every edge convex
-/// and every vertex on the inner side of every face's plane.
+/// planar faces each bounded by one loop of lines, every edge convex and every vertex on the inner
+/// side of every face's plane.
 fn polytope(s: &Brep) -> Result<Polytope> {
     if s.solid_ids().count() != 1 || s.shell_ids().count() != 1 || s.has_tolerances() {
         return unsupported("not one solid of one shell held to the tolerance");
@@ -88,8 +84,8 @@ fn polytope(s: &Brep) -> Result<Polytope> {
     if sides.len() != s.edge_ids().count() || corner.len() != s.vertex_ids().count() {
         return unsupported("an edge or vertex outside the faces' loops");
     }
-    if corner.values().any(|fs| fs.len() != 3) {
-        return unsupported("a vertex where other than three faces meet");
+    if corner.values().any(|fs| fs.len() < 3) {
+        return unsupported("a vertex where fewer than three faces meet");
     }
     // Every vertex on the inner side of every face's plane: the solid is the intersection of its
     // faces' half-spaces, so convex.
@@ -109,50 +105,6 @@ fn polytope(s: &Brep) -> Result<Polytope> {
         sides,
         corner,
         edges,
-    })
-}
-
-/// The point on the planes of faces `fs` moved out by `d`.
-fn meeting(p: &Polytope, fs: &[FaceId], d: f64) -> Option<Point3> {
-    let rows: Vec<(Vec3, f64)> = fs
-        .iter()
-        .map(|f| {
-            let (n, h) = p.normal[f];
-            (n, h + d)
-        })
-        .collect();
-    let [(a, ha), (b, hb), (c, hc)] = rows[..] else {
-        return None;
-    };
-    // Cramer's rule: x = (ha (b × c) + hb (c × a) + hc (a × b)) / (a · (b × c)).
-    let det = a.dot(b.cross(c));
-    if det.abs() <= 1e-9 {
-        return None;
-    }
-    Some((b.cross(c) * ha + c.cross(a) * hb + a.cross(b) * hc) * (1.0 / det))
-}
-
-/// Whether moving every face of `p` out by `d` moves each vertex, to where its three moved planes
-/// meet, away from the far end of every edge at it, so that each edge grows at both ends. A vertex
-/// moves along a straight line as the faces move, so then no edge or face closes on the way and
-/// the moved faces keep the topology. It is also what rounding the moved edges needs at each
-/// corner: the ball there, about the vertex where it was, stands back from the moved vertex along
-/// every edge, and each round stops short of the corner by that much.
-fn edges_grow(s: &Brep, p: &Polytope, d: f64) -> bool {
-    let mut moved = HashMap::new();
-    for (&v, fs) in &p.corner {
-        let Some(x) = meeting(p, fs, d) else {
-            return false;
-        };
-        moved.insert(v, x);
-    }
-    p.sides.keys().all(|&e| {
-        let edge = s.edge(e);
-        let (a, b) = (s.vertex(edge.start).point, s.vertex(edge.end).point);
-        let along = (b - a) * (1.0 / a.dist(b));
-        let back_a = (a - moved[&edge.start]).dot(along);
-        let back_b = (moved[&edge.end] - b).dot(along);
-        back_a > 10.0 * tol::LINEAR && back_b > 10.0 * tol::LINEAR
     })
 }
 
@@ -208,15 +160,13 @@ fn on_plane(frame: &Frame, origin: Point3, dir: Vec3) -> PCurve {
     )
 }
 
-/// `s` grown by `d > 0` where it is a convex polyhedron whose edges all grow at both ends as its
-/// faces move out by `d` ([`edges_grow`]), as the general offset builds it: each face moved out keeps its names, the cylinder
-/// about the `i`th convex edge is `<feature>.round_<i>` and the sphere about each vertex
-/// `<feature>.corner`. An error where `s` is not such a polyhedron or the result fails the checker.
+/// `s` grown by `d > 0` where it is a convex polyhedron, named as every grown solid is (see
+/// [`super::offset`]): each face moved out keeps its names, the cylinder about the `i`th convex
+/// edge is `<feature>.round_<i>` and the sphere about each vertex `<feature>.corner`. A convex
+/// body's sum with a ball has these faces whatever `d`, even where moving the faces out would
+/// close an edge between them. An error where `s` is not such a polyhedron or the result fails the checker.
 pub(super) fn grown_polytope(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
     let p = polytope(s)?;
-    if !edges_grow(s, &p, d) {
-        return unsupported("an edge of the moved faces does not grow at both ends");
-    }
     let mut out = Brep::new();
     // The corner of each moved face at each of its vertices.
     let mut at: HashMap<(VertexId, FaceId), (VertexId, Point3)> = HashMap::new();
@@ -389,7 +339,7 @@ pub(super) fn grown_polytope(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
@@ -414,12 +364,28 @@ mod tests {
     /// faces, named alike, and the same volume and area.
     fn same_as_general(s: &Brep, d: f64) {
         let fast = grown_polytope(s, d, "o").unwrap();
-        let general = super::super::moved_and_rounded(s, d, "o").unwrap();
-        assert_eq!(faces(&fast), faces(&general));
-        let (vf, vg) = (measure::volume(&fast), measure::volume(&general));
-        assert!((vf - vg).abs() <= 1e-9 * vg, "{vf} against {vg}");
-        let (af, ag) = (measure::area(&fast), measure::area(&general));
-        assert!((af - ag).abs() <= 1e-9 * ag, "{af} against {ag}");
+        assert_routes_agree(&fast, s, d);
+    }
+
+    /// `fast`, `s` grown by `d`, agrees with every general way of growing `s` that succeeds, and
+    /// at least one does: the same faces of the same kinds, named alike, and the same volume and
+    /// area. Every way builds the same exact surfaces and measures them by their own integrals,
+    /// which agree to rounding, some 1e-13 relative; 1e-9 leaves room for the traced curves'
+    /// pcurves.
+    pub(in crate::edit) fn assert_routes_agree(fast: &Brep, s: &Brep, d: f64) {
+        assert!(check::check(fast).is_empty(), "{:?}", check::check(fast));
+        let routes = [
+            super::super::moved_and_rounded(s, d, "o"),
+            super::super::grown(s, d, "o"),
+        ];
+        assert!(routes.iter().any(|r| r.is_ok()), "{routes:?}");
+        for general in routes.iter().flatten() {
+            assert_eq!(faces(fast), faces(general));
+            let (vf, vg) = (measure::volume(fast), measure::volume(general));
+            assert!((vf - vg).abs() <= 1e-9 * vg, "{vf} against {vg}");
+            let (af, ag) = (measure::area(fast), measure::area(general));
+            assert!((af - ag).abs() <= 1e-9 * ag, "{af} against {ag}");
+        }
     }
 
     fn prism() -> Brep {
@@ -481,7 +447,9 @@ mod tests {
                     .unwrap();
             p = intersection(&p, &half).unwrap();
         }
-        assert!(grown_polytope(&p, 0.5, "o").is_err());
+        // Four faces at the apex: the sum with a ball has a four-sided patch there.
+        let out = grown_polytope(&p, 0.5, "o").unwrap();
+        assert_routes_agree(&out, &p, 0.5);
     }
 
     /// A hip roof on the `len × 2` rectangle about the origin, its long sides rising at `long` and
@@ -512,15 +480,278 @@ mod tests {
     }
 
     #[test]
-    fn a_polyhedron_whose_moved_faces_shorten_an_edge_is_left_to_the_general_offset() {
+    fn a_polyhedron_whose_moved_faces_shorten_an_edge_grows_alike_every_way() {
         use std::f64::consts::PI;
         // Ends steeper than the sides: the ridge grows, and the offset is the closed form's.
         same_as_general(&hip_roof(4.0, PI / 6.0, PI / 3.0), 0.4);
         // Ends shallower than the sides: moving the faces out shortens the ridge, 2 long, by about
-        // 2.9 per unit, and the round at its ends cannot stand back from the corner.
+        // 2.9 per unit and closes it at about 0.68, and the blend's round at its ends cannot stand
+        // back from the corner; the sum with a ball keeps every face all the same.
         let roof = hip_roof(8.0, PI / 3.0, PI / 6.0);
         for d in [0.1, 0.5, 1.0] {
-            assert!(grown_polytope(&roof, d, "o").is_err());
+            let out = grown_polytope(&roof, d, "o").unwrap();
+            assert_routes_agree(&out, &roof, d);
+            let got = out.name_counts();
+            for i in 0..9 {
+                assert!(got.contains_key(&format!("o.round_{i}")), "{got:?}");
+            }
+            assert!(!got.contains_key("o.round_9") && got.contains_key("o.corner"));
+        }
+    }
+
+    /// Every general way of growing `s` by `d` that succeeds names its faces alike and agrees in
+    /// volume and area, and at least one does. Returns what they made.
+    fn general_routes_agree(s: &Brep, d: f64) -> Vec<Brep> {
+        let routes: Vec<Brep> = [
+            super::super::moved_and_rounded(s, d, "o"),
+            super::super::grown(s, d, "o"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        assert!(!routes.is_empty());
+        for pair in routes.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            assert_eq!(
+                a.name_counts().keys().collect::<Vec<_>>(),
+                b.name_counts().keys().collect::<Vec<_>>()
+            );
+            let (va, vb) = (measure::volume(a), measure::volume(b));
+            assert!((va - vb).abs() <= 1e-9 * vb, "{va} against {vb}");
+            let (aa, ab) = (measure::area(a), measure::area(b));
+            assert!((aa - ab).abs() <= 1e-9 * ab, "{aa} against {ab}");
+        }
+        routes
+    }
+
+    /// `s` grown by `d` names each face the offset adds by the convex edge of `s` it rounds, or as
+    /// a corner, and the general ways agree.
+    fn named_by_edges(s: &Brep, d: f64) {
+        general_routes_agree(s, d);
+        let convex = convex_edges(s).unwrap();
+        let out = super::super::offset(s, d, "o").unwrap();
+        for name in out.name_counts().keys() {
+            let Some(face) = name.strip_prefix("o.") else {
+                assert!(!name.starts_with('\u{1}'), "{name}");
+                continue;
+            };
+            let edge = face
+                .strip_prefix("round_")
+                .and_then(|i| i.parse::<usize>().ok());
+            assert!(
+                face == "corner" || edge.is_some_and(|i| i < convex.len()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn rounds_closed_past_and_floored_dimples_are_named_by_the_solid_s_edges() {
+        use crate::{
+            blend::fillet,
+            boolean::{difference, union},
+            profile::NamedSegment,
+        };
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let at = |x: f64, y: f64, z: f64| Frame::WORLD.translated(Vec3::new(x, y, z));
+        let block = |o: Frame, size: Vec3, name: &str| primitive::block(&o, size, name).unwrap();
+        let cylinder =
+            |o: Frame, r: f64, h: f64, name: &str| primitive::cylinder(&o, r, h, name).unwrap();
+        // A blind bore and a shallow recess, closed past their radius.
+        let b = block(at(-10.0, -10.0, 0.0), Vec3::new(20.0, 20.0, 10.0), "block");
+        let bored = difference(&b, &cylinder(at(0.0, 0.0, 2.0), 3.0, 9.0, "bore")).unwrap();
+        named_by_edges(&bored, 4.0);
+        let plate = block(at(-10.0, -10.0, 0.0), Vec3::new(20.0, 20.0, 4.0), "plate");
+        let recessed =
+            difference(&plate, &cylinder(at(0.0, 0.0, 3.0), 3.0, 2.0, "recess")).unwrap();
+        named_by_edges(&recessed, 4.0);
+        // A rounded inside corner closed past its radius, its arc's tube added.
+        let outline = [
+            (0., 0.),
+            (20., 0.),
+            (20., 5.),
+            (5., 5.),
+            (5., 15.),
+            (0., 15.),
+        ]
+        .map(|(x, y)| Vec2::new(x, y));
+        let section =
+            Profile::polygon(&outline, &["front", "end", "ledge", "riser", "top", "back"]);
+        let l = extrude(&section, &Frame::WORLD, 8.0, "plate").unwrap();
+        let rounded = fillet(&l, &[("plate.ledge", "plate.riser")], 4.0, "round").unwrap();
+        named_by_edges(&rounded, 5.0);
+        // A pocket with rounded corners, closed past them.
+        let p = Vec2::new;
+        let pocket = Profile::outline(vec![
+            NamedSegment::line(p(-8.0, -7.0), p(8.0, -7.0), "wall"),
+            NamedSegment::arc(p(8.0, -5.0), 2.0, -FRAC_PI_2, FRAC_PI_2, "corner"),
+            NamedSegment::line(p(10.0, -5.0), p(10.0, 5.0), "wall"),
+            NamedSegment::arc(p(8.0, 5.0), 2.0, 0.0, FRAC_PI_2, "corner"),
+            NamedSegment::line(p(8.0, 7.0), p(-8.0, 7.0), "wall"),
+            NamedSegment::arc(p(-8.0, 5.0), 2.0, FRAC_PI_2, FRAC_PI_2, "corner"),
+            NamedSegment::line(p(-10.0, 5.0), p(-10.0, -5.0), "wall"),
+            NamedSegment::arc(p(-8.0, -5.0), 2.0, PI, FRAC_PI_2, "corner"),
+        ]);
+        let body = block(at(-20.0, -15.0, 0.0), Vec3::new(40.0, 30.0, 10.0), "block");
+        let cutter = extrude(&pocket, &at(0.0, 0.0, 4.0), 7.0, "pocket").unwrap();
+        named_by_edges(&difference(&body, &cutter).unwrap(), 3.0);
+        // A hole whose dimple stops at a boss's edge beside it.
+        let plate = block(at(-10.0, -10.0, 0.0), Vec3::new(20.0, 20.0, 4.0), "plate");
+        let boss = block(at(3.5, -2.0, 4.0), Vec3::new(2.5, 4.0, 6.0), "boss");
+        let hole = cylinder(at(0.0, 0.0, -1.0), 3.0, 6.0, "hole");
+        let part = difference(&union(&plate, &boss).unwrap(), &hole).unwrap();
+        named_by_edges(&part, 4.0);
+    }
+
+    #[test]
+    fn an_elliptic_cylinder_s_pipe_rounds_are_named_by_its_rims() {
+        use crate::{
+            boolean::unify,
+            profile::{NamedSegment, ProfileLoop, Segment},
+        };
+        // The ellipse x²/25 + y²/9 ≤ 1 in two halves, extruded 10 and unified: its rims are
+        // rounded by pipes about them, on the blend's way and the union's alike.
+        let half = |start: f64| Segment::Ellipse {
+            center: Vec2::ZERO,
+            rotation: 0.0,
+            major: 5.0,
+            minor: 3.0,
+            start,
+            sweep: std::f64::consts::PI,
+        };
+        let outline = Profile {
+            loops: vec![ProfileLoop {
+                segments: vec![
+                    NamedSegment::new(half(0.0), "side"),
+                    NamedSegment::new(half(std::f64::consts::PI), "side"),
+                ],
+            }],
+        };
+        let drum = unify(&extrude(&outline, &Frame::WORLD, 10.0, "drum").unwrap()).unwrap();
+        assert!(grown_polytope(&drum, 1.0, "o").is_err());
+        assert!(super::super::offset_turned::grown_turned(&drum, 1.0, "o").is_err());
+        // Both general ways build it, so the two are compared.
+        assert!(super::super::moved_and_rounded(&drum, 1.0, "o").is_ok());
+        assert!(super::super::grown(&drum, 1.0, "o").is_ok());
+        named_by_edges(&drum, 1.0);
+        let got = super::super::offset(&drum, 1.0, "o").unwrap().name_counts();
+        // A round about each stretch of each rim, and no other.
+        let rounds: Vec<&String> = got.keys().filter(|n| n.starts_with("o.round")).collect();
+        let want: Vec<String> = (0..convex_edges(&drum).unwrap().len())
+            .map(|i| format!("o.round_{i}"))
+            .collect();
+        assert_eq!(rounds, want.iter().collect::<Vec<_>>());
+    }
+
+    /// Where the blend's rounds cannot be told their edges of `s`, the offset falls to the union
+    /// of slabs, tubes and balls: that must succeed and give what the blend gave, in names, volume
+    /// and area. Whether the finding failed for `s` grown by `d`.
+    fn falls_back_alike(s: &Brep, d: f64) -> bool {
+        let blend = super::super::moved_and_rounded(s, d, "o").unwrap();
+        let blind = super::super::moved_and_rounded_by(s, d, "o", |_, _, _, _, _| None);
+        if blind.is_ok() {
+            return false;
+        }
+        let union = super::super::grown(s, d, "o").unwrap();
+        assert_eq!(blend.name_counts(), union.name_counts());
+        let (vb, vu) = (measure::volume(&blend), measure::volume(&union));
+        assert!((vb - vu).abs() <= 1e-9 * vu, "{vb} against {vu}");
+        let (ab, au) = (measure::area(&blend), measure::area(&union));
+        assert!((ab - au).abs() <= 1e-9 * au, "{ab} against {au}");
+        true
+    }
+
+    #[test]
+    fn a_round_whose_edge_is_not_found_falls_to_the_union_and_is_named_alike() {
+        use crate::boolean::difference;
+        // A hole that fills: the move does not keep the topology, so the block's rounds are told
+        // their edges by where they lie.
+        let outline = Profile::rect(Vec2::new(3.0, 2.5), 6.0, 5.0);
+        let hole = Profile::named_circle(Vec2::new(3.0, 2.5), 1.0, "bore");
+        let drilled = extrude(&outline.with_holes(hole.loops), &Frame::WORLD, 4.0, "b").unwrap();
+        assert!(falls_back_alike(&drilled, 0.8));
+        assert!(falls_back_alike(&drilled, 1.5));
+        // A blind bore that fills.
+        let b = primitive::block(
+            &Frame::WORLD.translated(Vec3::new(-10.0, -10.0, 0.0)),
+            Vec3::new(20.0, 20.0, 10.0),
+            "block",
+        )
+        .unwrap();
+        let bore = primitive::cylinder(
+            &Frame::WORLD.translated(Vec3::new(0.0, 0.0, 2.0)),
+            3.0,
+            9.0,
+            "bore",
+        )
+        .unwrap();
+        assert!(falls_back_alike(&difference(&b, &bore).unwrap(), 4.0));
+    }
+
+    #[test]
+    fn a_drilled_block_whose_hole_fills_names_its_rounds_by_the_block_s_edges() {
+        // The hole closes on the way, so the move does not keep the topology: each round is named
+        // by the edge of the block it rolls along, and each dimple as the round about its rim.
+        let outline = Profile::rect(Vec2::new(3.0, 2.5), 6.0, 5.0);
+        let hole = Profile::named_circle(Vec2::new(3.0, 2.5), 1.0, "bore");
+        let drilled = extrude(&outline.with_holes(hole.loops), &Frame::WORLD, 4.0, "b").unwrap();
+        let convex = convex_edges(&drilled).unwrap();
+        for d in [0.8, 1.5] {
+            let out = &general_routes_agree(&drilled, d)[0];
+            let got = out.name_counts();
+            let rounds: Vec<usize> = got
+                .keys()
+                .filter_map(|n| n.strip_prefix("o.round_")?.parse().ok())
+                .collect();
+            assert_eq!(rounds.len(), 14, "{got:?}");
+            assert!(rounds.iter().all(|&i| i < convex.len()));
+            assert!(!got.keys().any(|n| n == "o.ring" || n.starts_with("\u{1}")));
+        }
+    }
+
+    /// A pseudo-random generator for the tests: Knuth's MMIX linear congruential generator.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn unit(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    #[test]
+    fn random_convex_polyhedra_grow_alike_every_way() {
+        let mut rng = Lcg(0x5eed);
+        for _ in 0..4 {
+            // A cube about the origin cut by planes tangent to the unit ball.
+            let mut p = primitive::block(
+                &Frame::WORLD.translated(Vec3::new(-1.5, -1.5, -1.5)),
+                Vec3::new(3.0, 3.0, 3.0),
+                "c",
+            )
+            .unwrap();
+            for k in 0..8 {
+                let z = 2.0 * rng.unit() - 1.0;
+                let a = std::f64::consts::TAU * rng.unit();
+                let r = (1.0 - z * z).sqrt();
+                let n = Vec3::new(r * a.cos(), r * a.sin(), z);
+                let fr = Frame::from_axis(n, n).unwrap();
+                let origin = n - fr.x * 50.0 - fr.y * 50.0 - n * 100.0;
+                let half = primitive::block(
+                    &Frame { origin, ..fr },
+                    Vec3::new(100.0, 100.0, 100.0),
+                    &format!("p{k}"),
+                )
+                .unwrap();
+                p = intersection(&p, &half).unwrap();
+            }
+            for d in [0.05, 0.4, 1.5] {
+                let out = grown_polytope(&p, d, "o").unwrap();
+                assert_routes_agree(&out, &p, d);
+            }
         }
     }
 }
