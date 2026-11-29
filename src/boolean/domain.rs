@@ -13,7 +13,7 @@ use crate::{
     tol,
     topo::{
         PCurve,
-        pcurve::{map_spline, spline_rate, spline_uv},
+        pcurve::{azimuth_lift, map_spline, spline_rate, spline_uv},
         project_on,
     },
 };
@@ -116,6 +116,65 @@ impl Trim {
                 None => s.project_near(self.pole, hint),
             },
         }
+    }
+
+    /// The image at `to`, marched from `uv` at `from` in 16 steps of [`continue_image`], halving
+    /// a step that turns a periodic parameter by over a quarter period (`u` only with `halve_u`).
+    fn march(&self, s: &Surface, (from, uv): (f64, Vec2), to: f64, halve_u: bool) -> Vec2 {
+        let (n, mut uv, mut t) = (16, uv, from);
+        for k in 1..=n {
+            let next = from + (to - from) * k as f64 / n as f64;
+            uv = continue_image(self, s, (t, next), uv, halve_u);
+            t = next;
+        }
+        uv
+    }
+
+    /// The image at `to` followed exactly from `uv` at `from`, where the angle about the
+    /// surface's axis can be: [`azimuth_lift`] gives `u`, and a march not halving for `u` gives
+    /// `v` and an angle a whole number of periods from the lift's. `None` where the lift does not
+    /// apply (a curve through or beside the axis, a stretch in the counting plane, a surface with
+    /// no axis), or where the march's angle is not the lift's but for whole periods: it landed
+    /// on another sheet, a pole's leaving angle, which the lift does not speak for.
+    pub(crate) fn lifted_image(
+        &self,
+        s: &Surface,
+        (from, uv): (f64, Vec2),
+        to: f64,
+    ) -> Option<Vec2> {
+        let want = azimuth_lift(s, self.curve.as_deref()?, from, uv, to)?;
+        let at = self.march(s, (from, uv), to, false);
+        let u = at.x + ((want - at.x) / TAU).round() * TAU;
+        ((u - want).abs() <= 1e-6 * TAU).then_some(Vec2::new(u, at.y))
+    }
+
+    /// The image at `to`, continued from `uv` at `from`: exactly where [`Trim::lifted_image`]
+    /// applies, and otherwise by the march halving for every periodic parameter. A curve through
+    /// the axis has no angle there, and the march carries it across, a step through the pole
+    /// keeping the image it lands on.
+    pub(crate) fn image_from(&self, s: &Surface, (from, uv): (f64, Vec2), to: f64) -> Vec2 {
+        self.lifted_image(s, (from, uv), to)
+            .unwrap_or_else(|| self.march(s, (from, uv), to, true))
+    }
+
+    /// The parameter-plane point at `t` on the trim's own image, the one running from its start
+    /// image to its end image. A periodic parameter continues to the image nearest the last, which
+    /// is the trim's own only while a step turns it by under half a period; beside a pole a short
+    /// stretch of the trim turns it by most of one, so the image nearest the start's is a period
+    /// off. The angle about the surface's axis is followed exactly from the start image
+    /// ([`Trim::lifted_image`]); where it cannot be, the halving march is taken only if, carried
+    /// on to the trim's end, it arrives at the end image, and otherwise there is no answer.
+    pub(crate) fn uv_along(&self, s: &Surface, t: f64) -> Option<Vec2> {
+        let periodic = s.u_period().is_some() || s.v_period().is_some();
+        if !periodic || !matches!(self.map, UvMap::Projected) {
+            return Some(self.uv(s, t, self.uv0));
+        }
+        if let Some(uv) = self.lifted_image(s, (self.t0, self.uv0), t) {
+            return Some(uv);
+        }
+        let at = self.march(s, (self.t0, self.uv0), t, true);
+        let end = self.march(s, (t, at), self.t1, true);
+        ((end - self.uv1).norm() <= 1e-6 * (1.0 + self.uv1.norm())).then_some(at)
     }
 
     /// `n + 1` parameter-plane points from start to end, each continued from the last.
@@ -1244,6 +1303,36 @@ pub(crate) fn polygon_area(p: &[Vec2]) -> f64 {
 pub(crate) fn wrap_angle(a: f64) -> f64 {
     let w = a.rem_euclid(TAU);
     if w >= TAU { 0.0 } else { w }
+}
+
+/// The parameter-plane image of `tr` at `t1`, continued from `hint`, its image at `t0`. A periodic
+/// parameter continues to the image nearest the last one, which is the curve's own only while the
+/// step turns it by well under half a period. Beside a pole a short step can turn it by more than
+/// half: a curve passing a pole on its concave side, the pole between the curve and the step's
+/// chord, turns about it by over half a turn, and the nearest image is then a period off. Such a
+/// step is halved until each part turns it by under a quarter, as `pcurve::follow` does for an
+/// edge's image; a step through the pole itself, which cannot be halved further, keeps the image
+/// it lands on. This is the fallback: the angle about a surface's axis is followed exactly by
+/// [`azimuth_lift`] wherever the curve keeps off the axis, and `u` is halved for only where it
+/// cannot be (`halve_u`). A torus's tube angle and a periodic spline surface's or extrusion's
+/// parameters are always halved for.
+pub(crate) fn continue_image(
+    tr: &Trim,
+    s: &Surface,
+    (t0, t1): (f64, f64),
+    hint: Vec2,
+    halve_u: bool,
+) -> Vec2 {
+    let uv = tr.uv(s, t1, hint);
+    let jumps = |per: Option<f64>, d: f64| per.is_some_and(|p| d.abs() > 0.25 * p);
+    let turned =
+        (halve_u && jumps(s.u_period(), uv.x - hint.x)) || jumps(s.v_period(), uv.y - hint.y);
+    let mid = 0.5 * (t0 + t1);
+    if !turned || mid == t0 || mid == t1 {
+        return uv;
+    }
+    let h = continue_image(tr, s, (t0, mid), hint, halve_u);
+    continue_image(tr, s, (mid, t1), h, halve_u)
 }
 
 /// The direction `d` as an angle in [0, 2π), or `None` for a zero vector.

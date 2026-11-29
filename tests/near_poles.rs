@@ -42,6 +42,31 @@ fn assert_measures(b: &Brep, volume: f64, area: f64, what: &str) {
     );
 }
 
+/// [`assert_measures`] to `rel` of each figure.
+fn assert_measures_within(b: &Brep, volume: f64, area: f64, rel: f64, what: &str) {
+    let issues = check::check(b);
+    assert!(issues.is_empty(), "{what}: {issues:?}");
+    let (a, v) = measure::area_and_volume(b);
+    let figures = [
+        (measure::volume(b), volume, "volume"),
+        (measure::area(b), area, "area"),
+        (v, volume, "volume with the area"),
+        (a, area, "area with the volume"),
+        (
+            measure::mass_properties(b).volume,
+            volume,
+            "volume of the mass properties",
+        ),
+    ];
+    for (got, want, of) in figures {
+        assert!(
+            (got - want).abs() <= rel * want.abs(),
+            "{what}, {of}: {got} vs {want}, {:e} off",
+            (got - want) / want
+        );
+    }
+}
+
 /// The half-space x > `d`, as a slab far larger than `size`.
 fn past_x(d: f64, size: f64) -> Brep {
     let frame = Frame::new(Vec3::new(d, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
@@ -395,6 +420,58 @@ fn a_ball_dimpled_a_hair_from_its_cutters_pole_measures_exactly() {
             let what = format!("dimple at height {height}, turned {turn}°");
             let dimpled = difference(&ball, &cutter).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_measures(&dimpled, volume, area, &what);
+        }
+    }
+}
+
+#[test]
+fn a_cone_below_a_steep_plane_round_its_apex_measures_exactly_at_any_turn() {
+    // The cone ρ = z up to z = 1, below the plane z = c·x' + d, x' along a direction turned
+    // about the axis: the plane rounds the apex in a long ellipse, d/(1 + c) from it at the
+    // nearest, and leaves through the top in a chord if it is steep enough. The ellipse crosses
+    // the cone's seam beside the apex wherever the turn puts the seam off the chord, and there
+    // the longitude turns by most of a period within a short stretch of it. At angle φ from x'
+    // the solid reaches out to ρ = d/k, k = 1 − c·cos φ, where k > d; within cos φ > e =
+    // (1 − d)/c the top cuts it at ρ = e·sec φ instead. So with φ₀ = acos e and G = ∫ dφ/k² from
+    // φ₀ to π, the volume is 2·(∫ (1 − (1 − d)·e²·sec²φ)/6 dφ to φ₀ + d³/6·G), its cone skin
+    // √2·(φ₀ + d²·G), its top the segment acos e − e·√(1 − e²) and its plane face
+    // √(1 + c²)·(e²·tan φ₀ + d²·G). By hand, ∫ dφ/k = 2/√(1 − c²)·atan(√((1 + c)/(1 − c))·tan(φ/2))
+    // and ∫ dφ/k² = (∫ dφ/k + c·sin φ/k)/(1 − c²); from φ₀ to π the atan's rise is its
+    // complement's fall, atan of the reciprocal. 1 − c² is taken as (1 − c)(1 + c), which
+    // rounding leaves as exact as c.
+    let body = cone(&Frame::WORLD, 0.0, 1.0, 1.0, "cone").unwrap();
+    let whole = (PI / 3.0, PI * 2f64.sqrt() + PI);
+    // The last plane rounds the apex wholly below the top, a solid a tenth across, whose figures
+    // the measures' quadrature gives to an absolute error rather than a relative one.
+    for (c, d, rel) in [
+        (0.9999f64, 0.01f64, 1e-11),
+        (0.99, 0.01, 1e-11),
+        (0.99, 1e-3, 1e-9),
+    ] {
+        let e = (1.0 - d) / c;
+        // A plane shallow enough to round the apex below the top (e > 1) leaves φ₀ = 0, no top.
+        let phi0 = e.min(1.0).acos();
+        let q = (1.0 - c) * (1.0 + c);
+        let rise =
+            2.0 / q.sqrt() * (1.0 / (((1.0 + c) / (1.0 - c)).sqrt() * (phi0 / 2.0).tan())).atan();
+        let g = (rise - c * phi0.sin() / (1.0 - c * phi0.cos())) / q;
+        let volume =
+            2.0 * (phi0 / 6.0 - (1.0 - d) * e * e * phi0.tan() / 6.0 + d.powi(3) / 6.0 * g);
+        let skin = 2f64.sqrt() * (phi0 + d * d * g);
+        let top = phi0 - e * (1.0 - e * e).max(0.0).sqrt();
+        let face = (1.0 + c * c).sqrt() * (e * e * phi0.tan() + d * d * g);
+        for turn in [0.0f64, 0.3, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 5.5, 6.0] {
+            let (s, t) = turn.sin_cos();
+            let n = Vec3::new(c * t, c * s, -1.0).unit().unwrap();
+            let below = past(Vec3::new(0.0, 0.0, d), n, 2.0);
+            let what = format!("plane {c}, {d}, turned {turn}");
+            let kept = intersection(&body, &below).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let kept_area = skin + top + face;
+            assert_measures_within(&kept, volume, kept_area, rel, &format!("{what}, kept"));
+            let rest = difference(&body, &below).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let area = whole.1 - skin - top + face;
+            let rest_volume = whole.0 - volume;
+            assert_measures_within(&rest, rest_volume, area, rel, &format!("{what}, rest"));
         }
     }
 }

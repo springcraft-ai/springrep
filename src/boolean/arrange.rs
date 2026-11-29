@@ -36,17 +36,24 @@ impl Graph<'_> {
     }
 
     /// The departure, its chord reaching `reach` mm along the trim, or the whole trim if shorter;
-    /// `node` is where the trim's node is, which its far end is measured from.
+    /// `node` is where the trim's node is, which its far end is measured from. The chord ends on
+    /// the trim's own image ([`Trim::uv_along`]): a trim leaving a seam beside a pole turns about
+    /// it by most of a period within a short reach, and the image nearest its start lies a period
+    /// off, across the seam, which turns the chord round. Where that image cannot be told, the
+    /// chord is taken along the tangent, which then orders the trim alone.
     fn departure(&self, tr: &Trim, reach: f64, node: Vec2) -> Departure {
+        let tangent = direction_angle(self.oriented(tr.start_tangent(self.surface)));
         let chord_uv = match tr.map {
-            UvMap::Affine { .. } => tr.uv1,
+            UvMap::Affine { .. } => Some(tr.uv1),
             UvMap::Projected | UvMap::Spline(_) => {
-                tr.uv(self.surface, tr.param(fraction_at(tr, reach)), tr.uv0)
+                tr.uv_along(self.surface, tr.param(fraction_at(tr, reach)))
             }
         };
-        let chord = direction_angle(self.oriented(chord_uv - tr.uv0)).unwrap_or(0.0);
-        let tangent =
-            direction_angle(self.oriented(tr.start_tangent(self.surface))).unwrap_or(chord);
+        let chord = chord_uv
+            .and_then(|uv| direction_angle(self.oriented(uv - tr.uv0)))
+            .or(tangent)
+            .unwrap_or(0.0);
+        let tangent = tangent.unwrap_or(chord);
         Departure {
             tangent,
             chord,

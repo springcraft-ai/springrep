@@ -1,11 +1,12 @@
 use std::f64::consts::{PI, TAU};
 
-use super::*;
+use super::{domain::continue_image, *};
 use crate::{
     geom::Cylinder,
     math::{Frame, Transform},
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
     sweep::{extrude, revolve},
+    topo::pcurve::azimuth_lift,
 };
 
 fn block(lo: [f64; 3], hi: [f64; 3]) -> Brep {
@@ -2087,7 +2088,7 @@ fn the_angle_about_a_cones_axis_follows_an_ellipse_round_its_tip_exactly() {
     let mid = surface.project(curve.eval(tm));
     for end in [t0, t1] {
         let want = mid.x + theta(end) - theta(tm);
-        let got = azimuth_lift(&surface, &tr, tm, mid, end).unwrap();
+        let got = azimuth_lift(&surface, &curve, tm, mid, end).unwrap();
         assert!((got - want).abs() < 1e-12, "{got} vs {want}");
     }
     // The same march halving only steps that turn it by over a quarter lands a turn off at t0.

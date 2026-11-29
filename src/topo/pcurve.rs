@@ -1,3 +1,5 @@
+use std::f64::consts::TAU;
+
 use crate::{
     geom::{BSpline, Curve, Surface},
     math::{Point3, Vec2, Vec3},
@@ -294,6 +296,99 @@ pub(crate) fn follow(
     }
     let h = follow(s, curve, (t0, mid), hint, side);
     follow(s, curve, (mid, t1), h, side)
+}
+
+/// The axis that `u` of `s` is the angle about, as a point on it and a unit direction: a
+/// cylinder's, a cone's, a sphere's, a torus's and a surface of revolution's.
+fn angle_axis(s: &Surface) -> Option<(Point3, Vec3)> {
+    match s {
+        Surface::Cylinder(c) => Some((c.frame.origin, c.frame.z)),
+        Surface::Cone(c) => Some((c.frame.origin, c.frame.z)),
+        Surface::Sphere(c) => Some((c.frame.origin, c.frame.z)),
+        Surface::Torus(c) => Some((c.frame.origin, c.frame.z)),
+        Surface::Revolution(r) => Some((r.origin, r.axis.unit()?)),
+        _ => None,
+    }
+}
+
+/// The `u` of the image of curve `c` at `end`, where its image at `tm` is `mid` and `u` is the angle
+/// about the surface's axis ([`angle_axis`]), followed exactly along the curve rather than step by
+/// step: `None` for any other surface, where the curve meets the plane below within
+/// [`tol::LINEAR`] of the axis or starts or ends that near it, where the angle is not defined (a
+/// curve through a pole, which a march carries across instead), or where it keeps
+/// within that of the plane between two zeros, so its side there is not told.
+///
+/// Measure the angle φ about the axis from the half-plane through the curve's point at `tm`, in
+/// (−π, π]. It jumps by a whole turn only where the curve crosses the opposite half-plane, which
+/// lies in the plane through the axis square to that one: the curve's zeros there are found in
+/// closed form for a line and a conic and by Bernstein subdivision for a spline
+/// ([`plane_meets`](crate::geom::plane_meets)). Between consecutive zeros the curve keeps to one
+/// side of the plane, so its side there is read at any point between them, and a zero on the
+/// opposite half-plane is a crossing, up or down a turn, only where the sides before and after it
+/// differ. The lift is φ at `end` plus a turn for each crossing between, signed; `u` turns with it
+/// one way or the other as the surface's `∂S/∂u` turns about the axis. A curve that ends on the
+/// opposite half-plane ends at φ = ±π on the side it arrives from.
+pub(crate) fn azimuth_lift(s: &Surface, c: &Curve, tm: f64, mid: Vec2, end: f64) -> Option<f64> {
+    let (o, z) = angle_axis(s)?;
+    let radial = |t: f64| {
+        let d = c.eval(t) - o;
+        d - z * d.dot(z)
+    };
+    let at_mid = radial(tm);
+    if at_mid.norm() <= tol::LINEAR || radial(end).norm() <= tol::LINEAR {
+        return None;
+    }
+    let e = at_mid.unit()?;
+    let n = z.cross(e);
+    // The sense `u` turns about `z`.
+    let (_, su, _) = s.d1(mid.x, mid.y);
+    let sense = su.dot(n).signum();
+    if su.dot(n).abs() <= tol::LINEAR {
+        return None;
+    }
+    let (g, h) = (|t: f64| radial(t).dot(n), |t: f64| radial(t).dot(e));
+    let (lo, hi) = (tm.min(end), tm.max(end));
+    let gap = 1e-9 * (hi - lo);
+    let mut zeros: Vec<f64> = crate::geom::plane_meets(c, (lo, hi), (o, n), 0.0)
+        .into_iter()
+        .filter(|&r| r - lo > gap && hi - r > gap)
+        .collect();
+    if end < tm {
+        zeros.reverse();
+    }
+    // The side of the plane between consecutive zeros, from `tm` towards `end`; none where the
+    // curve keeps within the tolerance of the plane there, as along a ruling through `tm`.
+    let side = |t: f64| {
+        let d = g(t);
+        if d.abs() <= tol::LINEAR {
+            0.0
+        } else {
+            d.signum()
+        }
+    };
+    let mut stops = vec![tm];
+    stops.extend(&zeros);
+    stops.push(end);
+    let sides: Vec<f64> = stops
+        .windows(2)
+        .map(|w| side(0.5 * (w[0] + w[1])))
+        .collect();
+    let last = *sides.last()?;
+    if sides.contains(&0.0) || side(end) == -last {
+        return None;
+    }
+    let mut turns = 0.0;
+    for (k, &r) in zeros.iter().enumerate() {
+        let across = h(r);
+        if across.abs() <= tol::LINEAR {
+            return None;
+        }
+        if across < 0.0 && sides[k] != sides[k + 1] {
+            turns -= sides[k + 1];
+        }
+    }
+    let phi = (last * g(end).abs()).atan2(h(end));
+    Some(mid.x + sense * (phi + TAU * turns))
 }
 
 /// At a pole of `s` where `u` (or, with `in_v`, `v`) is free, the value of it at which the
