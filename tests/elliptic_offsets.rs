@@ -132,10 +132,10 @@ fn a_flat_elliptic_cylinder_grown_past_its_ellipses_bend_has_pipe_rims() {
 }
 
 #[test]
-fn an_elliptic_cylinder_grown_within_its_bend_has_steiners_measures() {
-    // The ellipse x²/25 + y²/9 ≤ 1, drawn as two halves, extruded 10 and unified, so its side and
-    // each rim are one face and one edge, grown by 1, below its least radius of curvature
-    // b²/a = 1.8, so its whole rim tube is regular.
+fn an_elliptic_cylinder_grown_within_its_bend_has_steiners_measures_drawn_either_way() {
+    // The ellipse x²/25 + y²/9 ≤ 1, drawn as two halves and extruded 10, grown by 1, below its least
+    // radius of curvature b²/a = 1.8, so its whole rim tube is regular: as drawn, its side two faces
+    // and each rim two edges that run on into each other tangentially, and unified, one of each.
     let (a, b, h, d) = (5.0f64, 3.0f64, 10.0f64, 1.0f64);
     let half = |start: f64| Segment::Ellipse {
         center: Vec2::ZERO,
@@ -160,8 +160,7 @@ fn an_elliptic_cylinder_grown_within_its_bend_has_steiners_measures() {
     let m = PI * h + PI * p / 2.0;
     let volume = PI * a * b * h + s * d + m * d * d + 4.0 * PI * d * d * d / 3.0;
     let area = s + 2.0 * m * d + 4.0 * PI * d * d;
-    {
-        let drum = unify(&drawn).unwrap();
+    for drum in [drawn.clone(), unify(&drawn).unwrap()] {
         let grown = edit::offset(&drum, d, "grown").unwrap();
         let issues = check::check(&grown);
         assert!(issues.is_empty(), "{issues:?}");
