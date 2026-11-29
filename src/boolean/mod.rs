@@ -2568,9 +2568,11 @@ impl<'a> Work<'a> {
         let march = |to: f64| {
             let mut uv = mid;
             let n = 16;
+            let mut t = tm;
             for k in 1..=n {
-                let t = tm + (to - tm) * k as f64 / n as f64;
-                uv = tr.uv(s, t, uv);
+                let next = tm + (to - tm) * k as f64 / n as f64;
+                uv = continue_image(&tr, s, (t, next), uv);
+                t = next;
             }
             uv
         };
@@ -3005,6 +3007,26 @@ impl<'a> Work<'a> {
             )),
         }
     }
+}
+
+/// The parameter-plane image of `tr` at `t1`, continued from `hint`, its image at `t0`. A periodic
+/// parameter continues to the image nearest the last one, which is the curve's own only while the
+/// step turns it by well under half a period. Beside a pole a short step can turn it by more than
+/// half: a curve passing a pole on its concave side, the pole between the curve and the step's
+/// chord, turns about it by over half a turn, and the nearest image is then a period off. Such a
+/// step is halved until each part turns it by under a quarter, as `pcurve::follow` does for an
+/// edge's image; a step through the pole itself, which cannot be halved further, keeps the image
+/// it lands on.
+fn continue_image(tr: &Trim, s: &Surface, (t0, t1): (f64, f64), hint: Vec2) -> Vec2 {
+    let uv = tr.uv(s, t1, hint);
+    let jumps = |per: Option<f64>, d: f64| per.is_some_and(|p| d.abs() > 0.25 * p);
+    let turned = jumps(s.u_period(), uv.x - hint.x) || jumps(s.v_period(), uv.y - hint.y);
+    let mid = 0.5 * (t0 + t1);
+    if !turned || mid == t0 || mid == t1 {
+        return uv;
+    }
+    let h = continue_image(tr, s, (t0, mid), hint);
+    continue_image(tr, s, (mid, t1), h)
 }
 
 /// Splits each pole of a face's boundary where a cut arrives at it, so the cut meets the pole's

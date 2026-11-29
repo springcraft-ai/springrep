@@ -366,3 +366,35 @@ fn a_spline_dome_cut_a_hair_from_its_pole_holds_what_its_profile_turns() {
         "dome",
     );
 }
+
+#[test]
+fn a_ball_dimpled_a_hair_from_its_cutters_pole_measures_exactly() {
+    // A ball of radius R about the origin less a ball of radius r whose centre is d from it at
+    // height z, poles upright: a dimple, as on a golf ball. The spheres meet in a circle square to
+    // the line of centres, in the plane a = (d² + R² − r²)/2d from the origin: it cuts a cap
+    // h₁ = R − a high from the big ball, and leaves inside it a cap h₂ = r − (d − a) high of the
+    // small one, the dimple's floor. The measures are those of the two caps whatever z is; z only
+    // moves the circle past the small ball's lower pole, which is inside the big ball, so on the
+    // dimple's floor, when d² − z² + (z − r)² < R², z > (d² + r² − R²)/2r = 5.5. A hair above,
+    // the circle passes the pole on its concave side, about it, and turns the longitude by over
+    // half a turn along a stretch as short as the gap; at 5.5 it runs through the pole.
+    let (big, r, d) = (10.0f64, 0.8, 10.4);
+    let a = (d * d + big * big - r * r) / (2.0 * d);
+    let (h1, h2) = (big - a, r - (d - a));
+    let volume = 4.0 / 3.0 * PI * big.powi(3)
+        - PI * h1 * h1 * (3.0 * big - h1) / 3.0
+        - PI * h2 * h2 * (3.0 * r - h2) / 3.0;
+    let area = 4.0 * PI * big * big - 2.0 * PI * big * h1 + 2.0 * PI * r * h2;
+    let ball = sphere(&Frame::WORLD, big, "ball").unwrap();
+    for height in [5.501, 5.5 + 1e-6, 5.5, 5.499, 5.6] {
+        for turn in [120.0f64, 0.0, 250.0] {
+            let rho = (d * d - height * height).sqrt();
+            let (s, c) = turn.to_radians().sin_cos();
+            let at = Frame::new(Vec3::new(rho * c, rho * s, height), Vec3::Z, Vec3::X).unwrap();
+            let cutter = sphere(&at, r, "dimple").unwrap();
+            let what = format!("dimple at height {height}, turned {turn}°");
+            let dimpled = difference(&ball, &cutter).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_measures(&dimpled, volume, area, &what);
+        }
+    }
+}
