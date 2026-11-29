@@ -1543,6 +1543,28 @@ The booleans resolve where the pieces meet, tangent along the slabs' sides and t
 lines. A face of another kind, or an edge other than a line or a circle, is refused with the error
 the move gave.
 
+Three kinds of solid are grown in closed form first, each to the faces and names the ways above
+give it, and anything they decline goes on as above. A grown convex body is its Minkowski sum
+with the ball (Schneider 2014, §4.2), whose faces are known outright
+([`offset_convex.rs`](../src/edit/offset_convex.rs),
+[`offset_turned.rs`](../src/edit/offset_turned.rs)):
+
+- **A convex polyhedron** (planar faces of one loop, three at each vertex, every vertex inside every
+  face's plane) is built face by face: each face moved out, a cylinder strip about each edge between
+  them, `round_<i>` for the `i`th convex edge, and a sphere patch `corner` about each vertex, every
+  pcurve but the patches' affine. It is taken only where every edge grows at both ends as the faces
+  move out, which keeps the moved faces' topology and is what the rounds need to stand back from
+  each corner; a hip roof whose ends are shallower than its sides shortens its ridge, and goes the
+  general way. A box grown so costs its check alone, about half of moving and rounding.
+- **A convex solid of revolution** whose meridian runs from the axis back to it through bands and
+  caps of planes, cylinders, cones, spheres and tori is one revolve of the meridian's offset: each
+  segment moved out, an arc of radius `d` about each corner and about a point where it leaves the
+  axis at an angle. A point's distance from such a solid is its distance in its own half plane from
+  the meridian region, so this is exact where the region and its mirror are convex, which the
+  normal turning steadily from below the axis's square to above it shows. The rounds are
+  `round_<i>`, or all `round` where a cone's apex is convex, as the union of the pieces names them.
+- **A whole torus grown past its axis** is the spindle torus about the same centre circle.
+
 An inward shell whose moved walls cannot be followed (walls that close beside a concave edge, as in
 a neck narrower than twice the wall; a bore's moved wall that runs into another wall) is built the
 same way: the cavity is the solid less the union of its walls' slabs moved in, a tube about each
@@ -2537,6 +2559,8 @@ The papers this document and the source cite by author and year.
   in solid modelling", _Computers in Mechanical Engineering_ 3(1), 1984, pp. 65–73.
 - **Rossignac and Requicha 1986.** J. R. Rossignac and A. A. G. Requicha, "Offsetting operations
   in solid modelling", _Computer Aided Geometric Design_ 3(2), 1986, pp. 129–148.
+- **Schneider 2014.** R. Schneider, _Convex Bodies: The Brunn–Minkowski Theory_, 2nd ed.,
+  Cambridge University Press, 2014.
 - **Seong, Elber and Kim 2006.** J.-K. Seong, G. Elber and M.-S. Kim, "Trimming local and global
   self-intersections in offset curves/surfaces using distance maps", _Computer-Aided Design_ 38(3),
   2006, pp. 183–193.

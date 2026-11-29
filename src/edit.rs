@@ -25,6 +25,8 @@ mod between;
 mod delete;
 mod local;
 pub(crate) mod near;
+mod offset_convex;
+mod offset_turned;
 mod parallel;
 mod parted;
 mod rounded;
@@ -258,6 +260,14 @@ pub fn offset(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
     }
     if distance < 0.0 {
         return rounded::shrunk(s, -distance, feature);
+    }
+    // A convex polyhedron or solid of revolution, and a torus grown past its axis, are built in
+    // closed form; anything those decline, the general way.
+    if let Ok(out) = offset_convex::grown_polytope(s, distance, feature)
+        .or_else(|_| offset_turned::grown_turned(s, distance, feature))
+        .or_else(|_| offset_turned::grown_torus(s, distance, feature))
+    {
+        return Ok(out);
     }
     moved_and_rounded(s, distance, feature).or_else(|e| grown(s, distance, feature).map_err(|_| e))
 }
