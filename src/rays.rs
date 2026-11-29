@@ -79,6 +79,11 @@ pub struct Rays<'a> {
     convex: Option<Arc<Convex>>,
 }
 
+// The domains are cells filled once: a domain whose making panics leaves its cell empty, and the
+// next ask makes it afresh, so nothing a panic interrupts is seen half made. `Rays` stays as
+// unwind safe as it was when it held its domains outright.
+impl std::panic::UnwindSafe for Rays<'_> {}
+
 /// A convex solid's faces' regions (see [`convex`]), and what they settle.
 ///
 /// Let `outside(p)` be the greatest signed distance of `p` outside a region. The proof puts every
@@ -676,6 +681,12 @@ mod tests {
     };
     use crate::{measure, primitive};
     use std::f64::consts::{PI, TAU};
+
+    #[test]
+    fn rays_stay_unwind_safe() {
+        fn unwind_safe<T: std::panic::UnwindSafe>() {}
+        unwind_safe::<Rays<'static>>();
+    }
 
     fn frame(origin: [f64; 3], z: [f64; 3], x: [f64; 3]) -> Frame {
         Frame::new(
