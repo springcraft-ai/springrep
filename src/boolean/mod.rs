@@ -1871,6 +1871,7 @@ impl<'a> Work<'a> {
         for (fa, fb) in pairs {
             let (sa, sb) = (&self.faces[fa].dom.surface, &self.faces[fb].dom.surface);
             if ssi::same_domain_faces(&self.faces[fa].dom, &self.faces[fb].dom) {
+                self.sheets_cross(fa, fb)?;
                 self.coincident.push((fa, fb));
                 continue;
             }
@@ -2092,6 +2093,44 @@ impl<'a> Work<'a> {
         }
         self.hits.extend(found);
         Ok(())
+    }
+
+    /// Where the one spline surface faces `fa` and `fb` lie on crosses itself between them: a point
+    /// of one face on one sheet that is a point of the other on another. Overlaying the faces on
+    /// the surface's parameters takes a point of space to one of them, so there the faces' crossing
+    /// through each other is not found. Refused as unsupported where it does, or where whether it
+    /// does is not decided.
+    fn sheets_cross(&self, fa: usize, fb: usize) -> Result<()> {
+        let (da, db) = (&self.faces[fa].dom, &self.faces[fb].dom);
+        let Surface::Nurbs(n) = &da.surface else {
+            return Ok(());
+        };
+        if da.surface != db.surface {
+            return Ok(());
+        }
+        let meets = |d: &Domain, b: &fold::Bezier| {
+            b.lo.x <= d.hi.x && d.lo.x <= b.hi.x && b.lo.y <= d.hi.y && d.lo.y <= b.hi.y
+        };
+        let first = Part {
+            patch: &|b: &fold::Bezier| meets(da, b),
+            at: &|uv: Vec2| da.winding(uv) != 0,
+            curve: None,
+        };
+        let second = Part {
+            patch: &|b: &fold::Bezier| meets(db, b),
+            at: &|uv: Vec2| db.winding(uv) != 0,
+            curve: None,
+        };
+        match fold::crossing(n, &first, &second) {
+            Ok(None) => Ok(()),
+            Ok(Some(x)) => Err(Error::Unsupported(format!(
+                "two faces lie on one spline surface that crosses itself at ({:.6}, {:.6}, \
+                 {:.6}), where they meet on two of its sheets: overlaying them on its parameters \
+                 misses that meeting",
+                x.p.x, x.p.y, x.p.z
+            ))),
+            Err(u) => Err(undecided("two faces lying on one spline surface", u)),
+        }
     }
 
     /// The vertices that lie inside a base's range, as `(parameter, vertex, distance)` in order.

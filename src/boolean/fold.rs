@@ -57,6 +57,16 @@ pub(crate) struct Crossing {
     pub second: Vec2,
 }
 
+/// A point where `s` crosses itself, one sheet at parameters of `first` and the other at
+/// parameters of `second`; `None` where it crosses itself nowhere there.
+pub(crate) fn crossing(
+    s: &NurbsSurface,
+    first: &Part,
+    second: &Part,
+) -> Result<Option<Crossing>, Undecided> {
+    crossings(s, first, second, false).map(|out| out.into_iter().next())
+}
+
 /// Every point where `s` crosses itself, one sheet at parameters of `first` and the other at
 /// parameters of `second`, where those points are isolated, as an edge on one sheet passes
 /// through another; with `all` false, the first found. [`Undecided`] where the search cannot tell,
