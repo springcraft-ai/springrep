@@ -38,7 +38,7 @@ use crate::{
         face_domain,
     },
     check,
-    geom::{BSpline, Curve, NurbsCurve, NurbsSurface, Surface},
+    geom::{BSpline, Curve, NurbsCurve, NurbsSurface, Pipe, Surface},
     math::{Point3, Vec2, Vec3},
     tol,
     topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, PCurve, VertexId},
@@ -154,6 +154,104 @@ struct Roll<'a> {
     joints: Vec<[Option<Junction>; 2]>,
     /// The trimmed domain of every face a side has, to tell whether a foot lies in the face.
     domains: HashMap<FaceId, Domain>,
+    /// The exact pipe the ball's centres sweep, where the chain's centres are known to run along
+    /// a spine ([`with_spines`]) and the part of the pipe the blend takes is certified not to fold.
+    exact: Option<Pipe>,
+}
+
+thread_local! {
+    /// The curves the ball's centres may run along, as an offset knows them: the convex edges of
+    /// the solid before its faces were moved by the ball's radius ([`with_spines`]).
+    static SPINES: std::cell::RefCell<Vec<(Curve, (f64, f64))>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with `spines` as the curves a fillet's ball centres may run along, and none after.
+/// An offset moves every face by a distance and rounds each convex edge with a ball of that
+/// radius; the ball touching both moved faces has its centre on the edge before the move, so its
+/// round is the pipe of that radius about that edge, exactly. A fillet with no spines, as every
+/// other fillet is, fits its sections as before.
+pub(crate) fn with_spines<T>(spines: Vec<(Curve, (f64, f64))>, f: impl FnOnce() -> T) -> T {
+    SPINES.with(|s| *s.borrow_mut() = spines);
+    let out = f();
+    SPINES.with(|s| s.borrow_mut().clear());
+    out
+}
+
+/// The pipe about the spine of [`with_spines`] the ball's centres run along over `roll`'s chain,
+/// where the part of it a convex chain's blend takes is certified not to fold: the radius below
+/// the spine's least radius of curvature, so the whole pipe is regular; or a conic spine with the
+/// blend on the outside of its bend, between a plane through the spine (its contact along the
+/// plane's normal, the pipe's `n`) and an extrusion along `n` (its contact square to both, along
+/// `±m`), on the side away from the conic's centre of curvature, where the pipe's rate along the
+/// spine is the spine's own times `1 + r·κ`, never less. The centres are matched at the chain's
+/// middle and at its quarters, where they are found by the sections; `None` where no spine holds
+/// them or none is certified.
+fn exact_spine(roll: &Roll) -> Option<Pipe> {
+    let spines = SPINES.with(|s| s.borrow().clone());
+    if spines.is_empty() || roll.side > 0.0 {
+        return None;
+    }
+    let at = [0.25, 0.5, 0.75].map(|k| k * roll.total);
+    let centres: Vec<Point3> = at
+        .iter()
+        .map(|&s| roll.section(s, None).ok().map(|x| x.centre))
+        .collect::<Option<_>>()?;
+    let (curve, range) = spines.into_iter().find(|(c, (t0, t1))| {
+        let (t0, t1) = match c.period() {
+            Some(p) => (*t0, *t0 + p),
+            None => (*t0, *t1),
+        };
+        centres
+            .iter()
+            .all(|&q| c.eval(c.project(q, t0, t1)).dist(q) <= 10.0 * tol::LINEAR)
+    })?;
+    let pipe = Pipe::new(curve.clone(), range, roll.radius)?;
+    let regular = crate::sweep::least_bend_radius(&curve, range, pipe.normal)
+        .is_some_and(|least| roll.radius < least);
+    if regular {
+        return Some(pipe);
+    }
+    if !matches!(curve, Curve::Ellipse(_) | Curve::Circle(_)) || roll.links.is_empty() {
+        return None;
+    }
+    let n = pipe.normal;
+    // The chain's faces on its sides 0 and 1, as the sections' contacts are.
+    let faces = roll.links[0].faces;
+    let plane = |f: FaceId| match &roll.body.face(f).surface {
+        Surface::Plane(p) => p.frame.z.cross(n).norm() <= tol::ANGULAR,
+        _ => false,
+    };
+    let along = |f: FaceId| match &roll.body.face(f).surface {
+        Surface::Extrusion(e) => e
+            .dir
+            .unit()
+            .is_some_and(|d| d.cross(n).norm() <= tol::ANGULAR),
+        Surface::Cylinder(c) => c.frame.z.cross(n).norm() <= tol::ANGULAR,
+        _ => false,
+    };
+    let side = match (
+        plane(faces[0]) && along(faces[1]),
+        plane(faces[1]) && along(faces[0]),
+    ) {
+        (true, _) => 1,
+        (_, true) => 0,
+        _ => return None,
+    };
+    if roll.links.iter().any(|l| l.faces != faces) {
+        return None;
+    }
+    // A conic turns about its centre of curvature on the side of `m = n × T`, its frame's normal
+    // being `n`: the extrusion's contact must lie on the other side.
+    let mid = roll.section(at[1], None).ok()?;
+    let u = curve.project(
+        mid.centre,
+        range.0,
+        range.1.max(range.0 + curve.period().unwrap_or(0.0)),
+    );
+    let (_, d) = curve.d1(u);
+    let m = n.cross(d.unit()?);
+    ((mid.contact[side] - mid.centre).dot(m) < 0.0).then_some(pipe)
 }
 
 impl Roll<'_> {
@@ -559,6 +657,7 @@ struct Segment {
 fn fit(roll: &Roll, a: f64, b: f64) -> Result<Segment> {
     let link = roll.link_at(0.5 * (a + b));
     let mut guess = None;
+    let mut best: Option<(f64, Segment)> = None;
     for &n in &SAMPLES {
         let params: Vec<f64> = (0..=n).map(|i| a + (b - a) * i as f64 / n as f64).collect();
         let mut secs = Vec::with_capacity(n + 1);
@@ -619,20 +718,32 @@ fn fit(roll: &Roll, a: f64, b: f64) -> Result<Segment> {
                 worst = worst.max(roll.foot_on(s.face[k], p).0.dist(p));
             }
         }
-        if worst <= FIT * tol::LINEAR {
+        let segment = |splines: Vec<BSpline>, surface: NurbsSurface| {
             let mut it = splines.into_iter();
             let c0 = it.next().expect("four splines");
             let _ = it.next();
             let c1 = it.next().expect("four splines");
-            return Ok(Segment {
+            Segment {
                 a,
                 b,
                 link,
                 face: mid.face,
                 surface,
                 contact: [c0, c1],
-            });
+            }
+        };
+        if worst <= FIT * tol::LINEAR {
+            return Ok(segment(splines, surface));
         }
+        // Where the blend's face is the exact pipe about a known spine, the fit only places its
+        // edges, the contact curves, which need the tolerance alone.
+        if roll.exact.is_some() && worst <= tol::LINEAR && best.as_ref().is_none_or(|b| worst < b.0)
+        {
+            best = Some((worst, segment(splines, surface)));
+        }
+    }
+    if let Some((_, s)) = best {
+        return Ok(s);
     }
     unsupported("whose sections do not fit within the tolerance")
 }
@@ -834,7 +945,7 @@ fn rolled(
         }
         joints.push(pair);
     }
-    let roll = Roll {
+    let mut roll = Roll {
         body,
         links,
         closed,
@@ -857,7 +968,9 @@ fn rolled(
             .map(|f| (f, face_domain(body, f)))
             .collect(),
         joints,
+        exact: None,
     };
+    roll.exact = exact_spine(&roll);
 
     // An open chain's ends, each on the plane of the one other face there.
     let mut ends: Vec<End> = Vec::new();
@@ -1567,12 +1680,60 @@ fn rolled(
     for so in body.solid_ids() {
         out.add_solid_of(body.solid(so).shells.clone(), body.solid(so).outer);
     }
+    // Where the centres run along a known spine, each blend face is the exact pipe about it: its
+    // fitted surface gives way to the pipe, its edges (the contact curves and section arcs, on the
+    // pipe within the tolerance) stay, and its pcurves are found on the pipe from seeds placed
+    // within half a period of the face's middle, so a face across the pipe's seam stays whole.
+    if let Some(pipe) = &roll.exact {
+        let surface = Surface::Pipe(Box::new(pipe.clone()));
+        let near = |x: f64, to: f64, period: Option<f64>| match period {
+            Some(p) => to + (x - to + 0.5 * p).rem_euclid(p) - 0.5 * p,
+            None => x,
+        };
+        for &bf in &blends {
+            let old = out.face(bf).surface.clone();
+            let middle = surface.project(old.eval(0.5 * (old_u(&old).0 + old_u(&old).1), 0.5));
+            let coedges: Vec<CoedgeId> = out
+                .face(bf)
+                .loops
+                .iter()
+                .flat_map(|&lp| out.lp(lp).coedges.clone())
+                .collect();
+            let seeds: Vec<(CoedgeId, Vec2)> = coedges
+                .iter()
+                .map(|&c| {
+                    let uv = surface.project(out.vertex(out.coedge_start(c)).point);
+                    let uv = Vec2::new(
+                        near(uv.x, middle.x, surface.u_period()),
+                        near(uv.y, middle.y, surface.v_period()),
+                    );
+                    (c, uv)
+                })
+                .collect();
+            let face = out.face_mut(bf);
+            face.surface = surface.clone();
+            // The pipe's natural normal points away from the spine, the centres: out of the body
+            // round a convex chain.
+            face.reversed = !convex;
+            for (c, seed) in seeds {
+                out.set_pcurve(c, PCurve::Projected { seed });
+            }
+        }
+    }
     out.pair_radial();
     let problems = check::check(&out);
     if !problems.is_empty() {
         return unsupported(&format!("whose result does not check: {}", problems[0]));
     }
     Ok(out)
+}
+
+/// The range along the chain a fitted blend segment's surface runs over.
+fn old_u(s: &Surface) -> (f64, f64) {
+    match s {
+        Surface::Nurbs(n) => n.domain().0,
+        _ => (0.0, 1.0),
+    }
 }
 
 /// An `f64` ordered for use as a key.

@@ -435,6 +435,14 @@ impl Brep {
         &mut self.faces[id.index()]
     }
 
+    /// Gives coedge `c` a new pcurve, dropping what was worked out about its face.
+    pub(crate) fn set_pcurve(&mut self, c: CoedgeId, pcurve: PCurve) {
+        let f = self.coedge_face(c);
+        self.changed();
+        self.memos.0[f.index()] = Arc::default();
+        self.coedges[c.index()].pcurve = pcurve;
+    }
+
     /// Replaces every name of every face by what `names_for` gives for it: no names to drop it,
     /// itself to keep it. Nothing else about the solid changes.
     pub fn rename_faces<I>(&mut self, mut names_for: impl FnMut(&FaceName) -> I)

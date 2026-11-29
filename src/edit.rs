@@ -321,10 +321,23 @@ fn moved_and_rounded(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
         "an offset whose faces close past a convex edge",
     )?;
     let edges = convex_edges(&moved)?;
+    // The round about a convex edge of the moved faces is the ball of the distance rolled between
+    // them, whose centre runs along the edge before the move: the pipe about that edge, which the
+    // fillet takes exactly where it is told the edge.
+    let spines: Vec<(Curve, (f64, f64))> = convex
+        .iter()
+        .filter_map(|&e| {
+            let x = s.edge(e);
+            let c = x.curve.as_ref()?;
+            (!matches!(c, Curve::Line(_) | Curve::Circle(_))).then(|| (c.clone(), x.range))
+        })
+        .collect();
     let mut out = if edges.is_empty() {
         moved
     } else {
-        blend::fillet_edges_mitred(&moved, &edges, distance, feature)?
+        blend::with_spines(spines, || {
+            blend::fillet_edges_mitred(&moved, &edges, distance, feature)
+        })?
     };
     let walls: Vec<FaceId> = s
         .face_ids()

@@ -54,6 +54,7 @@ mod saddle_patch;
 #[cfg(test)]
 pub(crate) use saddle::corner as saddle_corner;
 mod rolling;
+pub(crate) use rolling::with_spines;
 mod run;
 mod sew;
 mod strip;

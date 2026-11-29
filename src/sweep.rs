@@ -295,7 +295,7 @@ mod pipe_tests;
 /// the distance from the origin to its control points' hull (Farin, *Curves and Surfaces for
 /// CAGD*, 5th ed., chapters 4 and 5: the derivatives' Bézier forms and the convex hull). `None`
 /// where no bound is known: a rational spline, or a span whose hull of `c′` holds the origin.
-fn least_bend_radius(c: &Curve, (t0, t1): (f64, f64), n: Vec3) -> Option<f64> {
+pub(crate) fn least_bend_radius(c: &Curve, (t0, t1): (f64, f64), n: Vec3) -> Option<f64> {
     let spline = match c {
         Curve::Line(_) => return Some(f64::INFINITY),
         Curve::Circle(k) => return Some(k.radius),
