@@ -857,69 +857,71 @@ fn crossings_by(
     out_hits
 }
 
-/// Whether every meeting [`curve_curve`] can report between the straight edge `a` and the edge
-/// `b`, a whole rational quadratic of positive weights (a conic's arc), is one [`crossings`]
-/// discards at the vertex they share, so the search may be passed over. That holds where the
-/// line leaves the vertex square to or back from every direction into the arc's control
-/// triangle, and the line's end and the vertex lie within an eighth of the tolerance of the
-/// arc's end. In what follows `L` is the tolerance, `O` the line's end, `T` the arc's end and
-/// `s` the distance along the line from `O`.
+/// Whether every meeting [`curve_curve`] can report between edges `a` and `b`, one straight and
+/// the other a spline of positive weights over a range within its domain, in either order, is one
+/// [`crossings`] discards at the vertex they share, so the search may be passed over. That holds
+/// where the spline's control point at one of its ends, `T`, lies within an eighth of the
+/// tolerance of the vertex and of the line's end there, `O`, and the line leaves `O` square to or
+/// back from the direction to every other control point from `T`. In what follows `L` is the
+/// tolerance, `V` the vertex and `u` the line's direction away from it.
 ///
-/// The arc lies within its control triangle (L. Piegl and W. Tiller, The NURBS Book, 2nd ed.,
-/// 1997, section 4.2, the convex hull property), so within `T + K`, `K` the wedge of the
-/// triangle's two sides from `T`. The line's direction `u` has `u·w ≤ 0` for every `w` in `K`,
-/// so `|s·u − w| ≥ s` and the line's point at `s` is at least `s − |O − T| ≥ s − L/8` from
-/// the arc.
+/// The spline lies within the convex hull of its control points (L. Piegl and W. Tiller, The
+/// NURBS Book, 2nd ed., 1997, section 4.2, the strong convex hull property), so each of its points
+/// is `T + w`, `w` a combination of the directions from `T` to the control points with weights
+/// of no sign but plus, and `u·w ≤ 0`. Each point of the line's edge is `O + s·u`, `s ≥ 0`.
 ///
-/// A line and an arc meet only through the sampled search, which reports the midpoint `q` of a
-/// point `p` on the line and a point of the arc at most `L` from it; so `p` lies at
-/// `s ≤ L + L/8`, and `q` within `L/2` of the line, its foot at most `s + L/2` from `O`.
-/// [`at_shared_vertex`] then walks the line from the vertex's foot, at most
-/// `|vertex − O| ≤ L/4` from `O`, to `q`'s foot, and asks that each of four points along the
-/// way lie within `2L` of the arc. Each lies at most `s + L/2` from `O`, so at most
-/// `L + L/8 + L/2 + L/8 = 1.75L` from `T`, and the arc's projection, which tries the arc's
-/// ends, finds a point of it no farther. So every meeting is discarded, as it would be after the
-/// search: the old answer, with no search.
+/// A line and a spline, neither a conic, meet only through the sampled search, which reports the
+/// midpoint `q` of a point of one and a point of the other at most `L` apart, each on its edge:
+/// `X = O + s·u` and `N = T + w` with `|X − N| ≤ L`. Now `|X − N| ≥ |s·u − w| − |O − T|`, and
+/// `|s·u − w|² = s²|u|² − 2s·u·w + |w|² ≥ s²|u|² + |w|²`, so `s²|u|² + |w|² ≤ (9L/8)²`. Then
+/// `q − V = ((O − V) + (T − V))/2 + (s·u + w)/2`, with `|O − V| ≤ L/4`, `|T − V| ≤ L/8` and
+/// `|s·u + w|² = s²|u|² + 2s·u·w + |w|² ≤ (9L/8)²`, so `|q − V| ≤ 3L/16 + 9L/16 = 3L/4`: within
+/// `L` of the vertex, where [`at_shared_vertex`] discards it at its first test, whichever edge it
+/// walks. The quarter of `L` to spare takes up rounding in these tests. So every meeting is
+/// discarded, as it would be after the search: the old answer, with no search.
 fn leave_apart(out: &Brep, a: EdgeId, b: EdgeId) -> bool {
     let (ea, eb) = (out.edge(a), out.edge(b));
-    let (Some(Curve::Line(line)), Some(Curve::Nurbs(n))) = (&ea.curve, &eb.curve) else {
-        return false;
+    let (line, el, n, en) = match (&ea.curve, &eb.curve) {
+        (Some(Curve::Line(line)), Some(Curve::Nurbs(n))) => (line, ea, n, eb),
+        (Some(Curve::Nurbs(n)), Some(Curve::Line(line))) => (line, eb, n, ea),
+        _ => return false,
     };
     let ctrl = n.control_points();
-    let whole =
-        (eb.range.0 - n.domain().0).abs() <= 1e-12 && (eb.range.1 - n.domain().1).abs() <= 1e-12;
-    if n.degree() != 2
-        || ctrl.len() != 3
-        || !whole
+    let (d0, d1) = n.domain();
+    if en.range.0 < d0
+        || en.range.1 > d1
         || n.weights().is_some_and(|w| w.iter().any(|&w| w <= 0.0))
-        || ea.start == ea.end
+        || el.start == el.end
     {
         return false;
     }
-    let shared: Vec<VertexId> = [ea.start, ea.end]
+    let shared: Vec<VertexId> = [el.start, el.end]
         .into_iter()
-        .filter(|v| [eb.start, eb.end].contains(v))
+        .filter(|v| [en.start, en.end].contains(v))
         .collect();
     let [v] = shared[..] else { return false };
     let at = out.vertex(v).point;
     let near = 0.125 * tol::LINEAR;
-    let (tip, sides) = if ctrl[0].dist(at) <= near {
-        (ctrl[0], [ctrl[1], ctrl[2]])
-    } else if ctrl[2].dist(at) <= near {
-        (ctrl[2], [ctrl[1], ctrl[0]])
+    let (Some(&first), Some(&last)) = (ctrl.first(), ctrl.last()) else {
+        return false;
+    };
+    let tip = if first.dist(at) <= near {
+        first
+    } else if last.dist(at) <= near {
+        last
     } else {
         return false;
     };
     // The line's end at the vertex, and its direction away from there.
-    let (end, u) = if ea.start == v {
-        (ea.range.0, line.dir)
+    let (end, u) = if el.start == v {
+        (el.range.0, line.dir)
     } else {
-        (ea.range.1, -line.dir)
+        (el.range.1, -line.dir)
     };
     if Curve::Line(line.clone()).eval(end).dist(tip) > near {
         return false;
     }
-    sides.iter().all(|&side| u.dot(side - tip) <= 0.0)
+    ctrl.iter().all(|&p| u.dot(p - tip) <= 0.0)
 }
 
 /// Whether edge `e` is a seam of face `f`: run by two of its coedges, one each way.
@@ -1796,59 +1798,169 @@ mod tests {
         Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap()
     }
 
+    /// A flat face of `v`, a line from `out` to `v` (or from `v` to `out` where `line_in`), a
+    /// spline from `v` through `inner` to `tip_end` with weights `weights`, and lines from there
+    /// through `corner` back to `out`, the spline first in the loop where `spline_first`; with its
+    /// face, line and spline. The face need be no valid one: [`super::crossings_by`] reads only its
+    /// edges.
+    #[allow(clippy::too_many_arguments)]
+    fn line_and_spline(
+        out: Vec3,
+        v: Vec3,
+        inner: &[Vec3],
+        tip_end: Vec3,
+        corner: Vec3,
+        weights: Option<Vec<f64>>,
+        line_in: bool,
+        spline_first: bool,
+    ) -> (Brep, super::FaceId, super::EdgeId, super::EdgeId) {
+        use super::{CoedgeSpec, PCurve};
+        use crate::geom::{Curve, Line, NurbsCurve, Plane, Surface};
+        let mut b = Brep::new();
+        let ids = [out, v, tip_end, corner].map(|p| b.add_vertex(p));
+        let straight = |b: &mut Brep, i: usize, j: usize| {
+            let (p, q) = (b.vertex(ids[i]).point, b.vertex(ids[j]).point);
+            let (l, len) = Line::through(p, q).unwrap();
+            b.add_edge(Curve::Line(l), (0.0, len), ids[i], ids[j])
+        };
+        let line = if line_in {
+            straight(&mut b, 1, 0)
+        } else {
+            straight(&mut b, 0, 1)
+        };
+        let mut ctrl = vec![v];
+        ctrl.extend_from_slice(inner);
+        ctrl.push(tip_end);
+        let degree = ctrl.len().min(4) - 1;
+        let spans = ctrl.len() - degree;
+        let mut knots = vec![0.0; degree + 1];
+        knots.extend((1..spans).map(|k| k as f64 / spans as f64));
+        knots.extend(vec![1.0; degree + 1]);
+        let n = NurbsCurve::new(degree, knots, ctrl, weights).unwrap();
+        let spline = b.add_edge(Curve::Nurbs(Box::new(n)), (0.0, 1.0), ids[1], ids[2]);
+        let side = straight(&mut b, 2, 3);
+        let back = straight(&mut b, 3, 0);
+        let surface = Surface::Plane(Plane { frame: up() });
+        let f = b.add_face(surface.clone(), false, []);
+        let mut edges = vec![line, spline, side, back];
+        if spline_first {
+            edges.rotate_left(1);
+        }
+        let specs = edges
+            .into_iter()
+            .map(|e| CoedgeSpec {
+                edge: e,
+                reversed: false,
+                pcurve: PCurve::Projected {
+                    seed: surface.project(b.vertex(b.edge(e).start).point),
+                },
+            })
+            .collect();
+        b.add_loop(f, specs);
+        (b, f, line, spline)
+    }
+
     #[test]
     fn a_line_leaving_a_conics_end_is_passed_over_only_where_the_search_finds_nothing_kept() {
         // A flat face: a line from (0, 0) out at angle `a`, a conic's arc from there through the
         // control point (1, 1) to (2, 0), and two lines closing it. The line leaves square to
         // the arc's first side at 135°: just past that the pair is passed over, just short of it
-        // searched, and either way the face's crossings are those the full search gives.
-        use super::{CoedgeSpec, EdgeId, PCurve, crossings_by, leave_apart};
-        use crate::geom::{Curve, Line, NurbsCurve, Plane, Surface};
+        // searched, and either way the face's crossings are those the full search gives. So it
+        // is with the arc first or the line first, and with the line run either way.
+        use super::{EdgeId, crossings_by, leave_apart};
+        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
         for (a, passed) in [
             (0.75 * PI + 1e-9, true),
             (0.75 * PI + 0.3, true),
             (0.75 * PI - 1e-9, false),
         ] {
-            let mut b = Brep::new();
-            let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
-            let (v, tip_end, corner) = (at(0.0, 0.0), at(2.0, 0.0), at(2.0, 2.0));
-            let out = at(a.cos(), a.sin());
-            let ids = [out, v, tip_end, corner].map(|p| b.add_vertex(p));
-            let straight = |b: &mut Brep, i: usize, j: usize| {
-                let (p, q) = (b.vertex(ids[i]).point, b.vertex(ids[j]).point);
-                let (l, len) = Line::through(p, q).unwrap();
-                b.add_edge(Curve::Line(l), (0.0, len), ids[i], ids[j])
-            };
-            let line = straight(&mut b, 0, 1);
-            let conic = NurbsCurve::new(
-                2,
-                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-                vec![v, at(1.0, 1.0), tip_end],
-                Some(vec![1.0, 0.7, 1.0]),
-            )
-            .unwrap();
-            let arc = b.add_edge(Curve::Nurbs(Box::new(conic)), (0.0, 1.0), ids[1], ids[2]);
-            let side = straight(&mut b, 2, 3);
-            let back = straight(&mut b, 3, 0);
-            let surface = Surface::Plane(Plane { frame: up() });
-            let f = b.add_face(surface.clone(), false, []);
-            let specs = [line, arc, side, back]
-                .into_iter()
-                .map(|e| CoedgeSpec {
-                    edge: e,
-                    reversed: false,
-                    pcurve: PCurve::Projected {
-                        seed: surface.project(b.vertex(b.edge(e).start).point),
-                    },
+            for (line_in, spline_first) in [(false, false), (true, false), (false, true)] {
+                let (b, f, line, arc) = line_and_spline(
+                    at(a.cos(), a.sin()),
+                    at(0.0, 0.0),
+                    &[at(1.0, 1.0)],
+                    at(2.0, 0.0),
+                    at(2.0, 2.0),
+                    Some(vec![1.0, 0.7, 1.0]),
+                    line_in,
+                    spline_first,
+                );
+                assert_eq!(leave_apart(&b, line, arc), passed, "{a}");
+                assert_eq!(leave_apart(&b, arc, line), passed, "{a}");
+                let fresh = |_: EdgeId| true;
+                let full = crossings_by(&b, f, &fresh, false);
+                assert_eq!(crossings_by(&b, f, &fresh, true), full, "{a}");
+                assert!(full.is_empty(), "{a}: {full:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_and_a_spline_from_one_vertex_cross_where_the_full_search_says_whether_passed_over() {
+        // Random flat faces of a line and a spline of degree 2 or 3 from one vertex, closed by two
+        // lines that may cross either: the crossings with pairs passed over are those of the full
+        // search, whichever edge comes first; many pairs are passed over, and many faces cross. The draws take
+        // integers and square roots alone, which round the same on every platform.
+        use super::{EdgeId, crossings_by, leave_apart};
+        let mut seed: u64 = 0x5eed_b1e4d;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as f64) / f64::from(1u32 << 31)
+        };
+        let (mut passed, mut crossed) = (0, 0);
+        for case in 0..300 {
+            let v = Vec3::new(next() - 0.5, next() - 0.5, 0.0);
+            // The line's direction out of `v`, and the spline's control points: behind the line
+            // (square to or back from it) in most draws, anywhere in the rest.
+            let (dx, dy) = (next() - 0.5, next() - 0.5);
+            let norm = (dx * dx + dy * dy).sqrt().max(1e-3);
+            let u = Vec3::new(dx / norm, dy / norm, 0.0);
+            let w = Vec3::new(-u.y, u.x, 0.0);
+            let behind = next() < 0.7;
+            let count = 2 + (next() * 3.0) as usize;
+            let mut pts: Vec<Vec3> = (0..count)
+                .map(|_| {
+                    let back = if behind {
+                        -2.0 * next()
+                    } else {
+                        4.0 * next() - 2.0
+                    };
+                    v + u * back + w * (4.0 * next() - 2.0)
                 })
                 .collect();
-            b.add_loop(f, specs);
-            assert_eq!(leave_apart(&b, line, arc), passed, "{a}");
+            let tip_end = pts.pop().unwrap();
+            let weights = (next() < 0.5).then(|| {
+                (0..count + 1)
+                    .map(|_| 0.3 + 2.7 * next())
+                    .collect::<Vec<f64>>()
+            });
+            let out = v + u * (0.5 + 2.0 * next());
+            let corner = Vec3::new(4.0 * next() - 2.0, 4.0 * next() - 2.0, 0.0);
+            let (line_in, spline_first) = (next() < 0.5, next() < 0.5);
+            let (b, f, line, spline) = line_and_spline(
+                out,
+                v,
+                &pts,
+                tip_end,
+                corner,
+                weights,
+                line_in,
+                spline_first,
+            );
+            if leave_apart(&b, line, spline) {
+                passed += 1;
+            }
             let fresh = |_: EdgeId| true;
             let full = crossings_by(&b, f, &fresh, false);
-            assert_eq!(crossings_by(&b, f, &fresh, true), full, "{a}");
-            assert!(full.is_empty(), "{a}: {full:?}");
+            if !full.is_empty() {
+                crossed += 1;
+            }
+            assert_eq!(crossings_by(&b, f, &fresh, true), full, "case {case}");
         }
+        assert!(passed >= 100, "{passed} passed over");
+        assert!(crossed >= 30, "{crossed} with crossings");
     }
 
     fn prism(profile: &Profile, h: f64, id: &str) -> Brep {
