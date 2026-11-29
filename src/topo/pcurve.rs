@@ -298,6 +298,22 @@ pub(crate) fn follow(
     follow(s, curve, (mid, t1), h, side)
 }
 
+/// `uv`, an image of curve `c` at `to` continued from `mid` at `tm`, moved by whole periods of
+/// `u` onto the image [`azimuth_lift`] follows exactly from there. `None` where the lift does not
+/// apply, or where `uv`'s angle is not the lift's but for whole periods: it lies on another
+/// sheet, a pole's leaving angle, which the lift does not speak for.
+pub(crate) fn lift_onto(
+    s: &Surface,
+    c: &Curve,
+    (tm, mid): (f64, Vec2),
+    to: f64,
+    uv: Vec2,
+) -> Option<Vec2> {
+    let want = azimuth_lift(s, c, tm, mid, to)?;
+    let u = uv.x + ((want - uv.x) / TAU).round() * TAU;
+    ((u - want).abs() <= 1e-6 * TAU).then_some(Vec2::new(u, uv.y))
+}
+
 /// The axis that `u` of `s` is the angle about, as a point on it and a unit direction: a
 /// cylinder's, a cone's, a sphere's, a torus's and a surface of revolution's.
 fn angle_axis(s: &Surface) -> Option<(Point3, Vec3)> {
@@ -311,12 +327,12 @@ fn angle_axis(s: &Surface) -> Option<(Point3, Vec3)> {
     }
 }
 
-/// The `u` of the image of curve `c` at `end`, where its image at `tm` is `mid` and `u` is the angle
-/// about the surface's axis ([`angle_axis`]), followed exactly along the curve rather than step by
-/// step: `None` for any other surface, where the curve meets the plane below within
+/// The `u` of the image of curve `c` at `end`, where its image at `tm` is `mid` and `u` is the
+/// angle about the surface's axis ([`angle_axis`]), followed exactly along the curve rather than
+/// step by step: `None` for any other surface, where the curve meets the plane below within
 /// [`tol::LINEAR`] of the axis or starts or ends that near it, where the angle is not defined (a
-/// curve through a pole, which a march carries across instead), or where it keeps
-/// within that of the plane between two zeros, so its side there is not told.
+/// curve through a pole, which a march carries across instead), or where it keeps within that of
+/// the plane between two zeros, so its side there is not told.
 ///
 /// Measure the angle φ about the axis from the half-plane through the curve's point at `tm`, in
 /// (−π, π]. It jumps by a whole turn only where the curve crosses the opposite half-plane, which

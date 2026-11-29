@@ -815,6 +815,16 @@ impl Brep {
                         (Some(curve), None) => surface.project_near(curve.eval(t), hint),
                         (None, _) => surface.project_near(self.vertex(edge.start).point, hint),
                     };
+                    // Continuation reads a step that turns the angle about the surface's axis by
+                    // over three quarters of a period, as one beside a pole can, as a short turn
+                    // back. The angle is followed exactly from the point before where it can be,
+                    // and the step's image moved by the whole periods it lost.
+                    let uv = match (&edge.curve, i.checked_sub(1)) {
+                        (Some(curve), Some(k)) => {
+                            pcurve::lift_onto(surface, curve, (ts[k], out[k]), t, uv).unwrap_or(uv)
+                        }
+                        _ => uv,
+                    };
                     hint = uv;
                     out.push(uv);
                 }

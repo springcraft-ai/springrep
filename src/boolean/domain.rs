@@ -13,7 +13,7 @@ use crate::{
     tol,
     topo::{
         PCurve,
-        pcurve::{azimuth_lift, map_spline, spline_rate, spline_uv},
+        pcurve::{lift_onto, map_spline, spline_rate, spline_uv},
         project_on,
     },
 };
@@ -131,21 +131,19 @@ impl Trim {
     }
 
     /// The image at `to` followed exactly from `uv` at `from`, where the angle about the
-    /// surface's axis can be: [`azimuth_lift`] gives `u`, and a march not halving for `u` gives
-    /// `v` and an angle a whole number of periods from the lift's. `None` where the lift does not
-    /// apply (a curve through or beside the axis, a stretch in the counting plane, a surface with
-    /// no axis), or where the march's angle is not the lift's but for whole periods: it landed
-    /// on another sheet, a pole's leaving angle, which the lift does not speak for.
+    /// surface's axis can be: a march not halving for `u` gives `v` and an angle, which
+    /// [`lift_onto`] moves by whole periods onto the angle the exact lift gives. `None` where the
+    /// lift does not apply (a curve through or beside the axis, a stretch in the counting plane, a
+    /// surface with no axis), or where the march's angle is not the lift's but for whole periods:
+    /// it landed on another sheet, a pole's leaving angle, which the lift does not speak for.
     pub(crate) fn lifted_image(
         &self,
         s: &Surface,
         (from, uv): (f64, Vec2),
         to: f64,
     ) -> Option<Vec2> {
-        let want = azimuth_lift(s, self.curve.as_deref()?, from, uv, to)?;
-        let at = self.march(s, (from, uv), to, false);
-        let u = at.x + ((want - at.x) / TAU).round() * TAU;
-        ((u - want).abs() <= 1e-6 * TAU).then_some(Vec2::new(u, at.y))
+        let c = self.curve.as_deref()?;
+        lift_onto(s, c, (from, uv), to, self.march(s, (from, uv), to, false))
     }
 
     /// The image at `to`, continued from `uv` at `from`: exactly where [`Trim::lifted_image`]
@@ -1312,10 +1310,10 @@ pub(crate) fn wrap_angle(a: f64) -> f64 {
 /// chord, turns about it by over half a turn, and the nearest image is then a period off. Such a
 /// step is halved until each part turns it by under a quarter, as `pcurve::follow` does for an
 /// edge's image; a step through the pole itself, which cannot be halved further, keeps the image
-/// it lands on. This is the fallback: the angle about a surface's axis is followed exactly by
-/// [`azimuth_lift`] wherever the curve keeps off the axis, and `u` is halved for only where it
-/// cannot be (`halve_u`). A torus's tube angle and a periodic spline surface's or extrusion's
-/// parameters are always halved for.
+/// it lands on. This is the fallback: the angle about a surface's axis is followed exactly
+/// ([`Trim::lifted_image`]) wherever the curve keeps off the axis, and `u` is halved for only
+/// where it cannot be (`halve_u`). A torus's tube angle and a periodic spline surface's or
+/// extrusion's parameters are always halved for.
 pub(crate) fn continue_image(
     tr: &Trim,
     s: &Surface,

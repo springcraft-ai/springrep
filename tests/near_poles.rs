@@ -442,10 +442,16 @@ fn a_cone_below_a_steep_plane_round_its_apex_measures_exactly_at_any_turn() {
     let body = cone(&Frame::WORLD, 0.0, 1.0, 1.0, "cone").unwrap();
     let whole = (PI / 3.0, PI * 2f64.sqrt() + PI);
     // The last plane rounds the apex wholly below the top, a solid a tenth across, whose figures
-    // the measures' quadrature gives to an absolute error rather than a relative one.
+    // the measures' quadrature gives to an absolute error rather than a relative one. The three
+    // before it pass the apex within 1.5e-3 to 5e-4, where a step of a sixteenth of an edge
+    // turns the angle about the axis by over three quarters of a turn; the mass properties'
+    // volume is read a little coarser there.
     for (c, d, rel) in [
         (0.9999f64, 0.01f64, 1e-11),
         (0.99, 0.01, 1e-11),
+        (0.9999, 3e-3, 1e-10),
+        (0.9999, 1e-3, 1e-10),
+        (0.9995, 1e-3, 1e-10),
         (0.99, 1e-3, 1e-9),
     ] {
         let e = (1.0 - d) / c;
