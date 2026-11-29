@@ -441,6 +441,13 @@ fn branch(
     Branch::new(all, false, end.into_iter().chain(back_end).collect())
 }
 
+/// `p` with its parameters on both surfaces, where it lies within the tolerance of both.
+fn on_both(a: &Surface, b: &Surface, p: Point3) -> Option<(Point3, UvPair)> {
+    let uv = params(a, b, p);
+    let near = |s: &Surface, w: Vec2| s.eval(w.x, w.y).dist(p) <= tol::LINEAR;
+    (near(a, uv.0) && near(b, uv.1)).then_some((p, uv))
+}
+
 /// Every branch of `a ∩ b` through the seeds, within `region`, and the points where branches
 /// cross because the surfaces touch there.
 pub(crate) fn trace(
@@ -453,7 +460,12 @@ pub(crate) fn trace(
     let mut branches: Vec<Branch> = Vec::new();
     let mut crossings = Vec::new();
     for &s in seeds {
-        let Some((p, uv)) = refine_onto_both_near(a, b, s, None) else {
+        // A seed already on both to the tolerance, as an edge's meeting with the other face is,
+        // starts a branch where Newton's steps cannot settle it closer: beside a bounded surface's
+        // edge, where its nearest point stalls on the boundary, or where the surfaces cross at so
+        // shallow an angle that the steps wander along the band they share.
+        let Some((p, uv)) = refine_onto_both_near(a, b, s, None).or_else(|| on_both(a, b, s))
+        else {
             continue;
         };
         if !inside(region, p) || tangent(a, b, uv).is_none() {
