@@ -38,6 +38,45 @@ pub(crate) fn slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> 
     Ok(out)
 }
 
+/// The slabs of faces `fs` of `s` moved `by`: one for each face ([`slab`]), but one for each set
+/// of faces on one closed extrusion that runs round its whole curve between them, whose slab past
+/// the curve's radius of curvature is trimmed only as a whole ([`extruded_slab_of`]). Each slab's
+/// faces are named as all the faces it is of.
+pub(crate) fn slabs(
+    s: &Brep,
+    fs: impl IntoIterator<Item = FaceId>,
+    by: f64,
+    feature: &str,
+) -> Result<Vec<Brep>> {
+    let mut groups: Vec<Vec<FaceId>> = Vec::new();
+    for f in fs {
+        let face = s.face(f);
+        let closed = matches!(&face.surface, Surface::Extrusion(e) if e.curve.period().is_some());
+        let with = groups.iter_mut().find(|g| {
+            let h = s.face(g[0]);
+            closed && h.surface == face.surface && h.reversed == face.reversed
+        });
+        match with {
+            Some(g) => g.push(f),
+            None => groups.push(vec![f]),
+        }
+    }
+    let mut out = Vec::new();
+    for g in groups {
+        if g.len() == 1 {
+            out.push(slab(s, g[0], by, feature)?);
+            continue;
+        }
+        let mut b = extruded_slab_of(s, &g, by, feature)?;
+        let names: BTreeSet<FaceName> = g.iter().flat_map(|&f| s.face(f).names.clone()).collect();
+        for h in b.face_ids().collect::<Vec<_>>() {
+            b.set_face_names(h, names.clone());
+        }
+        out.push(b);
+    }
+    Ok(out)
+}
+
 /// [`slab`] with the faces named as the pieces it is built from name them.
 pub(crate) fn slab_of(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
     Ok(match &s.face(f).surface {
@@ -145,15 +184,32 @@ fn plane_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
 /// the curve's radius of curvature trimmed where it crosses itself (Farouki and Neff 1990),
 /// extruded. The points of those loops lie nearer the curve elsewhere, so the trim loses nothing.
 fn extruded_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
+    extruded_slab_of(s, &[f], by, feature)
+}
+
+/// [`extruded_slab`] of faces `fs` together, all on one extrusion and facing one way, which
+/// between them run round its whole curve: a closed curve split into stretches, as an ellipse
+/// drawn in two halves, whose parallel past its radius of curvature can only be trimmed whole.
+fn extruded_slab_of(s: &Brep, fs: &[FaceId], by: f64, feature: &str) -> Result<Brep> {
+    let f = fs[0];
     let face = s.face(f);
     let Surface::Extrusion(ex) = &face.surface else {
         unreachable!("an extrusion face")
     };
+    if fs[1..]
+        .iter()
+        .any(|&g| s.face(g).surface != face.surface || s.face(g).reversed != face.reversed)
+    {
+        return unsupported("the slab of extrusion faces on different surfaces");
+    }
     let curve = &ex.curve;
     let Some(up) = ex.dir.unit() else {
         return unsupported("the slab of an extrusion along no direction");
     };
     let Some(period) = curve.period() else {
+        if fs.len() > 1 {
+            return unsupported("the slab of extrusion faces of an open curve together");
+        }
         return open_extruded_slab(s, f, curve, up, by, feature);
     };
     let u0 = curve.domain().0;
@@ -168,7 +224,7 @@ fn extruded_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
     }
     // The face must run between two copies of the whole curve, joined by its seam.
     let mut rims: Vec<(f64, f64)> = Vec::new();
-    for &lp in &face.loops {
+    for &lp in fs.iter().flat_map(|&g| &s.face(g).loops) {
         for &c in &s.lp(lp).coedges {
             let x = s.edge(s.coedge(c).edge);
             let Some(c) = &x.curve else {

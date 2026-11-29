@@ -284,9 +284,7 @@ fn convex_apex(s: &Brep, f: FaceId) -> bool {
 fn grown(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
     let edges = convex_edges(s)?;
     let mut parts = vec![s.clone()];
-    for f in s.face_ids() {
-        parts.push(near::slab(s, f, distance, feature)?);
-    }
+    parts.extend(near::slabs(s, s.face_ids(), distance, feature)?);
     for &e in &edges {
         parts.push(near::tube(s, e, distance, feature)?);
     }

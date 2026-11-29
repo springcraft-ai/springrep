@@ -135,10 +135,7 @@ pub(super) fn near_inside(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> R
         .into_iter()
         .filter(|&e| edge_faces(s, e).is_some_and(|(f, g)| kept(f) || kept(g)))
         .collect();
-    let mut parts = Vec::new();
-    for f in s.face_ids().filter(|&f| kept(f)) {
-        parts.push(near::slab(s, f, -t, feature)?);
-    }
+    let mut parts = near::slabs(s, s.face_ids().filter(|&f| kept(f)), -t, feature)?;
     for &e in &concave {
         parts.push(near::tube(s, e, t, feature)?);
     }
