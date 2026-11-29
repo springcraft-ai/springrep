@@ -620,10 +620,10 @@ impl<'a> Rays<'a> {
                 (uv, s.eval(uv.x, uv.y).dist(p))
             };
             let mut j = i;
-            while j + 1 < hits.len()
-                && hits[j + 1].face == h.face
-                && foot(0.5 * (hits[j].t + hits[j + 1].t)).1 <= ON
-            {
+            while j + 1 < hits.len() && hits[j + 1].face == h.face && {
+                let t = 0.5 * (hits[j].t + hits[j + 1].t);
+                !clear_of(s, o + d * t, ON) && foot(t).1 <= ON
+            } {
                 j += 1;
             }
             if j == i {
@@ -662,6 +662,44 @@ impl<'a> Rays<'a> {
     }
 }
 
+/// Whether `p` lies farther than `r` from every point of spline surface `s`, by the boxes of its
+/// Bézier pieces, each the box of its own control points, which hold the piece since its weights
+/// are positive (Piegl and Tiller, *The NURBS Book*, 2nd ed., 1997, §4.2): `p` farther than `r`
+/// from each box is farther than that from the surface, so from its foot, which
+/// [`Surface::project`] finds on the surface. A piece whose box comes that near is halved (de
+/// Casteljau), each half in the box of its own control points, at most [`CLEAR_HALVINGS`] times
+/// in all. False for any other surface, and where the halvings do not settle it.
+///
+/// [`Rays::touches`] asks it before projecting the middle between two crossings of one face onto
+/// a spline surface, the costliest step of a ray through a stretched face: the middle of a chord
+/// through such a face lies well inside it, and the answer is the one the projection would give.
+fn clear_of(s: &Surface, p: Point3, r: f64) -> bool {
+    let Surface::Nurbs(ns) = s else {
+        return false;
+    };
+    let at = Aabb { min: p, max: p };
+    let mut near = Vec::new();
+    ns.patch_tree().within(&at, r, &mut near);
+    // The tree's boxes are the pieces' own, in their order.
+    let pieces = ns.beziers();
+    let mut open: Vec<_> = near.iter().map(|&k| pieces[k].clone()).collect();
+    let mut halvings = 0;
+    while let Some(piece) = open.pop() {
+        if box_gap(&piece.bbox(), &at) > r {
+            continue;
+        }
+        if halvings == CLEAR_HALVINGS {
+            return false;
+        }
+        halvings += 1;
+        open.extend(piece.halves(piece.longer_in_u()));
+    }
+    true
+}
+
+/// The most pieces [`clear_of`] halves for one point.
+const CLEAR_HALVINGS: usize = 64;
+
 /// The stretch of the line `o + t·d` inside box `bb` widened by `pad` on every side, from the
 /// slabs between each pair of its faces; `None` where it misses.
 fn through_box(o: Point3, d: Vec3, bb: &Aabb, pad: f64) -> Option<(f64, f64)> {
@@ -698,6 +736,73 @@ mod tests {
     fn rays_stay_unwind_safe() {
         fn unwind_safe<T: std::panic::UnwindSafe>() {}
         unwind_safe::<Rays<'static>>();
+    }
+
+    #[test]
+    fn a_point_clear_of_a_spline_surfaces_pieces_is_farther_than_its_foot() {
+        // An ellipsoid and a sheared cylinder, their faces rational splines, and points drawn by a
+        // fixed generator through their boxes and near their surfaces, against several reaches.
+        let ellipsoid = primitive::ellipsoid(
+            &frame([0.5, -0.25, 1.0], [0.3, 0.2, 0.9], [1.0, 0.0, 0.0]),
+            Vec3::new(3.0, 1.0, 1.5),
+            "e",
+        )
+        .unwrap();
+        let rod = primitive::cylinder(&Frame::WORLD, 1.0, 4.0, "c").unwrap();
+        let shear = crate::edit::Affine {
+            m: [[1.0, 0.0, 0.6], [0.0, 2.0, 0.0], [0.0, 0.3, 1.0]],
+            t: Vec3::new(0.25, 0.0, -1.0),
+        };
+        let sheared = crate::edit::affine(&rod, &shear).unwrap();
+        let mut seed: u64 = 0x5eed_0005;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut cleared, mut asked) = (0, 0);
+        for b in [&ellipsoid, &sheared] {
+            let bb = measure::bbox(b);
+            for f in b.face_ids() {
+                let s = &b.face(f).surface;
+                if !matches!(s, Surface::Nurbs(_)) {
+                    continue;
+                }
+                for k in 0..200 {
+                    let d = bb.max - bb.min;
+                    let mut p = Vec3::new(
+                        bb.min.x + d.x * next(),
+                        bb.min.y + d.y * next(),
+                        bb.min.z + d.z * next(),
+                    );
+                    if k % 4 == 0 {
+                        // A point a hair off the surface.
+                        let uv = s.project(p);
+                        p = s.eval(uv.x, uv.y) + s.normal(uv.x, uv.y) * (1e-3 * next());
+                    }
+                    let uv = s.project(p);
+                    let foot = s.eval(uv.x, uv.y).dist(p);
+                    for r in [ON, 1e-3, 0.1] {
+                        asked += 1;
+                        if clear_of(s, p, r) {
+                            cleared += 1;
+                            assert!(foot > r, "{p:?} {foot} within {r}");
+                        }
+                    }
+                }
+            }
+        }
+        // Points well inside are cleared, so the test sees both answers.
+        assert!(
+            cleared > asked / 3 && cleared < asked,
+            "{cleared} of {asked}"
+        );
+        // Not a spline surface: never clear.
+        let plane = Surface::Plane(crate::geom::Plane {
+            frame: Frame::WORLD,
+        });
+        assert!(!clear_of(&plane, Vec3::new(0.0, 0.0, 5.0), ON));
     }
 
     fn frame(origin: [f64; 3], z: [f64; 3], x: [f64; 3]) -> Frame {
