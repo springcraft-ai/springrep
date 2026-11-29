@@ -2685,7 +2685,7 @@ impl<'a> Work<'a> {
                     .map(|&pi| self.canon[pi])
                     .collect()
             };
-            let regions = arrange::split(
+            let regions = arrange::split_sampled(
                 &face.dom.surface,
                 face.dom.reversed,
                 boundary,
@@ -2693,6 +2693,7 @@ impl<'a> Work<'a> {
                 &vertex_tol,
                 &slit,
                 &|pi| held.contains(&pi),
+                &self.sampler,
             )
             .map_err(|e| self.at_faces(e, &[fi]))?;
             intact.push(match before {

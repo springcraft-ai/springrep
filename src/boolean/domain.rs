@@ -311,7 +311,20 @@ struct SegmentGrid<'a> {
 impl SegmentGrid<'_> {
     const MAX_SIDE: usize = 512;
 
+    /// The most segments that are searched one by one, with no cells: a ring search costs more.
+    const FEW: usize = 128;
+
     fn new(segs: &[(Vec2, Vec2)]) -> SegmentGrid<'_> {
+        if segs.len() <= Self::FEW {
+            return SegmentGrid {
+                segs,
+                lo: Vec2::ZERO,
+                cell: 1.0,
+                nx: 0,
+                ny: 0,
+                cells: Vec::new(),
+            };
+        }
         let ends = || segs.iter().flat_map(|&(a, b)| [a, b]);
         let lo = ends().fold(Vec2::new(f64::INFINITY, f64::INFINITY), |m, p| {
             Vec2::new(m.x.min(p.x), m.y.min(p.y))
@@ -355,6 +368,14 @@ impl SegmentGrid<'_> {
 
     /// The distance from `p` to the nearest segment, infinite when there is none.
     fn nearest(&self, p: Vec2) -> f64 {
+        if self.cells.is_empty() {
+            // The least of the same distances the cells would give.
+            return self
+                .segs
+                .iter()
+                .map(|&(a, b)| segment_distance(p, a, b))
+                .fold(f64::INFINITY, f64::min);
+        }
         let (cx, cy) = self.cell_of(p);
         let mut best = f64::INFINITY;
         for r in 0..self.nx.max(self.ny) {
@@ -1161,6 +1182,7 @@ mod tests {
             }
         }
         let grid = SegmentGrid::new(&segs);
+        let few = SegmentGrid::new(&segs[..SegmentGrid::FEW]);
         for k in 0..400 {
             let p = Vec2::new(
                 -30.0 + 0.47 * k as f64,
@@ -1171,6 +1193,11 @@ mod tests {
                 .map(|&(a, b)| segment_distance(p, a, b))
                 .fold(f64::INFINITY, f64::min);
             assert_eq!(grid.nearest(p), all, "at {p:?}");
+            let all_few = segs[..SegmentGrid::FEW]
+                .iter()
+                .map(|&(a, b)| segment_distance(p, a, b))
+                .fold(f64::INFINITY, f64::min);
+            assert_eq!(few.nearest(p), all_few, "at {p:?}");
         }
         let flat = [(Vec2::new(1.0, 2.0), Vec2::new(1.0, 2.0))];
         assert_eq!(SegmentGrid::new(&flat).nearest(Vec2::new(4.0, 6.0)), 5.0);

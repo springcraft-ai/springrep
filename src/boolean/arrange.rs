@@ -4,7 +4,7 @@
 
 use std::f64::consts::TAU;
 
-use super::domain::{Domain, Trim, UvMap, direction_angle, polygon_area, wrap_angle};
+use super::domain::{Domain, Sampler, Trim, UvMap, direction_angle, polygon_area, wrap_angle};
 use crate::{Error, Result, geom::Surface, math::Vec2};
 
 /// How far apart, in mm along the surface, two parameter-plane images of one vertex may be and
@@ -256,10 +256,29 @@ pub(crate) fn split(
     slit: &dyn Fn(usize) -> bool,
     held: &dyn Fn(usize) -> bool,
 ) -> Result<Vec<Vec<Vec<Trim>>>> {
+    let sampler = Sampler::default();
+    split_sampled(
+        surface, reversed, boundary, cuts, vertex_tol, slit, held, &sampler,
+    )
+}
+
+/// As [`split`], the domains it builds built with `sampler`, which the caller builds the pieces'
+/// domains with too.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn split_sampled(
+    surface: &Surface,
+    reversed: bool,
+    boundary: Vec<Vec<Trim>>,
+    cuts: Vec<Trim>,
+    vertex_tol: &dyn Fn(usize) -> f64,
+    slit: &dyn Fn(usize) -> bool,
+    held: &dyn Fn(usize) -> bool,
+    sampler: &Sampler,
+) -> Result<Vec<Vec<Vec<Trim>>>> {
     if cuts.is_empty() {
         return Ok(vec![boundary]);
     }
-    let whole = Domain::new(surface.clone(), reversed, boundary.clone());
+    let whole = Domain::sampled(surface.clone(), reversed, boundary.clone(), sampler);
     let g = Graph {
         surface,
         sigma: if reversed { -1.0 } else { 1.0 },
@@ -479,10 +498,11 @@ pub(crate) fn split(
         outers.iter().map(|_| std::cell::OnceCell::new()).collect();
     let outer_domain = |k: usize| {
         outer_domains[k].get_or_init(|| {
-            Domain::new(
+            Domain::sampled(
                 surface.clone(),
                 reversed,
                 vec![loops_of(&cycles[outers[k]])],
+                sampler,
             )
         })
     };
