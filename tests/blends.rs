@@ -2635,3 +2635,23 @@ fn rim_rounds_whose_crease_leaves_its_end_along_the_strip_are_fitted_through_the
         assert_some_rims(Vec2::new(x, y), Vec2::new(w, h), r, walls);
     }
 }
+
+#[test]
+fn rim_rounds_whose_contacts_pass_without_meeting_are_refused_so_however_far_one_runs_on() {
+    // A hole 28.5 square at (12, −2), the rims of `v_min` and `u_max` rounded at 5.92: past their
+    // corner the round of `u_max` runs on most of a half turn round its circle, and its far end
+    // came round to the side of its near one. Each end is read off the turn swept, and the corner
+    // is refused for what it is: the contacts lie on the planes x = 37.6 and y = −25.9, which
+    // meet outside the ball.
+    let (c, r) = (Vec2::new(12.0, -2.0), 5.92);
+    let plane = |w: usize| (wall_place(c, POST, w).0 + r) * BALL / (BALL - r);
+    assert!(plane(0).hypot(plane(1)) > BALL);
+    let ball = sphere(&at_z(0.0), BALL, "ball").unwrap();
+    let post = extrude(&Profile::rect(c, POST.x, POST.y), &at_z(0.0), TOP, "post").unwrap();
+    let body = difference(&ball, &post).unwrap();
+    let pairs = [(WALLS[0].0, "ball.skin"), (WALLS[1].0, "ball.skin")];
+    let Err(Error::Unsupported(why)) = fillet(&body, &pairs, r, "rim") else {
+        panic!("rims whose contacts pass");
+    };
+    assert!(why.ends_with("pass without meeting"), "{why}");
+}

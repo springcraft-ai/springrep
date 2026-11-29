@@ -119,6 +119,10 @@ impl Lane {
             .ok_or("a section with no blend side")?
             .segment
             .clone();
+        // A ring's swept turns, from where it starts about its circle: which end a cap is at is
+        // read from them, where a long run on past one end reaches past the half turn opposite
+        // the edge's middle.
+        let mut turned: Option<(Frame, f64, f64)> = None;
         let swept = match s.path {
             // Only the blend face is kept, and the solid it is sewn into is checked whole.
             Path::Prism { frame, length } => sweep::extrude_unchecked(
@@ -186,6 +190,7 @@ impl Lane {
                     return Err("a blend on most of a circle that ends on other faces".into());
                 }
                 let f = ring_frame(&circle, t0 - turn[0]);
+                turned = Some((circle, t0 - turn[0], total));
                 sweep::revolve_unchecked(&o.profile, &f, circle.origin, circle.z, total, feature)
             }
         }
@@ -228,7 +233,16 @@ impl Lane {
                 found[0][k] = true;
             } else {
                 let mid = curve.eval(0.5 * (edge.range.0 + edge.range.1));
-                let k = usize::from(lane.locate(mid).1 > 0.5);
+                let k = match turned {
+                    Some((circle, start, total)) => {
+                        let l = circle.to_local(mid);
+                        let from = (l.y.atan2(l.x) - start).rem_euclid(TAU);
+                        // Past the middle of the swept turn, short of where it would come round
+                        // to its start again, the cap is the far end's.
+                        usize::from(from > 0.5 * total && from < 0.5 * (total + TAU))
+                    }
+                    None => usize::from(lane.locate(mid).1 > 0.5),
+                };
                 lane.caps[k] = c;
                 found[1][k] = true;
             }
