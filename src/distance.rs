@@ -11,6 +11,10 @@
 //! material are at distance zero: a vertex of one, or the middle of an edge, clearly inside the
 //! other says so before either is meshed, and a corner of one's mesh clearly inside the other
 //! before the search.
+//!
+//! A whole arena that is one solid in closed form, a solid torus or a solid proved convex, is not
+//! meshed where the answer has a closed form (see `Form`): its nearest point to a point, a ball's
+//! distance from it, and two convex polyhedra a plane parts.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
@@ -1192,8 +1196,8 @@ impl<'a> Nearest<'a> {
 
     /// The arena's solids, insides counted in: a point a solid holds is its own nearest point.
     ///
-    /// A solid in closed form (see [`Form`]) is neither meshed nor given rays: its nearest point
-    /// to any point is worked out directly (see [`Form::nearest`]).
+    /// A solid in closed form, a solid torus or a solid proved convex, is neither meshed nor given
+    /// rays: its nearest point to any point is worked out directly.
     pub fn solid(b: &'a Brep) -> Result<Nearest<'a>> {
         let selection = Selection::body(b);
         if let Some(form) = Form::of(b, &selection) {
