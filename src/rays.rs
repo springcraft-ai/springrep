@@ -352,6 +352,13 @@ impl<'a> Rays<'a> {
         self.decide(p, true)
     }
 
+    /// Whether the arena's solids hold `p`, by the parity of rays alone where the regions of a
+    /// convex solid do not settle it: [`Rays::holds`], without its answer for a point within the
+    /// tolerance of a face, which rays decide where they can, as the booleans' classifier does.
+    pub(crate) fn parity(&self, p: Point3) -> Option<bool> {
+        self.decide(p, false)
+    }
+
     fn decide(&self, p: Point3, faces_hold: bool) -> Option<bool> {
         if self.seeds.cells.is_empty() {
             return Some(false);
@@ -747,6 +754,7 @@ mod tests {
         points.extend(about_the_boundary(&fast, 60, &steps));
         for p in points {
             assert_eq!(fast.holds(p), slow.holds(p), "{name} at {p:?}");
+            assert_eq!(fast.parity(p), slow.parity(p), "{name} at {p:?}");
         }
     }
 

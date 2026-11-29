@@ -2381,6 +2381,8 @@ finds every such cell. A ray that passes through an edge, grazes a face or start
 say, and the next of a fixed set of directions is tried; a point no ray decides is on the boundary.
 There is one such query: the booleans' own classifier (`boolean::classify`) follows the same rules
 on the same intersection, without the mesh, for the few points a boolean asks about.
+`distance::Nearest` asks the arena's rays by parity alone, which is that classifier's answer
+wherever both decide.
 
 A convex solid is settled by its faces' surfaces instead, once the arena is proved convex
 ([`rays/convex.rs`](../src/rays/convex.rs)). Each face lies on a plane, or on a sphere, cylinder or

@@ -30,6 +30,7 @@ use crate::{
         self,
         bvh::{Bvh, on_segment, on_triangle, segment_triangle, segments},
     },
+    rays::Rays,
     tol,
     topo::{Brep, EdgeId, FaceId, SolidId, VertexId},
 };
@@ -356,7 +357,7 @@ impl Side<'_> {
     /// on the exact faces: a corner within the mesh's deflection of this side's boundary falls
     /// either side of the mesh, as a dowel a hair smaller than its hole does all round. The point,
     /// in both, where it holds.
-    fn holds(&self, inner: &Side, kept: &Domains) -> Option<Point3> {
+    fn holds(&self, inner: &Side, kept: &Domains, rays: Option<&Rays>) -> Option<Point3> {
         if self.on.solid_faces.is_empty() {
             return None;
         }
@@ -367,19 +368,27 @@ impl Side<'_> {
         {
             return None;
         }
-        let faces = self.on.domains(kept);
         // A corner no ray decides lies on this side's boundary within rounding: the next is asked.
-        corners(&inner.mesh.pieces)
-            .take(16)
-            .find_map(|p| classify::contains(&faces, p).map(|inside| inside.then_some(p)))
-            .flatten()
+        let first = |contains: &dyn Fn(Point3) -> Option<bool>| {
+            corners(&inner.mesh.pieces)
+                .take(16)
+                .find_map(|p| contains(p).map(|inside| inside.then_some(p)))
+                .flatten()
+        };
+        match rays {
+            Some(rays) => first(&|p| rays.parity(p)),
+            None => {
+                let faces = self.on.domains(kept);
+                first(&|p| classify::contains(&faces, p))
+            }
+        }
     }
 
     /// A corner of `other`'s mesh that one of this side's solids holds, farther from this side's
     /// mesh than the mesh can lie from the faces: inside by more than
     /// the tolerance, where the classifier is exact, so the two share material there. A few
     /// corners spread over those in this side's box are asked; where none is held, `None`.
-    fn holds_corner(&self, other: &Side, kept: &Domains) -> Option<Point3> {
+    fn holds_corner(&self, other: &Side, kept: &Domains, rays: Option<&Rays>) -> Option<Point3> {
         if self.on.solid_faces.is_empty() {
             return None;
         }
@@ -399,9 +408,13 @@ impl Side<'_> {
         };
         let n = inside.len();
         let tries = n.min(HELD_TRIES);
+        let held = |p: Point3| match rays {
+            Some(rays) => rays.parity(p) == Some(true),
+            None => classify::contains(&self.on.domains(kept), p) == Some(true),
+        };
         (0..tries)
             .map(|k| inside[k * n / tries])
-            .find(|&p| is_clear(p) && classify::contains(&self.on.domains(kept), p) == Some(true))
+            .find(|&p| is_clear(p) && held(p))
     }
 }
 
@@ -456,11 +469,15 @@ impl Geo<'_> {
                 let (p, d, dd) = c.d2(x[0]);
                 (p, [d, z], [[dd, z], [z, z]])
             }
-            // The surface gives first derivatives; the second come from their central differences,
-            // which only steer the search: the gradient it stops on is exact.
+            // The surface gives first derivatives; the second come in closed form on the analytic
+            // surfaces, and elsewhere from their central differences, which only steer the
+            // search: the gradient it stops on is exact.
             Geo::Surface(s) => {
                 let (u, v) = (x[0], x[1]);
                 let (p, su, sv) = s.d1(u, v);
+                if let Some(second) = analytic_second(s, u, v) {
+                    return (p, [su, sv], second);
+                }
                 let (hu, hv) = (1e-6 * (1.0 + u.abs()), 1e-6 * (1.0 + v.abs()));
                 let (_, su1, sv1) = s.d1(u + hu, v);
                 let (_, su0, sv0) = s.d1(u - hu, v);
@@ -506,6 +523,46 @@ impl Geo<'_> {
             }
         }
     }
+}
+
+/// The second partial derivatives of an analytic surface at `(u, v)`, `[[Suu, Suv], [Suv, Svv]]`,
+/// from its closed form (see [`Surface::d1`]): along `u` each turns about the axis, so the radial
+/// direction `e(u)` turns into `t(u) = de/du` and that into `−e(u)`.
+fn analytic_second(s: &Surface, u: f64, v: f64) -> Option<[[Vec3; 2]; 2]> {
+    let z = Vec3::ZERO;
+    let turn = |f: &crate::math::Frame| {
+        let (su, cu) = u.sin_cos();
+        (f.x * cu + f.y * su, f.y * cu - f.x * su)
+    };
+    Some(match s {
+        Surface::Plane(_) => [[z, z], [z, z]],
+        Surface::Cylinder(c) => {
+            let (e, _) = turn(&c.frame);
+            [[e * -c.radius, z], [z, z]]
+        }
+        Surface::Cone(c) => {
+            let (e, t) = turn(&c.frame);
+            let (sa, _) = c.half_angle.sin_cos();
+            [[e * -(c.radius + v * sa), t * sa], [t * sa, z]]
+        }
+        Surface::Sphere(b) => {
+            let (e, t) = turn(&b.frame);
+            let (sv, cv) = v.sin_cos();
+            let r = b.radius;
+            let uv = t * (-r * sv);
+            [[e * (-r * cv), uv], [uv, (e * cv + b.frame.z * sv) * -r]]
+        }
+        Surface::Torus(t) => {
+            let (e, d) = turn(&t.frame);
+            let (sv, cv) = v.sin_cos();
+            let uv = d * (-t.minor * sv);
+            [
+                [e * -(t.major + t.minor * cv), uv],
+                [uv, (e * cv + t.frame.z * sv) * -t.minor],
+            ]
+        }
+        _ => return None,
+    })
 }
 
 /// A stationary point of the distance between `a` and `b` near the seeds, by Newton's method with
@@ -726,6 +783,7 @@ pub fn closest(a: &Brep, sa: &Selection, b: &Brep, sb: &Selection) -> Result<Clo
         &Side::meshed(on_a)?,
         &Side::meshed(on_b)?,
         [&kept_a, &kept_b],
+        None,
     )
 }
 
@@ -733,6 +791,9 @@ pub fn closest(a: &Brep, sa: &Selection, b: &Brep, sb: &Selection) -> Result<Clo
 /// vertices, meshed once.
 pub struct Nearest<'a> {
     side: Side<'a>,
+    /// Whether the selection's solids are every face of the arena, so that whether they hold a
+    /// point is asked of the arena's rays, whose search is kept with the arena.
+    by_rays: bool,
 }
 
 impl<'a> Nearest<'a> {
@@ -742,24 +803,26 @@ impl<'a> Nearest<'a> {
             faces: b.face_ids().collect(),
             ..Selection::default()
         };
-        Ok(Nearest {
-            side: Side::new(b, &faces)?,
-        })
+        Nearest::new(Side::new(b, &faces)?)
     }
 
     /// The faces, edges, vertices and solids `selection` names: the nearest point of one face, say,
     /// wherever the rest of the arena lies.
     pub fn of(b: &'a Brep, selection: &Selection) -> Result<Nearest<'a>> {
-        Ok(Nearest {
-            side: Side::new(b, selection)?,
-        })
+        Nearest::new(Side::new(b, selection)?)
     }
 
     /// The arena's solids, insides counted in: a point a solid holds is its own nearest point.
     pub fn solid(b: &'a Brep) -> Result<Nearest<'a>> {
-        Ok(Nearest {
-            side: Side::new(b, &Selection::body(b))?,
-        })
+        Nearest::new(Side::new(b, &Selection::body(b))?)
+    }
+
+    fn new(side: Side<'a>) -> Result<Nearest<'a>> {
+        let on = &side.on;
+        let whole = !on.solid_faces.is_empty() && on.solid_faces.len() == on.b.face_count();
+        // Prepared once here: each query then finds the arena's search kept.
+        let by_rays = whole && Rays::new(on.b).is_ok();
+        Ok(Nearest { side, by_rays })
     }
 
     /// The nearest point to `p`, as `on_b`, and its distance; `on_a` is `p`.
@@ -767,7 +830,17 @@ impl<'a> Nearest<'a> {
         let mut point = Brep::new();
         let v = point.add_vertex(p);
         let side = Side::new(&point, &Selection::vertex(v))?;
-        between(&side, &self.side, [&Domains::new(), &Domains::new()])
+        let rays = if self.by_rays {
+            Some(Rays::new(self.side.on.b)?)
+        } else {
+            None
+        };
+        between(
+            &side,
+            &self.side,
+            [&Domains::new(), &Domains::new()],
+            rays.as_ref(),
+        )
     }
 }
 
@@ -812,8 +885,15 @@ fn near_pairs(a: &Meshed, b: &Meshed, reach: f64, known: &Known) -> Vec<Near> {
     near
 }
 
-/// [`closest`] between two sides already expanded and meshed, each with its solids' faces.
-fn between(side_a: &Side, side_b: &Side, [kept_a, kept_b]: [&Domains; 2]) -> Result<Closest> {
+/// [`closest`] between two sides already expanded and meshed, each with its solids' faces;
+/// `rays`, where given, are side `b`'s arena's, whose solids are all its faces, and say whether
+/// they hold a point and give its faces' domains.
+fn between(
+    side_a: &Side,
+    side_b: &Side,
+    [kept_a, kept_b]: [&Domains; 2],
+    rays: Option<&Rays>,
+) -> Result<Closest> {
     let (a, b) = (side_a.on.b, side_b.on.b);
     let (pa, pb) = (&side_a.mesh.pieces, &side_b.mesh.pieces);
     if pa.is_empty() || pb.is_empty() {
@@ -830,12 +910,12 @@ fn between(side_a: &Side, side_b: &Side, [kept_a, kept_b]: [&Domains; 2]) -> Res
     let apart = best > margin;
     let held = if apart {
         side_b
-            .holds(side_a, kept_b)
-            .or_else(|| side_a.holds(side_b, kept_a))
+            .holds(side_a, kept_b, rays)
+            .or_else(|| side_a.holds(side_b, kept_a, None))
     } else {
         side_b
-            .holds_corner(side_a, kept_b)
-            .or_else(|| side_a.holds_corner(side_b, kept_a))
+            .holds_corner(side_a, kept_b, rays)
+            .or_else(|| side_a.holds_corner(side_b, kept_a, None))
     };
     if let Some(p) = held {
         return Ok(Closest {
@@ -869,9 +949,10 @@ fn between(side_a: &Side, side_b: &Side, [kept_a, kept_b]: [&Domains; 2]) -> Res
     let mut lies_on = |side: &Side, which: bool, e: Entity, x: [f64; 2]| match e {
         Entity::Face(f) => {
             let kept = if which { kept_b } else { kept_a };
-            let dom = match side.on.domain(kept, f) {
-                Some(dom) => dom,
-                None => domains
+            let dom = match (side.on.domain(kept, f), rays.filter(|_| which)) {
+                (Some(dom), _) => dom,
+                (None, Some(rays)) => rays.domain(f),
+                (None, None) => domains
                     .entry((which, f))
                     .or_insert_with(|| face_domain(side.on.b, f)),
             };
@@ -932,8 +1013,8 @@ fn between(side_a: &Side, side_b: &Side, [kept_a, kept_b]: [&Domains; 2]) -> Res
     if !apart
         && answer.distance > tol::LINEAR
         && let Some(p) = side_b
-            .holds(side_a, kept_b)
-            .or_else(|| side_a.holds(side_b, kept_a))
+            .holds(side_a, kept_b, rays)
+            .or_else(|| side_a.holds(side_b, kept_a, None))
     {
         answer = Closest {
             distance: 0.0,
@@ -961,7 +1042,7 @@ mod tests {
     /// The distance by the search alone, with no point asked about before the sides are meshed.
     fn searched(a: &Brep, sa: &Selection, b: &Brep, sb: &Selection) -> Closest {
         let (side_a, side_b) = (Side::new(a, sa).unwrap(), Side::new(b, sb).unwrap());
-        between(&side_a, &side_b, [&Domains::new(), &Domains::new()]).unwrap()
+        between(&side_a, &side_b, [&Domains::new(), &Domains::new()], None).unwrap()
     }
 
     fn is_meshed(b: &Brep) -> bool {
@@ -1111,5 +1192,95 @@ mod tests {
         let one = Selection::face(a.face_ids().next().unwrap());
         assert!(mesh(&one).pieces.len() < mesh(&faces).pieces.len());
         assert!(!Arc::ptr_eq(&mesh(&one), &mesh(&one)));
+    }
+
+    #[test]
+    fn the_nearest_point_asks_rays_what_the_booleans_classifier_would_say() {
+        // Points through and about a convex block and a bored one, each asked of the prepared
+        // query, which asks the arena's rays whether the solid holds the point, and of a distance
+        // between the point and the solid, which asks the booleans' classifier.
+        let turned = Frame::new(
+            Vec3::new(0.5, -1.0, 0.25),
+            Vec3::new(0.2, 0.3, 0.9),
+            Vec3::X,
+        )
+        .unwrap();
+        let plain = primitive::block(&turned, Vec3::new(3.0, 2.0, 1.5), "b").unwrap();
+        let bore = primitive::cylinder(
+            &Frame::new(Vec3::new(2.0, 2.0, -1.0), Vec3::Z, Vec3::X).unwrap(),
+            0.75,
+            5.0,
+            "c",
+        )
+        .unwrap();
+        let bored = boolean::difference(&block([0.0; 3], [4.0, 4.0, 3.0]), &bore).unwrap();
+        for b in [&plain, &bored] {
+            let nearest = Nearest::solid(b).unwrap();
+            assert!(nearest.by_rays);
+            let bb = crate::measure::bbox(b);
+            let n = 120;
+            for i in 0..n {
+                // A lattice through the box grown by a quarter, coprime steps on each axis.
+                let f = |k: usize, m: usize| ((i * k) % m) as f64 / m as f64 * 1.5 - 0.25;
+                let u = [f(7, 11), f(5, 13), f(3, 17)];
+                let p = Vec3::new(
+                    bb.min.x + (bb.max.x - bb.min.x) * u[0],
+                    bb.min.y + (bb.max.y - bb.min.y) * u[1],
+                    bb.min.z + (bb.max.z - bb.min.z) * u[2],
+                );
+                let got = nearest.to(p).unwrap();
+                let mut point = Brep::new();
+                let v = point.add_vertex(p);
+                let want = closest(&point, &Selection::vertex(v), b, &Selection::body(b)).unwrap();
+                assert!(
+                    (got.distance - want.distance).abs() <= 1e-9,
+                    "{p:?}: {} for {}",
+                    got.distance,
+                    want.distance
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_analytic_surfaces_second_derivatives_are_its_first_ones_rates() {
+        use crate::geom::{Cone, Cylinder, Plane, Sphere, Torus};
+        let frame =
+            Frame::new(Vec3::new(0.5, -1.0, 2.0), Vec3::new(0.2, 0.3, 0.9), Vec3::X).unwrap();
+        let surfaces = [
+            Surface::Plane(Plane { frame }),
+            Surface::Cylinder(Cylinder { frame, radius: 1.5 }),
+            Surface::Cone(Cone {
+                frame,
+                radius: 1.5,
+                half_angle: 0.4,
+            }),
+            Surface::Sphere(Sphere { frame, radius: 2.0 }),
+            Surface::Torus(Torus {
+                frame,
+                major: 3.0,
+                minor: 0.75,
+            }),
+        ];
+        // The central difference of each first derivative, which errs by the step squared.
+        let h = 1e-5;
+        for s in &surfaces {
+            for (u, v) in [(0.3, 0.2), (2.1, -0.9), (4.4, 1.3)] {
+                let [[suu, suv], [svu, svv]] = analytic_second(s, u, v).unwrap();
+                let (_, su1, sv1) = s.d1(u + h, v);
+                let (_, su0, sv0) = s.d1(u - h, v);
+                let (_, su3, sv3) = s.d1(u, v + h);
+                let (_, su2, sv2) = s.d1(u, v - h);
+                let rate = |a: Vec3, b: Vec3| (a - b) * (0.5 / h);
+                for (got, want) in [
+                    (suu, rate(su1, su0)),
+                    (suv, rate(sv1, sv0)),
+                    (svu, rate(su3, su2)),
+                    (svv, rate(sv3, sv2)),
+                ] {
+                    assert!(got.dist(want) < 1e-8, "{} at ({u}, {v})", s.kind());
+                }
+            }
+        }
     }
 }

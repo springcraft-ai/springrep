@@ -1869,20 +1869,22 @@ impl<'a> Outlines<'a> {
         outline.holds(self.b, *f, uv, p, within)
     }
 
-    /// As [`normal_at`].
+    /// As [`normal_at`]. Each face's surface is projected onto once, its nearest point both
+    /// measured against `within` and asked of the face's outline.
     pub fn normal_at(&self, p: Point3, within: f64) -> Option<Vec3> {
         let b = self.b;
         let found: Vec<Vec3> = self
             .faces
             .iter()
             .filter_map(|held| {
-                let face = b.face(held.0);
+                let (f, outline) = held;
+                let face = b.face(*f);
                 let s = &face.surface;
                 let near = s.project(p);
                 if s.eval(near.x, near.y).dist(p) > within {
                     return None;
                 }
-                let uv = self.on_face(held, p, within)?;
+                let uv = outline.holds(b, *f, near, p, within)?;
                 let n = s.normal(uv.x, uv.y);
                 Some(if face.reversed { -n } else { n })
             })
