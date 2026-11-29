@@ -228,6 +228,22 @@ fn settle(s: &Surface, p: Point3, mut uv: Vec2, held: Option<bool>) -> Option<Ve
 /// the angle the curve leaves the pole at towards `toward`, a parameter beside `t`: the limit of
 /// its neighbours' `u`, which every caller finds alike whatever its sampling.
 pub(crate) fn project_on(s: &Surface, curve: &Curve, t: f64, toward: f64, hint: Vec2) -> Vec2 {
+    // A plane has no pole. Its derivatives are its frame's `x` and `y` at every `uv`, so where
+    // both are longer than the tolerance, `pole_param` returns `None` at its first test, for `u`
+    // and for `v` alike, and [`project_on_poles`] answers the projection itself: that is returned
+    // without the curve's derivatives and the tests that cannot apply. A frame whose axes are not
+    // that long (or not numbers) takes the general path.
+    if let Surface::Plane(plane) = s
+        && plane.frame.x.norm() > tol::LINEAR
+        && plane.frame.y.norm() > tol::LINEAR
+    {
+        return s.project_near(curve.d2(t).0, hint);
+    }
+    project_on_poles(s, curve, t, toward, hint)
+}
+
+/// [`project_on`] on any surface, with the pole tests asked.
+fn project_on_poles(s: &Surface, curve: &Curve, t: f64, toward: f64, hint: Vec2) -> Vec2 {
     let (p, dp, ddp) = curve.d2(t);
     let uv = s.project_near(p, hint);
     let away = dp * (toward - t).signum();
@@ -559,6 +575,81 @@ mod tests {
         math::{Frame, Transform},
         primitive::sphere,
     };
+
+    // On a plane `project_on` skips the pole tests, which cannot apply there: it must give the
+    // general path's parameters to the bit, for lines, conics and a spline, on planes placed at
+    // random, with hints near and far and either way along the curve. A plane whose frame has an
+    // axis no longer than the tolerance takes the general path, and gives the same by that.
+    #[test]
+    fn a_curve_on_a_plane_projects_as_the_general_path_does() {
+        use crate::geom::{Circle, Ellipse, Line, Plane};
+        // A fixed-seed linear congruential generator (Knuth's MMIX constants).
+        let seed = std::cell::Cell::new(0x5eed_0f9a_1e00_u64);
+        let next = || {
+            seed.set(
+                seed.get()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407),
+            );
+            (seed.get() >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let vec = |scale: f64| {
+            Vec3::new(
+                scale * (2.0 * next() - 1.0),
+                scale * (2.0 * next() - 1.0),
+                scale * (2.0 * next() - 1.0),
+            )
+        };
+        let mut same = 0;
+        for case in 0..400 {
+            let origin = vec(100.0);
+            let frame = Frame::new(origin, vec(1.0), vec(1.0)).unwrap();
+            // Every fifth plane has an axis too short for the fast path.
+            let frame = if case % 5 == 4 {
+                Frame {
+                    x: frame.x * 1e-9,
+                    ..frame
+                }
+            } else {
+                frame
+            };
+            let s = Surface::Plane(Plane { frame });
+            let on = |u: f64, v: f64| frame.origin + frame.x * u + frame.y * v;
+            let pts: Vec<Vec3> = (0..5)
+                .map(|k| on(k as f64 * 3.0, 2.0 * (k as f64).sin()) + vec(1e-3))
+                .collect();
+            let curves = [
+                Curve::Line(Line {
+                    origin: on(1.0, -2.0) + vec(1.0),
+                    dir: vec(5.0),
+                }),
+                Curve::Circle(Circle {
+                    frame: Frame::new(on(0.5, 0.5), vec(1.0), vec(1.0)).unwrap(),
+                    radius: 7.0,
+                }),
+                Curve::Ellipse(Ellipse {
+                    frame: Frame::new(on(-3.0, 1.0), frame.z, frame.x + vec(0.2)).unwrap(),
+                    major: 9.0,
+                    minor: 4.0,
+                }),
+                Curve::BSpline(BSpline::interpolate(&pts).unwrap()),
+            ];
+            for c in &curves {
+                let t = 2.0 * next() - 0.5;
+                let toward = if next() < 0.5 { t - 0.25 } else { t + 0.25 };
+                let hint = Vec2::new(200.0 * next() - 100.0, 200.0 * next() - 100.0);
+                let fast = project_on(&s, c, t, toward, hint);
+                let general = project_on_poles(&s, c, t, toward, hint);
+                assert_eq!(
+                    (fast.x.to_bits(), fast.y.to_bits()),
+                    (general.x.to_bits(), general.y.to_bits()),
+                    "case {case}: {c:?} at {t}"
+                );
+                same += 1;
+            }
+        }
+        assert_eq!(same, 1600);
+    }
 
     // The sheet S(s, t) = (s, t·(s² + δ), s²) on [-1, 1]² moves δ along t at s = 0: there its map
     // nearly drops rank. The curve S(x, x) crosses that line; the spline through its plane points
