@@ -13,8 +13,16 @@ use crate::{
     measure, step,
 };
 
-/// The length of `c` over `(a, b)`: five-point Gauss–Legendre on 512 panels.
+/// The length of `c` over `(a, b)`: five-point Gauss–Legendre on 512 panels to each smooth piece
+/// between its breakpoints, where its speed's derivatives jump.
 fn length(c: &Curve, (a, b): (f64, f64)) -> f64 {
+    let mut cuts = vec![a];
+    cuts.extend(c.breakpoints(a, b));
+    cuts.push(b);
+    cuts.windows(2).map(|w| piece_length(c, (w[0], w[1]))).sum()
+}
+
+fn piece_length(c: &Curve, (a, b): (f64, f64)) -> f64 {
     let x = [0.0, 0.5384693101056831, 0.906179845938664];
     let w = [0.5688888888888889, 0.47862867049936647, 0.23692688505618908];
     let panels = 512;
@@ -187,4 +195,46 @@ fn a_tube_written_to_step_reads_back_within_the_tolerance() {
         "volume",
     );
     assert_close(measure::area(&back), measure::area(&tube), 1e-7, "area");
+}
+
+#[test]
+fn a_tube_about_a_spine_that_comes_back_near_itself_is_built_only_clear_of_itself() {
+    // The Ω's legs pass about 0.36 apart near its pinch (the cubic through its points overshoots
+    // the 0.6 they are drawn at), with the whole loop, some 28 long, between those points along
+    // it; it bends no tighter than its bound, 0.54.
+    let spine = omega(0.6);
+    let Curve::BSpline(s) = &spine else {
+        unreachable!("a spline")
+    };
+    let range = s.domain();
+    let least = super::least_bend_radius(&spine, range, Vec3::Z).unwrap();
+    assert!(least > 0.25, "{least}");
+    // A tube of radius 0.25 bends well within the spine's curvature but meets itself across the
+    // pinch: refused for that.
+    let Err(Error::Unsupported(why)) = tube_along(&spine, range, 0.25, "t") else {
+        panic!("built")
+    };
+    assert!(why.contains("comes back within twice"), "{why}");
+    // One of radius 0.15 clears it, and holds the disc along the spine's length.
+    let r = 0.15;
+    let tube = tube_along(&spine, range, r, "t").unwrap();
+    assert!(check::check(&tube).is_empty(), "{:?}", check::check(&tube));
+    let len = length(&spine, range);
+    assert_close(measure::volume(&tube), PI * r * r * len, 1e-9, "volume");
+}
+
+/// An Ω in the plane z = 0: legs coming in from (∓12, −6), pinching to `gap` apart at the origin,
+/// and a loop of radius 5 about (0, 6) between them; the cubic through points along it.
+fn omega(gap: f64) -> Curve {
+    let mut pts = vec![Point3::new(-12.0, -6.0, 0.0), Point3::new(-6.0, -3.0, 0.0)];
+    pts.push(Point3::new(-0.5 * gap, 0.0, 0.0));
+    let k = 16;
+    for i in 0..=k {
+        let a = -std::f64::consts::FRAC_PI_2 - 0.35 - (TAU - 0.7) * i as f64 / k as f64;
+        pts.push(Point3::new(5.0 * a.cos(), 6.0 + 5.0 * a.sin(), 0.0));
+    }
+    pts.push(Point3::new(0.5 * gap, 0.0, 0.0));
+    pts.push(Point3::new(6.0, -3.0, 0.0));
+    pts.push(Point3::new(12.0, -6.0, 0.0));
+    Curve::BSpline(BSpline::interpolate(&pts).unwrap())
 }

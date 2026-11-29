@@ -200,8 +200,8 @@ pub(crate) fn tube_along(
     };
     // Past the spine's radius of curvature the pipe folds through itself on the inside of the
     // bend: the points within `radius` are then no pipe, and the tube is not built.
-    match least_bend_radius(spine, range, pipe.normal) {
-        Some(least) if radius < least => {}
+    let least = match least_bend_radius(spine, range, pipe.normal) {
+        Some(least) if radius < least => least,
         _ => {
             return Err(Error::Unsupported(
                 "the points near an edge bent tighter than their distance, or by no known bound: \
@@ -209,8 +209,16 @@ pub(crate) fn tube_along(
                     .into(),
             ));
         }
-    }
+    };
     let closed = spine.period().is_some_and(|p| t1 - t0 >= p - 1e-12);
+    // Where the spine comes back near itself the pipe runs through itself there.
+    if !clear_of_itself(spine, range, pipe.normal, radius, least, closed) {
+        return Err(Error::Unsupported(
+            "the points near an edge that comes back within twice their distance of itself: its \
+             tube is not built"
+                .into(),
+        ));
+    }
     let n = pipe.normal;
     let ends = |t: f64| -> Result<(Point3, Vec3)> {
         let (c, d) = spine.d1(t);
@@ -347,6 +355,276 @@ fn least_bend_radius(c: &Curve, (t0, t1): (f64, f64), n: Vec3) -> Option<f64> {
         }
     }
     Some(least)
+}
+
+/// Whether plane curve `c` over `range`, in the plane of unit normal `n`, keeps more than
+/// `2·radius` from itself wherever two of its points lie far apart along it, so the pipe of
+/// `radius` about it does not run through itself, certified exactly; `least` is a bound below its
+/// radius of curvature, above `radius`. A tube is embedded where its radius is below both the
+/// least radius of curvature and half the shortest chord square to the curve at both ends
+/// (Gonzalez and Maddocks, *Global curvature, thickness, and the ideal shapes of knots*, PNAS 96,
+/// 1999). The curve turns by at least a half turn between such a chord's ends, so they lie at
+/// least `π·least` apart along it; and two points nearer than that along it lie farther than
+/// `2·radius` apart, by Schur's comparison with the circle of radius `least` (do Carmo,
+/// *Differential Geometry of Curves and Surfaces*, §5-7). So only pairs of points at least
+/// `π·least` apart along the curve need to be more than `2·radius` apart.
+///
+/// The curve is cut into pieces each held in the hull of its control points, which also bound its
+/// length: a spline's Bézier spans by knot insertion, a conic's arcs of at most a quarter turn in
+/// the triangle of their ends and their tangents' meeting, a line's segment (which never comes
+/// back). The pieces are halved until no control polygon is longer than a sixteenth of `π·least`.
+/// Every pair of pieces that may lie that far apart along the curve, as the control polygons
+/// between them say, is certified by its hulls lying more than `2·radius` apart, the pair halved
+/// where they do not, to a limit past which the curve is not certified. `false` where it is not.
+fn clear_of_itself(
+    c: &Curve,
+    (t0, t1): (f64, f64),
+    n: Vec3,
+    radius: f64,
+    least: f64,
+    closed: bool,
+) -> bool {
+    if matches!(c, Curve::Line(_)) || !least.is_finite() {
+        return true;
+    }
+    let Ok(frame) = Frame::from_axis(Point3::ZERO, n) else {
+        return false;
+    };
+    let flat = |q: Point3| {
+        Vec2::new(
+            (q - Point3::ZERO).dot(frame.x),
+            (q - Point3::ZERO).dot(frame.y),
+        )
+    };
+    // The control points of the piece of `c` over `(a, b)`, in the plane.
+    let hull = |a: f64, b: f64| -> Option<Vec<Vec2>> {
+        match c {
+            Curve::Circle(_) | Curve::Ellipse(_) => {
+                let (centre, x, y, rx, ry) = match c {
+                    Curve::Circle(k) => (k.frame.origin, k.frame.x, k.frame.y, k.radius, k.radius),
+                    Curve::Ellipse(k) => (k.frame.origin, k.frame.x, k.frame.y, k.major, k.minor),
+                    _ => unreachable!("a conic"),
+                };
+                let (m, h) = (0.5 * (a + b), 0.5 * (b - a));
+                if h > 0.25 * std::f64::consts::PI + 1e-12 {
+                    return None;
+                }
+                let at = |t: f64| centre + x * (rx * t.cos()) + y * (ry * t.sin());
+                let tip = centre + x * (rx * m.cos() / h.cos()) + y * (ry * m.sin() / h.cos());
+                Some(vec![flat(at(a)), flat(tip), flat(at(b))])
+            }
+            Curve::BSpline(_) | Curve::Intersection(_) => {
+                let s = match c {
+                    Curve::BSpline(s) => s,
+                    Curve::Intersection(x) => &x.approx,
+                    _ => unreachable!("a spline"),
+                };
+                let (lo, hi) = s.domain();
+                if a < lo - 1e-12 || b > hi + 1e-12 {
+                    return None;
+                }
+                let homogeneous: Vec<[f64; 4]> = s
+                    .control_points()
+                    .iter()
+                    .map(|q| [q.x, q.y, q.z, 1.0])
+                    .collect();
+                let (_, pts) = crate::geom::spline_piece(
+                    s.degree(),
+                    s.knots(),
+                    &homogeneous,
+                    (a.max(lo), b.min(hi)),
+                );
+                Some(
+                    pts.iter()
+                        .map(|h| flat(Point3::new(h[0], h[1], h[2])))
+                        .collect(),
+                )
+            }
+            _ => None,
+        }
+    };
+    let polygon = |q: &[Vec2]| q.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
+    // The first pieces: a conic's quarter turns, a spline's knot spans.
+    let mut cuts = vec![t0];
+    match c {
+        Curve::Circle(_) | Curve::Ellipse(_) => {
+            let k = ((t1 - t0) / (0.5 * std::f64::consts::PI)).ceil().max(1.0) as usize;
+            cuts.extend((1..k).map(|i| t0 + (t1 - t0) * i as f64 / k as f64));
+        }
+        Curve::BSpline(s) => cuts.extend(s.knots().iter().copied().filter(|&k| k > t0 && k < t1)),
+        Curve::Intersection(x) => cuts.extend(
+            x.approx
+                .knots()
+                .iter()
+                .copied()
+                .filter(|&k| k > t0 && k < t1),
+        ),
+        _ => return false,
+    }
+    cuts.push(t1);
+    cuts.dedup_by(|x, y| *x - *y <= 1e-12);
+    let reach = std::f64::consts::PI * least;
+    let longest = reach / 16.0;
+    let mut pieces: Vec<(f64, f64, Vec<Vec2>)> = Vec::new();
+    let mut stack: Vec<(f64, f64)> = cuts.windows(2).rev().map(|w| (w[0], w[1])).collect();
+    while let Some((a, b)) = stack.pop() {
+        let Some(q) = hull(a, b) else {
+            return false;
+        };
+        if polygon(&q) > longest {
+            if pieces.len() + stack.len() > 4096 || b - a <= 1e-12 * (t1 - t0) {
+                return false;
+            }
+            let m = 0.5 * (a + b);
+            stack.push((m, b));
+            stack.push((a, m));
+        } else {
+            pieces.push((a, b, q));
+        }
+    }
+    // Each piece's place along the curve: the control polygons before it and through it, which
+    // bound the length of the curve between any two of its points from above.
+    let mut along = vec![0.0];
+    for p in &pieces {
+        let last = *along.last().expect("one");
+        along.push(last + polygon(&p.2));
+    }
+    let total = *along.last().expect("one");
+    let boxes: Vec<(Vec2, Vec2)> = pieces.iter().map(|p| bounds(&p.2)).collect();
+    let apart = 2.0 * radius;
+    for i in 0..pieces.len() {
+        for j in i + 1..pieces.len() {
+            // The farthest two of their points can be along the curve, either way round a
+            // closed one.
+            let mut far = along[j + 1] - along[i];
+            if closed {
+                far = far.min(total - along[j] + along[i + 1]);
+            }
+            if far <= reach {
+                continue;
+            }
+            if box_gap(boxes[i], boxes[j]) > apart {
+                continue;
+            }
+            let (a, b) = (&pieces[i], &pieces[j]);
+            if !certified_apart(
+                &hull,
+                (a.0, a.1, a.2.clone()),
+                (b.0, b.1, b.2.clone()),
+                apart,
+                0,
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether two pieces of a curve, each over its parameters with its control points, lie more than
+/// `apart` from each other, by their hulls, each halved in turn where the hulls come nearer, to a
+/// depth past which they are not certified.
+fn certified_apart(
+    hull: &dyn Fn(f64, f64) -> Option<Vec<Vec2>>,
+    a: (f64, f64, Vec<Vec2>),
+    b: (f64, f64, Vec<Vec2>),
+    apart: f64,
+    depth: u32,
+) -> bool {
+    if hulls_gap(&a.2, &b.2) > apart {
+        return true;
+    }
+    if depth >= 12 {
+        return false;
+    }
+    let halves = |p: &(f64, f64, Vec<Vec2>)| -> Option<[(f64, f64, Vec<Vec2>); 2]> {
+        let m = 0.5 * (p.0 + p.1);
+        Some([(p.0, m, hull(p.0, m)?), (m, p.1, hull(m, p.1)?)])
+    };
+    let (Some(ha), Some(hb)) = (halves(&a), halves(&b)) else {
+        return false;
+    };
+    for x in &ha {
+        for y in &hb {
+            if box_gap(bounds(&x.2), bounds(&y.2)) > apart {
+                continue;
+            }
+            if !certified_apart(hull, x.clone(), y.clone(), apart, depth + 1) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The box of `pts`.
+fn bounds(pts: &[Vec2]) -> (Vec2, Vec2) {
+    pts.iter().fold(
+        (
+            Vec2::new(f64::INFINITY, f64::INFINITY),
+            Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        ),
+        |(lo, hi), p| {
+            (
+                Vec2::new(lo.x.min(p.x), lo.y.min(p.y)),
+                Vec2::new(hi.x.max(p.x), hi.y.max(p.y)),
+            )
+        },
+    )
+}
+
+/// The distance between two boxes, nothing where they meet.
+fn box_gap((alo, ahi): (Vec2, Vec2), (blo, bhi): (Vec2, Vec2)) -> f64 {
+    let dx = (blo.x - ahi.x).max(alo.x - bhi.x).max(0.0);
+    let dy = (blo.y - ahi.y).max(alo.y - bhi.y).max(0.0);
+    dx.hypot(dy)
+}
+
+/// The distance between the convex hulls of `a` and `b`, nothing where they meet: where neither
+/// holds a point of the other, it is the least distance between a segment joining two points of
+/// one and a segment joining two of the other, as the hulls' nearest points lie on edges of them
+/// and every such segment lies inside its hull.
+fn hulls_gap(a: &[Vec2], b: &[Vec2]) -> f64 {
+    let inside = |p: Vec2, of: &[Vec2]| {
+        let moved: Vec<Vec2> = of.iter().map(|q| *q - p).collect();
+        moved.iter().any(|q| q.norm() == 0.0) || hull_distance(&moved).is_none()
+    };
+    if a.iter().any(|&p| inside(p, b)) || b.iter().any(|&p| inside(p, a)) {
+        return 0.0;
+    }
+    let point_seg = |p: Vec2, s: Vec2, t: Vec2| {
+        let st = t - s;
+        let k = if st.dot(st) > 0.0 {
+            ((p - s).dot(st) / st.dot(st)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        p.dist(s + st * k)
+    };
+    let crosses = |p: Vec2, q: Vec2, s: Vec2, t: Vec2| {
+        let side = |a: Vec2, b: Vec2, c: Vec2| (b - a).cross(c - a);
+        let (d1, d2) = (side(s, t, p), side(s, t, q));
+        let (d3, d4) = (side(p, q, s), side(p, q, t));
+        d1 * d2 < 0.0 && d3 * d4 < 0.0
+    };
+    let mut least = f64::INFINITY;
+    for (i, &p) in a.iter().enumerate() {
+        for &q in &a[i..] {
+            for (k, &s) in b.iter().enumerate() {
+                for &t in &b[k..] {
+                    if crosses(p, q, s, t) {
+                        return 0.0;
+                    }
+                    least = least
+                        .min(point_seg(p, s, t))
+                        .min(point_seg(q, s, t))
+                        .min(point_seg(s, p, q))
+                        .min(point_seg(t, p, q));
+                }
+            }
+        }
+    }
+    least
 }
 
 /// The distance from the origin to the convex hull of `pts`, or `None` where the hull holds it:
