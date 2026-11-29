@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use super::super::{Picked, sew, strip::Strip};
+use super::super::{Picked, run, sew, strip::Strip};
 use crate::{
     geom::{Curve, NurbsCurve, Surface},
     math::{Frame, Point3, Vec2, Vec3},
@@ -159,6 +159,9 @@ pub(super) fn piece(
     let held = &held[..];
     let x = s.edge(e);
     let coedges: [_; 2] = s.edge_uses(e).try_into().ok()?;
+    if run::convex(s, coedges[0]) != Some(true) {
+        return None;
+    }
     let faces = coedges.map(|c| s.coedge_face(c));
     let (na, nb) = (plane(s, faces[0])?.0, plane(s, faces[1])?.0);
     // Each end of the edge: the plane it ends on, and that plane's two edges at the end.
