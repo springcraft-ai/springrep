@@ -35,7 +35,7 @@ pub use ssi::same_domain;
 pub use unify::unify;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
 
 use self::{
@@ -2565,18 +2565,35 @@ impl<'a> Work<'a> {
         let mid = dom
             .inside_image(near)
             .unwrap_or_else(|| dom.shift_into(near));
-        let march = |to: f64| {
+        let march = |to: f64, halve_u: bool| {
             let mut uv = mid;
             let n = 16;
             let mut t = tm;
             for k in 1..=n {
                 let next = tm + (to - tm) * k as f64 / n as f64;
-                uv = continue_image(&tr, s, (t, next), uv);
+                uv = continue_image(&tr, s, (t, next), uv, halve_u);
                 t = next;
             }
             uv
         };
-        let (uv0, uv1) = (march(tr.t0), march(tr.t1));
+        // The angle about a surface's axis is followed exactly where the curve keeps off the
+        // axis; it ends a whole number of periods from the angle the march lands on. A curve
+        // through the axis, or within the tolerance of it, has no angle there: the march halving
+        // its steps carries it across, a step through the pole keeping the image it lands on.
+        let end = |to: f64| {
+            if let Some(want) = azimuth_lift(s, &tr, tm, mid, to) {
+                let uv = march(to, false);
+                let turns = ((want - uv.x) / TAU).round();
+                let u = uv.x + turns * TAU;
+                // The march's angle and the lift's differ by rounding unless the march landed
+                // on another sheet, a pole's leaving angle: the lift does not speak for that.
+                if (u - want).abs() <= 1e-6 * TAU {
+                    return Vec2::new(u, uv.y);
+                }
+            }
+            march(to, true)
+        };
+        let (uv0, uv1) = (end(tr.t0), end(tr.t1));
         tr.uv0 = uv0;
         tr.uv1 = uv1;
         tr
@@ -3016,17 +3033,115 @@ impl<'a> Work<'a> {
 /// chord, turns about it by over half a turn, and the nearest image is then a period off. Such a
 /// step is halved until each part turns it by under a quarter, as `pcurve::follow` does for an
 /// edge's image; a step through the pole itself, which cannot be halved further, keeps the image
-/// it lands on.
-fn continue_image(tr: &Trim, s: &Surface, (t0, t1): (f64, f64), hint: Vec2) -> Vec2 {
+/// it lands on. This is the fallback: the angle about a surface's axis is followed exactly by
+/// [`azimuth_lift`] wherever the curve keeps off the axis, and `u` is halved for only where it
+/// cannot be (`halve_u`). A torus's tube angle and a periodic spline surface's or extrusion's
+/// parameters are always halved for.
+fn continue_image(tr: &Trim, s: &Surface, (t0, t1): (f64, f64), hint: Vec2, halve_u: bool) -> Vec2 {
     let uv = tr.uv(s, t1, hint);
     let jumps = |per: Option<f64>, d: f64| per.is_some_and(|p| d.abs() > 0.25 * p);
-    let turned = jumps(s.u_period(), uv.x - hint.x) || jumps(s.v_period(), uv.y - hint.y);
+    let turned =
+        (halve_u && jumps(s.u_period(), uv.x - hint.x)) || jumps(s.v_period(), uv.y - hint.y);
     let mid = 0.5 * (t0 + t1);
     if !turned || mid == t0 || mid == t1 {
         return uv;
     }
-    let h = continue_image(tr, s, (t0, mid), hint);
-    continue_image(tr, s, (mid, t1), h)
+    let h = continue_image(tr, s, (t0, mid), hint, halve_u);
+    continue_image(tr, s, (mid, t1), h, halve_u)
+}
+
+/// The axis that `u` of `s` is the angle about, as a point on it and a unit direction: a
+/// cylinder's, a cone's, a sphere's, a torus's and a surface of revolution's.
+fn angle_axis(s: &Surface) -> Option<(Point3, Vec3)> {
+    match s {
+        Surface::Cylinder(c) => Some((c.frame.origin, c.frame.z)),
+        Surface::Cone(c) => Some((c.frame.origin, c.frame.z)),
+        Surface::Sphere(c) => Some((c.frame.origin, c.frame.z)),
+        Surface::Torus(c) => Some((c.frame.origin, c.frame.z)),
+        Surface::Revolution(r) => Some((r.origin, r.axis.unit()?)),
+        _ => None,
+    }
+}
+
+/// The `u` of the image of `tr` at `end`, where its image at `tm` is `mid` and `u` is the angle
+/// about the surface's axis ([`angle_axis`]), followed exactly along the curve rather than step by
+/// step: `None` for any other surface, where the curve meets the plane below within
+/// [`tol::LINEAR`] of the axis or starts or ends that near it, where the angle is not defined (a
+/// curve through a pole, which [`continue_image`] carries across as before), or where it keeps
+/// within that of the plane between two zeros, so its side there is not told.
+///
+/// Measure the angle φ about the axis from the half-plane through the curve's point at `tm`, in
+/// (−π, π]. It jumps by a whole turn only where the curve crosses the opposite half-plane, which
+/// lies in the plane through the axis square to that one: the curve's zeros there are found in
+/// closed form for a line and a conic and by Bernstein subdivision for a spline
+/// ([`plane_meets`](crate::geom::plane_meets)). Between consecutive zeros the curve keeps to one
+/// side of the plane, so its side there is read at any point between them, and a zero on the
+/// opposite half-plane is a crossing, up or down a turn, only where the sides before and after it
+/// differ. The lift is φ at `end` plus a turn for each crossing between, signed; `u` turns with it
+/// one way or the other as the surface's `∂S/∂u` turns about the axis. A curve that ends on the
+/// opposite half-plane ends at φ = ±π on the side it arrives from.
+fn azimuth_lift(s: &Surface, tr: &Trim, tm: f64, mid: Vec2, end: f64) -> Option<f64> {
+    let (o, z) = angle_axis(s)?;
+    let c = tr.curve.as_deref()?;
+    let radial = |t: f64| {
+        let d = c.eval(t) - o;
+        d - z * d.dot(z)
+    };
+    let at_mid = radial(tm);
+    if at_mid.norm() <= tol::LINEAR || radial(end).norm() <= tol::LINEAR {
+        return None;
+    }
+    let e = at_mid.unit()?;
+    let n = z.cross(e);
+    // The sense `u` turns about `z`.
+    let (_, su, _) = s.d1(mid.x, mid.y);
+    let sense = su.dot(n).signum();
+    if su.dot(n).abs() <= tol::LINEAR {
+        return None;
+    }
+    let (g, h) = (|t: f64| radial(t).dot(n), |t: f64| radial(t).dot(e));
+    let (lo, hi) = (tm.min(end), tm.max(end));
+    let gap = 1e-9 * (hi - lo);
+    let mut zeros: Vec<f64> = crate::geom::plane_meets(c, (lo, hi), (o, n), 0.0)
+        .into_iter()
+        .filter(|&r| r - lo > gap && hi - r > gap)
+        .collect();
+    if end < tm {
+        zeros.reverse();
+    }
+    // The side of the plane between consecutive zeros, from `tm` towards `end`; none where the
+    // curve keeps within the tolerance of the plane there, as along a ruling through `tm`.
+    let side = |t: f64| {
+        let d = g(t);
+        if d.abs() <= tol::LINEAR {
+            0.0
+        } else {
+            d.signum()
+        }
+    };
+    let mut stops = vec![tm];
+    stops.extend(&zeros);
+    stops.push(end);
+    let sides: Vec<f64> = stops
+        .windows(2)
+        .map(|w| side(0.5 * (w[0] + w[1])))
+        .collect();
+    let last = *sides.last()?;
+    if sides.contains(&0.0) || side(end) == -last {
+        return None;
+    }
+    let mut turns = 0.0;
+    for (k, &r) in zeros.iter().enumerate() {
+        let across = h(r);
+        if across.abs() <= tol::LINEAR {
+            return None;
+        }
+        if across < 0.0 && sides[k] != sides[k + 1] {
+            turns -= sides[k + 1];
+        }
+    }
+    let phi = (last * g(end).abs()).atan2(h(end));
+    Some(mid.x + sense * (phi + TAU * turns))
 }
 
 /// Splits each pole of a face's boundary where a cut arrives at it, so the cut meets the pole's

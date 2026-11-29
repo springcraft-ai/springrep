@@ -2038,3 +2038,70 @@ fn a_mill_turned_one_way_then_the_other_cuts_an_s_bend() {
     let v = measure::volume(&stock) - measure::volume(&out);
     assert!((v - removed).abs() < 1e-9 * removed, "{v} vs {removed}");
 }
+
+#[test]
+fn the_angle_about_a_cones_axis_follows_an_ellipse_round_its_tip_exactly() {
+    // The cone ρ = z about the z axis meets the plane z = m·x + c in an ellipse whose shadow on
+    // z = 0 is the conic ρ = c/(1 − m·cos θ), its focus on the axis: semi-axes A = c/(1 − m²)
+    // along x and B = c/√(1 − m²), centre m·A along x. Along it at the eccentric anomaly t from
+    // its far end, the angle about the axis is θ = π + 2·atan(k·tan((t − π)/2)),
+    // k = √((1 + m)/(1 − m)), for t in (0, 2π). With m near 1 the ellipse rounds its near tip, a
+    // hair from the apex, turning θ by most of a turn while t moves a few hundredths: a
+    // sixteenth of the trim spanning the tip turns it by over 3π/2, which reads as a short turn
+    // back, too short for halving to catch, and continuing step by step lands a period off.
+    let (m, c) = (0.9999f64, 1e-2);
+    let (big, small) = (c / (1.0 - m * m), c / (1.0 - m * m).sqrt());
+    let surface = Surface::Cone(crate::geom::Cone {
+        frame: Frame::WORLD,
+        radius: 0.0,
+        half_angle: PI / 4.0,
+    });
+    let x = Vec3::new(1.0, 0.0, m);
+    let frame = Frame::new(
+        Vec3::new(m * big, 0.0, m * m * big + c),
+        Vec3::new(-m, 0.0, 1.0),
+        x,
+    )
+    .unwrap();
+    let curve = Curve::Ellipse(crate::geom::Ellipse {
+        frame,
+        major: big * x.norm(),
+        minor: small,
+    });
+    let k = ((1.0 + m) / (1.0 - m)).sqrt();
+    let theta = |t: f64| PI + 2.0 * (k * (0.5 * (t - PI)).tan()).atan();
+    let (t0, t1, tm) = (0.4, 6.0, 3.2);
+    let tr = Trim {
+        piece: 0,
+        forward: true,
+        curve: Some(Rc::new(curve.clone())),
+        pole: Point3::ZERO,
+        t0,
+        t1,
+        map: UvMap::Projected,
+        uv0: Vec2::ZERO,
+        uv1: Vec2::ZERO,
+        v0: 0,
+        v1: 1,
+    };
+    let mid = surface.project(curve.eval(tm));
+    for end in [t0, t1] {
+        let want = mid.x + theta(end) - theta(tm);
+        let got = azimuth_lift(&surface, &tr, tm, mid, end).unwrap();
+        assert!((got - want).abs() < 1e-12, "{got} vs {want}");
+    }
+    // The same march halving only steps that turn it by over a quarter lands a turn off at t0.
+    let mut uv = mid;
+    for k in 1..=16 {
+        let (a, b) = (
+            tm + (t0 - tm) * (k - 1) as f64 / 16.0,
+            tm + (t0 - tm) * k as f64 / 16.0,
+        );
+        uv = continue_image(&tr, &surface, (a, b), uv, true);
+    }
+    let off = (uv.x - (mid.x + theta(t0) - theta(tm))) / TAU;
+    assert!(
+        (off.abs() - 1.0).abs() < 1e-9,
+        "the halving march is {off} turns off"
+    );
+}
