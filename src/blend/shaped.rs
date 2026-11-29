@@ -19,6 +19,7 @@ use crate::{
     topo::{Brep, EdgeId, FaceId, FaceName},
 };
 
+mod convex;
 mod corner;
 mod sewn;
 mod uneven;
@@ -873,6 +874,11 @@ pub fn chamfer_distances(s: &Brep, edges: &[(EdgeId, f64)], feature: &str) -> Re
 }
 
 fn chamfer_distances_raw(s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep> {
+    // On a convex polyhedron each chamfer is a cut by its bevel plane, and all of them the
+    // polyhedron of the faces' and bevels' planes.
+    if let Some(out) = convex::chamfered(s, edges, "\u{1}cha") {
+        return Ok(out);
+    }
     let mut sizes: Vec<f64> = edges.iter().map(|e| e.1).collect();
     sizes.sort_by(|a, b| b.total_cmp(a));
     sizes.dedup();
@@ -1212,6 +1218,93 @@ mod tests {
             close(measure::volume(&got), measure::volume(&want));
             close(measure::area(&got), measure::area(&want));
             assert_eq!(names(&got), names(&want), "{setback}");
+        }
+    }
+
+    #[test]
+    fn chamfers_of_a_convex_polyhedron_built_outright_are_those_cut_and_kept_together() {
+        // Chamfers of each distance taken from the solid and kept where all keep it, against
+        // the polyhedron built outright: on a box's corner at three distances, on a tilted
+        // hexagonal prism's edges at two, some of one distance apart, and on an L-shaped prism,
+        // not convex, where the chamfers are cut as before. The same volume, area and faces by
+        // name.
+        let cut_and_kept = |s: &Brep, edges: &[(EdgeId, f64)]| {
+            let mut sizes: Vec<f64> = edges.iter().map(|e| e.1).collect();
+            sizes.sort_by(|a, b| b.total_cmp(a));
+            sizes.dedup();
+            let mut out: Option<Brep> = None;
+            for d in sizes {
+                let these: Vec<EdgeId> = edges.iter().filter(|e| e.1 == d).map(|e| e.0).collect();
+                let cut = blend::chamfer_edges(s, &these, d, "\u{1}cha").unwrap();
+                out = Some(match out {
+                    None => cut,
+                    Some(o) => boolean::intersection(&o, &cut).unwrap(),
+                });
+            }
+            named_made(out.unwrap(), "k")
+        };
+        let block =
+            crate::primitive::block(&Frame::WORLD, Vec3::new(9.0, 11.0, 7.0), "box").unwrap();
+        let at = |b: &Brep, p: Point3| crate::measure::edge_at(b, p).unwrap().0;
+        let corner = vec![
+            (at(&block, Point3::new(4.0, 11.0, 7.0)), 1.5),
+            (at(&block, Point3::new(9.0, 6.0, 7.0)), 1.2),
+            (at(&block, Point3::new(9.0, 11.0, 3.0)), 1.3),
+        ];
+        let frame = Frame::new(
+            Point3::new(1.0, -2.0, 3.0),
+            Vec3::new(0.3, -0.4, 1.0),
+            Vec3::new(1.0, 0.2, 0.0),
+        )
+        .unwrap();
+        let ring: Vec<Vec2> = (0..6)
+            .map(|k| {
+                let a = PI / 3.0 * k as f64;
+                Vec2::new(5.0 * a.cos(), 4.0 * a.sin())
+            })
+            .collect();
+        let labels = ["e0", "e1", "e2", "e3", "e4", "e5"];
+        let hex = extrude(&Profile::polygon(&ring, &labels), &frame, 4.0, "p").unwrap();
+        let rim: Vec<EdgeId> = hex
+            .edge_ids()
+            .filter(|&e| {
+                let x = hex.edge(e);
+                let run = hex.vertex(x.end).point - hex.vertex(x.start).point;
+                run.cross(frame.z).norm() < 1e-9 * run.norm()
+            })
+            .collect();
+        let sides: Vec<(EdgeId, f64)> = rim
+            .iter()
+            .enumerate()
+            .map(|(i, &e)| (e, if i % 2 == 0 { 0.7 } else { 1.1 }))
+            .collect();
+        let ell = prism(
+            &[
+                [0.0, 0.0],
+                [6.0, 0.0],
+                [6.0, 3.0],
+                [3.0, 3.0],
+                [3.0, 6.0],
+                [0.0, 6.0],
+            ],
+            4.0,
+        );
+        let ell_edges = vec![
+            (at(&ell, Point3::new(6.0, 0.0, 2.0)), 0.8),
+            (at(&ell, Point3::new(6.0, 1.5, 4.0)), 0.5),
+        ];
+        for (s, edges, outright) in [
+            (&block, corner, true),
+            (&hex, sides, true),
+            (&ell, ell_edges, false),
+        ] {
+            assert_eq!(convex::chamfered(s, &edges, "\u{1}cha").is_some(), outright);
+            let got = chamfer_distances(s, &edges, "k").unwrap();
+            let want = cut_and_kept(s, &edges);
+            assert!(crate::check::check(&got).is_empty());
+            close(measure::volume(&got), measure::volume(&want));
+            close(measure::area(&got), measure::area(&want));
+            assert_eq!(names(&got), names(&want));
         }
     }
 
