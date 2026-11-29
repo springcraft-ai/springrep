@@ -578,18 +578,22 @@ fn angle(a: Vec2, b: Vec2) -> f64 {
 }
 
 /// The chords a trim's winding is read from: one for a trim that is a line in the parameter
-/// plane, the steps of its polyline otherwise.
-fn chords(tr: &Trim, samples: &[Vec2]) -> Vec<Vec2> {
+/// plane, the steps of its polyline otherwise. `ends` holds the line's two points.
+fn chords<'a>(tr: &Trim, samples: &'a [Vec2], ends: &'a mut [Vec2; 2]) -> &'a [Vec2] {
     match tr.map {
-        UvMap::Affine { .. } => vec![tr.uv0, tr.uv1],
-        UvMap::Projected | UvMap::Spline(_) => samples.to_vec(),
+        UvMap::Affine { .. } => {
+            *ends = [tr.uv0, tr.uv1];
+            ends
+        }
+        UvMap::Projected | UvMap::Spline(_) => samples,
     }
 }
 
 /// Where the trim itself passes at the middle of each of its [`chords`]: how far each chord
 /// stands off its arc, which does not turn on the point a winding is asked about.
 fn chord_mids(s: &Surface, tr: &Trim, samples: &[Vec2]) -> Vec<Vec2> {
-    let pts = chords(tr, samples);
+    let mut ends = [Vec2::ZERO; 2];
+    let pts = chords(tr, samples, &mut ends);
     let n = pts.len() - 1;
     (0..n)
         .map(|i| {
@@ -628,7 +632,8 @@ fn trim_angle(s: &Surface, tr: &Trim, samples: &[Vec2], mids: &[Vec2], q: Vec2) 
         };
         half((ta, a), (tm, m)) + half((tm, m), (tb, b))
     }
-    let pts = chords(tr, samples);
+    let mut ends = [Vec2::ZERO; 2];
+    let pts = chords(tr, samples, &mut ends);
     let n = pts.len() - 1;
     let mut sum = 0.0;
     for i in 0..n {
