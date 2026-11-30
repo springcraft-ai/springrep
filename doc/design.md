@@ -1571,10 +1571,11 @@ The booleans resolve where the pieces meet, tangent along the slabs' sides and t
 lines. A face of another kind, or an edge other than a line or a circle, is refused with the error
 the move gave.
 
-Three kinds of solid are grown in closed form first, each to the faces the ways above give it,
+Four kinds of solid are grown in closed form first, each to the faces the ways above give it,
 and anything they decline goes on as above. A grown convex body is its Minkowski sum
 with the ball (Schneider 2014, §4.2), whose faces are known outright
 ([`offset_convex.rs`](../src/edit/offset_convex.rs),
+[`offset_drilled.rs`](../src/edit/offset_drilled.rs),
 [`offset_turned.rs`](../src/edit/offset_turned.rs)):
 
 - **A convex polyhedron** (planar faces of one loop, every vertex inside every face's plane) is
@@ -1583,6 +1584,16 @@ with the ball (Schneider 2014, §4.2), whose faces are known outright
   the distance, even where moving the faces out would close an edge (a hip roof whose ends are
   shallower than its sides shortens its ridge) and the blend could not round the moved solid. A
   box grown so costs its check alone, about half of moving and rounding.
+- **A convex polyhedron drilled straight through by round holes**, each between two of its faces
+  standing square to the hole's axis, the holes apart from each other and from their caps'
+  outlines, is the polyhedron grown as above, less over each hole's mouth what lies farther than
+  `d` from its rim: a dimple under the torus of the rim's radius and minor radius `d`, from the
+  moved cap down to the axis where the hole fills, or a quarter of that torus down to the hole's
+  wall moved in by `d` where it narrows. A point over a hole's mouth has its foot in the mouth for
+  its nearest point of the polyhedron, and the drilled solid's nearest point to it is on the rim;
+  every other point outside is as far from the drilled solid as from the polyhedron. So the faces
+  are found without a boolean, and a hole whose radius is within ten tolerances of `d` goes the
+  general way, as does a hole near another or its cap's outline.
 - **A convex solid of revolution** whose meridian runs from the axis back to it through bands and
   caps of planes, cylinders, cones, spheres and tori is one revolve of the meridian's offset: each
   segment moved out, an arc of radius `d` about each corner and about a point where it leaves the

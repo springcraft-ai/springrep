@@ -23,18 +23,28 @@ fn unsupported<T>(why: &str) -> Result<T> {
     Err(Error::Unsupported(why.into()))
 }
 
-/// A convex polyhedron read from a solid: every face a plane with one loop, every edge a line
-/// between two faces, and three faces or more at every vertex.
-struct Polytope {
+/// A convex polyhedron read from a solid: every face a plane bounded by its first loop, every edge
+/// of those loops a line between two faces, and three faces or more at every vertex.
+pub(super) struct Polytope {
+    /// The faces, in the solid's order.
+    faces: Vec<FaceId>,
     /// Each face's outward unit normal and its plane's offset `n · p`.
     normal: HashMap<FaceId, (Vec3, f64)>,
     /// Each edge's two coedges' faces: the face whose loop runs it from its start to its end, and
     /// the other.
     sides: HashMap<EdgeId, (FaceId, FaceId)>,
     /// Each vertex's faces.
-    corner: HashMap<VertexId, Vec<FaceId>>,
-    /// The edges, in the order the general offset numbers its rounds.
-    edges: Vec<EdgeId>,
+    pub(super) corner: HashMap<VertexId, Vec<FaceId>>,
+    /// The edges, each with its place among the solid's convex edges ([`convex_edges`]), which
+    /// numbers its round.
+    edges: Vec<(usize, EdgeId)>,
+}
+
+impl Polytope {
+    /// How many edges the polyhedron has.
+    pub(super) fn edge_count(&self) -> usize {
+        self.sides.len()
+    }
 }
 
 /// The polyhedron `s` is, where it is a convex one this module builds: one solid of one shell,
@@ -44,16 +54,37 @@ fn polytope(s: &Brep) -> Result<Polytope> {
     if s.solid_ids().count() != 1 || s.shell_ids().count() != 1 || s.has_tolerances() {
         return unsupported("not one solid of one shell held to the tolerance");
     }
+    let faces: Vec<FaceId> = s.face_ids().collect();
+    if faces.iter().any(|&f| s.face(f).loops.len() != 1) {
+        return unsupported("a face has more than one loop");
+    }
+    let p = polytope_of(s, faces, || convex_edges(s))?;
+    if p.sides.len() != s.edge_ids().count() || p.corner.len() != s.vertex_ids().count() {
+        return unsupported("an edge or vertex outside the faces' loops");
+    }
+    Ok(p)
+}
+
+/// The convex polyhedron that `faces` of `s` bound, each by its first loop, where they bound one
+/// this module builds: planar faces, loops of lines each run once each way, three faces or more at
+/// every vertex, every edge among those `convex` gives (the convex edges of `s`, whose order
+/// numbers the rounds) and every vertex on the inner side of every face's plane. The faces' other
+/// loops, and the faces of `s` not among them, are the caller's to account for.
+pub(super) fn polytope_of(
+    s: &Brep,
+    faces: Vec<FaceId>,
+    convex: impl FnOnce() -> Result<Vec<EdgeId>>,
+) -> Result<Polytope> {
     let mut normal = HashMap::new();
     let mut sides: HashMap<EdgeId, (Option<FaceId>, Option<FaceId>)> = HashMap::new();
     let mut corner: HashMap<VertexId, Vec<FaceId>> = HashMap::new();
-    for f in s.face_ids() {
+    for &f in &faces {
         let face = s.face(f);
         let Surface::Plane(p) = &face.surface else {
             return unsupported("a face is not a plane");
         };
-        let [lp] = face.loops[..] else {
-            return unsupported("a face has more than one loop");
+        let Some(&lp) = face.loops.first() else {
+            return unsupported("a face has no loop");
         };
         let n = if face.reversed { -p.frame.z } else { p.frame.z };
         normal.insert(f, (n, n.dot(p.frame.origin)));
@@ -81,26 +112,30 @@ fn polytope(s: &Brep) -> Result<Polytope> {
             _ => unsupported("an edge does not lie between two faces"),
         })
         .collect::<Result<_>>()?;
-    if sides.len() != s.edge_ids().count() || corner.len() != s.vertex_ids().count() {
-        return unsupported("an edge or vertex outside the faces' loops");
-    }
     if corner.values().any(|fs| fs.len() < 3) {
         return unsupported("a vertex where fewer than three faces meet");
     }
     // Every vertex on the inner side of every face's plane: the solid is the intersection of its
     // faces' half-spaces, so convex.
     for &(n, h) in normal.values() {
-        if s.vertex_ids()
-            .any(|v| n.dot(s.vertex(v).point) - h > tol::LINEAR)
+        if corner
+            .keys()
+            .any(|&v| n.dot(s.vertex(v).point) - h > tol::LINEAR)
         {
             return unsupported("the solid is not convex");
         }
     }
-    let edges = convex_edges(s)?;
+    let edges: Vec<(usize, EdgeId)> = convex()?
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| sides.contains_key(e))
+        .map(|(i, &e)| (i, e))
+        .collect();
     if edges.len() != sides.len() {
         return unsupported("an edge is not convex");
     }
     Ok(Polytope {
+        faces,
         normal,
         sides,
         corner,
@@ -130,7 +165,8 @@ fn affine(origin: Vec2, dir: Vec2) -> PCurve {
     PCurve::Affine { origin, dir }
 }
 
-fn checked(out: Brep) -> Result<Brep> {
+/// `out` where the checker finds it sound, and otherwise an error.
+pub(super) fn checked(out: Brep) -> Result<Brep> {
     let issues = check::check(&out);
     if issues.is_empty() {
         Ok(out)
@@ -164,9 +200,38 @@ fn on_plane(frame: &Frame, origin: Point3, dir: Vec3) -> PCurve {
 /// [`super::offset`]): each face moved out keeps its names, the cylinder about the `i`th convex
 /// edge is `<feature>.round_<i>` and the sphere about each vertex `<feature>.corner`. A convex
 /// body's sum with a ball has these faces whatever `d`, even where moving the faces out would
-/// close an edge between them. An error where `s` is not such a polyhedron or the result fails the checker.
+/// close an edge between them. An error where `s` is not such a polyhedron or the result fails the
+/// checker.
+///
+/// No two of its faces pass through each other. Every point `p` within `d` of a convex body `K`
+/// but not in it has one nearest point `q` in `K`, and is `q + d·u` for `u` a unit vector of
+/// `K`'s normal cone at `q`; so the map `(q, u) ↦ q + d·u` from those pairs onto the boundary of
+/// the sum is one to one (Schneider 2014, §1.2 on the metric projection, and §4.2). The faces
+/// built here are the images of disjoint families of pairs but for their rims: a moved face, `q`
+/// on face `F` and `u` its normal; an edge's cylinder, `q` on the edge and `u` between its two
+/// faces' normals; a corner's sphere, `q` the vertex and `u` in its normal cone. Two families
+/// share pairs only where one cell lies on the other, `q` on an edge of `F` with `u` its normal,
+/// or `q` the vertex of an edge with `u` between its faces' normals: exactly the edges, arcs and
+/// vertices the faces are built to share. So two faces meet only along edges they share, and the
+/// polyhedron's test above, a vertex at most the tolerance outside a face's plane, keeps every
+/// face within the tolerance of where the proof puts it. The checker tests the result all the
+/// same.
 pub(super) fn grown_polytope(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
     let p = polytope(s)?;
+    let (mut out, faces, _) = grown_faces(s, &p, d, feature)?;
+    let shell = out.add_shell(faces);
+    out.add_solid(vec![shell]);
+    checked(out)
+}
+
+/// The faces of polyhedron `p` of `s` grown by `d`, as [`grown_polytope`] builds them, in no shell
+/// yet: the solid built, its faces, and the moved face built for each face of `p`.
+pub(super) fn grown_faces(
+    s: &Brep,
+    p: &Polytope,
+    d: f64,
+    feature: &str,
+) -> Result<(Brep, Vec<FaceId>, HashMap<FaceId, FaceId>)> {
     let mut out = Brep::new();
     // The corner of each moved face at each of its vertices.
     let mut at: HashMap<(VertexId, FaceId), (VertexId, Point3)> = HashMap::new();
@@ -186,7 +251,8 @@ pub(super) fn grown_polytope(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
     }
 
     let mut faces = Vec::new();
-    for f in s.face_ids() {
+    let mut moved = HashMap::new();
+    for &f in &p.faces {
         let face = s.face(f);
         let Surface::Plane(pl) = &face.surface else {
             unreachable!("a polytope's faces are planes");
@@ -212,6 +278,7 @@ pub(super) fn grown_polytope(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
             .collect();
         out.add_loop(g, coedges);
         faces.push(g);
+        moved.insert(f, g);
     }
 
     // The cylinder about each edge, and its arc at each end. The edge runs from `a` to `b` in
@@ -220,7 +287,7 @@ pub(super) fn grown_polytope(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
     // Each arc with the vertex it lies about, whether the sphere there runs it against its
     // parameter, and the vertices the sphere runs it from and to.
     let mut arcs: Vec<(VertexId, Arc)> = Vec::new();
-    for (i, &e) in p.edges.iter().enumerate() {
+    for &(i, e) in &p.edges {
         let (fa, fb) = p.sides[&e];
         let edge = s.edge(e);
         let (a, b) = (edge.start, edge.end);
@@ -290,16 +357,20 @@ pub(super) fn grown_polytope(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
     // The sphere about each vertex, its loop the arcs there run against the cylinders' way. Its
     // frame's `x` points from the solid's middle through the vertex, which every face there
     // faces, so the patch lies clear of its poles and its seam.
-    let n = s.vertex_ids().count() as f64;
-    let middle = s
+    let corners: Vec<VertexId> = s
         .vertex_ids()
-        .fold(Vec3::ZERO, |acc, v| acc + s.vertex(v).point)
+        .filter(|v| p.corner.contains_key(v))
+        .collect();
+    let n = corners.len() as f64;
+    let middle = corners
+        .iter()
+        .fold(Vec3::ZERO, |acc, &v| acc + s.vertex(v).point)
         * (1.0 / n);
     let mut by_vertex: HashMap<VertexId, Vec<Arc>> = HashMap::new();
     for (v, arc) in arcs {
         by_vertex.entry(v).or_default().push(arc);
     }
-    for v in s.vertex_ids() {
+    for v in corners {
         let o = s.vertex(v).point;
         let out_dir = o - middle;
         let frame = Frame::new(o, out_dir.any_perpendicular(), out_dir)?;
@@ -333,9 +404,7 @@ pub(super) fn grown_polytope(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
         out.add_loop(g, coedges);
         faces.push(g);
     }
-    let shell = out.add_shell(faces);
-    out.add_solid(vec![shell]);
-    checked(out)
+    Ok((out, faces, moved))
 }
 
 #[cfg(test)]
