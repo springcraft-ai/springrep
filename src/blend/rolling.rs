@@ -52,12 +52,17 @@
 //! within a tenth of the linear tolerance of the true ones. Neighbouring segments share the
 //! section arc between them, and a trim cuts each segment it reaches.
 //!
+//! Round a ring, a closed chain of circles about one axis between two faces each turned about it,
+//! every half plane through the axis holds the same section, turned: the round is a torus and its
+//! contacts circles, built outright from the one section ([`Ring`]) rather than fitted.
+//!
 //! The result is sewn by surgery: each face gives up the strip between the chain and its contact
 //! curve, the edges and seams at the chain's vertices are cut back to where the contact curves cross
 //! them, an end's plane gives up the corner the blend takes and gains its trim curve, and the
 //! segments' faces fill the strip.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::f64::consts::{PI, TAU};
 
 use super::{Picked, Spine, outward, run};
 use crate::{
@@ -67,8 +72,8 @@ use crate::{
         face_domain,
     },
     check,
-    geom::{BSpline, Curve, NurbsCurve, NurbsSurface, Pipe, Surface},
-    math::{Point3, Vec2, Vec3},
+    geom::{BSpline, Circle, Curve, NurbsCurve, NurbsSurface, Pipe, Surface, Torus},
+    math::{Frame, Point3, Vec2, Vec3},
     tol,
     topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, PCurve, VertexId},
 };
@@ -299,6 +304,9 @@ impl Along {
     }
 }
 
+/// Steps round a turn at which a ring's contacts are found in their faces ([`ring_of`]).
+const RING_STEPS: usize = 16;
+
 /// Chebyshev points per panel of a stretch's centre-path length.
 const NODES: usize = 24;
 
@@ -510,6 +518,197 @@ struct Roll<'a> {
     /// Where the blend's parameter is the centres' path length rather than the raw chain
     /// parameter `s`, which it is everywhere else.
     stretches: Vec<Stretch>,
+    /// The ring a ball rolls round a closed circle between two faces of revolution about its
+    /// axis, where the round is a torus ([`ring_of`]).
+    ring: Option<Ring>,
+}
+
+/// A ball rolled round a closed chain of circles about one axis, between two faces each a surface
+/// of revolution about that axis. Every half plane through the axis meets both faces in the same
+/// meridians, turned, and so the ball in the same section: its centre runs on a circle about the
+/// axis and the round is the torus of that circle and the ball's radius, its contacts circles
+/// about the axis (Rossignac and Requicha, Constant-radius blending in solid modelling, 1984, as
+/// [`super::rim`] builds a hole's rim). The section is found once, by Newton steps as anywhere,
+/// and turned to every other; the round's face is the torus outright, its contacts and the arcs
+/// across it at its cuts exact circles.
+struct Ring {
+    /// About the axis, `z` the way the chain runs round it counter-clockwise, `x` towards the
+    /// chain's start, so the angle round the axis is the chain's raw `s`.
+    frame: Frame,
+    /// The centre's and each contact's distance from the axis and height along it.
+    centre: Vec2,
+    contact: [Vec2; 2],
+    face: [FaceId; 2],
+    /// Each contact's angle round the torus's tube, from out along `x` towards `z`, contact 1's
+    /// within a half turn of contact 0's.
+    tube: [f64; 2],
+}
+
+impl Ring {
+    /// The point at distance `q.x` from the axis and height `q.y`, turned `a` round it.
+    fn point(&self, q: Vec2, a: f64) -> Point3 {
+        self.frame.origin + self.frame.radial(a) * q.x + self.frame.z * q.y
+    }
+
+    /// The section in the half plane at angle `a` round the axis.
+    fn section(&self, a: f64, radius: f64) -> Section {
+        Section {
+            centre: self.point(self.centre, a),
+            contact: self.contact.map(|q| self.point(q, a)),
+            face: self.face,
+            radius: Some(radius),
+        }
+    }
+
+    /// The circle about the axis at distance `q.x` and height `q.y`, its parameter the angle
+    /// round the axis.
+    fn about(&self, q: Vec2) -> Curve {
+        let f = &self.frame;
+        Curve::Circle(Circle {
+            frame: Frame {
+                origin: f.origin + f.z * q.y,
+                ..*f
+            },
+            radius: q.x,
+        })
+    }
+
+    /// The torus the centres' circle sweeps, its `u` the angle round the axis and `v` the angle
+    /// round its tube.
+    fn torus(&self, radius: f64) -> Surface {
+        let f = &self.frame;
+        Surface::Torus(Torus {
+            frame: Frame {
+                origin: f.origin + f.z * self.centre.y,
+                ..*f
+            },
+            major: self.centre.x,
+            minor: radius,
+        })
+    }
+
+    /// The arc of the ball's section at angle `a` round the axis, from contact 0 to contact 1, as
+    /// a circle whose parameter runs with the tube's angle `v` or against it, its range, and its
+    /// parameter curve on [`Ring::torus`].
+    fn arc(&self, a: f64, radius: f64) -> (Curve, (f64, f64), PCurve) {
+        let f = &self.frame;
+        let sense = if self.tube[1] >= self.tube[0] {
+            1.0
+        } else {
+            -1.0
+        };
+        let curve = Curve::Circle(Circle {
+            frame: Frame {
+                origin: self.point(self.centre, a),
+                x: f.radial(a),
+                y: f.z * sense,
+                z: f.radial(a).cross(f.z * sense),
+            },
+            radius,
+        });
+        let pcurve = PCurve::Affine {
+            origin: Vec2::new(a, 0.0),
+            dir: Vec2::new(0.0, sense),
+        };
+        (curve, (self.tube[0] * sense, self.tube[1] * sense), pcurve)
+    }
+}
+
+/// The [`Ring`] `roll`'s ball runs round, where its chain is closed, every link a circle about
+/// one axis, run round it by angle, with the same two faces, each a plane square to the axis or a
+/// cylinder, cone, sphere, torus or surface of revolution about it; `None` otherwise.
+fn ring_of(roll: &Roll) -> Option<Ring> {
+    if !roll.shape.ball() || roll.spine || !roll.closed || roll.exact.is_some() {
+        return None;
+    }
+    let faces = roll.links[0].faces;
+    let Some(Curve::Circle(c0)) = roll.body.edge(roll.links[0].edge).curve.as_ref() else {
+        return None;
+    };
+    let (origin, axis) = (c0.frame.origin, c0.frame.z);
+    let along = |v: Vec3| v.cross(axis).norm() <= tol::ANGULAR;
+    let on = |p: Point3| (p - origin).cross(axis).norm() <= tol::LINEAR;
+    for l in &roll.links {
+        let Some(Curve::Circle(c)) = roll.body.edge(l.edge).curve.as_ref() else {
+            return None;
+        };
+        if l.faces != faces || !along(c.frame.z) || !on(c.frame.origin) {
+            return None;
+        }
+    }
+    let about = |f: FaceId| match roll.surface(f) {
+        Surface::Plane(p) => along(p.frame.z),
+        Surface::Cylinder(c) => along(c.frame.z) && on(c.frame.origin),
+        Surface::Cone(c) => along(c.frame.z) && on(c.frame.origin),
+        Surface::Torus(t) => along(t.frame.z) && on(t.frame.origin),
+        Surface::Sphere(s) => on(s.frame.origin),
+        Surface::Revolution(r) => r.axis.unit().is_some_and(along) && on(r.origin),
+        _ => false,
+    };
+    if !faces.iter().all(|&f| about(f)) {
+        return None;
+    }
+    // The axis turned so the chain runs round it counter-clockwise, from its start.
+    let (start, tangent, _) = roll.chain_at(0.0).ok()?;
+    let x = (start - origin - axis * (start - origin).dot(axis)).unit()?;
+    let z = if axis.cross(x).dot(tangent) >= 0.0 {
+        axis
+    } else {
+        -axis
+    };
+    let frame = Frame {
+        origin,
+        x,
+        y: z.cross(x),
+        z,
+    };
+    // The chain's raw `s` is its angle round the axis: a turn, and at a quarter turn and halfway.
+    if (roll.total - TAU).abs() > tol::ANGULAR {
+        return None;
+    }
+    for s in [0.25 * TAU, 0.5 * TAU] {
+        let p = roll.chain_at(s).ok()?.0 - origin;
+        let a = p.dot(frame.y).atan2(p.dot(frame.x));
+        if ((a - s + PI).rem_euclid(TAU) - PI).abs() > tol::ANGULAR {
+            return None;
+        }
+    }
+    // The section at the start, in its half plane, on the link's own faces.
+    let sec = roll.raw_section(0.0, None).ok()?;
+    let local = |p: Point3| {
+        let d = p - origin;
+        (Vec2::new(d.dot(x), d.dot(z)), d.dot(frame.y))
+    };
+    let (centre, off) = local(sec.centre);
+    let mut contact = [Vec2::ZERO; 2];
+    let mut offs = [off, 0.0, 0.0];
+    for k in 0..2 {
+        (contact[k], offs[k + 1]) = local(sec.contact[k]);
+    }
+    if sec.face != faces || offs.iter().any(|o| o.abs() > tol::LINEAR) || centre.x <= roll.radius {
+        return None;
+    }
+    let angle = |q: Vec2| (q.y - centre.y).atan2(q.x - centre.x);
+    let t0 = angle(contact[0]);
+    let t1 = t0 + (angle(contact[1]) - t0 + PI).rem_euclid(TAU) - PI;
+    let ring = Ring {
+        frame,
+        centre,
+        contact,
+        face: faces,
+        tube: [t0, t1],
+    };
+    // Each contact circle in its face all the way round, by the face's own trimmed domain, at
+    // even steps of a turn.
+    let inside = (0..RING_STEPS).all(|j| {
+        let sec = ring.section(TAU * j as f64 / RING_STEPS as f64, roll.radius);
+        (0..2).all(|k| {
+            roll.domains
+                .get(&faces[k])
+                .is_some_and(|d| d.locate(sec.contact[k]) != Where::Outside)
+        })
+    });
+    inside.then_some(ring)
 }
 
 /// The pipe about the spine `roll`'s chain runs along, where the part of it a convex chain's blend
@@ -999,6 +1198,11 @@ impl Roll<'_> {
     /// where there is none or Newton does not settle from it: a neighbouring section's centre lies
     /// far off where a large ball rolls round a tight bend.
     fn section_at(&self, at: Place, guess: Option<Point3>) -> Result<Section> {
+        if let Some(ring) = &self.ring {
+            let (e, _, _) = self.frame(at)?;
+            let d = e - ring.frame.origin;
+            return Ok(ring.section(d.dot(ring.frame.y).atan2(d.dot(ring.frame.x)), self.radius));
+        }
         match self.shape {
             Shape::Ball { .. } => {}
             Shape::Circle { .. } => return self.circle(at),
@@ -1752,7 +1956,9 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
                 contact: [c0, c1],
             }
         };
-        if worst <= FIT * tol::LINEAR {
+        // Round a ring the face is the torus and its edges circles, built outright: the fit only
+        // stands in for them until then.
+        if worst <= FIT * tol::LINEAR || roll.ring.is_some() {
             return Ok(Some(segment(splines, surface)));
         }
         // Where the blend's face is the pipe about a known spine, fitted from its exact form, this
@@ -2533,8 +2739,10 @@ fn rolled(
         spines,
         exact: None,
         stretches: Vec::new(),
+        ring: None,
     };
     roll.exact = exact_spine(&roll);
+    roll.ring = ring_of(&roll);
     roll.along = along_of(&roll, from)?;
     // An angled bevel reaches on side 1 as far as the faces' angle takes it: the farthest of its
     // sections at even steps along the chain, which serves as the section's scale.
@@ -2959,7 +3167,14 @@ fn rolled(
             }
             let a = vertex_at(&mut out, curve.eval(w[0]));
             let c = vertex_at(&mut out, curve.eval(w[1]));
-            let e = out.add_edge(Curve::Nurbs(Box::new(curve.clone())), (w[0], w[1]), a, c);
+            let e = match &roll.ring {
+                Some(ring) if w[0] == 0.0 && w[1] == 1.0 => {
+                    let (arc, range, _) = ring.arc(b, roll.radius);
+                    out.add_edge(arc, range, a, c)
+                }
+                Some(_) => return unsupported("whose ring's arc is cut"),
+                None => out.add_edge(Curve::Nurbs(Box::new(curve.clone())), (w[0], w[1]), a, c),
+            };
             arcs[bi].push((w[0], w[1], e));
         }
     }
@@ -2974,7 +3189,10 @@ fn rolled(
             if b <= a + 1e-9 {
                 continue;
             }
-            let c = Curve::BSpline(segments[j].contact[k].clone());
+            let c = match &roll.ring {
+                Some(ring) => ring.about(ring.contact[k]),
+                None => Curve::BSpline(segments[j].contact[k].clone()),
+            };
             let va = vertex_at(&mut out, c.eval(a));
             let vb = vertex_at(&mut out, c.eval(b));
             pieces[j][k] = Some(out.add_edge(c, (a, b), va, vb));
@@ -3272,13 +3490,23 @@ fn rolled(
 
     // The segments' faces: side 0's contact against its use there, then round by the arcs and
     // trims at its start, side 1's contact, and the arcs and trims at its end.
+    // Round a ring, the torus's: each contact runs round the axis at its tube angle, each arc
+    // round the tube at its angle round the axis.
     let row = |v: f64| PCurve::Affine {
-        origin: Vec2::new(0.0, v),
+        origin: Vec2::new(
+            0.0,
+            roll.ring
+                .as_ref()
+                .map_or(v, |r| r.tube[usize::from(v > 0.5)]),
+        ),
         dir: Vec2::new(1.0, 0.0),
     };
-    let at_u = |u: f64| PCurve::Affine {
-        origin: Vec2::new(u, 0.0),
-        dir: Vec2::new(0.0, 1.0),
+    let at_u = |u: f64| match &roll.ring {
+        Some(ring) => ring.arc(u, roll.radius).2,
+        None => PCurve::Affine {
+            origin: Vec2::new(u, 0.0),
+            dir: Vec2::new(0.0, 1.0),
+        },
     };
     let mut blends = Vec::with_capacity(m);
     for (j, sg) in segments.iter().enumerate() {
@@ -3286,8 +3514,13 @@ fn rolled(
             continue;
         }
         let pk = roll.links[sg.link].pk;
-        let surface = Surface::Nurbs(Box::new(sg.surface.clone()));
-        let bf = out.add_face(surface.clone(), true, names[pk].iter().cloned());
+        // The torus's natural normal points away from its spine, the centres: out of the body
+        // round a convex chain. The fitted surface's points into it.
+        let (surface, reversed) = match &roll.ring {
+            Some(ring) => (ring.torus(roll.radius), !convex),
+            None => (Surface::Nurbs(Box::new(sg.surface.clone())), true),
+        };
+        let bf = out.add_face(surface.clone(), reversed, names[pk].iter().cloned());
         let mut specs = Vec::new();
         let on_face = |e: EdgeId, reversed: bool, hint: Vec2, out: &Brep| -> CoedgeSpec {
             let x = out.edge(e);
@@ -3361,10 +3594,15 @@ fn rolled(
         // Its outward side faces away from a ball inside the body, towards one outside it.
         let s = &out.face(bf).surface;
         let u = 0.5 * (lower(j, 0.5) + upper(j, 0.5));
-        let p = s.eval(u, 0.5);
+        let v = roll
+            .ring
+            .as_ref()
+            .map_or(0.5, |r| 0.5 * (r.tube[0] + r.tube[1]));
+        let p = s.eval(u, v);
         let sec = roll.section(u, None)?;
         let away = (p - sec.centre) * if convex { 1.0 } else { -1.0 };
-        if (-s.normal(u, 0.5)).dot(away) <= 0.0 {
+        let outward = s.normal(u, v) * if reversed { -1.0 } else { 1.0 };
+        if outward.dot(away) <= 0.0 {
             return Err(Error::Numerical(
                 "a rolling-ball fillet's face came out facing into the body".into(),
             ));

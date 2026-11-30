@@ -945,3 +945,122 @@ fn a_rolling_ball_rounds_a_spline_prism_cut_by_a_slope() {
     // face for each of the ten cubic pieces, cut where the wall's contact crosses its knot lines.
     assert_eq!(blends, 10);
 }
+
+/// The solid turned about y from a cylinder of radius 6 and height 12 round which runs a groove:
+/// its side drops at h = 4.5 into the half ellipse (6 + 3 cos t, 6 + 1.5 sin t), 3 deep and 3
+/// wide, the groove's face a surface of revolution of no closed form.
+fn grooved_cylinder() -> Brep {
+    let p = |x: f64, y: f64| Vec2::new(x, y);
+    let groove = Segment::Ellipse {
+        center: p(6.0, 6.0),
+        rotation: 0.0,
+        major: 3.0,
+        minor: 1.5,
+        start: -FRAC_PI_2,
+        sweep: -PI,
+    };
+    springrep::sweep::revolve(
+        &Profile::outline(vec![
+            NamedSegment::line(p(0.0, 0.0), p(6.0, 0.0), "bottom"),
+            NamedSegment::line(p(6.0, 0.0), p(6.0, 4.5), "low"),
+            NamedSegment::new(groove, "groove"),
+            NamedSegment::line(p(6.0, 7.5), p(6.0, 12.0), "high"),
+            NamedSegment::line(p(6.0, 12.0), p(0.0, 12.0), "top"),
+            NamedSegment::line(p(0.0, 12.0), p(0.0, 0.0), "axis"),
+        ]),
+        &Frame::WORLD,
+        Vec3::ZERO,
+        Vec3::Y,
+        TAU,
+        "turned",
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_rolling_ball_rounds_a_groove_s_mouths_in_tori() {
+    // The side's two circles where it meets the groove, at h = 4.5 and h = 7.5, each between the
+    // cylinder and the groove's face. A ball touching both, each turned about the axis, is the
+    // same in every half plane through the axis: its centre runs on a circle about the axis and
+    // the round is the torus of that circle, built outright rather than fitted. In the half plane
+    // the lower centre lies r in from the side, at ρ = 6 − r, and r from the ellipse along its
+    // normal ν = (1.5 cos t, 3 sin t)/|…| into the solid: 6 + 3 cos t + r ν_x(t) = 6 − r, which
+    // bisection settles near t = −π/2; the upper is its mirror in h = 6. Each round's area is
+    // Pappus's, 2π r ∫ (ρ + r cos v) dv between the contacts' angles round the tube.
+    let r = 0.5;
+    let nu = |t: f64| {
+        let (s, c) = t.sin_cos();
+        let n = Vec2::new(1.5 * c, 3.0 * s);
+        n / n.norm()
+    };
+    let g = |t: f64| 3.0 * t.cos() + r * nu(t).x + r;
+    let (mut lo, mut hi) = (-FRAC_PI_2 - 1.0, -FRAC_PI_2);
+    assert!(g(lo) < 0.0 && g(hi) > 0.0);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if g(mid) < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let t = 0.5 * (lo + hi);
+    let foot = Vec2::new(6.0 + 3.0 * t.cos(), 6.0 + 1.5 * t.sin());
+    let centre = foot + nu(t) * r;
+    let tube = (foot.y - centre.y).atan2(foot.x - centre.x);
+    let rho = centre.x;
+    let area = TAU * r * (rho * tube.abs() + r * tube.sin().abs());
+
+    let part = grooved_cylinder();
+    let b = fillet(&part, &[("turned.low", "turned.groove")], r, "mouth").unwrap();
+    assert!(check::check(&b).is_empty());
+    let mut heights = Vec::new();
+    for f in b.face_ids() {
+        if !b.face(f).names.iter().any(|n| n.feature == "mouth") {
+            continue;
+        }
+        let Surface::Torus(torus) = &b.face(f).surface else {
+            panic!("the round is a torus");
+        };
+        assert!(
+            (torus.major - rho).abs() < 1e-12,
+            "{} against {rho}",
+            torus.major
+        );
+        assert!((torus.minor - r).abs() < 1e-15);
+        heights.push(torus.frame.origin.y);
+        let got = measure::face_area(&b, f);
+        assert!((got - area).abs() < 1e-12 * area, "{got} against {area}");
+    }
+    heights.sort_by(f64::total_cmp);
+    assert_eq!(heights.len(), 2);
+    assert!((heights[0] - centre.y).abs() < 1e-12, "{heights:?}");
+    assert!(
+        (heights[1] - (12.0 - centre.y)).abs() < 1e-12,
+        "{heights:?}"
+    );
+    // Each round takes away its corner's ring: the region between the side from the cylinder's
+    // contact to the corner, the ellipse from the corner on to its contact, and the arc back,
+    // turned about the axis, π∮ρ² dh round it by Gauss–Legendre.
+    let rule = gauss_legendre(24);
+    let integral = |a: f64, b: f64, f: &dyn Fn(f64) -> f64| {
+        rule.iter()
+            .map(|&(x, w)| 0.5 * (b - a) * w * f(0.5 * (a + b) + 0.5 * (b - a) * x))
+            .sum::<f64>()
+    };
+    let side = PI * 36.0 * (4.5 - centre.y);
+    let ellipse = integral(-FRAC_PI_2, t, &|s| {
+        let rho = 6.0 + 3.0 * s.cos();
+        PI * rho * rho * 1.5 * s.cos()
+    });
+    let back = integral(tube, 0.0, &|v| {
+        let rho = centre.x + r * v.cos();
+        PI * rho * rho * r * v.cos()
+    });
+    let ring = (side + ellipse + back).abs();
+    let cut = measure::volume(&part) - measure::volume(&b);
+    assert!(
+        (cut - 2.0 * ring).abs() < 1e-11 * ring,
+        "{cut} against {ring} twice"
+    );
+}
