@@ -496,6 +496,11 @@ fn tool(ed: &Edge, stops: &[Stop; 2], conics: &[Conic; 2], made: &str) -> Result
 /// flat, are refused. So is a round whose contact lines leave either face or the face it ends on,
 /// or do not run out through it, whose radius falls to 0 before it reaches an end's plane, a
 /// negative radius, or two zero radii. The faces' edges may be curves of any kind.
+///
+/// On any other edge, each section is the circle tangent to both faces' traces in the plane
+/// square to the edge, swept along it and fitted within a tenth of the linear tolerance. There a
+/// closed edge, a radius of 0 and a round whose sections fold back past the edge's centre of
+/// curvature are refused.
 pub fn fillet_variable_section(
     s: &Brep,
     e: EdgeId,
@@ -522,6 +527,10 @@ pub fn fillet_variable_section(
 /// The bevel ends on the faces at each end as [`fillet_variable_section`] does, and is refused
 /// where that is, or where its distances fall to 0 before it reaches an end's plane. A distance
 /// below 0, an end with both distances 0, or a face with both its distances 0 is refused.
+///
+/// On any other edge, each distance is the straight distance from the edge in the plane square to
+/// it, the bevel swept and fitted likewise. There a closed edge, a distance of 0 and a bevel whose
+/// sections fold back past the edge's centre of curvature are refused.
 pub fn chamfer_variable(
     s: &Brep,
     e: EdgeId,
@@ -544,6 +553,10 @@ fn fillet_variable_section_raw(
     r_from: f64,
     r_to: f64,
 ) -> Result<Brep> {
+    if !matches!(s.edge(e).curve, Some(Curve::Line(_))) {
+        let radius = [r_from, r_to];
+        return crate::blend::rolling::round_section_along(s, e, from, radius, "\u{1}vround");
+    }
     if !(r_from.is_finite() && r_to.is_finite() && r_from >= 0.0 && r_to >= 0.0) {
         return Err(Error::InvalidInput(
             "a round's radii must not be negative".into(),
@@ -574,6 +587,10 @@ fn chamfer_variable_raw(
     on_first: [f64; 2],
     on_other: [f64; 2],
 ) -> Result<Brep> {
+    if !matches!(s.edge(e).curve, Some(Curve::Line(_))) {
+        let (a, b) = (on_first, on_other);
+        return crate::blend::rolling::chamfer_along(s, e, from, first, a, b, "\u{1}cha");
+    }
     let all = [on_first[0], on_first[1], on_other[0], on_other[1]];
     if !all.iter().all(|&x| x.is_finite() && x >= 0.0) {
         return Err(Error::InvalidInput(
@@ -1065,7 +1082,7 @@ mod tests {
         unsupported(fillet_variable_section(
             &pyramid, lateral, from, 0.5, 0.2, "v",
         ));
-        // An edge that is not straight.
+        // A closed edge, which is not straight: its sizes have no end to start from.
         let disc = extrude(&Profile::circle(Vec2::ZERO, 5.0), &Frame::WORLD, 10.0, "p").unwrap();
         let rim = disc
             .edge_ids()

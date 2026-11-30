@@ -11,20 +11,20 @@
 //! curve has the area `w·L ∓ π·w²`, and the bevel, a line `ℓ` long whose middle lies `x̄` from
 //! the edge, the area `ℓ·(L ∓ 2π·x̄)`.
 
-use std::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2, TAU};
 
 use springrep::{
     Error,
-    blend::{EdgeName, chamfer, chamfer_two_named},
+    blend::{EdgeName, chamfer, chamfer_two_named, chamfer_variable, fillet_variable_section},
     boolean::{difference, union},
     check,
     geom::{Curve, Surface},
     loft::{Section, loft},
-    math::{Frame, Vec2, Vec3},
+    math::{Frame, Point3, Vec2, Vec3},
     measure,
     profile::{NamedSegment, PointsInterp, Profile, ProfileLoop, Segment},
     sweep::{extrude, revolve},
-    topo::Brep,
+    topo::{Brep, EdgeId, FaceId},
 };
 
 fn up(z: f64) -> Frame {
@@ -438,4 +438,211 @@ fn a_chamfer_round_a_vanes_foot_on_a_spherical_crown_holds_to_its_definition() {
     assert!(check::check(&out).is_empty());
     assert!(measure::volume(&out) > measure::volume(&body));
     bevel_holds(&out, "c", &edges_between(&body, "disc", "vane"), 1.0);
+}
+
+/// A half cylinder of radius `R` = 10 along z from 0 to `H` = 12, its flat side on the plane
+/// y = 0; its top rim, the half circle from (10, 0, 12) at angle 0 to (−10, 0, 12) at π; and its
+/// top face.
+fn half_cylinder() -> (Brep, EdgeId, FaceId) {
+    let p = Vec2::new;
+    let outline = Profile::outline(vec![
+        NamedSegment::line(p(-10.0, 0.0), p(10.0, 0.0), "flat"),
+        NamedSegment::arc(p(0.0, 0.0), 10.0, 0.0, PI, "side"),
+    ]);
+    let body = extrude(&outline, &up(0.0), 12.0, "half").unwrap();
+    let rim = body
+        .edge_ids()
+        .find(|&e| {
+            let x = body.edge(e);
+            matches!(x.curve, Some(Curve::Circle(_))) && body.vertex(x.start).point.z > 6.0
+        })
+        .unwrap();
+    let top = body
+        .face_ids()
+        .find(|&f| body.face(f).names.iter().any(|n| n.face == "end"))
+        .unwrap();
+    (body, rim, top)
+}
+
+/// `∫∫ f` over [0, π] × [0, 1] by 24-point Gauss–Legendre quadrature in each direction on
+/// `panels` panels along the first: `f` is analytic on the rectangle, and a rule twice as fine
+/// agrees to rounding.
+fn quad(f: impl Fn(f64, f64) -> f64, panels: usize) -> f64 {
+    let rule = gauss_legendre(24);
+    let mut sum = 0.0;
+    for k in 0..panels {
+        let (a, b) = (
+            PI * k as f64 / panels as f64,
+            PI * (k + 1) as f64 / panels as f64,
+        );
+        for &(x, wx) in &rule {
+            let t = 0.5 * (a + b) + 0.5 * (b - a) * x;
+            for &(y, wy) in &rule {
+                sum += 0.25 * (b - a) * wx * wy * f(t, 0.5 * (1.0 + y));
+            }
+        }
+    }
+    sum
+}
+
+fn has_vertex(b: &Brep, p: Point3) -> bool {
+    b.vertex_ids().any(|v| b.vertex(v).point.dist(p) <= 1e-7)
+}
+
+// On the half cylinder's rim every plane square to the edge is a half plane through the axis,
+// and it meets the top in a line and the wall in a line, square to each other: in that half
+// plane, with ρ out from the axis and z up, the corner (R, H). So each section is the one a
+// square corner takes, set in at the angle θ round the axis, and the blend is exactly a piece of
+// a surface of revolution's kind, but not one: its size runs with θ. Neither its contact on the
+// top (the Archimedes spiral ρ = R − d(θ)) nor on the wall (the helix z = H − d(θ)) is rational.
+// By Pappus, a section of area A(θ) whose first moment about the axis is M(θ) sweeps ∫ M dθ, and
+// a strip on the top from ρ = R − d to R has the area ∫ (R·d − d²/2) dθ. The sizes run evenly
+// with length along the rim, so with θ: d = 1 + θ/π, from 1 at angle 0, nearest (10, 0, 12), to
+// 2 at π; and ∫₀^π d² dθ = 7π/3, ∫₀^π d³ dθ = 15π/4.
+
+#[test]
+fn a_round_whose_radius_runs_along_a_half_cylinders_rim_holds_pappus() {
+    // The round's section is the r × r corner less a quarter disc, of area r²(1 − π/4) and first
+    // moment about the wall r³(5/6 − π/4), so its moment about the axis is R·r²(1 − π/4) −
+    // r³(5/6 − π/4). The flat side, at each end, loses that section where the round runs out onto
+    // it: the radii 1 and 2. The round's own area is that of the arc ρ = R − r + r sin φ,
+    // z = H − r + r cos φ for φ from 0 to π/2, turned through θ with r = r(θ): its area element
+    // is r·√(ρ² + r′²(1 − sin φ − cos φ)²) dφ dθ, which the quadrature integrates.
+    let (body, rim, _) = half_cylinder();
+    let (big_r, h) = (10.0, 12.0);
+    let from = Point3::new(10.0, 0.0, 12.0);
+    let out = fillet_variable_section(&body, rim, from, 1.0, 2.0, "r").unwrap();
+    assert!(check::check(&out).is_empty());
+    assert!(named(&out, "r", "round"));
+    let (sq, cu) = (7.0 * PI / 3.0, 15.0 * PI / 4.0);
+    let removed = big_r * (1.0 - FRAC_PI_4) * sq - (5.0 / 6.0 - FRAC_PI_4) * cu;
+    let volume = 0.5 * PI * big_r * big_r * h - removed;
+    let slope = 1.0 / PI;
+    let round = |panels| {
+        quad(
+            |t, y| {
+                let (phi, r) = (FRAC_PI_2 * y, 1.0 + t * slope);
+                let rho = big_r - r + r * phi.sin();
+                let twist = slope * (1.0 - phi.sin() - phi.cos());
+                FRAC_PI_2 * r * (rho * rho + twist * twist).sqrt()
+            },
+            panels,
+        )
+    };
+    let (a8, a16) = (round(8), round(16));
+    assert!((a8 - a16).abs() < 1e-13 * a8, "{a8} {a16}");
+    let top = 0.5 * PI * big_r * big_r - (big_r * 1.5 * PI - 0.5 * sq);
+    let wall = PI * big_r * h - big_r * 1.5 * PI;
+    let flat = 2.0 * big_r * h - (1.0 - FRAC_PI_4) * (1.0 + 4.0);
+    let area = top + 0.5 * PI * big_r * big_r + wall + flat + a8;
+    close(measure::volume(&out), volume, 1e-11, "volume");
+    close(measure::area(&out), area, 1e-11, "area");
+    // The radius 1 nearest `from`, at angle 0, and 2 at π: the contacts' ends on the flat side.
+    for p in [(9.0, 12.0), (10.0, 11.0), (-8.0, 12.0), (-10.0, 10.0)] {
+        assert!(has_vertex(&out, Point3::new(p.0, 0.0, p.1)), "{p:?}");
+    }
+    // Started from the other end, the round is the same one turned over.
+    let other = Point3::new(-10.0, 0.0, 12.0);
+    let back = fillet_variable_section(&body, rim, other, 2.0, 1.0, "r").unwrap();
+    close(
+        measure::volume(&back),
+        volume,
+        1e-11,
+        "volume from the other end",
+    );
+    assert!(has_vertex(&back, Point3::new(9.0, 0.0, 12.0)));
+}
+
+#[test]
+fn a_chamfer_whose_distances_run_along_a_half_cylinders_rim_holds_pappus() {
+    // The bevel's section is the right triangle of legs d, of area d²/2 and first moment about
+    // the wall d³/6. Each end of the flat side loses its triangle. The bevel's own area is that of
+    // the line ρ = R − d(1 − t), z = H − d·t for t from 0 to 1, turned through θ with d = d(θ):
+    // its area element is d·√(2ρ² + d′²) dt dθ.
+    let (body, rim, top) = half_cylinder();
+    let (big_r, h) = (10.0, 12.0);
+    let from = Point3::new(10.0, 0.0, 12.0);
+    let out = chamfer_variable(&body, rim, from, top, [1.0, 2.0], [1.0, 2.0], "c").unwrap();
+    assert!(check::check(&out).is_empty());
+    assert!(named(&out, "c", "bevel"));
+    let (sq, cu) = (7.0 * PI / 3.0, 15.0 * PI / 4.0);
+    let volume = 0.5 * PI * big_r * big_r * h - (0.5 * big_r * sq - cu / 6.0);
+    let slope = 1.0 / PI;
+    let bevel = |panels| {
+        quad(
+            |t, y| {
+                let d = 1.0 + t * slope;
+                let rho = big_r - d * (1.0 - y);
+                d * (2.0 * rho * rho + slope * slope).sqrt()
+            },
+            panels,
+        )
+    };
+    let (a8, a16) = (bevel(8), bevel(16));
+    assert!((a8 - a16).abs() < 1e-13 * a8, "{a8} {a16}");
+    let top_area = 0.5 * PI * big_r * big_r - (big_r * 1.5 * PI - 0.5 * sq);
+    let wall = PI * big_r * h - big_r * 1.5 * PI;
+    let flat = 2.0 * big_r * h - 0.5 * (1.0 + 4.0);
+    let area = top_area + 0.5 * PI * big_r * big_r + wall + flat + a8;
+    close(measure::volume(&out), volume, 1e-11, "volume");
+    close(measure::area(&out), area, 1e-11, "area");
+    for p in [(9.0, 12.0), (10.0, 11.0), (-8.0, 12.0), (-10.0, 10.0)] {
+        assert!(has_vertex(&out, Point3::new(p.0, 0.0, p.1)), "{p:?}");
+    }
+    // Distances of their own on each face: 1 to 2 on the top, 2 to 1 down the wall. The triangle
+    // of legs a and b has area ab/2 and first moment about the wall a²b/6, with
+    // ∫₀^π a·b dθ = ∫₀^π (1 + θ/π)(2 − θ/π) dθ = 13π/6 and ∫₀^π a²b dθ = 13π/4.
+    let two = chamfer_variable(&body, rim, from, top, [1.0, 2.0], [2.0, 1.0], "c").unwrap();
+    assert!(check::check(&two).is_empty());
+    let removed = 0.5 * big_r * 13.0 * PI / 6.0 - (13.0 * PI / 4.0) / 6.0;
+    close(
+        measure::volume(&two),
+        0.5 * PI * big_r * big_r * h - removed,
+        1e-11,
+        "volume",
+    );
+    for p in [(9.0, 12.0), (10.0, 10.0), (-8.0, 12.0), (-10.0, 11.0)] {
+        assert!(has_vertex(&two, Point3::new(p.0, 0.0, p.1)), "{p:?}");
+    }
+}
+
+#[test]
+fn a_variable_blend_on_a_curved_edge_refuses_a_size_of_0_and_a_closed_edge() {
+    // A size of 0 would pinch the section to a point on the edge, which the sweep does not reach;
+    // a closed edge has no end for its sizes to start from. (A section that would fold is refused
+    // as a constant chamfer's is, above.)
+    let (body, rim, top) = half_cylinder();
+    let from = Point3::new(10.0, 0.0, 12.0);
+    assert!(matches!(
+        fillet_variable_section(&body, rim, from, 0.0, 2.0, "r"),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        chamfer_variable(&body, rim, from, top, [0.0, 1.0], [1.0, 1.0], "c"),
+        Err(Error::InvalidInput(_))
+    ));
+    // A whole circular rim, one closed edge, is refused.
+    let ring = extrude(&Profile::circle(Vec2::ZERO, 12.0), &up(0.0), 8.0, "ring").unwrap();
+    let rim = ring
+        .edge_ids()
+        .find(|&e| {
+            let x = ring.edge(e);
+            x.start == x.end && ring.vertex(x.start).point.z > 4.0
+        })
+        .unwrap();
+    let from = ring.vertex(ring.edge(rim).start).point;
+    match fillet_variable_section(&ring, rim, from, 1.0, 2.0, "r") {
+        Err(Error::Unsupported(m)) => assert!(m.contains("closed"), "{m}"),
+        other => panic!("{:?}", other.map(|b| measure::volume(&b))),
+    }
+}
+
+/// Whether some face of `b` carries a name of `feature`, and every such name is `feature.face`.
+fn named(b: &Brep, feature: &str, face: &str) -> bool {
+    let of: Vec<_> = b
+        .face_ids()
+        .flat_map(|f| b.face(f).names.clone())
+        .filter(|n| n.feature == feature)
+        .collect();
+    !of.is_empty() && of.iter().all(|n| n.face == face)
 }

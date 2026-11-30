@@ -1463,7 +1463,10 @@ varying distances, and the circle tangent to both faces' traces in the plane squ
 whose radius varies. That circle is not the rolling ball's, whose feet need not lie in the plane:
 it is the section `fillet_variable_section` keeps on a straight edge, found by Newton steps on the
 two contacts' distances from the chain that bring the centres a radius in from each trace
-together. No public function reaches either yet. On a half cylinder's rim, the round of radius 1
+together. `fillet_variable_section` and `chamfer_variable` make these on any edge but a straight
+one, the one edge they are given and not its tangent chain; a closed edge, which has no end for
+the sizes to start from, and a size of 0, which would pinch the section to a point on the edge,
+are refused, and so is a section that folds. On a half cylinder's rim, the round of radius 1
 to 2 and the chamfer of 1 to 2 hold Pappus's volume and an area integrated by quadrature to
 3.2e-12: their contacts are an Archimedes spiral on the end and a helix on the wall, neither
 rational, fitted.
@@ -1579,6 +1582,8 @@ region's hull, its sides moved out by it, exactly for any curve, since between t
 curve is stationary along a side's normal its distance from that side runs one way
 ([`shaped/fit.rs`](../src/blend/shaped/fit.rs)). A blend whose contact lines do not run out
 through the plane they end on, or whose sizes fall to 0 before they reach it, is refused.
+On any other edge the two keep the same section square to the edge, swept along it and fitted by
+the rolling ball's machinery, as a chamfer along a curved chain is (above).
 
 ## Moving faces
 

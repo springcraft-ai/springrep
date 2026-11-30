@@ -3225,12 +3225,8 @@ fn rolled(
 /// straight edge between planes, swept along a curved edge and fitted. The round's faces are
 /// `<feature>.round`.
 ///
-/// A prototype, not yet public: the proposal is that `fillet_variable_section` take curved edges
-/// this way.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a prototype for curved edges, not yet public")
-)]
+/// [`fillet_variable_section`](super::fillet_variable_section) on any edge but a straight one.
+/// A closed edge has no end to start from and is refused, as is a radius of 0.
 pub(in crate::blend) fn round_section_along(
     body: &Brep,
     e: EdgeId,
@@ -3263,12 +3259,8 @@ pub(in crate::blend) fn round_section_along(
 /// [`chamfer_variable`](super::chamfer_variable) makes exactly on a straight edge between planes,
 /// swept along a curved edge and fitted. The bevel's faces are `<feature>.bevel`.
 ///
-/// A prototype, not yet public: the proposal is that `chamfer_variable` take curved edges this
-/// way.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a prototype for curved edges, not yet public")
-)]
+/// [`chamfer_variable`](super::chamfer_variable) on any edge but a straight one. A closed edge has
+/// no end to start from and is refused, as is a distance of 0.
 pub(in crate::blend) fn chamfer_along(
     body: &Brep,
     e: EdgeId,
@@ -3303,6 +3295,12 @@ pub(in crate::blend) fn chamfer_along(
 
 /// The edge `e` alone as a picked edge, its face 0 `first` where given.
 fn picked_alone(body: &Brep, e: EdgeId, first: Option<FaceId>) -> Result<Picked> {
+    if body.edge(e).start == body.edge(e).end {
+        return Err(Error::Unsupported(
+            "a variable blend on a closed edge, which has no end for its sizes to start from"
+                .into(),
+        ));
+    }
     let &[c0, c1] = body.edge_uses(e) else {
         return Err(Error::InvalidInput(
             "a blended edge must lie between two faces".into(),
@@ -3783,204 +3781,6 @@ mod tests {
             );
             assert!(check::check(&b).is_empty(), "boss {boss}");
             assert_eq!(counts(&b).0, 1, "boss {boss}");
-        }
-    }
-
-    /// A half cylinder of radius `R` = 10 along z from 0 to `H` = 12, its flat side on the plane
-    /// y = 0, and its top rim: the half circle from (10, 0, 12) at angle 0 to (−10, 0, 12) at π.
-    fn half_cylinder() -> (Brep, EdgeId, FaceId) {
-        use crate::{
-            math::Vec2,
-            profile::{NamedSegment, Profile},
-            sweep::extrude,
-        };
-        let p = Vec2::new;
-        let outline = Profile::outline(vec![
-            NamedSegment::line(p(-10.0, 0.0), p(10.0, 0.0), "flat"),
-            NamedSegment::arc(p(0.0, 0.0), 10.0, 0.0, std::f64::consts::PI, "side"),
-        ]);
-        let body = extrude(&outline, &Frame::WORLD, 12.0, "half").unwrap();
-        let rim = body
-            .edge_ids()
-            .find(|&e| {
-                let x = body.edge(e);
-                matches!(x.curve, Some(Curve::Circle(_))) && body.vertex(x.start).point.z > 6.0
-            })
-            .unwrap();
-        let top = body
-            .face_ids()
-            .find(|&f| body.face(f).names.iter().any(|n| n.face == "end"))
-            .unwrap();
-        (body, rim, top)
-    }
-
-    /// `∫∫ f` over [0, π] × [0, 1] by 24-point Gauss–Legendre quadrature in each direction on 8
-    /// panels along the first: `f` is analytic on the rectangle, and the rule's error falls far
-    /// below rounding (a rule twice as fine agrees to rounding below).
-    fn quad(f: impl Fn(f64, f64) -> f64, panels: usize) -> f64 {
-        let rule = gauss_legendre(24);
-        let pi = std::f64::consts::PI;
-        let mut sum = 0.0;
-        for k in 0..panels {
-            let (a, b) = (
-                pi * k as f64 / panels as f64,
-                pi * (k + 1) as f64 / panels as f64,
-            );
-            for &(x, wx) in &rule {
-                let t = 0.5 * (a + b) + 0.5 * (b - a) * x;
-                for &(y, wy) in &rule {
-                    sum += 0.25 * (b - a) * wx * wy * f(t, 0.5 * (1.0 + y));
-                }
-            }
-        }
-        sum
-    }
-
-    /// The `n` nodes and weights of Gauss–Legendre quadrature on [−1, 1], each node by Newton
-    /// steps on the Legendre polynomial from the usual cosine estimate (Abramowitz and Stegun
-    /// 1964, 25.4.29).
-    fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
-        let pi = std::f64::consts::PI;
-        (0..n)
-            .map(|i| {
-                let mut x = (pi * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-                let mut dp = 1.0;
-                for _ in 0..100 {
-                    let (mut p0, mut p1) = (1.0, x);
-                    for k in 2..=n {
-                        let k = k as f64;
-                        (p0, p1) = (p1, ((2.0 * k - 1.0) * x * p1 - (k - 1.0) * p0) / k);
-                    }
-                    dp = n as f64 * (x * p1 - p0) / (x * x - 1.0);
-                    let step = p1 / dp;
-                    x -= step;
-                    if step.abs() <= 1e-16 {
-                        break;
-                    }
-                }
-                (x, 2.0 / ((1.0 - x * x) * dp * dp))
-            })
-            .collect()
-    }
-
-    fn has_vertex(b: &Brep, p: Point3) -> bool {
-        b.vertex_ids()
-            .any(|v| b.vertex(v).point.dist(p) <= tol::LINEAR)
-    }
-
-    // On the half cylinder's rim every plane square to the edge is a half plane through the axis,
-    // and it meets the top in a line and the wall in a line, square to each other: in that half
-    // plane, with ρ out from the axis and z up, the corner (R, H). So each section is the one a
-    // square corner takes, set in at the angle θ round the axis, and the blend is exactly a surface
-    // of revolution's piece, but not one: its size runs with θ. Neither its contact on the top
-    // (the Archimedes spiral ρ = R − d(θ)) nor on the wall (the helix z = H − d(θ)) is rational.
-    // By Pappus, a section of area A(θ) whose first moment about the axis is M(θ) sweeps
-    // ∫ M dθ, and a strip on the top from ρ = R − d to R has the area ∫ (R·d − d²/2) dθ. The sizes
-    // run evenly with length along the rim, so with θ: d = 1 + θ/π, from 1 at angle 0, nearest
-    // (10, 0, 12), to 2 at π; and ∫₀^π d² dθ = 7π/3, ∫₀^π d³ dθ = 15π/4.
-
-    #[test]
-    fn a_round_whose_radius_runs_along_a_half_cylinders_rim_holds_pappus() {
-        // The round's section is the r × r corner less a quarter disc, of area r²(1 − π/4) and first
-        // moment about the wall r³(5/6 − π/4), so its moment about the axis is R·r²(1 − π/4) −
-        // r³(5/6 − π/4). The flat side, at each end, loses that section where the round runs out
-        // onto it: the radii 1 and 2. The round's own area is that of the arc ρ = R − r + r sin φ,
-        // z = H − r + r cos φ for φ from 0 to π/2, turned through θ with r = r(θ): its area element
-        // is r·√(ρ² + r′²(1 − sin φ − cos φ)²) dφ dθ, which the quadrature integrates.
-        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
-        let (body, rim, _) = half_cylinder();
-        let (big_r, h) = (10.0, 12.0);
-        let out =
-            round_section_along(&body, rim, Point3::new(10.0, 0.0, 12.0), [1.0, 2.0], "r").unwrap();
-        assert!(check::check(&out).is_empty());
-        let (sq, cu) = (7.0 * PI / 3.0, 15.0 * PI / 4.0);
-        let removed = big_r * (1.0 - FRAC_PI_4) * sq - (5.0 / 6.0 - FRAC_PI_4) * cu;
-        let volume = 0.5 * PI * big_r * big_r * h - removed;
-        let slope = 1.0 / PI;
-        let blend = |phi: f64| {
-            move |t: f64| {
-                let r = 1.0 + t * slope;
-                let rho = big_r - r + r * phi.sin();
-                r * (rho * rho + (slope * (1.0 - phi.sin() - phi.cos())).powi(2)).sqrt()
-            }
-        };
-        let round = |panels| quad(|t, y| FRAC_PI_2 * blend(FRAC_PI_2 * y)(t), panels);
-        let (a8, a16) = (round(8), round(16));
-        assert!((a8 - a16).abs() < 1e-13 * a8, "{a8} {a16}");
-        let top = 0.5 * PI * big_r * big_r - (big_r * 1.5 * PI - 0.5 * sq);
-        let wall = PI * big_r * h - big_r * 1.5 * PI;
-        let flat = 2.0 * big_r * h - (1.0 - FRAC_PI_4) * (1.0 + 4.0);
-        let area = top + 0.5 * PI * big_r * big_r + wall + flat + a8;
-        let (v, a) = (measure::volume(&out), measure::area(&out));
-        assert!(
-            (v - volume).abs() < 1e-11 * volume,
-            "volume {v} against {volume}"
-        );
-        assert!((a - area).abs() < 1e-11 * area, "area {a} against {area}");
-        // The radius 1 nearest `from`, at angle 0, and 2 at π: the contacts' ends on the flat side.
-        for p in [(9.0, 12.0), (10.0, 11.0), (-8.0, 12.0), (-10.0, 10.0)] {
-            assert!(has_vertex(&out, Point3::new(p.0, 0.0, p.1)), "{p:?}");
-        }
-        // Started from the other end, the round is the same one turned over.
-        let back = round_section_along(&body, rim, Point3::new(-10.0, 0.0, 12.0), [2.0, 1.0], "r")
-            .unwrap();
-        let (vb, ab) = (measure::volume(&back), measure::area(&back));
-        assert!((vb - v).abs() < 1e-11 * v && (ab - a).abs() < 1e-11 * a);
-        assert!(has_vertex(&back, Point3::new(9.0, 0.0, 12.0)));
-    }
-
-    #[test]
-    fn a_chamfer_whose_distances_run_along_a_half_cylinders_rim_holds_pappus() {
-        // The bevel's section is the right triangle of legs d, of area d²/2 and first moment about
-        // the wall d³/6. Each end of the flat side loses its triangle. The bevel's own area is that
-        // of the line ρ = R − d(1 − t), z = H − d·t for t from 0 to 1, turned through θ with
-        // d = d(θ): its area element is d·√(2ρ² + d′²) dt dθ.
-        use std::f64::consts::PI;
-        let (body, rim, top) = half_cylinder();
-        let (big_r, h) = (10.0, 12.0);
-        let from = Point3::new(10.0, 0.0, 12.0);
-        let out = chamfer_along(&body, rim, from, top, [1.0, 2.0], [1.0, 2.0], "c").unwrap();
-        assert!(check::check(&out).is_empty());
-        let (sq, cu) = (7.0 * PI / 3.0, 15.0 * PI / 4.0);
-        let removed = 0.5 * big_r * sq - cu / 6.0;
-        let volume = 0.5 * PI * big_r * big_r * h - removed;
-        let slope = 1.0 / PI;
-        let bevel = |panels| {
-            quad(
-                |t, y| {
-                    let d = 1.0 + t * slope;
-                    let rho = big_r - d * (1.0 - y);
-                    d * (2.0 * rho * rho + slope * slope).sqrt()
-                },
-                panels,
-            )
-        };
-        let (a8, a16) = (bevel(8), bevel(16));
-        assert!((a8 - a16).abs() < 1e-13 * a8, "{a8} {a16}");
-        let top_area = 0.5 * PI * big_r * big_r - (big_r * 1.5 * PI - 0.5 * sq);
-        let wall = PI * big_r * h - big_r * 1.5 * PI;
-        let flat = 2.0 * big_r * h - 0.5 * (1.0 + 4.0);
-        let area = top_area + 0.5 * PI * big_r * big_r + wall + flat + a8;
-        let (v, a) = (measure::volume(&out), measure::area(&out));
-        assert!(
-            (v - volume).abs() < 1e-11 * volume,
-            "volume {v} against {volume}"
-        );
-        assert!((a - area).abs() < 1e-11 * area, "area {a} against {area}");
-        for p in [(9.0, 12.0), (10.0, 11.0), (-8.0, 12.0), (-10.0, 10.0)] {
-            assert!(has_vertex(&out, Point3::new(p.0, 0.0, p.1)), "{p:?}");
-        }
-        // Distances of their own on each face: 1 to 2 on the top, 2 to 1 down the wall. The
-        // triangle of legs a and b has area ab/2 and first moment about the wall a²b/6, with
-        // ∫₀^π a·b dθ = ∫₀^π (1 + θ/π)(2 − θ/π) dθ = 13π/6 and ∫₀^π a²b dθ = 13π/4.
-        let two = chamfer_along(&body, rim, from, top, [1.0, 2.0], [2.0, 1.0], "c").unwrap();
-        assert!(check::check(&two).is_empty());
-        let removed = 0.5 * big_r * 13.0 * PI / 6.0 - (13.0 * PI / 4.0) / 6.0;
-        let want = 0.5 * PI * big_r * big_r * h - removed;
-        let v = measure::volume(&two);
-        assert!((v - want).abs() < 1e-11 * want, "volume {v} against {want}");
-        for p in [(9.0, 12.0), (10.0, 10.0), (-8.0, 12.0), (-10.0, 11.0)] {
-            assert!(has_vertex(&two, Point3::new(p.0, 0.0, p.1)), "{p:?}");
         }
     }
 }
