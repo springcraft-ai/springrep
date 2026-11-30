@@ -14,9 +14,7 @@
 //! of the region between the corner and that section, taken from a convex edge and added to a
 //! concave one.
 
-use std::f64::consts::TAU;
-
-use super::{loop_with_arc, named, named_made, plane_of};
+use super::{fit, loop_with_arc, named, named_made, plane_of};
 use crate::{
     boolean,
     error::{Error, Result},
@@ -164,59 +162,39 @@ fn cap(s: &Brep, ed: &Edge, k: usize) -> Result<(FaceId, [EdgeId; 2])> {
     }
 }
 
-/// Whether no edge of face `f` but `skip` comes within the tolerance of the convex polygon `poly`,
-/// which lies on `f`'s plane. Lines and circles are measured exactly; any other edge is refused.
-fn clear(s: &Brep, f: FaceId, poly: &[Point3], skip: &[EdgeId]) -> Result<bool> {
+/// Whether no edge of face `f` that `skip` lets through comes within the tolerance of the convex
+/// hull of `pts`, which lie on `f`'s plane. Each edge is tested against the hull's sides, moved out
+/// by the tolerance, exactly whatever kind of curve it is ([`fit::meets`]).
+fn clear(s: &Brep, f: FaceId, pts: &[Point3], skip: &dyn Fn(EdgeId) -> bool) -> Result<bool> {
     let (_, n) = plane_of(s, f)?;
-    let o = poly[0];
-    let frame = Frame::from_axis(o, n)?;
-    let flat = |p: Point3| {
-        let l = frame.to_local(p);
-        Vec2::new(l.x, l.y)
-    };
-    let dir = |v: Vec3| {
-        let l = frame.dir_to_local(v);
-        Vec2::new(l.x, l.y)
-    };
-    let mut ring: Vec<Vec2> = poly.iter().map(|&p| flat(p)).collect();
-    ring.dedup_by(|a, b| a.dist(*b) <= tol::LINEAR);
-    if ring.len() > 1 && ring[0].dist(ring[ring.len() - 1]) <= tol::LINEAR {
-        ring.pop();
-    }
-    let eps = 10.0 * tol::LINEAR;
+    let frame = Frame::from_axis(pts[0], n)?;
+    let flat: Vec<Vec2> = pts
+        .iter()
+        .map(|&p| {
+            let l = frame.to_local(p);
+            Vec2::new(l.x, l.y)
+        })
+        .collect();
+    let sides: Vec<(Point3, Vec3)> = outline(&flat, 10.0 * tol::LINEAR)
+        .into_iter()
+        .map(|(o, m)| {
+            (
+                frame.at(o.x, o.y),
+                frame.dir_to_world(Vec3::new(m.x, m.y, 0.0)),
+            )
+        })
+        .collect();
     for &lp in &s.face(f).loops {
         for &c in &s.lp(lp).coedges {
             let e = s.coedge(c).edge;
-            if skip.contains(&e) {
+            if skip(e) {
                 continue;
             }
             let x = s.edge(e);
-            let (lo, hi) = (x.range.0.min(x.range.1), x.range.0.max(x.range.1));
-            let near = match &x.curve {
-                Some(Curve::Line(l)) => {
-                    let (a, b) = (flat(l.origin + l.dir * lo), flat(l.origin + l.dir * hi));
-                    segment_polygon(a, b, &ring)
-                }
-                Some(Curve::Circle(cc)) => {
-                    let arc = Arc {
-                        c: flat(cc.frame.origin),
-                        r: cc.radius,
-                        ex: dir(cc.frame.x),
-                        ey: dir(cc.frame.y),
-                        lo,
-                        hi,
-                    };
-                    arc.polygon(&ring)
-                }
-                Some(other) => {
-                    return Err(Error::Unsupported(format!(
-                        "a variable blend on a face bounded by a {} edge",
-                        other.kind()
-                    )));
-                }
-                None => continue,
+            let Some(curve) = &x.curve else {
+                continue;
             };
-            if near <= eps {
+            if fit::meets(curve, x.range.0, x.range.1, &sides) {
                 return Ok(false);
             }
         }
@@ -224,136 +202,80 @@ fn clear(s: &Brep, f: FaceId, poly: &[Point3], skip: &[EdgeId]) -> Result<bool> 
     Ok(true)
 }
 
-/// Whether `p` lies in the convex polygon `ring`, of either orientation.
-fn inside(p: Vec2, ring: &[Vec2]) -> bool {
-    let k = ring.len();
-    if k < 3 {
-        return false;
-    }
-    let twice: f64 = (0..k).map(|i| ring[i].cross(ring[(i + 1) % k])).sum();
-    (0..k).all(|i| {
-        let (a, b) = (ring[i], ring[(i + 1) % k]);
-        (b - a).cross(p - a) * twice.signum() >= 0.0
-    })
-}
-
-fn point_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let ab = b - a;
-    let l2 = ab.dot(ab);
-    let t = if l2 > 0.0 {
-        ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    p.dist(a + ab * t)
-}
-
-fn segment_segment(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
-    let (r, s) = (b - a, d - c);
-    let den = r.cross(s);
-    if den != 0.0 {
-        let t = (c - a).cross(s) / den;
-        let u = (c - a).cross(r) / den;
-        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
-            return 0.0;
+/// The sides of the convex hull of `pts` moved out by `eps`, each a point on it and its outward
+/// unit normal; at each corner a side square to the corner's bisector, `eps` out, caps the two
+/// moved sides, so the region is nowhere much more than `eps` from the hull. A hull of one point
+/// is the square about it, and of two the slot about the segment between them.
+fn outline(pts: &[Vec2], eps: f64) -> Vec<(Vec2, Vec2)> {
+    let hull = hull(pts);
+    match hull[..] {
+        [] => Vec::new(),
+        [p] => [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)]
+            .into_iter()
+            .flat_map(|u| [(p + u * eps, u), (p - u * eps, -u)])
+            .collect(),
+        [a, b] => {
+            let u = (b - a) * (1.0 / (b - a).norm());
+            let w = Vec2::new(-u.y, u.x);
+            vec![
+                (a - u * eps, -u),
+                (b + u * eps, u),
+                (a + w * eps, w),
+                (a - w * eps, -w),
+            ]
         }
-    }
-    point_segment(a, c, d)
-        .min(point_segment(b, c, d))
-        .min(point_segment(c, a, b))
-        .min(point_segment(d, a, b))
-}
-
-/// The distance from the segment `ab` to the convex polygon `ring` (0 where they meet).
-fn segment_polygon(a: Vec2, b: Vec2, ring: &[Vec2]) -> f64 {
-    if inside(a, ring) || inside(b, ring) {
-        return 0.0;
-    }
-    let k = ring.len();
-    (0..k)
-        .map(|i| segment_segment(a, b, ring[i], ring[(i + 1) % k]))
-        .fold(f64::INFINITY, f64::min)
-}
-
-/// A circular arc in the plane: `c + r·(cos t·ex + sin t·ey)` for `t` from `lo` to `hi`.
-struct Arc {
-    c: Vec2,
-    r: f64,
-    ex: Vec2,
-    ey: Vec2,
-    lo: f64,
-    hi: f64,
-}
-
-impl Arc {
-    fn at(&self, t: f64) -> Vec2 {
-        self.c + (self.ex * t.cos() + self.ey * t.sin()) * self.r
-    }
-
-    /// Whether the direction from the centre to `p` lies within the arc.
-    fn spans(&self, p: Vec2) -> bool {
-        let q = p - self.c;
-        let t = q.dot(self.ey).atan2(q.dot(self.ex));
-        self.hi - self.lo >= TAU - tol::ANGULAR
-            || (t - self.lo).rem_euclid(TAU) <= self.hi - self.lo
-    }
-
-    fn ends(&self) -> [Vec2; 2] {
-        [self.at(self.lo), self.at(self.hi)]
-    }
-
-    fn point(&self, p: Vec2) -> f64 {
-        if self.spans(p) {
-            (p.dist(self.c) - self.r).abs()
-        } else {
-            let [a, b] = self.ends();
-            p.dist(a).min(p.dist(b))
-        }
-    }
-
-    /// The distance from the arc to the segment `ab`: 0 where it crosses it, else at an end of
-    /// either, or, outside the circle, where the segment comes nearest the centre.
-    fn segment(&self, a: Vec2, b: Vec2) -> f64 {
-        let ab = b - a;
-        let (fa, l2) = (a - self.c, ab.dot(ab));
-        // |fa + t·ab| = r.
-        let (qb, qc) = (fa.dot(ab), fa.dot(fa) - self.r * self.r);
-        let disc = qb * qb - l2 * qc;
-        if l2 > 0.0 && disc >= 0.0 {
-            for t in [(-qb - disc.sqrt()) / l2, (-qb + disc.sqrt()) / l2] {
-                if (0.0..=1.0).contains(&t) && self.spans(a + ab * t) {
-                    return 0.0;
-                }
+        _ => {
+            let k = hull.len();
+            // Counter-clockwise, a side's outward normal is its direction turned clockwise.
+            let normal = |i: usize| {
+                let d = hull[(i + 1) % k] - hull[i];
+                Vec2::new(d.y, -d.x) * (1.0 / d.norm())
+            };
+            let mut out = Vec::new();
+            for (i, &p) in hull.iter().enumerate() {
+                let m = normal(i);
+                out.push((p + m * eps, m));
+                let bis = normal((i + k - 1) % k) + m;
+                let bis = bis * (1.0 / bis.norm());
+                out.push((p + bis * eps, bis));
             }
+            out
         }
-        let [e0, e1] = self.ends();
-        let mut best = self
-            .point(a)
-            .min(self.point(b))
-            .min(point_segment(e0, a, b))
-            .min(point_segment(e1, a, b));
-        let t = if l2 > 0.0 {
-            (-qb / l2).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let q = a + ab * t;
-        if q.dist(self.c) >= self.r && self.spans(q) {
-            best = best.min(q.dist(self.c) - self.r);
-        }
-        best
     }
+}
 
-    /// The distance from the arc to the convex polygon `ring` (0 where they meet).
-    fn polygon(&self, ring: &[Vec2]) -> f64 {
-        if self.ends().iter().any(|&p| inside(p, ring)) {
-            return 0.0;
+/// The convex hull of `pts`, counter-clockwise, by Andrew's monotone chain (A. M. Andrew, "Another
+/// efficient algorithm for convex hulls in two dimensions", Information Processing Letters 9,
+/// 1979). A point within the tolerance of the line through its neighbours on the hull, or of the
+/// point before it, is left out, so a hull thinner than the tolerance is the segment it lies on.
+fn hull(pts: &[Vec2]) -> Vec<Vec2> {
+    let mut p = pts.to_vec();
+    p.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    p.dedup_by(|a, b| a.dist(*b) <= tol::LINEAR);
+    if p.len() < 3 {
+        if p.len() == 2 && p[0].dist(p[1]) <= tol::LINEAR {
+            p.pop();
         }
-        let k = ring.len();
-        (0..k)
-            .map(|i| self.segment(ring[i], ring[(i + 1) % k]))
-            .fold(f64::INFINITY, f64::min)
+        return p;
     }
+    // Whether `b` turns left from `o → a` by more than the tolerance across.
+    let left = |o: Vec2, a: Vec2, b: Vec2| (a - o).cross(b - o) > tol::LINEAR * (b - o).norm();
+    let mut out: Vec<Vec2> = Vec::new();
+    for pass in [&p[..], &p.iter().rev().copied().collect::<Vec<_>>()[..]] {
+        let start = out.len();
+        for &q in pass {
+            while out.len() >= start + 2 && !left(out[out.len() - 2], out[out.len() - 1], q) {
+                out.pop();
+            }
+            out.push(q);
+        }
+        out.pop();
+    }
+    out.dedup_by(|a, b| a.dist(*b) <= tol::LINEAR);
+    if out.len() > 1 && out[0].dist(out[out.len() - 1]) <= tol::LINEAR {
+        out.pop();
+    }
+    out
 }
 
 /// The blend's section at each end: the distances out along each face to its contacts, and for a
@@ -377,7 +299,8 @@ fn blended(s: &Brep, ed: &Edge, ends: [End; 2], made: &str) -> Result<Brep> {
             ed.p[1] + ed.m[k] * ends[1].out[k],
             ed.p[0] + ed.m[k] * ends[0].out[k],
         ];
-        if !clear(s, ed.faces[k], &strip, &[ed.e, caps[0].1[k], caps[1].1[k]])? {
+        let skip = |y: EdgeId| [ed.e, caps[0].1[k], caps[1].1[k]].contains(&y);
+        if !clear(s, ed.faces[k], &strip, &skip)? {
             return Err(Error::InvalidInput(
                 "a variable blend whose contact lines leave its faces".into(),
             ));
@@ -390,7 +313,8 @@ fn blended(s: &Brep, ed: &Edge, ends: [End; 2], made: &str) -> Result<Brep> {
             ed.p[j] + ed.m[0] * ends[j].out[0],
             ed.p[j] + ed.m[1] * ends[j].out[1],
         ];
-        if ends[j].out.iter().any(|&w| w > 0.0) && !clear(s, caps[j].0, &tri, &caps[j].1)? {
+        let skip = |y: EdgeId| caps[j].1.contains(&y);
+        if ends[j].out.iter().any(|&w| w > 0.0) && !clear(s, caps[j].0, &tri, &skip)? {
             return Err(Error::InvalidInput(
                 "a variable blend whose end section leaves the face it ends on".into(),
             ));
@@ -910,6 +834,98 @@ mod tests {
             measure::area(&out),
             1400.0 - faces + ends + bevel_area(),
         );
+    }
+
+    /// A block 20 × 10, 10 tall, its side y = 10 replaced by `curve` from (20, 10) to (0, 10),
+    /// its other sides `e0` (y = 0), `e1` (x = 20) and `e3` (x = 0).
+    fn curved_block(curve: Segment) -> Brep {
+        let line = |a: [f64; 2], b: [f64; 2]| Segment::Line {
+            a: Vec2::new(a[0], a[1]),
+            b: Vec2::new(b[0], b[1]),
+        };
+        let lp = ProfileLoop {
+            segments: vec![
+                named(line([0.0, 0.0], [20.0, 0.0]), "e0"),
+                named(line([20.0, 0.0], [20.0, 10.0]), "e1"),
+                named(curve, "e2"),
+                named(line([0.0, 10.0], [0.0, 0.0]), "e3"),
+            ],
+        };
+        extrude(&Profile { loops: vec![lp] }, &Frame::WORLD, 10.0, "p").unwrap()
+    }
+
+    #[test]
+    fn a_variable_blend_takes_a_face_with_an_elliptic_or_spline_edge_its_strip_keeps_clear_of() {
+        // The block's far side dips to y = 4 at x = 10: half the ellipse of semi-axes 10 and 6
+        // about (10, 10), or the parabola through (20, 10), (10, 4) and (0, 10), the quadratic
+        // Bézier whose middle control point is (10, −2).
+        let ellipse = Segment::Ellipse {
+            center: Vec2::new(10.0, 10.0),
+            rotation: 0.0,
+            major: 10.0,
+            minor: 6.0,
+            start: 0.0,
+            sweep: -PI,
+        };
+        let spline = Segment::Bezier {
+            ctrl: vec![
+                Vec2::new(20.0, 10.0),
+                Vec2::new(10.0, -2.0),
+                Vec2::new(0.0, 10.0),
+            ],
+            weights: vec![1.0; 3],
+        };
+        // The outline's area less the half ellipse (π·10·6/2) or the parabola's segment (⅔ of
+        // its chord 20 times its depth 6), and the curve's length: `∫√(100 sin²t + 36 cos²t)`
+        // over a half turn, or `∫|B′(t)| = ∫2√(100 + (12(2t − 1))²)` over [0, 1].
+        let half_ellipse = simpson(
+            |t| (100.0 * t.sin().powi(2) + 36.0 * t.cos().powi(2)).sqrt(),
+            0.0,
+            PI,
+            2000,
+        );
+        let parabola = simpson(
+            |t| 2.0 * (100.0 + (12.0 * (2.0 * t - 1.0)).powi(2)).sqrt(),
+            0.0,
+            1.0,
+            2000,
+        );
+        let cases = [
+            (ellipse, 200.0 - 30.0 * PI, half_ellipse),
+            (spline, 200.0 - 80.0, parabola),
+        ];
+        for (curve, outline, length) in cases {
+            let b = curved_block(curve);
+            let (vol, area) = (outline * 10.0, 2.0 * outline + 10.0 * (40.0 + length));
+            close("curved block volume", measure::volume(&b), vol);
+            // The top edge along y = 0 rounded from 1 at x = 0 to 3 at x = 20: its strip on the
+            // top reaches y = 3, short of the curve. Before, any such edge was refused.
+            let e = edge(&b, [0.0, 0.0, 10.0], [20.0, 0.0, 10.0]);
+            let from = pt([0.0, 0.0, 10.0]);
+            let out = fillet_variable_section(&b, e, from, 1.0, 3.0, "v").unwrap();
+            assert!(check(&out).is_empty(), "{:?}", check(&out));
+            let [tool, faces, ends, round] = round_forms(20.0, PI / 2.0, 1.0, 3.0);
+            close("clear round volume", measure::volume(&out), vol - tool);
+            close(
+                "clear round area",
+                measure::area(&out),
+                area - faces - ends + round,
+            );
+            // The chamfer 1 to 3 out on the top and 2 down the side, likewise.
+            let top = face(&b, "end");
+            let out = chamfer_variable(&b, e, from, top, [1.0, 3.0], [2.0, 2.0], "c").unwrap();
+            assert!(check(&out).is_empty(), "{:?}", check(&out));
+            close(
+                "clear chamfer volume",
+                measure::volume(&out),
+                vol - 20.0 * (2.0 + 6.0) / 2.0 / 2.0,
+            );
+            // From 4 to 5, 4.5 at x = 10, the strip crosses the curve.
+            let wide = fillet_variable_section(&b, e, from, 4.0, 5.0, "v");
+            invalid(wide);
+            let wide = chamfer_variable(&b, e, from, top, [4.0, 5.0], [2.0, 2.0], "c");
+            invalid(wide);
+        }
     }
 
     fn invalid<T: std::fmt::Debug>(r: Result<T>) {

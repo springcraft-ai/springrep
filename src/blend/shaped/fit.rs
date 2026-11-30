@@ -70,13 +70,83 @@ pub(super) fn faces_of(s: &Brep, e: EdgeId) -> Result<[FaceId; 2]> {
     }
 }
 
+/// The parameters from `t0` to `t1`, in order, that part `curve` into pieces along each of which
+/// its measure along `dir` runs one way: the ends, and where the curve is stationary along `dir`.
+pub(super) fn breaks(curve: &Curve, dir: Vec3, t0: f64, t1: f64) -> Vec<f64> {
+    let mut ts = vec![t0];
+    ts.extend(curve.extremes(dir, t0, t1));
+    ts.push(t1);
+    ts.sort_by(f64::total_cmp);
+    ts
+}
+
+/// The parameters from `t0` to `t1`, as ordered disjoint intervals, where `curve` lies on the
+/// side of the plane through `o` that its unit normal `n` points away from, or on it. Between
+/// [`breaks`] along `n` the distance from the plane runs one way, so a piece lies there whole, not
+/// at all, or up to its one crossing, which halving finds to the last bit.
+fn behind(curve: &Curve, t0: f64, t1: f64, o: Point3, n: Vec3) -> Vec<(f64, f64)> {
+    let g = |t: f64| (curve.eval(t) - o).dot(n);
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for w in breaks(curve, n, t0, t1).windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let (ga, gb) = (g(a), g(b));
+        let piece = match (ga <= 0.0, gb <= 0.0) {
+            (true, true) => (a, b),
+            (false, false) => continue,
+            (inside_a, _) => {
+                // The crossing, between a parameter on each side.
+                let (mut lo, mut hi) = if inside_a { (a, b) } else { (b, a) };
+                loop {
+                    let mid = 0.5 * (lo + hi);
+                    if mid == lo || mid == hi {
+                        break;
+                    }
+                    if g(mid) <= 0.0 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if inside_a { (a, lo) } else { (lo, b) }
+            }
+        };
+        match out.last_mut() {
+            Some(last) if last.1 >= piece.0 => last.1 = last.1.max(piece.1),
+            _ => out.push(piece),
+        }
+    }
+    out
+}
+
+/// Whether some point of `curve` from `t0` to `t1` lies in the convex region behind every one of
+/// `sides`, each a point on a plane and its outward unit normal: where it lies behind each side is
+/// found exactly ([`behind`]), whatever kind of curve it is, and those parts must share a point.
+pub(super) fn meets(curve: &Curve, t0: f64, t1: f64, sides: &[(Point3, Vec3)]) -> bool {
+    let mut parts = vec![(t0.min(t1), t0.max(t1))];
+    for &(o, n) in sides {
+        let mut kept = Vec::new();
+        for &(a, b) in &parts {
+            for (c, d) in behind(curve, a, b, o, n) {
+                kept.push((c.max(a), d.min(b)));
+            }
+        }
+        parts = kept;
+        if parts.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
 /// The least and greatest `λ` of `band` over `curve` from `t0` to `t1`: at the ends and where the
 /// curve is stationary along the measure.
 fn band_range(t0: f64, t1: f64, curve: &Curve, band: &Band) -> Result<(f64, f64)> {
     let over = |dir: Vec3, lam: &dyn Fn(Point3) -> f64| {
-        let mut ts = vec![t0, t1];
-        ts.extend(curve.extremes(dir, t0, t1));
-        span(ts.iter().map(|&t| lam(curve.eval(t))))
+        span(
+            breaks(curve, dir, t0, t1)
+                .iter()
+                .map(|&t| lam(curve.eval(t))),
+        )
     };
     let unplaced = || {
         Err(Error::Unsupported(
@@ -169,9 +239,7 @@ fn within(x: &Edge, curve: &Curve, ends: &[(Point3, Vec3)]) -> Option<(f64, f64)
                 return None;
             }
         } else {
-            let mut ts = vec![t0, t1];
-            ts.extend(curve.extremes(n, t0, t1));
-            let most = ts
+            let most = breaks(curve, n, t0, t1)
                 .iter()
                 .map(|&t| (curve.eval(t) - p).dot(n))
                 .fold(f64::NEG_INFINITY, f64::max);

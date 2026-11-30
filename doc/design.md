@@ -1522,7 +1522,10 @@ distances keep their ratio and a hyperbolic paraboloid otherwise. The tool is th
 region between the corner and the end sections, or a loft to the edge's vertex where the round's
 radius is 0 there; it is cut from a convex edge and added to a concave one. Both ends must lie on a
 plane square to the edge, the only other face at the vertex, and each contact strip and end section
-is checked, exactly against the lines and circles bounding its face, to hold nothing but the blend.
+is checked to hold nothing but the blend: an edge of its face comes within the tolerance of the
+region's hull, its sides moved out by it, exactly for any curve, since between the points where a
+curve is stationary along a side's normal its distance from that side runs one way
+([`shaped/fit.rs`](../src/blend/shaped/fit.rs)).
 
 ## Moving faces
 
