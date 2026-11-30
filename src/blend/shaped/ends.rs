@@ -143,28 +143,66 @@ pub(super) fn ends_of(
         else {
             return Err(Error::InvalidInput("a blended edge with no curve".into()));
         };
-        let others: Vec<FaceId> = faces_at(s, v)
-            .into_iter()
-            .filter(|f| !faces.contains(f))
-            .collect();
-        let [f] = others[..] else {
+        if faces_at(s, v).iter().filter(|f| !faces.contains(f)).count() != 1 {
             return Err(Error::Unsupported(
                 "a section blend whose edge ends where other than three faces meet".into(),
             ));
-        };
+        }
+        let (at, n, _) = end_plane(s, v, faces, inner)?;
+        out.push((at, n));
+    }
+    Ok(out)
+}
+
+/// The plane a blend's tool ends on at `v`, where an edge between `faces` ends whose inner side
+/// holds `inner`: a point on it, its unit normal toward that side, and the faces at `v` other than
+/// `faces`, which must all be flat and lie on it. More than one face lies there only where a plane
+/// is split by edges through `v`; faces beyond the end that are not one plane give the tool no one
+/// plane to end on.
+pub(super) fn end_plane(
+    s: &Brep,
+    v: VertexId,
+    faces: [FaceId; 2],
+    inner: Point3,
+) -> Result<(Point3, Vec3, Vec<FaceId>)> {
+    let at = s.vertex(v).point;
+    let others: Vec<FaceId> = faces_at(s, v)
+        .into_iter()
+        .filter(|f| !faces.contains(f))
+        .collect();
+    if others.is_empty() {
+        return Err(Error::Unsupported(
+            "a section blend whose edge ends where other than three faces meet".into(),
+        ));
+    }
+    let mut normal: Option<Vec3> = None;
+    for &f in &others {
         let Surface::Plane(pl) = &s.face(f).surface else {
             return Err(Error::Unsupported(
                 "a section blend whose edge ends on a face that is not flat".into(),
             ));
         };
-        let n = pl.frame.z;
-        let n = if (inner - at).dot(n) < 0.0 { -n } else { n };
-        if (inner - at).dot(n) <= tol::LINEAR {
-            return Err(Error::Unsupported(
-                "a section blend whose edge runs along the face it ends on".into(),
-            ));
+        match normal {
+            None => normal = Some(pl.frame.z),
+            Some(n) => {
+                if n.cross(pl.frame.z).norm() > tol::ANGULAR
+                    || (pl.frame.origin - at).dot(n).abs() > tol::LINEAR
+                {
+                    return Err(Error::Unsupported(
+                        "a section blend whose edge ends where the faces beyond it are not one \
+                         plane"
+                            .into(),
+                    ));
+                }
+            }
         }
-        out.push((at, n));
     }
-    Ok(out)
+    let n = normal.expect("a face beyond the end");
+    let n = if (inner - at).dot(n) < 0.0 { -n } else { n };
+    if (inner - at).dot(n) <= tol::LINEAR {
+        return Err(Error::Unsupported(
+            "a section blend whose edge runs along the face it ends on".into(),
+        ));
+    }
+    Ok((at, n, others))
 }

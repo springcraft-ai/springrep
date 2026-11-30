@@ -11,11 +11,12 @@
 //! along the line, moves on a straight line from one end section to the other. The surface they
 //! sweep is therefore exactly the ruled surface between the end sections: for the round an
 //! oblique circular cone, every section square to the edge a circle; for the chamfer a plane where
-//! `a` and `b` keep their ratio and a hyperbolic paraboloid otherwise. The tool, the region between
-//! the edge and that surface, is sewn from its faces exactly, and taken from a convex edge and
-//! added to a concave one.
+//! `a` and `b` keep their ratio and a hyperbolic paraboloid otherwise. The blend ends on the plane
+//! of the faces at each end of the edge, square to it or not, where each of those lines crosses
+//! it. The tool, the region between the edge and the surface between those planes, is sewn from
+//! its faces exactly, and taken from a convex edge and added to a concave one.
 
-use super::{fit, named_made, plane_of};
+use super::{ends, fit, named_made, plane_of};
 use crate::{
     boolean,
     error::{Error, Result},
@@ -115,43 +116,12 @@ struct Stop {
     beyond: Vec<FaceId>,
 }
 
-/// Where `ed` ends at its end `j`: on the face there square to it, the only other face at its
-/// vertex.
+/// Where `ed` ends at its end `j`: on the plane of the faces there other than its two, square to
+/// the edge or not ([`ends::end_plane`]).
 fn stop(s: &Brep, ed: &Edge, j: usize) -> Result<Stop> {
-    let v = ed.v[j];
-    let mut faces: Vec<FaceId> = s
-        .coedge_ids()
-        .filter(|&c| {
-            let x = s.edge(s.coedge(c).edge);
-            x.start == v || x.end == v
-        })
-        .map(|c| s.coedge_face(c))
-        .filter(|f| !ed.faces.contains(f))
-        .collect();
-    faces.sort();
-    faces.dedup();
-    let refuse = || {
-        Error::Unsupported(
-            "a variable blend whose edge does not end on a plane square to it, the only other \
-             face at its vertex"
-                .into(),
-        )
-    };
-    let [h] = faces[..] else {
-        return Err(refuse());
-    };
-    let out = if j == 0 { -ed.d } else { ed.d };
-    let Ok((_, nh)) = plane_of(s, h) else {
-        return Err(refuse());
-    };
-    if nh.dot(out) < 1.0 - 1e-9 {
-        return Err(refuse());
-    }
-    Ok(Stop {
-        at: ed.p[j],
-        n: -nh,
-        beyond: vec![h],
-    })
+    let mid = ed.p[0] + (ed.p[1] - ed.p[0]) * 0.5;
+    let (at, n, beyond) = ends::end_plane(s, ed.v[j], ed.faces, mid)?;
+    Ok(Stop { at, n, beyond })
 }
 
 /// Whether no edge of face `f` that `skip` lets through comes within the tolerance of the convex
@@ -517,8 +487,15 @@ fn tool(ed: &Edge, stops: &[Stop; 2], conics: &[Conic; 2], made: &str) -> Result
 /// arcs. This is not the envelope of a rolling ball ([`fillet_variable`](super::fillet_variable)):
 /// where the radius varies, the two differ. A convex edge loses the material between the edge and
 /// that surface, and a concave edge gains it. One radius may be 0: the round then ends in a point
-/// at that end's vertex. The round's faces are `<feature>.round`. A round whose contact lines
-/// leave either face is refused, as is a negative radius or two zero radii.
+/// at that end's vertex. The round's faces are `<feature>.round`.
+///
+/// At each end the round ends on the plane of the faces there other than the edge's two, square
+/// to the edge or not, along the curve where the round's lines cross it: the radii are those of
+/// the sections through the edge's vertices, and run on evenly past them. The faces beyond an end
+/// may be several where they lie on one plane; faces that are not one plane, or a face that is not
+/// flat, are refused. So is a round whose contact lines leave either face or the face it ends on,
+/// or do not run out through it, whose radius falls to 0 before it reaches an end's plane, a
+/// negative radius, or two zero radii. The faces' edges may be curves of any kind.
 pub fn fillet_variable_section(
     s: &Brep,
     e: EdgeId,
@@ -540,9 +517,11 @@ pub fn fillet_variable_section(
 /// lines: a plane where the distances keep a constant ratio, and otherwise a hyperbolic
 /// paraboloid. A convex edge loses material and a concave edge gains it. The bevel's faces are
 /// `<feature>.bevel`. One distance may be 0 at an end: the bevel's section there is the line from
-/// the corner, whether the edge is convex or concave. A bevel whose contact lines leave either face
-/// is refused, as is a distance below 0, an end with both distances 0, or a face with both its
-/// distances 0.
+/// the corner, whether the edge is convex or concave.
+///
+/// The bevel ends on the faces at each end as [`fillet_variable_section`] does, and is refused
+/// where that is, or where its distances fall to 0 before it reaches an end's plane. A distance
+/// below 0, an end with both distances 0, or a face with both its distances 0 is refused.
 pub fn chamfer_variable(
     s: &Brep,
     e: EdgeId,
@@ -642,8 +621,11 @@ mod tests {
     use crate::{
         blend::{chamfer_variable, fillet_variable, fillet_variable_section},
         check::check,
+        geom::{Plane, Surface},
+        loft::{Section, loft_to_point},
         measure,
         profile::{Profile, ProfileLoop, Segment},
+        sew::{Piece, Span, sew},
         sweep::extrude,
         topo::FaceName,
     };
@@ -987,6 +969,192 @@ mod tests {
         );
     }
 
+    fn invalid<T: std::fmt::Debug>(r: Result<T>) {
+        assert!(matches!(r, Err(Error::InvalidInput(_))), "{r:?}");
+    }
+
+    fn unsupported<T: std::fmt::Debug>(r: Result<T>) {
+        assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
+    }
+
+    #[test]
+    fn a_variable_section_blend_refuses_what_it_cannot_build() {
+        let b = cube();
+        let e = edge(&b, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
+        let from = pt([10.0, 10.0, 0.0]);
+        let round = |b: &Brep, e, r0, r1| fillet_variable_section(b, e, from, r0, r1, "v");
+        // Radii below 0, both 0, or not numbers.
+        invalid(round(&b, e, -1.0, 2.0));
+        invalid(round(&b, e, 0.0, 0.0));
+        invalid(round(&b, e, f64::NAN, 2.0));
+        // A round wider than its faces, at one end or all along.
+        invalid(round(&b, e, 1.0, 12.0));
+        invalid(round(&b, e, 10.0, 10.0));
+        // A top leaning so steeply over the face x = 10 that the round's contact there, rising
+        // 1/0.6 for each unit out, never reaches it: z = 10 + 2·(10 − x).
+        let steep = cut_prism(&SQUARE, [30.0, -2.0, 0.0], [0.0, 0.0, 0.0]);
+        let up = edge(&steep, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
+        invalid(round(&steep, up, 0.5, 6.5));
+        // A chamfer whose distance on the face y = 10 falls from 1 to 0.2, 0 at z = 12.5, where
+        // the top leaning over the face x = 10 takes the contact 2 out on it to z = 14:
+        // z = 10 + 2·(10 − y).
+        let steep = cut_prism(&SQUARE, [30.0, 0.0, -2.0], [0.0, 0.0, 0.0]);
+        let up = edge(&steep, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
+        let first = face(&steep, "e1");
+        invalid(chamfer_variable(
+            &steep,
+            up,
+            from,
+            first,
+            [2.0, 2.0],
+            [1.0, 0.2],
+            "c",
+        ));
+        // An edge ending on a face that is not flat: a block whose side x = 20 is a half cylinder,
+        // its top edge along y = 0.
+        let lp = ProfileLoop {
+            segments: vec![
+                named(
+                    Segment::Line {
+                        a: Vec2::new(0.0, 0.0),
+                        b: Vec2::new(20.0, 0.0),
+                    },
+                    "e0",
+                ),
+                named(
+                    Segment::Arc {
+                        center: Vec2::new(20.0, 5.0),
+                        radius: 5.0,
+                        start: -PI / 2.0,
+                        sweep: PI,
+                    },
+                    "e1",
+                ),
+                named(
+                    Segment::Line {
+                        a: Vec2::new(20.0, 10.0),
+                        b: Vec2::new(0.0, 10.0),
+                    },
+                    "e2",
+                ),
+                named(
+                    Segment::Line {
+                        a: Vec2::new(0.0, 10.0),
+                        b: Vec2::new(0.0, 0.0),
+                    },
+                    "e3",
+                ),
+            ],
+        };
+        let rod = extrude(&Profile { loops: vec![lp] }, &Frame::WORLD, 10.0, "p").unwrap();
+        let rim = edge(&rod, [0.0, 0.0, 10.0], [20.0, 0.0, 10.0]);
+        unsupported(fillet_variable_section(&rod, rim, from, 1.0, 2.0, "v"));
+        // An edge ending where faces that are not one plane meet beyond it: a square pyramid's
+        // lateral edge, which starts on its oblique base, at its apex.
+        let pyramid = loft_to_point(
+            &[Section::new(
+                Profile::rect(Vec2::new(5.0, 5.0), 10.0, 10.0),
+                Frame::WORLD,
+            )],
+            pt([5.0, 5.0, 10.0]),
+            true,
+            "p",
+        )
+        .unwrap();
+        let lateral = edge(&pyramid, [10.0, 10.0, 0.0], [5.0, 5.0, 10.0]);
+        unsupported(fillet_variable_section(
+            &pyramid, lateral, from, 0.5, 0.2, "v",
+        ));
+        // An edge that is not straight.
+        let disc = extrude(&Profile::circle(Vec2::ZERO, 5.0), &Frame::WORLD, 10.0, "p").unwrap();
+        let rim = disc
+            .edge_ids()
+            .find(|&e| matches!(disc.edge(e).curve, Some(Curve::Circle(_))))
+            .unwrap();
+        unsupported(fillet_variable_section(&disc, rim, from, 1.0, 2.0, "v"));
+
+        let chamfer = |b: &Brep, e, first, d0: [f64; 2], d1: [f64; 2]| {
+            chamfer_variable(b, e, from, first, d0, d1, "c")
+        };
+        // A first face that is not the edge's, distances below 0 or both 0 at an end, and a bevel
+        // wider than its face.
+        invalid(chamfer(&b, e, face(&b, "e0"), [1.0, 2.0], [1.0, 2.0]));
+        invalid(chamfer(&b, e, face(&b, "e1"), [-1.0, 2.0], [1.0, 2.0]));
+        invalid(chamfer(&b, e, face(&b, "e1"), [0.0, 2.0], [0.0, 2.0]));
+        // Both distances on a face 0: the bevel would lie on the other face.
+        invalid(chamfer(&b, e, face(&b, "e1"), [0.0, 0.0], [1.0, 2.0]));
+        invalid(chamfer(&b, e, face(&b, "e1"), [1.0, 11.0], [1.0, 2.0]));
+        // One distance 0 at an end of a convex edge is a bevel whose contact meets the corner.
+        let one = chamfer(&b, e, face(&b, "e1"), [0.0, 2.0], [1.0, 2.0]).unwrap();
+        assert!(check(&one).is_empty(), "{:?}", check(&one));
+    }
+
+    /// The unit square's corners scaled by 10.
+    const SQUARE: [[f64; 2]; 4] = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+
+    /// The L-block's outline.
+    const L: [[f64; 2]; 6] = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [20.0, 10.0],
+        [10.0, 10.0],
+        [10.0, 20.0],
+        [0.0, 20.0],
+    ];
+
+    /// The upright prism on `pts`, its sides named `e0`, `e1`, … from the first edge, between the
+    /// planes `z = top[0] + top[1]·x + top[2]·y` above and `z = bottom[0] + bottom[1]·x +
+    /// bottom[2]·y` below: a tall prism cut by the two half-spaces.
+    fn cut_prism(pts: &[[f64; 2]], top: [f64; 3], bottom: [f64; 3]) -> Brep {
+        let p: Vec<Vec2> = pts.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        let names: Vec<String> = (0..pts.len()).map(|i| format!("e{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let below = Frame::new(pt([0.0, 0.0, -50.0]), Vec3::Z, Vec3::X).unwrap();
+        let tall = extrude(&Profile::polygon(&p, &names), &below, 150.0, "p").unwrap();
+        let under = boolean::half_space(
+            &tall,
+            pt([0.0, 0.0, top[0]]),
+            Vec3::new(top[1], top[2], -1.0),
+        )
+        .unwrap();
+        let over = boolean::half_space(
+            &tall,
+            pt([0.0, 0.0, bottom[0]]),
+            Vec3::new(-bottom[1], -bottom[2], 1.0),
+        )
+        .unwrap();
+        let out = boolean::intersection(&boolean::intersection(&tall, &under).unwrap(), &over);
+        out.unwrap()
+    }
+
+    /// The volume and area of [`cut_prism`]'s prism. Its height `z_top − z_bottom` is linear, so
+    /// the volume is the outline's area times the height at its centroid, a side's area its
+    /// length times the height at its middle, and an end's area the outline's over the cosine of
+    /// its slope.
+    fn cut_prism_forms(pts: &[[f64; 2]], top: [f64; 3], bottom: [f64; 3]) -> (f64, f64) {
+        let k = pts.len();
+        let (mut a, mut cx, mut cy) = (0.0, 0.0, 0.0);
+        for i in 0..k {
+            let (p, q) = (pts[i], pts[(i + 1) % k]);
+            let c = p[0] * q[1] - q[0] * p[1];
+            a += c / 2.0;
+            cx += (p[0] + q[0]) * c;
+            cy += (p[1] + q[1]) * c;
+        }
+        let (cx, cy) = (cx / (6.0 * a), cy / (6.0 * a));
+        let height = |x: f64, y: f64| {
+            (top[0] + top[1] * x + top[2] * y) - (bottom[0] + bottom[1] * x + bottom[2] * y)
+        };
+        let sides: f64 = (0..k)
+            .map(|i| {
+                let (p, q) = (pts[i], pts[(i + 1) % k]);
+                (q[0] - p[0]).hypot(q[1] - p[1]) * height((p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0)
+            })
+            .sum();
+        let slope = |g: [f64; 3]| (1.0 + g[1] * g[1] + g[2] * g[2]).sqrt();
+        (a * height(cx, cy), sides + a * (slope(top) + slope(bottom)))
+    }
+
     /// The area of the quadrilateral `pts` in a plane, by the shoelace formula.
     fn quad(pts: [[f64; 2]; 4]) -> f64 {
         (0..4)
@@ -994,6 +1162,112 @@ mod tests {
             .sum::<f64>()
             .abs()
             / 2.0
+    }
+
+    /// The circular section's closed forms on an edge `len` long between faces at right angles,
+    /// the radius running from `r0` to `r1`, ended on the planes `z = len + top[0]·u + top[1]·v`
+    /// and `z = bottom[0]·u + bottom[1]·v`, `z` along the edge from its first end and `u`, `v` out
+    /// along the two faces: the tool's volume, the strip each face loses, the region on each end
+    /// plane (top, bottom), and the round's area.
+    ///
+    /// With `κ = (r1 − r0)/len`, the section at `z` is `r(z) = r0 + κz` times the unit section
+    /// `S`, the region between the corner and the arc `A(ψ) = (1 + cos ψ, 1 + sin ψ)`,
+    /// `ψ ∈ [π, 3π/2]`. Its point `a` lies between the planes for `r0/(1 − κ·g(a)) ≤ r ≤
+    /// r1/(1 − κ·h(a))`, `h` and `g` the two planes' tilts at `a`, so with `dA = r²da` the volume
+    /// is `∫_S (r³)/(3κ)` between those. On the fan `a = τA(ψ)`, `da = τ·|A × A′| dτ dψ` and
+    /// `∫₀¹ τ/(1 − kτ)³ dτ = 1/(2(1 − k)²)`, leaving one smooth integral over `ψ`. An end's region
+    /// is the fan out to `r/(1 − κ·tilt(A))·A`, of area `½∫ ρ²·|A × A′| dψ` seen along the edge.
+    /// The cone `(r(z)·A(ψ), z)` has area element `r·√(1 + κ²(A × A′)²)`, and `∫r dz` is
+    /// `r²/(2κ)` between the planes. Each strip is the quadrilateral from the edge to the
+    /// contacts `r1/(1 − κ·top)` and `r0/(1 − κ·bottom)` out on the face. The integrals over `ψ`
+    /// are taken by Simpson's rule.
+    fn oblique_round(len: f64, r0: f64, r1: f64, top: [f64; 2], bottom: [f64; 2]) -> [f64; 6] {
+        let k = (r1 - r0) / len;
+        let across = |psi: f64| -(1.0 + psi.cos() + psi.sin());
+        let tilt = |g: [f64; 2], psi: f64| g[0] * (1.0 + psi.cos()) + g[1] * (1.0 + psi.sin());
+        let grow = |r: f64, g: [f64; 2], psi: f64| r / (1.0 - k * tilt(g, psi));
+        let fan = |f: &dyn Fn(f64) -> f64| simpson(f, PI, 1.5 * PI, 2000);
+        let volume = fan(&|psi| {
+            across(psi) * (r1 * grow(r1, top, psi).powi(2) - r0 * grow(r0, bottom, psi).powi(2))
+                / 2.0
+        }) / (3.0 * k);
+        let end = |r: f64, g: [f64; 2]| {
+            fan(&|psi| across(psi) * grow(r, g, psi).powi(2)) / 2.0
+                * (1.0 + g[0] * g[0] + g[1] * g[1]).sqrt()
+        };
+        let round = fan(&|psi| {
+            (1.0 + (k * across(psi)).powi(2)).sqrt()
+                * (grow(r1, top, psi).powi(2) - grow(r0, bottom, psi).powi(2))
+        }) / (2.0 * k);
+        let strip = |i: usize| {
+            let (ut, ub) = (r1 / (1.0 - k * top[i]), r0 / (1.0 - k * bottom[i]));
+            quad([
+                [0.0, 0.0],
+                [0.0, len],
+                [ut, len + top[i] * ut],
+                [ub, bottom[i] * ub],
+            ])
+        };
+        [
+            volume,
+            strip(0),
+            strip(1),
+            end(r1, top),
+            end(r0, bottom),
+            round,
+        ]
+    }
+
+    #[test]
+    fn a_circular_section_ends_on_oblique_faces_at_both_ends() {
+        // The cube's upright edge at (10, 10), its top and bottom tilted: in u = 10 − x and
+        // v = 10 − y, z = 10 + 0.2u − 0.1v above and z = 0.15u + 0.25v below. Rounded from 1 at
+        // the bottom to 2.5 at the top.
+        let (top, bottom) = ([0.2, -0.1], [0.15, 0.25]);
+        let world = |c: f64, g: [f64; 2]| [c + 10.0 * (g[0] + g[1]), -g[0], -g[1]];
+        let (wt, wb) = (world(10.0, top), world(0.0, bottom));
+        let b = cut_prism(&SQUARE, wt, wb);
+        let e = edge(&b, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
+        let out = fillet_variable_section(&b, e, pt([10.0, 10.0, 0.0]), 1.0, 2.5, "v").unwrap();
+        assert!(check(&out).is_empty(), "{:?}", check(&out));
+        let (vol, area) = cut_prism_forms(&SQUARE, wt, wb);
+        let [tool, s0, s1, et, eb, round] = oblique_round(10.0, 1.0, 2.5, top, bottom);
+        close("oblique cube volume", measure::volume(&out), vol - tool);
+        close(
+            "oblique cube area",
+            measure::area(&out),
+            area - s0 - s1 - et - eb + round,
+        );
+        // From a point at the bottom vertex, on its oblique face, to 2.5 at the top.
+        let out = fillet_variable_section(&b, e, pt([10.0, 10.0, 0.0]), 0.0, 2.5, "v").unwrap();
+        assert!(check(&out).is_empty(), "{:?}", check(&out));
+        let [tool, s0, s1, et, eb, round] = oblique_round(10.0, 0.0, 2.5, top, bottom);
+        assert_eq!(eb, 0.0);
+        close("pointed oblique volume", measure::volume(&out), vol - tool);
+        close(
+            "pointed oblique area",
+            measure::area(&out),
+            area - s0 - s1 - et + round,
+        );
+
+        // The L-block's inside edge, ended on z = 10 + 0.1u + 0.2v and z = −0.2u + 0.1v with
+        // u = x − 10 and v = y − 10 out along its faces into the groove, filled from 2 at the
+        // bottom to 1 at the top.
+        let (top, bottom) = ([0.1, 0.2], [-0.2, 0.1]);
+        let world = |c: f64, g: [f64; 2]| [c - 10.0 * (g[0] + g[1]), g[0], g[1]];
+        let (wt, wb) = (world(10.0, top), world(0.0, bottom));
+        let b = cut_prism(&L, wt, wb);
+        let e = edge(&b, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
+        let out = fillet_variable_section(&b, e, pt([10.0, 10.0, 0.0]), 2.0, 1.0, "v").unwrap();
+        assert!(check(&out).is_empty(), "{:?}", check(&out));
+        let (vol, area) = cut_prism_forms(&L, wt, wb);
+        let [tool, s0, s1, et, eb, round] = oblique_round(10.0, 2.0, 1.0, top, bottom);
+        close("oblique L-block volume", measure::volume(&out), vol + tool);
+        close(
+            "oblique L-block area",
+            measure::area(&out),
+            area - s0 - s1 + et + eb + round,
+        );
     }
 
     /// The variable chamfer's closed forms on an edge `len` long between faces at right angles,
@@ -1067,6 +1341,71 @@ mod tests {
             end(0, bottom, ub),
             bevel,
         ]
+    }
+
+    #[test]
+    fn a_variable_chamfer_ends_on_oblique_faces_at_both_ends() {
+        // The cube's upright edge at (10, 10), its top z = 10 + 0.3u and its bottom z = −0.2u in
+        // u = 10 − x. On the face y = 10, out along u, the distance runs from 1 to 3; on the face
+        // x = 10 from 2 to 1.5: a hyperbolic paraboloid.
+        let (top, bottom) = (0.3, -0.2);
+        let (wt, wb) = (
+            [10.0 + 10.0 * top, -top, 0.0],
+            [10.0 * bottom, -bottom, 0.0],
+        );
+        let b = cut_prism(&SQUARE, wt, wb);
+        let e = edge(&b, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
+        let from = pt([10.0, 10.0, 0.0]);
+        let first = face(&b, "e1");
+        let out = chamfer_variable(&b, e, from, first, [2.0, 1.5], [1.0, 3.0], "c").unwrap();
+        assert!(check(&out).is_empty(), "{:?}", check(&out));
+        let (vol, area) = cut_prism_forms(&SQUARE, wt, wb);
+        let [tool, su, sv, et, eb, bevel] =
+            oblique_chamfer(10.0, [1.0, 3.0], [2.0, 1.5], top, bottom);
+        close("oblique chamfer volume", measure::volume(&out), vol - tool);
+        close(
+            "oblique chamfer area",
+            measure::area(&out),
+            area - su - sv - et - eb + bevel,
+        );
+        let named = FaceName::new("c", "bevel");
+        assert!(out.face_ids().any(|f| out.face(f).names.contains(&named)));
+        // From 0 out along u at the bottom vertex, on its oblique face, to 3: the bevel meets the
+        // bottom in the curve from the vertex to the contact on x = 10.
+        let out = chamfer_variable(&b, e, from, first, [2.0, 1.5], [0.0, 3.0], "c").unwrap();
+        assert!(check(&out).is_empty(), "{:?}", check(&out));
+        let [tool, su, sv, et, eb, bevel] =
+            oblique_chamfer(10.0, [0.0, 3.0], [2.0, 1.5], top, bottom);
+        close(
+            "line-ended oblique volume",
+            measure::volume(&out),
+            vol - tool,
+        );
+        close(
+            "line-ended oblique area",
+            measure::area(&out),
+            area - su - sv - et - eb + bevel,
+        );
+
+        // The L-block's inside edge, its top z = 10 + 0.2u and bottom z = −0.15u in u = x − 10,
+        // filled from 0 to 2 out along u and from 2 to 1 along v = y − 10 (its face x = 10, side
+        // `e3`).
+        let (top, bottom) = (0.2, -0.15);
+        let (wt, wb) = ([10.0 - 10.0 * top, top, 0.0], [-10.0 * bottom, bottom, 0.0]);
+        let b = cut_prism(&L, wt, wb);
+        let e = edge(&b, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
+        let first = face(&b, "e3");
+        let out = chamfer_variable(&b, e, from, first, [2.0, 1.0], [0.0, 2.0], "c").unwrap();
+        assert!(check(&out).is_empty(), "{:?}", check(&out));
+        let (vol, area) = cut_prism_forms(&L, wt, wb);
+        let [tool, su, sv, et, eb, bevel] =
+            oblique_chamfer(10.0, [0.0, 2.0], [2.0, 1.0], top, bottom);
+        close("oblique concave volume", measure::volume(&out), vol + tool);
+        close(
+            "oblique concave area",
+            measure::area(&out),
+            area - su - sv + et + eb + bevel,
+        );
     }
 
     #[test]
@@ -1201,61 +1540,79 @@ mod tests {
         }
     }
 
-    fn invalid<T: std::fmt::Debug>(r: Result<T>) {
-        assert!(matches!(r, Err(Error::InvalidInput(_))), "{r:?}");
-    }
-
-    fn unsupported<T: std::fmt::Debug>(r: Result<T>) {
-        assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
-    }
-
     #[test]
-    fn a_variable_section_blend_refuses_what_it_cannot_build() {
-        let b = cube();
-        let e = edge(&b, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
-        let from = pt([10.0, 10.0, 0.0]);
-        let round = |b: &Brep, e, r0, r1| fillet_variable_section(b, e, from, r0, r1, "v");
-        // Radii below 0, both 0, or not numbers.
-        invalid(round(&b, e, -1.0, 2.0));
-        invalid(round(&b, e, 0.0, 0.0));
-        invalid(round(&b, e, f64::NAN, 2.0));
-        // A round wider than its faces, at one end or all along.
-        invalid(round(&b, e, 1.0, 12.0));
-        invalid(round(&b, e, 10.0, 10.0));
-        // An edge ending on a face not square to it: a trapezoid's foot.
-        let t = prism(&[[0.0, 0.0], [10.0, 0.0], [6.0, 6.0], [0.0, 6.0]], 10.0);
-        let foot = edge(&t, [0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
-        unsupported(fillet_variable_section(&t, foot, from, 1.0, 2.0, "v"));
-        unsupported(chamfer_variable(
-            &t,
-            foot,
-            from,
-            face(&t, "e0"),
-            [1.0, 1.0],
-            [1.0, 1.0],
-            "c",
-        ));
-        // An edge that is not straight.
-        let disc = extrude(&Profile::circle(Vec2::ZERO, 5.0), &Frame::WORLD, 10.0, "p").unwrap();
-        let rim = disc
-            .edge_ids()
-            .find(|&e| matches!(disc.edge(e).curve, Some(Curve::Circle(_))))
-            .unwrap();
-        unsupported(fillet_variable_section(&disc, rim, from, 1.0, 2.0, "v"));
-
-        let chamfer = |b: &Brep, e, first, d0: [f64; 2], d1: [f64; 2]| {
-            chamfer_variable(b, e, from, first, d0, d1, "c")
+    fn a_variable_blend_ends_on_a_plane_split_by_an_edge_through_its_vertex() {
+        // The cube sewn from its faces, its top split along the diagonal from (10, 10, 10) to
+        // (0, 0, 10): four faces meet at the top of the edge at (10, 10), the two beyond it on
+        // one plane. The round ends on that plane as on the cube's whole top.
+        let c = |x: f64, y: f64, z: f64| pt([x, y, z]);
+        let face = |at: Point3, n: Vec3, ring: &[Point3]| {
+            let spans = (0..ring.len())
+                .map(|i| Span::line(ring[i], ring[(i + 1) % ring.len()]).unwrap())
+                .collect();
+            Piece::bounded(
+                Surface::Plane(Plane {
+                    frame: Frame::from_axis(at, n).unwrap(),
+                }),
+                vec![spans],
+                "f",
+            )
         };
-        // A first face that is not the edge's, distances below 0 or both 0 at an end, and a bevel
-        // wider than its face.
-        invalid(chamfer(&b, e, face(&b, "e0"), [1.0, 2.0], [1.0, 2.0]));
-        invalid(chamfer(&b, e, face(&b, "e1"), [-1.0, 2.0], [1.0, 2.0]));
-        invalid(chamfer(&b, e, face(&b, "e1"), [0.0, 2.0], [0.0, 2.0]));
-        // Both distances on a face 0: the bevel would lie on the other face.
-        invalid(chamfer(&b, e, face(&b, "e1"), [0.0, 0.0], [1.0, 2.0]));
-        invalid(chamfer(&b, e, face(&b, "e1"), [1.0, 11.0], [1.0, 2.0]));
-        // One distance 0 at an end of a convex edge is a bevel whose contact meets the corner.
-        let one = chamfer(&b, e, face(&b, "e1"), [0.0, 2.0], [1.0, 2.0]).unwrap();
-        assert!(check(&one).is_empty(), "{:?}", check(&one));
+        let (o, t) = (0.0, 10.0);
+        let pieces = [
+            face(
+                c(o, o, o),
+                -Vec3::Z,
+                &[c(o, o, o), c(o, t, o), c(t, t, o), c(t, o, o)],
+            ),
+            face(c(t, t, t), Vec3::Z, &[c(t, t, t), c(o, t, t), c(o, o, t)]),
+            face(c(t, t, t), Vec3::Z, &[c(t, t, t), c(o, o, t), c(t, o, t)]),
+            face(
+                c(o, o, o),
+                -Vec3::Y,
+                &[c(o, o, o), c(t, o, o), c(t, o, t), c(o, o, t)],
+            ),
+            face(
+                c(t, t, t),
+                Vec3::Y,
+                &[c(t, t, o), c(o, t, o), c(o, t, t), c(t, t, t)],
+            ),
+            face(
+                c(o, o, o),
+                -Vec3::X,
+                &[c(o, o, o), c(o, o, t), c(o, t, t), c(o, t, o)],
+            ),
+            face(
+                c(t, t, t),
+                Vec3::X,
+                &[c(t, o, o), c(t, t, o), c(t, t, t), c(t, o, t)],
+            ),
+        ];
+        let b = sew(&pieces, tol::LINEAR, "p").unwrap();
+        assert!(check(&b).is_empty(), "{:?}", check(&b));
+        let e = edge(&b, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
+        let top = b
+            .vertex_ids()
+            .find(|&v| b.vertex(v).point.dist(c(t, t, t)) < 1e-9)
+            .unwrap();
+        let mut at: Vec<FaceId> = b
+            .coedge_ids()
+            .filter(|&k| {
+                [b.edge(b.coedge(k).edge).start, b.edge(b.coedge(k).edge).end].contains(&top)
+            })
+            .map(|k| b.coedge_face(k))
+            .collect();
+        at.sort();
+        at.dedup();
+        assert_eq!(at.len(), 4);
+        let out = fillet_variable_section(&b, e, c(t, t, o), 1.0, 2.0, "v").unwrap();
+        assert!(check(&out).is_empty(), "{:?}", check(&out));
+        let [vol, faces, ends, round] = round_forms(10.0, PI / 2.0, 1.0, 2.0);
+        close("split top volume", measure::volume(&out), 1000.0 - vol);
+        close(
+            "split top area",
+            measure::area(&out),
+            600.0 - faces - ends + round,
+        );
     }
 }

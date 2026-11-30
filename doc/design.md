@@ -1518,18 +1518,23 @@ along each, its sizes linear along the edge. That section is a fixed figure scal
 stretched along the faces (the line) by sizes linear in the distance along the edge, so each of its
 points moves on a straight line, and the blend surface is exactly the ruled surface between the two
 end sections: an oblique circular cone for the round, and for the chamfer a plane where its
-distances keep their ratio and a hyperbolic paraboloid otherwise. The tool is the region between
-the edge and the blend surface, sewn exactly from its faces: each face's strip, each end section,
-and the surface ruled between the two end curves' weighted control points (the round's arc is the
-rational quadratic through the contacts with the corner as its middle control point), which has a
-pole where a radius is 0 and a line where a chamfer distance is 0. It is the blend's region alone,
-cut from a convex edge and added to a concave one, so it reaches nothing beyond the blend. Both
-ends must lie on a plane square to the edge, the only other face at the vertex, and each contact
-strip and end section
-is checked to hold nothing but the blend: an edge of its face comes within the tolerance of the
+distances keep their ratio and a hyperbolic paraboloid otherwise. The blend ends on the plane of
+the faces beyond each end of the edge ([`shaped/ends.rs`](../src/blend/shaped/ends.rs)), square to
+it or not: its sizes run on evenly past the vertex, and it stops where each of its lines crosses
+the plane. There the round's arc, carried along its lines by a projective map (its section is a
+fixed figure scaled about the corner), is a rational quadratic through the two contacts with the
+corner as its middle control point, its weights the arc's times the rate each line leaves the
+plane; the chamfer's line becomes the rational quadratic whose weights are the rates at its ends
+and their mean. The tool is the region between the edge and the blend surface between those two
+curves, sewn exactly from its faces: each face's strip, each end's region, and the surface ruled
+between the curves' weighted control points, which has a pole where a radius is 0 and a line where
+a chamfer distance is 0. It is cut from a convex edge and added to a concave one. Several faces
+beyond an end must lie on one plane; a face there that is not flat is refused. Each strip and
+end region is checked to hold no other edge of its face: an edge comes within the tolerance of the
 region's hull, its sides moved out by it, exactly for any curve, since between the points where a
 curve is stationary along a side's normal its distance from that side runs one way
-([`shaped/fit.rs`](../src/blend/shaped/fit.rs)).
+([`shaped/fit.rs`](../src/blend/shaped/fit.rs)). A blend whose contact lines do not run out
+through the plane they end on, or whose sizes fall to 0 before they reach it, is refused.
 
 ## Moving faces
 
