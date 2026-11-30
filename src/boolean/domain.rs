@@ -968,6 +968,34 @@ impl Domain {
         )
     }
 
+    /// [`Domain::shift_into`] for `p`, a point of the surface that projects to `uv`, taking on a
+    /// surface of revolution that covers it twice the pair of parameters that fits in the window:
+    /// the other half's pair lies past the window's ends along the meridian, where no period
+    /// brings it back.
+    pub(crate) fn shift_point_into(&self, p: Point3, uv: Vec2) -> Vec2 {
+        let first = self.shift_into(uv);
+        if !matches!(self.surface, Surface::Revolution(_)) || self.in_window(first) {
+            return first;
+        }
+        self.surface
+            .project_all(p)
+            .into_iter()
+            .filter(|o| self.surface.eval(o.x, o.y).dist(p) <= tol::LINEAR)
+            .map(|o| self.shift_into(o))
+            .find(|&o| self.in_window(o))
+            .unwrap_or(first)
+    }
+
+    /// Whether `uv` lies in the domain's parameter window, to a part in 10⁹ of a period.
+    fn in_window(&self, uv: Vec2) -> bool {
+        let fits = |x: f64, lo: f64, hi: f64, period: Option<f64>| {
+            let eps = 1e-9 * period.unwrap_or(1.0 + lo.abs().max(hi.abs()));
+            x >= lo - eps && x <= hi + eps
+        };
+        fits(uv.x, self.lo.x, self.hi.x, self.surface.u_period())
+            && fits(uv.y, self.lo.y, self.hi.y, self.surface.v_period())
+    }
+
     /// Each loop's trims' chord middles.
     fn mids(&self) -> &Vec<Vec<Vec<Vec2>>> {
         self.mids.get_or_init(|| {
@@ -1009,21 +1037,27 @@ impl Domain {
         if off > tol::LINEAR {
             return Where::Outside;
         }
+        self.inside_point(p, uv)
+            .map_or(Where::Outside, Where::Inside)
+    }
+
+    /// The image the loops enclose of `p`, a point of the surface that projects to `uv`: of `uv`
+    /// moved by whole periods, or on a surface of revolution whose meridian crosses its axis, of
+    /// any pair of parameters the surface gives the point. Such a surface covers a point twice,
+    /// once from each half of its meridian, the face is on one half, and a projection may give the
+    /// other half's pair.
+    pub(crate) fn inside_point(&self, p: Point3, uv: Vec2) -> Option<Vec2> {
         if let Some(inside) = self.inside_image(uv) {
-            return Where::Inside(inside);
+            return Some(inside);
         }
-        // A surface of revolution whose meridian crosses its axis covers a point twice, once from
-        // each half: the face is on one half, and the point is on it if that half's pair is inside.
-        if matches!(self.surface, Surface::Revolution(_)) {
-            for other in self.surface.project_all(p) {
-                if self.surface.eval(other.x, other.y).dist(p) <= tol::LINEAR
-                    && let Some(inside) = self.inside_image(other)
-                {
-                    return Where::Inside(inside);
-                }
-            }
+        if !matches!(self.surface, Surface::Revolution(_)) {
+            return None;
         }
-        Where::Outside
+        self.surface
+            .project_all(p)
+            .into_iter()
+            .filter(|o| self.surface.eval(o.x, o.y).dist(p) <= tol::LINEAR)
+            .find_map(|o| self.inside_image(o))
     }
 
     /// The image of `uv`, moved by whole periods, that the loops enclose. A face that winds along
@@ -1104,7 +1138,7 @@ impl Domain {
     /// exact winding number, and at which parameters. Only a piece that was cut along the boundary
     /// may rely on this: it tells which side of the curve the point is on, however close.
     pub(crate) fn exact_side(&self, p: Point3) -> Option<Vec2> {
-        self.inside_image(self.surface.project(p))
+        self.inside_point(p, self.surface.project(p))
     }
 
     /// Whether the points all lie within the tolerance of one trim: a piece of curve through them

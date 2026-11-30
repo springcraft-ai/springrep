@@ -2657,11 +2657,15 @@ impl<'a> Work<'a> {
         let mut tr = self.canon_trim(ci, p.v0, None);
         let tm = 0.5 * (tr.t0 + tr.t1);
         // A face that runs on past its seam's line (the seam cut away there) spans more than a
-        // period, so only the image its loops enclose meets the boundary's nodes.
-        let near = s.project(tr.point(tm));
+        // period, so only the image its loops enclose meets the boundary's nodes. A surface of
+        // revolution whose meridian crosses its axis covers the middle twice, and the projection
+        // may give the half of the meridian the face does not use: its image there runs along the
+        // other half's parameters, half a turn off and past the face's ends along the meridian.
+        let at = tr.point(tm);
+        let near = s.project(at);
         let mid = dom
-            .inside_image(near)
-            .unwrap_or_else(|| dom.shift_into(near));
+            .inside_point(at, near)
+            .unwrap_or_else(|| dom.shift_point_into(at, near));
         let end = |to: f64| tr.image_from(s, (tm, mid), to);
         let (uv0, uv1) = (end(tr.t0), end(tr.t1));
         tr.uv0 = uv0;
