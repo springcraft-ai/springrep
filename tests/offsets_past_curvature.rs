@@ -505,14 +505,13 @@ fn grooved() -> Brep {
 #[test]
 fn a_groove_grown_past_its_bend_fills_to_a_sharp_crease() {
     // Grown by 1.2, past the groove's radius 0.75 at its bottom, the groove's parallel loops there
-    // and is trimmed where it crosses h = 6: the grown groove ends in a crease. The rest is the
-    // part grown: each end out by d, the side out to radius 6 + d,
+    // and is trimmed where it crosses h = 6: the grown groove ends in a crease. Grown by 0.5
+    // nothing folds, and the faces are moved and rounded. The rest is the part grown: each end out by d, the side out to radius 6 + d,
     // and the four corners (two at the ends, two at the groove's mouth) rounded at d. A point's
     // distance from a solid of revolution is its distance in its own half plane, so the grown part
     // is the grown meridian region turned (its mirror across the axis lies 12 away).
     let part = grooved();
-    {
-        let d = 1.2;
+    for d in [1.2, 0.5] {
         // The grown meridian region's boundary counter-clockwise in (ρ, h), off the axis: each
         // piece's π∫ρ² dh and 2π∫ρ ds.
         let (mut volume, mut area) = (0.0, 0.0);
@@ -562,7 +561,9 @@ fn a_groove_grown_past_its_bend_fills_to_a_sharp_crease() {
         add(&segment(v(6.0 + d, 7.5), v(6.0 + d, 12.0)), &[(0.0, 1.0)]);
         add(&arc(v(6.0, 12.0)), &[(0.0, FRAC_PI_2)]);
         add(&segment(v(6.0, 12.0 + d), v(0.0, 12.0 + d)), &[(0.0, 1.0)]);
+        let start = std::time::Instant::now();
         let grown = edit::offset(&part, d, "grown").unwrap();
+        eprintln!("measured groove grown by {d} in {:?}", start.elapsed());
         assert_solid(&format!("groove grown by {d}"), &grown, volume, area, FIT);
     }
 }

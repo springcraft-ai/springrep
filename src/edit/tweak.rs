@@ -1177,10 +1177,21 @@ fn moved_meridian(
             pairs[2].iter().filter(on).find_map(|z| {
                 let v = [near(a.y), m.y, near(z.y)];
                 let one_way = (v[0] < v[1] && v[1] < v[2]) || (v[0] > v[1] && v[1] > v[2]);
-                // On the half of the meridian the moved one was fitted over.
+                // On the half of the meridian the moved one was fitted over. Projection reads a
+                // closed meridian's parameter in its first period, where the face's own may lie
+                // whole periods off (a groove's ellipse run from −3π/2 to −π/2): the moved
+                // meridian was fitted over the face's, so the run is shifted by whole periods
+                // onto it.
                 let (lo, hi) = r.curve.domain();
-                let held = v.iter().all(|&x| x >= lo - 1e-12 && x <= hi + 1e-12);
-                (one_way && held).then_some((m.x, v))
+                let held = |v: &[f64; 3]| v.iter().all(|&x| x >= lo - 1e-12 && x <= hi + 1e-12);
+                let shifts = from.v_period().map_or(vec![0.0], |p| {
+                    (-3..=3).map(|k| k as f64 * p).collect::<Vec<f64>>()
+                });
+                let v = shifts
+                    .into_iter()
+                    .map(|k| v.map(|x| x + k))
+                    .find(|v| held(v))?;
+                one_way.then_some((m.x, v))
             })
         })
     })?;
@@ -1547,8 +1558,21 @@ fn move_faces_carried(
                 return unsupported("moving a curved edge of three faces");
             };
             let (from, to) = (&b.face(f).surface, surface_of(f));
-            if let Some(c) = moved_meridian(from, to, old, x.range, x.start == x.end) {
-                edges.push(out.add_edge(c.0, c.1, s, t));
+            if let Some((c, (v0, v1))) = moved_meridian(from, to, old, x.range, x.start == x.end) {
+                // The moved meridian keeps the old parameters, but its ends are the moved
+                // vertices, which the faces beside it may have carried along it (a groove's mouth
+                // grown, its corner moving down the groove): the run is taken between them.
+                let (lo, hi) = c.domain();
+                let span = (v1 - v0).abs();
+                let near = |p: Point3, v: f64| {
+                    let w = c.project(p, (v - span).max(lo), (v + span).min(hi));
+                    (c.eval(w).dist(p) <= tol::LINEAR).then_some(w)
+                };
+                let range = match (near(a, v0), near(z, v1)) {
+                    (Some(w0), Some(w1)) if w0 < w1 => (w0, w1),
+                    _ => (v0, v1),
+                };
+                edges.push(out.add_edge(c, range, s, t));
                 continue;
             }
             let fractions: &[f64] = if x.start == x.end {
