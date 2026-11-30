@@ -320,11 +320,12 @@ fn forward(nodes: Vec<Node>, closed: bool) -> Result<Vec<Node>> {
     distinct(out, closed)
 }
 
-/// The distance from `p` to the span `[lo, hi]` of `c`, by Newton steps from the fraction `f` of it.
-fn span_distance(c: &BSpline, p: Point3, (lo, hi): (f64, f64), f: f64) -> f64 {
+/// The distance from `p` to the span `[lo, hi]` of `c`, by Newton steps from the fraction `f` of it,
+/// where `first` is `c.eval_ders(lo + (hi - lo) * f, 2)`, which the caller has already.
+fn span_distance(c: &BSpline, p: Point3, (lo, hi): (f64, f64), f: f64, first: [Point3; 3]) -> f64 {
     let mut t = lo + (hi - lo) * f;
-    for _ in 0..8 {
-        let [q, d1, d2] = c.eval_ders(t, 2);
+    for k in 0..8 {
+        let [q, d1, d2] = if k == 0 { first } else { c.eval_ders(t, 2) };
         let r = q - p;
         let df = d1.norm2() + r.dot(d2);
         if df <= 0.0 {
@@ -637,12 +638,15 @@ impl IntersectionCurve {
                     [0.25, 0.5, 0.75]
                         .iter()
                         .map(|&f| {
-                            let on = approx.eval(lo + (hi - lo) * f);
+                            // The point is the same whatever derivatives come with it: they are
+                            // summed apart from it.
+                            let ders = approx.eval_ders(lo + (hi - lo) * f, 2);
+                            let on = ders[0];
                             // Where the surfaces nearly touch, a point within the tolerance of
                             // both can still lie far along the band from the curve: the closed
                             // form is the curve, so the spline must pass within it of the form.
                             let exact = exact(s0 + (s1 - s0) * f, Some(on));
-                            gap(on).max(span_distance(&approx, exact, (lo, hi), f))
+                            gap(on).max(span_distance(&approx, exact, (lo, hi), f, ders))
                         })
                         .fold(0.0, f64::max)
                 })
@@ -732,6 +736,72 @@ mod tests {
         geom::{Cylinder, Surface},
         math::{Frame, Vec3},
     };
+
+    /// [`span_distance`] as it was before it took its first evaluation from the caller.
+    fn span_distance_alone(c: &BSpline, p: Point3, (lo, hi): (f64, f64), f: f64) -> f64 {
+        let mut t = lo + (hi - lo) * f;
+        for _ in 0..8 {
+            let [q, d1, d2] = c.eval_ders(t, 2);
+            let r = q - p;
+            let df = d1.norm2() + r.dot(d2);
+            if df <= 0.0 {
+                break;
+            }
+            let next = (t - r.dot(d1) / df).clamp(lo, hi);
+            let done = (next - t).abs() <= 1e-14 * (hi - lo);
+            t = next;
+            if done {
+                break;
+            }
+        }
+        c.eval(t).dist(p)
+    }
+
+    #[test]
+    fn span_distance_from_the_callers_evaluation_is_the_same() {
+        // The point evaluated with its derivatives is the point evaluated alone, so handing the
+        // first evaluation in changes nothing, bit for bit: splines through random walks, open and
+        // closed, against points near each span.
+        let mut state = 0x51ab_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for case in 0..60 {
+            let mut p = Vec3::ZERO;
+            let pts: Vec<Vec3> = (0..5 + case)
+                .map(|_| {
+                    p += Vec3::new(next() + 0.1, next() - 0.5, next() - 0.5);
+                    p
+                })
+                .collect();
+            let closed = case % 2 == 1;
+            let c = if closed {
+                BSpline::interpolate_periodic(&pts)
+            } else {
+                BSpline::interpolate(&pts)
+            }
+            .unwrap();
+            let params = chord_params(&pts, closed).unwrap();
+            for w in params.windows(2) {
+                for f in [0.25, 0.5, 0.75] {
+                    let (lo, hi) = (w[0], w[1]);
+                    let ders = c.eval_ders(lo + (hi - lo) * f, 2);
+                    assert_eq!(
+                        ders[0].to_array().map(f64::to_bits),
+                        c.eval(lo + (hi - lo) * f).to_array().map(f64::to_bits)
+                    );
+                    let q = ders[0] + Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5) * 0.1;
+                    assert_eq!(
+                        span_distance(&c, q, (lo, hi), f, ders).to_bits(),
+                        span_distance_alone(&c, q, (lo, hi), f).to_bits()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_sampled_fit_holds_its_curve_and_both_surfaces_and_samples_no_point_twice() {

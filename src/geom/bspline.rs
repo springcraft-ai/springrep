@@ -1,6 +1,9 @@
 //! Non-rational B-spline curves, and cubic interpolation through point lists.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use crate::{
     Result,
@@ -25,6 +28,7 @@ pub struct BSpline {
     periodic: bool,
     spans: SpanCache,
     polys: PolyCache,
+    last_span: SpanHint,
 }
 
 /// Each knot span's parameter range and a ball holding its control points, so the span (inside
@@ -53,11 +57,28 @@ impl PartialEq for SpanCache {
 #[derive(Clone, Debug, Default)]
 struct PolyCache(OnceLock<Arc<Vec<Option<SpanSeries>>>>);
 
-/// One span's coefficients about its start and about its end.
-type SpanSeries = [Vec<Vec3>; 2];
+/// One span's coefficients about its start and about its end, the powers past the degree zero.
+type SpanSeries = [[Vec3; W]; 2];
 
 impl PartialEq for PolyCache {
     fn eq(&self, _: &PolyCache) -> bool {
+        true
+    }
+}
+
+/// The span the last evaluation fell in, to try first: only a hint, so it never takes part in
+/// equality, and a clone may start from its original's.
+#[derive(Debug, Default)]
+struct SpanHint(AtomicUsize);
+
+impl Clone for SpanHint {
+    fn clone(&self) -> SpanHint {
+        SpanHint(AtomicUsize::new(self.0.load(Ordering::Relaxed)))
+    }
+}
+
+impl PartialEq for SpanHint {
+    fn eq(&self, _: &SpanHint) -> bool {
         true
     }
 }
@@ -85,6 +106,7 @@ impl BSpline {
             periodic: false,
             spans: SpanCache::default(),
             polys: PolyCache::default(),
+            last_span: SpanHint::default(),
         };
         let (a, b) = s.domain();
         if b - a <= 0.0 {
@@ -177,6 +199,19 @@ impl BSpline {
             }
             return i;
         }
+        // Here knots[p] < t < knots[m], and the span is the one `i` with knots[i] ≤ t <
+        // knots[i + 1]: there is exactly one, the knots being in order. Evaluations come in runs
+        // along a curve, so the span found last, or the one after it, is tried first; a span that
+        // passes the test is that one, so the answer is the halving's from wherever it starts.
+        let last = self.last_span.0.load(Ordering::Relaxed);
+        for i in [last, last + 1] {
+            if i >= p && i < m && self.knots[i] <= t && t < self.knots[i + 1] {
+                if i != last {
+                    self.last_span.0.store(i, Ordering::Relaxed);
+                }
+                return i;
+            }
+        }
         let (mut lo, mut hi) = (p, m);
         while hi - lo > 1 {
             let mid = (lo + hi) / 2;
@@ -186,6 +221,7 @@ impl BSpline {
                 lo = mid
             }
         }
+        self.last_span.0.store(lo, Ordering::Relaxed);
         lo
     }
 
@@ -229,12 +265,13 @@ impl BSpline {
                     continue;
                 }
                 *o = Some([false, true].map(|end| {
-                    let basis = super::nurbs::span_poly(p, &self.knots, i, end);
-                    (0..=p)
-                        .map(|k| {
-                            (0..=p).fold(Vec3::ZERO, |a, j| a + self.ctrl[i - p + j] * basis[j][k])
-                        })
-                        .collect()
+                    let basis = super::nurbs::span_series::<W>(p, &self.knots, i, end);
+                    let mut c = [Vec3::ZERO; W];
+                    for (k, ck) in c.iter_mut().enumerate().take(p + 1) {
+                        *ck =
+                            (0..=p).fold(Vec3::ZERO, |a, j| a + self.ctrl[i - p + j] * basis[j][k]);
+                    }
+                    c
                 }));
             }
             Arc::new(out)
@@ -267,6 +304,7 @@ impl BSpline {
             ctrl: self.ctrl.iter().map(|&p| t.point(p)).collect(),
             spans: SpanCache::default(),
             polys: PolyCache::default(),
+            last_span: SpanHint::default(),
             ..self.clone()
         }
     }
@@ -497,6 +535,7 @@ impl BSpline {
             periodic: false,
             spans: SpanCache::default(),
             polys: PolyCache::default(),
+            last_span: SpanHint::default(),
         };
         let rows = params.iter().map(|&t| shape.basis_row(t)).collect();
         let b: Vec<f64> = points.iter().flat_map(|p| p.to_array()).collect();
@@ -526,6 +565,7 @@ impl BSpline {
             periodic: false,
             spans: SpanCache::default(),
             polys: PolyCache::default(),
+            last_span: SpanHint::default(),
         };
         // The derivative at `t[at]` of the polynomial through the points `idx` (Lagrange form).
         let slope = |idx: &[usize], at: usize| {
@@ -608,6 +648,7 @@ impl BSpline {
             periodic: false,
             spans: SpanCache::default(),
             polys: PolyCache::default(),
+            last_span: SpanHint::default(),
         };
         // Unknown `q` is control point `q + 1`, which puts each row's largest basis value, at the
         // point's own knot, on the diagonal as the cyclic solve wants.
@@ -636,6 +677,7 @@ impl BSpline {
             periodic: true,
             spans: SpanCache::default(),
             polys: PolyCache::default(),
+            last_span: SpanHint::default(),
         })
     }
 }
@@ -686,6 +728,7 @@ impl BSpline {
             periodic: true,
             spans: SpanCache::default(),
             polys: PolyCache::default(),
+            last_span: SpanHint::default(),
         })
     }
 
@@ -914,6 +957,119 @@ mod tests {
             })
             .collect();
         BSpline::interpolate_periodic(&pts).unwrap()
+    }
+
+    /// A fixed generator, uniform in `[0, 1)`.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// The span by halving the whole knot range, with no hint.
+    fn span_by_halving(c: &BSpline, t: f64) -> usize {
+        let (p, m) = (c.degree, c.ctrl.len());
+        if t >= c.knots[m] || t <= c.knots[p] {
+            return c.span(t);
+        }
+        let (mut lo, mut hi) = (p, m);
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if t < c.knots[mid] { hi = mid } else { lo = mid }
+        }
+        lo
+    }
+
+    #[test]
+    fn the_span_hint_keeps_the_auto_traits() {
+        fn shared<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        shared::<BSpline>();
+    }
+
+    #[test]
+    fn span_from_the_last_finds_the_span_halving_does() {
+        // Knots even and wildly uneven, repeated up to the degree, at every knot in order, a bit
+        // either side of it, at random and off the ends, so the hint is right, one short and
+        // anywhere: only comparisons decide a span, so the two searches must agree exactly.
+        let mut rng = Lcg(0x5a17);
+        for case in 0..400 {
+            let p = 1 + case % 3;
+            let n = p + 1 + (rng.next() * 40.0) as usize;
+            let mut knots = vec![0.0; p + 1];
+            let mut k = 0.0;
+            while knots.len() < n {
+                let step = match case % 4 {
+                    0 => 1.0,
+                    1 => rng.next() + 0.5,
+                    2 => 10f64.powf(6.0 * rng.next() - 3.0),
+                    _ => (rng.next() < 0.3) as u8 as f64 * rng.next(),
+                };
+                k += step;
+                let room = knots.len() - knots.iter().rposition(|&x| x != k).unwrap_or(0);
+                if room <= p {
+                    knots.push(k);
+                }
+            }
+            k += 1.0;
+            knots.extend(std::iter::repeat_n(k, p + 1));
+            let ctrl = vec![Vec3::ZERO; knots.len() - p - 1];
+            let c = BSpline::new(p, knots, ctrl).unwrap();
+            let mut ts: Vec<f64> = c.knots.clone();
+            for &x in &c.knots {
+                ts.push(f64::from_bits(x.to_bits() + 1));
+                ts.push(x - f64::EPSILON * x.abs().max(1.0));
+            }
+            ts.extend((0..300).map(|_| -0.5 + (k + 1.0) * rng.next()));
+            ts.extend([f64::NAN, f64::INFINITY, -f64::INFINITY]);
+            for t in ts {
+                assert_eq!(
+                    c.span(t),
+                    span_by_halving(&c, t),
+                    "t = {t} in {:?}",
+                    c.knots
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn span_series_in_small_arrays_is_the_full_size_series() {
+        // A cubic's polynomials, from arrays sized to it, against those sized to the highest
+        // degree, bit for bit: the recurrence does the same sums at either size.
+        let mut rng = Lcg(0xc0b1c);
+        for case in 0..300 {
+            let p = 1 + case % 3;
+            let mut knots = vec![0.0; p + 1];
+            for _ in 0..12 {
+                let last = *knots.last().unwrap();
+                knots.push(last + (rng.next() < 0.8) as u8 as f64 * (0.01 + rng.next()));
+            }
+            let end = knots.last().unwrap() + 1.0;
+            knots.extend(std::iter::repeat_n(end, p + 1));
+            for i in p..knots.len() - p - 1 {
+                if knots[i + 1] <= knots[i] {
+                    continue;
+                }
+                for at_end in [false, true] {
+                    let small = super::super::nurbs::span_series::<W>(p, &knots, i, at_end);
+                    let full = super::super::nurbs::span_poly(p, &knots, i, at_end);
+                    let wide = super::super::nurbs::span_series::<16>(p, &knots, i, at_end);
+                    for j in 0..W {
+                        for k in 0..W {
+                            let want = if j <= p && k <= p { full[j][k] } else { 0.0 };
+                            assert_eq!(small[j][k].to_bits(), want.to_bits());
+                            assert_eq!(small[j][k].to_bits(), wide[j][k].to_bits());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

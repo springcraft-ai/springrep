@@ -308,11 +308,31 @@ pub(crate) fn basis_derivatives<const N: usize>(
 /// derivative there, scaled by the span's width so the coefficients stay of the functions' own
 /// size.
 pub(crate) fn span_poly(p: usize, u: &[f64], i: usize, end: bool) -> Vec<Vec<f64>> {
+    // The recurrence's arithmetic is the same at any array size that holds degree `p`: its loops
+    // run to the degree, never to the size, so a cubic's series comes from the small arrays.
+    if p < CUBIC {
+        let out = span_series::<CUBIC>(p, u, i, end);
+        return out[..=p].iter().map(|row| row[..=p].to_vec()).collect();
+    }
+    let out = span_series::<M>(p, u, i, end);
+    out[..=p].iter().map(|row| row[..=p].to_vec()).collect()
+}
+
+/// The array size that holds a cubic's basis functions and derivatives.
+pub(crate) const CUBIC: usize = 4;
+
+/// [`span_poly`] in arrays of size `N`, which must exceed `p`; entries past `p` are zero.
+pub(crate) fn span_series<const N: usize>(
+    p: usize,
+    u: &[f64],
+    i: usize,
+    end: bool,
+) -> [[f64; N]; N] {
     let e = if end { u[i + 1] } else { u[i] };
     let width = u[i + 1] - u[i];
-    let ders = basis_derivatives::<M>(p, u, i, e, p);
+    let ders = basis_derivatives::<N>(p, u, i, e, p);
     // The series term of order k is the k-th derivative over k!, times width^k.
-    let mut out = vec![vec![0.0; p + 1]; p + 1];
+    let mut out = [[0.0; N]; N];
     let mut scale = 1.0;
     for k in 0..=p {
         for j in 0..=p {
