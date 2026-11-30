@@ -331,6 +331,7 @@ pub(super) fn piece(
         if a == b {
             return None;
         }
+        let exact = along_extrusion(&face.surface, &curve);
         arcs.push((
             strip.add_edge(
                 Curve::Nurbs(Box::new(curve)),
@@ -339,6 +340,7 @@ pub(super) fn piece(
                 vs[k][b],
             ),
             a,
+            exact,
         ));
     }
     // Round the loop the way the tool's face runs: along contact 0 the way it runs it, across
@@ -370,7 +372,7 @@ pub(super) fn piece(
             arcs[to].1 != 0,
             corners[to][0],
             sew::Use::Cross,
-            None,
+            arcs[to].2.clone(),
         ),
         (
             lines[1],
@@ -384,7 +386,7 @@ pub(super) fn piece(
             arcs[from].1 != 1,
             corners[from][1],
             sew::Use::Cross,
-            None,
+            arcs[from].2.clone(),
         ),
     ];
     let uses: Vec<(EdgeId, sew::Use)> = runs.iter().map(|r| (r.0, r.3)).collect();
@@ -425,6 +427,68 @@ pub(super) fn piece(
             .chain(&section.0)
             .map(|q| frame.to_world(Vec3::new(q.x, q.y, 0.0)))
             .collect(),
+    })
+}
+
+/// How far a control point of a carried section may lie from where the extrusion's own would be
+/// carried to, in mm: far inside the tolerance, and far outside rounding.
+const CARRIED: f64 = 1e-11;
+
+/// The straight parameter curve on the extrusion `s` of `curve`, the extrusion's own curve carried
+/// along the extrusion's direction: of the same degree and knots, with the same weights, each
+/// control point the extrusion curve's in the same order, or the reverse on mirrored knots, moved
+/// by the same multiple `v` of the direction. A rational curve moved by a vector is the curve on
+/// its control points so moved, with the same weights and parameter (L. Piegl and W. Tiller, The
+/// NURBS Book, 2nd ed., 1997, section 4.2), so `curve(t)` is the surface's point `(t, v)`, or
+/// `(a + b − t, v)` reversed over the knots' span `[a, b]`; a control point off by at most
+/// [`CARRIED`] moves the curve by at most that, its points being the control points' weighted
+/// means. `None` where it is not such a curve.
+fn along_extrusion(s: &Surface, curve: &NurbsCurve) -> Option<PCurve> {
+    if !sew::exact_pcurves() {
+        return None;
+    }
+    let Surface::Extrusion(x) = s else {
+        return None;
+    };
+    let Curve::Nurbs(own) = &x.curve else {
+        return None;
+    };
+    let (theirs, ours) = (own.control_points(), curve.control_points());
+    if own.degree() != curve.degree() || theirs.len() != ours.len() || ours.is_empty() {
+        return None;
+    }
+    let weights = |w: Option<&[f64]>, i: usize| w.map_or(1.0, |w| w[i]);
+    let n = ours.len();
+    let knots = own.knots();
+    let (a, b) = (knots[0], knots[knots.len() - 1]);
+    let fits = |at: &dyn Fn(usize) -> usize| -> Option<f64> {
+        let v = (ours[0] - theirs[at(0)]).dot(x.dir);
+        (0..n)
+            .all(|i| {
+                let j = at(i);
+                let (wo, wt) = (weights(curve.weights(), i), weights(own.weights(), j));
+                (wo - wt).abs() <= 1e-12 * wt.abs()
+                    && (ours[i] - (theirs[j] + x.dir * v)).norm() <= CARRIED
+            })
+            .then_some(v)
+    };
+    if knots == curve.knots()
+        && let Some(v) = fits(&|i| i)
+    {
+        return Some(PCurve::Affine {
+            origin: Vec2::new(0.0, v),
+            dir: Vec2::new(1.0, 0.0),
+        });
+    }
+    let mirrored = knots
+        .iter()
+        .rev()
+        .zip(curve.knots())
+        .all(|(k, c)| a + b - k == *c);
+    let v = fits(&|i| n - 1 - i).filter(|_| mirrored)?;
+    Some(PCurve::Affine {
+        origin: Vec2::new(a + b, v),
+        dir: Vec2::new(-1.0, 0.0),
     })
 }
 

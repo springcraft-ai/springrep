@@ -20,7 +20,7 @@ use crate::{
     },
     check,
     geom::{Curve, Surface},
-    math::{Aabb, Point3, Vec3},
+    math::{Aabb, Point3, Vec2, Vec3},
     tol,
     topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, PCurve, VertexId},
 };
@@ -1638,7 +1638,7 @@ fn rebuild_loop(
                 CoedgeSpec {
                     edge: m.edge,
                     reversed,
-                    pcurve: PCurve::Projected { seed },
+                    pcurve: exact_pcurve(out, surface, m.edge, reversed, seed),
                 },
                 c,
             ));
@@ -1709,7 +1709,7 @@ fn rebuild_loop(
             joined.push(CoedgeSpec {
                 edge: x,
                 reversed,
-                pcurve: PCurve::Projected { seed },
+                pcurve: exact_pcurve(out, surface, x, reversed, seed),
             });
         }
     }
@@ -1723,6 +1723,86 @@ fn rebuild_loop(
         joined.remove(i.min(j));
     }
     Ok((joined, true))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Gives this thread's sewn edges projected parameter curves only, in tests, so the exact
+    /// ones can be held to what projection gives.
+    static PROJECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn set_projected(on: bool) {
+    PROJECTED.set(on);
+}
+
+/// Whether sewn edges that run along their surfaces' parameter lines get straight parameter
+/// curves.
+pub(super) fn exact_pcurves() -> bool {
+    #[cfg(test)]
+    {
+        !PROJECTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+/// The parameter curve on `surface` of edge `e` of `out`, run against it where `reversed`, that
+/// starts at `seed`: straight where the edge runs along the surface's parameter lines, which holds
+/// it exactly, and projected otherwise. A line on a plane is straight in the plane's parameters,
+/// whose map is affine; a line along a cylinder's axis keeps its angle and moves along the axis at
+/// its own pace along it; a circle about the axis square to it keeps its height and turns the angle
+/// as its own parameter does, with the axis or against it. A periodic angle starts on the branch
+/// the seed takes.
+fn exact_pcurve(out: &Brep, surface: &Surface, e: EdgeId, reversed: bool, seed: Vec2) -> PCurve {
+    if !exact_pcurves() {
+        return PCurve::Projected { seed };
+    }
+    let edge = out.edge(e);
+    let t_start = if reversed { edge.range.1 } else { edge.range.0 };
+    let along = |a: Vec3, b: Vec3| a.cross(b).norm() <= tol::ANGULAR;
+    let pcurve = |origin: Vec2, dir: Vec2| PCurve::Affine { origin, dir };
+    match (surface, edge.curve.as_ref()) {
+        (Surface::Plane(p), Some(Curve::Line(l)))
+            if l.dir.dot(p.frame.z).abs() <= tol::ANGULAR
+                && (l.origin - p.frame.origin).dot(p.frame.z).abs() <= tol::LINEAR =>
+        {
+            let o = p.frame.to_local(l.origin);
+            pcurve(
+                Vec2::new(o.x, o.y),
+                Vec2::new(l.dir.dot(p.frame.x), l.dir.dot(p.frame.y)),
+            )
+        }
+        (Surface::Cylinder(c), Some(Curve::Line(l)))
+            if along(l.dir, c.frame.z)
+                && ((l.origin - c.frame.origin).cross(c.frame.z).norm() - c.radius).abs()
+                    <= tol::LINEAR =>
+        {
+            let z = c.frame.z;
+            pcurve(
+                Vec2::new(seed.x, (l.origin - c.frame.origin).dot(z)),
+                Vec2::new(0.0, l.dir.dot(z)),
+            )
+        }
+        (Surface::Cylinder(c), Some(Curve::Circle(k)))
+            if along(k.frame.z, c.frame.z)
+                && (k.frame.origin - c.frame.origin).cross(c.frame.z).norm() <= tol::LINEAR
+                && (k.radius - c.radius).abs() <= tol::LINEAR =>
+        {
+            let sense = k.frame.z.dot(c.frame.z).signum();
+            pcurve(
+                Vec2::new(
+                    seed.x - sense * t_start,
+                    (k.frame.origin - c.frame.origin).dot(c.frame.z),
+                ),
+                Vec2::new(sense, 0.0),
+            )
+        }
+        _ => PCurve::Projected { seed },
+    }
 }
 
 /// The end sections that close a face's corner from `from` to `to`: one, or a chain of them where
@@ -1807,7 +1887,7 @@ fn mergeable(b: &Brep, sides: &[Option<usize>]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
     use super::super::{FORCE, Method, chamfer, fillet};
@@ -2751,6 +2831,84 @@ mod tests {
                 "{wall}: area {sa} vs the tools' {ta}"
             );
             assert_eq!(sewn.name_counts(), tools.name_counts());
+        }
+    }
+
+    /// Asserts every straight parameter curve of `b` is exact: at nine points along each such
+    /// coedge, its face's surface at the parameters is the edge's point, to far within the
+    /// tolerance.
+    pub(crate) fn assert_straight_pcurves_exact(b: &Brep) {
+        for c in b.coedge_ids() {
+            let co = b.coedge(c);
+            let crate::topo::PCurve::Affine { .. } = co.pcurve else {
+                continue;
+            };
+            let x = b.edge(co.edge);
+            let Some(curve) = &x.curve else { continue };
+            let s = &b.face(b.coedge_face(c)).surface;
+            let ts: Vec<f64> = (0..=8)
+                .map(|k| x.range.0 + (x.range.1 - x.range.0) * k as f64 / 8.0)
+                .collect();
+            let ts: Vec<f64> = if co.reversed {
+                ts.into_iter().rev().collect()
+            } else {
+                ts
+            };
+            for (t, uv) in ts.iter().zip(b.coedge_uvs(c, &ts)) {
+                let d = s.eval(uv.x, uv.y).dist(curve.eval(*t));
+                assert!(d <= 1e-9, "coedge {} is {d:e} mm off", c.index());
+            }
+        }
+    }
+
+    /// The blend made with sewn edges given projected parameter curves only.
+    fn projected(make: &dyn Fn() -> Result<Brep>) -> Result<Brep> {
+        super::set_projected(true);
+        let out = make();
+        super::set_projected(false);
+        out
+    }
+
+    #[test]
+    fn sewn_edges_along_parameter_lines_take_exact_straight_parameter_curves() {
+        // Rims of holes and of bosses, chamfered and filleted, and a block's edges: the contacts
+        // on planes and cylinders run along their parameter lines, and each is given the straight
+        // curve that holds it exactly. The solid is the one projection gives.
+        let block = || prism(&Profile::rect(Vec2::ZERO, 20.0, 14.0), 8.0, "block");
+        let bore = |boss: bool| {
+            let rod = prism(&Profile::circle(Vec2::new(2.0, 1.0), 7.0), 12.0, "rod");
+            if boss {
+                let mut lifted = rod.clone();
+                lifted.transform(&crate::math::Transform::translation(Vec3::new(
+                    0.0, 0.0, 8.0,
+                )));
+                crate::boolean::union(&block(), &lifted).unwrap()
+            } else {
+                let mut sunk = rod.clone();
+                sunk.transform(&crate::math::Transform::translation(Vec3::new(
+                    0.0, 0.0, -2.0,
+                )));
+                crate::boolean::difference(&block(), &sunk).unwrap()
+            }
+        };
+        let cases: Vec<Box<dyn Fn() -> Result<Brep>>> = vec![
+            Box::new(move || fillet(&bore(false), &[("rod.side", "block.end")], 1.2, "rim")),
+            Box::new(move || fillet(&bore(true), &[("rod.side", "block.end")], 0.9, "rim")),
+            Box::new(move || chamfer(&bore(false), &[("rod.side", "block.end")], 0.7, "rim")),
+            Box::new(move || fillet(&block(), &[("block.u_max", "block.end")], 1.5, "edge")),
+            Box::new(move || chamfer(&block(), &[("block.v_min", "block.u_min")], 1.1, "edge")),
+        ];
+        for (i, make) in cases.iter().enumerate() {
+            let exact = make().unwrap();
+            let rough = projected(make).unwrap();
+            assert!(check::check(&exact).is_empty(), "case {i}");
+            assert_straight_pcurves_exact(&exact);
+            assert_eq!(exact.face_count(), rough.face_count(), "case {i}");
+            assert_eq!(exact.name_counts(), rough.name_counts(), "case {i}");
+            let (ea, ev) = measure::area_and_volume(&exact);
+            let (ra, rv) = measure::area_and_volume(&rough);
+            assert!((ev - rv).abs() <= 1e-9 * rv, "case {i}: {ev} against {rv}");
+            assert!((ea - ra).abs() <= 1e-9 * ra, "case {i}: {ea} against {ra}");
         }
     }
 }
