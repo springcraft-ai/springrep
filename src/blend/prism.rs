@@ -796,7 +796,8 @@ pub(super) const MARGIN: f64 = 100.0 * tol::LINEAR;
 /// (8), the complement of `K`'s interior having reach `ρ`), so the two points are at least
 /// `(1 − r/ρ)·|γ(σ_i) − γ(σ_j)|` apart, and that is at least `(1 − r/ρ)` times the distance between
 /// convex polygons holding the two edges: a line itself, an arc pieces of at most a quarter turn
-/// each held in the triangle of its ends and their tangents' meeting point.
+/// each held in the triangle of its ends and their tangents' meeting point. Those corners are
+/// worked out to within rounding, some 1e-15 mm, ten orders below the gap asked for.
 struct Convex<'a> {
     top_frame: &'a Frame,
     /// The loop's vertices in the top's plane.
@@ -901,8 +902,8 @@ impl Convex<'_> {
     }
 }
 
-/// The distance between two convex polygons of up to three points, none of whose sides crosses
-/// the other's; zero where they meet.
+/// The distance between two convex polygons, each a triangle or a segment given with one end
+/// twice: zero where they meet or one holds a corner of the other.
 pub(super) fn apart(a: &[Vec2; 3], b: &[Vec2; 3]) -> f64 {
     if inside(a, b) || inside(b, a) {
         return 0.0;

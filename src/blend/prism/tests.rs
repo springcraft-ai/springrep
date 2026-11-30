@@ -373,3 +373,58 @@ fn what_the_closed_form_does_not_cover_goes_the_general_way() {
     }
     assert_eq!(built(), before);
 }
+
+#[test]
+fn an_arcs_triangles_hold_it_and_polygons_are_as_far_apart_as_their_nearest_sides() {
+    // Points along arcs of every sweep lie in one of the triangles that hold them, and the
+    // distance between two segments, a segment and a triangle, and two that meet is the closed
+    // form.
+    let mut g = Lcg(5);
+    for _ in 0..200 {
+        let (rho, sweep, from) = (g.range(0.1, 9.0), g.range(0.01, 6.2), g.range(-3.0, 3.0));
+        let c = Vec2::new(g.range(-5.0, 5.0), g.range(-5.0, 5.0));
+        let at = |t: f64| c + Vec2::new(t.cos(), t.sin()) * rho;
+        let corners = [at(from), at(from + sweep)];
+        let segs = [Seg::Arc {
+            centre: Vec3::new(c.x, c.y, 0.0),
+            radius: rho,
+            sweep,
+        }];
+        let convex = Convex {
+            top_frame: &Frame::WORLD,
+            corners: &corners,
+            segs: &segs,
+            depths: &[1.0],
+            r: 0.0,
+            ccw: true,
+        };
+        let pieces = convex.hulls(0);
+        for k in 0..=50 {
+            let p = at(from + sweep * k as f64 / 50.0);
+            let held = pieces.iter().any(|tri| {
+                let twice = (tri[1] - tri[0]).cross(tri[2] - tri[0]);
+                (0..3).all(|i| (tri[(i + 1) % 3] - tri[i]).cross(p - tri[i]) * twice >= -1e-12)
+            });
+            assert!(held, "{p:?} off the triangles of an arc of {sweep}");
+        }
+    }
+    let v = Vec2::new;
+    let seg = |a: Vec2, b: Vec2| [a, b, b];
+    assert_eq!(
+        apart(
+            &seg(v(0.0, 0.0), v(2.0, 0.0)),
+            &seg(v(1.0, 3.0), v(5.0, 3.0))
+        ),
+        3.0
+    );
+    assert_eq!(
+        apart(
+            &seg(v(0.0, 0.0), v(2.0, 0.0)),
+            &seg(v(1.0, -1.0), v(1.0, 1.0))
+        ),
+        0.0
+    );
+    let tri = [v(0.0, 0.0), v(4.0, 0.0), v(0.0, 4.0)];
+    assert!((apart(&tri, &seg(v(3.0, 3.0), v(9.0, 9.0))) - 2.0f64.sqrt()).abs() <= 1e-12);
+    assert_eq!(apart(&tri, &seg(v(1.0, 1.0), v(1.5, 1.0))), 0.0);
+}
