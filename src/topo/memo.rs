@@ -77,6 +77,8 @@ pub(crate) struct ArenaMemo {
     /// The mesh pieces of every solid, and of every face, for distances.
     pub solids: OnceLock<Result<Arc<crate::distance::Meshed>>>,
     pub faces: OnceLock<Result<Arc<crate::distance::Meshed>>>,
+    /// The solid the arena is an affine image of, where [`crate::edit::affine`] built it so.
+    pub preimage: OnceLock<crate::rays::Preimage>,
 }
 
 /// One arena's memo. A copy of the arena shares it, its geometry being the same, until either

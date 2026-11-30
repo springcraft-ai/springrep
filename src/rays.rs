@@ -11,7 +11,8 @@
 //!
 //! Whether a solid holds a point is the parity of a ray's crossings, except where the point lies
 //! on a face within the tolerance, which is on the boundary, and in a solid proved convex (see
-//! [`convex`]), where its faces' surfaces decide.
+//! [`convex`]), where its faces' surfaces decide. An affine image of a solid answers for a point
+//! clear of its boundary by mapping it back to that solid (see [`mapped`]).
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
@@ -37,8 +38,10 @@ use crate::{
 };
 
 mod convex;
+mod mapped;
 
 pub(crate) use convex::{Region, Ring};
+pub(crate) use mapped::Preimage;
 
 /// The regions of the faces of a convex solid, where the arena is one proved convex (see
 /// [`convex`]), its faces' domains worked out here for the proof alone; `None` otherwise.
@@ -89,6 +92,9 @@ pub struct Rays<'a> {
     /// For a convex solid, the region each face's surface bounds: the solid is where every one
     /// holds the point. `None` for any other arena.
     convex: Option<Arc<Convex>>,
+    /// Where the arena is an affine image of another solid (see [`mapped`]), that solid's rays,
+    /// which settle a point mapped back to it wherever that answers as the arena's would.
+    mapped: Option<Box<mapped::Mapped<'a>>>,
 }
 
 // The domains are cells filled once: a domain whose making panics leaves its cell empty, and the
@@ -323,12 +329,19 @@ impl<'a> Rays<'a> {
             seeds,
             domains,
             convex: None,
+            mapped: None,
         };
         rays.convex = rays
             .seeds
             .convex
             .get_or_init(|| rays.convex_regions())
             .clone();
+        rays.mapped = b
+            .arena()
+            .preimage
+            .get()
+            .and_then(|pre| mapped::Mapped::new(pre, rays.seeds.widest))
+            .map(Box::new);
         Ok(rays)
     }
 
@@ -377,6 +390,10 @@ impl<'a> Rays<'a> {
     }
 
     fn decide(&self, p: Point3, faces_hold: bool) -> Option<bool> {
+        // A point the solid this arena is an image of settles, as the rest would (see [`mapped`]).
+        if let Some(held) = self.mapped.as_ref().and_then(|m| m.settles(p)) {
+            return Some(held);
+        }
         if self.seeds.cells.is_empty() {
             return Some(false);
         }

@@ -1,0 +1,608 @@
+//! Where a point lies against an affine image of a solid, from the solid it is the image of.
+//!
+//! [`crate::edit::affine`] records, with the image it builds, the solid `S` it mapped and the map
+//! `A(x) = m·x + t`, composed through earlier maps back to a solid that is no image. `S` keeps its
+//! own faces, planes and quadrics that rays meet in closed form, while the image's are rational
+//! splines that must be meshed and searched. A point `p` is mapped back to `q` with an inverse
+//! of `m` and classified against `S`, where that is proved to give the answer the image would.
+//!
+//! **Why it holds.** Let `S′` be the image as built. Its vertices, curves and surfaces are those
+//! of `S` mapped by `A`, exactly but for rounding (planes and lines map to planes and lines,
+//! conics and quadrics to the images of their exact rational forms, splines by their control
+//! points), and `edit::affine` records `S` only where the image holds that geometry as built,
+//! unmoved by healing. So the boundary of `S′` lies within [`BUILT`] times the image's size of
+//! `A(∂S)`, and the two bound the same set away from that band. An invertible affine map is a
+//! homeomorphism of space, so `A` maps the inside of `S` onto the inside of `A(S)`, whatever the
+//! sign of its determinant: a mirror turns the faces' orientations over, which the image's faces
+//! carry, but not which side of the boundary a point is on.
+//!
+//! Take `s ≤ |m·x| / |x|` for every `x` (see [`Preimage::certified`]), and `e = A(q) − p`, the
+//! residual of the computed `q`, its length bounded with its rounding. For any `y` on `∂S`,
+//! `|p − A(y)| ≥ |m·(q − y)| − |e| ≥ s·|q − y| − |e|`. So if `q` lies farther than
+//! `ρ = (R + |e|) / s` from `∂S`, then `p` lies farther than `R` from `A(∂S)`; and as `A(q)` lies
+//! within `|e| < R` of `p`, the segment between them meets no boundary, and `p` is in `A(S)`
+//! exactly where `q` is in `S`.
+//!
+//! `R` is twice the image's widest tolerance plus the construction's rounding. [`Rays::holds`] on
+//! the image says a point is on its boundary only where some face's domain locates it within that
+//! tolerance, which puts it that near the boundary; farther out, its rays' parity says whether the
+//! image holds the point. So for a point farther than `R` the general path answers what `S` says
+//! of `q`, or nothing. `ρ` is also kept at least twice the widest tolerance of `S`, so that `q` is
+//! no point that `S`'s own rays leave undecided for lying on its boundary; `S` then answers by
+//! [`Rays::parity`], the general path there. A point this does not settle (nearer the boundary,
+//! or one `S` leaves undecided) takes the general path on the image, which also gives a point on
+//! the boundary its meaning.
+//!
+//! Whether `q` lies farther than `ρ` from `∂S` is settled conservatively by [`Rays::clear`]:
+//! only faces with a cell that near can come that near, and each is ruled out by a lower bound on
+//! the distance to its whole surface, in closed form for a plane, cylinder, cone, sphere and ring
+//! torus, and from the boxes of a spline's pieces. Any doubt leaves the point to the general path.
+
+use super::{Cell, Rays, clear_of};
+use crate::{
+    edit::Affine,
+    geom::Surface,
+    math::{Aabb, Frame, Point3, Vec3},
+    mesh::bvh::{box_gap, on_triangle},
+    topo::{Brep, FaceId},
+};
+
+/// The rounding of building an image, as a share of its size: each control point, vertex and
+/// frame of the image is a handful of operations on the source's, each within a few units in the
+/// last place, and a rational surface or curve with positive weights lies in the hull of its
+/// control points, so stays as near the exact image as they do. This allows 10⁵ times that.
+const BUILT: f64 = 1e-11;
+
+/// The rounding allowed for a few operations on numbers of magnitude one, generously: a sum of
+/// three products is within about 4·10⁻¹⁶ of its value per unit of the sum of their magnitudes.
+const ROUND: f64 = 1e-14;
+
+/// The solid an arena is an affine image of, and the map, with what the proof needs of it.
+pub(crate) struct Preimage {
+    source: Brep,
+    forward: Affine,
+    /// An approximate inverse of `forward.m`; only its use below needs to hold, not its accuracy.
+    back: [[f64; 3]; 3],
+    /// A lower bound on `|m·x| / |x|`, the smallest singular value of `m`.
+    shrink: f64,
+    /// An upper bound on the Frobenius norm of `m`, so on its largest singular value.
+    norm: f64,
+    /// The image's construction rounding is within `built.0·L + built.1` of the exact image, `L`
+    /// a bound on the length of the source's points (see [`Preimage::of`]).
+    built: (f64, f64),
+    /// Each map built so far moves a point by at most `chain.0·L + chain.1` from the origin, and
+    /// stretches a distance at most `chain.0` times over.
+    chain: (f64, f64),
+}
+
+/// An upper bound on the Frobenius norm of `a`, so on its largest singular value.
+fn frobenius(a: &[[f64; 3]; 3]) -> f64 {
+    a.iter().flatten().map(|v| v * v).sum::<f64>().sqrt() * (1.0 + ROUND)
+}
+
+impl Preimage {
+    /// What an image of `b` by `a` keeps of where it came from: `b` and `a`, or, where `b` is
+    /// itself an image, its source and the two maps composed. `None` where the composed map is not
+    /// certified invertible (see [`Preimage::certified`]).
+    ///
+    /// The construction's rounding builds up over the maps: one built at `k` moves the error of
+    /// those before it by at most its norm `‖m_k‖`, and adds [`BUILT`] times the size of what it
+    /// builds, which is at most `‖m_k‖` times the size before it plus `|t_k|`.
+    pub(crate) fn of(b: &Brep, a: &Affine) -> Option<Preimage> {
+        let n = frobenius(&a.m);
+        let t = a.t.norm();
+        // Before this map: the solid `b` is, how it was built, and how far its maps reach.
+        let (source, forward, built, chain) = match b.arena().preimage.get() {
+            Some(pre) => (&pre.source, pre.then(a), pre.built, pre.chain),
+            None => (b, *a, (0.0, 0.0), (1.0, 0.0)),
+        };
+        let chain = (n * chain.0, n * chain.1 + t);
+        let built = (
+            n * built.0 + BUILT * chain.0,
+            n * built.1 + BUILT * (chain.1 + 1.0),
+        );
+        Preimage::certified(source, forward, built, chain)
+    }
+
+    /// `source` and the map from it to its image, where the map's matrix is certified invertible:
+    /// with `b` the computed inverse and `δ ≥ ‖b·m − I‖` (Frobenius, so above the 2-norm), each
+    /// entry of `b·m` bounded with its rounding, `δ ≤ ½` gives, for every `x`,
+    /// `(1 − δ)·|x| ≤ |x + (b·m − I)·x| = |b·m·x| ≤ ‖b‖·|m·x|`, so `|m·x| ≥ (1 − δ) / ‖b‖ · |x|`.
+    /// `None` for a map that nearly flattens, where that does not certify it.
+    fn certified(
+        source: &Brep,
+        forward: Affine,
+        built: (f64, f64),
+        chain: (f64, f64),
+    ) -> Option<Preimage> {
+        let m = forward.m;
+        let det = forward.det();
+        if !det.is_finite() || det == 0.0 || !forward.t.is_finite() {
+            return None;
+        }
+        let cof = |i: usize, j: usize| {
+            let (r0, r1) = ((i + 1) % 3, (i + 2) % 3);
+            let (c0, c1) = ((j + 1) % 3, (j + 2) % 3);
+            m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0]
+        };
+        // The inverse is the adjugate, the transposed cofactors, over the determinant.
+        let back: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| cof(j, i) / det));
+        let mut defect = 0.0;
+        for (i, j) in (0..9).map(|n| (n / 3, n % 3)) {
+            let terms = (0..3).map(|k| back[i][k] * m[k][j]);
+            let sum: f64 = terms.clone().sum();
+            let size: f64 = terms.map(f64::abs).sum();
+            let unit = if i == j { 1.0 } else { 0.0 };
+            let e = (sum - unit).abs() + ROUND * (size + 1.0);
+            defect += e * e;
+        }
+        let defect = defect.sqrt() * (1.0 + ROUND);
+        let shrink = (1.0 - defect) / frobenius(&back) * (1.0 - ROUND);
+        let norm = frobenius(&m);
+        let finite = [shrink, norm, built.0, built.1, chain.0, chain.1]
+            .iter()
+            .all(|v| v.is_finite());
+        (defect <= 0.5 && shrink > 0.0 && finite).then(|| Preimage {
+            source: source.clone(),
+            forward,
+            back,
+            shrink,
+            norm,
+            built,
+            chain,
+        })
+    }
+
+    /// The map from the source that `a` follows: `a` after this one's.
+    fn then(&self, a: &Affine) -> Affine {
+        let f = &self.forward;
+        Affine {
+            m: std::array::from_fn(|i| {
+                std::array::from_fn(|j| (0..3).map(|k| a.m[i][k] * f.m[k][j]).sum())
+            }),
+            t: a.point(f.t),
+        }
+    }
+
+    /// `p` mapped back, by the computed inverse.
+    fn back(&self, p: Point3) -> Point3 {
+        let w = p - self.forward.t;
+        let r = self
+            .back
+            .map(|row| row[0] * w.x + row[1] * w.y + row[2] * w.z);
+        Vec3::new(r[0], r[1], r[2])
+    }
+}
+
+/// An image's preimage, ready to classify mapped-back points against.
+pub(super) struct Mapped<'a> {
+    pre: &'a Preimage,
+    source: Rays<'a>,
+    /// `R`: how far from the image's boundary its general path can say a point is on it, with the
+    /// image's construction rounding.
+    image_band: f64,
+    /// How near its boundary the source's rays may leave a point undecided.
+    source_band: f64,
+}
+
+impl<'a> Mapped<'a> {
+    /// `None` where the source has no rays, or no finite size.
+    pub(super) fn new(pre: &'a Preimage, image_widest: f64) -> Option<Mapped<'a>> {
+        let source = Rays::new(&pre.source).ok()?;
+        let s = &source.seeds;
+        // The source lies within its cells' box, widened by the deflection.
+        let size = (0..3)
+            .map(|k| s.reach.min[k].abs().max(s.reach.max[k].abs()))
+            .fold(0.0, f64::max)
+            + s.deflection
+            + s.widest;
+        // A point of the source is no farther than this from the origin.
+        let length = size * 3f64.sqrt();
+        let built = (pre.built.0 * length + pre.built.1) * (1.0 + 1e-9);
+        let image_band = 2.0 * image_widest + built;
+        let source_band = 2.0 * s.widest + BUILT * (size + 1.0);
+        (image_band.is_finite() && source_band.is_finite()).then_some(Mapped {
+            pre,
+            source,
+            image_band,
+            source_band,
+        })
+    }
+
+    /// Whether the image holds `p`, where the source settles it as the image's general path would
+    /// (see the module's notes); `None` where it does not.
+    pub(super) fn settles(&self, p: Point3) -> Option<bool> {
+        let q = self.pre.back(p);
+        if !p.is_finite() || !q.is_finite() {
+            return None;
+        }
+        let a = &self.pre.forward;
+        let e = a.point(q) - p;
+        // The residual's own rounding: a few operations on each of its terms.
+        let off =
+            e.norm() + 10.0 * ROUND * (self.pre.norm * q.norm() + a.t.norm() + p.norm() + e.norm());
+        let rho = ((self.image_band + off) / self.pre.shrink).max(self.source_band) * (1.0 + ROUND);
+        if !rho.is_finite() || !self.source.clear(q, rho) {
+            return None;
+        }
+        self.source.parity(q)
+    }
+}
+
+impl Rays<'_> {
+    /// Whether `q` lies farther than `r` from every face and edge of the arena. A face lies within
+    /// the deflection of its cells, and an edge within the widest tolerance of the faces it
+    /// bounds, so a face or edge that near `q` has a cell within `r` and [`Rays::on_face_reach`]
+    /// of it: each such face is ruled out by its surface lying farther than `r` and the widest
+    /// tolerance from `q`, which keeps the face, and the edges within that tolerance of it, more
+    /// than `r` away. False wherever that does not show it.
+    pub(super) fn clear(&self, q: Point3, r: f64) -> bool {
+        let widest = self.seeds.widest;
+        let reach = r + self.on_face_reach();
+        let at = Aabb { min: q, max: q };
+        let mut near = Vec::new();
+        self.seeds.tree.within(&at, reach, &mut near);
+        let boxes = self.seeds.tree.boxes();
+        let mut asked: Vec<FaceId> = Vec::new();
+        for &k in &near {
+            let (f, cell) = &self.seeds.cells[k];
+            if asked.contains(f) || box_gap(&boxes[k], &at) > reach {
+                continue;
+            }
+            if let Cell::Tri(tri) = cell
+                && q.dist(on_triangle(q, tri)) > reach
+            {
+                continue;
+            }
+            asked.push(*f);
+            if !surface_clear(&self.b.face(*f).surface, q, r + widest) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Whether `q` lies farther than `r` from every point of surface `s`, by a lower bound on its
+/// distance, allowing for rounding; false for a surface with none here.
+///
+/// A plane by the height above it. A cylinder, sphere, cone or torus by the point's place in its
+/// meridian half plane, `(ρ, h)`, its distance from the axis and its height along it: two points
+/// lie at least as far apart as their places, and every point of the surface has its place on the
+/// meridian curve, a line `ρ = r`, a circle about the origin, the pair of lines a cone's
+/// generators and their mirror images in the axis sweep, or a circle about `(major, 0)`. A torus
+/// counts only where `major > |minor|`: then the surface is every point at `|minor|` from its
+/// centre circle, and the distance from that circle being 1-Lipschitz, `q` lies at least the
+/// difference of the two from the surface. A spline surface by [`clear_of`].
+pub(super) fn surface_clear(s: &Surface, q: Point3, r: f64) -> bool {
+    let need = |o: Point3, size: f64| r * (1.0 + 1e-9) + BUILT * (1.0 + q.norm() + o.norm() + size);
+    // The point's place in a frame's meridian half plane, where the frame's axes are orthonormal.
+    let place = |f: &Frame| -> Option<(f64, f64)> {
+        let (x, y, z) = (f.x, f.y, f.z);
+        let unit = |v: Vec3| (v.norm() - 1.0).abs() <= 1e-12;
+        let square = |a: Vec3, b: Vec3| a.dot(b).abs() <= 1e-12;
+        if !(unit(x) && unit(y) && unit(z) && square(x, y) && square(y, z) && square(z, x)) {
+            return None;
+        }
+        let w = q - f.origin;
+        let h = w.dot(z);
+        Some(((w - z * h).norm(), h))
+    };
+    match s {
+        Surface::Plane(p) => {
+            let f = &p.frame;
+            place(f).is_some_and(|(_, h)| h.abs() > need(f.origin, 0.0))
+        }
+        Surface::Cylinder(c) => place(&c.frame).is_some_and(|(rho, _)| {
+            (rho - c.radius.abs()).abs() > need(c.frame.origin, c.radius.abs())
+        }),
+        Surface::Sphere(sp) => {
+            let d = q.dist(sp.frame.origin);
+            (d - sp.radius.abs()).abs() > need(sp.frame.origin, sp.radius.abs())
+        }
+        Surface::Cone(c) => place(&c.frame).is_some_and(|(rho, h)| {
+            // Generators `(radius + v·sin a, v·cos a)` and their mirrors `(−radius − v·sin a, …)`.
+            let (sin, cos) = c.half_angle.sin_cos();
+            let d = ((rho - c.radius) * cos - h * sin)
+                .abs()
+                .min(((rho + c.radius) * cos + h * sin).abs());
+            d > need(c.frame.origin, c.radius.abs() + rho + h.abs())
+        }),
+        Surface::Torus(t) => {
+            t.major > t.minor.abs()
+                && place(&t.frame).is_some_and(|(rho, h)| {
+                    let d = ((rho - t.major).hypot(h) - t.minor.abs()).abs();
+                    d > need(t.frame.origin, t.major + t.minor.abs())
+                })
+        }
+        Surface::Nurbs(_) => clear_of(s, q, need(Point3::ZERO, 0.0)),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        boolean, edit::affine, math::Transform, measure, mesh, primitive, rays::Side, topo::FaceId,
+    };
+
+    /// A fixed generator, uniform in `[0, 1)`.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        fn unit(&mut self) -> Vec3 {
+            loop {
+                let v = Vec3::new(
+                    2.0 * self.next() - 1.0,
+                    2.0 * self.next() - 1.0,
+                    2.0 * self.next() - 1.0,
+                );
+                if v.norm() > 0.1 && v.norm() <= 1.0 {
+                    return v.unit().unwrap();
+                }
+            }
+        }
+
+        /// A rotation, as the frame of two random directions.
+        fn rotation(&mut self) -> [[f64; 3]; 3] {
+            let f = Frame::new(Point3::ZERO, self.unit(), self.unit()).unwrap();
+            [f.x, f.y, f.z].map(|v| v.to_array())
+        }
+    }
+
+    fn product(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+        std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
+    }
+
+    /// Stretches, shears, mirrors and maps that nearly flatten, fixed and drawn at random as a
+    /// rotation, a stretch along the axes with one flipped half the time, and a rotation.
+    fn maps(rng: &mut Lcg) -> Vec<Affine> {
+        let t = Vec3::new(3.0, -1.5, 2.25);
+        let mut out = vec![
+            Affine {
+                m: [[2.5, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, 1.3]],
+                t,
+            },
+            Affine {
+                m: [[1.0, 0.8, 0.0], [0.0, 1.0, -0.6], [0.3, 0.0, 1.0]],
+                t,
+            },
+            Affine {
+                m: [[-1.2, 0.3, 0.0], [0.0, 0.9, 0.0], [0.2, 0.0, 1.4]],
+                t,
+            },
+            Affine {
+                m: [[1.0, 0.0, 0.0], [0.5, 0.03, 0.0], [0.0, 0.0, 1.0]],
+                t: Vec3::ZERO,
+            },
+        ];
+        for _ in 0..3 {
+            let s = [0, 1, 2].map(|_| 0.05 + 3.0 * rng.next());
+            let flip = if rng.next() < 0.5 { -1.0 } else { 1.0 };
+            let d = [[flip * s[0], 0.0, 0.0], [0.0, s[1], 0.0], [0.0, 0.0, s[2]]];
+            let m = product(&product(&rng.rotation(), &d), &rng.rotation());
+            let t = rng.unit() * (10.0 * rng.next());
+            out.push(Affine { m, t });
+        }
+        out
+    }
+
+    fn sources() -> Vec<Brep> {
+        let f = Frame::new(
+            Point3::new(0.5, -0.25, 1.0),
+            Vec3::new(0.3, 0.2, 0.9),
+            Vec3::X,
+        )
+        .unwrap();
+        let block = primitive::block(&f, Vec3::new(2.0, 3.0, 1.5), "b").unwrap();
+        let rod = primitive::cylinder(&f, 0.6, 4.0, "c").unwrap();
+        vec![
+            block.clone(),
+            primitive::cylinder(&f, 1.5, 2.0, "c").unwrap(),
+            primitive::sphere(&f, 1.25, "s").unwrap(),
+            primitive::cone(&f, 1.5, 0.5, 2.0, "k").unwrap(),
+            primitive::cone(&f, 1.5, 0.0, 2.0, "k").unwrap(),
+            primitive::torus(&f, 2.0, 0.6, "t").unwrap(),
+            // Not convex: a block drilled through.
+            boolean::difference(&block, &rod).unwrap(),
+            // Itself an image, of a ball.
+            primitive::ellipsoid(&f, Vec3::new(2.0, 1.0, 0.75), "e").unwrap(),
+        ]
+    }
+
+    /// `b` with nothing kept about it: its rays are the general path's, its seeds its own mesh.
+    fn plain(b: &Brep) -> Brep {
+        let mut c = b.clone();
+        let _ = c.face_mut(b.face_ids().next().unwrap());
+        assert!(c.arena().preimage.get().is_none());
+        c
+    }
+
+    /// The image's unit normal at the image of `y`, a point of face `f` of `b`: the source's
+    /// normal carried by the inverse transposed.
+    fn normal_at(b: &Brep, f: FaceId, y: Point3, pre: &Preimage) -> Vec3 {
+        let s = &b.face(f).surface;
+        let uv = s.project(y);
+        let n = s.normal(uv.x, uv.y);
+        let k = pre.back;
+        Vec3::new(
+            k[0][0] * n.x + k[1][0] * n.y + k[2][0] * n.z,
+            k[0][1] * n.x + k[1][1] * n.y + k[2][1] * n.z,
+            k[0][2] * n.x + k[1][2] * n.y + k[2][2] * n.z,
+        )
+        .unit()
+        .unwrap()
+    }
+
+    /// A point of `bb` grown by a fifth each way, at `x` in the unit cube.
+    fn within(bb: &Aabb, x: Vec3) -> Point3 {
+        let x = x * 1.4 - Vec3::new(0.2, 0.2, 0.2);
+        Vec3::new(
+            bb.min.x + (bb.max.x - bb.min.x) * x.x,
+            bb.min.y + (bb.max.y - bb.min.y) * x.y,
+            bb.min.z + (bb.max.z - bb.min.z) * x.z,
+        )
+    }
+
+    #[test]
+    fn a_point_mapped_back_is_placed_as_the_image_places_it() {
+        let mut rng = Lcg(0x5eed_a551);
+        let (mut far, mut settled, mut near) = (0, 0, 0);
+        let (mut made, mut kept) = (0, 0);
+        for b in &sources() {
+            for a in maps(&mut rng) {
+                // Some of the maps that nearly flatten are more than the image's build can do.
+                let Ok(image) = affine(b, &a) else {
+                    continue;
+                };
+                made += 1;
+                // An image that healing changed keeps no source.
+                let Some(pre) = image.arena().preimage.get() else {
+                    continue;
+                };
+                kept += 1;
+                let rays = Rays::new(&image).unwrap();
+                let mapped = rays.mapped.as_deref().expect("its rays map points back");
+                let bare = plain(&image);
+                let general = Rays::new(&bare).unwrap();
+                assert!(general.mapped.is_none());
+                let side = |p: Point3| {
+                    let (got, want) = (rays.side(p), general.side(p));
+                    assert_eq!(got, want, "{p:?} against {a:?}");
+                    got
+                };
+                // Far from the boundary, drawn through the source's box, grown, then mapped.
+                let bb = measure::bbox(&pre.source);
+                for _ in 0..200 {
+                    let p = pre
+                        .forward
+                        .point(within(&bb, Vec3::new(rng.next(), rng.next(), rng.next())));
+                    far += 1;
+                    settled += usize::from(mapped.settles(p).is_some());
+                    side(p);
+                }
+                // Near the boundary: off points of the source's faces along the image's normal,
+                // in bands about the image's tolerance.
+                let seed = mesh::seed_mesh(&pre.source).unwrap();
+                let m = &seed.mesh;
+                for (f, range) in &m.faces {
+                    for k in range.clone().step_by(1 + range.len() / 4) {
+                        let y = m.positions[m.triangles[k][0] as usize];
+                        let x = pre.forward.point(y);
+                        let n = normal_at(&pre.source, *f, y, pre);
+                        for d in [3e-8, 3e-7, 3e-6, 3e-5, 3e-3] {
+                            for p in [x + n * d, x - n * d] {
+                                // Within the tolerance of the boundary, never settled here.
+                                if d == 3e-8 {
+                                    assert!(mapped.settles(p).is_none(), "{p:?}");
+                                    near += 1;
+                                }
+                                side(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(kept * 10 >= made * 9, "{kept} of {made}");
+        // The far points are nearly all settled by the source.
+        assert!(settled * 10 >= far * 9, "{settled} of {far}");
+        assert!(near > 0);
+    }
+
+    #[test]
+    fn an_image_of_an_image_maps_back_to_the_first_solid() {
+        let ball = primitive::sphere(&Frame::WORLD, 1.0, "s").unwrap();
+        let first = Affine {
+            m: [[2.0, 0.5, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.5]],
+            t: Vec3::new(1.0, 0.0, 0.0),
+        };
+        let second = Affine {
+            m: [[0.0, -1.0, 0.0], [1.5, 0.0, 0.0], [0.0, 0.3, 1.0]],
+            t: Vec3::new(0.0, 2.0, -1.0),
+        };
+        let once = affine(&ball, &first).unwrap();
+        let twice = affine(&once, &second).unwrap();
+        let pre = twice.arena().preimage.get().unwrap();
+        assert!(matches!(
+            pre.source
+                .face(pre.source.face_ids().next().unwrap())
+                .surface,
+            Surface::Sphere(_)
+        ));
+        let rays = Rays::new(&twice).unwrap();
+        let bare = plain(&twice);
+        let general = Rays::new(&bare).unwrap();
+        let mut rng = Lcg(7);
+        for _ in 0..300 {
+            let x = Vec3::new(rng.next(), rng.next(), rng.next()) * 2.4 - Vec3::new(1.2, 1.2, 1.2);
+            let p = second.point(first.point(x));
+            // Inside the ball exactly where the point mapped back is, away from its sphere.
+            if (x.norm() - 1.0).abs() > 1e-3 {
+                let want = if x.norm() < 1.0 {
+                    Side::Inside
+                } else {
+                    Side::Outside
+                };
+                assert_eq!(rays.side(p), want, "{x:?}");
+                assert!(rays.mapped.as_ref().unwrap().settles(p).is_some());
+            }
+            assert_eq!(rays.side(p), general.side(p), "{x:?}");
+        }
+    }
+
+    #[test]
+    fn a_changed_image_forgets_its_source() {
+        let rod = primitive::cylinder(&Frame::WORLD, 1.0, 2.0, "c").unwrap();
+        let a = Affine {
+            m: [[1.0, 0.0, 0.6], [0.0, 2.0, 0.0], [0.0, 0.3, 1.0]],
+            t: Vec3::ZERO,
+        };
+        let image = affine(&rod, &a).unwrap();
+        assert!(image.arena().preimage.get().is_some());
+        let mut moved = image.clone();
+        moved.transform(&Transform::translation(Vec3::new(10.0, 0.0, 0.0)));
+        assert!(moved.arena().preimage.get().is_none());
+        let p = a.point(Point3::new(0.0, 0.0, 1.0));
+        assert_eq!(Rays::new(&image).unwrap().side(p), Side::Inside);
+        let rays = Rays::new(&moved).unwrap();
+        assert!(rays.mapped.is_none());
+        assert_eq!(rays.side(p), Side::Outside);
+        assert_eq!(rays.side(p + Vec3::new(10.0, 0.0, 0.0)), Side::Inside);
+    }
+
+    #[test]
+    fn a_map_too_near_flat_to_certify_keeps_no_source() {
+        let block = primitive::block(&Frame::WORLD, Vec3::new(1.0, 1.0, 1.0), "b").unwrap();
+        // Invertible, but its computed inverse is too far off for a bound.
+        let a = Affine {
+            m: [[1.0, 1.0, 0.0], [1.0, 1.0 + 1e-15, 0.0], [0.0, 0.0, 1.0]],
+            t: Vec3::ZERO,
+        };
+        assert!(Preimage::of(&block, &a).is_none());
+        // A map that keeps its shape well certifies, its bound below its least stretch.
+        let a = Affine {
+            m: [[2.0, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 1.0]],
+            t: Vec3::ZERO,
+        };
+        let pre = Preimage::of(&block, &a).unwrap();
+        assert!(pre.shrink <= 0.5 && pre.shrink > 0.4);
+        assert!(pre.norm >= (4.0f64 + 0.25 + 1.0).sqrt());
+    }
+
+    #[test]
+    fn a_solid_and_its_memo_keep_their_auto_traits() {
+        fn all<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        all::<Brep>();
+        all::<Preimage>();
+    }
+}

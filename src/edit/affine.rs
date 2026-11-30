@@ -8,6 +8,7 @@ use crate::{
     Error, Result,
     geom::{BSpline, Curve, Ellipse, Line, NurbsCurve, NurbsSurface, Plane, Surface},
     math::{Frame, Point3, Vec3},
+    rays::Preimage,
     step,
     topo::{Brep, FaceId},
 };
@@ -38,6 +39,9 @@ impl Affine {
 }
 
 /// `b` mapped by `a`, which must be invertible.
+///
+/// The image remembers `b` and the map, so that a point is classified against it by mapping it
+/// back to `b` wherever that is proved to give the same answer (see `rays::mapped`).
 pub fn affine(b: &Brep, a: &Affine) -> Result<Brep> {
     let det = a.det();
     if !det.is_finite() || det.abs() < 1e-12 {
@@ -45,17 +49,46 @@ pub fn affine(b: &Brep, a: &Affine) -> Result<Brep> {
             "an affine map that flattens the solid".into(),
         ));
     }
-    let points = b.vertex_ids().map(|v| a.point(b.vertex(v).point)).collect();
-    let curves = b
+    let points: Vec<Point3> = b.vertex_ids().map(|v| a.point(b.vertex(v).point)).collect();
+    let curves: Vec<Option<Curve>> = b
         .edge_ids()
         .map(|e| b.edge(e).curve.as_ref().map(|c| curve(c, a)).transpose())
         .collect::<Result<_>>()?;
-    let surfaces = b
+    let surfaces: Vec<Surface> = b
         .face_ids()
         .filter(|&f| b.face(f).shell.is_some())
         .map(|f| surface(b, f, a))
         .collect::<Result<_>>()?;
-    step::rebuilt(b, points, curves, surfaces, det < 0.0)
+    let out = step::rebuilt(
+        b,
+        points.clone(),
+        curves.clone(),
+        surfaces.clone(),
+        det < 0.0,
+    )?;
+    // The image is `b` mapped only where every face of `b` is in a shell, as only those are
+    // rebuilt, and where it holds exactly the geometry built here: healing, which moves geometry
+    // that does not agree within the tolerance, left it as it was.
+    let whole = b.face_ids().all(|f| b.face(f).shell.is_some());
+    let unmoved = out
+        .vertex_ids()
+        .map(|v| out.vertex(v).point)
+        .eq(points.iter().copied())
+        && out
+            .edge_ids()
+            .filter_map(|e| out.edge(e).curve.as_ref())
+            .eq(curves.iter().flatten())
+        && out
+            .face_ids()
+            .map(|f| &out.face(f).surface)
+            .eq(surfaces.iter());
+    if whole
+        && unmoved
+        && let Some(pre) = Preimage::of(b, a)
+    {
+        let _ = out.arena().preimage.set(pre);
+    }
+    Ok(out)
 }
 
 fn curve(c: &Curve, a: &Affine) -> Result<Curve> {
