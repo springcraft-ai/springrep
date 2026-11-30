@@ -21,6 +21,7 @@ use crate::{
 
 mod convex;
 mod corner;
+mod fit;
 mod sewn;
 mod uneven;
 mod variable;
@@ -309,6 +310,11 @@ fn section_blend(
             })
         })
         .collect();
+    // Each blend must keep to its faces: a setback past a face would leave something else.
+    for &p in &marks {
+        let tool = section_tool(s, p, None, setback, blend)?;
+        fit::fits(s, tool.edge, tool.faces, &tool.bands)?;
+    }
     // Blend faces that each take only the sliver along their edge, and come nowhere near each
     // other, are sewn in together.
     let pieces: Option<Vec<sewn::Piece>> = marks
@@ -329,13 +335,16 @@ fn section_blend(
 const BLEND: &str = "\u{1}blend";
 
 /// The tool a section blend cuts from its edge: the edge, the section, the tool's loop on it,
-/// the loop's corners, and the edge's corner and its two contacts on the section.
+/// the loop's corners, and the edge's corner and its two contacts on the section; the edge's two
+/// faces and the part of each the blend takes.
 struct SectionTool {
     edge: EdgeId,
     sec: Section,
     lp: ProfileLoop,
     held: Vec<Vec2>,
     sliver: [Vec2; 3],
+    faces: [FaceId; 2],
+    bands: [fit::Band; 2],
 }
 
 impl SectionTool {
@@ -441,12 +450,23 @@ fn section_tool(
     };
     let mut held = pts.to_vec();
     held.push(corner);
+    let at = s.vertex(s.edge(e).start).point;
+    let band = |k: usize| fit::Band::Linear {
+        o: at,
+        dir: sec
+            .frame
+            .dir_to_world(Vec3::new(along[k].x, along[k].y, 0.0)),
+        len: setback,
+    };
+    let bands = [band(0), band(1)];
     Ok(SectionTool {
         edge: e,
         sec,
         lp,
         held,
         sliver: [corner, ta, tb],
+        faces: fit::faces_of(s, e)?,
+        bands,
     })
 }
 
@@ -1338,6 +1358,29 @@ mod tests {
         );
         let out = fillet_faces_raw(&b, face(&b, "e1"), face(&b, "e3"), 2.0).unwrap();
         close(measure::volume(&out), 16.0 - (4.0 - PI));
+    }
+
+    #[test]
+    fn a_section_blend_whose_setback_runs_past_a_face_is_refused() {
+        // A 20 × 20 × 10 block's edge between its top and a side 10 tall: a conic set back 12
+        // runs past the side's bottom edge, and took the block's bottom edge with it, leaving a
+        // valid solid that was not the blend. It is refused, as is a G2 section whose contacts
+        // lie past it; set back 10, to the bottom edge itself, the section takes the whole side,
+        // the block less the fan from the corner over a parabola, a third of the 10 × 10
+        // triangle, 20 long.
+        let b = crate::primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 10.0), "b").unwrap();
+        let e = crate::measure::edge_at(&b, Point3::new(10.0, 20.0, 10.0))
+            .unwrap()
+            .0;
+        let past = |r: Result<Brep>| match r {
+            Err(Error::InvalidInput(m)) => assert!(m.contains("runs past"), "{m}"),
+            other => panic!("{:?}", other.map(|b| measure::volume(&b))),
+        };
+        past(fillet_conic(&b, &[e], 12.0, 0.5, "k"));
+        past(fillet_g2(&b, &[e], 11.0, 20.0, "k"));
+        let whole = fillet_conic(&b, &[e], 10.0, 0.5, "k").unwrap();
+        assert!(crate::check::check(&whole).is_empty());
+        close(measure::volume(&whole), 4000.0 - 20.0 * 50.0 / 3.0);
     }
 
     #[test]
