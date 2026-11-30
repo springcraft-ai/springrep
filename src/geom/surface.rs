@@ -763,14 +763,19 @@ impl Surface {
             Surface::Extrusion(_) | Surface::Revolution(_) | Surface::Ruled(_) => {
                 let local = self.refine_projection(p, std::iter::once(hint));
                 let near = self.eval(local.x, local.y).dist(p);
-                if near <= tol::LINEAR {
-                    return local;
-                }
-                let global = self.project(p);
-                if near <= self.eval(global.x, global.y).dist(p) + 1e-3 * tol::LINEAR {
+                let found = if near <= tol::LINEAR {
                     local
                 } else {
-                    global
+                    let global = self.project(p);
+                    if near <= self.eval(global.x, global.y).dist(p) + 1e-3 * tol::LINEAR {
+                        local
+                    } else {
+                        global
+                    }
+                };
+                match self {
+                    Surface::Revolution(r) => self.on_hint_half(r, p, found, hint),
+                    _ => found,
                 }
             }
             Surface::Nurbs(s) => s.project_near(p, hint),
@@ -802,6 +807,45 @@ impl Surface {
             }
             _ => self.project(p),
         }
+    }
+
+    /// `uv`, the parameters of the foot of `p` on surface of revolution `r`, moved onto the half of
+    /// the meridian `hint` is on. A meridian that crosses the axis gives each point a pair from each
+    /// half, between two poles; a face uses one half, and a curve on it keeps to that half. Passing
+    /// beside a pole, a refinement from the last point's parameters steps as readily on past the
+    /// pole along the meridian, onto the other half's pair half a turn round, as round the axis.
+    /// The halves are told apart by the side of the axis the meridian's point lies on, in the
+    /// meridian's own plane: a meridian that is not planar about the axis, or that only meets it,
+    /// has no other pair on the hint's side, and `uv` stands.
+    fn on_hint_half(&self, r: &Revolution, p: Point3, uv: Vec2, hint: Vec2) -> Vec2 {
+        let Some(z) = r.axis.unit() else { return uv };
+        let radial = |v: f64| {
+            let d = r.curve.eval(v) - r.origin;
+            d - z * d.dot(z)
+        };
+        let (own, at) = (radial(hint.y), radial(uv.y));
+        let side = |w: Vec3| {
+            let size = own.norm() * w.norm();
+            (size > 0.0 && own.cross(w).norm() <= 1e-9 * size).then(|| own.dot(w) > 0.0)
+        };
+        if own.norm() <= tol::LINEAR || at.norm() <= tol::LINEAR || side(at) != Some(false) {
+            return uv;
+        }
+        self.project_all(p)
+            .into_iter()
+            .filter(|o| side(radial(o.y)) == Some(true))
+            .filter(|o| self.eval(o.x, o.y).dist(p) <= self.eval(uv.x, uv.y).dist(p) + tol::LINEAR)
+            .min_by(|a, b| {
+                let gap = |o: &Vec2| {
+                    let d = o.y - hint.y;
+                    r.curve
+                        .period()
+                        .map_or(d, |t| d - (d / t).round() * t)
+                        .abs()
+                };
+                gap(a).total_cmp(&gap(b))
+            })
+            .unwrap_or(uv)
     }
 
     /// `uv` with each periodic parameter moved by whole periods to lie nearest `hint`, and `u` the

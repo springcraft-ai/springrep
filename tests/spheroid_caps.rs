@@ -218,46 +218,72 @@ fn oblique_cap(a: f64, c: f64, p: Vec3, n: Vec3) -> (f64, f64) {
     (volume, ellipse)
 }
 
+/// Takes the cap off the spheroid of `f`, `a` and `c` beyond the plane through `p` square to `n`
+/// (both in the spheroid's frame) with a block, and keeps it with another, and checks both
+/// against [`oblique_cap`]: each volume, and their areas together, which are the spheroid's skin
+/// and the ellipse twice. The plane meets the spheroid in an ellipse traced between the two
+/// surfaces, not in closed form, so the measures agree to the trace's accuracy, a part in 10⁸ of
+/// the spheroid's. The relative errors.
+fn cut_aslant(f: &Frame, a: f64, c: f64, p: Vec3, n: Vec3) -> (f64, f64) {
+    let what = format!("a = {a}, c = {c}, origin {:?}, p {p:?}, n {n:?}", f.origin);
+    let whole = 4.0 * PI * a * a * c / 3.0;
+    let s = spheroid(f, a, c);
+    let (cap_volume, ellipse) = oblique_cap(a, c, p, n);
+    let plane = Frame::new(f.to_world(p), f.dir_to_world(n), f.x).unwrap();
+    let corner = Frame {
+        origin: plane.to_world(Vec3::new(-10.0, -10.0, 0.0)),
+        ..plane
+    };
+    let lid = block(&corner, Vec3::new(20.0, 20.0, 20.0), "lid").unwrap();
+    let rest = difference(&s, &lid).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let kept = intersection(&s, &lid).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let mut ev: f64 = 0.0;
+    for (b, volume) in [(&rest, whole - cap_volume), (&kept, cap_volume)] {
+        let issues = check::check(b);
+        assert!(issues.is_empty(), "{what}: {issues:?}");
+        let v = measure::volume(b);
+        // Measured against the whole spheroid: the trace is off the ellipse by a length, which
+        // changes a thin cap's volume by that much however small the cap is.
+        let e = (v - volume).abs() / whole;
+        assert!(e <= 1e-8, "{what}: volume {v} vs {volume}");
+        ev = ev.max(e);
+    }
+    let (area, want) = (
+        measure::area(&rest) + measure::area(&kept),
+        zone(a, c, -c, c) + 2.0 * ellipse,
+    );
+    let es = (area - want).abs() / want;
+    assert!(es <= 1e-8, "{what}: areas {area} vs {want}");
+    (ev, es)
+}
+
 #[test]
 fn a_block_takes_a_cap_off_a_spheroid_above_a_plane_aslant_its_axis() {
-    // The plane meets the spheroid in an ellipse traced between the two surfaces, not in closed
-    // form, so the measures agree to the trace's accuracy.
     let mut worst = (0.0_f64, 0.0_f64);
     for (f, a, c) in placements() {
-        let whole = 4.0 * PI * a * a * c / 3.0;
-        let skin = zone(a, c, -c, c);
-        let s = spheroid(&f, a, c);
         for (k, tilt) in [0.1, 0.7, 1.5].into_iter().enumerate() {
-            let what = format!("a = {a}, c = {c}, origin {:?}, tilt {tilt}", f.origin);
-            let (p, n) = (
-                Vec3::new(0.2, 0.1, 0.3 * c),
-                Vec3::new(tilt, 0.3 * k as f64, 1.0),
-            );
-            let (cap_volume, ellipse) = oblique_cap(a, c, p, n);
-            let plane = Frame::new(f.to_world(p), f.dir_to_world(n), f.x).unwrap();
-            let corner = Frame {
-                origin: plane.to_world(Vec3::new(-10.0, -10.0, 0.0)),
-                ..plane
-            };
-            let lid = block(&corner, Vec3::new(20.0, 20.0, 20.0), "lid").unwrap();
-            let rest = difference(&s, &lid).unwrap_or_else(|e| panic!("{what}: {e}"));
-            let kept = intersection(&s, &lid).unwrap_or_else(|e| panic!("{what}: {e}"));
-            for (b, volume) in [(&rest, whole - cap_volume), (&kept, cap_volume)] {
-                let issues = check::check(b);
-                assert!(issues.is_empty(), "{what}: {issues:?}");
-                let v = measure::volume(b);
-                let ev = (v - volume).abs() / volume;
-                assert!(ev <= 1e-8, "{what}: volume {v} vs {volume}");
-                worst.0 = worst.0.max(ev);
-            }
-            // The two take the spheroid's skin between them, and each the ellipse.
-            let (area, want) = (
-                measure::area(&rest) + measure::area(&kept),
-                skin + 2.0 * ellipse,
-            );
-            let es = (area - want).abs() / want;
-            assert!(es <= 1e-8, "{what}: areas {area} vs {want}");
-            worst.1 = worst.1.max(es);
+            let p = Vec3::new(0.2, 0.1, 0.3 * c);
+            let n = Vec3::new(tilt, 0.3 * k as f64, 1.0);
+            let (ev, es) = cut_aslant(&f, a, c, p, n);
+            worst = (worst.0.max(ev), worst.1.max(es));
+        }
+    }
+    println!(
+        "worst relative errors: volume {:.1e}, area {:.1e}",
+        worst.0, worst.1
+    );
+}
+
+#[test]
+fn a_block_takes_a_cap_holding_a_pole_off_a_spheroid_above_a_plane_aslant_its_axis() {
+    // The plane passes a hair below the pole, so the ellipse rounds the axis close beside it.
+    let mut worst = (0.0_f64, 0.0_f64);
+    for (f, a, c) in placements() {
+        for (k, tilt) in [0.4, 1.2, 2.5].into_iter().enumerate() {
+            let n = Vec3::new(tilt, 0.3 * k as f64 - 0.3, 1.0);
+            let p = Vec3::new(0.0, 0.0, c - 0.01);
+            let (ev, es) = cut_aslant(&f, a, c, p, n);
+            worst = (worst.0.max(ev), worst.1.max(es));
         }
     }
     println!(
