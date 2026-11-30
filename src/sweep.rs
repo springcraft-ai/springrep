@@ -3,6 +3,7 @@
 //! profile segment that sweeps it; caps are `start` (on the sketch plane) and `end`. A whole solid
 //! moved rigidly sweeps the solid [`solid`] builds.
 
+mod across;
 mod curve;
 mod helix;
 mod miter;
@@ -1020,21 +1021,14 @@ pub(crate) fn revolve_unchecked(
     let mut profile = profile.normalized()?;
 
     let mut e_rho = frame.z.cross(a);
-    let side = |e: Vec3| -> (f64, f64) {
-        let mut range = (f64::INFINITY, f64::NEG_INFINITY);
-        for lp in &profile.loops {
-            for p in lp.polygon() {
-                let s = (frame.at(p.x, p.y) - origin).dot(e);
-                range = (range.0.min(s), range.1.max(s));
-            }
-        }
-        range
-    };
-    let (lo, hi) = side(e_rho);
-    if lo < -tol::LINEAR && hi > tol::LINEAR {
+    // The signed distance from the axis line, in sketch coordinates: n·p + c.
+    let n = Vec2::new(frame.x.dot(e_rho), frame.y.dot(e_rho));
+    let c = (frame.origin - origin).dot(e_rho);
+    let (above, below) = across::sides(&profile, n, c)?;
+    if above && below {
         return invalid("revolve axis crosses the profile");
     }
-    if hi <= tol::LINEAR {
+    if !above {
         e_rho = -e_rho;
     }
     let axis = Axis {

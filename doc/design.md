@@ -136,6 +136,15 @@ surfaces. The ellipsoid primitive is the unit ball stretched along its frame's a
 map (`edit::affine`), so its face is the exact rational image of the sphere's rational form; equal
 radii give the sphere itself.
 
+A revolve (`sweep::revolve`) refuses a profile that crosses its axis, one reaching past the axis
+line on both sides by more than the tolerance; one that touches it, a segment along it or a point
+on it, turns. Whether it crosses is decided from each segment's exact extremes across the line,
+not from points along it, between which a crossing could pass unseen: a line's ends; an arc's, a
+circle's or an ellipse's ends and the stationary point of `A cos t + B sin t` within its sweep; a
+spline's ends and stationary points, solved exactly on each piece of degree at most three; and a
+rational Bézier from its control values, between which it lies, halved by de Casteljau only where
+they straddle the line and its ends do not.
+
 A periodic B-spline of any degree up to 3 is made from its knots and control points
 (`BSpline::periodic`, the first `p` points repeated after the rest and the knots a period apart at
 both ends) or from a control polygon alone (`BSpline::periodic_uniform`, one unit knot span to each
