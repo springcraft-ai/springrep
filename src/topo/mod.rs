@@ -650,11 +650,14 @@ impl Brep {
     /// worked out from, [`Brep::uv_key`], and the bits of `ts`, and given again only where both
     /// are the same: the same inputs give the same answer.
     pub fn coedge_uvs(&self, c: CoedgeId, ts: &[f64]) -> Vec<Vec2> {
-        if !matches!(self.coedge(c).pcurve, PCurve::Projected { .. }) {
+        let key = match self.coedge(c).pcurve {
+            PCurve::Projected { .. } => self.uv_key(c),
+            _ => None,
+        };
+        let Some(key) = key else {
             return self.coedge_uvs_anew(c, ts, None);
-        }
+        };
         let f = self.coedge_face(c);
-        let key = self.uv_key(c);
         let bits: Box<[u64]> = ts.iter().map(|t| t.to_bits()).collect();
         let kept = &self.memo(f).uvs;
         let found = kept.lock().ok().and_then(|k| {

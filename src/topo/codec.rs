@@ -267,15 +267,35 @@ impl Brep {
     /// it is alone in its loop, and if not the range, sense and pcurve of the coedges before and
     /// after it there, whose exact ends [`Brep::exact_beside`] reads; and the vertex of each pole
     /// edge of the face, which [`Brep::past_pole`] reads. Each item is written as [`Codec`] writes
-    /// it, so two coedges give the same bytes only where all of those are the same.
-    pub(crate) fn uv_key(&self, c: CoedgeId) -> Vec<u8> {
-        let mut w = Writer(Vec::with_capacity(512), Default::default());
+    /// it, so two coedges give the same bytes only where all of those are the same. `None` where
+    /// the face's surface, the edge's curve and the pcurves hold more than [`KEY_POINTS`] control
+    /// points in all: writing them would cost more than the answer is worth keeping.
+    pub(crate) fn uv_key(&self, c: CoedgeId) -> Option<Vec<u8>> {
         let co = self.coedge(c);
         let lp = self.lp(co.lp);
         let face = self.face(lp.face);
+        let e = self.edge(co.edge);
+        let cs = &lp.coedges;
+        // The coedges before and after it, where it is not alone in its loop.
+        let beside = match cs.iter().position(|&x| x == c) {
+            Some(k) if cs.len() > 1 => {
+                Some([cs[(k + cs.len() - 1) % cs.len()], cs[(k + 1) % cs.len()]])
+            }
+            _ => None,
+        };
+        let pcurves: usize = beside
+            .iter()
+            .flatten()
+            .chain([&c])
+            .map(|&x| pcurve_points(&self.coedge(x).pcurve))
+            .sum();
+        let points = surface_points(&face.surface) + e.curve.as_ref().map_or(0, curve_points);
+        if points + pcurves > KEY_POINTS {
+            return None;
+        }
+        let mut w = Writer(Vec::with_capacity(512), Default::default());
         face.surface.put(&mut w);
         face.reversed.put(&mut w);
-        let e = self.edge(co.edge);
         e.curve.put(&mut w);
         e.range.put(&mut w);
         if e.curve.is_none() {
@@ -283,11 +303,10 @@ impl Brep {
         }
         co.reversed.put(&mut w);
         co.pcurve.put(&mut w);
-        let cs = &lp.coedges;
-        match cs.iter().position(|&x| x == c) {
-            Some(k) if cs.len() > 1 => {
+        match beside {
+            Some(beside) => {
                 1u8.put(&mut w);
-                for other in [cs[(k + cs.len() - 1) % cs.len()], cs[(k + 1) % cs.len()]] {
+                for other in beside {
                     let oc = self.coedge(other);
                     self.edge(oc.edge).range.put(&mut w);
                     oc.reversed.put(&mut w);
@@ -305,7 +324,7 @@ impl Brep {
             .map(|x| self.vertex(x.start).point)
             .collect();
         poles.put(&mut w);
-        w.0
+        Some(w.0)
     }
 
     /// Every id the arena holds names an entity of it.
@@ -338,5 +357,41 @@ impl Brep {
             && self.solids.iter().all(|x| x.shells.iter().all(|&i| sh(i)))
             && self.tolerances.vertices.keys().all(|&i| v(i))
             && self.tolerances.edges.keys().all(|&i| e(i))
+    }
+}
+
+/// The most control points [`Brep::uv_key`] writes.
+const KEY_POINTS: usize = 512;
+
+/// The control points of a surface, of the curves it is made of, and of their surfaces.
+fn surface_points(s: &Surface) -> usize {
+    match s {
+        Surface::Nurbs(n) => n.control_points().len(),
+        Surface::Extrusion(x) => curve_points(&x.curve),
+        Surface::Revolution(x) => curve_points(&x.curve),
+        Surface::Ruled(x) => curve_points(&x.a) + curve_points(&x.b),
+        _ => 0,
+    }
+}
+
+/// The control points of a curve, and of an intersection curve's surfaces.
+fn curve_points(c: &Curve) -> usize {
+    match c {
+        Curve::BSpline(b) => b.control_points().len(),
+        Curve::Nurbs(n) => n.control_points().len(),
+        Curve::Intersection(x) => {
+            x.approx.control_points().len()
+                + surface_points(&x.surfaces[0])
+                + surface_points(&x.surfaces[1])
+        }
+        _ => 0,
+    }
+}
+
+/// The control points of a pcurve's spline.
+fn pcurve_points(p: &PCurve) -> usize {
+    match p {
+        PCurve::Spline { uv } => uv.control_points().len(),
+        _ => 0,
     }
 }
