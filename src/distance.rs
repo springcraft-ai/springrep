@@ -14,7 +14,8 @@
 //!
 //! A whole arena that is one solid in closed form, a solid torus or a solid proved convex, is not
 //! meshed where the answer has a closed form (see `Form`): its nearest point to a point, a ball's
-//! distance from it, and two convex polyhedra a plane parts.
+//! distance from it, two convex polyhedra a plane parts, two convex solids turned about one axis,
+//! and two cylinders side by side.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
@@ -29,7 +30,7 @@ use crate::{
     },
     error::Result,
     geom::{Curve, Surface},
-    math::{Aabb, Point3, Vec3},
+    math::{Aabb, Point3, Vec2, Vec3},
     mesh::{
         self,
         bvh::{Bvh, on_segment, on_triangle, segment_triangle, segments},
@@ -805,6 +806,21 @@ pub fn closest(a: &Brep, sa: &Selection, b: &Brep, sb: &Selection) -> Result<Clo
 /// so is this. Where the nearest points are not alone (a ball about a torus's axis), the search
 /// gives one pair of them and this maybe another, each at the distance.
 pub(crate) fn closed_form(a: &Brep, sa: &Selection, b: &Brep, sb: &Selection) -> Option<Closest> {
+    // Two solids turned about one axis, or two cylinders side by side (see `turned_gap`).
+    if let (Some(xa), Some(xb)) = (turned_axis(a), turned_axis(b)) {
+        let scale = 1.0 + xa.0.max_abs().max(xb.0.max_abs());
+        let coaxial = off_line(xa.0, xa.1, xb.0) <= LINED_UP * scale;
+        if !(parallel(xa.1, xb.1, LINED_UP) && (coaxial || !(xa.2 || xb.2))) {
+            return None;
+        }
+        let (fa, fb) = (Form::of(a, sa)?, Form::of(b, sb)?);
+        let (distance, on_a, on_b) = turned_gap(&fa, &fb)?;
+        return Some(Closest {
+            distance,
+            on_a,
+            on_b,
+        });
+    }
     // Only a ball's faces all lie on spheres, and a polyhedron's on planes; a form takes a proof,
     // which is not sought for a pair that cannot be one of the two kinds.
     let all = |x: &Brep, on: fn(&Surface) -> bool| x.face_ids().all(|f| on(&x.face(f).surface));
@@ -905,6 +921,377 @@ fn polyhedra_gap(fa: &Form, fb: &Form) -> Option<(f64, Point3, Point3)> {
         }
     }
     Some(best)
+}
+
+/// How far, as a sine, two axes (or an axis and a plane's normal) read off the surfaces may turn
+/// from each other, and, over the size of the coordinates, how far an axis's point may lie off the
+/// other axis, for `turned_gap` to be worth asking: it decides nothing, and spares the proof of
+/// convexity for a pair it could not answer.
+const LINED_UP: f64 = 1e-9;
+
+/// How far, as a sine, two regions' axes (or an axis and a plane's normal) may turn from each
+/// other, and, over the size of the coordinates, how far a region's point may lie off an axis, for
+/// [`turned_gap`] to take them as one axis: a few dozen units in the last place, the rounding of
+/// the figures a solid's frames are made from.
+const ROUNDING: f64 = 64.0 * f64::EPSILON;
+
+/// Whether the units `u` and `d` are parallel or opposite, to within the sine `sine`.
+fn parallel(u: Vec3, d: Vec3, sine: f64) -> bool {
+    u.cross(d).norm() <= sine
+}
+
+/// How far `p` lies from the line through `o` along the unit `u`.
+fn off_line(o: Point3, u: Vec3, p: Point3) -> f64 {
+    let w = p - o;
+    (w - u * w.dot(u)).norm()
+}
+
+/// A point of the axis and the unit axis of a solid whose faces all lie on cylinders and cones
+/// about one axis and on planes square to it, at least one face curved, and whether a cone is
+/// among them; `None` for any other. Read off the faces' surfaces to within [`LINED_UP`], it only
+/// says whether [`turned_gap`] may answer the solid, and costs no proof.
+fn turned_axis(b: &Brep) -> Option<(Point3, Vec3, bool)> {
+    let mut axis: Option<(Point3, Vec3)> = None;
+    let mut cone = false;
+    for f in b.face_ids() {
+        let (o, z) = match &b.face(f).surface {
+            Surface::Plane(_) => continue,
+            Surface::Cylinder(c) => (c.frame.origin, c.frame.z.unit()?),
+            Surface::Cone(c) => {
+                cone = true;
+                (c.frame.origin, c.frame.z.unit()?)
+            }
+            _ => return None,
+        };
+        match axis {
+            None => axis = Some((o, z)),
+            Some((o0, u)) => {
+                let scale = 1.0 + o0.max_abs().max(o.max_abs());
+                if !parallel(u, z, LINED_UP) || off_line(o0, u, o) > LINED_UP * scale {
+                    return None;
+                }
+            }
+        }
+    }
+    let (o, u) = axis?;
+    let square = |f: FaceId| match &b.face(f).surface {
+        Surface::Plane(p) => p.frame.z.unit().is_some_and(|n| parallel(u, n, LINED_UP)),
+        _ => true,
+    };
+    b.face_ids().all(square).then_some((o, u, cone))
+}
+
+/// A solid cylinder: the disc of `radius` about the axis through `foot` along the unit `u`,
+/// swept from `lo` to `hi` along `u`, both measured from the reference point `o` the axes of a
+/// pair are put to.
+#[derive(Clone, Copy, Debug)]
+struct Rod {
+    /// Where the rod's axis passes through the plane through `o` square to `u`.
+    foot: Point3,
+    radius: f64,
+    lo: f64,
+    hi: f64,
+}
+
+impl Rod {
+    /// The rod a convex solid's regions bound, where they are one tube and two half-spaces whose
+    /// planes stand square to it on either side, the tube's axis along `u` to within [`ROUNDING`];
+    /// heights are measured along `u` from `o`.
+    fn of(regions: &[Region], o: Point3, u: Vec3) -> Option<Rod> {
+        let mut tube = None;
+        let (mut lo, mut hi) = (None, None);
+        for r in regions {
+            match *r {
+                Region::Tube {
+                    origin,
+                    axis,
+                    radius,
+                } if tube.is_none() && parallel(u, axis, ROUNDING) => {
+                    let w = origin - o;
+                    tube = Some((origin - u * w.dot(u), radius));
+                }
+                Region::Half { origin, out } if parallel(u, out, ROUNDING) => {
+                    let h = (origin - o).dot(u);
+                    let side = if out.dot(u) > 0.0 { &mut hi } else { &mut lo };
+                    if side.replace(h).is_some() {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let ((foot, radius), lo, hi) = (tube?, lo?, hi?);
+        (lo < hi).then_some(Rod {
+            foot,
+            radius,
+            lo,
+            hi,
+        })
+    }
+}
+
+/// The distance between two convex solids turned about one axis, or two rods side by side, and
+/// a nearest point of each; where they meet, a point of both, twice. `None` for any other pair,
+/// and where the figures leave the answer to rounding, for the search.
+///
+/// Two rods `A = D_A × I_A` and `B = D_B × I_B` whose axes run along `u`, each a disc square to
+/// `u` swept over an interval along it, are products over the plane square to `u` and the line
+/// along it, so the square of the distance between them is the square of the discs' distance plus
+/// that of the intervals', each taken where the other is: `|a − b|² = |a⊥ − b⊥|² + (a·u − b·u)²`,
+/// and the two terms are free of each other. Discs of radii `r` and `s` with centres `c` apart are
+/// `max(0, c − r − s)` apart, and intervals are as far apart as the gap between their ends.
+///
+/// Solids turned about one axis are their meridians, the region of the half-plane through the
+/// axis that they sweep round it. Points at radii `ρ₁` and `ρ₂` from the axis and heights `z₁`
+/// and `z₂` along it, turned `θ` apart, are `ρ₁² + ρ₂² − 2ρ₁ρ₂ cos θ + (z₁ − z₂)²` apart squared, at
+/// least `(ρ₁ − ρ₂)² + (z₁ − z₂)²` and that at `θ = 0`: so the solids are as far apart as their
+/// meridians (see [`meridian`] and [`polygons_gap`]).
+///
+/// Each solid here is the intersection `K` of its faces' regions (see [`Form::Convex`]). The
+/// regions of both are taken along the first's axis, from which their own axes and planes'
+/// normals turn by no more than [`ROUNDING`] as a sine, and for solids turned about it, about that
+/// axis, off which their points lie by no more than that over the coordinates' size. So each
+/// region taken differs from the region given by a turn and a shift that move its points within
+/// the solid by a few dozen units in the last place of the figures, and the distance, which moves
+/// no more than either solid does, by as much.
+fn turned_gap(fa: &Form, fb: &Form) -> Option<(f64, Point3, Point3)> {
+    let (
+        Form::Convex {
+            regions: ra,
+            vertices: va,
+            ..
+        },
+        Form::Convex {
+            regions: rb,
+            vertices: vb,
+            ..
+        },
+    ) = (fa, fb)
+    else {
+        return None;
+    };
+    let (o, u) = ra.iter().find_map(|r| match *r {
+        Region::Tube { origin, axis, .. } => Some((origin, axis)),
+        Region::Cone { apex, axis, .. } => Some((apex, axis)),
+        _ => None,
+    })?;
+    if let (Some(x), Some(y)) = (Rod::of(ra, o, u), Rod::of(rb, o, u)) {
+        return Some(rods_gap(&x, &y, u));
+    }
+    let scale = va
+        .iter()
+        .chain(vb)
+        .fold(1.0 + o.max_abs(), |m, v| m.max(v.max_abs()));
+    let (pa, pb) = (meridian(ra, o, u, scale)?, meridian(rb, o, u, scale)?);
+    let (d, x, y) = polygons_gap(&pa, &pb)?;
+    let e = u.any_perpendicular();
+    let at = |p: Vec2| o + u * p.y + e * p.x;
+    Some((d, at(x), at(y)))
+}
+
+/// The distance between two rods whose axes run along the unit `u` (see [`turned_gap`]), and a
+/// nearest point of each; where they meet, a point of both, twice.
+fn rods_gap(x: &Rod, y: &Rod, u: Vec3) -> (f64, Point3, Point3) {
+    // Across: the discs' centres `c` apart along `out`, and the radii from `x`'s axis toward
+    // `y`'s at which each disc's nearest point lies, the same where they meet.
+    let w = y.foot - x.foot;
+    let w = w - u * w.dot(u);
+    let c = w.norm();
+    let out = if c > 0.0 {
+        w / c
+    } else {
+        u.any_perpendicular()
+    };
+    let across = c - x.radius - y.radius;
+    let (rx, ry) = if across > 0.0 {
+        (x.radius, c - y.radius)
+    } else if c <= (x.radius - y.radius).abs() {
+        // One disc holds the other's centre and all of it: the smaller's centre lies in both.
+        let t = if x.radius <= y.radius { 0.0 } else { c };
+        (t, t)
+    } else {
+        // The discs cross: the middle of their overlap along the line of centres, at least
+        // `c − s` and at most `r` from `x`'s centre, so within both.
+        let t = 0.5 * (x.radius + c - y.radius);
+        (t, t)
+    };
+    // Along: the gap between the intervals, and the heights of the nearest points.
+    let (zx, zy) = if y.lo > x.hi {
+        (x.hi, y.lo)
+    } else if x.lo > y.hi {
+        (x.lo, y.hi)
+    } else {
+        let z = 0.5 * (x.lo.max(y.lo) + x.hi.min(y.hi));
+        (z, z)
+    };
+    let along = (zy - zx).abs();
+    let d = across.max(0.0).hypot(along);
+    let p = x.foot + out * rx + u * zx;
+    let q = if d == 0.0 {
+        p
+    } else {
+        x.foot + out * ry + u * zy
+    };
+    (d, p, q)
+}
+
+/// The meridian of a convex solid turned about the axis through `o` along the unit `u`: the
+/// region of the half-plane through the axis that the solid sweeps round it, at radius `x` from
+/// the axis and height `y` along it from `o`, as the corners of a convex polygon in turn
+/// counterclockwise; `None` where a region is not turned about that axis (see [`ROUNDING`]) or the
+/// polygon is not clear.
+///
+/// Each region is turned about the axis, so its meridian is a half-plane of the half-plane
+/// `x ≥ 0`: a tube's `x ≤ r`; a half-space's `±(y − h) ≤ 0`; a cone's, its apex at height `a` and
+/// opening along `±u` at the half angle `α`, `x cos α ∓ (y − a) sin α ≤ 0`, which holds only on
+/// the apex's side of the nappe (its sine and cosine are positive), so it is the solid cone with
+/// the points behind the apex left out. The meridian of their intersection is the intersection of
+/// those, a convex polygon, the solid being bounded: its corners are the points where two of the
+/// lines meet that every half-plane holds.
+fn meridian(regions: &[Region], o: Point3, u: Vec3, scale: f64) -> Option<Vec<Vec2>> {
+    let on_axis = |p: Point3| off_line(o, u, p) <= ROUNDING * scale;
+    let height = |p: Point3| (p - o).dot(u);
+    // Each as `(n, c)`: the points `p` with `n·p ≤ c`, `n` a unit.
+    let mut lines = vec![(Vec2::new(-1.0, 0.0), 0.0)];
+    for r in regions {
+        lines.push(match *r {
+            Region::Tube {
+                origin,
+                axis,
+                radius,
+            } if parallel(u, axis, ROUNDING) && on_axis(origin) => (Vec2::new(1.0, 0.0), radius),
+            Region::Half { origin, out } if parallel(u, out, ROUNDING) => {
+                let s = out.dot(u).signum();
+                (Vec2::new(0.0, s), s * height(origin))
+            }
+            Region::Cone {
+                apex,
+                axis,
+                cos,
+                sin,
+            } if parallel(u, axis, ROUNDING) && on_axis(apex) => {
+                let s = axis.dot(u).signum();
+                let n = Vec2::new(cos, -s * sin);
+                let n = n / n.norm();
+                (n, n.y * height(apex))
+            }
+            _ => return None,
+        });
+    }
+    // Where two lines meet at the sine `det`, rounding moves the point by the figures' rounding
+    // over `det`: a corner that far outside a half-plane is one on its line, and corners that
+    // near each other are one.
+    let hair = ROUNDING * scale;
+    let mut corners: Vec<(Vec2, f64)> = Vec::new();
+    for (i, &(n, c)) in lines.iter().enumerate() {
+        for &(m, k) in &lines[i + 1..] {
+            let det = n.cross(m);
+            if det.abs() <= 1e-12 {
+                continue;
+            }
+            let p = Vec2::new(c * m.y - k * n.y, n.x * k - m.x * c) / det;
+            let slack = hair / det.abs();
+            let held = lines.iter().all(|&(l, h)| l.dot(p) - h <= slack);
+            if held && corners.iter().all(|&(q, s)| q.dist(p) > slack.max(s)) {
+                corners.push((p, slack));
+            }
+        }
+    }
+    if corners.len() < 3 {
+        return None;
+    }
+    let mid = corners.iter().fold(Vec2::ZERO, |m, &(p, _)| m + p) / corners.len() as f64;
+    corners.sort_by(|(p, _), (q, _)| {
+        let (a, b) = (*p - mid, *q - mid);
+        a.y.atan2(a.x).total_cmp(&b.y.atan2(b.x))
+    });
+    // A clear convex polygon: every corner turns left, and every edge lies along one of the lines,
+    // so that no corner was lost to rounding.
+    let n = corners.len();
+    let clear = (0..n).all(|i| {
+        let ((p, s), (q, t), (r, _)) = (corners[i], corners[(i + 1) % n], corners[(i + 2) % n]);
+        let slack = s.max(t);
+        let along =
+            |&(l, h): &(Vec2, f64)| (l.dot(p) - h).abs() <= slack && (l.dot(q) - h).abs() <= slack;
+        (q - p).cross(r - q) > 0.0 && lines.iter().any(along)
+    });
+    clear.then(|| corners.into_iter().map(|(p, _)| p).collect())
+}
+
+/// The distance between two convex polygons, their corners in turn counterclockwise, and a nearest
+/// point of each; where they meet, a point of both, twice. `None` where neither of those is clear.
+///
+/// Two convex polygons are apart exactly where the line of one's edges parts them (the separating
+/// axis theorem; Gottschalk, Lin and Manocha 1996, as in [`polyhedra_gap`]). Apart, a nearest pair
+/// includes a corner of one: were both points inside edges, the distance, affine along one edge
+/// while the other point keeps its foot, would fall one way or stay level, and level it slides a
+/// point to a corner. So the least distance of a corner of each from the other's edges is the
+/// distance. Where no edge parts them, they meet, and the part of one the other's edges' half-planes
+/// keep (Sutherland and Hodgman, "Reentrant Polygon Clipping", CACM 1974) holds a point of both.
+fn polygons_gap(p: &[Vec2], q: &[Vec2]) -> Option<(f64, Vec2, Vec2)> {
+    fn edges(x: &[Vec2]) -> impl Iterator<Item = (Vec2, Vec2)> + '_ {
+        let n = x.len();
+        (0..n).map(move |i| (x[i], x[(i + 1) % n]))
+    }
+    // The outward normal of an edge of a counterclockwise polygon, and how far the other polygon's
+    // nearest corner lies past it.
+    let parts = |x: &[Vec2], y: &[Vec2]| {
+        edges(x).any(|(a, b)| {
+            let n = Vec2::new(b.y - a.y, a.x - b.x);
+            let reach = x
+                .iter()
+                .map(|v| n.dot(*v))
+                .fold(f64::NEG_INFINITY, f64::max);
+            y.iter().all(|v| n.dot(*v) > reach)
+        })
+    };
+    if parts(p, q) || parts(q, p) {
+        let foot = |v: Vec2, (a, b): (Vec2, Vec2)| {
+            let e = b - a;
+            let t = ((v - a).dot(e) / e.dot(e)).clamp(0.0, 1.0);
+            a + e * t
+        };
+        let mut best = (f64::INFINITY, p[0], q[0]);
+        for &v in p {
+            for e in edges(q) {
+                let w = foot(v, e);
+                if v.dist(w) < best.0 {
+                    best = (v.dist(w), v, w);
+                }
+            }
+        }
+        for &v in q {
+            for e in edges(p) {
+                let w = foot(v, e);
+                if v.dist(w) < best.0 {
+                    best = (v.dist(w), w, v);
+                }
+            }
+        }
+        return Some(best);
+    }
+    // Clip `p` by each edge of `q` in turn, keeping what lies on its inner side or on it.
+    let mut kept = p.to_vec();
+    for (a, b) in edges(q) {
+        let n = Vec2::new(b.y - a.y, a.x - b.x);
+        let side = |v: Vec2| n.dot(v - a);
+        let mut next = Vec::with_capacity(kept.len() + 1);
+        for (s, t) in edges(&kept) {
+            let (fs, ft) = (side(s), side(t));
+            if fs <= 0.0 {
+                next.push(s);
+            }
+            if (fs < 0.0 && ft > 0.0) || (fs > 0.0 && ft < 0.0) {
+                next.push(s.lerp(t, fs / (fs - ft)));
+            }
+        }
+        kept = next;
+        if kept.is_empty() {
+            return None;
+        }
+    }
+    let m = kept.iter().fold(Vec2::ZERO, |m, &v| m + v) / kept.len() as f64;
+    Some((0.0, m, m))
 }
 
 /// How far a foot on one of a convex solid's regions may stand outside the others and still count
@@ -1876,6 +2263,117 @@ mod tests {
                 assert!((got.distance - gap).abs() <= 1e-12, "{}", got.distance);
             }
         }
+    }
+
+    /// A frame turned a random way about a random point near the origin.
+    fn turned_frame(lcg: &mut Lcg) -> Frame {
+        let mut v = || Vec3::new(lcg.next() - 0.5, lcg.next() - 0.5, lcg.next() - 0.5);
+        let (o, z, x) = (v() * 8.0, v(), v());
+        Frame::new(o, z, x).unwrap()
+    }
+
+    /// A cylinder, a frustum widening or narrowing, or a cone to its apex either end, about
+    /// `frame`'s z axis from its origin up `height`.
+    fn turned_solid(lcg: &mut Lcg, frame: &Frame, kind: usize, height: f64) -> Brep {
+        let (r, s) = (0.5 + 2.0 * lcg.next(), 0.5 + 2.0 * lcg.next());
+        let (bottom, top) = match kind % 4 {
+            0 => (r, r),
+            1 => (r, s),
+            2 => (0.0, s),
+            _ => (r, 0.0),
+        };
+        primitive::cone(frame, bottom, top, height, "t").unwrap()
+    }
+
+    #[test]
+    fn solids_turned_about_one_axis_and_rods_side_by_side_are_as_far_apart_as_the_search_finds() {
+        let mut lcg = Lcg(0x5eed_0004);
+        let (mut apart, mut met) = (0, 0);
+        for k in 0..36 {
+            let f = turned_frame(&mut lcg);
+            let ha = 1.0 + 3.0 * lcg.next();
+            let a = turned_solid(&mut lcg, &f, k, ha);
+            let hb = 1.0 + 3.0 * lcg.next();
+            // Along the axis: past `a`'s top by a gap from none to 2, sunk into it, or behind its
+            // foot; every third one turned to face back down the axis.
+            let shift = match k % 3 {
+                0 => ha + [0.0, 1e-6, 0.3, 2.0][k % 4],
+                1 => ha * lcg.next(),
+                _ => -hb - 0.5 * lcg.next(),
+            };
+            let (start, z) = if k % 5 == 2 {
+                (shift + hb, -f.z)
+            } else {
+                (shift, f.z)
+            };
+            let g = Frame::new(f.origin + f.z * start, z, f.x).unwrap();
+            let b = turned_solid(&mut lcg, &g, k / 4 + 1, hb);
+            // Two cylinders also side by side: their axes `c` apart, from crossing to a gap.
+            let side = if k % 4 == 0 {
+                let rods = (
+                    primitive::cylinder(&f, 1.0 + lcg.next(), ha, "a").unwrap(),
+                    primitive::cylinder(&f, 0.5 + lcg.next(), hb, "b").unwrap(),
+                );
+                let reach = 3.0 * lcg.next() + [0.0, 1e-6, 1.0, -1.0][k % 3];
+                let rb = rods.1.clone();
+                let mut moved = rb;
+                let across = f.x * (2.5 + reach) + f.z * (ha * (lcg.next() - 0.5));
+                moved.transform(&crate::math::Transform::translation(across));
+                Some((rods.0, moved))
+            } else {
+                None
+            };
+            for (x, y) in std::iter::once((a, b)).chain(side) {
+                let (sx, sy) = (Selection::body(&x), Selection::body(&y));
+                let got = closed_form(&x, &sx, &y, &sy).expect("a closed form");
+                let want = searched(&x, &sx, &y, &sy);
+                assert!(
+                    (got.distance - want.distance).abs() <= 1e-9,
+                    "pair {k}: {} for {}",
+                    got.distance,
+                    want.distance
+                );
+                assert!((got.on_a.dist(got.on_b) - got.distance).abs() <= 1e-12);
+                // Each point lies in its own solid.
+                for (p, s) in [(got.on_a, &x), (got.on_b, &y)] {
+                    let (d, _) = Form::of(s, &Selection::body(s)).unwrap().nearest(p);
+                    assert!(d <= 1e-12, "pair {k}: {d}");
+                }
+                assert_eq!(closest(&x, &sx, &y, &sy).unwrap(), got);
+                let back = closest(&y, &sy, &x, &sx).unwrap().distance;
+                assert!((back - got.distance).abs() <= 1e-12, "pair {k}");
+                if got.distance > 0.0 {
+                    apart += 1;
+                } else {
+                    met += 1;
+                }
+            }
+        }
+        assert!(apart >= 12 && met >= 12, "{apart} apart, {met} met");
+    }
+
+    #[test]
+    fn solids_off_one_axis_or_cones_side_by_side_are_left_to_the_search() {
+        let f = Frame::new(Vec3::new(0.5, -1.0, 2.0), Vec3::new(0.2, 0.3, 0.9), Vec3::X).unwrap();
+        let rod = primitive::cylinder(&f, 1.0, 2.0, "a").unwrap();
+        let cone = |g: &Frame| primitive::cone(g, 1.0, 0.5, 2.0, "c").unwrap();
+        let tilted = Frame::new(f.origin + f.z * 3.0, f.z + f.x * 1e-3, f.x).unwrap();
+        let beside = f.translated(f.x * 3.0);
+        let block = primitive::block(&f, Vec3::new(1.0, 1.0, 1.0), "b").unwrap();
+        for (x, y) in [
+            (&rod, &cone(&tilted)),
+            (&rod, &cone(&beside)),
+            (&cone(&f), &cone(&beside)),
+            (&rod, &block),
+        ] {
+            let (sx, sy) = (Selection::body(x), Selection::body(y));
+            assert!(closed_form(x, &sx, y, &sy).is_none());
+            assert!(closed_form(y, &sy, x, &sx).is_none());
+        }
+        // A rod side by side with a rod tilted off its axis's direction.
+        let leaning = primitive::cylinder(&tilted.translated(f.x * 3.0), 1.0, 2.0, "l").unwrap();
+        let (sx, sy) = (Selection::body(&rod), Selection::body(&leaning));
+        assert!(closed_form(&rod, &sx, &leaning, &sy).is_none());
     }
 
     #[test]
