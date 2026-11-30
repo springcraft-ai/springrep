@@ -1752,8 +1752,12 @@ tangentially needs no ball. Each piece is exact:
   turned a whole turn between parallels (and poles), sweeps the region in that half plane between
   the meridian's stretch, its parallel at `d` and the normals at the stretch's ends, trimmed as an
   extrusion's is, turned a whole turn: a turned part with an elliptic bead shrunk past the bead's
-  curvature, or a groove grown past its own, meets itself in a sharp circular edge. One whose
-  region reaches past the axis is refused;
+  curvature, or a groove grown past its own, meets itself in a sharp circular edge. A face turned
+  part of a turn, between two meridians as well, sweeps that region turned from one meridian to
+  the other, bounded by their half planes, since the surface's normals lie in its meridian half
+  planes. A face on part of a spline meridian (or curve) is drawn on that stretch of it, cut out
+  exactly by knot insertion (Piegl and Tiller 1997, §5.2). One whose region reaches past the axis
+  is refused;
 - a line edge's tube is a cylinder, and a circle's the disk of radius `d` turned along it, clipped
   at its axis where `d` passes the circle's radius;
 - a corner's ball is a sphere.
