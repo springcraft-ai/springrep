@@ -81,19 +81,21 @@ fn inner_rule<const K: usize>(
     (lo, at, to): (f64, f64, f64),
     density: &dyn Fn(Point3, Vec3) -> [f64; K],
 ) -> [f64; K] {
-    let mut cuts = vec![lo];
     let (a, z) = (lo.min(to), lo.max(to));
     let bp = if inner_v {
         s.v_breakpoints(a, z)
     } else {
         s.u_breakpoints(a, z)
     };
-    if to >= lo {
-        cuts.extend(bp);
-    } else {
-        cuts.extend(bp.into_iter().rev());
-    }
-    cuts.push(to);
+    // The pieces run from `lo` through the breakpoints in the direction of travel to `to`; most
+    // surfaces have none, and the cuts are walked without a list of their own.
+    let nb = bp.len();
+    let cut = |k: usize| match k {
+        0 => lo,
+        _ if k > nb => to,
+        _ if to >= lo => bp[k - 1],
+        _ => bp[nb - k],
+    };
     // Only an angle needs pieces no longer than a turn. A plane's parameters, the v of an
     // extrusion, a ruled surface, a cylinder or a cone and a spline's are lengths or arbitrary,
     // and the integrand is one polynomial piece between cuts however long that is: a part metres
@@ -109,7 +111,8 @@ fn inner_rule<const K: usize>(
         _ => true,
     };
     let mut sum = [0.0; K];
-    for w in cuts.windows(2) {
+    for piece in 0..=nb {
+        let w = [cut(piece), cut(piece + 1)];
         let n_chunks = if turns {
             ((w[1] - w[0]).abs() / TAU).ceil().max(1.0) as usize
         } else {
@@ -266,13 +269,13 @@ fn face_integrals_anew(b: &Brep, f: FaceId, c: Point3, scale: f64, rel: f64) -> 
     (sigma * a, v)
 }
 
-/// `∫ |n| du` and `⅓∫ (p − c)·n du` round the axis of a cone, sphere or torus from `lo` to `to`
-/// at the parameter `v`, `n = su × sv`, in closed form. Each is a circle `ρ(v)` from the axis at
-/// the height `ζ(v)` turned through `u`: `p = o + ρ·e(u) + ζ·z` with `e = x cos u + y sin u`, so
-/// `n = ρ·(ζ′·(a cos u + b sin u) − ρ′·x × y)` with `a = y × z` and `b = z × x`. The point and the
-/// normal are trigonometric polynomials of degree one in `u`, and their product of degree two.
-fn round_axis(s: &Surface, v: f64, (lo, to): (f64, f64), c: Point3) -> Option<[f64; 2]> {
-    let (f, [rho, zeta, d_rho, d_zeta]) = match s {
+/// The circle a cylinder, cone, sphere or torus turns round its axis at the parameter `v`: its
+/// frame, and `[ρ, ζ, ρ′, ζ′]`, its radius `ρ(v)` from the axis, its height `ζ(v)` along it and
+/// their derivatives in `v`, so that the surface is `o + ρ·e(u) + ζ·z`, `e = x cos u + y sin u`;
+/// `None` for any other surface.
+fn meridian_point(s: &Surface, v: f64) -> Option<(&Frame, [f64; 4])> {
+    Some(match s {
+        Surface::Cylinder(k) => (&k.frame, [k.radius, v, 0.0, 1.0]),
         Surface::Cone(k) => {
             let (sa, ca) = k.half_angle.sin_cos();
             (&k.frame, [k.radius + v * sa, v * ca, sa, ca])
@@ -288,6 +291,18 @@ fn round_axis(s: &Surface, v: f64, (lo, to): (f64, f64), c: Point3) -> Option<[f
             (&k.frame, [k.major + r * cv, r * sv, -r * sv, r * cv])
         }
         _ => return None,
+    })
+}
+
+/// `∫ |n| du` and `⅓∫ (p − c)·n du` round the axis of a cone, sphere or torus from `lo` to `to`
+/// at the parameter `v`, `n = su × sv`, in closed form. Each is a circle `ρ(v)` from the axis at
+/// the height `ζ(v)` turned through `u`: `p = o + ρ·e(u) + ζ·z` with `e = x cos u + y sin u`, so
+/// `n = ρ·(ζ′·(a cos u + b sin u) − ρ′·x × y)` with `a = y × z` and `b = z × x`. The point and the
+/// normal are trigonometric polynomials of degree one in `u`, and their product of degree two.
+fn round_axis(s: &Surface, v: f64, (lo, to): (f64, f64), c: Point3) -> Option<[f64; 2]> {
+    let (f, [rho, zeta, d_rho, d_zeta]) = match s {
+        Surface::Cylinder(_) => return None,
+        _ => meridian_point(s, v)?,
     };
     let (a, b, w) = (f.y.cross(f.z), f.z.cross(f.x), f.x.cross(f.y));
     let from = f.origin + f.z * zeta - c;
@@ -517,6 +532,26 @@ fn face_exact(b: &Brep, f: FaceId, c: Point3, scale: f64) -> (f64, f64) {
     (if face.reversed { -m[10] } else { m[10] }, m[0])
 }
 
+/// The integrands of [`face_moments_anew`] at the point `p` with normal `n` (`su × sv`), about
+/// `c`, in its order.
+fn moment_density(c: Point3, p: Point3, n: Vec3) -> [f64; 11] {
+    let x = p - c;
+    let flux = x.dot(n);
+    [
+        flux / 3.0,
+        x.x * flux / 4.0,
+        x.y * flux / 4.0,
+        x.z * flux / 4.0,
+        x.x * x.x * flux / 5.0,
+        x.y * x.y * flux / 5.0,
+        x.z * x.z * flux / 5.0,
+        x.x * x.y * flux / 5.0,
+        x.y * x.z * flux / 5.0,
+        x.z * x.x * flux / 5.0,
+        n.norm(),
+    ]
+}
+
 fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
     let s = &b.face(f).surface;
     let Some((inner_v, lo, v_span)) = inner_start(b, f) else {
@@ -528,24 +563,22 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
     } else {
         24
     };
-    let density = |p: Point3, n: Vec3| {
-        let x = p - c;
-        let flux = x.dot(n);
-        [
-            flux / 3.0,
-            x.x * flux / 4.0,
-            x.y * flux / 4.0,
-            x.z * flux / 4.0,
-            x.x * x.x * flux / 5.0,
-            x.y * x.y * flux / 5.0,
-            x.z * x.z * flux / 5.0,
-            x.x * x.y * flux / 5.0,
-            x.y * x.z * flux / 5.0,
-            x.z * x.x * flux / 5.0,
-            n.norm(),
-        ]
-    };
+    let density = |p: Point3, n: Vec3| moment_density(c, p, n);
     let inner = |at: f64, to: f64| {
+        match (s, inner_v) {
+            (Surface::Plane(_), false) | (Surface::Extrusion(_), true) => {
+                return straight_moments(s, inner_v, (lo, at, to), c);
+            }
+            (
+                Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) | Surface::Torus(_),
+                false,
+            ) => {
+                if let Some(m) = round_moments(s, (lo, at, to), c) {
+                    return m;
+                }
+            }
+            _ => {}
+        }
         let line = match s {
             Surface::Nurbs(n) => Some(n.iso(inner_v, at)),
             _ => None,
@@ -572,6 +605,171 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
         corner: &corner,
     };
     face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel)
+}
+
+/// [`face_moments_anew`]'s inner integrals, `∫ F` from `lo` to `to` at `at`, along a straight
+/// line of the surface: a plane's `u` or an extrusion's generators. Along it the point is
+/// `p₀ + s·d` and the normal `n` is constant, so with `x = p₀ − c`, `φ₀ = x·n` and `φ₁ = d·n` the
+/// flux is `φ₀ + s·φ₁` and every integrand a polynomial in `s` of degree at most three, which
+/// this integrates term by term. [`inner_rule`]'s Gauss rule of eight points is exact for
+/// polynomials of degree fifteen, so the two differ by rounding alone.
+fn straight_moments(
+    s: &Surface,
+    inner_v: bool,
+    (lo, at, to): (f64, f64, f64),
+    c: Point3,
+) -> [f64; 11] {
+    let (p, su, sv) = if inner_v { s.d1(at, lo) } else { s.d1(lo, at) };
+    let n = su.cross(sv);
+    let d = if inner_v { sv } else { su };
+    let x = (p - c).to_array();
+    let dd = d.to_array();
+    let (f0, f1) = ((p - c).dot(n), d.dot(n));
+    let h = to - lo;
+    // ∫ sᵏ ds from 0 to h, k = 0 … 3.
+    let w = [h, h * h / 2.0, h * h * h / 3.0, h * h * h * h / 4.0];
+    let first =
+        |i: usize| (x[i] * f0 * w[0] + (x[i] * f1 + dd[i] * f0) * w[1] + dd[i] * f1 * w[2]) / 4.0;
+    let second = |i: usize, j: usize| {
+        let (a0, a1, a2) = (x[i] * x[j], x[i] * dd[j] + dd[i] * x[j], dd[i] * dd[j]);
+        (a0 * f0 * w[0] + (a1 * f0 + a0 * f1) * w[1] + (a2 * f0 + a1 * f1) * w[2] + a2 * f1 * w[3])
+            / 5.0
+    };
+    [
+        (f0 * w[0] + f1 * w[1]) / 3.0,
+        first(0),
+        first(1),
+        first(2),
+        second(0, 0),
+        second(1, 1),
+        second(2, 2),
+        second(0, 1),
+        second(1, 2),
+        second(2, 0),
+        n.norm() * h,
+    ]
+}
+
+/// `∫ cosᵃu sinᵇu du` from `lo` to `to` for every `a + b` up to four, indexed `[a][b]`. Each
+/// power is a sum of `cos ku` and `sin ku`, `k` at most four (`cos³u = ¾cos u + ¼cos 3u`, `cos²u
+/// sin²u = ⅛ − ⅛cos 4u`, …; Gradshteyn and Ryzhik, Table of Integrals, Series, and Products,
+/// 1.32), and about the middle `m` and half-width `h` of the span `∫ cos ku =
+/// 2 cos km sin kh / k` and `∫ sin ku = 2 sin km sin kh / k`, free of the cancellation a difference
+/// of antiderivatives suffers over a short span.
+fn power_integrals(lo: f64, to: f64) -> [[f64; 5]; 5] {
+    let (m, h) = (0.5 * (lo + to), 0.5 * (to - lo));
+    // cos km and sin km, and sin kh, k = 1 … 4, by the double and sum angle formulas.
+    let (s1, c1) = m.sin_cos();
+    let (s2, c2) = (2.0 * s1 * c1, c1 * c1 - s1 * s1);
+    let (s3, c3) = (s2 * c1 + c2 * s1, c2 * c1 - s2 * s1);
+    let (s4, c4) = (2.0 * s2 * c2, c2 * c2 - s2 * s2);
+    let (t1, d1) = h.sin_cos();
+    let (t2, d2) = (2.0 * t1 * d1, d1 * d1 - t1 * t1);
+    let t3 = t2 * d1 + d2 * t1;
+    let t4 = 2.0 * t2 * d2;
+    // ∫ cos ku and ∫ sin ku.
+    let ic = [
+        2.0 * h,
+        2.0 * c1 * t1,
+        c2 * t2,
+        2.0 * c3 * t3 / 3.0,
+        0.5 * c4 * t4,
+    ];
+    let is = [
+        0.0,
+        2.0 * s1 * t1,
+        s2 * t2,
+        2.0 * s3 * t3 / 3.0,
+        0.5 * s4 * t4,
+    ];
+    let mut j = [[0.0; 5]; 5];
+    j[0][0] = ic[0];
+    j[1][0] = ic[1];
+    j[0][1] = is[1];
+    j[2][0] = 0.5 * ic[0] + 0.5 * ic[2];
+    j[1][1] = 0.5 * is[2];
+    j[0][2] = 0.5 * ic[0] - 0.5 * ic[2];
+    j[3][0] = 0.75 * ic[1] + 0.25 * ic[3];
+    j[2][1] = 0.25 * is[1] + 0.25 * is[3];
+    j[1][2] = 0.25 * ic[1] - 0.25 * ic[3];
+    j[0][3] = 0.75 * is[1] - 0.25 * is[3];
+    j[4][0] = 0.375 * ic[0] + 0.5 * ic[2] + 0.125 * ic[4];
+    j[3][1] = 0.25 * is[2] + 0.125 * is[4];
+    j[2][2] = 0.125 * ic[0] - 0.125 * ic[4];
+    j[1][3] = 0.25 * is[2] - 0.125 * is[4];
+    j[0][4] = 0.375 * ic[0] - 0.5 * ic[2] + 0.125 * ic[4];
+    j
+}
+
+/// [`face_moments_anew`]'s inner integrals round the axis of a cylinder, cone, sphere or torus,
+/// `∫ F du` from `lo` to `to` at the parameter `at`; `None` for any other surface. With
+/// [`meridian_point`]'s circle at `at`, `x = p − c = w + P cos u + Q sin u` (`w = o + ζ·z − c`,
+/// `P = ρ·x`, `Q = ρ·y`) and the normal `su × sv = N + A cos u + B sin u` (`N = −ρρ′·x × y`, `A =
+/// ρζ′·y × z`, `B = ρζ′·z × x`, as [`round_axis`] has it), so the flux `x·n` is a sum of `cosᵃu
+/// sinᵇu`, `a + b` at most two, and each integrand a product of at most two of `1`, `cos u` and
+/// `sin u` with the flux: a sum of such terms with `a + b` at most four, which
+/// [`power_integrals`] integrates exactly. [`inner_rule`]'s Gauss rule of 24 points on pieces no
+/// longer than a turn integrates such a polynomial to rounding, so the two differ by rounding.
+fn round_moments(s: &Surface, (lo, at, to): (f64, f64, f64), c: Point3) -> Option<[f64; 11]> {
+    let (f, [rho, zeta, d_rho, d_zeta]) = meridian_point(s, at)?;
+    let w = f.origin + f.z * zeta - c;
+    let (p, q) = (f.x * rho, f.y * rho);
+    let (a, b) = (
+        f.y.cross(f.z) * (rho * d_zeta),
+        f.z.cross(f.x) * (rho * d_zeta),
+    );
+    let n0 = f.x.cross(f.y) * (-rho * d_rho);
+    // The flux's terms in 1, cos u, sin u, cos²u, cos u sin u and sin²u.
+    let phi = [
+        w.dot(n0),
+        w.dot(a) + p.dot(n0),
+        w.dot(b) + q.dot(n0),
+        p.dot(a),
+        p.dot(b) + q.dot(a),
+        q.dot(b),
+    ];
+    let j = power_integrals(lo, to);
+    // ∫ cosᵃu sinᵇu · flux, term by term of the flux.
+    let with_flux = |a: usize, b: usize| {
+        phi[0] * j[a][b]
+            + phi[1] * j[a + 1][b]
+            + phi[2] * j[a][b + 1]
+            + phi[3] * j[a + 2][b]
+            + phi[4] * j[a + 1][b + 1]
+            + phi[5] * j[a][b + 2]
+    };
+    let [m1, mc, ms, mcc, mcs, mss] = [
+        with_flux(0, 0),
+        with_flux(1, 0),
+        with_flux(0, 1),
+        with_flux(2, 0),
+        with_flux(1, 1),
+        with_flux(0, 2),
+    ];
+    let (w, p, q) = (w.to_array(), p.to_array(), q.to_array());
+    let first = |i: usize| (w[i] * m1 + p[i] * mc + q[i] * ms) / 4.0;
+    let second = |i: usize, k: usize| {
+        (w[i] * w[k] * m1
+            + (w[i] * p[k] + p[i] * w[k]) * mc
+            + (w[i] * q[k] + q[i] * w[k]) * ms
+            + p[i] * p[k] * mcc
+            + (p[i] * q[k] + q[i] * p[k]) * mcs
+            + q[i] * q[k] * mss)
+            / 5.0
+    };
+    Some([
+        m1 / 3.0,
+        first(0),
+        first(1),
+        first(2),
+        second(0, 0),
+        second(1, 1),
+        second(2, 2),
+        second(0, 1),
+        second(1, 2),
+        second(2, 0),
+        rho.abs() * d_rho.hypot(d_zeta) * (to - lo),
+    ])
 }
 
 /// How many even steps along a coedge its table of parameters takes.
@@ -2514,6 +2712,125 @@ mod tests {
         assert!((got[0] - 1.0 / 3.0).abs() <= 1e-15, "{}", got[0]);
         assert!((got[1] - want).abs() <= 1e-9, "{}", got[1]);
         assert!(calls.get() <= 10_000, "{} calls", calls.get());
+    }
+
+    /// The moments' inner integrals in closed form along a plane's `u`, an extrusion's
+    /// generators and round the axis of a cylinder, cone, sphere or torus against the Gauss rules the faces of other
+    /// surfaces take, on random frames, references and spans, both ways and past a turn.
+    #[test]
+    fn the_moments_inner_integrals_in_closed_form_are_the_rule_s() {
+        use crate::geom::{Circle, Cone, Cylinder, Extrusion, Line, Plane, Sphere, Torus};
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+        };
+        for trial in 0..200 {
+            let mut v3 = |k: f64| Vec3::new(next() * k, next() * k, next() * k);
+            let frame = Frame::new(v3(20.0), v3(1.0), v3(1.0)).unwrap();
+            let c = v3(30.0);
+            let dir = v3(3.0);
+            let line = Curve::Line(Line {
+                origin: v3(10.0),
+                dir: v3(2.0),
+            });
+            let circle = Curve::Circle(Circle {
+                frame: Frame::new(v3(10.0), v3(1.0), v3(1.0)).unwrap(),
+                radius: 1.0 + 5.0 * next().abs(),
+            });
+            let surfaces = [
+                (Surface::Plane(Plane { frame }), false, 8),
+                (
+                    Surface::Extrusion(Box::new(Extrusion { curve: line, dir })),
+                    true,
+                    8,
+                ),
+                (
+                    Surface::Extrusion(Box::new(Extrusion { curve: circle, dir })),
+                    true,
+                    8,
+                ),
+                (
+                    Surface::Cylinder(Cylinder {
+                        frame,
+                        radius: 0.5 + 8.0 * next().abs(),
+                    }),
+                    false,
+                    24,
+                ),
+                (
+                    Surface::Cone(Cone {
+                        frame,
+                        radius: 0.5 + 8.0 * next().abs(),
+                        half_angle: 1.2 * next(),
+                    }),
+                    false,
+                    24,
+                ),
+                (
+                    Surface::Sphere(Sphere {
+                        frame,
+                        radius: 0.5 + 8.0 * next().abs(),
+                    }),
+                    false,
+                    24,
+                ),
+                (
+                    Surface::Torus(Torus {
+                        frame,
+                        major: 4.0 + 8.0 * next().abs(),
+                        minor: 0.5 + 3.0 * next().abs(),
+                    }),
+                    false,
+                    24,
+                ),
+            ];
+            let (lo, at) = (next() * 4.0, next() * 4.0);
+            // Short, long, backwards and past a whole turn.
+            let to = lo + next() * [1e-3, 1.0, 4.0, 15.0][trial % 4];
+            let density = |p: Point3, n: Vec3| moment_density(c, p, n);
+            // What rounding is a share of in each term: `x = p − c` is rounded to the size of
+            // the coordinates it is taken from, and each term is a product of up to three of
+            // them with the normal.
+            let sizes = |p: Point3, n: Vec3| {
+                let r = p.norm() + c.norm();
+                let n = n.norm();
+                [
+                    r * n,
+                    r * r * n,
+                    r * r * n,
+                    r * r * n,
+                    r * r * r * n,
+                    r * r * r * n,
+                    r * r * r * n,
+                    r * r * r * n,
+                    r * r * r * n,
+                    r * r * r * n,
+                    n,
+                ]
+            };
+            for (s, inner_v, order) in &surfaces {
+                let closed = match s {
+                    Surface::Plane(_) | Surface::Extrusion(_) => {
+                        straight_moments(s, *inner_v, (lo, at, to), c)
+                    }
+                    _ => round_moments(s, (lo, at, to), c).unwrap(),
+                };
+                let rule = inner_rule(s, None, *inner_v, *order, (lo, at, to), &density);
+                let size = inner_rule(s, None, *inner_v, *order, (lo, at, to), &sizes);
+                for k in 0..11 {
+                    assert!(
+                        (closed[k] - rule[k]).abs() <= 1e-12 * size[k].abs().max(1e-300),
+                        "{} trial {trial}, term {k}: {} vs the rule's {}",
+                        s.kind(),
+                        closed[k],
+                        rule[k]
+                    );
+                }
+            }
+        }
     }
 
     #[test]
