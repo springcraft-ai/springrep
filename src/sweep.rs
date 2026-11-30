@@ -1028,6 +1028,11 @@ pub(crate) fn revolve_unchecked(
     if above && below {
         return invalid("revolve axis crosses the profile");
     }
+    if !full {
+        // Where the profile touches the axis inside a segment, the caps and the side meet in that
+        // one point, which only a vertex there lets them share.
+        profile = across::split_at_touches(&profile, n, c)?;
+    }
     if !above {
         e_rho = -e_rho;
     }

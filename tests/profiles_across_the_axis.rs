@@ -1,6 +1,6 @@
 //! `revolve` refuses a profile that crosses its axis, reaching past the axis line on both sides
 //! by more than the tolerance, whatever the angle, and turns one that touches the axis or stays
-//! clear of it. The near misses reach just past the axis between the points a sampled outline
+//! clear of it, by any angle. The near misses reach just past the axis between the points a sampled outline
 //! of each segment would have, where a test by those points let a wrong solid through; each
 //! crossing is shown by a point of the segment worked out in closed form.
 
@@ -11,6 +11,7 @@ use springrep::{
     geom::BSpline,
     math::{Frame, Vec2, Vec3},
     measure,
+    primitive::block,
     profile::{NamedSegment, Profile, Segment},
     sweep::revolve,
     tol,
@@ -211,16 +212,88 @@ fn a_half_disk_on_the_axis_turns_into_a_ball() {
     }
 }
 
-/// A disk of radius r touching the axis, on either side, turns a whole turn into the horn torus,
-/// 2π²r³.
+/// A disk of radius r touching the axis inside its circle, on either side, its centroid r from
+/// the axis: turned by φ it sweeps φ·r·πr² and its circle φ·2πr·r, and a partial turn adds the
+/// two caps, πr² each. The caps and the side meet in the one point where the circle touches the
+/// axis, as at a cone's apex; a whole turn is the horn torus, 2π²r³.
 #[test]
-fn a_disk_touching_the_axis_turns_into_a_horn_torus() {
+fn a_disk_touching_the_axis_turns_into_a_horn_torus_or_part_of_one() {
     let r = 6.0;
     for y in [r, -r] {
         let disk = Profile::circle(Vec2::new(2.0, y), 2.0 * r);
-        let b = turned(&disk, TAU, "horn torus");
-        close(measure::volume(&b), 2.0 * PI * PI * r.powi(3), "horn torus");
+        for angle in [FRAC_PI_2, PI, 1.5 * PI, TAU, -FRAC_PI_2] {
+            let b = turned(&disk, angle, "horn torus");
+            let phi = angle.abs();
+            close(measure::volume(&b), phi * r * PI * r * r, "volume");
+            let caps = if phi < TAU { 2.0 * PI * r * r } else { 0.0 };
+            close(measure::area(&b), caps + phi * 2.0 * PI * r * r, "area");
+        }
     }
+}
+
+/// An ellipse of semi-axes a along the axis and b across it, touching the axis at the end of its
+/// minor axis, is the tangent disk of radius b stretched by a/b: a quarter turn sweeps
+/// (π/2)·b·πab. The parabola y = 5x²/w² over |x| ≤ w, closed by y = 5, touches the axis at its
+/// vertex; as the quadratic spline of control points (−w, 5), (0, −5), (w, 5) a quarter turn
+/// sweeps (π/2)·∫y dA = (π/2)·∫(25 − 25x⁴/w⁴)/2 dx = (π/2)·20w. The hyperbola of apex weight 2
+/// touches the axis at its middle, (5/4 − 2.5 + 5/4)/(3/2) = 0, and half a turn sweeps twice
+/// what a quarter does.
+#[test]
+fn an_ellipse_a_spline_or_a_bezier_touching_the_axis_turns_part_way() {
+    let (a, b) = (9.0, 4.0);
+    let half = |start: f64| {
+        let e = Segment::Ellipse {
+            center: Vec2::new(0.0, b),
+            rotation: 0.0,
+            major: a,
+            minor: b,
+            start,
+            sweep: PI,
+        };
+        NamedSegment::new(e, "skin")
+    };
+    let p = Profile::outline(vec![half(0.0), half(PI)]);
+    let s = turned(&p, FRAC_PI_2, "ellipse");
+    close(measure::volume(&s), FRAC_PI_2 * b * PI * a * b, "ellipse");
+    let w = 10.0;
+    let ctrl = vec![
+        Vec3::new(-w, 5.0, 0.0),
+        Vec3::new(0.0, -5.0, 0.0),
+        Vec3::new(w, 5.0, 0.0),
+    ];
+    let curve = BSpline::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], ctrl).unwrap();
+    let spline = Segment::Spline {
+        curve,
+        reversed: false,
+    };
+    close(
+        measure::volume(&turned(&closed(spline), FRAC_PI_2, "spline")),
+        FRAC_PI_2 * 20.0 * w,
+        "spline",
+    );
+    let p = closed(hyperbola(2.5, 1.0));
+    let quarter = measure::volume(&turned(&p, FRAC_PI_2, "Bézier"));
+    close(
+        measure::volume(&turned(&p, PI, "Bézier")),
+        2.0 * quarter,
+        "Bézier",
+    );
+}
+
+/// The check that refused a part of a horn torus still refuses a solid that passes through
+/// itself: two blocks overlapping, gathered into one arena.
+#[test]
+fn a_solid_passing_through_itself_is_still_refused() {
+    let one = block(&Frame::WORLD, Vec3::new(2.0, 2.0, 2.0), "one").unwrap();
+    let two = block(
+        &Frame::WORLD.translated(Vec3::new(1.0, 1.0, 1.0)),
+        Vec3::new(2.0, 2.0, 2.0),
+        "two",
+    )
+    .unwrap();
+    let mut both = one.clone();
+    both.append(&two);
+    assert!(!check::check(&both).is_empty());
 }
 
 /// A disk of radius 10 centred 18 from the axis, on either side, turns into a ring torus,

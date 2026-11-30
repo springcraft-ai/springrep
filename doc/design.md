@@ -143,7 +143,11 @@ not from points along it, between which a crossing could pass unseen: a line's e
 circle's or an ellipse's ends and the stationary point of `A cos t + B sin t` within its sweep; a
 spline's ends and stationary points, solved exactly on each piece of degree at most three; and a
 rational Bézier from its control values, between which it lies, halved by de Casteljau only where
-they straddle the line and its ends do not.
+they straddle the line and its ends do not. Where a profile touches the axis inside a segment,
+as a circle tangent to the axis does, a partial turn first cuts the segment there, so that the
+caps and the side meet at a vertex, as at a cone's apex: in closed form for an arc, a circle or
+an ellipse, and for a rational Bézier where the numerator of its derivative changes sign; a
+spline that touches is cut as its Bézier spans.
 
 A periodic B-spline of any degree up to 3 is made from its knots and control points
 (`BSpline::periodic`, the first `p` points repeated after the rest and the knots a period apart at
