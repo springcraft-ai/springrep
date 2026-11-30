@@ -56,6 +56,7 @@ mod saddle_patch;
 #[cfg(test)]
 pub(crate) use saddle::corner as saddle_corner;
 mod prism;
+mod rim;
 mod rolling;
 mod run;
 mod sew;
@@ -715,7 +716,8 @@ fn blend_settled(
     spines: &[Spine],
 ) -> Result<Brep> {
     let asked = picked.clone();
-    // A prism's whole top loop, over walls square to its top, is rounded outright.
+    // A prism's whole top loop, over walls square to its top, and holes' rims are rounded
+    // outright.
     if let Kind::Fillet { radius } = kind
         && !settled
         && spines.is_empty()
@@ -733,6 +735,9 @@ fn blend_settled(
             })
             .collect();
         if let Some(out) = prism::top_loop(body, &picked, radius, &names) {
+            return Ok(out);
+        }
+        if let Some(out) = rim::rims(body, &picked, radius, &names) {
             return Ok(out);
         }
     }
