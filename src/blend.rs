@@ -55,6 +55,7 @@ mod saddle_patch;
 #[cfg(test)]
 #[cfg(test)]
 pub(crate) use saddle::corner as saddle_corner;
+mod prism;
 mod rolling;
 mod run;
 mod sew;
@@ -714,6 +715,27 @@ fn blend_settled(
     spines: &[Spine],
 ) -> Result<Brep> {
     let asked = picked.clone();
+    // A prism's whole top loop, over walls square to its top, is rounded outright.
+    if let Kind::Fillet { radius } = kind
+        && !settled
+        && spines.is_empty()
+        && !rolling_forced()
+        && !verifying()
+        && forced().is_none()
+    {
+        let names: Vec<BTreeSet<FaceName>> = picked
+            .iter()
+            .map(|pk| {
+                pk.pairs
+                    .iter()
+                    .map(|&p| kind.face_name(feature, p))
+                    .collect()
+            })
+            .collect();
+        if let Some(out) = prism::top_loop(body, &picked, radius, &names) {
+            return Ok(out);
+        }
+    }
     // A tangent chain with an edge no constant section sweeps (neither a line nor a circle about
     // both faces' axis) takes the rolling ball's surface all along. Each such chain is filleted
     // in turn and the rest picked again from the result, where that chain's edges are gone.
@@ -1351,6 +1373,18 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn force_rolling(on: bool) {
     ROLLING.set(on);
+}
+
+/// The one way tests force this thread's blends to be made, if any.
+fn forced() -> Option<()> {
+    #[cfg(test)]
+    {
+        FORCE.get().map(|_| ())
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
 }
 
 fn rolling_forced() -> bool {
