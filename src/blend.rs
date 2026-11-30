@@ -225,7 +225,10 @@ pub fn chamfer_two_edges(
 /// A chamfer of `edge` itself set back `distance` on face `first`, one of the two it lies between,
 /// whose bevel leaves that face at `angle` (radians) to it, turned back toward the edge, in the
 /// section square to the edge, and runs to where it first meets the other face. It is the chamfer
-/// of two distances whose second is the straight distance from the edge to that point.
+/// of two distances whose second is the straight distance from the edge to that point. Along a
+/// tangent chain with an edge no constant section sweeps (an ellipse, a spline), that second
+/// distance runs with the faces' angle, and the bevel is swept square to the chain and fitted
+/// within a tenth of the linear tolerance.
 pub fn chamfer_distance_angle(
     body: &Brep,
     edge: EdgeId,
@@ -249,6 +252,33 @@ pub fn chamfer_distance_angle(
     };
     let pair = EdgeName { a, b, exact: true };
     let picked = pick(&apart, &[pair], &skip, true).map_err(|e| own_error(body, e))?;
+    // A chain no constant section sweeps takes the bevel at the angle in each plane square to it,
+    // as [`blend_settled`] sends it to the rolling ball's machinery.
+    if rolling_forced()
+        || picked
+            .iter()
+            .any(|pk| matches!(section(&apart, pk), Err(Error::Unsupported(_))))
+    {
+        if !(distance.is_finite() && distance > tol::LINEAR) {
+            return invalid("a blend's size must be positive");
+        }
+        let kind = Kind::Chamfer {
+            setback: [distance; 2],
+        };
+        let names: Vec<BTreeSet<FaceName>> = picked
+            .iter()
+            .map(|pk| {
+                pk.pairs
+                    .iter()
+                    .map(|&p| kind.face_name(feature, p))
+                    .collect()
+            })
+            .collect();
+        let shape = rolling::Shape::Angled { distance, angle };
+        let out = rolling::swept(&apart, &picked, shape, None, &names, &[])
+            .map_err(|e| own_error(body, e))?;
+        return Ok(own_names(body, out));
+    }
     let pk = picked
         .iter()
         .find(|pk| pk.edge == edge)
@@ -5143,6 +5173,82 @@ mod tests {
                 assert!(
                     (a - b).abs() < 1e-11 * a,
                     "boss {boss}: cone area {a}, swept {b}"
+                );
+                assert_eq!(exact.face_count(), swept.face_count());
+            }
+        }
+    }
+
+    #[test]
+    fn a_chamfer_of_a_distance_and_an_angle_swept_round_a_circular_rim_is_the_exact_cone() {
+        // On a circle about both faces' axis the exact chamfer of a distance and an angle is a
+        // cone, worked in the one section from the faces' traces there; the bevel swept square to
+        // the chain, found afresh in each plane, must give the same solid to well within its
+        // tenth of the tolerance. A hole's rim in a block's top and a boss's foot on a dome of
+        // radius 25, whose trace in every such plane is a circle, so the bevel leaves a curved
+        // trace there; set back on either face.
+        let dome = || {
+            let p = Vec2::new;
+            let plane = Frame::new(Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::X).unwrap();
+            let outline = Profile::outline(vec![
+                NamedSegment::line(p(0.0, 0.0), p(20.0, 0.0), "bottom"),
+                NamedSegment::line(p(20.0, 0.0), p(20.0, 5.0), "rim"),
+                NamedSegment::arc(
+                    p(0.0, -10.0),
+                    25.0,
+                    0.75f64.atan(),
+                    FRAC_PI_2 - 0.75f64.atan(),
+                    "crown",
+                ),
+                NamedSegment::line(p(0.0, 15.0), p(0.0, 0.0), "axis"),
+            ]);
+            sweep::revolve(&outline, &plane, Vec3::ZERO, Vec3::Z, TAU, "disc").unwrap()
+        };
+        let circle = Profile::circle(Vec2::ZERO, 6.0);
+        let bodies = [
+            (
+                boolean::difference(
+                    &block(),
+                    &sweep::extrude(&circle, &up(0.0), 12.0, "rod").unwrap(),
+                )
+                .unwrap(),
+                "block.end",
+            ),
+            (
+                boolean::union(
+                    &dome(),
+                    &sweep::extrude(&circle, &up(5.0), 20.0, "rod").unwrap(),
+                )
+                .unwrap(),
+                "disc.crown",
+            ),
+        ];
+        for (body, flat) in &bodies {
+            let pair = EdgeName {
+                a: "rod.side",
+                b: flat,
+                exact: false,
+            };
+            let rim = picked_edges(body, &pair).unwrap()[0];
+            for (on, angle) in [("rod.side", 0.9), (*flat, 0.7)] {
+                let first = faces_named(body, on).into_iter().next().unwrap();
+                let made = |rolling: bool| {
+                    force_rolling(rolling);
+                    let out = chamfer_distance_angle(body, rim, first, 1.0, angle, "c");
+                    force_rolling(false);
+                    out.unwrap()
+                };
+                let (exact, swept) = (made(false), made(true));
+                assert!(check::check(&swept).is_empty());
+                let (a, b) = (measure::volume(&exact), measure::volume(&swept));
+                assert!(
+                    (a - b).abs() < 1e-11 * a,
+                    "{flat} on {on}: cone {a}, swept {b}"
+                );
+                let (a, b) = (measure::area(&exact), measure::area(&swept));
+                assert!(
+                    (a - b).abs() < 1e-11 * a,
+                    "{flat} on {on}: cone area {a}, swept {b}"
                 );
                 assert_eq!(exact.face_count(), swept.face_count());
             }

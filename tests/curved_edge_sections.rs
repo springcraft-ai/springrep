@@ -1,7 +1,9 @@
 //! Chamfers along curved edges no constant section sweeps: an elliptic cylinder's rim, an elliptic
 //! hole's rim, an elliptic boss's foot and a spline prism's rim. Each bevel is the straight line,
 //! in the plane square to the edge, between the points of the two faces there at the chamfer's
-//! straight distances from the edge, swept along the edge and fitted.
+//! straight distances from the edge, swept along the edge and fitted; or, for a chamfer of a
+//! distance and an angle, from the point of the first face at that distance, leaving its trace at
+//! that angle, to where it meets the other face.
 //!
 //! The measures are worked from the section by Pappus and Steiner: a section of area `A` whose
 //! centroid lies `x̄` from the edge, square to a plane curve of curvature `κ` and swept along it,
@@ -15,7 +17,10 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2, TAU};
 
 use springrep::{
     Error,
-    blend::{EdgeName, chamfer, chamfer_two_named, chamfer_variable, fillet_variable_section},
+    blend::{
+        EdgeName, chamfer, chamfer_distance_angle, chamfer_two_named, chamfer_variable,
+        fillet_variable_section,
+    },
     boolean::{difference, union},
     check,
     geom::{Curve, Surface},
@@ -645,4 +650,72 @@ fn named(b: &Brep, feature: &str, face: &str) -> bool {
         .filter(|n| n.feature == feature)
         .collect();
     !of.is_empty() && of.iter().all(|n| n.face == face)
+}
+
+/// One edge of `b`'s rim at height `z` and the faces it lies between, `top` first: its top face
+/// (`top` carries a face name "end") and the wall.
+fn rim_at(b: &Brep, z: f64) -> (EdgeId, FaceId, FaceId) {
+    let e = b
+        .edge_ids()
+        .find(|&e| {
+            let x = b.edge(e);
+            x.curve.as_ref().is_some_and(|c| {
+                let mid = c.eval(0.5 * (x.range.0 + x.range.1));
+                (mid.z - z).abs() < 1e-9
+            })
+        })
+        .expect("a rim edge");
+    let faces: Vec<FaceId> = b.edge_uses(e).iter().map(|&c| b.coedge_face(c)).collect();
+    let is_top = |f: FaceId| b.face(f).names.iter().any(|n| n.face == "end");
+    let top = *faces.iter().find(|&&f| is_top(f)).expect("a top face");
+    let wall = *faces.iter().find(|&&f| !is_top(f)).expect("a wall");
+    (e, top, wall)
+}
+
+#[test]
+fn an_elliptic_cylinders_rim_takes_a_chamfer_of_a_distance_and_an_angle_by_pappus() {
+    // The top and the wall meet square in every plane square to the rim, so a bevel set back `d`
+    // on one at `α` to it, turned back toward the rim, meets the other `d·tan α` from the rim: the
+    // chamfer of two distances, by Pappus as above. Set back 2 on the top at atan ½, it reaches 1
+    // down the wall; set back 1 down the wall at a third of a half turn, √3 in on the top.
+    let (a, b, h) = (10.0, 6.0, 8.0);
+    let l = perimeter(a, b);
+    let drum = drum();
+    let (rim, top_face, wall_face) = rim_at(&drum, h);
+    for (on_top, d, angle) in [(true, 2.0, 0.5f64.atan()), (false, 1.0, PI / 3.0)] {
+        let (top, wall) = if on_top {
+            (d, d * angle.tan())
+        } else {
+            (d * angle.tan(), d)
+        };
+        let first = if on_top { top_face } else { wall_face };
+        let out = chamfer_distance_angle(&drum, rim, first, d, angle, "c").unwrap();
+        assert!(check::check(&out).is_empty());
+        assert_eq!((faces_of(&out, "c"), out.face_count()), (2, 6));
+        let volume = PI * a * b * h - 0.5 * top * wall * (l - TAU * top / 3.0);
+        let area = 2.0 * PI * a * b + l * h - (top * l - PI * top * top) - wall * l
+            + (top * top + wall * wall).sqrt() * (l - PI * top);
+        close(measure::volume(&out), volume, 1e-11, "volume");
+        close(measure::area(&out), area, 1e-11, "area");
+    }
+}
+
+#[test]
+fn a_spline_prisms_rim_takes_a_chamfer_of_a_distance_and_an_angle_by_pappus() {
+    // The bean stood 6 high, its top rim set back 1 on the top at a third of a half turn: the
+    // bevel meets the wall √3 below the rim all along, the right triangle of legs 1 and √3, its
+    // centroid 1/3 in from the wall; the bevel 2 across, its middle ½ in.
+    let (area0, l, _) = bean_measures(4);
+    let (h, d, angle) = (6.0, 1.0, PI / 3.0);
+    let wall = d * angle.tan();
+    let prism = extrude(&bean(), &up(0.0), h, "bean").unwrap();
+    let (rim, top, _) = rim_at(&prism, h);
+    let out = chamfer_distance_angle(&prism, rim, top, d, angle, "c").unwrap();
+    assert!(check::check(&out).is_empty());
+    let removed = 0.5 * d * wall * (l - TAU * d / 3.0);
+    close(measure::volume(&out), area0 * h - removed, 1e-11, "volume");
+    let area = 2.0 * area0 + l * h - (d * l - PI * d * d) - wall * l
+        + (d * d + wall * wall).sqrt() * (l - PI * d);
+    close(measure::area(&out), area, 1e-11, "area");
+    assert_eq!((faces_of(&out, "c"), out.face_count()), (10, 13));
 }
