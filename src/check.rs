@@ -289,6 +289,19 @@ pub(crate) fn check_structure(b: &Brep) -> Vec<Issue> {
     remembered(b, false, false, false, false, false)
 }
 
+/// [`check_structure`] for a solid its caller has proved free of faces passing through each other
+/// away from the edges they share, as a convex polytope grown by a distance is: each one-sheet
+/// solid's sense is settled by a ray where one settles it, as [`check`] settles it, rather than by
+/// the volume integral. The ray's proof needs exactly what the search for crossings would find
+/// and the caller has proved: no two faces sharing no edge meet (faces sharing one are searched by
+/// the ray's own test). Given that, it finds what [`check_structure`] finds, as [`checked`] says;
+/// without it, it may pass a solid that passes through itself, so it must not be called there.
+// Called by the offset of a convex polytope once it is built on this; until then only tests call it.
+#[allow(dead_code)]
+pub(crate) fn check_uncrossed(b: &Brep) -> Vec<Issue> {
+    remembered(b, false, false, false, true, false)
+}
+
 /// Where two faces of one solid of `b` that share no edge meet, and how far they pass through each
 /// other there: an imported mesh stitched with small folds passes through itself by microns.
 pub fn self_crossings(b: &Brep) -> Vec<SelfCrossing> {
@@ -767,12 +780,13 @@ fn checked(
     }
     let mut cache = PairCache::default();
     // A solid of one sheet is settled by a ray where one settles it; the volume integral settles
-    // every other solid, and any the ray leaves open. The ray's proof needs the search below to
-    // find no two faces passing through each other, so it is used only where that search runs.
+    // every other solid, and any the ray leaves open. The ray's proof needs no two faces to pass
+    // through each other: the search below finds none where it runs, and without it the ray is
+    // asked only by `check_uncrossed`, whose caller has proved there are none.
     let mut outward: IdSet<SolidId> = IdSet::default();
     if out.is_empty() {
         for s in b.solid_ids() {
-            if rays && crossing && faces_outward(b, &domains, &mut cache, s) {
+            if rays && faces_outward(b, &domains, &mut cache, s) {
                 outward.insert(s);
                 continue;
             }
@@ -4417,6 +4431,34 @@ mod tests {
             assert!(!issues.is_empty());
             assert_eq!(check(&turned), issues);
             assert_eq!(hits(), was + 2);
+        }
+    }
+
+    // A convex solid free of crossings by construction, settled by a ray without the search for
+    // crossings, has the issues the structure's check by the volume integral finds: none for
+    // offset blocks and balls placed at random, and the same list for each turned inside out.
+    #[test]
+    fn an_uncrossed_solid_settled_by_a_ray_has_the_structures_issues() {
+        let mut lcg = Lcg(0x0c0_55ed);
+        for _ in 0..6 {
+            let mut d = || lcg.next() as f64 / u64::MAX as f64;
+            let at = Frame::new(Vec3::new(20.0 * d(), -5.0 * d(), d()), Vec3::Z, Vec3::X).unwrap();
+            let size = Vec3::new(1.0 + d(), 2.0 + d(), 1.0 + 3.0 * d());
+            let block = crate::primitive::block(&at, size, "b").unwrap();
+            let rounded = crate::edit::offset(&block, 0.1 + d(), "o").unwrap();
+            let ball = crate::primitive::sphere(&at, 1.0 + d(), "s").unwrap();
+            for b in [block, rounded, ball] {
+                assert!(check_uncrossed(&b).is_empty());
+                assert_eq!(check_uncrossed(&b), check_structure(&b));
+                let mut turned = b.clone();
+                for f in turned.face_ids().collect::<Vec<_>>() {
+                    let rev = turned.face(f).reversed;
+                    turned.face_mut(f).reversed = !rev;
+                }
+                let issues = check_structure(&turned);
+                assert!(!issues.is_empty());
+                assert_eq!(check_uncrossed(&turned), issues);
+            }
         }
     }
 
