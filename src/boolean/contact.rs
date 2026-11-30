@@ -32,12 +32,47 @@ fn normal_turn(s: &Surface, p: Point3, e: [Vec3; 2], flip: bool) -> Option<[Vec3
     if det <= f64::EPSILON * g11 * g22 {
         return pole_turn(s, uv, e).map(|t| t.map(|x| x * sign));
     }
+    // At a pole of a closed-form surface `∂u` is a rounding residue, though its metric stays
+    // well-conditioned (the parameters are orthogonal there), and a step along the surface is
+    // millions of turns of `u`: the normals read there are noise. The step is taken on the
+    // surface itself instead.
+    if !matches!(s, Surface::Nurbs(_)) && (s.line_is_point(uv, false) || s.line_is_point(uv, true))
+    {
+        return smooth_pole_turn(s, p, uv, e).map(|t| t.map(|x| x * sign));
+    }
     let turn = |d: Vec3| {
         let (bu, bv) = (su.dot(d) * STEP, sv.dot(d) * STEP);
         let step = Vec2::new((g22 * bu - g12 * bv) / det, (g11 * bv - g12 * bu) / det);
         let (a, b) = (uv + step, uv - step);
         (s.normal(a.x, a.y) - s.normal(b.x, b.y)) * (sign / (2.0 * STEP))
     };
+    Some([turn(e[0]), turn(e[1])])
+}
+
+/// The normal's turn along `e` at `p`, a pole of a closed-form surface at `uv`, from the normals
+/// at the surface's points a step either side of `p` along each direction. `None` where the pole
+/// is a conical point, as a cone's apex is, a spindle torus's dimple or the tip of a meridian
+/// meeting its axis aslant: there the normal differs with the line leaving the pole, the surface
+/// has no tangent plane and no gap form.
+fn smooth_pole_turn(s: &Surface, p: Point3, uv: Vec2, e: [Vec3; 2]) -> Option<[Vec3; 2]> {
+    let along_v = !s.line_is_point(uv, false);
+    let n0 = s.normal(uv.x, uv.y);
+    let smooth = (1..4).all(|k| {
+        let w = if along_v {
+            Vec2::new(uv.x, k as f64 / 3.0)
+        } else {
+            Vec2::new(uv.x + k as f64 * std::f64::consts::FRAC_PI_2, uv.y)
+        };
+        s.normal(w.x, w.y).cross(n0).norm() <= tol::TANGENT
+    });
+    if !smooth {
+        return None;
+    }
+    let at = |q: Point3| {
+        let w = s.project(q);
+        s.normal(w.x, w.y)
+    };
+    let turn = |d: Vec3| (at(p + d * STEP) - at(p - d * STEP)) * (0.5 / STEP);
     Some([turn(e[0]), turn(e[1])])
 }
 
@@ -457,6 +492,73 @@ mod tests {
             frame: Frame::from_axis(Point3::ZERO, Vec3::X).unwrap(),
         });
         assert!(touch_at(&ball, &wall, Point3::ZERO).is_none());
+    }
+
+    #[test]
+    fn a_ball_on_a_plane_at_its_pole_touches_there() {
+        // The ball's axis along z, so the point it rests on is its south pole, where `u` does not
+        // move the point: the gap is (x² + y²)/4 all round, the reach √(4·tol), on frames away from
+        // the origin where the pole's parameters round either way.
+        for k in 0..6 {
+            let at = Vec3::new(1.0, -2.0, 0.5) * (0.37 * k as f64);
+            let z = Vec3::new(0.1 * k as f64, -0.2, 1.0).unit().unwrap();
+            let ball = Surface::Sphere(Sphere {
+                frame: Frame::from_axis(at + z * 2.0, z).unwrap(),
+                radius: 2.0,
+            });
+            let floor = Surface::Plane(Plane {
+                frame: Frame::from_axis(at, z).unwrap(),
+            });
+            let want = (4.0 * tol::LINEAR).sqrt();
+            for (a, b) in [(&ball, &floor), (&floor, &ball)] {
+                let t = touch_at(a, b, at).expect("a point touch");
+                assert!((t.reach - want).abs() <= 1e-8 * want, "{k}: {}", t.reach);
+                // The ball bends away from the floor along the floor's normal, up.
+                assert_eq!(side_of(&ball, &floor, at), Some(true), "{k}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plane_along_a_cones_generator_touches_it_along_the_line_not_at_its_apex() {
+        // The plane through a generator, tangent to the cone all along it: at the apex, where the
+        // cone has no tangent plane, they touch along that line, not at a point alone, and they
+        // do not cross there.
+        for k in 0..6 {
+            let at = Vec3::new(1.0, -2.0, 0.5) * (0.37 * k as f64);
+            let z = Vec3::new(0.1 * k as f64, -0.2, 1.0).unit().unwrap();
+            let f = Frame::from_axis(at, z).unwrap();
+            let a = 0.5f64;
+            let cone = Surface::Cone(crate::geom::Cone {
+                frame: f,
+                radius: 0.0,
+                half_angle: a,
+            });
+            // Tangent along u = 0: the normal there is cos a·x − sin a·z.
+            let n = f.x * a.cos() - f.z * a.sin();
+            let plane = Surface::Plane(Plane {
+                frame: Frame::from_axis(at, n).unwrap(),
+            });
+            // And a wider cone on the same apex, its axis tilted away from that generator by as
+            // much as its half angle is wider, tangent to the first along it from inside.
+            let d = 0.2f64;
+            let tilted = f.z * d.cos() - f.x * d.sin();
+            let wider = Surface::Cone(crate::geom::Cone {
+                frame: Frame::new(at, tilted, f.x * d.cos() + f.z * d.sin()).unwrap(),
+                radius: 0.0,
+                half_angle: a + d,
+            });
+            for (s, t) in [
+                (&cone, &plane),
+                (&plane, &cone),
+                (&cone, &wider),
+                (&wider, &cone),
+            ] {
+                let got = touch_at(s, t, at);
+                assert!(got.is_none(), "{k} {} {}: {got:?}", s.kind(), t.kind());
+                assert!(crossing_reach(s, t, at).is_none(), "{k}");
+            }
+        }
     }
 
     // The plane x = R − r is tangent to the torus about z at its inner equator, a saddle that
