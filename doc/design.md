@@ -1218,25 +1218,51 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   corner earlier chamfers have cut), runs past it and is trimmed by each of those planes: the body
   there is the region inside all of them. The tools cut such a piece; chamfering a solid's edges
   one after another this way mitres each corner.
-- **At a sphere.** Three or more fillets on every edge of a corner of planes, all convex or all
+- **At a sphere.** Three or more fillets on every edge of a corner of planes, or three on every
+  edge of a corner where some of the faces are cylinders, cones, spheres or tori, all convex or all
   concave, at any angles, stop short of the corner where a sphere closes it: the rolling ball's
   corner, the blend being the union of the balls that fit inside the body (Rossignac and Requicha
-  1984). The ball `r` from all the planes on the side it rolls has its centre on each fillet's
-  spine, since each spine runs `r` from both its planes; so each fillet stops on the section through
-  the centre, and its end is a great circle arc from the ball's foot on one plane to its foot on the
+  1984). The ball `r` from all the faces on the side it rolls has its centre on each fillet's
+  spine, since each spine runs `r` from both its faces; so each fillet stops on its section through
+  the centre, and its end is a great circle arc from the ball's foot on one face to its foot on the
   other. With three planes the centre is where the planes `r` in meet; with more it is their least
-  squares point, which must lie `r` from every one (an octahedron's corner). The patch is the spherical polygon of the feet, and
-  the material the corner loses (or, concave, gains) is the cell between the end sections, the
-  centre and the corner, less the ball: for three planes of solid angle Ω, the cell less Ωr³/3. The
-  cell is the cone the end sections bound, within the corner's planes, each a little further out,
-  by as much as moves their meeting point a tenth of the radius: spanned by twice the corner's own
-  coordinates along the cone, as it once was, a sharp corner's cell ran out through a thin body's
-  far side, and a concave corner's tool added material outside the body. The
-  sphere's poles lie on the great circle square to the direction from the centre to the corner, and
-  its seam opposite it, both off the patch, since the corner stands `r` off every plane and so every
-  foot lies within a quarter turn of that direction; only a corner so sharp a foot lies on that
-  great circle is refused. On a prism whose normals are 68.2° apart the result holds the hand
-  volume to 1.5e-16 and the hand area exactly. A concave corner is added with the tools.
+  squares point, which must lie `r` from every one (an octahedron's corner). Among curved faces it
+  is where the faces' offsets by `r` meet, each an exact surface of its own kind (a parallel
+  plane, a coaxial cylinder, a cone of the same angle, a concentric sphere, a torus about the same
+  core circle): two planes and a cylinder, sphere or cone where the planes' line crosses the third,
+  a quadratic; a plane and two cylinders square to it where their circles cross on it; otherwise
+  by Newton's method on the faces' signed distances from where their tangent planes so offset
+  meet, the root checked against all three. A straight piece stops on the plane through the centre
+  square to its edge; a piece on a circular edge, whose spine is a circle about the edge's axis,
+  stops on the meridian plane through the centre, which is not square to the edge at the vertex,
+  so it turns short of the vertex rather than running a distance short of it. Each such section
+  holds the centre and the feet on its piece's two faces, the normals there, so the patch is still
+  the spherical polygon of the feet. The material the corner loses (or, concave, gains) is the
+  cell between the end sections, the centre and the corner, less the ball: for three planes of
+  solid angle Ω, the cell less Ωr³/3. The cell is the cone the end sections bound, within the
+  material side of each of the corner's faces, each moved a little further out, by as much as
+  moves the point where their tangent planes at the feet meet a tenth of the radius: spanned by
+  twice the corner's own coordinates along the cone, as it once was, a sharp corner's cell ran out
+  through a thin body's far side, and a concave corner's tool added material outside the body. A
+  plane face's side is a half space. A curved face's is the inside of its cylinder, sphere, cone or
+  torus's tube, which holds the material where the face bends away from it (a convex face round a
+  convex corner, the wall of a pocket round a concave one); that side is convex there (a tube's
+  where the foot is on its outer half), so it lies within its tangent plane at the foot, and those
+  planes bound the cone. The cell is then the material and a layer past its faces as thin as the
+  clearance, with no allowance for curvature and no bound on its reach to guess. Where a face bends
+  into the material (a bore's wall at a convex corner, a boss's at a concave one) the material
+  reaches round behind the face, where no such side separates it from material the corner keeps:
+  the tools refuse that corner, and only the sewing, which needs no cell, closes it. The sphere's
+  poles lie on
+  the great circle square to the patch's middle, and its seam opposite it, both off the patch: at a
+  corner of planes the middle is the direction from the centre to the corner, which stands `r` off
+  every plane, so every foot lies within a quarter turn of it; a curved face bends away from its
+  tangent plane, and a foot on it can lie further round, so among curved faces the middle is the
+  direction as far from all three feet. Only a corner so sharp a foot lies on that great circle is
+  refused. On a prism whose normals are 68.2° apart the result holds the hand volume to 1.5e-16
+  and the hand area exactly; a half cylinder and a lens's prism rounded on every edge, and a half
+  cylinder's pocket rounded inside, hold Steiner's figures for their inner bodies grown to within
+  6e-16. A concave corner is added with the tools.
 - **Along a ridge** ([`blend/ridge.rs`](../src/blend/ridge.rs)). Four convex fillets at a corner
   of four planes that no one ball touches (a pyramid's apex on a rectangle) split it, as the union
   of the balls inside does: the lines `r` in from two opposite planes meet the other two planes `r`

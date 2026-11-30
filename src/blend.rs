@@ -25,9 +25,10 @@
 //! (`run`); on a curved
 //! face met at a glancing angle it runs on only until that surface takes in its whole section. A
 //! concave piece whose strip is wider than its face runs over the face's convex edge and is
-//! trimmed by the face past it. Three or more fillets meeting at a corner of planes close with the
-//! sphere touching them all, the rolling ball's corner (Rossignac and Requicha 1984), or where no
-//! one ball touches four planes, with two such corners and a round between them ([`ridge`]). Where
+//! trimmed by the face past it. Three or more fillets meeting at a corner of planes, or three at a
+//! corner where some of the faces are cylinders, cones, spheres or tori, close with the sphere
+//! touching them all, the rolling ball's corner (Rossignac and Requicha 1984), or where no one ball
+//! touches four planes, with two such corners and a round between them ([`ridge`]). Where
 //! the balls at an edge's two ends take the whole edge, as a plate's full round does, the edge has
 //! no piece and the two corners meet on the section through both balls' centre. Balls within the
 //! tolerance of that take it too: the strip left between them, or their overlap, is no wider than
@@ -44,7 +45,7 @@ pub use shaped::{
 pub use shaped::{chamfer_variable, fillet_variable_section};
 
 use std::collections::{BTreeSet, HashMap};
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 mod corner;
 mod flat_corner;
@@ -977,8 +978,9 @@ fn blend_settled(
                     cornered = true;
                     continue;
                 };
-                let ball = match corner_ball(body, &picked, &sections, at, v, radius) {
-                    Ok(ball) => ball,
+                let (ball, corner_ends) = match corner_ball(body, &picked, &sections, at, v, radius)
+                {
+                    Ok(found) => found,
                     Err(why) => {
                         let Some(split) =
                             ridge::find(body, &picked, &sections, at, v, radius, feature)?
@@ -993,19 +995,9 @@ fn blend_settled(
                         continue;
                     }
                 };
-                for &i in at {
-                    let end = end_index(body, picked[i].edge, v);
-                    let along = leaving(body, picked[i].edge, v)
-                        .ok_or_else(|| Error::Numerical("an edge with no tangent".into()))?;
-                    // Each round stops where its section passes through the ball's centre.
-                    let short = (ball.centre - body.vertex(v).point).dot(along);
-                    if short <= tol::LINEAR {
-                        return Err(Error::Unsupported(
-                            "fillets meeting at a corner their ball does not stand back from"
-                                .into(),
-                        ));
-                    }
-                    ends[i][end] = End::Short(short);
+                // Each round stops where its section passes through the ball's centre.
+                for (&i, end) in at.iter().zip(corner_ends) {
+                    ends[i][end_index(body, picked[i].edge, v)] = end;
                 }
                 corners.push((at.clone(), ball));
             }
@@ -3584,7 +3576,14 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], feature: &str) -> Result<Brep
                         }
                     }
                 }
-                (t0 - turn[0], span + turn[0] + turn[1])
+                // Ends on meridian planes short of both vertices may leave nothing between them.
+                let total = span + turn[0] + turn[1];
+                if total <= tol::ANGULAR {
+                    return Err(Error::Unsupported(
+                        "a blend whose corners meet along the edge".into(),
+                    ));
+                }
+                (t0 - turn[0], total)
             };
             if !full && total >= TAU {
                 return Err(Error::Unsupported(
@@ -3978,15 +3977,18 @@ fn renamed(mut tool: Brep, blend: &str, names: &BTreeSet<FaceName>) -> Brep {
     tool
 }
 
-/// The sphere that closes a corner where three or more fillets of `radius` meet on as many planes,
-/// every edge there filleted and all convex or all concave: its centre, `radius` from each plane on
+/// The sphere that closes a corner where three or more fillets of `radius` meet on as many faces,
+/// every edge there filleted and all convex or all concave: its centre, `radius` from each face on
 /// the side the fillets' balls roll (inside a convex corner, outside a concave one), and the
-/// directions from the centre to its feet on the planes. Each fillet's spine runs `radius` from both
-/// its planes, so all pass through the centre, and each ends on the section through it: a great
-/// circle arc from the ball's foot on one plane to its foot on the other. The patch is the
-/// spherical polygon of the feet, whatever the angles between the planes. More than three planes
+/// directions from the centre to its feet on the faces. Each fillet's spine runs `radius` from both
+/// its faces, so all pass through the centre, and each ends on its section through it: a great
+/// circle arc from the ball's foot on one face to its foot on the other. The patch is the
+/// spherical polygon of the feet, whatever the angles between the faces. More than three planes
 /// have such a ball only where the planes `radius` in from them meet in one point (an octahedron's
-/// corner); a pyramid's apex on a rectangle splits along a ridge ([`ridge`]).
+/// corner); a pyramid's apex on a rectangle splits along a ridge ([`ridge`]). Three faces of which
+/// some are curved have one where their offsets by `radius` meet ([`offsets_meet`]); a round on
+/// a circular edge then ends on the meridian plane through the centre, not square to its edge at
+/// the vertex, so `edges` holds each end section's normal.
 #[derive(Clone)]
 pub(super) struct Ball {
     centre: Point3,
@@ -3994,27 +3996,44 @@ pub(super) struct Ball {
     feet: Vec<Vec3>,
     /// Whether the corner is convex: the patch takes material off, where a concave one adds it.
     convex: bool,
-    /// The corner, and the directions its filleted edges leave it in.
+    /// The corner, and the normals of its pieces' end sections through the centre, each pointing
+    /// along its piece away from the corner: along a straight edge, the direction it leaves the
+    /// corner in.
     corner: Point3,
     edges: Vec<Vec3>,
+    /// The middle of the patch where the direction to the corner is not ([`Ball::middle`]).
+    toward: Option<Vec3>,
+    /// Whether a face at the corner bends into the material the patch takes off or adds, so that
+    /// the material reaches past the face's tangent plane at the ball's foot: outside a bore at
+    /// a convex corner, or outside a boss at a concave one ([`corner_cell`]).
+    bends_into: bool,
+    /// The corner's curved faces' surfaces, each with the material on the side its level function
+    /// ([`level`]) is negative.
+    curved: Vec<Surface>,
     /// The direction of an edge this corner's ball and the next's take whole ([`vanishes`]): the
     /// two are one sphere, each corner's patch a part of it.
     whole: Option<Vec3>,
 }
 
 impl Ball {
-    /// The direction from the centre to the middle of the patch: toward the corner, which stands
-    /// `radius` off every plane, so every foot lies within a quarter turn of it.
+    /// The direction from the centre to the middle of the patch: toward a corner of planes, which
+    /// stands `radius` off every plane, so every foot lies within a quarter turn of it. A curved
+    /// face bends away from its tangent plane, and the corner can lie more than a quarter turn
+    /// from a foot on it; there the middle is `toward`.
     fn middle(&self) -> Vec3 {
-        (self.corner - self.centre).unit_or_zero()
+        self.toward
+            .unwrap_or_else(|| (self.corner - self.centre).unit_or_zero())
     }
 
-    /// The corner's faces as the planes through the corner that bound the material its patch
-    /// takes off or adds, each a normal pointing out of that material and how much further out
-    /// than the face the plane must stand for the material to lie within it: the planes its feet
-    /// are on.
-    fn walls(&self) -> Vec<(Vec3, f64)> {
-        self.feet.iter().map(|&f| (f, 0.0)).collect()
+    /// The planes that bound the material the patch takes off or adds, one for each foot: the
+    /// face's tangent plane there, as a normal pointing out of that material and the foot. A
+    /// plane face is its own; a face that bends away from the material, its material side convex,
+    /// lies within it, and so does the material.
+    fn walls(&self) -> Vec<(Vec3, Point3)> {
+        self.feet
+            .iter()
+            .map(|&f| (f, self.centre + f * self.radius))
+            .collect()
     }
 
     /// The sphere with both poles and its seam off the patch: the poles on the great circle square
@@ -4043,6 +4062,8 @@ impl Ball {
     }
 }
 
+/// The ball closing the corner at `v`, where the picked edges `at` meet, and how each of those
+/// pieces ends there, in the order of `at`.
 fn corner_ball(
     body: &Brep,
     picked: &[Picked],
@@ -4050,7 +4071,7 @@ fn corner_ball(
     at: &[usize],
     v: VertexId,
     radius: f64,
-) -> Result<Ball> {
+) -> Result<(Ball, Vec<End>)> {
     let faces = faces_at(body, v);
     let corner = body.vertex(v).point;
     let unsupported = |why: &str| {
@@ -4068,51 +4089,177 @@ fn corner_ball(
         return unsupported("with an edge that is not filleted");
     }
     let faces: Vec<FaceId> = faces.into_iter().collect();
-    if faces
+    let planes = faces
         .iter()
-        .any(|&f| !matches!(body.face(f).surface, Surface::Plane(_)))
-    {
-        return unsupported("of faces other than planes");
+        .all(|&f| matches!(body.face(f).surface, Surface::Plane(_)));
+    if !planes && faces.len() > 3 {
+        return unsupported("of four or more faces, not all planes");
     }
     let convex = sections[at[0]].convex;
-    for &i in at {
-        if sections[i].convex != convex || !matches!(sections[i].path, Path::Prism { .. }) {
-            return unsupported("of straight edges not all convex or all concave");
-        }
+    if at.iter().any(|&i| sections[i].convex != convex) {
+        return unsupported("of edges not all convex or all concave");
     }
-    // The point `radius` off each plane where the ball rolls: n_k·(c − corner) = ∓radius, by
-    // least squares over the planes, which more than three must all meet.
+    // The ball's centre stands `radius` off every face on the side the balls roll: inside a
+    // convex corner, outside a concave one.
     let side = if convex { -radius } else { radius };
-    let n: Vec<Vec3> = faces.iter().map(|&f| outward(body, f, corner)).collect();
-    let mut a = [[0.0; 3]; 3];
-    let mut b = [0.0; 3];
-    for nk in &n {
-        let nk = [nk.x, nk.y, nk.z];
-        for r in 0..3 {
-            for c in 0..3 {
-                a[r][c] += nk[r] * nk[c];
+    let (centre, feet, bends_into, curved) = if planes {
+        // The point `radius` off each plane: n_k·(c − corner) = ∓radius, by least squares over
+        // the planes, which more than three must all meet.
+        let n: Vec<Vec3> = faces.iter().map(|&f| outward(body, f, corner)).collect();
+        let mut a = [[0.0; 3]; 3];
+        let mut b = [0.0; 3];
+        for nk in &n {
+            let nk = [nk.x, nk.y, nk.z];
+            for r in 0..3 {
+                for c in 0..3 {
+                    a[r][c] += nk[r] * nk[c];
+                }
+                b[r] += nk[r] * side;
             }
-            b[r] += nk[r] * side;
+        }
+        let Some(x) = solve3(a, b) else {
+            return unsupported("of planes that do not meet in a point");
+        };
+        let offset = Vec3::new(x[0], x[1], x[2]);
+        if n.iter()
+            .any(|nk| (nk.dot(offset) - side).abs() > tol::LINEAR)
+        {
+            return unsupported("where no ball touches all its planes");
+        }
+        let feet = n.iter().map(|&nk| if convex { nk } else { -nk }).collect();
+        (corner + offset, feet, false, Vec::new())
+    } else {
+        // Three faces, some curved: the centre is where the three surfaces offset by `radius`
+        // meet, each surface's offset one of its own kind ([`level`]).
+        let surfaces: Vec<&Surface> = faces.iter().map(|&f| &body.face(f).surface).collect();
+        let mut want = [0.0; 3];
+        for (k, &f) in faces.iter().enumerate() {
+            let Some((_, natural)) = level(surfaces[k], corner) else {
+                return unsupported(
+                    "of faces other than planes, cylinders, cones, spheres and tori, or on an \
+                     axis of one",
+                );
+            };
+            // The offset along the surface's natural normal that puts the centre `side` along
+            // the face's outward one.
+            let agree = outward(body, f, corner).dot(natural);
+            if agree.abs() < 0.5 {
+                return Err(Error::Numerical(
+                    "a face whose normal at a corner is not its surface's".into(),
+                ));
+            }
+            want[k] = side * agree.signum();
+        }
+        let surfaces = [surfaces[0], surfaces[1], surfaces[2]];
+        let Some(centre) = offsets_meet(surfaces, want, corner, radius) else {
+            return unsupported("where no ball touches all its faces");
+        };
+        // A level function's gradient at the centre is the surface's normal at the ball's
+        // foot on it; the foot lies on the side opposite the offset.
+        let mut feet = Vec::with_capacity(3);
+        for k in 0..3 {
+            let (_, normal) = level(surfaces[k], centre)
+                .ok_or_else(|| Error::Numerical("a corner ball centred on an axis".into()))?;
+            feet.push(normal * -want[k].signum());
+        }
+        // The material between the patch and a face lies on the face's material side, and that
+        // side lies within the face's tangent plane at the foot where it is convex: a plane's
+        // half space; the inside of a cylinder, sphere or cone; the inside of a torus's tube where
+        // the foot is on its outer half, which holds every ball of the tube there. Otherwise, as
+        // outside a bore, the material reaches past that plane ([`Ball::bends_into`]).
+        let mut bends_into = false;
+        for k in 0..3 {
+            // The material is on the side of the surface the centre is: its level below zero.
+            let inside = want[k] < 0.0;
+            bends_into |= match surfaces[k] {
+                Surface::Plane(_) => false,
+                Surface::Cylinder(_) | Surface::Sphere(_) | Surface::Cone(_) => !inside,
+                Surface::Torus(t) => {
+                    let foot = centre + feet[k] * radius;
+                    let rel = foot - t.frame.origin;
+                    let out = (rel - t.frame.z * rel.dot(t.frame.z)).unit_or_zero();
+                    let (_, natural) = level(surfaces[k], centre).ok_or_else(|| {
+                        Error::Numerical("a corner ball centred on an axis".into())
+                    })?;
+                    !inside || natural.dot(out) < 0.0
+                }
+                _ => {
+                    return unsupported(
+                        "of faces other than planes, cylinders, cones, spheres and tori",
+                    );
+                }
+            };
+        }
+        let curved = surfaces
+            .iter()
+            .filter(|s| !matches!(s, Surface::Plane(_)))
+            .map(|&s| s.clone())
+            .collect();
+        (centre, feet, bends_into, curved)
+    };
+    // Each piece ends on its section through the centre: a straight piece on the plane square
+    // to its edge, a ring on its meridian plane through the centre, each its distance or turn
+    // short of the vertex. Each such section holds the centre and the ball's feet on the piece's
+    // two faces, so it meets the ball in a great circle.
+    let mut edges = Vec::with_capacity(at.len());
+    let mut ends = Vec::with_capacity(at.len());
+    let not_back = || {
+        Err(Error::Unsupported(
+            "fillets meeting at a corner their ball does not stand back from".into(),
+        ))
+    };
+    for &i in at {
+        match sections[i].path {
+            Path::Prism { .. } => {
+                let along = leaving(body, picked[i].edge, v)
+                    .ok_or_else(|| Error::Numerical("an edge with no tangent".into()))?;
+                let short = (centre - corner).dot(along);
+                if short <= tol::LINEAR {
+                    return not_back();
+                }
+                edges.push(along);
+                ends.push(End::Short(short));
+            }
+            Path::Ring {
+                circle, t0, span, ..
+            } => {
+                let k = end_index(body, picked[i].edge, v);
+                let rel = centre - circle.origin;
+                let a = rel.dot(circle.y).atan2(rel.dot(circle.x));
+                // The turn from the vertex into the edge to the centre's meridian.
+                let turn = if k == 0 {
+                    (a - t0).rem_euclid(TAU)
+                } else {
+                    (t0 + span - a).rem_euclid(TAU)
+                };
+                let rho = (rel - circle.z * rel.dot(circle.z)).norm();
+                if turn * rho <= tol::LINEAR || turn >= span.min(FRAC_PI_2) {
+                    return not_back();
+                }
+                let ahead = circle.z.cross(circle.radial(a));
+                let keep = if k == 0 { ahead } else { -ahead };
+                edges.push(keep);
+                ends.push(End::Trim(Clip::Plane {
+                    origin: centre,
+                    keep,
+                }));
+            }
         }
     }
-    let Some(x) = solve3(a, b) else {
-        return unsupported("of planes that do not meet in a point");
+    // Among curved faces the middle is the direction as far from each of the three feet, the
+    // centre of the circle through them on the sphere: the patch, their spherical triangle, lies
+    // within a quarter turn of it where every foot does.
+    let toward = if planes {
+        None
+    } else {
+        let f: Vec<[f64; 3]> = feet.iter().map(|f: &Vec3| [f.x, f.y, f.z]).collect();
+        let m = solve3([f[0], f[1], f[2]], [1.0; 3])
+            .and_then(|m| Vec3::new(m[0], m[1], m[2]).unit())
+            .ok_or_else(|| {
+                Error::Numerical("a corner ball whose feet lie on one great circle".into())
+            })?;
+        Some(m)
     };
-    let offset = Vec3::new(x[0], x[1], x[2]);
-    if n.iter()
-        .any(|nk| (nk.dot(offset) - side).abs() > tol::LINEAR)
-    {
-        return unsupported("where no ball touches all its planes");
-    }
-    let centre = corner + offset;
-    let feet = n.iter().map(|&nk| if convex { nk } else { -nk }).collect();
-    let mut edges = Vec::with_capacity(at.len());
-    for &i in at {
-        edges.push(
-            leaving(body, picked[i].edge, v)
-                .ok_or_else(|| Error::Numerical("an edge with no tangent".into()))?,
-        );
-    }
     let ball = Ball {
         centre,
         radius,
@@ -4120,6 +4267,9 @@ fn corner_ball(
         convex,
         corner,
         edges,
+        toward,
+        bends_into,
+        curved,
         whole: None,
     };
     // Each foot must lie on the near side of the patch's middle, so the sphere's poles and seam
@@ -4128,7 +4278,217 @@ fn corner_ball(
     if ball.feet.iter().any(|f| f.dot(m) <= tol::TANGENT) {
         return unsupported("too sharp for its ball's patch");
     }
-    Ok(ball)
+    Ok((ball, ends))
+}
+
+/// A surface's level function: the signed distance of `p` from it along its natural normal, and
+/// that distance's gradient, the normal at the nearest point. Exact near the surface for those
+/// whose offsets are surfaces of their own kind: a plane's parallel plane, the coaxial cylinder,
+/// the cone of the same angle, the concentric sphere, and the torus of the same core circle.
+/// `None` for other surfaces, and on the axis of one about an axis.
+fn level(s: &Surface, p: Point3) -> Option<(f64, Vec3)> {
+    // Height along the axis, distance from it, and the direction away from it.
+    let about = |f: &Frame| {
+        let rel = p - f.origin;
+        let h = rel.dot(f.z);
+        let out = rel - f.z * h;
+        (h, out.norm(), out.unit())
+    };
+    match s {
+        Surface::Plane(pl) => Some(((p - pl.frame.origin).dot(pl.frame.z), pl.frame.z)),
+        Surface::Cylinder(c) => {
+            let (_, rho, out) = about(&c.frame);
+            Some((rho - c.radius, out?))
+        }
+        // The generator runs (radius + t·sin a, t·cos a) in the meridian half plane, its natural
+        // normal (cos a, −sin a).
+        Surface::Cone(c) => {
+            let (h, rho, out) = about(&c.frame);
+            let (sa, ca) = c.half_angle.sin_cos();
+            Some(((rho - c.radius) * ca - h * sa, out? * ca - c.frame.z * sa))
+        }
+        Surface::Sphere(sp) => {
+            let rel = p - sp.frame.origin;
+            Some((rel.norm() - sp.radius, rel.unit()?))
+        }
+        Surface::Torus(t) => {
+            let (h, rho, out) = about(&t.frame);
+            let q = out? * (rho - t.major) + t.frame.z * h;
+            Some((q.norm() - t.minor, q.unit()?))
+        }
+        _ => None,
+    }
+}
+
+/// The point near `corner` where each surface's level function ([`level`]) takes its value in
+/// `want`: where the surfaces offset by those distances meet. Two planes and a cylinder, sphere
+/// or cone meet where the planes' line crosses the third, a quadratic; a plane and two cylinders
+/// square to it, where the cylinders' circles on the plane cross. Otherwise by Newton's method
+/// ([`offsets_meet_near`]) from the point where the surfaces' tangent planes at the corner, so
+/// offset, meet. Of two crossings, the one nearer that point. Every result is checked against the
+/// three level functions.
+fn offsets_meet(s: [&Surface; 3], want: [f64; 3], corner: Point3, radius: f64) -> Option<Point3> {
+    let start = level_step(s, want, corner)?;
+    let planes: Vec<usize> = (0..3)
+        .filter(|&k| matches!(s[k], Surface::Plane(_)))
+        .collect();
+    let nearest = |points: Vec<Point3>| {
+        points
+            .into_iter()
+            .min_by(|a, b| a.dist(start).total_cmp(&b.dist(start)))
+    };
+    let found = match planes[..] {
+        // The start lies on both offset planes, so their line runs through it.
+        [k0, k1] => {
+            let q = 3 - k0 - k1;
+            let (n0, n1) = (level(s[k0], start)?.1, level(s[k1], start)?.1);
+            let u = n0.cross(n1).unit()?;
+            line_meets_offset(s[q], want[q], start, u)
+                .and_then(|ts| nearest(ts.into_iter().map(|t| start + u * t).collect()))
+        }
+        [k] => circles_meet(s, want, k, start).and_then(nearest),
+        _ => None,
+    };
+    match found {
+        Some(p) => levels_hold(s, want, p, corner.norm() + radius).then_some(p),
+        None => offsets_meet_near(s, want, corner, radius),
+    }
+}
+
+/// [`offsets_meet`] by Newton's method alone, from the meeting of the tangent planes at `corner`
+/// so offset: converged to within rounding and checked.
+fn offsets_meet_near(
+    s: [&Surface; 3],
+    want: [f64; 3],
+    corner: Point3,
+    radius: f64,
+) -> Option<Point3> {
+    let scale = corner.norm() + radius;
+    let mut p = corner;
+    for _ in 0..64 {
+        let next = level_step(s, want, p)?;
+        let moved = next.dist(p);
+        p = next;
+        if moved <= 1e-13 * scale {
+            return levels_hold(s, want, p, scale).then_some(p);
+        }
+    }
+    None
+}
+
+/// One step of Newton's method on the three level functions toward their values `want`.
+fn level_step(s: [&Surface; 3], want: [f64; 3], p: Point3) -> Option<Point3> {
+    let mut f = [0.0; 3];
+    let mut j = [[0.0; 3]; 3];
+    for k in 0..3 {
+        let (g, n) = level(s[k], p)?;
+        f[k] = want[k] - g;
+        j[k] = [n.x, n.y, n.z];
+    }
+    let d = solve3(j, f)?;
+    Some(p + Vec3::new(d[0], d[1], d[2]))
+}
+
+/// Whether each surface's level function at `p` is its value in `want`, to within rounding at
+/// the `scale` of the coordinates.
+fn levels_hold(s: [&Surface; 3], want: [f64; 3], p: Point3, scale: f64) -> bool {
+    (0..3)
+        .all(|k| level(s[k], p).is_some_and(|(g, _)| (g - want[k]).abs() <= 1e-10 * scale.max(1.0)))
+}
+
+/// Where the line through `p` along the unit `u` meets the surface `s` offset by `want` along its
+/// natural normal: the roots `t` of a quadratic for a cylinder, a sphere or a cone. `None` for
+/// other surfaces.
+fn line_meets_offset(s: &Surface, want: f64, p: Point3, u: Vec3) -> Option<Vec<f64>> {
+    // |a + b·t|² = (c + d·t)², with the sign condition c + d·t ≥ 0.
+    let (a, b, c, d) = match s {
+        Surface::Cylinder(cy) => {
+            let z = cy.frame.z;
+            let rel = p - cy.frame.origin;
+            (
+                rel - z * rel.dot(z),
+                u - z * u.dot(z),
+                cy.radius + want,
+                0.0,
+            )
+        }
+        Surface::Sphere(sp) => (p - sp.frame.origin, u, sp.radius + want, 0.0),
+        // (ρ − R)·cos a − h·sin a = want: ρ = R + (want + h·sin a)/cos a, linear in `t`.
+        Surface::Cone(co) => {
+            let z = co.frame.z;
+            let rel = p - co.frame.origin;
+            let (sa, ca) = co.half_angle.sin_cos();
+            (
+                rel - z * rel.dot(z),
+                u - z * u.dot(z),
+                co.radius + (want + rel.dot(z) * sa) / ca,
+                u.dot(z) * sa / ca,
+            )
+        }
+        _ => return None,
+    };
+    let qa = b.dot(b) - d * d;
+    let qb = a.dot(b) - c * d;
+    let qc = a.dot(a) - c * c;
+    let mut roots = Vec::new();
+    if qa.abs() <= 1e-12 {
+        if qb.abs() > 1e-300 {
+            roots.push(-qc / (2.0 * qb));
+        }
+    } else {
+        let disc = qb * qb - qa * qc;
+        if disc < 0.0 {
+            return Some(Vec::new());
+        }
+        // The two roots without cancellation.
+        let q = -(qb + qb.signum() * disc.sqrt());
+        roots.push(q / qa);
+        if q != 0.0 {
+            roots.push(qc / q);
+        }
+    }
+    roots.retain(|&t| c + d * t >= 0.0);
+    Some(roots)
+}
+
+/// Where a plane, `s[k]`, and two cylinders square to it meet, each offset by `want`: the two
+/// points where the cylinders' circles cross on the offset plane. `None` where the other two
+/// surfaces are not such cylinders, or the circles do not cross.
+fn circles_meet(s: [&Surface; 3], want: [f64; 3], k: usize, near: Point3) -> Option<Vec<Point3>> {
+    let Surface::Plane(pl) = s[k] else {
+        return None;
+    };
+    let n = pl.frame.z;
+    let mut circles = Vec::with_capacity(2);
+    for q in (0..3).filter(|&q| q != k) {
+        let Surface::Cylinder(c) = s[q] else {
+            return None;
+        };
+        if !parallel(c.frame.z, n) {
+            return None;
+        }
+        // The axis where it crosses the offset plane, through which `near` lies.
+        let o = c.frame.origin + n * (near - c.frame.origin).dot(n);
+        circles.push((o, c.radius + want[q]));
+    }
+    let [(o0, r0), (o1, r1)] = circles[..] else {
+        return None;
+    };
+    let gap = o1 - o0;
+    let d = gap.norm();
+    if d <= tol::LINEAR || r0 <= 0.0 || r1 <= 0.0 {
+        return None;
+    }
+    let along = (d * d + r0 * r0 - r1 * r1) / (2.0 * d);
+    let h2 = r0 * r0 - along * along;
+    if h2 < 0.0 {
+        return None;
+    }
+    let x = gap * (1.0 / d);
+    let y = n.cross(x);
+    let mid = o0 + x * along;
+    let h = h2.sqrt();
+    Some(vec![mid + y * h, mid - y * h])
 }
 
 /// The corner balls as the sewing closes them: the two at the ends of a piece its corners take
@@ -4182,6 +4542,12 @@ fn joined_balls(
                 convex: ball.convex,
                 corner: ball.corner + along * (centre - ball.corner).dot(along),
                 edges,
+                bends_into: ball.bends_into || ball_l.bends_into,
+                curved: ball.curved.iter().chain(&ball_l.curved).cloned().collect(),
+                toward: match (ball.toward, ball_l.toward) {
+                    (None, None) => None,
+                    _ => (ball.middle() + ball_l.middle()).unit(),
+                },
                 whole: Some(along),
             },
         ));
@@ -4328,7 +4694,7 @@ fn section_cone(ball: &Ball) -> Result<Brep> {
 /// cell is [`corner_cell`]; of more, all on planes, the cone of the sections ([`section_cone`]).
 fn corner_tool(ball: &Ball, feature: &str) -> Result<Brep> {
     let cell = match ball.edges[..] {
-        [e0, e1, e2] => corner_cell(ball, [e0, e1, e2])?,
+        [e0, e1, e2] => corner_cell(ball, [e0, e1, e2], feature)?,
         _ => section_cone(ball)?,
     };
     let corner_name = BTreeSet::from([FaceName::new(feature, "corner")]);
@@ -4367,46 +4733,66 @@ fn ball_about(ball: &Ball, radius: f64, feature: &str) -> Result<Brep> {
 }
 
 /// The cell a corner's patch closes, where three fillets meet: the cone at the ball's centre that
-/// the end sections bound, `edges` their normals each pointing away from the corner, cut off past
-/// the corner's faces ([`Ball::walls`]). That cone is spanned by the lines where two sections meet,
-/// running out through the ball's feet; where the sections spread wide, as where a sharp corner
-/// stands its ball far back, the cone reaches far past the corner and out of the body, where a
-/// concave corner's tool would add material, or into its far side, where a convex one's would
-/// take it. The cell is the cone within the walls: the
-/// intersection of two parallelepipeds, one spanned along the cone's edges from the centre and one
-/// along the walls' from where they meet, each just containing that region, found from its
-/// vertices, where three of its six planes meet.
-fn corner_cell(ball: &Ball, edges: [Vec3; 3]) -> Result<Brep> {
-    let (centre, corner) = (ball.centre, ball.corner);
+/// the end sections bound, `edges` their normals each pointing away from the corner, cut off by
+/// the faces' tangent planes at the ball's feet ([`Ball::walls`]). That cone is spanned by the
+/// lines where two sections meet, running out through the feet; where the sections spread wide,
+/// as where a sharp corner stands its ball far back, the cone reaches far past the corner and out
+/// of the body, where a concave corner's tool would add material, or into its far side, where a
+/// convex one's would take it.
+///
+/// The material the patch takes off or adds lies within the cone and on each face's material
+/// side: a plane's half space, or the inside of a curved face's cylinder, sphere, cone or torus's
+/// tube where the face bends away from the material. That side is convex (a tube's where the foot
+/// is on its outer half, which holds every ball of the tube there), so it lies within the face's
+/// tangent plane at its foot, and the cone within those three planes is bounded and holds it. The
+/// cell is the cone within the planes and within each curved face's side: the material itself and,
+/// past its faces, a layer as thin as the clearance below, with no allowance for the faces'
+/// curvature and no bound on its reach to guess. The planes alone would not do: past a curved face
+/// its tangent plane at a foot far round it stands far out, as at a pocket's wall, where a concave
+/// corner's tool would add material outside the body. Where a face bends into the material, as a
+/// bore's wall does at a convex corner, the material reaches round behind the face, where no side
+/// of the face separates it from material the corner must keep: such a corner is refused here
+/// (the sewing closes it without a cell).
+///
+/// Each side is moved a little further out, so the cell shares no face with the body, by as much as
+/// moves the point where the three planes meet a tenth of the radius: a sharp corner's planes meet
+/// far out for a small move of each. The cone within the planes is the intersection of two
+/// parallelepipeds, one spanned along the cone's edges from the centre and one along the planes'
+/// edges from where they meet, each just holding the region, found from its vertices, where three
+/// of its six planes meet.
+fn corner_cell(ball: &Ball, edges: [Vec3; 3], feature: &str) -> Result<Brep> {
+    let centre = ball.centre;
+    if ball.bends_into {
+        return Err(Error::Unsupported(
+            "fillets meeting at a corner where a face bends into the material their ball takes \
+             off or adds, cut as a tool"
+                .into(),
+        ));
+    }
     let unsupported = || {
         Err(Error::Unsupported(
             "fillets meeting at a corner whose patch's cell the corner's faces do not close".into(),
         ))
     };
-    // Each wall stands a little further out, so the cell shares no face with the body, by as much
-    // as moves the point where the three meet a tenth of the radius off the corner: a sharp
-    // corner's walls meet far out for a small move of each, past a thin body's far side.
     let walls = ball.walls();
-    let rows = walls
-        .iter()
-        .map(|(m, _)| [m.x, m.y, m.z])
-        .collect::<Vec<_>>();
-    let Some(unit) = solve3([rows[0], rows[1], rows[2]], [1.0; 3])
+    let m = [walls[0].0, walls[1].0, walls[2].0];
+    let rows = m.map(|v| [v.x, v.y, v.z]);
+    let Some(unit) = solve3(rows, [1.0; 3])
         .map(|x| Vec3::new(x[0], x[1], x[2]).norm())
         .filter(|&n| n > 0.0)
     else {
         return unsupported();
     };
     let clear = 0.1 * ball.radius / unit;
-    let walls: Vec<(Vec3, f64)> = walls.iter().map(|&(m, bend)| (m, bend + clear)).collect();
+    let offsets = [0, 1, 2].map(|k| m[k].dot(walls[k].1) + clear);
     // Each plane as n·x ≤ b: the sections keep the corner's side of the centre, each wall its
     // material's side, a little past it.
     let planes: Vec<(Vec3, f64)> = edges
         .iter()
         .map(|&e| (e, e.dot(centre)))
-        .chain(walls.iter().map(|&(m, off)| (m, m.dot(corner) + off)))
+        .chain((0..3).map(|k| (m[k], offsets[k])))
         .collect();
-    let scale = centre.norm() + corner.norm() + ball.radius;
+    let scale = centre.norm() + ball.corner.norm() + ball.radius;
     let inside = |p: Point3| planes.iter().all(|&(n, b)| n.dot(p) <= b + 1e-9 * scale);
     // Bounded where no direction leaves along the cone without crossing a wall: no edge of the
     // cone of the six planes through the origin lies within all six.
@@ -4458,16 +4844,116 @@ fn corner_cell(ball: &Ball, edges: [Vec3; 3]) -> Result<Brep> {
         parallelepiped(origin, w)
     };
     let cone = spanned(centre, edges)?;
-    let m = [walls[0].0, walls[1].0, walls[2].0];
-    let row = |k: usize| [m[k].x, m[k].y, m[k].z];
-    let Some(apex) = solve3(
-        [row(0), row(1), row(2)],
-        [0, 1, 2].map(|k| m[k].dot(corner) + walls[k].1),
-    ) else {
+    let Some(apex) = solve3(rows, offsets) else {
         return unsupported();
     };
     let within = spanned(Vec3::new(apex[0], apex[1], apex[2]), m)?;
-    boolean::intersection(&cone, &within)
+    let mut cell = boolean::intersection(&cone, &within)?;
+    // Within each curved face's own material side, as far out as the planes: the planes hold that
+    // side, and the cell is then the material and the thin layer past its faces.
+    for s in &ball.curved {
+        let side = material_side(s, clear, &vertices, ball.radius, feature)?;
+        cell = boolean::intersection(&cell, &side)?;
+    }
+    Ok(cell)
+}
+
+/// The solid of the points where the level function ([`level`]) of `s`, a cylinder, sphere, cone
+/// or torus, is at most `by`, the side of it the material lies on moved `by` out, over as much of
+/// it as holds the points `over` with `margin` to spare; its faces unnamed.
+fn material_side(
+    s: &Surface,
+    by: f64,
+    over: &[Point3],
+    margin: f64,
+    feature: &str,
+) -> Result<Brep> {
+    // The heights along `frame`'s axis of the points, with the margin.
+    let heights = |frame: &Frame| {
+        let h = over.iter().map(|&p| (p - frame.origin).dot(frame.z));
+        let (lo, hi) = h.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| {
+            (lo.min(h), hi.max(h))
+        });
+        (lo - margin, hi + margin)
+    };
+    // The plane of the meridian at `frame.x`, in which `x` runs out from the axis and `y` along it.
+    let meridian = |frame: &Frame| Frame::new(frame.origin, frame.x.cross(frame.z), frame.x);
+    let unsupported = || {
+        Err(Error::Unsupported(
+            "a corner on a face whose side moved out closes up".into(),
+        ))
+    };
+    let mut solid = match s {
+        Surface::Cylinder(c) => {
+            let (h0, h1) = heights(&c.frame);
+            let at = Frame::new(c.frame.origin + c.frame.z * h0, c.frame.z, c.frame.x)?;
+            let profile = Profile::circle(Vec2::ZERO, 2.0 * (c.radius + by));
+            sweep::extrude(&profile, &at, h1 - h0, feature)?
+        }
+        Surface::Sphere(sp) => crate::primitive::sphere(&sp.frame, sp.radius + by, feature)?,
+        // Moved out along its natural normal, a cone keeps its angle, its radius at its frame's
+        // origin growing by `by·cos a` as the origin moves `−by·sin a` along the axis; its
+        // radius at the height `h` is `radius + h·tan a`, closing to its apex.
+        Surface::Cone(c) => {
+            let (sa, ca) = c.half_angle.sin_cos();
+            let mut frame = c.frame;
+            frame.origin = c.frame.origin - c.frame.z * (by * sa);
+            let radius = c.radius + by * ca;
+            let (mut h0, mut h1) = heights(&frame);
+            let at = |h: f64| radius + h * sa / ca;
+            let apex = if sa.abs() > 0.0 {
+                -radius * ca / sa
+            } else {
+                f64::NAN
+            };
+            if at(h0) < 0.0 {
+                h0 = apex;
+            }
+            if at(h1) < 0.0 {
+                h1 = apex;
+            }
+            if h1 - h0 <= tol::LINEAR {
+                return unsupported();
+            }
+            let mut points = vec![Vec2::new(0.0, h0)];
+            for h in [h0, h1] {
+                if at(h) > tol::LINEAR {
+                    points.push(Vec2::new(at(h), h));
+                }
+            }
+            points.push(Vec2::new(0.0, h1));
+            let names = vec!["side"; points.len()];
+            let profile = Profile::polygon(&points, &names);
+            sweep::revolve(
+                &profile,
+                &meridian(&frame)?,
+                frame.origin,
+                frame.z,
+                TAU,
+                feature,
+            )?
+        }
+        Surface::Torus(t) => {
+            let minor = t.minor + by;
+            if minor >= t.major {
+                return unsupported();
+            }
+            let profile = Profile::circle(Vec2::new(t.major, 0.0), 2.0 * minor);
+            sweep::revolve(
+                &profile,
+                &meridian(&t.frame)?,
+                t.frame.origin,
+                t.frame.z,
+                TAU,
+                feature,
+            )?
+        }
+        _ => return unsupported(),
+    };
+    for f in solid.face_ids().collect::<Vec<_>>() {
+        solid.set_face_names(f, BTreeSet::new());
+    }
+    Ok(solid)
 }
 
 #[cfg(test)]
@@ -4851,5 +5337,179 @@ mod tests {
             (a - want_a).abs() < 1e-9 * want_a,
             "area {a} against {want_a}"
         );
+    }
+
+    fn plane_at(origin: Vec3, normal: Vec3) -> Surface {
+        Surface::Plane(crate::geom::Plane {
+            frame: Frame::new(origin, normal, normal.any_perpendicular()).unwrap(),
+        })
+    }
+
+    fn upright_cylinder(x: f64, y: f64, radius: f64) -> Surface {
+        Surface::Cylinder(crate::geom::Cylinder {
+            frame: Frame::new(Vec3::new(x, y, 0.0), Vec3::Z, Vec3::X).unwrap(),
+            radius,
+        })
+    }
+
+    /// Both ways to the centre, the closed form and Newton's method, against `want`.
+    fn assert_meet(s: [&Surface; 3], offsets: [f64; 3], corner: Vec3, want: Vec3) {
+        let closed = offsets_meet(s, offsets, corner, 1.0).unwrap();
+        let newton = offsets_meet_near(s, offsets, corner, 1.0).unwrap();
+        for (how, p) in [("closed form", closed), ("Newton", newton)] {
+            assert!(
+                p.dist(want) < 1e-13 * want.norm(),
+                "{how}: {p:?} against {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_corner_ball_s_centre_is_where_the_offset_faces_meet() {
+        let r: f64 = 1.0;
+        let (floor, wall) = (plane_at(Vec3::ZERO, Vec3::Z), plane_at(Vec3::ZERO, Vec3::Y));
+        // Two planes and a cylinder: x² + r² = (5 − r)² on the line y = z = r.
+        let round = upright_cylinder(0.0, 0.0, 5.0);
+        let want = Vec3::new(((5.0 - r).powi(2) - r * r).sqrt(), r, r);
+        let corner = Vec3::new(5.0, 0.0, 0.0);
+        assert_meet([&floor, &wall, &round], [r, r, -r], corner, want);
+        // A plane and two cylinders square to it: the circles of radius 5 − r about (±3, 0)
+        // cross at (0, √((5 − r)² − 9)).
+        let left = upright_cylinder(-3.0, 0.0, 5.0);
+        let right = upright_cylinder(3.0, 0.0, 5.0);
+        let want = Vec3::new(0.0, ((5.0 - r).powi(2) - 9.0).sqrt(), r);
+        let corner = Vec3::new(0.0, 4.0, 0.0);
+        assert_meet([&left, &floor, &right], [-r, r, -r], corner, want);
+        // Two planes and a cone of half angle a, radius 5 at height 0: on the line y = z = r its
+        // offset is where (ρ − 5)·cos a − r·sin a = −r.
+        let a: f64 = 0.3;
+        let cone = Surface::Cone(crate::geom::Cone {
+            frame: Frame::WORLD,
+            radius: 5.0,
+            half_angle: a,
+        });
+        let rho = 5.0 + (r * a.sin() - r) / a.cos();
+        let want = Vec3::new((rho * rho - r * r).sqrt(), r, r);
+        let corner = Vec3::new(5.0, 0.0, 0.0);
+        assert_meet([&cone, &floor, &wall], [-r, r, r], corner, want);
+        // Two planes and a torus, by Newton's method alone: major radius 10 and minor 2, its
+        // offset tube of radius 2 − r crossed at the height h = 0.6, where (ρ − 10)² = 1 − h².
+        let torus = Surface::Torus(crate::geom::Torus {
+            frame: Frame::WORLD,
+            major: 10.0,
+            minor: 2.0,
+        });
+        let h = 0.6;
+        let rho: f64 = 10.0 + (1.0f64 - h * h).sqrt();
+        let want = Vec3::new((rho * rho - r * r).sqrt(), r, h);
+        let corner = Vec3::new(12.0, 0.0, 0.0);
+        let p = offsets_meet([&floor, &wall, &torus], [h, r, -r], corner, r).unwrap();
+        assert!(p.dist(want) < 1e-13 * want.norm(), "{p:?} against {want:?}");
+        // No point stands 2 in from a cylinder of radius 1.
+        let thin = upright_cylinder(0.0, 0.0, 1.0);
+        let corner = Vec3::new(1.0, 0.0, 0.0);
+        let s = [&floor, &wall, &thin];
+        assert!(offsets_meet(s, [r, r, -2.0], corner, 2.0).is_none());
+        assert!(offsets_meet_near(s, [r, r, -2.0], corner, 2.0).is_none());
+    }
+
+    #[test]
+    fn a_half_cylinder_s_curved_corners_cut_as_tools_as_they_sew() {
+        // Every edge of a half cylinder of radius 5 and length 10 rounded 1, from its tools alone
+        // and sewn: the prism over the segment of the disc of radius 4 on y ≥ 1, 8 long, grown by
+        // 1 (Steiner), as the integration test in `tests/curved_corners.rs` derives it.
+        let half = Profile {
+            loops: vec![ProfileLoop {
+                segments: vec![
+                    NamedSegment::new(
+                        Segment::Arc {
+                            center: Vec2::ZERO,
+                            radius: 5.0,
+                            start: 0.0,
+                            sweep: PI,
+                        },
+                        "round",
+                    ),
+                    line(Vec2::new(-5.0, 0.0), Vec2::new(5.0, 0.0), "flat"),
+                ],
+            }],
+        };
+        let body = sweep::extrude(&half, &up(0.0), 10.0, "h").unwrap();
+        let edges: Vec<EdgeId> = body.edge_ids().collect();
+        let (r, rho, length) = (1.0, 4.0f64, 8.0);
+        let theta = 2.0 * (r / rho).acos();
+        let a = rho * rho * (theta - theta.sin()) / 2.0;
+        let p = rho * theta + 2.0 * (rho * rho - r * r).sqrt();
+        let (s, m) = (2.0 * a + p * length, PI * length + PI * p / 2.0);
+        let want_v = a * length + s * r + m * r * r + 4.0 * PI * r.powi(3) / 3.0;
+        let want_a = s + 2.0 * m * r + 4.0 * PI * r * r;
+        for method in [Method::Tools, Method::Sewn] {
+            FORCE.set(Some(method));
+            let out = fillet_edges(&body, &edges, r, "f");
+            FORCE.set(None);
+            let out = out.unwrap();
+            assert!(check::check(&out).is_empty(), "{method:?}");
+            let (v, a) = (measure::volume(&out), measure::area(&out));
+            assert!(
+                (v - want_v).abs() < 1e-9 * want_v,
+                "{method:?}: volume {v} against {want_v}"
+            );
+            assert!(
+                (a - want_a).abs() < 1e-9 * want_a,
+                "{method:?}: area {a} against {want_a}"
+            );
+            let spheres = out
+                .face_ids()
+                .filter(|&f| matches!(out.face(f).surface, Surface::Sphere(_)))
+                .count();
+            assert_eq!(spheres, 4, "{method:?}");
+        }
+    }
+    #[test]
+    fn a_convex_corner_on_a_bore_sews_and_is_not_cut() {
+        // A block 20 × 20 × 10 with a bore of radius 4 through its side y = −10, every edge of
+        // the notch rounded: at each of its four corners the bore's wall, concave, bends into the
+        // material the corner's patch takes off, which reaches past the wall's tangent plane and
+        // round behind it, where no plane separates it from material the corner keeps. The tools
+        // refuse such a corner; the sewing, which needs no cell, closes it with its patch.
+        let block = sweep::extrude(
+            &Profile::rect(Vec2::ZERO, 20.0, 20.0),
+            &up(0.0),
+            10.0,
+            "block",
+        )
+        .unwrap();
+        let rod = sweep::extrude(
+            &Profile::circle(Vec2::new(0.0, -10.0), 8.0),
+            &up(-1.0),
+            12.0,
+            "rod",
+        )
+        .unwrap();
+        let body = boolean::difference(&block, &rod).unwrap();
+        let pairs = [
+            ("rod.side", "block.end"),
+            ("rod.side", "block.start"),
+            ("rod.side", "block.v_min"),
+            ("block.v_min", "block.end"),
+            ("block.v_min", "block.start"),
+        ];
+        for r in [0.5, 2.0] {
+            FORCE.set(Some(Method::Tools));
+            let cut = fillet(&body, &pairs, r, "f");
+            FORCE.set(None);
+            assert!(
+                matches!(&cut, Err(Error::Unsupported(why)) if why.contains("bends into")),
+                "{:?}",
+                cut.map(|b| measure::volume(&b))
+            );
+            let out = fillet(&body, &pairs, r, "f").unwrap();
+            assert!(check::check(&out).is_empty());
+            let spheres = out
+                .face_ids()
+                .filter(|&f| matches!(out.face(f).surface, Surface::Sphere(_)))
+                .count();
+            assert_eq!(spheres, 4);
+        }
     }
 }

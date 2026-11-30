@@ -135,6 +135,9 @@ pub(super) fn find(
             convex: true,
             corner,
             edges: vec![di, dj, toward],
+            toward: None,
+            bends_into: false,
+            curved: Vec::new(),
             whole: None,
         };
         let m = ball.middle();
