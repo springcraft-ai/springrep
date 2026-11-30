@@ -1417,7 +1417,14 @@ contact, is checked to hold no other edge of the face, from each edge's ends and
 its curve is stationary along a measure that rises steadily across the face from the edge: along it
 on a plane beside a straight edge, along the axis on a cylinder, cone or sphere, out from the axis
 on a plane square to it, round the tube on a torus. A concave edge is refused: a section blend only
-takes material away. Two corners are not cut but put
+takes material away. A tool run on past its edge would take whatever else of the solid lies along
+the same line or round the same ring, so it ends on the face at each end of the edge's run, the
+edges that continue it between the same two faces on the same line or circle (a rim split at the
+seam of its side is one run): cut back to that face's plane, or on a ring whose ends lie in planes
+through the axis, turned through the run's own angle. Either way the section stops on the end face
+exactly, whether it runs out there into air or into a wall, and an end on a face that is not flat,
+or where more than three faces meet, is refused ([`shaped/ends.rs`](../src/blend/shaped/ends.rs)).
+The faces' check above runs between those planes. Two corners are not cut but put
 together from their faces, each face given by its surface and its bounding edges and the solid
 assembled as a file's is ([`step::solid_of`](../src/step/topology.rs)), so no boolean meets the
 tangent contact all round them:

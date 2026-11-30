@@ -15,7 +15,7 @@ use super::{Section, SectionTool, fit::Band, named};
 use crate::{
     blend::{Path, Picked, Trace, chord_end, ring_frame, section},
     error::{Error, Result},
-    math::Vec2,
+    math::{Point3, Vec2, Vec3},
     profile::{ProfileLoop, Segment},
     tol,
     topo::{Brep, EdgeId},
@@ -72,6 +72,7 @@ fn conic_clear_of(ctrl: &[Vec2], weights: &[f64], c: Vec2, r: f64, side: f64) ->
 pub(super) fn tool(
     s: &Brep,
     e: EdgeId,
+    ends: Option<&[(Point3, Vec3)]>,
     back: &dyn Fn(f64) -> [f64; 2],
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<SectionTool> {
@@ -325,18 +326,65 @@ pub(super) fn tool(
             .map(|(i, g)| named(g, &format!("s{i}")))
             .collect(),
     };
-    let frame = ring_frame(&circle, t0);
+    // An arc of the ring ends on the faces at the ends of its run. Where both lie in planes
+    // through the axis the tool is turned through the run's own angle, its ends on them; otherwise
+    // it is turned once round and cut back to their planes, which must then each hold the whole
+    // run on its inner side.
+    let run = super::ends::run_of(s, e, faces);
+    let ends = match ends {
+        Some(given) => given.to_vec(),
+        None => super::ends::ends_of(s, &run, faces, &|_| true)?,
+    };
+    let radial = ends
+        .iter()
+        .all(|&(q, n)| n.dot(axis).abs() <= tol::ANGULAR && (q - o).dot(n).abs() <= tol::LINEAR);
+    let (mut from, mut turn) = (t0, TAU);
+    if radial && ends.len() == 2 {
+        let angle = |q: Point3| {
+            let l = circle.to_local(q);
+            l.y.atan2(l.x)
+        };
+        let sweep = (angle(ends[1].0) - angle(ends[0].0)).rem_euclid(TAU);
+        if sweep > tol::ANGULAR {
+            (from, turn) = (angle(ends[0].0), sweep);
+        }
+    }
+    if !radial {
+        for &y in &run.edges {
+            let x = s.edge(y);
+            let curve = x.curve.as_ref().expect("a ring edge's circle");
+            let (a, b) = (x.range.0.min(x.range.1), x.range.0.max(x.range.1));
+            for &(q, n) in &ends {
+                let mut ts = vec![a, b];
+                ts.extend(curve.extremes(n, a, b));
+                if ts
+                    .iter()
+                    .any(|&t| (curve.eval(t) - q).dot(n) < -tol::LINEAR)
+                {
+                    return Err(Error::Unsupported(
+                        "a section blend on an arc that crosses the plane of a face it ends on"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+    let frame = ring_frame(&circle, from);
     Ok(SectionTool {
         edge: e,
         sec: Section {
             frame,
             len: 0.0,
             ring: true,
+            turn,
         },
         lp,
         held: Vec::new(),
         sliver: [p, t[0], t[1]],
         faces,
         bands,
+        run,
+        ends,
+        clip: !radial,
     })
 }

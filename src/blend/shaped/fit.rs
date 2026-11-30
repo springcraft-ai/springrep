@@ -70,10 +70,9 @@ pub(super) fn faces_of(s: &Brep, e: EdgeId) -> Result<[FaceId; 2]> {
     }
 }
 
-/// The least and greatest `λ` of `band` over the edge `x` on `curve`: at the edge's ends and where
-/// its curve is stationary along the measure.
-fn band_range(x: &Edge, curve: &Curve, band: &Band) -> Result<(f64, f64)> {
-    let (t0, t1) = (x.range.0.min(x.range.1), x.range.0.max(x.range.1));
+/// The least and greatest `λ` of `band` over `curve` from `t0` to `t1`: at the ends and where the
+/// curve is stationary along the measure.
+fn band_range(t0: f64, t1: f64, curve: &Curve, band: &Band) -> Result<(f64, f64)> {
     let over = |dir: Vec3, lam: &dyn Fn(Point3) -> f64| {
         let mut ts = vec![t0, t1];
         ts.extend(curve.extremes(dir, t0, t1));
@@ -145,10 +144,58 @@ fn span(vals: impl Iterator<Item = f64>) -> (f64, f64) {
     })
 }
 
+/// The part of the edge `x` on `curve` on the inner side of every plane `ends` (a point and the
+/// normal toward that side): a line's parameters clipped to them exactly, another curve's whole
+/// range unless it lies wholly outside one of them. `None` where nothing of it is inside.
+fn within(x: &Edge, curve: &Curve, ends: &[(Point3, Vec3)]) -> Option<(f64, f64)> {
+    let (mut t0, mut t1) = (x.range.0.min(x.range.1), x.range.0.max(x.range.1));
+    for &(p, n) in ends {
+        if let Curve::Line(l) = curve {
+            // `(origin + t·dir − p)·n`, linear in `t`.
+            let (at, rate) = ((l.origin - p).dot(n), l.dir.dot(n));
+            if rate.abs() <= tol::ANGULAR {
+                if at <= tol::LINEAR {
+                    return None;
+                }
+                continue;
+            }
+            let cross = (tol::LINEAR - at) / rate;
+            if rate > 0.0 {
+                t0 = t0.max(cross);
+            } else {
+                t1 = t1.min(cross);
+            }
+            if t1 <= t0 {
+                return None;
+            }
+        } else {
+            let mut ts = vec![t0, t1];
+            ts.extend(curve.extremes(n, t0, t1));
+            let most = ts
+                .iter()
+                .map(|&t| (curve.eval(t) - p).dot(n))
+                .fold(f64::NEG_INFINITY, f64::max);
+            if most <= tol::LINEAR {
+                return None;
+            }
+        }
+    }
+    Some((t0, t1))
+}
+
 /// Refuses a section blend of `e` whose part on face `faces[k]`, `bands[k]`, holds another edge
-/// of that face. Edges at `e`'s own ends are where the blend runs out, and a seam bounds nothing.
-pub(super) fn fits(s: &Brep, e: EdgeId, faces: [FaceId; 2], bands: &[Band; 2]) -> Result<()> {
-    let ends = [s.edge(e).start, s.edge(e).end];
+/// of that face between the planes `planes` the blend ends on (each a point and the normal toward
+/// the edge). The edge's run is the blend's own, edges at the run's ends are where the blend runs
+/// out, and a seam bounds nothing. On
+/// a line the part between the planes is exact; a curve that crosses one is taken whole.
+pub(super) fn fits(
+    s: &Brep,
+    run: &super::ends::Run,
+    faces: [FaceId; 2],
+    bands: &[Band; 2],
+    planes: &[(Point3, Vec3)],
+) -> Result<()> {
+    let ends = &run.stops;
     for (f, band) in faces.into_iter().zip(bands) {
         for &lp in &s.face(f).loops {
             let coedges = &s.lp(lp).coedges;
@@ -156,13 +203,20 @@ pub(super) fn fits(s: &Brep, e: EdgeId, faces: [FaceId; 2], bands: &[Band; 2]) -
                 let id = s.coedge(c).edge;
                 let x = s.edge(id);
                 let seam = coedges.iter().filter(|&&o| s.coedge(o).edge == id).count() > 1;
-                if id == e || seam || ends.contains(&x.start) || ends.contains(&x.end) {
+                if run.edges.contains(&id)
+                    || seam
+                    || ends.contains(&x.start)
+                    || ends.contains(&x.end)
+                {
                     continue;
                 }
                 let Some(curve) = &x.curve else {
                     continue;
                 };
-                let (lo, hi) = band_range(x, curve, band)?;
+                let Some((t0, t1)) = within(x, curve, planes) else {
+                    continue;
+                };
+                let (lo, hi) = band_range(t0, t1, curve, band)?;
                 if hi > tol::LINEAR && lo < band.len() - tol::LINEAR {
                     return Err(Error::InvalidInput(
                         "a section blend's setback runs past its face".into(),

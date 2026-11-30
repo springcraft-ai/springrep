@@ -21,6 +21,7 @@ use crate::{
 
 mod convex;
 mod corner;
+mod ends;
 mod fit;
 mod ring;
 mod sewn;
@@ -74,11 +75,12 @@ pub(crate) fn plane_of(b: &Brep, f: FaceId) -> Result<(Point3, Vec3)> {
 /// The section square to the direction planes all run along: a frame drawing in it, placed so an
 /// extrusion `len` long from it runs through all of `s`. With `ring`, the half plane through a ring
 /// edge's axis instead, `frame.y` along the axis through `frame.origin`, and what is drawn on it is
-/// turned once round.
+/// turned through `turn` about it.
 struct Section {
     frame: Frame,
     len: f64,
     ring: bool,
+    turn: f64,
 }
 
 impl Section {
@@ -99,6 +101,7 @@ impl Section {
             frame,
             len: 2.0 * reach,
             ring: false,
+            turn: 0.0,
         })
     }
 
@@ -116,7 +119,14 @@ impl Section {
     fn cut(&self, s: &Brep, lp: ProfileLoop) -> Result<Brep> {
         if self.ring {
             let f = &self.frame;
-            let tool = revolve(&Profile { loops: vec![lp] }, f, f.origin, f.y, TAU, BLEND)?;
+            let tool = revolve(
+                &Profile { loops: vec![lp] },
+                f,
+                f.origin,
+                f.y,
+                self.turn,
+                BLEND,
+            )?;
             return boolean::difference(s, &tool);
         }
         let tool = extrude(
@@ -321,23 +331,42 @@ fn section_blend(
             })
         })
         .collect();
-    // Each blend must keep to its faces: a setback past a face would leave something else.
+    let mut tools: Vec<SectionTool> = Vec::new();
+    let mut marks_kept = Vec::new();
     for &p in &marks {
         let tool = section_tool(s, p, None, setback, blend)?;
-        fit::fits(s, tool.edge, tool.faces, &tool.bands)?;
+        // An edge in the run of one already blended goes with it.
+        if tools
+            .iter()
+            .all(|t| !t.run.edges.iter().any(|y| tool.run.edges.contains(y)))
+        {
+            tools.push(tool);
+            marks_kept.push(p);
+        }
+    }
+    let marks = marks_kept;
+    // Each blend must keep to its faces: a setback past a face would leave something else.
+    for tool in &tools {
+        // Two planes through a ring's axis bound its arc's sector only while that is less than a
+        // half turn; past it the faces are checked whole.
+        let planes = if tool.sec.ring && !tool.clip && tool.sec.turn.abs() > PI {
+            &[][..]
+        } else {
+            &tool.ends[..]
+        };
+        fit::fits(s, &tool.run, tool.faces, &tool.bands, planes)?;
     }
     // Blend faces that each take only the sliver along their edge, and come nowhere near each
     // other, are sewn in together.
-    let pieces: Option<Vec<sewn::Piece>> = marks
-        .iter()
-        .map(|&p| section_tool(s, p, None, setback, blend).ok()?.piece(s))
-        .collect();
+    let pieces: Option<Vec<sewn::Piece>> = tools.iter().map(|t| t.piece(s)).collect();
     if let Some(out) = pieces.and_then(|pieces| sewn::sewn(s, pieces, BLEND)) {
         return Ok(out);
     }
+    // Each tool ends on the planes its edge ended on in `s`: a cut before it may have put a
+    // blend face where its edge now ends.
     let mut out = s.clone();
-    for p in marks {
-        out = section_cut(&out, p, None, setback, blend)?;
+    for (p, tool) in marks.into_iter().zip(&tools) {
+        out = section_cut_ending(&out, p, None, Some(&tool.ends), setback, blend)?;
     }
     Ok(out)
 }
@@ -347,7 +376,9 @@ const BLEND: &str = "\u{1}blend";
 
 /// The tool a section blend cuts from its edge: the edge, the section, the tool's loop on it,
 /// the loop's corners, and the edge's corner and its two contacts on the section; the edge's two
-/// faces and the part of each the blend takes.
+/// faces and the part of each the blend takes; the run of edges it blends, and the planes the tool
+/// ends on at the run's ends, each a point and its normal toward the edge ([`ends::ends_of`]), and
+/// whether the tool is cut back to them (`clip`) or already ends on them.
 struct SectionTool {
     edge: EdgeId,
     sec: Section,
@@ -356,6 +387,9 @@ struct SectionTool {
     sliver: [Vec2; 3],
     faces: [FaceId; 2],
     bands: [fit::Band; 2],
+    run: ends::Run,
+    ends: Vec<(Point3, Vec3)>,
+    clip: bool,
 }
 
 impl SectionTool {
@@ -377,6 +411,27 @@ impl SectionTool {
             BLEND,
         )
     }
+
+    /// `s` less this tool, ended on its planes.
+    fn cut(&self, s: &Brep) -> Result<Brep> {
+        let ends = &self.ends;
+        if !self.clip || ends.is_empty() {
+            return self.sec.cut(s, self.lp.clone());
+        }
+        let f = &self.sec.frame;
+        let profile = Profile {
+            loops: vec![self.lp.clone()],
+        };
+        let mut tool = if self.sec.ring {
+            revolve(&profile, f, f.origin, f.y, self.sec.turn, BLEND)?
+        } else {
+            extrude(&profile, f, self.sec.len, BLEND)?
+        };
+        for &(p, n) in ends.iter() {
+            tool = boolean::intersection(&tool, &half_space(&tool, p, n)?)?;
+        }
+        boolean::difference(s, &tool)
+    }
 }
 
 /// `s` with its straight convex edge through `mark`, between planes, rounded as [`section_blend`]
@@ -388,14 +443,27 @@ fn section_cut(
     setback: &dyn Fn(f64) -> f64,
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<Brep> {
-    let tool = section_tool(s, mark, from, setback, blend)?;
+    section_cut_ending(s, mark, from, None, setback, blend)
+}
+
+/// [`section_cut`] with its tool ended on the planes `ends` in place of those its edge ends on in
+/// `s`.
+fn section_cut_ending(
+    s: &Brep,
+    mark: Point3,
+    from: Option<Point3>,
+    ends: Option<&[(Point3, Vec3)]>,
+    setback: &dyn Fn(f64) -> f64,
+    blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
+) -> Result<Brep> {
+    let tool = section_tool_ending(s, mark, from, ends, setback, blend)?;
     // Where the tool would take only the sliver along the edge, the blend face is sewn in.
     if from.is_none()
         && let Some(out) = tool.piece(s).and_then(|p| sewn::sewn(s, vec![p], BLEND))
     {
         return Ok(out);
     }
-    tool.sec.cut(s, tool.lp)
+    tool.cut(s)
 }
 
 /// The tool [`section_cut`] cuts.
@@ -403,6 +471,19 @@ fn section_tool(
     s: &Brep,
     mark: Point3,
     from: Option<Point3>,
+    setback: &dyn Fn(f64) -> f64,
+    blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
+) -> Result<SectionTool> {
+    section_tool_ending(s, mark, from, None, setback, blend)
+}
+
+/// [`section_tool`] ending on the planes `ends` where given, in place of those its edge ends on in
+/// `s`.
+fn section_tool_ending(
+    s: &Brep,
+    mark: Point3,
+    from: Option<Point3>,
+    ends: Option<&[(Point3, Vec3)]>,
     setback: &dyn Fn(f64) -> f64,
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<SectionTool> {
@@ -424,7 +505,7 @@ fn section_tool(
                 "a section blend from part way along a ring edge".into(),
             ));
         }
-        return ring::tool(s, e, &|alpha| [setback(alpha); 2], blend);
+        return ring::tool(s, e, ends, &|alpha| [setback(alpha); 2], blend);
     }
     let (mut sec, corner, along, normals) = corner_of(s, e)?;
     if let Some(q) = from {
@@ -481,14 +562,26 @@ fn section_tool(
         len: setback,
     };
     let bands = [band(0), band(1)];
+    let faces = fit::faces_of(s, e)?;
+    // With `from`, the tool starts on its plane, and ends only at the edge's end past it.
+    let z = sec.frame.z;
+    let keep = |v: Point3| from.is_none_or(|q| (v - q).dot(z) * (mark - q).dot(z) > 0.0);
+    let run = ends::run_of(s, e, faces);
+    let ends = match ends {
+        Some(given) => given.to_vec(),
+        None => ends::ends_of(s, &run, faces, &keep)?,
+    };
     Ok(SectionTool {
         edge: e,
         sec,
         lp,
         held,
         sliver: [corner, ta, tb],
-        faces: fit::faces_of(s, e)?,
+        faces,
         bands,
+        run,
+        ends,
+        clip: true,
     })
 }
 
@@ -502,6 +595,11 @@ fn section_tool(
 /// section turned about the axis. On a face whose section is a circle the setback is the chord
 /// from the edge, and the apex is where the faces' tangents at the two contacts meet; a conic
 /// that would leave such a face is refused. A setback that runs past a face is refused.
+///
+/// Each blend ends on the flat face at each end of its edge, or of the run of edges that continue
+/// it between the same two faces, so the rest of the solid along the same line or ring keeps its
+/// edges; an edge that ends on a face that is not flat, or where more than three faces meet, is
+/// refused.
 pub fn fillet_conic(
     s: &Brep,
     edges: &[EdgeId],
@@ -691,7 +789,7 @@ fn g2_section(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Segment {
 ///
 /// An edge may also be a convex circle, whole or an arc, between a plane square to its axis and a
 /// cylinder or cone about it, or two such: the blend is then the section turned about the axis.
-/// A setback that runs past a face is refused.
+/// A setback that runs past a face is refused. Each blend ends as [`fillet_conic`]'s does.
 pub fn fillet_g2(
     s: &Brep,
     edges: &[EdgeId],
@@ -1203,7 +1301,7 @@ mod tests {
         let mut out = s.clone();
         for &p in marks {
             let tool = section_tool(&out, p, None, setback, blend).unwrap();
-            out = tool.sec.cut(&out, tool.lp).unwrap();
+            out = tool.cut(&out).unwrap();
         }
         out
     }
