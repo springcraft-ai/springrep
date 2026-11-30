@@ -513,7 +513,14 @@ fn pole_param(
             (Some(z), Some(k)) if across(d, z).norm() <= 1e-6 => across(k, z).unit().unwrap_or(d),
             _ => d,
         };
-        let u = u.unwrap_or_else(|| s.project(p + step * 1e-3).x);
+        // A meridian that crosses its axis gives the point beside the pole a pair of parameters
+        // from each half, the other half's half a turn round: it is placed on the hint's half,
+        // the half the curve arrives from.
+        let beside = p + step * 1e-3;
+        let u = u.unwrap_or_else(|| match s {
+            Surface::Revolution(_) => s.project_near(beside, hint).x,
+            _ => s.project(beside).x,
+        });
         (u, s.u_period(), hint.x)
     };
     Some(match period {

@@ -223,3 +223,25 @@ fn a_spheroid_less_a_smaller_one_touching_it_inside_at_a_pole_keeps_the_cavity()
     }
     worst.print();
 }
+
+/// The spheroid's frame turned about its axis by about a radian: the same spheroid, its seam
+/// elsewhere.
+fn turned(f: &Frame) -> Frame {
+    Frame::new(f.origin, f.z, f.x * 0.54 + f.y * 0.84).unwrap()
+}
+
+#[test]
+fn a_spheroid_and_itself_turned_about_its_axis_are_one_solid() {
+    // One surface in two parametrizations: each face's seam, a meridian through both poles, is cut
+    // into the other.
+    let mut worst = Worst::default();
+    for (f, a, c) in placements() {
+        let what = format!("a = {a}, c = {c}, origin {:?}", f.origin);
+        let (s, t) = (spheroid(&f, a, c), spheroid(&turned(&f), a, c));
+        let joined = union(&s, &t).unwrap_or_else(|e| panic!("{what}: {e}"));
+        worst.check(&joined, volume(a, c), skin(a, c), &what);
+        let common = intersection(&s, &t).unwrap_or_else(|e| panic!("{what}: {e}"));
+        worst.check(&common, volume(a, c), skin(a, c), &what);
+    }
+    worst.print();
+}
