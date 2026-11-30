@@ -1162,6 +1162,19 @@ fn entry(k: &mut memo::KeptUvs, key: &[u8]) -> Option<usize> {
 /// The steps of [`Brep::coedge_uvs`]'s dense run from `t0` to `t1` along `curve` on `surface` that
 /// its length allows for: eight a turn round the surface at `seed`, by the chords of 256 even steps.
 fn length_steps(surface: &Surface, curve: &Curve, seed: Vec2, (t0, t1): (f64, f64)) -> usize {
+    let around = around_at(surface, seed);
+    if !around.is_finite() {
+        return 0;
+    }
+    if let Some(steps) = known_length_steps(curve, around, (t0, t1)) {
+        return steps;
+    }
+    (8.0 * chords_length(curve, (t0, t1)) / around).ceil() as usize
+}
+
+/// The length of the chords between 257 even samples of `curve` from `t0` to `t1`: what
+/// [`length_steps`] reads a run's length from.
+fn chords_length(curve: &Curve, (t0, t1): (f64, f64)) -> f64 {
     let mut length = 0.0;
     let mut prev = curve.eval(t0);
     for k in 1..=256 {
@@ -1169,17 +1182,55 @@ fn length_steps(surface: &Surface, curve: &Curve, seed: Vec2, (t0, t1): (f64, f6
         length += p.dist(prev);
         prev = p;
     }
+    length
+}
+
+/// The least circumference round `surface` at `seed` along a periodic parameter, infinite where
+/// it has none.
+fn around_at(surface: &Surface, seed: Vec2) -> f64 {
     let (_, su, sv) = surface.d1(seed.x, seed.y);
-    let around = [(surface.u_period(), su), (surface.v_period(), sv)]
+    [(surface.u_period(), su), (surface.v_period(), sv)]
         .iter()
         .filter_map(|&(p, d)| p.map(|p| p * d.norm()))
         .filter(|&c| c > 1e-9)
-        .fold(f64::INFINITY, f64::min);
-    if around.is_finite() {
-        (8.0 * length / around).ceil() as usize
-    } else {
-        0
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// [`length_steps`]' count for a line or a circle, without sampling, where the chords' length
+/// settles it: `None` for any other curve, and where it does not.
+///
+/// The chords of a line from `t0` to `t1` add up to `|d|·|t1 − t0|`, and those of a circle of
+/// radius `r` cut into 256 even steps of angle to `512·r·|sin((t1 − t0)/512)|`. The samples and
+/// chords [`chords_length`] adds are those to rounding: each sample is off by a few units in the
+/// last place of the figures it is made from, `size`, and each chord and partial sum by a few of
+/// its own, so over 257 samples their total is off by less than `1e-12·(size + length)`. This
+/// allows `1e-9` of that, and takes the count only where every length within it gives the same:
+/// the ceiling of `8·length / around` the same at both ends, each widened by `1e-12` for the
+/// rounding of the bounds themselves. Otherwise the chords are added.
+fn known_length_steps(curve: &Curve, around: f64, (t0, t1): (f64, f64)) -> Option<usize> {
+    let reach = t0.abs().max(t1.abs());
+    let (length, size) = match curve {
+        Curve::Line(l) => {
+            let d = l.dir.norm();
+            (d * (t1 - t0).abs(), l.origin.norm() + d * reach)
+        }
+        Curve::Circle(c) => {
+            let r = c.radius.abs();
+            let step = (t1 - t0) / 256.0;
+            (
+                512.0 * r * (0.5 * step).sin().abs(),
+                c.frame.origin.norm() + r * (1.0 + reach),
+            )
+        }
+        _ => return None,
+    };
+    let slack = 1e-9 * (length + size);
+    if slack.is_nan() || slack <= 0.0 {
+        return None;
     }
+    let lo = (8.0 * (length - slack) / around * (1.0 - 1e-12)).ceil();
+    let hi = (8.0 * (length + slack) / around * (1.0 + 1e-12)).ceil();
+    (lo.is_finite() && lo >= 0.0 && lo == hi && hi < 1e15).then_some(hi as usize)
 }
 
 /// The steps of that run that how fast `curve` turns round `surface` calls for: sixteen a turn,
@@ -1226,6 +1277,69 @@ mod tests {
     // bit: for every coedge of solids of every analytic surface placed at random, with poles and
     // seams, asked at even steps and at random runs along the edge, each asked twice, in a random
     // order, of the solid, of a copy sharing its memos and of copies whose memos are fresh.
+    // The steps a line's or a circle's length allows for, without sampling, are those the chords
+    // of 257 samples give, wherever the shortcut answers: on random lines and circles, runs and
+    // circumferences, a third of them set so the count lands within rounding of a whole number,
+    // where it must leave the answer to the chords.
+    #[test]
+    fn a_lines_or_circles_steps_without_sampling_are_those_its_chords_give() {
+        use crate::geom::{Circle, Line};
+        let mut seed = 0x5eed_1e57_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut answered, mut left) = (0, 0);
+        for trial in 0..3000 {
+            let mut v = |k: f64| {
+                Vec3::new(
+                    k * (2.0 * next() - 1.0),
+                    k * (2.0 * next() - 1.0),
+                    k * (2.0 * next() - 1.0),
+                )
+            };
+            let curve = if trial % 2 == 0 {
+                Curve::Line(Line {
+                    origin: v(100.0),
+                    dir: v(3.0),
+                })
+            } else {
+                Curve::Circle(Circle {
+                    frame: Frame::new(v(100.0), v(1.0), v(1.0)).unwrap(),
+                    radius: 0.01 + 20.0 * next(),
+                })
+            };
+            let t0 = 20.0 * next() - 10.0;
+            let t1 = t0 + (20.0 * next() - 10.0) * [1e-6, 0.1, 1.0][trial % 3];
+            let length = chords_length(&curve, (t0, t1));
+            let mut around = 0.01 + 50.0 * next();
+            if trial % 3 == 0 {
+                // A whole number of steps, to rounding.
+                let n = (8.0 * length / around).round().max(1.0);
+                around = 8.0 * length / n;
+            }
+            let general = if around.is_finite() && around > 0.0 {
+                (8.0 * length / around).ceil() as usize
+            } else {
+                continue;
+            };
+            match known_length_steps(&curve, around, (t0, t1)) {
+                Some(n) => {
+                    assert_eq!(n, general, "trial {trial}: {curve:?} from {t0} to {t1}");
+                    answered += 1;
+                }
+                None => left += 1,
+            }
+        }
+        // The shortcut answers most runs, and leaves those on a whole number.
+        assert!(
+            answered > 1500 && left > 500,
+            "{answered} answered, {left} left"
+        );
+    }
+
     #[test]
     fn a_coedges_kept_parameters_are_those_worked_out_anew() {
         // A fixed-seed linear congruential generator (Knuth's MMIX constants).
