@@ -279,14 +279,14 @@ fn carried(s: &Surface, p: Vec2, q: Vec2) -> f64 {
 /// faces within the tolerance, as two pieces of a cut that meet at a point do; one passing into
 /// another or lying inside it makes it invalid.
 pub fn check(b: &Brep) -> Vec<Issue> {
-    remembered(b, false, true, false, true, false)
+    remembered(b, false, true, false, true, false, true)
 }
 
 /// [`check`] without the search for faces passing through each other: the structure, the geometry
 /// each entity lies on, and every loop's closure and direction. An imported solid is refused for
 /// these; one passing through itself is kept and reported by [`self_crossings`].
 pub(crate) fn check_structure(b: &Brep) -> Vec<Issue> {
-    remembered(b, false, false, false, false, false)
+    remembered(b, false, false, false, false, false, true)
 }
 
 /// [`check_structure`] for a solid its caller has proved free of faces passing through each other
@@ -299,7 +299,18 @@ pub(crate) fn check_structure(b: &Brep) -> Vec<Issue> {
 // Called by the offset of a convex polytope once it is built on this; until then only tests call it.
 #[allow(dead_code)]
 pub(crate) fn check_uncrossed(b: &Brep) -> Vec<Issue> {
-    remembered(b, false, false, false, true, false)
+    remembered(b, false, false, false, true, false, true)
+}
+
+/// [`check_structure`] without the test of each solid's volume for its sign, for a solid its
+/// caller has proved bounded with its faces turned outward, every shell of it the way its place
+/// asks, by how it was built: each solid's volume is then positive, and the test would report
+/// nothing, so this finds what [`check_structure`] finds. The caller states that proof where it
+/// calls this. Without it, it may pass a solid turned inside out, so it must not be called there.
+// Called by closed-form builders once they are built on this; until then only tests call it.
+#[allow(dead_code)]
+pub(crate) fn check_oriented(b: &Brep) -> Vec<Issue> {
+    remembered(b, false, false, false, false, false, false)
 }
 
 /// Where two faces of one solid of `b` that share no edge meet, and how far they pass through each
@@ -355,14 +366,14 @@ fn depth(b: &Brep, fa: FaceId, fb: FaceId) -> f64 {
 /// assembly's placed solids, where a part seated on a board shares the board's corners within
 /// the tolerance. Within any one solid it finds everything [`check`] does.
 pub fn check_each(b: &Brep) -> Vec<Issue> {
-    remembered(b, true, true, false, true, false)
+    remembered(b, true, true, false, true, false, true)
 }
 
 /// As [`check`], for a caller that asks only whether the result is valid: the search for faces
 /// passing through each other stops at the first pair found, so an invalid result may list fewer
 /// issues, and a valid one lists none either way.
 pub(crate) fn check_to_first(b: &Brep) -> Vec<Issue> {
-    remembered(b, false, true, false, true, true)
+    remembered(b, false, true, false, true, true, true)
 }
 
 /// The shell each vertex belongs to, by the faces whose edges end there.
@@ -385,7 +396,7 @@ fn vertex_shells(b: &Brep) -> IdMap<VertexId, ShellId> {
 /// once, on the sheet's boundary, or twice, by coedges that run opposite ways in faces of one shell;
 /// everything else [`check`] finds of faces, loops, edges and vertices holds as for a solid.
 pub fn check_sheet(b: &Brep) -> Vec<Issue> {
-    remembered(b, false, true, true, false, false)
+    remembered(b, false, true, true, false, false, true)
 }
 
 /// Arenas [`checked`] found sound, each as the flags it was asked with, the digest of its key and
@@ -421,8 +432,9 @@ fn remembered(
     sheet: bool,
     rays: bool,
     first: bool,
+    signed: bool,
 ) -> Vec<Issue> {
-    let flags = [each, crossing, sheet, rays, first]
+    let flags = [each, crossing, sheet, rays, first, signed]
         .iter()
         .fold(0u8, |acc, &x| (acc << 1) | u8::from(x));
     let mut key = b.content();
@@ -440,15 +452,15 @@ fn remembered(
     if sound {
         SOUND_HITS.with(|h| h.set(h.get() + 1));
         if hash_start() != 0 {
-            return checked(b, each, crossing, sheet, rays, first);
+            return checked(b, each, crossing, sheet, rays, first, signed);
         }
-        let issues = checked(b, each, crossing, sheet, rays, first);
+        let issues = checked(b, each, crossing, sheet, rays, first, signed);
         assert!(issues.is_empty(), "a sound arena found unsound: {issues:?}");
     }
     if sound {
         return Vec::new();
     }
-    let issues = checked(b, each, crossing, sheet, rays, first);
+    let issues = checked(b, each, crossing, sheet, rays, first, signed);
     if issues.is_empty()
         && key.len() <= SOUND_BYTES
         && let Ok(mut kept) = SOUND.lock()
@@ -473,6 +485,8 @@ fn remembered(
 /// Both give the same issues: a ray settles only a solid whose volume is positive, and whenever
 /// any issue is found after a ray settled a solid, the whole check is made again by the integral.
 /// With `first`, the search for faces passing through each other ends at the first pair found.
+/// Without `signed`, no solid's volume is tested for its sign: for a caller that has proved it
+/// positive.
 fn checked(
     b: &Brep,
     each: bool,
@@ -480,6 +494,7 @@ fn checked(
     sheet: bool,
     rays: bool,
     first: bool,
+    signed: bool,
 ) -> Vec<Issue> {
     let mut out = Vec::new();
     let domains = Domains::new(b);
@@ -790,6 +805,9 @@ fn checked(
                 outward.insert(s);
                 continue;
             }
+            if !signed {
+                continue;
+            }
             let v = measure::solid_volume_sign(b, s);
             if v.is_nan() || v <= 0.0 {
                 out.push(Issue {
@@ -848,7 +866,7 @@ fn checked(
             v.is_nan() || v <= 0.0
         };
         if outward.intersection(&open).any(unproven) {
-            return checked(b, each, crossing, sheet, false, first);
+            return checked(b, each, crossing, sheet, false, first, signed);
         }
         for x in found.into_iter().filter(|x| !touching(x)) {
             out.push(Issue {
@@ -885,7 +903,7 @@ fn checked(
     // The ray proved nothing if faces pass through each other, lie outside their shell or nest:
     // what the integral would have reported first is reported.
     if !out.is_empty() && !outward.is_empty() {
-        return checked(b, each, crossing, sheet, false, first);
+        return checked(b, each, crossing, sheet, false, first, signed);
     }
     out
 }
@@ -3176,7 +3194,7 @@ mod tests {
     /// The issues [`check`] finds in `b`, which are those the volume integral alone gives.
     fn cut_issues(b: &Brep) -> Vec<String> {
         let issues: Vec<String> = check(b).into_iter().map(|i| i.message).collect();
-        let by_integral = checked(b, false, true, false, false, false);
+        let by_integral = checked(b, false, true, false, false, false, true);
         let by_integral: Vec<String> = by_integral.into_iter().map(|i| i.message).collect();
         assert_eq!(issues, by_integral);
         issues
@@ -3583,7 +3601,7 @@ mod tests {
                 "{issues:?}"
             );
             let each: Vec<Issue> = check_each(b);
-            assert_eq!(each, checked(b, true, true, false, false, false));
+            assert_eq!(each, checked(b, true, true, false, false, false, true));
         }
     }
 
@@ -4300,7 +4318,7 @@ mod tests {
             out.push(format!("{:?}", self_crossings(b)));
             out.push(format!(
                 "{:?}",
-                checked(b, false, true, false, false, false)
+                checked(b, false, true, false, false, false, true)
             ));
         }
         out
@@ -4458,6 +4476,33 @@ mod tests {
                 let issues = check_structure(&turned);
                 assert!(!issues.is_empty());
                 assert_eq!(check_uncrossed(&turned), issues);
+            }
+        }
+    }
+
+    // A solid whose faces are turned outward by construction, checked without the volume's
+    // sign, has the issues the structure's check finds: none for blocks, offset blocks and balls
+    // placed at random, and the same list for each with a face's loops broken.
+    #[test]
+    fn an_oriented_solid_checked_without_its_volume_has_the_structures_issues() {
+        let mut lcg = Lcg(0x0_51de);
+        for _ in 0..6 {
+            let mut d = || lcg.next() as f64 / u64::MAX as f64;
+            let at = Frame::new(Vec3::new(20.0 * d(), -5.0 * d(), d()), Vec3::Z, Vec3::X).unwrap();
+            let size = Vec3::new(1.0 + d(), 2.0 + d(), 1.0 + 3.0 * d());
+            let block = crate::primitive::block(&at, size, "b").unwrap();
+            let rounded = crate::edit::offset(&block, 0.1 + d(), "o").unwrap();
+            let ball = crate::primitive::sphere(&at, 1.0 + d(), "s").unwrap();
+            for b in [block, rounded, ball] {
+                assert!(check_oriented(&b).is_empty());
+                assert_eq!(check_oriented(&b), check_structure(&b));
+                let mut broken = b.clone();
+                let f = broken.face_ids().next().unwrap();
+                let rev = broken.face(f).reversed;
+                broken.face_mut(f).reversed = !rev;
+                let issues = check_structure(&broken);
+                assert!(!issues.is_empty());
+                assert_eq!(check_oriented(&broken), issues);
             }
         }
     }
