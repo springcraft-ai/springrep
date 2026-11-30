@@ -393,9 +393,9 @@ fn sewn_parts(
             }
             let Some(&(w, t)) = hits.first() else {
                 return Err(format!(
-                    "a {} edge at a blend's end at ({:.3}, {:.3}, {:.3}) that no contact curve \
+                    "{} edge at a blend's end at ({:.3}, {:.3}, {:.3}) that no contact curve \
                      meets",
-                    curve.kind(),
+                    curve.a_kind(),
                     corner.x,
                     corner.y,
                     corner.z

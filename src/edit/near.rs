@@ -140,8 +140,8 @@ fn segment_on(fr: &Frame, curve: &Curve, (t0, t1): (f64, f64)) -> Result<Segment
         }
         other => {
             return unsupported(&format!(
-                "the slab of a plane face bounded by a {} edge",
-                other.kind()
+                "the slab of a plane face bounded by {} edge",
+                other.a_kind()
             ));
         }
     })

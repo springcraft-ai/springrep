@@ -389,7 +389,7 @@ mod tests {
         let (sp, sc) = (Surface::Plane(p.clone()), Surface::Cone(c.clone()));
         for cv in cs {
             let Curve::Nurbs(nc) = &cv.curve else {
-                panic!("a {} for a conic", cv.curve.kind());
+                panic!("{} for a conic", cv.curve.a_kind());
             };
             assert_eq!(nc.degree(), 2);
             assert_eq!(cv.range, nc.domain());

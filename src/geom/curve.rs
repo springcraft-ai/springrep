@@ -60,6 +60,18 @@ impl Curve {
         }
     }
 
+    /// [`Curve::kind`] after its indefinite article, for messages: "an ellipse", "a circle".
+    pub(crate) fn a_kind(&self) -> &'static str {
+        match self {
+            Curve::Line(_) => "a line",
+            Curve::Circle(_) => "a circle",
+            Curve::Ellipse(_) => "an ellipse",
+            Curve::BSpline(_) => "a bspline",
+            Curve::Intersection(_) => "an intersection",
+            Curve::Nurbs(_) => "a nurbs",
+        }
+    }
+
     pub fn eval(&self, t: f64) -> Point3 {
         match self {
             Curve::BSpline(b) => b.eval(t),
@@ -534,6 +546,20 @@ mod tests {
     fn circle() -> Curve {
         let frame = Frame::new(Vec3::new(1.0, 2.0, 3.0), Vec3::Z, Vec3::X).unwrap();
         Curve::Circle(Circle { frame, radius: 5.0 })
+    }
+
+    #[test]
+    fn a_kind_takes_the_article_its_sound_wants() {
+        let ellipse = Curve::Ellipse(Ellipse {
+            frame: Frame::WORLD,
+            major: 5.0,
+            minor: 3.0,
+        });
+        assert_eq!(ellipse.a_kind(), "an ellipse");
+        assert_eq!(circle().a_kind(), "a circle");
+        for c in [ellipse, circle()] {
+            assert!(c.a_kind().ends_with(&format!(" {}", c.kind())));
+        }
     }
 
     #[test]

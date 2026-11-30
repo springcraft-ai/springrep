@@ -334,7 +334,7 @@ impl Lane {
         match self.contact(k).0 {
             Curve::Circle(c) => Ok(Surface::Plane(Plane { frame: c.frame })),
             Curve::Line(l) => plane(l.origin, l.dir.cross(up)),
-            other => Err(format!("a blend whose contact is a {}", other.kind())),
+            other => Err(format!("a blend whose contact is {}", other.a_kind())),
         }
     }
 }

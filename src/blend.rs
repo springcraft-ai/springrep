@@ -2103,8 +2103,8 @@ fn section(body: &Brep, pk: &Picked) -> Result<Section> {
         }
         _ => {
             return Err(Error::Unsupported(format!(
-                "a blend on a {} edge",
-                curve.kind()
+                "a blend on {} edge",
+                curve.a_kind()
             )));
         }
     };
