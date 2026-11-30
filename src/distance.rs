@@ -14,8 +14,8 @@
 //!
 //! A whole arena that is one solid in closed form, a solid torus or a solid proved convex, is not
 //! meshed where the answer has a closed form (see `Form`): its nearest point to a point, a ball's
-//! distance from it, two convex polyhedra a plane parts, two convex solids turned about one axis,
-//! and two cylinders side by side.
+//! distance from it, two convex polyhedra a plane parts or that meet, two convex solids turned
+//! about one axis, and two cylinders side by side.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
@@ -857,7 +857,8 @@ pub(crate) fn closed_form(a: &Brep, sa: &Selection, b: &Brep, sb: &Selection) ->
 }
 
 /// The distance between two convex polyhedra that a plane parts by more than the tolerance, and a
-/// nearest point of each; `None` where either is not a convex polyhedron, or no such plane is
+/// nearest point of each; or, where no such plane is found, none, where [`polyhedra_meet`] finds
+/// a point of both, and it twice. `None` where either is not a convex polyhedron, or neither is
 /// found, for the search.
 ///
 /// Two convex polyhedra are apart exactly where a plane parts them, and then one square to a face
@@ -899,7 +900,7 @@ fn polyhedra_gap(fa: &Form, fb: &Form) -> Option<(f64, Point3, Point3)> {
         b0 - a1 > tol::LINEAR || a0 - b1 > tol::LINEAR
     });
     if !parted {
-        return None;
+        return polyhedra_meet(fa, fb).map(|p| (0.0, p, p));
     }
     let mut best = (f64::INFINITY, Point3::ZERO, Point3::ZERO);
     let mut offer = |(d, x, y): (f64, Point3, Point3)| {
@@ -921,6 +922,74 @@ fn polyhedra_gap(fa: &Form, fb: &Form) -> Option<(f64, Point3, Point3)> {
         }
     }
     Some(best)
+}
+
+/// A point of two convex polyhedra that meet, to rounding; `None` where none is found, for the
+/// search.
+///
+/// Where `A` and `B` meet, `A ∩ B` is a bounded convex polyhedron, and has a corner `w`: a point
+/// where the planes of three faces of `A` and `B` with independent normals meet. Where three of
+/// those are `A`'s, `w` is a vertex of `A`, and so for `B`. Where two are `A`'s, `w` lies on the
+/// line of an edge of `A` that one face plane of `B` crosses there, or, where two are `B`'s too,
+/// on the lines of an edge of each, which meet there; and so with `A` and `B` swapped. So `w` is a
+/// vertex of one, a point where an edge of one passes through the plane of a face of the other,
+/// or a point where edges of both meet: each of those is asked. A point counts where its distance
+/// from each solid (see [`convex_nearest`]) adds up to no more than [`ROUNDING`] over the size of
+/// the coordinates: the solids are then no farther apart than that, rounding, and none is the
+/// distance to rounding.
+fn polyhedra_meet(fa: &Form, fb: &Form) -> Option<Point3> {
+    let (ra, ea, va) = fa.polyhedron()?;
+    let (rb, eb, vb) = fb.polyhedron()?;
+    let scale = va
+        .iter()
+        .chain(vb)
+        .fold(1.0, |m: f64, v| m.max(v.max_abs()));
+    let hair = ROUNDING * scale;
+    let ends = |(c, t0, t1): &(Curve, f64, f64)| (c.eval(*t0), c.eval(*t1));
+    // Where each edge of one passes through the plane of each face of the other, from one side
+    // to the other.
+    let through = |edges: &'_ [(Curve, f64, f64)], regions: &'_ [Region]| {
+        let mut found = Vec::new();
+        for e in edges {
+            let (x0, x1) = ends(e);
+            for r in regions {
+                let Region::Half { origin, out } = *r else {
+                    continue;
+                };
+                let (s0, s1) = ((x0 - origin).dot(out), (x1 - origin).dot(out));
+                if (s0 < 0.0 && s1 > 0.0) || (s0 > 0.0 && s1 < 0.0) {
+                    found.push(x0.lerp(x1, s0 / (s0 - s1)));
+                }
+            }
+        }
+        found
+    };
+    // Where an edge of each meets one of the other.
+    let crossings = || {
+        let mut found = Vec::new();
+        for x in ea {
+            let (x0, x1) = ends(x);
+            for y in eb {
+                let (y0, y1) = ends(y);
+                let (d, p, q) = segments(x0, x1, y0, y1);
+                if d <= hair {
+                    found.push(p.lerp(q, 0.5));
+                }
+            }
+        }
+        found
+    };
+    let held = |p: &Point3| {
+        let near = |rs: &[Region]| rs.iter().all(|r| r.outside(*p) <= hair);
+        near(ra) && near(rb) && fa.nearest(*p).0 + fb.nearest(*p).0 <= hair
+    };
+    va.iter()
+        .chain(vb)
+        .copied()
+        .find(held)
+        .or_else(|| crossings().into_iter().find(held))
+        .or_else(|| through(ea, rb).into_iter().find(held))
+        .or_else(|| through(eb, ra).into_iter().find(held))
 }
 
 /// How far, as a sine, two axes (or an axis and a plane's normal) read off the surfaces may turn
@@ -1877,21 +1946,30 @@ mod tests {
         ] {
             let b = block([1.0, 1.0, 4.0 + lift], [2.0; 3]);
             let (sa, sb) = (Selection::body(&a), Selection::body(&b));
-            // A plane parts the blocks lifted a hair, which their closed form answers; nearer, no
-            // plane parts them by the tolerance, and the search does.
-            let parted = lift > tol::LINEAR;
-            assert_eq!(
-                closed_form(&a, &sa, &b, &sb).is_some(),
-                parted,
-                "lift {lift}"
+            // A plane parts the blocks lifted a hair, and the blocks on or sunk into each other
+            // share a corner, which their closed form answers; in between, no plane parts them
+            // by the tolerance and they do not meet, and the search does.
+            let (parted, met) = (lift > tol::LINEAR, lift <= 0.0);
+            let fast = closed_form(&a, &sa, &b, &sb);
+            assert_eq!(fast.is_some(), parted || met, "lift {lift}");
+            // Asked of their boundaries alone, which have no closed form, the search answers,
+            // and no corner within the tolerance of a face counts as held before it.
+            let (fa, fb) = (
+                Selection::faces(a.face_ids()),
+                Selection::faces(b.face_ids()),
             );
-            for (x, sx, y, sy) in [(&a, &sa, &b, &sb), (&b, &sb, &a, &sa)] {
+            for (x, sx, y, sy) in [(&a, &fa, &b, &fb), (&b, &fb, &a, &fa)] {
                 let (got, want) = (closest(x, sx, y, sy).unwrap(), searched(x, sx, y, sy));
-                if parted {
-                    assert_eq!(got.distance, want.distance, "lift {lift}");
-                } else {
-                    assert_eq!(got, want, "lift {lift}");
+                assert_eq!(got, want, "lift {lift}");
+                if let Some(c) = fast {
+                    assert!((c.distance - want.distance).abs() <= 1e-12, "lift {lift}");
                 }
+            }
+            if met {
+                let c = fast.unwrap();
+                assert_eq!(c.distance, 0.0);
+                assert_eq!(c.on_a, c.on_b);
+                assert!(c.on_a.z >= 4.0 + lift && c.on_a.z <= 4.0, "lift {lift}");
             }
             assert!(is_meshed(&b), "lift {lift}");
         }
@@ -2217,24 +2295,37 @@ mod tests {
     #[test]
     fn convex_polyhedra_a_plane_parts_are_as_far_apart_as_the_search_finds() {
         // Pairs of blocks turned every way, the second moved off along a random direction until
-        // a plane parts them by a gap from a hair to a block's size, or left where it lands.
+        // a plane parts them by a gap from a hair to a block's size, or left where it lands; and
+        // pairs of blocks of one frame, the second put against the first face to face.
         let mut lcg = Lcg(0x5eed_0003);
         let turned = |lcg: &mut Lcg| {
             let mut v = || Vec3::new(lcg.next() - 0.5, lcg.next() - 0.5, lcg.next() - 0.5);
             let (o, z, x) = (v() * 4.0, v(), v());
             Frame::new(o, z, x).unwrap()
         };
-        let (mut parted, mut met) = (0, 0);
-        for k in 0..24 {
-            let a = primitive::block(&turned(&mut lcg), Vec3::new(2.0, 1.5, 1.0), "a").unwrap();
+        let (mut parted, mut met, mut left) = (0, 0, 0);
+        for k in 0..36 {
+            let fa = turned(&mut lcg);
+            let a = primitive::block(&fa, Vec3::new(2.0, 1.5, 1.0), "a").unwrap();
             let size = Vec3::new(0.5 + lcg.next(), 0.5 + lcg.next(), 0.5 + 2.0 * lcg.next());
-            let b = primitive::block(&turned(&mut lcg), size, "b").unwrap();
+            let fb = if k % 3 == 2 {
+                let slide = Vec3::new(2.0, 3.0 * lcg.next() - 1.0, 2.0 * lcg.next() - 1.0);
+                fa.translated(fa.dir_to_world(slide))
+            } else {
+                turned(&mut lcg)
+            };
+            let b = primitive::block(&fb, size, "b").unwrap();
             let (sa, sb) = (Selection::body(&a), Selection::body(&b));
             let fast = closed_form(&a, &sa, &b, &sb);
             let want = searched(&a, &sa, &b, &sb);
             match fast {
                 Some(got) => {
-                    parted += 1;
+                    if got.distance > 0.0 {
+                        parted += 1;
+                    } else {
+                        met += 1;
+                        assert_eq!(got.on_a, got.on_b);
+                    }
                     assert!(
                         (got.distance - want.distance).abs() <= 1e-9,
                         "pair {k}: {} for {}",
@@ -2243,24 +2334,52 @@ mod tests {
                     );
                     assert!((got.on_a.dist(got.on_b) - got.distance).abs() <= 1e-12);
                     assert_eq!(closest(&a, &sa, &b, &sb).unwrap(), got);
+                    // Each point lies in its own solid.
+                    for (p, s) in [(got.on_a, &a), (got.on_b, &b)] {
+                        let (d, _) = Form::of(s, &Selection::body(s)).unwrap().nearest(p);
+                        assert!(d <= 1e-12, "pair {k}: {d}");
+                    }
                 }
                 None => {
-                    met += 1;
-                    // No plane parts them by the tolerance: they meet, or nearly.
+                    left += 1;
+                    // No plane parts them by the tolerance, and no point of both is found: they
+                    // nearly meet.
                     assert!(want.distance <= 1e-6, "pair {k}: {}", want.distance);
                 }
             }
         }
-        assert!(parted >= 8 && met >= 2, "{parted} parted, {met} met");
-        // Blocks a hair apart face to face, and touching.
+        assert!(
+            parted >= 8 && met >= 8,
+            "{parted} parted, {met} met, {left} left"
+        );
+        // Blocks a hair apart face to face; touching on a face, an edge and a corner; and one
+        // passing through another's face with none of its vertices in the other.
         let a = block([0.0; 3], [3.0; 3]);
-        for (gap, apart) in [(1e-6, true), (1e-3, true), (0.0, false)] {
-            let b = block([3.0 + gap, 0.5, 0.5], [1.0; 3]);
+        for (lo, size, gap) in [
+            ([3.0 + 1e-6, 0.5, 0.5], [1.0; 3], Some(1e-6)),
+            ([3.0 + 1e-3, 0.5, 0.5], [1.0; 3], Some(1e-3)),
+            ([3.0, 0.5, 0.5], [1.0; 3], None),
+            ([3.0, 3.0, 0.5], [1.0; 3], None),
+            ([3.0, 3.0, 3.0], [1.0; 3], None),
+            ([1.0, 1.0, -1.0], [1.0, 1.0, 5.0], None),
+            ([-1.0, 1.0, 1.0], [5.0, 1.0, 1.0], None),
+            ([3.0, -1.0, 1.0], [1.0, 5.0, 1.0], None),
+        ] {
+            let b = block(lo, size);
             let (sa, sb) = (Selection::body(&a), Selection::body(&b));
-            let fast = closed_form(&a, &sa, &b, &sb);
-            assert_eq!(fast.is_some(), apart);
-            if let Some(got) = fast {
-                assert!((got.distance - gap).abs() <= 1e-12, "{}", got.distance);
+            let got = closed_form(&a, &sa, &b, &sb).expect("a closed form");
+            match gap {
+                Some(gap) => assert!((got.distance - gap).abs() <= 1e-12, "{}", got.distance),
+                None => {
+                    let p = got.on_a;
+                    assert_eq!(got.distance, 0.0, "{lo:?}");
+                    assert_eq!(p, got.on_b);
+                    assert!((0..3).all(|k| p[k] >= 0.0 && p[k] <= 3.0), "{p:?}");
+                    assert!(
+                        (0..3).all(|k| p[k] >= lo[k] && p[k] <= lo[k] + size[k]),
+                        "{p:?}"
+                    );
+                }
             }
         }
     }
