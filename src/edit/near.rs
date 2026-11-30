@@ -490,14 +490,12 @@ fn open_extruded_slab(
         closed: false,
         breaks: &breaks,
     };
-    let crosses =
-        |(a, b): (f64, f64)| parallel::crosses_far(&stretch_of(a, b), side, d).unwrap_or(false);
     // Where distant parts of the stretch come within `d` of each other (an arch's legs moved
     // together), the parallel crosses a distant part of itself and the region the stretch sweeps
-    // overlaps itself: the slab is then the union of the slabs of the stretch's halves, halved
-    // until no half's parallel crosses itself so. Each half is drawn exactly, a Bézier span by de
-    // Casteljau's subdivision (Farin 2002, §4.6).
-    let ranges = halved(ua, ub, |a, b| crosses((a, b)))?;
+    // overlaps itself: the slab is then the union of the slabs of the pieces of the stretch cut
+    // between the parameters of each such crossing. Each piece is drawn exactly, a Bézier span by
+    // de Casteljau's subdivision (Farin 2002, §4.6), a spline's by knot insertion.
+    let ranges = parted(ua, ub, stretch_of, side, d)?;
     let mut parts = Vec::new();
     for &(a, b) in &ranges {
         let folds =
@@ -727,10 +725,8 @@ fn revolved_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
         breaks: &breaks,
     };
     // Where distant parts of the meridian come within `d` of each other the region it sweeps
-    // overlaps itself, and the slab is the union of its halves' slabs, as an extrusion's is.
-    let ranges = halved(v0, v1, |a, b| {
-        parallel::crosses_far(&stretch_of(a, b), side, d).unwrap_or(false)
-    })?;
+    // overlaps itself, and the slab is the union of its pieces' slabs, as an extrusion's is.
+    let ranges = parted(v0, v1, stretch_of, side, d)?;
     let mut parts = Vec::new();
     for &(v0, v1) in &ranges {
         let stretch = stretch_of(v0, v1);
@@ -779,27 +775,51 @@ fn revolved_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
     union_of(parts)
 }
 
-/// `(t0, t1)` halved, and each half halved again, up to four times, while `crosses` says its
-/// parallel crosses a distant part of itself; an error where a piece still does.
-fn halved(t0: f64, t1: f64, crosses: impl Fn(f64, f64) -> bool) -> Result<Vec<(f64, f64)>> {
-    let mut ranges = vec![(t0, t1)];
-    for _ in 0..4 {
-        if !ranges.iter().any(|&(a, b)| crosses(a, b)) {
-            return Ok(ranges);
-        }
-        ranges = ranges
-            .into_iter()
-            .flat_map(|(a, b)| {
-                if crosses(a, b) {
-                    let m = 0.5 * (a + b);
-                    vec![(a, m), (m, b)]
-                } else {
-                    vec![(a, b)]
-                }
-            })
-            .collect();
+/// `(t0, t1)` cut where the parallel of the stretch `stretch_of` gives over it crosses a distant
+/// part of itself, so that no piece holds both parameters of any such crossing: each crossing
+/// `(a, b)` is a parameter interval the cuts must part, and the fewest cuts that part them all are
+/// found greedily, the intervals taken by their far ends as in scheduling them (Kleinberg and
+/// Tardos, Algorithm Design, 2006, §4.1), each cut in the middle of the stretch the intervals it
+/// parts share. A piece's crossings are some of the whole's, all parted, so no piece crosses itself
+/// so; that is checked on each piece's own, finer samples, and an error where one still does.
+fn parted<'a>(
+    t0: f64,
+    t1: f64,
+    stretch_of: impl Fn(f64, f64) -> parallel::Stretch<'a>,
+    side: f64,
+    d: f64,
+) -> Result<Vec<(f64, f64)>> {
+    // A crossing not closed by Newton's method is taken as none, as the fit's own test takes it.
+    let pairs =
+        |a: f64, b: f64| parallel::far_pairs(&stretch_of(a, b), side, d).unwrap_or_default();
+    let mut intervals = pairs(t0, t1);
+    if intervals.is_empty() {
+        return Ok(vec![(t0, t1)]);
     }
-    if ranges.iter().any(|&(a, b)| crosses(a, b)) {
+    intervals.sort_by(|x, y| x.1.total_cmp(&y.1));
+    let mut cuts = Vec::new();
+    let mut group: Option<(f64, f64)> = None;
+    for (a, b) in intervals {
+        group = match group {
+            Some((lo, hi)) if a < hi => Some((lo.max(a), hi)),
+            Some((lo, hi)) => {
+                cuts.push(0.5 * (lo + hi));
+                Some((a, b))
+            }
+            None => Some((a, b)),
+        };
+    }
+    if let Some((lo, hi)) = group {
+        cuts.push(0.5 * (lo + hi));
+    }
+    let mut ranges = Vec::new();
+    let mut at = t0;
+    for c in cuts {
+        ranges.push((at, c));
+        at = c;
+    }
+    ranges.push((at, t1));
+    if ranges.iter().any(|&(a, b)| !pairs(a, b).is_empty()) {
         return unsupported("the slab of a face whose parallel crosses a distant part of itself");
     }
     Ok(ranges)

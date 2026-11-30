@@ -903,3 +903,170 @@ fn an_arch_whose_legs_offsets_cross_is_shrunk_to_its_trimmed_parallel() {
     let shrunk = edit::offset(&ring, -d, "shrunk").unwrap();
     assert_solid("arched ring shrunk by 2.5", &shrunk, volume, skin, FIT);
 }
+
+/// The tower's spline, right to left along the top of its base: straight along h = 0 from
+/// (14, 0), up a leg into a round head, down the other leg 2 or so from the first at its foot, and
+/// straight again to (−14, 0). Its knots crowd the tower into the parameters 0.503 to 0.56.
+const TOWER: [(f64, f64); 13] = [
+    (14.0, 0.0),
+    (10.0, 0.0),
+    (6.0, 0.0),
+    (3.0, 0.0),
+    (1.6, 0.6),
+    (5.5, 9.0),
+    (0.0, 12.5),
+    (-5.5, 9.0),
+    (-1.6, 0.6),
+    (-3.0, 0.0),
+    (-6.0, 0.0),
+    (-10.0, 0.0),
+    (-14.0, 0.0),
+];
+
+const TOWER_KNOTS: [f64; 17] = [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.25,
+    0.502_929_687_5,
+    0.511_718_75,
+    0.521_484_375,
+    0.531_25,
+    0.541_015_625,
+    0.550_781_25,
+    0.559_570_312_5,
+    0.8125,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+];
+
+#[test]
+fn a_tower_whose_legs_offsets_cross_within_a_sixteenth_of_its_spline_is_shrunk_to_two_parts() {
+    // A base 28 × 8 whose top is one cubic B-spline face with a tower on it: the tower's legs stand
+    // about 2 apart at their feet and its head's least radius of curvature is 3.36. Shrunk by 2.5
+    // nothing folds, but the parallels of the two legs cross each other twice, above and below
+    // their feet: the head is left as a part of its own, the base below meets itself in a sharp
+    // edge, and the lens between the crossings is gone. Both crossings lie within the sixteenth of
+    // the spline's parameters from 1/2 to 9/16, which halving the face's stretch four times did
+    // not part; it is cut between each crossing's two parameters instead.
+    let ctrl: Vec<Vec2> = TOWER.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+    let spline = springrep::geom::BSpline::new(
+        3,
+        TOWER_KNOTS.to_vec(),
+        ctrl.iter().map(|p| Vec3::new(p.x, p.y, 0.0)).collect(),
+    )
+    .unwrap();
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                NamedSegment::new(line([-14.0, -8.0], [14.0, -8.0]), "bottom"),
+                NamedSegment::new(line([14.0, -8.0], [14.0, 0.0]), "right"),
+                NamedSegment::new(
+                    Segment::Spline {
+                        curve: spline,
+                        reversed: false,
+                    },
+                    "top",
+                ),
+                NamedSegment::new(line([-14.0, 0.0], [-14.0, -8.0]), "left"),
+            ],
+        }],
+    };
+    let (h, d) = (10.0, 2.5);
+    let tower = extrude(&outline, &Frame::WORLD, h, "tower").unwrap();
+    // The spline runs counter-clockwise round the base; its parallel inside is `p + d·n`, `n` its
+    // unit left normal, and `q′ = p′·(1 − d·k)`.
+    let q = |t: f64| {
+        let (p, dp, ddp) = spline_at(&ctrl, &TOWER_KNOTS, t);
+        let n = dp.perp() * (1.0 / dp.norm());
+        let k = n.dot(ddp) / dp.dot(dp);
+        (p + n * d, dp * (1.0 - d * k))
+    };
+    // Where the parallel's x is `x`, by bisection on [lo, hi] closed by Newton's method.
+    let at_x = |x: f64, (mut lo, mut hi): (f64, f64)| {
+        let below = q(lo).0.x < x;
+        assert!(below != (q(hi).0.x < x), "no x = {x} to find");
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if (q(mid).0.x < x) == below {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut t = 0.5 * (lo + hi);
+        for _ in 0..8 {
+            let (p, dp) = q(t);
+            t -= (p.x - x) / dp.x;
+        }
+        assert!((q(t).0.x - x).abs() <= 1e-12);
+        t
+    };
+    // The mirror image of parameter `t`; the legs' parallels cross on x = 0, at `t` and its mirror.
+    // Where the legs' parallels cross, `q(a) = q(b)`, by Newton's method on the two parameters
+    // from starts read off a plot of the parallel: `q′(a)·Δa − q′(b)·Δb = q(b) − q(a)`.
+    let crossing = |(mut a, mut b): (f64, f64)| {
+        for _ in 0..30 {
+            let ((pa, da), (pb, db)) = (q(a), q(b));
+            let f = pb - pa;
+            let det = da.cross(-db);
+            (a, b) = (a + f.cross(-db) / det, b + da.cross(f) / det);
+        }
+        let apart = q(a).0.dist(q(b).0);
+        assert!(apart <= 1e-12, "Newton's method did not close: {apart}");
+        (a, b)
+    };
+    let low = crossing((0.504, 0.5585));
+    let high = crossing((0.512, 0.5503));
+    assert!(
+        q(low.0).0.y < 0.0 && q(high.0).0.y > 2.5 && high.0 > low.0 && high.1 < low.1,
+        "the crossings either side of the feet, one inside the other"
+    );
+    // Both crossings' parameters lie in the sixteenth [1/2, 9/16] of the spline's.
+    for t in [low.0, low.1, high.0, high.1] {
+        assert!((t * 16.0).floor() == 8.0, "{t}");
+    }
+    // The base's shrunk corners are where the straight runs' parallel h = −2.5 meets the sides'.
+    let start = at_x(11.5, (0.0, 0.25));
+    let end = at_x(-11.5, (0.8125, 1.0));
+    // Each run between knots, where the parallel's derivative has a kink, integrated apart.
+    let runs = |a: f64, b: f64| -> Vec<(f64, f64)> {
+        let mut cuts = vec![a];
+        cuts.extend(TOWER_KNOTS.iter().copied().filter(|&k| k > a && k < b));
+        cuts.push(b);
+        cuts.dedup();
+        cuts.windows(2).map(|w| (w[0], w[1])).collect()
+    };
+    let mut base = runs(start, low.0);
+    base.extend(runs(low.1, end));
+    let head = runs(high.0, high.1);
+    let green = |ranges: &[(f64, f64)]| {
+        integral(
+            &|t| {
+                let (p, dp) = q(t);
+                0.5 * p.cross(dp)
+            },
+            ranges,
+        )
+    };
+    let length = |ranges: &[(f64, f64)]| integral(&|t| q(t).1.norm(), ranges);
+    // The base's straight sides: the bottom's parallel from (−11.5, −5.5) to (11.5, −5.5), the
+    // right's up to (11.5, −2.5), the left's down from (−11.5, −2.5): ½∮(x dy − y dx) along them.
+    let sides = 0.5 * (23.0 * 5.5) + 0.5 * (11.5 * 3.0) + 0.5 * (11.5 * 3.0);
+    let section = green(&base) + sides + green(&head);
+    let rim = length(&base) + 23.0 + 3.0 + 3.0 + length(&head);
+    let tall = h - 2.0 * d;
+    let (volume, area) = (section * tall, 2.0 * section + rim * tall);
+    let started = std::time::Instant::now();
+    let shrunk = edit::offset(&tower, -d, "shrunk").unwrap();
+    eprintln!("measured tower shrunk in {:?}", started.elapsed());
+    assert_eq!(
+        shrunk.solid_ids().count(),
+        2,
+        "the head apart from the base"
+    );
+    assert_solid("tower shrunk by 2.5", &shrunk, volume, area, FIT);
+}

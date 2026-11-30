@@ -250,8 +250,18 @@ impl Stretch<'_> {
 /// of it far apart along the curve meet. `false` where it has a cusp: it folds, which is found
 /// apart.
 pub(crate) fn crosses_far(curve: &Stretch, side: f64, d: f64) -> Result<bool> {
+    Ok(!far_pairs(curve, side, d)?.is_empty())
+}
+
+/// Where the parallel of `curve` at `d` on `side`, which has no cusp, crosses itself where parts
+/// of it far apart along the curve meet: each crossing's two parameters `(a, b)`, `a < b` on an
+/// open curve. None where it has a cusp: it folds, and is trimmed whole ([`trimmed`]).
+pub(crate) fn far_pairs(curve: &Stretch, side: f64, d: f64) -> Result<Vec<(f64, f64)>> {
     let cusps = curve.cusps(side, d);
-    Ok(cusps.is_empty() && !far_crossings(curve, side, d, &cusps)?.is_empty())
+    if !cusps.is_empty() {
+        return Ok(Vec::new());
+    }
+    far_crossings(curve, side, d, &cusps)
 }
 
 /// The parallel of `curve` at distance `d` on `side`, trimmed: chains of parameter ranges, each

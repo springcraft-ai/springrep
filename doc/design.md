@@ -1853,8 +1853,12 @@ a neck), though nowhere past its bend, would be moved onto a surface that runs t
 the checker does not find: its curve's parallel is tested for such crossings over the faces' own
 stretch (round the whole period of a closed curve), and such a move goes the slab way too
 (`offsetting a face whose offset crosses itself`). There the region a stretch sweeps overlaps
-itself, so its slab is the union of the slabs of its halves, halved until none crosses itself so;
-each half is drawn exactly, a rational Bézier span cut by de Casteljau's algorithm (Farin 2002).
+itself, so its slab is the union of the slabs of its pieces, cut so that no piece holds both
+parameters of any crossing: each crossing's two parameters bound an interval the cuts must part,
+and the fewest cuts that do, each in the middle of what the intervals it parts share, are found
+greedily by the intervals' far ends. A piece's crossings are some of the whole's, so none is left,
+which each piece's own finer samples confirm. Each piece is drawn exactly, a rational Bézier span
+cut by de Casteljau's algorithm (Farin 2002), a spline's stretch by knot insertion.
 
 The cusps of the parallel `q = p + d·n`, whose derivative is `p′·(1 − d·k)`, are the roots of
 `d·k − 1` on the curve's exact curvature, bracketed between samples (and about each sampled peak
