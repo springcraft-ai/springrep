@@ -1320,37 +1320,57 @@ The blend is cut into segments at every such crossing (and where a contact cross
 so each is smooth, and at each inner chain vertex it does not run on through; an open chain's own
 ends cut nothing. It runs on through a vertex where the chain is tangent and the edges either side
 name the blend alike, its sections square to the chain and the pipe about no known spine. In the
-chain's own parameter the sections kink there: they move along the centres' path at
-`μ = (|e′| − (c − e)·T′)/(D·T)` (`e` the chain's point, `T` its unit tangent, `D` the path's
-direction, from the plane condition `(c − e)·T = 0` differentiated), which jumps with the chain's
-curvature (a line into an arc) and with its parameter's speed (length on a line, angle on a
-circle). The path itself does not: it is the curve at the radius from both side surfaces, whatever
-the chain, and across a vertex where neither contact changes face it is as smooth as those
-surfaces' offsets. So between two cuts that hold such a vertex the blend's parameter is the path's
-length, scaled to agree with the chain's parameter at the cuts (past an open chain's free side, at
-the chain's end), and the cubic in it converges as `h⁴` through the vertex as anywhere (de Boor,
-A Practical Guide to Splines). The length is the integral of `μ`, held per panel as a Chebyshev
-series settled to 1e-13 of the rate (Trefethen, Approximation Theory and Approximation Practice),
-the panels split at the vertex, where `μ` jumps, and at a spline chain edge's knots, where it
-turns; a section at a given length is found on its own link by Newton steps on the series. The two
-links' tangents agree at the vertex only to within the tangent tolerance, so the sections square
-to each there can lie as far apart along the path; the one behind runs on along its link until they
-meet, and the length runs on without a gap. Where a contact crosses a junction the path stays
-tangent to itself but its curvature jumps, and so does the blend's: that stays a cut. Should a blend
-run on through its vertices refuse, it is made again cut at each, as before. A vane's foot on a
-spherical crown, two flat runs and two half rounds, is rounded in six faces where it was ten: the
-four slivers between each vertex and the nearby crossing of the wall contact are gone. Across, a
-segment is the exact circular arc between the contacts, a rational quadratic; along, its rows are
-interpolated by a cubic, sampled twice as finely until every midway section and both contact
-curves lie within a tenth of the linear tolerance of the true ones. The contact curves are
-the surface's own edge rows, exact lines in its parameters. Neighbouring segments share their
-section arc. A closed chain that crosses a face's seam (a tee's junction over the bar's seam) meets
-that face's loop in more than one run of its edges, and each run takes the contact pieces between
-the crossings at its two ends. A closed chain of several edges that a face's loop meets in one run
-(an elliptic cylinder's rim drawn as two halves) takes them all, starting where the run does, which
-need not be the chain's own start. Where the face's seam meets the run's first vertex, the contact
-starts where it crosses the seam, off the vertex wherever the section there leans across the seam
-(a rim climbing where it passes the seam of a rod through a slope).
+chain's own parameter the sections kink there: they move along the centres' path at `μ = (|e′| − (c
+− e)·T′)/(D·T)` (`e` the chain's point, `T` its unit tangent, `D` the path's direction, from the
+plane condition `(c − e)·T = 0` differentiated), which jumps with the chain's curvature (a line into
+an arc) and with its parameter's speed (length on a line, angle on a circle). The path itself does
+not: it is the curve at the radius from both side surfaces, whatever the chain, and across a vertex
+where neither contact changes face it is as smooth as those surfaces' offsets. So between two cuts
+that hold such a vertex the blend's parameter is the path's length, scaled to agree with the chain's
+parameter at the cuts (past an open chain's free side, at the chain's end), and the cubic in it
+converges as `h⁴` through the vertex as anywhere (de Boor, A Practical Guide to Splines). The length
+is the integral of `μ`, held per panel as a Chebyshev series settled to 1e-13 of the rate
+(Trefethen, Approximation Theory and Approximation Practice), the panels split at the vertex, where
+`μ` jumps, and at a spline chain edge's knots, where it turns; a section at a given length is found
+on its own link by Newton steps on the series. The two links' tangents agree at the vertex only to
+within the tangent tolerance, so the sections square to each there can lie as far apart along the
+path; the one behind runs on along its link until they meet, and the length runs on without a gap.
+Where a contact crosses a junction the path stays tangent to itself but its curvature jumps, and so
+does the blend's: that stays a cut. Should a blend run on through its vertices refuse, it is made
+again cut at each, as before. A vane's foot on a spherical crown, two flat runs and two half rounds,
+is rounded in six faces where it was ten: the four slivers between each vertex and the nearby
+crossing of the wall contact are gone. Across, a segment is the exact circular arc between the
+contacts, a rational quadratic; along, its rows are interpolated by a cubic, sampled twice as finely
+until every midway section and both contact curves lie within a tenth of the linear tolerance of the
+true ones. That error falls at the fourth order where the rows are C³, at the third where they are
+C², but only at the second across a section where they are C¹: along a closed cubic rim fitted
+whole, 4096 samples still missed it. The sections turn with the chain's tangent and the faces'
+normals, so lose a derivative more than the chain and the faces do. A segment whose fit, from 64
+sections on, falls too slowly for its last fall carried on to the last count to reach the tolerance
+is given up early and cut wherever they fall below C²: where a contact crosses a knot line of its
+face along which the surface is less than C³, found by bisection between even steps along the
+segment; and, where the blend's parameter is the chain's own, at each knot where an edge's own curve
+is less than C³ (a closed outline drawn as a periodic cubic, C² at every knot), and where an edge
+crosses such a knot line of either face, as far as the true edge is smooth (an intersection curve's
+own knots, its approximation's, are not cut). In the path's length the sections at a length are the
+path's, whatever the chain's tangent, and the chain's knots kink none. A wall extruded from a spline
+and standing square to a flat top has its contact cross its knot lines where the rim does. With the
+sections square to the centres' path, which passes through the chain's point and does not turn with
+its tangent, an edge is cut only where it is less than C². A cut within a hundred tolerances of
+another gives way to it, so no face is a sliver. A segment whose fit falls fast enough stays whole,
+so a spline of many small jumps (an offset fitted to a tenth of the tolerance) does not make a face
+of each piece; nor is a blend that gives way to a known pipe cut, its fit only placing the contacts.
+A prism on a closed periodic cubic of ten pieces, its rim rounded 1, makes ten faces, each fitted in
+at most 256 sections, its volume and area within 1e-13 of the closed form by Steiner's formula for
+parallel curves. The contact curves are the surface's own edge rows, exact lines in its parameters.
+Neighbouring segments share their section arc. A closed chain that crosses a face's seam (a tee's
+junction over the bar's seam) meets that face's loop in more than one run of its edges, and each run
+takes the contact pieces between the crossings at its two ends. A closed chain of several edges that
+a face's loop meets in one run (an elliptic cylinder's rim drawn as two halves) takes them all,
+starting where the run does, which need not be the chain's own start. Where the face's seam meets
+the run's first vertex, the contact starts where it crosses the seam, off the vertex wherever the
+section there leans across the seam (a rim climbing where it passes the seam of a rod through a
+slope).
 
 An open chain ends where one other face meets each end, a plane or any curved face. Past the end the
 chain runs on along its end edge's own curve, continued past the edge's range as the same line,

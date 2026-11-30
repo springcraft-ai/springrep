@@ -12,7 +12,7 @@ use springrep::{
     loft::{Section, loft},
     math::{Frame, Vec2, Vec3},
     measure,
-    profile::{NamedSegment, Profile},
+    profile::{NamedSegment, PointsInterp, Profile, Segment},
     sweep::extrude,
     topo::{Brep, EdgeId},
 };
@@ -645,4 +645,237 @@ fn a_rolling_ball_round_a_vane_on_a_crown_is_a_face_a_side_and_end() {
             );
         }
     }
+}
+
+/// The bean outline: one closed C² cubic through ten points of `(14 cos t, 8 sin t + 5 cos 2t)`,
+/// two lobes either side of a dent, the cubic's third derivative jumping at each knot.
+fn bean() -> Profile {
+    let points: Vec<Vec2> = (0..10)
+        .map(|k| {
+            let t = TAU * k as f64 / 10.0;
+            Vec2::new(14.0 * t.cos(), 8.0 * t.sin() + 5.0 * (2.0 * t).cos())
+        })
+        .collect();
+    Profile::points(&points, PointsInterp::PeriodicSpline, "side").unwrap()
+}
+
+/// The `n` nodes and weights of Gauss–Legendre quadrature on [−1, 1], each node by Newton steps
+/// on the Legendre polynomial from the usual cosine estimate (Abramowitz and Stegun 1964, 25.4.29).
+fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
+    (0..n)
+        .map(|i| {
+            let mut x = (PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
+            let mut dp = 1.0;
+            for _ in 0..100 {
+                // P_n(x) and P_{n−1}(x) by the three-term recurrence, then P_n'(x).
+                let (mut p0, mut p1) = (1.0, x);
+                for k in 2..=n {
+                    let k = k as f64;
+                    (p0, p1) = (p1, ((2.0 * k - 1.0) * x * p1 - (k - 1.0) * p0) / k);
+                }
+                dp = n as f64 * (x * p1 - p0) / (x * x - 1.0);
+                let step = p1 / dp;
+                x -= step;
+                if step.abs() <= 1e-16 {
+                    break;
+                }
+            }
+            (x, 2.0 / ((1.0 - x * x) * dp * dp))
+        })
+        .collect()
+}
+
+/// The bean outline's enclosed area, its length and its least radius of curvature, by
+/// 16-point Gauss–Legendre quadrature over each of its cubic pieces cut into `parts`.
+fn bean_measures(parts: usize) -> (f64, f64, f64) {
+    let Segment::Spline { curve, .. } = &bean().loops[0].segments[0].segment else {
+        panic!("the bean is one spline");
+    };
+    let (a, b) = curve.domain();
+    let mut knots = vec![a];
+    knots.extend(curve.breakpoints(a, b));
+    knots.push(b);
+    let rule = gauss_legendre(16);
+    let (mut area, mut length, mut least) = (0.0, 0.0, f64::INFINITY);
+    for w in knots.windows(2) {
+        let h = (w[1] - w[0]) / parts as f64;
+        for p in 0..parts {
+            let (t0, t1) = (w[0] + h * p as f64, w[0] + h * (p + 1) as f64);
+            for &(x, wt) in &rule {
+                // Nodes lie strictly inside the piece, so each derivative is the piece's own.
+                let t = 0.5 * (t0 + t1) + 0.5 * (t1 - t0) * x;
+                let [c, d, dd] = curve.eval_ders(t, 2);
+                let jw = 0.5 * (t1 - t0) * wt;
+                area += 0.5 * (c.x * d.y - c.y * d.x) * jw;
+                length += d.norm() * jw;
+                let bend = (d.x * dd.y - d.y * dd.x).abs() / d.norm().powi(3);
+                least = least.min(1.0 / bend);
+            }
+        }
+    }
+    (area.abs(), length, least)
+}
+
+/// The bean's area and length, each checked against a quadrature twice as fine.
+fn bean_area_length() -> (f64, f64) {
+    let (a, l, least) = bean_measures(4);
+    let (a2, l2, _) = bean_measures(8);
+    // The area's integrand is a polynomial of degree 5 on each piece, which 16 points integrate
+    // exactly; the length's is smooth on each piece, and the finer rule agrees to rounding.
+    assert!(
+        (a - a2).abs() < 1e-13 * a && (l - l2).abs() < 1e-13 * l,
+        "{a} {a2} {l} {l2}"
+    );
+    // The offsets the rounds below take, of radius 1 either way, are regular: no point of the
+    // outline bends to a radius below twice that, nor is the outline anywhere near 2 across.
+    assert!(least > 2.0, "least radius of curvature {least}");
+    (a, l)
+}
+
+// A ball of radius r rolling round a right-angled edge between a plane and a wall extruded square
+// to it from a closed outline of length L cuts the same section everywhere: the r × r corner less
+// a quarter disc, of area r²(1 − π/4) and first moment about the wall r³(5/6 − π/4) (the square's
+// r³/2 less the quarter disc's πr²/4 times its centroid's r − 4r/(3π) from the wall). At distance
+// x inward of the outline the area element is (1 − κx)·ds·dx, κ the outline's curvature (Steiner's
+// formula for parallel curves), and outward (1 + κx)·ds·dx; and over a simple closed outline
+// ∫κ ds = 2π, whatever its shape (Hopf's Umlaufsatz). So a convex rim's round removes
+// L·r²(1 − π/4) − 2π·r³(5/6 − π/4) and a concave foot's round adds L·r²(1 − π/4) +
+// 2π·r³(5/6 − π/4). The strips the round takes off the plane and the wall have areas L·r ∓ πr²
+// and L·r, and the round's own area is L·πr/2 ∓ 2π·r²(π/2 − 1), its arc's first moment about the
+// wall being r²(π/2 − 1): the area changes by L·r(π/2 − 2) ∓ πr²(π − 3). The upper sign is the
+// rim's, the lower the foot's.
+
+#[test]
+fn a_rolling_ball_rounds_the_rim_of_a_spline_prism() {
+    // The bean stood 6 high, its top rim rounded 1: the rim a closed periodic cubic, its curvature
+    // turning at every knot, the round a removal on the convex side.
+    let (area0, length) = bean_area_length();
+    let (h, r) = (6.0, 1.0);
+    let prism = extrude(&bean(), &up(0.0), h, "bean").unwrap();
+    let b = fillet(&prism, &[("bean.end", "bean.side")], r, "rim").unwrap();
+    assert!(check::check(&b).is_empty());
+    let removed = length * r * r * (1.0 - PI / 4.0) - TAU * r.powi(3) * (5.0 / 6.0 - PI / 4.0);
+    let volume = area0 * h - removed;
+    let area = 2.0 * area0 + length * h + length * r * (FRAC_PI_2 - 2.0) - PI * r * r * (PI - 3.0);
+    let (v, a) = (measure::volume(&b), measure::area(&b));
+    assert!(
+        (v - volume).abs() < 1e-9 * volume,
+        "volume {v} against {volume}"
+    );
+    assert!((a - area).abs() < 1e-9 * area, "area {a} against {area}");
+    // A blend face for each of the ten cubic pieces, beside the prism's three.
+    assert_eq!(b.face_count(), 13);
+}
+
+#[test]
+fn a_rolling_ball_rounds_the_foot_of_a_spline_boss() {
+    // The bean standing on a 40 × 40 × 4 plate from z = 2 to 10, its foot on the plate rounded 1:
+    // the same closed cubic as a concave edge, the round adding material outside the bean.
+    let (area0, length) = bean_area_length();
+    let r = 1.0;
+    let plate = extrude(
+        &Profile::rect(Vec2::ZERO, 40.0, 40.0),
+        &up(0.0),
+        4.0,
+        "plate",
+    )
+    .unwrap();
+    let boss = extrude(&bean(), &up(2.0), 8.0, "bean").unwrap();
+    let body = union(&plate, &boss).unwrap();
+    let b = fillet(&body, &[("plate.end", "bean.side")], r, "foot").unwrap();
+    assert!(check::check(&b).is_empty());
+    let added = length * r * r * (1.0 - PI / 4.0) + TAU * r.powi(3) * (5.0 / 6.0 - PI / 4.0);
+    let volume = 1600.0 * 4.0 + area0 * 6.0 + added;
+    let area = 2.0 * 1600.0
+        + 4.0 * 160.0
+        + length * 6.0
+        + length * r * (FRAC_PI_2 - 2.0)
+        + PI * r * r * (PI - 3.0);
+    let (v, a) = (measure::volume(&b), measure::area(&b));
+    assert!(
+        (v - volume).abs() < 1e-9 * volume,
+        "volume {v} against {volume}"
+    );
+    assert!((a - area).abs() < 1e-9 * area, "area {a} against {area}");
+    // A blend face for each of the ten cubic pieces, beside the plate's six faces and the bean's
+    // wall and top.
+    assert_eq!(b.face_count(), 18);
+}
+
+#[test]
+fn a_rolling_ball_rounds_a_spline_prism_cut_by_a_slope() {
+    // The bean stood 14 high and cut by the plane z = 7.5 − x/4, its rim on the slope rounded 1.
+    // The ball touches the wall r inside the bean's outline and the slope r below it, so its
+    // centre runs on the outline's inward offset by r lifted onto the plane r below the slope.
+    // Each section stands square to the rim, which climbs, so the wall's contact crosses the
+    // wall's knot lines a little way from where the rim does. Every point of the blend lies r
+    // from that centre curve.
+    let r = 1.0;
+    let lean = (1.0f64 + 1.0 / 16.0).sqrt();
+    let prism = extrude(&bean(), &up(0.0), 14.0, "bean").unwrap();
+    let sections = [(2.5, 20.0, 22.0), (12.5, -20.0, 22.0)].map(|(z, x0, x1): (f64, f64, f64)| {
+        Section::new(
+            Profile::rect(Vec2::new(0.5 * (x0 + x1), 0.0), x1 - x0, 40.0),
+            up(z),
+        )
+    });
+    let body = difference(&prism, &loft(&sections, true, "slope").unwrap()).unwrap();
+    let b = fillet(&body, &[("bean.side", "slope.side")], r, "rim").unwrap();
+    assert!(check::check(&b).is_empty());
+
+    let Segment::Spline { curve, .. } = &bean().loops[0].segments[0].segment else {
+        panic!("the bean is one spline");
+    };
+    let (t0, t1) = curve.domain();
+    // The centre curve at the outline's parameter t: inward is to the left of the
+    // counter-clockwise outline.
+    let centre = |t: f64| {
+        let [p, d, _] = curve.eval_ders(t, 2);
+        let inward = Vec3::new(-d.y, d.x, 0.0) / d.x.hypot(d.y);
+        let q = p + inward * r;
+        Vec3::new(q.x, q.y, 7.5 - q.x / 4.0 - r * lean)
+    };
+    let from_centres = |p: Vec3| {
+        let n = 2000;
+        let k = (0..n)
+            .min_by(|&i, &j| {
+                let at = |i: usize| centre(t0 + (t1 - t0) * i as f64 / n as f64).dist(p);
+                at(i).total_cmp(&at(j))
+            })
+            .unwrap();
+        let h = (t1 - t0) / n as f64;
+        let (mut lo, mut hi) = (t0 + h * (k as f64 - 1.0), t0 + h * (k as f64 + 1.0));
+        for _ in 0..200 {
+            let (a, c) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+            if centre(a).dist(p) < centre(c).dist(p) {
+                hi = c;
+            } else {
+                lo = a;
+            }
+        }
+        centre(0.5 * (lo + hi)).dist(p)
+    };
+    let mut blends = 0;
+    for f in b.face_ids() {
+        if !b.face(f).names.iter().any(|n| n.feature == "rim") {
+            continue;
+        }
+        blends += 1;
+        let Surface::Nurbs(s) = &b.face(f).surface else {
+            panic!("the blend is a NURBS surface");
+        };
+        let ((u0, u1), (v0, v1)) = s.domain();
+        for i in 0..=16 {
+            let u = u0 + (u1 - u0) * i as f64 / 16.0;
+            for j in 0..=4 {
+                let p = s.eval(u, v0 + (v1 - v0) * j as f64 / 4.0);
+                let d = from_centres(p);
+                assert!((d - r).abs() < 1e-8, "{p:?} lies {d} from the centres");
+            }
+        }
+    }
+    // The wall's contact crosses the wall's seam off the rim's vertex, so the round runs on through
+    // the vertex in the centres' path's length, where the rim's own knots kink nothing: one blend
+    // face for each of the ten cubic pieces, cut where the wall's contact crosses its knot lines.
+    assert_eq!(blends, 10);
 }

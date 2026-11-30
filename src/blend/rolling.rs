@@ -24,12 +24,18 @@
 //! smooth. It runs on through a vertex where the chain is tangent and the edges either side name
 //! it alike: there its parameter is the length of the ball centres' path, in which the sections do
 //! not kink at the vertex as they do in `s` ([`Stretch`]). An open chain's ends cut nothing: the
-//! blend runs smoothly on past each one to its trim, one face across it. Across, a segment is the
-//! exact circular arc between the contacts, a rational quadratic; along, its control rows are
-//! interpolated by a cubic in the blend's parameter, sampled more finely until every midway
-//! section and both contact curves lie within a tenth of the linear tolerance of the true ones.
-//! Neighbouring segments share the section arc between them, and a trim cuts each segment it
-//! reaches.
+//! blend runs smoothly on past each one to its trim, one face across it. A segment whose fit falls
+//! too slowly to reach the tolerance is cut again wherever the sections lose their second
+//! derivative, so a cubic follows each piece at the third order or better: where a contact crosses
+//! a knot line of its face along which the surface is less than C³ (they turn with its normal);
+//! and, in `s`, at a knot where the chain is less than C³ (the sections turn with its tangent; C²
+//! where they stand square to the centres' path), and where the chain crosses such a knot line of
+//! its face. In the path's length the chain's knots kink nothing. A cut within a hundred
+//! tolerances of another gives way to it. Across, a segment is the exact circular arc between the
+//! contacts, a rational quadratic; along, its control rows are interpolated by a cubic in the
+//! blend's parameter, sampled more finely until every midway section and both contact curves lie
+//! within a tenth of the linear tolerance of the true ones. Neighbouring segments share the
+//! section arc between them, and a trim cuts each segment it reaches.
 //!
 //! The result is sewn by surgery: each face gives up the strip between the chain and its contact
 //! curve, the edges and seams at the chain's vertices are cut back to where the contact curves cross
@@ -56,6 +62,14 @@ use crate::{
 const FIT: f64 = 0.1;
 /// Section counts tried in turn for a segment; the last that still misses [`FIT`] refuses.
 const SAMPLES: [usize; 10] = [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
+/// Even steps along an edge, or between two bounds, at which the edge's or the contacts' face
+/// parameters are read, to find where they cross a knot line of the face.
+const KNOT_STEPS: usize = 32;
+/// How near a knot line, relative to its parameter, a contact counts as on it.
+const KNOT_EPS: f64 = 1e-10;
+/// How near both contacts of another bound a knot's cut gives way to it: a face that narrow would
+/// be a sliver, and the knot's loss of smoothness that near a segment's end costs its fit nothing.
+const KNOT_MERGE: f64 = 100.0 * tol::LINEAR;
 
 fn unsupported<T>(why: &str) -> Result<T> {
     Err(Error::Unsupported(format!("a rolling-ball fillet {why}")))
@@ -888,6 +902,98 @@ impl Roll<'_> {
         unsupported("whose contact never crosses onto the next face")
     }
 
+    /// Where the chain loses the smoothness the sections need, in `s`. The sections stand square
+    /// to the chain, turning with its tangent, so lose a derivative more than it does, and need it
+    /// C³; or square to the centres' path through the chain's point, and need it C². That is lost
+    /// at a knot of an edge's own curve, except an intersection curve's approximation, whose knots
+    /// are where the fit put them; and wherever an edge crosses a line of either face's parameters
+    /// along which the surface is no smoother, the true edge being smooth only as far as both.
+    /// In the raw chain parameter, the blend's outside a [`Stretch`]: inside one, in the path's
+    /// length, the chain's knots kink no section.
+    fn edge_knots(&self) -> Result<Vec<f64>> {
+        let need = if self.spine { 2 } else { 3 };
+        let mut out = Vec::new();
+        for l in &self.links {
+            let x = self.body.edge(l.edge);
+            let c = x.curve.as_ref().expect("a picked edge has a curve");
+            let to_s = |t: f64| {
+                l.s0 + if l.forward {
+                    t - x.range.0
+                } else {
+                    x.range.1 - t
+                }
+            };
+            let breaks = c.breakpoints(x.range.0, x.range.1);
+            if !matches!(c, Curve::Intersection(_)) {
+                out.extend(
+                    breaks
+                        .iter()
+                        .filter(|&&t| curve_smoothness(c, t) < need)
+                        .map(|&t| to_s(t)),
+                );
+            }
+            // Steps at the curve's own knots and evenly between, so each step stays within a
+            // piece of it.
+            let mut ts: Vec<f64> = (0..=KNOT_STEPS)
+                .map(|i| x.range.0 + (x.range.1 - x.range.0) * i as f64 / KNOT_STEPS as f64)
+                .chain(breaks)
+                .collect();
+            ts.sort_by(f64::total_cmp);
+            ts.dedup();
+            let steps: Vec<(f64, Point3)> = ts.iter().map(|&t| (t, c.eval(t))).collect();
+            let faces: BTreeSet<FaceId> = l.faces.into_iter().collect();
+            for f in faces {
+                let surface = self.surface(f);
+                for w in steps.windows(2) {
+                    let found = line_crossings(surface, need, w[0], w[1], |t| Ok(c.eval(t)))?;
+                    out.extend(
+                        found
+                            .into_iter()
+                            .filter(|&t| t > x.range.0 && t < x.range.1)
+                            .map(to_s),
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Where, between blend parameters `a` and `b`, a contact crosses a line of its face's parameters along which
+    /// the face's surface is less than C³: its normal there, and so the section, loses its second
+    /// derivative. The contacts are read at [`KNOT_STEPS`] even steps. The contact crosses those
+    /// lines where the chain does only where the section stands square to them (a wall standing
+    /// square to a flat top); elsewhere (the same wall under a slope) a little way off.
+    fn face_knots(&self, a: f64, b: f64) -> Result<Vec<f64>> {
+        let mut steps = Vec::with_capacity(KNOT_STEPS + 1);
+        let mut guess = None;
+        for i in 0..=KNOT_STEPS {
+            let t = a + (b - a) * i as f64 / KNOT_STEPS as f64;
+            let sec = self.section(t, guess)?;
+            guess = Some(sec.centre);
+            steps.push((t, sec));
+        }
+        let mut out = Vec::new();
+        for k in 0..2 {
+            for w in steps.windows(2) {
+                let ((t0, s0), (t1, s1)) = (w[0], w[1]);
+                if s0.face[k] != s1.face[k] {
+                    continue;
+                }
+                let guess = std::cell::Cell::new(Some(s0.centre));
+                let at = |t: f64| -> Result<Point3> {
+                    let sec = self.section(t, guess.get())?;
+                    guess.set(Some(sec.centre));
+                    Ok(sec.contact[k])
+                };
+                let surface = self.surface(s0.face[k]);
+                let found =
+                    line_crossings(surface, 3, (t0, s0.contact[k]), (t1, s1.contact[k]), at)?;
+                out.extend(found.into_iter().filter(|&t| t > a && t < b));
+            }
+        }
+        Ok(out)
+    }
+
     /// `s*(v)`: where the section's arc point at `v` meets end `e`'s plane, near `from`. Secant
     /// steps from `from`, each section's Newton started from the last centre; a search for a sign
     /// change and bisection where the secant strays.
@@ -1012,11 +1118,25 @@ struct Segment {
     contact: [BSpline; 2],
 }
 
+/// The blend from `a` to `b`, its control rows interpolated by cubics in `s` through 8, 16, …
+/// sections until it lies within [`FIT`] of the true one.
 fn fit(roll: &Roll, a: f64, b: f64) -> Result<Segment> {
+    match fit_or_slow(roll, a, b, false)? {
+        Some(s) => Ok(s),
+        None => unsupported("whose sections do not fit within the tolerance"),
+    }
+}
+
+/// [`fit`], or `None` where `hasty` and the fit falls too slowly to reach [`FIT`] by the last of
+/// [`SAMPLES`]. Where the rows are C³ the error falls by 16 each time the sections double, where
+/// C² by 8 at least, but across a section where they are only C¹ by 4: from 64 sections on, the
+/// last fall, at most 16, carried on to the last count, must reach the fit.
+fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segment>> {
     let link = roll.link_at(0.5 * (a + b));
     let mut guess = None;
     let mut best: Option<(f64, Segment)> = None;
-    for &n in &SAMPLES {
+    let mut last: Option<f64> = None;
+    for (step, &n) in SAMPLES.iter().enumerate() {
         let params: Vec<f64> = (0..=n).map(|i| a + (b - a) * i as f64 / n as f64).collect();
         let mut secs = Vec::with_capacity(n + 1);
         for &t in &params {
@@ -1091,7 +1211,7 @@ fn fit(roll: &Roll, a: f64, b: f64) -> Result<Segment> {
             }
         };
         if worst <= FIT * tol::LINEAR {
-            return Ok(segment(splines, surface));
+            return Ok(Some(segment(splines, surface)));
         }
         // Where the blend's face is the pipe about a known spine, fitted from its exact form, this
         // fit only places its edges, the contact curves, which need the tolerance alone.
@@ -1099,11 +1219,19 @@ fn fit(roll: &Roll, a: f64, b: f64) -> Result<Segment> {
         {
             best = Some((worst, segment(splines, surface)));
         }
+        if hasty
+            && n >= 64
+            && let Some(prev) = last
+        {
+            let fall = (prev / worst).clamp(1.0, 16.0);
+            let left = (SAMPLES.len() - 1 - step) as i32;
+            if worst / fall.powi(left) > FIT * tol::LINEAR {
+                return Ok(None);
+            }
+        }
+        last = Some(worst);
     }
-    if let Some((_, s)) = best {
-        return Ok(s);
-    }
-    unsupported("whose sections do not fit within the tolerance")
+    Ok(best.map(|(_, s)| s))
 }
 
 /// An end's trim: `s*` against `v`, and the fitted curve of the points where it meets the plane.
@@ -1893,21 +2021,80 @@ fn rolled(
             bounds.push(t);
         }
     }
-    let m = if closed {
+    // Each span between those bounds is fitted whole where its fit falls fast enough. Where it does
+    // not, it is cut wherever the chain or a contact's face loses the smoothness the sections need
+    // (see [`Roll::edge_knots`] and [`Roll::face_knots`]): each piece's rows are then C² at least,
+    // and its fit falls at the third order or better. Where the blend gives way to a known pipe,
+    // its fit only places the contacts, and is not cut.
+    let edge_knots = if roll.exact.is_none() {
+        roll.edge_knots()?
+    } else {
+        Vec::new()
+    };
+    let m0 = if closed {
         bounds.len()
     } else {
         bounds.len() - 1
     };
-    let mut segments = Vec::with_capacity(m);
-    for j in 0..m {
+    let mut segments = Vec::with_capacity(m0);
+    for j in 0..m0 {
         let a = bounds[j];
         let b = if j + 1 < bounds.len() {
             bounds[j + 1]
         } else {
             bounds[0] + total
         };
-        segments.push(fit(&roll, a, b)?);
+        let mut knots: Vec<f64> = Vec::new();
+        if roll.exact.is_none() {
+            // The chain's knots are in its raw parameter, which is the blend's outside a stretch.
+            // Inside one the blend's parameter is the centres' path's length, and the sections at
+            // a length are the path's, whatever the chain's tangent: its knots kink them no more.
+            if roll.stretch_of(0.5 * (a + b)).is_none() {
+                knots.extend(edge_knots.iter().filter(|&&t| t > a && t < b));
+            }
+            knots.extend(roll.face_knots(a, b)?);
+            knots.sort_by(f64::total_cmp);
+            // A cut within [`KNOT_MERGE`] of another would leave a sliver of a face: there the
+            // other stands for it, the section's loss of smoothness lying that near its end.
+            let mut kept: Vec<(f64, Section)> = Vec::new();
+            for t in [a, b] {
+                kept.push((t, roll.section(t, None)?));
+            }
+            for t in knots {
+                if kept.iter().any(|&(k, _)| close(t, k)) {
+                    continue;
+                }
+                let sec = roll.section(t, None)?;
+                let near = |o: &(f64, Section)| {
+                    (0..2).all(|k| o.1.contact[k].dist(sec.contact[k]) <= KNOT_MERGE)
+                };
+                if !kept.iter().any(near) {
+                    kept.push((t, sec));
+                }
+            }
+            knots = kept[2..].iter().map(|x| x.0).collect();
+            knots.sort_by(f64::total_cmp);
+        }
+        if knots.is_empty() {
+            segments.push(fit(&roll, a, b)?);
+            continue;
+        }
+        if let Some(sg) = fit_or_slow(&roll, a, b, true)? {
+            segments.push(sg);
+            continue;
+        }
+        let mut from = a;
+        for t in knots.into_iter().chain([b]) {
+            segments.push(fit(&roll, from, t)?);
+            from = t;
+        }
     }
+    // The bounds, the segments' own.
+    let mut bounds: Vec<f64> = segments.iter().map(|sg| sg.a).collect();
+    if !closed {
+        bounds.push(segments.last().expect("a segment").b);
+    }
+    let m = segments.len();
     let bound_index =
         |t: f64| -> Option<usize> { (0..bounds.len()).find(|&x| close(t, bounds[x])) };
 
@@ -2514,6 +2701,140 @@ fn old_u(s: &Surface) -> (f64, f64) {
     match s {
         Surface::Nurbs(n) => n.domain().0,
         _ => (0.0, 1.0),
+    }
+}
+
+/// Where a point running from `p0` at `t0` to `p1` at `t1`, `at(t)` between, crosses a line of
+/// `surface`'s parameters across which the surface is less than C^`need`: the lines between the
+/// two points' parameters, each met by bisection on `at`, and `t0` where `p0` lies on one that
+/// `p1` does not (`p1` lying on one is left to the step that starts there). The point is taken
+/// not to wander back over a line between the two steps.
+fn line_crossings(
+    surface: &Surface,
+    need: usize,
+    (t0, p0): (f64, Point3),
+    (t1, p1): (f64, Point3),
+    at: impl Fn(f64) -> Result<Point3>,
+) -> Result<Vec<f64>> {
+    let (uv0, uv1) = (surface.project(p0), surface.project(p1));
+    let mut out = Vec::new();
+    for along_v in [false, true] {
+        let (period, pick): (Option<f64>, fn(Vec2) -> f64) = if along_v {
+            (surface.v_period(), |p| p.y)
+        } else {
+            (surface.u_period(), |p| p.x)
+        };
+        // A parameter a whole number of periods from `x`, within half a period of `to`.
+        let near = |x: f64, to: f64| match period {
+            Some(p) => to + (x - to + 0.5 * p).rem_euclid(p) - 0.5 * p,
+            None => x,
+        };
+        let x0 = pick(uv0);
+        let x1 = near(pick(uv1), x0);
+        let (lo, hi) = (x0.min(x1), x0.max(x1));
+        let wide = KNOT_EPS * (1.0 + lo.abs().max(hi.abs()));
+        let lines = if along_v {
+            surface.v_breakpoints(lo - wide, hi + wide)
+        } else {
+            surface.u_breakpoints(lo - wide, hi + wide)
+        };
+        for line in lines {
+            if surface_smoothness(surface, along_v, line) >= need {
+                continue;
+            }
+            let eps = KNOT_EPS * (1.0 + line.abs());
+            let on = |x: f64| (x - line).abs() <= eps;
+            // On the line at both steps, the point runs along it rather than across.
+            if on(x0) {
+                if !on(x1) {
+                    out.push(t0);
+                }
+                continue;
+            }
+            if on(x1) || (x0 - line) * (x1 - line) > 0.0 {
+                continue;
+            }
+            let g = |t: f64| Ok(near(pick(surface.project(at(t)?)), x0) - line);
+            out.push(bisect(t0, t1, x0 - line, g)?);
+        }
+    }
+    Ok(out)
+}
+
+/// How many times a spline of degree `p` over `knots`, with `count` control points, is
+/// continuously differentiable at `t`: `p − m` at a knot of multiplicity `m` (none past a knot
+/// repeated more than `p` times), counted at `t` wrapped into the domain where `periodic`;
+/// [`usize::MAX`] between knots, where it is polynomial.
+fn spline_smoothness(p: usize, knots: &[f64], count: usize, periodic: bool, t: f64) -> usize {
+    let (a, b) = (knots[p], knots[count]);
+    let span = b - a;
+    let mut t = t;
+    if periodic {
+        t = a + (t - a).rem_euclid(span);
+        if b - t <= 1e-12 * span {
+            t = a;
+        }
+    }
+    let m = knots
+        .iter()
+        .filter(|&&k| (k - t).abs() <= 1e-12 * span)
+        .count();
+    if m == 0 {
+        usize::MAX
+    } else {
+        p.saturating_sub(m)
+    }
+}
+
+/// How many times curve `c` is continuously differentiable at `t`, by its knots; a line or conic
+/// is everywhere smooth.
+fn curve_smoothness(c: &Curve, t: f64) -> usize {
+    match c {
+        Curve::BSpline(b) => bspline_smoothness(b, t),
+        Curve::Intersection(i) => bspline_smoothness(&i.approx, t),
+        Curve::Nurbs(n) => spline_smoothness(
+            n.degree(),
+            n.knots(),
+            n.control_points().len(),
+            n.period().is_some(),
+            t,
+        ),
+        Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_) => usize::MAX,
+    }
+}
+
+fn bspline_smoothness(b: &BSpline, t: f64) -> usize {
+    spline_smoothness(
+        b.degree(),
+        b.knots(),
+        b.control_points().len(),
+        b.is_periodic(),
+        t,
+    )
+}
+
+/// How many times surface `s` is continuously differentiable across the line of its `u`
+/// parameter at `x`, or of its `v` parameter where `along_v`: its defining curve's or its own
+/// knots' smoothness there; an analytic surface is everywhere smooth.
+fn surface_smoothness(s: &Surface, along_v: bool, x: f64) -> usize {
+    match (s, along_v) {
+        (Surface::Extrusion(e), false) => curve_smoothness(&e.curve, x),
+        (Surface::Revolution(r), true) => curve_smoothness(&r.curve, x),
+        (Surface::Ruled(r), false) => {
+            let at = |c: &Curve, (t0, t1): (f64, f64)| curve_smoothness(c, t0 + x * (t1 - t0));
+            at(&r.a, r.a_range).min(at(&r.b, r.b_range))
+        }
+        (Surface::Nurbs(n), _) => {
+            let k = usize::from(along_v);
+            let (d, kn, c) = (
+                [n.degrees().0, n.degrees().1][k],
+                [n.knots().0, n.knots().1][k],
+                [n.counts().0, n.counts().1][k],
+            );
+            let periodic = if along_v { n.v_period() } else { n.u_period() }.is_some();
+            spline_smoothness(d, kn, c, periodic, x)
+        }
+        _ => usize::MAX,
     }
 }
 
