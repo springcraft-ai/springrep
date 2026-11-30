@@ -279,14 +279,14 @@ fn carried(s: &Surface, p: Vec2, q: Vec2) -> f64 {
 /// faces within the tolerance, as two pieces of a cut that meet at a point do; one passing into
 /// another or lying inside it makes it invalid.
 pub fn check(b: &Brep) -> Vec<Issue> {
-    checked(b, false, true, false, true, false)
+    remembered(b, false, true, false, true, false)
 }
 
 /// [`check`] without the search for faces passing through each other: the structure, the geometry
 /// each entity lies on, and every loop's closure and direction. An imported solid is refused for
 /// these; one passing through itself is kept and reported by [`self_crossings`].
 pub(crate) fn check_structure(b: &Brep) -> Vec<Issue> {
-    checked(b, false, false, false, false, false)
+    remembered(b, false, false, false, false, false)
 }
 
 /// Where two faces of one solid of `b` that share no edge meet, and how far they pass through each
@@ -342,14 +342,14 @@ fn depth(b: &Brep, fa: FaceId, fb: FaceId) -> f64 {
 /// assembly's placed solids, where a part seated on a board shares the board's corners within
 /// the tolerance. Within any one solid it finds everything [`check`] does.
 pub fn check_each(b: &Brep) -> Vec<Issue> {
-    checked(b, true, true, false, true, false)
+    remembered(b, true, true, false, true, false)
 }
 
 /// As [`check`], for a caller that asks only whether the result is valid: the search for faces
 /// passing through each other stops at the first pair found, so an invalid result may list fewer
 /// issues, and a valid one lists none either way.
 pub(crate) fn check_to_first(b: &Brep) -> Vec<Issue> {
-    checked(b, false, true, false, true, true)
+    remembered(b, false, true, false, true, true)
 }
 
 /// The shell each vertex belongs to, by the faces whose edges end there.
@@ -372,7 +372,87 @@ fn vertex_shells(b: &Brep) -> IdMap<VertexId, ShellId> {
 /// once, on the sheet's boundary, or twice, by coedges that run opposite ways in faces of one shell;
 /// everything else [`check`] finds of faces, loops, edges and vertices holds as for a solid.
 pub fn check_sheet(b: &Brep) -> Vec<Issue> {
-    checked(b, false, true, true, false, false)
+    remembered(b, false, true, true, false, false)
+}
+
+/// Arenas [`checked`] found sound, each as the flags it was asked with, the digest of its key and
+/// its key: its content and its faces' memos (see [`remembered`]). The newest is last; at most
+/// [`SOUND_KEPT`] of them are kept, and [`SOUND_BYTES`] bytes of keys in all.
+static SOUND: std::sync::Mutex<Vec<(u8, u64, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+const SOUND_KEPT: usize = 32;
+const SOUND_BYTES: usize = 1 << 25;
+
+// How many times this thread's checks were answered by the record, in tests.
+#[cfg(test)]
+thread_local! {
+    static SOUND_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`checked`], answered at once for an arena it found sound before with the same flags, whose
+/// content, [`Brep::content`], is the same to the bit, compared in full and not only by digest,
+/// and whose faces have the same memos, by their ids, which are never used twice in a process.
+///
+/// That arena is the one checked before, as it was then: an operation's result checked again
+/// by its caller. Nothing the checker reads of it differs. It reads each entity, number and
+/// reference of the content. It never reads a face's names, nor do the parts of the kernel it
+/// calls, which copy names only onto faces they build. Its own maps' order changes nothing it
+/// reports (see [`IdHasher`]). And of what the memos keep, what the first check read there is
+/// still there, as each is set once or only grows, and what it wrote there is what it found of
+/// this arena: a face's loops sound, a pair of faces apart, a face's integrals. Read again, that
+/// leaves out only tests the first check made and passed. So the second check finds what the
+/// first found: no issue.
+fn remembered(
+    b: &Brep,
+    each: bool,
+    crossing: bool,
+    sheet: bool,
+    rays: bool,
+    first: bool,
+) -> Vec<Issue> {
+    let flags = [each, crossing, sheet, rays, first]
+        .iter()
+        .fold(0u8, |acc, &x| (acc << 1) | u8::from(x));
+    let mut key = b.content();
+    for f in b.face_ids() {
+        key.extend_from_slice(&b.memo(f).id.to_le_bytes());
+    }
+    let digest = crate::codec::digest(&key);
+    let sound = SOUND.lock().is_ok_and(|kept| {
+        kept.iter()
+            .any(|(f, d, bytes)| *f == flags && *d == digest && *bytes == key)
+    });
+    // In tests every answer the record gives is held to the checker's own, and the record is
+    // passed by where the checker's maps start from another word, so they are searched afresh.
+    #[cfg(test)]
+    if sound {
+        SOUND_HITS.with(|h| h.set(h.get() + 1));
+        if hash_start() != 0 {
+            return checked(b, each, crossing, sheet, rays, first);
+        }
+        let issues = checked(b, each, crossing, sheet, rays, first);
+        assert!(issues.is_empty(), "a sound arena found unsound: {issues:?}");
+    }
+    if sound {
+        return Vec::new();
+    }
+    let issues = checked(b, each, crossing, sheet, rays, first);
+    if issues.is_empty()
+        && key.len() <= SOUND_BYTES
+        && let Ok(mut kept) = SOUND.lock()
+    {
+        let mut total = key.len();
+        let mut from = kept.len();
+        while from > 0 && kept.len() - from < SOUND_KEPT - 1 {
+            if total + kept[from - 1].2.len() > SOUND_BYTES {
+                break;
+            }
+            total += kept[from - 1].2.len();
+            from -= 1;
+        }
+        kept.drain(..from);
+        kept.push((flags, digest, key));
+    }
+    issues
 }
 
 /// With `rays`, the sign of a one-sheet solid's volume is settled by a ray where
@@ -4281,6 +4361,63 @@ mod tests {
             }
         }
         set(0);
+    }
+
+    // An arena found sound is known again, its copies and copies with other names among it, and
+    // only it: every answer the record gives in tests is held to the checker's own, and the same
+    // content with new memos, an arena moved by a hair, one asked with other flags or one broken is
+    // checked afresh. A broken arena is never known as sound, and its issues come out the same
+    // each time.
+    #[test]
+    fn an_arena_found_sound_is_known_again_as_it_was() {
+        let hits = || SOUND_HITS.with(|h| h.get());
+        let mut lcg = Lcg(0x50_0dd);
+        for _ in 0..6 {
+            let mut d = || lcg.next() as f64 / u64::MAX as f64;
+            let size = Vec3::new(2.0 + d(), 3.0 + d(), 1.0 + d());
+            let at = Frame::new(Vec3::new(10.0 * d(), -5.0 * d(), d()), Vec3::Z, Vec3::X).unwrap();
+            let block = crate::primitive::block(&at, size, "b").unwrap();
+            let b = crate::edit::offset(&block, 0.2 + 0.5 * d(), "o").unwrap();
+            assert!(check(&b).is_empty());
+            let was = hits();
+            // The same arena, its copy, and a copy with other names, are known.
+            assert!(check(&b).is_empty());
+            let mut renamed = b.clone();
+            renamed.rename_faces(|n| {
+                let mut n = n.clone();
+                n.feature = "other".to_string();
+                [n]
+            });
+            assert!(check(&renamed).is_empty());
+            assert_eq!(hits(), was + 2);
+            // Read back from bytes, it is the same content with new memos: checked afresh.
+            let read = crate::codec::from_bytes(&crate::codec::to_bytes(std::slice::from_ref(&b)))
+                .unwrap();
+            assert_eq!(read[0].content(), b.content());
+            assert!(check(&read[0]).is_empty());
+            assert_eq!(hits(), was + 2);
+            // Another flag asks afresh.
+            assert!(check_each(&b).is_empty());
+            assert_eq!(hits(), was + 2);
+            // Moved by a hair, it is another arena.
+            let mut moved = b.clone();
+            moved.transform(&crate::math::Transform::translation(Vec3::new(
+                1e-12, 0.0, 0.0,
+            )));
+            assert!(moved.content() != b.content());
+            assert!(check(&moved).is_empty());
+            assert_eq!(hits(), was + 2);
+            // Turned inside out, every face's loops run the wrong way: never known as sound.
+            let mut turned = b.clone();
+            for f in turned.face_ids().collect::<Vec<_>>() {
+                let rev = turned.face(f).reversed;
+                turned.face_mut(f).reversed = !rev;
+            }
+            let issues = check(&turned);
+            assert!(!issues.is_empty());
+            assert_eq!(check(&turned), issues);
+            assert_eq!(hits(), was + 2);
+        }
     }
 
     /// A small linear congruential generator, so that the randomized tests below draw the same

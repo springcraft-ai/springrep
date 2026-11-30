@@ -211,6 +211,56 @@ impl Codec for Brep {
 }
 
 impl Brep {
+    /// The arena's content as bytes, numbers by their bits, without its faces' names and without
+    /// what has been worked out about it: two arenas give the same bytes exactly when every
+    /// entity, every number to the last bit and every reference of one is the other's. Each item
+    /// is written as [`Codec`] writes it, a length before every list and a tag before every
+    /// variant, so no two contents give the same bytes; [`Codec`] reads every value back as it
+    /// was (`codec::tests`), so the bytes hold all of each value. An edge's uses are worked out
+    /// from its coedges.
+    pub(crate) fn content(&self) -> Vec<u8> {
+        let Brep {
+            vertices,
+            edges,
+            coedges,
+            loops,
+            faces,
+            shells,
+            solids,
+            memos: _,
+            arena: _,
+            tolerances,
+            partners,
+            beside,
+            uses: _,
+        } = self;
+        let mut w = Writer::default();
+        vertices.put(&mut w);
+        edges.put(&mut w);
+        coedges.put(&mut w);
+        loops.put(&mut w);
+        faces.len().put(&mut w);
+        for f in faces {
+            let Face {
+                surface,
+                reversed,
+                loops,
+                names: _,
+                shell,
+            } = f;
+            surface.put(&mut w);
+            reversed.put(&mut w);
+            loops.put(&mut w);
+            shell.put(&mut w);
+        }
+        shells.put(&mut w);
+        solids.put(&mut w);
+        tolerances.put(&mut w);
+        partners.put(&mut w);
+        beside.put(&mut w);
+        w.0
+    }
+
     /// The bytes of everything [`Brep::coedge_uvs`] reads for coedge `c` besides the edge
     /// parameters asked for, numbers by their bits: its face's surface and sense; its edge's
     /// curve and range, and the edge's vertex where it has no curve; its sense and pcurve; whether

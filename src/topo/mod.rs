@@ -1297,6 +1297,54 @@ mod tests {
         assert!(asked > 1000, "{asked} asks");
     }
 
+    // An arena's content is the same bytes for its copy, for a copy with other names and for
+    // one whose memos have worked things out, and other bytes for any change to a number, a
+    // zero's sign included, to a reference or to a flag.
+    #[test]
+    fn an_arenas_content_tells_every_change_but_names_and_memos() {
+        let b = edit::offset(
+            &primitive::block(&Frame::WORLD, Vec3::new(2.0, 3.0, 4.0), "b").unwrap(),
+            0.5,
+            "o",
+        )
+        .unwrap();
+        let content = b.content();
+        assert_eq!(b.clone().content(), content);
+        let mut renamed = b.clone();
+        renamed.rename_faces(|_| [FaceName::new("x", "y")]);
+        assert_eq!(renamed.content(), content);
+        let worked = b.clone();
+        let _ = crate::measure::volume(&worked);
+        let _ = crate::check::check(&worked);
+        assert_eq!(worked.content(), content);
+        let mut changes: Vec<Brep> = Vec::new();
+        let mut c = b.clone();
+        let v = c.vertices.iter().position(|v| v.point.x == 0.0).unwrap();
+        c.vertices[v].point.x = -0.0;
+        changes.push(c);
+        let mut c = b.clone();
+        c.vertices[0].point.y = f64::from_bits(c.vertices[0].point.y.to_bits() + 1);
+        changes.push(c);
+        let mut c = b.clone();
+        c.coedges[3].reversed = !c.coedges[3].reversed;
+        changes.push(c);
+        let mut c = b.clone();
+        c.faces[1].reversed = !c.faces[1].reversed;
+        changes.push(c);
+        let mut c = b.clone();
+        c.edges[2].range.1 += 1e-9;
+        changes.push(c);
+        let mut c = b.clone();
+        c.loops[0].coedges.rotate_left(1);
+        changes.push(c);
+        let mut c = b.clone();
+        c.set_vertex_tolerance(VertexId::at(1), 1e-4);
+        changes.push(c);
+        for (i, c) in changes.iter().enumerate() {
+            assert!(c.content() != content, "change {i}");
+        }
+    }
+
     // A point inside a projected edge of a plane is projected straight onto the plane: the same
     // points, to the bit, as following the edge, for the circles of discs and the cuts of slanted
     // bores and of balls through blocks placed at random, asked at even steps and at random runs,
