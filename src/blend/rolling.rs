@@ -850,7 +850,11 @@ impl Roll<'_> {
     /// next link can lie that far times its reach from the one the segment's own sections run on
     /// to: a step the fit cannot follow, which no sampling closes (1.3e-8 at a vane's foot on a
     /// spherical crown, chamfered 1). The segment's end then stands off the section shared with
-    /// the next by as much, within the tolerance. A ball's sections stay where they were made.
+    /// the next by as much, within the tolerance. A ball's sections stay where they were made: a
+    /// ball in any plane through the chain's point touches both faces, so its section lies on the
+    /// one true round whichever link it was found square to, and the end section a segment shares
+    /// with the next is exact. Square to its own link, it would end on another ball a little way
+    /// along the centres' path, and the two would part there.
     fn place_in(&self, i: usize, u: f64) -> Place {
         let past = !self.closed && (u < 0.0 || u > self.total);
         match self.stretch_of(u) {
@@ -3838,6 +3842,104 @@ mod tests {
         assert!((a - b).abs() < 1e-7, "volume {a} against {b}");
         let (a, b) = (measure::area(&cut), measure::area(&run));
         assert!((a - b).abs() < 1e-7, "area {a} against {b}");
+    }
+
+    /// The area of the round of radius `r` = 2 round the vane's foot, from its ball centres'
+    /// path alone. The ball stays 2 from the vane's wall and from the crown, the sphere of radius
+    /// 800 about `O` = (0, 0, c): its centre runs round the wall pushed out 2, the obround 8 wide,
+    /// at 802 from `O`. Its round is a piece of the tube of radius `r` about that path, which
+    /// touches each face along a circle in the plane square to the path; a tube's area element is
+    /// `r·(1 − r·k·u) dθ ds`, for `k` the path's curvature vector and `u` the unit direction
+    /// round it (Gray, Abbena and Salamon, *Modern Differential Geometry of Curves and
+    /// Surfaces*, 2006, §7.6), and over the arc of angle `Δθ` between the contacts, whose unit
+    /// directions `u₀` toward the wall and `u₁` toward the crown are known in closed form,
+    /// `∫ u dθ = 2 sin(Δθ/2)·m`, `m` the arc's middle direction. So the round is
+    /// `∫ r·Δθ − 2r² sin(Δθ/2)·k·m ds` along the path: on each flat run the circle where the plane
+    /// y = ±4 cuts the sphere of radius 802, on each end round the curve where the cylinder of
+    /// radius 4 cuts it, its derivatives in closed form; by 24-point Gauss–Legendre quadrature on
+    /// `panels` panels of each.
+    fn vane_round_area(panels: usize) -> f64 {
+        let (r, big) = (2.0, 802.0);
+        let c = 3.0 - 100.0 * 63f64.sqrt();
+        let o = Point3::new(0.0, 0.0, c);
+        // The integrand at the path's point `p`, its first and second derivatives `d` and `dd`
+        // in some parameter, the wall's contact direction `u0`, and the speed `|d|`.
+        let along = |p: Point3, d: Vec3, dd: Vec3, u0: Vec3| {
+            let speed = d.norm();
+            let t = d / speed;
+            let k = (dd - t * dd.dot(t)) / (speed * speed);
+            let u1 = (o - p) / (p - o).norm();
+            let dtheta = u0.cross(u1).norm().atan2(u0.dot(u1));
+            let m = (u0 + u1) / (u0 + u1).norm();
+            (r * dtheta - 2.0 * r * r * (0.5 * dtheta).sin() * k.dot(m)) * speed
+        };
+        let rule = crate::numeric::gauss(24);
+        let integrate = |a: f64, b: f64, f: &dyn Fn(f64) -> f64| {
+            let h = (b - a) / panels as f64;
+            let mut sum = 0.0;
+            for j in 0..panels {
+                let (lo, hi) = (a + h * j as f64, a + h * (j + 1) as f64);
+                for &(x, w) in rule {
+                    sum += 0.5 * (hi - lo) * w * f(0.5 * (lo + hi) + 0.5 * (hi - lo) * x);
+                }
+            }
+            sum
+        };
+        // A flat run, y = 4: the circle about (0, 4, c) of radius ρ, at the angle α from up.
+        let rho = (big * big - 16.0f64).sqrt();
+        let flat = |a: f64| {
+            let (sa, ca) = a.sin_cos();
+            let p = Point3::new(rho * sa, 4.0, c + rho * ca);
+            let d = Vec3::new(rho * ca, 0.0, -rho * sa);
+            let dd = Vec3::new(-rho * sa, 0.0, -rho * ca);
+            along(p, d, dd, Vec3::new(0.0, -1.0, 0.0))
+        };
+        // An end round about (x0, 0), the centre at the angle φ round it.
+        let end = |x0: f64, f: f64| {
+            let (sf, cf) = f.sin_cos();
+            let q = big * big - x0 * x0 - 16.0 - 8.0 * x0 * cf;
+            let (dq, ddq) = (8.0 * x0 * sf, 8.0 * x0 * cf);
+            let z = q.sqrt();
+            let p = Point3::new(x0 + 4.0 * cf, 4.0 * sf, c + z);
+            let d = Vec3::new(-4.0 * sf, 4.0 * cf, 0.5 * dq / z);
+            let dd = Vec3::new(
+                -4.0 * cf,
+                -4.0 * sf,
+                0.5 * ddq / z - 0.25 * dq * dq / (z * z * z),
+            );
+            along(p, d, dd, Vec3::new(-cf, -sf, 0.0))
+        };
+        let (a0, a1) = ((22.0 / rho).asin(), (88.0 / rho).asin());
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        2.0 * integrate(a0, a1, &flat)
+            + integrate(-half_pi, half_pi, &|f| end(88.0, f))
+            + integrate(half_pi, 3.0 * half_pi, &|f| end(22.0, f))
+    }
+
+    #[test]
+    fn a_vanes_round_cut_or_run_on_at_its_tangent_vertices_holds_the_tubes_area() {
+        // The round round the vane's foot, cut at every vertex and run on through them, against
+        // its area from the ball centres' path alone. Cut at a vertex where the chain's tangents
+        // agree only to within the tolerance, each segment's end section is the ball square to the
+        // next edge, which the next segment starts from: a ball that touches both faces, so a
+        // section of the one true round whichever plane it was found in, shared by both segments.
+        // Taken square to its own edge instead, the segment would end on another ball a little way
+        // along, and the two segments, sewn on one edge between them, would take 9.2e-7 too little.
+        let (q8, q16) = (vane_round_area(8), vane_round_area(16));
+        assert!((q8 - q16).abs() < 1e-13 * q8, "{q8} {q16}");
+        let rounds = |b: &Brep| -> f64 {
+            b.face_ids()
+                .filter(|&f| b.face(f).names.iter().any(|n| n.feature == "round"))
+                .map(|f| measure::face_area(b, f))
+                .sum()
+        };
+        for every_vertex in [true, false] {
+            let a = rounds(&vane(every_vertex));
+            assert!(
+                (a - q8).abs() < 1e-11 * q8,
+                "cut at every vertex {every_vertex}: {a} against {q8}"
+            );
+        }
     }
 
     #[test]
