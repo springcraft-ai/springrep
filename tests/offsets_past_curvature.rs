@@ -1,0 +1,568 @@
+//! Faces moved past their radius of curvature, where the moved face would loop over itself: an
+//! extrusion's curve and a revolution's meridian are moved along their normals in their own plane,
+//! the parallel trimmed where it crosses itself, and the side built from what is left (T. Maekawa,
+//! "An overview of offset curves and surfaces", Computer-Aided Design 31, 1999; Farouki and Neff,
+//! "Analytic properties of plane offset curves", Computer Aided Geometric Design 7, 1990).
+//!
+//! Every expected figure is worked out here from the exact parallel `q = p + d·n`, whose derivative
+//! is `q′ = p′·(1 − d·k)`, `k` the curvature toward `n`: the trim points by a Newton solve of the
+//! test's own, and lengths, areas and volumes by Gauss–Legendre quadrature of `q` between them,
+//! each checked against the rule on twice as many panels.
+
+use std::collections::HashMap;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+use springrep::{
+    Error, check, edit,
+    geom::Surface,
+    math::{Frame, Point3, Vec2, Vec3},
+    measure,
+    primitive::ellipsoid,
+    profile::{NamedSegment, Profile, ProfileLoop, Segment},
+    sweep::{extrude, revolve},
+    topo::{Brep, FaceId},
+};
+
+/// The 8-point Gauss–Legendre rule's nodes and weights on [−1, 1], the positive half.
+const GAUSS: [(f64, f64); 4] = [
+    (0.183_434_642_495_649_8, 0.362_683_783_378_362),
+    (0.525_532_409_916_329, 0.313_706_645_877_887_3),
+    (0.796_666_477_413_626_7, 0.222_381_034_453_374_5),
+    (0.960_289_856_497_536_3, 0.101_228_536_290_376_3),
+];
+
+/// `∫ f` over each range, by the 8-point rule on `panels` even panels of each.
+fn rule(f: &dyn Fn(f64) -> f64, ranges: &[(f64, f64)], panels: usize) -> f64 {
+    let mut sum = 0.0;
+    for &(lo, hi) in ranges {
+        let h = (hi - lo) / panels as f64;
+        for k in 0..panels {
+            let mid = lo + h * (k as f64 + 0.5);
+            for &(x, w) in &GAUSS {
+                sum += 0.5 * h * w * (f(mid - 0.5 * h * x) + f(mid + 0.5 * h * x));
+            }
+        }
+    }
+    sum
+}
+
+/// `∫ f` over the ranges on 200 panels each, held to the rule on 400 to rounding.
+fn integral(f: &dyn Fn(f64) -> f64, ranges: &[(f64, f64)]) -> f64 {
+    let (coarse, fine) = (rule(f, ranges, 200), rule(f, ranges, 400));
+    assert!(
+        (coarse - fine).abs() <= 1e-13 * fine.abs().max(1.0),
+        "the rule has not settled: {coarse} vs {fine}"
+    );
+    fine
+}
+
+/// The ellipse `(cx + a cos t, b sin t)` moved `d` toward its inside, `q(t)` and `q′(t)`: its unit
+/// outward normal is `(b cos t, a sin t)/w`, `w = √(b² cos² t + a² sin² t)`, and its curvature
+/// `ab/w³`.
+fn inner(cx: f64, a: f64, b: f64, d: f64) -> impl Fn(f64) -> (Vec2, Vec2) {
+    move |t: f64| {
+        let (s, c) = t.sin_cos();
+        let w = (b * b * c * c + a * a * s * s).sqrt();
+        let p = Vec2::new(cx + a * c, b * s);
+        let dp = Vec2::new(-a * s, b * c);
+        let n = Vec2::new(b * c, a * s) * (1.0 / w);
+        (p - n * d, dp * (1.0 + d * (-a * b / (w * w * w))))
+    }
+}
+
+/// Where the parallel of [`inner`] crosses the ellipse's long axis `a` (`b < a`), past its least
+/// radius of curvature `b²/a`: the `t` in (0, π/2) where `q`'s second coordinate, `sin t·(b −
+/// da/w)`, vanishes, so `w = da/b`; bracketed by bisection, then closed by Newton's method.
+fn crossing(a: f64, b: f64, d: f64) -> f64 {
+    let f = |t: f64| {
+        let (s, c) = t.sin_cos();
+        let w = (b * b * c * c + a * a * s * s).sqrt();
+        let dw = (a * a - b * b) * s * c / w;
+        (b - d * a / w, d * a * dw / (w * w))
+    };
+    let (mut lo, mut hi) = (0.0, FRAC_PI_2);
+    assert!(f(lo).0 < 0.0 && f(hi).0 > 0.0, "no crossing to find");
+    for _ in 0..30 {
+        let mid = 0.5 * (lo + hi);
+        if f(mid).0 < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut t = 0.5 * (lo + hi);
+    for _ in 0..8 {
+        let (g, dg) = f(t);
+        t -= g / dg;
+    }
+    assert!(f(t).0.abs() <= 1e-14, "Newton's method did not close");
+    t
+}
+
+/// The parameter ranges of the ellipse's inner parallel at `d` that bound the shrunk region: the
+/// whole ellipse within its least radius of curvature, and past it the stretches between the
+/// crossings on the long axis, `t* ≤ t ≤ π − t*` and `π + t* ≤ t ≤ 2π − t*`.
+fn kept(a: f64, b: f64, d: f64) -> Vec<(f64, f64)> {
+    if d <= b * b / a {
+        return vec![(0.0, TAU)];
+    }
+    let t = crossing(a, b, d);
+    vec![(t, PI - t), (PI + t, TAU - t)]
+}
+
+/// The area the inner parallel of the ellipse `a × b` at `d` bounds, trimmed, and its length.
+fn shrunk_ellipse(a: f64, b: f64, d: f64) -> (f64, f64) {
+    let q = inner(0.0, a, b, d);
+    let ranges = kept(a, b, d);
+    let area = integral(
+        &|t| {
+            let (p, dp) = q(t);
+            0.5 * p.cross(dp)
+        },
+        &ranges,
+    );
+    let length = integral(&|t| q(t).1.norm(), &ranges);
+    (area, length)
+}
+
+/// The relative difference of `got` from `want`, printed with what it measures.
+fn relative(what: &str, got: f64, want: f64) -> f64 {
+    let e = (got - want).abs() / want.abs();
+    eprintln!("measured {what}: {got} vs {want}, relative error {e:.2e}");
+    e
+}
+
+/// Checks `b` is valid with volume and area within `bound` of the figures given, relatively.
+fn assert_solid(what: &str, b: &Brep, volume: f64, area: f64, bound: f64) {
+    let issues = check::check(b);
+    assert!(issues.is_empty(), "{what}: {issues:?}");
+    let v = relative(&format!("{what} volume"), measure::volume(b), volume);
+    let s = relative(&format!("{what} area"), measure::area(b), area);
+    assert!(v <= bound, "{what}: volume off by {v:.2e}");
+    assert!(s <= bound, "{what}: area off by {s:.2e}");
+}
+
+/// The fitted sides lie within a tenth of the tolerance, 1e-8 mm, of the exact parallel: the
+/// measures of parts a few millimetres across are held to a part in 10⁷ of themselves.
+const FIT: f64 = 1e-7;
+
+/// The ellipse x²/a² + y²/b² ≤ 1 of `frame`'s xy plane, its major axis turned `rotation` from x,
+/// drawn in two halves and extruded `h` along the frame's z.
+fn elliptic_cylinder(a: f64, b: f64, rotation: f64, h: f64, frame: &Frame) -> Brep {
+    let half = |start: f64| {
+        NamedSegment::new(
+            Segment::Ellipse {
+                center: Vec2::ZERO,
+                rotation,
+                major: a,
+                minor: b,
+                start,
+                sweep: PI,
+            },
+            "side",
+        )
+    };
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![half(0.0), half(PI)],
+        }],
+    };
+    extrude(&outline, frame, h, "drum").unwrap()
+}
+
+fn faces_on(b: &Brep, pick: impl Fn(&Surface) -> bool) -> Vec<FaceId> {
+    b.face_ids().filter(|&f| pick(&b.face(f).surface)).collect()
+}
+
+fn extrusions(b: &Brep) -> Vec<FaceId> {
+    faces_on(b, |s| matches!(s, Surface::Extrusion(_)))
+}
+
+/// An elliptic cylinder's measures shrunk by `d` every way the kernel moves faces in: shrunk
+/// whole (`edit::offset`), every face moved in (`offset_faces`), and its side alone thickened
+/// inward (`thicken`), the wall between the side and its trimmed parallel.
+fn check_shrunk_every_way(c: &Brep, a: f64, b: f64, h: f64, d: f64) {
+    let (section, rim) = shrunk_ellipse(a, b, d);
+    let outer = integral(
+        &|t| Vec2::new(a * t.sin(), b * t.cos()).norm(),
+        &[(0.0, TAU)],
+    );
+    let tall = h - 2.0 * d;
+    let (volume, area) = (section * tall, 2.0 * section + rim * tall);
+    let shrunk = edit::offset(c, -d, "shrunk").unwrap();
+    assert_solid(&format!("shrunk by {d}"), &shrunk, volume, area, FIT);
+    let every: HashMap<FaceId, f64> = c.face_ids().map(|f| (f, -d)).collect();
+    let moved = edit::offset_faces(c, &every).unwrap();
+    assert_solid(
+        &format!("every face moved {d} in"),
+        &moved,
+        volume,
+        area,
+        FIT,
+    );
+    let wall = edit::thicken(c, &extrusions(c), -d).unwrap();
+    let volume = PI * a * b * h - section * h;
+    let area = (outer + rim) * h + 2.0 * (PI * a * b - section);
+    assert_solid(&format!("side thickened {d} in"), &wall, volume, area, FIT);
+}
+
+#[test]
+fn an_elliptic_cylinder_shrunk_past_its_bend_meets_itself_in_sharp_edges_every_way() {
+    // The ellipse 5 × 3 has its least radius of curvature b²/a = 1.8 at the ends of its long axis.
+    // Shrunk by 2.5 or 2.0 the side's parallel loops there in a swallowtail, trimmed where it
+    // crosses the long axis: the side meets itself in a sharp vertical edge at each end, from
+    // z = d to z = 10 − d. Shrunk by 1.5 nothing folds.
+    let c = elliptic_cylinder(5.0, 3.0, 0.0, 10.0, &Frame::WORLD);
+    for d in [2.5, 2.0, 1.5] {
+        check_shrunk_every_way(&c, 5.0, 3.0, 10.0, d);
+    }
+}
+
+#[test]
+fn an_elliptic_cylinder_lying_the_other_way_in_a_turned_frame_is_shrunk_the_same() {
+    // The ellipse with its long axis along the sketch's y, drawn as an ellipse of major axis 5 turned
+    // a quarter turn, on a frame turned and moved off every axis.
+    let frame = Frame::new(
+        Point3::new(1.0, -2.0, 3.0),
+        Vec3::new(1.0, 2.0, 2.0),
+        Vec3::new(2.0, -1.0, 0.0),
+    )
+    .unwrap();
+    let c = elliptic_cylinder(5.0, 3.0, FRAC_PI_2, 10.0, &frame);
+    check_shrunk_every_way(&c, 5.0, 3.0, 10.0, 2.5);
+}
+
+fn line(a: [f64; 2], b: [f64; 2]) -> Segment {
+    Segment::Line {
+        a: Vec2::new(a[0], a[1]),
+        b: Vec2::new(b[0], b[1]),
+    }
+}
+
+/// The solid of revolution whose meridian, in the half plane (ρ, h), runs from the axis along
+/// h = −b to ρ = r, round the half ellipse (r + a cos t, b sin t), −π/2 ≤ t ≤ π/2, and back along
+/// h = b: a puck whose rim is an elliptic bead, its least radius of curvature b²/a at its waist.
+fn puck(r: f64, a: f64, b: f64) -> Brep {
+    let segments = vec![
+        NamedSegment::new(line([0.0, -b], [r, -b]), "bottom"),
+        NamedSegment::new(
+            Segment::Ellipse {
+                center: Vec2::new(r, 0.0),
+                rotation: 0.0,
+                major: a,
+                minor: b,
+                start: -FRAC_PI_2,
+                sweep: PI,
+            },
+            "rim",
+        ),
+        NamedSegment::new(line([r, b], [0.0, b]), "top"),
+        NamedSegment::new(line([0.0, b], [0.0, -b]), "axis"),
+    ];
+    let outline = Profile {
+        loops: vec![ProfileLoop { segments }],
+    };
+    revolve(&outline, &Frame::WORLD, Point3::ZERO, Vec3::Y, TAU, "puck").unwrap()
+}
+
+/// The solid turned from the meridian region whose curved boundary is the inner parallel at `d` of
+/// the half ellipse (r + a cos t, b sin t), trimmed where it crosses the waist h = 0, and whose
+/// other boundaries are horizontal or on the axis: its volume π∮ρ² dh (Pappus, by Green's
+/// theorem; the horizontal and axial sides add nothing) and the area the curve turns, 2π∫ρ|q′|.
+fn turned_inner(r: f64, a: f64, b: f64, d: f64) -> (f64, f64) {
+    let q = inner(r, a, b, d);
+    let ranges = if d <= b * b / a {
+        vec![(-FRAC_PI_2, FRAC_PI_2)]
+    } else {
+        let t = crossing(a, b, d);
+        vec![(-FRAC_PI_2, -t), (t, FRAC_PI_2)]
+    };
+    let volume = integral(
+        &|t| {
+            let (p, dp) = q(t);
+            PI * p.x * p.x * dp.y
+        },
+        &ranges,
+    );
+    let area = integral(
+        &|t| {
+            let (p, dp) = q(t);
+            TAU * p.x * dp.norm()
+        },
+        &ranges,
+    );
+    (volume, area)
+}
+
+#[test]
+fn a_puck_with_an_elliptic_bead_shrunk_past_its_bend_turns_a_sharp_waist() {
+    // The bead 5 × 3 about ρ = 4 has its least radius of curvature 1.8 at its waist. Shrunk by 2.5
+    // its meridian's parallel loops there, trimmed where it crosses the waist: a sharp ridge round
+    // the shrunk puck. The flat ends move in to h = ±0.5 and keep a disk of radius 4 each.
+    let p = puck(4.0, 5.0, 3.0);
+    for d in [2.5, 1.5] {
+        let (volume, side) = turned_inner(4.0, 5.0, 3.0, d);
+        let shrunk = edit::offset(&p, -d, "shrunk").unwrap();
+        let area = side + 2.0 * PI * 16.0;
+        assert_solid(&format!("puck shrunk by {d}"), &shrunk, volume, area, FIT);
+    }
+}
+
+#[test]
+fn an_oblate_spheroid_shrunk_past_its_bend_turns_a_sharp_waist() {
+    // The half ellipse 5 × 3 turned about its short axis: its least radius of curvature, 1.8, is
+    // round its equator. Shrunk by 2.5 the meridian's parallel is trimmed where it crosses the
+    // equator, and runs from pole to pole: a lens with a sharp rim.
+    let arc = Segment::Ellipse {
+        center: Vec2::ZERO,
+        rotation: 0.0,
+        major: 5.0,
+        minor: 3.0,
+        start: -FRAC_PI_2,
+        sweep: PI,
+    };
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                NamedSegment::new(arc, "skin"),
+                NamedSegment::new(line([0.0, 3.0], [0.0, -3.0]), "axis"),
+            ],
+        }],
+    };
+    let xz = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let spheroid = revolve(&outline, &xz, Point3::ZERO, Vec3::Z, TAU, "spheroid").unwrap();
+    let (volume, area) = turned_inner(0.0, 5.0, 3.0, 2.5);
+    let shrunk = edit::offset(&spheroid, -2.5, "shrunk").unwrap();
+    assert_solid("spheroid shrunk by 2.5", &shrunk, volume, area, FIT);
+}
+
+#[test]
+fn a_free_form_face_moved_past_its_bend_is_still_refused() {
+    // An ellipsoid 5 × 4 × 3 is one rational B-spline face, its least radius of curvature
+    // 3²/5 = 1.8; its offset is no plane curve moved in its plane, and past that it stays refused.
+    let e = ellipsoid(&Frame::WORLD, Vec3::new(5.0, 4.0, 3.0), "egg").unwrap();
+    let out = edit::offset(&e, -2.5, "shrunk");
+    assert!(
+        matches!(&out, Err(Error::Unsupported(why))
+            if why.contains("offsetting a face past its radius of curvature")),
+        "{:?}",
+        out.map(|b| b.face_count())
+    );
+}
+
+/// The peanut's control polygon: two lobes about x = ±5 joined by a neck through (0, ±0.8).
+const PEANUT: [(f64, f64); 12] = [
+    (10.0, 0.0),
+    (9.0, 4.0),
+    (5.0, 5.0),
+    (0.0, 0.8),
+    (-5.0, 5.0),
+    (-9.0, 4.0),
+    (-10.0, 0.0),
+    (-9.0, -4.0),
+    (-5.0, -5.0),
+    (0.0, -0.8),
+    (5.0, -5.0),
+    (9.0, -4.0),
+];
+
+/// The closed uniform cubic B-spline on [`PEANUT`], its point and first two derivatives: on the
+/// span `j ≤ u < j + 1` the blend of control points `j … j + 3` by the uniform cubic B-spline
+/// basis `(1 − s)³/6, (3s³ − 6s² + 4)/6, (−3s³ + 3s² + 3s + 1)/6, s³/6`, `s = u − j` (de Boor
+/// 1978, ch. IX), its derivatives the basis's.
+fn peanut_at(u: f64) -> (Vec2, Vec2, Vec2) {
+    let n = PEANUT.len() as i64;
+    let j = u.floor();
+    let s = u - j;
+    let basis = [
+        (1.0 - s).powi(3) / 6.0,
+        (3.0 * s.powi(3) - 6.0 * s * s + 4.0) / 6.0,
+        (-3.0 * s.powi(3) + 3.0 * s * s + 3.0 * s + 1.0) / 6.0,
+        s.powi(3) / 6.0,
+    ];
+    let first = [
+        -(1.0 - s).powi(2) / 2.0,
+        (9.0 * s * s - 12.0 * s) / 6.0,
+        (-9.0 * s * s + 6.0 * s + 3.0) / 6.0,
+        s * s / 2.0,
+    ];
+    let second = [1.0 - s, 3.0 * s - 2.0, 1.0 - 3.0 * s, s];
+    let blend = |w: [f64; 4]| {
+        (0..4).fold(Vec2::ZERO, |acc, i| {
+            let (x, y) = PEANUT[(j as i64 + i as i64).rem_euclid(n) as usize];
+            acc + Vec2::new(x, y) * w[i]
+        })
+    };
+    (blend(basis), blend(first), blend(second))
+}
+
+#[test]
+fn a_peanut_shrunk_through_its_neck_parts_in_two_with_sharp_edges() {
+    // The neck is 4.4 across at its narrowest, the lobes' least radius of curvature 2.9: shrunk by
+    // 2.5 the parallels of the neck's two sides cross each other, not themselves, and the shrunk
+    // prism is two lobes, each meeting itself in a sharp vertical edge on the long axis.
+    let ctrl: Vec<Point3> = PEANUT
+        .iter()
+        .map(|&(x, y)| Point3::new(x, y, 0.0))
+        .collect();
+    let spline = springrep::geom::BSpline::periodic_uniform(3, &ctrl).unwrap();
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![NamedSegment::new(
+                Segment::Spline {
+                    curve: spline,
+                    reversed: false,
+                },
+                "side",
+            )],
+        }],
+    };
+    let (h, d) = (10.0, 2.5);
+    let peanut = extrude(&outline, &Frame::WORLD, h, "peanut").unwrap();
+    // The spline runs counter-clockwise; its parallel inside is `q = p + d·n`, `n` its unit left
+    // normal, and `q′ = p′·(1 − d·k)`.
+    let q = |u: f64| {
+        let (p, dp, ddp) = peanut_at(u);
+        let n = dp.perp() * (1.0 / dp.norm());
+        let k = n.dot(ddp) / dp.dot(dp);
+        (p + n * d, dp * (1.0 - d * k))
+    };
+    // The parallel of the neck's upper side crosses the long axis at u₁ between 1 and 2 (the
+    // neck's middle is u = 2); the spline is symmetric across the long axis under u ↦ −2 − u, so
+    // the right lobe's parallel runs from −2 − u₁ to u₁ and closes there.
+    let (mut lo, mut hi) = (1.0, 2.0);
+    assert!(q(lo).0.y > 0.0 && q(hi).0.y < 0.0);
+    for _ in 0..30 {
+        let mid = 0.5 * (lo + hi);
+        if q(mid).0.y > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut u1 = 0.5 * (lo + hi);
+    for _ in 0..8 {
+        let (p, dp) = q(u1);
+        u1 -= p.y / dp.y;
+    }
+    assert!(q(u1).0.y.abs() <= 1e-13 && q(-2.0 - u1).0.dist(q(u1).0) <= 1e-12);
+    // Cut at the knots, where the curvature, so `q′`, has a kink.
+    let mut cuts = vec![-2.0 - u1];
+    cuts.extend((-3..=1).map(f64::from));
+    cuts.push(u1);
+    let lobe: Vec<(f64, f64)> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
+    let area = integral(
+        &|u| {
+            let (p, dp) = q(u);
+            0.5 * p.cross(dp)
+        },
+        &lobe,
+    );
+    let length = integral(&|u| q(u).1.norm(), &lobe);
+    let tall = h - 2.0 * d;
+    let (volume, skin) = (2.0 * area * tall, 2.0 * (2.0 * area + length * tall));
+    let shrunk = edit::offset(&peanut, -d, "shrunk").unwrap();
+    assert_eq!(shrunk.solid_ids().count(), 2, "two lobes");
+    assert_solid("peanut shrunk by 2.5", &shrunk, volume, skin, FIT);
+}
+
+/// The solid turned from a cylinder of radius 6 and length 12 round which runs a groove: its
+/// meridian's side drops at h = 4.5 into the half ellipse (6 + 3 cos t, 6 + 1.5 sin t),
+/// π/2 ≤ t ≤ 3π/2, 3 deep and 3 wide, whose least radius of curvature, 0.75, is at its bottom.
+fn grooved() -> Brep {
+    let segments = vec![
+        NamedSegment::new(line([0.0, 0.0], [6.0, 0.0]), "bottom"),
+        NamedSegment::new(line([6.0, 0.0], [6.0, 4.5]), "low"),
+        NamedSegment::new(
+            Segment::Ellipse {
+                center: Vec2::new(6.0, 6.0),
+                rotation: 0.0,
+                major: 3.0,
+                minor: 1.5,
+                start: -FRAC_PI_2,
+                sweep: -PI,
+            },
+            "groove",
+        ),
+        NamedSegment::new(line([6.0, 7.5], [6.0, 12.0]), "high"),
+        NamedSegment::new(line([6.0, 12.0], [0.0, 12.0]), "top"),
+        NamedSegment::new(line([0.0, 12.0], [0.0, 0.0]), "axis"),
+    ];
+    let outline = Profile {
+        loops: vec![ProfileLoop { segments }],
+    };
+    revolve(
+        &outline,
+        &Frame::WORLD,
+        Point3::ZERO,
+        Vec3::Y,
+        TAU,
+        "grooved",
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_groove_grown_past_its_bend_fills_to_a_sharp_crease() {
+    // Grown by 1.2, past the groove's radius 0.75 at its bottom, the groove's parallel loops there
+    // and is trimmed where it crosses h = 6: the grown groove ends in a crease. The rest is the
+    // part grown: each end out by d, the side out to radius 6 + d,
+    // and the four corners (two at the ends, two at the groove's mouth) rounded at d. A point's
+    // distance from a solid of revolution is its distance in its own half plane, so the grown part
+    // is the grown meridian region turned (its mirror across the axis lies 12 away).
+    let part = grooved();
+    {
+        let d = 1.2;
+        // The grown meridian region's boundary counter-clockwise in (ρ, h), off the axis: each
+        // piece's π∫ρ² dh and 2π∫ρ ds.
+        let (mut volume, mut area) = (0.0, 0.0);
+        let mut add = |f: &dyn Fn(f64) -> (Vec2, Vec2), ranges: &[(f64, f64)]| {
+            volume += integral(
+                &|t| {
+                    let (p, dp) = f(t);
+                    PI * p.x * p.x * dp.y
+                },
+                ranges,
+            );
+            area += integral(
+                &|t| {
+                    let (p, dp) = f(t);
+                    TAU * p.x * dp.norm()
+                },
+                ranges,
+            );
+        };
+        let arc = |c: Vec2| {
+            move |s: f64| {
+                let (sn, cs) = s.sin_cos();
+                (c + Vec2::new(cs, sn) * d, Vec2::new(-sn, cs) * d)
+            }
+        };
+        let segment = |a: Vec2, b: Vec2| move |s: f64| (a + (b - a) * s, b - a);
+        let v = Vec2::new;
+        add(&segment(v(0.0, -d), v(6.0, -d)), &[(0.0, 1.0)]);
+        add(&arc(v(6.0, 0.0)), &[(-FRAC_PI_2, 0.0)]);
+        add(&segment(v(6.0 + d, 0.0), v(6.0 + d, 4.5)), &[(0.0, 1.0)]);
+        add(&arc(v(6.0, 4.5)), &[(0.0, FRAC_PI_2)]);
+        // The groove's parallel lies inside its ellipse; up the region's side the ellipse's `t`
+        // falls from 3π/2 to π/2, so the parallel runs along `s = 2π − t` from π/2 to 3π/2, and
+        // past the bend skips the swallowtail between π ∓ t*.
+        let groove = inner(6.0, 3.0, 1.5, d);
+        let up = |s: f64| {
+            let (p, dp) = groove(TAU - s);
+            (p + v(0.0, 6.0), -dp)
+        };
+        if d > 1.5 * 1.5 / 3.0 {
+            let t = crossing(3.0, 1.5, d);
+            add(&up, &[(FRAC_PI_2, PI - t), (PI + t, 3.0 * FRAC_PI_2)]);
+        } else {
+            add(&up, &[(FRAC_PI_2, 3.0 * FRAC_PI_2)]);
+        }
+        add(&arc(v(6.0, 7.5)), &[(-FRAC_PI_2, 0.0)]);
+        add(&segment(v(6.0 + d, 7.5), v(6.0 + d, 12.0)), &[(0.0, 1.0)]);
+        add(&arc(v(6.0, 12.0)), &[(0.0, FRAC_PI_2)]);
+        add(&segment(v(6.0, 12.0 + d), v(0.0, 12.0 + d)), &[(0.0, 1.0)]);
+        let grown = edit::offset(&part, d, "grown").unwrap();
+        assert_solid(&format!("groove grown by {d}"), &grown, volume, area, FIT);
+    }
+}

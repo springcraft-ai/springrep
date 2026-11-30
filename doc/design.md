@@ -1741,13 +1741,19 @@ tangentially needs no ball. Each piece is exact:
 - an extrusion face round a whole closed plane curve, square to its plane, sweeps the region
   between the curve and its parallel at `d`, extruded. Where `d` passes the curve's radius of
   curvature the parallel loops back in a swallowtail; it is cut where it crosses itself, and the
-  pieces whose points lie nearer than `d` to the curve are dropped (Farouki and Neff 1990)
-  ([`parallel.rs`](../src/edit/parallel.rs)). A shrink past an ellipse's curvature, built as the
-  solid less its complement grown, keeps the parallel's arcs between their crossings on the long
-  axis, which meet there in a sharp edge. A face on a stretch of an open plane curve, bounded by two
-  copies of the stretch and the lines its ends sweep, sweeps the region between the stretch, its
-  parallel and the normals at its ends; one that reaches the curve's radius of curvature is
-  refused;
+  pieces whose points lie nearer than `d` to the curve are dropped (Farouki and Neff 1990; Maekawa
+  1999) ([`parallel.rs`](../src/edit/parallel.rs)). A shrink past an ellipse's curvature keeps the
+  parallel's arcs between their crossings on the long axis, which meet there in a sharp edge. A
+  face on a stretch of a plane curve, open or closed, bounded by two copies of the stretch and the
+  lines its ends sweep, sweeps the region between the stretch, its parallel and the normals at its
+  ends, the parallel trimmed the same way; one whose parallel is cut away at an end of the stretch
+  is refused;
+- a face of a surface of revolution whose meridian lies in a half plane bounded by its axis,
+  turned a whole turn between parallels (and poles), sweeps the region in that half plane between
+  the meridian's stretch, its parallel at `d` and the normals at the stretch's ends, trimmed as an
+  extrusion's is, turned a whole turn: a turned part with an elliptic bead shrunk past the bead's
+  curvature, or a groove grown past its own, meets itself in a sharp circular edge. One whose
+  region reaches past the axis is refused;
 - a line edge's tube is a cylinder, and a circle's the disk of radius `d` turned along it, clipped
   at its axis where `d` passes the circle's radius;
 - a corner's ball is a sphere.
@@ -1831,15 +1837,36 @@ shell. An inward wall that cannot be followed is the solid less the union of the
 tubes about the concave edges beside a wall and the balls at their corners, where each open face
 meets the walls at a right angle or less; an outward wall that cannot be followed is refused.
 
+A face moved past its radius of curvature, whose moved surface would loop over itself, is not
+moved onto a fitted offset: the fit is refused (`offsetting a face past its radius of curvature`),
+and since no share of the move reaches past the fold, the move is not followed there but goes
+straight to the slabs, the only pieces that trim the parallel where it crosses itself. So a shrink
+or a grow past a bend is built the general way of [Growing a solid](#growing-a-solid), and a
+thicken or a move of faces the slab way below; a face of a free-form (B-spline) or ruled surface
+has no slab, and stays refused with that error.
+
+The cusps of the parallel `q = p + d·n`, whose derivative is `p′·(1 − d·k)`, are the roots of
+`d·k − 1` on the curve's exact curvature, bracketed between samples (and about each sampled peak
+of the curvature, so two cusps closer than the samples are found) and closed by bisection to
+rounding. Each run between two cusps where the parallel goes backwards is a swallowtail, whose
+crossing `q(a) = q(b)` is found by Newton's method from where the parallel's polylines either side
+of the run cross; crossings of parts far apart along the curve, where distant parts of it come
+within `d` of each other (a neck shrunk through), from where the parallel's polyline crosses
+itself, refined the same way. A piece between two crossings is kept where its middle's exact
+nearest point on the curve is at least `d` away. Each piece is fitted as the other offsets are, its
+ends on the crossings, so consecutive pieces meet exactly where the side turns sharp; the profile
+the slab is extruded or turned from holds them, so its faces and edges agree by construction.
+
 Faces moved by `offset_faces` that run into faces they did not meet (two holes widened until they
 merge) cannot be followed either. The moved solid is then the solid with the slabs of the faces
 moved out added and those of the faces moved in taken away, where that is the moved solid: every
 face beside one that stays meets it square, so the slab's side lies on the other face, and two
 faces moved by one distance meet where the slabs leave a sharp corner (moved in at a convex edge,
-out at a concave one) or tangentially. The slab's side lies on the face that stays only as far as
-that face reaches: where the edge carried along the moved face's normal leaves it (a step raised
-past the top its riser ends at), the face has passed the face it meets, and the move is refused
-as invalid input.
+out at a concave one) or tangentially. Faces moved by one distance on one closed extrusion that
+run round its whole curve between them (an ellipse drawn in two halves) take one slab, trimmed as
+a whole. The slab's side lies on the face that stays only as far as that face reaches: where the
+edge carried along the moved face's normal leaves it (a step raised past the top its riser ends
+at), the face has passed the face it meets, and the move is refused as invalid input.
 
 ### Faces taken out
 
@@ -2866,6 +2893,8 @@ The papers this document and the source cite by author and year.
   Bureau, 1965.
 - **Lorensen and Cline 1987.** W. E. Lorensen and H. E. Cline, "Marching cubes: a high resolution 3D
   surface construction algorithm", _Computer Graphics_ 21(4) (SIGGRAPH '87), 1987, pp. 163–169.
+- **Maekawa 1999.** T. Maekawa, "An overview of offset curves and surfaces", _Computer-Aided
+  Design_ 31(3), 1999, pp. 165–173.
 - **Martin and Stephenson 1990.** R. R. Martin and P. C. Stephenson, "Sweeping of three-dimensional
   objects", _Computer-Aided Design_ 22(4), 1990, pp. 223–234.
 - **Nocedal and Wright 2006.** J. Nocedal and S. J. Wright, _Numerical Optimization_, 2nd ed.,

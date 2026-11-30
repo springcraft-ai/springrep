@@ -85,6 +85,7 @@ pub(crate) fn slab_of(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Bre
             turned_slab(s, f, by, feature)?
         }
         Surface::Extrusion(_) => extruded_slab(s, f, by, feature)?,
+        Surface::Revolution(_) => revolved_slab(s, f, by, feature)?,
         other => {
             return unsupported(&format!(
                 "the points near {} face: its slab is not built",
@@ -136,6 +137,19 @@ fn segment_on(fr: &Frame, curve: &Curve, (t0, t1): (f64, f64)) -> Result<Segment
                 minor: e.minor,
                 start: t0 * sense,
                 sweep: (t1 - t0) * sense,
+            }
+        }
+        // A whole spline (a closed one round its period), run either way.
+        Curve::BSpline(b)
+            if {
+                let (lo, hi) = b.domain();
+                let (a, z) = (t0.min(t1), t0.max(t1));
+                (a - lo).abs() <= 1e-12 * (hi - lo) && (z - hi).abs() <= 1e-12 * (hi - lo)
+            } =>
+        {
+            Segment::Spline {
+                curve: b.transformed(&fr.to_transform().inverse()),
+                reversed: t1 < t0,
             }
         }
         other => {
@@ -255,6 +269,11 @@ fn extruded_slab_of(s: &Brep, fs: &[FaceId], by: f64, feature: &str) -> Result<B
             .sum::<f64>()
     };
     let off = |h: f64| (h - lo).abs() > tol::LINEAR && (h - hi).abs() > tol::LINEAR;
+    // One face on a stretch of the closed curve is the slab of that stretch.
+    let short = |h: f64| rim(h) < (1.0 - 1e-3) * whole;
+    if fs.len() == 1 && hi - lo > tol::LINEAR && !rims.iter().any(|r| off(r.0)) && short(lo) {
+        return open_extruded_slab(s, f, curve, up, by, feature);
+    }
     if hi - lo <= tol::LINEAR
         || rims.iter().any(|r| off(r.0))
         || (rim(lo) - whole).abs() > 1e-3 * whole
@@ -272,15 +291,18 @@ fn extruded_slab_of(s: &Brep, fs: &[FaceId], by: f64, feature: &str) -> Result<B
         let l = fr.to_local(p);
         (Vec2::new(l.x, l.y), flat(d), flat(dd))
     };
-    let closed = parallel::Closed {
+    let own = curve.breakpoints(u0, u0 + period);
+    let closed = parallel::Stretch {
         eval: &eval,
         start: u0,
-        period,
+        end: u0 + period,
+        closed: true,
+        breaks: &own,
     };
+    let mut breaks = own.clone();
     // The surface's normal is q′ × up, the right side of the curve's direction in the frame.
     let side = if face.reversed { 1.0 } else { -1.0 } * by.signum();
     let d = by.abs();
-    let mut breaks = curve.breakpoints(u0, u0 + period);
     breaks.extend(breaks.clone().iter().map(|b| b + period));
     let mut loops = vec![whole_loop(&fr, curve, u0, period)?];
     for ranges in parallel::trimmed(&closed, side, d)? {
@@ -289,6 +311,15 @@ fn extruded_slab_of(s: &Brep, fs: &[FaceId], by: f64, feature: &str) -> Result<B
             Point3::new(q.x, q.y, 0.0)
         };
         let mut segments = Vec::new();
+        // A loop of one piece that closes where the parallel crosses itself (a lobe left where a
+        // neck is cut through) is no closed curve: it is drawn in two halves.
+        let ranges: Vec<(f64, f64)> = match ranges[..] {
+            [(a, b)] if b - a < period - 1e-12 => {
+                let m = 0.5 * (a + b);
+                vec![(a, m), (m, b)]
+            }
+            _ => ranges,
+        };
         for &(a, b) in &ranges {
             let fit = super::tweak::fit_offset_curve(
                 &at,
@@ -357,6 +388,24 @@ fn open_extruded_slab(
         return unsupported("the slab of an extrusion face other than one stretch of its curve");
     };
     let ((lo, hi), (ua, ub)) = ((lo.min(hi), lo.max(hi)), (ua.min(ub), ua.max(ub)));
+    // On a closed curve the stretch is the one between the ends that holds the face's inside.
+    let (ua, ub) = match curve.period() {
+        Some(p) => {
+            let Some(uv) = boolean::face_domain(s, f).interior_point() else {
+                return unsupported("the slab of a face with no inside");
+            };
+            let m = uv.x;
+            // The arc from one end forward to the other that `m` lies on.
+            let (from, to) = if (m - ua).rem_euclid(p) < (ub - ua).rem_euclid(p) {
+                (ua, ub)
+            } else {
+                (ub, ua)
+            };
+            let start = m - (m - from).rem_euclid(p);
+            (start, start + (to - from).rem_euclid(p))
+        }
+        None => (ua, ub),
+    };
     if (0..=64).any(|k| height(curve.eval(ua + (ub - ua) * k as f64 / 64.0)).abs() > tol::LINEAR) {
         return unsupported("the slab of an extrusion of a curve off the plane square to it");
     }
@@ -375,9 +424,8 @@ fn open_extruded_slab(
         let n = dp.perp() * (side / dp.norm());
         (Vec2::new(l.x, l.y) + n * d, n.dot(ddp) / dp.dot(dp))
     };
-    if (0..=1024).any(|k| d * parallel(ua + (ub - ua) * k as f64 / 1024.0).1 >= 1.0 - 1e-6) {
-        return unsupported("the slab of an extrusion past its curve's radius of curvature");
-    }
+    let folds =
+        (0..=1024).any(|k| d * parallel(ua + (ub - ua) * k as f64 / 1024.0).1 >= 1.0 - 1e-6);
     let whole = (ua - u0).abs() <= 1e-12 * (u1 - u0) && (ub - u1).abs() <= 1e-12 * (u1 - u0);
     let point_at = |p: Point3| {
         let l = fr.to_local(p);
@@ -404,27 +452,208 @@ fn open_extruded_slab(
         let q = parallel(u).0;
         Point3::new(q.x, q.y, 0.0)
     };
-    let fit = super::tweak::fit_offset_curve(&at, (ua, ub), None, &curve.breakpoints(ua, ub))?;
+    let breaks = curve.breakpoints(ua, ub);
+    // Past the curve's radius of curvature the parallel loops over itself: it is trimmed where it
+    // crosses itself, and each piece between crossings fitted on its own, its ends on the exact
+    // crossings, so the pieces meet there.
+    let pieces = if folds {
+        let eval = |u: f64| {
+            let (p, dp, ddp) = curve.d2(u);
+            (point_at(p), flat(dp), flat(ddp))
+        };
+        let own = parallel::Stretch {
+            eval: &eval,
+            start: ua,
+            end: ub,
+            closed: false,
+            breaks: &breaks,
+        };
+        let mut chains = parallel::trimmed(&own, side, d)?;
+        chains.pop().unwrap_or_default()
+    } else {
+        vec![(ua, ub)]
+    };
     let point = |u: f64| point_at(curve.eval(u));
     let line = |a: Vec2, b: Vec2| NamedSegment::new(Segment::Line { a, b }, "slab");
-    let segments = vec![
+    let mut segments = vec![
         NamedSegment::new(stretch, "slab"),
         line(point(ub), parallel(ub).0),
-        NamedSegment::new(
+    ];
+    for &(a, b) in pieces.iter().rev() {
+        let fit = super::tweak::fit_offset_curve(&at, (a, b), None, &breaks)?;
+        segments.push(NamedSegment::new(
             Segment::Spline {
                 curve: fit,
                 reversed: true,
             },
             "slab",
-        ),
-        line(parallel(ua).0, point(ua)),
-    ];
+        ));
+    }
+    segments.push(line(parallel(ua).0, point(ua)));
     extrude(
         &Profile {
             loops: vec![ProfileLoop { segments }],
         },
         &fr,
         hi - lo,
+        feature,
+    )
+}
+
+/// A face of a surface of revolution's slab, where its turned curve lies in a half plane bounded
+/// by its axis and the face turns a whole turn between parallels about the axis (and poles): the
+/// region in that half plane between the meridian's stretch, its parallel at `by` along its normal
+/// and the normals at the stretch's ends, turned a whole turn. Past the meridian's radius of
+/// curvature its parallel loops over itself and is trimmed where it crosses itself (Farouki and
+/// Neff 1990), as an extrusion's is. A region reaching past the axis is refused.
+fn revolved_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
+    let face = s.face(f);
+    let surface = &face.surface;
+    let Surface::Revolution(r) = surface else {
+        unreachable!("a revolution face")
+    };
+    if !super::tweak::in_meridian_plane(r) {
+        return unsupported("the slab of a revolution of a curve off every plane through its axis");
+    }
+    let Some(axis) = r.axis.unit() else {
+        return unsupported("the slab of a revolution about no direction");
+    };
+    let curve = &r.curve;
+    // The face's stretch of the meridian, and a whole turn of it.
+    let (lo, hi) = super::tweak::face_params(s, f);
+    let (v0, v1) = (lo.y, hi.y);
+    if surface
+        .u_period()
+        .is_none_or(|p| hi.x - lo.x < p - 1e-9 * p)
+        || v1 - v0 <= 0.0
+    {
+        return unsupported("the slab of a face of revolution turned less than a whole turn");
+    }
+    let mut uses: HashMap<EdgeId, usize> = HashMap::new();
+    for &lp in &face.loops {
+        for &c in &s.lp(lp).coedges {
+            *uses.entry(s.coedge(c).edge).or_default() += 1;
+        }
+    }
+    for (&e, &n) in &uses {
+        match &s.edge(e).curve {
+            None => {}
+            Some(_) if n == 2 => {}
+            Some(Curve::Circle(c))
+                if c.frame.z.cross(axis).norm() <= tol::ANGULAR
+                    && (c.frame.origin - r.origin).cross(axis).norm() <= tol::LINEAR => {}
+            Some(_) => {
+                return unsupported(
+                    "the slab of a face of revolution bounded by other than its parallels",
+                );
+            }
+        }
+    }
+    // The half plane the meridian lies in: ρ out along `radial`, h along the axis.
+    let off = |p: Point3| {
+        let q = p - r.origin;
+        q - axis * q.dot(axis)
+    };
+    let Some(radial) = (0..=8)
+        .map(|k| off(curve.eval(v0 + (v1 - v0) * k as f64 / 8.0)))
+        .max_by(|a, b| a.norm().total_cmp(&b.norm()))
+        .and_then(|v| v.unit())
+    else {
+        return unsupported("the slab of a revolution whose meridian lies on its axis");
+    };
+    let plane = Frame::new(r.origin, radial.cross(axis), radial)?;
+    let flat = |v: Vec3| {
+        let l = plane.dir_to_local(v);
+        Vec2::new(l.x, l.y)
+    };
+    let point_at = |p: Point3| {
+        let l = plane.to_local(p);
+        Vec2::new(l.x, l.y)
+    };
+    let eval = |v: f64| {
+        let (p, dp, ddp) = curve.d2(v);
+        (point_at(p), flat(dp), flat(ddp))
+    };
+    if (0..=64).any(|k| eval(v0 + (v1 - v0) * k as f64 / 64.0).0.x < -tol::LINEAR) {
+        return unsupported("the slab of a revolution whose meridian crosses its axis");
+    }
+    // The side the slab lies on: the face's outward normal, `by`'s way, at a point inside it,
+    // against the meridian's left normal there.
+    let dom = boolean::face_domain(s, f);
+    let Some(uv) = dom.interior_point() else {
+        return unsupported("the slab of a face with no inside");
+    };
+    let p = surface.eval(uv.x, uv.y);
+    let n3 = surface.normal(uv.x, uv.y) * if face.reversed { -1.0 } else { 1.0 };
+    let Some(out) = off(p).unit() else {
+        return unsupported("the slab of a face of revolution whose inside lies on its axis");
+    };
+    let n2 = Vec2::new(n3.dot(out), n3.dot(axis));
+    let side = n2.dot(eval(uv.y).1.perp()).signum() * by.signum();
+    let d = by.abs();
+    let breaks = curve.breakpoints(v0, v1);
+    let stretch = parallel::Stretch {
+        eval: &eval,
+        start: v0,
+        end: v1,
+        closed: false,
+        breaks: &breaks,
+    };
+    let pieces = parallel::trimmed(&stretch, side, d)?
+        .pop()
+        .unwrap_or_default();
+    let at = |v: f64| {
+        let q = stretch.parallel(v, side, d).0;
+        Point3::new(q.x, q.y, 0.0)
+    };
+    if pieces
+        .iter()
+        .any(|&(a, b)| (0..=64).any(|k| at(a + (b - a) * k as f64 / 64.0).x < -tol::LINEAR))
+    {
+        return unsupported("the slab of a face of revolution carried past its axis");
+    }
+    let own = match curve {
+        Curve::BSpline(b)
+            if {
+                let (lo, hi) = b.domain();
+                (v0 - lo).abs() <= 1e-9 * (hi - lo) && (v1 - hi).abs() <= 1e-9 * (hi - lo)
+            } =>
+        {
+            Segment::Spline {
+                curve: b.transformed(&plane.to_transform().inverse()),
+                reversed: false,
+            }
+        }
+        Curve::BSpline(_) | Curve::Nurbs(_) => {
+            return unsupported("the slab of a face of revolution on part of a spline");
+        }
+        _ => segment_on(&plane, curve, (v0, v1))?,
+    };
+    let line = |a: Vec2, b: Vec2| NamedSegment::new(Segment::Line { a, b }, "slab");
+    let ends = |v: f64| (eval(v).0, stretch.parallel(v, side, d).0);
+    let mut segments = vec![NamedSegment::new(own, "slab")];
+    let (c1, q1) = ends(v1);
+    segments.push(line(c1, q1));
+    for &(a, b) in pieces.iter().rev() {
+        let fit = super::tweak::fit_offset_curve(&at, (a, b), None, &breaks)?;
+        segments.push(NamedSegment::new(
+            Segment::Spline {
+                curve: fit,
+                reversed: true,
+            },
+            "slab",
+        ));
+    }
+    let (c0, q0) = ends(v0);
+    segments.push(line(q0, c0));
+    revolve(
+        &Profile {
+            loops: vec![ProfileLoop { segments }],
+        },
+        &plane,
+        r.origin,
+        axis,
+        TAU,
         feature,
     )
 }
