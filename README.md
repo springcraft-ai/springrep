@@ -11,7 +11,7 @@ that passes the validity checker, or an error.
 
 - **Build:** extrude, revolve and sweep planar profiles, along a path or a helix.
 - **Combine:** union, intersection and difference.
-- **Finish:** chamfers and fillets, shells and drafts.
+- **Finish:** chamfers and fillets, of one size or varying along an edge, shells and drafts.
 - **Measure:** area, volume, mass properties, bounding boxes, closest distances and ray crossings,
   from the exact geometry.
 - **Exchange:** read and write STEP AP214, and make watertight triangle meshes for display.

@@ -41,6 +41,7 @@ pub use shaped::{
     chamfer_distances, fillet_conic, fillet_faces, fillet_g2, fillet_radii, fillet_setback,
     fillet_setback_g2, fillet_variable, full_round,
 };
+pub use shaped::{chamfer_variable, fillet_variable_section};
 
 use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::{PI, TAU};

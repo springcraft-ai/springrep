@@ -1,0 +1,974 @@
+//! A round of circular section and a chamfer, each varying linearly along a straight edge between
+//! two planes, built as a ruled tool between their two end sections.
+//!
+//! In the plane square to the edge the faces are two rays from the edge's corner, along `m₀` and
+//! `m₁`, `θ` apart. The round's section there is the circle of radius `r` tangent to both rays,
+//! its centre `r / sin(θ/2)` out along their bisector and its contacts `r·cot(θ/2)` out along
+//! each; the chamfer's is the line from `a` along one ray to `b` along the other. Each of these
+//! is a fixed figure scaled (the round) or stretched along the rays (the chamfer) by sizes linear
+//! in the distance along the edge, so the point at a fixed angle on the arc, or a fixed fraction
+//! along the line, moves on a straight line from one end section to the other. The surface they
+//! sweep is therefore exactly the ruled surface between the end sections: for the round an
+//! oblique circular cone, every section square to the edge a circle; for the chamfer a plane where
+//! `a` and `b` keep their ratio and a hyperbolic paraboloid otherwise. The tool is the ruled loft
+//! of the region between the corner and that section, taken from a convex edge and added to a
+//! concave one.
+
+use std::f64::consts::TAU;
+
+use super::{loop_with_arc, named, named_made, plane_of};
+use crate::{
+    boolean,
+    error::{Error, Result},
+    geom::Curve,
+    loft::{Section as Slice, loft, loft_to_point},
+    math::{Frame, Point3, Vec2, Vec3},
+    profile::{Profile, ProfileLoop, Segment},
+    tol,
+    topo::{Brep, EdgeId, FaceId, VertexId},
+};
+
+/// A straight edge between two planes, its ends ordered from the one nearest a given point.
+struct Edge {
+    e: EdgeId,
+    /// The ends, and their vertices.
+    p: [Point3; 2],
+    v: [VertexId; 2],
+    /// The unit direction from `p[0]` to `p[1]`.
+    d: Vec3,
+    /// The two faces, their outward normals, and each one's direction away from the edge into it.
+    faces: [FaceId; 2],
+    n: [Vec3; 2],
+    m: [Vec3; 2],
+    /// The angle between the `m`s: the material's at a convex edge, the groove's at a concave one.
+    theta: f64,
+    convex: bool,
+}
+
+/// The straight edge `e` of `s` between two planes, ordered from its end nearest `from`.
+fn edge_of(s: &Brep, e: EdgeId, from: Point3) -> Result<Edge> {
+    let x = s.edge(e);
+    let Some(Curve::Line(_)) = &x.curve else {
+        return Err(Error::Unsupported(
+            "a variable blend on an edge that is not straight".into(),
+        ));
+    };
+    let (a, b) = (s.vertex(x.start).point, s.vertex(x.end).point);
+    let len = a.dist(b);
+    let along = (b - a)
+        .unit()
+        .ok_or_else(|| Error::InvalidInput("a blended edge has no length".into()))?;
+    let uses: Vec<_> = s.coedge_ids().filter(|&c| s.coedge(c).edge == e).collect();
+    let [c0, c1] = uses[..] else {
+        return Err(Error::InvalidInput(
+            "a blended edge lies between two faces".into(),
+        ));
+    };
+    let faces = [s.coedge_face(c0), s.coedge_face(c1)];
+    if faces[0] == faces[1] {
+        return Err(Error::InvalidInput(
+            "a blended edge lies between two faces".into(),
+        ));
+    }
+    let mut n = [Vec3::ZERO; 2];
+    let mut m = [Vec3::ZERO; 2];
+    for (k, &c) in [c0, c1].iter().enumerate() {
+        n[k] = plane_of(s, faces[k])?.1;
+        // A loop has its face on its left seen from outside: `n × t` points into the face.
+        let t = if s.coedge(c).reversed { -along } else { along };
+        m[k] = n[k].cross(t);
+    }
+    let theta = m[0].dot(m[1]).clamp(-1.0, 1.0).acos();
+    if !(theta > tol::ANGULAR && theta < std::f64::consts::PI - tol::ANGULAR) {
+        return Err(Error::InvalidInput(
+            "a blended edge between faces that do not meet at an angle".into(),
+        ));
+    }
+    let (mut p, mut v) = ([a, b], [x.start, x.end]);
+    if b.dist(from) < a.dist(from) {
+        p.swap(0, 1);
+        v.swap(0, 1);
+    }
+    Ok(Edge {
+        e,
+        p,
+        v,
+        d: (p[1] - p[0]) * (1.0 / len),
+        faces,
+        n,
+        m,
+        theta,
+        // Convex where each face runs away from the edge to the inside of the other.
+        convex: m[0].dot(n[1]) < 0.0,
+    })
+}
+
+/// Whether the straight edge `e` of `s` between two planes is convex.
+pub(super) fn convex(s: &Brep, e: EdgeId) -> Result<bool> {
+    let x = s.edge(e);
+    Ok(edge_of(s, e, s.vertex(x.start).point)?.convex)
+}
+
+/// Where `ed` ends at its end `k`: the face there square to it, and the edges of `ed`'s two faces
+/// along that face. The blend ends on that face, so it must be a plane square to the edge, the
+/// only other face at the vertex.
+fn cap(s: &Brep, ed: &Edge, k: usize) -> Result<(FaceId, [EdgeId; 2])> {
+    let v = ed.v[k];
+    let at = |e: EdgeId| s.edge(e).start == v || s.edge(e).end == v;
+    let mut faces: Vec<FaceId> = Vec::new();
+    for c in s.coedge_ids() {
+        if at(s.coedge(c).edge) {
+            let f = s.coedge_face(c);
+            if !faces.contains(&f) {
+                faces.push(f);
+            }
+        }
+    }
+    let refuse = || {
+        Error::Unsupported(
+            "a variable blend whose edge does not end on a plane square to it, the only other \
+             face at its vertex"
+                .into(),
+        )
+    };
+    let others: Vec<FaceId> = faces
+        .iter()
+        .copied()
+        .filter(|f| !ed.faces.contains(f))
+        .collect();
+    let [h] = others[..] else {
+        return Err(refuse());
+    };
+    let out = if k == 0 { -ed.d } else { ed.d };
+    let Ok((_, nh)) = plane_of(s, h) else {
+        return Err(refuse());
+    };
+    if nh.dot(out) < 1.0 - 1e-9 {
+        return Err(refuse());
+    }
+    let mut sides = [None; 2];
+    for c in s.coedge_ids() {
+        let e = s.coedge(c).edge;
+        if e != ed.e && at(e) {
+            let f = s.coedge_face(c);
+            for (side, &g) in sides.iter_mut().zip(&ed.faces) {
+                if f == g {
+                    *side = Some(e);
+                }
+            }
+        }
+    }
+    match sides {
+        [Some(a), Some(b)] => Ok((h, [a, b])),
+        _ => Err(refuse()),
+    }
+}
+
+/// Whether no edge of face `f` but `skip` comes within the tolerance of the convex polygon `poly`,
+/// which lies on `f`'s plane. Lines and circles are measured exactly; any other edge is refused.
+fn clear(s: &Brep, f: FaceId, poly: &[Point3], skip: &[EdgeId]) -> Result<bool> {
+    let (_, n) = plane_of(s, f)?;
+    let o = poly[0];
+    let frame = Frame::from_axis(o, n)?;
+    let flat = |p: Point3| {
+        let l = frame.to_local(p);
+        Vec2::new(l.x, l.y)
+    };
+    let dir = |v: Vec3| {
+        let l = frame.dir_to_local(v);
+        Vec2::new(l.x, l.y)
+    };
+    let mut ring: Vec<Vec2> = poly.iter().map(|&p| flat(p)).collect();
+    ring.dedup_by(|a, b| a.dist(*b) <= tol::LINEAR);
+    if ring.len() > 1 && ring[0].dist(ring[ring.len() - 1]) <= tol::LINEAR {
+        ring.pop();
+    }
+    let eps = 10.0 * tol::LINEAR;
+    for &lp in &s.face(f).loops {
+        for &c in &s.lp(lp).coedges {
+            let e = s.coedge(c).edge;
+            if skip.contains(&e) {
+                continue;
+            }
+            let x = s.edge(e);
+            let (lo, hi) = (x.range.0.min(x.range.1), x.range.0.max(x.range.1));
+            let near = match &x.curve {
+                Some(Curve::Line(l)) => {
+                    let (a, b) = (flat(l.origin + l.dir * lo), flat(l.origin + l.dir * hi));
+                    segment_polygon(a, b, &ring)
+                }
+                Some(Curve::Circle(cc)) => {
+                    let arc = Arc {
+                        c: flat(cc.frame.origin),
+                        r: cc.radius,
+                        ex: dir(cc.frame.x),
+                        ey: dir(cc.frame.y),
+                        lo,
+                        hi,
+                    };
+                    arc.polygon(&ring)
+                }
+                Some(other) => {
+                    return Err(Error::Unsupported(format!(
+                        "a variable blend on a face bounded by a {} edge",
+                        other.kind()
+                    )));
+                }
+                None => continue,
+            };
+            if near <= eps {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `p` lies in the convex polygon `ring`, of either orientation.
+fn inside(p: Vec2, ring: &[Vec2]) -> bool {
+    let k = ring.len();
+    if k < 3 {
+        return false;
+    }
+    let twice: f64 = (0..k).map(|i| ring[i].cross(ring[(i + 1) % k])).sum();
+    (0..k).all(|i| {
+        let (a, b) = (ring[i], ring[(i + 1) % k]);
+        (b - a).cross(p - a) * twice.signum() >= 0.0
+    })
+}
+
+fn point_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let ab = b - a;
+    let l2 = ab.dot(ab);
+    let t = if l2 > 0.0 {
+        ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    p.dist(a + ab * t)
+}
+
+fn segment_segment(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
+    let (r, s) = (b - a, d - c);
+    let den = r.cross(s);
+    if den != 0.0 {
+        let t = (c - a).cross(s) / den;
+        let u = (c - a).cross(r) / den;
+        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+            return 0.0;
+        }
+    }
+    point_segment(a, c, d)
+        .min(point_segment(b, c, d))
+        .min(point_segment(c, a, b))
+        .min(point_segment(d, a, b))
+}
+
+/// The distance from the segment `ab` to the convex polygon `ring` (0 where they meet).
+fn segment_polygon(a: Vec2, b: Vec2, ring: &[Vec2]) -> f64 {
+    if inside(a, ring) || inside(b, ring) {
+        return 0.0;
+    }
+    let k = ring.len();
+    (0..k)
+        .map(|i| segment_segment(a, b, ring[i], ring[(i + 1) % k]))
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// A circular arc in the plane: `c + r·(cos t·ex + sin t·ey)` for `t` from `lo` to `hi`.
+struct Arc {
+    c: Vec2,
+    r: f64,
+    ex: Vec2,
+    ey: Vec2,
+    lo: f64,
+    hi: f64,
+}
+
+impl Arc {
+    fn at(&self, t: f64) -> Vec2 {
+        self.c + (self.ex * t.cos() + self.ey * t.sin()) * self.r
+    }
+
+    /// Whether the direction from the centre to `p` lies within the arc.
+    fn spans(&self, p: Vec2) -> bool {
+        let q = p - self.c;
+        let t = q.dot(self.ey).atan2(q.dot(self.ex));
+        self.hi - self.lo >= TAU - tol::ANGULAR
+            || (t - self.lo).rem_euclid(TAU) <= self.hi - self.lo
+    }
+
+    fn ends(&self) -> [Vec2; 2] {
+        [self.at(self.lo), self.at(self.hi)]
+    }
+
+    fn point(&self, p: Vec2) -> f64 {
+        if self.spans(p) {
+            (p.dist(self.c) - self.r).abs()
+        } else {
+            let [a, b] = self.ends();
+            p.dist(a).min(p.dist(b))
+        }
+    }
+
+    /// The distance from the arc to the segment `ab`: 0 where it crosses it, else at an end of
+    /// either, or, outside the circle, where the segment comes nearest the centre.
+    fn segment(&self, a: Vec2, b: Vec2) -> f64 {
+        let ab = b - a;
+        let (fa, l2) = (a - self.c, ab.dot(ab));
+        // |fa + t·ab| = r.
+        let (qb, qc) = (fa.dot(ab), fa.dot(fa) - self.r * self.r);
+        let disc = qb * qb - l2 * qc;
+        if l2 > 0.0 && disc >= 0.0 {
+            for t in [(-qb - disc.sqrt()) / l2, (-qb + disc.sqrt()) / l2] {
+                if (0.0..=1.0).contains(&t) && self.spans(a + ab * t) {
+                    return 0.0;
+                }
+            }
+        }
+        let [e0, e1] = self.ends();
+        let mut best = self
+            .point(a)
+            .min(self.point(b))
+            .min(point_segment(e0, a, b))
+            .min(point_segment(e1, a, b));
+        let t = if l2 > 0.0 {
+            (-qb / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let q = a + ab * t;
+        if q.dist(self.c) >= self.r && self.spans(q) {
+            best = best.min(q.dist(self.c) - self.r);
+        }
+        best
+    }
+
+    /// The distance from the arc to the convex polygon `ring` (0 where they meet).
+    fn polygon(&self, ring: &[Vec2]) -> f64 {
+        if self.ends().iter().any(|&p| inside(p, ring)) {
+            return 0.0;
+        }
+        let k = ring.len();
+        (0..k)
+            .map(|i| self.segment(ring[i], ring[(i + 1) % k]))
+            .fold(f64::INFINITY, f64::min)
+    }
+}
+
+/// The blend's section at each end: the distances out along each face to its contacts, and for a
+/// round its radius.
+#[derive(Clone, Copy)]
+struct End {
+    out: [f64; 2],
+    radius: Option<f64>,
+}
+
+/// `s` with the edge `ed` blended by the ruled tool between the sections `ends`, checked first to
+/// lie on its faces: cut from a convex edge and added to a concave one, its faces under `made`.
+fn blended(s: &Brep, ed: &Edge, ends: [End; 2], made: &str) -> Result<Brep> {
+    let caps = [cap(s, ed, 0)?, cap(s, ed, 1)?];
+    // Each contact line, from the contact at one end to that at the other, and the edge bound
+    // between them a strip of its face with nothing else on it.
+    for k in 0..2 {
+        let strip = [
+            ed.p[0],
+            ed.p[1],
+            ed.p[1] + ed.m[k] * ends[1].out[k],
+            ed.p[0] + ed.m[k] * ends[0].out[k],
+        ];
+        if !clear(s, ed.faces[k], &strip, &[ed.e, caps[0].1[k], caps[1].1[k]])? {
+            return Err(Error::InvalidInput(
+                "a variable blend whose contact lines leave its faces".into(),
+            ));
+        }
+    }
+    // Each end's section within the face it ends on.
+    for j in 0..2 {
+        let tri = [
+            ed.p[j],
+            ed.p[j] + ed.m[0] * ends[j].out[0],
+            ed.p[j] + ed.m[1] * ends[j].out[1],
+        ];
+        if ends[j].out.iter().any(|&w| w > 0.0) && !clear(s, caps[j].0, &tri, &caps[j].1)? {
+            return Err(Error::InvalidInput(
+                "a variable blend whose end section leaves the face it ends on".into(),
+            ));
+        }
+    }
+    let mut slices: Vec<Slice> = Vec::new();
+    let mut apex = None;
+    for (j, end) in ends.iter().enumerate() {
+        if end.out == [0.0, 0.0] {
+            apex = Some(ed.p[j]);
+            continue;
+        }
+        let frame = Frame::new(ed.p[j], ed.d, ed.m[0])?;
+        let flat = |v: Vec3| {
+            let l = frame.dir_to_local(v);
+            Vec2::new(l.x, l.y)
+        };
+        let (ma, mb, na, nb) = (flat(ed.m[0]), flat(ed.m[1]), flat(ed.n[0]), flat(ed.n[1]));
+        let (ta, tb) = (ma * end.out[0], mb * end.out[1]);
+        let corner = Vec2::ZERO;
+        // Past a convex edge's faces into the air by as much again, so no face of the tool lies
+        // on one of the solid's; a concave edge's tool is the region itself.
+        let reach = end.out[0] + end.out[1];
+        let pts: Vec<Vec2> = if ed.convex {
+            vec![
+                ta,
+                ta + na * reach,
+                corner + (na + nb) * reach,
+                tb + nb * reach,
+                tb,
+            ]
+        } else {
+            vec![ta, corner, tb]
+        };
+        let lp = match end.radius {
+            Some(r) => {
+                let half = ed.theta / 2.0;
+                let bis = (ma + mb) * (1.0 / (ma + mb).norm());
+                let centre = bis * (r / half.sin());
+                loop_with_arc(&pts, centre, r, centre - bis * r)
+            }
+            None => lines(&pts),
+        };
+        slices.push(Slice::new(Profile { loops: vec![lp] }, frame));
+    }
+    let tool = match apex {
+        None => loft(&slices, true, made)?,
+        Some(a) => loft_to_point(&slices, a, true, made)?,
+    };
+    if ed.convex {
+        boolean::difference(s, &tool)
+    } else {
+        boolean::union(s, &tool)
+    }
+}
+
+/// The counter-clockwise loop through `pts` by lines, closed from the last back to the first.
+fn lines(pts: &[Vec2]) -> ProfileLoop {
+    let k = pts.len();
+    let twice: f64 = (0..k).map(|i| pts[i].cross(pts[(i + 1) % k])).sum();
+    let mut ring = pts.to_vec();
+    if twice < 0.0 {
+        ring.reverse();
+    }
+    ProfileLoop {
+        segments: (0..k)
+            .map(|i| {
+                named(
+                    Segment::Line {
+                        a: ring[i],
+                        b: ring[(i + 1) % k],
+                    },
+                    &format!("s{i}"),
+                )
+            })
+            .collect(),
+    }
+}
+
+/// `s` with the straight edge `e` between two planes rounded by a circular section square to the
+/// edge, whose radius runs evenly with length along it from `r_from` at the end nearest `from` to
+/// `r_to` at the other. Each section is the circle tangent to both planes in the plane square to
+/// the edge; together they sweep an oblique circular cone, the ruled surface between the two end
+/// arcs. This is not the envelope of a rolling ball ([`fillet_variable`](super::fillet_variable)):
+/// where the radius varies, the two differ. A convex edge loses the material between the edge and
+/// that surface, and a concave edge gains it. One radius may be 0: the round then ends in a point
+/// at that end's vertex. The round's faces are `<feature>.round`. A round whose contact lines
+/// leave either face is refused, as is a negative radius or two zero radii.
+pub fn fillet_variable_section(
+    s: &Brep,
+    e: EdgeId,
+    from: Point3,
+    r_from: f64,
+    r_to: f64,
+    feature: &str,
+) -> Result<Brep> {
+    Ok(named_made(
+        fillet_variable_section_raw(s, e, from, r_from, r_to)?,
+        feature,
+    ))
+}
+
+/// `s` with the straight edge `e` between two planes chamfered at distances that run evenly with
+/// length along it. On face `first`, one of the two faces `e` lies between, the distance is
+/// `on_first[0]` at the end nearest `from` and `on_first[1]` at the other end; on the other face
+/// it is `on_other[0]` and `on_other[1]`. The bevel is the ruled surface between its two end
+/// lines: a plane where the distances keep a constant ratio, and otherwise a hyperbolic
+/// paraboloid. A convex edge loses material and a concave edge gains it. The bevel's faces are
+/// `<feature>.bevel`. A bevel whose contact lines leave either face is refused, as is a distance
+/// below 0 or an end with both distances 0.
+pub fn chamfer_variable(
+    s: &Brep,
+    e: EdgeId,
+    from: Point3,
+    first: FaceId,
+    on_first: [f64; 2],
+    on_other: [f64; 2],
+    feature: &str,
+) -> Result<Brep> {
+    Ok(named_made(
+        chamfer_variable_raw(s, e, from, first, on_first, on_other)?,
+        feature,
+    ))
+}
+
+fn fillet_variable_section_raw(
+    s: &Brep,
+    e: EdgeId,
+    from: Point3,
+    r_from: f64,
+    r_to: f64,
+) -> Result<Brep> {
+    if !(r_from.is_finite() && r_to.is_finite() && r_from >= 0.0 && r_to >= 0.0) {
+        return Err(Error::InvalidInput(
+            "a round's radii must not be negative".into(),
+        ));
+    }
+    if r_from.max(r_to) <= tol::LINEAR {
+        return Err(Error::InvalidInput(
+            "a round's radii may not both be 0".into(),
+        ));
+    }
+    let ed = edge_of(s, e, from)?;
+    let cot = 1.0 / (ed.theta / 2.0).tan();
+    let end = |r: f64| {
+        let r = if r <= tol::LINEAR { 0.0 } else { r };
+        End {
+            out: [r * cot; 2],
+            radius: Some(r),
+        }
+    };
+    blended(s, &ed, [end(r_from), end(r_to)], "\u{1}vround")
+}
+
+fn chamfer_variable_raw(
+    s: &Brep,
+    e: EdgeId,
+    from: Point3,
+    first: FaceId,
+    on_first: [f64; 2],
+    on_other: [f64; 2],
+) -> Result<Brep> {
+    let all = [on_first[0], on_first[1], on_other[0], on_other[1]];
+    if !all.iter().all(|&x| x.is_finite() && x >= 0.0) {
+        return Err(Error::InvalidInput(
+            "a chamfer's distances must not be negative".into(),
+        ));
+    }
+    let ed = edge_of(s, e, from)?;
+    let k = if ed.faces[0] == first {
+        0
+    } else if ed.faces[1] == first {
+        1
+    } else {
+        return Err(Error::InvalidInput(
+            "the face a chamfer's first distances lie on must be one of the edge's".into(),
+        ));
+    };
+    let snap = |x: f64| if x <= tol::LINEAR { 0.0 } else { x };
+    let mut ends = [End {
+        out: [0.0; 2],
+        radius: None,
+    }; 2];
+    for (j, end) in ends.iter_mut().enumerate() {
+        end.out[k] = snap(on_first[j]);
+        end.out[1 - k] = snap(on_other[j]);
+        if end.out == [0.0, 0.0] {
+            return Err(Error::InvalidInput(
+                "a chamfer's distances may not both be 0 at an end".into(),
+            ));
+        }
+        if !ed.convex && end.out.contains(&0.0) {
+            return Err(Error::Unsupported(
+                "a variable chamfer on a concave edge with one distance 0 at an end".into(),
+            ));
+        }
+    }
+    blended(s, &ed, ends, "\u{1}cha")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::PI;
+
+    use super::*;
+    use crate::{
+        blend::{chamfer_variable, fillet_variable, fillet_variable_section},
+        check::check,
+        measure,
+        sweep::extrude,
+        topo::FaceName,
+    };
+
+    /// A prism on the polygon `pts`, `h` tall, its sides named `e0`, `e1`, … from the first edge.
+    fn prism(pts: &[[f64; 2]], h: f64) -> Brep {
+        let pts: Vec<Vec2> = pts.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        let names: Vec<String> = (0..pts.len()).map(|i| format!("e{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        extrude(&Profile::polygon(&pts, &names), &Frame::WORLD, h, "p").unwrap()
+    }
+
+    /// A cube of side 10 at the origin; its sides `e0` (y = 0), `e1` (x = 10), `e2`, `e3`.
+    fn cube() -> Brep {
+        prism(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], 10.0)
+    }
+
+    /// A 20 × 20 square less its quarter 10 < x, y < 20, 10 tall: its inside edge is upright at
+    /// (10, 10).
+    fn l_block() -> Brep {
+        prism(
+            &[
+                [0.0, 0.0],
+                [20.0, 0.0],
+                [20.0, 10.0],
+                [10.0, 10.0],
+                [10.0, 20.0],
+                [0.0, 20.0],
+            ],
+            10.0,
+        )
+    }
+
+    fn pt(p: [f64; 3]) -> Point3 {
+        Point3::new(p[0], p[1], p[2])
+    }
+
+    /// The edge of `b` between `p` and `q`.
+    fn edge(b: &Brep, p: [f64; 3], q: [f64; 3]) -> EdgeId {
+        let (p, q) = (pt(p), pt(q));
+        b.edge_ids()
+            .find(|&e| {
+                let x = b.edge(e);
+                let (a, c) = (b.vertex(x.start).point, b.vertex(x.end).point);
+                (a.dist(p) < 1e-9 && c.dist(q) < 1e-9) || (a.dist(q) < 1e-9 && c.dist(p) < 1e-9)
+            })
+            .unwrap()
+    }
+
+    fn face(b: &Brep, name: &str) -> FaceId {
+        let n = FaceName::new("p", name);
+        b.face_ids()
+            .find(|&f| b.face(f).names.contains(&n))
+            .unwrap()
+    }
+
+    /// Composite Simpson's rule on `n` (even) intervals. Its error is `(b − a)·h⁴·max|f⁗|/180`;
+    /// the integrands here are smooth, their derivatives of order one, so at the `n` the tests
+    /// use it is below 1e-13 of each integral, far beneath the 1e-12 the tests hold the kernel to.
+    fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
+        let h = (b - a) / n as f64;
+        let inner: f64 = (1..n)
+            .map(|i| f(a + h * i as f64) * if i % 2 == 1 { 4.0 } else { 2.0 })
+            .sum();
+        (f(a) + f(b) + inner) * h / 3.0
+    }
+
+    /// Holds `got` within 1e-12 of `want`, relatively, and prints the error.
+    fn close(what: &str, got: f64, want: f64) {
+        let err = (got - want).abs() / want.abs();
+        eprintln!("{what}: {got} against {want}, relative error {err:.1e}");
+        assert!(err < 1e-12, "{what}: {got} against {want}");
+    }
+
+    /// The section round's closed forms on an edge `len` long whose faces' rays are `theta` apart
+    /// in the section, the radius running from `r0` to `r1`: the tool's volume, the area the two
+    /// faces lose, the area of the tool's section at the two ends, and the round's area.
+    ///
+    /// In the section the region between the corner and the arc has area `r²·q`, with
+    /// `q = cot(θ/2) − (π − θ)/2`. With `r` linear in `t ∈ [0, 1]`, `∫r² dt = (r0² + r0·r1 + r1²)/3`
+    /// exactly, so the tool's volume is `len·q·(r0² + r0·r1 + r1²)/3`. The contacts are
+    /// `w = r·cot(θ/2)` out along each face, so each face loses the trapezoid `len·(w0 + w1)/2`.
+    ///
+    /// The cone is `P(t, ψ) = p(t) + r(t)·(b/sin(θ/2) + u(ψ))`, `b` the bisector and `u(ψ)` the
+    /// unit direction `ψ` from `−b` in the section, `ψ ∈ [−β, β]` with `β = (π − θ)/2`. With
+    /// `k = r1 − r0`, `∂P/∂t = len·d + k·(b/sin(θ/2) + u)` and `∂P/∂ψ = r·u′`, so the area element
+    /// is `r·√(len² + k²·(1 − cos ψ/sin(θ/2))²)`: `∫r dt = (r0 + r1)/2` times an integral over `ψ`
+    /// that is elliptic, taken by Simpson's rule.
+    fn round_forms(len: f64, theta: f64, r0: f64, r1: f64) -> [f64; 4] {
+        let half = theta / 2.0;
+        let q = 1.0 / half.tan() - (PI - theta) / 2.0;
+        let volume = len * q * (r0 * r0 + r0 * r1 + r1 * r1) / 3.0;
+        let (w0, w1) = (r0 / half.tan(), r1 / half.tan());
+        let faces = 2.0 * len * (w0 + w1) / 2.0;
+        let ends = q * (r0 * r0 + r1 * r1);
+        let (k, beta) = (r1 - r0, (PI - theta) / 2.0);
+        let across = simpson(
+            |psi| (len * len + k * k * (1.0 - psi.cos() / half.sin()).powi(2)).sqrt(),
+            -beta,
+            beta,
+            2000,
+        );
+        [volume, faces, ends, (r0 + r1) / 2.0 * across]
+    }
+
+    #[test]
+    fn a_circular_section_growing_along_a_cube_edge_differs_from_a_rolling_ball() {
+        // The cube's upright edge at (10, 10) rounded from 1 at the bottom to 2 at the top.
+        let b = cube();
+        let e = edge(&b, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
+        let from = pt([10.0, 10.0, 0.0]);
+        let out = fillet_variable_section(&b, e, from, 1.0, 2.0, "v").unwrap();
+        assert!(check(&out).is_empty(), "{:?}", check(&out));
+        let [vol, faces, ends, round] = round_forms(10.0, PI / 2.0, 1.0, 2.0);
+        close("cube volume", measure::volume(&out), 1000.0 - vol);
+        close(
+            "cube area",
+            measure::area(&out),
+            600.0 - faces - ends + round,
+        );
+        let named = FaceName::new("v", "round");
+        assert!(out.face_ids().any(|f| out.face(f).names.contains(&named)));
+        // Halfway up, the section is the circle of radius 1.5 about (8.5, 8.5).
+        for a in [0.1, 0.5, 0.9] {
+            let at = pt([8.5 + 1.5 * a, 8.5 + 1.5 * (1.0 - a * a).sqrt(), 5.0]);
+            assert!(measure::face_at(&out, at).is_some_and(|(_, d)| d < 1e-9));
+        }
+
+        // The rolling ball's envelope is a right circular cone about the line of its centres
+        // (r, r, z), r = 1 + z/10, in the corner's axes x' = 10 − x, y' = 10 − y, its apex
+        // (0, 0, −10) and `sin φ` its radius's growth along that line. Each plane square to the
+        // edge cuts it in an ellipse tangent to both faces, `(x − c)ᵀS(x − c) = κ`, and the region
+        // between the corner and the ellipse within the tangents from the corner is, mapped
+        // affinely to the unit circle, `(κ/√det S)·(√(D² − 1) − acos(1/D))` with `D² = cᵀSc/κ`.
+        // That is integrated along the edge by Simpson's rule.
+        let ball = fillet_variable(&b, e, from, 1.0, 2.0, "v").unwrap();
+        assert!(check(&ball).is_empty());
+        let line = Vec3::new(0.1, 0.1, 1.0);
+        let axis = line.unit().unwrap();
+        let sin = 0.1 / line.norm();
+        let cos2 = 1.0 - sin * sin;
+        let section = |z: f64| {
+            // cos²φ·|X − A|² − ((X − A)·a)² = 0 at X = (x, y, z), A = (0, 0, −10): S is
+            // [[s11, s12], [s12, s11]], the linear term 2·bv·(x + y), the constant c0.
+            let (al, ga, h) = (axis.x, axis.z, z + 10.0);
+            let (s11, s12) = (cos2 - al * al, -al * al);
+            let bv = -al * ga * h;
+            let c0 = (cos2 - ga * ga) * h * h;
+            // The centre (c, c) on the diagonal.
+            let c = -bv / (s11 + s12);
+            let csc = 2.0 * c * c * (s11 + s12);
+            let kappa = csc - c0;
+            let d2 = csc / kappa;
+            kappa / (s11 * s11 - s12 * s12).sqrt() * ((d2 - 1.0).sqrt() - (1.0 / d2.sqrt()).acos())
+        };
+        let rolled = simpson(section, 0.0, 10.0, 2000);
+        close(
+            "rolling ball volume",
+            measure::volume(&ball),
+            1000.0 - rolled,
+        );
+        // The two definitions take away different volumes.
+        eprintln!("the rolling ball takes {rolled}, the circular section {vol}");
+        assert!((rolled - vol).abs() > 1e-3, "{rolled} {vol}");
+    }
+
+    #[test]
+    fn a_circular_section_rounds_an_obtuse_edge_of_a_hexagonal_prism() {
+        // A regular hexagon of side 10, 10 tall: its upright edge at (10, 0) has faces 120° apart,
+        // rounded from 1 at the bottom to 4 at the top.
+        let pts: Vec<[f64; 2]> = (0..6)
+            .map(|k| {
+                let a = k as f64 * PI / 3.0;
+                [10.0 * a.cos(), 10.0 * a.sin()]
+            })
+            .collect();
+        let b = prism(&pts, 10.0);
+        let e = edge(&b, [10.0, 0.0, 0.0], [10.0, 0.0, 10.0]);
+        let out = fillet_variable_section(&b, e, pt([10.0, 0.0, 0.0]), 1.0, 4.0, "v").unwrap();
+        assert!(check(&out).is_empty(), "{:?}", check(&out));
+        let hex = 1.5 * 3f64.sqrt() * 100.0;
+        let [vol, faces, ends, round] = round_forms(10.0, 2.0 * PI / 3.0, 1.0, 4.0);
+        close("hexagon volume", measure::volume(&out), hex * 10.0 - vol);
+        close(
+            "hexagon area",
+            measure::area(&out),
+            2.0 * hex + 600.0 - faces - ends + round,
+        );
+    }
+
+    #[test]
+    fn a_circular_section_fills_the_inside_edge_of_an_l_block() {
+        // The L-block's inside edge rounded from 1 at the bottom to 3 at the top, which adds the
+        // material between the edge and the round.
+        let b = l_block();
+        let e = edge(&b, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
+        let out = fillet_variable_section(&b, e, pt([10.0, 10.0, 0.0]), 1.0, 3.0, "v").unwrap();
+        assert!(check(&out).is_empty(), "{:?}", check(&out));
+        let [vol, faces, ends, round] = round_forms(10.0, PI / 2.0, 1.0, 3.0);
+        close("L-block volume", measure::volume(&out), 3000.0 + vol);
+        close(
+            "L-block area",
+            measure::area(&out),
+            600.0 + 800.0 - faces + ends + round,
+        );
+        // From 3 at the bottom to a point at the top.
+        let out = fillet_variable_section(&b, e, pt([10.0, 10.0, 0.0]), 3.0, 0.0, "v").unwrap();
+        assert!(check(&out).is_empty(), "{:?}", check(&out));
+        let [vol, faces, ends, round] = round_forms(10.0, PI / 2.0, 3.0, 0.0);
+        close(
+            "pointed L-block volume",
+            measure::volume(&out),
+            3000.0 + vol,
+        );
+        close(
+            "pointed L-block area",
+            measure::area(&out),
+            600.0 + 800.0 - faces + ends + round,
+        );
+        // The variable fillet that rolls a ball refuses the concave edge, saying so.
+        match fillet_variable(&b, e, pt([10.0, 10.0, 0.0]), 1.0, 3.0, "v") {
+            Err(Error::Unsupported(m)) => assert_eq!(m, "a variable fillet on a concave edge"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_circular_section_shrinking_to_nought_ends_in_a_point_at_the_corner() {
+        // The cube's upright edge at (10, 10) rounded from 2 at the bottom to 0 at the top corner.
+        let b = cube();
+        let e = edge(&b, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
+        let out = fillet_variable_section(&b, e, pt([10.0, 10.0, 0.0]), 2.0, 0.0, "v").unwrap();
+        assert!(check(&out).is_empty(), "{:?}", check(&out));
+        let [vol, faces, ends, round] = round_forms(10.0, PI / 2.0, 2.0, 0.0);
+        close("pointed volume", measure::volume(&out), 1000.0 - vol);
+        close(
+            "pointed area",
+            measure::area(&out),
+            600.0 - faces - ends + round,
+        );
+        // The top corner is still a vertex of the solid.
+        let top = pt([10.0, 10.0, 10.0]);
+        assert!(
+            out.vertex_ids()
+                .any(|v| out.vertex(v).point.dist(top) < 1e-9)
+        );
+    }
+
+    /// The bevel's area on an edge 10 long between square faces, `a = 1 + 2t` out along one and
+    /// `b = 2` along the other. The bevel `P(t, s) = (−(1 − s)·a, −s·b, 10t)` has
+    /// `|∂P/∂t × ∂P/∂s| = √(100·(a² + b²) + (2·b·(1 − s))²)`; over `s` that is
+    /// `¼∫₀⁴ √(K + q²) dq = ⅛·(4·√(K + 16) + K·asinh(4/√K))`, `K = 100·(a² + b²)`, exactly, and
+    /// over `t` it is taken by Simpson's rule.
+    fn bevel_area() -> f64 {
+        simpson(
+            |t| {
+                let a = 1.0 + 2.0 * t;
+                let k = 100.0 * (a * a + 4.0);
+                (4.0 * (k + 16.0).sqrt() + k * (4.0 / k.sqrt()).asinh()) / 8.0
+            },
+            0.0,
+            1.0,
+            2000,
+        )
+    }
+
+    #[test]
+    fn a_variable_chamfer_takes_a_ruled_bevel_from_a_convex_edge_and_adds_one_to_a_concave() {
+        // 1 to 3 on one face and 2 all along the other. The section is the triangle of legs a and
+        // b, area ab/2, both linear in t ∈ [0, 1]: ∫ab dt = a0·b0/3 + (a0·b1 + a1·b0)/6 + a1·b1/3,
+        // here 2/3 + 8/6 + 2 = 4, so the tool is 10·4/2 = 20.
+        let tool = 20.0;
+        let faces = 10.0 * (1.0 + 3.0) / 2.0 + 10.0 * (2.0 + 2.0) / 2.0;
+        let ends = 0.5 * 1.0 * 2.0 + 0.5 * 3.0 * 2.0;
+        let b = cube();
+        let e = edge(&b, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
+        let first = face(&b, "e1");
+        let from = pt([10.0, 10.0, 0.0]);
+        let out = chamfer_variable(&b, e, from, first, [1.0, 3.0], [2.0, 2.0], "c").unwrap();
+        assert!(check(&out).is_empty(), "{:?}", check(&out));
+        close("chamfer volume", measure::volume(&out), 1000.0 - tool);
+        close(
+            "chamfer area",
+            measure::area(&out),
+            600.0 - faces - ends + bevel_area(),
+        );
+        let named = FaceName::new("c", "bevel");
+        assert!(out.face_ids().any(|f| out.face(f).names.contains(&named)));
+        // On face x = 10 the bevel's contact runs from (10, 9) at the bottom to (10, 7) at the top.
+        for (z, y) in [(2.5, 8.5), (7.5, 7.5)] {
+            let n = measure::normal_at(&out, pt([10.0, y - 0.25, z]), 1e-9).unwrap();
+            assert!((n - Vec3::X).norm() < 1e-12, "{n:?}");
+        }
+
+        // The same at the L-block's inside edge, on its face x = 10 (side `e3`), adds the tool.
+        let b = l_block();
+        let e = edge(&b, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
+        let first = face(&b, "e3");
+        let out = chamfer_variable(&b, e, from, first, [1.0, 3.0], [2.0, 2.0], "c").unwrap();
+        assert!(check(&out).is_empty(), "{:?}", check(&out));
+        close(
+            "concave chamfer volume",
+            measure::volume(&out),
+            3000.0 + tool,
+        );
+        close(
+            "concave chamfer area",
+            measure::area(&out),
+            1400.0 - faces + ends + bevel_area(),
+        );
+    }
+
+    fn invalid<T: std::fmt::Debug>(r: Result<T>) {
+        assert!(matches!(r, Err(Error::InvalidInput(_))), "{r:?}");
+    }
+
+    fn unsupported<T: std::fmt::Debug>(r: Result<T>) {
+        assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
+    }
+
+    #[test]
+    fn a_variable_section_blend_refuses_what_it_cannot_build() {
+        let b = cube();
+        let e = edge(&b, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
+        let from = pt([10.0, 10.0, 0.0]);
+        let round = |b: &Brep, e, r0, r1| fillet_variable_section(b, e, from, r0, r1, "v");
+        // Radii below 0, both 0, or not numbers.
+        invalid(round(&b, e, -1.0, 2.0));
+        invalid(round(&b, e, 0.0, 0.0));
+        invalid(round(&b, e, f64::NAN, 2.0));
+        // A round wider than its faces, at one end or all along.
+        invalid(round(&b, e, 1.0, 12.0));
+        invalid(round(&b, e, 10.0, 10.0));
+        // An edge ending on a face not square to it: a trapezoid's foot.
+        let t = prism(&[[0.0, 0.0], [10.0, 0.0], [6.0, 6.0], [0.0, 6.0]], 10.0);
+        let foot = edge(&t, [0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+        unsupported(fillet_variable_section(&t, foot, from, 1.0, 2.0, "v"));
+        unsupported(chamfer_variable(
+            &t,
+            foot,
+            from,
+            face(&t, "e0"),
+            [1.0, 1.0],
+            [1.0, 1.0],
+            "c",
+        ));
+        // An edge that is not straight.
+        let disc = extrude(&Profile::circle(Vec2::ZERO, 5.0), &Frame::WORLD, 10.0, "p").unwrap();
+        let rim = disc
+            .edge_ids()
+            .find(|&e| matches!(disc.edge(e).curve, Some(Curve::Circle(_))))
+            .unwrap();
+        unsupported(fillet_variable_section(&disc, rim, from, 1.0, 2.0, "v"));
+
+        let chamfer = |b: &Brep, e, first, d0: [f64; 2], d1: [f64; 2]| {
+            chamfer_variable(b, e, from, first, d0, d1, "c")
+        };
+        // A first face that is not the edge's, distances below 0 or both 0 at an end, and a bevel
+        // wider than its face.
+        invalid(chamfer(&b, e, face(&b, "e0"), [1.0, 2.0], [1.0, 2.0]));
+        invalid(chamfer(&b, e, face(&b, "e1"), [-1.0, 2.0], [1.0, 2.0]));
+        invalid(chamfer(&b, e, face(&b, "e1"), [0.0, 2.0], [0.0, 2.0]));
+        invalid(chamfer(&b, e, face(&b, "e1"), [1.0, 11.0], [1.0, 2.0]));
+        // One distance 0 at an end of a convex edge is a bevel whose contact meets the corner;
+        // at a concave edge it is refused.
+        let one = chamfer(&b, e, face(&b, "e1"), [0.0, 2.0], [1.0, 2.0]).unwrap();
+        assert!(check(&one).is_empty(), "{:?}", check(&one));
+        let l = l_block();
+        let inner = edge(&l, [10.0, 10.0, 0.0], [10.0, 10.0, 10.0]);
+        unsupported(chamfer(&l, inner, face(&l, "e3"), [0.0, 2.0], [1.0, 2.0]));
+    }
+}

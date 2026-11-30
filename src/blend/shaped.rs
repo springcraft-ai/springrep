@@ -23,6 +23,9 @@ mod convex;
 mod corner;
 mod sewn;
 mod uneven;
+mod variable;
+
+pub use variable::{chamfer_variable, fillet_variable_section};
 
 /// `out` with the faces an operation here made named for its caller: `<feature>.bevel` for a
 /// chamfer's, `<feature>.corner` for a corner patch's and `<feature>.round` for every other. Until
@@ -671,11 +674,14 @@ fn fillet_g2_raw(s: &Brep, edges: &[EdgeId], offset: f64, center: f64) -> Result
     )
 }
 
-/// `s` with the straight convex edge `e` between two planes rounded by a ball whose radius runs
-/// evenly with length along it, from `r_from` at the end nearest `from` to `r_to` at the other.
-/// The balls' centres run along a line, their radius growing evenly along it, so their envelope is
-/// a right circular cone about that line, tangent to each plane along the line of the balls'
-/// feet: the corner wedge less that cone is cut away. A ball whose feet leave a face is refused.
+/// `s` with the straight convex edge `e` between two planes rounded by rolling a ball along it,
+/// whose radius runs evenly with length along the edge, from `r_from` at the end nearest `from` to
+/// `r_to` at the other. The balls' centres run along a line, their radius growing evenly along
+/// it, so their envelope is a right circular cone about that line, tangent to each plane along the
+/// line of the balls' feet: the corner wedge less that cone is cut away. Where the radius varies,
+/// the round's section square to the edge is not a circle; [`fillet_variable_section`] makes the
+/// round whose sections are. Only a convex edge is rounded: a concave one is refused, as is a ball
+/// whose feet leave a face.
 pub fn fillet_variable(
     s: &Brep,
     e: EdgeId,
@@ -702,6 +708,11 @@ fn fillet_variable_raw(s: &Brep, e: EdgeId, from: Point3, r_from: f64, r_to: f64
         std::mem::swap(&mut p0, &mut p1);
     }
     let (sec, _, along, normals) = corner_of(s, e)?;
+    if !variable::convex(s, e)? {
+        return Err(Error::Unsupported(
+            "a variable fillet on a concave edge".into(),
+        ));
+    }
     let len = p0.dist(p1);
     let dir = (p1 - p0) * (1.0 / len);
     let alpha = along[0].dot(along[1]).clamp(-1.0, 1.0).acos();

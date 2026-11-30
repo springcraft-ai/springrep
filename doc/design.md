@@ -1389,6 +1389,22 @@ tangent contact all round them:
 Both first cut the corner away as far as each fillet's start and fillet each edge from inside the
 cut, so no fillet has to be cut against another.
 
+A radius that varies along a straight edge between planes has two definitions, and each has its
+own function. `fillet_variable` rolls a ball whose radius runs evenly along the edge: the balls'
+envelope is a right circular cone about the line of their centres, so its section square to the
+edge is an ellipse, and it rounds convex edges only. `fillet_variable_section` and
+`chamfer_variable` ([`shaped/variable.rs`](../src/blend/shaped/variable.rs)) instead fix the
+section square to the edge: the circle tangent to both planes, or the line between a distance out
+along each, its sizes linear along the edge. That section is a fixed figure scaled (the circle) or
+stretched along the faces (the line) by sizes linear in the distance along the edge, so each of its
+points moves on a straight line, and the blend surface is exactly the ruled surface between the two
+end sections: an oblique circular cone for the round, and for the chamfer a plane where its
+distances keep their ratio and a hyperbolic paraboloid otherwise. The tool is the ruled loft of the
+region between the corner and the end sections, or a loft to the edge's vertex where the round's
+radius is 0 there; it is cut from a convex edge and added to a concave one. Both ends must lie on a
+plane square to the edge, the only other face at the vertex, and each contact strip and end section
+is checked, exactly against the lines and circles bounding its face, to hold nothing but the blend.
+
 ## Moving faces
 
 Shells, drafts and thickens move faces and keep the solid's topology where they can
