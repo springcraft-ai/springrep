@@ -4009,6 +4009,14 @@ impl Ball {
         (self.corner - self.centre).unit_or_zero()
     }
 
+    /// The corner's faces as the planes through the corner that bound the material its patch
+    /// takes off or adds, each a normal pointing out of that material and how much further out
+    /// than the face the plane must stand for the material to lie within it: the planes its feet
+    /// are on.
+    fn walls(&self) -> Vec<(Vec3, f64)> {
+        self.feet.iter().map(|&f| (f, 0.0)).collect()
+    }
+
     /// The sphere with both poles and its seam off the patch: the poles on the great circle square
     /// to the patch's middle, the seam on the far side.
     fn surface(&self) -> Result<crate::geom::Sphere> {
@@ -4315,28 +4323,27 @@ fn section_cone(ball: &Ball) -> Result<Brep> {
     crate::mesh::solid(&points, &triangles)
 }
 
-/// The material the sphere patch takes off a corner where three fillets meet: the parallelepiped
-/// at the sphere's centre bounded by the three fillets' end sections, oversized outward, less the
-/// ball.
+/// The material the sphere patch takes off a corner where fillets meet: the cell at the sphere's
+/// centre bounded by the fillets' end sections, out past the corner, less the ball. Of three, the
+/// cell is [`corner_cell`]; of more, all on planes, the cone of the sections ([`section_cone`]).
 fn corner_tool(ball: &Ball, feature: &str) -> Result<Brep> {
-    let (centre, radius, corner) = (ball.centre, ball.radius, ball.corner);
-    let edges = &ball.edges;
-    // The end sections are the planes through the centre square to each edge; the cell between
-    // them is spanned by the lines where two of them meet, each running toward the corner.
-    let cell = if let [e0, e1, e2] = edges[..] {
-        let edges = [e0, e1, e2];
-        let mut w = [Vec3::ZERO; 3];
-        for j in 0..3 {
-            let d = edges[(j + 1) % 3].cross(edges[(j + 2) % 3]);
-            let d = if d.dot(edges[j]) < 0.0 { d } else { -d };
-            // How far along `d` the corner's own coordinate reaches, twice over.
-            let reach = (corner - centre).dot(edges[j]) / d.dot(edges[j]);
-            w[j] = d * (2.0 * reach.abs().max(radius / d.norm()));
-        }
-        parallelepiped(centre, w)?
-    } else {
-        section_cone(ball)?
+    let cell = match ball.edges[..] {
+        [e0, e1, e2] => corner_cell(ball, [e0, e1, e2])?,
+        _ => section_cone(ball)?,
     };
+    let corner_name = BTreeSet::from([FaceName::new(feature, "corner")]);
+    let solid = renamed(
+        ball_about(ball, ball.radius, feature)?,
+        "blend",
+        &corner_name,
+    );
+    boolean::difference(&cell, &solid)
+}
+
+/// The ball of `radius` about a corner ball's centre, its poles and seam off the patch and so off
+/// the cell's part of its sphere; its sphere face named `blend`.
+fn ball_about(ball: &Ball, radius: f64, feature: &str) -> Result<Brep> {
+    let centre = ball.centre;
     let sphere = ball.surface()?;
     let (axis, seam) = (sphere.frame.z, sphere.frame.x);
     let ball_frame = Frame::new(centre, seam.cross(axis), seam)?;
@@ -4356,10 +4363,111 @@ fn corner_tool(ball: &Ball, feature: &str) -> Result<Brep> {
             ],
         }],
     };
-    let solid = sweep::revolve(&half, &ball_frame, centre, axis, TAU, feature)?;
-    let corner_name = BTreeSet::from([FaceName::new(feature, "corner")]);
-    let solid = renamed(solid, "blend", &corner_name);
-    boolean::difference(&cell, &solid)
+    sweep::revolve(&half, &ball_frame, centre, axis, TAU, feature)
+}
+
+/// The cell a corner's patch closes, where three fillets meet: the cone at the ball's centre that
+/// the end sections bound, `edges` their normals each pointing away from the corner, cut off past
+/// the corner's faces ([`Ball::walls`]). That cone is spanned by the lines where two sections meet,
+/// running out through the ball's feet; where the sections spread wide, as where a sharp corner
+/// stands its ball far back, the cone reaches far past the corner and out of the body, where a
+/// concave corner's tool would add material, or into its far side, where a convex one's would
+/// take it. The cell is the cone within the walls: the
+/// intersection of two parallelepipeds, one spanned along the cone's edges from the centre and one
+/// along the walls' from where they meet, each just containing that region, found from its
+/// vertices, where three of its six planes meet.
+fn corner_cell(ball: &Ball, edges: [Vec3; 3]) -> Result<Brep> {
+    let (centre, corner) = (ball.centre, ball.corner);
+    let unsupported = || {
+        Err(Error::Unsupported(
+            "fillets meeting at a corner whose patch's cell the corner's faces do not close".into(),
+        ))
+    };
+    // Each wall stands a little further out, so the cell shares no face with the body, by as much
+    // as moves the point where the three meet a tenth of the radius off the corner: a sharp
+    // corner's walls meet far out for a small move of each, past a thin body's far side.
+    let walls = ball.walls();
+    let rows = walls
+        .iter()
+        .map(|(m, _)| [m.x, m.y, m.z])
+        .collect::<Vec<_>>();
+    let Some(unit) = solve3([rows[0], rows[1], rows[2]], [1.0; 3])
+        .map(|x| Vec3::new(x[0], x[1], x[2]).norm())
+        .filter(|&n| n > 0.0)
+    else {
+        return unsupported();
+    };
+    let clear = 0.1 * ball.radius / unit;
+    let walls: Vec<(Vec3, f64)> = walls.iter().map(|&(m, bend)| (m, bend + clear)).collect();
+    // Each plane as n·x ≤ b: the sections keep the corner's side of the centre, each wall its
+    // material's side, a little past it.
+    let planes: Vec<(Vec3, f64)> = edges
+        .iter()
+        .map(|&e| (e, e.dot(centre)))
+        .chain(walls.iter().map(|&(m, off)| (m, m.dot(corner) + off)))
+        .collect();
+    let scale = centre.norm() + corner.norm() + ball.radius;
+    let inside = |p: Point3| planes.iter().all(|&(n, b)| n.dot(p) <= b + 1e-9 * scale);
+    // Bounded where no direction leaves along the cone without crossing a wall: no edge of the
+    // cone of the six planes through the origin lies within all six.
+    for a in 0..6 {
+        for b in a + 1..6 {
+            let Some(d) = planes[a].0.cross(planes[b].0).unit() else {
+                continue;
+            };
+            for d in [d, -d] {
+                if planes.iter().all(|&(n, _)| n.dot(d) <= 1e-9) {
+                    return unsupported();
+                }
+            }
+        }
+    }
+    let mut vertices: Vec<Point3> = Vec::new();
+    for a in 0..6 {
+        for b in a + 1..6 {
+            for c in b + 1..6 {
+                let row = |k: usize| [planes[k].0.x, planes[k].0.y, planes[k].0.z];
+                let Some(x) = solve3(
+                    [row(a), row(b), row(c)],
+                    [planes[a].1, planes[b].1, planes[c].1],
+                ) else {
+                    continue;
+                };
+                let p = Vec3::new(x[0], x[1], x[2]);
+                if inside(p) {
+                    vertices.push(p);
+                }
+            }
+        }
+    }
+    if vertices.len() < 4 {
+        return unsupported();
+    }
+    // The parallelepiped at `origin` spanned along the lines where each two of the `normals`'
+    // planes through it meet, each running away from the third plane's outside, a quarter again
+    // as far as any vertex: it holds the region.
+    let spanned = |origin: Point3, normals: [Vec3; 3]| -> Result<Brep> {
+        let mut w = [Vec3::ZERO; 3];
+        for j in 0..3 {
+            let d = normals[(j + 1) % 3].cross(normals[(j + 2) % 3]);
+            let d = if d.dot(normals[j]) < 0.0 { d } else { -d };
+            let along = |p: Point3| (p - origin).dot(normals[j]) / d.dot(normals[j]);
+            let far = vertices.iter().map(|&p| along(p)).fold(0.0f64, f64::max);
+            w[j] = d * (1.25 * far.max(ball.radius / d.norm()));
+        }
+        parallelepiped(origin, w)
+    };
+    let cone = spanned(centre, edges)?;
+    let m = [walls[0].0, walls[1].0, walls[2].0];
+    let row = |k: usize| [m[k].x, m[k].y, m[k].z];
+    let Some(apex) = solve3(
+        [row(0), row(1), row(2)],
+        [0, 1, 2].map(|k| m[k].dot(corner) + walls[k].1),
+    ) else {
+        return unsupported();
+    };
+    let within = spanned(Vec3::new(apex[0], apex[1], apex[2]), m)?;
+    boolean::intersection(&cone, &within)
 }
 
 #[cfg(test)]

@@ -1228,6 +1228,10 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   squares point, which must lie `r` from every one (an octahedron's corner). The patch is the spherical polygon of the feet, and
   the material the corner loses (or, concave, gains) is the cell between the end sections, the
   centre and the corner, less the ball: for three planes of solid angle Ω, the cell less Ωr³/3. The
+  cell is the cone the end sections bound, within the corner's planes, each a little further out,
+  by as much as moves their meeting point a tenth of the radius: spanned by twice the corner's own
+  coordinates along the cone, as it once was, a sharp corner's cell ran out through a thin body's
+  far side, and a concave corner's tool added material outside the body. The
   sphere's poles lie on the great circle square to the direction from the centre to the corner, and
   its seam opposite it, both off the patch, since the corner stands `r` off every plane and so every
   foot lies within a quarter turn of that direction; only a corner so sharp a foot lies on that
