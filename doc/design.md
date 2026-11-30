@@ -1477,8 +1477,9 @@ contact, is checked to hold no other edge of the face, from each edge's ends and
 its curve is stationary along a measure that rises steadily across the face from the edge: along it
 on a plane beside a straight edge, along the axis on a cylinder, cone or sphere, out from the axis
 on a plane square to it, round the tube on a torus. The region between the corner and the section is
-cut from a convex edge and added to a concave one, such as a boss's foot: the concave tool is that
-region itself, its sides on the two faces. A tool run on past its edge would take whatever else of the solid lies along
+cut from a convex edge and added to a concave one, such as a boss's foot: either way the tool is
+that region itself, its sides on the two faces, for a tool reaching on past a convex edge's faces
+into the air would take whatever else of the solid lies there. A tool run on past its edge would take whatever else of the solid lies along
 the same line or round the same ring, so it ends on the face at each end of the edge's run, the
 edges that continue it between the same two faces on the same line or circle (a rim split at the
 seam of its side is one run): cut back to that face's plane, or on a ring whose ends lie in planes

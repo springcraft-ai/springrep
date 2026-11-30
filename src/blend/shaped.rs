@@ -528,7 +528,7 @@ fn section_tool_ending(
         }
         return ring::tool(s, e, ends, setback, blend);
     }
-    let (mut sec, corner, mut along, normals) = corner_of(s, e)?;
+    let (mut sec, corner, mut along, _) = corner_of(s, e)?;
     // At a concave edge each face runs away from the edge to the outside of the other.
     let convex = variable::convex(s, e)?;
     if !convex {
@@ -552,20 +552,10 @@ fn section_tool_ending(
         ));
     }
     let (ta, tb) = (corner + along[0] * d[0], corner + along[1] * d[1]);
-    let reach = d[0].max(d[1]);
-    // Past a convex edge's faces into the air, so no face of the tool lies on one of the solid's;
-    // a concave edge's tool is the region the blend adds itself.
-    let pts: Vec<Vec2> = if convex {
-        vec![
-            ta,
-            ta + normals[0] * reach,
-            corner + (normals[0] + normals[1]) * reach,
-            tb + normals[1] * reach,
-            tb,
-        ]
-    } else {
-        vec![ta, corner, tb]
-    };
+    // The tool is the region the blend takes from a convex edge or adds to a concave one, and no
+    // more: anything reaching past a convex edge's faces into the air would take whatever else of
+    // the solid lies there.
+    let pts: Vec<Vec2> = vec![ta, corner, tb];
     let mut segments: Vec<Segment> = pts
         .windows(2)
         .map(|w| Segment::Line { a: w[0], b: w[1] })
@@ -1594,6 +1584,100 @@ mod tests {
         );
         let out = fillet_faces_raw(&b, face(&b, "e1"), face(&b, "e3"), 2.0).unwrap();
         close(measure::volume(&out), 16.0 - (4.0 - PI));
+    }
+
+    #[test]
+    fn a_convex_section_blend_takes_nothing_across_a_gap_from_its_face() {
+        // A parabolic section (ρ = ½) set back d = 3 from a convex corner leaves, between the
+        // corner and the curve √u + √v = √d in the corner's axes, the region of area d²/6 and
+        // first moment ∫u dA = ∫₀ᵈ u(√d − √u)² du = d³/30 about either face; the parabola from
+        // (d, 0) to (0, d), `d·((1 − t)², t²)`, has speed `2d·√(2t² − 2t + 1)`, so its length is
+        // `d·(1 + asinh(1)/√2)`. The tool used to reach past each face into the air by d,
+        // taking whatever lay there: here the other jaw, 2 across a gap.
+        let d = 3.0;
+        let (region, length) = (d * d / 6.0, d * (1.0 + 1f64.asinh() / 2f64.sqrt()));
+        let exact = |got: f64, want: f64| {
+            let err = (got - want).abs() / want;
+            eprintln!("{got} against {want}, relative error {err:.1e}");
+            assert!(err < 1e-12, "{got} against {want}");
+        };
+
+        // A C-shaped block 10 tall: its lower jaw's face y = 4 lies 2 below the upper jaw's face
+        // y = 6. Its upright edge at (20, 4), 10 long.
+        let pts = [
+            [0.0, 0.0],
+            [20.0, 0.0],
+            [20.0, 4.0],
+            [4.0, 4.0],
+            [4.0, 6.0],
+            [20.0, 6.0],
+            [20.0, 10.0],
+            [0.0, 10.0],
+        ];
+        let pts: Vec<Vec2> = pts.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        let names: Vec<String> = (0..pts.len()).map(|i| format!("e{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let c = crate::sweep::extrude(&Profile::polygon(&pts, &names), &Frame::WORLD, 10.0, "p")
+            .unwrap();
+        let e = crate::measure::edge_at(&c, Point3::new(20.0, 4.0, 5.0))
+            .unwrap()
+            .0;
+        let out = fillet_conic(&c, &[e], d, 0.5, "k").unwrap();
+        assert!(crate::check::check(&out).is_empty());
+        // The outline is 20 × 10 less the gap 16 × 2, 92 round.
+        exact(measure::volume(&out), 10.0 * (168.0 - region));
+        exact(
+            measure::area(&out),
+            2.0 * (168.0 - region) + 920.0 - 2.0 * 10.0 * d + 10.0 * length,
+        );
+
+        // The same section turned round the rim r = 20 at z = 4 of a disc 10 thick, slotted from
+        // r = 4 outward between z = 4 and z = 6. By Pappus the region turns about the axis at its
+        // centroid's radius 20 − d/5, and the curve at its own, `∫(20 − d(1 − t)²)·|B′| dt`
+        // (Simpson's rule, its integrand smooth); the faces lose the annulus from 20 − d to 20 and
+        // the band d tall.
+        let at = |z: f64| Frame::new(Point3::new(0.0, 0.0, z), Vec3::Z, Vec3::X).unwrap();
+        let disc = |r: f64, z: f64, h: f64| {
+            crate::sweep::extrude(&Profile::circle(Vec2::ZERO, 2.0 * r), &at(z), h, "p").unwrap()
+        };
+        let slot = boolean::difference(&disc(21.0, 4.0, 2.0), &disc(4.0, 3.0, 4.0)).unwrap();
+        let ring = boolean::difference(&disc(20.0, 0.0, 10.0), &slot).unwrap();
+        let rim = crate::measure::edge_at(&ring, Point3::new(12.0, 16.0, 4.0))
+            .unwrap()
+            .0;
+        let out = fillet_conic(&ring, &[rim], d, 0.5, "k").unwrap();
+        assert!(crate::check::check(&out).is_empty());
+        let n = 2000;
+        let h = 1.0 / n as f64;
+        let turned: f64 = (0..=n)
+            .map(|i| {
+                let t = i as f64 * h;
+                let f =
+                    (20.0 - d * (1.0 - t).powi(2)) * 2.0 * d * (2.0 * t * t - 2.0 * t + 1.0).sqrt();
+                f * if i == 0 || i == n {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                }
+            })
+            .sum::<f64>()
+            * h
+            / 3.0;
+        let volume = PI * 400.0 * 10.0 - PI * (400.0 - 16.0) * 2.0;
+        let area = 2.0 * PI * 400.0
+            + 2.0 * PI * 20.0 * 8.0
+            + 2.0 * PI * (400.0 - 16.0)
+            + 2.0 * PI * 4.0 * 2.0;
+        exact(
+            measure::volume(&out),
+            volume - TAU * (20.0 - d / 5.0) * region,
+        );
+        exact(
+            measure::area(&out),
+            area - PI * (400.0 - (20.0 - d).powi(2)) - TAU * 20.0 * d + TAU * turned,
+        );
     }
 
     #[test]
