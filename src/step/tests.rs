@@ -4305,8 +4305,8 @@ fn assert_within_step_domains(b: &Brep) -> (usize, usize) {
         let (t0, t1) = edge.range;
         assert!(
             inside(t0, domain) && inside(t1, domain),
-            "a {} edge over {t0}..{t1} on a curve written over {domain:?}",
-            curve.kind()
+            "{} edge over {t0}..{t1} on a curve written over {domain:?}",
+            curve.a_kind()
         );
     }
     let (mut ended, mut rebased) = (0, 0);

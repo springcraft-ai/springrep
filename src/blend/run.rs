@@ -403,8 +403,8 @@ pub(super) fn beyond(
             Surface::Cone(c) => about(c.frame, c.radius, c.half_angle.tan(), q),
             other => {
                 return Err(format!(
-                    "a blend that runs on past a short edge onto a {}",
-                    other.kind()
+                    "a blend that runs on past a short edge onto {}",
+                    other.a_kind()
                 ));
             }
         };

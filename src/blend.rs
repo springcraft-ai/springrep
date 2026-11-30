@@ -5526,7 +5526,7 @@ mod tests {
             .collect();
         assert_eq!(rounds.len(), 1);
         let Surface::Torus(t) = rounds[0] else {
-            panic!("the round is a {}", rounds[0].kind());
+            panic!("the round is {}", rounds[0].a_kind());
         };
         assert!(
             (t.major - (20.0 + 15f64.sqrt())).abs() < 1e-12,

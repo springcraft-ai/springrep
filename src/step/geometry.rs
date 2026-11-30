@@ -897,7 +897,7 @@ fn offset(id: u64, basis: Surface, d: f64) -> Result<Surface> {
             })
         }
         other => {
-            return unsupported(id, &format!("OFFSET_SURFACE of a {} surface", other.kind()));
+            return unsupported(id, &format!("OFFSET_SURFACE of {} surface", other.a_kind()));
         }
     })
 }

@@ -47,8 +47,8 @@ pub(super) fn sewn_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Resul
     }
     if uses.values().any(|&n| n > 1) {
         return unsupported(&format!(
-            "the slab of a {} face with a seam",
-            surface.kind()
+            "the slab of {} face with a seam",
+            surface.a_kind()
         ));
     }
     let mut base = Vec::new();
@@ -61,8 +61,8 @@ pub(super) fn sewn_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Resul
             let x = sheet.edge(co.edge);
             let Some(curve) = &x.curve else {
                 return unsupported(&format!(
-                    "the slab of a {} face with a pole",
-                    surface.kind()
+                    "the slab of {} face with a pole",
+                    surface.a_kind()
                 ));
             };
             let (lo, hi) = x.range;
@@ -103,8 +103,8 @@ pub(super) fn sewn_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Resul
     // The pieces meet where they were built to; where they do not, the fit has failed them.
     sew(&pieces, tol::LINEAR, feature).map_err(|e| match e {
         Error::InvalidInput(_) | Error::InvalidResult(_) => Error::Unsupported(format!(
-            "the slab of a {} face, whose sewn pieces do not close: {e}",
-            surface.kind()
+            "the slab of {} face, whose sewn pieces do not close: {e}",
+            surface.a_kind()
         )),
         e => e,
     })

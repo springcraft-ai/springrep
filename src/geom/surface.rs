@@ -122,6 +122,21 @@ impl Surface {
         }
     }
 
+    /// [`Surface::kind`] after its indefinite article, for messages: "an extrusion", "a plane".
+    pub(crate) fn a_kind(&self) -> &'static str {
+        match self {
+            Surface::Plane(_) => "a plane",
+            Surface::Cylinder(_) => "a cylinder",
+            Surface::Cone(_) => "a cone",
+            Surface::Sphere(_) => "a sphere",
+            Surface::Torus(_) => "a torus",
+            Surface::Extrusion(_) => "an extrusion",
+            Surface::Revolution(_) => "a revolution",
+            Surface::Ruled(_) => "a ruled",
+            Surface::Nurbs(_) => "a nurbs",
+        }
+    }
+
     pub fn eval(&self, u: f64, v: f64) -> Point3 {
         self.d1(u, v).0
     }
@@ -1202,6 +1217,16 @@ mod tests {
                 b_range: (0.0, TAU),
             })),
         ]
+    }
+
+    #[test]
+    fn a_kind_takes_the_article_its_sound_wants() {
+        // Of the kinds, only "extrusion" starts with a vowel sound.
+        for s in all() {
+            let article = if s.kind() == "extrusion" { "an" } else { "a" };
+            assert_eq!(s.a_kind(), format!("{article} {}", s.kind()));
+        }
+        assert!(all().iter().any(|s| s.a_kind() == "an extrusion"));
     }
 
     #[test]

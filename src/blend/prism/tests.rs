@@ -192,7 +192,7 @@ fn inside_wall(b: &Brep, f: FaceId, c: Point3) -> f64 {
             (p.frame.origin - c).dot(n)
         }
         Surface::Cylinder(cy) => cy.radius - (c - cy.frame.origin).cross(cy.frame.z).norm(),
-        s => panic!("a wall on a {}", s.kind()),
+        s => panic!("a wall on {}", s.a_kind()),
     }
 }
 
@@ -243,7 +243,7 @@ fn assert_rolling_ball(body: &Brep, out: &Brep, top: (Point3, Vec3), r: f64, cas
         removed += match s {
             Surface::Cylinder(_) => area * along,
             Surface::Torus(t) => area * (t.major + r - x) * along,
-            _ => panic!("case {case}: a round on a {}", s.kind()),
+            _ => panic!("case {case}: a round on {}", s.a_kind()),
         };
     }
     let (vb, vo) = (measure::volume(body), measure::volume(out));

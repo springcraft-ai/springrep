@@ -67,8 +67,8 @@ pub(crate) fn plane_of(b: &Brep, f: FaceId) -> Result<(Point3, Vec3)> {
             Ok((pl.frame.origin, n))
         }
         s => Err(Error::Unsupported(format!(
-            "a blend between faces on a {} surface",
-            s.kind()
+            "a blend between faces on {} surface",
+            s.a_kind()
         ))),
     }
 }

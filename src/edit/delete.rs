@@ -271,8 +271,8 @@ fn material(s: &Brep, n: FaceId, bound: &Aabb) -> Result<(Brep, bool)> {
         }
         other => {
             return Err(Error::Unsupported(format!(
-                "closing a gap against a {} face",
-                other.kind()
+                "closing a gap against {} face",
+                other.a_kind()
             )));
         }
     };

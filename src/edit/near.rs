@@ -87,8 +87,8 @@ pub(crate) fn slab_of(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Bre
         Surface::Extrusion(_) => extruded_slab(s, f, by, feature)?,
         other => {
             return unsupported(&format!(
-                "the points near a {} face: its slab is not built",
-                other.kind()
+                "the points near {} face: its slab is not built",
+                other.a_kind()
             ));
         }
     })

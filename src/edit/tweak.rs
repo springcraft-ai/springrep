@@ -119,7 +119,7 @@ pub fn draft(b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<
             continue;
         }
         let Some(fr) = plane_of(&face.surface) else {
-            return unsupported(&format!("drafting a {} face", face.surface.kind()));
+            return unsupported(&format!("drafting {} face", face.surface.a_kind()));
         };
         let n = if face.reversed { -fr.z } else { fr.z };
         let (Some(level), Some(up)) = ((n - k * n.dot(k)).unit(), (k - n * n.dot(k)).unit()) else {
@@ -1046,7 +1046,7 @@ pub(crate) fn offset_surface(s: &Surface, d: f64) -> Result<Surface> {
             major: t.major,
             minor: positive(t.minor + d, "torus")?,
         }),
-        other => return unsupported(&format!("offsetting a {} face", other.kind())),
+        other => return unsupported(&format!("offsetting {} face", other.a_kind())),
     })
 }
 

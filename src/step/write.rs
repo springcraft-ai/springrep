@@ -1631,9 +1631,9 @@ fn ruled_rails(r: &Ruled) -> Result<(Spline, Spline)> {
     }
     let (Some(da), Some(db)) = (poly_degree(&r.a), poly_degree(&r.b)) else {
         return Err(Error::Unsupported(format!(
-            "STEP: a ruled surface between a {} and a {} has no exact B-spline form",
-            r.a.kind(),
-            r.b.kind()
+            "STEP: a ruled surface between {} and {} has no exact B-spline form",
+            r.a.a_kind(),
+            r.b.a_kind()
         )));
     };
     let q = da.max(db);

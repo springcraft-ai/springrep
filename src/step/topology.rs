@@ -626,7 +626,7 @@ impl<'g, 'a> Reader<'g, 'a> {
                 }
             }
             other => {
-                return unsupported(id, &format!("VERTEX_LOOP bound on a {} face", other.kind()));
+                return unsupported(id, &format!("VERTEX_LOOP bound on {} face", other.a_kind()));
             }
         };
         self.raw.edges.push(RawEdge {
