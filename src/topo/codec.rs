@@ -211,6 +211,53 @@ impl Codec for Brep {
 }
 
 impl Brep {
+    /// The bytes of everything [`Brep::coedge_uvs`] reads for coedge `c` besides the edge
+    /// parameters asked for, numbers by their bits: its face's surface and sense; its edge's
+    /// curve and range, and the edge's vertex where it has no curve; its sense and pcurve; whether
+    /// it is alone in its loop, and if not the range, sense and pcurve of the coedges before and
+    /// after it there, whose exact ends [`Brep::exact_beside`] reads; and the vertex of each pole
+    /// edge of the face, which [`Brep::past_pole`] reads. Each item is written as [`Codec`] writes
+    /// it, so two coedges give the same bytes only where all of those are the same.
+    pub(crate) fn uv_key(&self, c: CoedgeId) -> Vec<u8> {
+        let mut w = Writer(Vec::with_capacity(512), Default::default());
+        let co = self.coedge(c);
+        let lp = self.lp(co.lp);
+        let face = self.face(lp.face);
+        face.surface.put(&mut w);
+        face.reversed.put(&mut w);
+        let e = self.edge(co.edge);
+        e.curve.put(&mut w);
+        e.range.put(&mut w);
+        if e.curve.is_none() {
+            self.vertex(e.start).point.put(&mut w);
+        }
+        co.reversed.put(&mut w);
+        co.pcurve.put(&mut w);
+        let cs = &lp.coedges;
+        match cs.iter().position(|&x| x == c) {
+            Some(k) if cs.len() > 1 => {
+                1u8.put(&mut w);
+                for other in [cs[(k + cs.len() - 1) % cs.len()], cs[(k + 1) % cs.len()]] {
+                    let oc = self.coedge(other);
+                    self.edge(oc.edge).range.put(&mut w);
+                    oc.reversed.put(&mut w);
+                    oc.pcurve.put(&mut w);
+                }
+            }
+            _ => 0u8.put(&mut w),
+        }
+        let poles: Vec<Point3> = face
+            .loops
+            .iter()
+            .flat_map(|&l| &self.lp(l).coedges)
+            .map(|&x| self.edge(self.coedge(x).edge))
+            .filter(|x| x.curve.is_none())
+            .map(|x| self.vertex(x.start).point)
+            .collect();
+        poles.put(&mut w);
+        w.0
+    }
+
     /// Every id the arena holds names an entity of it.
     fn ids_in_range(&self) -> bool {
         let v = |id: VertexId| id.index() < self.vertices.len();

@@ -29,6 +29,8 @@ pub(crate) struct FaceMemo {
     /// Each projected coedge's parameters along its edge, loop by loop, that seed the integrals'
     /// projections (see `measure::pcurve_tables`).
     pub pcurves: OnceLock<Vec<Vec<Vec<Vec2>>>>,
+    /// What [`crate::topo::Brep::coedge_uvs`] gave for the face's projected coedges.
+    pub uvs: Mutex<KeptUvs>,
     /// The face's own loops lie on its surface, close in its parameters and run its way.
     pub clean: OnceLock<()>,
     pub images: OnceLock<crate::boolean::FaceImages>,
@@ -57,6 +59,7 @@ impl Default for FaceMemo {
             integrals: Mutex::new(None),
             moments: Mutex::new(None),
             pcurves: OnceLock::new(),
+            uvs: Mutex::new(KeptUvs::default()),
             clean: OnceLock::new(),
             images: OnceLock::new(),
             loose_box: OnceLock::new(),
@@ -65,6 +68,45 @@ impl Default for FaceMemo {
             beside: Mutex::new(HashSet::new()),
         }
     }
+}
+
+/// A face's projected coedges' parameters at the edge parameters asked for, and how finely each
+/// coedge's run between two parameters is followed. Each is kept with the bytes of everything it
+/// was worked out from (see [`crate::topo::Brep::coedge_uvs`]), and given only where those are
+/// the same to the bit: a memo handed on to a face a hair away from its own keeps answers that
+/// face does not take.
+#[derive(Debug, Default)]
+pub(crate) struct KeptUvs {
+    pub coedges: Vec<KeptCoedge>,
+    /// How many bytes the keys and answers take, which stops growing at [`KeptUvs::MOST`].
+    pub held: usize,
+}
+
+impl KeptUvs {
+    /// The most bytes kept for one face.
+    pub(crate) const MOST: usize = 1 << 16;
+    /// The bytes an answer takes for each parameter asked for: its bits and its point.
+    pub(crate) const PER_PARAMETER: usize = 24;
+}
+
+/// What is kept for one coedge: the bytes it is worked out from, and its answers and scans.
+#[derive(Debug)]
+pub(crate) struct KeptCoedge {
+    pub key: Box<[u8]>,
+    pub answers: Vec<KeptAnswer>,
+    pub scans: Vec<KeptScan>,
+}
+
+/// A set of edge parameters asked for, by their bits, with the parameters given.
+pub(crate) type KeptAnswer = (Box<[u64]>, Box<[Vec2]>);
+
+/// How finely a coedge's run from one edge parameter to another, by their bits, is followed: the
+/// steps its length allows for, and, once worked out, the steps how fast it turns calls for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeptScan {
+    pub ends: (u64, u64),
+    pub steps: usize,
+    pub needed: Option<f64>,
 }
 
 /// What queries derive from a whole arena, kept for as long as the arena stays as it is.

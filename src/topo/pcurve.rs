@@ -295,7 +295,13 @@ fn project_on_poles(s: &Surface, curve: &Curve, t: f64, toward: f64, hint: Vec2)
 /// the surface only stands still is no pole: its `v` names a point of its own.
 pub(crate) fn project_past(s: &Surface, p: Point3, hint: Vec2) -> Vec2 {
     let uv = s.project_near(p, hint);
-    let (_, _, sv) = s.d1(uv.x, uv.y);
+    // A plane's `v` derivative is its frame's `y` and a cylinder's its axis `z` at every `uv`,
+    // as the surface's own derivatives give them, so neither is worked out there.
+    let sv = match s {
+        Surface::Plane(x) => x.frame.y,
+        Surface::Cylinder(x) => x.frame.z,
+        _ => s.d1(uv.x, uv.y).2,
+    };
     if sv.norm() <= tol::LINEAR && s.line_is_point(uv, true) {
         Vec2::new(uv.x, hint.y)
     } else {
@@ -397,7 +403,9 @@ pub(crate) fn azimuth_lift(s: &Surface, c: &Curve, tm: f64, mid: Vec2, end: f64)
         d - z * d.dot(z)
     };
     let at_mid = radial(tm);
-    if at_mid.norm() <= tol::LINEAR || radial(end).norm() <= tol::LINEAR {
+    // The curve's offset from the axis at `end`, worked out once: each use reads the same value.
+    let at_end = radial(end);
+    if at_mid.norm() <= tol::LINEAR || at_end.norm() <= tol::LINEAR {
         return None;
     }
     let e = at_mid.unit()?;
@@ -411,45 +419,50 @@ pub(crate) fn azimuth_lift(s: &Surface, c: &Curve, tm: f64, mid: Vec2, end: f64)
     let (g, h) = (|t: f64| radial(t).dot(n), |t: f64| radial(t).dot(e));
     let (lo, hi) = (tm.min(end), tm.max(end));
     let gap = 1e-9 * (hi - lo);
-    let mut zeros: Vec<f64> = crate::geom::plane_meets(c, (lo, hi), (o, n), 0.0)
-        .into_iter()
-        .filter(|&r| r - lo > gap && hi - r > gap)
-        .collect();
+    let mut zeros = crate::geom::plane_meets(c, (lo, hi), (o, n), 0.0);
+    zeros.retain(|&r| r - lo > gap && hi - r > gap);
     if end < tm {
         zeros.reverse();
     }
     // The side of the plane between consecutive zeros, from `tm` towards `end`; none where the
     // curve keeps within the tolerance of the plane there, as along a ruling through `tm`.
-    let side = |t: f64| {
-        let d = g(t);
+    let side_of = |d: f64| {
         if d.abs() <= tol::LINEAR {
             0.0
         } else {
             d.signum()
         }
     };
-    let mut stops = vec![tm];
-    stops.extend(&zeros);
-    stops.push(end);
-    let sides: Vec<f64> = stops
-        .windows(2)
-        .map(|w| side(0.5 * (w[0] + w[1])))
-        .collect();
-    let last = *sides.last()?;
-    if sides.contains(&0.0) || side(end) == -last {
-        return None;
-    }
+    // The stops are `tm`, the zeros in order and `end`. Each span between two stops is read at
+    // its middle, and a zero, between the spans either side of it, is a crossing, up or down a
+    // turn, where those sides differ and it lies on the opposite half-plane. Where any span keeps
+    // within the tolerance of the plane, or a zero lies within it of the axis, the lift does not
+    // apply.
     let mut turns = 0.0;
-    for (k, &r) in zeros.iter().enumerate() {
-        let across = h(r);
-        if across.abs() <= tol::LINEAR {
+    let mut from = tm;
+    let mut before = 0.0;
+    for k in 0..=zeros.len() {
+        let to = if k < zeros.len() { zeros[k] } else { end };
+        let side = side_of(g(0.5 * (from + to)));
+        if side == 0.0 {
             return None;
         }
-        if across < 0.0 && sides[k] != sides[k + 1] {
-            turns -= sides[k + 1];
+        if k > 0 {
+            let across = h(from);
+            if across.abs() <= tol::LINEAR {
+                return None;
+            }
+            if across < 0.0 && before != side {
+                turns -= side;
+            }
         }
+        (from, before) = (to, side);
     }
-    let phi = (last * g(end).abs()).atan2(h(end));
+    let last = before;
+    if side_of(at_end.dot(n)) == -last {
+        return None;
+    }
+    let phi = (last * at_end.dot(n).abs()).atan2(at_end.dot(e));
     Some(mid.x + sense * (phi + TAU * turns))
 }
 
@@ -605,6 +618,229 @@ mod tests {
         math::{Frame, Transform},
         primitive::sphere,
     };
+
+    // `project_past` reads a plane's and a cylinder's `v` derivative off its frame: it gives what
+    // reading it off the surface's derivatives gives, to the bit, for points near and far from
+    // planes and cylinders placed at random, frames stretched, sheared and a tolerance short among
+    // them, with hints whole turns away.
+    #[test]
+    fn a_planes_and_a_cylinders_v_derivative_is_read_off_its_frame() {
+        use crate::geom::{Cylinder, Plane};
+        let past_by_d1 = |s: &Surface, p: Point3, hint: Vec2| {
+            let uv = s.project_near(p, hint);
+            let (_, _, sv) = s.d1(uv.x, uv.y);
+            if sv.norm() <= tol::LINEAR && s.line_is_point(uv, true) {
+                Vec2::new(uv.x, hint.y)
+            } else {
+                uv
+            }
+        };
+        // A fixed-seed linear congruential generator (Knuth's MMIX constants).
+        let seed = std::cell::Cell::new(0x9a57_0b1e_u64);
+        let next = || {
+            seed.set(
+                seed.get()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407),
+            );
+            (seed.get() >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let vec = |scale: f64| {
+            Vec3::new(
+                scale * (2.0 * next() - 1.0),
+                scale * (2.0 * next() - 1.0),
+                scale * (2.0 * next() - 1.0),
+            )
+        };
+        for case in 0..600 {
+            let frame = Frame::new(vec(50.0), vec(1.0), vec(1.0)).unwrap();
+            let frame = match case % 5 {
+                3 => Frame {
+                    x: frame.x * 3.0,
+                    y: (frame.y + frame.x * 0.9) * 0.5,
+                    ..frame
+                },
+                4 => Frame {
+                    y: frame.y * 1e-9,
+                    z: frame.z * 1e-9,
+                    ..frame
+                },
+                _ => frame,
+            };
+            let s = if case % 2 == 0 {
+                Surface::Plane(Plane { frame })
+            } else {
+                Surface::Cylinder(Cylinder {
+                    frame,
+                    radius: [1e-8, 1e-3, 1.0, 40.0][case % 4],
+                })
+            };
+            for _ in 0..8 {
+                let p = frame.origin + vec(20.0);
+                let hint = Vec2::new(std::f64::consts::TAU * (10.0 * next() - 5.0), 20.0 * next());
+                let (a, b) = (project_past(&s, p, hint), past_by_d1(&s, p, hint));
+                assert_eq!(
+                    (a.x.to_bits(), a.y.to_bits()),
+                    (b.x.to_bits(), b.y.to_bits()),
+                    "case {case}"
+                );
+            }
+        }
+    }
+
+    /// [`azimuth_lift`] as it was written first, with the zeros, the stops between them and the
+    /// side of each span gathered into lists, and the curve's offset at `end` found at each use.
+    fn azimuth_lift_listed(s: &Surface, c: &Curve, tm: f64, mid: Vec2, end: f64) -> Option<f64> {
+        let (o, z) = angle_axis(s)?;
+        let radial = |t: f64| {
+            let d = c.eval(t) - o;
+            d - z * d.dot(z)
+        };
+        let at_mid = radial(tm);
+        if at_mid.norm() <= tol::LINEAR || radial(end).norm() <= tol::LINEAR {
+            return None;
+        }
+        let e = at_mid.unit()?;
+        let n = z.cross(e);
+        let (_, su, _) = s.d1(mid.x, mid.y);
+        let sense = su.dot(n).signum();
+        if su.dot(n).abs() <= tol::LINEAR {
+            return None;
+        }
+        let (g, h) = (|t: f64| radial(t).dot(n), |t: f64| radial(t).dot(e));
+        let (lo, hi) = (tm.min(end), tm.max(end));
+        let gap = 1e-9 * (hi - lo);
+        let mut zeros: Vec<f64> = crate::geom::plane_meets(c, (lo, hi), (o, n), 0.0)
+            .into_iter()
+            .filter(|&r| r - lo > gap && hi - r > gap)
+            .collect();
+        if end < tm {
+            zeros.reverse();
+        }
+        let side = |t: f64| {
+            let d = g(t);
+            if d.abs() <= tol::LINEAR {
+                0.0
+            } else {
+                d.signum()
+            }
+        };
+        let mut stops = vec![tm];
+        stops.extend(&zeros);
+        stops.push(end);
+        let sides: Vec<f64> = stops
+            .windows(2)
+            .map(|w| side(0.5 * (w[0] + w[1])))
+            .collect();
+        let last = *sides.last()?;
+        if sides.contains(&0.0) || side(end) == -last {
+            return None;
+        }
+        let mut turns = 0.0;
+        for (k, &r) in zeros.iter().enumerate() {
+            let across = h(r);
+            if across.abs() <= tol::LINEAR {
+                return None;
+            }
+            if across < 0.0 && sides[k] != sides[k + 1] {
+                turns -= sides[k + 1];
+            }
+        }
+        let phi = (last * g(end).abs()).atan2(h(end));
+        Some(mid.x + sense * (phi + TAU * turns))
+    }
+
+    // The lift worked out span by span, without lists, gives what the listed one gives, to the
+    // bit or `None` alike: for lines, circles, ellipses and splines on cylinders, cones, spheres
+    // and tori placed at random, coaxial circles and rulings among them, over runs either way,
+    // short and over several turns, with the curve crossing the opposite half-plane many times.
+    #[test]
+    fn the_lift_span_by_span_is_the_listed_lift() {
+        use crate::geom::{Circle, Cone, Cylinder, Ellipse, Line, Sphere, Torus};
+        // A fixed-seed linear congruential generator (Knuth's MMIX constants).
+        let seed = std::cell::Cell::new(0xa21f_7c3d_u64);
+        let next = || {
+            seed.set(
+                seed.get()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407),
+            );
+            (seed.get() >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let vec = |scale: f64| {
+            Vec3::new(
+                scale * (2.0 * next() - 1.0),
+                scale * (2.0 * next() - 1.0),
+                scale * (2.0 * next() - 1.0),
+            )
+        };
+        let (mut some, mut none) = (0, 0);
+        for case in 0..600 {
+            let frame = Frame::new(vec(50.0), vec(1.0), vec(1.0)).unwrap();
+            let r = 0.5 + 5.0 * next();
+            let s = match case % 4 {
+                0 => Surface::Cylinder(Cylinder { frame, radius: r }),
+                1 => Surface::Cone(Cone {
+                    frame,
+                    radius: r,
+                    half_angle: 0.1 + next(),
+                }),
+                2 => Surface::Sphere(Sphere { frame, radius: r }),
+                _ => Surface::Torus(Torus {
+                    frame,
+                    major: r + 1.0,
+                    minor: 0.2 + 0.8 * next() * r,
+                }),
+            };
+            let on = |u: f64, v: f64| s.eval(u, v);
+            let pts: Vec<Vec3> = (0..7)
+                .map(|k| on(1.3 * k as f64 * (next() + 0.2), 0.1 * k as f64) + vec(0.3))
+                .collect();
+            let curves = [
+                Curve::Line(Line {
+                    origin: on(0.4, 0.2),
+                    dir: frame.z * 2.0 + vec(0.01),
+                }),
+                Curve::Line(Line {
+                    origin: frame.origin + vec(2.0 * r),
+                    dir: vec(3.0),
+                }),
+                Curve::Circle(Circle {
+                    frame: Frame::new(frame.origin + frame.z * next(), frame.z, frame.x).unwrap(),
+                    radius: r * (0.5 + next()),
+                }),
+                Curve::Circle(Circle {
+                    frame: Frame::new(frame.origin + vec(r), vec(1.0), vec(1.0)).unwrap(),
+                    radius: r * (0.5 + 2.0 * next()),
+                }),
+                Curve::Ellipse(Ellipse {
+                    frame: Frame::new(frame.origin + vec(0.5 * r), frame.z + vec(0.3), vec(1.0))
+                        .unwrap(),
+                    major: 2.0 * r,
+                    minor: r * (0.3 + 0.6 * next()),
+                }),
+                Curve::BSpline(BSpline::interpolate(&pts).unwrap()),
+            ];
+            for c in &curves {
+                for _ in 0..4 {
+                    let tm = 6.0 * next() - 3.0;
+                    let span = [0.05, 0.7, 3.0, 20.0][(4.0 * next()) as usize % 4];
+                    let end = tm + span * (2.0 * next() - 1.0);
+                    let hint = Vec2::new(TAU * (4.0 * next() - 2.0), 2.0 * next() - 1.0);
+                    let mid = s.project_near(c.eval(tm), hint);
+                    let a = azimuth_lift(&s, c, tm, mid, end);
+                    let b = azimuth_lift_listed(&s, c, tm, mid, end);
+                    assert_eq!(
+                        a.map(f64::to_bits),
+                        b.map(f64::to_bits),
+                        "case {case}: {c:?} from {tm} to {end}"
+                    );
+                    if a.is_some() { some += 1 } else { none += 1 }
+                }
+            }
+        }
+        assert!(some > 4000 && none > 20, "{some} lifted, {none} not");
+    }
 
     // On a plane `project_on` skips the pole tests, which cannot apply there: it must give the
     // general path's parameters to the bit, for lines, conics and a spline, on planes placed at

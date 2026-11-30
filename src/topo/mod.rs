@@ -645,7 +645,51 @@ impl Brep {
 
     /// The coedge's parameter-plane points at edge parameters `ts`, given in the coedge's own
     /// direction (descending when it is reversed).
+    ///
+    /// A projected coedge's answer is kept in its face's memo with the bytes of everything it is
+    /// worked out from, [`Brep::uv_key`], and the bits of `ts`, and given again only where both
+    /// are the same: the same inputs give the same answer.
     pub fn coedge_uvs(&self, c: CoedgeId, ts: &[f64]) -> Vec<Vec2> {
+        if !matches!(self.coedge(c).pcurve, PCurve::Projected { .. }) {
+            return self.coedge_uvs_anew(c, ts, None);
+        }
+        let f = self.coedge_face(c);
+        let key = self.uv_key(c);
+        let bits: Box<[u64]> = ts.iter().map(|t| t.to_bits()).collect();
+        let kept = &self.memo(f).uvs;
+        let found = kept.lock().ok().and_then(|k| {
+            let x = k.coedges.iter().find(|x| *x.key == *key)?;
+            Some(x.answers.iter().find(|a| a.0 == bits)?.1.to_vec())
+        });
+        if let Some(uvs) = found {
+            // In tests every kept answer is held to the one worked out again.
+            #[cfg(test)]
+            {
+                let anew = self.coedge_uvs_anew(c, ts, None);
+                let same = anew.len() == uvs.len()
+                    && anew.iter().zip(&uvs).all(|(p, q)| {
+                        (p.x.to_bits(), p.y.to_bits()) == (q.x.to_bits(), q.y.to_bits())
+                    });
+                assert!(same, "coedge {} kept {uvs:?}, anew {anew:?}", c.index());
+            }
+            return uvs;
+        }
+        let uvs = self.coedge_uvs_anew(c, ts, Some((f, &key)));
+        if let Ok(mut k) = kept.lock()
+            && let Some(i) = entry(&mut k, &key)
+            && k.held + memo::KeptUvs::PER_PARAMETER * ts.len() <= memo::KeptUvs::MOST
+        {
+            k.held += memo::KeptUvs::PER_PARAMETER * ts.len();
+            k.coedges[i]
+                .answers
+                .push((bits, uvs.clone().into_boxed_slice()));
+        }
+        uvs
+    }
+
+    /// [`Brep::coedge_uvs`] worked out. With `kept`, the coedge's face and [`Brep::uv_key`], how
+    /// finely a run is followed is kept in the face's memo.
+    fn coedge_uvs_anew(&self, c: CoedgeId, ts: &[f64], kept: Option<(FaceId, &[u8])>) -> Vec<Vec2> {
         let co = self.coedge(c);
         let surface = &self.face(self.coedge_face(c)).surface;
         let periodic = surface.u_period().is_some() || surface.v_period().is_some();
@@ -661,45 +705,65 @@ impl Brep {
             return self.coedge_uvs_at(c, ts);
         };
         let (t0, t1) = (ts[0], ts[ts.len() - 1]);
-        let mut length = 0.0;
-        let mut prev = curve.eval(t0);
-        for k in 1..=256 {
-            let p = curve.eval(t0 + (t1 - t0) * k as f64 / 256.0);
-            length += p.dist(prev);
-            prev = p;
+        let ends = (t0.to_bits(), t1.to_bits());
+        // Where this coedge's scan of this run is kept: its entry, and the scan's place in it.
+        let find = |k: &memo::KeptUvs| {
+            let key = kept?.1;
+            let i = k.coedges.iter().position(|x| *x.key == *key)?;
+            Some((i, k.coedges[i].scans.iter().position(|s| s.ends == ends)))
+        };
+        let store = kept.map(|(f, _)| &self.memo(f).uvs);
+        let known = store.and_then(|m| {
+            let k = m.lock().ok()?;
+            match find(&k)? {
+                (i, Some(j)) => Some(k.coedges[i].scans[j]),
+                _ => None,
+            }
+        });
+        // In tests every kept scan is held to the one worked out again.
+        #[cfg(test)]
+        if let Some(s) = known {
+            assert_eq!(s.steps, length_steps(surface, curve, *seed, (t0, t1)));
+            if let Some(n) = s.needed {
+                assert_eq!(n.to_bits(), turn_steps(surface, curve, (t0, t1)).to_bits());
+            }
         }
-        let (_, su, sv) = surface.d1(seed.x, seed.y);
-        let around = [(surface.u_period(), su), (surface.v_period(), sv)]
-            .iter()
-            .filter_map(|&(p, d)| p.map(|p| p * d.norm()))
-            .filter(|&c| c > 1e-9)
-            .fold(f64::INFINITY, f64::min);
-        let steps = if around.is_finite() {
-            (8.0 * length / around).ceil() as usize
-        } else {
-            0
+        let steps = match known {
+            Some(s) => s.steps,
+            None => {
+                let steps = length_steps(surface, curve, *seed, (t0, t1));
+                if let (Some(m), Some((_, key))) = (store, kept)
+                    && let Ok(mut k) = m.lock()
+                    && let Some(i) = entry(&mut k, key)
+                    && !k.coedges[i].scans.iter().any(|s| s.ends == ends)
+                {
+                    k.coedges[i].scans.push(memo::KeptScan {
+                        ends,
+                        steps,
+                        needed: None,
+                    });
+                }
+                steps
+            }
         };
         // That counts the turns a curve of this length could make. Where it asks for steps, how
         // fast the curve does turn says how many it needs: an edge along a cylinder's axis turns
         // not at all, however thin the cylinder, and one a tolerance thick would otherwise take
         // millions.
         let steps = if steps >= ts.len() - 1 {
-            let n = 32;
-            let mut turns = 0.0;
-            for k in 0..n {
-                let (p, dp) = curve.d1(t0 + (t1 - t0) * (k as f64 + 0.5) / n as f64);
-                let uv = surface.project(p);
-                let (_, su, sv) = surface.d1(uv.x, uv.y);
-                let rate = [(surface.u_period(), su), (surface.v_period(), sv)]
-                    .iter()
-                    .filter_map(|&(per, d)| per.map(|per| (per * d.norm(), d)))
-                    .filter(|&(c, _)| c > 1e-9)
-                    .map(|(c, d)| dp.dot(d).abs() / (d.norm() * c))
-                    .fold(0.0, f64::max);
-                turns += rate * (t1 - t0).abs() / n as f64;
-            }
-            // Sixteen steps a turn, twice what the bound above takes, for the rate between samples.
-            let needed = (16.0 * turns).ceil();
+            let needed = match known.and_then(|s| s.needed) {
+                Some(n) => n,
+                None => {
+                    let needed = turn_steps(surface, curve, (t0, t1));
+                    if let Some(m) = store
+                        && let Ok(mut k) = m.lock()
+                        && let Some((i, Some(j))) = find(&k)
+                    {
+                        k.coedges[i].scans[j].needed = Some(needed);
+                    }
+                    needed
+                }
+            };
             if needed.is_finite() {
                 steps.min(needed as usize)
             } else {
@@ -780,6 +844,18 @@ impl Brep {
 
     /// [`Brep::coedge_uvs`] continued from each point asked for to the next.
     fn coedge_uvs_at(&self, c: CoedgeId, ts: &[f64]) -> Vec<Vec2> {
+        self.coedge_uvs_along(c, ts, true)
+    }
+
+    /// [`Brep::coedge_uvs_at`], with `flat` a point inside the edge of a plane whose frame's axes
+    /// are longer than the tolerance projected straight onto it. Followed from the point before
+    /// it, such a point is [`pcurve::project_past`] of the curve's point: that is
+    /// `Surface::project_near`, which on a plane is `Surface::project` moved toward the hint, and
+    /// moves nothing, as a plane has no period and its `u` is the hint's only where its `x` is no
+    /// longer than the tolerance; and it keeps that, as its `v` derivative, `y`, is longer than the
+    /// tolerance too. [`pcurve::follow`] keeps it, as no periodic parameter turns, and
+    /// [`pcurve::lift_onto`] leaves it, as a plane has no axis. So `flat` gives the same points.
+    fn coedge_uvs_along(&self, c: CoedgeId, ts: &[f64], flat: bool) -> Vec<Vec2> {
         let co = self.coedge(c);
         let edge = self.edge(co.edge);
         match &co.pcurve {
@@ -788,12 +864,25 @@ impl Brep {
             PCurve::Projected { seed } => {
                 let f = self.coedge_face(c);
                 let surface = &self.face(f).surface;
+                let flat = flat
+                    && matches!(surface, Surface::Plane(p)
+                        if p.frame.x.norm() > tol::LINEAR && p.frame.y.norm() > tol::LINEAR);
                 let past_pole = |at: Vec2| self.past_pole(f, at);
                 let mut hint = *seed;
                 let mut out = Vec::with_capacity(ts.len());
                 for (i, &t) in ts.iter().enumerate() {
                     let beside = if i == 0 { ts.get(1) } else { ts.get(i - 1) };
                     let inside = t > edge.range.0 && t < edge.range.1;
+                    if flat
+                        && inside
+                        && i > 0
+                        && let Some(curve) = &edge.curve
+                    {
+                        let uv = surface.project(curve.eval(t));
+                        hint = uv;
+                        out.push(uv);
+                        continue;
+                    }
                     let uv = match (&edge.curve, beside) {
                         (Some(curve), Some(&b)) if inside && i > 0 => {
                             pcurve::follow(surface, curve, (b, t), hint, &past_pole)
@@ -1046,5 +1135,256 @@ impl Brep {
             self.tolerances.edges.insert(EdgeId::at(e.index() + e0), t);
         }
         (so0..self.solids.len()).map(SolidId::at).collect()
+    }
+}
+
+/// The place in `k` of the entry kept for a coedge with `key`, made where there is none and room
+/// for one.
+fn entry(k: &mut memo::KeptUvs, key: &[u8]) -> Option<usize> {
+    if let Some(i) = k.coedges.iter().position(|x| *x.key == *key) {
+        return Some(i);
+    }
+    if k.held + key.len() > memo::KeptUvs::MOST {
+        return None;
+    }
+    k.held += key.len();
+    k.coedges.push(memo::KeptCoedge {
+        key: key.into(),
+        answers: Vec::new(),
+        scans: Vec::new(),
+    });
+    Some(k.coedges.len() - 1)
+}
+
+/// The steps of [`Brep::coedge_uvs`]'s dense run from `t0` to `t1` along `curve` on `surface` that
+/// its length allows for: eight a turn round the surface at `seed`, by the chords of 256 even steps.
+fn length_steps(surface: &Surface, curve: &Curve, seed: Vec2, (t0, t1): (f64, f64)) -> usize {
+    let mut length = 0.0;
+    let mut prev = curve.eval(t0);
+    for k in 1..=256 {
+        let p = curve.eval(t0 + (t1 - t0) * k as f64 / 256.0);
+        length += p.dist(prev);
+        prev = p;
+    }
+    let (_, su, sv) = surface.d1(seed.x, seed.y);
+    let around = [(surface.u_period(), su), (surface.v_period(), sv)]
+        .iter()
+        .filter_map(|&(p, d)| p.map(|p| p * d.norm()))
+        .filter(|&c| c > 1e-9)
+        .fold(f64::INFINITY, f64::min);
+    if around.is_finite() {
+        (8.0 * length / around).ceil() as usize
+    } else {
+        0
+    }
+}
+
+/// The steps of that run that how fast `curve` turns round `surface` calls for: sixteen a turn,
+/// twice what the length's bound takes, for the rate between its 32 samples.
+fn turn_steps(surface: &Surface, curve: &Curve, (t0, t1): (f64, f64)) -> f64 {
+    let n = 32;
+    let mut turns = 0.0;
+    for k in 0..n {
+        let (p, dp) = curve.d1(t0 + (t1 - t0) * (k as f64 + 0.5) / n as f64);
+        let uv = surface.project(p);
+        let (_, su, sv) = surface.d1(uv.x, uv.y);
+        let rate = [(surface.u_period(), su), (surface.v_period(), sv)]
+            .iter()
+            .filter_map(|&(per, d)| per.map(|per| (per * d.norm(), d)))
+            .filter(|&(c, _)| c > 1e-9)
+            .map(|(c, d)| dp.dot(d).abs() / (d.norm() * c))
+            .fold(0.0, f64::max);
+        turns += rate * (t1 - t0).abs() / n as f64;
+    }
+    (16.0 * turns).ceil()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        boolean, edit,
+        math::{Frame, Vec3},
+        primitive,
+    };
+
+    /// A copy of `b` whose faces have fresh memos, so that it works everything out anew.
+    fn fresh(b: &Brep) -> Brep {
+        let mut c = b.clone();
+        c.memos = memo::Memos(c.memos.0.iter().map(|_| Arc::default()).collect());
+        c
+    }
+
+    fn bits(uvs: &[Vec2]) -> Vec<(u64, u64)> {
+        uvs.iter().map(|p| (p.x.to_bits(), p.y.to_bits())).collect()
+    }
+
+    // A projected coedge's parameters kept in its face's memo are those worked out anew, bit for
+    // bit: for every coedge of solids of every analytic surface placed at random, with poles and
+    // seams, asked at even steps and at random runs along the edge, each asked twice, in a random
+    // order, of the solid, of a copy sharing its memos and of copies whose memos are fresh.
+    #[test]
+    fn a_coedges_kept_parameters_are_those_worked_out_anew() {
+        // A fixed-seed linear congruential generator (Knuth's MMIX constants).
+        let seed = std::cell::Cell::new(0x0c0e_d9e5_u64);
+        let next = || {
+            seed.set(
+                seed.get()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407),
+            );
+            (seed.get() >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let unit = || {
+            Vec3::new(2.0 * next() - 1.0, 2.0 * next() - 1.0, 2.0 * next() - 1.0)
+                .unit()
+                .unwrap_or(Vec3::Z)
+        };
+        let frame = || {
+            let z = unit();
+            let x = z.cross(unit()).unit().unwrap_or(Vec3::X);
+            Frame::new(unit() * (100.0 * next()), z, x).unwrap_or(Frame::WORLD)
+        };
+        let mut solids = Vec::new();
+        for _ in 0..3 {
+            let size = Vec3::new(2.0 + 3.0 * next(), 2.0 + 3.0 * next(), 2.0 + 3.0 * next());
+            let block = primitive::block(&frame(), size, "b").unwrap();
+            solids.push(edit::offset(&block, 0.3 + next(), "o").unwrap());
+            solids.push(primitive::sphere(&frame(), 1.0 + 3.0 * next(), "s").unwrap());
+            solids.push(primitive::torus(&frame(), 4.0 + next(), 1.0 + next(), "t").unwrap());
+            solids.push(primitive::cone(&frame(), 2.0, 0.5 + next(), 3.0, "c").unwrap());
+            let f = frame();
+            let block = primitive::block(&f, Vec3::new(6.0, 6.0, 2.0), "p").unwrap();
+            let bore = Frame::new(
+                f.origin + f.x * (2.0 + 2.0 * next()) + f.y * 3.0 - f.z,
+                f.z + f.x * (0.3 * next()),
+                f.x,
+            )
+            .unwrap();
+            let hole = primitive::cylinder(&bore, 1.0 + 0.5 * next(), 4.0, "h").unwrap();
+            solids.push(boolean::difference(&block, &hole).unwrap());
+        }
+        let mut asked = 0;
+        for b in &solids {
+            let shared = b.clone();
+            let mut asks = Vec::new();
+            for c in b.coedge_ids() {
+                if !matches!(b.coedge(c).pcurve, PCurve::Projected { .. }) {
+                    continue;
+                }
+                let (t0, t1) = b.edge(b.coedge(c).edge).range;
+                for n in [1, 4, 16, 64] {
+                    asks.push((c, crate::check::coedge_params(b, c, n)));
+                }
+                let (a, z) = (t0 + (t1 - t0) * next(), t0 + (t1 - t0) * next());
+                asks.push((c, (0..=9).map(|k| a + (z - a) * k as f64 / 9.0).collect()));
+                asks.push((c, vec![t0 + (t1 - t0) * next()]));
+            }
+            // Each ask twice, in an order drawn at random.
+            let mut order: Vec<usize> = (0..2 * asks.len()).map(|i| i % asks.len()).collect();
+            for i in (1..order.len()).rev() {
+                order.swap(i, (next() * (i + 1) as f64) as usize % (i + 1));
+            }
+            for i in order {
+                let (c, ts) = &asks[i];
+                let kept = b.coedge_uvs(*c, ts);
+                let anew = fresh(b).coedge_uvs_anew(*c, ts, None);
+                assert_eq!(bits(&kept), bits(&anew), "coedge {} at {ts:?}", c.index());
+                assert_eq!(bits(&shared.coedge_uvs(*c, ts)), bits(&anew));
+                asked += 1;
+            }
+        }
+        assert!(asked > 1000, "{asked} asks");
+    }
+
+    // A point inside a projected edge of a plane is projected straight onto the plane: the same
+    // points, to the bit, as following the edge, for the circles of discs and the cuts of slanted
+    // bores and of balls through blocks placed at random, asked at even steps and at random runs,
+    // and for a plane a tolerance short along an axis, which follows the edge either way.
+    #[test]
+    fn a_projected_edge_of_a_plane_is_projected_straight_onto_it() {
+        // A fixed-seed linear congruential generator (Knuth's MMIX constants).
+        let seed = std::cell::Cell::new(0x0091_a7e5_u64);
+        let next = || {
+            seed.set(
+                seed.get()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407),
+            );
+            (seed.get() >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let unit = || {
+            Vec3::new(2.0 * next() - 1.0, 2.0 * next() - 1.0, 2.0 * next() - 1.0)
+                .unit()
+                .unwrap_or(Vec3::Z)
+        };
+        let frame = || {
+            let z = unit();
+            let x = z.cross(unit()).unit().unwrap_or(Vec3::X);
+            Frame::new(unit() * (100.0 * next()), z, x).unwrap_or(Frame::WORLD)
+        };
+        let mut solids = Vec::new();
+        for _ in 0..6 {
+            solids.push(primitive::cylinder(&frame(), 1.0 + 3.0 * next(), 2.0, "c").unwrap());
+            let f = frame();
+            let block = primitive::block(&f, Vec3::new(6.0, 6.0, 2.0), "p").unwrap();
+            let bore = Frame::new(
+                f.origin + f.x * (2.0 + 2.0 * next()) + f.y * 3.0 - f.z,
+                f.z + f.x * (0.5 * next()),
+                f.x,
+            )
+            .unwrap();
+            let hole = primitive::cylinder(&bore, 1.0 + 0.5 * next(), 4.0, "h").unwrap();
+            solids.push(boolean::difference(&block, &hole).unwrap());
+            let ball = primitive::sphere(
+                &Frame::new(f.origin + f.x * 3.0 + f.y * 3.0 + f.z * 2.0, f.z, f.x).unwrap(),
+                1.0 + next(),
+                "s",
+            )
+            .unwrap();
+            solids.push(boolean::difference(&block, &ball).unwrap());
+        }
+        let (mut flat, mut asked) = (0, 0);
+        for b in &solids {
+            for c in b.coedge_ids() {
+                let face = b.face(b.coedge_face(c));
+                if !matches!(b.coedge(c).pcurve, PCurve::Projected { .. })
+                    || !matches!(face.surface, Surface::Plane(_))
+                {
+                    continue;
+                }
+                flat += 1;
+                let (t0, t1) = b.edge(b.coedge(c).edge).range;
+                let mut asks: Vec<Vec<f64>> = [1, 4, 16, 64]
+                    .iter()
+                    .map(|&n| crate::check::coedge_params(b, c, n))
+                    .collect();
+                let (a, z) = (t0 + (t1 - t0) * next(), t0 + (t1 - t0) * next());
+                asks.push((0..=9).map(|k| a + (z - a) * k as f64 / 9.0).collect());
+                for ts in &asks {
+                    let fast = b.coedge_uvs_along(c, ts, true);
+                    let general = b.coedge_uvs_along(c, ts, false);
+                    assert_eq!(
+                        bits(&fast),
+                        bits(&general),
+                        "coedge {} at {ts:?}",
+                        c.index()
+                    );
+                    asked += 1;
+                }
+                // On a plane whose frame's `x` is a tolerance short, both follow the edge.
+                let mut short = fresh(b);
+                let f = short.coedge_face(c);
+                if let Surface::Plane(p) = &mut short.face_mut(f).surface {
+                    p.frame.x = p.frame.x * 1e-9;
+                }
+                let ts = &asks[2];
+                assert_eq!(
+                    bits(&short.coedge_uvs_along(c, ts, true)),
+                    bits(&short.coedge_uvs_along(c, ts, false))
+                );
+            }
+        }
+        assert!(flat > 20 && asked > 100, "{flat} coedges, {asked} asks");
     }
 }
