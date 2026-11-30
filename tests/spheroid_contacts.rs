@@ -181,3 +181,45 @@ fn a_spheroids_upper_half_joined_to_a_ring_round_its_equator_touches_it_there() 
     }
     worst.print();
 }
+
+#[test]
+fn spheroids_stacked_pole_to_pole_join_at_the_point_they_touch() {
+    let mut worst = Worst::default();
+    for (f, a, c) in placements() {
+        for (a2, c2) in [(a, c), (1.0, 1.5), (2.5, 1.0)] {
+            let what = format!("a = {a}, c = {c} under {a2}, {c2}, origin {:?}", f.origin);
+            let upper = spheroid(&at(&f, Vec3::new(0.0, 0.0, c + c2)), a2, c2);
+            let out = union(&spheroid(&f, a, c), &upper).unwrap_or_else(|e| panic!("{what}: {e}"));
+            worst.check(
+                &out,
+                volume(a, c) + volume(a2, c2),
+                skin(a, c) + skin(a2, c2),
+                &what,
+            );
+        }
+    }
+    worst.print();
+}
+
+#[test]
+fn a_spheroid_less_a_smaller_one_touching_it_inside_at_a_pole_keeps_the_cavity() {
+    // The inner spheroid's semi-axes are 0.6a and 0.5c, its top pole the outer one's: its radius
+    // of curvature there, 0.72a²/c, is less than the outer's a²/c, so it lies inside.
+    let mut worst = Worst::default();
+    for (f, a, c) in placements() {
+        let what = format!("a = {a}, c = {c}, origin {:?}", f.origin);
+        let (ia, ic) = (0.6 * a, 0.5 * c);
+        let inner = spheroid(&at(&f, Vec3::new(0.0, 0.0, c - ic)), ia, ic);
+        let outer = spheroid(&f, a, c);
+        let out = difference(&outer, &inner).unwrap_or_else(|e| panic!("{what}: {e}"));
+        worst.check(
+            &out,
+            volume(a, c) - volume(ia, ic),
+            skin(a, c) + skin(ia, ic),
+            &what,
+        );
+        let out = union(&outer, &inner).unwrap_or_else(|e| panic!("{what}: {e}"));
+        worst.check(&out, volume(a, c), skin(a, c), &what);
+    }
+    worst.print();
+}

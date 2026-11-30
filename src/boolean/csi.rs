@@ -16,7 +16,9 @@ use crate::{
 };
 
 /// The signed distance from `p` to `s`, positive on the side of the natural normal: exact near the
-/// analytic surfaces, and along the projection's normal for the others.
+/// analytic surfaces, and along the projection's normal for the others. On a surface of revolution
+/// whose meridian crosses its axis, the natural normal of one fixed half of the meridian ([`foot`]),
+/// which need not be the half a face uses.
 pub(crate) fn signed_distance(s: &Surface, p: Point3) -> f64 {
     match s {
         Surface::Plane(pl) => (p - pl.frame.origin).dot(pl.frame.z),
@@ -46,9 +48,22 @@ pub(crate) fn signed_distance(s: &Surface, p: Point3) -> f64 {
             if far.abs() < near.abs() { far } else { near }
         }
         _ => {
-            let uv = s.project(p);
+            let uv = foot(s, p);
             (p - s.eval(uv.x, uv.y)).dot(s.normal(uv.x, uv.y))
         }
+    }
+}
+
+/// The parameters of the point of `s` nearest `p`, where [`signed_distance`] reads the normal. A
+/// surface of revolution whose meridian crosses its axis gives each point a pair from each half of
+/// the meridian, with the natural normal opposite at the two, and which pair the projection gave
+/// was a matter of rounding: the side read along the normal changed from one point to the next,
+/// so a path along which it is sampled crossed the surface where it does not, and did not where
+/// it does. The pair is taken from one fixed half ([`Surface::project_on`]).
+pub(crate) fn foot(s: &Surface, p: Point3) -> Vec2 {
+    match s {
+        Surface::Revolution(r) => s.project_on(&crate::geom::Meridian::of(r), p),
+        _ => s.project(p),
     }
 }
 
@@ -56,7 +71,8 @@ pub(crate) fn signed_distance(s: &Surface, p: Point3) -> f64 {
 /// continues from the last point's where the last point lay near enough the surface, and the
 /// step from it is short enough, for that to find the nearest point. A surface of revolution's
 /// meridian is sampled once for the whole path; each point is still projected from every sample,
-/// as a meridian that turns back has two sheets no step is short enough to tell apart.
+/// as a meridian that turns back has two sheets no step is short enough to tell apart, and onto
+/// one fixed half of a meridian that crosses its axis, as [`foot`] places it.
 pub(crate) struct Tracker<'a> {
     s: &'a Surface,
     last: Option<(Point3, Vec2, f64)>,
@@ -1549,7 +1565,7 @@ fn onto_surface(c: &Curve, rc: (f64, f64), s0: f64, surf: &Surface) -> Option<f6
     let mut s = s0;
     for _ in 0..30 {
         let (p, dp) = c.d1(s);
-        let uv = surf.project(p);
+        let uv = foot(surf, p);
         let slope = surf.normal(uv.x, uv.y).dot(dp);
         if slope.abs() <= tol::TANGENT * dp.norm() {
             return None;

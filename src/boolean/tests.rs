@@ -2106,3 +2106,122 @@ fn the_angle_about_a_cones_axis_follows_an_ellipse_round_its_tip_exactly() {
         "the halving march is {off} turns off"
     );
 }
+
+/// The spheroid of equatorial semi-axis `a` and polar semi-axis `c` about `f`'s z axis: the half
+/// ellipse x²/a² + z²/c² ≤ 1, x ≥ 0, of `f`'s xz plane turned a whole turn. Its face is a surface
+/// of revolution whose meridian, the whole ellipse, crosses the axis at the poles, so it covers each
+/// point twice: from the half of the meridian the face uses, and from the other half turned half a
+/// turn, where the natural normal is the other way.
+fn spheroid(f: &Frame, a: f64, c: f64) -> Brep {
+    let (major, minor, rotation, start) = if a >= c {
+        (a, c, 0.0, -PI / 2.0)
+    } else {
+        // The major axis along the meridian's y (the frame's z), the minor toward its −x: from
+        // t = π the arc runs on x ≥ 0 from the bottom pole to the top.
+        (c, a, PI / 2.0, PI)
+    };
+    let arc = Segment::Ellipse {
+        center: Vec2::ZERO,
+        rotation,
+        major,
+        minor,
+        start,
+        sweep: PI,
+    };
+    let axis = Segment::Line {
+        a: Vec2::new(0.0, c),
+        b: Vec2::new(0.0, -c),
+    };
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                NamedSegment::new(arc, "skin"),
+                NamedSegment::new(axis, "axis"),
+            ],
+        }],
+    };
+    let xz = Frame::new(f.origin, -f.y, f.x).unwrap();
+    revolve(&outline, &xz, f.origin, f.z, TAU, "spheroid").unwrap()
+}
+
+/// Oblate, prolate and round spheroids on frames aslant the world's and away from its origin.
+fn spheroids() -> Vec<(Frame, f64, f64)> {
+    let mut out = Vec::new();
+    for j in 0..4 {
+        let j = j as f64;
+        let origin = Vec3::new(1.0, -2.0, 0.5) * (0.61 * j);
+        let f = Frame::new(origin, Vec3::new(0.1 * j, 0.2, 1.0), Vec3::X).unwrap();
+        for (a, c) in [(3.0, 2.0), (2.0, 3.0), (2.0, 2.0)] {
+            out.push((f, a, c));
+        }
+    }
+    out
+}
+
+#[test]
+fn a_circle_meets_a_spheroid_built_by_revolving_where_it_crosses_the_ellipsoid() {
+    // Circles aslant the spheroid, each against the zeros of the ellipsoid's equation along it,
+    // x²/a² + y²/a² + z²/c² − 1 at the circle's points, which the test brackets on a fine run of
+    // samples and bisects.
+    let mut worst: f64 = 0.0;
+    for (f, a, c) in spheroids() {
+        let b = spheroid(&f, a, c);
+        let s = &b.face(b.face_ids().next().unwrap()).surface;
+        for k in 0..12 {
+            let k = k as f64;
+            let o = Vec3::new(
+                0.3 * (0.7 * k).sin(),
+                0.4 * (1.3 * k).cos(),
+                0.9 * (0.37 * k).sin(),
+            );
+            let d = Vec3::new((0.11 * k).cos(), (0.23 * k).sin(), 0.5 * (0.05 * k).cos());
+            let d = d.unit().unwrap();
+            let frame = Frame::new(
+                f.to_world(o),
+                f.dir_to_world(d),
+                f.dir_to_world(d.any_perpendicular()),
+            )
+            .unwrap();
+            let r = 1.5 + 1.2 * (0.19 * k).sin().abs();
+            let circle = Curve::Circle(crate::geom::Circle { frame, radius: r });
+            let level = |t: f64| {
+                let l = f.to_local(circle.eval(t));
+                (l.x * l.x + l.y * l.y) / (a * a) + l.z * l.z / (c * c) - 1.0
+            };
+            let n = 4000;
+            let mut want = Vec::new();
+            for i in 0..n {
+                let (mut lo, mut hi) = (TAU * i as f64 / n as f64, TAU * (i + 1) as f64 / n as f64);
+                if (level(lo) > 0.0) == (level(hi) > 0.0) {
+                    continue;
+                }
+                for _ in 0..80 {
+                    let mid = 0.5 * (lo + hi);
+                    if (level(mid) > 0.0) == (level(lo) > 0.0) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                want.push(0.5 * (lo + hi));
+            }
+            let got = csi::curve_surface(&circle, (0.0, TAU), s).ts;
+            assert_eq!(
+                got.len(),
+                want.len(),
+                "({a}, {c}) {:?} circle {k}: {got:?} vs {want:?}",
+                f.origin
+            );
+            for (g, w) in got.iter().zip(&want) {
+                let e = circle.eval(*g).dist(circle.eval(*w));
+                worst = worst.max(e);
+                assert!(
+                    e <= 1e-9,
+                    "({a}, {c}) {:?} circle {k}: {got:?} vs {want:?}",
+                    f.origin
+                );
+            }
+        }
+    }
+    println!("worst crossing off by {worst:.1e} mm");
+}

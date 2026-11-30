@@ -670,6 +670,12 @@ impl Surface {
     /// in turn: the same seeds and the same point. A seed turned to the angle of `p` lies as far
     /// from `p` as its place in the meridian plane lies from that of `p`, so only the seeds within
     /// rounding of the nearest there are placed on the surface to pick the nearest from.
+    ///
+    /// A meridian that crosses its axis gives each point a pair of parameters from each half, and
+    /// the natural normal is opposite at the two. Where both halves come as near, the pair is taken
+    /// from one fixed half, so the side of the surface a point lies on, read along the normal
+    /// there, is the same for every point: which pair the nearest seed gave was a matter of
+    /// rounding, and the side read off it changed from point to point.
     pub(crate) fn project_on(&self, m: &Meridian, p: Point3) -> Vec2 {
         let Surface::Revolution(s) = self else {
             return self.project(p);
@@ -684,10 +690,22 @@ impl Surface {
             .collect();
         let least = gaps.iter().copied().fold(f64::INFINITY, f64::min);
         let near = least + 1e-9 * (1.0 + least + target.norm());
-        let nearest = (0..seeds.len())
+        let mut nearest: Vec<f64> = (0..seeds.len())
             .filter(|&k| gaps[k] <= near)
-            .map(|k| m.seed(s, p, seeds[k]));
-        self.refine_projection(p, nearest)
+            .map(|k| seeds[k])
+            .collect();
+        let Some(half) = m.half else {
+            return self.refine_projection(p, nearest.into_iter().map(|v| m.seed(s, p, v)));
+        };
+        if nearest
+            .iter()
+            .any(|&v| half_side(s, half, v) != Some(false))
+        {
+            nearest.retain(|&v| half_side(s, half, v) != Some(false));
+        }
+        let uv = self.refine_projection(p, nearest.into_iter().map(|v| m.seed(s, p, v)));
+        // Beside a pole a step strays as readily on past it onto the other half.
+        self.on_hint_half(s, p, uv, Vec2::new(0.0, half))
     }
 
     /// As [`Surface::project`], with each periodic parameter moved by whole periods to lie
@@ -833,22 +851,13 @@ impl Surface {
     /// meridian's own plane: a meridian that is not planar about the axis, or that only meets it,
     /// has no other pair on the hint's side, and `uv` stands.
     fn on_hint_half(&self, r: &Revolution, p: Point3, uv: Vec2, hint: Vec2) -> Vec2 {
-        let Some(z) = r.axis.unit() else { return uv };
-        let radial = |v: f64| {
-            let d = r.curve.eval(v) - r.origin;
-            d - z * d.dot(z)
-        };
-        let (own, at) = (radial(hint.y), radial(uv.y));
-        let side = |w: Vec3| {
-            let size = own.norm() * w.norm();
-            (size > 0.0 && own.cross(w).norm() <= 1e-9 * size).then(|| own.dot(w) > 0.0)
-        };
-        if own.norm() <= tol::LINEAR || at.norm() <= tol::LINEAR || side(at) != Some(false) {
+        let side = |v: f64| half_side(r, hint.y, v);
+        if side(uv.y) != Some(false) {
             return uv;
         }
         self.project_all(p)
             .into_iter()
-            .filter(|o| side(radial(o.y)) == Some(true))
+            .filter(|o| side(o.y) == Some(true))
             .filter(|o| self.eval(o.x, o.y).dist(p) <= self.eval(uv.x, uv.y).dist(p) + tol::LINEAR)
             .min_by(|a, b| {
                 let gap = |o: &Vec2| {
@@ -987,6 +996,10 @@ pub(crate) struct Meridian {
     end: f64,
     samples: Vec<f64>,
     at: Vec<Vec2>,
+    /// Where the curve meets its axis, in a plane through it: the parameter of its first sample
+    /// off the axis, which names the half of the meridian [`Surface::project_on`] keeps to where
+    /// both halves come as near.
+    half: Option<f64>,
 }
 
 impl Meridian {
@@ -1003,10 +1016,16 @@ impl Meridian {
             end: b,
             samples,
             at: Vec::new(),
+            half: None,
         };
         m.at = (m.samples.iter())
             .map(|&v| m.to_meridian(s.curve.eval(v)))
             .collect();
+        if !poles.is_empty() {
+            m.half = (m.samples.iter().zip(&m.at))
+                .find(|(_, q)| q.x > tol::LINEAR)
+                .map(|(&v, _)| v);
+        }
         m
     }
 
@@ -1031,6 +1050,22 @@ impl Meridian {
         };
         Vec2::new((ang - at).rem_euclid(TAU), v)
     }
+}
+
+/// Whether the point of `r`'s meridian at `v` lies on the same side of the axis as the one at
+/// `own`, in the meridian's plane: on the same half of a meridian that crosses its axis. `None`
+/// where either lies on the axis, or the two are not in one plane with it.
+fn half_side(r: &Revolution, own: f64, v: f64) -> Option<bool> {
+    let z = r.axis.unit()?;
+    let radial = |v: f64| {
+        let d = r.curve.eval(v) - r.origin;
+        d - z * d.dot(z)
+    };
+    let (own, at) = (radial(own), radial(v));
+    if own.norm() <= tol::LINEAR || at.norm() <= tol::LINEAR {
+        return None;
+    }
+    (own.cross(at).norm() <= 1e-9 * own.norm() * at.norm()).then(|| own.dot(at) > 0.0)
 }
 
 /// The curve's sample parameters, each local least of the distance in the meridian plane (from the

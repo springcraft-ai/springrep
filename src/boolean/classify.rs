@@ -5,7 +5,7 @@
 
 use super::{
     Op, contact,
-    csi::{ray_surface, signed_distance},
+    csi::{foot, ray_surface, signed_distance},
     domain::{Domain, OnBoundary, Where},
     face_bbox, face_domain,
 };
@@ -181,7 +181,11 @@ fn in_wedge(
     // The plane runs into the solid on one side of the edge only. The edge was cut into the piece,
     // so the piece lies on one side, the side of `b`'s surface `p` is on: exact however near the
     // edge, where a piece thinner than twice the tolerance always is.
-    let off = signed_distance(&b.surface, p) * if b.reversed { -1.0 } else { 1.0 };
+    // Signed along `b`'s outward normal: the signed distance reads the natural normal where `foot`
+    // places the point, which on a surface of revolution that covers it twice may be the other
+    // half's, the other way.
+    let f = foot(&b.surface, p);
+    let off = signed_distance(&b.surface, p) * b.surface.normal(f.x, f.y).dot(nb).signum();
     let tilt = across.dot(nb);
     if off.abs() <= 1e-3 * tol::LINEAR || !clear(tilt) {
         return None;
