@@ -754,12 +754,23 @@ impl Surface {
                     _ => self.project(p),
                 }
             }
+            // The global search is taken only where that lands off the surface and it finds a
+            // nearer point: a point off the surface, as a step of a trace between two surfaces
+            // is, keeps the foot near the hint where none is nearer. A surface of revolution whose
+            // meridian crosses its axis gives that foot a second pair of parameters, from the other
+            // half of the meridian half a turn away, and the global search may give that one: its
+            // normal is the other way, and a trace refined onto it turns back.
             Surface::Extrusion(_) | Surface::Revolution(_) | Surface::Ruled(_) => {
                 let local = self.refine_projection(p, std::iter::once(hint));
-                if self.eval(local.x, local.y).dist(p) <= tol::LINEAR {
+                let near = self.eval(local.x, local.y).dist(p);
+                if near <= tol::LINEAR {
+                    return local;
+                }
+                let global = self.project(p);
+                if near <= self.eval(global.x, global.y).dist(p) + 1e-3 * tol::LINEAR {
                     local
                 } else {
-                    self.project(p)
+                    global
                 }
             }
             Surface::Nurbs(s) => s.project_near(p, hint),
