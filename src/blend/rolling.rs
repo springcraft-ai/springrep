@@ -819,7 +819,15 @@ impl Roll<'_> {
 
     /// The stretch holding `x`, a raw or blend parameter (the two agree at a stretch's ends), and
     /// `x` moved by whole periods into it.
+    ///
+    /// Round a closed chain a stretch past its start runs from its lower cut to its upper one a
+    /// period on, and the two are one cut, its two ends. An `x` already in a stretch, as a
+    /// segment's own parameters are, is kept as it is: a segment ending at the upper cut ends on
+    /// the stretch's last section there, not on its first a period back.
     fn stretch_of(&self, x: f64) -> Option<(&Stretch, f64)> {
+        if let Some(st) = self.stretches.iter().find(|st| x >= st.lo && x <= st.hi) {
+            return Some((st, x));
+        }
         let w = self.wrap(x);
         self.stretches.iter().find_map(|st| {
             let y = if self.closed && w < st.lo {
@@ -1362,27 +1370,9 @@ impl Roll<'_> {
         let fwd = self.links[next]
             .len
             .min(4.0 * self.radius / speed(next, 0.0));
-        let s = self.surface(j.before);
-        let seam_u = s.project(j.at).x;
-        // Zero where the contact reaches the junction: across a seam's parameter, or across the
-        // curve between two faces.
         let g = |t: f64, guess: Option<Point3>| -> Result<(f64, Point3)> {
             let sec = self.raw_section(t, guess)?;
-            let d = if j.seam {
-                let up = s.u_period().unwrap_or(f64::INFINITY);
-                let u = s.project(sec.contact[k]).x;
-                (u - seam_u + 0.5 * up).rem_euclid(up) - 0.5 * up
-            } else {
-                // The foot on the face before the junction, across the junction curve from it.
-                let x = self.body.edge(j.edge);
-                let jc = x.curve.as_ref().expect("a junction has a curve");
-                let p = self.toward(&sec, k, j.before);
-                let tq = nearest_param(jc, p, x.range)?;
-                let (q, tj) = jc.d1(tq);
-                let across = outward(self.body, j.before, q).cross(tj).unit_or_zero();
-                (p - q).dot(across)
-            };
-            Ok((d, sec.centre))
+            Ok((self.across(j, k, &sec)?, sec.centre))
         };
         let steps = 32;
         let mut guess = None;
@@ -1403,6 +1393,26 @@ impl Roll<'_> {
             prev = Some((t, d));
         }
         unsupported("whose contact never crosses onto the next face")
+    }
+
+    /// How far section `sec`'s contact on side `k` lies short of the junction `j`, zero where it
+    /// reaches it: across a seam's parameter, or across the curve between two faces.
+    fn across(&self, j: &Junction, k: usize, sec: &Section) -> Result<f64> {
+        if j.seam {
+            let s = self.surface(j.before);
+            let up = s.u_period().unwrap_or(f64::INFINITY);
+            let seam_u = s.project(j.at).x;
+            let u = s.project(sec.contact[k]).x;
+            return Ok((u - seam_u + 0.5 * up).rem_euclid(up) - 0.5 * up);
+        }
+        // The foot on the face before the junction, across the junction curve from it.
+        let x = self.body.edge(j.edge);
+        let jc = x.curve.as_ref().expect("a junction has a curve");
+        let p = self.toward(sec, k, j.before);
+        let tq = nearest_param(jc, p, x.range)?;
+        let (q, tj) = jc.d1(tq);
+        let across = outward(self.body, j.before, q).cross(tj).unit_or_zero();
+        Ok((p - q).dot(across))
     }
 
     /// Where the chain loses the smoothness the sections need, in `s`. The sections stand square
@@ -1890,7 +1900,14 @@ fn piece(
 /// the cuts, their section arcs and the faces either side stay where they were; past an open side
 /// it agrees at the chain's own end instead, and its panels run on past the raw `reach` of the
 /// trims by twice the blend's margin there.
-fn stretch(roll: &Roll, lo: f64, hi: f64, inside: &[f64], reach: (f64, f64)) -> Result<Stretch> {
+fn stretch(
+    roll: &Roll,
+    lo: f64,
+    hi: f64,
+    inside: &[f64],
+    reach: (f64, f64),
+    crossings: &[(f64, usize, usize)],
+) -> Result<Stretch> {
     // Each section's Newton starts from its neighbour's centre, but a panel's first starts from the
     // chain: the point before it lies a panel or more away. Round a loop about an axis, the plane
     // square to the chain meets the centres' path twice, half a turn apart, and from a centre near
@@ -1925,6 +1942,47 @@ fn stretch(roll: &Roll, lo: f64, hi: f64, inside: &[f64], reach: (f64, f64)) -> 
         let (end, start) = meet(roll, spans[j].0, spans[j + 1].0, inside[j])?;
         spans[j].2 = end;
         spans[j + 1].1 = start;
+    }
+    // A cut is one section, shared with the segment the other side, which each end span runs to
+    // along its own link, run on past its ends, as at a vertex inside. Where a contact crosses a
+    // junction it is the ball whose contact lies on the junction ([`cross_on`]). At a crossing
+    // at a vertex, where the links' tangents agree only to within [`tol::TANGENT`], the sections
+    // square to the link either side jump across the junction as much times the ball's reach,
+    // and no section square to the chain has its contact on it: the contact there, the junction
+    // cut back to it, would lie off the junction by as much. Elsewhere it is the ball square to
+    // the link that holds the cut: a cut a hair past a vertex lies on the next link while the end
+    // span's sections are square to the one before, run on past its end. Round a whole loop the
+    // stretch's two ends are one cut, and are made one section so.
+    let ends = spans.len() - 1;
+    for (j, at_end) in [(0, false), (ends, true)] {
+        let (link, cut) = if at_end {
+            (spans[j].0, spans[j].2)
+        } else {
+            (spans[j].0, spans[j].1)
+        };
+        if !cut.is_finite() {
+            continue;
+        }
+        let near = |t: f64| {
+            let d = (t - cut).rem_euclid(roll.total);
+            d.min(roll.total - d) <= 1e-9 * roll.total.max(1.0)
+        };
+        let raw = if let Some(&(_, i, k)) = crossings.iter().find(|c| near(c.0)) {
+            cross_on(roll, link, cut, i, k)?
+        } else {
+            let owner = roll.link_at(cut);
+            if owner == link {
+                continue;
+            }
+            let shared = roll.section_at(on_place(roll, owner, cut), None)?;
+            let own = roll.section_at(on_place(roll, link, cut), Some(shared.centre))?;
+            run_to(roll, link, cut, &own, shared.centre)?
+        };
+        if at_end {
+            spans[j].2 = raw;
+        } else {
+            spans[j].1 = raw;
+        }
     }
     let mut panels: Vec<Panel> = Vec::new();
     let mut l = 0.0;
@@ -1987,13 +2045,22 @@ fn stretch(roll: &Roll, lo: f64, hi: f64, inside: &[f64], reach: (f64, f64)) -> 
         rate: 1.0,
         panels,
     };
+    // The blend's parameter agrees with the raw one at the stretch's ends, each the raw end its
+    // span runs to.
     let (a, b) = (
         if open.0 { 0.0 } else { lo },
         if open.1 { roll.total } else { hi },
     );
-    st.at = if open.0 && !open.1 { b } else { a };
-    st.zero = st.length(st.at);
-    st.rate = (st.length(b) - st.length(a)) / (b - a);
+    let (ra, rb) = (
+        if open.0 { 0.0 } else { spans[0].1 },
+        if open.1 { roll.total } else { spans[ends].2 },
+    );
+    (st.at, st.zero) = if open.0 && !open.1 {
+        (b, st.length(rb))
+    } else {
+        (a, st.length(ra))
+    };
+    st.rate = (st.length(rb) - st.length(ra)) / (b - a);
     if st.rate.is_nan() || st.rate <= 0.0 {
         return unsupported("whose centres' path does not run along the chain");
     }
@@ -2072,35 +2139,83 @@ fn along_of(roll: &Roll, from: Option<Point3>) -> Result<Option<Along>> {
 /// [`tol::TANGENT`], so the planes square to each through the vertex may differ by as much, and
 /// their centres along the path by as much times the ball's reach: more than the fit's tolerance.
 /// The raw end on `a` and start on `b`, one of them `v` and the other moved along its own link
-/// (Newton steps at [`Roll::speed`]) until the two centres coincide, so the path's length runs on
-/// through the vertex without a gap.
+/// ([`run_to`]) until the two centres coincide, so the path's length runs on through the vertex
+/// without a gap.
 fn meet(roll: &Roll, a: usize, b: usize, v: f64) -> Result<(f64, f64)> {
-    let on = |i: usize, s: f64| {
-        let (i, d) = roll.on(i, s);
-        Place::On(i, d)
-    };
-    let ca = roll.section_at(on(a, v), None)?;
-    let cb = roll.section_at(on(b, v), Some(ca.centre))?;
-    let (_, na, _) = roll.foot(a, 0, ca.centre);
-    let (_, nb, _) = roll.foot(a, 1, ca.centre);
-    let Some(mut path) = na.cross(nb).unit() else {
-        return unsupported("whose faces are parallel");
-    };
-    if path.dot(roll.chain_d2(roll.on(a, v)).1) < 0.0 {
-        path = -path;
-    }
+    let ca = roll.section_at(on_place(roll, a, v), None)?;
+    let cb = roll.section_at(on_place(roll, b, v), Some(ca.centre))?;
+    let path = path_at(roll, a, v, &ca)?;
     let ahead = (cb.centre - ca.centre).dot(path);
     // Run the one behind on to the other.
-    let (link, to) = if ahead >= 0.0 {
-        (a, cb.centre)
+    Ok(if ahead >= 0.0 {
+        (run_to(roll, a, v, &ca, cb.centre)?, v)
     } else {
-        (b, ca.centre)
+        (v, run_to(roll, b, v, &cb, ca.centre)?)
+    })
+}
+
+/// The raw parameter near `v` on link `i`, its curve run on past its ends, whose section's contact
+/// on side `k` lies on the junction at inner vertex `at`: secant steps on [`Roll::across`], which
+/// is smooth along one link's sections.
+fn cross_on(roll: &Roll, i: usize, v: f64, at: usize, k: usize) -> Result<f64> {
+    let Some(j) = &roll.joints[at][k] else {
+        return unsupported("whose crossing has no junction");
     };
+    let mut guess = None;
+    let mut g = |s: f64| -> Result<f64> {
+        let sec = roll.section_at(on_place(roll, i, s), guess)?;
+        guess = Some(sec.centre);
+        roll.across(j, k, &sec)
+    };
+    let step = 1e-6 * roll.radius.max(1e-3);
+    let (mut s0, mut s1) = (v - step, v);
+    let (mut g0, mut g1) = (g(s0)?, g(s1)?);
+    for _ in 0..16 {
+        if g1.abs() <= 1e-15 * (1.0 + roll.radius) || g1 == g0 {
+            break;
+        }
+        let s2 = s1 - g1 * (s1 - s0) / (g1 - g0);
+        (s0, g0) = (s1, g1);
+        s1 = s2;
+        g1 = g(s1)?;
+    }
+    if g1.abs() > 1e-3 * FIT * tol::LINEAR || (s1 - v).abs() > 1e-3 * roll.total.max(1.0) {
+        return unsupported("whose contact does not cross onto the next face at its cut");
+    }
+    Ok(s1)
+}
+
+/// Raw `s` on link `i`, its curve run on past its ends, as a place.
+fn on_place(roll: &Roll, i: usize, s: f64) -> Place {
+    let (i, d) = roll.on(i, s);
+    Place::On(i, d)
+}
+
+/// The unit direction the ball's centre at section `sec`, square to link `i` at raw `v`, runs
+/// along its path: the contact normals' cross product, turned to run with the chain.
+fn path_at(roll: &Roll, i: usize, v: f64, sec: &Section) -> Result<Vec3> {
+    let (_, na, _) = roll.foot(i, 0, sec.centre);
+    let (_, nb, _) = roll.foot(i, 1, sec.centre);
+    let Some(path) = na.cross(nb).unit() else {
+        return unsupported("whose faces are parallel");
+    };
+    Ok(if path.dot(roll.chain_d2(roll.on(i, v)).1) < 0.0 {
+        -path
+    } else {
+        path
+    })
+}
+
+/// The raw parameter near `v` on link `i`, its curve run on past its ends, whose section's centre
+/// is `to`, a centre on the same path near the section `from` there: Newton steps at
+/// [`Roll::speed`].
+fn run_to(roll: &Roll, i: usize, v: f64, from: &Section, to: Point3) -> Result<f64> {
+    let path = path_at(roll, i, v, from)?;
     let mut d = 0.0;
-    let mut guess = Some(if ahead >= 0.0 { ca.centre } else { cb.centre });
+    let mut guess = Some(from.centre);
     for _ in 0..8 {
-        let at = roll.on(link, v + d);
-        let sec = roll.section_at(on(link, v + d), guess)?;
+        let at = roll.on(i, v + d);
+        let sec = roll.section_at(on_place(roll, i, v + d), guess)?;
         guess = Some(sec.centre);
         let gap = (sec.centre - to).dot(path);
         if gap.abs() <= 1e-15 * (1.0 + roll.radius) {
@@ -2108,11 +2223,11 @@ fn meet(roll: &Roll, a: usize, b: usize, v: f64) -> Result<(f64, f64)> {
         }
         d -= gap / roll.speed(at, &sec)?;
     }
-    let sec = roll.section_at(on(link, v + d), guess)?;
+    let sec = roll.section_at(on_place(roll, i, v + d), guess)?;
     if sec.centre.dist(to) > 1e-3 * FIT * tol::LINEAR {
         return unsupported("whose sections either side of a vertex do not meet");
     }
-    Ok(if ahead >= 0.0 { (v + d, v) } else { (v, v + d) })
+    Ok(v + d)
 }
 
 /// The picked edges as one chain run the way side 0's faces use them, closed or open, or `None`.
@@ -2550,6 +2665,11 @@ fn rolled(
         } else {
             (ends[0].lo, ends[1].hi)
         };
+        let crossings: Vec<(f64, usize, usize)> = crossing
+            .iter()
+            .enumerate()
+            .flat_map(|(i, c)| (0..2).filter_map(move |k| c[k].map(|t| (t, i, k))))
+            .collect();
         let mut stretches = Vec::new();
         for (lo, hi) in spans {
             let mut inside: Vec<f64> = free
@@ -2559,7 +2679,7 @@ fn rolled(
                 .collect();
             inside.sort_by(f64::total_cmp);
             if !inside.is_empty() {
-                stretches.push(stretch(&roll, lo, hi, &inside, reach)?);
+                stretches.push(stretch(&roll, lo, hi, &inside, reach, &crossings)?);
             }
         }
         roll.stretches = stretches;
@@ -3988,6 +4108,141 @@ mod tests {
             );
             assert!(check::check(&b).is_empty(), "boss {boss}");
             assert_eq!(counts(&b).0, 1, "boss {boss}");
+        }
+    }
+
+    /// The area of the round of radius `r` at the foot of a boss (`boss`) or the rim of a hole
+    /// whose section is the ellipse (4 cos t, 2.5 sin t), up z through the slope z = 7.5 − x/4,
+    /// from the ball centres' path alone, by Gauss–Legendre on `panels` panels over the ellipse's
+    /// parameter. The centres run on the ellipse's parallel r out, ν its outward normal, lifted
+    /// onto the plane r above the slope round the boss's concave foot or r below it in the hole's
+    /// convex rim; the round is the tube of radius r about that path between the contacts' two
+    /// directions u₀ = −ν and u₁ = ∓n, n the slope's normal, whose area per unit of the path's
+    /// length is r·Δθ − r²·κ·∫u dθ, ∫u dθ = 2 sin(Δθ/2) times their bisector m.
+    fn elliptic_rim_round_area(boss: bool, r: f64, panels: usize) -> f64 {
+        let (a, b) = (4.0, 2.5);
+        let lean = (1.0f64 + 1.0 / 16.0).sqrt();
+        let n = Vec3::new(0.25, 0.0, 1.0) / lean;
+        let up = if boss { 1.0 } else { -1.0 };
+        let at = |t: f64| {
+            let (st, ct) = t.sin_cos();
+            // The ellipse's speed w and curvature k = ab/w³, and their rates.
+            let w2 = a * a * st * st + b * b * ct * ct;
+            let w = w2.sqrt();
+            let dw = (a * a - b * b) * st * ct / w;
+            let k = a * b / (w2 * w);
+            let dk = -3.0 * k * dw / w;
+            let nu = Vec3::new(b * ct, a * st, 0.0) / w;
+            let (e1, e2) = (
+                Vec3::new(-a * st, b * ct, 0.0),
+                Vec3::new(-a * ct, -b * st, 0.0),
+            );
+            // The parallel q = e + rν, q′ = e′(1 + rk), lifted onto the plane (its height, a
+            // constant, changes no derivative).
+            let dq = e1 * (1.0 + r * k);
+            let ddq = e2 * (1.0 + r * k) + e1 * (r * dk);
+            let lift = |v: Vec3| Vec3::new(v.x, v.y, -0.25 * v.x);
+            let (d, dd) = (lift(dq), lift(ddq));
+            let speed = d.norm();
+            let tan = d / speed;
+            let kappa = (dd - tan * dd.dot(tan)) / (speed * speed);
+            let (u0, u1) = (-nu, n * -up);
+            let dtheta = u0.cross(u1).norm().atan2(u0.dot(u1));
+            let m = (u0 + u1) / (u0 + u1).norm();
+            (r * dtheta - 2.0 * r * r * (0.5 * dtheta).sin() * kappa.dot(m)) * speed
+        };
+        let rule = crate::numeric::gauss(24);
+        let h = std::f64::consts::TAU / panels as f64;
+        let mut sum = 0.0;
+        for j in 0..panels {
+            let mid = h * (j as f64 + 0.5);
+            for &(x, w) in rule {
+                sum += 0.5 * h * w * at(mid + 0.5 * h * x);
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn a_round_run_on_round_an_elliptic_rim_past_the_chains_start_fits_at_the_first_attempt() {
+        use crate::{
+            boolean::{difference, union},
+            loft::{Section, loft},
+            math::{Vec2, Vec3},
+            profile::{NamedSegment, Profile, Segment},
+            sweep::extrude,
+        };
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        // A boss or hole up z whose section is the ellipse 4 × 2.5 drawn as four quarters, through
+        // the slope z = 7.5 − x/4. Where the quarters start on the ellipse's axes, the wall's
+        // contact crosses a junction between its faces at a vertex, by symmetry: on the x axis in
+        // the plane the slope is symmetric about, on the y axis where the wall's normal is level
+        // with the slope's. That crossing is the loop's one cut, the other vertices are run on
+        // through, and the one stretch runs from the cut all the way round, past the chain's
+        // start, back to it. Its two ends are one cut: a segment ending at the upper end ends on
+        // the stretch's own last section, not on its first a period back, and both ends run to
+        // the one ball whose contact lies on the junction. The rim's edges are fitted intersection
+        // curves whose tangents agree at the vertices only to within the tolerance (to 7.2e-7 at
+        // one here), so the sections square to the chain either side of a vertex jump across the
+        // junction by as much times the ball's reach, and none has its contact on it. Before, the
+        // stretch's fit stalled at 3.6e-8, its last section the first a period back, square to
+        // the next edge, and the round was made again cut at every vertex; or, where the cut's
+        // vertex is so kinked, the junction was cut back to a contact off it by more than the
+        // tolerance.
+        let up = |z: f64| Frame::new(Vec3::new(0.0, 0.0, z), Vec3::Z, Vec3::X).unwrap();
+        let block = extrude(
+            &Profile::rect(Vec2::ZERO, 20.0, 20.0),
+            &up(0.0),
+            10.0,
+            "block",
+        );
+        let cutter =
+            [(4.0, 14.0, 16.0), (11.0, -14.0, 16.0)].map(|(z, x0, x1): (f64, f64, f64)| {
+                let rect = Profile::rect(Vec2::new(0.5 * (x0 + x1), 0.0), x1 - x0, 30.0);
+                Section::new(rect, up(z))
+            });
+        let slope = loft(&cutter, true, "slope").unwrap();
+        let sloped = difference(&block.unwrap(), &slope).unwrap();
+        let r = 0.5;
+        for start in [0.0, FRAC_PI_2] {
+            let quarter = |k: usize| {
+                let ellipse = Segment::Ellipse {
+                    center: Vec2::ZERO,
+                    rotation: 0.0,
+                    major: 4.0,
+                    minor: 2.5,
+                    start: start + 0.25 * TAU * k as f64,
+                    sweep: 0.25 * TAU,
+                };
+                NamedSegment::new(ellipse, format!("q{k}"))
+            };
+            let rod = Profile::outline((0..4).map(quarter).collect());
+            for boss in [false, true] {
+                let body = if boss {
+                    union(&sloped, &extrude(&rod, &up(0.0), 14.0, "rod").unwrap()).unwrap()
+                } else {
+                    difference(&sloped, &extrude(&rod, &up(0.0), 12.0, "rod").unwrap()).unwrap()
+                };
+                FELL_BACK.set(false);
+                let b = crate::blend::fillet(&body, &[("rod.q0", "slope.side")], r, "r").unwrap();
+                let what = format!("start {start}, boss {boss}");
+                assert!(!FELL_BACK.get(), "{what}: made again cut at every vertex");
+                assert!(check::check(&b).is_empty(), "{what}");
+                let (q16, q32) = (
+                    elliptic_rim_round_area(boss, r, 16),
+                    elliptic_rim_round_area(boss, r, 32),
+                );
+                assert!((q16 - q32).abs() < 1e-13 * q32, "{q16} {q32}");
+                let area: f64 = b
+                    .face_ids()
+                    .filter(|&f| b.face(f).names.iter().any(|n| n.feature == "r"))
+                    .map(|f| measure::face_area(&b, f))
+                    .sum();
+                assert!(
+                    (area - q32).abs() < 1e-9 * q32,
+                    "{what}: {area} against {q32}"
+                );
+            }
         }
     }
 }
