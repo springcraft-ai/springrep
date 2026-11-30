@@ -2158,6 +2158,18 @@ fn spheroids() -> Vec<(Frame, f64, f64)> {
     out
 }
 
+/// The point of the spheroid at longitude `th` and parametric latitude `ph`, in its frame, and its
+/// outward unit normal there, the gradient of x²/a² + y²/a² + z²/c².
+fn on_spheroid(a: f64, c: f64, th: f64, ph: f64) -> (Vec3, Vec3) {
+    let l = Vec3::new(
+        a * ph.cos() * th.cos(),
+        a * ph.cos() * th.sin(),
+        c * ph.sin(),
+    );
+    let n = Vec3::new(l.x / (a * a), l.y / (a * a), l.z / (c * c));
+    (l, n.unit().unwrap())
+}
+
 #[test]
 fn a_circle_meets_a_spheroid_built_by_revolving_where_it_crosses_the_ellipsoid() {
     // Circles aslant the spheroid, each against the zeros of the ellipsoid's equation along it,
@@ -2224,4 +2236,107 @@ fn a_circle_meets_a_spheroid_built_by_revolving_where_it_crosses_the_ellipsoid()
         }
     }
     println!("worst crossing off by {worst:.1e} mm");
+}
+
+#[test]
+fn a_point_a_hair_off_a_spheroid_built_by_revolving_touches_it_on_its_own_side() {
+    // A piece's point within the tolerance of the skin but clear of it by more than rounding lies
+    // on the side it stands on: outside a step out along the outward normal, inside a step in.
+    for (f, a, c) in spheroids() {
+        let b = spheroid(&f, a, c);
+        let doms: Vec<Domain> = b.face_ids().map(|g| face_domain(&b, g)).collect();
+        let faces: Vec<(&Domain, Aabb)> = doms.iter().map(|d| (d, face_bbox(d))).collect();
+        let s = &doms[0].surface;
+        for k in 0..40 {
+            let (th, ph) = (0.37 * k as f64, -1.4 + 0.07 * k as f64);
+            let (l, n) = on_spheroid(a, c, th, ph);
+            for (step, inside) in [(5e-8, false), (-5e-8, true)] {
+                let p = f.to_world(l + n * step);
+                assert_eq!(
+                    classify::touching(s, &faces, p),
+                    Some(inside),
+                    "({a}, {c}) {:?} at {l:?}, {step:e} along the normal",
+                    f.origin
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_plane_along_the_rim_of_a_spheroids_cap_is_held_by_the_wedge_its_faces_make() {
+    // The circle where the plane z = c/2 cuts the spheroid is an edge of the cap above it, convex,
+    // and of the spheroid joined to a block above the plane, concave. The plane through the edge's
+    // tangent square to the two faces' outward normals' sum runs outside the convex wedge on both
+    // sides of the edge and inside the concave one.
+    for (f, a, c) in spheroids() {
+        let h = 0.5 * c;
+        let corner = Frame {
+            origin: f.to_world(Vec3::new(-10.0, -10.0, h)),
+            ..f
+        };
+        let lid = crate::primitive::block(&corner, Vec3::new(20.0, 20.0, 20.0), "lid").unwrap();
+        let s = spheroid(&f, a, c);
+        let cap = crate::boolean::intersection(&s, &lid).unwrap();
+        let joined = crate::boolean::union(&s, &lid).unwrap();
+        // The disc's outward normal: down out of the cap, up out of the joined solid's skin below.
+        for (solid, flat, inside) in [(&cap, -f.z, false), (&joined, -f.z, true)] {
+            let doms: Vec<Domain> = solid.face_ids().map(|g| face_domain(solid, g)).collect();
+            let faces: Vec<(&Domain, Aabb)> = doms.iter().map(|d| (d, face_bbox(d))).collect();
+            let ph = (h / c).asin();
+            for k in 0..24 {
+                let th = 0.27 + TAU * k as f64 / 24.0;
+                let (l, n) = on_spheroid(a, c, th, ph);
+                // Out of the joined solid the skin below the plane faces the same way.
+                let skin = f.dir_to_world(n);
+                let m = (skin + flat).unit().unwrap();
+                let plane = Surface::Plane(crate::geom::Plane {
+                    frame: Frame::from_axis(f.to_world(l), m).unwrap(),
+                });
+                assert_eq!(
+                    classify::touching(&plane, &faces, f.to_world(l)),
+                    Some(inside),
+                    "({a}, {c}) {:?} at {th}, inside {inside}",
+                    f.origin
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_spheroid_built_by_revolving_touches_a_plane_at_its_pole_as_its_curvature_there_says() {
+    // At a pole both principal curvatures are c/a², the meridian's there, so the gap to the
+    // tangent plane is (c/a²)·w²/2 for a step w, and the two stay within the tolerance out to
+    // √(2·tol·a²/c). The spheroid bends away from the plane against the plane's outward normal,
+    // the pole's.
+    let mut worst: f64 = 0.0;
+    for (f, a, c) in spheroids() {
+        let b = spheroid(&f, a, c);
+        let s = &b.face(b.face_ids().next().unwrap()).surface;
+        for (pole, out) in [
+            (f.to_world(Vec3::new(0.0, 0.0, c)), f.z),
+            (f.to_world(Vec3::new(0.0, 0.0, -c)), -f.z),
+        ] {
+            let plane = Surface::Plane(crate::geom::Plane {
+                frame: Frame::from_axis(pole, out).unwrap(),
+            });
+            let want = (2.0 * tol::LINEAR * a * a / c).sqrt();
+            for (x, y) in [(s, &plane), (&plane, s)] {
+                let t = contact::touch_at(x, y, pole)
+                    .unwrap_or_else(|| panic!("({a}, {c}) {:?}: no touch at the pole", f.origin));
+                let e = (t.reach - want).abs() / want;
+                worst = worst.max(e);
+                assert!(
+                    e <= 1e-7,
+                    "({a}, {c}) {:?}: reach {} vs {want}",
+                    f.origin,
+                    t.reach
+                );
+            }
+            assert_eq!(contact::side_of(s, &plane, pole, out), Some(false));
+            assert_eq!(contact::side_of(s, &plane, pole, -out), Some(true));
+        }
+    }
+    println!("worst relative error of the reach {worst:.1e}");
 }

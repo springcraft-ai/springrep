@@ -29,16 +29,18 @@ fn normal_turn(s: &Surface, p: Point3, e: [Vec3; 2], flip: bool) -> Option<[Vec3
     let (g11, g12, g22) = (su.dot(su), su.dot(sv), sv.dot(sv));
     let det = g11 * g22 - g12 * g12;
     let sign = if flip { -1.0 } else { 1.0 };
-    if det <= f64::EPSILON * g11 * g22 {
-        return pole_turn(s, uv, e).map(|t| t.map(|x| x * sign));
-    }
     // At a pole of a closed-form surface `∂u` is a rounding residue, though its metric stays
     // well-conditioned (the parameters are orthogonal there), and a step along the surface is
     // millions of turns of `u`: the normals read there are noise. The step is taken on the
-    // surface itself instead.
+    // surface itself instead. Where `∂u` comes out exactly zero, as a surface of revolution's can
+    // where its meridian meets the axis, the metric is singular, and the step on the surface is
+    // still taken: the spline's one-sided turn applies to a spline alone.
     if !matches!(s, Surface::Nurbs(_)) && (s.line_is_point(uv, false) || s.line_is_point(uv, true))
     {
         return smooth_pole_turn(s, p, uv, e).map(|t| t.map(|x| x * sign));
+    }
+    if det <= f64::EPSILON * g11 * g22 {
+        return pole_turn(s, uv, e).map(|t| t.map(|x| x * sign));
     }
     let turn = |d: Vec3| {
         let (bu, bv) = (su.dot(d) * STEP, sv.dot(d) * STEP);
@@ -68,9 +70,14 @@ fn smooth_pole_turn(s: &Surface, p: Point3, uv: Vec2, e: [Vec3; 2]) -> Option<[V
     if !smooth {
         return None;
     }
+    // A surface of revolution whose meridian crosses its axis gives a point beside the pole a pair
+    // of parameters from each half of the meridian, with the natural normal opposite at the two,
+    // and the projection may give either: the normal is taken the way the pole's points, which
+    // near a smooth pole it turns from by little.
     let at = |q: Point3| {
         let w = s.project(q);
-        s.normal(w.x, w.y)
+        let n = s.normal(w.x, w.y);
+        if n.dot(n0) < 0.0 { -n } else { n }
     };
     let turn = |d: Vec3| (at(p + d * STEP) - at(p - d * STEP)) * (0.5 / STEP);
     Some([turn(e[0]), turn(e[1])])
@@ -276,10 +283,12 @@ const CROSSING_BEND: f64 = 1e-3;
 const ROUNDING: f64 = 1e-6;
 
 /// Which side of `b` the surface `a` lies on near `p`, a point of both where they touch without
-/// crossing: `Some(true)` where `a` bends away along `b`'s normal. `None` where the gap form
-/// changes sign (they cross) or vanishes (they osculate, or coincide).
-pub(crate) fn side_of(a: &Surface, b: &Surface, p: Point3) -> Option<bool> {
-    let ((l1, l2), na, nb) = gap_form(a, b, p)?;
+/// crossing: `Some(true)` where `a` bends away along `nb`, `b`'s natural normal at `p` as the face
+/// asking reads it. A surface of revolution whose meridian crosses its axis has the opposite one on
+/// the other half of its meridian, which a projection may give. `None` where the gap form changes
+/// sign (they cross) or vanishes (they osculate, or coincide).
+pub(crate) fn side_of(a: &Surface, b: &Surface, p: Point3, nb: Vec3) -> Option<bool> {
+    let ((l1, l2), na, _) = gap_form(a, b, p)?;
     let big = l1.abs().max(l2.abs());
     if big == 0.0 || !big.is_finite() {
         return None;
@@ -514,7 +523,7 @@ mod tests {
                 let t = touch_at(a, b, at).expect("a point touch");
                 assert!((t.reach - want).abs() <= 1e-8 * want, "{k}: {}", t.reach);
                 // The ball bends away from the floor along the floor's normal, up.
-                assert_eq!(side_of(&ball, &floor, at), Some(true), "{k}");
+                assert_eq!(side_of(&ball, &floor, at, z), Some(true), "{k}");
             }
         }
     }

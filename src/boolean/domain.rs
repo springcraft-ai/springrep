@@ -1060,6 +1060,15 @@ impl Domain {
             .find_map(|o| self.inside_image(o))
     }
 
+    /// The parameters of `p`, a point of the surface in the face or on its boundary, on the half of
+    /// the meridian the face uses where its surface of revolution covers it twice: the image the
+    /// loops enclose, or else the one that fits in the face's window.
+    pub(crate) fn own_uv(&self, p: Point3) -> Vec2 {
+        let uv = self.surface.project(p);
+        self.inside_point(p, uv)
+            .unwrap_or_else(|| self.shift_point_into(p, uv))
+    }
+
     /// The image of `uv`, moved by whole periods, that the loops enclose. A face that winds along
     /// a helix spans more than a period, so a point can have two images in its window, and only one
     /// of them need be inside.
