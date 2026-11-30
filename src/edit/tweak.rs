@@ -291,16 +291,32 @@ fn slabbed(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
             return refuse();
         }
         // The slab's side lies on the face that stays only as far as that face reaches: a face
-        // moved further has passed the face it meets.
+        // moved further has passed the face it meets. But where every edge of the loop of the
+        // face that stays is on a face moved by the same distance (a hole's wall, a band round a
+        // plane's outline), the loop moves as a whole and the face reaches it, grown or shrunk,
+        // so long as the strip the edge sweeps runs off the face across that loop alone, never
+        // over the face.
         if df == 0.0 || dg == 0.0 {
             let (moved, d, stays) = if df != 0.0 { (f, df, g) } else { (g, dg, f) };
             let dom = crate::boolean::face_domain(b, stays);
+            let outside =
+                |q: Point3| matches!(dom.locate(q), crate::boolean::domain::Where::Outside);
+            let whole = b.face(stays).loops.iter().any(|&lp| {
+                let edges: Vec<EdgeId> =
+                    b.lp(lp).coedges.iter().map(|&c| b.coedge(c).edge).collect();
+                edges.contains(&e)
+                    && edges.iter().all(|&h| {
+                        b.coedge_ids()
+                            .filter(|&c| b.coedge(c).edge == h)
+                            .map(|c| b.coedge_face(c))
+                            .any(|k| k != stays && by.get(&k) == Some(&d))
+                    })
+            });
             let past = (0..=4).any(|k| {
                 let p = c.eval(x.range.0 + (x.range.1 - x.range.0) * k as f64 / 4.0);
-                matches!(
-                    dom.locate(p + outward(moved, p) * d),
-                    crate::boolean::domain::Where::Outside
-                )
+                let n = outward(moved, p);
+                outside(p + n * d)
+                    && (!whole || (1..8).any(|j| !outside(p + n * (d * j as f64 / 8.0))))
             });
             if past {
                 return Err(Error::InvalidInput(

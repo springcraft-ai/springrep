@@ -12,7 +12,7 @@ use std::f64::consts::{PI, TAU};
 use super::slab::sewn_slab;
 use crate::{
     boolean,
-    edit::near::{ball, slab_of},
+    edit::near::{ball, group_slab_of, slab_groups, slab_of},
     error::{Error, Result},
     geom::{Curve, Surface},
     math::{Frame, Point3, Vec2, Vec3},
@@ -50,15 +50,32 @@ fn outward(s: &Brep, f: FaceId, p: Point3) -> Vec3 {
 pub(super) fn front(sheet: &Brep, d: f64, feature: &str) -> Result<Brep> {
     let concave = concave_edges(sheet)?;
     let mut parts = Vec::new();
-    for f in sheet.face_ids() {
-        parts.push(mitred(
-            sheet,
-            f,
-            face_slab(sheet, f, d, feature)?,
-            &concave,
-            d,
-            feature,
-        )?);
+    // Faces on one closed extrusion that run round its whole curve between them take one slab,
+    // trimmed as a whole past the curve's radius of curvature, as a solid's do: a part of the
+    // curve alone may have its parallel cut away at its end.
+    for group in slab_groups(sheet, sheet.face_ids()) {
+        // Each slab with the faces it is of.
+        let slabs: Vec<(Vec<FaceId>, Brep)> = match group[..] {
+            [f] => vec![(vec![f], face_slab(sheet, f, d, feature)?)],
+            _ => match group_slab(sheet, &group, d, feature) {
+                Ok(slab) => vec![(group.clone(), slab)],
+                // Faces that do not make one band round the curve take a slab each.
+                Err(e) => {
+                    let mut each = Vec::new();
+                    for &f in &group {
+                        let slab = face_slab(sheet, f, d, feature).map_err(|_| e.clone())?;
+                        each.push((vec![f], slab));
+                    }
+                    each
+                }
+            },
+        };
+        for (of, mut slab) in slabs {
+            for f in of {
+                slab = mitred(sheet, f, slab, &concave, d, feature)?;
+            }
+            parts.push(slab);
+        }
     }
     let convex = convex_edges(sheet)?;
     for &e in &convex {
@@ -89,6 +106,49 @@ fn face_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Result<Brep> {
             std::iter::once(on_sheet(f)).collect()
         } else if far_side(&out, g, sheet, f, d) {
             sheet.face(f).names.clone()
+        } else {
+            side.clone()
+        };
+        out.set_face_names(g, names);
+    }
+    Ok(out)
+}
+
+/// The one slab of sheet faces `group`, on one closed extrusion and run round its whole curve
+/// between them ([`group_slab_of`]), its faces named as [`front`] says: each face lying on their
+/// surface or on its offset after the sheet face it lies on or over, or after all of them where
+/// its middle lies over none.
+fn group_slab(sheet: &Brep, group: &[FaceId], d: f64, feature: &str) -> Result<Brep> {
+    let mut out = group_slab_of(sheet, group, d, feature)?;
+    let surface = &sheet.face(group[0]).surface;
+    let side: BTreeSet<FaceName> = std::iter::once(FaceName::new(feature, "side")).collect();
+    // The sheet face of `group` that the point of the surface nearest `p` lies in.
+    let under = |p: Point3| {
+        let uv = surface.project(p);
+        let foot = surface.eval(uv.x, uv.y);
+        group.iter().copied().find(|&f| {
+            !matches!(
+                boolean::face_domain(sheet, f).locate(foot),
+                boolean::domain::Where::Outside
+            )
+        })
+    };
+    for g in out.face_ids().collect::<Vec<_>>() {
+        let Some(uv) = boolean::face_domain(&out, g).interior_point() else {
+            continue;
+        };
+        let p = out.face(g).surface.eval(uv.x, uv.y);
+        let on = boolean::same_domain(&out.face(g).surface, surface);
+        let names = if on || group.iter().any(|&f| far_side(&out, g, sheet, f, d)) {
+            match under(p) {
+                Some(f) if on => std::iter::once(on_sheet(f)).collect(),
+                Some(f) => sheet.face(f).names.clone(),
+                None if on => group.iter().map(|&f| on_sheet(f)).collect(),
+                None => group
+                    .iter()
+                    .flat_map(|&f| sheet.face(f).names.clone())
+                    .collect(),
+            }
         } else {
             side.clone()
         };

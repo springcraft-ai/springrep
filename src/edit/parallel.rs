@@ -301,10 +301,14 @@ pub(crate) fn trimmed(curve: &Stretch, side: f64, d: f64) -> Result<Vec<Vec<(f64
         })
     };
     if cuts.is_empty() {
+        // An open stretch's parallel that folds but crosses itself nowhere along it has the
+        // crossing of its swallowtail past an end: there it is cut away by the curve beyond.
         if !cusps.is_empty() {
-            return Err(Error::Unsupported(
-                "a parallel curve that folds without crossing itself".into(),
-            ));
+            return Err(Error::Unsupported(if curve.closed {
+                "a parallel curve that folds without crossing itself".into()
+            } else {
+                "a parallel curve cut away at an end of the stretch it is of".into()
+            }));
         }
         return Ok(vec![vec![(curve.start, curve.end)]]);
     }

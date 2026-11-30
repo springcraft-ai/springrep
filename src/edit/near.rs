@@ -39,7 +39,7 @@ pub(crate) fn slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> 
 }
 
 /// The slabs of faces `fs` of `s` moved `by`: one for each face ([`slab`]), but one for each set
-/// of faces on one closed extrusion that runs round its whole curve between them, whose slab past
+/// of faces on one closed extrusion that run round its whole curve between them, whose slab past
 /// the curve's radius of curvature is trimmed only as a whole ([`extruded_slab_of`]). Each slab's
 /// faces are named as all the faces it is of.
 pub(crate) fn slabs(
@@ -48,6 +48,36 @@ pub(crate) fn slabs(
     by: f64,
     feature: &str,
 ) -> Result<Vec<Brep>> {
+    let mut out = Vec::new();
+    for g in slab_groups(s, fs) {
+        if g.len() == 1 {
+            out.push(slab(s, g[0], by, feature)?);
+            continue;
+        }
+        // Faces that do not make one band round the curve (bands stacked along it) take a slab
+        // each, where each has one.
+        let mut b = match group_slab_of(s, &g, by, feature) {
+            Ok(b) => b,
+            Err(e) => {
+                for &f in &g {
+                    out.push(slab(s, f, by, feature).map_err(|_| e.clone())?);
+                }
+                continue;
+            }
+        };
+        let names: BTreeSet<FaceName> = g.iter().flat_map(|&f| s.face(f).names.clone()).collect();
+        for h in b.face_ids().collect::<Vec<_>>() {
+            b.set_face_names(h, names.clone());
+        }
+        out.push(b);
+    }
+    Ok(out)
+}
+
+/// Faces `fs` of `s` in the sets that take one slab between them: the faces on one closed
+/// extrusion, facing one way, together (an ellipse drawn in two halves), whose parallel past the
+/// curve's radius of curvature is trimmed only as a whole; every other face alone.
+pub(crate) fn slab_groups(s: &Brep, fs: impl IntoIterator<Item = FaceId>) -> Vec<Vec<FaceId>> {
     let mut groups: Vec<Vec<FaceId>> = Vec::new();
     for f in fs {
         let face = s.face(f);
@@ -61,20 +91,17 @@ pub(crate) fn slabs(
             None => groups.push(vec![f]),
         }
     }
-    let mut out = Vec::new();
-    for g in groups {
-        if g.len() == 1 {
-            out.push(slab(s, g[0], by, feature)?);
-            continue;
-        }
-        let mut b = extruded_slab_of(s, &g, by, feature)?;
-        let names: BTreeSet<FaceName> = g.iter().flat_map(|&f| s.face(f).names.clone()).collect();
-        for h in b.face_ids().collect::<Vec<_>>() {
-            b.set_face_names(h, names.clone());
-        }
-        out.push(b);
+    groups
+}
+
+/// The slab of a set of faces [`slab_groups`] gives, its faces named as the pieces it is built
+/// from name them: [`slab_of`] for one face, [`extruded_slab_of`] for faces on one closed
+/// extrusion.
+pub(crate) fn group_slab_of(s: &Brep, g: &[FaceId], by: f64, feature: &str) -> Result<Brep> {
+    match g {
+        [f] => slab_of(s, *f, by, feature),
+        _ => extruded_slab_of(s, g, by, feature),
     }
-    Ok(out)
 }
 
 /// [`slab`] with the faces named as the pieces it is built from name them.

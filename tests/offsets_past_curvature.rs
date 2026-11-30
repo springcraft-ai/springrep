@@ -219,6 +219,39 @@ fn an_elliptic_cylinder_shrunk_past_its_bend_meets_itself_in_sharp_edges_every_w
 }
 
 #[test]
+fn an_elliptic_sheet_drawn_in_two_halves_is_thickened_past_its_bend_as_one() {
+    // The side of the elliptic cylinder 5 × 3, two half faces, copied as a sheet and thickened 2.5
+    // behind it, inward: each half's parallel is cut away at its ends, where the swallowtails at
+    // the ends of the long axis sit, so the halves take one slab, the whole ellipse's, trimmed
+    // where its parallel crosses the long axis. The wall is the solid's side thickened inward,
+    // with either kind of corner (the sheet has no crease to round).
+    let (a, b, h, d) = (5.0, 3.0, 10.0, 2.5);
+    let c = elliptic_cylinder(a, b, 0.0, h, &Frame::WORLD);
+    let side = springrep::sheet::from_faces(&c, &extrusions(&c)).unwrap();
+    assert_eq!(side.face_count(), 2);
+    let (section, rim) = shrunk_ellipse(a, b, d);
+    let outer = integral(
+        &|t| Vec2::new(a * t.sin(), b * t.cos()).norm(),
+        &[(0.0, TAU)],
+    );
+    let volume = PI * a * b * h - section * h;
+    let area = (outer + rim) * h + 2.0 * (PI * a * b - section);
+    for corners in [
+        springrep::sheet::Corners::Rounded,
+        springrep::sheet::Corners::Sharp,
+    ] {
+        let started = std::time::Instant::now();
+        let wall = springrep::sheet::thicken(&side, 0.0, d, corners, "wall").unwrap();
+        eprintln!(
+            "measured sheet thickened {corners:?} in {:?}",
+            started.elapsed()
+        );
+        let what = format!("sheet thickened {d} behind, {corners:?}");
+        assert_solid(&what, &wall, volume, area, FIT);
+    }
+}
+
+#[test]
 fn an_elliptic_cylinder_lying_the_other_way_in_a_turned_frame_is_shrunk_the_same() {
     // The ellipse with its long axis along the sketch's y, drawn as an ellipse of major axis 5 turned
     // a quarter turn, on a frame turned and moved off every axis.
