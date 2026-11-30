@@ -45,7 +45,7 @@ pub(crate) fn concave_edges(b: &Brep) -> Result<Vec<EdgeId>> {
 fn turned_edges(b: &Brep, convex: bool) -> Result<Vec<EdgeId>> {
     let outward = |f: FaceId, p: Point3| {
         let s = &b.face(f).surface;
-        let uv = s.project(p);
+        let uv = crate::measure::face_params(b, f, p);
         let n = s.normal(uv.x, uv.y);
         if b.face(f).reversed { -n } else { n }
     };

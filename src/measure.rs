@@ -1519,7 +1519,7 @@ fn material_side(b: &Brep, faces: &[FaceId], v: VertexId, q: Point3) -> Option<b
     if best.is_none() {
         let outward = |g: FaceId, r: Point3| {
             let face = b.face(g);
-            let uv = face.surface.project(r);
+            let uv = face_params(b, g, r);
             let n = face.surface.normal(uv.x, uv.y);
             if face.reversed { -n } else { n }
         };
@@ -1630,6 +1630,52 @@ pub fn betti(b: &Brep) -> [u64; 3] {
 }
 
 /// The face's loops as parameter-plane polygons, for point classification.
+/// The parameters of the point of face `f`'s surface nearest `p`, from the half of the meridian
+/// the face uses where the surface is one of revolution whose meridian crosses its axis: there
+/// each point has a pair from either half ([`Surface::project_all`]), whose natural normals are
+/// opposite, and the face's is the pair its outline holds. Elsewhere [`Surface::project`].
+pub(crate) fn face_params(b: &Brep, f: FaceId, p: Point3) -> Vec2 {
+    let s = &b.face(f).surface;
+    if !matches!(s, Surface::Revolution(_)) {
+        return s.project(p);
+    }
+    let all = s.project_all(p);
+    if all.len() < 2 {
+        return all[0];
+    }
+    face_pair(s, &uv_polygons(b, f), all)
+}
+
+/// Of the pairs of parameters `all` of one point on `s`, the one in the face whose outline
+/// polygons are `polys`, or on its boundary.
+fn face_pair(s: &Surface, polys: &[Vec<Vec2>], all: Vec<Vec2>) -> Vec2 {
+    if let Some(uv) = all.iter().find_map(|&uv| in_face(s, polys, uv)) {
+        return uv;
+    }
+    // On the face's boundary, where the polygon's winding is moot: the pair nearest its outline,
+    // which the face's own pair lies on and the other half's is a meridian's length from.
+    let wrap = |d: f64, period: Option<f64>| match period {
+        Some(t) => d - (d / t).round() * t,
+        None => d,
+    };
+    let gap = |uv: Vec2| {
+        polys
+            .iter()
+            .flatten()
+            .map(|q| {
+                Vec2::new(
+                    wrap(q.x - uv.x, s.u_period()),
+                    wrap(q.y - uv.y, s.v_period()),
+                )
+                .norm()
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    all.into_iter()
+        .min_by(|&a, &b| gap(a).total_cmp(&gap(b)))
+        .expect("at least one pair")
+}
+
 pub(crate) fn uv_polygons(b: &Brep, f: FaceId) -> Vec<Vec<Vec2>> {
     uv_polygons_at(b, f, 64)
 }
@@ -1707,6 +1753,28 @@ impl Outline {
             rim,
             rim_sag,
         }
+    }
+
+    /// [`Outline::holds`] for `p`, a point of face `f`'s surface, at the parameters the face gives
+    /// it. A surface of revolution whose meridian crosses its axis gives each point a pair from
+    /// either half of the meridian ([`Surface::project_all`]), whose natural normals are opposite,
+    /// and a face uses one half: its pair is the one its polygon holds.
+    pub(crate) fn locate(&self, b: &Brep, f: FaceId, p: Point3, within: f64) -> Option<Vec2> {
+        let s = &b.face(f).surface;
+        let uv = match s {
+            Surface::Revolution(_) => face_pair(s, &self.polys, s.project_all(p)),
+            _ => s.project(p),
+        };
+        self.holds(b, f, uv, p, within)
+    }
+
+    /// The mean of the outer loop's polygon's corners: parameters on the face's side of any pole
+    /// on its boundary, the face's parameters lying wholly on one side of each.
+    pub(crate) fn middle(&self) -> Vec2 {
+        let Some(outer) = self.polys.first().filter(|p| !p.is_empty()) else {
+            return Vec2::ZERO;
+        };
+        outer.iter().fold(Vec2::ZERO, |s, &q| s + q) * (1.0 / outer.len() as f64)
     }
 
     /// Where `p`, the point at `uv` of face `f`'s surface, lies on the face: its parameters
@@ -1865,8 +1933,7 @@ impl<'a> Outlines<'a> {
 
     /// Where `p`, a point of the surface of the face `held` names, lies on that face.
     fn on_face(&self, (f, outline): &(FaceId, Outline), p: Point3, within: f64) -> Option<Vec2> {
-        let uv = self.b.face(*f).surface.project(p);
-        outline.holds(self.b, *f, uv, p, within)
+        outline.locate(self.b, *f, p, within)
     }
 
     /// As [`normal_at`]. Each face's surface is projected onto once, its nearest point both
@@ -1884,8 +1951,8 @@ impl<'a> Outlines<'a> {
                 if s.eval(near.x, near.y).dist(p) > within {
                     return None;
                 }
-                let uv = outline.holds(b, *f, near, p, within)?;
-                let n = s.normal(uv.x, uv.y);
+                let uv = outline.locate(b, *f, p, within)?;
+                let n = s.normal_from(uv.x, uv.y, outline.middle());
                 Some(if face.reversed { -n } else { n })
             })
             .collect();
@@ -1942,7 +2009,7 @@ impl<'a> Outlines<'a> {
                     .collect();
                 let normal = |f: FaceId| {
                     let s = &b.face(f).surface;
-                    let uv = s.project(q);
+                    let uv = face_params(b, f, q);
                     let n = s.normal(uv.x, uv.y);
                     (if b.face(f).reversed { -n } else { n }, uv)
                 };

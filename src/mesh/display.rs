@@ -18,7 +18,9 @@ use super::{MeshOptions, edge_params, tessellate};
 use crate::{
     Result,
     boolean::same_domain,
+    geom::Surface,
     math::Point3,
+    measure::Outline,
     tol,
     topo::{Brep, EdgeId, FaceId},
 };
@@ -95,9 +97,24 @@ pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display
     let ranges: HashMap<FaceId, std::ops::Range<usize>> = mesh.faces.iter().cloned().collect();
     let order = shell_order(b);
     let index: HashMap<FaceId, usize> = order.iter().enumerate().map(|(k, &f)| (f, k)).collect();
+    // A point's parameters on a face: on a surface of revolution whose meridian crosses its axis,
+    // from the half of the meridian the face uses, whose natural normal is the other half's
+    // turned over.
+    let outlines: HashMap<FaceId, Outline> = b
+        .face_ids()
+        .filter(|&f| matches!(b.face(f).surface, Surface::Revolution(_)))
+        .map(|f| (f, Outline::of(b, f)))
+        .collect();
+    let place = |f: FaceId, p: Point3| {
+        outlines
+            .get(&f)
+            .and_then(|o| o.locate(b, f, p, tol::LINEAR))
+            .unwrap_or_else(|| b.face(f).surface.project(p))
+    };
     let mut faces = Vec::with_capacity(order.len());
     for &f in &order {
         let face = b.face(f);
+        let place = |p: Point3| place(f, p);
         let mut out = Face::default();
         let mut local: BTreeMap<u32, u32> = BTreeMap::new();
         for tri in ranges
@@ -107,7 +124,7 @@ pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display
             let mut t = [0u32; 3];
             for (k, &g) in tri.iter().enumerate() {
                 let p = mesh.positions[g as usize];
-                let uv = face.surface.project(p);
+                let uv = place(p);
                 let (_, su, sv) = face.surface.d1(uv.x, uv.y);
                 let outward = |u: f64, v: f64| {
                     let n = face.surface.normal(u, v);
@@ -119,9 +136,12 @@ pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display
                 if su.norm() <= tol::LINEAR || sv.norm() <= tol::LINEAR {
                     let far =
                         [tri[(k + 1) % 3], tri[(k + 2) % 3]].map(|j| mesh.positions[j as usize]);
-                    let mid = face.surface.project(far[0].lerp(far[1], 0.5));
+                    let mid = place(far[0].lerp(far[1], 0.5));
                     let n = if su.norm() <= sv.norm() {
-                        outward(mid.x, uv.y)
+                        // From the triangle's side of the pole: where a meridian crosses the
+                        // axis there, the surface's other half lies past it.
+                        let n = face.surface.normal_from(mid.x, uv.y, mid);
+                        f32s(if face.reversed { -n } else { n })
                     } else {
                         outward(uv.x, mid.y)
                     };
@@ -156,7 +176,7 @@ pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display
     };
     let outward = |f: FaceId, p: Point3| {
         let face = b.face(f);
-        let uv = face.surface.project(p);
+        let uv = place(f, p);
         let (_, su, sv) = face.surface.d1(uv.x, uv.y);
         if su.norm() <= tol::LINEAR || sv.norm() <= tol::LINEAR {
             return None;

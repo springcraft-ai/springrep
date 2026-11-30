@@ -129,7 +129,7 @@ const MESHES: [MeshOptions; 3] = [
 /// The point of face `f`'s surface nearest `p`, and the face's outward normal there.
 fn on_face(b: &Brep, f: FaceId, p: Point3) -> (Point3, Vec3) {
     let face = b.face(f);
-    let uv = face.surface.project(p);
+    let uv = crate::measure::face_params(b, f, p);
     let n = face.surface.normal(uv.x, uv.y);
     let n = if face.reversed { -n } else { n };
     (face.surface.eval(uv.x, uv.y), n)

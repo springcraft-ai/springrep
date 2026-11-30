@@ -301,7 +301,7 @@ fn runs_along(p: Point3, along: Vec3, edges: &[&Stroke]) -> bool {
 /// Face `f`'s outward unit normal at its point nearest `p`.
 fn outward(b: &Brep, f: FaceId, p: Point3) -> Vec3 {
     let s = &b.face(f).surface;
-    let uv = s.project(p);
+    let uv = crate::measure::face_params(b, f, p);
     let n = s.normal(uv.x, uv.y);
     if b.face(f).reversed { -n } else { n }
 }

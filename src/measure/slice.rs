@@ -342,7 +342,7 @@ impl<'a> Slicer<'a> {
                 .iter()
                 .map(|&co| {
                     let face = b.face(b.coedge_face(co));
-                    let uv = face.surface.project(mid);
+                    let uv = crate::measure::face_params(b, b.coedge_face(co), mid);
                     let out = face.surface.normal(uv.x, uv.y);
                     let out = if face.reversed { -out } else { out };
                     dir.dot(n.cross(out))

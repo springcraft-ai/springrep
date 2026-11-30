@@ -643,7 +643,8 @@ const FOLD_SAMPLES: usize = 256;
 /// Neff 1990). An extrusion is checked along its curve and a revolution along its meridian, the
 /// only directions in which they bend; any other surface along both parameters on a grid.
 fn folds(s: &Surface, d: f64, (u, v): ((f64, f64), (f64, f64))) -> bool {
-    let at = |a: f64, b: f64| s.eval(a, b) + s.normal(a, b) * d;
+    let mid = Vec2::new(0.5 * (u.0 + u.1), 0.5 * (v.0 + v.1));
+    let at = |a: f64, b: f64| s.eval(a, b) + s.normal_from(a, b, mid) * d;
     // Against the surface's own derivative, the offset's by central differences over a step small
     // beside the span sampled. Where the parameters degenerate, as at a pole, the surface's own
     // derivative vanishes and says nothing.
@@ -738,7 +739,8 @@ pub(crate) fn offset_fitted(
     d: f64,
     (u, v): ((f64, f64), (f64, f64)),
 ) -> Result<Surface> {
-    let at = |a: f64, b: f64| s.eval(a, b) + s.normal(a, b) * d;
+    let mid = Vec2::new(0.5 * (u.0 + u.1), 0.5 * (v.0 + v.1));
+    let at = |a: f64, b: f64| s.eval(a, b) + s.normal_from(a, b, mid) * d;
     if folds(s, d, (u, v)) {
         return unsupported(
             "offsetting a face past its radius of curvature, where its offset loops over itself",

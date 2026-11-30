@@ -1297,7 +1297,7 @@ fn faces_outward(b: &Brep, domains: &Domains, cache: &mut PairCache, s: SolidId)
 /// thousandth of a radian: its inside there spans less than a half turn. `false` at a pole.
 fn convex_at(b: &Brep, f: FaceId, v: VertexId) -> bool {
     let face = b.face(f);
-    let uv = face.surface.project(b.vertex(v).point);
+    let uv = crate::measure::face_params(b, f, b.vertex(v).point);
     let Some(n) = face.surface.normal(uv.x, uv.y).unit() else {
         return false;
     };
@@ -1394,7 +1394,7 @@ fn hidden_crossing(
     shared.dedup();
     let outward = |f: FaceId, p: Point3| {
         let face = b.face(f);
-        let uv = face.surface.project(p);
+        let uv = crate::measure::face_params(b, f, p);
         face.surface.normal(uv.x, uv.y)
     };
     for c in curves.iter().filter(|c| !c.tangent) {
@@ -1855,7 +1855,7 @@ fn ray_off_edge(b: &Brep, e: EdgeId) -> Option<EdgeRay> {
         if !line_crossings_known(&face.surface) {
             return None;
         }
-        let uv = face.surface.project(from);
+        let uv = crate::measure::face_params(b, b.coedge_face(c), from);
         if face.surface.eval(uv.x, uv.y).dist(from) > tol::LINEAR {
             return None;
         }

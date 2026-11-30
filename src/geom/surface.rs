@@ -221,7 +221,10 @@ impl Surface {
     /// rounding of zero, sixteen ulps of the figures it is computed from, is the apex.
     ///
     /// On a surface of revolution whose meridian ends on the axis, the pole there is the limit from
-    /// inside the meridian's domain, at the end and wherever the point is the end's.
+    /// inside the meridian's domain, at the end and wherever the point is the end's. Where the
+    /// meridian crosses the axis inside its domain, either half of it may be a face's, and the
+    /// limit is taken from the side of rising `v`; a reader that knows its face reads
+    /// `normal_from`, which takes it from the face's side.
     pub fn normal(&self, u: f64, v: f64) -> Vec3 {
         match self {
             Surface::Plane(s) => s.frame.z,
@@ -297,8 +300,14 @@ impl Surface {
                     let at_end = v <= lo
                         || v >= hi
                         || r.curve.eval(v).dist(r.curve.eval(end)) <= tol::LINEAR;
-                    if at_end && let Some(n) = z.cross(sv).cross(sv).unit() {
-                        return if top { -n } else { n };
+                    let pole = at_end || self.line_is_point(Vec2::new(u, v), false);
+                    if pole && let Some(n) = z.cross(sv).cross(sv).unit() {
+                        // A pole inside the meridian's domain, where the meridian crosses the
+                        // axis: the halves either side of it each make the whole surface, a face
+                        // uses one, and the surface alone cannot tell which. The limit is taken
+                        // from the side of rising `v`; a reader that knows its face asks
+                        // `Surface::normal_from`.
+                        return if at_end && top { -n } else { n };
                     }
                 }
                 for (du, dv) in [(0.0, 1e-6), (0.0, -1e-6), (1e-6, 0.0), (-1e-6, 0.0)] {
@@ -309,6 +318,61 @@ impl Surface {
                 }
                 Vec3::ZERO
             }
+        }
+    }
+
+    /// [`Surface::normal`] at `(u, v)` read for a face that `inside`, the parameters of a point of
+    /// the face, lies in: at a pole where the circle of `u` is one point, the natural normal's limit
+    /// from the side of the pole the face lies on, whichever side that is. Away from such a pole,
+    /// and on a surface that has none, [`Surface::normal`].
+    ///
+    /// The natural normal there is `ρ(v)` times a unit vector `m`, `ρ` the signed radius of the
+    /// circle of `u`, which passes through zero at the pole; so the limit is `m` turned by the
+    /// sign `ρ` takes towards `inside`: `sin a·Δv` on a cone, `−sin v·Δv` on a torus, and on a
+    /// surface of revolution `Δv` itself, `m` being `(z × ∂v) × ∂v` (`su` grows as `(z × ∂v)·(v −
+    /// v_pole)` off the pole). `Δv` is `inside`'s `v` less `v`, by the shorter way round where
+    /// `v` is periodic. This decides what [`Surface::normal`] cannot at a pole inside a surface of
+    /// revolution's meridian, where the meridian crosses the axis and either half may be a face's,
+    /// and on the inner sheet of a spindle torus.
+    pub(crate) fn normal_from(&self, u: f64, v: f64, inside: Vec2) -> Vec3 {
+        let normal = || self.normal(u, v);
+        if !self.line_is_point(Vec2::new(u, v), false) {
+            return normal();
+        }
+        let dv = match self.v_period() {
+            Some(t) => {
+                let d = (inside.y - v).rem_euclid(t);
+                if d > 0.5 * t { d - t } else { d }
+            }
+            None => inside.y - v,
+        };
+        let (m, rate) = match self {
+            Surface::Cone(s) => {
+                let (sa, ca) = s.half_angle.sin_cos();
+                (s.frame.radial(u) * ca - s.frame.z * sa, sa)
+            }
+            // A horn torus's tube only touches its axis: the radius is not negative either side.
+            Surface::Torus(s) if s.major >= s.minor => return normal(),
+            Surface::Torus(s) => {
+                let (sv, cv) = v.sin_cos();
+                (s.frame.radial(u) * cv + s.frame.z * sv, -s.minor * sv)
+            }
+            Surface::Revolution(r) => {
+                let (_, _, sv) = self.d1(u, v);
+                let Some(m) = r.axis.cross(sv).cross(sv).unit() else {
+                    return normal();
+                };
+                (m, 1.0)
+            }
+            _ => return normal(),
+        };
+        let side = rate * dv;
+        if side > 0.0 {
+            m
+        } else if side < 0.0 {
+            -m
+        } else {
+            normal()
         }
     }
 
@@ -1476,6 +1540,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_pole_inside_a_meridian_reads_the_normal_from_the_faces_side() {
+        // A whole ellipse about its minor axis's line, the spheroid's meridian: the point at `t`
+        // stands a·cos t out from the axis and c·sin t up it, so it crosses the axis at t = ±π/2,
+        // inside its domain. ∂u × ∂v = a·cos t·(a·sin t·z + c·cos t·e(u)), which tends to +z at
+        // π/2 from below and −z from above; at −π/2, where sin t = −1, the same: +z from below
+        // and −z from above.
+        for (k, (a, c)) in [(3.0, 2.0), (1.5, 1.2), (2.0, 3.0)].into_iter().enumerate() {
+            let f = Frame::from_axis(
+                Vec3::new(1.0, -2.0, 0.5) * (0.61 * k as f64),
+                Vec3::new(0.1 * k as f64, 0.2, 1.0).unit().unwrap(),
+            )
+            .unwrap();
+            let meridian = Curve::Ellipse(crate::geom::Ellipse {
+                frame: Frame::new(f.origin, f.y, f.x).unwrap(),
+                major: a,
+                minor: c,
+            });
+            let s = Surface::Revolution(Box::new(Revolution {
+                curve: meridian,
+                origin: f.origin,
+                axis: f.z,
+            }));
+            let half = std::f64::consts::FRAC_PI_2;
+            for u in [0.0, 0.8, 3.3] {
+                for (pole, below, above) in [(half, f.z, -f.z), (-half, f.z, -f.z)] {
+                    for k in -2..=2 {
+                        let v = ulps(pole, k);
+                        let from_below = s.normal_from(u, v, Vec2::new(u, pole - 1.0));
+                        let from_above = s.normal_from(u, v, Vec2::new(u, pole + 1.0));
+                        assert!(
+                            from_below.dist(below) <= 1e-15,
+                            "{k} {pole}: {from_below:?}"
+                        );
+                        assert!(
+                            from_above.dist(above) <= 1e-15,
+                            "{k} {pole}: {from_above:?}"
+                        );
+                        // Without a face, from rising `v`.
+                        assert!(s.normal(u, v).dist(above) <= 1e-15, "{k} {pole}");
+                    }
+                    // And the natural normal a step off the pole agrees.
+                    let (_, su, sv) = s.d1(u, pole - 1e-6);
+                    assert!(su.cross(sv).unit().unwrap().dist(below) <= 1e-5);
+                }
+            }
+        }
+        // A spindle torus's inner sheet and a cone's far nappe, read for faces on them.
+        let spindle = Surface::Torus(Torus {
+            frame: frame(),
+            major: 2.0,
+            minor: 5.0,
+        });
+        let pole = (-0.4f64).acos();
+        let m = |u: f64, v: f64| {
+            let f = frame();
+            (f.x * u.cos() + f.y * u.sin()) * v.cos() + f.z * v.sin()
+        };
+        assert!(
+            spindle
+                .normal_from(0.7, pole, Vec2::new(0.7, PI))
+                .dist(-m(0.7, pole))
+                <= 1e-15
+        );
+        assert!(
+            spindle
+                .normal_from(0.7, pole, Vec2::new(0.7, 0.0))
+                .dist(m(0.7, pole))
+                <= 1e-15
+        );
+        let c = Cone {
+            frame: frame(),
+            radius: 4.0,
+            half_angle: 0.4,
+        };
+        let apex = -4.0 / 0.4f64.sin();
+        let (n, _) = own_nappe(&c, 1.1);
+        let cone = Surface::Cone(c);
+        assert!(
+            cone.normal_from(1.1, apex, Vec2::new(1.1, apex - 1.0))
+                .dist(-n)
+                <= 1e-15
+        );
+        assert!(
+            cone.normal_from(1.1, apex, Vec2::new(1.1, apex + 1.0))
+                .dist(n)
+                <= 1e-15
+        );
     }
 
     #[test]
