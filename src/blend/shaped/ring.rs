@@ -90,11 +90,7 @@ pub(super) fn tool(
         coedges: [c0, c1],
     };
     let sec = section(s, &pk)?;
-    if !sec.convex {
-        return Err(Error::InvalidInput(
-            "a section blend on a concave edge".into(),
-        ));
-    }
+    let convex = sec.convex;
     let Path::Ring { circle, t0, .. } = sec.path else {
         return Err(Error::Unsupported(
             "a section blend on an edge that is not straight".into(),
@@ -199,7 +195,8 @@ pub(super) fn tool(
     };
     let section_seg = blend(t[1], apex, t[0]);
     if curved {
-        // The section must keep to the material side of each curved face past its contact.
+        // The section must keep to the material side of each curved face past its contact at a
+        // convex edge, and to the air's at a concave one.
         let Segment::Bezier { ctrl, weights } = &section_seg else {
             return Err(Error::Unsupported(
                 "a section other than a conic against a face curved in its section".into(),
@@ -222,7 +219,8 @@ pub(super) fn tool(
                         weights.iter().rev().copied().collect(),
                     )
                 };
-                if !conic_clear_of(&c, &w, centre, radius, -away) {
+                let side = if convex { -away } else { away };
+                if !conic_clear_of(&c, &w, centre, radius, side) {
                     return Err(Error::InvalidInput(
                         "a section blend whose section leaves a face it is set back on".into(),
                     ));
@@ -230,51 +228,53 @@ pub(super) fn tool(
             }
         }
     }
-    // The tool's loop: the section, out from each contact along its face's normal, back along the
-    // face offset by `h`, and round the edge outside it.
+    // Face k's section offset `h` along its outward normal, from `from` to `to`, both on it; none
+    // where that would reach the axis.
+    let offset = |k: usize, from: Vec2, to: Vec2, h: f64| -> Option<Segment> {
+        match sec.trace[k] {
+            Trace::Line => Some(Segment::Line { a: from, b: to }),
+            Trace::Circle { centre, radius } => {
+                let away = nt[k].dot(t[k] - centre).signum();
+                let r = radius + away * h;
+                if r <= tol::LINEAR {
+                    return None;
+                }
+                let start = (from - centre).y.atan2((from - centre).x);
+                let end = (to - centre).y.atan2((to - centre).x);
+                let sweep = (end - start + PI).rem_euclid(TAU) - PI;
+                // Its least distance from the axis, where it faces away from it.
+                let west = (PI - start).rem_euclid(TAU);
+                let passes = if sweep > 0.0 {
+                    west < sweep
+                } else {
+                    (start - PI).rem_euclid(TAU) < -sweep
+                };
+                if passes && centre.x - r <= tol::LINEAR {
+                    return None;
+                }
+                Some(Segment::Arc {
+                    center: centre,
+                    radius: r,
+                    start,
+                    sweep,
+                })
+            }
+        }
+    };
+    // A convex edge's tool: the section, out from each contact along its face's normal, back
+    // along the face offset by `h`, and round the edge outside it.
     let loop_at = |h: f64| -> Option<Vec<Segment>> {
         let mut segs = vec![section_seg.clone()];
         segs.push(Segment::Line {
             a: t[0],
             b: t[0] + nt[0] * h,
         });
-        let offset = |k: usize, from: Vec2, to: Vec2| -> Option<Segment> {
-            match sec.trace[k] {
-                Trace::Line => Some(Segment::Line { a: from, b: to }),
-                Trace::Circle { centre, radius } => {
-                    let away = nt[k].dot(t[k] - centre).signum();
-                    let r = radius + away * h;
-                    if r <= tol::LINEAR {
-                        return None;
-                    }
-                    let start = (from - centre).y.atan2((from - centre).x);
-                    let end = (to - centre).y.atan2((to - centre).x);
-                    let sweep = (end - start + PI).rem_euclid(TAU) - PI;
-                    // Its least distance from the axis, where it faces away from it.
-                    let west = (PI - start).rem_euclid(TAU);
-                    let passes = if sweep > 0.0 {
-                        west < sweep
-                    } else {
-                        (start - PI).rem_euclid(TAU) < -sweep
-                    };
-                    if passes && centre.x - r <= tol::LINEAR {
-                        return None;
-                    }
-                    Some(Segment::Arc {
-                        center: centre,
-                        radius: r,
-                        start,
-                        sweep,
-                    })
-                }
-            }
-        };
         let (pa, pb) = (p + sec.n[0] * h, p + sec.n[1] * h);
-        segs.push(offset(0, t[0] + nt[0] * h, pa)?);
+        segs.push(offset(0, t[0] + nt[0] * h, pa, h)?);
         let far = p + (sec.n[0] + sec.n[1]) * h;
         segs.push(Segment::Line { a: pa, b: far });
         segs.push(Segment::Line { a: far, b: pb });
-        segs.push(offset(1, pb, t[1] + nt[1] * h)?);
+        segs.push(offset(1, pb, t[1] + nt[1] * h, h)?);
         segs.push(Segment::Line {
             a: t[1] + nt[1] * h,
             b: t[1],
@@ -291,14 +291,30 @@ pub(super) fn tool(
         ];
         pts.iter().all(|q| q.x > tol::LINEAR).then_some(segs)
     };
-    let mut h = d[0].max(d[1]);
     let mut segments = None;
-    for _ in 0..8 {
-        segments = loop_at(h);
-        if segments.is_some() {
-            break;
+    if convex {
+        let mut h = d[0].max(d[1]);
+        for _ in 0..8 {
+            segments = loop_at(h);
+            if segments.is_some() {
+                break;
+            }
+            h /= 2.0;
         }
-        h /= 2.0;
+    } else {
+        // A concave edge's tool is the region the blend adds: the section and the faces back to
+        // the edge.
+        segments = (|| {
+            let segs = vec![
+                section_seg.clone(),
+                offset(0, t[0], p, 0.0)?,
+                offset(1, p, t[1], 0.0)?,
+            ];
+            [t[0], t[1], p, apex]
+                .iter()
+                .all(|q| q.x > tol::LINEAR)
+                .then_some(segs)
+        })();
     }
     let Some(mut segments) = segments else {
         return Err(Error::InvalidInput(
@@ -386,5 +402,6 @@ pub(super) fn tool(
         run,
         ends,
         clip: !radial,
+        convex,
     })
 }

@@ -395,12 +395,12 @@ fn ring_section_blends_refuse_what_they_cannot_build() {
     let disc = cylinder(&Frame::WORLD, 20.0, 5.0, "c").unwrap();
     let rim = edge(&disc, Point3::new(20.0, 0.0, 5.0));
     refused(fillet_conic(&disc, &[rim], 6.0, 0.5, "k"), "runs past");
-    // A boss's foot is a concave ring: a section blend only takes material away.
+    // Round a boss's foot, a concave ring, set back further up the boss than it stands.
     let plate = block(&Frame::WORLD, Vec3::new(20.0, 20.0, 4.0), "p").unwrap();
     let on = Frame::new(Point3::new(10.0, 10.0, 4.0), Vec3::Z, Vec3::X).unwrap();
     let boss = springrep::boolean::union(&plate, &cylinder(&on, 3.0, 5.0, "b").unwrap()).unwrap();
     let foot = edge(&boss, Point3::new(13.0, 10.0, 4.0));
-    refused(fillet_conic(&boss, &[foot], 1.0, 0.5, "k"), "concave");
+    refused(fillet_conic(&boss, &[foot], 6.0, 0.5, "k"), "runs past");
     // A hole of radius 3 in the middle of a 20 × 20 block 10 thick, its rim set back 7.5: down
     // the hole that fits, but across the top it runs past the block's sides, 7 from the rim at
     // their nearest.

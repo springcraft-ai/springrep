@@ -312,9 +312,10 @@ fn corner_of(s: &Brep, e: EdgeId) -> Result<(Section, Vec2, [Vec2; 2], [Vec2; 2]
     Ok((sec, corner, [along(na, nb), along(nb, na)], [na, nb]))
 }
 
-/// `s` with each of `edges`, a straight convex edge between planes or a convex ring edge
-/// ([`ring`]), rounded by the section `blend` gives from the tangent points `setback` along each
-/// face, the corner between them. A setback past a face is refused.
+/// `s` with each of `edges`, a straight edge between planes or a ring edge ([`ring`]), blended by
+/// the section `blend` gives from the tangent points `setback` along each face, the corner between
+/// them: the region between the corner and the section is cut from a convex edge and added to a
+/// concave one. A setback past a face is refused.
 fn section_blend(
     s: &Brep,
     edges: &[EdgeId],
@@ -390,6 +391,7 @@ struct SectionTool {
     run: ends::Run,
     ends: Vec<(Point3, Vec3)>,
     clip: bool,
+    convex: bool,
 }
 
 impl SectionTool {
@@ -397,7 +399,7 @@ impl SectionTool {
     /// edge ([`sewn::piece`]).
     fn piece(&self, s: &Brep) -> Option<sewn::Piece> {
         let sec = &self.sec;
-        if sec.ring {
+        if sec.ring || !self.convex {
             return None;
         }
         sewn::piece(
@@ -412,12 +414,8 @@ impl SectionTool {
         )
     }
 
-    /// `s` less this tool, ended on its planes.
+    /// `s` less this tool at a convex edge, or with it at a concave one, ended on its planes.
     fn cut(&self, s: &Brep) -> Result<Brep> {
-        let ends = &self.ends;
-        if !self.clip || ends.is_empty() {
-            return self.sec.cut(s, self.lp.clone());
-        }
         let f = &self.sec.frame;
         let profile = Profile {
             loops: vec![self.lp.clone()],
@@ -427,15 +425,22 @@ impl SectionTool {
         } else {
             extrude(&profile, f, self.sec.len, BLEND)?
         };
-        for &(p, n) in ends.iter() {
-            tool = boolean::intersection(&tool, &half_space(&tool, p, n)?)?;
+        if self.clip {
+            for &(p, n) in &self.ends {
+                tool = boolean::intersection(&tool, &half_space(&tool, p, n)?)?;
+            }
         }
-        boolean::difference(s, &tool)
+        // Cut from a convex edge, added to a concave one.
+        if self.convex {
+            boolean::difference(s, &tool)
+        } else {
+            boolean::union(s, &tool)
+        }
     }
 }
 
-/// `s` with its straight convex edge through `mark`, between planes, rounded as [`section_blend`]
-/// rounds one; with `from`, only from the plane through it square to the edge, on `mark`'s side.
+/// `s` with its straight edge through `mark`, between planes, blended as [`section_blend`] blends
+/// one; with `from`, only from the plane through it square to the edge, on `mark`'s side.
 fn section_cut(
     s: &Brep,
     mark: Point3,
@@ -507,7 +512,12 @@ fn section_tool_ending(
         }
         return ring::tool(s, e, ends, &|alpha| [setback(alpha); 2], blend);
     }
-    let (mut sec, corner, along, normals) = corner_of(s, e)?;
+    let (mut sec, corner, mut along, normals) = corner_of(s, e)?;
+    // At a concave edge each face runs away from the edge to the outside of the other.
+    let convex = variable::convex(s, e)?;
+    if !convex {
+        along = [-along[0], -along[1]];
+    }
     if let Some(q) = from {
         let z = sec.frame.z;
         let ahead = (q - sec.frame.origin).dot(z);
@@ -521,13 +531,19 @@ fn section_tool_ending(
     let setback = setback(along[0].dot(along[1]).clamp(-1.0, 1.0).acos());
     let (ta, tb) = (corner + along[0] * setback, corner + along[1] * setback);
     let reach = setback;
-    let pts = [
-        ta,
-        ta + normals[0] * reach,
-        corner + (normals[0] + normals[1]) * reach,
-        tb + normals[1] * reach,
-        tb,
-    ];
+    // Past a convex edge's faces into the air, so no face of the tool lies on one of the solid's;
+    // a concave edge's tool is the region the blend adds itself.
+    let pts: Vec<Vec2> = if convex {
+        vec![
+            ta,
+            ta + normals[0] * reach,
+            corner + (normals[0] + normals[1]) * reach,
+            tb + normals[1] * reach,
+            tb,
+        ]
+    } else {
+        vec![ta, corner, tb]
+    };
     let mut segments: Vec<Segment> = pts
         .windows(2)
         .map(|w| Segment::Line { a: w[0], b: w[1] })
@@ -582,19 +598,22 @@ fn section_tool_ending(
         run,
         ends,
         clip: true,
+        convex,
     })
 }
 
-/// `s` with each of `edges`, a straight convex edge between planes, rounded by a conic: the
-/// rational quadratic arc from the point `setback` along one face through the edge's corner as
-/// apex to the point `setback` along the other, its shoulder `rho` of the way from the chord's
-/// middle to the corner (middle weight `rho/(1 − rho)`).
+/// `s` with each of `edges`, a straight edge between planes, rounded by a conic: the rational
+/// quadratic arc from the point `setback` along one face through the edge's corner as apex to the
+/// point `setback` along the other, its shoulder `rho` of the way from the chord's middle to the
+/// corner (middle weight `rho/(1 − rho)`). The region between the corner and the arc is taken from
+/// a convex edge and added to a concave one; an edge whose faces meet tangentially is refused.
 ///
-/// An edge may also be a convex circle, whole or an arc, between faces turned about its axis: a
+/// An edge may also be a circle, whole or an arc, between faces turned about its axis: a
 /// plane square to it, or a cylinder, cone, sphere or torus about it. The blend is then the
 /// section turned about the axis. On a face whose section is a circle the setback is the chord
 /// from the edge, and the apex is where the faces' tangents at the two contacts meet; a conic
-/// that would leave such a face is refused. A setback that runs past a face is refused.
+/// that would leave such a face, or at a concave edge enter it, is refused. A setback that runs
+/// past a face is refused.
 ///
 /// Each blend ends on the flat face at each end of its edge, or of the run of edges that continue
 /// it between the same two faces, so the rest of the solid along the same line or ring keeps its
@@ -783,11 +802,12 @@ fn g2_section(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Segment {
     Segment::Bezier { ctrl, weights }
 }
 
-/// `s` with each of `edges`, a straight convex edge between planes, rounded by the
-/// curvature-continuous section of order 2 between the points a ball of radius `offset` touches,
-/// its thumbweight such that it bends with radius `center` at its middle.
+/// `s` with each of `edges`, a straight edge between planes, rounded by the curvature-continuous
+/// section of order 2 between the points a ball of radius `offset` touches, its thumbweight such
+/// that it bends with radius `center` at its middle. The region between the corner and the section
+/// is taken from a convex edge and added to a concave one.
 ///
-/// An edge may also be a convex circle, whole or an arc, between a plane square to its axis and a
+/// An edge may also be a circle, whole or an arc, between a plane square to its axis and a
 /// cylinder or cone about it, or two such: the blend is then the section turned about the axis.
 /// A setback that runs past a face is refused. Each blend ends as [`fillet_conic`]'s does.
 pub fn fillet_g2(
