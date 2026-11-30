@@ -367,6 +367,7 @@ impl Brep {
             let (m, d) = curve.d1(0.5 * (edge.range.0 + edge.range.1));
             let Some(t) = d.unit() else { continue };
             let len = crate::topo::radial::length(curve, edge.range);
+            let tm = 0.5 * (edge.range.0 + edge.range.1);
             let sides: Vec<radial::Side> = us
                 .iter()
                 .map(|&c| {
@@ -379,6 +380,7 @@ impl Brep {
                         } else {
                             t
                         },
+                        uv: self.coedge_uvs(c, &[tm])[0],
                     }
                 })
                 .collect();

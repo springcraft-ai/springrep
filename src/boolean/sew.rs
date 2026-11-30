@@ -178,6 +178,7 @@ fn around_uses(
                     surface: &faces[fi].surface,
                     reversed: faces[fi].reversed,
                     travel: if tr.t1 >= tr.t0 { t } else { -t },
+                    uv: tr.mid_uv(&faces[fi].surface),
                 }
             })
             .collect();

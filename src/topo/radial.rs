@@ -2,18 +2,22 @@
 //! bound a wedge of material between them, partners, and which an empty wedge, beside each other.
 
 use crate::geom::{Curve, Surface};
-use crate::math::{Point3, Vec3};
+use crate::math::{Point3, Vec2, Vec3};
 use crate::tol;
 
 /// Pairs of indices into the sides round an edge.
 pub(crate) type Pairs = Vec<(usize, usize)>;
 
-/// One face's use of an edge: its surface, whether the face is the surface turned inside out, and
-/// the way its loop runs along the edge.
+/// One face's use of an edge: its surface, whether the face is the surface turned inside out, the
+/// way its loop runs along the edge, and the face's parameters at the point the sides are ordered
+/// round. A surface of revolution whose meridian crosses its axis gives each point a pair of
+/// parameters from each half of the meridian, with the natural normal opposite at the two, and a
+/// face uses one half: its normal is read on that half.
 pub(crate) struct Side<'a> {
     pub surface: &'a Surface,
     pub reversed: bool,
     pub travel: Vec3,
+    pub uv: Vec2,
 }
 
 /// An edge's length over `range`, near enough to size a step by: a closed edge's ends meet, so its
@@ -28,8 +32,8 @@ pub(crate) fn length(c: &Curve, range: (f64, f64)) -> f64 {
         .sum()
 }
 
-fn outward(s: &Side, p: Point3) -> Vec3 {
-    let uv = s.surface.project(p);
+/// The face's outward normal at its parameters `uv`.
+fn outward(s: &Side, uv: Vec2) -> Vec3 {
     let n = s.surface.normal(uv.x, uv.y);
     if s.reversed { -n } else { n }
 }
@@ -47,15 +51,15 @@ pub(crate) fn round(m: Point3, t: Vec3, len: f64, sides: &[Side]) -> Option<(Pai
     let mut axes: Option<(Vec3, Vec3)> = None;
     for (i, s) in sides.iter().enumerate() {
         // A loop keeps its face's material on its left, seen from outside.
-        let into = outward(s, m).cross(s.travel).unit()?;
-        let uv = s.surface.project(m + into * step);
+        let into = outward(s, s.uv).cross(s.travel).unit()?;
+        let uv = s.surface.project_near(m + into * step, s.uv);
         let q = s.surface.eval(uv.x, uv.y);
         let w = q - m;
         let w = (w - t * w.dot(t)).unit()?;
         let (a, b) = *axes.get_or_insert((w, t.cross(w)));
         let angle = w.dot(b).atan2(w.dot(a));
         // Whether the face's material lies ahead of it, turning the way the angle grows.
-        let ahead = (-outward(s, q)).dot(t.cross(w)) > 0.0;
+        let ahead = (-outward(s, uv)).dot(t.cross(w)) > 0.0;
         around.push((angle, ahead, i));
     }
     around.sort_by(|x, y| x.0.total_cmp(&y.0));
