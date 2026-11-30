@@ -31,7 +31,10 @@
 //! no point that `S`'s own rays leave undecided for lying on its boundary; `S` then answers by
 //! [`Rays::parity`], the general path there. A point this does not settle (nearer the boundary,
 //! or one `S` leaves undecided) takes the general path on the image, which also gives a point on
-//! the boundary its meaning.
+//! the boundary its meaning. The image's seeds, a mesh of its rational faces and the costliest
+//! part of preparing its rays, are built only then (see `Rays::puts_off_seeds`): a point settled
+//! here needs none of them, and `R` takes the image's widest tolerance from its edges and
+//! vertices, as its seeds do.
 //!
 //! Whether `q` lies farther than `ρ` from `∂S` is settled conservatively by [`Rays::clear`]:
 //! only faces with a cell that near can come that near, and each is ruled out by a lower bound on
@@ -186,10 +189,11 @@ pub(super) struct Mapped<'a> {
 }
 
 impl<'a> Mapped<'a> {
-    /// `None` where the source has no rays, or no finite size.
+    /// `None` where the source has no rays, or no finite size. `image_widest` is the widest
+    /// tolerance of the image's edges and vertices, the one its seeds keep.
     pub(super) fn new(pre: &'a Preimage, image_widest: f64) -> Option<Mapped<'a>> {
         let source = Rays::new(&pre.source).ok()?;
-        let s = &source.seeds;
+        let s = source.seeds();
         // The source lies within its cells' box, widened by the deflection.
         let size = (0..3)
             .map(|k| s.reach.min[k].abs().max(s.reach.max[k].abs()))
@@ -237,15 +241,16 @@ impl Rays<'_> {
     /// tolerance from `q`, which keeps the face, and the edges within that tolerance of it, more
     /// than `r` away. False wherever that does not show it.
     pub(super) fn clear(&self, q: Point3, r: f64) -> bool {
-        let widest = self.seeds.widest;
+        let seeds = self.seeds();
+        let widest = seeds.widest;
         let reach = r + self.on_face_reach();
         let at = Aabb { min: q, max: q };
         let mut near = Vec::new();
-        self.seeds.tree.within(&at, reach, &mut near);
-        let boxes = self.seeds.tree.boxes();
+        seeds.tree.within(&at, reach, &mut near);
+        let boxes = seeds.tree.boxes();
         let mut asked: Vec<FaceId> = Vec::new();
         for &k in &near {
-            let (f, cell) = &self.seeds.cells[k];
+            let (f, cell) = &seeds.cells[k];
             if asked.contains(f) || box_gap(&boxes[k], &at) > reach {
                 continue;
             }
@@ -324,8 +329,14 @@ pub(super) fn surface_clear(s: &Surface, q: Point3, r: f64) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        boolean, edit::affine, math::Transform, measure, mesh, primitive, rays::Side, topo::FaceId,
+        Error, boolean,
+        edit::affine,
+        math::Transform,
+        measure, mesh, primitive,
+        rays::{Hit, Side, widest},
+        topo::FaceId,
     };
+    use std::{rc::Rc, sync::Arc};
 
     /// A fixed generator, uniform in `[0, 1)`.
     struct Lcg(u64);
@@ -597,6 +608,217 @@ mod tests {
         let pre = Preimage::of(&block, &a).unwrap();
         assert!(pre.shrink <= 0.5 && pre.shrink > 0.4);
         assert!(pre.norm >= (4.0f64 + 0.25 + 1.0).sqrt());
+    }
+
+    /// Points to place against the image `pre` keeps the source of: `count` drawn through the
+    /// source's box, grown, then mapped; and points off the source's faces along the image's
+    /// normal by each of `steps`, both ways.
+    fn probes(pre: &Preimage, rng: &mut Lcg, count: usize, steps: &[f64]) -> Vec<Point3> {
+        let bb = measure::bbox(&pre.source);
+        let mut out: Vec<Point3> = (0..count)
+            .map(|_| {
+                pre.forward
+                    .point(within(&bb, Vec3::new(rng.next(), rng.next(), rng.next())))
+            })
+            .collect();
+        let seed = mesh::seed_mesh(&pre.source).unwrap();
+        let m = &seed.mesh;
+        for (f, range) in &m.faces {
+            for k in range.clone().step_by(1 + range.len() / 4) {
+                let y = m.positions[m.triangles[k][0] as usize];
+                let x = pre.forward.point(y);
+                let n = normal_at(&pre.source, *f, y, pre);
+                for &d in steps {
+                    out.extend([x + n * d, x - n * d]);
+                }
+            }
+        }
+        out
+    }
+
+    /// The images of [`sources`] by [`maps`] that keep their source.
+    fn images(rng: &mut Lcg) -> Vec<Brep> {
+        let mut out = Vec::new();
+        for b in &sources() {
+            for a in maps(rng) {
+                if let Ok(image) = affine(b, &a)
+                    && image.arena().preimage.get().is_some()
+                {
+                    out.push(image);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn an_image_builds_its_seeds_only_for_what_its_source_does_not_settle() {
+        let mut rng = Lcg(0x1a2e_5eed);
+        let (mut images_seen, mut built_by_a_point) = (0, 0);
+        for image in images(&mut rng) {
+            images_seen += 1;
+            let pre = image.arena().preimage.get().unwrap();
+            let points = probes(pre, &mut rng, 200, &[3e-8, 3e-7, 3e-6, 3e-5, 3e-3]);
+            let lazy = Rays::new(&image).unwrap();
+            assert!(lazy.puts_off_seeds());
+            assert!(lazy.seeds.get().is_none() && image.arena().rays.get().is_none());
+            let mapped = lazy.mapped.as_deref().unwrap();
+            // Points the source settles build nothing.
+            for &p in &points {
+                if mapped.settles(p).is_some() {
+                    lazy.side(p);
+                }
+            }
+            assert!(lazy.seeds.get().is_none() && image.arena().rays.get().is_none());
+            // Rays as `new` makes them for any other arena: the seeds built at once.
+            let at_once = Rays::new(&image).unwrap();
+            at_once.build_seeds().unwrap();
+            // The widest tolerance `new` gave the source's rays without the seeds is theirs.
+            assert_eq!(widest(&image).to_bits(), at_once.seeds().widest.to_bits());
+            // Rays that put their seeds off and first need them for a point, for a parity or
+            // for a ray, then answer every point and ray as those built at once do.
+            let by_point = Rays::new(&image).unwrap();
+            let by_parity = Rays::new(&image).unwrap();
+            let by_ray = Rays::new(&image).unwrap();
+            let middle = {
+                let bb = measure::bbox(&image);
+                (bb.min + bb.max) * 0.5
+            };
+            for (k, &p) in points.iter().enumerate() {
+                let want = at_once.holds(p);
+                assert_eq!(lazy.holds(p), want, "{p:?}");
+                assert_eq!(by_point.holds(p), want, "{p:?}");
+                assert_eq!(by_point.side(p), at_once.side(p), "{p:?}");
+                assert_eq!(by_parity.parity(p), at_once.parity(p), "{p:?}");
+                if k % 16 == 0 {
+                    let d = middle - p + rng.unit();
+                    assert_eq!(
+                        by_ray.cast(p, d, (0.0, 1e3)),
+                        at_once.cast(p, d, (0.0, 1e3))
+                    );
+                }
+            }
+            built_by_a_point += usize::from(lazy.seeds.get().is_some());
+            // All share the arena's seeds.
+            for rays in [&lazy, &by_point, &by_parity, &by_ray] {
+                if let Some(seeds) = rays.seeds.get() {
+                    assert!(Arc::ptr_eq(seeds, at_once.seeds.get().unwrap()));
+                }
+            }
+        }
+        assert!(images_seen >= 30, "{images_seen}");
+        // The points within the tolerance of the boundary need the image's own seeds.
+        assert_eq!(built_by_a_point, images_seen);
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_meshed_is_searched_by_its_faces_boxes() {
+        let mut rng = Lcg(0xb0_c5e5);
+        let mut cast = 0;
+        for image in images(&mut rng).into_iter().step_by(3) {
+            let pre = image.arena().preimage.get().unwrap();
+            // The same image, whose seed mesh fails.
+            let failing = affine(&pre.source, &pre.forward).unwrap();
+            assert!(failing.arena().preimage.get().is_some());
+            let no_mesh = Err(Error::Numerical("no mesh".into()));
+            assert!(failing.arena().rays.set(no_mesh).is_ok());
+            let boxed = Rays::new(&failing).unwrap();
+            let meshed = Rays::new(&image).unwrap();
+            for p in probes(pre, &mut rng, 100, &[3e-8, 3e-6, 3e-5, 3e-3]) {
+                assert_eq!(boxed.side(p), meshed.side(p), "{p:?}");
+                assert_eq!(boxed.parity(p), meshed.parity(p), "{p:?}");
+            }
+            assert!(
+                boxed
+                    .seeds()
+                    .cells
+                    .iter()
+                    .all(|(_, c)| matches!(c, Cell::Box(_)))
+            );
+            // Rays through the middle cross where those seeded by the mesh do.
+            let bb = measure::bbox(&image);
+            let middle = (bb.min + bb.max) * 0.5;
+            let size = bb.diagonal();
+            for _ in 0..20 {
+                let o = middle + rng.unit() * size;
+                let d = middle - o + rng.unit() * (0.2 * size);
+                let ts = |h: Vec<Hit>| h.iter().map(|h| h.t).collect::<Vec<f64>>();
+                let x = ts(boxed.cast(o, d, (0.0, 3.0 * size)).unwrap());
+                let y = ts(meshed.cast(o, d, (0.0, 3.0 * size)).unwrap());
+                assert_eq!(x.len(), y.len(), "from {o:?}: {x:?} {y:?}");
+                assert!(x.iter().zip(&y).all(|(a, b)| (a - b).abs() <= 1e-9 * size));
+                cast += x.len();
+            }
+            // Rays that do not put their seeds off still fail for want of them.
+            let bare = plain(&failing);
+            let no_mesh = Err(Error::Numerical("no mesh".into()));
+            assert!(bare.arena().rays.set(no_mesh).is_ok());
+            assert!(Rays::new(&bare).is_err());
+        }
+        assert!(cast > 0);
+    }
+
+    #[test]
+    fn an_image_whose_source_has_no_rays_builds_its_seeds_at_once() {
+        let ball = primitive::sphere(&Frame::WORLD, 1.0, "s").unwrap();
+        let a = Affine {
+            m: [[2.0, 0.5, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.5]],
+            t: Vec3::new(1.0, 0.0, 0.0),
+        };
+        let image = affine(&ball, &a).unwrap();
+        let pre = image.arena().preimage.get().unwrap();
+        let no_seeds = Err(Error::Numerical("no seeds".into()));
+        assert!(pre.source.arena().rays.set(no_seeds).is_ok());
+        let rays = Rays::new(&image).unwrap();
+        assert!(rays.mapped.is_none() && !rays.puts_off_seeds());
+        assert!(rays.seeds.get().is_some());
+        assert_eq!(rays.side(a.point(Point3::ZERO)), Side::Inside);
+        // And fails with them, as before.
+        let failing = affine(&ball, &a).unwrap();
+        let no_mesh = Err(Error::Numerical("no mesh".into()));
+        assert!(failing.arena().rays.set(no_mesh).is_ok());
+        assert!(Rays::new(&failing).is_err());
+    }
+
+    #[test]
+    fn domains_asked_before_an_images_seeds_stay_its_own_and_later_ones_are_shared() {
+        let ball = primitive::sphere(&Frame::WORLD, 1.0, "s").unwrap();
+        let a = Affine {
+            m: [[2.0, 0.5, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.5]],
+            t: Vec3::new(1.0, 0.0, 0.0),
+        };
+        let image = affine(&ball, &a).unwrap();
+        // A point on the boundary, which only the image's own seeds place.
+        let on = a.point(Vec3::new(0.6, 0.0, 0.8));
+        let kept = || super::super::KEPT.with(|k| k.borrow().clone());
+        let first = Rays::new(&image).unwrap();
+        let f = image.face_ids().next().unwrap();
+        let early: *const _ = first.domain(f);
+        assert!(first.seeds.get().is_none());
+        assert_eq!(first.side(on), Side::On);
+        assert!(first.seeds.get().is_some());
+        assert!(std::ptr::eq(first.domain(f), early));
+        // Its own, which no other rays are handed.
+        assert!(kept().is_none_or(|(_, d)| !Rc::ptr_eq(&d, first.domains())));
+        // Rays that build their seeds first take the domains this thread keeps for the arena.
+        let second = Rays::new(&image).unwrap();
+        assert_eq!(second.side(on), Side::On);
+        let seeds = second.seeds.get().unwrap();
+        assert!(Arc::ptr_eq(seeds, first.seeds.get().unwrap()));
+        let (s, d) = kept().unwrap();
+        assert!(s.ptr_eq(&Arc::downgrade(seeds)) && Rc::ptr_eq(&d, second.domains()));
+        for f in image.face_ids() {
+            assert!(second.domain(f).surface == image.face(f).surface);
+        }
+        // Another arena of as many faces takes none of them.
+        let other = affine(&ball, &Affine { t: Vec3::ZERO, ..a }).unwrap();
+        assert_eq!(other.face_count(), image.face_count());
+        let third = Rays::new(&other).unwrap();
+        assert_eq!(third.side(a.vector(Vec3::new(0.6, 0.0, 0.8))), Side::On);
+        assert!(!Rc::ptr_eq(third.domains(), second.domains()));
+        for f in other.face_ids() {
+            assert!(third.domain(f).surface == other.face(f).surface);
+        }
     }
 
     #[test]

@@ -85,21 +85,24 @@ pub enum Side {
 /// trimmed domain on its surface.
 pub struct Rays<'a> {
     b: &'a Brep,
-    seeds: Arc<Seeds>,
+    /// The arena's seeds, set by [`Rays::new`], but for an image that puts them off (see
+    /// [`Rays::puts_off_seeds`]), which builds them when a point or a ray first needs them.
+    seeds: OnceCell<Arc<Seeds>>,
     /// Each face's trimmed domain, worked out when a ray or a point first asks about the face,
-    /// and shared with the arena's other rays on this thread.
-    domains: Domains,
+    /// and shared with the arena's other rays on this thread once the seeds that name the arena
+    /// are built.
+    domains: OnceCell<Domains>,
     /// For a convex solid, the region each face's surface bounds: the solid is where every one
-    /// holds the point. `None` for any other arena.
-    convex: Option<Arc<Convex>>,
+    /// holds the point. `None` for any other arena. Set with the seeds, which keep the proof.
+    convex: OnceCell<Option<Arc<Convex>>>,
     /// Where the arena is an affine image of another solid (see [`mapped`]), that solid's rays,
     /// which settle a point mapped back to it wherever that answers as the arena's would.
     mapped: Option<Box<mapped::Mapped<'a>>>,
 }
 
-// The domains are cells filled once: a domain whose making panics leaves its cell empty, and the
-// next ask makes it afresh, so nothing a panic interrupts is seen half made. `Rays` stays as
-// unwind safe as it was when it held its domains outright.
+// The seeds, the domains and the convex proof are cells filled once: one whose making panics is
+// left empty, and the next ask makes it afresh, so nothing a panic interrupts is seen half made.
+// `Rays` stays as unwind safe as it was when it held them outright.
 impl std::panic::UnwindSafe for Rays<'_> {}
 
 /// A convex solid's faces' regions (see [`convex`]), and what they settle.
@@ -144,6 +147,8 @@ impl Convex {
 /// holds. A cell is a triangle of the arena's seed mesh, which the face lies within the mesh's
 /// deflection of; or, where every face's surface meets a line in closed form, so that a face is
 /// searched along the whole stretch of a ray through its box at no more cost, the face's box.
+/// Boxes also stand in for the mesh of an image that put off its seeds and then cannot be meshed
+/// (see [`Rays::puts_off_seeds`]).
 #[derive(Debug)]
 pub(crate) struct Seeds {
     /// Each cell and its face, at the index the tree names it by.
@@ -171,31 +176,41 @@ enum Cell {
     Box(Aabb),
 }
 
+/// The widest tolerance of any edge or vertex of `b`: the linear one but on imported geometry.
+fn widest(b: &Brep) -> f64 {
+    let (vertices, edges) = b.tolerant();
+    vertices
+        .iter()
+        .map(|v| v.1)
+        .chain(edges.iter().map(|e| e.1))
+        .fold(tol::LINEAR, f64::max)
+}
+
 impl Seeds {
     fn new(b: &Brep) -> Result<Arc<Seeds>> {
-        let (vertices, edges) = b.tolerant();
-        let widest = vertices
-            .iter()
-            .map(|v| v.1)
-            .chain(edges.iter().map(|e| e.1))
-            .fold(tol::LINEAR, f64::max);
-        if let Some(boxes) = closed_form_boxes(b) {
-            let mut reach = Aabb::EMPTY;
-            boxes.iter().for_each(|(_, bb)| reach.union(bb));
-            return Ok(Arc::new(Seeds {
-                tree: Bvh::of_boxes(boxes.iter().map(|(_, bb)| *bb).collect()),
-                cells: boxes
-                    .into_iter()
-                    .map(|(f, bb)| (f, Cell::Box(bb)))
-                    .collect(),
-                deflection: 0.0,
-                pad: 2.0 * widest,
-                widest,
-                reach,
-                convex: OnceLock::new(),
-            }));
+        let widest = widest(b);
+        if boxable(b, false) {
+            return Ok(Seeds::boxed(face_boxes(b), widest));
         }
         Seeds::meshed(b, widest)
+    }
+
+    /// The seeds whose cells are the faces' boxes.
+    fn boxed(boxes: Vec<(FaceId, Aabb)>, widest: f64) -> Arc<Seeds> {
+        let mut reach = Aabb::EMPTY;
+        boxes.iter().for_each(|(_, bb)| reach.union(bb));
+        Arc::new(Seeds {
+            tree: Bvh::of_boxes(boxes.iter().map(|(_, bb)| *bb).collect()),
+            cells: boxes
+                .into_iter()
+                .map(|(f, bb)| (f, Cell::Box(bb)))
+                .collect(),
+            deflection: 0.0,
+            pad: 2.0 * widest,
+            widest,
+            reach,
+            convex: OnceLock::new(),
+        })
     }
 
     /// The seeds from the arena's seed mesh, its triangles the cells.
@@ -235,21 +250,54 @@ impl Seeds {
     }
 }
 
-/// Each face's box, where every face lies on a plane, cylinder, cone, sphere or torus, whose
-/// meeting with a line has a closed form, and no edge is a rational spline; `None` for any other
-/// arena. The box holds the face's edges, at their ends and coordinate extremes or, for a spline,
-/// its control points, and for a sphere or a torus the whole surface: a plane face lies in the
-/// convex hull of its edges, and a cylinder or cone face is ruled by lines along which each
-/// coordinate peaks at the face's boundary.
-fn closed_form_boxes(b: &Brep) -> Option<Vec<(FaceId, Aabb)>> {
+/// Whether [`face_boxes`] bounds every face of `b`: where every face lies on a plane, cylinder,
+/// cone, sphere or torus, whose meeting with a line has a closed form, and no edge is a rational
+/// spline; or, with `splines`, also where faces lie on spline surfaces and edges are rational
+/// splines, which lie in the hulls of their control points as well.
+///
+/// Without `splines`, these are the arenas whose seeds are boxes: a face is searched along the
+/// whole stretch of a ray through its box at no more cost than through a triangle. A spline face
+/// is searched along such a stretch by the same exact intersection as along a triangle's,
+/// [`curve_surface`], which cuts the surface into Bézier patches, drops each whose control points
+/// the line clears or whose stretch of the line lies beyond the range, and solves or halves the
+/// rest, within the same bound on its work: a longer stretch finds every crossing a shorter one
+/// does, at more cost. So an image falls back to boxes only where it cannot be meshed.
+fn boxable(b: &Brep, splines: bool) -> bool {
+    b.face_ids().all(|f| {
+        let face = b.face(f);
+        let surface = match &face.surface {
+            Surface::Plane(_) | Surface::Cylinder(_) | Surface::Sphere(_) | Surface::Torus(_) => {
+                true
+            }
+            Surface::Cone(c) => c.half_angle.cos().abs() > 1e-9,
+            Surface::Nurbs(_) => splines,
+            _ => false,
+        };
+        surface
+            && (splines
+                || face.loops.iter().all(|&lp| {
+                    b.lp(lp).coedges.iter().all(|&co| {
+                        let edge = b.edge(b.coedge(co).edge);
+                        !matches!(edge.curve, Some(Curve::Nurbs(_)))
+                    })
+                }))
+    })
+}
+
+/// Each face's box, for an arena [`boxable`] bounds. The box holds the face's edges, at their ends
+/// and coordinate extremes or, for a spline or a rational spline, its control points, and for a
+/// sphere, a torus or a spline surface the whole surface: a plane face lies in the convex hull of
+/// its edges, a cylinder or cone face is ruled by lines along which each coordinate peaks at the
+/// face's boundary, and a spline surface or curve lies in the convex hull of its control points,
+/// its weights being positive (Piegl and Tiller, *The NURBS Book*, 2nd ed., 1997, §4.2, §4.4).
+fn face_boxes(b: &Brep) -> Vec<(FaceId, Aabb)> {
     let axes = [Vec3::X, Vec3::Y, Vec3::Z];
     b.face_ids()
         .map(|f| {
             let face = b.face(f);
             let mut bb = Aabb::EMPTY;
             match &face.surface {
-                Surface::Plane(_) | Surface::Cylinder(_) => {}
-                Surface::Cone(c) if c.half_angle.cos().abs() > 1e-9 => {}
+                Surface::Nurbs(ns) => ns.control_points().iter().for_each(|&q| bb.add(q)),
                 Surface::Sphere(s) => {
                     let r = Vec3::new(s.radius, s.radius, s.radius);
                     bb.add(s.frame.origin - r);
@@ -265,7 +313,8 @@ fn closed_form_boxes(b: &Brep) -> Option<Vec<(FaceId, Aabb)>> {
                     bb.add(t.frame.origin - r);
                     bb.add(t.frame.origin + r);
                 }
-                _ => return None,
+                // A plane, cylinder or cone face: its edges bound it.
+                _ => {}
             }
             for &lp in &face.loops {
                 for &co in &b.lp(lp).coedges {
@@ -273,10 +322,11 @@ fn closed_form_boxes(b: &Brep) -> Option<Vec<(FaceId, Aabb)>> {
                     bb.add(b.vertex(edge.start).point);
                     bb.add(b.vertex(edge.end).point);
                     let Some(c) = &edge.curve else { continue };
-                    if matches!(c, Curve::Nurbs(_)) {
-                        return None;
-                    }
                     // A spline lies in the convex hull of its control points.
+                    if let Curve::Nurbs(n) = c {
+                        n.control_points().iter().for_each(|&q| bb.add(q));
+                        continue;
+                    }
                     if let Some(s) = c.spline() {
                         s.control_points().iter().for_each(|&q| bb.add(q));
                         continue;
@@ -291,7 +341,7 @@ fn closed_form_boxes(b: &Brep) -> Option<Vec<(FaceId, Aabb)>> {
                     }
                 }
             }
-            Some((f, bb))
+            (f, bb)
         })
         .collect()
 }
@@ -309,45 +359,117 @@ thread_local! {
 }
 
 impl<'a> Rays<'a> {
+    /// The arena prepared for rays: the cells a ray's search starts from, its faces' boxes or the
+    /// triangles of its seed mesh, built once for the arena and shared by all its rays.
+    ///
+    /// Fails where the arena's seed mesh, which seeds rays unless every face lies on a plane,
+    /// cylinder, cone, sphere or torus, cannot be built. An affine image that keeps the solid it
+    /// was mapped from, where that solid's own rays can be prepared, does not build its seeds
+    /// here: they are built when a point the source does not settle, or a ray, first needs them,
+    /// and where the image's mesh then cannot be built its faces' boxes stand in for it. So
+    /// `new` does not fail for such an image for want of a mesh, and no method fails later for
+    /// it either.
     pub fn new(b: &'a Brep) -> Result<Rays<'a>> {
-        let seeds = b.arena().rays.get_or_init(|| Seeds::new(b)).clone()?;
-        let domains = KEPT.with(|kept| {
-            let mut kept = kept.borrow_mut();
-            match &*kept {
-                Some((s, d)) if s.ptr_eq(&Arc::downgrade(&seeds)) && d.len() == b.face_count() => {
-                    d.clone()
-                }
-                _ => {
-                    let d: Domains = b.face_ids().map(|_| OnceCell::new()).collect();
-                    *kept = Some((Arc::downgrade(&seeds), d.clone()));
-                    d
-                }
-            }
-        });
-        let mut rays = Rays {
-            b,
-            seeds,
-            domains,
-            convex: None,
-            mapped: None,
-        };
-        rays.convex = rays
-            .seeds
-            .convex
-            .get_or_init(|| rays.convex_regions())
-            .clone();
-        rays.mapped = b
+        let mapped = b
             .arena()
             .preimage
             .get()
-            .and_then(|pre| mapped::Mapped::new(pre, rays.seeds.widest))
+            .and_then(|pre| mapped::Mapped::new(pre, widest(b)))
             .map(Box::new);
+        let rays = Rays {
+            b,
+            seeds: OnceCell::new(),
+            domains: OnceCell::new(),
+            convex: OnceCell::new(),
+            mapped,
+        };
+        if !rays.puts_off_seeds() {
+            rays.build_seeds()?;
+        }
         Ok(rays)
+    }
+
+    /// Builds the arena's seeds now, with the domains named by them and the convex proof they
+    /// keep, as [`Rays::new`] does for rays that do not put them off; the arena's error where its
+    /// seeds cannot be built.
+    fn build_seeds(&self) -> Result<()> {
+        let seeds = self
+            .b
+            .arena()
+            .rays
+            .get_or_init(|| Seeds::new(self.b))
+            .clone()?;
+        let _ = self.seeds.set(seeds);
+        self.domains();
+        self.convex();
+        Ok(())
+    }
+
+    /// Whether these rays put off building the arena's seeds until a point or a ray needs them:
+    /// where the arena is an affine image whose source settles points (see [`mapped`]), and its
+    /// faces' boxes can stand in for its mesh should that fail, which the planes and spline
+    /// surfaces an image's faces lie on always can ([`boxable`]). A point the source settles
+    /// then needs no mesh of the image, and every other answer is the one the seeds give as if
+    /// built at once: they are the same seeds, the arena's, built by the same call.
+    fn puts_off_seeds(&self) -> bool {
+        self.mapped.is_some() && boxable(self.b, true)
+    }
+
+    /// The arena's seeds, built now if put off: those every ray of the arena shares, or, where an
+    /// image that put them off cannot be meshed, its faces' boxes, which hold its faces (see
+    /// [`face_boxes`]).
+    fn seeds(&self) -> &Seeds {
+        self.seeds.get_or_init(|| {
+            match self.b.arena().rays.get_or_init(|| Seeds::new(self.b)) {
+                Ok(seeds) => seeds.clone(),
+                // Only rays that put their seeds off come here, `new` having failed for any
+                // other, and those [`boxable`] has bounded.
+                Err(_) => Seeds::boxed(face_boxes(self.b), widest(self.b)),
+            }
+        })
+    }
+
+    /// Each face's trimmed domain: those the arena's other rays on this thread share, once the
+    /// seeds that name the arena are built, and until then these rays' own.
+    fn domains(&self) -> &Domains {
+        self.domains.get_or_init(|| {
+            let fresh = || -> Domains { self.b.face_ids().map(|_| OnceCell::new()).collect() };
+            let Some(seeds) = self.seeds.get() else {
+                return fresh();
+            };
+            KEPT.with(|kept| {
+                let mut kept = kept.borrow_mut();
+                match &*kept {
+                    Some((s, d))
+                        if s.ptr_eq(&Arc::downgrade(seeds)) && d.len() == self.b.face_count() =>
+                    {
+                        d.clone()
+                    }
+                    _ => {
+                        let d = fresh();
+                        *kept = Some((Arc::downgrade(seeds), d.clone()));
+                        d
+                    }
+                }
+            })
+        })
+    }
+
+    /// The regions of a convex solid's faces, proved once for the arena's seeds.
+    fn convex(&self) -> Option<&Convex> {
+        self.convex
+            .get_or_init(|| {
+                self.seeds()
+                    .convex
+                    .get_or_init(|| self.convex_regions())
+                    .clone()
+            })
+            .as_deref()
     }
 
     /// Face `f`'s trimmed domain.
     pub(crate) fn domain(&self, f: FaceId) -> &Domain {
-        self.domains[f.index()].get_or_init(|| face_domain(self.b, f))
+        self.domains()[f.index()].get_or_init(|| face_domain(self.b, f))
     }
 
     /// The regions of the solid's faces, where it is proved convex.
@@ -377,7 +499,8 @@ impl<'a> Rays<'a> {
     /// `None` on the boundary.
     ///
     /// A convex solid answers from its faces' regions, away from its boundary, as rays would (see
-    /// [`Convex`]).
+    /// [`Convex`]). An affine image that put off its seeds builds them for the first point its
+    /// source does not settle (see [`Rays::new`]).
     pub fn holds(&self, p: Point3) -> Option<bool> {
         self.decide(p, true)
     }
@@ -394,16 +517,17 @@ impl<'a> Rays<'a> {
         if let Some(held) = self.mapped.as_ref().and_then(|m| m.settles(p)) {
             return Some(held);
         }
-        if self.seeds.cells.is_empty() {
+        let seeds = self.seeds();
+        if seeds.cells.is_empty() {
             return Some(false);
         }
-        let reach = &self.seeds.reach;
+        let reach = &seeds.reach;
         // The arena lies within the deflection of its cells' box.
-        let pad = self.seeds.deflection + self.seeds.widest;
+        let pad = seeds.deflection + seeds.widest;
         if (0..3).any(|k| p[k] < reach.min[k] - pad || p[k] > reach.max[k] + pad) {
             return Some(false);
         }
-        if let Some(convex) = &self.convex {
+        if let Some(convex) = self.convex() {
             let out = convex.outside(p);
             if out > CLEAR {
                 return Some(false);
@@ -425,12 +549,13 @@ impl<'a> Rays<'a> {
     /// cell, among others.
     fn on_a_face(&self, p: Point3, near: &[usize]) -> bool {
         let pad = self.on_face_reach();
-        let boxes = self.seeds.tree.boxes();
+        let seeds = self.seeds();
+        let boxes = seeds.tree.boxes();
         let point = Aabb { min: p, max: p };
         // Each face once, at its first cell that near, until one holds the point.
         let mut asked: Vec<FaceId> = Vec::new();
         for &k in near {
-            let (f, cell) = &self.seeds.cells[k];
+            let (f, cell) = &seeds.cells[k];
             if asked.contains(f) || box_gap(&boxes[k], &point) > pad {
                 continue;
             }
@@ -449,7 +574,8 @@ impl<'a> Rays<'a> {
 
     /// How near its cells a point a face holds within the tolerance can lie.
     fn on_face_reach(&self) -> f64 {
-        self.seeds.deflection + self.seeds.widest
+        let seeds = self.seeds();
+        seeds.deflection + seeds.widest
     }
 
     /// [`Rays::holds`] by rays alone.
@@ -464,15 +590,14 @@ impl<'a> Rays<'a> {
     /// be, wherever that reach is no wider than the pad: the faces are asked among them, with no
     /// search of their own.
     fn cast_from(&self, p: Point3, faces_hold: bool) -> Option<bool> {
-        let reach = &self.seeds.reach;
+        let seeds = self.seeds();
+        let reach = &seeds.reach;
         let far = reach.min.dist(p).max(reach.max.dist(p)) + reach.diagonal() + 1.0;
         let mut ask_faces = faces_hold;
-        if ask_faces && self.on_face_reach() > self.seeds.pad {
+        if ask_faces && self.on_face_reach() > seeds.pad {
             let mut near = Vec::new();
             let pad = self.on_face_reach();
-            self.seeds
-                .tree
-                .within(&Aabb { min: p, max: p }, pad, &mut near);
+            seeds.tree.within(&Aabb { min: p, max: p }, pad, &mut near);
             if self.on_a_face(p, &near) {
                 return None;
             }
@@ -501,7 +626,9 @@ impl<'a> Rays<'a> {
     }
 
     /// Where `p` lies against the arena's solids. A point no ray decides is one every ray leaves
-    /// through a face, an edge or a touch at its start: a point of the boundary.
+    /// through a face, an edge or a touch at its start: a point of the boundary. As
+    /// [`Rays::holds`], an affine image that put off its seeds builds them for the first point
+    /// its source does not settle.
     pub fn side(&self, p: Point3) -> Side {
         match self.holds(p) {
             Some(true) => Side::Inside,
@@ -511,7 +638,8 @@ impl<'a> Rays<'a> {
     }
 
     /// Every crossing of the ray `o + t·d` with the arena's faces for `t` in `[t0, t1]`, nearest
-    /// first, `t` measured along `d` made a unit.
+    /// first, `t` measured along `d` made a unit. An affine image that put off its seeds builds
+    /// them for its first ray (see [`Rays::new`]).
     pub fn cast(&self, o: Point3, d: Vec3, range: (f64, f64)) -> Result<Vec<Hit>> {
         let Some(d) = d.unit() else {
             return Err(Error::InvalidInput("a ray needs a direction".into()));
@@ -536,11 +664,10 @@ impl<'a> Rays<'a> {
 
     /// The cells whose boxes, widened by the search's pad, the ray's range, as widened, passes.
     fn cells_along(&self, o: Point3, d: Vec3, (t0, t1): (f64, f64)) -> Vec<usize> {
-        let pad = self.seeds.pad;
+        let seeds = self.seeds();
+        let pad = seeds.pad;
         let mut near = Vec::new();
-        self.seeds
-            .tree
-            .along(o, d, (t0 - pad, t1 + pad), pad, &mut near);
+        seeds.tree.along(o, d, (t0 - pad, t1 + pad), pad, &mut near);
         near
     }
 
@@ -552,12 +679,13 @@ impl<'a> Rays<'a> {
         (t0, t1): (f64, f64),
         near: &[usize],
     ) -> Vec<Hit> {
-        let pad = self.seeds.pad;
+        let seeds = self.seeds();
+        let pad = seeds.pad;
         let (s0, s1) = (t0 - pad, t1 + pad);
         let (a, z) = (o + d * s0, o + d * s1);
         let mut stretches: BTreeMap<FaceId, Vec<(f64, f64)>> = BTreeMap::new();
         for &k in near {
-            let (f, cell) = &self.seeds.cells[k];
+            let (f, cell) = &seeds.cells[k];
             let (lo, hi) = match cell {
                 Cell::Tri(tri) => {
                     if segment_triangle(a, z, tri).0 > pad {
@@ -749,10 +877,29 @@ mod tests {
     use crate::{measure, primitive};
     use std::f64::consts::{PI, TAU};
 
+    /// `Rays` is unwind safe and `Unpin`, and neither `Send`, `Sync` nor ref unwind safe: its
+    /// domains are shared on one thread, in cells. A trait that `T` has makes two impls of
+    /// `Ambiguous` apply, and the call below fails to compile, so each `lacks` holds only while
+    /// `Rays` lacks the trait.
     #[test]
-    fn rays_stay_unwind_safe() {
-        fn unwind_safe<T: std::panic::UnwindSafe>() {}
-        unwind_safe::<Rays<'static>>();
+    fn rays_keep_their_auto_traits() {
+        use std::panic::{RefUnwindSafe, UnwindSafe};
+        fn has<T: UnwindSafe + Unpin>() {}
+        has::<Rays<'static>>();
+        macro_rules! lacks {
+            ($t:ty, $tr:path) => {{
+                trait Ambiguous<A> {
+                    fn lacks() {}
+                }
+                impl<T: ?Sized> Ambiguous<()> for T {}
+                struct Has;
+                impl<T: ?Sized + $tr> Ambiguous<Has> for T {}
+                <$t as Ambiguous<_>>::lacks();
+            }};
+        }
+        lacks!(Rays<'static>, Send);
+        lacks!(Rays<'static>, Sync);
+        lacks!(Rays<'static>, RefUnwindSafe);
     }
 
     #[test]
@@ -889,9 +1036,9 @@ mod tests {
     /// both sides of where the regions stop settling points.
     fn agrees_with_rays(b: &Brep, name: &str) {
         let fast = Rays::new(b).unwrap();
-        assert!(fast.convex.is_some(), "{name} is proved convex");
+        assert!(fast.convex().is_some(), "{name} is proved convex");
         let mut slow = Rays::new(b).unwrap();
-        slow.convex = None;
+        slow.convex = OnceCell::from(None);
         let steps = [
             0.0, 5e-8, -5e-8, 2e-7, -2e-7, 4e-7, -4e-7, 1e-5, -1e-5, 1e-2, -1e-2,
         ];
@@ -1034,14 +1181,14 @@ mod tests {
         ];
         for (b, name) in shapes {
             let mut boxed = Rays::new(&b).unwrap();
-            boxed.convex = None;
+            boxed.convex = OnceCell::from(None);
             assert!(
-                matches!(boxed.seeds.cells[0].1, Cell::Box(_)),
+                matches!(boxed.seeds().cells[0].1, Cell::Box(_)),
                 "{name} is searched by boxes"
             );
             let mut meshed = Rays::new(&b).unwrap();
-            meshed.seeds = Seeds::meshed(&b, tol::LINEAR).unwrap();
-            meshed.convex = None;
+            meshed.seeds = OnceCell::from(Seeds::meshed(&b, tol::LINEAR).unwrap());
+            meshed.convex = OnceCell::from(None);
             let bb = measure::bbox(&b);
             let middle = (bb.min + bb.max) * 0.5;
             for (k, o) in spread(&b, 200).into_iter().enumerate() {
@@ -1134,7 +1281,7 @@ mod tests {
         }
         for (b, name) in shapes {
             assert!(
-                Rays::new(&b).unwrap().convex.is_none(),
+                Rays::new(&b).unwrap().convex().is_none(),
                 "{name} is not convex"
             );
         }
