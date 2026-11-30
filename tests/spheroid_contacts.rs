@@ -245,3 +245,25 @@ fn a_spheroid_and_itself_turned_about_its_axis_are_one_solid() {
     }
     worst.print();
 }
+
+#[test]
+fn the_halves_of_two_turnings_of_a_spheroid_join_into_one_face() {
+    // The upper half of the spheroid and the lower half of it turned about its axis: the discs
+    // between them cancel, and the halves of the skin, on one surface facing one way, merge.
+    let mut worst = Worst::default();
+    for (f, a, c) in placements() {
+        let what = format!("a = {a}, c = {c}, origin {:?}", f.origin);
+        let lid = block(
+            &at(&f, Vec3::new(-10.0, -10.0, 0.0)),
+            Vec3::new(20.0, 20.0, 20.0),
+            "lid",
+        )
+        .unwrap();
+        let top = intersection(&spheroid(&f, a, c), &lid).unwrap();
+        let bottom = difference(&spheroid(&turned(&f), a, c), &lid).unwrap();
+        let out = union(&top, &bottom).unwrap_or_else(|e| panic!("{what}: {e}"));
+        worst.check(&out, volume(a, c), skin(a, c), &what);
+        assert_eq!(out.face_ids().count(), 1, "{what}");
+    }
+    worst.print();
+}

@@ -195,10 +195,15 @@ fn around_uses(
     Ok((out, beside))
 }
 
-fn outward_at(f: &OutFace, p: Point3) -> crate::math::Vec3 {
-    let uv = f.surface.project(p);
-    let n = f.surface.normal(uv.x, uv.y);
-    if f.reversed { -n } else { n }
+/// The outward normal of the face that use `(f, l, t)` belongs to, halfway along that trim, read at
+/// the trim's own parameters there. A surface of revolution whose meridian crosses its axis gives
+/// each point a pair of parameters from each half of the meridian, with the natural normal
+/// opposite at the two, and a projection may give the half the face does not use.
+fn outward_mid(faces: &[OutFace], (f, l, t): Use) -> crate::math::Vec3 {
+    let face = &faces[f];
+    let uv = face.loops[l][t].mid_uv(&face.surface);
+    let n = face.surface.normal(uv.x, uv.y);
+    if face.reversed { -n } else { n }
 }
 
 /// Moves `uv` by whole periods of `s` to lie nearest `to`.
@@ -251,14 +256,32 @@ pub(super) fn uv_affine(base: &Surface, m: &Surface) -> Option<UvAffine> {
     if base == m {
         return Some(UvAffine::IDENTITY);
     }
-    let at = |uv: Vec2| base.project_near(m.eval(uv.x, uv.y), Vec2::ZERO);
-    let (o, pu, pv) = (at(Vec2::ZERO), Vec2::new(0.25, 0.0), Vec2::new(0.0, 0.25));
+    // A surface of revolution whose meridian crosses its axis gives each point a pair of
+    // parameters from each half of the meridian, with the natural normal opposite at the two: the
+    // pair whose normal is `m`'s is taken, so the map keeps the faces' sides. The map is read off
+    // the images of points away from the parameter plane's origin, which on such a surface may be
+    // a pole, where `u` names no one point.
+    let at = |uv: Vec2| {
+        let (p, n) = (m.eval(uv.x, uv.y), m.normal(uv.x, uv.y));
+        let near = base.project_near(p, Vec2::ZERO);
+        let agrees = |w: &Vec2| base.normal(w.x, w.y).dot(n) > 0.0;
+        if !matches!(base, Surface::Revolution(_)) || agrees(&near) {
+            return near;
+        }
+        (base.project_all(p).into_iter())
+            .filter(|w| base.eval(w.x, w.y).dist(p) <= crate::tol::LINEAR)
+            .find(agrees)
+            .unwrap_or(near)
+    };
+    let q = Vec2::new(0.35, 0.55);
+    let (o, pu, pv) = (at(q), q + Vec2::new(0.25, 0.0), q + Vec2::new(0.0, 0.25));
     let (au, av) = (at(pu), at(pv));
     let step = |a: Vec2| a + period_shift(base, a, o) - o;
+    let (cu, cv) = (step(au) * 4.0, step(av) * 4.0);
     let map = UvAffine {
-        cu: step(au) * 4.0,
-        cv: step(av) * 4.0,
-        c: o,
+        cu,
+        cv,
+        c: o - cu * q.x - cv * q.y,
     };
     let checks = [
         Vec2::new(0.6, -0.3),
@@ -438,7 +461,7 @@ pub(super) fn merge_same_domain(
     // uses that bound one wedge of material where every face using it lies on that one surface, as
     // coplanar faces of both inputs do. Elsewhere a piece more faces use is a contact, where pieces
     // of the result touch, and the faces either side of it stay apart.
-    let mut pairs: Vec<(usize, usize, usize)> = Vec::new();
+    let mut pairs: Vec<(usize, Use, Use)> = Vec::new();
     let mut contact: BTreeSet<usize> = BTreeSet::new();
     for (piece, us) in uses(&faces) {
         let one_surface = us.iter().all(|u| same(us[0].0, u.0));
@@ -453,20 +476,18 @@ pub(super) fn merge_same_domain(
                     one_surface && partners.get(&x) == Some(&y)
                 };
                 if x.0 != y.0 && partners {
-                    pairs.push((piece, x.0, y.0));
+                    pairs.push((piece, x, y));
                 }
             }
         }
     }
     pairs.sort_unstable();
-    for (piece, f, g) in pairs {
-        if !same(f, g) {
+    for (piece, x, y) in pairs {
+        let (f, g) = (x.0, y.0);
+        if !same(f, g) || pieces[piece].curve.is_none() {
             continue;
         }
-        let pg = &pieces[piece];
-        let Some(c) = &pg.curve else { continue };
-        let m = c.eval(0.5 * (pg.range.0 + pg.range.1));
-        if outward_at(&faces[f], m).dot(outward_at(&faces[g], m)) <= 0.0 {
+        if outward_mid(&faces, x).dot(outward_mid(&faces, y)) <= 0.0 {
             continue;
         }
         let (rf, rg) = (find(&mut parent, f), find(&mut parent, g));
