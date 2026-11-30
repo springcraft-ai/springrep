@@ -141,6 +141,72 @@ fn a_rolling_ball_rounds_a_rod_through_a_slope() {
     }
 }
 
+#[test]
+fn a_rolling_ball_rounds_a_rod_through_a_slope_in_one_face_run_on_round_its_whole_rim() {
+    // The rod as above with its seam at +y, where the rim climbs. The section through the rim's
+    // one vertex leans across the seam, so the rod's contact crosses it a little way along: the
+    // loop's one cut. The round runs on through the vertex in the centres' path's length, all the
+    // way round from that crossing back to it, in one face. Every point of it lies r from the
+    // centre curve, its edges lie on the plane and the rod, and it takes the material and skin the
+    // round with the seam at +x, where the rim runs level and the vertex is the cut, takes.
+    let r = 1.0;
+    let lean = (1.0f64 + 1.0 / 16.0).sqrt();
+    let on_plane = |p: Vec3| ((p.z + p.x / 4.0 - 7.5) / lean).abs() < 1e-8;
+    let on_rod = |p: Vec3| (p.x.hypot(p.y) - 3.0).abs() < 1e-8;
+    for boss in [false, true] {
+        let rounded = |x: Vec3| {
+            let rod = Profile::circle(Vec2::ZERO, 6.0);
+            let base = Frame::new(Vec3::ZERO, Vec3::Z, x).unwrap();
+            let body = if boss {
+                union(&sloped_block(), &extrude(&rod, &base, 14.0, "rod").unwrap()).unwrap()
+            } else {
+                difference(&sloped_block(), &extrude(&rod, &base, 12.0, "rod").unwrap()).unwrap()
+            };
+            let b = fillet(&body, &[("rod.side", "slope.side")], r, "rim").unwrap();
+            assert!(check::check(&b).is_empty(), "boss {boss}");
+            b
+        };
+        let b = rounded(Vec3::Y);
+        let blends: Vec<_> = b
+            .face_ids()
+            .filter(|&f| b.face(f).names.iter().any(|n| n.feature == "rim"))
+            .collect();
+        assert_eq!(blends.len(), 1, "boss {boss}");
+        let offset = if boss { r * lean } else { -r * lean };
+        let Surface::Nurbs(s) = &b.face(blends[0]).surface else {
+            panic!("the blend is a NURBS surface");
+        };
+        let ((u0, u1), (v0, v1)) = s.domain();
+        for i in 0..=400 {
+            let u = u0 + (u1 - u0) * i as f64 / 400.0;
+            for j in 0..=8 {
+                let p = s.eval(u, v0 + (v1 - v0) * j as f64 / 8.0);
+                let d = from_lifted_circle(p, offset);
+                assert!(
+                    (d - r).abs() < 1e-8,
+                    "boss {boss}: {p:?} lies {d} from the centres"
+                );
+            }
+            let (a, c) = (s.eval(u, v0), s.eval(u, v1));
+            assert!(
+                on_plane(a) && on_rod(c) || on_rod(a) && on_plane(c),
+                "boss {boss}: {a:?} {c:?}"
+            );
+        }
+        let level = rounded(Vec3::X);
+        let (va, vb) = (measure::volume(&b), measure::volume(&level));
+        assert!(
+            (va - vb).abs() < 1e-9 * vb,
+            "boss {boss}: volume {va} against {vb}"
+        );
+        let (aa, ab) = (measure::area(&b), measure::area(&level));
+        assert!(
+            (aa - ab).abs() < 1e-9 * ab,
+            "boss {boss}: area {aa} against {ab}"
+        );
+    }
+}
+
 /// The sloped block with a slot 14 × 6 standing 14 high through it: flat sides y = ±3 for |x| ≤ 4
 /// and round ends of radius 3 about (±4, 0).
 fn sloped_slot() -> Brep {

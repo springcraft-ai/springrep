@@ -1362,7 +1362,12 @@ converges as `h⁴` through the vertex as anywhere (de Boor, A Practical Guide t
 is the integral of `μ`, held per panel as a Chebyshev series settled to 1e-13 of the rate
 (Trefethen, Approximation Theory and Approximation Practice), the panels split at the vertex, where
 `μ` jumps, and at a spline chain edge's knots, where it turns; a section at a given length is found
-on its own link by Newton steps on the series. The two links' tangents agree at the vertex only to
+on its own link by Newton steps on the series. Each panel's rates are sampled from its first
+point on, each section's Newton started from the one before, but the first from the chain: round a
+loop about an axis the plane square to the chain meets the centres' path twice, half a turn apart,
+and Newton started from a section a panel away can settle on the far one, whose rate is as smooth
+as the near one's and so passes the series' test, the blend's parameter kinking where that panel
+meets the next. The two links' tangents agree at the vertex only to
 within the tangent tolerance, so the sections square to each there can lie as far apart along the
 path; the one behind runs on along its link until they meet, and the length runs on without a gap.
 Where a contact crosses a junction the path stays tangent to itself but its curvature jumps, and so

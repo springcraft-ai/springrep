@@ -1299,14 +1299,17 @@ fn trims_of(roll: &Roll, ends: &mut [End]) -> Result<Vec<Trim>> {
 }
 
 /// Panels of the centres' path length over raw `p` to `q`, starting at length `l0`, from the
-/// rates `f`: halved until each one's Chebyshev series settles. The length at `q`.
+/// rates `f`: halved until each one's Chebyshev series settles. The length at `q`. `f` is told
+/// at each panel's first point that the point before it, if any, was not its neighbour: the
+/// points run from `q` down to `p`, so one panel's first lies a whole panel or more from the
+/// last point of the panel before it.
 #[allow(clippy::too_many_arguments)]
 fn piece(
     link: usize,
     p: f64,
     q: f64,
     l0: f64,
-    f: &mut dyn FnMut(usize, f64) -> Result<f64>,
+    f: &mut dyn FnMut(usize, f64, bool) -> Result<f64>,
     depth: u32,
     out: &mut Vec<Panel>,
 ) -> Result<f64> {
@@ -1314,7 +1317,7 @@ fn piece(
     let rates = (0..NODES)
         .map(|j| {
             let x = (std::f64::consts::PI * (j as f64 + 0.5) / NODES as f64).cos();
-            f(link, m + h * x)
+            f(link, m + h * x, j == 0)
         })
         .collect::<Result<Vec<f64>>>()?;
     let (panel, tail) = Panel::new(link, p, q, l0, &rates);
@@ -1356,11 +1359,17 @@ fn piece(
 /// it agrees at the chain's own end instead, and its panels run on past the raw `reach` of the
 /// trims by twice the blend's margin there.
 fn stretch(roll: &Roll, lo: f64, hi: f64, inside: &[f64], reach: (f64, f64)) -> Result<Stretch> {
-    let guess = std::cell::Cell::new(None);
-    let mut f = |i: usize, s: f64| -> Result<f64> {
+    // Each section's Newton starts from its neighbour's centre, but a panel's first starts from the
+    // chain: the point before it lies a panel or more away. Round a loop about an axis, the plane
+    // square to the chain meets the centres' path twice, half a turn apart, and from a centre near
+    // half a turn off Newton settles on the far meeting. Its rate is as smooth as the near one's,
+    // so the panel's series settles all the same, on the wrong length, and the blend's parameter
+    // kinks where that panel meets the next: a fit through it stalls at the second order.
+    let mut guess = None;
+    let mut f = |i: usize, s: f64, afresh: bool| -> Result<f64> {
         let at = roll.on(i, s);
-        let sec = roll.section_at(Place::On(at.0, at.1), guess.get())?;
-        guess.set(Some(sec.centre));
+        let sec = roll.section_at(Place::On(at.0, at.1), if afresh { None } else { guess })?;
+        guess = Some(sec.centre);
         roll.speed(at, &sec)
     };
     // The raw intervals between the stretch's ends and vertices, each with the link its sections
@@ -1598,6 +1607,9 @@ thread_local! {
     /// Whether this thread's rolling balls are cut at every chain vertex, as they were before
     /// they ran on through the tangent ones, in tests.
     static EVERY_VERTEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set where one of this thread's rolling balls, run on through its tangent vertices, refused
+    /// and was made again cut at every vertex, in tests.
+    static FELL_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// [`fillet`] with the chain run on past its ends as `past` says: sections square to the chain,
@@ -1632,6 +1644,8 @@ fn fillet_past(
     )
     .or_else(|e| {
         if joined {
+            #[cfg(test)]
+            FELL_BACK.set(true);
             rolled(
                 body,
                 picked,
@@ -3013,7 +3027,7 @@ mod tests {
     fn a_stretchs_length_and_its_inverse_hold_the_closed_form() {
         // The rate e^s over [0, 3] in panels: its length is e^s − 1, and back.
         let mut panels = Vec::new();
-        let mut rate = |_: usize, s: f64| Ok(s.exp());
+        let mut rate = |_: usize, s: f64, _: bool| Ok(s.exp());
         let mut l = 0.0;
         for w in [0.0, 1.0, 3.0].windows(2) {
             l = piece(0, w[0], w[1], l, &mut rate, 0, &mut panels).unwrap();
@@ -3098,5 +3112,54 @@ mod tests {
         assert!((a - b).abs() < 1e-7, "volume {a} against {b}");
         let (a, b) = (measure::area(&cut), measure::area(&run));
         assert!((a - b).abs() < 1e-7, "area {a} against {b}");
+    }
+
+    #[test]
+    fn a_round_run_on_round_a_whole_loop_fits_at_the_first_attempt() {
+        use crate::{
+            boolean::{difference, union},
+            loft::{Section, loft},
+            math::{Vec2, Vec3},
+            profile::Profile,
+            sweep::extrude,
+        };
+        // A ⌀6 hole and boss up z through a 20 × 20 block whose top is the slope z = 7.5 − x/4,
+        // the rod's seam at +y, where the rim climbs: the wall's contact crosses the seam a little
+        // way along, which is the loop's one cut, and the round runs on through the rim's one
+        // vertex in the centres' path's length, all the way round from the crossing back to it.
+        // Each panel of that length is sampled from the chain at its first point, not from the
+        // last section of the panel before, half a turn away: the round fits at the first
+        // attempt, one face, and is not made again cut at the vertex.
+        let up = |z: f64| Frame::new(Vec3::new(0.0, 0.0, z), Vec3::Z, Vec3::X).unwrap();
+        let block = extrude(
+            &Profile::rect(Vec2::ZERO, 20.0, 20.0),
+            &up(0.0),
+            10.0,
+            "block",
+        );
+        let cutter =
+            [(4.0, 14.0, 16.0), (11.0, -14.0, 16.0)].map(|(z, x0, x1): (f64, f64, f64)| {
+                let rect = Profile::rect(Vec2::new(0.5 * (x0 + x1), 0.0), x1 - x0, 30.0);
+                Section::new(rect, up(z))
+            });
+        let slope = loft(&cutter, true, "slope").unwrap();
+        let sloped = difference(&block.unwrap(), &slope).unwrap();
+        let base = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::Y).unwrap();
+        for boss in [false, true] {
+            let rod = Profile::circle(Vec2::ZERO, 6.0);
+            let body = if boss {
+                union(&sloped, &extrude(&rod, &base, 14.0, "rod").unwrap()).unwrap()
+            } else {
+                difference(&sloped, &extrude(&rod, &base, 12.0, "rod").unwrap()).unwrap()
+            };
+            FELL_BACK.set(false);
+            let b = crate::blend::fillet(&body, &[("rod.side", "slope.side")], 1.0, "r").unwrap();
+            assert!(
+                !FELL_BACK.get(),
+                "boss {boss}: made again cut at the vertex"
+            );
+            assert!(check::check(&b).is_empty(), "boss {boss}");
+            assert_eq!(counts(&b).0, 1, "boss {boss}");
+        }
     }
 }
