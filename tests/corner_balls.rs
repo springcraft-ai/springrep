@@ -278,6 +278,13 @@ fn rounds_meeting_at_a_curved_corner_no_ball_closes_are_refused() {
     // from the cylinder at (5 − r)² = x² + r² with x² < 0.
     let body = extrude(&half_disc(5.0), &at_z(0.0), 10.0, "h").unwrap();
     let edges: Vec<EdgeId> = body.edge_ids().collect();
+    // The first is refused naming the face as the caller does, not by the name the blend ran on.
+    let refused = fillet_edges(&body, &edges, 2.5, "f");
+    assert!(
+        matches!(&refused, Err(Error::Unsupported(why))
+            if why.contains("meet or overlap on face h.round") && !why.contains("edge.")),
+        "{refused:?}"
+    );
     for r in [2.5, 2.6] {
         let refused = fillet_edges(&body, &edges, r, "f");
         assert!(

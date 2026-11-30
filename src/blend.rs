@@ -168,7 +168,8 @@ pub fn fillet_edges(body: &Brep, edges: &[EdgeId], radius: f64, feature: &str) -
         feature,
         true,
         &[],
-    )?;
+    )
+    .map_err(|e| own_error(body, e))?;
     Ok(own_names(body, out))
 }
 
@@ -182,7 +183,8 @@ pub fn chamfer_edges(body: &Brep, edges: &[EdgeId], distance: f64, feature: &str
     let kind = Kind::Chamfer {
         setback: [distance; 2],
     };
-    let out = blend_with(&apart, &pairs, &skip, kind, feature, true, &[])?;
+    let out = blend_with(&apart, &pairs, &skip, kind, feature, true, &[])
+        .map_err(|e| own_error(body, e))?;
     Ok(own_names(body, out))
 }
 
@@ -210,7 +212,8 @@ pub fn chamfer_two_edges(
     let kind = Kind::Chamfer {
         setback: [along_first, along_other],
     };
-    let out = blend_with(&apart, &[pair], &skip, kind, feature, true, &[])?;
+    let out = blend_with(&apart, &[pair], &skip, kind, feature, true, &[])
+        .map_err(|e| own_error(body, e))?;
     Ok(own_names(body, out))
 }
 
@@ -240,17 +243,18 @@ pub fn chamfer_distance_angle(
         return invalid("the face a chamfer's distance lies on must be one of the edge's");
     };
     let pair = EdgeName { a, b, exact: true };
-    let picked = pick(&apart, &[pair], &skip, true)?;
+    let picked = pick(&apart, &[pair], &skip, true).map_err(|e| own_error(body, e))?;
     let pk = picked
         .iter()
         .find(|pk| pk.edge == edge)
         .ok_or_else(|| Error::Numerical("a chamfered edge not picked".into()))?;
-    let s = section(&apart, pk)?;
+    let s = section(&apart, pk).map_err(|e| own_error(body, e))?;
     let other = bevel_reach(&s, distance, angle)?;
     let kind = Kind::Chamfer {
         setback: [distance, other],
     };
-    let out = blend_with(&apart, &[pair], &skip, kind, feature, true, &[])?;
+    let out = blend_with(&apart, &[pair], &skip, kind, feature, true, &[])
+        .map_err(|e| own_error(body, e))?;
     Ok(own_names(body, out))
 }
 
@@ -351,7 +355,8 @@ pub(crate) fn fillet_edges_mitred_about(
         feature,
         false,
         spines,
-    )?;
+    )
+    .map_err(|e| own_error(body, e))?;
     Ok(own_names(body, out))
 }
 
@@ -393,6 +398,42 @@ fn own_names(body: &Brep, mut out: Brep) -> Brep {
         out.set_face_names(f, names);
     }
     out
+}
+
+/// `e`, from a blend of [`apart_names`]' copy of `body`, with each face it names by the name it
+/// was picked by named as `body` names it, or by its index where it has no name: the names the
+/// blend ran on are its own and mean nothing to the caller.
+fn own_error(body: &Brep, e: Error) -> Error {
+    let labels: HashMap<String, String> = body
+        .face_ids()
+        .map(|f| (format!("{APART}.f{}", f.index()), face_label(body, f)))
+        .collect();
+    let own = |m: String| {
+        let prefix = format!("{APART}.f");
+        let mut out = String::with_capacity(m.len());
+        let mut rest = m.as_str();
+        while let Some(at) = rest.find(&prefix) {
+            out.push_str(&rest[..at]);
+            let digits = rest[at + prefix.len()..]
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+            let name = &rest[at..at + prefix.len() + digits];
+            match labels.get(name) {
+                Some(label) if digits > 0 => out.push_str(label),
+                _ => out.push_str(name),
+            }
+            rest = &rest[at + name.len()..];
+        }
+        out.push_str(rest);
+        out
+    };
+    match e {
+        Error::InvalidInput(m) => Error::InvalidInput(own(m)),
+        Error::Unsupported(m) => Error::Unsupported(own(m)),
+        Error::Numerical(m) => Error::Numerical(own(m)),
+        Error::InvalidResult(issues) => Error::InvalidResult(issues.into_iter().map(own).collect()),
+    }
 }
 
 /// A body with its faces named apart, the pair of names of each edge to blend, and a point on each
@@ -2603,7 +2644,7 @@ fn check_apart(
 ) -> Result<()> {
     match overlap(body, picked, sections, outlines) {
         Some(o) => Err(Error::Unsupported(format!(
-            "blends {} and {} wide overlap on face {}",
+            "blends {} and {} wide meet or overlap on face {}",
             o.widths[0],
             o.widths[1],
             face_label(body, picked[o.edges[0]].faces[o.sides[0]])
