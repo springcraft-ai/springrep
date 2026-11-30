@@ -226,10 +226,11 @@ pub(crate) fn offset_faces_traced(
                 Error::InvalidInput(_) => r,
                 _ => e.clone(),
             };
-            // A face moved past its radius of curvature has no moved surface at the move's end,
+            // A face moved past its radius of curvature, or whose offset runs through itself
+            // where distant parts of it come together, has no moved surface at the move's end,
             // however it is followed there: only its slab, trimmed where its parallel crosses
             // itself, builds it.
-            if matches!(&e, Error::Unsupported(why) if why == FOLDED) {
+            if matches!(&e, Error::Unsupported(why) if why == FOLDED || why == CROSSED) {
                 return slabbed(b, by)
                     .map(|out| (out, Vec::new(), false))
                     .map_err(refused);
@@ -362,10 +363,31 @@ fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
                 // The union of the faces' parameter boxes.
                 let wide = (f64::INFINITY, f64::NEG_INFINITY);
                 let (mut u, mut v) = (wide, wide);
+                let (mut lo, mut hi) = (
+                    Vec2::new(f64::INFINITY, f64::INFINITY),
+                    Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+                );
                 for &f in &faces {
                     let (fu, fv) = face_box(b, f);
                     u = (u.0.min(fu.0), u.1.max(fu.1));
                     v = (v.0.min(fv.0), v.1.max(fv.1));
+                    let (l, h) = face_params(b, f);
+                    lo = Vec2::new(lo.x.min(l.x), lo.y.min(l.y));
+                    hi = Vec2::new(hi.x.max(h.x), hi.y.max(h.y));
+                }
+                // The faces' own stretch of the curve they bend along, short of a whole period
+                // (round which [`offset_fitted`] looks itself): its offset must not cross itself.
+                let along = match surface {
+                    Surface::Extrusion(e) => Some(((lo.x, hi.x), e.curve.period())),
+                    Surface::Revolution(r) => Some(((lo.y, hi.y), r.curve.period())),
+                    _ => None,
+                };
+                if let Some(((t0, t1), period)) = along
+                    && t1 > t0
+                    && period.is_none_or(|p| t1 - t0 < p - 1e-9 * p)
+                    && parallel_crosses(surface, natural, (t0, t1), false)
+                {
+                    return unsupported(CROSSED);
                 }
                 offset_fitted(surface, natural, (u, v))?
             }
@@ -657,6 +679,11 @@ pub(crate) fn fit_offset_curve(
 const FOLDED: &str =
     "offsetting a face past its radius of curvature, where its offset loops over itself";
 
+/// Why a face whose offset crosses itself where distant parts of it come together is not moved
+/// onto a fitted offset.
+const CROSSED: &str =
+    "offsetting a face whose offset crosses itself where distant parts of the face come together";
+
 /// Samples along each parameter where [`folds`] looks for the offset running backwards.
 const FOLD_SAMPLES: usize = 256;
 
@@ -772,9 +799,9 @@ pub(crate) fn offset_fitted(
             let breaks = e.curve.breakpoints(u.0, u.1);
             if let Some(period) = e.curve.period()
                 && u.1 - u.0 >= period - 1e-9 * period
-                && closed_parallel_crosses(e, s, d, u.0, period, mid)
+                && parallel_crosses(s, d, (u.0, u.0 + period), true)
             {
-                return unsupported(FOLDED);
+                return unsupported(CROSSED);
             }
             let fit = fit_offset_curve(&|t| at(t, 0.0), u, e.curve.period(), &breaks)?;
             Ok(Surface::Extrusion(Box::new(crate::geom::Extrusion {
@@ -890,48 +917,61 @@ pub(crate) fn offset_fitted(
     }
 }
 
-/// Whether the offset by `d` of the extrusion `e` of a closed curve, `s` (from `start` round its
-/// `period`), crosses itself where distant parts of the curve come within `d` of each other (a
-/// neck moved through), though nowhere past its radius of curvature: its curve moved in the plane
-/// square to the extrusion, whose crossings are lines the moved surface runs through itself along.
-fn closed_parallel_crosses(
-    e: &crate::geom::Extrusion,
-    s: &Surface,
-    d: f64,
-    start: f64,
-    period: f64,
-    mid: Vec2,
-) -> bool {
-    let Some(fr) = e
-        .dir
-        .unit()
-        .and_then(|up| Frame::from_axis(e.curve.eval(start), up).ok())
-    else {
-        return false;
+/// Whether the offset by `d` of `s`, an extrusion or a revolution whose meridian lies in a plane
+/// through its axis, crosses itself over `(t0, t1)` of its curve (round its whole period where
+/// `closed`) where distant parts of the curve come within `d` of each other (a neck moved
+/// through, a channel's sides moved together), though nowhere past its radius of curvature: its
+/// curve moved in the plane square to the extrusion, or its meridian in its half plane, whose
+/// crossings are lines or circles the moved surface runs through itself along. The checker does not
+/// find a face that crosses itself, so such an offset is not fitted. `false` for any other surface.
+fn parallel_crosses(s: &Surface, d: f64, (t0, t1): (f64, f64), closed: bool) -> bool {
+    let (curve, fr, at) = match s {
+        Surface::Extrusion(e) => {
+            let Some(fr) = e
+                .dir
+                .unit()
+                .and_then(|up| Frame::from_axis(e.curve.eval(t0), up).ok())
+            else {
+                return false;
+            };
+            (&e.curve, fr, Vec2::new(0.5 * (t0 + t1), 0.0))
+        }
+        Surface::Revolution(r) if in_meridian_plane(r) => {
+            let mid = 0.5 * (t0 + t1);
+            let q = r.curve.eval(mid) - r.origin;
+            let radial = q - r.axis * (q.dot(r.axis) / r.axis.norm2());
+            let (Some(radial), Some(axis)) = (radial.unit(), r.axis.unit()) else {
+                return false;
+            };
+            let Ok(fr) = Frame::new(r.origin, radial.cross(axis), radial) else {
+                return false;
+            };
+            (&r.curve, fr, Vec2::new(0.0, mid))
+        }
+        _ => return false,
     };
     let flat = |v: Vec3| {
         let l = fr.dir_to_local(v);
         Vec2::new(l.x, l.y)
     };
     let eval = |t: f64| {
-        let (p, dp, ddp) = e.curve.d2(t);
+        let (p, dp, ddp) = curve.d2(t);
         let l = fr.to_local(p);
         (Vec2::new(l.x, l.y), flat(dp), flat(ddp))
     };
-    let breaks = e.curve.breakpoints(start, start + period);
+    let breaks = curve.breakpoints(t0, t1);
     let stretch = super::parallel::Stretch {
         eval: &eval,
-        start,
-        end: start + period,
-        closed: true,
+        start: t0,
+        end: t1,
+        closed,
         breaks: &breaks,
     };
-    // The side the surface's normal, by `d`'s sign, takes from the curve's left.
-    let t = start + 0.25 * period;
-    let n = flat(s.normal_from(t, 0.0, mid));
-    let side = n.dot(eval(t).1.perp()).signum() * d.signum();
+    // The side the surface's normal, by `d`'s sign, takes from the curve's left, in the middle.
+    let n = flat(s.normal(at.x, at.y));
+    let side = n.dot(eval(0.5 * (t0 + t1)).1.perp()).signum() * d.signum();
     // Where a near touch of the polyline closes on no crossing, the offset is fitted as before.
-    super::parallel::crosses_itself(&stretch, side, d.abs()).unwrap_or(false)
+    super::parallel::crosses_far(&stretch, side, d.abs()).unwrap_or(false)
 }
 
 /// The bicubic through `at` on the grid of every block of `ubl` × `vbl`, the parameter nodes of

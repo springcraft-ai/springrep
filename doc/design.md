@@ -1843,7 +1843,14 @@ and since no share of the move reaches past the fold, the move is not followed t
 straight to the slabs, the only pieces that trim the parallel where it crosses itself. So a shrink
 or a grow past a bend is built the general way of [Growing a solid](#growing-a-solid), and a
 thicken or a move of faces the slab way below; a face of a free-form (B-spline) or ruled surface
-has no slab, and stays refused with that error.
+has no slab, and stays refused with that error. A face of an extrusion or a revolution whose
+offset crosses itself where distant parts of the face come within `d` of each other (an arch's legs,
+a neck), though nowhere past its bend, would be moved onto a surface that runs through itself, which
+the checker does not find: its curve's parallel is tested for such crossings over the faces' own
+stretch (round the whole period of a closed curve), and such a move goes the slab way too
+(`offsetting a face whose offset crosses itself`). There the region a stretch sweeps overlaps
+itself, so its slab is the union of the slabs of its halves, halved until none crosses itself so;
+each half is drawn exactly, a rational Bézier span cut by de Casteljau's algorithm (Farin 2002).
 
 The cusps of the parallel `q = p + d·n`, whose derivative is `p′·(1 − d·k)`, are the roots of
 `d·k − 1` on the curve's exact curvature, bracketed between samples (and about each sampled peak

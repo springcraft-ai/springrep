@@ -567,3 +567,131 @@ fn a_groove_grown_past_its_bend_fills_to_a_sharp_crease() {
         assert_solid(&format!("groove grown by {d}"), &grown, volume, area, FIT);
     }
 }
+
+/// The arch's cubic Bézier, from (1, 0) up and round to (−1, 0), its point and first two
+/// derivatives by the Bernstein basis.
+const ARCH: [(f64, f64); 4] = [(1.0, 0.0), (10.0, 12.0), (-10.0, 12.0), (-1.0, 0.0)];
+
+fn arch_at(t: f64) -> (Vec2, Vec2) {
+    let s = 1.0 - t;
+    let basis = [s * s * s, 3.0 * t * s * s, 3.0 * t * t * s, t * t * t];
+    let first = [
+        -3.0 * s * s,
+        3.0 * s * s - 6.0 * t * s,
+        6.0 * t * s - 3.0 * t * t,
+        3.0 * t * t,
+    ];
+    let blend = |w: [f64; 4]| {
+        (0..4).fold(Vec2::ZERO, |acc, i| {
+            acc + Vec2::new(ARCH[i].0, ARCH[i].1) * w[i]
+        })
+    };
+    (blend(basis), blend(first))
+}
+
+#[test]
+fn an_arch_whose_legs_offsets_cross_is_shrunk_to_its_trimmed_parallel() {
+    // A tall arch, one cubic Bézier face from (1, 0) round to (−1, 0), closed by a line along its
+    // foot: its legs stand 2 apart at the foot, and its least radius of curvature, 3.03, is more
+    // than 2.5. Shrunk by 2.5 nothing folds, but the parallels of the two legs cross each other on
+    // the arch's axis, above the foot's own parallel: a face moved onto the whole parallel would
+    // run through itself there. The shrunk prism is the arch's parallel between those crossings;
+    // the foot's face, nearer than 2.5 everywhere, is gone.
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                NamedSegment::new(line([-1.0, 0.0], [1.0, 0.0]), "foot"),
+                NamedSegment::new(
+                    Segment::Bezier {
+                        ctrl: ARCH.iter().map(|&(x, y)| Vec2::new(x, y)).collect(),
+                        weights: vec![1.0; 4],
+                    },
+                    "arch",
+                ),
+            ],
+        }],
+    };
+    let (h, d) = (10.0, 2.5);
+    let arch = extrude(&outline, &Frame::WORLD, h, "arch").unwrap();
+    // The arch runs counter-clockwise round the region; its parallel inside is `p + d·n`, `n` its
+    // unit left normal, and the arch is symmetric under t ↦ 1 − t across x = 0, so the legs'
+    // parallels cross on x = 0, at the t* near the foot where the parallel's x vanishes.
+    let q = |t: f64| {
+        let (p, dp) = arch_at(t);
+        let n = dp.perp() * (1.0 / dp.norm());
+        p + n * d
+    };
+    let x = |t: f64| q(t).x;
+    let (mut lo, mut hi) = (0.0, 0.25);
+    assert!(x(lo) < 0.0 && x(hi) > 0.0);
+    for _ in 0..30 {
+        let mid = 0.5 * (lo + hi);
+        if x(mid) < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    // Newton's method on x(t), its derivative by the parallel's own, q′ = p′·(1 − d·k).
+    let mut t = 0.5 * (lo + hi);
+    let dq = |t: f64| {
+        let s = 1.0 - t;
+        let second = [6.0 * s, 6.0 * t - 12.0 * s, 6.0 * s - 12.0 * t, 6.0 * t];
+        let ddp = (0..4).fold(Vec2::ZERO, |acc, i| {
+            acc + Vec2::new(ARCH[i].0, ARCH[i].1) * second[i]
+        });
+        let (_, dp) = arch_at(t);
+        let n = dp.perp() * (1.0 / dp.norm());
+        dp * (1.0 - d * n.dot(ddp) / dp.dot(dp))
+    };
+    for _ in 0..8 {
+        t -= x(t) / dq(t).x;
+    }
+    assert!(
+        x(t).abs() <= 1e-13 && q(t).y > d,
+        "the legs' parallels cross above the foot's"
+    );
+    let ranges = [(t, 0.5), (0.5, 1.0 - t)];
+    let area = integral(&|t| 0.5 * q(t).cross(dq(t)), &ranges);
+    let length = integral(&|t| dq(t).norm(), &ranges);
+    let tall = h - 2.0 * d;
+    let shrunk = edit::offset(&arch, -d, "shrunk").unwrap();
+    let (volume, skin) = (area * tall, 2.0 * area + length * tall);
+    assert_solid("arch shrunk by 2.5", &shrunk, volume, skin, FIT);
+    // The same outline 20 off the y axis, turned about it: a ring whose meridian's arch meets
+    // itself the same way. Its volume π∮ρ² dh and the area 2π∫ρ|q′| the parallel turns.
+    let off = |p: Vec2| p + Vec2::new(20.0, 0.0);
+    let ring_outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                NamedSegment::new(line([19.0, 0.0], [21.0, 0.0]), "foot"),
+                NamedSegment::new(
+                    Segment::Bezier {
+                        ctrl: ARCH.iter().map(|&(x, y)| off(Vec2::new(x, y))).collect(),
+                        weights: vec![1.0; 4],
+                    },
+                    "arch",
+                ),
+            ],
+        }],
+    };
+    let ring = revolve(
+        &ring_outline,
+        &Frame::WORLD,
+        Point3::ZERO,
+        Vec3::Y,
+        TAU,
+        "ring",
+    )
+    .unwrap();
+    let volume = integral(
+        &|t| {
+            let (p, dp) = (off(q(t)), dq(t));
+            PI * p.x * p.x * dp.y
+        },
+        &ranges,
+    );
+    let skin = integral(&|t| TAU * off(q(t)).x * dq(t).norm(), &ranges);
+    let shrunk = edit::offset(&ring, -d, "shrunk").unwrap();
+    assert_solid("arched ring shrunk by 2.5", &shrunk, volume, skin, FIT);
+}

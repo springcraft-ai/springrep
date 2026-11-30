@@ -246,11 +246,12 @@ impl Stretch<'_> {
     }
 }
 
-/// Whether the parallel of `curve` at `d` on `side` crosses itself anywhere: at a swallowtail past
-/// a cusp, or where parts of it far apart along the curve meet.
-pub(crate) fn crosses_itself(curve: &Stretch, side: f64, d: f64) -> Result<bool> {
+/// Whether the parallel of `curve` at `d` on `side`, which has no cusp, crosses itself where parts
+/// of it far apart along the curve meet. `false` where it has a cusp: it folds, which is found
+/// apart.
+pub(crate) fn crosses_far(curve: &Stretch, side: f64, d: f64) -> Result<bool> {
     let cusps = curve.cusps(side, d);
-    Ok(!cusps.is_empty() || !far_crossings(curve, side, d, &cusps)?.is_empty())
+    Ok(cusps.is_empty() && !far_crossings(curve, side, d, &cusps)?.is_empty())
 }
 
 /// The parallel of `curve` at distance `d` on `side`, trimmed: chains of parameter ranges, each

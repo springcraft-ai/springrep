@@ -139,6 +139,28 @@ fn segment_on(fr: &Frame, curve: &Curve, (t0, t1): (f64, f64)) -> Result<Segment
                 sweep: (t1 - t0) * sense,
             }
         }
+        // One rational Bézier span, its knots only at its two ends: the part of it between the
+        // ends, cut exactly (de Casteljau), run either way.
+        Curve::Nurbs(n) if n.knots().len() == 2 * (n.degree() + 1) => {
+            let weights = n
+                .weights()
+                .map_or_else(|| vec![1.0; n.control_points().len()], <[f64]>::to_vec);
+            let (k0, k1) = (n.knots()[0], n.knots()[n.knots().len() - 1]);
+            let (a, z) = ((t0.min(t1) - k0) / (k1 - k0), (t0.max(t1) - k0) / (k1 - k0));
+            let (mut ctrl, mut weights) = if a <= 1e-12 && z >= 1.0 - 1e-12 {
+                (n.control_points().to_vec(), weights)
+            } else {
+                bezier_part(n.control_points(), &weights, a.max(0.0), z.min(1.0))
+            };
+            if t1 < t0 {
+                ctrl.reverse();
+                weights.reverse();
+            }
+            Segment::Bezier {
+                ctrl: ctrl.iter().map(|&p| flat(p)).collect(),
+                weights,
+            }
+        }
         // A whole spline (a closed one round its period), run either way.
         Curve::BSpline(b)
             if {
@@ -424,79 +446,121 @@ fn open_extruded_slab(
         let n = dp.perp() * (side / dp.norm());
         (Vec2::new(l.x, l.y) + n * d, n.dot(ddp) / dp.dot(dp))
     };
-    let folds =
-        (0..=1024).any(|k| d * parallel(ua + (ub - ua) * k as f64 / 1024.0).1 >= 1.0 - 1e-6);
-    let whole = (ua - u0).abs() <= 1e-12 * (u1 - u0) && (ub - u1).abs() <= 1e-12 * (u1 - u0);
     let point_at = |p: Point3| {
         let l = fr.to_local(p);
         Vec2::new(l.x, l.y)
     };
-    let stretch = match curve {
-        Curve::BSpline(b) if whole => Segment::Spline {
-            curve: b.transformed(&fr.to_transform().inverse()),
-            reversed: false,
-        },
-        // One rational Bézier span, its knots only at its two ends.
-        Curve::Nurbs(n) if whole && n.knots().len() == 2 * (n.degree() + 1) => Segment::Bezier {
-            ctrl: n.control_points().iter().map(|&p| point_at(p)).collect(),
-            weights: n
-                .weights()
-                .map_or_else(|| vec![1.0; n.control_points().len()], <[f64]>::to_vec),
-        },
-        Curve::BSpline(_) | Curve::Nurbs(_) => {
-            return unsupported("the slab of an extrusion face on part of a spline");
-        }
-        _ => segment_on(&fr, curve, (ua, ub))?,
-    };
-    let at = |u: f64| {
-        let q = parallel(u).0;
-        Point3::new(q.x, q.y, 0.0)
+    let eval = |u: f64| {
+        let (p, dp, ddp) = curve.d2(u);
+        (point_at(p), flat(dp), flat(ddp))
     };
     let breaks = curve.breakpoints(ua, ub);
-    // Past the curve's radius of curvature the parallel loops over itself: it is trimmed where it
-    // crosses itself, and each piece between crossings fitted on its own, its ends on the exact
-    // crossings, so the pieces meet there.
-    let pieces = if folds {
-        let eval = |u: f64| {
-            let (p, dp, ddp) = curve.d2(u);
-            (point_at(p), flat(dp), flat(ddp))
-        };
-        let own = parallel::Stretch {
-            eval: &eval,
-            start: ua,
-            end: ub,
-            closed: false,
-            breaks: &breaks,
-        };
-        let mut chains = parallel::trimmed(&own, side, d)?;
-        chains.pop().unwrap_or_default()
-    } else {
-        vec![(ua, ub)]
+    let stretch_of = |a: f64, b: f64| parallel::Stretch {
+        eval: &eval,
+        start: a,
+        end: b,
+        closed: false,
+        breaks: &breaks,
     };
-    let point = |u: f64| point_at(curve.eval(u));
-    let line = |a: Vec2, b: Vec2| NamedSegment::new(Segment::Line { a, b }, "slab");
-    let mut segments = vec![
-        NamedSegment::new(stretch, "slab"),
-        line(point(ub), parallel(ub).0),
-    ];
-    for &(a, b) in pieces.iter().rev() {
-        let fit = super::tweak::fit_offset_curve(&at, (a, b), None, &breaks)?;
-        segments.push(NamedSegment::new(
-            Segment::Spline {
-                curve: fit,
-                reversed: true,
+    let crosses =
+        |(a, b): (f64, f64)| parallel::crosses_far(&stretch_of(a, b), side, d).unwrap_or(false);
+    // Where distant parts of the stretch come within `d` of each other (an arch's legs moved
+    // together), the parallel crosses a distant part of itself and the region the stretch sweeps
+    // overlaps itself: the slab is then the union of the slabs of the stretch's halves, halved
+    // until no half's parallel crosses itself so. Each half is drawn exactly, a Bézier span by de
+    // Casteljau's subdivision (Farin 2002, §4.6).
+    let ranges = halved(ua, ub, |a, b| crosses((a, b)))?;
+    let mut parts = Vec::new();
+    for &(a, b) in &ranges {
+        let folds =
+            (0..=1024).any(|k| d * parallel(a + (b - a) * k as f64 / 1024.0).1 >= 1.0 - 1e-6);
+        let whole = (a - u0).abs() <= 1e-12 * (u1 - u0) && (b - u1).abs() <= 1e-12 * (u1 - u0);
+        let stretch = match curve {
+            Curve::BSpline(_) if !whole => {
+                return unsupported("the slab of an extrusion face on part of a spline");
+            }
+            _ => segment_on(&fr, curve, (a, b))?,
+        };
+        let at = |u: f64| {
+            let q = parallel(u).0;
+            Point3::new(q.x, q.y, 0.0)
+        };
+        // Past the curve's radius of curvature the parallel loops over itself: it is trimmed where
+        // it crosses itself, and each piece between crossings fitted on its own, its ends on the
+        // exact crossings, so the pieces meet there.
+        let pieces = if folds {
+            let mut chains = parallel::trimmed(&stretch_of(a, b), side, d)?;
+            chains.pop().unwrap_or_default()
+        } else {
+            vec![(a, b)]
+        };
+        let point = |u: f64| point_at(curve.eval(u));
+        let line = |p: Vec2, q: Vec2| NamedSegment::new(Segment::Line { a: p, b: q }, "slab");
+        let mut segments = vec![
+            NamedSegment::new(stretch, "slab"),
+            line(point(b), parallel(b).0),
+        ];
+        for &(s, t) in pieces.iter().rev() {
+            let fit = super::tweak::fit_offset_curve(&at, (s, t), None, &breaks)?;
+            segments.push(NamedSegment::new(
+                Segment::Spline {
+                    curve: fit,
+                    reversed: true,
+                },
+                "slab",
+            ));
+        }
+        segments.push(line(parallel(a).0, point(a)));
+        parts.push(extrude(
+            &Profile {
+                loops: vec![ProfileLoop { segments }],
             },
-            "slab",
-        ));
+            &fr,
+            hi - lo,
+            feature,
+        )?);
     }
-    segments.push(line(parallel(ua).0, point(ua)));
-    extrude(
-        &Profile {
-            loops: vec![ProfileLoop { segments }],
-        },
-        &fr,
-        hi - lo,
-        feature,
+    union_of(parts)
+}
+
+/// The rational Bézier `ctrl`, `weights` over `s ∈ [0, 1]`, cut to `[s0, s1]` and run over
+/// `[0, 1]` again: de Casteljau's algorithm on the homogeneous points, split at `s0` keeping the
+/// right part, then at where `s1` falls in it keeping the left (Farin 2002, §4.6 and §13.2).
+fn bezier_part(ctrl: &[Point3], weights: &[f64], s0: f64, s1: f64) -> (Vec<Point3>, Vec<f64>) {
+    let split = |pts: &[(Vec3, f64)], s: f64, right: bool| -> Vec<(Vec3, f64)> {
+        let mut row: Vec<(Vec3, f64)> = pts.to_vec();
+        let mut left = vec![row[0]];
+        let mut rightmost = vec![row[row.len() - 1]];
+        while row.len() > 1 {
+            row = row
+                .windows(2)
+                .map(|w| {
+                    (
+                        w[0].0 * (1.0 - s) + w[1].0 * s,
+                        w[0].1 * (1.0 - s) + w[1].1 * s,
+                    )
+                })
+                .collect();
+            left.push(row[0]);
+            rightmost.push(row[row.len() - 1]);
+        }
+        if right {
+            rightmost.reverse();
+            rightmost
+        } else {
+            left
+        }
+    };
+    let homogeneous: Vec<(Vec3, f64)> = ctrl
+        .iter()
+        .zip(weights)
+        .map(|(&p, &w)| (p * w, w))
+        .collect();
+    let tail = split(&homogeneous, s0, true);
+    let part = split(&tail, (s1 - s0) / (1.0 - s0), false);
+    (
+        part.iter().map(|&(p, w)| p * (1.0 / w)).collect(),
+        part.iter().map(|&(_, w)| w).collect(),
     )
 }
 
@@ -592,70 +656,108 @@ fn revolved_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
     let side = n2.dot(eval(uv.y).1.perp()).signum() * by.signum();
     let d = by.abs();
     let breaks = curve.breakpoints(v0, v1);
-    let stretch = parallel::Stretch {
+    let stretch_of = |a: f64, b: f64| parallel::Stretch {
         eval: &eval,
-        start: v0,
-        end: v1,
+        start: a,
+        end: b,
         closed: false,
         breaks: &breaks,
     };
-    let pieces = parallel::trimmed(&stretch, side, d)?
-        .pop()
-        .unwrap_or_default();
-    let at = |v: f64| {
-        let q = stretch.parallel(v, side, d).0;
-        Point3::new(q.x, q.y, 0.0)
-    };
-    if pieces
-        .iter()
-        .any(|&(a, b)| (0..=64).any(|k| at(a + (b - a) * k as f64 / 64.0).x < -tol::LINEAR))
-    {
-        return unsupported("the slab of a face of revolution carried past its axis");
-    }
-    let own = match curve {
-        Curve::BSpline(b)
-            if {
-                let (lo, hi) = b.domain();
-                (v0 - lo).abs() <= 1e-9 * (hi - lo) && (v1 - hi).abs() <= 1e-9 * (hi - lo)
-            } =>
+    // Where distant parts of the meridian come within `d` of each other the region it sweeps
+    // overlaps itself, and the slab is the union of its halves' slabs, as an extrusion's is.
+    let ranges = halved(v0, v1, |a, b| {
+        parallel::crosses_far(&stretch_of(a, b), side, d).unwrap_or(false)
+    })?;
+    let mut parts = Vec::new();
+    for &(v0, v1) in &ranges {
+        let stretch = stretch_of(v0, v1);
+        let pieces = parallel::trimmed(&stretch, side, d)?
+            .pop()
+            .unwrap_or_default();
+        let at = |v: f64| {
+            let q = stretch.parallel(v, side, d).0;
+            Point3::new(q.x, q.y, 0.0)
+        };
+        if pieces
+            .iter()
+            .any(|&(a, b)| (0..=64).any(|k| at(a + (b - a) * k as f64 / 64.0).x < -tol::LINEAR))
         {
-            Segment::Spline {
-                curve: b.transformed(&plane.to_transform().inverse()),
-                reversed: false,
+            return unsupported("the slab of a face of revolution carried past its axis");
+        }
+        let own = match curve {
+            Curve::BSpline(b)
+                if {
+                    let (lo, hi) = b.domain();
+                    (v0 - lo).abs() > 1e-9 * (hi - lo) || (v1 - hi).abs() > 1e-9 * (hi - lo)
+                } =>
+            {
+                return unsupported("the slab of a face of revolution on part of a spline");
             }
+            _ => segment_on(&plane, curve, (v0, v1))?,
+        };
+        let line = |a: Vec2, b: Vec2| NamedSegment::new(Segment::Line { a, b }, "slab");
+        let ends = |v: f64| (eval(v).0, stretch.parallel(v, side, d).0);
+        let mut segments = vec![NamedSegment::new(own, "slab")];
+        let (c1, q1) = ends(v1);
+        segments.push(line(c1, q1));
+        for &(a, b) in pieces.iter().rev() {
+            let fit = super::tweak::fit_offset_curve(&at, (a, b), None, &breaks)?;
+            segments.push(NamedSegment::new(
+                Segment::Spline {
+                    curve: fit,
+                    reversed: true,
+                },
+                "slab",
+            ));
         }
-        Curve::BSpline(_) | Curve::Nurbs(_) => {
-            return unsupported("the slab of a face of revolution on part of a spline");
-        }
-        _ => segment_on(&plane, curve, (v0, v1))?,
-    };
-    let line = |a: Vec2, b: Vec2| NamedSegment::new(Segment::Line { a, b }, "slab");
-    let ends = |v: f64| (eval(v).0, stretch.parallel(v, side, d).0);
-    let mut segments = vec![NamedSegment::new(own, "slab")];
-    let (c1, q1) = ends(v1);
-    segments.push(line(c1, q1));
-    for &(a, b) in pieces.iter().rev() {
-        let fit = super::tweak::fit_offset_curve(&at, (a, b), None, &breaks)?;
-        segments.push(NamedSegment::new(
-            Segment::Spline {
-                curve: fit,
-                reversed: true,
+        let (c0, q0) = ends(v0);
+        segments.push(line(q0, c0));
+        parts.push(revolve(
+            &Profile {
+                loops: vec![ProfileLoop { segments }],
             },
-            "slab",
-        ));
+            &plane,
+            r.origin,
+            axis,
+            TAU,
+            feature,
+        )?);
     }
-    let (c0, q0) = ends(v0);
-    segments.push(line(q0, c0));
-    revolve(
-        &Profile {
-            loops: vec![ProfileLoop { segments }],
-        },
-        &plane,
-        r.origin,
-        axis,
-        TAU,
-        feature,
-    )
+    union_of(parts)
+}
+
+/// `(t0, t1)` halved, and each half halved again, up to four times, while `crosses` says its
+/// parallel crosses a distant part of itself; an error where a piece still does.
+fn halved(t0: f64, t1: f64, crosses: impl Fn(f64, f64) -> bool) -> Result<Vec<(f64, f64)>> {
+    let mut ranges = vec![(t0, t1)];
+    for _ in 0..4 {
+        if !ranges.iter().any(|&(a, b)| crosses(a, b)) {
+            return Ok(ranges);
+        }
+        ranges = ranges
+            .into_iter()
+            .flat_map(|(a, b)| {
+                if crosses(a, b) {
+                    let m = 0.5 * (a + b);
+                    vec![(a, m), (m, b)]
+                } else {
+                    vec![(a, b)]
+                }
+            })
+            .collect();
+    }
+    if ranges.iter().any(|&(a, b)| crosses(a, b)) {
+        return unsupported("the slab of a face whose parallel crosses a distant part of itself");
+    }
+    Ok(ranges)
+}
+
+/// The union of `parts`, or the one part.
+fn union_of(mut parts: Vec<Brep>) -> Result<Brep> {
+    if parts.len() == 1 {
+        return Ok(parts.pop().expect("one part"));
+    }
+    boolean::union_all(&parts.iter().collect::<Vec<_>>())
 }
 
 /// The loop of the whole closed `curve` drawn in `fr`'s xy plane, in two halves where it is no
