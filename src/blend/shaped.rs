@@ -26,6 +26,7 @@ mod fit;
 mod ring;
 mod sewn;
 mod uneven;
+mod upright;
 mod variable;
 
 pub use variable::{chamfer_variable, fillet_variable_section};
@@ -659,6 +660,9 @@ fn fillet_conic_raw(s: &Brep, edges: &[EdgeId], setback: f64, rho: f64) -> Resul
         ));
     }
     let w = rho / (1.0 - rho);
+    if let Some(out) = upright::conic(s, edges, setback, w, BLEND) {
+        return Ok(out);
+    }
     section_blend(s, edges, &|_| setback, &|a, apex, b| Segment::Bezier {
         ctrl: vec![a, apex, b],
         weights: vec![1.0, w, 1.0],
