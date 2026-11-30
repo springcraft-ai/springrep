@@ -1348,7 +1348,9 @@ section arc. A closed chain that crosses a face's seam (a tee's junction over th
 that face's loop in more than one run of its edges, and each run takes the contact pieces between
 the crossings at its two ends. A closed chain of several edges that a face's loop meets in one run
 (an elliptic cylinder's rim drawn as two halves) takes them all, starting where the run does, which
-need not be the chain's own start.
+need not be the chain's own start. Where the face's seam meets the run's first vertex, the contact
+starts where it crosses the seam, off the vertex wherever the section there leans across the seam
+(a rim climbing where it passes the seam of a rod through a slope).
 
 An open chain ends where one other face meets each end, a plane or any curved face. Past the end the
 chain runs on along its end edge's own curve, continued past the edge's range as the same line,

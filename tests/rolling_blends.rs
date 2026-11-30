@@ -362,6 +362,38 @@ fn a_rolling_ball_round_an_open_curved_edge_ends_on_a_cylinder() {
 }
 
 #[test]
+fn a_rolling_ball_round_a_rim_whose_seam_lies_where_it_climbs_matches_one_where_it_is_level() {
+    // The ⌀6 hole and boss through the slope z = 7.5 − x/4, the rod's seam at +x, where the rim
+    // runs level and the section through its vertex stands square to the seam, or at +y, where
+    // the rim climbs and the section through its vertex leans across the seam: there the
+    // contact on the rod crosses the seam off the vertex. The round is the same solid both ways.
+    let r = 1.0;
+    for boss in [false, true] {
+        let rounded = |x: Vec3| {
+            let rod = Profile::circle(Vec2::ZERO, 6.0);
+            let base = Frame::new(Vec3::ZERO, Vec3::Z, x).unwrap();
+            let body = if boss {
+                union(&sloped_block(), &extrude(&rod, &base, 14.0, "rod").unwrap()).unwrap()
+            } else {
+                difference(&sloped_block(), &extrude(&rod, &base, 12.0, "rod").unwrap()).unwrap()
+            };
+            let b = fillet(&body, &[("rod.side", "slope.side")], r, "rim").unwrap();
+            assert!(check::check(&b).is_empty());
+            (measure::volume(&b), measure::area(&b))
+        };
+        let (level, climbing) = (rounded(Vec3::X), rounded(Vec3::Y));
+        assert!(
+            (level.0 - climbing.0).abs() < 1e-9 * level.0,
+            "boss {boss}: {level:?} {climbing:?}"
+        );
+        assert!(
+            (level.1 - climbing.1).abs() < 1e-9 * level.1,
+            "boss {boss}: {level:?} {climbing:?}"
+        );
+    }
+}
+
+#[test]
 fn a_rolling_ball_round_a_closed_junction_across_a_seam_matches_one_clear_of_it() {
     use springrep::primitive::cylinder;
     // A tee: the bar of radius 6 along x joined by the stem of radius 3 up z, the saddle junction

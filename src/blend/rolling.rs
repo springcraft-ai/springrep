@@ -2300,10 +2300,17 @@ fn rolled(
                     return unsupported("whose contact leaves a face and comes back to it");
                 }
                 // A closed chain's contact all round the face starts where the loop's run does:
-                // the chain's own start may lie on a later edge of the run.
+                // the chain's own start may lie on a later edge of the run. Where the face's seam
+                // meets the run's first vertex, the contact starts where it crosses the seam,
+                // which lies off that vertex wherever the section there is not square to the seam.
                 if closed && runs == 1 && mine.len() == m {
                     let l = &roll.links[li];
-                    let start = roll.blend_at(roll.wrap(if along { l.s0 } else { l.s0 + l.len }));
+                    let n = roll.links.len();
+                    let joint = if along { (li + n - 1) % n } else { li };
+                    // The crossing is a cut, where the blend's parameter and the chain's agree;
+                    // the vertex, where the blend may run on through it, is mapped to the blend's.
+                    let raw = roll.wrap(if along { l.s0 } else { l.s0 + l.len });
+                    let start = roll.blend_at(crossing[joint][k].unwrap_or(raw));
                     let close = |a: f64| {
                         let d = roll.wrap(a - start);
                         d.min(roll.total - d) <= 1e-9 * (1.0 + roll.total)
