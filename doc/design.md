@@ -1427,6 +1427,47 @@ then, a blend with a face of its own past each end, or the same refusal.
 Forced onto a circular rim, the rolling ball gives the exact torus's volume and area to 1e-9. A
 design that picks several such chains has them filleted one after another.
 
+A chamfer along such a chain (an elliptic cylinder's rim, an elliptic hole's countersink, a spline
+prism's rim, a rod's or slot's rim on a slope) is swept by the same machinery, its section the
+bevel rather than the ball's arc ([`blend/rolling.rs`](../src/blend/rolling.rs)). Its distances
+are measured as a chamfer's are on a straight or circular edge: in the plane square to the chain,
+the straight distance from the chain's point to where the bevel meets the face's trace there, a
+chord on a curved trace. Each end of the bevel is found by Newton steps on the point, whose rows
+are the face's normal at the point's foot (the gradient of the distance from the surface), the
+chain's tangent and the direction from the chain's point; from the point that distance along the
+face's tangent plane square to the chain. Across, the bevel is a line, of degree 1, and along it
+is fitted as the ball's arcs are, to a tenth of the tolerance. The bevel's ends are points of the
+faces' traces, not a ball's nearest points on them, so its sections always stand square to the
+chain and are cut at each of its vertices; a side changes face at a junction as the ball's
+contact does, the crossing found where the contact itself passes the curve between the two faces,
+which meet tangentially there (the plane square to the chain far along a slot's flat side need not
+meet the round end's cylinder at all). Its sizes reach past wherever they are set, and where one
+reaches past the chain's centre of curvature the planes square to the chain cross before they
+reach it: its sections would sweep back over the ones before them, and the bevel fold over
+itself. Each plane, differentiated along the chain, moves its point `x` along the tangent at
+`|e′| − (x − e)·T′`, which must stay positive over the whole section: at the bevel's ends, or for
+an arc at its ends and where it points along `T′`, in closed form. A section that fails it is
+refused: a chamfer of 3.7 on the rim of an ellipse 10 × 6, whose least radius of curvature is 3.6,
+where 3.5 is made. Each segment's sections, its end sections too, stand square to its own edge's
+curve: at a tangent vertex the two edges' tangents agree only to within the tolerance, and a
+section square to the next edge there lay up to 1.3e-8 from the one the segment ran to, a step no
+sampling closes (a chamfer round a vane's foot on a spherical crown). On the elliptic cylinder's
+chamfered rim, the countersunk elliptic hole, the chamfered foot of an elliptic boss and the
+spline prism's rim, the solid holds the volume and area worked by Pappus and Steiner to 1.4e-12;
+forced onto a circular rim, the swept bevel gives the exact cone's to 1.3e-12.
+
+The same sweep carries a section whose sizes run evenly with length along an open chain, the
+length the integral of the chain's speed held in Chebyshev panels as a stretch's is, over each edge
+and one end edge's length past each end, so the sizes run on smoothly to the trims: a bevel of two
+varying distances, and the circle tangent to both faces' traces in the plane square to the chain,
+whose radius varies. That circle is not the rolling ball's, whose feet need not lie in the plane:
+it is the section `fillet_variable_section` keeps on a straight edge, found by Newton steps on the
+two contacts' distances from the chain that bring the centres a radius in from each trace
+together. No public function reaches either yet. On a half cylinder's rim, the round of radius 1
+to 2 and the chamfer of 1 to 2 hold Pappus's volume and an area integrated by quadrature to
+3.2e-12: their contacts are an Archimedes spiral on the end and a helix on the wall, neither
+rational, fitted.
+
 What the region form cannot reach comes back as `Error::Unsupported`, never as a wrong solid:
 
 - a straight edge between faces other than planes and cylinders along it;
@@ -1445,7 +1486,9 @@ What the region form cannot reach comes back as `Error::Unsupported`, never as a
   it stands on that its own edge does not meet, as a ball's seam beside a post (the error names
   the point); and the largest rounds of a hole's rim;
 - a blend wider than a face it sits on, including one whose strip would cross onto the next face
-  along its edge, such as where its edge runs on, tangent, as a curve other than a line or circle.
+  along its edge, such as where its edge runs on, tangent, as a curve other than a line or circle;
+- a chamfer swept along a curved chain whose bevel reaches past the chain's centre of curvature,
+  where it would fold over itself, and a chamfer by a distance and an angle on such a chain.
 
 A pair that picks nothing, a size that is not positive, and an edge between tangent faces are
 `Error::InvalidInput`.

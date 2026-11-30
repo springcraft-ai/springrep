@@ -1,0 +1,441 @@
+//! Chamfers along curved edges no constant section sweeps: an elliptic cylinder's rim, an elliptic
+//! hole's rim, an elliptic boss's foot and a spline prism's rim. Each bevel is the straight line,
+//! in the plane square to the edge, between the points of the two faces there at the chamfer's
+//! straight distances from the edge, swept along the edge and fitted.
+//!
+//! The measures are worked from the section by Pappus and Steiner: a section of area `A` whose
+//! centroid lies `x̄` from the edge, square to a plane curve of curvature `κ` and swept along it,
+//! fills `∫ A·(1 ∓ κ·x̄) ds`, the sign `−` where `x̄` is toward the centre of curvature; and round
+//! any simple closed curve `∫ κ ds = 2π` (Hopf's Umlaufsatz). So a section that is the same all
+//! along fills `A·(L ∓ 2π·x̄)`, `L` the curve's length; a strip `w` wide on the plane beside the
+//! curve has the area `w·L ∓ π·w²`, and the bevel, a line `ℓ` long whose middle lies `x̄` from
+//! the edge, the area `ℓ·(L ∓ 2π·x̄)`.
+
+use std::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
+
+use springrep::{
+    Error,
+    blend::{EdgeName, chamfer, chamfer_two_named},
+    boolean::{difference, union},
+    check,
+    geom::{Curve, Surface},
+    loft::{Section, loft},
+    math::{Frame, Vec2, Vec3},
+    measure,
+    profile::{NamedSegment, PointsInterp, Profile, ProfileLoop, Segment},
+    sweep::{extrude, revolve},
+    topo::Brep,
+};
+
+fn up(z: f64) -> Frame {
+    Frame::new(Vec3::new(0.0, 0.0, z), Vec3::Z, Vec3::X).unwrap()
+}
+
+/// The perimeter of the ellipse of semi-axes `a ≥ b`, `4a·E(1 − b²/a²)`, by the
+/// arithmetic–geometric mean: `2π/M(a, b)·(a² − Σ 2ⁿ⁻¹ cₙ²)`, with `c₀² = a² − b²` and `cₙ₊₁ = (aₙ −
+/// bₙ)/2`, which converges quadratically, to rounding in a handful of steps (Borwein and Borwein,
+/// *Pi and the AGM*, 1987, §1.4).
+fn perimeter(a: f64, b: f64) -> f64 {
+    let (mut x, mut y) = (a, b);
+    let mut sum = 0.5 * (a * a - b * b);
+    let mut power = 1.0;
+    for _ in 0..8 {
+        let c = 0.5 * (x - y);
+        sum += power * c * c;
+        (x, y) = (0.5 * (x + y), (x * y).sqrt());
+        power *= 2.0;
+    }
+    2.0 * PI / x * (a * a - sum)
+}
+
+#[test]
+fn an_ellipses_perimeter_by_the_agm_is_a_circles_and_lies_within_its_known_bounds() {
+    // A circle's is 2πr; an ellipse's lies above Ramanujan's second approximation, which falls
+    // short of it by far less than a part in 10⁸ at this eccentricity, and below the perimeter of
+    // the circle of the larger semi-axis.
+    assert!((perimeter(3.0, 3.0) - 6.0 * PI).abs() <= 1e-13);
+    let (a, b) = (10.0f64, 6.0f64);
+    let h = ((a - b) / (a + b)).powi(2);
+    let ramanujan = PI * (a + b) * (1.0 + 3.0 * h / (10.0 + (4.0 - 3.0 * h).sqrt()));
+    let p = perimeter(a, b);
+    assert!(
+        p >= ramanujan && p - ramanujan <= 1e-8 * p,
+        "{p} vs {ramanujan}"
+    );
+    assert!(p < TAU * a);
+}
+
+/// The ellipse x²/a² + y²/b² ≤ 1 drawn in two halves named `name`.
+fn ellipse(a: f64, b: f64, name: &str) -> Profile {
+    let half = |start: f64| {
+        NamedSegment::new(
+            Segment::Ellipse {
+                center: Vec2::ZERO,
+                rotation: 0.0,
+                major: a,
+                minor: b,
+                start,
+                sweep: PI,
+            },
+            name,
+        )
+    };
+    Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![half(0.0), half(PI)],
+        }],
+    }
+}
+
+/// `got` within `rel` of `want`, relative to it.
+fn close(got: f64, want: f64, rel: f64, what: &str) {
+    assert!(
+        (got - want).abs() <= rel * want.abs(),
+        "{what} {got} against {want}: {:.2e}",
+        (got - want).abs() / want.abs()
+    );
+}
+
+/// How many faces of `b` carry a name of `feature`.
+fn faces_of(b: &Brep, feature: &str) -> usize {
+    b.face_ids()
+        .filter(|&f| b.face(f).names.iter().any(|n| n.feature == feature))
+        .count()
+}
+
+/// The ellipse 10 × 6 stood 8 high: it bends to a radius no less than b²/a = 3.6, so a section
+/// reaching 2 in from its rim sweeps without folding.
+fn drum() -> Brep {
+    extrude(&ellipse(10.0, 6.0, "side"), &up(0.0), 8.0, "drum").unwrap()
+}
+
+#[test]
+fn an_elliptic_cylinders_rim_takes_a_chamfer_by_pappus() {
+    // The drum's top rim chamfered 2: each section the right triangle of legs 2, area 2, its
+    // centroid 2/3 in from the wall, toward the centre of curvature. The top loses the strip 2 wide
+    // inside the rim, the wall the strip 2 deep below it, and the bevel 2√2 across, its middle 1 in,
+    // is gained. One bevel face beside each half of the wall.
+    let (a, b, h, d) = (10.0, 6.0, 8.0, 2.0);
+    let out = chamfer(&drum(), &[("drum.end", "drum.side")], d, "c").unwrap();
+    assert!(check::check(&out).is_empty());
+    assert_eq!((faces_of(&out, "c"), out.face_count()), (2, 6));
+    let l = perimeter(a, b);
+    let volume = PI * a * b * h - 0.5 * d * d * (l - TAU * d / 3.0);
+    let area = 2.0 * PI * a * b + l * h - (d * l - PI * d * d) - d * l + SQRT_2 * d * (l - PI * d);
+    close(measure::volume(&out), volume, 1e-11, "volume");
+    close(measure::area(&out), area, 1e-11, "area");
+}
+
+#[test]
+fn a_chamfer_reaching_past_an_elliptic_rims_bend_is_refused_rather_than_folded() {
+    // The drum's ellipse bends to its least radius of curvature, 3.6, at the ends of its long
+    // axis. A chamfer of 3.5 sets its bevel back 3.5 in on the top, short of the centre of
+    // curvature, and is made, by Pappus as above. One of 3.7 sets it back past that centre: the
+    // planes square to the rim there cross before they reach the bevel, whose sections would sweep
+    // back over the ones before them, the bevel folding over itself. It is refused.
+    let (a, b, h, d) = (10.0, 6.0, 8.0, 3.5);
+    let out = chamfer(&drum(), &[("drum.end", "drum.side")], d, "c").unwrap();
+    assert!(check::check(&out).is_empty());
+    let volume = PI * a * b * h - 0.5 * d * d * (perimeter(a, b) - TAU * d / 3.0);
+    close(measure::volume(&out), volume, 1e-11, "volume");
+    match chamfer(&drum(), &[("drum.end", "drum.side")], 3.7, "c") {
+        Err(Error::Unsupported(m)) => assert!(m.contains("fold"), "{m}"),
+        other => panic!("a folded bevel: {:?}", other.map(|b| measure::volume(&b))),
+    }
+}
+
+#[test]
+fn an_elliptic_cylinders_rim_takes_a_chamfer_of_two_distances_by_pappus() {
+    // The drum's top rim chamfered 2 along the top and 1 down the wall: the right triangle of legs
+    // 2 and 1, its centroid 2/3 in from the wall; the bevel √5 across, its middle 1 in.
+    let (a, b, h) = (10.0, 6.0, 8.0);
+    let (top, wall) = (2.0, 1.0);
+    let pair = EdgeName {
+        a: "drum.end",
+        b: "drum.side",
+        exact: false,
+    };
+    let out = chamfer_two_named(&drum(), &[pair], top, wall, "c").unwrap();
+    assert!(check::check(&out).is_empty());
+    let l = perimeter(a, b);
+    let volume = PI * a * b * h - 0.5 * top * wall * (l - TAU * top / 3.0);
+    let area = 2.0 * PI * a * b + l * h - (top * l - PI * top * top) - wall * l
+        + (top * top + wall * wall).sqrt() * (l - PI * top);
+    close(measure::volume(&out), volume, 1e-11, "volume");
+    close(measure::area(&out), area, 1e-11, "area");
+}
+
+#[test]
+fn an_elliptic_holes_rim_takes_a_countersink_by_pappus() {
+    // A 40 × 30 × 8 plate with the ellipse 10 × 6 bored through, the hole's top rim chamfered 1:
+    // the right triangle of legs 1 lies outside the ellipse, away from its centre of curvature.
+    let (a, b, t, d) = (10.0, 6.0, 8.0, 1.0);
+    let plate = extrude(&Profile::rect(Vec2::ZERO, 40.0, 30.0), &up(0.0), t, "plate").unwrap();
+    let bore = extrude(&ellipse(a, b, "side"), &up(-1.0), t + 2.0, "hole").unwrap();
+    let body = difference(&plate, &bore).unwrap();
+    let out = chamfer(&body, &[("plate.end", "hole.side")], d, "c").unwrap();
+    assert!(check::check(&out).is_empty());
+    let l = perimeter(a, b);
+    let volume = (1200.0 - PI * a * b) * t - 0.5 * d * d * (l + TAU * d / 3.0);
+    let area = 2.0 * (1200.0 - PI * a * b) + 140.0 * t + l * t - (d * l + PI * d * d) - d * l
+        + SQRT_2 * d * (l + PI * d);
+    close(measure::volume(&out), volume, 1e-11, "volume");
+    close(measure::area(&out), area, 1e-11, "area");
+}
+
+#[test]
+fn an_elliptic_bosss_foot_gains_a_chamfer_by_pappus() {
+    // The ellipse 10 × 6 standing 8 high on a 40 × 30 × 4 plate, its foot chamfered 1: a concave
+    // edge, the right triangle of legs 1 added outside the ellipse, away from its centre of
+    // curvature.
+    let (a, b, d) = (10.0, 6.0, 1.0);
+    let plate = extrude(
+        &Profile::rect(Vec2::ZERO, 40.0, 30.0),
+        &up(0.0),
+        4.0,
+        "plate",
+    )
+    .unwrap();
+    let boss = extrude(&ellipse(a, b, "side"), &up(2.0), 10.0, "boss").unwrap();
+    let body = union(&plate, &boss).unwrap();
+    let out = chamfer(&body, &[("plate.end", "boss.side")], d, "c").unwrap();
+    assert!(check::check(&out).is_empty());
+    let l = perimeter(a, b);
+    let volume = 1200.0 * 4.0 + PI * a * b * 8.0 + 0.5 * d * d * (l + TAU * d / 3.0);
+    let area =
+        2400.0 + 140.0 * 4.0 + l * 8.0 - (d * l + PI * d * d) - d * l + SQRT_2 * d * (l + PI * d);
+    close(measure::volume(&out), volume, 1e-11, "volume");
+    close(measure::area(&out), area, 1e-11, "area");
+}
+
+/// The bean outline: one closed C² cubic through ten points of `(14 cos t, 8 sin t + 5 cos 2t)`,
+/// two lobes either side of a dent, the cubic's third derivative jumping at each knot.
+fn bean() -> Profile {
+    let points: Vec<Vec2> = (0..10)
+        .map(|k| {
+            let t = TAU * k as f64 / 10.0;
+            Vec2::new(14.0 * t.cos(), 8.0 * t.sin() + 5.0 * (2.0 * t).cos())
+        })
+        .collect();
+    Profile::points(&points, PointsInterp::PeriodicSpline, "side").unwrap()
+}
+
+/// The `n` nodes and weights of Gauss–Legendre quadrature on [−1, 1], each node by Newton steps
+/// on the Legendre polynomial from the usual cosine estimate (Abramowitz and Stegun 1964, 25.4.29).
+fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
+    (0..n)
+        .map(|i| {
+            let mut x = (PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
+            let mut dp = 1.0;
+            for _ in 0..100 {
+                let (mut p0, mut p1) = (1.0, x);
+                for k in 2..=n {
+                    let k = k as f64;
+                    (p0, p1) = (p1, ((2.0 * k - 1.0) * x * p1 - (k - 1.0) * p0) / k);
+                }
+                dp = n as f64 * (x * p1 - p0) / (x * x - 1.0);
+                let step = p1 / dp;
+                x -= step;
+                if step.abs() <= 1e-16 {
+                    break;
+                }
+            }
+            (x, 2.0 / ((1.0 - x * x) * dp * dp))
+        })
+        .collect()
+}
+
+/// The bean's enclosed area and its length, by 16-point Gauss–Legendre quadrature over each of
+/// its cubic pieces cut into `parts`, and its least radius of curvature at those nodes.
+fn bean_measures(parts: usize) -> (f64, f64, f64) {
+    let Segment::Spline { curve, .. } = &bean().loops[0].segments[0].segment else {
+        panic!("the bean is one spline");
+    };
+    let (a, b) = curve.domain();
+    let mut knots = vec![a];
+    knots.extend(curve.breakpoints(a, b));
+    knots.push(b);
+    let rule = gauss_legendre(16);
+    let (mut area, mut length, mut least) = (0.0, 0.0, f64::INFINITY);
+    for w in knots.windows(2) {
+        let h = (w[1] - w[0]) / parts as f64;
+        for p in 0..parts {
+            let (t0, t1) = (w[0] + h * p as f64, w[0] + h * (p + 1) as f64);
+            for &(x, wt) in &rule {
+                let t = 0.5 * (t0 + t1) + 0.5 * (t1 - t0) * x;
+                let [c, d, dd] = curve.eval_ders(t, 2);
+                let jw = 0.5 * (t1 - t0) * wt;
+                area += 0.5 * (c.x * d.y - c.y * d.x) * jw;
+                length += d.norm() * jw;
+                least = least.min(d.norm().powi(3) / (d.x * dd.y - d.y * dd.x).abs());
+            }
+        }
+    }
+    (area.abs(), length, least)
+}
+
+#[test]
+fn a_spline_prisms_rim_takes_a_chamfer_by_pappus() {
+    // The bean stood 6 high, its top rim chamfered 1: a closed periodic cubic whose curvature turns
+    // at every knot. The area's integrand is a polynomial of degree 5 on each piece, which 16
+    // points integrate exactly; the length's is smooth on each piece, and a rule twice as fine
+    // agrees with it to rounding. The outline bends to no radius below 2, so the triangle of legs
+    // 1 sweeps without folding.
+    let (area0, l, least) = bean_measures(4);
+    let (area1, l1, _) = bean_measures(8);
+    assert!((area0 - area1).abs() < 1e-13 * area0 && (l - l1).abs() < 1e-13 * l);
+    assert!(least > 2.0, "least radius of curvature {least}");
+    let (h, d) = (6.0, 1.0);
+    let prism = extrude(&bean(), &up(0.0), h, "bean").unwrap();
+    let out = chamfer(&prism, &[("bean.end", "bean.side")], d, "c").unwrap();
+    assert!(check::check(&out).is_empty());
+    let removed = 0.5 * d * d * (l - TAU * d / 3.0);
+    close(measure::volume(&out), area0 * h - removed, 1e-11, "volume");
+    let area = 2.0 * area0 + l * h - (d * l - PI * d * d) - d * l + SQRT_2 * d * (l - PI * d);
+    close(measure::area(&out), area, 1e-11, "area");
+    // A bevel face for each of the ten cubic pieces, beside the prism's three faces.
+    assert_eq!((faces_of(&out, "c"), out.face_count()), (10, 13));
+}
+
+/// A 20 × 20 block 10 high, its top cut to the plane z = 7.5 − x/4.
+fn sloped_block() -> Brep {
+    let block = extrude(
+        &Profile::rect(Vec2::ZERO, 20.0, 20.0),
+        &up(0.0),
+        10.0,
+        "block",
+    )
+    .unwrap();
+    let sections = [(4.0, 14.0, 16.0), (11.0, -14.0, 16.0)].map(|(z, x0, x1): (f64, f64, f64)| {
+        Section::new(
+            Profile::rect(Vec2::new(0.5 * (x0 + x1), 0.0), x1 - x0, 30.0),
+            up(z),
+        )
+    });
+    difference(&block, &loft(&sections, true, "slope").unwrap()).unwrap()
+}
+
+/// The edges of `b` between a face carrying a name of feature `a` and one of feature `b`, with
+/// their curves and ranges.
+fn edges_between(body: &Brep, a: &str, b: &str) -> Vec<(Curve, (f64, f64))> {
+    let has = |f, feature: &str| body.face(f).names.iter().any(|n| n.feature == feature);
+    body.edge_ids()
+        .filter(|&e| {
+            let faces: Vec<_> = body
+                .edge_uses(e)
+                .iter()
+                .map(|&c| body.coedge_face(c))
+                .collect();
+            faces.iter().any(|&f| has(f, a)) && faces.iter().any(|&f| has(f, b))
+        })
+        .map(|e| {
+            let x = body.edge(e);
+            (x.curve.clone().expect("an edge with a curve"), x.range)
+        })
+        .collect()
+}
+
+/// Every bevel face of `feature` on `out` holds to the chamfer's definition along `edges`, the
+/// edges chamfered on the body before: across each of 200 rows of its surface, both ends lie in
+/// the plane square to the edge through one point `e` of it, the edge's nearest point to them,
+/// at the straight distance `d` from `e`. Each row is a section of the fit, which holds to the
+/// true one within a tenth of the tolerance.
+fn bevel_holds(out: &Brep, feature: &str, edges: &[(Curve, (f64, f64))], d: f64) {
+    for f in out.face_ids() {
+        if !out.face(f).names.iter().any(|n| n.feature == feature) {
+            continue;
+        }
+        let Surface::Nurbs(s) = &out.face(f).surface else {
+            panic!("a bevel is a fitted surface");
+        };
+        let ((u0, u1), (v0, v1)) = s.domain();
+        for i in 0..=200 {
+            let u = u0 + (u1 - u0) * i as f64 / 200.0;
+            let (p, q) = (s.eval(u, v0), s.eval(u, v1));
+            let (e, t) = edges
+                .iter()
+                .map(|(c, r)| {
+                    let x = c.project(p, r.0, r.1);
+                    let (e, t) = c.d1(x);
+                    (e, t.unit().expect("a tangent"))
+                })
+                .min_by(|a, b| a.0.dist(p).total_cmp(&b.0.dist(p)))
+                .expect("an edge");
+            for x in [p, q] {
+                assert!(
+                    (x.dist(e) - d).abs() < 1e-7,
+                    "{x:?} {} from {e:?}",
+                    x.dist(e)
+                );
+                assert!((x - e).dot(t).abs() < 1e-7, "{x:?} off the plane at {e:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn chamfers_along_the_rims_a_slope_makes_hold_to_their_definition() {
+    // The rims where a ⌀6 rod and a slot 14 × 6 (flat sides into round ends) stand through the
+    // sloped block's top, each chamfered 1, hole and boss: an ellipse, and a chain of two
+    // ellipses and two lines whose contact on the wall crosses from a flat side onto a round end
+    // at a junction between faces that meet tangentially, a little way from the chain's vertex.
+    let slot = Profile::outline(vec![
+        NamedSegment::line(Vec2::new(-4.0, -3.0), Vec2::new(4.0, -3.0), "side"),
+        NamedSegment::arc(Vec2::new(4.0, 0.0), 3.0, -FRAC_PI_2, PI, "side"),
+        NamedSegment::line(Vec2::new(4.0, 3.0), Vec2::new(-4.0, 3.0), "side"),
+        NamedSegment::arc(Vec2::new(-4.0, 0.0), 3.0, FRAC_PI_2, PI, "side"),
+    ]);
+    for profile in [Profile::circle(Vec2::ZERO, 6.0), slot] {
+        for boss in [false, true] {
+            let tool = extrude(&profile, &up(0.0), 14.0, "rod").unwrap();
+            let body = if boss {
+                union(&sloped_block(), &tool).unwrap()
+            } else {
+                difference(&sloped_block(), &tool).unwrap()
+            };
+            let out = chamfer(&body, &[("rod.side", "slope.side")], 1.0, "c").unwrap();
+            assert!(check::check(&out).is_empty());
+            let (before, after) = (measure::volume(&body), measure::volume(&out));
+            assert!(if boss { after > before } else { after < before });
+            bevel_holds(&out, "c", &edges_between(&body, "rod", "slope"), 1.0);
+        }
+    }
+}
+
+#[test]
+fn a_chamfer_round_a_vanes_foot_on_a_spherical_crown_holds_to_its_definition() {
+    // An obround vane 4 wide standing on a disc whose top is a spherical crown of radius 800, its
+    // foot chamfered 1: a closed chain of two flat runs and two half rounds, each an intersection
+    // of the vane's wall with the sphere, whose tangents at the vertices agree only to within the
+    // tolerance. Each segment's sections stand square to its own edge, up to its ends.
+    let p = Vec2::new;
+    let c = 3.0 - 100.0 * 63f64.sqrt();
+    let from = (3.0 - c).atan2(100.0);
+    let plane = Frame::new(Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::X).unwrap();
+    let disc = revolve(
+        &Profile::outline(vec![
+            NamedSegment::line(p(0.0, 0.0), p(100.0, 0.0), "bottom"),
+            NamedSegment::line(p(100.0, 0.0), p(100.0, 3.0), "rim"),
+            NamedSegment::arc(p(0.0, c), 800.0, from, FRAC_PI_2 - from, "crown"),
+            NamedSegment::line(p(0.0, c + 800.0), p(0.0, 0.0), "axis"),
+        ]),
+        &plane,
+        Vec3::ZERO,
+        Vec3::Z,
+        TAU,
+        "disc",
+    )
+    .unwrap();
+    let foot = Profile::outline(vec![
+        NamedSegment::line(p(22.0, -2.0), p(88.0, -2.0), "side"),
+        NamedSegment::arc(p(88.0, 0.0), 2.0, -FRAC_PI_2, PI, "side"),
+        NamedSegment::line(p(88.0, 2.0), p(22.0, 2.0), "side"),
+        NamedSegment::arc(p(22.0, 0.0), 2.0, FRAC_PI_2, PI, "side"),
+    ]);
+    let vane = extrude(&foot, &up(1.0), 30.0, "vane").unwrap();
+    let body = union(&disc, &vane).unwrap();
+    let out = chamfer(&body, &[("disc.crown", "vane.side")], 1.0, "c").unwrap();
+    assert!(check::check(&out).is_empty());
+    assert!(measure::volume(&out) > measure::volume(&body));
+    bevel_holds(&out, "c", &edges_between(&body, "disc", "vane"), 1.0);
+}

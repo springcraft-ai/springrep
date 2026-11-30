@@ -108,7 +108,10 @@ fn by_surface<'a>(pairs: &[(&'a str, &'a str)]) -> Vec<EdgeName<'a>> {
 }
 
 /// Chamfers every edge where a face named `pairs[i].0` meets one named `pairs[i].1` (names as
-/// `feature.face`), in one operation; the bevel faces are `<feature>.bevel_<i>`.
+/// `feature.face`), in one operation; the bevel faces are `<feature>.bevel_<i>`. Each distance is
+/// the straight distance from the edge, in the plane square to it, to the bevel's line on the
+/// face. Along a tangent chain with an edge no constant section sweeps (an ellipse, a spline), the
+/// bevel is swept square to the chain and fitted within a tenth of the linear tolerance.
 pub fn chamfer(body: &Brep, pairs: &[(&str, &str)], distance: f64, feature: &str) -> Result<Brep> {
     chamfer_named(body, &by_surface(pairs), distance, feature)
 }
@@ -742,9 +745,10 @@ fn blend_settled(
         }
     }
     // A tangent chain with an edge no constant section sweeps (neither a line nor a circle about
-    // both faces' axis) takes the rolling ball's surface all along. Each such chain is filleted
-    // in turn and the rest picked again from the result, where that chain's edges are gone.
-    if let Kind::Fillet { radius } = kind {
+    // both faces' axis) takes the rolling ball's surface all along, or a chamfer's bevel swept
+    // the same way, square to the chain. Each such chain is blended in turn and the rest picked
+    // again from the result, where that chain's edges are gone.
+    {
         let mut groups: Vec<Vec<usize>> = Vec::new();
         for (i, pk) in picked.iter().enumerate() {
             let e = body.edge(pk.edge);
@@ -781,7 +785,13 @@ fn blend_settled(
                         .collect()
                 })
                 .collect();
-            let out = rolling::fillet(body, &chain, radius, &names, spines)?;
+            let shape = match kind {
+                Kind::Fillet { radius } => rolling::Shape::Ball { radius },
+                Kind::Chamfer { setback } => rolling::Shape::Bevel {
+                    setback: setback.map(|d| [d; 2]),
+                },
+            };
+            let out = rolling::swept(body, &chain, shape, None, &names, spines)?;
             if groups.len() == 1 {
                 return Ok(out);
             }
@@ -5092,6 +5102,50 @@ mod tests {
                 "boss {boss}: torus area {a}, rolling ball {b}"
             );
             assert_eq!(exact.face_count(), rolled.face_count());
+        }
+    }
+
+    #[test]
+    fn a_chamfer_swept_square_to_a_circular_rim_is_the_exact_cone() {
+        // On a circle about both faces' axis the exact chamfer is a cone; the bevel swept square
+        // to the chain and fitted must give the same solid to well within its tenth of the
+        // tolerance, a hole's rim and a boss's foot alike, of one distance or two.
+        let rim = |boss: bool, setback: [f64; 2], rolling: bool| {
+            let circle = Profile::circle(Vec2::ZERO, 6.0);
+            let body = if boss {
+                let rod = sweep::extrude(&circle, &up(10.0), 4.0, "rod").unwrap();
+                boolean::union(&block(), &rod).unwrap()
+            } else {
+                let rod = sweep::extrude(&circle, &up(0.0), 12.0, "rod").unwrap();
+                boolean::difference(&block(), &rod).unwrap()
+            };
+            let pair = EdgeName {
+                a: "rod.side",
+                b: "block.end",
+                exact: false,
+            };
+            force_rolling(rolling);
+            let out = chamfer_two_named(&body, &[pair], setback[0], setback[1], "c");
+            force_rolling(false);
+            out.unwrap()
+        };
+        for boss in [false, true] {
+            for setback in [[1.0, 1.0], [0.5, 1.5]] {
+                let exact = rim(boss, setback, false);
+                let swept = rim(boss, setback, true);
+                assert!(check::check(&swept).is_empty());
+                let (a, b) = (measure::volume(&exact), measure::volume(&swept));
+                assert!(
+                    (a - b).abs() < 1e-11 * a,
+                    "boss {boss}: cone {a}, swept {b}"
+                );
+                let (a, b) = (measure::area(&exact), measure::area(&swept));
+                assert!(
+                    (a - b).abs() < 1e-11 * a,
+                    "boss {boss}: cone area {a}, swept {b}"
+                );
+                assert_eq!(exact.face_count(), swept.face_count());
+            }
         }
     }
 
