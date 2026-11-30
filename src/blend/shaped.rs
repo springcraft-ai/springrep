@@ -22,6 +22,7 @@ use crate::{
 mod convex;
 mod corner;
 mod fit;
+mod ring;
 mod sewn;
 mod uneven;
 mod variable;
@@ -71,10 +72,13 @@ pub(crate) fn plane_of(b: &Brep, f: FaceId) -> Result<(Point3, Vec3)> {
 }
 
 /// The section square to the direction planes all run along: a frame drawing in it, placed so an
-/// extrusion `len` long from it runs through all of `s`.
+/// extrusion `len` long from it runs through all of `s`. With `ring`, the half plane through a ring
+/// edge's axis instead, `frame.y` along the axis through `frame.origin`, and what is drawn on it is
+/// turned once round.
 struct Section {
     frame: Frame,
     len: f64,
+    ring: bool,
 }
 
 impl Section {
@@ -94,6 +98,7 @@ impl Section {
         Ok(Section {
             frame,
             len: 2.0 * reach,
+            ring: false,
         })
     }
 
@@ -107,8 +112,13 @@ impl Section {
         Vec2::new(l.x, l.y)
     }
 
-    /// `s` less the region the loop bounds, run through all of it.
+    /// `s` less the region the loop bounds, run through all of it, or turned about the axis.
     fn cut(&self, s: &Brep, lp: ProfileLoop) -> Result<Brep> {
+        if self.ring {
+            let f = &self.frame;
+            let tool = revolve(&Profile { loops: vec![lp] }, f, f.origin, f.y, TAU, BLEND)?;
+            return boolean::difference(s, &tool);
+        }
         let tool = extrude(
             &Profile { loops: vec![lp] },
             &self.frame,
@@ -292,8 +302,9 @@ fn corner_of(s: &Brep, e: EdgeId) -> Result<(Section, Vec2, [Vec2; 2], [Vec2; 2]
     Ok((sec, corner, [along(na, nb), along(nb, na)], [na, nb]))
 }
 
-/// `s` with each of `edges`, a straight convex edge between planes, rounded by the section
-/// `blend` gives from the tangent points `setback` along each face, the corner between them.
+/// `s` with each of `edges`, a straight convex edge between planes or a convex ring edge
+/// ([`ring`]), rounded by the section `blend` gives from the tangent points `setback` along each
+/// face, the corner between them. A setback past a face is refused.
 fn section_blend(
     s: &Brep,
     edges: &[EdgeId],
@@ -352,6 +363,9 @@ impl SectionTool {
     /// edge ([`sewn::piece`]).
     fn piece(&self, s: &Brep) -> Option<sewn::Piece> {
         let sec = &self.sec;
+        if sec.ring {
+            return None;
+        }
         sewn::piece(
             s,
             self.edge,
@@ -404,6 +418,14 @@ fn section_tool(
         .filter(|x| x.0 <= 10.0 * tol::LINEAR)
         .map(|x| x.1)
         .ok_or_else(|| Error::InvalidInput("a blended edge is gone".into()))?;
+    if let Some(Curve::Circle(_)) = &s.edge(e).curve {
+        if from.is_some() {
+            return Err(Error::Unsupported(
+                "a section blend from part way along a ring edge".into(),
+            ));
+        }
+        return ring::tool(s, e, &|alpha| [setback(alpha); 2], blend);
+    }
     let (mut sec, corner, along, normals) = corner_of(s, e)?;
     if let Some(q) = from {
         let z = sec.frame.z;
@@ -474,6 +496,12 @@ fn section_tool(
 /// rational quadratic arc from the point `setback` along one face through the edge's corner as
 /// apex to the point `setback` along the other, its shoulder `rho` of the way from the chord's
 /// middle to the corner (middle weight `rho/(1 − rho)`).
+///
+/// An edge may also be a convex circle, whole or an arc, between faces turned about its axis: a
+/// plane square to it, or a cylinder, cone, sphere or torus about it. The blend is then the
+/// section turned about the axis. On a face whose section is a circle the setback is the chord
+/// from the edge, and the apex is where the faces' tangents at the two contacts meet; a conic
+/// that would leave such a face is refused. A setback that runs past a face is refused.
 pub fn fillet_conic(
     s: &Brep,
     edges: &[EdgeId],
@@ -660,6 +688,10 @@ fn g2_section(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Segment {
 /// `s` with each of `edges`, a straight convex edge between planes, rounded by the
 /// curvature-continuous section of order 2 between the points a ball of radius `offset` touches,
 /// its thumbweight such that it bends with radius `center` at its middle.
+///
+/// An edge may also be a convex circle, whole or an arc, between a plane square to its axis and a
+/// cylinder or cone about it, or two such: the blend is then the section turned about the axis.
+/// A setback that runs past a face is refused.
 pub fn fillet_g2(
     s: &Brep,
     edges: &[EdgeId],

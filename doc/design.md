@@ -1404,7 +1404,20 @@ along the circle where the cone joins the face the round is tangent to.
 curvature-continuous section along a straight edge between planes, a fillet between faces that share
 no edge, a full round, a ball that grows along its edge, and corners closed by a patch of their own.
 A section blend is cut as a prism, the region between the edge and the section, run along the edge;
-the curvature-continuous section is a rational quintic, exact. Two corners are not cut but put
+the curvature-continuous section is a rational quintic, exact. On a ring edge, a circle between two
+faces turned about its axis (a plane square to it, or a cylinder, cone, sphere or torus about it),
+every half plane through the axis meets the faces in the same lines or circles, so the blend is its
+section turned about the axis, a surface of revolution, and the tool is the section's region turned
+once round ([`shaped/ring.rs`](../src/blend/shaped/ring.rs)). On a face whose section is a circle
+the setback is the chord from the edge, as a chamfer's is, the conic's apex is where the faces'
+tangents at the two contacts meet, and the conic must keep to the material: `|X − cW|² − r²W²` over
+the conic's numerator `X` and denominator `W`, a quartic with a double root at the contact, keeps
+its sign past it. Before anything is cut, each face's part of the blend, from the edge to the
+contact, is checked to hold no other edge of the face, from each edge's ends and the points where
+its curve is stationary along a measure that rises steadily across the face from the edge: along it
+on a plane beside a straight edge, along the axis on a cylinder, cone or sphere, out from the axis
+on a plane square to it, round the tube on a torus. A concave edge is refused: a section blend only
+takes material away. Two corners are not cut but put
 together from their faces, each face given by its surface and its bounding edges and the solid
 assembled as a file's is ([`step::solid_of`](../src/step/topology.rs)), so no boolean meets the
 tangent contact all round them:
