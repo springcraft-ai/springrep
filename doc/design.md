@@ -1401,7 +1401,10 @@ along the circle where the cone joins the face the round is tangent to.
 ### Blends past the rolling ball
 
 [`blend/shaped.rs`](../src/blend/shaped.rs) makes the blends a rolling ball does not: a conic or
-curvature-continuous section along a straight edge between planes, a fillet between faces that share
+curvature-continuous section along a straight edge between planes or round a ring, a conic set back
+by its own distance on each face (`fillet_conic_two_edges`: its middle weight `rho/(1 − rho)`, as
+`fillet_conic`'s, so `rho = √2 − 1` gives the affine image of a quarter circle, at a square corner
+the quarter ellipse on the two setbacks), a fillet between faces that share
 no edge, a full round, a ball that grows along its edge, and corners closed by a patch of their own.
 A section blend is cut as a prism, the region between the edge and the section, run along the edge;
 the curvature-continuous section is a rational quintic, exact. On a ring edge, a circle between two

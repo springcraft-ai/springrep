@@ -322,6 +322,20 @@ fn section_blend(
     setback: &dyn Fn(f64) -> f64,
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<Brep> {
+    section_blend_by(s, edges, &|alpha, _| [setback(alpha); 2], blend)
+}
+
+/// The setbacks of a section blend along its edge's two faces, in the order the edge's coedges
+/// come, from the angle between the faces and the faces themselves.
+type Setbacks<'a> = &'a dyn Fn(f64, [FaceId; 2]) -> [f64; 2];
+
+/// [`section_blend`] set back `setback(α, faces)` along each edge's two faces.
+fn section_blend_by(
+    s: &Brep,
+    edges: &[EdgeId],
+    setback: Setbacks,
+    blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
+) -> Result<Brep> {
     // Points along each edge, found again after each cut, which renumbers the solid.
     let marks: Vec<Point3> = edges
         .iter()
@@ -335,7 +349,7 @@ fn section_blend(
     let mut tools: Vec<SectionTool> = Vec::new();
     let mut marks_kept = Vec::new();
     for &p in &marks {
-        let tool = section_tool(s, p, None, setback, blend)?;
+        let tool = section_tool_ending(s, p, None, None, setback, blend)?;
         // An edge in the run of one already blended goes with it.
         if tools
             .iter()
@@ -448,7 +462,7 @@ fn section_cut(
     setback: &dyn Fn(f64) -> f64,
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<Brep> {
-    section_cut_ending(s, mark, from, None, setback, blend)
+    section_cut_ending(s, mark, from, None, &|alpha, _| [setback(alpha); 2], blend)
 }
 
 /// [`section_cut`] with its tool ended on the planes `ends` in place of those its edge ends on in
@@ -458,7 +472,7 @@ fn section_cut_ending(
     mark: Point3,
     from: Option<Point3>,
     ends: Option<&[(Point3, Vec3)]>,
-    setback: &dyn Fn(f64) -> f64,
+    setback: Setbacks,
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<Brep> {
     let tool = section_tool_ending(s, mark, from, ends, setback, blend)?;
@@ -472,6 +486,7 @@ fn section_cut_ending(
 }
 
 /// The tool [`section_cut`] cuts.
+#[cfg(test)]
 fn section_tool(
     s: &Brep,
     mark: Point3,
@@ -479,7 +494,7 @@ fn section_tool(
     setback: &dyn Fn(f64) -> f64,
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<SectionTool> {
-    section_tool_ending(s, mark, from, None, setback, blend)
+    section_tool_ending(s, mark, from, None, &|alpha, _| [setback(alpha); 2], blend)
 }
 
 /// [`section_tool`] ending on the planes `ends` where given, in place of those its edge ends on in
@@ -489,7 +504,7 @@ fn section_tool_ending(
     mark: Point3,
     from: Option<Point3>,
     ends: Option<&[(Point3, Vec3)]>,
-    setback: &dyn Fn(f64) -> f64,
+    setback: Setbacks,
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<SectionTool> {
     let e = s
@@ -510,7 +525,7 @@ fn section_tool_ending(
                 "a section blend from part way along a ring edge".into(),
             ));
         }
-        return ring::tool(s, e, ends, &|alpha| [setback(alpha); 2], blend);
+        return ring::tool(s, e, ends, setback, blend);
     }
     let (mut sec, corner, mut along, normals) = corner_of(s, e)?;
     // At a concave edge each face runs away from the edge to the outside of the other.
@@ -528,9 +543,15 @@ fn section_tool_ending(
         };
         sec.frame.origin += z * (ahead - back);
     }
-    let setback = setback(along[0].dot(along[1]).clamp(-1.0, 1.0).acos());
-    let (ta, tb) = (corner + along[0] * setback, corner + along[1] * setback);
-    let reach = setback;
+    let faces = fit::faces_of(s, e)?;
+    let d = setback(along[0].dot(along[1]).clamp(-1.0, 1.0).acos(), faces);
+    if !(d[0] > tol::LINEAR && d[1] > tol::LINEAR) {
+        return Err(Error::InvalidInput(
+            "a section blend's setbacks must be positive".into(),
+        ));
+    }
+    let (ta, tb) = (corner + along[0] * d[0], corner + along[1] * d[1]);
+    let reach = d[0].max(d[1]);
     // Past a convex edge's faces into the air, so no face of the tool lies on one of the solid's;
     // a concave edge's tool is the region the blend adds itself.
     let pts: Vec<Vec2> = if convex {
@@ -575,10 +596,9 @@ fn section_tool_ending(
         dir: sec
             .frame
             .dir_to_world(Vec3::new(along[k].x, along[k].y, 0.0)),
-        len: setback,
+        len: d[k],
     };
     let bands = [band(0), band(1)];
-    let faces = fit::faces_of(s, e)?;
     // With `from`, the tool starts on its plane, and ends only at the edge's end past it.
     let z = sec.frame.z;
     let keep = |v: Point3| from.is_none_or(|q| (v - q).dot(z) * (mark - q).dot(z) > 0.0);
@@ -643,6 +663,68 @@ fn fillet_conic_raw(s: &Brep, edges: &[EdgeId], setback: f64, rho: f64) -> Resul
         ctrl: vec![a, apex, b],
         weights: vec![1.0, w, 1.0],
     })
+}
+
+/// `s` with `edge`, an edge as [`fillet_conic`] takes, straight between planes or a ring,
+/// rounded by a conic set back `along_first` on face `first`, one of the two it lies between, and
+/// `along_other` on the other: the rational quadratic arc from one contact over the edge's corner
+/// as apex to the other, its shoulder `rho` of the way from the chord's middle to the corner
+/// (middle weight `rho/(1 − rho)`), as in [`fillet_conic`], which is this with the two setbacks
+/// equal. With `rho = √2 − 1`, middle weight √2/2, the section is the affine image of a quarter
+/// circle: at a square corner, the quarter ellipse with semi-axes `along_first` and `along_other`.
+/// The region between the corner and the arc is taken from a convex edge and added to a concave
+/// one. A setback past a face, or a face not the edge's, is refused, and the blend ends as
+/// [`fillet_conic`]'s does.
+pub fn fillet_conic_two_edges(
+    s: &Brep,
+    edge: EdgeId,
+    first: FaceId,
+    along_first: f64,
+    along_other: f64,
+    rho: f64,
+    feature: &str,
+) -> Result<Brep> {
+    Ok(named_made(
+        fillet_conic_two_edges_raw(s, edge, first, along_first, along_other, rho)?,
+        feature,
+    ))
+}
+
+fn fillet_conic_two_edges_raw(
+    s: &Brep,
+    edge: EdgeId,
+    first: FaceId,
+    along_first: f64,
+    along_other: f64,
+    rho: f64,
+) -> Result<Brep> {
+    if !(rho > 0.0 && rho < 1.0) {
+        return Err(Error::InvalidInput(
+            "a conic's rho lies between 0 and 1".into(),
+        ));
+    }
+    if !fit::faces_of(s, edge)?.contains(&first) {
+        return Err(Error::InvalidInput(
+            "the face a conic's first setback lies on must be one of the edge's".into(),
+        ));
+    }
+    let w = rho / (1.0 - rho);
+    // The edge is blended in `s` itself, whose faces the setbacks are told.
+    section_blend_by(
+        s,
+        &[edge],
+        &|_, faces| {
+            if faces[0] == first {
+                [along_first, along_other]
+            } else {
+                [along_other, along_first]
+            }
+        },
+        &|a, apex, b| Segment::Bezier {
+            ctrl: vec![a, apex, b],
+            weights: vec![1.0, w, 1.0],
+        },
+    )
 }
 
 /// The weights `(α, β)` of a G^n section's legs at `t`, and their derivatives: `α = f·(1 − p₁)`,

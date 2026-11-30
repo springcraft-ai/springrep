@@ -73,7 +73,7 @@ pub(super) fn tool(
     s: &Brep,
     e: EdgeId,
     ends: Option<&[(Point3, Vec3)]>,
-    back: &dyn Fn(f64) -> [f64; 2],
+    back: super::Setbacks,
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<SectionTool> {
     let coedges: Vec<_> = s.coedge_ids().filter(|&c| s.coedge(c).edge == e).collect();
@@ -99,7 +99,7 @@ pub(super) fn tool(
     let (o, axis) = (circle.origin, circle.z);
     let p = sec.p;
     let alpha = sec.m[0].dot(sec.m[1]).clamp(-1.0, 1.0).acos();
-    let d = back(alpha);
+    let d = back(alpha, faces);
     if !(d[0] > tol::LINEAR && d[1] > tol::LINEAR) {
         return Err(Error::InvalidInput(
             "a section blend's setbacks must be positive".into(),
