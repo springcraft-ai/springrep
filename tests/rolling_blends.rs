@@ -426,3 +426,191 @@ fn a_rolling_ball_past_the_edge_of_a_spline_face_rolls_on_its_continuation() {
     );
     assert!((a - area).abs() < 1e-9 * area, "area {a} against {area}");
 }
+
+/// A ternary search for the least of `f` over `[lo, hi]`, where it falls and then rises.
+fn least(f: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> f64 {
+    for _ in 0..200 {
+        let (a, c) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+        if f(a) < f(c) {
+            hi = c;
+        } else {
+            lo = a;
+        }
+    }
+    f(0.5 * (lo + hi))
+}
+
+/// The sloped block with a U 14 high standing through it: flat sides y = ±3 for −4 ≤ x ≤ 4, a
+/// round end of radius 3 about (−4, 0) and a flat back on the plane x = 4.
+fn sloped_u() -> Brep {
+    let u = Profile::outline(vec![
+        line((-4.0, -3.0), (4.0, -3.0), "side"),
+        line((4.0, -3.0), (4.0, 3.0), "back"),
+        line((4.0, 3.0), (-4.0, 3.0), "side"),
+        arc((-4.0, 0.0), 3.0, FRAC_PI_2, PI, "side"),
+    ]);
+    standing(&u, "u")
+}
+
+#[test]
+fn a_rolling_ball_round_an_open_chain_runs_on_through_its_tangent_vertices() {
+    // The U's foot is an open chain, a flat side, the round end and the other flat side, ending
+    // on its flat back. Where a flat side meets the round end the chain is tangent, and the
+    // ball's contact on the wall slides from the flat onto the round a little way from that
+    // vertex: the blend is cut there, and runs on through the vertex itself. Its faces are one a
+    // side and one round the end, each trimmed by the back or ending at a cut. The ball's centre
+    // runs on the U's outline offset by r (the sides' lines carried on past the back, where the
+    // blend runs on to its trim), lifted onto the plane r above the slope; every point of the
+    // blend lies r from that curve.
+    let r = 1.0;
+    let lean = (1.0f64 + 1.0 / 16.0).sqrt();
+    let b = fillet(&sloped_u(), &[("u.side", "slope.side")], r, "foot").unwrap();
+    assert!(check::check(&b).is_empty());
+    assert!(measure::volume(&b) > measure::volume(&sloped_u()));
+
+    let lift = |x: f64, y: f64| Vec3::new(x, y, 7.5 - x / 4.0 + r * lean);
+    let from_centres = |p: Vec3| {
+        let side = |y: f64| least(|x| lift(x, y).dist(p), -4.0, 20.0);
+        let end = least(
+            |phi| lift(-4.0 + 4.0 * phi.cos(), 4.0 * phi.sin()).dist(p),
+            FRAC_PI_2,
+            FRAC_PI_2 + PI,
+        );
+        side(4.0).min(side(-4.0)).min(end)
+    };
+    let on_slope = |p: Vec3| ((p.z + p.x / 4.0 - 7.5) / lean).abs() < 1e-8;
+    let on_u = |p: Vec3| {
+        let wall = if p.x >= -4.0 {
+            p.y.abs() - 3.0
+        } else {
+            (p.x + 4.0).hypot(p.y) - 3.0
+        };
+        wall.abs() < 1e-8
+    };
+    let blends: Vec<_> = b
+        .face_ids()
+        .filter(|&f| b.face(f).names.iter().any(|n| n.feature == "foot"))
+        .collect();
+    assert_eq!(blends.len(), 3, "{} blend faces", blends.len());
+    for f in blends {
+        let Surface::Nurbs(s) = &b.face(f).surface else {
+            panic!("the blend is a NURBS surface");
+        };
+        let ((u0, u1), (v0, v1)) = s.domain();
+        for i in 0..=40 {
+            let u = u0 + (u1 - u0) * i as f64 / 40.0;
+            for j in 0..=8 {
+                let p = s.eval(u, v0 + (v1 - v0) * j as f64 / 8.0);
+                assert!((from_centres(p) - r).abs() < 1e-8, "{p:?}");
+            }
+            let (a, c) = (s.eval(u, v0), s.eval(u, v1));
+            assert!(
+                on_u(a) && on_slope(c) || on_slope(a) && on_u(c),
+                "{a:?} {c:?}"
+            );
+        }
+    }
+}
+
+/// A disc of radius 100 whose top is a spherical crown of radius 800 rising to its middle, its
+/// rim 3 high, with an obround vane 4 wide standing on it from x = 20 to x = 90: the vane's foot
+/// on the crown is one tangent chain of two flat runs and two half rounds.
+fn vane_on_a_crown() -> (Brep, f64) {
+    let p = |x: f64, y: f64| Vec2::new(x, y);
+    let c = 3.0 - 100.0 * 63f64.sqrt();
+    let up_from = (3.0 - c).atan2(100.0);
+    let plane = Frame::new(Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::X).unwrap();
+    let disc = springrep::sweep::revolve(
+        &Profile::outline(vec![
+            NamedSegment::line(p(0.0, 0.0), p(100.0, 0.0), "bottom"),
+            NamedSegment::line(p(100.0, 0.0), p(100.0, 3.0), "rim"),
+            NamedSegment::arc(p(0.0, c), 800.0, up_from, FRAC_PI_2 - up_from, "crown"),
+            NamedSegment::line(p(0.0, c + 800.0), p(0.0, 0.0), "axis"),
+        ]),
+        &plane,
+        Vec3::ZERO,
+        Vec3::Z,
+        TAU,
+        "disc",
+    )
+    .unwrap();
+    let vane = Profile::outline(vec![
+        line((22.0, -2.0), (88.0, -2.0), "side"),
+        arc((88.0, 0.0), 2.0, -FRAC_PI_2, PI, "side"),
+        line((88.0, 2.0), (22.0, 2.0), "side"),
+        arc((22.0, 0.0), 2.0, FRAC_PI_2, PI, "side"),
+    ]);
+    let vane = extrude(&vane, &up(1.0), 30.0, "vane").unwrap();
+    (union(&disc, &vane).unwrap(), c)
+}
+
+#[test]
+fn a_rolling_ball_round_a_vane_on_a_crown_is_a_face_a_side_and_end() {
+    // The ball rolls round the vane's foot touching the crown and, by turns, each flat side and
+    // each round end of the vane. Where a flat side meets a round end the foot is tangent, and the
+    // contact on the wall slides from one onto the other a little way from that vertex: the round
+    // is cut there and runs on through the vertex. It is cut too where its contact on the crown
+    // crosses the crown's seam, the half plane y = 0, x > 0, at each end: six faces. The ball's
+    // centre lies 802 from the crown's centre (0, 0, c) and 2 out from the vane's wall, on the
+    // obround of half-width 4 and ends of radius 4 about (22, 0) and (88, 0); every point of the
+    // round lies 2 from that curve, and its edges on the crown and the wall.
+    let r = 2.0;
+    let (body, c) = vane_on_a_crown();
+    let b = fillet(&body, &[("disc.crown", "vane.side")], r, "round").unwrap();
+    assert!(check::check(&b).is_empty());
+    assert!(measure::volume(&b) > measure::volume(&body));
+    let rounds: Vec<_> = b
+        .face_ids()
+        .filter(|&f| b.face(f).names.iter().any(|n| n.feature == "round"))
+        .collect();
+    assert_eq!(rounds.len(), 6, "{} round faces", rounds.len());
+    // The crown's pole has an edge of no curve, which counts with the edges.
+    assert_eq!(
+        (b.face_count(), b.edge_ids().count(), b.vertex_ids().count()),
+        (14, 32, 19)
+    );
+
+    let centre = Vec3::new(0.0, 0.0, c);
+    let lift = |x: f64, y: f64| Vec3::new(x, y, c + (802.0f64.powi(2) - x * x - y * y).sqrt());
+    let from_centres = |p: Vec3| {
+        let side = |y: f64| least(|x| lift(x, y).dist(p), 22.0, 88.0);
+        let end = |cx: f64, from: f64| {
+            least(
+                |phi| lift(cx + 4.0 * phi.cos(), 4.0 * phi.sin()).dist(p),
+                from,
+                from + PI,
+            )
+        };
+        side(4.0)
+            .min(side(-4.0))
+            .min(end(88.0, -FRAC_PI_2))
+            .min(end(22.0, FRAC_PI_2))
+    };
+    let on_crown = |p: Vec3| (p.dist(centre) - 800.0).abs() < 1e-8;
+    let on_vane = |p: Vec3| {
+        let wall = if (22.0..=88.0).contains(&p.x) {
+            p.y.abs() - 2.0
+        } else {
+            (p.x - p.x.clamp(22.0, 88.0)).hypot(p.y) - 2.0
+        };
+        wall.abs() < 1e-8
+    };
+    for f in rounds {
+        let Surface::Nurbs(s) = &b.face(f).surface else {
+            panic!("the round is a NURBS surface");
+        };
+        let ((u0, u1), (v0, v1)) = s.domain();
+        for i in 0..=40 {
+            let u = u0 + (u1 - u0) * i as f64 / 40.0;
+            for j in 0..=8 {
+                let p = s.eval(u, v0 + (v1 - v0) * j as f64 / 8.0);
+                assert!((from_centres(p) - r).abs() < 1e-8, "{p:?}");
+            }
+            let (a, e) = (s.eval(u, v0), s.eval(u, v1));
+            assert!(
+                on_crown(a) && on_vane(e) || on_vane(a) && on_crown(e),
+                "{a:?} {e:?}"
+            );
+        }
+    }
+}

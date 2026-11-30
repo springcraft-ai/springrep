@@ -19,13 +19,17 @@
 //! edge's curve carried on curls too sharply for that to fit, the chain runs on straight along its
 //! tangent instead, as it did before it followed the curve, and its ends are cut ([`Past`]).
 //!
-//! The blend is cut into segments at every inner chain vertex and wherever a contact curve crosses
-//! onto the next face or over a face's seam, so each segment is smooth. An open chain's ends cut
-//! nothing: the blend runs smoothly on past each one to its trim, one face across it. Across, a
-//! segment is the exact circular arc between the contacts, a rational quadratic; along, its control
-//! rows are interpolated by a cubic in `s`, sampled more finely until every midway section and both
-//! contact curves lie within a tenth of the linear tolerance of the true ones. Neighbouring
-//! segments share the section arc between them, and a trim cuts each segment it reaches.
+//! The blend is cut into segments wherever a contact curve crosses onto the next face or over a
+//! face's seam, and at each inner chain vertex it does not run on through, so each segment is
+//! smooth. It runs on through a vertex where the chain is tangent and the edges either side name
+//! it alike: there its parameter is the length of the ball centres' path, in which the sections do
+//! not kink at the vertex as they do in `s` ([`Stretch`]). An open chain's ends cut nothing: the
+//! blend runs smoothly on past each one to its trim, one face across it. Across, a segment is the
+//! exact circular arc between the contacts, a rational quadratic; along, its control rows are
+//! interpolated by a cubic in the blend's parameter, sampled more finely until every midway
+//! section and both contact curves lie within a tenth of the linear tolerance of the true ones.
+//! Neighbouring segments share the section arc between them, and a trim cuts each segment it
+//! reaches.
 //!
 //! The result is sewn by surgery: each face gives up the strip between the chain and its contact
 //! curve, the edges and seams at the chain's vertices are cut back to where the contact curves cross
@@ -157,6 +161,186 @@ enum Past {
     Straight,
 }
 
+/// Chebyshev points per panel of a stretch's centre-path length.
+const NODES: usize = 24;
+
+/// `Σ a_k T_k(x)` by Clenshaw's recurrence (Clenshaw, A note on the summation of Chebyshev series,
+/// 1955).
+fn clenshaw(a: &[f64], x: f64) -> f64 {
+    let (mut b1, mut b2) = (0.0, 0.0);
+    for &c in a.iter().skip(1).rev() {
+        let b0 = 2.0 * x * b1 - b2 + c;
+        b2 = b1;
+        b1 = b0;
+    }
+    x * b1 - b2 + a[0]
+}
+
+/// The length of the ball centres' path over raw chain parameters `p0` to `p1`: the rate the
+/// centre moves at per unit of raw `s` as a Chebyshev series in `x` ∈ [−1, 1] over the panel,
+/// and its integral from −1, `l0` to `l1` (Trefethen, Approximation Theory and Approximation
+/// Practice, 2013, chapters 3 and 19).
+struct Panel {
+    /// The link the sections are square to, its curve run on past its ends where need be.
+    link: usize,
+    p0: f64,
+    p1: f64,
+    l0: f64,
+    l1: f64,
+    speed: Vec<f64>,
+    length: Vec<f64>,
+}
+
+impl Panel {
+    /// The panel on link `link` from the rates `f` at the Chebyshev points of the first kind,
+    /// `x_j` = cos(π(j + ½)/N), its length starting at `l0`; and how far the series is from
+    /// settled, its last three coefficients' largest against its first.
+    fn new(link: usize, p0: f64, p1: f64, l0: f64, f: &[f64]) -> (Panel, f64) {
+        let n = f.len();
+        let mut speed: Vec<f64> = (0..n)
+            .map(|k| {
+                let sum: f64 = (0..n)
+                    .map(|j| {
+                        let a = std::f64::consts::PI * k as f64 * (j as f64 + 0.5) / n as f64;
+                        f[j] * a.cos()
+                    })
+                    .sum();
+                2.0 * sum / n as f64
+            })
+            .collect();
+        speed[0] *= 0.5;
+        // ∫ T_0 = T_1, ∫ T_1 = T_2/4 and ∫ T_k = T_{k+1}/(2(k+1)) − T_{k−1}/(2(k−1)), the
+        // constant taken so the integral is nothing at x = −1.
+        let c = |k: usize| speed.get(k).copied().unwrap_or(0.0);
+        let mut length = vec![0.0; n + 1];
+        length[1] = c(0) - 0.5 * c(2);
+        for (k, b) in length.iter_mut().enumerate().skip(2) {
+            *b = (c(k - 1) - c(k + 1)) / (2 * k) as f64;
+        }
+        length[0] = -(1..=n)
+            .map(|k| if k % 2 == 0 { length[k] } else { -length[k] })
+            .sum::<f64>();
+        let tail = speed[n - 3..].iter().fold(0.0f64, |m, x| m.max(x.abs()))
+            / speed[0].abs().max(f64::MIN_POSITIVE);
+        let h = 0.5 * (p1 - p0);
+        let l1 = l0 + h * clenshaw(&length, 1.0);
+        let panel = Panel {
+            link,
+            p0,
+            p1,
+            l0,
+            l1,
+            speed,
+            length,
+        };
+        (panel, tail)
+    }
+
+    fn x(&self, s: f64) -> f64 {
+        (2.0 * s - self.p0 - self.p1) / (self.p1 - self.p0)
+    }
+
+    fn length_at(&self, s: f64) -> f64 {
+        self.l0 + 0.5 * (self.p1 - self.p0) * clenshaw(&self.length, self.x(s))
+    }
+
+    /// The raw parameter at length `l` along the path: Newton steps on the series, kept inside
+    /// the bracket they narrow.
+    fn raw_at(&self, l: f64) -> f64 {
+        let h = 0.5 * (self.p1 - self.p0);
+        let target = (l - self.l0) / h;
+        let (mut lo, mut hi) = (-1.0f64, 1.0f64);
+        let mut x = (-1.0 + 2.0 * (l - self.l0) / (self.l1 - self.l0)).clamp(-1.0, 1.0);
+        for _ in 0..60 {
+            let g = clenshaw(&self.length, x) - target;
+            if g > 0.0 {
+                hi = x;
+            } else {
+                lo = x;
+            }
+            let d = clenshaw(&self.speed, x);
+            let mut next = x - g / d;
+            if !(next > lo && next < hi) {
+                next = 0.5 * (lo + hi);
+            }
+            let done = (next - x).abs() <= 1e-15;
+            x = next;
+            if done {
+                break;
+            }
+        }
+        self.p0 + h * (x + 1.0)
+    }
+}
+
+/// A stretch of the chain between two cuts that holds a tangent chain vertex no cut is made at,
+/// where the blend's parameter is the length of the ball centres' path, scaled so it agrees with
+/// the raw chain parameter at the stretch's ends (or, at an open chain's free side, at the chain's
+/// end). An open side is `±∞`.
+struct Stretch {
+    lo: f64,
+    hi: f64,
+    /// The raw parameter the blend's agrees with, the path's length there, and the path's length
+    /// per unit of the blend's parameter.
+    at: f64,
+    zero: f64,
+    rate: f64,
+    /// Contiguous panels in increasing raw `s`, the length running on from one to the next.
+    panels: Vec<Panel>,
+}
+
+impl Stretch {
+    /// The path's length at raw `s`; beyond the panels, on at the end rate.
+    fn length(&self, s: f64) -> f64 {
+        let (first, last) = (&self.panels[0], &self.panels[self.panels.len() - 1]);
+        if s < first.p0 {
+            return first.l0 - (first.p0 - s) * clenshaw(&first.speed, -1.0);
+        }
+        if s > last.p1 {
+            return last.l1 + (s - last.p1) * clenshaw(&last.speed, 1.0);
+        }
+        let k = self
+            .panels
+            .partition_point(|p| p.p1 < s)
+            .min(self.panels.len() - 1);
+        self.panels[k].length_at(s)
+    }
+
+    /// The link and raw `s` at the path's length `l`, the inverse of [`Stretch::length`].
+    fn raw(&self, l: f64) -> (usize, f64) {
+        let (first, last) = (&self.panels[0], &self.panels[self.panels.len() - 1]);
+        if l < first.l0 {
+            let s = first.p0 - (first.l0 - l) / clenshaw(&first.speed, -1.0);
+            return (first.link, s);
+        }
+        if l > last.l1 {
+            let s = last.p1 + (l - last.l1) / clenshaw(&last.speed, 1.0);
+            return (last.link, s);
+        }
+        let k = self
+            .panels
+            .partition_point(|p| p.l1 < l)
+            .min(self.panels.len() - 1);
+        (self.panels[k].link, self.panels[k].raw_at(l))
+    }
+
+    fn to_blend(&self, s: f64) -> f64 {
+        self.at + (self.length(s) - self.zero) / self.rate
+    }
+
+    fn to_raw(&self, u: f64) -> (usize, f64) {
+        self.raw(self.zero + (u - self.at) * self.rate)
+    }
+}
+
+/// Where a section lies square to the chain: at a raw chain parameter, or at a distance along a
+/// link from its start, past its ends on its own edge's curve.
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    Raw(f64),
+    On(usize, f64),
+}
+
 /// The chain and the ball.
 struct Roll<'a> {
     body: &'a Brep,
@@ -180,6 +364,9 @@ struct Roll<'a> {
     /// The pipe the ball's centres sweep, where the chain runs along one of `spines` and
     /// the part of the pipe the blend takes is certified not to fold ([`exact_spine`]).
     exact: Option<Pipe>,
+    /// Where the blend's parameter is the centres' path length rather than the raw chain
+    /// parameter `s`, which it is everywhere else.
+    stretches: Vec<Stretch>,
 }
 
 /// The pipe about the spine `roll`'s chain runs along, where the part of it a convex chain's blend
@@ -259,7 +446,7 @@ fn exact_spine(roll: &Roll) -> Option<Pipe> {
     }
     // A conic turns about its centre of curvature on the side of `m = n × T`, its frame's normal
     // being `n`: the extrusion's contact must lie on the other side.
-    let mid = roll.section(0.5 * roll.total, None).ok()?;
+    let mid = roll.raw_section(0.5 * roll.total, None).ok()?;
     let u = curve.project(
         mid.centre,
         range.0,
@@ -340,6 +527,131 @@ impl Roll<'_> {
         let l = &self.links[i];
         let (p, d) = self.on_link(i, (s - l.s0).clamp(0.0, l.len))?;
         Ok((p, d, i))
+    }
+
+    /// Raw `s` on link `i`, as far along it from its start, by whole turns of a closed chain to
+    /// the nearest to the link's middle: past its ends on its own edge's curve.
+    fn on(&self, i: usize, s: f64) -> (usize, f64) {
+        let l = &self.links[i];
+        let mut d = s - l.s0;
+        if self.closed {
+            d -= self.total * ((d - 0.5 * l.len) / self.total).round();
+        }
+        (i, d)
+    }
+
+    /// The raw parameters strictly between `p` and `q` on link `i` where its edge's curve, a
+    /// spline, has a knot: its second derivative turns there, and so the rate [`Roll::speed`].
+    fn knots(&self, i: usize, p: f64, q: f64) -> Vec<f64> {
+        let l = &self.links[i];
+        let e = self.body.edge(l.edge);
+        let knots: &[f64] = match e.curve.as_ref() {
+            Some(Curve::Nurbs(c)) => c.knots(),
+            Some(c) => c.spline().map_or(&[], |b| b.knots()),
+            None => &[],
+        };
+        // The raw parameter of the link's start, by whole turns near `p`.
+        let base = p - self.on(i, p).1;
+        let mut out: Vec<f64> = knots
+            .iter()
+            .map(|&t| {
+                base + if l.forward {
+                    t - e.range.0
+                } else {
+                    e.range.1 - t
+                }
+            })
+            .filter(|&s| s > p + 1e-12 * (q - p) && s < q - 1e-12 * (q - p))
+            .collect();
+        out.sort_by(f64::total_cmp);
+        out.dedup();
+        out
+    }
+
+    /// The chain's point at `d` along link `i` and its first and second derivatives in `s`.
+    fn chain_d2(&self, (i, d): (usize, f64)) -> (Point3, Vec3, Vec3) {
+        let l = &self.links[i];
+        let e = self.body.edge(l.edge);
+        let t = if l.forward {
+            e.range.0 + d
+        } else {
+            e.range.1 - d
+        };
+        let (p, dt, dd) = e.curve.as_ref().expect("a picked edge has a curve").d2(t);
+        (p, if l.forward { dt } else { -dt }, dd)
+    }
+
+    /// How fast the ball's centre runs along its path per unit of raw `s`, at the section `sec`
+    /// square to the chain at `at`. The centre stays at the radius from both surfaces, so it moves
+    /// along their normals' cross product `D`, at some rate `μ`; and it stays in the plane square
+    /// to the chain, `(c − e)·T = 0`, whose derivative in `s` is `μ D·T − |e′| + (c − e)·T′ = 0`,
+    /// `T′` the turn of the chain's unit tangent. So `μ = (|e′| − (c − e)·T′)/(D·T)`, which jumps
+    /// at a chain vertex with the chain's curvature and with the speed of its parameter, though the
+    /// path itself does not.
+    fn speed(&self, at: (usize, f64), sec: &Section) -> Result<f64> {
+        let (e, de, dde) = self.chain_d2(at);
+        let i = at.0;
+        let rate = de.norm();
+        let Some(t) = de.unit() else {
+            return unsupported("on an edge with no tangent");
+        };
+        let turn = (dde - t * dde.dot(t)) / rate;
+        let (_, na, _) = self.foot(i, 0, sec.centre);
+        let (_, nb, _) = self.foot(i, 1, sec.centre);
+        let Some(path) = na.cross(nb).unit() else {
+            return unsupported("whose faces are parallel");
+        };
+        let lean = path.dot(t);
+        if lean.abs() <= 1e-9 {
+            return unsupported("whose centres' path runs square to the chain");
+        }
+        Ok(((rate - (sec.centre - e).dot(turn)) / lean).abs())
+    }
+
+    /// The stretch holding `x`, a raw or blend parameter (the two agree at a stretch's ends), and
+    /// `x` moved by whole periods into it.
+    fn stretch_of(&self, x: f64) -> Option<(&Stretch, f64)> {
+        let w = self.wrap(x);
+        self.stretches.iter().find_map(|st| {
+            let y = if self.closed && w < st.lo {
+                w + self.total
+            } else {
+                w
+            };
+            (y >= st.lo && y <= st.hi).then_some((st, y))
+        })
+    }
+
+    /// Where the section at blend parameter `u` is square to the chain: at the raw `s` equal to
+    /// it outside every stretch, and on a stretch's own link inside one.
+    fn place(&self, u: f64) -> Place {
+        match self.stretch_of(u) {
+            Some((st, y)) => {
+                let (i, s) = st.to_raw(y);
+                let (i, d) = self.on(i, s);
+                Place::On(i, d)
+            }
+            None => Place::Raw(u),
+        }
+    }
+
+    /// The chain's point and unit tangent at `at`, and the link it lies on.
+    fn frame(&self, at: Place) -> Result<(Point3, Vec3, usize)> {
+        match at {
+            Place::Raw(s) => self.chain_at(s),
+            Place::On(i, d) => {
+                let (p, along) = self.on_link(i, d)?;
+                Ok((p, along, i))
+            }
+        }
+    }
+
+    /// The blend parameter of the section at raw chain parameter `s`.
+    fn blend_at(&self, s: f64) -> f64 {
+        match self.stretch_of(s) {
+            Some((st, y)) => self.wrap(st.to_blend(y)),
+            None => s,
+        }
     }
 
     fn surface(&self, f: FaceId) -> &Surface {
@@ -431,27 +743,37 @@ impl Roll<'_> {
         }
     }
 
-    /// The section at chain parameter `s`, starting Newton from `guess`, and from the chain where
-    /// there is none or Newton does not settle from it: a neighbouring section's centre lies far
-    /// off where a large ball rolls round a tight bend.
-    fn section(&self, s: f64, guess: Option<Point3>) -> Result<Section> {
+    /// The section at blend parameter `u` ([`Roll::place`]).
+    fn section(&self, u: f64, guess: Option<Point3>) -> Result<Section> {
+        self.section_at(self.place(u), guess)
+    }
+
+    /// The section at raw chain parameter `s`.
+    fn raw_section(&self, s: f64, guess: Option<Point3>) -> Result<Section> {
+        self.section_at(Place::Raw(s), guess)
+    }
+
+    /// The section square to the chain at `at`, starting Newton from `guess`, and from the chain
+    /// where there is none or Newton does not settle from it: a neighbouring section's centre lies
+    /// far off where a large ball rolls round a tight bend.
+    fn section_at(&self, at: Place, guess: Option<Point3>) -> Result<Section> {
         match guess {
-            Some(g) => self.settled(s, g).or_else(|_| self.section(s, None)),
+            Some(g) => self.settled(at, g).or_else(|_| self.section_at(at, None)),
             None => {
-                let (e, _, i) = self.chain_at(s)?;
+                let (e, _, i) = self.frame(at)?;
                 // The centre of the ball in the wedge of the two faces' tangent planes at the
                 // edge, `r` from both: `(na + nb)·r/(1 + na·nb)` off it.
                 let na = outward(self.body, self.links[i].faces[0], e);
                 let nb = outward(self.body, self.links[i].faces[1], e);
                 let k = self.side * self.radius / (1.0 + na.dot(nb)).max(1e-3);
-                self.settled(s, e + (na + nb) * k)
+                self.settled(at, e + (na + nb) * k)
             }
         }
     }
 
-    /// The section at chain parameter `s` by Newton steps from the centre `c`.
-    fn settled(&self, s: f64, mut c: Point3) -> Result<Section> {
-        let (e, along, i) = self.chain_at(s)?;
+    /// The section square to the chain at `at` by Newton steps from the centre `c`.
+    fn settled(&self, at: Place, mut c: Point3) -> Result<Section> {
+        let (e, along, i) = self.frame(at)?;
         for _ in 0..60 {
             let (pa, na, _) = self.foot(i, 0, c);
             let (pb, nb, _) = self.foot(i, 1, c);
@@ -528,7 +850,7 @@ impl Roll<'_> {
         // Zero where the contact reaches the junction: across a seam's parameter, or across the
         // curve between two faces.
         let g = |t: f64, guess: Option<Point3>| -> Result<(f64, Point3)> {
-            let sec = self.section(t, guess)?;
+            let sec = self.raw_section(t, guess)?;
             let d = if j.seam {
                 let up = s.u_period().unwrap_or(f64::INFINITY);
                 let u = s.project(sec.contact[k]).x;
@@ -831,6 +1153,239 @@ fn fit_trim(roll: &Roll, e: &End, from: f64) -> Result<Trim> {
     unsupported("whose trim by its end face does not fit within the tolerance")
 }
 
+/// Each end's trim, and its least and greatest `s*` set on the end.
+fn trims_of(roll: &Roll, ends: &mut [End]) -> Result<Vec<Trim>> {
+    let mut trims = Vec::with_capacity(ends.len());
+    for (k, e) in ends.iter_mut().enumerate() {
+        let from = if k == 0 { 0.0 } else { roll.total };
+        let t = fit_trim(roll, e, from)?;
+        e.lo = t.samples.iter().map(|x| x.1).fold(f64::INFINITY, f64::min);
+        e.hi = t
+            .samples
+            .iter()
+            .map(|x| x.1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        trims.push(t);
+    }
+    Ok(trims)
+}
+
+/// Panels of the centres' path length over raw `p` to `q`, starting at length `l0`, from the
+/// rates `f`: halved until each one's Chebyshev series settles. The length at `q`.
+#[allow(clippy::too_many_arguments)]
+fn piece(
+    link: usize,
+    p: f64,
+    q: f64,
+    l0: f64,
+    f: &mut dyn FnMut(usize, f64) -> Result<f64>,
+    depth: u32,
+    out: &mut Vec<Panel>,
+) -> Result<f64> {
+    let (m, h) = (0.5 * (p + q), 0.5 * (q - p));
+    let rates = (0..NODES)
+        .map(|j| {
+            let x = (std::f64::consts::PI * (j as f64 + 0.5) / NODES as f64).cos();
+            f(link, m + h * x)
+        })
+        .collect::<Result<Vec<f64>>>()?;
+    let (panel, tail) = Panel::new(link, p, q, l0, &rates);
+    if tail <= 1e-13 || (depth >= 12 && tail <= 1e-9) {
+        let l1 = panel.l1;
+        out.push(panel);
+        return Ok(l1);
+    }
+    if depth >= 12 {
+        return unsupported("whose centres' path has no settled length");
+    }
+    let l = piece(link, p, m, l0, f, depth + 1, out)?;
+    piece(link, m, q, l, f, depth + 1, out)
+}
+
+/// The stretch of raw chain parameters from cut `lo` to cut `hi` (`±∞` past an open chain's first
+/// and last) through the tangent vertices `inside`, where the blend's parameter is the length of
+/// the ball centres' path.
+///
+/// Why: sections square to the chain move along the centres' path at the rate [`Roll::speed`],
+/// which jumps at a vertex where the chain's curvature does (a line into an arc) or where its
+/// parameter's speed does (length on a line, angle on a circle). No cubic in the raw parameter
+/// follows sections that kink so, and the fit stalls there. But the path is the curve of points at
+/// the radius from both side surfaces, whatever the chain: across a vertex where neither contact
+/// changes face (a crossing would be a cut) it is as smooth as those surfaces' offsets, and the
+/// section arc, from the centre to its feet on the same surfaces, is as smooth a function of the
+/// centre. In the path's length the sections are therefore smooth through the vertex, and the
+/// cubic interpolating them at spacing `h` converges as `h⁴` there as anywhere (de Boor, A
+/// Practical Guide to Splines, 1978, chapter IV): the vertex is not seen. Where a contact crosses
+/// a junction between faces that meet tangentially, the path runs on tangent to itself but its
+/// curvature jumps from one offset's to the other's, and the blend's surface with it: that is a
+/// cut, as before.
+///
+/// The length is the integral of [`Roll::speed`], held per panel as a Chebyshev series (so the
+/// blend's parameter is a smooth function of the raw one inside each panel, and the panels meet
+/// to within a series' tail, below 1e-13 of the rate) and split at each vertex, where the rate
+/// jumps. It is scaled so the blend's parameter agrees with the raw one at the stretch's ends, so
+/// the cuts, their section arcs and the faces either side stay where they were; past an open side
+/// it agrees at the chain's own end instead, and its panels run on past the raw `reach` of the
+/// trims by twice the blend's margin there.
+fn stretch(roll: &Roll, lo: f64, hi: f64, inside: &[f64], reach: (f64, f64)) -> Result<Stretch> {
+    let guess = std::cell::Cell::new(None);
+    let mut f = |i: usize, s: f64| -> Result<f64> {
+        let at = roll.on(i, s);
+        let sec = roll.section_at(Place::On(at.0, at.1), guess.get())?;
+        guess.set(Some(sec.centre));
+        roll.speed(at, &sec)
+    };
+    // The raw intervals between the stretch's ends and vertices, each with the link its sections
+    // are square to: past an open side, the chain's end link.
+    let last = roll.links.len() - 1;
+    let mut cuts = vec![lo];
+    cuts.extend(inside);
+    cuts.push(hi);
+    let mut spans: Vec<(usize, f64, f64)> = cuts
+        .windows(2)
+        .map(|w| {
+            let link = match (w[0].is_finite(), w[1].is_finite()) {
+                (false, _) => 0,
+                (_, false) => last,
+                _ => roll.link_at(0.5 * (w[0] + w[1])),
+            };
+            (link, w[0], w[1])
+        })
+        .collect();
+    for j in 0..inside.len() {
+        let (end, start) = meet(roll, spans[j].0, spans[j + 1].0, inside[j])?;
+        spans[j].2 = end;
+        spans[j + 1].1 = start;
+    }
+    let mut panels: Vec<Panel> = Vec::new();
+    let mut l = 0.0;
+    for &(link, p, q) in &spans {
+        if p.is_finite() && q.is_finite() {
+            let mut at = vec![p];
+            at.extend(roll.knots(link, p, q));
+            at.push(q);
+            for w in at.windows(2) {
+                l = piece(link, w[0], w[1], l, &mut f, 0, &mut panels)?;
+            }
+        }
+    }
+    // The open sides grow outward a chunk of the end link's length at a time, from the raw end and
+    // length they reach.
+    let mut left = (spans[0].2, panels.first().map_or(0.0, |x| x.l0));
+    let mut right = (spans[spans.len() - 1].1, l);
+    let mut chunks = 0;
+    let mut grow = |panels: &mut Vec<Panel>,
+                    edge: &mut (f64, f64),
+                    to_left: bool,
+                    chunks: &mut usize|
+     -> Result<()> {
+        *chunks += 1;
+        if *chunks > 64 {
+            return unsupported("whose centres' path runs on too far past the chain's end");
+        }
+        let mut chunk = Vec::new();
+        if to_left {
+            let (q, lq) = *edge;
+            let p = q - roll.links[0].len;
+            let l1 = piece(0, p, q, 0.0, &mut f, 0, &mut chunk)?;
+            for c in &mut chunk {
+                (c.l0, c.l1) = (c.l0 + lq - l1, c.l1 + lq - l1);
+            }
+            *edge = (p, chunk[0].l0);
+            chunk.append(panels);
+            *panels = chunk;
+        } else {
+            let (p, lp) = *edge;
+            let q = p + roll.links[last].len;
+            let l1 = piece(last, p, q, lp, &mut f, 0, &mut chunk)?;
+            *edge = (q, l1);
+            panels.append(&mut chunk);
+        }
+        Ok(())
+    };
+    let open = (lo == f64::NEG_INFINITY, hi == f64::INFINITY);
+    while open.0 && (panels.is_empty() || left.0 > reach.0.min(0.0)) {
+        grow(&mut panels, &mut left, true, &mut chunks)?;
+    }
+    while open.1 && right.0 < reach.1.max(roll.total) {
+        grow(&mut panels, &mut right, false, &mut chunks)?;
+    }
+    let mut st = Stretch {
+        lo,
+        hi,
+        at: 0.0,
+        zero: 0.0,
+        rate: 1.0,
+        panels,
+    };
+    let (a, b) = (
+        if open.0 { 0.0 } else { lo },
+        if open.1 { roll.total } else { hi },
+    );
+    st.at = if open.0 && !open.1 { b } else { a };
+    st.zero = st.length(st.at);
+    st.rate = (st.length(b) - st.length(a)) / (b - a);
+    if st.rate.is_nan() || st.rate <= 0.0 {
+        return unsupported("whose centres' path does not run along the chain");
+    }
+    let margin = 0.5 * roll.radius;
+    while open.0 && (st.length(reach.0) - left.1) / st.rate < margin {
+        grow(&mut st.panels, &mut left, true, &mut chunks)?;
+    }
+    while open.1 && (right.1 - st.length(reach.1)) / st.rate < margin {
+        grow(&mut st.panels, &mut right, false, &mut chunks)?;
+    }
+    Ok(st)
+}
+
+/// Where the sections square to link `a`, run on past its end, meet those square to link `b`
+/// at the vertex `v` between them. The two links' tangents agree there only to within
+/// [`tol::TANGENT`], so the planes square to each through the vertex may differ by as much, and
+/// their centres along the path by as much times the ball's reach: more than the fit's tolerance.
+/// The raw end on `a` and start on `b`, one of them `v` and the other moved along its own link
+/// (Newton steps at [`Roll::speed`]) until the two centres coincide, so the path's length runs on
+/// through the vertex without a gap.
+fn meet(roll: &Roll, a: usize, b: usize, v: f64) -> Result<(f64, f64)> {
+    let on = |i: usize, s: f64| {
+        let (i, d) = roll.on(i, s);
+        Place::On(i, d)
+    };
+    let ca = roll.section_at(on(a, v), None)?;
+    let cb = roll.section_at(on(b, v), Some(ca.centre))?;
+    let (_, na, _) = roll.foot(a, 0, ca.centre);
+    let (_, nb, _) = roll.foot(a, 1, ca.centre);
+    let Some(mut path) = na.cross(nb).unit() else {
+        return unsupported("whose faces are parallel");
+    };
+    if path.dot(roll.chain_d2(roll.on(a, v)).1) < 0.0 {
+        path = -path;
+    }
+    let ahead = (cb.centre - ca.centre).dot(path);
+    // Run the one behind on to the other.
+    let (link, to) = if ahead >= 0.0 {
+        (a, cb.centre)
+    } else {
+        (b, ca.centre)
+    };
+    let mut d = 0.0;
+    let mut guess = Some(if ahead >= 0.0 { ca.centre } else { cb.centre });
+    for _ in 0..8 {
+        let at = roll.on(link, v + d);
+        let sec = roll.section_at(on(link, v + d), guess)?;
+        guess = Some(sec.centre);
+        let gap = (sec.centre - to).dot(path);
+        if gap.abs() <= 1e-15 * (1.0 + roll.radius) {
+            break;
+        }
+        d -= gap / roll.speed(at, &sec)?;
+    }
+    let sec = roll.section_at(on(link, v + d), guess)?;
+    if sec.centre.dist(to) > 1e-3 * FIT * tol::LINEAR {
+        return unsupported("whose sections either side of a vertex do not meet");
+    }
+    Ok(if ahead >= 0.0 { (v + d, v) } else { (v, v + d) })
+}
+
 /// The picked edges as one chain run the way side 0's faces use them, closed or open, or `None`.
 fn chain(body: &Brep, picked: &[Picked]) -> Option<(Vec<Link>, bool)> {
     let end_of = |i: usize| body.coedge_end(picked[i].coedges[0]);
@@ -881,9 +1436,11 @@ fn chain(body: &Brep, picked: &[Picked]) -> Option<(Vec<Link>, bool)> {
 /// from settling or a trim from fitting.
 ///
 /// The straight run is the whole of how the fillet was made before the chain ran on along its
-/// curves: [`Past`] is read only in [`Roll::chain_at`] and in the segment cuts, and the arms for
-/// [`Past::Straight`] there are the steps taken before, so [`fillet_past`] with it takes the same
-/// steps in the same order on the same input. So a chain that falls back gives exactly the solid
+/// curves: [`Past`] is read only in [`Roll::chain_at`], in the segment cuts and in whether the
+/// blend runs on through tangent chain vertices, and the arms for [`Past::Straight`] there are the
+/// steps taken before (a cut at every vertex, none run through), so [`fillet_past`] with it computes
+/// the same sections, crossings, trims and cuts on the same input. So a chain that falls back gives
+/// exactly the solid
 /// or the refusal it gave before, and every chain gives either a blend along its curves that fits
 /// within the tolerance and passes the checker, or that. A closed chain has no end, [`Past`]
 /// changes nothing for it, and it is made once.
@@ -910,10 +1467,17 @@ thread_local! {
     /// The one way past an open chain's ends this thread's rolling balls run, in tests, in place
     /// of along the curves with straight to fall back on.
     static PAST: std::cell::Cell<Option<Past>> = const { std::cell::Cell::new(None) };
+    /// Whether this thread's rolling balls are cut at every chain vertex, as they were before
+    /// they ran on through the tangent ones, in tests.
+    static EVERY_VERTEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// [`fillet`] with the chain run on past its ends as `past` says: sections square to the chain,
-/// and where that refuses, square to the centres' path, the first refusal kept.
+/// and where that refuses, square to the centres' path, the first refusal kept. Along the curves,
+/// the blend runs on first through the chain's tangent vertices ([`Stretch`]); should that refuse,
+/// it is made again with a cut at every vertex as well, as it was before it ran on through them.
+/// Run on straight, the fallback that is the fillet as it was made before, it is cut at every
+/// vertex.
 fn fillet_past(
     body: &Brep,
     picked: &[Picked],
@@ -922,21 +1486,71 @@ fn fillet_past(
     spines: &[Spine],
     past: Past,
 ) -> Result<Brep> {
-    rolled(body, picked, radius, names, false, spines, past)
-        .or_else(|e| rolled(body, picked, radius, names, true, spines, past).map_err(|_| e))
+    let mut joined = false;
+    #[cfg(test)]
+    let join = past == Past::Curve && !EVERY_VERTEX.get();
+    #[cfg(not(test))]
+    let join = past == Past::Curve;
+    rolled(
+        body,
+        picked,
+        radius,
+        names,
+        false,
+        join,
+        &mut joined,
+        spines,
+        past,
+    )
+    .or_else(|e| {
+        if joined {
+            rolled(
+                body,
+                picked,
+                radius,
+                names,
+                false,
+                false,
+                &mut joined,
+                spines,
+                past,
+            )
+        } else {
+            Err(e)
+        }
+    })
+    .or_else(|e| {
+        rolled(
+            body,
+            picked,
+            radius,
+            names,
+            true,
+            false,
+            &mut joined,
+            spines,
+            past,
+        )
+        .map_err(|_| e)
+    })
 }
 
 /// [`fillet`], its sections square to the centres' path where `spine`, else to the chain, and the
-/// chain run on past an open chain's ends as `past` says.
+/// chain run on past an open chain's ends as `past` says. Where `join`, the blend runs on through
+/// each tangent chain vertex it may ([`Stretch`]), and `joined` is set where it does at any.
+#[allow(clippy::too_many_arguments)]
 fn rolled(
     body: &Brep,
     picked: &[Picked],
     radius: f64,
     names: &[BTreeSet<FaceName>],
     spine: bool,
+    join: bool,
+    joined: &mut bool,
     spines: &[Spine],
     past: Past,
 ) -> Result<Brep> {
+    *joined = false;
     if body.has_tolerances() {
         return unsupported("on a body with local tolerances");
     }
@@ -1054,6 +1668,7 @@ fn rolled(
         joints,
         spines,
         exact: None,
+        stretches: Vec::new(),
     };
     roll.exact = exact_spine(&roll);
 
@@ -1108,17 +1723,91 @@ fn rolled(
             });
         }
     }
-    let mut trims: Vec<Trim> = Vec::with_capacity(ends.len());
-    for (k, e) in ends.iter_mut().enumerate() {
-        let from = if k == 0 { 0.0 } else { total };
-        let t = fit_trim(&roll, e, from)?;
-        e.lo = t.samples.iter().map(|x| x.1).fold(f64::INFINITY, f64::min);
-        e.hi = t
-            .samples
-            .iter()
-            .map(|x| x.1)
-            .fold(f64::NEG_INFINITY, f64::max);
-        trims.push(t);
+    let mut trims = trims_of(&roll, &mut ends)?;
+
+    // Where each side's contact crosses its junction at each inner vertex.
+    let mut crossing: Vec<[Option<f64>; 2]> = Vec::with_capacity(inner);
+    for i in 0..inner {
+        let mut c = [None, None];
+        for (k, ck) in c.iter_mut().enumerate() {
+            *ck = roll.crossing(i, k)?.map(|t| roll.wrap(t));
+        }
+        crossing.push(c);
+    }
+    // The cuts: every crossing, and each inner vertex the blend does not run on through. It runs
+    // on through a vertex where the chain is tangent, the edges either side name the blend alike,
+    // and the sections lie square to the chain about no exactly known pipe ([`Stretch`]).
+    let at_vertex_s = |i: usize| roll.links[(i + 1) % n].s0;
+    let runs_on = |i: usize| {
+        let (l, m) = (&roll.links[i], &roll.links[(i + 1) % n]);
+        join && !spine
+            && past == Past::Curve
+            && roll.exact.is_none()
+            && names[l.pk] == names[m.pk]
+            && (tangent(l, false) + tangent(m, true)).norm() <= tol::TANGENT
+    };
+    let mut anchors: Vec<f64> = crossing.iter().flatten().flatten().copied().collect();
+    anchors.extend((0..inner).filter(|&i| !runs_on(i)).map(at_vertex_s));
+    // Run on straight, an open chain's own ends are cuts too: the sections' turning kinks there.
+    if !closed && past == Past::Straight {
+        anchors.extend([0.0, total]);
+    }
+    if closed && anchors.is_empty() {
+        anchors.push(0.0);
+    }
+    anchors.sort_by(f64::total_cmp);
+    anchors.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * total.max(1.0));
+    let near_anchor = |t: f64| {
+        anchors.iter().any(|&a| {
+            let d = (t - a).abs();
+            let d = if closed { d.min(total - d) } else { d };
+            d <= 1e-9 * total.max(1.0)
+        })
+    };
+    let free: Vec<f64> = (0..inner)
+        .filter(|&i| runs_on(i))
+        .map(at_vertex_s)
+        .filter(|&t| !near_anchor(t))
+        .collect();
+    if !free.is_empty() {
+        *joined = true;
+        // Between consecutive cuts, round a closed chain; out to ±∞ past an open chain's first
+        // and last.
+        let spans: Vec<(f64, f64)> = if closed {
+            (0..anchors.len())
+                .map(|j| match anchors.get(j + 1) {
+                    Some(&b) => (anchors[j], b),
+                    None => (anchors[j], anchors[0] + total),
+                })
+                .collect()
+        } else {
+            let mut edges = vec![f64::NEG_INFINITY];
+            edges.extend(&anchors);
+            edges.push(f64::INFINITY);
+            edges.windows(2).map(|w| (w[0], w[1])).collect()
+        };
+        let reach = if closed {
+            (0.0, total)
+        } else {
+            (ends[0].lo, ends[1].hi)
+        };
+        let mut stretches = Vec::new();
+        for (lo, hi) in spans {
+            let mut inside: Vec<f64> = free
+                .iter()
+                .map(|&t| if closed && t < lo { t + total } else { t })
+                .filter(|&t| t > lo && t < hi)
+                .collect();
+            inside.sort_by(f64::total_cmp);
+            if !inside.is_empty() {
+                stretches.push(stretch(&roll, lo, hi, &inside, reach)?);
+            }
+        }
+        roll.stretches = stretches;
+        // The trims again, in the blend's parameter.
+        if !closed {
+            trims = trims_of(&roll, &mut ends)?;
+        }
     }
 
     // From each end's vertex along its face's boundary, on each side, to the edge that side's
@@ -1172,30 +1861,11 @@ fn rolled(
         last.push([found[0], found[1]]);
     }
 
-    // Segment boundaries: every inner chain vertex, every crossing, and an open chain's two ends
-    // past its trims. Running on along its end edges' curves, an open chain's own ends are none:
-    // the blend runs on smoothly to the trims, one face across each end. Running on straight, they
-    // are: the sections' turning kinks there, which no one cubic follows.
-    let mut cuts: Vec<f64> = match (closed, past) {
-        (true, _) => roll.links.iter().map(|l| l.s0).collect(),
-        (false, Past::Curve) => roll.links[1..].iter().map(|l| l.s0).collect(),
-        (false, Past::Straight) => {
-            let mut c: Vec<f64> = roll.links.iter().map(|l| l.s0).collect();
-            c.push(total);
-            c
-        }
-    };
-    let mut crossing: Vec<[Option<f64>; 2]> = Vec::with_capacity(inner);
-    for i in 0..inner {
-        let mut c = [None, None];
-        for (k, ck) in c.iter_mut().enumerate() {
-            *ck = roll.crossing(i, k)?.map(|t| roll.wrap(t));
-            if let Some(t) = *ck {
-                cuts.push(t);
-            }
-        }
-        crossing.push(c);
-    }
+    // Segment boundaries: the cuts, and an open chain's two ends past its trims. Running on along
+    // its end edges' curves, an open chain's own ends are none: the blend runs on smoothly to the
+    // trims, one face across each end. Running on straight, they are: the sections' turning kinks
+    // there, which no one cubic follows.
+    let mut cuts = anchors.clone();
     let margin = 0.25 * radius;
     let (lo, hi) = if closed {
         (0.0, total)
@@ -1605,10 +2275,12 @@ fn rolled(
                         .expect("a run has a last link");
                     let from = before(first)
                         .and_then(|vi| crossing[vi][k])
-                        .unwrap_or(roll.links[first].s0);
+                        .unwrap_or_else(|| roll.blend_at(roll.links[first].s0));
                     let to = after(last)
                         .and_then(|vi| crossing[vi][k])
-                        .unwrap_or(roll.links[last].s0 + roll.links[last].len);
+                        .unwrap_or_else(|| {
+                            roll.blend_at(roll.links[last].s0 + roll.links[last].len)
+                        });
                     let span = roll.wrap(to - from);
                     mine.retain(|&j| {
                         let past = roll.wrap(0.5 * (segments[j].a + segments[j].b) - from);
@@ -1631,7 +2303,7 @@ fn rolled(
                 // the chain's own start may lie on a later edge of the run.
                 if closed && runs == 1 && mine.len() == m {
                     let l = &roll.links[li];
-                    let start = roll.wrap(if along { l.s0 } else { l.s0 + l.len });
+                    let start = roll.blend_at(roll.wrap(if along { l.s0 } else { l.s0 + l.len }));
                     let close = |a: f64| {
                         let d = roll.wrap(a - start);
                         d.min(roll.total - d) <= 1e-9 * (1.0 + roll.total)
@@ -2007,5 +2679,96 @@ mod tests {
             measure::area(&made).to_bits(),
             measure::area(&straight).to_bits()
         );
+    }
+
+    #[test]
+    fn a_stretchs_length_and_its_inverse_hold_the_closed_form() {
+        // The rate e^s over [0, 3] in panels: its length is e^s − 1, and back.
+        let mut panels = Vec::new();
+        let mut rate = |_: usize, s: f64| Ok(s.exp());
+        let mut l = 0.0;
+        for w in [0.0, 1.0, 3.0].windows(2) {
+            l = piece(0, w[0], w[1], l, &mut rate, 0, &mut panels).unwrap();
+        }
+        assert!((l - (3.0f64.exp() - 1.0)).abs() < 1e-12, "{l}");
+        let st = Stretch {
+            lo: 0.0,
+            hi: 3.0,
+            at: 0.0,
+            zero: 0.0,
+            rate: 1.0,
+            panels,
+        };
+        for k in 0..=60 {
+            let s = 0.05 * k as f64;
+            let want = s.exp() - 1.0;
+            assert!((st.length(s) - want).abs() < 1e-12 * (1.0 + want), "{s}");
+            assert!((st.raw(want).1 - s).abs() < 1e-12, "{s}");
+        }
+    }
+
+    /// An obround vane 4 wide standing on a disc whose top is a spherical crown of radius 800,
+    /// its foot rounded 2: one tangent chain of two flat runs and two half rounds.
+    fn vane(every_vertex: bool) -> Brep {
+        use crate::{
+            boolean::union,
+            math::{Vec2, Vec3},
+            profile::{NamedSegment, Profile},
+            sweep::{extrude, revolve},
+        };
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+        let p = Vec2::new;
+        let c = 3.0 - 100.0 * 63f64.sqrt();
+        let from = (3.0 - c).atan2(100.0);
+        let plane = Frame::new(Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::X).unwrap();
+        let outline = vec![
+            NamedSegment::line(p(0.0, 0.0), p(100.0, 0.0), "bottom"),
+            NamedSegment::line(p(100.0, 0.0), p(100.0, 3.0), "rim"),
+            NamedSegment::arc(p(0.0, c), 800.0, from, FRAC_PI_2 - from, "crown"),
+            NamedSegment::line(p(0.0, c + 800.0), p(0.0, 0.0), "axis"),
+        ];
+        let disc = revolve(
+            &Profile::outline(outline),
+            &plane,
+            Vec3::ZERO,
+            Vec3::Z,
+            TAU,
+            "disc",
+        );
+        let foot = Profile::outline(vec![
+            NamedSegment::line(p(22.0, -2.0), p(88.0, -2.0), "side"),
+            NamedSegment::arc(p(88.0, 0.0), 2.0, -FRAC_PI_2, PI, "side"),
+            NamedSegment::line(p(88.0, 2.0), p(22.0, 2.0), "side"),
+            NamedSegment::arc(p(22.0, 0.0), 2.0, FRAC_PI_2, PI, "side"),
+        ]);
+        let up = Frame::new(Vec3::new(0.0, 0.0, 1.0), Vec3::Z, Vec3::X).unwrap();
+        let vane = extrude(&foot, &up, 30.0, "vane").unwrap();
+        let body = union(&disc.unwrap(), &vane).unwrap();
+        EVERY_VERTEX.set(every_vertex);
+        let out = crate::blend::fillet(&body, &[("disc.crown", "vane.side")], 2.0, "round");
+        EVERY_VERTEX.set(false);
+        out.unwrap()
+    }
+
+    #[test]
+    fn a_vanes_round_through_its_tangent_vertices_takes_what_it_took_cut_at_each() {
+        // Cut at every vertex as before, the round round a vane's foot has a sliver face between
+        // each tangent vertex and the nearby crossing of its wall contact from a flat side onto a
+        // round end: ten faces. Run on through the vertices it is six, and the two take the same
+        // material and skin to within the fit's tolerance.
+        let rounds = |b: &Brep| {
+            b.face_ids()
+                .filter(|&f| b.face(f).names.iter().any(|n| n.feature == "round"))
+                .count()
+        };
+        let cut = vane(true);
+        let run = vane(false);
+        assert!(check::check(&cut).is_empty() && check::check(&run).is_empty());
+        assert_eq!((rounds(&cut), cut.face_count()), (10, 18));
+        assert_eq!((rounds(&run), run.face_count()), (6, 14));
+        let (a, b) = (measure::volume(&cut), measure::volume(&run));
+        assert!((a - b).abs() < 1e-7, "volume {a} against {b}");
+        let (a, b) = (measure::area(&cut), measure::area(&run));
+        assert!((a - b).abs() < 1e-7, "area {a} against {b}");
     }
 }

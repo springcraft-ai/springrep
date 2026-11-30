@@ -1316,10 +1316,33 @@ domain (where none does, past an open chain's end, the ball rolls on the link's 
 crossing is where the foot on the face before reaches the curve between the two, found exactly, and
 that edge is cut back to it.
 
-The blend is cut into segments at every inner chain vertex and every such crossing, so each is
-smooth; an open chain's own ends cut nothing. Across, a segment is the exact circular arc between the contacts, a rational quadratic; along, its
-rows are interpolated by a cubic, sampled twice as finely until every midway section and both
-contact curves lie within a tenth of the linear tolerance of the true ones. The contact curves are
+The blend is cut into segments at every such crossing (and where a contact crosses a face's seam),
+so each is smooth, and at each inner chain vertex it does not run on through; an open chain's own
+ends cut nothing. It runs on through a vertex where the chain is tangent and the edges either side
+name the blend alike, its sections square to the chain and the pipe about no known spine. In the
+chain's own parameter the sections kink there: they move along the centres' path at
+`μ = (|e′| − (c − e)·T′)/(D·T)` (`e` the chain's point, `T` its unit tangent, `D` the path's
+direction, from the plane condition `(c − e)·T = 0` differentiated), which jumps with the chain's
+curvature (a line into an arc) and with its parameter's speed (length on a line, angle on a
+circle). The path itself does not: it is the curve at the radius from both side surfaces, whatever
+the chain, and across a vertex where neither contact changes face it is as smooth as those
+surfaces' offsets. So between two cuts that hold such a vertex the blend's parameter is the path's
+length, scaled to agree with the chain's parameter at the cuts (past an open chain's free side, at
+the chain's end), and the cubic in it converges as `h⁴` through the vertex as anywhere (de Boor,
+A Practical Guide to Splines). The length is the integral of `μ`, held per panel as a Chebyshev
+series settled to 1e-13 of the rate (Trefethen, Approximation Theory and Approximation Practice),
+the panels split at the vertex, where `μ` jumps, and at a spline chain edge's knots, where it
+turns; a section at a given length is found on its own link by Newton steps on the series. The two
+links' tangents agree at the vertex only to within the tangent tolerance, so the sections square
+to each there can lie as far apart along the path; the one behind runs on along its link until they
+meet, and the length runs on without a gap. Where a contact crosses a junction the path stays
+tangent to itself but its curvature jumps, and so does the blend's: that stays a cut. Should a blend
+run on through its vertices refuse, it is made again cut at each, as before. A vane's foot on a
+spherical crown, two flat runs and two half rounds, is rounded in six faces where it was ten: the
+four slivers between each vertex and the nearby crossing of the wall contact are gone. Across, a
+segment is the exact circular arc between the contacts, a rational quadratic; along, its rows are
+interpolated by a cubic, sampled twice as finely until every midway section and both contact
+curves lie within a tenth of the linear tolerance of the true ones. The contact curves are
 the surface's own edge rows, exact lines in its parameters. Neighbouring segments share their
 section arc. A closed chain that crosses a face's seam (a tee's junction over the bar's seam) meets
 that face's loop in more than one run of its edges, and each run takes the contact pieces between
