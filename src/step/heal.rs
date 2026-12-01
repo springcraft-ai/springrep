@@ -17,6 +17,7 @@ use super::adjust::{Target, adjust};
 use super::topology::{Raw, edge_range, param_of};
 use crate::{
     Error, Result,
+    ctx::Ctx,
     geom::{BSpline, Circle, Curve, IntersectionCurve, Line, Surface, refine_onto_both},
     math::{Frame, Point3, Vec2, Vec3},
     numeric::solve_dense,
@@ -1202,7 +1203,7 @@ fn movement(file: &Raw, healed: &Raw, faces: &BTreeSet<usize>) -> Option<Healed>
 /// other so that cannot work, [`adjust`] moves the surfaces of the faces involved. A solid whose
 /// geometry would move more than [`MAX_HEAL`] is an error naming the distance.
 pub(super) fn heal(raw: &mut Raw) -> Result<Ranges> {
-    heal_remembering(raw, &mut Held::default())
+    heal_remembering(&Ctx::NONE, raw, &mut Held::default())
 }
 
 /// [`heal`], keeping in `memo` what it found where faces touch along an edge. In a file that
@@ -1210,17 +1211,22 @@ pub(super) fn heal(raw: &mut Raw) -> Result<Ranges> {
 /// held something would move the geometry further than a hold may, the stated uncertainty or
 /// [`MAX_HEAL`], or fails, it is set aside and healing runs again holding nothing, moving surfaces
 /// where faces touch as for a file that states none.
-pub(super) fn heal_remembering(raw: &mut Raw, memo: &mut Held) -> Result<Ranges> {
-    match heal_holding(raw, raw.stated, memo)? {
+pub(super) fn heal_remembering(ctx: &Ctx, raw: &mut Raw, memo: &mut Held) -> Result<Ranges> {
+    match heal_holding(ctx, raw, raw.stated, memo)? {
         Some(healed) => Ok(healed),
-        None => heal_holding(raw, None, memo)
+        None => heal_holding(ctx, raw, None, memo)
             .map(|healed| healed.expect("a heal that holds nothing is not set aside")),
     }
 }
 
 /// [`heal`], holding faces that touch within `hold`; `None` where it held some and then would
-/// move the geometry further than `hold` or [`MAX_HEAL`], or failed.
-fn heal_holding(raw: &mut Raw, hold: Option<f64>, memo: &mut Held) -> Result<Option<Ranges>> {
+/// move the geometry further than `hold` or [`MAX_HEAL`], or failed. Polls `ctx` once a round.
+fn heal_holding(
+    ctx: &Ctx,
+    raw: &mut Raw,
+    hold: Option<f64>,
+    memo: &mut Held,
+) -> Result<Option<Ranges>> {
     let ranges: Vec<Option<(f64, f64)>> = (0..raw.edges.len()).map(|e| range_of(raw, e)).collect();
     if (0..raw.edges.len()).all(|e| edge_fits(raw, e, ranges[e])) {
         let ranges = ranges
@@ -1252,6 +1258,7 @@ fn heal_holding(raw: &mut Raw, hold: Option<f64>, memo: &mut Held) -> Result<Opt
     // uncertainty.
     let mut held = false;
     for round in 0..=ADJUST_ROUNDS {
+        ctx.poll()?;
         let mut work = with_surfaces(&surfaces);
         let tried = attempt(&mut work, &start, &samples, false, hold, memo);
         held |= hold.is_some() && work.holds > 0;

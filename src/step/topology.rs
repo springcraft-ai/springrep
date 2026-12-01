@@ -11,6 +11,7 @@ use super::WRITER;
 use super::geometry::Geometry;
 use super::heal;
 use super::part21::Param;
+use crate::ctx::Ctx;
 use crate::{
     Error, Result,
     boolean::classify,
@@ -2384,7 +2385,7 @@ fn agree_senses(raw: &mut Raw) -> Result<Vec<(usize, usize)>> {
 /// outer shell and often touching it, or passing through it. Each void with a point outside the
 /// outer shell is read as a solid of its own instead, and returned to be reported; a strict read
 /// rejects the solid, saying why.
-pub(super) fn solid(geo: &mut Geometry, id: u64, strict: bool) -> Result<ReadSolid> {
+pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Result<ReadSolid> {
     if geo
         .file
         .get(id)
@@ -2408,7 +2409,7 @@ pub(super) fn solid(geo: &mut Geometry, id: u64, strict: bool) -> Result<ReadSol
     let uncertainty = rd.geo.uncertainty();
     let ours = rd.geo.file.originating_system() == Some(WRITER);
     let raw = without_split(rd.raw, &rd.splits);
-    let read = |raw: Raw| built(raw, uncertainty, ours, strict);
+    let read = |raw: Raw| built(ctx, raw, uncertainty, ours, strict);
     let first = |healed: Option<heal::Healed>| healed.map(|h| (0, h)).into_iter().collect();
     if raw.shells.len() == 1 {
         return read(raw)
@@ -2581,7 +2582,13 @@ thread_local! {
 /// The checked solid of the shells of `raw`, as [`solid`] reads them, with its faces' STEP ids and
 /// names and how far healing moved it; `uncertainty` is the one its file states, and `ours`
 /// whether this kernel wrote the file.
-fn built(raw: Raw, uncertainty: Option<f64>, ours: bool, strict: bool) -> Result<Shells> {
+fn built(
+    ctx: &Ctx,
+    raw: Raw,
+    uncertainty: Option<f64>,
+    ours: bool,
+    strict: bool,
+) -> Result<Shells> {
     let mut file = own_nappes(join_contacts(raw))?;
     let turned = agree_senses(&mut file)?;
     file.stated = uncertainty.filter(|&u| u > tol::LINEAR);
@@ -2610,7 +2617,7 @@ fn built(raw: Raw, uncertainty: Option<f64>, ours: bool, strict: bool) -> Result
     let mut memo = heal::Held::default();
     let mut exact = || {
         let mut raw = file.clone();
-        heal::heal_remembering(&mut raw, &mut memo)
+        heal::heal_remembering(ctx, &mut raw, &mut memo)
             .and_then(|(ranges, healed)| assemble(&raw, &ranges, None).map(|b| (b, healed)))
     };
     let within = uncertainty.filter(|&u| u > tol::LINEAR);
@@ -2632,6 +2639,8 @@ fn built(raw: Raw, uncertainty: Option<f64>, ours: bool, strict: bool) -> Result
             why => Some(why),
         }
     };
+    // A heal that failed because it was cancelled says nothing about the solid: stop here.
+    ctx.poll()?;
     // Geometry that cannot be made to meet within the kernel tolerance is kept as the file has
     // it, its edges and vertices given the tolerances it does meet within, whatever the file
     // states.
@@ -2649,6 +2658,7 @@ fn built(raw: Raw, uncertainty: Option<f64>, ours: bool, strict: bool) -> Result
         Ok((b, moved)) => return Ok((b, names(), moved, turned)),
         Err(t) => t,
     };
+    ctx.poll()?;
     match why.unwrap_or_else(exact) {
         Ok((b, healed)) => Ok((b, names(), healed, turned)),
         Err(e) => {

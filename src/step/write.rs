@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use super::{WRITER, part21::encode_string};
 use crate::{
     Error, Result,
+    ctx::{Ctx, Stage},
     geom::{BSpline, Cone, Curve, Plane, Ruled, Surface},
     math::{Frame, Point3, Transform, Vec2, Vec3},
     numeric::solve_dense,
@@ -644,6 +645,8 @@ pub(super) struct Writer {
     context_2d: Option<usize>,
     /// The faces in the order their `ADVANCED_FACE`s were written.
     faces: Vec<FaceId>,
+    /// What the write polls to be cancelled, and counts each face it writes to.
+    ctx: Ctx,
 }
 
 fn key(p: Vec3) -> [u64; 3] {
@@ -670,6 +673,7 @@ impl Writer {
             forms: HashMap::new(),
             context_2d: None,
             faces: Vec::new(),
+            ctx: Ctx::NONE,
         }
     }
 
@@ -1193,7 +1197,9 @@ impl Writer {
     fn shell(&mut self, b: &Brep, sh: ShellId, void: bool) -> Result<usize> {
         let mut faces = Vec::new();
         for &f in &b.shell(sh).faces {
+            self.ctx.poll()?;
             faces.push(self.face(b, f, void)?);
+            self.ctx.advance();
             self.faces.push(f);
         }
         Ok(self.add(format!("CLOSED_SHELL('',{})", refs(&faces))))
@@ -1203,6 +1209,7 @@ impl Writer {
     /// solid of its own with the voids inside it, and where pieces touch, each with its own copy of
     /// the vertices and edges there.
     fn solid(&mut self, b: &Brep, s: SolidId) -> Result<Vec<usize>> {
+        self.ctx.poll()?;
         for f in b.solid_faces(s) {
             for &lp in &b.face(f).loops {
                 for &c in &b.lp(lp).coedges {
@@ -1878,21 +1885,19 @@ impl Writer {
     }
 }
 
-/// The whole arena as one part's advanced B-rep, in millimetres and radians. `name` names the
-/// product.
-pub fn write(b: &Brep, name: &str) -> Result<String> {
-    write_with(b, name, &WriteOptions::default())
+/// [`crate::step::write`], under `ctx`. It reports [`Stage::Writing`], counting faces.
+pub fn write(ctx: &Ctx, b: &Brep, name: &str) -> Result<String> {
+    write_with(ctx, b, name, &WriteOptions::default())
 }
 
-/// [`write()`] as `options` say.
-pub fn write_with(b: &Brep, name: &str, options: &WriteOptions) -> Result<String> {
-    faces_with(b, name, options).map(|(text, _)| text)
+/// [`crate::step::write_with`], under `ctx`. It reports [`Stage::Writing`], counting faces.
+pub fn write_with(ctx: &Ctx, b: &Brep, name: &str, options: &WriteOptions) -> Result<String> {
+    ctx.finish(faces_with(ctx, b, name, options).map(|(text, _)| text))
 }
 
-/// [`write()`], and the faces in the order the file holds them: the n-th `ADVANCED_FACE` of the
-/// file is the n-th face here. A reader that keeps the file's order can tell its faces by it.
-pub fn write_faces(b: &Brep, name: &str) -> Result<(String, Vec<FaceId>)> {
-    faces_with(b, name, &WriteOptions::default())
+/// [`crate::step::write_faces`], under `ctx`. It reports [`Stage::Writing`], counting faces.
+pub fn write_faces(ctx: &Ctx, b: &Brep, name: &str) -> Result<(String, Vec<FaceId>)> {
+    ctx.finish(faces_with(ctx, b, name, &WriteOptions::default()))
 }
 
 fn refuse_sheets(b: &Brep, name: &str) -> Result<()> {
@@ -1905,9 +1910,17 @@ fn refuse_sheets(b: &Brep, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn faces_with(b: &Brep, name: &str, options: &WriteOptions) -> Result<(String, Vec<FaceId>)> {
+pub(super) fn faces_with(
+    ctx: &Ctx,
+    b: &Brep,
+    name: &str,
+    options: &WriteOptions,
+) -> Result<(String, Vec<FaceId>)> {
+    ctx.poll()?;
     refuse_sheets(b, name)?;
     let mut w = Writer::with(options);
+    ctx.enter(Stage::Writing, Some(b.face_count()));
+    w.ctx = ctx.clone();
     let n = encode_string(name);
     let shared = w.shared();
     let (_, pds) = w.product(&shared, &n);
@@ -1946,21 +1959,38 @@ impl<'a> Instance<'a> {
     }
 }
 
-/// An assembly named `name` as one file, in millimetres and radians: each part a product with its
-/// own advanced B-rep, and each instance a use of its part's product, placed in the assembly.
-/// [`read`](super::read) gives every instance's solids where it places them, with the part's and
-/// the instance's names.
-pub fn write_assembly(name: &str, parts: &[Part], instances: &[Instance]) -> Result<String> {
-    write_assembly_with(name, parts, instances, &WriteOptions::default())
+/// [`crate::step::write_assembly`], under `ctx`. It reports [`Stage::Writing`], counting the faces
+/// of its parts, each written once however often it is placed.
+pub fn write_assembly(
+    ctx: &Ctx,
+    name: &str,
+    parts: &[Part],
+    instances: &[Instance],
+) -> Result<String> {
+    write_assembly_with(ctx, name, parts, instances, &WriteOptions::default())
 }
 
-/// [`write_assembly`] as `options` say.
+/// [`crate::step::write_assembly_with`], under `ctx`. It reports [`Stage::Writing`], counting the
+/// faces of its parts, each written once however often it is placed.
 pub fn write_assembly_with(
+    ctx: &Ctx,
     name: &str,
     parts: &[Part],
     instances: &[Instance],
     options: &WriteOptions,
 ) -> Result<String> {
+    ctx.finish(assembly(ctx, name, parts, instances, options))
+}
+
+/// [`write_assembly_with`], leaving `ctx` at its last stage rather than done.
+pub(super) fn assembly(
+    ctx: &Ctx,
+    name: &str,
+    parts: &[Part],
+    instances: &[Instance],
+    options: &WriteOptions,
+) -> Result<String> {
+    ctx.poll()?;
     if let Some(i) = instances.iter().find(|i| i.part >= parts.len()) {
         return Err(Error::InvalidInput(format!(
             "STEP: instance {:?} uses part {} of {}",
@@ -1973,6 +2003,11 @@ pub fn write_assembly_with(
         refuse_sheets(part.brep, part.name)?;
     }
     let mut w = Writer::with(options);
+    ctx.enter(
+        Stage::Writing,
+        Some(parts.iter().map(|p| p.brep.face_count()).sum()),
+    );
+    w.ctx = ctx.clone();
     let n = encode_string(name);
     let shared = w.shared();
     let (root, root_shape) = w.product(&shared, &n);

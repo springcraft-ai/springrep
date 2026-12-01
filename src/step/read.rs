@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{
     Error, Result, check,
+    ctx::{Ctx, Stage},
     math::Point3,
     threads, tol,
     topo::{Brep, FaceId, FaceName, SolidId},
@@ -774,16 +775,37 @@ impl<'a> Assembly<'a> {
     }
 }
 
-/// Reads a STEP file as one part: the union of its solids, as the pieces of a solid that touches
-/// itself are written one by one and join again. A file with a solid this kernel rejects is an
-/// error, since the part would lack it.
-pub fn read_part(text: &[u8], feature: &str) -> Result<Brep> {
-    read_part_with(text, feature, &ReadOptions::default())
+/// [`crate::step::sew`], under `ctx`. The sewing and healing are not cancelled once started.
+pub fn sew(ctx: &Ctx, text: &[u8], tolerance: f64) -> Result<Brep> {
+    ctx.finish((|| {
+        ctx.enter(Stage::Reading, None);
+        let file = part21::parse(text)?;
+        ctx.poll()?;
+        let mut geo = Geometry::new(&file);
+        topology::sew(&mut geo, tolerance)
+    })())
 }
 
-/// [`read_part`], read as `options` say.
-pub fn read_part_with(text: &[u8], feature: &str, options: &ReadOptions) -> Result<Brep> {
-    let import = read_with(text, feature, options)?;
+/// [`crate::step::read_part`], under `ctx`. The union of the solids at the end is not cancelled
+/// once it has started.
+pub fn read_part(ctx: &Ctx, text: &[u8], feature: &str) -> Result<Brep> {
+    ctx.finish(read_part_in(ctx, text, feature, &ReadOptions::default()))
+}
+
+/// [`crate::step::read_part_with`], under `ctx`. The union of the solids at the end is not
+/// cancelled once it has started.
+pub fn read_part_with(
+    ctx: &Ctx,
+    text: &[u8],
+    feature: &str,
+    options: &ReadOptions,
+) -> Result<Brep> {
+    ctx.finish(read_part_in(ctx, text, feature, options))
+}
+
+/// [`read_part_with`], leaving `ctx` at its last stage rather than done.
+fn read_part_in(ctx: &Ctx, text: &[u8], feature: &str, options: &ReadOptions) -> Result<Brep> {
+    let import = read_in(ctx, text, feature, options)?;
     if !import.rejected.is_empty() {
         return Err(Error::InvalidResult(import.rejected));
     }
@@ -792,20 +814,31 @@ pub fn read_part_with(text: &[u8], feature: &str, options: &ReadOptions) -> Resu
         .solid_ids()
         .map(|s| crate::boolean::solids_of(b, &[s]))
         .collect();
+    ctx.poll()?;
     match &pieces[..] {
         [one] => Ok(one.clone()),
         _ => crate::boolean::union_all(&pieces.iter().collect::<Vec<_>>()),
     }
 }
 
-/// Reads a STEP file into kernel solids. Faces carry the names a file this kernel wrote
-/// gave them; otherwise each is `<feature>.face_<i>`, numbered in the order the solids are placed.
-pub fn read(text: &[u8], feature: &str) -> Result<Import> {
-    read_with(text, feature, &ReadOptions::default())
+/// [`crate::step::read`], under `ctx`.
+pub fn read(ctx: &Ctx, text: &[u8], feature: &str) -> Result<Import> {
+    ctx.finish(read_in(ctx, text, feature, &ReadOptions::default()))
 }
 
-/// [`read`], read as `options` say.
-pub fn read_with(text: &[u8], feature: &str, options: &ReadOptions) -> Result<Import> {
+/// [`crate::step::read_with`], under `ctx`.
+pub fn read_with(ctx: &Ctx, text: &[u8], feature: &str, options: &ReadOptions) -> Result<Import> {
+    ctx.finish(read_in(ctx, text, feature, options))
+}
+
+/// [`read_with`], leaving `ctx` at its last stage rather than done.
+pub(super) fn read_in(
+    ctx: &Ctx,
+    text: &[u8],
+    feature: &str,
+    options: &ReadOptions,
+) -> Result<Import> {
+    ctx.enter(Stage::Reading, None);
     let file = part21::parse(text)?;
     let ours = file.originating_system() == Some(WRITER);
     let mut geo = Geometry::new(&file);
@@ -819,9 +852,9 @@ pub fn read_with(text: &[u8], feature: &str, options: &ReadOptions) -> Result<Im
         // representation that holds it, if one does.
         let mut contexts: HashMap<u64, u64> = HashMap::new();
         for &id in &file.ids {
-            if let Some((items, Some(ctx))) = representation(&file, id) {
+            if let Some((items, Some(context))) = representation(&file, id) {
                 for it in items {
-                    contexts.entry(it).or_insert(ctx);
+                    contexts.entry(it).or_insert(context);
                 }
             }
         }
@@ -843,7 +876,8 @@ pub fn read_with(text: &[u8], feature: &str, options: &ReadOptions) -> Result<Im
     let mut keys: Vec<Key> = placements.iter().map(Placement::key).collect();
     keys.sort_unstable();
     keys.dedup();
-    let built = build_all(&file, &keys, options.strict);
+    ctx.poll()?;
+    let built = build_all(ctx, &file, &keys, options.strict)?;
     let mut out = Brep::new();
     let mut healed = Vec::new();
     let mut tolerant = Vec::new();
@@ -856,7 +890,8 @@ pub fn read_with(text: &[u8], feature: &str, options: &ReadOptions) -> Result<Im
     let colours = colours(&file);
     let mut bodies = Vec::new();
     let mut face_colours = Vec::new();
-    for pl in placements {
+    for pl in ctx.counting(Stage::Checking, placements.into_iter()) {
+        ctx.poll()?;
         match &built[&pl.key()] {
             Err(e) => rejected.push(format!("#{}: {e}", pl.solid)),
             Ok((b, names, heal, stated, apart, turned)) => {
@@ -1214,7 +1249,12 @@ fn guarded<C, T>(
 /// no long build starts last. Each result is filed under its own key, whatever finished first.
 /// A solid whose build panics is rejected and the rest are still built, where panics unwind
 /// ([`guarded`]).
-fn build_all(file: &File, keys: &[Key], strict: bool) -> HashMap<Key, Built> {
+///
+/// Each thread polls `ctx` before it takes a solid, and healing polls within a solid, so a cancel
+/// stops every thread at its next poll and the whole build returns [`Error::Cancelled`].
+fn build_all(ctx: &Ctx, file: &File, keys: &[Key], strict: bool) -> Result<HashMap<Key, Built>> {
+    ctx.enter(Stage::Building, Some(keys.len()));
+    let inner = ctx.clone_without_progress();
     let mut order: Vec<(usize, usize)> = keys
         .iter()
         .enumerate()
@@ -1222,30 +1262,37 @@ fn build_all(file: &File, keys: &[Key], strict: bool) -> HashMap<Key, Built> {
         .collect();
     order.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let next = AtomicUsize::new(0);
-    let results: Vec<Vec<(usize, Built)>> = threads::spread(keys.len(), || {
+    let runs: Vec<Result<Vec<(usize, Built)>>> = threads::spread(keys.len(), || {
         let mut geo = Geometry::new(file);
         let mut mine = Vec::new();
         while let Some(&(_, k)) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+            ctx.poll()?;
             let (solid, context, scale) = keys[k];
             let r = guarded(
                 &mut geo,
                 || Geometry::new(file),
                 |geo| {
                     geo.use_scaled(context, f64::from_bits(scale))
-                        .and_then(|_| topology::solid(geo, solid, strict))
+                        .and_then(|_| topology::solid(&inner, geo, solid, strict))
                         .map(|(b, names, healed, apart, turned)| {
                             (b, names, healed, geo.uncertainty(), apart, turned)
                         })
                         .map_err(|e| e.to_string())
                 },
             );
+            ctx.advance();
             mine.push((k, r));
         }
-        mine
+        Ok(mine)
     });
-    // Every key was taken by one run or another, and each one taken was filed.
-    let built = results.into_iter().flatten();
-    built.map(|(k, r)| (keys[k], r)).collect()
+    let mut built = HashMap::new();
+    for run in runs {
+        built.extend(run?.into_iter().map(|(k, r)| (keys[k], r)));
+    }
+    // A solid whose healing was cancelled is filed as failed, with its error as text; the run
+    // stays cancelled, so this poll returns the cancel rather than a read missing that solid.
+    ctx.poll()?;
+    Ok(built)
 }
 
 /// The names a face this kernel wrote carries: `feature.face` entries joined by `;`.

@@ -468,6 +468,7 @@ fn own_error(body: &Brep, e: Error) -> Error {
         Error::Unsupported(m) => Error::Unsupported(own(m)),
         Error::Numerical(m) => Error::Numerical(own(m)),
         Error::InvalidResult(issues) => Error::InvalidResult(issues.into_iter().map(own).collect()),
+        Error::Cancelled => Error::Cancelled,
     }
 }
 

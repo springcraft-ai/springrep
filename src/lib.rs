@@ -6,6 +6,7 @@ pub mod blend;
 pub mod boolean;
 pub mod check;
 pub mod codec;
+pub mod ctx;
 pub mod distance;
 pub mod draw;
 pub mod edit;

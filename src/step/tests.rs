@@ -684,7 +684,7 @@ fn reference_cycles_and_short_points_are_errors() {
 }
 
 /// A block with one vertical edge rounded: the round is a cylinder tangent to two planes.
-fn rounded_block() -> Brep {
+pub(super) fn rounded_block() -> Brep {
     let (w, h, r) = (10.0, 6.0, 1.0);
     let line = |a: (f64, f64), b: (f64, f64), name: &str| {
         seg(
@@ -720,7 +720,7 @@ fn rounded_block() -> Brep {
 
 /// `b` written as another system's STEP with every cylinder's radius grown by `dr`, so the
 /// rounds no longer touch the sides they are tangent to.
-fn with_rounds_grown(b: &Brep, dr: f64) -> String {
+pub(super) fn with_rounds_grown(b: &Brep, dr: f64) -> String {
     let text = write(b, "rb").unwrap().replace("'springrep'", "'other'");
     text.lines()
         .map(|l| match l.find("=CYLINDRICAL_SURFACE(") {
@@ -4711,7 +4711,7 @@ fn a_piece_across_both_of_a_rings_joins_is_written_inside_its_surface() {
 fn an_assembly_writes_each_part_on_its_own_surfaces() {
     // A part with a face across its surface's join, then another: the second's faces are written
     // on their own surfaces, not on the first's turned one, and both come back whole.
-    use super::write::{Instance, Part, write_assembly};
+    use super::{Instance, Part, write_assembly};
     let tall = extrude(&cam(Vec2::ZERO, 10.0, 0.0), &Frame::WORLD, 4.0, "cam").unwrap();
     let cam_half = half(&tall, 1.0);
     let sections: Vec<crate::loft::Section> = (0..2)
@@ -6532,7 +6532,7 @@ fn a_degenerate_toroidal_surface_needs_a_sheet_it_has_and_a_plain_one_reads_too(
 
 #[test]
 fn every_writer_refuses_a_sheet_naming_its_shell() {
-    use super::write::{Instance, Part, write_assembly, write_assembly_with, write_faces};
+    use super::{Instance, Part, write_assembly, write_assembly_with, write_faces};
     let can = crate::primitive::cylinder(&Frame::WORLD, 10.0, 10.0, "can").unwrap();
     let side = can
         .face_ids()
