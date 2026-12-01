@@ -123,7 +123,7 @@ pub(crate) fn slab_of(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Bre
 }
 
 /// The profile segment `curve` makes over `(t0, t1)`, run from `t0`, drawn in `fr`'s xy plane.
-fn segment_on(fr: &Frame, curve: &Curve, (t0, t1): (f64, f64)) -> Result<Segment> {
+pub(crate) fn segment_on(fr: &Frame, curve: &Curve, (t0, t1): (f64, f64)) -> Result<Segment> {
     let flat = |p: Point3| {
         let l = fr.to_local(p);
         Vec2::new(l.x, l.y)

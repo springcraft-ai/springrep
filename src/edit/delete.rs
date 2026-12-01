@@ -5,13 +5,19 @@ use std::collections::BTreeSet;
 
 mod direct;
 
+use std::f64::consts::TAU;
+
 use crate::{
     blend::shaped::plane_of,
     boolean::{self, half_space, same_domain, solids_of},
+    edit::{near, tweak},
     error::{Error, Result},
-    geom::{Curve, Surface},
-    math::{Aabb, Frame, Point3, Vec3},
+    geom::{Curve, Extrusion, Revolution, Surface, revolution_poles},
+    math::{Aabb, Frame, Point3, Vec2, Vec3},
     measure, primitive,
+    profile::{NamedSegment, Profile, ProfileLoop, Segment},
+    sweep::{extrude, revolve},
+    tol,
     topo::{Brep, FaceId, FaceName},
 };
 
@@ -43,9 +49,10 @@ enum Side {
 /// run on along its own surface until they meet. Where the deleted faces lie in a neighbour's
 /// material, that neighbour bounds what the gap gains: the material of all such neighbours at
 /// once. Where they lie out of it, the neighbour bounds what the gap loses: material of any such
-/// neighbour is kept. A neighbour is a plane, a cylinder, a cone, a sphere or a torus; a cylinder
-/// whose straight edges are not on the gap runs on only round its own angle. Every piece the
-/// closing adds or removes must be bounded by the deleted faces and the neighbours' surfaces
+/// neighbour is kept. A neighbour is a plane, a cylinder, a cone, a sphere, a torus, a surface of
+/// revolution whose meridian runs from the axis back to it, or an extrusion of a closed curve; a
+/// cylinder whose straight edges are not on the gap runs on only round its own angle. Every piece
+/// the closing adds or removes must be bounded by the deleted faces and the neighbours' surfaces
 /// alone, or the call is refused.
 pub fn delete_faces(s: &Brep, faces: &[FaceId]) -> Result<Brep> {
     if faces.is_empty() {
@@ -201,14 +208,12 @@ fn neighbours(s: &Brep, faces: &[FaceId]) -> Vec<(FaceId, Vec<FaceId>)> {
 fn side_of(s: &Brep, n: FaceId, beside: &[FaceId]) -> Result<Side> {
     let face = s.face(n);
     let eps = 1e-7 * measure::bbox(s).diagonal().max(1.0);
+    let inside = inside_of(s, n);
     let (mut within, mut beyond) = (0, 0);
     for &d in beside {
         for (p, _) in measure::face_samples(s, d, 9) {
-            let uv = measure::face_params(s, n, p);
-            let mut out = face.surface.normal(uv.x, uv.y);
-            if face.reversed {
-                out = -out;
-            }
+            let uv = params_of(s, n, p, inside);
+            let out = outward(s, n, uv, inside);
             let h = (p - face.surface.eval(uv.x, uv.y)).dot(out);
             if h < -eps {
                 within += 1;
@@ -269,6 +274,16 @@ fn material(s: &Brep, n: FaceId, bound: &Aabb) -> Result<(Brep, bool)> {
             let fr = Frame::new(apex, up, c.frame.x)?;
             primitive::cone(&fr, 0.0, len * slope.abs(), len, "cone")?
         }
+        Surface::Revolution(r) => {
+            let tool = on_surface(s, n, turned_whole(s, n, r)?);
+            let inside = material_in(s, n, &tool);
+            return Ok((tool, !inside));
+        }
+        Surface::Extrusion(e) => {
+            let tool = on_surface(s, n, prism(e, reach, mid)?);
+            let inside = material_in(s, n, &tool);
+            return Ok((tool, !inside));
+        }
         other => {
             return Err(Error::Unsupported(format!(
                 "closing a gap against {} face",
@@ -277,6 +292,182 @@ fn material(s: &Brep, n: FaceId, bound: &Aabb) -> Result<(Brep, bool)> {
         }
     };
     Ok((on_surface(s, n, tool), !material_inside(s, n)))
+}
+
+/// The solid a surface of revolution `r` encloses where face `n` lies on it: the stretch of its
+/// meridian the face uses, between the two places it meets the axis on either side of the face,
+/// closed along the axis and turned a whole turn. Between two places it meets the axis the
+/// meridian keeps to one side of it, so the profile does not cross it. A meridian that does not
+/// reach the axis both ways from the face leaves the surface with ends it cannot be run on past.
+fn turned_whole(s: &Brep, n: FaceId, r: &Revolution) -> Result<Brep> {
+    let refuse = || {
+        Err(Error::Unsupported(
+            "closing a gap against a revolution whose meridian does not reach its axis at both \
+             ends: its surface cannot be run on exactly past its curve's ends"
+                .into(),
+        ))
+    };
+    if !tweak::in_meridian_plane(r) {
+        return Err(Error::Unsupported(
+            "closing a gap against a revolution of a curve off every plane through its axis".into(),
+        ));
+    }
+    let Some(axis) = r.axis.unit() else {
+        return refuse();
+    };
+    let curve = &r.curve;
+    let off = |p: Point3| {
+        let q = p - r.origin;
+        q - axis * q.dot(axis)
+    };
+    // Where the meridian meets the axis: its poles, the ends of its domain that lie on the axis,
+    // and for a closed curve each of those a whole period either way.
+    let (a, b) = curve.domain();
+    let mut poles = revolution_poles(r);
+    for t in [a, b] {
+        if a.is_finite() && b.is_finite() && off(curve.eval(t)).norm() <= tol::LINEAR {
+            poles.push(t);
+        }
+    }
+    if let Some(p) = curve.period() {
+        poles = (poles.iter()).flat_map(|&t| [t - p, t, t + p]).collect();
+    }
+    let (lo, hi) = tweak::face_params(s, n);
+    let (v0, v1) = (lo.y, hi.y);
+    let slack = 1e-9 * (b - a).abs().max(v1 - v0).max(1.0);
+    let (Some(from), Some(to)) = (
+        (poles.iter().copied())
+            .filter(|&t| t <= v0 + slack)
+            .max_by(f64::total_cmp),
+        (poles.iter().copied())
+            .filter(|&t| t >= v1 - slack)
+            .min_by(f64::total_cmp),
+    ) else {
+        return refuse();
+    };
+    if to - from <= slack || poles.iter().any(|&t| t > from + slack && t < to - slack) {
+        return refuse();
+    }
+    // The meridian's half plane: out along `radial`, and up the axis.
+    let Some(radial) = off(curve.eval(0.5 * (from + to))).unit() else {
+        return refuse();
+    };
+    let plane = Frame::new(r.origin, radial.cross(axis), radial)?;
+    let flat = |p: Point3| {
+        let l = plane.to_local(p);
+        Vec2::new(l.x, l.y)
+    };
+    let meridian = near::segment_on(&plane, curve, (from, to)).map_err(|_| {
+        Error::Unsupported(format!(
+            "closing a gap against a revolution of a stretch of {} curve not drawn exactly",
+            curve.a_kind()
+        ))
+    })?;
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                NamedSegment::new(meridian, "meridian"),
+                NamedSegment::new(
+                    Segment::Line {
+                        a: flat(curve.eval(to)),
+                        b: flat(curve.eval(from)),
+                    },
+                    "axis",
+                ),
+            ],
+        }],
+    };
+    revolve(&outline, &plane, r.origin, axis, TAU, "turned")
+}
+
+/// The prism an extrusion `e` of a closed curve bounds, run along its direction `reach` past
+/// `mid` either way, as a cylinder's is. The surface of an open curve has ends it cannot be run
+/// on past.
+fn prism(e: &Extrusion, reach: f64, mid: Point3) -> Result<Brep> {
+    let curve = &e.curve;
+    let Some(period) = curve.period() else {
+        return Err(Error::Unsupported(
+            "closing a gap against an extrusion of an open curve: its surface cannot be run on \
+             exactly past its curve's ends"
+                .into(),
+        ));
+    };
+    let Some(up) = e.dir.unit() else {
+        return Err(Error::Unsupported(
+            "closing a gap against an extrusion along no direction".into(),
+        ));
+    };
+    let base = curve.eval(curve.domain().0);
+    // The curve must lie in the plane through `base` square to `up`, read exactly from what fixes
+    // it: a conic's plane, or a spline's control points.
+    let square = match curve {
+        Curve::Circle(c) => c.frame.z.cross(up).norm() <= tol::ANGULAR,
+        Curve::Ellipse(c) => c.frame.z.cross(up).norm() <= tol::ANGULAR,
+        Curve::BSpline(b) => {
+            (b.control_points().iter()).all(|&q| (q - base).dot(up).abs() <= tol::LINEAR)
+        }
+        Curve::Nurbs(b) => {
+            (b.control_points().iter()).all(|&q| (q - base).dot(up).abs() <= tol::LINEAR)
+        }
+        _ => false,
+    };
+    if !square {
+        return Err(Error::Unsupported(
+            "closing a gap against an extrusion of a curve off the plane square to its direction"
+                .into(),
+        ));
+    }
+    let len = reach + mid.dist(base);
+    let x = (curve.eval(curve.domain().0 + 0.25 * period) - base)
+        .unit()
+        .and_then(|v| (v - up * v.dot(up)).unit())
+        .unwrap_or_else(|| Frame::from_axis(base, up).map_or(Vec3::X, |f| f.x));
+    let plane = Frame::new(base, up, x)?;
+    // The curve drawn in two halves, as a profile loop of one segment must be a closed one.
+    let start = curve.domain().0;
+    let half = |k: f64| {
+        let t = start + 0.5 * k * period;
+        near::segment_on(&plane, curve, (t, t + 0.5 * period))
+            .map(|seg| NamedSegment::new(seg, "section"))
+            .map_err(|_| {
+                Error::Unsupported(format!(
+                    "closing a gap against an extrusion of {} curve not drawn exactly",
+                    curve.a_kind()
+                ))
+            })
+    };
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![half(0.0)?, half(1.0)?],
+        }],
+    };
+    let from = Frame {
+        origin: base - up * len,
+        ..plane
+    };
+    extrude(&outline, &from, 2.0 * len, "prism")
+}
+
+/// Whether `n`'s material lies in `tool`, a solid with a face on `n`'s surface: whether the two
+/// faces' outward normals agree, each read on the half of the meridian its own face uses where a
+/// surface of revolution covers its points twice, at points spread over `n`.
+fn material_in(s: &Brep, n: FaceId, tool: &Brep) -> bool {
+    let on: Vec<(FaceId, Option<Vec2>)> = (tool.face_ids())
+        .filter(|&f| tool.face(f).names.contains(&run_on()))
+        .map(|f| (f, inside_of(tool, f)))
+        .collect();
+    let mut agree = 0.0;
+    for (p, out) in measure::face_samples(s, n, 9) {
+        for &(f, inside) in &on {
+            let uv = params_of(tool, f, p, inside);
+            if tool.face(f).surface.eval(uv.x, uv.y).dist(p) > tol::LINEAR {
+                continue;
+            }
+            agree += outward(tool, f, uv, inside).dot(out);
+            break;
+        }
+    }
+    agree > 0.0
 }
 
 /// Whether `n`'s material lies on the side of its surface toward the axis, the centre or the
@@ -301,14 +492,12 @@ fn material_inside(s: &Brep, n: FaceId) -> bool {
         }
     };
     // The points spread over the face, and its vertices for a face too narrow to catch any.
+    let inside = inside_of(s, n);
     let mut at = measure::face_samples(s, n, 9);
     for &lp in &face.loops {
         for &c in &s.lp(lp).coedges {
             let uv = measure::face_params(s, n, s.vertex(s.coedge_start(c)).point);
-            let mut out = face.surface.normal(uv.x, uv.y);
-            if face.reversed {
-                out = -out;
-            }
+            let out = outward(s, n, uv, inside);
             at.push((face.surface.eval(uv.x, uv.y), out));
         }
     }
@@ -316,6 +505,51 @@ fn material_inside(s: &Brep, n: FaceId) -> bool {
         .map(|(p, out)| (away_at(p, out), out))
         .max_by(|a, b| a.0.norm().total_cmp(&b.0.norm()))
         .is_some_and(|(away, out)| away.dot(out) > 0.0)
+}
+
+/// The parameters of a point inside face `n`, which name the side of a pole its surface's normal
+/// is read from: where a meridian crosses the axis, the halves either side of the pole each make
+/// the whole surface, and their normals there are opposite.
+fn inside_of(s: &Brep, n: FaceId) -> Option<Vec2> {
+    boolean::face_domain(s, n).interior_point()
+}
+
+/// The parameters on face `n`'s surface of the point nearest `p`, which may lie off the face,
+/// from the half of the meridian the face uses, the one `inside` lies on, where the surface is one
+/// of revolution whose meridian crosses its axis: there each point has a pair from either half,
+/// and the face's outline cannot tell which is the face's for a point outside it. Elsewhere, and
+/// at a pole, [`measure::face_params`].
+fn params_of(s: &Brep, n: FaceId, p: Point3, inside: Option<Vec2>) -> Vec2 {
+    let surface = &s.face(n).surface;
+    if let (Surface::Revolution(r), Some(i)) = (surface, inside)
+        && let Some(z) = r.axis.unit()
+    {
+        let radial = |v: f64| {
+            let d = r.curve.eval(v) - r.origin;
+            d - z * d.dot(z)
+        };
+        let own = radial(i.y);
+        let all = surface.project_all(p);
+        if all.len() > 1
+            && let Some(uv) = all.into_iter().find(|uv| {
+                let at = radial(uv.y);
+                at.norm() > tol::LINEAR && at.dot(own) > 0.0
+            })
+        {
+            return uv;
+        }
+    }
+    measure::face_params(s, n, p)
+}
+
+/// Face `n`'s outward normal at `uv`, read at a pole from the side `inside` lies on.
+fn outward(s: &Brep, n: FaceId, uv: Vec2, inside: Option<Vec2>) -> Vec3 {
+    let face = s.face(n);
+    let out = match inside {
+        Some(i) => face.surface.normal_from(uv.x, uv.y, i),
+        None => face.surface.normal(uv.x, uv.y),
+    };
+    if face.reversed { -out } else { out }
 }
 
 /// `tool` with its faces on `n`'s surface named as `n` and marked, and its others unnamed.
