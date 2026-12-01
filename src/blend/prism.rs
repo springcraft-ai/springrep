@@ -38,8 +38,9 @@
 //! The result is held to the checker, as the general fillet's is: in full, or where the body is
 //! the right prism on its top and every part of the result is well apart from those it does not
 //! meet ([`Convex`]), in all but the search for faces passing through each other, which then has
-//! nothing to find. Anything the construction does not cover, or a result the checker refuses, is
-//! left to the general fillet.
+//! nothing to find. A loop whose every corner is an arc tighter than `r`, which the ball cannot
+//! follow, is built as the general fillet builds it by [`swallowed`]. Anything the construction
+//! does not cover, or a result the checker refuses, is left to the general fillet.
 
 use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::FRAC_PI_2;
@@ -90,6 +91,8 @@ pub(super) fn unsearched() -> usize {
 #[cfg(test)]
 pub(super) mod tests;
 
+mod swallowed;
+
 pub(super) fn off() -> bool {
     #[cfg(test)]
     {
@@ -113,6 +116,25 @@ enum Seg {
         radius: f64,
         sweep: f64,
     },
+}
+
+/// A prism's top loop as [`top_loop`] reads it: the body, its top face and the top's plane and
+/// outward normal, the loop's coedges, their start vertices, edges and walls, the direction
+/// along the loop at each vertex, and each vertex's upright and its foot.
+struct Loop<'a> {
+    body: &'a Brep,
+    /// The body's solid's outer shell, by index.
+    outer: usize,
+    top: FaceId,
+    top_frame: Frame,
+    n: Vec3,
+    cs: &'a [CoedgeId],
+    vs: &'a [VertexId],
+    segs: &'a [Seg],
+    walls: &'a [Wall],
+    dirs: &'a [Vec3],
+    uprights: &'a [EdgeId],
+    feet: &'a [(VertexId, Point3)],
 }
 
 /// The face across one edge of the top's loop.
@@ -233,6 +255,7 @@ pub(super) fn top_loop(
     let mut walls: Vec<Wall> = Vec::with_capacity(n_seg);
     // Each edge's direction where it leaves its start and where it reaches its end.
     let mut tangents: Vec<[Vec3; 2]> = Vec::with_capacity(n_seg);
+    let mut tight = false;
     for (k, &c) in cs.iter().enumerate() {
         let co = body.coedge(c);
         let edge = body.edge(co.edge);
@@ -277,8 +300,12 @@ pub(super) fn top_loop(
                 if circle.frame.z.cross(n).norm() > SAME || !in_top(centre) {
                     return None;
                 }
-                if (up > 0.0) == co.reversed || !exceeds(rho - r, 10.0 * tol::LINEAR) {
+                if (up > 0.0) == co.reversed {
                     return None;
+                }
+                // An arc no wider than the ball: the ball cannot follow it ([`swallowed`]).
+                if !exceeds(rho - r, 10.0 * tol::LINEAR) {
+                    tight = true;
                 }
                 let sweep = edge.range.1 - edge.range.0;
                 if !(sweep > 0.0 && sweep < std::f64::consts::TAU) {
@@ -402,6 +429,23 @@ pub(super) fn top_loop(
         if !fine {
             return None;
         }
+    }
+    if tight {
+        let read = Loop {
+            body,
+            outer: body.solid(solid).outer,
+            top,
+            top_frame,
+            n,
+            cs: &cs,
+            vs: &vs,
+            segs: &segs,
+            walls: &walls,
+            dirs: &dirs,
+            uprights: &uprights,
+            feet: &feet,
+        };
+        return swallowed::top_loop(&read, picked, r, names);
     }
     let corners_2d: Vec<Vec2> = (0..n_seg)
         .map(|k| {

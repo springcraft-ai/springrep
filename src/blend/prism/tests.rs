@@ -428,3 +428,153 @@ fn an_arcs_triangles_hold_it_and_polygons_are_as_far_apart_as_their_nearest_side
     assert!((apart(&tri, &seg(v(3.0, 3.0), v(9.0, 9.0))) - 2.0f64.sqrt()).abs() <= 1e-12);
     assert_eq!(apart(&tri, &seg(v(1.0, 1.0), v(1.5, 1.0))), 0.0);
 }
+
+/// The largest radius whose polygon of the sides moved in by it keeps `0.2` of every side.
+fn widest(pts: &[Vec2]) -> f64 {
+    let n = pts.len();
+    (0..n)
+        .map(|i| {
+            let side = pts[i].dist(pts[(i + 1) % n]);
+            let ends = (turn(pts, i) / 2.0).tan() + (turn(pts, (i + 1) % n) / 2.0).tan();
+            0.8 * side / ends
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// The volume a fillet of radius `r` takes off the top loop of a prism on the convex polygon `pts`
+/// with corner `i` rounded by `rho[i] < r`, by its slices. At the height where the quarter circle of
+/// radius `r` is `s` out from its centre the slice is the polygon moved in by `δ = r(1 − s)` with
+/// each corner rounded by `sρ`: of area `A − δL + δ²Σ tan(θ/2) − s²Σ ρ²(tan(θ/2) − θ/2)`, `A` and
+/// `L` the polygon's area and perimeter and `θ` its turn at each corner, against the prism's
+/// `A − Σ ρ²(tan(θ/2) − θ/2)`. With `s = cos φ` up the height `r sin φ`, `∫ cos φ (1 − cos φ) =
+/// 1 − π/4`, `∫ cos φ (1 − cos φ)² = 5/3 − π/2` and `∫ cos φ sin² φ = 1/3` over the quarter turn.
+fn tight_removed(pts: &[Vec2], rho: &[f64], r: f64) -> f64 {
+    let n = pts.len();
+    let perimeter: f64 = (0..n).map(|i| pts[i].dist(pts[(i + 1) % n])).sum();
+    let (mut tans, mut cut) = (0.0, 0.0);
+    for (i, rh) in rho.iter().enumerate() {
+        let th = turn(pts, i);
+        let t = (th / 2.0).tan();
+        tans += t;
+        cut += rh * rh * (t - th / 2.0);
+    }
+    r * (r * (1.0 - PI / 4.0) * perimeter - r * r * (5.0 / 3.0 - PI / 2.0) * tans - cut / 3.0)
+}
+
+/// The edges of the top face's one loop: the face of `body` named `end`.
+fn top_loop_edges(body: &Brep) -> Vec<EdgeId> {
+    let top = body
+        .face_ids()
+        .find(|&f| body.face(f).names.iter().any(|nm| nm.face == "end"))
+        .unwrap();
+    let lp = body.face(top).loops[0];
+    body.lp(lp)
+        .coedges
+        .iter()
+        .map(|&c| body.coedge(c).edge)
+        .collect()
+}
+
+#[test]
+fn a_top_loop_whose_corners_are_tighter_than_the_ball_is_rounded_outright_as_the_general_fillet_rounds_it()
+ {
+    // Even and uneven corner radii all below the ball's, and walls left by filleting a sharp
+    // prism's uprights; one edge picked, which picks the loop, or every edge of the loop in a
+    // shuffled order, each naming its own round.
+    let mut g = Lcg(0x7167_4e55);
+    let cases = 24;
+    let before = built();
+    let mut matched = 0;
+    for case in 0..cases {
+        let pts = polygon(&mut g);
+        let n = pts.len();
+        let wide = widest(&pts);
+        let top = most(&pts).min(wide / 1.2);
+        let rho: Vec<f64> = if case % 3 == 0 {
+            vec![top * g.range(0.3, 1.0); n]
+        } else {
+            (0..n).map(|_| top * g.range(0.3, 1.0)).collect()
+        };
+        let largest = rho.iter().copied().fold(0.0, f64::max);
+        let r = g.range(1.1 * largest, wide);
+        let h = g.range(2.0, 10.0).max(1.5 * r);
+        let fr = frame(&mut g);
+        let (body, rho) = if case % 3 == 2 {
+            let sharp = Profile::polygon(&pts, &["side"]);
+            let prism = sweep::extrude(&sharp, &fr, h, "p").unwrap();
+            let uprights: Vec<EdgeId> = pts
+                .iter()
+                .map(|p| {
+                    let at = fr.to_world(Vec3::new(p.x, p.y, 0.5 * h));
+                    measure::edge_at(&prism, at).unwrap().0
+                })
+                .collect();
+            let small = rho.iter().copied().fold(f64::INFINITY, f64::min);
+            (
+                fillet_edges(&prism, &uprights, small, "up").unwrap(),
+                vec![small; n],
+            )
+        } else {
+            (
+                sweep::extrude(&rounded_by(&pts, &rho), &fr, h, "p").unwrap(),
+                rho,
+            )
+        };
+        let edges = if case % 2 == 0 {
+            vec![top_edge(&body, &fr, &pts, h)]
+        } else {
+            let mut all = top_loop_edges(&body);
+            let k = all.len();
+            for i in 0..k {
+                all.swap(i, i + (g.next() * (k - i) as f64) as usize % (k - i));
+            }
+            all
+        };
+        let ours = fillet_edges(&body, &edges, r, "fil").unwrap();
+        set_off(true);
+        let theirs = fillet_edges(&body, &edges, r, "fil");
+        set_off(false);
+        assert!(check::check(&ours).is_empty(), "case {case}");
+        assert_straight_pcurves_exact(&ours);
+        // The general way's boolean of its corner tools can fail to settle a crossing that the
+        // closed form never has to look for; the result then stands on its own checks here.
+        if let Ok(theirs) = theirs {
+            assert_same(&ours, &theirs, case);
+            matched += 1;
+        }
+        let (vb, vo) = (measure::volume(&body), measure::volume(&ours));
+        let removed = tight_removed(&pts, &rho, r);
+        assert!(
+            (vb - removed - vo).abs() <= 1e-9 * vb,
+            "case {case}: {vb} less {removed} against {vo}"
+        );
+    }
+    assert_eq!(built() - before, cases);
+    assert!(2 * matched >= cases, "{matched}");
+}
+
+#[test]
+fn a_top_loop_with_corners_both_wider_and_tighter_than_the_ball_goes_the_general_way() {
+    // Two corners of the square wider than the ball and two tighter, and every corner within the
+    // tolerance of the ball: left to the general fillet, whatever it makes of them.
+    let fr = Frame::WORLD;
+    let square = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(8.0, 0.0),
+        Vec2::new(8.0, 8.0),
+        Vec2::new(0.0, 8.0),
+    ];
+    let before = built();
+    for (rho, r) in [([0.5, 2.0, 0.5, 2.0], 1.0), ([1.0 - 5e-7; 4], 1.0)] {
+        let body = sweep::extrude(&rounded_by(&square, &rho), &fr, 5.0, "p").unwrap();
+        let e = top_edge(&body, &fr, &square, 5.0);
+        let ours = fillet_edges(&body, &[e], r, "fil");
+        let theirs = general(&body, e, r);
+        match (ours, theirs) {
+            (Ok(a), Ok(b)) => assert_same(&a, &b, 0),
+            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+            (a, b) => panic!("{:?} against {:?}", a.is_ok(), b.is_ok()),
+        }
+    }
+    assert_eq!(built(), before);
+}
