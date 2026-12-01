@@ -33,7 +33,7 @@
 //! asks, so the boundary lies in `K` grown by the tolerance, and the proof allows that much.
 
 use crate::{
-    boolean::domain::{Domain, Where},
+    boolean::domain::{Cells, DomainOf, Run, Where},
     geom::{BSpline, Curve, Surface},
     math::{Frame, Point3, Vec3},
     tol,
@@ -121,7 +121,11 @@ impl Region {
     /// The region face `f` bounds, where its surface is one of the four and its outward normal
     /// points out of the region; `domain` gives faces' domains, whose loops say which nappe of a
     /// cone a face lies on.
-    fn of<'d>(b: &Brep, f: FaceId, domain: impl Fn(FaceId) -> &'d Domain) -> Option<Region> {
+    fn of<'d, T: Run + 'd, C: Cells + 'd>(
+        b: &Brep,
+        f: FaceId,
+        domain: impl Fn(FaceId) -> &'d DomainOf<T, C>,
+    ) -> Option<Region> {
         let face = b.face(f);
         // The natural normal of a sphere, cylinder or cone points away from its centre or axis in
         // a right-handed frame (a cone's while its half angle is acute), and the outward normal is
@@ -208,7 +212,10 @@ fn axes(f: &Frame) -> Option<(Vec3, Vec3, Vec3, bool)> {
 /// The regions of the faces of a convex solid, each once, where the arena is one solid of one
 /// shell whose boundary is proved to lie in all of them (see the module's notes); `None` for any
 /// other arena, and for a convex solid the proof does not reach. `domain` gives each face's.
-pub(crate) fn regions<'d>(b: &Brep, domain: impl Fn(FaceId) -> &'d Domain) -> Option<Vec<Region>> {
+pub(crate) fn regions<'d, T: Run + 'd, C: Cells + 'd>(
+    b: &Brep,
+    domain: impl Fn(FaceId) -> &'d DomainOf<T, C>,
+) -> Option<Vec<Region>> {
     let mut solids = b.solid_ids();
     let s = solids.next()?;
     if solids.next().is_some() || b.has_tolerances() {
@@ -369,7 +376,12 @@ fn edge_faces(b: &Brep, e: EdgeId) -> Vec<FaceId> {
 /// within [`SLACK`] of region `r`, given that its edges do. On the sphere the distance outside a
 /// plane, or the squared distance from a point or an axis, has one local maximum, where the
 /// sphere's outward normal leans furthest towards it: off the face, the face peaks on its edges.
-fn sphere_within(centre: Point3, radius: f64, dom: &Domain, r: &Region) -> bool {
+fn sphere_within<T: Run, C: Cells>(
+    centre: Point3,
+    radius: f64,
+    dom: &DomainOf<T, C>,
+    r: &Region,
+) -> bool {
     // The whole sphere lies within its radius of its centre.
     if r.outside(centre) + radius <= SLACK {
         return true;

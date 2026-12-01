@@ -28,7 +28,7 @@ use crate::{
     boolean::{
         classify,
         csi::signed_distance,
-        domain::{Domain, Where},
+        domain::{Cells, Domain, DomainOf, Run, Where},
         face_domain,
     },
     error::Result,
@@ -1901,6 +1901,12 @@ type Near = (f64, (Entity, Entity), Point3, Point3);
 /// The least distance between a piece of `a` and a piece of `b`, and what the costly pairs
 /// weighed on the way came to, `most` of them at most: they are the near ones [`near_pairs`]
 /// gathers next.
+/// Whether parameters `x` of a face's surface fall inside the face, by its exact domain `dom`.
+fn holds<T: Run, C: Cells>(dom: &DomainOf<T, C>, x: [f64; 2]) -> bool {
+    let p = dom.surface.eval(x[0], x[1]);
+    !matches!(dom.locate(p), Where::Outside)
+}
+
 fn closest_pieces(a: &Meshed, b: &Meshed, most: usize) -> (f64, Known) {
     let mut known = Known::default();
     let best = a.tree.least(&b.tree, |i, j| {
@@ -1997,15 +2003,16 @@ fn between(
     let mut lies_on = |side: &Side, which: bool, e: Entity, x: [f64; 2]| match e {
         Entity::Face(f) => {
             let kept = if which { kept_b } else { kept_a };
-            let dom = match (side.on.domain(kept, f), rays.filter(|_| which)) {
-                (Some(dom), _) => dom,
-                (None, Some(rays)) => rays.domain(f),
-                (None, None) => domains
-                    .entry((which, f))
-                    .or_insert_with(|| face_domain(side.on.b, f)),
-            };
-            let p = dom.surface.eval(x[0], x[1]);
-            !matches!(dom.locate(p), Where::Outside)
+            match (side.on.domain(kept, f), rays.filter(|_| which)) {
+                (Some(dom), _) => holds(dom, x),
+                (None, Some(rays)) => holds(rays.domain(f), x),
+                (None, None) => holds(
+                    domains
+                        .entry((which, f))
+                        .or_insert_with(|| face_domain(side.on.b, f)),
+                    x,
+                ),
+            }
         }
         _ => true,
     };

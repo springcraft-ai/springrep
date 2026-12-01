@@ -2,9 +2,11 @@
 //! images), point-in-face classification by an exact winding number, and interior points.
 
 use super::LookupMap;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::f64::consts::TAU;
+use std::fmt::Debug;
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 use crate::{
     geom::{BSpline, Curve, Surface},
@@ -97,26 +99,11 @@ impl Trim {
     }
 
     pub(crate) fn param(&self, f: f64) -> f64 {
-        self.t0 + (self.t1 - self.t0) * f
+        param_at(self, f)
     }
 
     pub(crate) fn uv(&self, s: &Surface, t: f64, hint: Vec2) -> Vec2 {
-        match &self.map {
-            UvMap::Affine { origin, dir } => *origin + *dir * t,
-            UvMap::Spline(uv) => spline_uv(uv, t),
-            UvMap::Projected => match &self.curve {
-                Some(c) => {
-                    // Towards the trim's inside, the side its points near a pole come from.
-                    let inward = if (t - self.t0).abs() <= (t - self.t1).abs() {
-                        self.t1
-                    } else {
-                        self.t0
-                    };
-                    project_on(s, c, t, inward, hint)
-                }
-                None => s.project_near(self.pole, hint),
-            },
-        }
+        uv_at(self, s, t, hint)
     }
 
     /// The image at `to`, marched from `uv` at `from` in 16 steps of [`continue_image`], halving
@@ -278,12 +265,166 @@ impl Trim {
     }
 
     pub(crate) fn distance(&self, p: Point3) -> f64 {
-        match &self.curve {
+        distance_to(self, p)
+    }
+}
+
+/// A trim's [`UvMap`], borrowed from a [`Trim`] or a [`FrozenTrim`].
+#[derive(Clone, Copy)]
+pub(crate) enum MapOf<'a> {
+    Affine { origin: Vec2, dir: Vec2 },
+    Projected,
+    Spline(&'a BSpline),
+}
+
+/// What a point's place in a face reads of one of its trims: a [`Trim`] of the domains an
+/// operation builds, or a [`FrozenTrim`] of one kept with an arena.
+pub(crate) trait Run {
+    fn on_curve(&self) -> Option<&Curve>;
+    fn pole_point(&self) -> Point3;
+    /// The curve parameters where it starts and ends.
+    fn params(&self) -> (f64, f64);
+    /// The parameter-plane points where it starts and ends.
+    fn uv_ends(&self) -> (Vec2, Vec2);
+    fn uv_map(&self) -> MapOf<'_>;
+}
+
+impl Run for Trim {
+    #[inline]
+    fn on_curve(&self) -> Option<&Curve> {
+        self.curve.as_deref()
+    }
+    #[inline]
+    fn pole_point(&self) -> Point3 {
+        self.pole
+    }
+    #[inline]
+    fn params(&self) -> (f64, f64) {
+        (self.t0, self.t1)
+    }
+    #[inline]
+    fn uv_ends(&self) -> (Vec2, Vec2) {
+        (self.uv0, self.uv1)
+    }
+    #[inline]
+    fn uv_map(&self) -> MapOf<'_> {
+        match &self.map {
+            UvMap::Affine { origin, dir } => MapOf::Affine {
+                origin: *origin,
+                dir: *dir,
+            },
+            UvMap::Projected => MapOf::Projected,
+            UvMap::Spline(uv) => MapOf::Spline(uv),
+        }
+    }
+}
+
+/// [`Trim::param`].
+#[inline]
+fn param_at(tr: &impl Run, f: f64) -> f64 {
+    let (t0, t1) = tr.params();
+    t0 + (t1 - t0) * f
+}
+
+/// [`Trim::uv`].
+fn uv_at(tr: &impl Run, s: &Surface, t: f64, hint: Vec2) -> Vec2 {
+    match tr.uv_map() {
+        MapOf::Affine { origin, dir } => origin + dir * t,
+        MapOf::Spline(uv) => spline_uv(uv, t),
+        MapOf::Projected => match tr.on_curve() {
             Some(c) => {
-                let (lo, hi) = (self.t0.min(self.t1), self.t0.max(self.t1));
-                c.eval(c.project(p, lo, hi)).dist(p)
+                // Towards the trim's inside, the side its points near a pole come from.
+                let (t0, t1) = tr.params();
+                let inward = if (t - t0).abs() <= (t - t1).abs() {
+                    t1
+                } else {
+                    t0
+                };
+                project_on(s, c, t, inward, hint)
             }
-            None => self.pole.dist(p),
+            None => s.project_near(tr.pole_point(), hint),
+        },
+    }
+}
+
+/// [`Trim::distance`].
+fn distance_to(tr: &impl Run, p: Point3) -> f64 {
+    match tr.on_curve() {
+        Some(c) => {
+            let (t0, t1) = tr.params();
+            let (lo, hi) = (t0.min(t1), t0.max(t1));
+            c.eval(c.project(p, lo, hi)).dist(p)
+        }
+        None => tr.pole_point().dist(p),
+    }
+}
+
+/// A [`Trim`] as a [`Frozen`] domain keeps it, for [`Run`] alone: its curve and spline map held
+/// so they may cross threads.
+#[derive(Clone, Debug)]
+pub(crate) struct FrozenTrim {
+    curve: Option<Arc<Curve>>,
+    pole: Point3,
+    t0: f64,
+    t1: f64,
+    map: FrozenMap,
+    uv0: Vec2,
+    uv1: Vec2,
+}
+
+/// [`UvMap`], its spline held so it may cross threads.
+#[derive(Clone, Debug)]
+enum FrozenMap {
+    Affine { origin: Vec2, dir: Vec2 },
+    Projected,
+    Spline(Arc<BSpline>),
+}
+
+impl FrozenTrim {
+    /// `tr`'s curve and map, the same values moved or copied, and its ends.
+    fn of(tr: Trim) -> FrozenTrim {
+        FrozenTrim {
+            curve: tr.curve.map(|c| Arc::new(Rc::unwrap_or_clone(c))),
+            pole: tr.pole,
+            t0: tr.t0,
+            t1: tr.t1,
+            map: match tr.map {
+                UvMap::Affine { origin, dir } => FrozenMap::Affine { origin, dir },
+                UvMap::Projected => FrozenMap::Projected,
+                UvMap::Spline(uv) => FrozenMap::Spline(Arc::new(Rc::unwrap_or_clone(uv))),
+            },
+            uv0: tr.uv0,
+            uv1: tr.uv1,
+        }
+    }
+}
+
+impl Run for FrozenTrim {
+    #[inline]
+    fn on_curve(&self) -> Option<&Curve> {
+        self.curve.as_deref()
+    }
+    #[inline]
+    fn pole_point(&self) -> Point3 {
+        self.pole
+    }
+    #[inline]
+    fn params(&self) -> (f64, f64) {
+        (self.t0, self.t1)
+    }
+    #[inline]
+    fn uv_ends(&self) -> (Vec2, Vec2) {
+        (self.uv0, self.uv1)
+    }
+    #[inline]
+    fn uv_map(&self) -> MapOf<'_> {
+        match &self.map {
+            FrozenMap::Affine { origin, dir } => MapOf::Affine {
+                origin: *origin,
+                dir: *dir,
+            },
+            FrozenMap::Projected => MapOf::Projected,
+            FrozenMap::Spline(uv) => MapOf::Spline(uv),
         }
     }
 }
@@ -580,27 +721,28 @@ fn angle(a: Vec2, b: Vec2) -> f64 {
 
 /// The chords a trim's winding is read from: one for a trim that is a line in the parameter
 /// plane, the steps of its polyline otherwise. `ends` holds the line's two points.
-fn chords<'a>(tr: &Trim, samples: &'a [Vec2], ends: &'a mut [Vec2; 2]) -> &'a [Vec2] {
-    match tr.map {
-        UvMap::Affine { .. } => {
-            *ends = [tr.uv0, tr.uv1];
+fn chords<'a>(tr: &impl Run, samples: &'a [Vec2], ends: &'a mut [Vec2; 2]) -> &'a [Vec2] {
+    match tr.uv_map() {
+        MapOf::Affine { .. } => {
+            let (uv0, uv1) = tr.uv_ends();
+            *ends = [uv0, uv1];
             ends
         }
-        UvMap::Projected | UvMap::Spline(_) => samples,
+        MapOf::Projected | MapOf::Spline(_) => samples,
     }
 }
 
 /// Where the trim itself passes at the middle of each of its [`chords`]: how far each chord
 /// stands off its arc, which does not turn on the point a winding is asked about.
-fn chord_mids(s: &Surface, tr: &Trim, samples: &[Vec2]) -> Vec<Vec2> {
+fn chord_mids<R: Run>(s: &Surface, tr: &R, samples: &[Vec2]) -> Vec<Vec2> {
     let mut ends = [Vec2::ZERO; 2];
     let pts = chords(tr, samples, &mut ends);
     let n = pts.len() - 1;
     (0..n)
         .map(|i| {
-            let ta = tr.param(i as f64 / n as f64);
-            let tb = tr.param((i + 1) as f64 / n as f64);
-            tr.uv(s, 0.5 * (ta + tb), (pts[i] + pts[i + 1]) * 0.5)
+            let ta = param_at(tr, i as f64 / n as f64);
+            let tb = param_at(tr, (i + 1) as f64 / n as f64);
+            uv_at(tr, s, 0.5 * (ta + tb), (pts[i] + pts[i + 1]) * 0.5)
         })
         .collect()
 }
@@ -608,12 +750,12 @@ fn chord_mids(s: &Surface, tr: &Trim, samples: &[Vec2]) -> Vec<Vec2> {
 /// The angle the trim sweeps as seen from `q`, exactly: each chord stands in for its arc only once
 /// the arc lies well clear of `q`. `samples` is the trim's [`Trim::steps`]-step polyline, and
 /// `mids` its [`chord_mids`].
-fn trim_angle(s: &Surface, tr: &Trim, samples: &[Vec2], mids: &[Vec2], q: Vec2) -> f64 {
+fn trim_angle<R: Run>(s: &Surface, tr: &R, samples: &[Vec2], mids: &[Vec2], q: Vec2) -> f64 {
     /// The chord from `a` to `b`, whose arc passes through `m` at its middle.
     #[allow(clippy::too_many_arguments)]
-    fn rec(
+    fn rec<R: Run>(
         s: &Surface,
-        tr: &Trim,
+        tr: &R,
         q: Vec2,
         (ta, a): (f64, Vec2),
         (tb, b): (f64, Vec2),
@@ -628,7 +770,7 @@ fn trim_angle(s: &Surface, tr: &Trim, samples: &[Vec2], mids: &[Vec2], q: Vec2) 
             return angle(a - q, b - q);
         }
         let half = |(t0, p0): (f64, Vec2), (t1, p1): (f64, Vec2)| {
-            let through = tr.uv(s, 0.5 * (t0 + t1), (p0 + p1) * 0.5);
+            let through = uv_at(tr, s, 0.5 * (t0 + t1), (p0 + p1) * 0.5);
             rec(s, tr, q, (t0, p0), (t1, p1), through, depth + 1)
         };
         half((ta, a), (tm, m)) + half((tm, m), (tb, b))
@@ -638,8 +780,8 @@ fn trim_angle(s: &Surface, tr: &Trim, samples: &[Vec2], mids: &[Vec2], q: Vec2) 
     let n = pts.len() - 1;
     let mut sum = 0.0;
     for i in 0..n {
-        let ta = tr.param(i as f64 / n as f64);
-        let tb = tr.param((i + 1) as f64 / n as f64);
+        let ta = param_at(tr, i as f64 / n as f64);
+        let tb = param_at(tr, (i + 1) as f64 / n as f64);
         sum += rec(s, tr, q, (ta, pts[i]), (tb, pts[i + 1]), mids[i], 0);
     }
     sum
@@ -672,27 +814,78 @@ fn scale_over(surface: &Surface, lo: Vec2, hi: Vec2) -> Vec2 {
     Vec2::new(su.norm().max(1e-12), sv.norm().max(1e-12))
 }
 
-/// A face's trimmed domain on its surface.
+/// A face's trimmed domain on its surface: a [`Domain`], which the operations build, or a
+/// [`Frozen`] one, which an arena keeps for its rays and may cross threads.
 #[derive(Clone, Debug)]
-pub(crate) struct Domain {
+pub(crate) struct DomainOf<T, C: Cells> {
     pub surface: Surface,
     pub reversed: bool,
-    pub loops: Vec<Vec<Trim>>,
+    pub loops: Vec<Vec<T>>,
     pub lo: Vec2,
     pub hi: Vec2,
     boxes: Vec<Vec<Aabb>>,
     /// Each trim's [`Trim::steps`]-step polyline.
     samples: Vec<Vec<Vec<Vec2>>>,
     /// Each trim's [`chord_mids`], worked out at the first winding asked for.
-    mids: std::cell::OnceCell<Vec<Vec<Vec<Vec2>>>>,
+    mids: C::Cell<Vec<Vec<Vec<Vec2>>>>,
     /// Each loop's sample box grown by its own size each way, worked out at the first
     /// [`Domain::inside_without`] asked for: a function of the samples alone.
-    reach: std::cell::OnceCell<Vec<(Vec2, Vec2)>>,
+    reach: C::Cell<Vec<(Vec2, Vec2)>>,
     /// A tree over those boxes for a domain of many loops, where all are finite.
-    reach_tree: std::cell::OnceCell<Option<Bvh>>,
+    reach_tree: C::Cell<Option<Bvh>>,
     /// Each trim's local tolerance where an imported edge carries one above [`tol::LINEAR`]: a
     /// point within it of the trim's curve is on the boundary, though off the surface by as much.
     tols: Option<Vec<Vec<f64>>>,
+}
+
+/// The domains the operations build, which stay on their thread.
+pub(crate) type Domain = DomainOf<Trim, Local>;
+
+/// A face's domain as an arena keeps it for its rays (see [`crate::rays`]), which share it across
+/// threads: a [`Domain`] whose trims hold their curves, and whose cells are filled, so that it
+/// may. It is made from the domain by [`Domain::frozen`], which moves every value over as it is,
+/// and the methods both share read them by the same code, so it answers as that domain would, to
+/// the bit.
+pub(crate) type Frozen = DomainOf<FrozenTrim, Shared>;
+
+/// A cell filled once, as [`OnceCell`] and [`OnceLock`] are.
+pub(crate) trait Once<T> {
+    fn get_or_init(&self, f: impl FnOnce() -> T) -> &T;
+}
+
+impl<T> Once<T> for OnceCell<T> {
+    #[inline]
+    fn get_or_init(&self, f: impl FnOnce() -> T) -> &T {
+        OnceCell::get_or_init(self, f)
+    }
+}
+
+impl<T> Once<T> for OnceLock<T> {
+    #[inline]
+    fn get_or_init(&self, f: impl FnOnce() -> T) -> &T {
+        OnceLock::get_or_init(self, f)
+    }
+}
+
+/// The cells a domain fills as it is asked.
+pub(crate) trait Cells {
+    type Cell<T: Clone + Debug>: Once<T> + Clone + Debug + Default;
+}
+
+/// The cells of a domain that stays on its thread.
+#[derive(Clone, Debug)]
+pub(crate) struct Local;
+
+impl Cells for Local {
+    type Cell<T: Clone + Debug> = OnceCell<T>;
+}
+
+/// The cells of a domain that may cross threads.
+#[derive(Clone, Debug)]
+pub(crate) struct Shared;
+
+impl Cells for Shared {
+    type Cell<T: Clone + Debug> = OnceLock<T>;
 }
 
 /// The polylines and boxes of the trims of the domains one operation builds, each worked out once.
@@ -861,83 +1054,8 @@ impl Sampler {
 /// The fewest steps a domain samples each trim's parameter-plane image at.
 pub(crate) const SAMPLES: usize = 8;
 
-impl Domain {
-    pub(crate) fn new(surface: Surface, reversed: bool, loops: Vec<Vec<Trim>>) -> Domain {
-        let samples = loops
-            .iter()
-            .map(|l| {
-                l.iter()
-                    .map(|tr| tr.polyline(&surface, tr.steps()))
-                    .collect()
-            })
-            .collect();
-        let boxes = loops
-            .iter()
-            .map(|l| l.iter().map(Trim::bbox).collect())
-            .collect();
-        Domain::from_samples(surface, reversed, loops, samples, boxes)
-    }
-
-    /// As [`Domain::new`], each trim's polyline and box taken from `sampler` where a domain built
-    /// with it before held the same trim on the same surface.
-    pub(crate) fn sampled(
-        surface: Surface,
-        reversed: bool,
-        loops: Vec<Vec<Trim>>,
-        sampler: &Sampler,
-    ) -> Domain {
-        let on = sampler.surface(&surface);
-        let samples = loops
-            .iter()
-            .map(|l| l.iter().map(|tr| sampler.polyline(&on, tr)).collect())
-            .collect();
-        let boxes = loops
-            .iter()
-            .map(|l| l.iter().map(|tr| sampler.bbox(tr)).collect())
-            .collect();
-        Domain::from_samples(surface, reversed, loops, samples, boxes)
-    }
-
-    /// A domain from its trims' polylines and boxes, worked out before.
-    pub(crate) fn from_samples(
-        surface: Surface,
-        reversed: bool,
-        loops: Vec<Vec<Trim>>,
-        samples: Vec<Vec<Vec<Vec2>>>,
-        boxes: Vec<Vec<Aabb>>,
-    ) -> Domain {
-        let (mut lo, mut hi) = (
-            Vec2::new(f64::INFINITY, f64::INFINITY),
-            Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-        );
-        for &p in samples.iter().flatten().flatten() {
-            lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
-            hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
-        }
-        Domain {
-            surface,
-            reversed,
-            loops,
-            lo,
-            hi,
-            boxes,
-            samples,
-            mids: std::cell::OnceCell::new(),
-            reach: std::cell::OnceCell::new(),
-            reach_tree: std::cell::OnceCell::new(),
-            tols: None,
-        }
-    }
-
-    /// Gives each trim its edge's local tolerance, loop by loop.
-    pub(crate) fn set_tolerances(&mut self, tols: Vec<Vec<f64>>) {
-        self.tols = tols
-            .iter()
-            .flatten()
-            .any(|&t| t > tol::LINEAR)
-            .then_some(tols);
-    }
-
+/// What [`DomainOf::locate`] and the winding read, the same for a domain of either kind.
+impl<T: Run, C: Cells> DomainOf<T, C> {
     /// The widest tolerance of any trim.
     pub(crate) fn widest(&self) -> f64 {
         self.tols
@@ -955,61 +1073,12 @@ impl Domain {
         &self.samples
     }
 
-    pub(crate) fn boxes(&self) -> &[Vec<Aabb>] {
-        &self.boxes
-    }
-
-    pub(crate) fn trims(&self) -> impl Iterator<Item = &Trim> {
+    pub(crate) fn trims(&self) -> impl Iterator<Item = &T> {
         self.loops.iter().flatten()
     }
 
-    /// `uv` moved by whole periods to lie in the domain's parameter window, or nearest its middle.
-    pub(crate) fn shift_into(&self, uv: Vec2) -> Vec2 {
-        let fit = |x: f64, lo: f64, hi: f64, period: Option<f64>| -> f64 {
-            let Some(p) = period else { return x };
-            let mid = 0.5 * (lo + hi);
-            let base = x + ((mid - x) / p).round() * p;
-            let eps = 1e-9 * p;
-            for k in [0.0, -1.0, 1.0] {
-                let c = base + k * p;
-                if c >= lo - eps && c <= hi + eps {
-                    return c;
-                }
-            }
-            base
-        };
-        Vec2::new(
-            fit(uv.x, self.lo.x, self.hi.x, self.surface.u_period()),
-            fit(uv.y, self.lo.y, self.hi.y, self.surface.v_period()),
-        )
-    }
-
-    /// [`Domain::shift_into`] for `p`, a point of the surface that projects to `uv`, taking on a
-    /// surface of revolution that covers it twice the pair of parameters that fits in the window:
-    /// the other half's pair lies past the window's ends along the meridian, where no period
-    /// brings it back.
-    pub(crate) fn shift_point_into(&self, p: Point3, uv: Vec2) -> Vec2 {
-        let first = self.shift_into(uv);
-        if !matches!(self.surface, Surface::Revolution(_)) || self.in_window(first) {
-            return first;
-        }
-        self.surface
-            .project_all(p)
-            .into_iter()
-            .filter(|o| self.surface.eval(o.x, o.y).dist(p) <= tol::LINEAR)
-            .map(|o| self.shift_into(o))
-            .find(|&o| self.in_window(o))
-            .unwrap_or(first)
-    }
-
-    /// Whether `uv` lies in the domain's parameter window, to a part in 10⁹ of a period.
-    fn in_window(&self, uv: Vec2) -> bool {
-        let fits = |x: f64, lo: f64, hi: f64, period: Option<f64>| {
-            let eps = 1e-9 * period.unwrap_or(1.0 + lo.abs().max(hi.abs()));
-            x >= lo - eps && x <= hi + eps
-        };
-        fits(uv.x, self.lo.x, self.hi.x, self.surface.u_period())
-            && fits(uv.y, self.lo.y, self.hi.y, self.surface.v_period())
+    pub(crate) fn boxes(&self) -> &[Vec<Aabb>] {
+        &self.boxes
     }
 
     /// Each loop's trims' chord middles.
@@ -1076,6 +1145,215 @@ impl Domain {
             .find_map(|o| self.inside_image(o))
     }
 
+    /// The image of `uv`, moved by whole periods, that the loops enclose. A face that winds along
+    /// a helix spans more than a period, so a point can have two images in its window, and only one
+    /// of them need be inside.
+    pub(crate) fn inside_image(&self, uv: Vec2) -> Option<Vec2> {
+        self.images(uv).into_iter().find(|&c| self.winding(c) != 0)
+    }
+
+    /// `uv` and its images a whole number of periods away within the domain's parameter window.
+    fn images(&self, uv: Vec2) -> Vec<Vec2> {
+        let images = |x: f64, lo: f64, hi: f64, period: Option<f64>| -> Vec<f64> {
+            let Some(p) = period else { return vec![x] };
+            let eps = 1e-9 * p;
+            let first = x + ((lo - eps - x) / p).ceil() * p;
+            let all: Vec<f64> = (0..)
+                .map(|k| first + k as f64 * p)
+                .take_while(|&c| c <= hi + eps)
+                .collect();
+            if all.is_empty() {
+                let mid = 0.5 * (lo + hi);
+                vec![x + ((mid - x) / p).round() * p]
+            } else {
+                all
+            }
+        };
+        let us = images(uv.x, self.lo.x, self.hi.x, self.surface.u_period());
+        let vs = images(uv.y, self.lo.y, self.hi.y, self.surface.v_period());
+        us.iter()
+            .flat_map(|&u| vs.iter().map(move |&v| Vec2::new(u, v)))
+            .collect()
+    }
+
+    pub(crate) fn on_boundary(&self, p: Point3) -> bool {
+        for (li, (l, boxes)) in self.loops.iter().zip(&self.boxes).enumerate() {
+            for (k, (tr, bb)) in l.iter().zip(boxes).enumerate() {
+                let t = self.trim_tol(li, k);
+                let near = (0..3).all(|k| p[k] >= bb.min[k] - t && p[k] <= bb.max[k] + t);
+                if near && distance_to(tr, p) <= t {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The surface's outward normal at `uv`.
+    pub(crate) fn outward(&self, uv: Vec2) -> Vec3 {
+        let n = self.surface.normal(uv.x, uv.y);
+        if self.reversed { -n } else { n }
+    }
+}
+
+impl Domain {
+    pub(crate) fn new(surface: Surface, reversed: bool, loops: Vec<Vec<Trim>>) -> Domain {
+        let samples = loops
+            .iter()
+            .map(|l| {
+                l.iter()
+                    .map(|tr| tr.polyline(&surface, tr.steps()))
+                    .collect()
+            })
+            .collect();
+        let boxes = loops
+            .iter()
+            .map(|l| l.iter().map(Trim::bbox).collect())
+            .collect();
+        Domain::from_samples(surface, reversed, loops, samples, boxes)
+    }
+
+    /// As [`Domain::new`], each trim's polyline and box taken from `sampler` where a domain built
+    /// with it before held the same trim on the same surface.
+    pub(crate) fn sampled(
+        surface: Surface,
+        reversed: bool,
+        loops: Vec<Vec<Trim>>,
+        sampler: &Sampler,
+    ) -> Domain {
+        let on = sampler.surface(&surface);
+        let samples = loops
+            .iter()
+            .map(|l| l.iter().map(|tr| sampler.polyline(&on, tr)).collect())
+            .collect();
+        let boxes = loops
+            .iter()
+            .map(|l| l.iter().map(|tr| sampler.bbox(tr)).collect())
+            .collect();
+        Domain::from_samples(surface, reversed, loops, samples, boxes)
+    }
+
+    /// A domain from its trims' polylines and boxes, worked out before.
+    pub(crate) fn from_samples(
+        surface: Surface,
+        reversed: bool,
+        loops: Vec<Vec<Trim>>,
+        samples: Vec<Vec<Vec<Vec2>>>,
+        boxes: Vec<Vec<Aabb>>,
+    ) -> Domain {
+        let (mut lo, mut hi) = (
+            Vec2::new(f64::INFINITY, f64::INFINITY),
+            Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        );
+        for &p in samples.iter().flatten().flatten() {
+            lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+            hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+        }
+        Domain {
+            surface,
+            reversed,
+            loops,
+            lo,
+            hi,
+            boxes,
+            samples,
+            mids: OnceCell::new(),
+            reach: OnceCell::new(),
+            reach_tree: OnceCell::new(),
+            tols: None,
+        }
+    }
+
+    /// The domain as an arena keeps it for its rays: each value moved over as it is, a trim's
+    /// curve and spline map out of their shared hold where nothing else holds them, and copied
+    /// where something does, and the cells with what they were filled with.
+    pub(crate) fn frozen(self) -> Frozen {
+        DomainOf {
+            surface: self.surface,
+            reversed: self.reversed,
+            loops: self
+                .loops
+                .into_iter()
+                .map(|l| l.into_iter().map(FrozenTrim::of).collect())
+                .collect(),
+            lo: self.lo,
+            hi: self.hi,
+            boxes: self.boxes,
+            samples: self.samples,
+            mids: self
+                .mids
+                .into_inner()
+                .map_or_else(OnceLock::new, OnceLock::from),
+            reach: self
+                .reach
+                .into_inner()
+                .map_or_else(OnceLock::new, OnceLock::from),
+            reach_tree: self
+                .reach_tree
+                .into_inner()
+                .map_or_else(OnceLock::new, OnceLock::from),
+            tols: self.tols,
+        }
+    }
+
+    /// Gives each trim its edge's local tolerance, loop by loop.
+    pub(crate) fn set_tolerances(&mut self, tols: Vec<Vec<f64>>) {
+        self.tols = tols
+            .iter()
+            .flatten()
+            .any(|&t| t > tol::LINEAR)
+            .then_some(tols);
+    }
+
+    /// `uv` moved by whole periods to lie in the domain's parameter window, or nearest its middle.
+    pub(crate) fn shift_into(&self, uv: Vec2) -> Vec2 {
+        let fit = |x: f64, lo: f64, hi: f64, period: Option<f64>| -> f64 {
+            let Some(p) = period else { return x };
+            let mid = 0.5 * (lo + hi);
+            let base = x + ((mid - x) / p).round() * p;
+            let eps = 1e-9 * p;
+            for k in [0.0, -1.0, 1.0] {
+                let c = base + k * p;
+                if c >= lo - eps && c <= hi + eps {
+                    return c;
+                }
+            }
+            base
+        };
+        Vec2::new(
+            fit(uv.x, self.lo.x, self.hi.x, self.surface.u_period()),
+            fit(uv.y, self.lo.y, self.hi.y, self.surface.v_period()),
+        )
+    }
+
+    /// [`Domain::shift_into`] for `p`, a point of the surface that projects to `uv`, taking on a
+    /// surface of revolution that covers it twice the pair of parameters that fits in the window:
+    /// the other half's pair lies past the window's ends along the meridian, where no period
+    /// brings it back.
+    pub(crate) fn shift_point_into(&self, p: Point3, uv: Vec2) -> Vec2 {
+        let first = self.shift_into(uv);
+        if !matches!(self.surface, Surface::Revolution(_)) || self.in_window(first) {
+            return first;
+        }
+        self.surface
+            .project_all(p)
+            .into_iter()
+            .filter(|o| self.surface.eval(o.x, o.y).dist(p) <= tol::LINEAR)
+            .map(|o| self.shift_into(o))
+            .find(|&o| self.in_window(o))
+            .unwrap_or(first)
+    }
+
+    /// Whether `uv` lies in the domain's parameter window, to a part in 10⁹ of a period.
+    fn in_window(&self, uv: Vec2) -> bool {
+        let fits = |x: f64, lo: f64, hi: f64, period: Option<f64>| {
+            let eps = 1e-9 * period.unwrap_or(1.0 + lo.abs().max(hi.abs()));
+            x >= lo - eps && x <= hi + eps
+        };
+        fits(uv.x, self.lo.x, self.hi.x, self.surface.u_period())
+            && fits(uv.y, self.lo.y, self.hi.y, self.surface.v_period())
+    }
+
     /// The parameters of `p`, a point of the surface in the face or on its boundary, on the half of
     /// the meridian the face uses where its surface of revolution covers it twice: the image the
     /// loops enclose, or else the one that fits in the face's window.
@@ -1083,13 +1361,6 @@ impl Domain {
         let uv = self.surface.project(p);
         self.inside_point(p, uv)
             .unwrap_or_else(|| self.shift_point_into(p, uv))
-    }
-
-    /// The image of `uv`, moved by whole periods, that the loops enclose. A face that winds along
-    /// a helix spans more than a period, so a point can have two images in its window, and only one
-    /// of them need be inside.
-    pub(crate) fn inside_image(&self, uv: Vec2) -> Option<Vec2> {
-        self.images(uv).into_iter().find(|&c| self.winding(c) != 0)
     }
 
     /// Whether the loops other than `skip` enclose `uv`, or an image of it a whole number of
@@ -1158,30 +1429,6 @@ impl Domain {
         })
     }
 
-    /// `uv` and its images a whole number of periods away within the domain's parameter window.
-    fn images(&self, uv: Vec2) -> Vec<Vec2> {
-        let images = |x: f64, lo: f64, hi: f64, period: Option<f64>| -> Vec<f64> {
-            let Some(p) = period else { return vec![x] };
-            let eps = 1e-9 * p;
-            let first = x + ((lo - eps - x) / p).ceil() * p;
-            let all: Vec<f64> = (0..)
-                .map(|k| first + k as f64 * p)
-                .take_while(|&c| c <= hi + eps)
-                .collect();
-            if all.is_empty() {
-                let mid = 0.5 * (lo + hi);
-                vec![x + ((mid - x) / p).round() * p]
-            } else {
-                all
-            }
-        };
-        let us = images(uv.x, self.lo.x, self.hi.x, self.surface.u_period());
-        let vs = images(uv.y, self.lo.y, self.hi.y, self.surface.v_period());
-        us.iter()
-            .flat_map(|&u| vs.iter().map(move |&v| Vec2::new(u, v)))
-            .collect()
-    }
-
     /// Whether `p`, which lies within the tolerance of a boundary curve, is inside the loops by the
     /// exact winding number, and at which parameters. Only a piece that was cut along the boundary
     /// may rely on this: it tells which side of the curve the point is on, however close.
@@ -1206,19 +1453,6 @@ impl Domain {
                     })
                 })
             })
-    }
-
-    pub(crate) fn on_boundary(&self, p: Point3) -> bool {
-        for (li, (l, boxes)) in self.loops.iter().zip(&self.boxes).enumerate() {
-            for (k, (tr, bb)) in l.iter().zip(boxes).enumerate() {
-                let t = self.trim_tol(li, k);
-                let near = (0..3).all(|k| p[k] >= bb.min[k] - t && p[k] <= bb.max[k] + t);
-                if near && tr.distance(p) <= t {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     /// What of the boundary `p` lies on, within the tolerance; `None` where it lies on none.
@@ -1259,12 +1493,6 @@ impl Domain {
                 OnBoundary::Edge(d)
             }
         })
-    }
-
-    /// The surface's outward normal at `uv`.
-    pub(crate) fn outward(&self, uv: Vec2) -> Vec3 {
-        let n = self.surface.normal(uv.x, uv.y);
-        if self.reversed { -n } else { n }
     }
 
     /// Parameter-plane scale: lengths along `u` and `v` per unit parameter near the middle.

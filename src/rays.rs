@@ -14,16 +14,17 @@
 //! [`convex`]), where its faces' surfaces decide. An affine image of a solid answers for a point
 //! clear of its boundary by mapping it back to that solid (see [`mapped`]).
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 
 use crate::{
     boolean::{
         classify::DIRECTIONS,
         csi::curve_surface,
-        domain::{Domain, Where},
+        domain::{Domain, Frozen, Where},
         face_domain,
     },
     error::{Error, Result},
@@ -88,16 +89,16 @@ pub struct Rays<'a> {
     /// The arena's seeds, set by [`Rays::new`], but for an image that puts them off (see
     /// [`Rays::puts_off_seeds`]), which builds them when a point or a ray first needs them.
     seeds: OnceCell<Arc<Seeds>>,
-    /// Each face's trimmed domain, worked out when a ray or a point first asks about the face,
-    /// and shared with the arena's other rays on this thread once the seeds that name the arena
-    /// are built.
-    domains: OnceCell<Domains>,
     /// For a convex solid, the region each face's surface bounds: the solid is where every one
     /// holds the point. `None` for any other arena. Set with the seeds, which keep the proof.
     convex: OnceCell<Option<Arc<Convex>>>,
     /// Where the arena is an affine image of another solid (see [`mapped`]), that solid's rays,
     /// which settle a point mapped back to it wherever that answers as the arena's would.
     mapped: Option<Box<mapped::Mapped<'a>>>,
+    /// Rays stay on the thread that made them, as they did while they held their faces' domains
+    /// themselves: the domains are now the arena's, which cross threads, and this keeps the
+    /// type's auto traits as they were.
+    _local: PhantomData<Rc<()>>,
 }
 
 // The seeds, the domains and the convex proof are cells filled once: one whose making panics is
@@ -346,18 +347,6 @@ fn face_boxes(b: &Brep) -> Vec<(FaceId, Aabb)> {
         .collect()
 }
 
-/// Each face's trimmed domain, worked out when first asked for.
-type Domains = Rc<[OnceCell<Domain>]>;
-
-thread_local! {
-    /// The face domains of the arena this thread last cast rays at, with a weak hold on that
-    /// arena's seeds, which name it: an arena's seeds are its own, made afresh whenever it
-    /// changes, and while the weak hold lasts their allocation stays, so no other arena's seeds
-    /// can lie at their address. The seeds themselves still go with the arena. A domain does not
-    /// cross threads, so it is kept here and not with the arena.
-    static KEPT: RefCell<Option<(Weak<Seeds>, Domains)>> = const { RefCell::new(None) };
-}
-
 impl<'a> Rays<'a> {
     /// The arena prepared for rays: the cells a ray's search starts from, its faces' boxes or the
     /// triangles of its seed mesh, built once for the arena and shared by all its rays.
@@ -379,9 +368,9 @@ impl<'a> Rays<'a> {
         let rays = Rays {
             b,
             seeds: OnceCell::new(),
-            domains: OnceCell::new(),
             convex: OnceCell::new(),
             mapped,
+            _local: PhantomData,
         };
         if !rays.puts_off_seeds() {
             rays.build_seeds()?;
@@ -389,9 +378,8 @@ impl<'a> Rays<'a> {
         Ok(rays)
     }
 
-    /// Builds the arena's seeds now, with the domains named by them and the convex proof they
-    /// keep, as [`Rays::new`] does for rays that do not put them off; the arena's error where its
-    /// seeds cannot be built.
+    /// Builds the arena's seeds now, with the convex proof they keep, as [`Rays::new`] does for
+    /// rays that do not put them off; the arena's error where its seeds cannot be built.
     fn build_seeds(&self) -> Result<()> {
         let seeds = self
             .b
@@ -400,7 +388,6 @@ impl<'a> Rays<'a> {
             .get_or_init(|| Seeds::new(self.b))
             .clone()?;
         let _ = self.seeds.set(seeds);
-        self.domains();
         self.convex();
         Ok(())
     }
@@ -429,30 +416,14 @@ impl<'a> Rays<'a> {
         })
     }
 
-    /// Each face's trimmed domain: those the arena's other rays on this thread share, once the
-    /// seeds that name the arena are built, and until then these rays' own.
-    fn domains(&self) -> &Domains {
-        self.domains.get_or_init(|| {
-            let fresh = || -> Domains { self.b.face_ids().map(|_| OnceCell::new()).collect() };
-            let Some(seeds) = self.seeds.get() else {
-                return fresh();
-            };
-            KEPT.with(|kept| {
-                let mut kept = kept.borrow_mut();
-                match &*kept {
-                    Some((s, d))
-                        if s.ptr_eq(&Arc::downgrade(seeds)) && d.len() == self.b.face_count() =>
-                    {
-                        d.clone()
-                    }
-                    _ => {
-                        let d = fresh();
-                        *kept = Some((Arc::downgrade(seeds), d.clone()));
-                        d
-                    }
-                }
-            })
-        })
+    /// Each face's trimmed domain, made when a ray or a point first asks about the face and kept
+    /// in the arena's memo, which every copy of the arena shares, on any thread, until the arena
+    /// changes and drops it: a face's domain is a function of the arena alone.
+    fn domains(&self) -> &'a [OnceLock<Frozen>] {
+        let b = self.b;
+        b.arena()
+            .domains
+            .get_or_init(|| b.face_ids().map(|_| OnceLock::new()).collect())
     }
 
     /// The regions of a convex solid's faces, proved once for the arena's seeds.
@@ -468,8 +439,8 @@ impl<'a> Rays<'a> {
     }
 
     /// Face `f`'s trimmed domain.
-    pub(crate) fn domain(&self, f: FaceId) -> &Domain {
-        self.domains()[f.index()].get_or_init(|| face_domain(self.b, f))
+    pub(crate) fn domain(&self, f: FaceId) -> &'a Frozen {
+        self.domains()[f.index()].get_or_init(|| face_domain(self.b, f).frozen())
     }
 
     /// The regions of the solid's faces, where it is proved convex.

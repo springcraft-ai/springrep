@@ -174,6 +174,8 @@ pub(crate) struct ArenaMemo {
     pub seed: OnceLock<Result<Arc<SeedMesh>>>,
     /// That mesh's triangles and the tree over them, for rays.
     pub rays: OnceLock<Result<Arc<crate::rays::Seeds>>>,
+    /// Each face's trimmed domain, for rays, made when a ray or a point first asks about the face.
+    pub domains: OnceLock<Box<[OnceLock<crate::boolean::domain::Frozen>]>>,
     /// The mesh pieces of every solid, and of every face, for distances.
     pub solids: OnceLock<Result<Arc<crate::distance::Meshed>>>,
     pub faces: OnceLock<Result<Arc<crate::distance::Meshed>>>,

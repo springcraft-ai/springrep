@@ -336,7 +336,7 @@ mod tests {
         rays::{Hit, Side, widest},
         topo::FaceId,
     };
-    use std::{rc::Rc, sync::Arc};
+    use std::sync::Arc;
 
     /// A fixed generator, uniform in `[0, 1)`.
     struct Lcg(u64);
@@ -781,7 +781,7 @@ mod tests {
     }
 
     #[test]
-    fn domains_asked_before_an_images_seeds_stay_its_own_and_later_ones_are_shared() {
+    fn an_arenas_rays_share_its_faces_domains_and_another_arenas_take_none() {
         let ball = primitive::sphere(&Frame::WORLD, 1.0, "s").unwrap();
         let a = Affine {
             m: [[2.0, 0.5, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.5]],
@@ -790,7 +790,6 @@ mod tests {
         let image = affine(&ball, &a).unwrap();
         // A point on the boundary, which only the image's own seeds place.
         let on = a.point(Vec3::new(0.6, 0.0, 0.8));
-        let kept = || super::super::KEPT.with(|k| k.borrow().clone());
         let first = Rays::new(&image).unwrap();
         let f = image.face_ids().next().unwrap();
         let early: *const _ = first.domain(f);
@@ -798,15 +797,23 @@ mod tests {
         assert_eq!(first.side(on), Side::On);
         assert!(first.seeds.get().is_some());
         assert!(std::ptr::eq(first.domain(f), early));
-        // Its own, which no other rays are handed.
-        assert!(kept().is_none_or(|(_, d)| !Rc::ptr_eq(&d, first.domains())));
-        // Rays that build their seeds first take the domains this thread keeps for the arena.
+        // Rays made later, of the arena or of a copy, on this thread or another, take the
+        // domains the arena keeps.
         let second = Rays::new(&image).unwrap();
         assert_eq!(second.side(on), Side::On);
-        let seeds = second.seeds.get().unwrap();
-        assert!(Arc::ptr_eq(seeds, first.seeds.get().unwrap()));
-        let (s, d) = kept().unwrap();
-        assert!(s.ptr_eq(&Arc::downgrade(seeds)) && Rc::ptr_eq(&d, second.domains()));
+        assert!(Arc::ptr_eq(
+            second.seeds.get().unwrap(),
+            first.seeds.get().unwrap()
+        ));
+        assert!(std::ptr::eq(second.domain(f), early));
+        let copy = image.clone();
+        assert!(std::ptr::eq(Rays::new(&copy).unwrap().domain(f), early));
+        let elsewhere = std::thread::scope(|s| {
+            s.spawn(|| Rays::new(&copy).unwrap().domain(f) as *const _ as usize)
+                .join()
+                .unwrap()
+        });
+        assert_eq!(elsewhere, early as usize);
         for f in image.face_ids() {
             assert!(second.domain(f).surface == image.face(f).surface);
         }
@@ -815,10 +822,14 @@ mod tests {
         assert_eq!(other.face_count(), image.face_count());
         let third = Rays::new(&other).unwrap();
         assert_eq!(third.side(a.vector(Vec3::new(0.6, 0.0, 0.8))), Side::On);
-        assert!(!Rc::ptr_eq(third.domains(), second.domains()));
+        assert!(!std::ptr::eq(third.domain(f), early));
         for f in other.face_ids() {
             assert!(third.domain(f).surface == other.face(f).surface);
         }
+        // A changed copy drops them with the rest of the arena's memo.
+        let mut moved = image.clone();
+        moved.transform(&Transform::translation(Vec3::X));
+        assert!(!std::ptr::eq(Rays::new(&moved).unwrap().domain(f), early));
     }
 
     #[test]
