@@ -466,6 +466,11 @@ impl Brep {
         &self.memos.0[id.index()]
     }
 
+    /// Face `id`'s memo as the arena holds it, for what keeps a weak hold on it.
+    pub(crate) fn held_memo(&self, id: FaceId) -> &Arc<FaceMemo> {
+        &self.memos.0[id.index()]
+    }
+
     pub(crate) fn shared_memo(&self, id: FaceId) -> Arc<FaceMemo> {
         #[cfg(debug_assertions)]
         self.memo(id).layout.get_or_init(|| self.layout(id));

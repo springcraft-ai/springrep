@@ -14,6 +14,7 @@ use super::{domain::Domain, march};
 mod apex;
 mod conic;
 mod kept;
+pub(crate) use kept::{Faces, Meetings};
 #[cfg(test)]
 pub(crate) use kept::{forget, kept};
 mod orbits;
@@ -738,12 +739,15 @@ pub(crate) fn intersect(
     region: &Aabb,
     seeds: &mut dyn FnMut() -> Vec<Point3>,
 ) -> Result<Ssi> {
-    intersect_in(&Ctx::NONE, a, b, region, seeds)
+    intersect_in(&Ctx::NONE, None, a, b, region, seeds)
 }
 
-/// [`intersect`], polling `ctx` as it traces.
+/// [`intersect`], polling `ctx` as it traces. Where `faces` names the faces `a` and `b` are the
+/// surfaces of, a trace is kept on the first face's memo, and given again for the same inputs to
+/// the bit (see [`kept::traced`]).
 pub(crate) fn intersect_in(
     ctx: &Ctx,
+    faces: Option<Faces>,
     a: &Surface,
     b: &Surface,
     region: &Aabb,
@@ -763,7 +767,7 @@ pub(crate) fn intersect_in(
     }
     let seeds = seeds();
     ctx.poll()?;
-    let (curves, points) = kept::traced(a, b, region, &seeds, || {
+    let (curves, points) = kept::traced(faces, a, b, region, &seeds, || {
         march::trace(ctx, a, b, region, &seeds)
     })?;
     Ok(Ssi::Curves { curves, points })

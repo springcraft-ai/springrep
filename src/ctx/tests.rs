@@ -631,23 +631,27 @@ fn a_blend_canceled_at_any_poll_is_canceled_or_the_plain_blend() {
 
 #[test]
 fn a_canceled_trace_is_not_kept_for_the_next_boolean() {
-    // A torus off a cylinder's axis meets it in curves only a trace finds, which this thread
-    // keeps for a boolean that asks again. One canceled within the trace keeps nothing.
+    // A torus off a cylinder's axis meets it in curves only a trace finds, which the cylinder's
+    // face keeps for a boolean that asks again. One canceled within the trace keeps nothing.
     let cyl = primitive::cylinder(&at(0.0, 0.0, -5.0), 3.0, 10.0, "c").unwrap();
     let ring = primitive::torus(&at(1.0, 0.5, 0.0), 3.0, 1.0, "r").unwrap();
-    crate::boolean::ssi::forget();
+    let forget = || {
+        crate::boolean::ssi::forget(&cyl);
+        crate::boolean::ssi::forget(&ring);
+    };
+    forget();
     let plain = crate::boolean::union(&cyl, &ring).unwrap();
     let counting = Ctx::canceling_at(u64::MAX);
-    crate::boolean::ssi::forget();
+    forget();
     boolean::union(&counting, &cyl, &ring).unwrap();
     assert_eq!(
-        crate::boolean::ssi::kept(),
+        crate::boolean::ssi::kept(&cyl),
         1,
         "the meeting is traced and kept"
     );
     let polls = counting.polls();
     for n in (1..=polls).step_by((polls / 40).max(1) as usize) {
-        crate::boolean::ssi::forget();
+        forget();
         let _ = boolean::union(&Ctx::canceling_at(n), &cyl, &ring);
         assert_eq!(
             crate::boolean::union(&cyl, &ring).unwrap(),

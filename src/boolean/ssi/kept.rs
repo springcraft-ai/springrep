@@ -1,15 +1,17 @@
-//! The traces this thread made last, kept with everything each was worked out from, so a boolean
-//! that meets the same two faces again (the union, intersection and differences of one pair of
-//! solids all trace the same face pairs from the same seeds) takes the trace it made before.
+//! What two faces' surfaces were traced to meet in, kept on the first face's memo with everything
+//! the trace was worked out from, so a boolean that meets the same two faces again (the union,
+//! intersection and differences of one pair of solids all trace the same face pairs from the same
+//! seeds) takes the trace it made before.
 //!
 //! [`super::march::trace`] reads nothing but its surfaces, its region and its seeds: no clock, no
-//! count and no state another call leaves behind that changes its answer. What a surface works out
-//! of itself on first use depends on that surface alone, so it comes out alike whichever call
+//! count and no state another call leaves behind that changes its answer. What a surface works
+//! out of itself on first use depends on that surface alone, so it comes out alike whichever call
 //! asks first. The same inputs to the last bit therefore give the same answer to the last bit,
-//! and an answer is given again only where all of them are the same to the bit.
+//! and an answer is given again only where all of them are the same to the bit. The faces only
+//! say where an answer is kept and looked for: a memo can pass to a face a hair away from its
+//! own, so the bits of both surfaces are compared all the same.
 
-use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::sync::{Arc, Weak};
 
 use super::SsiCurve;
 use crate::{
@@ -17,27 +19,47 @@ use crate::{
     codec::{Codec, Writer},
     geom::Surface,
     math::{Aabb, Point3},
+    topo::FaceMemo,
 };
 
 /// What one trace returns.
 pub(super) type Traced = Result<(Vec<SsiCurve>, Vec<Point3>)>;
 
-/// How many traces are kept: a boolean of two solids traces a few face pairs, and the next
-/// boolean of the same two traces them again.
-const KEPT: usize = 16;
+/// How many traces one face keeps: a boolean of two solids traces each face against a few faces
+/// of the other, and the next boolean of the same two traces them again. A face carried through a
+/// long run of booleans keeps no more, the oldest going first.
+const MOST: usize = 16;
 
-/// One kept trace: its two surfaces, the bits of its region and seeds, and its answer.
-struct Entry {
+/// The two faces a boolean traces, by their memos, in the order the trace takes their surfaces.
+/// What the trace finds is kept on `a`'s memo, for `b`'s.
+#[derive(Clone, Copy)]
+pub(crate) struct Faces<'a> {
+    pub a: &'a FaceMemo,
+    pub b: &'a Arc<FaceMemo>,
+}
+
+/// The traces kept on a face's memo (see [`FaceMemo::meetings`]), for the builder alone: the
+/// checker never reads them.
+#[derive(Debug, Default)]
+pub(crate) struct Meetings(Vec<Meeting>);
+
+/// One kept trace: the memo of the face it was traced against, held weakly so the entry goes
+/// once that memo does, its two surfaces in order, the bits of its region and seeds, and its
+/// answer.
+#[derive(Debug)]
+struct Meeting {
+    other: Weak<FaceMemo>,
     a: Surface,
     b: Surface,
     rest: Vec<u8>,
     answer: Traced,
 }
 
-thread_local! {
-    /// A surface does not cross threads with its boolean, so the traces are kept per thread and
-    /// need no lock.
-    static TRACES: RefCell<VecDeque<Entry>> = const { RefCell::new(VecDeque::new()) };
+impl Meetings {
+    /// Drops every entry whose other face's memo is gone: no face can meet that face again.
+    fn prune(&mut self) {
+        self.0.retain(|m| m.other.strong_count() > 0);
+    }
 }
 
 /// Whether `a` and `b` are one surface to the last bit, for every surface the trace keeps: a
@@ -81,23 +103,38 @@ fn rest(region: &Aabb, seeds: &[Point3]) -> Vec<u8> {
     w.0
 }
 
-/// `trace(a, b, region, seeds)`, given again where this thread traced the same inputs lately.
+/// `trace(a, b, region, seeds)`, given again where `faces`, the faces whose surfaces `a` and `b`
+/// are, were traced from the same inputs before in the same order, and kept when traced now.
+///
+/// An answer is kept for the faces in the order given, so a boolean with its operands swapped,
+/// which traces its faces' surfaces the other way round, keeps its own. An answer is never kept
+/// where the trace was canceled: that comes of the run and not of the inputs. Every other error a
+/// trace returns comes of its inputs alone, as above, and is kept as an answer is.
 pub(super) fn traced(
+    faces: Option<Faces>,
     a: &Surface,
     b: &Surface,
     region: &Aabb,
     seeds: &[Point3],
     trace: impl FnOnce() -> Traced,
 ) -> Traced {
-    if !(keeps(a) && keeps(b)) {
+    let Some(faces) = faces.filter(|_| keeps(a) && keeps(b)) else {
         return trace();
-    }
+    };
+    let other = Arc::as_ptr(faces.b);
     let key = rest(region, seeds);
-    let found = TRACES.with(|t| {
-        t.borrow()
+    let found = faces.a.meetings.lock().ok().and_then(|mut kept| {
+        kept.prune();
+        kept.0
             .iter()
-            .find(|e| e.rest == key && same(&e.a, a) && same(&e.b, b))
-            .map(|e| e.answer.clone())
+            .find(|m| {
+                // The weak hold keeps the memo's allocation, so no other memo lies at its address.
+                std::ptr::eq(m.other.as_ptr(), other)
+                    && m.rest == key
+                    && same(&m.a, a)
+                    && same(&m.b, b)
+            })
+            .map(|m| m.answer.clone())
     });
     if let Some(answer) = found {
         // In tests every kept answer is held to the one traced again.
@@ -118,18 +155,19 @@ pub(super) fn traced(
     if matches!(answer, Err(crate::Error::Canceled)) {
         return answer;
     }
-    TRACES.with(|t| {
-        let mut t = t.borrow_mut();
-        if t.len() == KEPT {
-            t.pop_front();
+    if let Ok(mut kept) = faces.a.meetings.lock() {
+        kept.prune();
+        if kept.0.len() >= MOST {
+            kept.0.remove(0);
         }
-        t.push_back(Entry {
+        kept.0.push(Meeting {
+            other: Arc::downgrade(faces.b),
             a: a.clone(),
             b: b.clone(),
             rest: key,
             answer: answer.clone(),
         });
-    });
+    }
     answer
 }
 
@@ -160,16 +198,29 @@ thread_local! {
     static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Forgets every kept trace, for a test that counts traces made or must trace afresh.
+/// Forgets every trace the faces of `b` keep, for a test that counts traces made or must trace
+/// afresh.
 #[cfg(test)]
-pub(crate) fn forget() {
-    TRACES.with(|t| t.borrow_mut().clear());
+pub(crate) fn forget(b: &crate::topo::Brep) {
+    for f in b.face_ids() {
+        b.memo(f).meetings.lock().unwrap().0.clear();
+    }
 }
 
-/// How many traces this thread keeps.
+/// How many traces the faces of `b` keep, each memo counted once.
 #[cfg(test)]
-pub(crate) fn kept() -> usize {
-    TRACES.with(|t| t.borrow().len())
+pub(crate) fn kept(b: &crate::topo::Brep) -> usize {
+    let mut seen = std::collections::BTreeSet::new();
+    b.face_ids()
+        .filter(|&f| seen.insert(b.memo(f).id))
+        .map(|f| b.memo(f).meetings.lock().unwrap().0.len())
+        .sum()
+}
+
+/// How many traces this thread has given again.
+#[cfg(test)]
+pub(crate) fn hits() -> usize {
+    HITS.with(|h| h.get())
 }
 
 #[cfg(test)]
@@ -256,21 +307,57 @@ mod tests {
             let first: Vec<Vec<u8>> = ops
                 .iter()
                 .map(|&op| {
-                    forget();
+                    forget(&a);
+                    forget(&b);
                     let r = boolean::boolean(&a, &b, op).unwrap();
                     assert!(measure::volume(&r) > 0.0, "seed {seed}, {op:?}");
                     geometry(&r)
                 })
                 .collect();
-            HITS.with(|h| h.set(0));
+            let was = hits();
             for (op, want) in ops.iter().zip(&first) {
                 let again = boolean::boolean(&a, &b, *op).unwrap();
                 assert!(geometry(&again) == *want, "seed {seed}, {op:?}");
             }
-            assert!(
-                HITS.with(|h| h.get()) >= ops.len(),
-                "seed {seed} kept no trace"
-            );
+            assert!(hits() >= was + ops.len(), "seed {seed} kept no trace");
+            // The traces are kept on the first operand's faces, for the second's: the operands
+            // swapped trace the other way round, and take none of them.
+            assert!(kept(&a) > 0 && kept(&b) == 0, "seed {seed}");
+            let was = hits();
+            boolean::boolean(&b, &a, boolean::Op::Union).unwrap();
+            assert_eq!(hits(), was, "seed {seed}");
+            assert!(kept(&b) > 0, "seed {seed}");
         }
+    }
+
+    #[test]
+    fn a_face_keeps_few_traces_and_none_against_a_face_that_is_gone() {
+        let (a, b) = tube(1);
+        forget(&a);
+        boolean::intersection(&a, &b).unwrap();
+        let one = kept(&a);
+        assert!(one > 0);
+        // The same box again, with faces of its own: as many traces again.
+        let (_, again) = tube(1);
+        let r = boolean::intersection(&a, &again).unwrap();
+        assert_eq!(kept(&a), 2 * one);
+        // Once that box and the result, which shares its faces' memos, are gone, the next trace
+        // the faces make drops what they kept against it.
+        drop((again, r));
+        boolean::intersection(&a, &b).unwrap();
+        assert_eq!(kept(&a), one);
+        // However many solids a face is traced against, it keeps at most `MOST` traces.
+        let others: Vec<_> = (0..MOST + 2)
+            .map(|_| {
+                let (_, other) = tube(1);
+                boolean::intersection(&a, &other).unwrap();
+                other
+            })
+            .collect();
+        for f in a.face_ids() {
+            assert!(a.memo(f).meetings.lock().unwrap().0.len() <= MOST);
+        }
+        assert!(kept(&a) > one);
+        drop(others);
     }
 }

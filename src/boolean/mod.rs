@@ -2047,7 +2047,12 @@ impl<'a> Work<'a> {
                     });
                     out
                 };
-                match ssi::intersect_in(ctx, sa, sb, &region, &mut seeds) {
+                let (xa, xb) = (&self.faces[fa], &self.faces[fb]);
+                let faces = ssi::Faces {
+                    a: self.breps[xa.side].memo(xa.id),
+                    b: self.breps[xb.side].held_memo(xb.id),
+                };
+                match ssi::intersect_in(ctx, Some(faces), sa, sb, &region, &mut seeds) {
                     Ok(r) => r,
                     Err(Error::Canceled) => return Err(Error::Canceled),
                     // Faces that meet along a tolerant edge lying on both are that contact, as
