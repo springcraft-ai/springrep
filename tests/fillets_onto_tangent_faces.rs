@@ -11,7 +11,7 @@ use springrep::{
     boolean::union,
     check,
     geom::Surface,
-    math::{Frame, Vec2, Vec3},
+    math::{Frame, Transform, Vec2, Vec3},
     measure,
     mesh::{self, MeshOptions},
     profile::Profile,
@@ -417,4 +417,167 @@ fn a_fillet_beside_a_skewed_wall_rolls_from_the_flat_onto_the_round_partway() {
         let flat = (1.0 - PI / 4.0) * R * R * (x1 - x0).hypot(6.0);
         assert!(added < flat - 1e-3);
     }
+}
+
+/// The roof of [`eaves`] turned `tilt` about the y axis through its underside, so the underside
+/// climbs along x, on a house whose wall `house.v_min` stands on the plane y = `wall_y`, turned
+/// `lean` about the line `about` through (0, `wall_y`, 3), where it meets the underside: with the
+/// planes of the walls its top edge ends on, x = ∓3 before the turn. The house stands into the
+/// roof, which takes its top.
+fn tilted_eaves(tilt: f64, lean: f64, about: Vec3, wall_y: f64) -> Brep {
+    let roof = extrude(
+        &Profile::rect(Vec2::ZERO, 10.0, 10.0),
+        &up(UNDER),
+        3.0,
+        "roof",
+    )
+    .unwrap();
+    let rim = ["u_min", "u_max", "v_min", "v_max"].map(|side| format!("roof.{side}"));
+    let edges = rim.each_ref().map(|side| ("roof.start", side.as_str()));
+    let mut roof = fillet(&roof, &edges, RIM, "rim").unwrap();
+    roof.transform(&tilting(tilt));
+    let footprint = Profile::rect(Vec2::new(0.0, 0.5 * (wall_y + 3.0)), 6.0, 3.0 - wall_y);
+    let mut house = extrude(&footprint, &up(0.0), 3.6, "house").unwrap();
+    house.transform(&Transform::rotation(
+        Vec3::new(0.0, wall_y, UNDER),
+        about,
+        lean,
+    ));
+    union(&roof, &house).unwrap()
+}
+
+/// The turn of the roof by `tilt`.
+fn tilting(tilt: f64) -> Transform {
+    Transform::rotation(Vec3::new(0.0, 0.0, UNDER), Vec3::Y, tilt)
+}
+
+/// Every point of each fillet face lies on a ball of radius `R` that touches the wall, the plane
+/// through `wall.0` with the unit normal `wall.1` out of the house, and the roof turned by
+/// `roof`: its flat underside or, past the tangent edge, its rim's round. The ball's centre lies
+/// `R` along the face's normal from the point. Each edge along the fillet lies on the face its
+/// ball touches there.
+fn assert_ball_touches(b: &Brep, wall: (Vec3, Vec3), roof: &Transform) {
+    let back = roof.inverse();
+    let mut touched = [false; 3];
+    for f in rounds(b) {
+        let s = &b.face(f).surface;
+        let Surface::Nurbs(n) = s else {
+            panic!("a rolled fillet is a NURBS surface");
+        };
+        let ((u0, u1), (v0, v1)) = n.domain();
+        for i in 0..=64 {
+            let u = u0 + (u1 - u0) * i as f64 / 64.0;
+            for j in 0..=8 {
+                let v = v0 + (v1 - v0) * j as f64 / 8.0;
+                let (p, nrm) = (s.eval(u, v), s.normal(u, v));
+                // The centre on the side of the face away from the wall's foot.
+                let c = [p + nrm * R, p - nrm * R]
+                    .into_iter()
+                    .max_by(|x, y| {
+                        (*x - wall.0)
+                            .dot(wall.1)
+                            .total_cmp(&(*y - wall.0).dot(wall.1))
+                    })
+                    .unwrap();
+                assert!(((c - wall.0).dot(wall.1) - R).abs() < 1e-6, "{p:?}");
+                // In the roof's own frame, the centre under the flat or beside the round: this
+                // wall runs along x, so the round's axis is the line y = `AXIS.0`, z = `AXIS.1`.
+                let (c, p) = (back.point(c), back.point(p));
+                let on_wall = (p - back.point(wall.0)).dot(back.vector(wall.1)).abs() < 1e-7;
+                if c.y >= AXIS.0 {
+                    assert!((UNDER - c.z - R).abs() < 1e-6, "{p:?}");
+                    touched[1] |= (j == 0 || j == 8) && (p.z - UNDER).abs() < 1e-7;
+                } else {
+                    let off = (c.y - AXIS.0).hypot(c.z - AXIS.1);
+                    assert!((off - RIM - R).abs() < 1e-6, "{p:?}");
+                    let on_round = ((p.y - AXIS.0).hypot(p.z - AXIS.1) - RIM).abs() < 1e-7;
+                    touched[2] |= (j == 0 || j == 8) && on_round;
+                }
+                touched[0] |= (j == 0 || j == 8) && on_wall;
+                if j == 0 || j == 8 {
+                    let on_flat = (p.z - UNDER).abs() < 1e-7 && p.y >= AXIS.0 - 1e-7;
+                    let on_round = ((p.y - AXIS.0).hypot(p.z - AXIS.1) - RIM).abs() < 1e-7
+                        && p.y <= AXIS.0 + 1e-7;
+                    assert!(
+                        on_wall || on_flat || on_round,
+                        "an edge off every face at {p:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(touched[0] && touched[2]);
+}
+
+/// The area between a wall, the roof and the ball in the section square to a wall that runs
+/// along the roof's edge and leans: [`slid_section`] for a wall through the point `gap` from the
+/// tangent edge whose unit normal out of the house is `n` in the section, x from the tangent
+/// edge along the flat and y up into the roof.
+///
+/// The ball's centre `C` lies `R` off the wall's line, a way `t` down it, and `RIM + R` from the
+/// round's centre `A`: a quadratic in `t`, whose lower root is the ball under the roof.
+fn leaning_section(gap: f64, n: Vec2) -> f64 {
+    let (a, top) = (Vec2::new(0.0, RIM), Vec2::new(gap, 0.0));
+    let down = if n.perp().y < 0.0 {
+        n.perp()
+    } else {
+        -n.perp()
+    };
+    let d = top + n * R - a;
+    let half = down.dot(d);
+    let t = -half + (half * half - d.dot(d) + (RIM + R).powi(2)).sqrt();
+    let c = top + n * R + down * t;
+    let on_wall = c - n * R;
+    let ring = [Vec2::ZERO, top, on_wall, c, a];
+    let twice: f64 = (0..5).map(|i| ring[i].cross(ring[(i + 1) % 5])).sum();
+    let turn = |x: Vec2, y: Vec2| x.cross(y).abs().atan2(x.dot(y));
+    0.5 * twice.abs()
+        - 0.5 * R * R * turn(on_wall - c, a - c)
+        - 0.5 * RIM * RIM * turn(Vec2::ZERO - a, c - a)
+}
+
+#[test]
+fn a_fillet_under_a_tilted_roof_rolls_on_the_round_beside_a_leaning_wall() {
+    // The roof climbs 5.5° along the wall, and the wall leans about its own top edge: the edge
+    // still runs along the rim's round, so one section sweeps the fillet, the ball against the
+    // wall and the round. Its ends lie on the planes of the walls either side, 6 apart and
+    // turned with the house about the edge, which they cross at the roof's tilt from square:
+    // the fillet is 6/cos 5.5° long between them.
+    let tilt = 5.5f64.to_radians();
+    let along = tilting(tilt).vector(Vec3::X);
+    let into_roof = tilting(tilt).vector(Vec3::Z);
+    assert!((leaning_section(0.4, Vec2::new(-1.0, 0.0)) - slid_section(0.4)).abs() < 1e-15);
+    for lean in [0.0f64, 4.0, -4.0] {
+        let lean = lean.to_radians();
+        let plain = tilted_eaves(tilt, lean, along, -4.2);
+        let b = fillet(&plain, &[("house.v_min", "roof.start")], R, "eave").unwrap();
+        assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+        assert!(watertight(&b));
+        assert_eq!(rounds(&b).len(), 1);
+        let foot = Vec3::new(0.0, -4.2, UNDER);
+        let out = Transform::rotation(foot, along, lean).vector(-Vec3::Y);
+        assert_ball_touches(&b, (foot, out), &tilting(tilt));
+
+        let section = leaning_section(0.4, Vec2::new(out.y, out.dot(into_roof)));
+        let added = measure::volume(&b) - measure::volume(&plain);
+        assert!((added - section * 6.0 / tilt.cos()).abs() < 1e-8, "{added}");
+    }
+}
+
+#[test]
+fn a_fillet_under_a_tilted_roof_crosses_onto_the_round_beside_a_wall_leaning_askew() {
+    // The wall leans about the x axis instead, so under the tilted roof its top edge no longer
+    // runs along the rim: the flat beside it narrows along the wall, and 0.7 from the tangent
+    // edge at its middle the fillet leaves the flat for the round partway.
+    let (tilt, lean) = (5.5f64.to_radians(), 4f64.to_radians());
+    let plain = tilted_eaves(tilt, lean, Vec3::X, -3.9);
+    let b = fillet(&plain, &[("house.v_min", "roof.start")], R, "eave").unwrap();
+    assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+    assert!(watertight(&b));
+    assert_eq!(rounds(&b).len(), 2);
+    let foot = Vec3::new(0.0, -3.9, UNDER);
+    let out = Transform::rotation(foot, Vec3::X, lean).vector(-Vec3::Y);
+    assert_ball_touches(&b, (foot, out), &tilting(tilt));
+    let added = measure::volume(&b) - measure::volume(&plain);
+    assert!(added > 0.0);
 }
