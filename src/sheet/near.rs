@@ -38,7 +38,7 @@ pub(super) fn on_sheet(f: FaceId) -> FaceName {
 /// Face `f`'s outward normal at the point of its surface nearest `p`.
 fn outward(s: &Brep, f: FaceId, p: Point3) -> Vec3 {
     let face = s.face(f);
-    let uv = face.surface.project(p);
+    let uv = crate::measure::face_params(s, f, p);
     let n = face.surface.normal(uv.x, uv.y);
     if face.reversed { -n } else { n }
 }

@@ -356,7 +356,7 @@ pub(crate) fn through(b: &Brep, paths: &HashMap<FaceId, Path>) -> Result<(Brep, 
 fn passing<'a>(near: &Brep, path_of: impl Fn(FaceId) -> Option<&'a Path<'a>>) -> bool {
     let outward = |f: FaceId, p: Point3| {
         let face = near.face(f);
-        let uv = face.surface.project(p);
+        let uv = crate::measure::face_params(near, f, p);
         let n = face.surface.normal(uv.x, uv.y);
         if face.reversed { -n } else { n }
     };

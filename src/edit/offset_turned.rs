@@ -196,7 +196,7 @@ fn ring_point(s: &Brep, ax: &Axis, e: EdgeId) -> Vec2 {
 /// The outward normal of face `f` at meridian point `m`, in the meridian plane.
 fn normal_at(s: &Brep, ax: &Axis, f: FaceId, m: Vec2) -> Vec2 {
     let face = s.face(f);
-    let uv = face.surface.project(ax.point(m));
+    let uv = crate::measure::face_params(s, f, ax.point(m));
     let n = face.surface.normal(uv.x, uv.y);
     let n = if face.reversed { -n } else { n };
     Vec2::new(n.dot(ax.radial), n.dot(ax.dir))

@@ -151,7 +151,7 @@ pub(super) fn near_inside(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> R
 pub(super) fn square_openings(s: &Brep, open: &[FaceId]) -> Result<()> {
     let outward = |f: FaceId, p: Point3| {
         let sf = &s.face(f).surface;
-        let uv = sf.project(p);
+        let uv = crate::measure::face_params(s, f, p);
         let n = sf.normal(uv.x, uv.y);
         if s.face(f).reversed { -n } else { n }
     };

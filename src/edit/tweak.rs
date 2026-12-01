@@ -256,7 +256,7 @@ fn slabbed(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
     let concave = crate::pick::concave_edges(b)?;
     let outward = |f: FaceId, p: Point3| {
         let s = &b.face(f).surface;
-        let uv = s.project(p);
+        let uv = crate::measure::face_params(b, f, p);
         let n = s.normal(uv.x, uv.y);
         if b.face(f).reversed { -n } else { n }
     };
@@ -1423,6 +1423,12 @@ pub(super) fn near_uv(s: &Surface, p: Point3, last: Option<Vec2>) -> Vec2 {
     // turn round, on a spindle torus's far tube circle: a meridian of a torus grown past its hole
     // would then never reach the axis, and the face would run round the whole tube, not stop at
     // the poles where its tube crosses the axis.
+    // A surface of revolution whose meridian crosses its axis gives `p` a pair of parameters from
+    // each half of the meridian, the other half's half a turn round and past the face's ends along
+    // the meridian: the pair on the half of the last point's is taken.
+    if let (Surface::Revolution(_), Some(to)) = (s, last) {
+        return s.project_near(p, to);
+    }
     let uv = s.project_in_half_plane(p);
     let Some(to) = last else { return uv };
     let shift = |x: f64, t: f64, per: Option<f64>| per.map_or(x, |q| x + ((t - x) / q).round() * q);

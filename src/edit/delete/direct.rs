@@ -103,7 +103,7 @@ fn analytic(s: &Surface) -> bool {
 
 fn outward(s: &Brep, f: FaceId, p: Point3) -> Vec3 {
     let face = s.face(f);
-    let uv = face.surface.project(p);
+    let uv = crate::measure::face_params(s, f, p);
     let n = face.surface.normal(uv.x, uv.y);
     if face.reversed { -n } else { n }
 }
@@ -192,7 +192,13 @@ impl<'a> Around<'a> {
             let at = at?;
             let found = walls.iter().position(|w| {
                 same_domain(&w.surface, &face.surface) && {
-                    let uv = w.surface.project(at);
+                    // On the face's own surface, read at the face's own pair: a surface of
+                    // revolution whose meridian crosses its axis gives the other half's too.
+                    let uv = if w.surface == face.surface {
+                        crate::measure::face_params(s, n, at)
+                    } else {
+                        w.surface.project(at)
+                    };
                     let n0 = w.surface.normal(uv.x, uv.y);
                     let n0 = if w.reversed { -n0 } else { n0 };
                     n0.dot(outward(s, n, at)) > 0.0

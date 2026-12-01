@@ -204,7 +204,7 @@ fn side_of(s: &Brep, n: FaceId, beside: &[FaceId]) -> Result<Side> {
     let (mut within, mut beyond) = (0, 0);
     for &d in beside {
         for (p, _) in measure::face_samples(s, d, 9) {
-            let uv = face.surface.project(p);
+            let uv = measure::face_params(s, n, p);
             let mut out = face.surface.normal(uv.x, uv.y);
             if face.reversed {
                 out = -out;
@@ -304,7 +304,7 @@ fn material_inside(s: &Brep, n: FaceId) -> bool {
     let mut at = measure::face_samples(s, n, 9);
     for &lp in &face.loops {
         for &c in &s.lp(lp).coedges {
-            let uv = face.surface.project(s.vertex(s.coedge_start(c)).point);
+            let uv = measure::face_params(s, n, s.vertex(s.coedge_start(c)).point);
             let mut out = face.surface.normal(uv.x, uv.y);
             if face.reversed {
                 out = -out;

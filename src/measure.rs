@@ -1708,7 +1708,9 @@ fn material_side(b: &Brep, faces: &[FaceId], v: VertexId, q: Point3) -> Option<b
     }
     for &f in faces {
         let dom = crate::boolean::face_domain(b, f);
-        let uv = dom.surface.project(q);
+        // The face's own pair: a surface of revolution whose meridian crosses its axis gives the
+        // point the other half's too, where the normal is the other way.
+        let uv = face_params(b, f, q);
         let r = dom.surface.eval(uv.x, uv.y);
         if dom.locate(r) != Where::Outside {
             keep(&mut best, r.dist(q), r, dom.outward(uv));
@@ -2047,7 +2049,7 @@ pub(crate) fn outline_sag(b: &Brep, f: FaceId) -> f64 {
 /// whose two edges need not agree.
 pub(crate) fn boundary_side(b: &Brep, f: FaceId, p: Point3) -> Option<(f64, Option<bool>)> {
     let face = b.face(f);
-    let uv = face.surface.project(p);
+    let uv = face_params(b, f, p);
     let n = face.surface.normal(uv.x, uv.y);
     let n = if face.reversed { -n } else { n };
     let mut best: Option<(f64, Option<bool>)> = None;
