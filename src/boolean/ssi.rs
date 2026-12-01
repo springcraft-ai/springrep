@@ -1,6 +1,7 @@
 //! Surface–surface intersection. Planes against the analytic surfaces, coaxial surfaces of
 //! revolution, parallel cylinders, equal crossing cylinders and sheets swept by one steady motion
-//! have closed forms; every other pair is traced by [`super::march`].
+//! have closed forms; so does a cone meeting a sphere or another cone at its apex alone, which has
+//! nothing to trace. Every other pair is traced by [`super::march`].
 //!
 //! Curves come back over a range that covers the region asked about; the caller cuts them at the
 //! faces' boundaries. A curve along which the surfaces are tangent is marked, and isolated points
@@ -10,6 +11,7 @@ use std::f64::consts::TAU;
 
 use super::{domain::Domain, march};
 
+mod apex;
 mod conic;
 mod orbits;
 mod sweep;
@@ -739,6 +741,9 @@ pub(crate) fn intersect(
         return Ok(r);
     }
     if let Some(r) = closed_form(b, a, region, true) {
+        return Ok(r);
+    }
+    if let Some(r) = apex::intersect(a, b) {
         return Ok(r);
     }
     let (curves, points) = march::trace(a, b, region, &seeds())?;
