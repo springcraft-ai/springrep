@@ -395,3 +395,26 @@ fn a_fillet_that_fits_on_the_flat_beside_a_round_is_swept_as_before() {
     );
     assert!((added_volume(-3.5, -3.5) - added).abs() < 1e-9);
 }
+
+#[test]
+fn a_fillet_beside_a_skewed_wall_rolls_from_the_flat_onto_the_round_partway() {
+    // The wall closes on the roof's edge as it goes: at its near end the fillet lies on the
+    // flat, at its far end the flat is too narrow and it lies on the round. Where the ball's
+    // centre passes under the tangent edge the contact crosses it, and the fillet is cut there:
+    // a cylinder's worth beside the flat, and the ball's sweep along the round past it.
+    for (x0, x1) in [(-3.0, -4.3), (-3.8, -4.3), (-4.3, -3.4)] {
+        let plain = eaves(x0, x1);
+        let b = fillet(&plain, &[("house.a", "roof.start")], R, "eave").unwrap();
+        assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+        assert!(watertight(&b));
+        assert_eq!(rounds(&b).len(), 2, "{x0} {x1}");
+        assert_rolled(&b, x0, x1);
+
+        let added = measure::volume(&b) - measure::volume(&plain);
+        let expected = added_volume(x0, x1);
+        assert!((added - expected).abs() < 1e-8, "{added} {expected}");
+        // Less than the fillet takes on a flat with no round beside it, along the same wall.
+        let flat = (1.0 - PI / 4.0) * R * R * (x1 - x0).hypot(6.0);
+        assert!(added < flat - 1e-3);
+    }
+}
