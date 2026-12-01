@@ -99,11 +99,26 @@ impl Trim {
     }
 
     pub(crate) fn param(&self, f: f64) -> f64 {
-        param_at(self, f)
+        self.t0 + (self.t1 - self.t0) * f
     }
 
     pub(crate) fn uv(&self, s: &Surface, t: f64, hint: Vec2) -> Vec2 {
-        uv_at(self, s, t, hint)
+        match &self.map {
+            UvMap::Affine { origin, dir } => *origin + *dir * t,
+            UvMap::Spline(uv) => spline_uv(uv, t),
+            UvMap::Projected => match &self.curve {
+                Some(c) => {
+                    // Towards the trim's inside, the side its points near a pole come from.
+                    let inward = if (t - self.t0).abs() <= (t - self.t1).abs() {
+                        self.t1
+                    } else {
+                        self.t0
+                    };
+                    project_on(s, c, t, inward, hint)
+                }
+                None => s.project_near(self.pole, hint),
+            },
+        }
     }
 
     /// The image at `to`, marched from `uv` at `from` in 16 steps of [`continue_image`], halving
@@ -265,97 +280,46 @@ impl Trim {
     }
 
     pub(crate) fn distance(&self, p: Point3) -> f64 {
-        distance_to(self, p)
+        match &self.curve {
+            Some(c) => {
+                let (lo, hi) = (self.t0.min(self.t1), self.t0.max(self.t1));
+                c.eval(c.project(p, lo, hi)).dist(p)
+            }
+            None => self.pole.dist(p),
+        }
     }
 }
 
-/// A trim's [`UvMap`], borrowed from a [`Trim`] or a [`FrozenTrim`].
-#[derive(Clone, Copy)]
-pub(crate) enum MapOf<'a> {
-    Affine { origin: Vec2, dir: Vec2 },
-    Projected,
-    Spline(&'a BSpline),
-}
-
 /// What a point's place in a face reads of one of its trims: a [`Trim`] of the domains an
-/// operation builds, or a [`FrozenTrim`] of one kept with an arena.
+/// operation builds, or a [`FrozenTrim`] of one kept with an arena. Each answers by the same
+/// expressions, in the same order.
 pub(crate) trait Run {
-    fn on_curve(&self) -> Option<&Curve>;
-    fn pole_point(&self) -> Point3;
-    /// The curve parameters where it starts and ends.
-    fn params(&self) -> (f64, f64);
-    /// The parameter-plane points where it starts and ends.
-    fn uv_ends(&self) -> (Vec2, Vec2);
-    fn uv_map(&self) -> MapOf<'_>;
+    /// [`Trim::param`].
+    fn param(&self, f: f64) -> f64;
+    /// [`Trim::uv`].
+    fn uv(&self, s: &Surface, t: f64, hint: Vec2) -> Vec2;
+    /// [`Trim::distance`].
+    fn distance(&self, p: Point3) -> f64;
+    /// Its ends in the parameter plane where it is a line there; `None` otherwise.
+    fn straight(&self) -> Option<[Vec2; 2]>;
 }
 
 impl Run for Trim {
     #[inline]
-    fn on_curve(&self) -> Option<&Curve> {
-        self.curve.as_deref()
+    fn param(&self, f: f64) -> f64 {
+        Trim::param(self, f)
+    }
+    #[inline(never)]
+    fn uv(&self, s: &Surface, t: f64, hint: Vec2) -> Vec2 {
+        Trim::uv(self, s, t, hint)
     }
     #[inline]
-    fn pole_point(&self) -> Point3 {
-        self.pole
+    fn distance(&self, p: Point3) -> f64 {
+        Trim::distance(self, p)
     }
     #[inline]
-    fn params(&self) -> (f64, f64) {
-        (self.t0, self.t1)
-    }
-    #[inline]
-    fn uv_ends(&self) -> (Vec2, Vec2) {
-        (self.uv0, self.uv1)
-    }
-    #[inline]
-    fn uv_map(&self) -> MapOf<'_> {
-        match &self.map {
-            UvMap::Affine { origin, dir } => MapOf::Affine {
-                origin: *origin,
-                dir: *dir,
-            },
-            UvMap::Projected => MapOf::Projected,
-            UvMap::Spline(uv) => MapOf::Spline(uv),
-        }
-    }
-}
-
-/// [`Trim::param`].
-#[inline]
-fn param_at(tr: &impl Run, f: f64) -> f64 {
-    let (t0, t1) = tr.params();
-    t0 + (t1 - t0) * f
-}
-
-/// [`Trim::uv`].
-fn uv_at(tr: &impl Run, s: &Surface, t: f64, hint: Vec2) -> Vec2 {
-    match tr.uv_map() {
-        MapOf::Affine { origin, dir } => origin + dir * t,
-        MapOf::Spline(uv) => spline_uv(uv, t),
-        MapOf::Projected => match tr.on_curve() {
-            Some(c) => {
-                // Towards the trim's inside, the side its points near a pole come from.
-                let (t0, t1) = tr.params();
-                let inward = if (t - t0).abs() <= (t - t1).abs() {
-                    t1
-                } else {
-                    t0
-                };
-                project_on(s, c, t, inward, hint)
-            }
-            None => s.project_near(tr.pole_point(), hint),
-        },
-    }
-}
-
-/// [`Trim::distance`].
-fn distance_to(tr: &impl Run, p: Point3) -> f64 {
-    match tr.on_curve() {
-        Some(c) => {
-            let (t0, t1) = tr.params();
-            let (lo, hi) = (t0.min(t1), t0.max(t1));
-            c.eval(c.project(p, lo, hi)).dist(p)
-        }
-        None => tr.pole_point().dist(p),
+    fn straight(&self) -> Option<[Vec2; 2]> {
+        matches!(self.map, UvMap::Affine { .. }).then_some([self.uv0, self.uv1])
     }
 }
 
@@ -399,33 +363,40 @@ impl FrozenTrim {
     }
 }
 
+// The bodies of `Trim::param`, `Trim::uv` and `Trim::distance`, the map's and curve's holds aside.
 impl Run for FrozenTrim {
-    #[inline]
-    fn on_curve(&self) -> Option<&Curve> {
-        self.curve.as_deref()
+    fn param(&self, f: f64) -> f64 {
+        self.t0 + (self.t1 - self.t0) * f
     }
-    #[inline]
-    fn pole_point(&self) -> Point3 {
-        self.pole
-    }
-    #[inline]
-    fn params(&self) -> (f64, f64) {
-        (self.t0, self.t1)
-    }
-    #[inline]
-    fn uv_ends(&self) -> (Vec2, Vec2) {
-        (self.uv0, self.uv1)
-    }
-    #[inline]
-    fn uv_map(&self) -> MapOf<'_> {
+    fn uv(&self, s: &Surface, t: f64, hint: Vec2) -> Vec2 {
         match &self.map {
-            FrozenMap::Affine { origin, dir } => MapOf::Affine {
-                origin: *origin,
-                dir: *dir,
+            FrozenMap::Affine { origin, dir } => *origin + *dir * t,
+            FrozenMap::Spline(uv) => spline_uv(uv, t),
+            FrozenMap::Projected => match &self.curve {
+                Some(c) => {
+                    // Towards the trim's inside, the side its points near a pole come from.
+                    let inward = if (t - self.t0).abs() <= (t - self.t1).abs() {
+                        self.t1
+                    } else {
+                        self.t0
+                    };
+                    project_on(s, c, t, inward, hint)
+                }
+                None => s.project_near(self.pole, hint),
             },
-            FrozenMap::Projected => MapOf::Projected,
-            FrozenMap::Spline(uv) => MapOf::Spline(uv),
         }
+    }
+    fn distance(&self, p: Point3) -> f64 {
+        match &self.curve {
+            Some(c) => {
+                let (lo, hi) = (self.t0.min(self.t1), self.t0.max(self.t1));
+                c.eval(c.project(p, lo, hi)).dist(p)
+            }
+            None => self.pole.dist(p),
+        }
+    }
+    fn straight(&self) -> Option<[Vec2; 2]> {
+        matches!(self.map, FrozenMap::Affine { .. }).then_some([self.uv0, self.uv1])
     }
 }
 
@@ -722,13 +693,12 @@ fn angle(a: Vec2, b: Vec2) -> f64 {
 /// The chords a trim's winding is read from: one for a trim that is a line in the parameter
 /// plane, the steps of its polyline otherwise. `ends` holds the line's two points.
 fn chords<'a>(tr: &impl Run, samples: &'a [Vec2], ends: &'a mut [Vec2; 2]) -> &'a [Vec2] {
-    match tr.uv_map() {
-        MapOf::Affine { .. } => {
-            let (uv0, uv1) = tr.uv_ends();
-            *ends = [uv0, uv1];
+    match tr.straight() {
+        Some(two) => {
+            *ends = two;
             ends
         }
-        MapOf::Projected | MapOf::Spline(_) => samples,
+        None => samples,
     }
 }
 
@@ -740,9 +710,9 @@ fn chord_mids<R: Run>(s: &Surface, tr: &R, samples: &[Vec2]) -> Vec<Vec2> {
     let n = pts.len() - 1;
     (0..n)
         .map(|i| {
-            let ta = param_at(tr, i as f64 / n as f64);
-            let tb = param_at(tr, (i + 1) as f64 / n as f64);
-            uv_at(tr, s, 0.5 * (ta + tb), (pts[i] + pts[i + 1]) * 0.5)
+            let ta = tr.param(i as f64 / n as f64);
+            let tb = tr.param((i + 1) as f64 / n as f64);
+            tr.uv(s, 0.5 * (ta + tb), (pts[i] + pts[i + 1]) * 0.5)
         })
         .collect()
 }
@@ -770,7 +740,7 @@ fn trim_angle<R: Run>(s: &Surface, tr: &R, samples: &[Vec2], mids: &[Vec2], q: V
             return angle(a - q, b - q);
         }
         let half = |(t0, p0): (f64, Vec2), (t1, p1): (f64, Vec2)| {
-            let through = uv_at(tr, s, 0.5 * (t0 + t1), (p0 + p1) * 0.5);
+            let through = tr.uv(s, 0.5 * (t0 + t1), (p0 + p1) * 0.5);
             rec(s, tr, q, (t0, p0), (t1, p1), through, depth + 1)
         };
         half((ta, a), (tm, m)) + half((tm, m), (tb, b))
@@ -780,8 +750,8 @@ fn trim_angle<R: Run>(s: &Surface, tr: &R, samples: &[Vec2], mids: &[Vec2], q: V
     let n = pts.len() - 1;
     let mut sum = 0.0;
     for i in 0..n {
-        let ta = param_at(tr, i as f64 / n as f64);
-        let tb = param_at(tr, (i + 1) as f64 / n as f64);
+        let ta = tr.param(i as f64 / n as f64);
+        let tb = tr.param((i + 1) as f64 / n as f64);
         sum += rec(s, tr, q, (ta, pts[i]), (tb, pts[i + 1]), mids[i], 0);
     }
     sum
@@ -1181,7 +1151,7 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
             for (k, (tr, bb)) in l.iter().zip(boxes).enumerate() {
                 let t = self.trim_tol(li, k);
                 let near = (0..3).all(|k| p[k] >= bb.min[k] - t && p[k] <= bb.max[k] + t);
-                if near && distance_to(tr, p) <= t {
+                if near && tr.distance(p) <= t {
                     return true;
                 }
             }
