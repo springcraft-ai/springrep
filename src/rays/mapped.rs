@@ -808,12 +808,15 @@ mod tests {
         assert!(std::ptr::eq(second.domain(f), early));
         let copy = image.clone();
         assert!(std::ptr::eq(Rays::new(&copy).unwrap().domain(f), early));
-        let elsewhere = std::thread::scope(|s| {
-            s.spawn(|| Rays::new(&copy).unwrap().domain(f) as *const _ as usize)
-                .join()
-                .unwrap()
-        });
-        assert_eq!(elsewhere, early as usize);
+        // A WebAssembly host may run no other thread.
+        if !cfg!(target_family = "wasm") {
+            let elsewhere = std::thread::scope(|s| {
+                s.spawn(|| Rays::new(&copy).unwrap().domain(f) as *const _ as usize)
+                    .join()
+                    .unwrap()
+            });
+            assert_eq!(elsewhere, early as usize);
+        }
         for f in image.face_ids() {
             assert!(second.domain(f).surface == image.face(f).surface);
         }
