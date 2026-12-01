@@ -7,8 +7,9 @@
 use std::f64::consts::{PI, TAU};
 
 use crate::{
-    blend, boolean,
+    boolean,
     boolean::half_space,
+    ctx::Ctx,
     error::{Error, Result},
     geom::{Curve, Surface},
     math::{Frame, Point3, Vec2, Vec3},
@@ -50,6 +51,7 @@ fn named_made(mut out: Brep, feature: &str) -> Brep {
 }
 
 pub use corner::fillet_setback_g2;
+pub(in crate::blend) use corner::fillet_setback_g2_in;
 
 fn named(segment: Segment, name: &str) -> NamedSegment {
     NamedSegment::new(segment, name)
@@ -318,12 +320,13 @@ fn corner_of(s: &Brep, e: EdgeId) -> Result<(Section, Vec2, [Vec2; 2], [Vec2; 2]
 /// them: the region between the corner and the section is cut from a convex edge and added to a
 /// concave one. A setback past a face is refused.
 fn section_blend(
+    ctx: &Ctx,
     s: &Brep,
     edges: &[EdgeId],
     setback: &dyn Fn(f64) -> f64,
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<Brep> {
-    section_blend_by(s, edges, &|alpha, _| [setback(alpha); 2], blend)
+    section_blend_by(ctx, s, edges, &|alpha, _| [setback(alpha); 2], blend)
 }
 
 /// The setbacks of a section blend along its edge's two faces, in the order the edge's coedges
@@ -332,6 +335,7 @@ type Setbacks<'a> = &'a dyn Fn(f64, [FaceId; 2]) -> [f64; 2];
 
 /// [`section_blend`] set back `setback(α, faces)` along each edge's two faces.
 fn section_blend_by(
+    ctx: &Ctx,
     s: &Brep,
     edges: &[EdgeId],
     setback: Setbacks,
@@ -350,6 +354,7 @@ fn section_blend_by(
     let mut tools: Vec<SectionTool> = Vec::new();
     let mut marks_kept = Vec::new();
     for &p in &marks {
+        ctx.poll()?;
         let tool = section_tool_ending(s, p, None, None, setback, blend)?;
         // An edge in the run of one already blended goes with it.
         if tools
@@ -382,7 +387,8 @@ fn section_blend_by(
     // blend face where its edge now ends.
     let mut out = s.clone();
     for (p, tool) in marks.into_iter().zip(&tools) {
-        out = section_cut_ending(&out, p, None, Some(&tool.ends), setback, blend)?;
+        ctx.poll()?;
+        out = section_cut_ending(ctx, &out, p, None, Some(&tool.ends), setback, blend)?;
     }
     Ok(out)
 }
@@ -430,7 +436,7 @@ impl SectionTool {
     }
 
     /// `s` less this tool at a convex edge, or with it at a concave one, ended on its planes.
-    fn cut(&self, s: &Brep) -> Result<Brep> {
+    fn cut(&self, ctx: &Ctx, s: &Brep) -> Result<Brep> {
         let f = &self.sec.frame;
         let profile = Profile {
             loops: vec![self.lp.clone()],
@@ -442,14 +448,14 @@ impl SectionTool {
         };
         if self.clip {
             for &(p, n) in &self.ends {
-                tool = boolean::intersection(&tool, &half_space(&tool, p, n)?)?;
+                tool = boolean::twins::intersection_in(ctx, &tool, &half_space(&tool, p, n)?)?;
             }
         }
         // Cut from a convex edge, added to a concave one.
         if self.convex {
-            boolean::difference(s, &tool)
+            boolean::twins::difference_in(ctx, s, &tool)
         } else {
-            boolean::union(s, &tool)
+            boolean::twins::union_in(ctx, s, &tool)
         }
     }
 }
@@ -457,18 +463,28 @@ impl SectionTool {
 /// `s` with its straight edge through `mark`, between planes, blended as [`section_blend`] blends
 /// one; with `from`, only from the plane through it square to the edge, on `mark`'s side.
 fn section_cut(
+    ctx: &Ctx,
     s: &Brep,
     mark: Point3,
     from: Option<Point3>,
     setback: &dyn Fn(f64) -> f64,
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<Brep> {
-    section_cut_ending(s, mark, from, None, &|alpha, _| [setback(alpha); 2], blend)
+    section_cut_ending(
+        ctx,
+        s,
+        mark,
+        from,
+        None,
+        &|alpha, _| [setback(alpha); 2],
+        blend,
+    )
 }
 
 /// [`section_cut`] with its tool ended on the planes `ends` in place of those its edge ends on in
 /// `s`.
 fn section_cut_ending(
+    ctx: &Ctx,
     s: &Brep,
     mark: Point3,
     from: Option<Point3>,
@@ -483,7 +499,7 @@ fn section_cut_ending(
     {
         return Ok(out);
     }
-    tool.cut(s)
+    tool.cut(ctx, s)
 }
 
 /// The tool [`section_cut`] cuts.
@@ -637,13 +653,25 @@ pub fn fillet_conic(
     rho: f64,
     feature: &str,
 ) -> Result<Brep> {
+    super::twins::fillet_conic(&Ctx::NONE, s, edges, setback, rho, feature)
+}
+
+/// [`fillet_conic`] under `ctx`.
+pub(in crate::blend) fn fillet_conic_in(
+    ctx: &Ctx,
+    s: &Brep,
+    edges: &[EdgeId],
+    setback: f64,
+    rho: f64,
+    feature: &str,
+) -> Result<Brep> {
     Ok(named_made(
-        fillet_conic_raw(s, edges, setback, rho)?,
+        fillet_conic_raw(ctx, s, edges, setback, rho)?,
         feature,
     ))
 }
 
-fn fillet_conic_raw(s: &Brep, edges: &[EdgeId], setback: f64, rho: f64) -> Result<Brep> {
+fn fillet_conic_raw(ctx: &Ctx, s: &Brep, edges: &[EdgeId], setback: f64, rho: f64) -> Result<Brep> {
     if !(rho > 0.0 && rho < 1.0) {
         return Err(Error::InvalidInput(
             "a conic's rho lies between 0 and 1".into(),
@@ -653,7 +681,7 @@ fn fillet_conic_raw(s: &Brep, edges: &[EdgeId], setback: f64, rho: f64) -> Resul
     if let Some(out) = upright::conic(s, edges, setback, w, BLEND) {
         return Ok(out);
     }
-    section_blend(s, edges, &|_| setback, &|a, apex, b| Segment::Bezier {
+    section_blend(ctx, s, edges, &|_| setback, &|a, apex, b| Segment::Bezier {
         ctrl: vec![a, apex, b],
         weights: vec![1.0, w, 1.0],
     })
@@ -678,13 +706,38 @@ pub fn fillet_conic_two_edges(
     rho: f64,
     feature: &str,
 ) -> Result<Brep> {
+    super::twins::fillet_conic_two_edges(
+        &Ctx::NONE,
+        s,
+        edge,
+        first,
+        along_first,
+        along_other,
+        rho,
+        feature,
+    )
+}
+
+/// [`fillet_conic_two_edges`] under `ctx`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::blend) fn fillet_conic_two_edges_in(
+    ctx: &Ctx,
+    s: &Brep,
+    edge: EdgeId,
+    first: FaceId,
+    along_first: f64,
+    along_other: f64,
+    rho: f64,
+    feature: &str,
+) -> Result<Brep> {
     Ok(named_made(
-        fillet_conic_two_edges_raw(s, edge, first, along_first, along_other, rho)?,
+        fillet_conic_two_edges_raw(ctx, s, edge, first, along_first, along_other, rho)?,
         feature,
     ))
 }
 
 fn fillet_conic_two_edges_raw(
+    ctx: &Ctx,
     s: &Brep,
     edge: EdgeId,
     first: FaceId,
@@ -705,6 +758,7 @@ fn fillet_conic_two_edges_raw(
     let w = rho / (1.0 - rho);
     // The edge is blended in `s` itself, whose faces the setbacks are told.
     section_blend_by(
+        ctx,
         s,
         &[edge],
         &|_, faces| {
@@ -893,19 +947,32 @@ pub fn fillet_g2(
     center: f64,
     feature: &str,
 ) -> Result<Brep> {
+    super::twins::fillet_g2(&Ctx::NONE, s, edges, offset, center, feature)
+}
+
+/// [`fillet_g2`] under `ctx`.
+pub(in crate::blend) fn fillet_g2_in(
+    ctx: &Ctx,
+    s: &Brep,
+    edges: &[EdgeId],
+    offset: f64,
+    center: f64,
+    feature: &str,
+) -> Result<Brep> {
     Ok(named_made(
-        fillet_g2_raw(s, edges, offset, center)?,
+        fillet_g2_raw(ctx, s, edges, offset, center)?,
         feature,
     ))
 }
 
-fn fillet_g2_raw(s: &Brep, edges: &[EdgeId], offset: f64, center: f64) -> Result<Brep> {
+fn fillet_g2_raw(ctx: &Ctx, s: &Brep, edges: &[EdgeId], offset: f64, center: f64) -> Result<Brep> {
     if !(offset > tol::LINEAR && center > tol::LINEAR) {
         return Err(Error::InvalidInput(
             "a G2 fillet's sizes must be positive".into(),
         ));
     }
     section_blend(
+        ctx,
         s,
         edges,
         &|alpha| offset / (alpha / 2.0).tan(),
@@ -1082,10 +1149,20 @@ fn fillet_variable_raw(s: &Brep, e: EdgeId, from: Point3, r_from: f64, r_to: f64
 /// a crease (`uneven`); where rounds of different radii meet any other way they are mitred, the
 /// solid less every round's region.
 pub fn fillet_radii(s: &Brep, edges: &[(EdgeId, f64)], feature: &str) -> Result<Brep> {
-    Ok(named_made(fillet_radii_raw(s, edges)?, feature))
+    super::twins::fillet_radii(&Ctx::NONE, s, edges, feature)
 }
 
-fn fillet_radii_raw(s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep> {
+/// [`fillet_radii`] under `ctx`.
+pub(in crate::blend) fn fillet_radii_in(
+    ctx: &Ctx,
+    s: &Brep,
+    edges: &[(EdgeId, f64)],
+    feature: &str,
+) -> Result<Brep> {
+    Ok(named_made(fillet_radii_raw(ctx, s, edges)?, feature))
+}
+
+fn fillet_radii_raw(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep> {
     // Where rounds of different radii meet, each runs its radius along the other's edge.
     let length = |e: EdgeId| {
         let x = s.edge(e);
@@ -1113,11 +1190,12 @@ fn fillet_radii_raw(s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep> {
     radii.dedup();
     let mut out: Option<Brep> = None;
     for r in radii {
+        ctx.poll()?;
         let these: Vec<EdgeId> = edges.iter().filter(|e| e.1 == r).map(|e| e.0).collect();
-        let round = blend::fillet_edges(s, &these, r, "\u{1}fil")?;
+        let round = super::fillet_edges_in(ctx, s, &these, r, "\u{1}fil")?;
         out = Some(match out {
             None => round,
-            Some(o) => boolean::intersection(&o, &round)?,
+            Some(o) => boolean::twins::intersection_in(ctx, &o, &round)?,
         });
     }
     out.ok_or_else(|| Error::InvalidInput("no edges to round".into()))
@@ -1127,10 +1205,20 @@ fn fillet_radii_raw(s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep> {
 /// distance's chamfer cut from `s` itself and the cuts taken together, so a larger chamfer never
 /// takes away an edge a smaller one names.
 pub fn chamfer_distances(s: &Brep, edges: &[(EdgeId, f64)], feature: &str) -> Result<Brep> {
-    Ok(named_made(chamfer_distances_raw(s, edges)?, feature))
+    super::twins::chamfer_distances(&Ctx::NONE, s, edges, feature)
 }
 
-fn chamfer_distances_raw(s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep> {
+/// [`chamfer_distances`] under `ctx`.
+pub(in crate::blend) fn chamfer_distances_in(
+    ctx: &Ctx,
+    s: &Brep,
+    edges: &[(EdgeId, f64)],
+    feature: &str,
+) -> Result<Brep> {
+    Ok(named_made(chamfer_distances_raw(ctx, s, edges)?, feature))
+}
+
+fn chamfer_distances_raw(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep> {
     // On a convex polyhedron each chamfer is a cut by its bevel plane, and all of them the
     // polyhedron of the faces' and bevels' planes.
     if let Some(out) = convex::chamfered(s, edges, "\u{1}cha") {
@@ -1141,11 +1229,12 @@ fn chamfer_distances_raw(s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep> {
     sizes.dedup();
     let mut out: Option<Brep> = None;
     for d in sizes {
+        ctx.poll()?;
         let these: Vec<EdgeId> = edges.iter().filter(|e| e.1 == d).map(|e| e.0).collect();
-        let cut = blend::chamfer_edges(s, &these, d, "\u{1}cha")?;
+        let cut = super::chamfer_edges_in(ctx, s, &these, d, "\u{1}cha")?;
         out = Some(match out {
             None => cut,
-            Some(o) => boolean::intersection(&o, &cut)?,
+            Some(o) => boolean::twins::intersection_in(ctx, &o, &cut)?,
         });
     }
     out.ok_or_else(|| Error::InvalidInput("no edges to chamfer".into()))
@@ -1170,13 +1259,31 @@ pub fn fillet_setback(
     setback: f64,
     feature: &str,
 ) -> Result<Brep> {
+    super::twins::fillet_setback(&Ctx::NONE, s, edges, radius, setback, feature)
+}
+
+/// [`fillet_setback`] under `ctx`.
+pub(in crate::blend) fn fillet_setback_in(
+    ctx: &Ctx,
+    s: &Brep,
+    edges: &[EdgeId],
+    radius: f64,
+    setback: f64,
+    feature: &str,
+) -> Result<Brep> {
     Ok(named_made(
-        fillet_setback_raw(s, edges, radius, setback)?,
+        fillet_setback_raw(ctx, s, edges, radius, setback)?,
         feature,
     ))
 }
 
-fn fillet_setback_raw(s: &Brep, edges: &[EdgeId], radius: f64, setback: f64) -> Result<Brep> {
+fn fillet_setback_raw(
+    ctx: &Ctx,
+    s: &Brep,
+    edges: &[EdgeId],
+    radius: f64,
+    setback: f64,
+) -> Result<Brep> {
     let (r, d) = (radius, setback);
     let (at, a) = square_corner(s, edges, r, d)?;
     let cube = |size: f64| corner_cube(at, &a, size);
@@ -1210,7 +1317,7 @@ fn fillet_setback_raw(s: &Brep, edges: &[EdgeId], radius: f64, setback: f64) -> 
             "set",
         )?
     };
-    let wedge = boolean::intersection(&ball, &cube(d + big + 1.0)?)?;
+    let wedge = boolean::twins::intersection_in(ctx, &ball, &cube(d + big + 1.0)?)?;
     let faces_of = |e: EdgeId| {
         let mut f: Vec<FaceId> = wedge
             .coedge_ids()
@@ -1224,12 +1331,13 @@ fn fillet_setback_raw(s: &Brep, edges: &[EdgeId], radius: f64, setback: f64) -> 
         .edge_ids()
         .filter(|&e| !wedge.edge(e).is_degenerate() && faces_of(e) == 2)
         .collect();
-    let patch = blend::fillet_edges(&wedge, &rims, r, "set")?;
-    let rounds = blend::fillet_edges(s, edges, r, "\u{1}fil")?;
+    let patch = super::fillet_edges_in(ctx, &wedge, &rims, r, "set")?;
+    let rounds = super::fillet_edges_in(ctx, s, edges, r, "\u{1}fil")?;
     let k = cube(d)?;
-    boolean::union(
-        &boolean::difference(&rounds, &k)?,
-        &boolean::intersection(&patch, &k)?,
+    boolean::twins::union_in(
+        ctx,
+        &boolean::twins::difference_in(ctx, &rounds, &k)?,
+        &boolean::twins::intersection_in(ctx, &patch, &k)?,
     )
 }
 
@@ -1397,7 +1505,7 @@ mod tests {
         let mut out = s.clone();
         for &p in marks {
             let tool = section_tool(&out, p, None, setback, blend).unwrap();
-            out = tool.cut(&out).unwrap();
+            out = tool.cut(&Ctx::NONE, &out).unwrap();
         }
         out
     }
@@ -1469,7 +1577,7 @@ mod tests {
         ];
         for (setback, blend) in cases {
             let back = move |_: f64| setback;
-            let got = section_blend(&b, &sides, &back, blend).unwrap();
+            let got = section_blend(&Ctx::NONE, &b, &sides, &back, blend).unwrap();
             let want = cut_one_by_one(&b, &marks, &back, blend);
             assert!(crate::check::check(&got).is_empty(), "{setback}");
             close(measure::volume(&got), measure::volume(&want));
@@ -1492,7 +1600,7 @@ mod tests {
             let mut out: Option<Brep> = None;
             for d in sizes {
                 let these: Vec<EdgeId> = edges.iter().filter(|e| e.1 == d).map(|e| e.0).collect();
-                let cut = blend::chamfer_edges(s, &these, d, "\u{1}cha").unwrap();
+                let cut = crate::blend::chamfer_edges(s, &these, d, "\u{1}cha").unwrap();
                 out = Some(match out {
                     None => cut,
                     Some(o) => boolean::intersection(&o, &cut).unwrap(),
@@ -1720,7 +1828,7 @@ mod tests {
         let k = 1.0 - PI / 4.0;
         let want = 1000.0 - k * 4.0 * 10.0 - k * 10.0 + shared;
         close(
-            measure::volume(&fillet_radii_raw(&b, &edges).unwrap()),
+            measure::volume(&fillet_radii_raw(&Ctx::NONE, &b, &edges).unwrap()),
             want,
         );
     }
@@ -1765,7 +1873,7 @@ mod tests {
             at(10.0, 5.0, 10.0),
             at(10.0, 10.0, 5.0),
         ];
-        let out = fillet_setback_raw(&b, &edges, 1.0, 3.0).unwrap();
+        let out = fillet_setback_raw(&Ctx::NONE, &b, &edges, 1.0, 3.0).unwrap();
         assert!(
             crate::check::check(&out).is_empty(),
             "{:?}",
@@ -1807,7 +1915,7 @@ mod tests {
         let b = prism(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], 10.0);
         let at = |x, y, z| measure::edge_at(&b, Point3::new(x, y, z)).unwrap().0;
         let edges = [(at(5.0, 10.0, 10.0), 4.0), (at(10.0, 5.0, 10.0), 1.0)];
-        let out = chamfer_distances_raw(&b, &edges).unwrap();
+        let out = chamfer_distances_raw(&Ctx::NONE, &b, &edges).unwrap();
         assert!(
             crate::check::check(&out).is_empty(),
             "{:?}",
@@ -1826,7 +1934,7 @@ mod tests {
         let b = prism(&[[0.0, 0.0], [10.0, 0.0], [10.0, 1.0], [0.0, 1.0]], 10.0);
         let at = |x, y, z| measure::edge_at(&b, Point3::new(x, y, z)).unwrap().0;
         let edges = [(at(5.0, 1.0, 10.0), 2.0), (at(10.0, 0.5, 10.0), 0.2)];
-        assert!(fillet_radii_raw(&b, &edges).is_err());
+        assert!(fillet_radii_raw(&Ctx::NONE, &b, &edges).is_err());
     }
 
     #[test]
@@ -1846,7 +1954,7 @@ mod tests {
                     && (q.y - 4.0).abs() < 1e-12
             })
             .unwrap();
-        let out = fillet_conic_raw(&b, &[e], 1.0, 0.5).unwrap();
+        let out = fillet_conic_raw(&Ctx::NONE, &b, &[e], 1.0, 0.5).unwrap();
         close(measure::volume(&out), 32.0 - 1.0 / 3.0);
     }
 
@@ -1897,7 +2005,7 @@ mod tests {
         let all = 2.0 * (integral(&twice, 0.0, 0.5) + integral(&thrice, 0.5, 1.0));
         let round = 10.0 * (1.0 - PI / 4.0);
         for (n, taken) in [(2, 2.0 * round - pair), (3, 3.0 * round - 3.0 * pair + all)] {
-            let out = fillet_g2_raw(&b, &edges[..n], 1.0, center).unwrap();
+            let out = fillet_g2_raw(&Ctx::NONE, &b, &edges[..n], 1.0, center).unwrap();
             assert!(
                 crate::check::check(&out).is_empty(),
                 "{:?}",

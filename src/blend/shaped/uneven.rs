@@ -725,7 +725,7 @@ mod tests {
             (at(12.0, 6.0, 12.0), radii[1]),
             (at(12.0, 12.0, 6.0), radii[2]),
         ];
-        fillet_radii(&b, &edges).unwrap()
+        fillet_radii(&crate::ctx::Ctx::NONE, &b, &edges).unwrap()
     }
 
     /// A box `x` long and 12 square, with its three edges at the corner (x, 12, 12) and their

@@ -40,56 +40,6 @@ pub fn full_round(
     ctx.finish(crate::blend::full_round(s, side_a, middle, side_b, feature))
 }
 
-/// [`crate::blend::fillet_conic`], under `ctx`.
-pub fn fillet_conic(
-    ctx: &Ctx,
-    s: &Brep,
-    edges: &[EdgeId],
-    setback: f64,
-    rho: f64,
-    feature: &str,
-) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::blend::fillet_conic(s, edges, setback, rho, feature))
-}
-
-/// [`crate::blend::fillet_conic_two_edges`], under `ctx`.
-#[allow(clippy::too_many_arguments)]
-pub fn fillet_conic_two_edges(
-    ctx: &Ctx,
-    s: &Brep,
-    edge: EdgeId,
-    first: FaceId,
-    along_first: f64,
-    along_other: f64,
-    rho: f64,
-    feature: &str,
-) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::blend::fillet_conic_two_edges(
-        s,
-        edge,
-        first,
-        along_first,
-        along_other,
-        rho,
-        feature,
-    ))
-}
-
-/// [`crate::blend::fillet_g2`], under `ctx`.
-pub fn fillet_g2(
-    ctx: &Ctx,
-    s: &Brep,
-    edges: &[EdgeId],
-    offset: f64,
-    center: f64,
-    feature: &str,
-) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::blend::fillet_g2(s, edges, offset, center, feature))
-}
-
 /// [`crate::blend::fillet_variable`], under `ctx`.
 pub fn fillet_variable(
     ctx: &Ctx,
@@ -103,53 +53,6 @@ pub fn fillet_variable(
     ctx.poll()?;
     ctx.finish(crate::blend::fillet_variable(
         s, e, from, r_from, r_to, feature,
-    ))
-}
-
-/// [`crate::blend::fillet_radii`], under `ctx`.
-pub fn fillet_radii(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)], feature: &str) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::blend::fillet_radii(s, edges, feature))
-}
-
-/// [`crate::blend::chamfer_distances`], under `ctx`.
-pub fn chamfer_distances(
-    ctx: &Ctx,
-    s: &Brep,
-    edges: &[(EdgeId, f64)],
-    feature: &str,
-) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::blend::chamfer_distances(s, edges, feature))
-}
-
-/// [`crate::blend::fillet_setback`], under `ctx`.
-pub fn fillet_setback(
-    ctx: &Ctx,
-    s: &Brep,
-    edges: &[EdgeId],
-    radius: f64,
-    setback: f64,
-    feature: &str,
-) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::blend::fillet_setback(
-        s, edges, radius, setback, feature,
-    ))
-}
-
-/// [`crate::blend::fillet_setback_g2`], under `ctx`.
-pub fn fillet_setback_g2(
-    ctx: &Ctx,
-    s: &Brep,
-    edges: &[EdgeId],
-    radius: f64,
-    setback: f64,
-    feature: &str,
-) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::blend::fillet_setback_g2(
-        s, edges, radius, setback, feature,
     ))
 }
 

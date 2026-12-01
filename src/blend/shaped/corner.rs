@@ -31,6 +31,7 @@ use super::{
 };
 use crate::{
     boolean,
+    ctx::Ctx,
     error::{Error, Result},
     geom::{Curve, NurbsCurve, NurbsSurface, Surface},
     loft::rail::basis,
@@ -321,13 +322,31 @@ pub fn fillet_setback_g2(
     setback: f64,
     feature: &str,
 ) -> Result<Brep> {
+    crate::blend::twins::fillet_setback_g2(&Ctx::NONE, s, edges, radius, setback, feature)
+}
+
+/// [`fillet_setback_g2`] under `ctx`.
+pub(in crate::blend) fn fillet_setback_g2_in(
+    ctx: &Ctx,
+    s: &Brep,
+    edges: &[EdgeId],
+    radius: f64,
+    setback: f64,
+    feature: &str,
+) -> Result<Brep> {
     Ok(named_made(
-        fillet_setback_g2_raw(s, edges, radius, setback)?,
+        fillet_setback_g2_raw(ctx, s, edges, radius, setback)?,
         feature,
     ))
 }
 
-fn fillet_setback_g2_raw(s: &Brep, edges: &[EdgeId], radius: f64, setback: f64) -> Result<Brep> {
+fn fillet_setback_g2_raw(
+    ctx: &Ctx,
+    s: &Brep,
+    edges: &[EdgeId],
+    radius: f64,
+    setback: f64,
+) -> Result<Brep> {
     let (d, sb) = (radius, setback);
     let (at, mut a) = square_corner(s, edges, d, sb)?;
     if a[0].cross(a[1]).dot(a[2]) < 0.0 {
@@ -336,7 +355,7 @@ fn fillet_setback_g2_raw(s: &Brep, edges: &[EdgeId], radius: f64, setback: f64) 
     let w = gn_equal_area_w(2, FRAC_PI_2);
     // The cube goes first and each fillet starts inside it: what the fillets would cut from
     // each other lies within the cube, and goes with it.
-    let mut cut = boolean::difference(s, &corner_cube(at, &a, sb)?)?;
+    let mut cut = boolean::twins::difference_in(ctx, s, &corner_cube(at, &a, sb)?)?;
     for &e in edges {
         let x = s.edge(e);
         let far = [x.start, x.end].map(|v| s.vertex(v).point);
@@ -348,7 +367,9 @@ fn fillet_setback_g2_raw(s: &Brep, edges: &[EdgeId], radius: f64, setback: f64) 
         let along = (far - at)
             .unit()
             .ok_or_else(|| Error::InvalidInput("an edge of no length".into()))?;
+        ctx.poll()?;
         cut = section_cut(
+            ctx,
             &cut,
             at + (far - at) * 0.5 + along * (0.5 * sb),
             Some(at + along * (0.5 * sb)),
@@ -560,7 +581,7 @@ mod tests {
             at(10.0, 5.0, 10.0),
             at(10.0, 10.0, 5.0),
         ];
-        fillet_setback_g2_raw(&b, &edges, radius, setback).unwrap()
+        fillet_setback_g2_raw(&Ctx::NONE, &b, &edges, radius, setback).unwrap()
     }
 
     /// The corner's faces: nine, each on the corner's surface and square to its gradient.

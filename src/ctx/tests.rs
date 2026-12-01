@@ -656,3 +656,62 @@ fn a_canceled_trace_is_not_kept_for_the_next_boolean() {
         );
     }
 }
+
+/// `run` canceled at `count` polls spread through it: each is [`Error::Canceled`] at
+/// [`Stage::Blending`], and past the last poll the result is the plain one.
+fn canceled_at_some(name: &str, count: u64, run: impl Fn(&Ctx) -> Result<Brep>) {
+    let counting = Ctx::canceling_at(u64::MAX);
+    let plain = run(&counting).unwrap();
+    assert!(done(&counting), "{name}");
+    let polls = counting.polls();
+    assert!(polls > count, "{name}: {polls} polls");
+    for k in 1..=count {
+        let n = k * polls / count;
+        let stopped = Ctx::canceling_at(n);
+        assert!(
+            matches!(run(&stopped), Err(Error::Canceled)),
+            "{name}, poll {n}"
+        );
+        assert_eq!(
+            stopped.progress().stage,
+            Stage::Blending,
+            "{name}, poll {n}"
+        );
+    }
+    assert_eq!(run(&Ctx::canceling_at(polls + 1)).unwrap(), plain, "{name}");
+}
+
+#[test]
+fn a_shaped_blend_canceled_as_it_goes_is_canceled_or_the_plain_blend() {
+    // A 10 cube's three edges at its corner (10, 10, 10).
+    let b = extrude(
+        &Profile::rect(Vec2::new(5.0, 5.0), 10.0, 10.0),
+        &Frame::WORLD,
+        10.0,
+        "p",
+    )
+    .unwrap();
+    let at = |x, y, z| {
+        crate::measure::edge_at(&b, crate::math::Point3::new(x, y, z))
+            .unwrap()
+            .0
+    };
+    let corner = [
+        at(5.0, 10.0, 10.0),
+        at(10.0, 5.0, 10.0),
+        at(10.0, 10.0, 5.0),
+    ];
+    let sizes = [(corner[0], 1.0), (corner[1], 2.0), (corner[2], 1.0)];
+    canceled_anywhere("chamfer distances", |ctx| {
+        super::blend::chamfer_distances(ctx, &b, &sizes, "f")
+    });
+    canceled_anywhere("conic", |ctx| {
+        super::blend::fillet_conic(ctx, &b, &corner, 1.0, 0.5, "f")
+    });
+    canceled_at_some("setback", 8, |ctx| {
+        super::blend::fillet_setback(ctx, &b, &corner, 1.0, 3.0, "f")
+    });
+    canceled_at_some("curvature-continuous setback", 4, |ctx| {
+        super::blend::fillet_setback_g2(ctx, &b, &corner, 1.0, 3.0, "f")
+    });
+}
