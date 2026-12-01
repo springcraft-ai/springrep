@@ -5,6 +5,7 @@
 use std::f64::consts::TAU;
 
 use super::domain::{Domain, Sampler, Trim, UvMap, direction_angle, polygon_area, wrap_angle};
+use crate::hash::HashMap;
 use crate::{Error, Result, geom::Surface, math::Vec2};
 
 /// How far apart, in mm along the surface, two parameter-plane images of one vertex may be and
@@ -269,6 +270,32 @@ pub(crate) fn split(
     )
 }
 
+/// The graph's nodes, each a vertex at a place, and the node of each end given in turn: the first
+/// node made of the same vertex that `near` holds the end's place near (`near(v, node, end)`), or
+/// a new one. Each vertex's nodes are kept apart, in the order made: the first of them `near`
+/// holds is the first of all the nodes it holds and that are the vertex's, which is what a search
+/// of all the nodes in order finds.
+fn node_ids(
+    ends: impl Iterator<Item = (usize, Vec2)>,
+    near: &dyn Fn(usize, Vec2, Vec2) -> bool,
+) -> (Vec<(usize, Vec2)>, Vec<usize>) {
+    let mut nodes: Vec<(usize, Vec2)> = Vec::new();
+    let mut of_vertex: HashMap<usize, Vec<usize>> = HashMap::default();
+    let mut out = Vec::new();
+    for (v, uv) in ends {
+        let mine = of_vertex.entry(v).or_default();
+        match mine.iter().find(|&&i| near(v, nodes[i].1, uv)) {
+            Some(&i) => out.push(i),
+            None => {
+                nodes.push((v, uv));
+                mine.push(nodes.len() - 1);
+                out.push(nodes.len() - 1);
+            }
+        }
+    }
+    (nodes, out)
+}
+
 /// As [`split`], the domains it builds built with `sampler`, which the caller builds the pieces'
 /// domains with too.
 #[allow(clippy::too_many_arguments)]
@@ -285,11 +312,10 @@ pub(crate) fn split_sampled(
     if cuts.is_empty() {
         return Ok(vec![boundary]);
     }
-    let whole = Domain::sampled(surface.clone(), reversed, boundary.clone(), sampler);
     let g = Graph {
         surface,
         sigma: if reversed { -1.0 } else { 1.0 },
-        scale: whole.scale(),
+        scale: Domain::sampled_scale(surface, &boundary, sampler),
     };
     let boundary: Vec<Vec<Trim>> = boundary
         .into_iter()
@@ -312,23 +338,12 @@ pub(crate) fn split_sampled(
     let mut alive = vec![true; hs.len()];
 
     // Nodes: a vertex at one place in the parameter plane.
-    let mut nodes: Vec<(usize, Vec2)> = Vec::new();
-    let node_of = |v: usize, uv: Vec2, nodes: &mut Vec<(usize, Vec2)>| -> usize {
-        if let Some(i) = nodes
-            .iter()
-            .position(|&(w, p)| w == v && g.metric(p, uv) <= NODE_GAP.max(2.0 * vertex_tol(v)))
-        {
-            return i;
-        }
-        nodes.push((v, uv));
-        nodes.len() - 1
-    };
-    let mut start = Vec::with_capacity(hs.len());
-    let mut end = Vec::with_capacity(hs.len());
-    for h in &hs {
-        start.push(node_of(h.v0, h.uv0, &mut nodes));
-        end.push(node_of(h.v1, h.uv1, &mut nodes));
-    }
+    let (nodes, ends) = node_ids(
+        hs.iter().flat_map(|h| [(h.v0, h.uv0), (h.v1, h.uv1)]),
+        &|v, p, uv| g.metric(p, uv) <= NODE_GAP.max(2.0 * vertex_tol(v)),
+    );
+    let start: Vec<usize> = ends.iter().step_by(2).copied().collect();
+    let end: Vec<usize> = ends.iter().skip(1).step_by(2).copied().collect();
 
     // A cut that ends where nothing else does bounds no region, unless it is a slit.
     loop {
@@ -552,6 +567,51 @@ mod tests {
     use std::f64::consts::PI;
 
     use super::*;
+
+    // Nodes found through each vertex's own list are those a search of every node in order finds:
+    // random ends of a few vertices, near when within a random reach of each other.
+    #[test]
+    fn nodes_by_vertex_are_the_nodes_a_search_of_all_finds() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for _ in 0..200 {
+            let n = 1 + (next() * 60.0) as usize;
+            let vertices = 1 + (next() * 8.0) as usize;
+            let reach = 0.05 + next() * 0.3;
+            let ends: Vec<(usize, Vec2)> = (0..n)
+                .map(|_| {
+                    let v = (next() * vertices as f64) as usize;
+                    (v, Vec2::new(next(), next()))
+                })
+                .collect();
+            let near = |_: usize, p: Vec2, q: Vec2| p.dist(q) <= reach;
+            let (nodes, ids) = node_ids(ends.iter().copied(), &near);
+            let mut want_nodes: Vec<(usize, Vec2)> = Vec::new();
+            let mut want = Vec::new();
+            for &(v, uv) in &ends {
+                match want_nodes
+                    .iter()
+                    .position(|&(w, p)| w == v && near(v, p, uv))
+                {
+                    Some(i) => want.push(i),
+                    None => {
+                        want_nodes.push((v, uv));
+                        want.push(want_nodes.len() - 1);
+                    }
+                }
+            }
+            assert_eq!(ids, want);
+            assert_eq!(nodes.len(), want_nodes.len());
+            assert!(nodes.iter().zip(&want_nodes).all(|(a, b)| a.0 == b.0
+                && a.1.x.to_bits() == b.1.x.to_bits()
+                && a.1.y.to_bits() == b.1.y.to_bits()));
+        }
+    }
 
     // A great circle of the unit sphere from (0, −1, 0) to (0, 1, 0) that passes 0.01 rad from the
     // south pole: its longitude turns half round within a few hundredths of its length there. What

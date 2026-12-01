@@ -663,7 +663,7 @@ impl Brep {
         let bits: Box<[u64]> = ts.iter().map(|t| t.to_bits()).collect();
         let kept = &self.memo(f).uvs;
         let found = kept.lock().ok().and_then(|k| {
-            let x = k.coedges.iter().find(|x| *x.key == *key)?;
+            let x = &k.coedges[k.position(&key)?];
             Some(x.answers.iter().find(|a| a.0 == bits)?.1.to_vec())
         });
         if let Some(uvs) = found {
@@ -681,8 +681,15 @@ impl Brep {
         }
         let uvs = self.coedge_uvs_anew(c, ts, Some((f, &key)));
         if let Ok(mut k) = kept.lock()
-            && let Some(i) = entry(&mut k, &key)
-            && k.held + memo::KeptUvs::PER_PARAMETER * ts.len() <= memo::KeptUvs::MOST
+            && let Some(i) = {
+                if k.by_coedges == 0 {
+                    let face = self.face(f);
+                    let n: usize = face.loops.iter().map(|&l| self.lp(l).coedges.len()).sum();
+                    k.by_coedges = memo::KeptUvs::PER_COEDGE * n;
+                }
+                entry(&mut k, &key)
+            }
+            && k.held + memo::KeptUvs::PER_PARAMETER * ts.len() <= k.room()
         {
             k.held += memo::KeptUvs::PER_PARAMETER * ts.len();
             k.coedges[i]
@@ -714,7 +721,7 @@ impl Brep {
         // Where this coedge's scan of this run is kept: its entry, and the scan's place in it.
         let find = |k: &memo::KeptUvs| {
             let key = kept?.1;
-            let i = k.coedges.iter().position(|x| *x.key == *key)?;
+            let i = k.position(key)?;
             Some((i, k.coedges[i].scans.iter().position(|s| s.ends == ends)))
         };
         let store = kept.map(|(f, _)| &self.memo(f).uvs);
@@ -1146,19 +1153,14 @@ impl Brep {
 /// The place in `k` of the entry kept for a coedge with `key`, made where there is none and room
 /// for one.
 fn entry(k: &mut memo::KeptUvs, key: &[u8]) -> Option<usize> {
-    if let Some(i) = k.coedges.iter().position(|x| *x.key == *key) {
+    if let Some(i) = k.position(key) {
         return Some(i);
     }
-    if k.held + key.len() > memo::KeptUvs::MOST {
+    if k.held + key.len() > k.room() {
         return None;
     }
     k.held += key.len();
-    k.coedges.push(memo::KeptCoedge {
-        key: key.into(),
-        answers: Vec::new(),
-        scans: Vec::new(),
-    });
-    Some(k.coedges.len() - 1)
+    Some(k.push(key))
 }
 
 /// The steps of [`Brep::coedge_uvs`]'s dense run from `t0` to `t1` along `curve` on `surface` that
@@ -1269,6 +1271,72 @@ mod tests {
         let mut c = b.clone();
         c.memos = memo::Memos(c.memos.0.iter().map(|_| Arc::default()).collect());
         c
+    }
+
+    /// Entries looked up by their keys' hashes are those a search of every entry in order finds,
+    /// for random keys of a few bytes, many alike, and keys never kept.
+    #[test]
+    fn kept_coedges_are_found_by_key_as_a_search_of_all_finds_them() {
+        let mut seed = 0x0dd5_ca1e_0000_0005u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed >> 33
+        };
+        let mut kept = memo::KeptUvs::default();
+        for _ in 0..2000 {
+            let key: Vec<u8> = (0..1 + next() % 4).map(|_| (next() % 3) as u8).collect();
+            let want = kept.coedges.iter().position(|x| *x.key == *key);
+            assert_eq!(kept.position(&key), want);
+            if want.is_none() && next() % 2 == 0 {
+                assert_eq!(kept.push(&key), kept.coedges.len() - 1);
+            }
+        }
+        assert!(kept.coedges.len() > 20);
+    }
+
+    /// A face of many loops, a sphere's with poles drilled through crosswise, keeps its poles'
+    /// points as a pass over its coedges finds them, and its coedges' keys are those a copy
+    /// working everything out anew writes.
+    #[test]
+    fn a_face_of_many_loops_keeps_its_poles_as_a_pass_finds_them() {
+        let ball = primitive::sphere(&Frame::WORLD, 10.0, "ball").unwrap();
+        let rods: Vec<Brep> = (0..12)
+            .map(|k| {
+                let a = std::f64::consts::TAU * k as f64 / 12.0;
+                let at = Vec3::new(-20.0, 6.0 * a.cos(), 6.0 * a.sin());
+                let frame = Frame::from_axis(at, Vec3::X).unwrap();
+                primitive::cylinder(&frame, 0.5, 40.0, "rod").unwrap()
+            })
+            .collect();
+        let refs: Vec<&Brep> = rods.iter().collect();
+        let b = boolean::difference_all(&ball, &refs).unwrap();
+        let mut many = 0;
+        for f in b.face_ids() {
+            let scan: Vec<Point3> = b
+                .face(f)
+                .loops
+                .iter()
+                .flat_map(|&l| &b.lp(l).coedges)
+                .map(|&x| b.edge(b.coedge(x).edge))
+                .filter(|x| x.curve.is_none())
+                .map(|x| b.vertex(x.start).point)
+                .collect();
+            if b.face(f).loops.len() > 8 {
+                many += 1;
+                assert!(!scan.is_empty());
+            }
+            for _ in 0..2 {
+                assert_eq!(*b.face_poles(f), *scan);
+            }
+        }
+        assert!(many > 0);
+        let mut anew = fresh(&b);
+        anew.arena = memo::Arena::default();
+        for c in b.coedge_ids() {
+            assert_eq!(b.uv_key(c), anew.uv_key(c));
+        }
     }
 
     fn bits(uvs: &[Vec2]) -> Vec<(u64, u64)> {

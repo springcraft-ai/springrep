@@ -562,7 +562,7 @@ struct Work<'a> {
     tolerant: Vec<usize>,
     /// The widest tolerance of the inputs, which no tolerance grows past.
     cap: f64,
-    grid: HashMap<[i64; 3], Vec<usize>>,
+    grid: LookupMap<[i64; 3], Vec<usize>>,
     vmap: [Vec<usize>; 2],
     faces: Vec<Face>,
     face_of: [Vec<usize>; 2],
@@ -611,6 +611,50 @@ struct Hit {
 }
 
 const CELL: f64 = 1e-3;
+
+/// A hasher for the boolean's maps keyed by words, cells and bits, that are only looked up and
+/// filled, never passed over: the multiply-and-rotate hash the checker's own maps use, a few
+/// instructions a word where the standard keyed SipHash takes dozens. A map that is never passed
+/// over gives the same answers whatever its hasher, which places its entries and nothing else.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WordHasher(u64);
+
+impl std::hash::Hasher for WordHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for &w in words {
+            self.write_u64(u64::from_le_bytes(w));
+        }
+        if !rest.is_empty() {
+            let mut word = [0u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+    #[inline]
+    fn write_i64(&mut self, n: i64) {
+        self.write_u64(n as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        // Turned so the product's high bits, which every input bit reaches, place the entry.
+        self.0.rotate_left(26)
+    }
+}
+
+/// A map hashed by [`WordHasher`], for lookups only: never passed over.
+#[allow(clippy::disallowed_types)]
+pub(crate) type LookupMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<WordHasher>>;
 
 /// The furthest a grazing meeting is taken to lie from the intersection curve it belongs to.
 const GRAZE_REACH: f64 = 100.0 * tol::LINEAR;
@@ -829,8 +873,61 @@ pub(crate) fn locate_piece(dom: &Domain, pts: [Point3; 3]) -> Where {
     }
 }
 
+/// What a boolean keeps of face `f` of `b`, from `dom`, its domain from trims of the whole of each
+/// of its coedges, each sampled at [`coedge_params`]'s 17 parameters (as [`face_domain`] and
+/// `Work::original_domain` sample them), and `bbox`, [`face_bbox`] of it.
+fn face_images(b: &Brep, f: FaceId, dom: &Domain, bbox: Aabb) -> FaceImages {
+    let trims = b
+        .face(f)
+        .loops
+        .iter()
+        .zip(&dom.loops)
+        .map(|(&lp, l)| {
+            b.lp(lp)
+                .coedges
+                .iter()
+                .zip(l)
+                .map(|(&c, tr)| {
+                    let (t0, t1) = b.edge(b.coedge(c).edge).range;
+                    let ts = if b.coedge(c).reversed {
+                        [t1, t0]
+                    } else {
+                        [t0, t1]
+                    };
+                    let uvs = coedge_uv_at(b, c, &ts);
+                    TrimImage {
+                        t: (tr.t0, tr.t1),
+                        uv: (tr.uv0, tr.uv1),
+                        whole: (uvs[0], uvs[1]),
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    FaceImages {
+        trims,
+        samples: dom.samples().to_vec(),
+        boxes: dom.boxes().to_vec(),
+        bbox,
+    }
+}
+
 /// Face `f`'s trimmed domain outside any boolean: its trims numbered by the arena's vertices.
+///
+/// A face of many loops is worked out here as a boolean's setting up works it out, so what that
+/// keeps of it is kept for the boolean too, where nothing is yet: the checker builds the domain of
+/// each such face of a boolean's result, which the next boolean takes as an input. Nothing kept
+/// is read here.
 pub(crate) fn face_domain(b: &Brep, f: FaceId) -> Domain {
+    let dom = face_domain_anew(b, f);
+    let memo = b.memo(f);
+    if b.face(f).loops.len() > 8 && memo.images.get().is_none() {
+        let _ = memo.images.set(face_images(b, f, &dom, face_bbox(&dom)));
+    }
+    dom
+}
+
+fn face_domain_anew(b: &Brep, f: FaceId) -> Domain {
     let face = b.face(f);
     let loops = face
         .loops
@@ -863,7 +960,7 @@ impl<'a> Work<'a> {
             widest: tol::LINEAR,
             tolerant: Vec::new(),
             cap: tol::LINEAR,
-            grid: HashMap::default(),
+            grid: LookupMap::default(),
             vmap: [Vec::new(), Vec::new()],
             faces: Vec::new(),
             face_of: [Vec::new(), Vec::new()],
@@ -1101,55 +1198,28 @@ impl<'a> Work<'a> {
             );
             return (dom, img.bbox);
         }
+        let (dom, bbox) = self.original_domain_anew(side, f);
+        let _ = b.memo(f).images.set(face_images(b, f, &dom, bbox));
+        (dom, bbox)
+    }
+
+    /// [`Work::original_domain`] worked out, nothing kept read.
+    fn original_domain_anew(&self, side: usize, f: FaceId) -> (Domain, Aabb) {
+        let b = self.breps[side];
+        let face = b.face(f);
         let loops: Vec<Vec<Trim>> = face
             .loops
             .iter()
-            .map(|lp| {
-                coedges(lp)
+            .map(|&lp| {
+                b.lp(lp)
+                    .coedges
+                    .iter()
                     .map(|&c| self.coedge_trim(side, c, usize::MAX))
-                    .collect()
-            })
-            .collect();
-        let ends = face
-            .loops
-            .iter()
-            .map(|lp| {
-                coedges(lp)
-                    .map(|&c| {
-                        let (t0, t1) = b.edge(b.coedge(c).edge).range;
-                        let ts = if b.coedge(c).reversed {
-                            [t1, t0]
-                        } else {
-                            [t0, t1]
-                        };
-                        let uvs = coedge_uv_at(b, c, &ts);
-                        (uvs[0], uvs[1])
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        let trims = loops
-            .iter()
-            .zip(&ends)
-            .map(|(l, e)| {
-                l.iter()
-                    .zip(e)
-                    .map(|(tr, &whole)| TrimImage {
-                        t: (tr.t0, tr.t1),
-                        uv: (tr.uv0, tr.uv1),
-                        whole,
-                    })
                     .collect()
             })
             .collect();
         let dom = Domain::new(face.surface.clone(), face.reversed, loops);
         let bbox = face_bbox(&dom);
-        let _ = b.memo(f).images.set(FaceImages {
-            trims,
-            samples: dom.samples().to_vec(),
-            boxes: dom.boxes().to_vec(),
-            bbox,
-        });
         (dom, bbox)
     }
 

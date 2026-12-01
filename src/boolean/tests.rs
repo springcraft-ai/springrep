@@ -2340,3 +2340,141 @@ fn a_spheroid_built_by_revolving_touches_a_plane_at_its_pole_as_its_curvature_th
     }
     println!("worst relative error of the reach {worst:.1e}");
 }
+
+/// A plate with a 6 by 6 grid of round holes through it, made in one boolean: its top and bottom
+/// faces hold 37 loops each.
+fn holed_plate() -> Brep {
+    let plate = block([0.0, 0.0, 0.0], [12.0, 12.0, 2.0]);
+    let pins: Vec<Brep> = (0..36)
+        .map(|k| {
+            let at = [1.0 + 2.0 * (k / 6) as f64, 1.0 + 2.0 * (k % 6) as f64, -1.0];
+            rod(at, [0.0, 0.0, 1.0], 0.3 + 0.02 * (k % 5) as f64, 4.0)
+        })
+        .collect();
+    let refs: Vec<&Brep> = pins.iter().collect();
+    difference_all(&plate, &refs).unwrap()
+}
+
+/// What the checker keeps of a face of many loops for the boolean is what the boolean's setting
+/// up works out of it, to the bit, and the domain the boolean builds from it is the one it would
+/// build anew: the same trims, polylines, boxes and window.
+#[test]
+fn a_face_of_many_loops_is_kept_as_the_boolean_works_it_out() {
+    let plate = holed_plate();
+    let tool = rod([5.0, 5.0, -1.0], [0.0, 0.0, 1.0], 0.2, 4.0);
+    let w = Work::new([&plate, &tool]);
+    let bits2 = |p: Vec2| (p.x.to_bits(), p.y.to_bits());
+    let bits3 = |b: &Aabb| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].map(f64::to_bits);
+    let same_images = |a: &FaceImages, b: &FaceImages| {
+        assert_eq!(a.trims.len(), b.trims.len());
+        for (la, lb) in a.trims.iter().zip(&b.trims) {
+            assert_eq!(la.len(), lb.len());
+            for (x, y) in la.iter().zip(lb) {
+                assert_eq!(
+                    (x.t.0.to_bits(), x.t.1.to_bits()),
+                    (y.t.0.to_bits(), y.t.1.to_bits())
+                );
+                assert_eq!(
+                    (bits2(x.uv.0), bits2(x.uv.1)),
+                    (bits2(y.uv.0), bits2(y.uv.1))
+                );
+                assert_eq!(
+                    (bits2(x.whole.0), bits2(x.whole.1)),
+                    (bits2(y.whole.0), bits2(y.whole.1))
+                );
+            }
+        }
+        assert_eq!(a.samples, b.samples);
+        assert_eq!(a.boxes, b.boxes);
+        assert_eq!(bits3(&a.bbox), bits3(&b.bbox));
+    };
+    let mut many = 0;
+    for (k, f) in plate.face_ids().enumerate() {
+        let (dom, bbox) = w.original_domain_anew(0, f);
+        let worked = face_images(&plate, f, &dom, bbox);
+        let checked_dom = face_domain_anew(&plate, f);
+        let checked = face_images(&plate, f, &checked_dom, face_bbox(&checked_dom));
+        same_images(&worked, &checked);
+        if plate.face(f).loops.len() > 8 {
+            many += 1;
+            // Kept by the checker when the plate was made.
+            same_images(plate.memo(f).images.get().unwrap(), &worked);
+        }
+        let kept = &w.faces[w.face_of[0][k]];
+        assert_eq!(bits3(&kept.bbox), bits3(&bbox));
+        assert_eq!(kept.dom.samples(), dom.samples());
+        assert_eq!(kept.dom.boxes(), dom.boxes());
+        assert_eq!(
+            (bits2(kept.dom.lo), bits2(kept.dom.hi)),
+            (bits2(dom.lo), bits2(dom.hi))
+        );
+        for (x, y) in kept.dom.trims().zip(dom.trims()) {
+            assert_eq!(
+                (x.t0.to_bits(), x.t1.to_bits()),
+                (y.t0.to_bits(), y.t1.to_bits())
+            );
+            assert_eq!((bits2(x.uv0), bits2(x.uv1)), (bits2(y.uv0), bits2(y.uv1)));
+            assert_eq!((x.v0, x.v1, x.forward), (y.v0, y.v1, y.forward));
+        }
+    }
+    assert_eq!(many, 2);
+}
+
+/// Two faces on closed-form surfaces, not both planes, lie on one surface exactly where
+/// `same_domain` says, so merging faces asks it alone: faces of blocks, rods, balls, rings and
+/// cones in random places, among them copies of one another.
+#[test]
+fn closed_form_faces_but_planes_are_on_one_surface_where_their_surfaces_say() {
+    let mut seed = 0x0dd5_ca1e_0000_0006u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut solids: Vec<Brep> = Vec::new();
+    for k in 0..10 {
+        let at = Vec3::new((3.0 * next()).floor(), (3.0 * next()).floor(), 0.0);
+        let frame = Frame::new(at, Vec3::Z, Vec3::X).unwrap();
+        let s = match k % 4 {
+            0 => crate::primitive::cylinder(&frame, 1.0 + (2.0 * next()).floor(), 2.0, "c"),
+            1 => crate::primitive::sphere(&frame, 1.0 + (2.0 * next()).floor(), "s"),
+            2 => crate::primitive::torus(&frame, 3.0, 1.0, "t"),
+            _ => crate::primitive::block(&frame, Vec3::new(1.0, 2.0, 3.0), "b"),
+        };
+        let s = s.unwrap();
+        solids.push(s.clone());
+        solids.push(s);
+    }
+    let faces: Vec<(Surface, Domain)> = solids
+        .iter()
+        .flat_map(|b| {
+            b.face_ids()
+                .map(move |f| (b.face(f).surface.clone(), face_domain(b, f)))
+        })
+        .collect();
+    let closed = |s: &Surface| {
+        matches!(
+            s,
+            Surface::Plane(_)
+                | Surface::Cylinder(_)
+                | Surface::Cone(_)
+                | Surface::Sphere(_)
+                | Surface::Torus(_)
+        )
+    };
+    let (mut asked, mut one) = (0, 0);
+    for (sa, da) in &faces {
+        for (sb, db) in &faces {
+            let planes = matches!((sa, sb), (Surface::Plane(_), Surface::Plane(_)));
+            if !(closed(sa) && closed(sb)) || planes {
+                continue;
+            }
+            asked += 1;
+            let same = ssi::same_domain(sa, sb);
+            one += usize::from(same);
+            assert_eq!(ssi::same_domain_faces(da, db), same);
+        }
+    }
+    assert!(asked > 100 && one > 10);
+}

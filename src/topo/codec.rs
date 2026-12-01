@@ -315,16 +315,41 @@ impl Brep {
             }
             _ => 0u8.put(&mut w),
         }
-        let poles: Vec<Point3> = face
-            .loops
-            .iter()
-            .flat_map(|&l| &self.lp(l).coedges)
-            .map(|&x| self.edge(self.coedge(x).edge))
-            .filter(|x| x.curve.is_none())
-            .map(|x| self.vertex(x.start).point)
-            .collect();
-        poles.put(&mut w);
+        // Written as the `Vec` of them is.
+        let poles = self.face_poles(lp.face);
+        poles.len().put(&mut w);
+        for p in poles.iter() {
+            p.put(&mut w);
+        }
         Some(w.0)
+    }
+
+    /// The vertices of face `f`'s pole edges, in the order of its loops and coedges. A face of
+    /// many loops asks for them once for each of its coedges, so they are kept in the arena's
+    /// memo, which every change to the arena drops: they are what a pass over the face finds.
+    pub(super) fn face_poles(&self, f: FaceId) -> Arc<[Point3]> {
+        let anew = || -> Arc<[Point3]> {
+            self.face(f)
+                .loops
+                .iter()
+                .flat_map(|&l| &self.lp(l).coedges)
+                .map(|&x| self.edge(self.coedge(x).edge))
+                .filter(|x| x.curve.is_none())
+                .map(|x| self.vertex(x.start).point)
+                .collect()
+        };
+        if self.face(f).loops.len() <= 8 {
+            return anew();
+        }
+        let kept = &self.arena().poles;
+        if let Some(p) = kept.lock().ok().and_then(|k| k.get(&f).cloned()) {
+            return p;
+        }
+        let p = anew();
+        if let Ok(mut k) = kept.lock() {
+            k.insert(f, p.clone());
+        }
+        p
     }
 
     /// Every id the arena holds names an entity of it.

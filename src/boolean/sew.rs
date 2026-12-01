@@ -454,8 +454,23 @@ pub(super) fn merge_same_domain(
     let mut parent: Vec<usize> = (0..n).collect();
     let domains: Vec<std::cell::OnceCell<Domain>> = (0..n).map(|_| Default::default()).collect();
     let domain = |i: usize| domains[i].get_or_init(|| faces[i].domain(sampler));
+    // `same_domain_faces` answers two closed-form surfaces other than two planes by
+    // `same_domain` of them alone, which is false here: their domains are not built for it.
+    let closed = |s: &Surface| {
+        matches!(
+            s,
+            Surface::Plane(_)
+                | Surface::Cylinder(_)
+                | Surface::Cone(_)
+                | Surface::Sphere(_)
+                | Surface::Torus(_)
+        )
+    };
     let same = |f: usize, g: usize| {
-        same_domain(&faces[f].surface, &faces[g].surface) || same_domain_faces(domain(f), domain(g))
+        let (sf, sg) = (&faces[f].surface, &faces[g].surface);
+        let planes = matches!((sf, sg), (Surface::Plane(_), Surface::Plane(_)));
+        same_domain(sf, sg)
+            || (!(closed(sf) && closed(sg) && !planes) && same_domain_faces(domain(f), domain(g)))
     };
     let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
     // Two faces merge across a piece they are partners on: its only two uses, or a pair of its

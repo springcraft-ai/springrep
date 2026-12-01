@@ -1,7 +1,7 @@
 //! A face's trimmed domain: its loops as trims (directed curve pieces with their parameter-plane
 //! images), point-in-face classification by an exact winding number, and interior points.
 
-use crate::hash::HashMap;
+use super::LookupMap;
 use std::cell::RefCell;
 use std::f64::consts::TAU;
 use std::rc::Rc;
@@ -9,6 +9,7 @@ use std::rc::Rc;
 use crate::{
     geom::{BSpline, Curve, Surface},
     math::{Aabb, Point3, Vec2, Vec3},
+    mesh::bvh::Bvh,
     numeric::solve2,
     tol,
     topo::{
@@ -663,6 +664,14 @@ pub(crate) enum Where {
     Inside(Vec2),
 }
 
+/// How far `surface` carries a unit step of each parameter at the middle of the window from `lo`
+/// to `hi`.
+fn scale_over(surface: &Surface, lo: Vec2, hi: Vec2) -> Vec2 {
+    let mid = (lo + hi) * 0.5;
+    let (_, su, sv) = surface.d1(mid.x, mid.y);
+    Vec2::new(su.norm().max(1e-12), sv.norm().max(1e-12))
+}
+
 /// A face's trimmed domain on its surface.
 #[derive(Clone, Debug)]
 pub(crate) struct Domain {
@@ -676,6 +685,11 @@ pub(crate) struct Domain {
     samples: Vec<Vec<Vec<Vec2>>>,
     /// Each trim's [`chord_mids`], worked out at the first winding asked for.
     mids: std::cell::OnceCell<Vec<Vec<Vec<Vec2>>>>,
+    /// Each loop's sample box grown by its own size each way, worked out at the first
+    /// [`Domain::inside_without`] asked for: a function of the samples alone.
+    reach: std::cell::OnceCell<Vec<(Vec2, Vec2)>>,
+    /// A tree over those boxes for a domain of many loops, where all are finite.
+    reach_tree: std::cell::OnceCell<Option<Bvh>>,
     /// Each trim's local tolerance where an imported edge carries one above [`tol::LINEAR`]: a
     /// point within it of the trim's curve is on the boundary, though off the surface by as much.
     tols: Option<Vec<Vec<f64>>>,
@@ -688,10 +702,10 @@ pub(crate) struct Domain {
 #[derive(Default)]
 pub(crate) struct Sampler {
     /// Each distinct surface, by [`surface_key`].
-    surfaces: RefCell<HashMap<[u64; 4], Vec<Rc<Surface>>>>,
-    polylines: RefCell<HashMap<TrimKey, Vec<Kept>>>,
+    surfaces: RefCell<LookupMap<[u64; 4], Vec<Rc<Surface>>>>,
+    polylines: RefCell<LookupMap<TrimKey, Vec<Kept>>>,
     /// Boxes of spline curves' ranges, each with its curve, held as a polyline's is.
-    boxes: RefCell<HashMap<RangeKey, Vec<KeptBox>>>,
+    boxes: RefCell<LookupMap<RangeKey, Vec<KeptBox>>>,
 }
 
 /// A trim's curve, by address, its range and its ends in the parameter plane.
@@ -909,6 +923,8 @@ impl Domain {
             boxes,
             samples,
             mids: std::cell::OnceCell::new(),
+            reach: std::cell::OnceCell::new(),
+            reach_tree: std::cell::OnceCell::new(),
             tols: None,
         }
     }
@@ -1081,27 +1097,50 @@ impl Domain {
     /// bound. A loop whose sampled box, widened by its own size, misses the point cannot wind
     /// round it.
     pub(crate) fn inside_without(&self, uv: Vec2, skip: usize) -> bool {
-        let reach: Vec<(Vec2, Vec2)> = self
-            .samples
-            .iter()
-            .map(|l| {
-                let (mut lo, mut hi) = (
-                    Vec2::new(f64::INFINITY, f64::INFINITY),
-                    Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-                );
-                for &p in l.iter().flatten() {
-                    lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
-                    hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
-                }
-                let pad = Vec2::new(hi.x - lo.x, hi.y - lo.y);
-                (
-                    Vec2::new(lo.x - pad.x, lo.y - pad.y),
-                    Vec2::new(hi.x + pad.x, hi.y + pad.y),
-                )
-            })
-            .collect();
+        let reach = self.reach.get_or_init(|| {
+            self.samples
+                .iter()
+                .map(|l| {
+                    let (mut lo, mut hi) = (
+                        Vec2::new(f64::INFINITY, f64::INFINITY),
+                        Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+                    );
+                    for &p in l.iter().flatten() {
+                        lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+                        hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+                    }
+                    let pad = Vec2::new(hi.x - lo.x, hi.y - lo.y);
+                    (
+                        Vec2::new(lo.x - pad.x, lo.y - pad.y),
+                        Vec2::new(hi.x + pad.x, hi.y + pad.y),
+                    )
+                })
+                .collect()
+        });
+        // The loops whose boxes hold a point, in order: for many loops, those the tree finds,
+        // which are every box that holds it.
+        let tree = self.reach_tree.get_or_init(|| {
+            let flat = |(lo, hi): &(Vec2, Vec2)| Aabb {
+                min: Vec3::new(lo.x, lo.y, 0.0),
+                max: Vec3::new(hi.x, hi.y, 0.0),
+            };
+            let finite =
+                |(lo, hi): &&(Vec2, Vec2)| [lo.x, lo.y, hi.x, hi.y].iter().all(|x| x.is_finite());
+            (reach.len() > 32 && reach.iter().all(|r| finite(&r)))
+                .then(|| Bvh::of_boxes(reach.iter().map(flat).collect()))
+        });
+        let mut found = Vec::new();
         self.images(uv).into_iter().any(|q| {
-            let total: f64 = (0..self.loops.len())
+            let holding: &mut dyn Iterator<Item = usize> = match tree {
+                Some(t) => {
+                    let at = Vec3::new(q.x, q.y, 0.0);
+                    t.query(&Aabb { min: at, max: at }, &mut found);
+                    found.sort_unstable();
+                    &mut found.iter().copied()
+                }
+                None => &mut (0..self.loops.len()),
+            };
+            let total: f64 = holding
                 .filter(|&l| l != skip)
                 .filter(|&l| {
                     let (lo, hi) = reach[l];
@@ -1230,9 +1269,24 @@ impl Domain {
 
     /// Parameter-plane scale: lengths along `u` and `v` per unit parameter near the middle.
     pub(crate) fn scale(&self) -> Vec2 {
-        let mid = (self.lo + self.hi) * 0.5;
-        let (_, su, sv) = self.surface.d1(mid.x, mid.y);
-        Vec2::new(su.norm().max(1e-12), sv.norm().max(1e-12))
+        scale_over(&self.surface, self.lo, self.hi)
+    }
+
+    /// [`Domain::scale`] of [`Domain::sampled`] of these, without the domain: its window is the
+    /// box of the same polylines, taken in the same order.
+    pub(crate) fn sampled_scale(surface: &Surface, loops: &[Vec<Trim>], sampler: &Sampler) -> Vec2 {
+        let on = sampler.surface(surface);
+        let (mut lo, mut hi) = (
+            Vec2::new(f64::INFINITY, f64::INFINITY),
+            Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        );
+        for tr in loops.iter().flatten() {
+            for &p in sampler.polyline(&on, tr).iter() {
+                lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+                hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+            }
+        }
+        scale_over(surface, lo, hi)
     }
 
     /// The loops as parameter-plane polygons.
@@ -1849,6 +1903,139 @@ mod tests {
         assert!(matches!(dom.locate(at(0.539, 1.46)), Where::Inside(_)));
         assert!(matches!(dom.locate(at(6.0, 1.46)), Where::Inside(_)));
         assert_eq!(dom.locate(at(0.3, 1.46)), Where::Outside);
+    }
+
+    /// A plate 2 thick with a square grid of `n` by `n` round holes, one face of it holding them
+    /// all, and the domain of that face: the top, whose normal points along z.
+    fn holed_plate(n: usize) -> (crate::topo::Brep, Domain) {
+        let plate = crate::primitive::block(
+            &Frame::WORLD,
+            Vec3::new(2.0 * n as f64, 2.0 * n as f64, 2.0),
+            "plate",
+        )
+        .unwrap();
+        let pins: Vec<crate::topo::Brep> = (0..n * n)
+            .map(|k| {
+                let at = Vec3::new(1.0 + 2.0 * (k / n) as f64, 1.0 + 2.0 * (k % n) as f64, -1.0);
+                let frame = Frame::new(at, Vec3::Z, Vec3::X).unwrap();
+                crate::primitive::cylinder(&frame, 0.3 + 0.01 * (k % 7) as f64, 4.0, "pin").unwrap()
+            })
+            .collect();
+        let refs: Vec<&crate::topo::Brep> = pins.iter().collect();
+        let b = crate::boolean::difference_all(&plate, &refs).unwrap();
+        let top = b
+            .face_ids()
+            .find(|&f| {
+                b.face(f).loops.len() == n * n + 1 && crate::measure::face_bbox(&b, f).min.z > 1.0
+            })
+            .unwrap();
+        let dom = crate::boolean::face_domain(&b, top);
+        (b, dom)
+    }
+
+    /// [`Domain::inside_without`] as it reads every loop's box in turn, without the tree.
+    fn inside_without_each(d: &Domain, uv: Vec2, skip: usize) -> bool {
+        let reach: Vec<(Vec2, Vec2)> = d
+            .samples
+            .iter()
+            .map(|l| {
+                let (mut lo, mut hi) = (
+                    Vec2::new(f64::INFINITY, f64::INFINITY),
+                    Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+                );
+                for &p in l.iter().flatten() {
+                    lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+                    hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+                }
+                let pad = Vec2::new(hi.x - lo.x, hi.y - lo.y);
+                (
+                    Vec2::new(lo.x - pad.x, lo.y - pad.y),
+                    Vec2::new(hi.x + pad.x, hi.y + pad.y),
+                )
+            })
+            .collect();
+        d.images(uv).into_iter().any(|q| {
+            let total: f64 = (0..d.loops.len())
+                .filter(|&l| l != skip)
+                .filter(|&l| {
+                    let (lo, hi) = reach[l];
+                    q.x >= lo.x && q.x <= hi.x && q.y >= lo.y && q.y <= hi.y
+                })
+                .flat_map(|l| d.loops[l].iter().zip(&d.samples[l]).zip(&d.mids()[l]))
+                .map(|((tr, pl), mids)| trim_angle(&d.surface, tr, pl, mids, q))
+                .sum();
+            (total / TAU).round() as i64 != 0
+        })
+    }
+
+    /// The tree over a face of many loops' boxes finds what reading every box finds, to the bit
+    /// of the sum: at each loop's own probe, at random points over the face and past it, and at
+    /// points on the loops' boxes' edges, with each loop left out in turn.
+    #[test]
+    fn a_face_of_many_loops_finds_a_loop_inside_the_rest_as_each_box_read_does() {
+        let (_, d) = holed_plate(7);
+        assert!(d.loops.len() > 32);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut probes: Vec<Vec2> = (0..400)
+            .map(|_| {
+                let w = d.hi - d.lo;
+                Vec2::new(
+                    d.lo.x - 0.2 * w.x + 1.4 * w.x * next(),
+                    d.lo.y - 0.2 * w.y + 1.4 * w.y * next(),
+                )
+            })
+            .collect();
+        for l in d.samples() {
+            let pl = &l[0];
+            probes.push(pl[pl.len() / 2]);
+            probes.push(pl[0]);
+        }
+        let reach = |l: usize| {
+            d.inside_without(Vec2::ZERO, usize::MAX);
+            d.reach.get().unwrap()[l]
+        };
+        for l in 0..d.loops.len() {
+            let (lo, hi) = reach(l);
+            probes.extend([lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)]);
+        }
+        let mut inside = 0;
+        for (k, &p) in probes.iter().enumerate() {
+            for skip in [usize::MAX, k % d.loops.len(), 0] {
+                let want = inside_without_each(&d, p, skip);
+                assert_eq!(d.inside_without(p, skip), want, "at {p:?} without {skip}");
+                inside += usize::from(want);
+            }
+        }
+        assert!(inside > 0);
+    }
+
+    /// The scale of a face's loops read off the sampler's polylines alone is the scale of the
+    /// domain [`Domain::sampled`] builds of them, to the bit, on a plane and on a cylinder.
+    #[test]
+    fn the_scale_of_sampled_loops_is_the_sampled_domains() {
+        let (b, d) = holed_plate(3);
+        let sampler = Sampler::default();
+        let mut doms = vec![d];
+        doms.extend(b.face_ids().map(|f| crate::boolean::face_domain(&b, f)));
+        for d in &doms {
+            let whole = Domain::sampled(d.surface.clone(), d.reversed, d.loops.clone(), &sampler);
+            let fast = Domain::sampled_scale(&d.surface, &d.loops, &sampler);
+            assert_eq!(
+                (fast.x.to_bits(), fast.y.to_bits()),
+                (whole.scale().x.to_bits(), whole.scale().y.to_bits())
+            );
+            let fresh = Domain::sampled_scale(&d.surface, &d.loops, &Sampler::default());
+            assert_eq!(
+                (fast.x.to_bits(), fast.y.to_bits()),
+                (fresh.x.to_bits(), fresh.y.to_bits())
+            );
+        }
     }
 
     /// A domain built with a sampler holds the polylines and boxes [`Domain::new`] works out, to

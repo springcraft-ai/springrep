@@ -1,4 +1,4 @@
-use crate::hash::HashSet;
+use crate::hash::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -78,15 +78,70 @@ impl Default for FaceMemo {
 #[derive(Debug, Default)]
 pub(crate) struct KeptUvs {
     pub coedges: Vec<KeptCoedge>,
-    /// How many bytes the keys and answers take, which stops growing at [`KeptUvs::MOST`].
+    /// The places in `coedges` of the entries by a hash of their keys, once there are more than
+    /// [`KeptUvs::FEW`] of them, so a face of many loops finds one without comparing its key with
+    /// every other.
+    at: HashMap<u64, Vec<usize>>,
+    /// How many bytes the keys and answers take, which stops growing at [`KeptUvs::room`].
     pub held: usize,
+    /// [`KeptUvs::PER_COEDGE`] bytes for each coedge of the face, once the first answer is kept.
+    pub by_coedges: usize,
 }
 
 impl KeptUvs {
-    /// The most bytes kept for one face.
+    /// The most bytes kept for one face of few coedges.
     pub(crate) const MOST: usize = 1 << 16;
+    /// The bytes kept for each coedge of a face of many: room for its key and a few answers, so
+    /// that a face of many loops is not sampled anew wherever it is asked for again.
+    pub(crate) const PER_COEDGE: usize = 2048;
+
+    /// The most bytes kept for this face.
+    pub(crate) fn room(&self) -> usize {
+        Self::MOST.max(self.by_coedges)
+    }
     /// The bytes an answer takes for each parameter asked for: its bits and its point.
     pub(crate) const PER_PARAMETER: usize = 24;
+
+    fn hash_of(key: &[u8]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        key.hash(&mut h);
+        h.finish()
+    }
+
+    /// How many entries are searched one by one, which costs less than hashing a key.
+    const FEW: usize = 16;
+
+    /// The place of the entry with `key`: the one a search of `coedges` in order finds, as no two
+    /// entries have one key.
+    pub(crate) fn position(&self, key: &[u8]) -> Option<usize> {
+        if self.coedges.len() <= Self::FEW {
+            return self.coedges.iter().position(|x| *x.key == *key);
+        }
+        self.at
+            .get(&Self::hash_of(key))?
+            .iter()
+            .copied()
+            .find(|&i| *self.coedges[i].key == *key)
+    }
+
+    /// Keeps a new entry for `key`, which none has, and gives its place.
+    pub(crate) fn push(&mut self, key: &[u8]) -> usize {
+        let i = self.coedges.len();
+        self.coedges.push(KeptCoedge {
+            key: key.into(),
+            answers: Vec::new(),
+            scans: Vec::new(),
+        });
+        if i == Self::FEW {
+            for (j, x) in self.coedges.iter().enumerate() {
+                self.at.entry(Self::hash_of(&x.key)).or_default().push(j);
+            }
+        } else if i > Self::FEW {
+            self.at.entry(Self::hash_of(key)).or_default().push(i);
+        }
+        i
+    }
 }
 
 /// What is kept for one coedge: the bytes it is worked out from, and its answers and scans.
@@ -112,6 +167,9 @@ pub(crate) struct KeptScan {
 /// What queries derive from a whole arena, kept for as long as the arena stays as it is.
 #[derive(Default)]
 pub(crate) struct ArenaMemo {
+    /// The vertices of each face's pole edges, in the order of its loops and coedges, for faces
+    /// of many loops whose keys ask for them (see [`crate::topo::Brep::uv_key`]).
+    pub poles: Mutex<HashMap<crate::topo::FaceId, Arc<[Point3]>>>,
     /// The mesh that seeds exact searches (see [`crate::mesh::seed_mesh`]).
     pub seed: OnceLock<Result<Arc<SeedMesh>>>,
     /// That mesh's triangles and the tree over them, for rays.

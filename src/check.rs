@@ -18,7 +18,9 @@ use crate::{
     },
     geom::{Curve, NurbsSurface, Surface, distance_to, plane_crossings, side_leaving},
     math::{Aabb, Point3, Vec2, Vec3},
-    measure, tol,
+    measure,
+    mesh::bvh::Bvh,
+    tol,
     topo::{
         Brep, CoedgeId, EdgeId, FaceId, FaceMemo, LoopId, PCurve, ShellId, SolidId, VertexId,
         pcurve::spline_uv,
@@ -1411,6 +1413,16 @@ fn faces_outward(b: &Brep, domains: &Domains, cache: &mut PairCache, s: SolidId)
 /// Whether face `f` turns the same way at every corner it has at vertex `v`, by more than a
 /// thousandth of a radian: its inside there spans less than a half turn. `false` at a pole.
 fn convex_at(b: &Brep, f: FaceId, v: VertexId) -> bool {
+    convex_at_corners(b, f, v, corners_at(b, f, v))
+}
+
+/// [`convex_at`], given the face's corners at the vertex, [`corners_at`].
+fn convex_at_corners(
+    b: &Brep,
+    f: FaceId,
+    v: VertexId,
+    corners_here: Vec<(CoedgeId, CoedgeId)>,
+) -> bool {
     let face = b.face(f);
     let uv = crate::measure::face_params(b, f, b.vertex(v).point);
     let Some(n) = face.surface.normal(uv.x, uv.y).unit() else {
@@ -1430,24 +1442,30 @@ fn convex_at(b: &Brep, f: FaceId, v: VertexId) -> bool {
         Some(if co.reversed { -d } else { d })
     };
     let mut corners = 0;
-    for &lp in &face.loops {
-        let cs = &b.lp(lp).coedges;
-        for (k, &c) in cs.iter().enumerate() {
-            if b.coedge_end(c) != v {
-                continue;
-            }
-            let (Some(d_in), Some(d_out)) =
-                (heading(c, true), heading(cs[(k + 1) % cs.len()], false))
-            else {
-                return false;
-            };
-            if d_in.cross(d_out).dot(n) <= 1e-3 {
-                return false;
-            }
-            corners += 1;
+    for (c, next) in corners_here {
+        let (Some(d_in), Some(d_out)) = (heading(c, true), heading(next, false)) else {
+            return false;
+        };
+        if d_in.cross(d_out).dot(n) <= 1e-3 {
+            return false;
         }
+        corners += 1;
     }
     corners > 0
+}
+
+/// Face `f`'s corners at vertex `v`: each coedge ending there, loop by loop, with the one after it.
+fn corners_at(b: &Brep, f: FaceId, v: VertexId) -> Vec<(CoedgeId, CoedgeId)> {
+    let mut out = Vec::new();
+    for &lp in &b.face(f).loops {
+        let cs = &b.lp(lp).coedges;
+        for (k, &c) in cs.iter().enumerate() {
+            if b.coedge_end(c) == v {
+                out.push((c, cs[(k + 1) % cs.len()]));
+            }
+        }
+    }
+    out
 }
 
 /// What the curves two faces' surfaces meet in tell of a crossing no edge shows.
@@ -1504,9 +1522,7 @@ fn hidden_crossing(
             edge.curve.as_ref().is_some_and(on)
         })
     };
-    let mut shared: Vec<VertexId> = va.iter().copied().filter(|v| vb.contains(v)).collect();
-    shared.sort();
-    shared.dedup();
+    let shared = shared_vertices(va, vb);
     let outward = |f: FaceId, p: Point3| {
         let face = b.face(f);
         let uv = crate::measure::face_params(b, f, p);
@@ -1523,7 +1539,9 @@ fn hidden_crossing(
                 continue;
             }
             let across = outward(fa, p).cross(outward(fb, p)).norm() > tol::TANGENT;
-            let shut = across && ends.contains(&v) && (convex_at(b, fa, v) || convex_at(b, fb, v));
+            let shut = across
+                && ends.contains(&v)
+                && (cache.convex_at(b, fa, v) || cache.convex_at(b, fb, v));
             cuts.push((t, shut));
         }
         cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
@@ -1563,6 +1581,27 @@ fn hidden_crossing(
         }
     }
     Hidden::Clear
+}
+
+/// The vertices of both lists, sorted and each once: the same set however it is found, so where
+/// one list is sorted the other is searched in it by halves.
+fn shared_vertices(va: &[VertexId], vb: &[VertexId]) -> Vec<VertexId> {
+    let mut shared: Vec<VertexId> = if va.len() >= vb.len() && va.is_sorted() {
+        vb.iter()
+            .copied()
+            .filter(|v| va.binary_search(v).is_ok())
+            .collect()
+    } else if vb.is_sorted() {
+        va.iter()
+            .copied()
+            .filter(|v| vb.binary_search(v).is_ok())
+            .collect()
+    } else {
+        va.iter().copied().filter(|v| vb.contains(v)).collect()
+    };
+    shared.sort();
+    shared.dedup();
+    shared
 }
 
 /// Whether edge `e`'s curve is certain not to cross itself over the edge's range. A line is; a
@@ -1743,6 +1782,23 @@ fn shared_places(mine: &[PlacedEdge], theirs: &[EdgeId]) -> Vec<(usize, usize)> 
         .collect()
 }
 
+/// [`shared_places`] of a face's coedges, from `at`, the places of each of its edges: the places
+/// of each edge of `theirs`, sorted, which are each once in `at`.
+fn shared_places_at(
+    at: &IdMap<EdgeId, Vec<(usize, usize)>>,
+    theirs: &[EdgeId],
+) -> Vec<(usize, usize)> {
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    for (k, e) in theirs.iter().enumerate() {
+        if k > 0 && theirs[k - 1] == *e {
+            continue;
+        }
+        found.extend(at.get(e).into_iter().flatten().copied());
+    }
+    found.sort_unstable();
+    found
+}
+
 /// The pairs of `faces` that share an edge and are not yet recorded, in both faces' memos, as
 /// meeting nowhere else, each with a hash of the places of their shared edges in the two: the
 /// record holds while both keep their geometry and share the same edges. `None` where such a pair
@@ -1767,6 +1823,10 @@ fn sharers_to_search(
             (f, es)
         })
         .collect();
+    // The places of each edge of a face of many coedges, which a face of few looks up there:
+    // every place of an edge of the few, sorted, is the places of the many's coedges, in order,
+    // whose edges the few has.
+    let mut places_of: IdMap<FaceId, IdMap<EdgeId, Vec<(usize, usize)>>> = IdMap::default();
     let mut seen: IdSet<(FaceId, FaceId)> = IdSet::default();
     let mut out = Vec::new();
     for &f in faces {
@@ -1777,7 +1837,20 @@ fn sharers_to_search(
                     continue;
                 }
                 let (mf, mg) = (b.memo(f), b.memo(g));
-                let places = |x: FaceId, y: FaceId| shared_places(&edges[&x], &sorted[&y]);
+                let mut places = |x: FaceId, y: FaceId| {
+                    let (mine, theirs) = (&edges[&x], &sorted[&y]);
+                    if mine.len() <= 32 || 4 * theirs.len() > mine.len() {
+                        return shared_places(mine, theirs);
+                    }
+                    let at = places_of.entry(x).or_insert_with(|| {
+                        let mut at: IdMap<EdgeId, Vec<(usize, usize)>> = IdMap::default();
+                        for &(place, e) in mine {
+                            at.entry(e).or_default().push(place);
+                        }
+                        at
+                    });
+                    shared_places_at(at, theirs)
+                };
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 if mf.id <= mg.id {
                     (places(f, g), places(g, f)).hash(&mut hasher);
@@ -1823,14 +1896,30 @@ fn sharers_apart(
                 edges.sort();
                 edges.dedup();
                 let ends = |&e: &EdgeId| [b.edge(e).start, b.edge(e).end];
-                let vertices = edges.iter().flat_map(ends).collect();
+                // Each read only as a set: sorted, each once, to be searched by halves.
+                let mut vertices: Vec<VertexId> = edges.iter().flat_map(ends).collect();
+                vertices.sort();
+                vertices.dedup();
                 (edges, vertices)
             });
         }
     }
+    // A tree over the boxes of each face of many edges, where every edge has a finite one.
+    let mut trees: IdMap<FaceId, Option<Bvh>> = IdMap::default();
     for &(f, g, shared) in pairs {
         let ((ef, vf), (eg, vg)) = (&held[&f], &held[&g]);
-        let both: Vec<EdgeId> = ef.iter().copied().filter(|e| eg.contains(e)).collect();
+        // The edges of both, sorted and each once as both lists are: the shorter list's edges
+        // that the longer one holds.
+        let (few, many) = if ef.len() <= eg.len() {
+            (ef, eg)
+        } else {
+            (eg, ef)
+        };
+        let both: Vec<EdgeId> = few
+            .iter()
+            .copied()
+            .filter(|e| many.binary_search(e).is_ok())
+            .collect();
         let record = || {
             let (mf, mg) = (b.memo(f), b.memo(g));
             if mf.id != mg.id {
@@ -1847,9 +1936,37 @@ fn sharers_apart(
             record();
             continue;
         }
-        for (y, mine, own) in [(g, ef, vg), (f, eg, vf)] {
+        for (x, y, mine, own) in [(f, g, ef, vg), (g, f, eg, vf)] {
             let bound = boxes[index[&y]];
-            for &e in mine.iter().filter(|e| !both.contains(e)) {
+            // A face of many edges searches only those whose boxes the tree finds meeting the
+            // other face's: every box that meets it, in the order of `mine`. Which are met is
+            // the same in any order, and each meeting is kept by its edge and face alone.
+            let near: Option<Vec<usize>> = (mine.len() > 64)
+                .then(|| {
+                    trees
+                        .entry(x)
+                        .or_insert_with(|| {
+                            let boxed: Option<Vec<Aabb>> =
+                                mine.iter().map(|&e| cache.edge_box(b, e)).collect();
+                            let finite = |bb: &Aabb| {
+                                (0..3).all(|k| bb.min[k].is_finite() && bb.max[k].is_finite())
+                            };
+                            boxed.filter(|bs| bs.iter().all(finite)).map(Bvh::of_boxes)
+                        })
+                        .as_ref()
+                        .map(|tree| {
+                            let mut found = Vec::new();
+                            tree.query(&bound, &mut found);
+                            found.sort_unstable();
+                            found
+                        })
+                })
+                .flatten();
+            let candidates: &mut dyn Iterator<Item = EdgeId> = match &near {
+                Some(found) => &mut found.iter().map(|&i| mine[i]),
+                None => &mut mine.iter().copied(),
+            };
+            for e in candidates.filter(|e| !both.contains(e)) {
                 if !cache
                     .edge_box(b, e)
                     .is_some_and(|eb| boxes_meet(&eb, &bound))
@@ -2184,7 +2301,11 @@ struct PairCache {
         Surface,
         Option<std::rc::Rc<crate::boolean::ssi::Ssi>>,
     )>,
+    /// The places in `met` of the pairs by their surfaces' [`equal_key`]s, the lesser first.
+    met_at: IdMap<([u64; 4], [u64; 4]), Vec<usize>>,
     reach: Option<Aabb>,
+    /// The corners of each face of many loops asked of, by vertex, as [`corners_at`] gives them.
+    corners: IdMap<FaceId, IdMap<VertexId, Vec<(CoedgeId, CoedgeId)>>>,
     domains: IdMap<FaceId, std::rc::Rc<Domain>>,
     face_boxes: IdMap<FaceId, Aabb>,
     edge_boxes: IdMap<EdgeId, Aabb>,
@@ -2209,7 +2330,18 @@ impl PairCache {
     ) -> Option<std::rc::Rc<crate::boolean::ssi::Ssi>> {
         let same =
             |x: &(Surface, Surface, _)| (&x.0 == sa && &x.1 == sb) || (&x.0 == sb && &x.1 == sa);
-        if let Some(found) = self.met.iter().find(|x| same(x)) {
+        // Every pair `same` holds for has these keys, as equal surfaces have equal keys. At most
+        // one pair kept is `same`: a second is kept only where none was, and two pairs both equal
+        // to this one would be equal to each other, equality of surfaces holding only between
+        // surfaces without a NaN, where it is transitive. So the first found is the one a search
+        // of all of `met` in order would find.
+        let (ka, kb) = (equal_key(sa), equal_key(sb));
+        let key = if ka <= kb { (ka, kb) } else { (kb, ka) };
+        if let Some(found) = self
+            .met_at
+            .get(&key)
+            .and_then(|at| at.iter().map(|&i| &self.met[i]).find(|x| same(x)))
+        {
             return found.2.clone();
         }
         if self.reach.is_none() {
@@ -2221,8 +2353,30 @@ impl PairCache {
         }
         let reach = self.reach.expect("set above");
         let met = crate::boolean::ssi::intersect_closed(sa, sb, &reach).map(std::rc::Rc::new);
+        self.met_at.entry(key).or_default().push(self.met.len());
         self.met.push((sa.clone(), sb.clone(), met.clone()));
         met
+    }
+
+    /// [`convex_at`], reading a face of many loops' corners at the vertex from an index of them
+    /// built once: the same corners, in the same order.
+    fn convex_at(&mut self, b: &Brep, f: FaceId, v: VertexId) -> bool {
+        if b.face(f).loops.len() <= 8 {
+            return convex_at(b, f, v);
+        }
+        let at = self.corners.entry(f).or_insert_with(|| {
+            let mut at: IdMap<VertexId, Vec<(CoedgeId, CoedgeId)>> = IdMap::default();
+            for &lp in &b.face(f).loops {
+                let cs = &b.lp(lp).coedges;
+                for (k, &c) in cs.iter().enumerate() {
+                    at.entry(b.coedge_end(c))
+                        .or_default()
+                        .push((c, cs[(k + 1) % cs.len()]));
+                }
+            }
+            at
+        });
+        convex_at_corners(b, f, v, at.get(&v).cloned().unwrap_or_default())
     }
 
     fn edge_box(&mut self, b: &Brep, e: EdgeId) -> Option<Aabb> {
@@ -2285,6 +2439,33 @@ impl PairCache {
             }
         }
         padded_box(bb)
+    }
+}
+
+/// A key equal for surfaces that are equal: the kind, and for a closed form its frame's origin
+/// and its first size, each read with a zero's sign dropped, as `==` does. Equal surfaces have
+/// these fields equal, and equal numbers give the same bits once `-0.0` is made `0.0`.
+fn equal_key(s: &Surface) -> [u64; 4] {
+    let bits = |x: f64| (x + 0.0).to_bits();
+    let (kind, frame, size) = match s {
+        Surface::Plane(p) => (0, Some(&p.frame), 0.0),
+        Surface::Cylinder(c) => (1, Some(&c.frame), c.radius),
+        Surface::Cone(c) => (2, Some(&c.frame), c.radius),
+        Surface::Sphere(c) => (3, Some(&c.frame), c.radius),
+        Surface::Torus(c) => (4, Some(&c.frame), c.major),
+        Surface::Extrusion(_) => (5, None, 0.0),
+        Surface::Revolution(_) => (6, None, 0.0),
+        Surface::Ruled(_) => (7, None, 0.0),
+        Surface::Nurbs(_) => (8, None, 0.0),
+    };
+    match frame {
+        Some(f) => [
+            kind ^ bits(size).rotate_left(8),
+            bits(f.origin.x),
+            bits(f.origin.y),
+            bits(f.origin.z),
+        ],
+        None => [kind, 0, 0, 0],
     }
 }
 
@@ -2926,6 +3107,235 @@ mod tests {
     use crate::geom::{BSpline, IntersectionCurve, Plane};
     use crate::math::{Frame, Vec3};
     use std::f64::consts::{FRAC_PI_2, PI};
+
+    /// A fixed-seed linear congruential generator (Knuth's MMIX constants), uniform in [0, 1).
+    fn lcg(seed: u64) -> impl FnMut() -> f64 {
+        let mut s = seed;
+        move || {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (s >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// A plate with a 6 by 6 grid of round holes through it, made in one boolean: its top and
+    /// bottom faces hold 37 loops each.
+    fn holed_plate() -> Brep {
+        let plate =
+            crate::primitive::block(&Frame::WORLD, Vec3::new(12.0, 12.0, 2.0), "plate").unwrap();
+        let pins: Vec<Brep> = (0..36)
+            .map(|k| {
+                let at = Vec3::new(1.0 + 2.0 * (k / 6) as f64, 1.0 + 2.0 * (k % 6) as f64, -1.0);
+                let frame = Frame::new(at, Vec3::Z, Vec3::X).unwrap();
+                crate::primitive::cylinder(&frame, 0.4, 4.0, "pin").unwrap()
+            })
+            .collect();
+        let refs: Vec<&Brep> = pins.iter().collect();
+        crate::boolean::difference_all(&plate, &refs).unwrap()
+    }
+
+    /// Equal surfaces have equal keys, a zero's sign aside, and the curves of each pair of
+    /// surfaces looked up by key are those a search of every pair kept in order finds: the same
+    /// answer for surfaces asked again in either order, copies with a zero's sign turned, and
+    /// pairs never asked before.
+    #[test]
+    fn surface_pairs_kept_by_key_are_found_as_a_search_of_all_finds_them() {
+        let mut next = lcg(0x51ab_1e5e_ed00_0001);
+        let mut surfaces: Vec<Surface> = Vec::new();
+        for k in 0..24 {
+            let at = Vec3::new(
+                (4.0 * next()).floor(),
+                (4.0 * next()).floor() - 2.0,
+                if k % 3 == 0 { 0.0 } else { next() },
+            );
+            let frame = Frame::new(at, Vec3::Z, Vec3::X).unwrap();
+            surfaces.push(match k % 4 {
+                0 => Surface::Plane(Plane { frame }),
+                1 => Surface::Cylinder(crate::geom::Cylinder {
+                    frame,
+                    radius: 0.5 + next(),
+                }),
+                2 => Surface::Sphere(crate::geom::Sphere {
+                    frame,
+                    radius: 0.5 + next(),
+                }),
+                _ => Surface::Cone(crate::geom::Cone {
+                    frame,
+                    radius: 0.5 + next(),
+                    half_angle: 0.3,
+                }),
+            });
+        }
+        // A copy of each with every zero of its frame's origin turned to −0.0: equal to it.
+        let negated: Vec<Surface> = surfaces
+            .iter()
+            .map(|s| {
+                let mut t = s.clone();
+                let o = match &mut t {
+                    Surface::Plane(p) => &mut p.frame.origin,
+                    Surface::Cylinder(c) => &mut c.frame.origin,
+                    Surface::Sphere(c) => &mut c.frame.origin,
+                    Surface::Cone(c) => &mut c.frame.origin,
+                    _ => unreachable!(),
+                };
+                for x in [&mut o.x, &mut o.y, &mut o.z] {
+                    if *x == 0.0 {
+                        *x = -0.0;
+                    }
+                }
+                assert_eq!(&t, s);
+                assert_eq!(equal_key(&t), equal_key(s));
+                t
+            })
+            .collect();
+        let b = holed_plate();
+        let mut cache = PairCache::default();
+        // Each pair in the order first asked, with what it gave, searched in order as before.
+        let mut kept: Vec<(
+            Surface,
+            Surface,
+            Option<std::rc::Rc<crate::boolean::ssi::Ssi>>,
+        )> = Vec::new();
+        for _ in 0..600 {
+            let pick = |r: f64| (r * surfaces.len() as f64) as usize;
+            let (i, j) = (pick(next()), pick(next()));
+            let sa = if next() < 0.5 {
+                &surfaces[i]
+            } else {
+                &negated[i]
+            };
+            let sb = if next() < 0.5 {
+                &surfaces[j]
+            } else {
+                &negated[j]
+            };
+            let got = cache.curves(&b, sa, sb);
+            let found = kept
+                .iter()
+                .find(|x| (&x.0 == sa && &x.1 == sb) || (&x.0 == sb && &x.1 == sa));
+            match found {
+                Some(x) => match (&x.2, &got) {
+                    (Some(p), Some(q)) => assert!(std::rc::Rc::ptr_eq(p, q)),
+                    (None, None) => {}
+                    _ => panic!("a pair kept gave another answer"),
+                },
+                None => kept.push((sa.clone(), sb.clone(), got)),
+            }
+        }
+        assert_eq!(kept.len(), cache.met.len());
+    }
+
+    /// The places of the coedges of a face of many edges looked up by edge are those a pass over
+    /// all its coedges finds, for random faces and random lists of the other face's edges, with
+    /// edges repeated.
+    #[test]
+    fn shared_places_looked_up_by_edge_are_those_a_pass_finds() {
+        let mut next = lcg(0x0dd5_ca1e_0000_0002);
+        let b = holed_plate();
+        let ids: Vec<EdgeId> = b.edge_ids().collect();
+        assert!(ids.len() >= 80);
+        for _ in 0..300 {
+            let loops = 1 + (next() * 30.0) as usize;
+            let mut mine: Vec<PlacedEdge> = Vec::new();
+            for li in 0..loops {
+                for ci in 0..1 + (next() * 4.0) as usize {
+                    mine.push(((li, ci), ids[(next() * 80.0) as usize]));
+                }
+            }
+            let mut theirs: Vec<EdgeId> = (0..(next() * 6.0) as usize)
+                .map(|_| ids[(next() * 80.0) as usize])
+                .collect();
+            theirs.sort_unstable();
+            let mut at: IdMap<EdgeId, Vec<(usize, usize)>> = IdMap::default();
+            for &(place, e) in &mine {
+                at.entry(e).or_default().push(place);
+            }
+            assert_eq!(
+                shared_places_at(&at, &theirs),
+                shared_places(&mine, &theirs)
+            );
+        }
+    }
+
+    /// The vertices two lists share, sorted and each once, whichever list is sorted and searched.
+    #[test]
+    fn shared_vertices_are_the_same_set_however_searched() {
+        let mut next = lcg(0x0dd5_ca1e_0000_0003);
+        let b = holed_plate();
+        let ids: Vec<VertexId> = b.vertex_ids().collect();
+        assert!(ids.len() >= 40);
+        for _ in 0..500 {
+            let (n, m) = ((next() * 50.0) as usize, (next() * 50.0) as usize);
+            let mut va: Vec<VertexId> = (0..n).map(|_| ids[(next() * 40.0) as usize]).collect();
+            let mut vb: Vec<VertexId> = (0..m).map(|_| ids[(next() * 40.0) as usize]).collect();
+            let want = |va: &[VertexId], vb: &[VertexId]| {
+                let mut w: Vec<VertexId> = va.iter().copied().filter(|v| vb.contains(v)).collect();
+                w.sort();
+                w.dedup();
+                w
+            };
+            assert_eq!(shared_vertices(&va, &vb), want(&va, &vb));
+            va.sort();
+            assert_eq!(shared_vertices(&va, &vb), want(&va, &vb));
+            vb.sort();
+            vb.dedup();
+            assert_eq!(shared_vertices(&va, &vb), want(&va, &vb));
+            assert_eq!(shared_vertices(&vb, &va), want(&va, &vb));
+        }
+    }
+
+    /// A tree over random boxes finds every box that meets a random box, as testing each does:
+    /// the edges a face of many edges searches against another face are those a pass finds.
+    #[test]
+    fn a_tree_over_edge_boxes_finds_every_box_a_pass_finds() {
+        let mut next = lcg(0x0dd5_ca1e_0000_0004);
+        let mut random_box = |size: f64| {
+            let at = Vec3::new(10.0 * next(), 10.0 * next(), next());
+            let d = Vec3::new(size * next(), size * next(), size * next());
+            padded_box(Aabb {
+                min: at,
+                max: at + d,
+            })
+        };
+        for _ in 0..50 {
+            let boxes: Vec<Aabb> = (0..65 + (random_box(1.0).min.x * 20.0) as usize)
+                .map(|_| random_box(2.0))
+                .collect();
+            let tree = Bvh::of_boxes(boxes.clone());
+            for _ in 0..40 {
+                let bound = random_box(4.0);
+                let mut found = Vec::new();
+                tree.query(&bound, &mut found);
+                found.sort_unstable();
+                let found: Vec<usize> = found
+                    .into_iter()
+                    .filter(|&i| boxes_meet(&boxes[i], &bound))
+                    .collect();
+                let want: Vec<usize> = (0..boxes.len())
+                    .filter(|&i| boxes_meet(&boxes[i], &bound))
+                    .collect();
+                assert_eq!(found, want);
+            }
+        }
+    }
+
+    /// A face of many loops is convex at each of its vertices as its corners read one by one say,
+    /// and the check of the plate finds it sound.
+    #[test]
+    fn corners_looked_up_by_vertex_are_those_a_pass_finds() {
+        let b = holed_plate();
+        let mut cache = PairCache::default();
+        let mut many = 0;
+        for f in b.face_ids() {
+            many += usize::from(b.face(f).loops.len() > 8);
+            for v in b.vertex_ids() {
+                assert_eq!(cache.convex_at(&b, f, v), convex_at(&b, f, v));
+            }
+        }
+        assert_eq!(many, 2);
+        assert!(check(&b).is_empty());
+    }
 
     #[test]
     fn a_loop_with_a_slit_off_its_boundary_still_runs_its_face_s_way() {
