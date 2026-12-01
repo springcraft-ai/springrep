@@ -12,7 +12,7 @@ use std::f64::consts::PI;
 
 use springrep::{
     blend::chamfer,
-    boolean::intersection,
+    boolean::{intersection, split},
     check, edit,
     geom::Surface,
     math::{Frame, Transform, Vec2, Vec3},
@@ -339,4 +339,92 @@ fn a_convex_polyhedron_shrinks_with_its_edges_sharp() {
     // Moved in past half its height, the block's top passes its bottom.
     let deep = edit::offset(&block, -1.5, "o");
     assert!(deep.is_err() || deep.unwrap().solid_ids().next().is_none());
+}
+
+/// The cylinder of radius 3 about the z axis from z = −10 up to the plane z = x·tan α, which
+/// crosses the axis at z = 0: its top is the ellipse that plane cuts from the cylinder.
+fn slant_cut_cylinder(alpha: f64) -> Brep {
+    let at = Frame::new(Vec3::new(0.0, 0.0, -10.0), Vec3::Z, Vec3::X).unwrap();
+    let drum = primitive::cylinder(&at, 3.0, 20.0, "c").unwrap();
+    let up = Vec3::new(-alpha.sin(), 0.0, alpha.cos());
+    split(&drum, Vec3::ZERO, up).unwrap().1
+}
+
+/// `J = ∫₀^{2π} θ(φ)·3√(1 + tan²α sin²φ) dφ`, the turning angle `θ = arccos(−sin α cos φ)` between
+/// the slanted top's outward normal and the side's at the point `(3 cos φ, 3 sin φ, 3 cos φ tan α)`
+/// of the ellipse, times the ellipse's length element there. It has no elementary closed form;
+/// its integrand is analytic and 2π-periodic, where the trapezoidal rule converges exponentially
+/// (Trefethen and Weideman, *The exponentially convergent trapezoidal rule*, SIAM Review 56,
+/// 2014), and the rule is held to the one twice as fine.
+fn ellipse_turning(alpha: f64) -> f64 {
+    let rule = |n: usize| {
+        let h = 2.0 * PI / n as f64;
+        (0..n)
+            .map(|k| {
+                let phi = k as f64 * h;
+                let theta = (-alpha.sin() * phi.cos()).acos();
+                theta * 3.0 * (1.0 + (alpha.tan() * phi.sin()).powi(2)).sqrt() * h
+            })
+            .sum::<f64>()
+    };
+    let (coarse, fine) = (rule(256), rule(512));
+    assert!(
+        (coarse - fine).abs() <= 1e-14 * fine,
+        "{coarse} against {fine}"
+    );
+    fine
+}
+
+/// Checks the cylinder cut at `degrees` and grown by `d` against Steiner's polynomial. The cut
+/// solid holds `V₀ = 90π` (the drum's mean height is 10); its area is the bottom's 9π, the side's
+/// 60π and the top ellipse's 9π/cos α; and its integrated mean curvature `M` is the side's 10π (its
+/// area times the mean curvature 1/6), the bottom rim's 3π²/2 (half a right angle along 6π) and
+/// half the ellipse's [`ellipse_turning`]. The round about the ellipse is the pipe of radius `d`
+/// about it, round its whole period.
+fn slant_cut_cylinder_grows_by_steiner_s_polynomial(degrees: f64, d: f64) {
+    let alpha = degrees.to_radians();
+    let out = edit::offset(&slant_cut_cylinder(alpha), d, "o").unwrap();
+    assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+    let v = 90.0 * PI;
+    let s = 69.0 * PI + 9.0 * PI / alpha.cos();
+    let m = 10.0 * PI + 1.5 * PI * PI + 0.5 * ellipse_turning(alpha);
+    let ball = 4.0 * PI / 3.0 * d.powi(3);
+    assert_close(
+        "volume",
+        measure::volume(&out),
+        v + s * d + m * d * d + ball,
+    );
+    assert_close(
+        "area",
+        measure::area(&out),
+        s + 2.0 * m * d + 4.0 * PI * d * d,
+    );
+}
+
+#[test]
+fn a_cylinder_cut_at_thirty_degrees_grows_by_steiner_s_polynomial() {
+    slant_cut_cylinder_grows_by_steiner_s_polynomial(30.0, 1.0);
+}
+
+#[test]
+fn a_cylinder_cut_at_forty_five_degrees_grows_by_steiner_s_polynomial() {
+    slant_cut_cylinder_grows_by_steiner_s_polynomial(45.0, 1.0);
+}
+
+#[test]
+fn a_cylinder_cut_at_forty_five_degrees_grows_by_a_half_by_steiner_s_polynomial() {
+    slant_cut_cylinder_grows_by_steiner_s_polynomial(45.0, 0.5);
+}
+
+/// Grown by 1.5 or by 2, the ball's sections square to the moved ellipse reach past its centre of
+/// curvature at the ends of its long axis, where the top meets the side at 135°, and fold; those
+/// square to the ellipse the centres run along do not, and the round is the pipe all the same.
+#[test]
+fn a_cylinder_cut_at_forty_five_degrees_grows_by_one_and_a_half_by_steiner_s_polynomial() {
+    slant_cut_cylinder_grows_by_steiner_s_polynomial(45.0, 1.5);
+}
+
+#[test]
+fn a_cylinder_cut_at_forty_five_degrees_grows_by_two_by_steiner_s_polynomial() {
+    slant_cut_cylinder_grows_by_steiner_s_polynomial(45.0, 2.0);
 }
