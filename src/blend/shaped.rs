@@ -52,6 +52,7 @@ fn named_made(mut out: Brep, feature: &str) -> Brep {
 
 pub use corner::fillet_setback_g2;
 pub(in crate::blend) use corner::fillet_setback_g2_in;
+pub(in crate::blend) use variable::{chamfer_variable_in, fillet_variable_section_in};
 
 fn named(segment: Segment, name: &str) -> NamedSegment {
     NamedSegment::new(segment, name)
@@ -119,7 +120,7 @@ impl Section {
     }
 
     /// `s` less the region the loop bounds, run through all of it, or turned about the axis.
-    fn cut(&self, s: &Brep, lp: ProfileLoop) -> Result<Brep> {
+    fn cut(&self, ctx: &Ctx, s: &Brep, lp: ProfileLoop) -> Result<Brep> {
         if self.ring {
             let f = &self.frame;
             let tool = revolve(
@@ -130,7 +131,7 @@ impl Section {
                 self.turn,
                 BLEND,
             )?;
-            return boolean::difference(s, &tool);
+            return boolean::twins::difference_in(ctx, s, &tool);
         }
         let tool = extrude(
             &Profile { loops: vec![lp] },
@@ -138,7 +139,7 @@ impl Section {
             self.len,
             "\u{1}blend",
         )?;
-        boolean::difference(s, &tool)
+        boolean::twins::difference_in(ctx, s, &tool)
     }
 }
 
@@ -189,10 +190,22 @@ fn loop_with_arc(pts: &[Vec2], centre: Vec2, radius: f64, via: Vec2) -> ProfileL
 /// them), by the ball of `radius` against both: the material between their meeting line and the
 /// ball's arc goes, whatever lay there already.
 pub fn fillet_faces(s: &Brep, a: FaceId, b: FaceId, radius: f64, feature: &str) -> Result<Brep> {
-    Ok(named_made(fillet_faces_raw(s, a, b, radius)?, feature))
+    super::twins::fillet_faces(&Ctx::NONE, s, a, b, radius, feature)
 }
 
-fn fillet_faces_raw(s: &Brep, a: FaceId, b: FaceId, radius: f64) -> Result<Brep> {
+/// [`fillet_faces`] under `ctx`.
+pub(in crate::blend) fn fillet_faces_in(
+    ctx: &Ctx,
+    s: &Brep,
+    a: FaceId,
+    b: FaceId,
+    radius: f64,
+    feature: &str,
+) -> Result<Brep> {
+    Ok(named_made(fillet_faces_raw(ctx, s, a, b, radius)?, feature))
+}
+
+fn fillet_faces_raw(ctx: &Ctx, s: &Brep, a: FaceId, b: FaceId, radius: f64) -> Result<Brep> {
     let ((pa, na), (pb, nb)) = (plane_of(s, a)?, plane_of(s, b)?);
     let sec = Section::new(s, &[na, nb])?;
     let (pa, na, pb, nb) = (sec.point(pa), sec.dir(na), sec.point(pb), sec.dir(nb));
@@ -211,7 +224,7 @@ fn fillet_faces_raw(s: &Brep, a: FaceId, b: FaceId, radius: f64) -> Result<Brep>
         tb,
     ];
     let via = centre + (corner - centre) * (radius / (corner - centre).norm());
-    sec.cut(s, loop_with_arc(&pts, centre, radius, via))
+    sec.cut(ctx, s, loop_with_arc(&pts, centre, radius, via))
 }
 
 /// Replaces the plane `middle` by a round tangent to it and to the planes `side_a` and `side_b`
@@ -224,13 +237,31 @@ pub fn full_round(
     side_b: FaceId,
     feature: &str,
 ) -> Result<Brep> {
+    super::twins::full_round(&Ctx::NONE, s, side_a, middle, side_b, feature)
+}
+
+/// [`full_round`] under `ctx`.
+pub(in crate::blend) fn full_round_in(
+    ctx: &Ctx,
+    s: &Brep,
+    side_a: FaceId,
+    middle: FaceId,
+    side_b: FaceId,
+    feature: &str,
+) -> Result<Brep> {
     Ok(named_made(
-        full_round_raw(s, side_a, middle, side_b)?,
+        full_round_raw(ctx, s, side_a, middle, side_b)?,
         feature,
     ))
 }
 
-fn full_round_raw(s: &Brep, side_a: FaceId, middle: FaceId, side_b: FaceId) -> Result<Brep> {
+fn full_round_raw(
+    ctx: &Ctx,
+    s: &Brep,
+    side_a: FaceId,
+    middle: FaceId,
+    side_b: FaceId,
+) -> Result<Brep> {
     let faces = [
         plane_of(s, side_a)?,
         plane_of(s, middle)?,
@@ -281,7 +312,7 @@ fn full_round_raw(s: &Brep, side_a: FaceId, middle: FaceId, side_b: FaceId) -> R
         tb + nb * rho,
         tb,
     ];
-    sec.cut(s, loop_with_arc(&pts, centre, rho, tm))
+    sec.cut(ctx, s, loop_with_arc(&pts, centre, rho, tm))
 }
 
 /// The corner of a straight edge between two planes as the section square to it sees it: the
@@ -1003,13 +1034,33 @@ pub fn fillet_variable(
     r_to: f64,
     feature: &str,
 ) -> Result<Brep> {
+    super::twins::fillet_variable(&Ctx::NONE, s, e, from, r_from, r_to, feature)
+}
+
+/// [`fillet_variable`] under `ctx`.
+pub(in crate::blend) fn fillet_variable_in(
+    ctx: &Ctx,
+    s: &Brep,
+    e: EdgeId,
+    from: Point3,
+    r_from: f64,
+    r_to: f64,
+    feature: &str,
+) -> Result<Brep> {
     Ok(named_made(
-        fillet_variable_raw(s, e, from, r_from, r_to)?,
+        fillet_variable_raw(ctx, s, e, from, r_from, r_to)?,
         feature,
     ))
 }
 
-fn fillet_variable_raw(s: &Brep, e: EdgeId, from: Point3, r_from: f64, r_to: f64) -> Result<Brep> {
+fn fillet_variable_raw(
+    ctx: &Ctx,
+    s: &Brep,
+    e: EdgeId,
+    from: Point3,
+    r_from: f64,
+    r_to: f64,
+) -> Result<Brep> {
     if !(r_from > tol::LINEAR && r_to > tol::LINEAR) {
         return Err(Error::InvalidInput(
             "a fillet's radii must be positive".into(),
@@ -1140,8 +1191,8 @@ fn fillet_variable_raw(s: &Brep, e: EdgeId, from: Point3, r_from: f64, r_to: f64
         n = -n;
     }
     let corner_side = half_space(s, qa0, n)?;
-    let tool = boolean::difference(&corner_side, &cone)?;
-    boolean::difference(s, &tool)
+    let tool = boolean::twins::difference_in(ctx, &corner_side, &cone)?;
+    boolean::twins::difference_in(ctx, s, &tool)
 }
 
 /// `s` with each of `edges` rounded at its own radius, each edge with its tangent chain. Where
@@ -1678,7 +1729,14 @@ mod tests {
         // A rib 2 wide, 3 tall, 5 long: its top becomes the half cylinder of radius 1, so it
         // loses (2·1 − π/2)·5 of its 30.
         let b = prism(&[[0.0, 0.0], [2.0, 0.0], [2.0, 3.0], [0.0, 3.0]], 5.0);
-        let out = full_round_raw(&b, face(&b, "e1"), face(&b, "e2"), face(&b, "e3")).unwrap();
+        let out = full_round_raw(
+            &Ctx::NONE,
+            &b,
+            face(&b, "e1"),
+            face(&b, "e2"),
+            face(&b, "e3"),
+        )
+        .unwrap();
         close(measure::volume(&out), 30.0 - (2.0 - PI / 2.0) * 5.0);
     }
 
@@ -1690,7 +1748,7 @@ mod tests {
             &[[0.0, 0.0], [4.0, 0.0], [4.0, 3.0], [3.0, 4.0], [0.0, 4.0]],
             1.0,
         );
-        let out = fillet_faces_raw(&b, face(&b, "e1"), face(&b, "e3"), 2.0).unwrap();
+        let out = fillet_faces_raw(&Ctx::NONE, &b, face(&b, "e1"), face(&b, "e3"), 2.0).unwrap();
         close(measure::volume(&out), 16.0 - (4.0 - PI));
     }
 
@@ -2051,7 +2109,7 @@ mod tests {
             })
             .unwrap();
         let from = Point3::new(10.0, 8.0, 0.0);
-        let out = fillet_variable_raw(&b, e, from, 1.0, 2.0).unwrap();
+        let out = fillet_variable_raw(&Ctx::NONE, &b, e, from, 1.0, 2.0).unwrap();
         let k = 1.0 - PI / 4.0;
         let v = measure::volume(&out);
         assert!(
@@ -2061,6 +2119,6 @@ mod tests {
         let foot = Point3::new(10.0, 8.0 - 1.5, 3.0);
         let n = measure::normal_at(&out, foot, 1e-6).unwrap();
         assert!((n - Vec3::X).norm() < 1e-6, "{n:?}");
-        assert!(fillet_variable_raw(&b, e, from, 1.0, 9.0).is_err());
+        assert!(fillet_variable_raw(&Ctx::NONE, &b, e, from, 1.0, 9.0).is_err());
     }
 }

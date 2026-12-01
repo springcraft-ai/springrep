@@ -1,5 +1,4 @@
-//! The functions of [`crate::ctx::blend`] that poll as they go: the blends of the edges a
-//! solid names or gives, with a [`Ctx`] first. Each reports
+//! The functions of [`crate::ctx::blend`]: every blend, with a [`Ctx`] first. Each reports
 //! [`Stage::Blending`](crate::ctx::Stage::Blending), and runs its rolling-ball fits and booleans
 //! under the same context without progress of their own.
 
@@ -7,6 +6,7 @@ use super::EdgeName;
 use crate::{
     Result,
     ctx::{Ctx, Stage},
+    math::Point3,
     topo::{Brep, EdgeId, FaceId},
 };
 
@@ -272,5 +272,95 @@ pub fn fillet_setback_g2(
     let inner = ctx.clone_without_progress();
     ctx.finish(super::shaped::fillet_setback_g2_in(
         &inner, s, edges, radius, setback, feature,
+    ))
+}
+
+/// [`crate::blend::fillet_faces`], under `ctx`.
+pub fn fillet_faces(
+    ctx: &Ctx,
+    s: &Brep,
+    a: FaceId,
+    b: FaceId,
+    radius: f64,
+    feature: &str,
+) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.enter(Stage::Blending, None);
+    let inner = ctx.clone_without_progress();
+    ctx.finish(super::shaped::fillet_faces_in(
+        &inner, s, a, b, radius, feature,
+    ))
+}
+
+/// [`crate::blend::full_round`], under `ctx`.
+pub fn full_round(
+    ctx: &Ctx,
+    s: &Brep,
+    side_a: FaceId,
+    middle: FaceId,
+    side_b: FaceId,
+    feature: &str,
+) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.enter(Stage::Blending, None);
+    let inner = ctx.clone_without_progress();
+    ctx.finish(super::shaped::full_round_in(
+        &inner, s, side_a, middle, side_b, feature,
+    ))
+}
+
+/// [`crate::blend::fillet_variable`], under `ctx`.
+pub fn fillet_variable(
+    ctx: &Ctx,
+    s: &Brep,
+    e: EdgeId,
+    from: Point3,
+    r_from: f64,
+    r_to: f64,
+    feature: &str,
+) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.enter(Stage::Blending, None);
+    let inner = ctx.clone_without_progress();
+    ctx.finish(super::shaped::fillet_variable_in(
+        &inner, s, e, from, r_from, r_to, feature,
+    ))
+}
+
+/// [`crate::blend::fillet_variable_section`], under `ctx`.
+pub fn fillet_variable_section(
+    ctx: &Ctx,
+    s: &Brep,
+    e: EdgeId,
+    from: Point3,
+    r_from: f64,
+    r_to: f64,
+    feature: &str,
+) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.enter(Stage::Blending, None);
+    let inner = ctx.clone_without_progress();
+    ctx.finish(super::shaped::fillet_variable_section_in(
+        &inner, s, e, from, r_from, r_to, feature,
+    ))
+}
+
+/// [`crate::blend::chamfer_variable`], under `ctx`.
+#[allow(clippy::too_many_arguments)]
+pub fn chamfer_variable(
+    ctx: &Ctx,
+    s: &Brep,
+    e: EdgeId,
+    from: Point3,
+    first: FaceId,
+    on_first: [f64; 2],
+    on_other: [f64; 2],
+    feature: &str,
+) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.enter(Stage::Blending, None);
+    let inner = ctx.clone_without_progress();
+    ctx.finish(super::shaped::chamfer_variable_in(
+        &inner, s, e, from, first, on_first, on_other, feature,
     ))
 }

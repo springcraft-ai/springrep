@@ -715,3 +715,108 @@ fn a_shaped_blend_canceled_as_it_goes_is_canceled_or_the_plain_blend() {
         super::blend::fillet_setback_g2(ctx, &b, &corner, 1.0, 3.0, "f")
     });
 }
+
+#[test]
+fn every_other_blend_canceled_at_any_poll_is_canceled_or_the_plain_blend() {
+    // A block's top edge and faces, and a D standing on its flat, whose top rim is an arc: the
+    // variable blends sweep the rolling ball's machinery along it.
+    let b = primitive::block(&at(0.0, 0.0, 0.0), Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
+    let face = |n: &str| faces_named(&b, &[n])[0];
+    let top = face("end");
+    let edge = b
+        .edge_ids()
+        .find(|&e| {
+            let ends = [b.edge(e).start, b.edge(e).end].map(|v| b.vertex(v).point);
+            ends.iter().all(|p| p.z > 5.9) && (ends[0].x - ends[1].x).abs() > 1.0
+        })
+        .unwrap();
+    let from = b.vertex(b.edge(edge).start).point;
+    let first = b
+        .coedge_ids()
+        .filter(|&c| b.coedge(c).edge == edge)
+        .map(|c| b.coedge_face(c))
+        .find(|&f| f == top)
+        .unwrap();
+    use crate::profile::NamedSegment;
+    let d = Profile::outline(vec![
+        NamedSegment::arc(
+            Vec2::ZERO,
+            3.0,
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI,
+            "round_side",
+        ),
+        NamedSegment::line(Vec2::new(0.0, -3.0), Vec2::new(0.0, 3.0), "back"),
+    ]);
+    let dd = extrude(&d, &at(0.0, 0.0, 0.0), 5.0, "d").unwrap();
+    let arc = dd
+        .edge_ids()
+        .find(|&e| {
+            matches!(dd.edge(e).curve, Some(crate::geom::Curve::Circle(_)))
+                && dd.vertex(dd.edge(e).start).point.z > 4.9
+        })
+        .unwrap();
+    let dfrom = dd.vertex(dd.edge(arc).start).point;
+    let dtop = dd
+        .coedge_ids()
+        .filter(|&c| dd.coedge(c).edge == arc)
+        .map(|c| dd.coedge_face(c))
+        .find(|&f| dd.face(f).names.iter().any(|n| n.face == "end"))
+        .unwrap();
+    type Run<'a> = Box<dyn Fn(&Ctx) -> Result<Brep> + 'a>;
+    let cases: Vec<(&str, Run)> = vec![
+        (
+            "faces",
+            Box::new(|c| super::blend::fillet_faces(c, &b, top, face("u_max"), 1.0, "f")),
+        ),
+        (
+            "full round",
+            Box::new(|c| super::blend::full_round(c, &b, face("v_min"), top, face("v_max"), "f")),
+        ),
+        (
+            "variable",
+            Box::new(|c| super::blend::fillet_variable(c, &b, edge, from, 1.0, 2.0, "f")),
+        ),
+        (
+            "variable section",
+            Box::new(|c| super::blend::fillet_variable_section(c, &b, edge, from, 1.0, 2.0, "f")),
+        ),
+        (
+            "chamfer variable",
+            Box::new(|c| {
+                super::blend::chamfer_variable(
+                    c,
+                    &b,
+                    edge,
+                    from,
+                    first,
+                    [1.0, 2.0],
+                    [1.0, 1.5],
+                    "f",
+                )
+            }),
+        ),
+        (
+            "arc variable section",
+            Box::new(|c| super::blend::fillet_variable_section(c, &dd, arc, dfrom, 0.5, 1.0, "f")),
+        ),
+        (
+            "arc chamfer variable",
+            Box::new(|c| {
+                super::blend::chamfer_variable(
+                    c,
+                    &dd,
+                    arc,
+                    dfrom,
+                    dtop,
+                    [0.5, 1.0],
+                    [0.5, 0.8],
+                    "f",
+                )
+            }),
+        ),
+    ];
+    for (name, run) in &cases {
+        canceled_anywhere(name, run);
+    }
+}

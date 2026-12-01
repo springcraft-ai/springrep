@@ -3723,6 +3723,7 @@ fn rolled(
 /// [`fillet_variable_section`](super::fillet_variable_section) on any edge but a straight one.
 /// A closed edge has no end to start from and is refused, as is a radius of 0.
 pub(in crate::blend) fn round_section_along(
+    ctx: &Ctx,
     body: &Brep,
     e: EdgeId,
     from: Point3,
@@ -3737,7 +3738,7 @@ pub(in crate::blend) fn round_section_along(
     let picked = picked_alone(body, e, None)?;
     let names = [BTreeSet::from([FaceName::new(feature, "round")])];
     swept(
-        &Ctx::NONE,
+        ctx,
         body,
         &[picked],
         Shape::Circle { radius },
@@ -3757,7 +3758,9 @@ pub(in crate::blend) fn round_section_along(
 ///
 /// [`chamfer_variable`](super::chamfer_variable) on any edge but a straight one. A closed edge has
 /// no end to start from and is refused, as is a distance of 0.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::blend) fn chamfer_along(
+    ctx: &Ctx,
     body: &Brep,
     e: EdgeId,
     from: Point3,
@@ -3778,7 +3781,7 @@ pub(in crate::blend) fn chamfer_along(
     let picked = picked_alone(body, e, Some(first))?;
     let names = [BTreeSet::from([FaceName::new(feature, "bevel")])];
     swept(
-        &Ctx::NONE,
+        ctx,
         body,
         &[picked],
         Shape::Bevel {

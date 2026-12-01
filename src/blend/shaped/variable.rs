@@ -19,6 +19,7 @@
 use super::{ends, fit, named_made, plane_of};
 use crate::{
     boolean,
+    ctx::Ctx,
     error::{Error, Result},
     geom::{Curve, NurbsCurve, NurbsSurface, Plane, Surface},
     math::{Frame, Point3, Vec2, Vec3},
@@ -290,7 +291,7 @@ type Conic = ([Point3; 3], [f64; 3]);
 /// its middle control point follows from its middle. Those rates keep one sign, which is checked,
 /// so each curve lies in the triangle of its control points (Farin, "Curves and Surfaces for CAGD",
 /// rational quadratic conics). The tool is sewn from these faces exactly, with no cut made.
-fn blended(s: &Brep, ed: &Edge, ends: [End; 2], made: &str) -> Result<Brep> {
+fn blended(ctx: &Ctx, s: &Brep, ed: &Edge, ends: [End; 2], made: &str) -> Result<Brep> {
     let len = ed.p[0].dist(ed.p[1]);
     let size = |t: f64| End::along(ends, len, t);
     let rate = [0, 1].map(|k| (ends[1].out[k] - ends[0].out[k]) / len);
@@ -397,9 +398,9 @@ fn blended(s: &Brep, ed: &Edge, ends: [End; 2], made: &str) -> Result<Brep> {
     }
     let tool = tool(ed, &stops, &conics, made)?;
     if ed.convex {
-        boolean::difference(s, &tool)
+        boolean::twins::difference_in(ctx, s, &tool)
     } else {
-        boolean::union(s, &tool)
+        boolean::twins::union_in(ctx, s, &tool)
     }
 }
 
@@ -509,8 +510,21 @@ pub fn fillet_variable_section(
     r_to: f64,
     feature: &str,
 ) -> Result<Brep> {
+    crate::blend::twins::fillet_variable_section(&Ctx::NONE, s, e, from, r_from, r_to, feature)
+}
+
+/// [`fillet_variable_section`] under `ctx`.
+pub(in crate::blend) fn fillet_variable_section_in(
+    ctx: &Ctx,
+    s: &Brep,
+    e: EdgeId,
+    from: Point3,
+    r_from: f64,
+    r_to: f64,
+    feature: &str,
+) -> Result<Brep> {
     Ok(named_made(
-        fillet_variable_section_raw(s, e, from, r_from, r_to)?,
+        fillet_variable_section_raw(ctx, s, e, from, r_from, r_to)?,
         feature,
     ))
 }
@@ -540,13 +554,38 @@ pub fn chamfer_variable(
     on_other: [f64; 2],
     feature: &str,
 ) -> Result<Brep> {
+    crate::blend::twins::chamfer_variable(
+        &Ctx::NONE,
+        s,
+        e,
+        from,
+        first,
+        on_first,
+        on_other,
+        feature,
+    )
+}
+
+/// [`chamfer_variable`] under `ctx`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::blend) fn chamfer_variable_in(
+    ctx: &Ctx,
+    s: &Brep,
+    e: EdgeId,
+    from: Point3,
+    first: FaceId,
+    on_first: [f64; 2],
+    on_other: [f64; 2],
+    feature: &str,
+) -> Result<Brep> {
     Ok(named_made(
-        chamfer_variable_raw(s, e, from, first, on_first, on_other)?,
+        chamfer_variable_raw(ctx, s, e, from, first, on_first, on_other)?,
         feature,
     ))
 }
 
 fn fillet_variable_section_raw(
+    ctx: &Ctx,
     s: &Brep,
     e: EdgeId,
     from: Point3,
@@ -555,7 +594,7 @@ fn fillet_variable_section_raw(
 ) -> Result<Brep> {
     if !matches!(s.edge(e).curve, Some(Curve::Line(_))) {
         let radius = [r_from, r_to];
-        return crate::blend::rolling::round_section_along(s, e, from, radius, "\u{1}vround");
+        return crate::blend::rolling::round_section_along(ctx, s, e, from, radius, "\u{1}vround");
     }
     if !(r_from.is_finite() && r_to.is_finite() && r_from >= 0.0 && r_to >= 0.0) {
         return Err(Error::InvalidInput(
@@ -576,10 +615,11 @@ fn fillet_variable_section_raw(
             radius: Some(r),
         }
     };
-    blended(s, &ed, [end(r_from), end(r_to)], "\u{1}vround")
+    blended(ctx, s, &ed, [end(r_from), end(r_to)], "\u{1}vround")
 }
 
 fn chamfer_variable_raw(
+    ctx: &Ctx,
     s: &Brep,
     e: EdgeId,
     from: Point3,
@@ -589,7 +629,7 @@ fn chamfer_variable_raw(
 ) -> Result<Brep> {
     if !matches!(s.edge(e).curve, Some(Curve::Line(_))) {
         let (a, b) = (on_first, on_other);
-        return crate::blend::rolling::chamfer_along(s, e, from, first, a, b, "\u{1}cha");
+        return crate::blend::rolling::chamfer_along(ctx, s, e, from, first, a, b, "\u{1}cha");
     }
     let all = [on_first[0], on_first[1], on_other[0], on_other[1]];
     if !all.iter().all(|&x| x.is_finite() && x >= 0.0) {
@@ -626,7 +666,7 @@ fn chamfer_variable_raw(
             "a chamfer's distances on a face may not both be 0".into(),
         ));
     }
-    blended(s, &ed, ends, "\u{1}cha")
+    blended(ctx, s, &ed, ends, "\u{1}cha")
 }
 
 #[cfg(test)]
