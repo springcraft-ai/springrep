@@ -294,7 +294,7 @@ fn all_walls_drafted_until_two_meet_make_a_hipped_roof() {
 // has the section (w − nx·t·z)(d − ny·t·z) at height z, up to the height where a pair of walls
 // meet or to its top: its volume is that integrated. Over leans that close at every height from
 // just under the top down, and every choice of walls, so the search for where an edge closes is
-// tried wherever it lands.
+// tried wherever it lands, and the draft built outright at every lean.
 #[test]
 fn drafts_that_close_hold_their_closed_form_at_every_lean() {
     let (w, d, h) = (5.0, 7.0, 3.0);
@@ -314,16 +314,20 @@ fn drafts_that_close_hold_their_closed_form_at_every_lean() {
             let meet = h * (0.98 - 0.13 * f64::from(k));
             let run = (w / nx).min(if ny > 0.0 { d / ny } else { f64::INFINITY });
             let t = run / meet;
-            let out = draft(&b, &faces, &Frame::WORLD, t.atan()).unwrap();
             let z = meet;
             let want =
                 w * d * z - (w * ny + d * nx) * t * z * z / 2.0 + nx * ny * t * t * z.powi(3) / 3.0;
-            assert!(check::check(&out).is_empty());
-            assert!(
-                (measure::volume(&out) - want).abs() < 1e-9 * want,
-                "{walls:?} meeting at {meet}: {} against {want}",
-                measure::volume(&out)
-            );
+            // Built outright as a convex solid standing on its neutral plane, and followed.
+            let outright = draft(&b, &faces, &Frame::WORLD, t.atan()).unwrap();
+            let followed = meeting::followed(|| draft(&b, &faces, &Frame::WORLD, t.atan()));
+            for out in [outright, followed.unwrap()] {
+                assert!(check::check(&out).is_empty());
+                assert!(
+                    (measure::volume(&out) - want).abs() < 1e-9 * want,
+                    "{walls:?} meeting at {meet}: {} against {want}",
+                    measure::volume(&out)
+                );
+            }
         }
     }
 }
@@ -875,11 +879,13 @@ fn a_move_stopped_at_each_closing_is_the_move_bracketed_there() {
         .map(|f| (f, -2.7))
         .collect();
     assert!(followed_both_ways(|| offset_faces(&frustum, &by)).1 > 0);
-    // Walls drafted until they meet: planes turned, their edges shrinking unevenly.
-    let (out, stops) = followed_both_ways(|| drafted_box(&["u_min", "u_max"]));
+    // Walls drafted until they meet: planes turned, their edges shrinking unevenly. Followed, not
+    // built outright as a convex solid standing on its neutral plane is.
+    let walls = |w: &[&str]| followed_both_ways(|| meeting::followed(|| drafted_box(w)));
+    let (out, stops) = walls(&["u_min", "u_max"]);
     assert_eq!(out.face_count(), 5);
     assert!(stops > 0);
-    assert!(followed_both_ways(|| drafted_box(&["u_min", "u_max", "v_min", "v_max"])).1 > 0);
+    assert!(walls(&["u_min", "u_max", "v_min", "v_max"]).1 > 0);
 }
 
 #[test]

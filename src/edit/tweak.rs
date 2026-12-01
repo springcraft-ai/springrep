@@ -162,6 +162,15 @@ pub fn draft(b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<
         move_faces_pinned(b, &surfaces, &HashMap::default())
     };
     direct.or_else(|e| {
+        // A convex solid standing on the neutral plane, its walls leaning in, closes only faces it
+        // keeps, for good: the draft is the polyhedron the planes bound, built outright.
+        if cones.is_empty()
+            && crate::edit::local::direct_allowed()
+            && meeting::allowed()
+            && let Some(out) = meeting::drafted(b, &moved, neutral, angle)
+        {
+            return Ok(out);
+        }
         through::through(b, &paths)
             .map(|(out, _)| out)
             .map_err(|_| e)
@@ -1958,6 +1967,7 @@ fn keep_memos() -> bool {
     }
 }
 
+mod meeting;
 #[cfg(test)]
 mod tests;
 mod through;
