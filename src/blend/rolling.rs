@@ -3695,6 +3695,16 @@ fn rolled(
                     (c, uv)
                 })
                 .collect();
+            // Round the whole of a closed spine the surface closes on itself where `u` runs from
+            // one end of its range to the other, though as a B-spline it has no period: a point
+            // on that line projects to either end, and seeds placed by nearness to the face's
+            // middle, half a period from both, may each fall at the wrong one.
+            let closes = roll.closed && pipe.spine.period().is_some();
+            let seeds = if closes {
+                seeds_across(&out, &surface, bf, pipe.range).unwrap_or(seeds)
+            } else {
+                seeds
+            };
             let face = out.face_mut(bf);
             face.surface = surface;
             // The pipe's natural normal points away from the spine, the centres: out of the body
@@ -3711,6 +3721,62 @@ fn rolled(
         return unsupported(&format!("whose result does not check: {}", problems[0]));
     }
     Ok(out)
+}
+
+/// The seeds of the pcurves of face `bf`'s coedges on `surface`, the pipe's B-spline surface round
+/// the whole of a closed spine, its `u` running over `range` and the lines `u = range.0` and
+/// `u = range.1` one line on the pipe. A point on that line projects to either end, so each
+/// coedge's ends are projected near points a little inside it, which lie off the line unless the
+/// whole coedge runs along it, as a section arc at the seam does; such a coedge's ends are then
+/// both taken at the end its start fell at. Each loop is then gone round
+/// from a coedge that lies away from the line, every coedge after it moved by a whole `range` in
+/// `u` to start where the one before it ends. `None` for a loop with no coedge away from the line.
+fn seeds_across(
+    out: &Brep,
+    surface: &Surface,
+    bf: FaceId,
+    range: (f64, f64),
+) -> Option<Vec<(CoedgeId, Vec2)>> {
+    let span = range.1 - range.0;
+    let mut seeds = Vec::new();
+    for &lp in &out.face(bf).loops {
+        let cs = &out.lp(lp).coedges;
+        // Each coedge's start and end on the surface, and whether it lies away from the line.
+        let mut ends = Vec::with_capacity(cs.len());
+        for &c in cs {
+            let co = out.coedge(c);
+            let x = out.edge(co.edge);
+            let curve = x.curve.as_ref()?;
+            let (ta, tb) = if co.reversed {
+                (x.range.1, x.range.0)
+            } else {
+                x.range
+            };
+            let at = |t: f64, inside: f64| {
+                let hint = surface.project(curve.eval(t + (inside - t) / 16.0));
+                surface.project_near(curve.eval(t), hint)
+            };
+            let mid = surface.project(curve.eval(0.5 * (ta + tb))).x;
+            let off = (mid - range.0).min(range.1 - mid) > span / 8.0;
+            let (start, mut end) = (at(ta, tb), at(tb, ta));
+            // One along the line keeps to it, its ends at the same end of the range.
+            if !off {
+                end.x = start.x;
+            }
+            ends.push((c, start, end, off));
+        }
+        let first = ends.iter().position(|e| e.3)?;
+        let n = ends.len();
+        let mut at = ends[first].2;
+        seeds.push((ends[first].0, ends[first].1));
+        for k in 1..n {
+            let (c, start, end, _) = ends[(first + k) % n];
+            let by = ((at.x - start.x) / span).round() * span;
+            seeds.push((c, Vec2::new(start.x + by, start.y)));
+            at = Vec2::new(end.x + by, end.y);
+        }
+    }
+    Some(seeds)
 }
 
 /// `body` with the edge `e` rounded by a circular section in the plane square to it, the circle
