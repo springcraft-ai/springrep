@@ -18,6 +18,7 @@ use crate::{
         bvh::{Bvh, moved_box, on_triangle, ray_triangle, triangles},
         tessellate,
     },
+    rays::{Rays, Region, Side},
     tol,
     topo::Brep,
 };
@@ -272,9 +273,15 @@ pub fn overlap(a: &Body, b: &Body, rel: &Transform) -> Result<Overlap> {
             measure::prime_face_volume(&b.brep, f);
         }
     }
-    let mut placed = b.brep.clone();
+    shared(&a.brep, &b.brep, rel)
+}
+
+/// How `a` and `b` meet with `b` placed by `rel` in `a`'s frame, where their surfaces come near
+/// enough that they may share material: by their exact intersection, measured.
+fn shared(a: &Brep, b: &Brep, rel: &Transform) -> Result<Overlap> {
+    let mut placed = b.clone();
     placed.transform(rel);
-    let shared = boolean::intersection(&a.brep, &placed)?;
+    let shared = boolean::intersection(a, &placed)?;
     // To 1e-10 of the size cubed the volume is good to well under a micron cubed; only a sliver
     // near the touching bound needs every digit to say which side of it it falls.
     let mut v = measure::volume_to(&shared, ROUGH_VOLUME);
@@ -324,15 +331,16 @@ pub fn meeting(a: &Body, b: &Body, rel: &Transform) -> Result<Meeting> {
     if let Overlap::Shared(v) = overlap(a, b, rel)? {
         return Ok(Meeting::Shared(v));
     }
-    let mut placed = b.brep.clone();
+    apart(&a.brep, &b.brep, rel)
+}
+
+/// How `a` and `b`, with `b` placed by `rel` in `a`'s frame, meet where they share no material:
+/// touching, or apart by their distance.
+fn apart(a: &Brep, b: &Brep, rel: &Transform) -> Result<Meeting> {
+    let mut placed = b.clone();
     placed.transform(rel);
-    let gap = distance::closest(
-        &a.brep,
-        &Selection::body(&a.brep),
-        &placed,
-        &Selection::body(&placed),
-    )?
-    .distance;
+    let gap =
+        distance::closest(a, &Selection::body(a), &placed, &Selection::body(&placed))?.distance;
     Ok(if gap <= tol::LINEAR {
         Meeting::Touching
     } else {
@@ -351,6 +359,14 @@ pub fn meeting(a: &Body, b: &Body, rel: &Transform) -> Result<Meeting> {
 /// solid and farther than its deflection from its mesh; or come near, and the intersection of the
 /// two is empty. [`meeting`] then asks for the distance between the solid and the other placed by
 /// the identity, which is asked here of the same two.
+///
+/// Nearer than that, three more cases are settled without meshes, each as [`meeting`] settles it
+/// (see [`thin`], [`surfaces_cross`] and [`buried`]): polyhedra in contact face to face, which it
+/// finds touching or apart by their distance; solids whose boundaries are shown to meet, whose
+/// meshes it finds near, so that it measures their exact intersection, as this does; and convex
+/// solids one buried deep in the other, which it finds held whole. Before the intersection it
+/// works out the volume shares of `b`'s faces near `a`, a cache of what measuring the faces works
+/// out alike whenever it is asked, which changes no answer.
 pub fn between(a: &Brep, b: &Brep) -> Result<Meeting> {
     let mut placed = b.clone();
     placed.transform(&Transform::IDENTITY);
@@ -367,11 +383,247 @@ pub fn between(a: &Brep, b: &Brep) -> Result<Meeting> {
     if let Some(gap) = gap.filter(|&g| g > tol::LINEAR) {
         return Ok(Meeting::Apart(gap));
     }
+    // Solids within the tolerance of each other but sharing nothing have their surfaces that
+    // near, at their nearest points.
+    if gap.is_some() && thin(a, b) {
+        return apart(a, b, &Transform::IDENTITY);
+    }
+    // Where the surfaces are shown to come near without meshing, the meshes would come within
+    // their margin, and [`meeting`] would go on to the exact intersection, as this does.
+    if gap.is_some_and(|g| g > 0.0) || surfaces_cross(a, b) {
+        if let Overlap::Shared(v) = shared(a, b, &Transform::IDENTITY)? {
+            return Ok(Meeting::Shared(v));
+        }
+        return apart(a, b, &Transform::IDENTITY);
+    }
+    if let Some(m) = buried(a, b) {
+        return Ok(m);
+    }
     meeting(
         &Body::new(a.clone())?,
         &Body::new(b.clone())?,
         &Transform::IDENTITY,
     )
+}
+
+/// Whether `a` and `b`, which come within the tolerance of each other, are polyhedra that share
+/// less than a hundredth of [`TOUCHING_MM3`], as two faces in contact do, with their surfaces
+/// close: then [`meeting`] finds their meshes near, their exact intersection all but empty, and
+/// asks their distance, as the caller then does.
+///
+/// A polyhedron here has every face on a plane and every edge straight. Each face lies in its
+/// plane within its loops, whose edges are segments whose ends lie within `f` of that plane (the
+/// most any does, measured), so the face lies within `f` of the hull of those ends; and the solid
+/// lies in the hull of its faces. So along any unit `n` its points span no more than its ends do,
+/// widened by `f` either way. Where `a`'s span ends below `b`'s and `b`'s starts above `a`'s, the
+/// material the two share lies in the slab between `b`'s start and `a`'s end (or so with the two
+/// swapped). Each section of it across `n` lies in either solid's shadow across `n`, which lies in
+/// the rectangle its ends span along two units square to `n` and each other, widened by `f`: so
+/// its volume is at most the slab's width times the lesser rectangle's area. Each point
+/// of it lies within the slab's width of both boundaries, one step along `n` leaving `a` and one
+/// against it leaving `b`; and where they share none, their nearest points, on their boundaries,
+/// lie within the tolerance. The faces' normals are asked: one of two faces in contact parts the
+/// solids but for rounding.
+fn thin(a: &Brep, b: &Brep) -> bool {
+    let (Some((pa, na, fa)), Some((pb, nb, fb))) = (flat(a), flat(b)) else {
+        return false;
+    };
+    let span = |p: &[Point3], n: Vec3, f: f64| {
+        let (lo, hi) = p
+            .iter()
+            .map(|q| q.dot(n))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                (lo.min(x), hi.max(x))
+            });
+        (lo - f, hi + f)
+    };
+    na.iter().chain(&nb).any(|&n| {
+        let ((a0, a1), (b0, b1)) = (span(&pa, n, fa), span(&pb, n, fb));
+        // The rectangle across `n` that holds each solid's shadow.
+        let u = n.any_perpendicular();
+        let v = n.cross(u);
+        let shadow = |p: &[Point3], f: f64| {
+            let ((u0, u1), (v0, v1)) = (span(p, u, f), span(p, v, f));
+            (u1 - u0) * (v1 - v0)
+        };
+        let area = shadow(&pa, fa).min(shadow(&pb, fb));
+        let width = if a1 <= b1 && a0 <= b0 {
+            a1 - b0
+        } else if b1 <= a1 && b0 <= a0 {
+            b1 - a0
+        } else {
+            return false;
+        };
+        width * area <= THIN_MM3
+    })
+}
+
+/// The most two solids [`thin`] answers for may share, mm³.
+const THIN_MM3: f64 = 1e-2 * TOUCHING_MM3;
+
+/// The ends of the edges of a solid whose faces all lie on planes and whose edges are all
+/// straight, its faces' unit normals, and how far any end lies from the plane of a face it bounds;
+/// `None` for any other solid.
+fn flat(x: &Brep) -> Option<(Vec<Point3>, Vec<Vec3>, f64)> {
+    let (mut ends, mut normals, mut off) = (Vec::new(), Vec::new(), 0.0f64);
+    for f in x.face_ids() {
+        let face = x.face(f);
+        let crate::geom::Surface::Plane(plane) = &face.surface else {
+            return None;
+        };
+        let n = plane.frame.z.unit()?;
+        for &lp in &face.loops {
+            for &co in &x.lp(lp).coedges {
+                let edge = x.edge(x.coedge(co).edge);
+                let Some(c @ crate::geom::Curve::Line(_)) = &edge.curve else {
+                    return None;
+                };
+                for q in [c.eval(edge.range.0), c.eval(edge.range.1)] {
+                    off = off.max((q - plane.frame.origin).dot(n).abs());
+                    ends.push(q);
+                }
+            }
+        }
+        normals.push(n);
+    }
+    (!ends.is_empty()).then_some((ends, normals, off))
+}
+
+/// Whether the boundaries of `a` and `b` are shown to come within a hair of each other, the
+/// tolerance or a few units in the last place, without meshing either.
+///
+/// Each edge of a solid is a connected curve on its boundary, to within the tolerance, and so is
+/// the whole sphere that bounds a ball. Where such a piece of one solid's boundary has a point the
+/// other solid's rays (see [`Rays::side`]) find inside it and one they find outside, the piece,
+/// being connected, passes through the other's boundary between them: so the boundaries meet, to
+/// within the tolerance the piece keeps to its own solid's boundary. A point the rays leave
+/// undecided says nothing.
+///
+/// Meshes lie within their deflections of their solids' boundaries, far wider than that hair, so
+/// where the boundaries meet the meshes of [`overlap`] come within its margin, and it goes on to
+/// the exact intersection: which is what the caller then measures, with no mesh.
+fn surfaces_cross(a: &Brep, b: &Brep) -> bool {
+    let (Ok(ra), Ok(rb)) = (Rays::new(a), Rays::new(b)) else {
+        return false;
+    };
+    let (ca, cb) = (measure::bbox(a).center(), measure::bbox(b).center());
+    crosses(a, &rb, cb) || crosses(b, &ra, ca)
+}
+
+/// Whether a piece of `x`'s boundary (see [`surfaces_cross`]) has points `y`'s rays find on both
+/// sides of `y`'s; `toward` is a point of `y`, which the points sampled on a ball's sphere face
+/// toward and away from.
+fn crosses(x: &Brep, y: &Rays, toward: Point3) -> bool {
+    let split = |points: &mut dyn Iterator<Item = Point3>| {
+        let (mut inside, mut outside) = (false, false);
+        for p in points {
+            match y.side(p) {
+                Side::Inside => inside = true,
+                Side::Outside => outside = true,
+                Side::On => {}
+            }
+            if inside && outside {
+                return true;
+            }
+        }
+        false
+    };
+    for e in x.edge_ids() {
+        let edge = x.edge(e);
+        let Some(c) = &edge.curve else { continue };
+        let (t0, t1) = edge.range;
+        if split(
+            &mut (0..=EDGE_SAMPLES)
+                .map(|k| c.eval(t0 + (t1 - t0) * k as f64 / EDGE_SAMPLES as f64)),
+        ) {
+            return true;
+        }
+    }
+    let spheres = x
+        .face_ids()
+        .all(|f| matches!(x.face(f).surface, crate::geom::Surface::Sphere(_)));
+    if spheres
+        && let Some(regions) = crate::rays::convex_regions(x)
+        && let [Region::Ball { centre, radius }] = regions[..]
+    {
+        let mut ways = vec![Vec3::X, Vec3::Y, Vec3::Z];
+        ways.extend((toward - centre).unit());
+        let mut points = ways
+            .into_iter()
+            .flat_map(|u| [centre + u * radius, centre - u * radius]);
+        return split(&mut points);
+    }
+    false
+}
+
+/// How many stretches each edge is split into for the points [`crosses`] asks about.
+const EDGE_SAMPLES: usize = 8;
+
+/// The coarsest deflection any mesh of [`Body::new`] has.
+const COARSEST: f64 = MESHES[MESHES.len() - 1].linear;
+
+/// How far apart the boundaries of two solids one of which holds the other must stand for
+/// [`buried`] to answer: twice the margin of [`overlap`] at the coarsest meshes.
+const BURIED: f64 = 2.0 * 2.0 * (COARSEST + COARSEST);
+
+/// How two solids meet where both are convex and one holds the other with its boundary more than
+/// [`BURIED`] inside the other's: they share the inner one's volume, as [`meeting`] measures it.
+/// `None` where that is not shown.
+///
+/// A convex solid is the intersection of its faces' regions (see [`crate::rays::convex_regions`]),
+/// each region's signed distance outside it convex and changing no faster than the point moves.
+/// Over a convex inner solid each of those is greatest at a vertex of a polyhedron, the hull of its
+/// vertices, and no more than at a ball's centre plus its radius. Where it is below `-c` over the
+/// whole inner solid for every region of the outer, the inner lies inside the outer, and each
+/// point of it at least `c` from the outer's faces, on which that region's distance is nought,
+/// and so, less the tolerance, from its edges.
+///
+/// Meshes lie within the coarsest deflection `d` of their boundaries, so the boundaries `c > 8d`
+/// apart leave the meshes more than `c - 2d`, beyond the margin `4d` of [`overlap`]: it finds no
+/// surfaces near, and asks whether the outer mesh holds a corner of the inner one, which lies
+/// more than `c - d` inside the outer solid, farther than its deflection from its mesh, and so is
+/// held; while the inner mesh holds no corner of the outer one, which lies as far outside it. It
+/// answers with the inner solid's volume, which is measured here the same way.
+fn buried(a: &Brep, b: &Brep) -> Option<Meeting> {
+    let (ka, kb) = (
+        crate::rays::convex_regions(a)?,
+        crate::rays::convex_regions(b)?,
+    );
+    if depth(&ka, b, &kb).is_some_and(|c| c > BURIED) {
+        return Some(Meeting::Shared(measure::volume(b)));
+    }
+    if depth(&kb, a, &ka).is_some_and(|c| c > BURIED) {
+        return Some(Meeting::Shared(measure::volume(a)));
+    }
+    None
+}
+
+/// The least depth of the convex solid `inner`, with regions `own`, inside every one of the
+/// regions `of` (see [`buried`]): negative where it reaches out of one. `None` unless `inner` is a
+/// ball or a polyhedron.
+fn depth(of: &[Region], inner: &Brep, own: &[Region]) -> Option<f64> {
+    let most: Box<dyn Fn(&Region) -> f64> = match own {
+        [Region::Ball { centre, radius }] => {
+            let (c, r) = (*centre, *radius);
+            Box::new(move |g: &Region| g.outside(c) + r)
+        }
+        _ => {
+            let flat = own.iter().all(|r| matches!(r, Region::Half { .. }))
+                && inner
+                    .edge_ids()
+                    .all(|e| matches!(inner.edge(e).curve, Some(crate::geom::Curve::Line(_))));
+            if !flat || inner.vertex_ids().next().is_none() {
+                return None;
+            }
+            Box::new(move |g: &Region| {
+                inner
+                    .vertex_ids()
+                    .map(|v| g.outside(inner.vertex(v).point))
+                    .fold(f64::NEG_INFINITY, f64::max)
+            })
+        }
+    };
+    of.iter().map(|g| -most(g)).reduce(f64::min)
 }
 
 /// How finely [`swept_contact`] searches, and what it counts as one solid running into another.
@@ -1034,6 +1286,179 @@ mod tests {
             };
             assert!((d - gap).abs() <= 1e-9, "{d} for {gap}");
         }
+    }
+
+    /// A fixed generator of numbers in [0, 1), for placements the same on every run.
+    fn lcg(seed: u64) -> impl FnMut() -> f64 {
+        let mut seed = seed;
+        move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    #[test]
+    fn solids_settled_without_meshes_meet_as_their_meshes_say() {
+        // Pairs like an assembly's, each turned its own way: blocks overlapping, balls
+        // overlapping, a shaft pressed into a tube, blocks face to face, a ball inside a block and
+        // a block inside a ball, either way round. Each is settled without a mesh, by the route
+        // named, and meets as the meshes say.
+        let mut next = lcg(0x5eed_0011);
+        let (mut crossed, mut touched, mut held) = (0, 0, 0);
+        for k in 0..18 {
+            let mut v = || Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5);
+            let (z, x, o) = (v(), v(), v());
+            let frame = Frame::new(o * 4.0, z, x).unwrap();
+            let at = |p: Vec3| Frame {
+                origin: frame.origin + frame.x * p.x + frame.y * p.y + frame.z * p.z,
+                ..frame
+            };
+            let s = 0.5 + next();
+            let block = |o: Vec3, d: Vec3| crate::primitive::block(&at(o), d, "b").unwrap();
+            let ball = |o: Vec3, r: f64| crate::primitive::sphere(&at(o), r, "s").unwrap();
+            let (a, b) = match k % 6 {
+                0 => (
+                    block(Vec3::ZERO, Vec3::new(4.0, 3.0, 2.0)),
+                    block(
+                        Vec3::new(1.0 + 2.5 * s, 2.0 * s - 0.5, 4.0 * s - 4.5),
+                        Vec3::new(3.0, 3.0, 3.0),
+                    ),
+                ),
+                1 => (
+                    ball(Vec3::ZERO, 1.5),
+                    ball(Vec3::new(0.8 + 1.6 * s, 0.0, 0.0), 2.0),
+                ),
+                2 => {
+                    let tube = boolean::difference(
+                        &crate::primitive::cylinder(&at(Vec3::ZERO), 2.0, 4.0, "t").unwrap(),
+                        &crate::primitive::cylinder(&at(-Vec3::Z), 1.0, 6.0, "h").unwrap(),
+                    )
+                    .unwrap();
+                    let shaft = crate::primitive::cylinder(&at(-Vec3::Z), 1.0 + 0.03 * s, 6.0, "p")
+                        .unwrap();
+                    if k % 4 == 0 {
+                        (tube, shaft)
+                    } else {
+                        (shaft, tube)
+                    }
+                }
+                3 => (
+                    block(Vec3::ZERO, Vec3::new(3.0, 3.0, 3.0)),
+                    block(Vec3::new(3.0, s - 1.0, 0.5 - s), Vec3::new(3.0, 3.0, 3.0)),
+                ),
+                4 => {
+                    let (host, pin) = (
+                        block(Vec3::ZERO, Vec3::new(6.0, 6.0, 6.0)),
+                        ball(Vec3::new(3.0, 3.0, 3.0) + Vec3::X * (0.3 * s - 0.3), 1.0),
+                    );
+                    if k % 4 == 0 { (host, pin) } else { (pin, host) }
+                }
+                _ => (
+                    ball(Vec3::ZERO, 4.0),
+                    block(Vec3::new(-0.5, -0.5, s - 1.0), Vec3::new(1.0, 1.0, 1.0)),
+                ),
+            };
+            let route = if thin(&a, &b) {
+                touched += 1;
+                "thin"
+            } else if surfaces_cross(&a, &b) {
+                crossed += 1;
+                "crossing"
+            } else if buried(&a, &b).is_some() {
+                held += 1;
+                "buried"
+            } else {
+                "meshes"
+            };
+            let want = [
+                "crossing", "crossing", "crossing", "thin", "buried", "buried",
+            ][k % 6];
+            assert_eq!(route, want, "pair {k}");
+            assert_eq!(between(&a, &b).unwrap(), meshed_meeting(&a, &b), "pair {k}");
+        }
+        assert_eq!((crossed, touched, held), (9, 3, 6));
+    }
+
+    #[test]
+    fn a_ball_near_a_face_of_its_host_is_left_to_the_meshes() {
+        // A ball r 1 inside a 6 mm block, 0.5 mm off its floor: within the margin the coarsest
+        // meshes could close, so neither the crossing nor the burial is shown, and the meshes say.
+        let frame = Frame::new(Vec3::ZERO, Vec3::new(0.2, 0.1, 1.0), Vec3::X).unwrap();
+        let host = crate::primitive::block(&frame, Vec3::new(6.0, 6.0, 6.0), "b").unwrap();
+        let o = frame.origin + frame.x * 3.0 + frame.y * 3.0 + frame.z * 1.5;
+        let pin = crate::primitive::sphere(&Frame { origin: o, ..frame }, 1.0, "s").unwrap();
+        assert!(!thin(&host, &pin) && !surfaces_cross(&host, &pin));
+        assert_eq!(buried(&host, &pin), None);
+        let got = between(&host, &pin).unwrap();
+        assert_eq!(got, meshed_meeting(&host, &pin));
+        let Meeting::Shared(v) = got else {
+            panic!("a held ball read as {got:?}");
+        };
+        assert!((v - 4.0 / 3.0 * std::f64::consts::PI).abs() < 1e-9, "{v}");
+    }
+
+    #[test]
+    fn polyhedra_share_less_than_their_thinnest_overlap_allows() {
+        // Blocks turned every way, a second one moved along the first's x from overlapping by a
+        // millimetre to face to face and a millimetre apart: only face to face, or apart, is thin,
+        // and a pair that is thin shares nothing by its exact intersection.
+        let mut next = lcg(0x5eed_0012);
+        for k in 0..36 {
+            let mut v = || Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5);
+            let (o, z, x) = (v(), v(), v());
+            let frame = Frame::new(o * 10.0, z, x).unwrap();
+            let shift = [-1.0, -1e-3, 0.0, 0.0, 1e-3, 1.0][k % 6];
+            let o = frame.origin + frame.x * (2.0 + shift) + frame.y * (next() - 0.5);
+            let a = crate::primitive::block(&frame, Vec3::new(2.0, 2.0, 2.0), "a").unwrap();
+            let b = crate::primitive::block(
+                &Frame { origin: o, ..frame },
+                Vec3::new(2.0, 1.5, 1.0),
+                "b",
+            )
+            .unwrap();
+            assert_eq!(thin(&a, &b), shift >= 0.0, "pair {k}");
+            if thin(&a, &b) {
+                let shared = boolean::intersection(&a, &b).map_or(0.0, |s| measure::volume(&s));
+                assert!(shared <= TOUCHING_MM3, "pair {k}: {shared}");
+            }
+        }
+        // A ball is no polyhedron, and a block crossing another is not thin.
+        let unit = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+        let ball = crate::primitive::sphere(&unit, 1.0, "s").unwrap();
+        assert!(!thin(&solid([0.0; 3], [1.0; 3]), &ball));
+        assert!(!thin(
+            &solid([0.0; 3], [4.0, 1.0, 1.0]),
+            &solid([1.0, -1.0, -1.0], [2.0, 2.0, 2.0])
+        ));
+    }
+
+    #[test]
+    fn a_solid_is_buried_only_as_deep_as_its_closed_form_says() {
+        // A ball r inside a 6 mm block at its centre lies 3 − r deep, buried past twice the
+        // coarsest margin; a block 1 mm across inside a ball r 4 at its centre lies 4 − √3/2 deep.
+        let host = solid([0.0; 3], [6.0; 3]);
+        let regions = crate::rays::convex_regions(&host).unwrap();
+        for r in [0.5, 1.0, 1.3, 1.5, 2.0] {
+            let f = Frame::new(Vec3::new(3.0, 3.0, 3.0), Vec3::Z, Vec3::X).unwrap();
+            let pin = crate::primitive::sphere(&f, r, "s").unwrap();
+            let own = crate::rays::convex_regions(&pin).unwrap();
+            let c = depth(&regions, &pin, &own).unwrap();
+            assert!((c - (3.0 - r)).abs() < 1e-9, "{c} for {r}");
+            assert_eq!(buried(&host, &pin).is_some(), 3.0 - r > BURIED, "{r}");
+        }
+        let f = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+        let ball = crate::primitive::sphere(&f, 4.0, "s").unwrap();
+        let cube = solid([-0.5; 3], [0.5; 3]);
+        let (kb, kc) = (
+            crate::rays::convex_regions(&ball).unwrap(),
+            crate::rays::convex_regions(&cube).unwrap(),
+        );
+        let c = depth(&kb, &cube, &kc).unwrap();
+        assert!((c - (4.0 - 0.75f64.sqrt())).abs() < 1e-9, "{c}");
+        // The ball reaches out of the cube.
+        assert!(depth(&kc, &ball, &kb).unwrap() < 0.0);
     }
 
     #[test]
