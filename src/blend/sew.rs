@@ -141,6 +141,13 @@ fn parts(tool: &Brep, i: usize) -> Option<Parts> {
     (!blends.is_empty()).then_some(Parts { blends, uses })
 }
 
+/// The patch where the ball swings round a sharp concave edge between two convex pieces
+/// ([`super::corner::sharp`]): the two pieces, and the corner tool whose `patch` face it is.
+pub(super) struct Swing {
+    pub pieces: [usize; 2],
+    pub tool: Brep,
+}
+
 /// One of the result's edges standing for a tool's edge: whether it runs the other way, and
 /// whether it is the tool's edge itself, so the tool's pcurves hold for it.
 #[derive(Clone, Copy)]
@@ -152,7 +159,8 @@ struct Mapped {
 
 /// The blend sewn into `body`: every piece's blend faces, named `names[i]`, facing out of the body
 /// when the piece is `convex[i]`, cut away from it, and into it otherwise; or why it could not be.
-/// A piece with no tool has no faces.
+/// A piece with no tool has no faces. Each of `swings` closes the corner between its two pieces
+/// with its patch, named as both pieces are.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sewn(
     body: &Brep,
@@ -162,6 +170,7 @@ pub(super) fn sewn(
     convex: &[bool],
     names: &[BTreeSet<FaceName>],
     balls: &[(Vec<usize>, Ball)],
+    swings: &[Swing],
     feature: &str,
 ) -> Result<Brep, String> {
     let parts: Vec<Parts> = tools
@@ -178,7 +187,7 @@ pub(super) fn sewn(
         .ok_or("a tool whose blend faces meet it other than at its sides and ends")?;
     let hosts: Vec<usize> = (0..tools.len()).collect();
     sewn_parts(
-        body, picked, tools, parts, &hosts, false, beyond, convex, names, balls, feature,
+        body, picked, tools, parts, &hosts, false, beyond, convex, names, balls, swings, feature,
     )
 }
 
@@ -219,6 +228,7 @@ pub(super) fn sewn_strips(
         convex,
         names,
         &[],
+        &[],
         feature,
     )
 }
@@ -235,6 +245,7 @@ fn sewn_parts(
     convex: &[bool],
     names: &[BTreeSet<FaceName>],
     balls: &[(Vec<usize>, Ball)],
+    swings: &[Swing],
     feature: &str,
 ) -> Result<Brep, String> {
     if body.has_tolerances() {
@@ -529,6 +540,85 @@ fn sewn_parts(
             );
         }
     }
+    // Each swing's patch: its sides are the two pieces' end sections, edges already, and its arc
+    // on the plate, an edge of its own, closes the plate's corner as an end section does. Its
+    // point on the concave edge is where both pieces' contacts on the walls end.
+    let mut swing_maps: Vec<(FaceId, HashMap<EdgeId, Mapped>)> = Vec::with_capacity(swings.len());
+    for sw in swings {
+        let tool = &sw.tool;
+        let patch = tool
+            .face_ids()
+            .find(|&f| {
+                tool.face(f)
+                    .names
+                    .iter()
+                    .any(|n| n.feature == super::corner::MARK && n.face == "patch")
+            })
+            .ok_or("a swing round a concave edge without its patch")?;
+        let mut map: HashMap<EdgeId, Mapped> = HashMap::new();
+        for &lp in &tool.face(patch).loops {
+            for &c in &tool.lp(lp).coedges {
+                let e = tool.coedge(c).edge;
+                if map.contains_key(&e) {
+                    continue;
+                }
+                let edge = tool.edge(e);
+                let at = |v: VertexId| {
+                    let p = tool.vertex(v).point;
+                    pool.iter()
+                        .copied()
+                        .find(|&w| out.vertex(w).point.dist(p) <= tol::LINEAR)
+                };
+                let (Some(s), Some(t)) = (at(edge.start), at(edge.end)) else {
+                    return Err("a swing round a concave edge whose pieces end elsewhere".into());
+                };
+                let Some(curve) = edge.curve.as_ref() else {
+                    let x = out.add_degenerate_edge(s, edge.range);
+                    map.insert(
+                        e,
+                        Mapped {
+                            edge: x,
+                            flipped: false,
+                            own: true,
+                        },
+                    );
+                    continue;
+                };
+                let mid = curve.eval(0.5 * (edge.range.0 + edge.range.1));
+                let same = crosses.iter().find_map(|&(x, m)| {
+                    let xe = out.edge(x);
+                    let ends_match =
+                        (xe.start == s && xe.end == t) || (xe.start == t && xe.end == s);
+                    let on = || {
+                        m.dist(mid) <= tol::LINEAR
+                            || xe
+                                .curve
+                                .as_ref()
+                                .is_some_and(|c| curve_distance(c, xe.range, mid).0 <= tol::LINEAR)
+                    };
+                    (s != t && ends_match && on()).then_some((x, xe.start != s))
+                });
+                let m = match same {
+                    Some((x, flipped)) => Mapped {
+                        edge: x,
+                        flipped,
+                        own: false,
+                    },
+                    None => {
+                        let x = out.add_edge(curve.clone(), edge.range, s, t);
+                        crosses.push((x, mid));
+                        Mapped {
+                            edge: x,
+                            flipped: false,
+                            own: true,
+                        }
+                    }
+                };
+                map.insert(e, m);
+            }
+        }
+        swing_maps.push((patch, map));
+    }
     let cross_edges: Vec<EdgeId> = crosses.iter().map(|c| c.0).collect();
 
     // The body's faces, each a face of the input (`Some(0)` to the checker) or one the blend
@@ -609,46 +699,15 @@ fn sewn_parts(
     for (i, tool) in tools.iter().enumerate() {
         let Some(tool) = tool else { continue };
         for &f in &parts[i].blends {
-            let face = tool.face(f);
-            let nf = out.add_face(
-                face.surface.clone(),
-                face.reversed != convex[i],
+            let nf = tool_face(
+                &mut out,
+                tool,
+                f,
+                &tmap[i],
+                convex[i],
+                false,
                 names[i].iter().cloned(),
             );
-            for &lp in &face.loops {
-                let mut specs = Vec::new();
-                for &c in &tool.lp(lp).coedges {
-                    let co = tool.coedge(c);
-                    let m = tmap[i][&co.edge];
-                    let params = check::coedge_params(tool, c, 1);
-                    let pcurve = |at_end: bool| -> PCurve {
-                        if m.own && !matches!(co.pcurve, PCurve::Projected { .. }) {
-                            return co.pcurve.clone();
-                        }
-                        let uvs = tool.coedge_uvs(c, &params);
-                        PCurve::Projected {
-                            seed: if at_end { uvs[1] } else { uvs[0] },
-                        }
-                    };
-                    specs.push(if convex[i] {
-                        CoedgeSpec {
-                            edge: m.edge,
-                            reversed: co.reversed == m.flipped,
-                            pcurve: pcurve(true),
-                        }
-                    } else {
-                        CoedgeSpec {
-                            edge: m.edge,
-                            reversed: co.reversed != m.flipped,
-                            pcurve: pcurve(false),
-                        }
-                    });
-                }
-                if convex[i] {
-                    specs.reverse();
-                }
-                out.add_loop(nf, specs);
-            }
             sides.push(None);
             blend_faces.push((i, nf));
         }
@@ -658,6 +717,15 @@ fn sewn_parts(
         let f = corner_face(&mut out, ball, at, &tmap, tools, &parts, feature)?;
         sides.push(None);
         blend_faces.push((at[0], f));
+    }
+
+    // A swing's patch faces out of the body, as the convex pieces beside it do.
+    for (sw, (patch, map)) in swings.iter().zip(&swing_maps) {
+        let [i, j] = sw.pieces;
+        let named = names[i].union(&names[j]).cloned();
+        let f = tool_face(&mut out, &sw.tool, *patch, map, true, true, named);
+        sides.push(None);
+        blend_faces.push((i, f));
     }
 
     if !seamed.is_empty() {
@@ -1446,6 +1514,57 @@ fn swallow(
     }
 }
 
+/// Face `f` of `tool` added to `out` on the edges `map` stands its edges with, named `names`: facing
+/// out of the body where `convex` (the tool is cut away), into it otherwise. An edge that is not
+/// the tool's own takes the projection of its points, or with `meridians` the exact parameter
+/// curve of a circle of a torus's tube ([`meridian_pcurve`]) where it is one.
+fn tool_face(
+    out: &mut Brep,
+    tool: &Brep,
+    f: FaceId,
+    map: &HashMap<EdgeId, Mapped>,
+    convex: bool,
+    meridians: bool,
+    names: impl IntoIterator<Item = FaceName>,
+) -> FaceId {
+    let face = tool.face(f);
+    let nf = out.add_face(face.surface.clone(), face.reversed != convex, names);
+    for &lp in &face.loops {
+        let mut specs = Vec::new();
+        for &c in &tool.lp(lp).coedges {
+            let co = tool.coedge(c);
+            let m = map[&co.edge];
+            let params = check::coedge_params(tool, c, 1);
+            let reversed = if convex {
+                co.reversed == m.flipped
+            } else {
+                co.reversed != m.flipped
+            };
+            let pcurve = |at_end: bool| -> PCurve {
+                if m.own && !matches!(co.pcurve, PCurve::Projected { .. }) {
+                    return co.pcurve.clone();
+                }
+                let uvs = tool.coedge_uvs(c, &params);
+                let seed = if at_end { uvs[1] } else { uvs[0] };
+                meridians
+                    .then(|| meridian_pcurve(out, &face.surface, m.edge, reversed, seed))
+                    .flatten()
+                    .unwrap_or(PCurve::Projected { seed })
+            };
+            specs.push(CoedgeSpec {
+                edge: m.edge,
+                reversed,
+                pcurve: pcurve(convex),
+            });
+        }
+        if convex {
+            specs.reverse();
+        }
+        out.add_loop(nf, specs);
+    }
+    nf
+}
+
 /// The sphere patch closing a corner where the pieces `at` stop short: bounded by each one's end
 /// section, an arc of a great circle of the sphere, and facing out of the body.
 fn corner_face(
@@ -1805,6 +1924,55 @@ fn exact_pcurve(out: &Brep, surface: &Surface, e: EdgeId, reversed: bool, seed: 
     }
 }
 
+/// The parameter curve on `surface`, a torus, of edge `e` of `out`, run against it where
+/// `reversed`, that starts at `seed`, where the edge is a circle of the torus's tube: in the half
+/// plane through the axis at the seed's `u`, about the tube's centre there, of the tube's radius.
+/// On it `u` stays the seed's, and the edge's parameter, its angle about its centre, turns as the
+/// surface's `v` does, with it or against it, one for one: both measure angles on one circle from
+/// directions fixed in its plane. `None` for any other edge. Projection would read `u` afresh
+/// where such an edge meets the axis, as on a horn torus, and could land a whole turn away.
+fn meridian_pcurve(
+    out: &Brep,
+    surface: &Surface,
+    e: EdgeId,
+    reversed: bool,
+    seed: Vec2,
+) -> Option<PCurve> {
+    let edge = out.edge(e);
+    let curve = edge.curve.as_ref()?;
+    let (Surface::Torus(s), Curve::Circle(k)) = (surface, curve) else {
+        return None;
+    };
+    let t_start = if reversed { edge.range.1 } else { edge.range.0 };
+    let radial = s.frame.radial(seed.x);
+    let centre = s.frame.origin + radial * s.major;
+    let on_tube = k.frame.origin.dist(centre) <= tol::LINEAR
+        && (k.radius - s.minor).abs() <= tol::LINEAR
+        && k.frame.z.dot(s.frame.z).abs() <= tol::ANGULAR
+        && k.frame.z.dot(radial).abs() <= tol::ANGULAR;
+    if !on_tube {
+        return None;
+    }
+    let (at, dv) = {
+        let (p, _, dv) = surface.d1(seed.x, seed.y);
+        (p, dv)
+    };
+    let (p, dt) = curve.d1(t_start);
+    if at.dist(p) > tol::LINEAR {
+        return None;
+    }
+    // Both derivatives are tangent to the one circle, of lengths its radius and the tube's.
+    let along = dt.dot(dv);
+    if along.abs() < 0.5 * k.radius * s.minor {
+        return None;
+    }
+    let sense = along.signum();
+    Some(PCurve::Affine {
+        origin: Vec2::new(seed.x, seed.y - sense * t_start),
+        dir: Vec2::new(0.0, sense),
+    })
+}
+
 /// The end sections that close a face's corner from `from` to `to`: one, or a chain of them where
 /// the blend's end crosses the face past a short edge, each lying on the face's `surface`.
 fn across(
@@ -1885,6 +2053,9 @@ fn mergeable(b: &Brep, sides: &[Option<usize>]) -> bool {
             && same_domain(&b.face(fs[0]).surface, &b.face(fs[1]).surface)
     })
 }
+
+#[cfg(test)]
+mod swing_tests;
 
 #[cfg(test)]
 pub(super) mod tests {

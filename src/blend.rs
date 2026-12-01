@@ -1280,6 +1280,8 @@ fn blend_settled(
 
     // Each corner tool, the pieces it lies between, and whether it joins the first of them.
     let mut corner_tools: Vec<(usize, usize, Brep, bool)> = Vec::new();
+    // The swings round sharp concave edges, which sewing closes with their patches.
+    let mut swings: Vec<sew::Swing> = Vec::new();
     for sw in swallowed {
         let index = |e: EdgeId| picked.iter().position(|pk| pk.edge == e);
         let (Some(i), Some(j)) = (index(sw.ends[0].0), index(sw.ends[1].0)) else {
@@ -1287,6 +1289,12 @@ fn blend_settled(
                 "a fillet's corner lost its straight pieces".into(),
             ));
         };
+        if sw.arc.is_none() {
+            swings.push(sew::Swing {
+                pieces: [i, j],
+                tool: sw.tool.clone(),
+            });
+        }
         let k_plate = picked[i]
             .faces
             .iter()
@@ -1316,7 +1324,8 @@ fn blend_settled(
         }
         corner_tools.push((i, j, tool, sw.arc.is_some()));
     }
-    // The corner tools only join the straight pieces as tools: sewing has no corner patch.
+    // The corner tools of rounds run over join the straight pieces as tools: sewing has no patch
+    // for them. A swing's patch it sews.
     let sewn = if crossed.is_some() {
         Err("a corner two blends cross past".to_string())
     } else if balls.iter().any(|(_, b)| !b.convex) {
@@ -1327,11 +1336,11 @@ fn blend_settled(
         Err("a fillet whose rounds of two edges meet".to_string())
     } else if !ridges.is_empty() {
         Err("a fillet whose corner splits along a ridge".to_string())
-    } else if corner_tools.is_empty() && saddles.is_empty() {
+    } else if corner_tools.len() == swings.len() && saddles.is_empty() {
         sew_tools.and_then(|(tools, beyond)| {
             let balls = joined_balls(&tools, &balls)?;
             sew::sewn(
-                body, &picked, &tools, &beyond, &convex, &names, &balls, feature,
+                body, &picked, &tools, &beyond, &convex, &names, &balls, &swings, feature,
             )
         })
     } else {
