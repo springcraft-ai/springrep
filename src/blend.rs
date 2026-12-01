@@ -926,10 +926,33 @@ fn blend_settled(
         // Only a pair the closed forms do not cover goes to the rolling ball. A ball the closed
         // form shows cannot fit is the request's fault, and stays with the closed form to say so.
         let swept = |pk: &Picked| !matches!(section(body, pk), Err(Error::Unsupported(_)));
-        let rolled = groups
-            .iter()
-            .find(|g| rolling_forced() || !g.iter().all(|&i| swept(&picked[i])));
+        // A fillet whose strip is wider than its face, where the face runs on tangentially into
+        // the next, is the rolling ball's too: its contact slides over the edge between them, and
+        // the section changes as it does. What the closed form would say of it is kept, to say
+        // should the ball not roll there either.
+        let slides = |pk: &Picked| -> Option<Error> {
+            if !matches!(kind, Kind::Fillet { .. }) {
+                return None;
+            }
+            let s = section(body, pk).ok()?;
+            let o = outline(&s, kind).ok()?;
+            match check_width(body, pk, &s, &o) {
+                Ok(Fit::Slides(refusal)) => Some(refusal),
+                _ => None,
+            }
+        };
+        let rolled = groups.iter().find(|g| {
+            rolling_forced()
+                || !g
+                    .iter()
+                    .all(|&i| swept(&picked[i]) && slides(&picked[i]).is_none())
+        });
         if let Some(group) = rolled {
+            let refusal = if !rolling_forced() && group.iter().all(|&i| swept(&picked[i])) {
+                group.iter().find_map(|&i| slides(&picked[i]))
+            } else {
+                None
+            };
             let chain: Vec<Picked> = group.iter().map(|&i| picked[i].clone()).collect();
             let names: Vec<BTreeSet<FaceName>> = chain
                 .iter()
@@ -946,7 +969,17 @@ fn blend_settled(
                     setback: setback.map(|d| [d; 2]),
                 },
             };
-            let out = rolling::swept(ctx, body, &chain, shape, None, &names, spines)?;
+            let out = match (
+                rolling::swept(ctx, body, &chain, shape, None, &names, spines),
+                refusal,
+            ) {
+                (Err(Error::Unsupported(why)), Some(Error::InvalidInput(fit))) => {
+                    return Err(Error::InvalidInput(format!(
+                        "{fit}, nor does its contact run on over the edge onto the next face: {why}"
+                    )));
+                }
+                (out, _) => out?,
+            };
             if groups.len() == 1 {
                 return Ok(out);
             }
@@ -994,7 +1027,10 @@ fn blend_settled(
     for pk in &picked {
         let s = section(body, pk)?;
         let o = outline(&s, kind)?;
-        spills.push(check_width(body, pk, &s, &o)?);
+        match check_width(body, pk, &s, &o)? {
+            Fit::Spills(sp) => spills.push(sp),
+            Fit::Slides(refusal) => return Err(refusal),
+        }
         sections.push(s);
         outlines.push(o);
     }
@@ -2610,8 +2646,10 @@ struct Spill {
 /// Refuses a blend whose strip on either face would cross another edge of that face: the strip
 /// would no longer lie on the face, and the result would not be the blend. Edges at the picked
 /// edge's own ends are left to how that end is finished. A concave blend's strip may run over a
-/// convex edge onto a plane, cylinder or cone, which then trims what the blend adds.
-fn check_width(body: &Brep, pk: &Picked, s: &Section, o: &Outline) -> Result<Vec<Spill>> {
+/// convex edge onto a plane, cylinder or cone, which then trims what the blend adds. A strip that
+/// would cross an edge its face meets the next face tangentially along is [`Fit::Slides`], with
+/// the refusal a blend of one fixed section answers it with.
+fn check_width(body: &Brep, pk: &Picked, s: &Section, o: &Outline) -> Result<Fit> {
     const SAMPLES: usize = 16;
     let picked = body.edge(pk.edge);
     let ends = [picked.start, picked.end];
@@ -2677,16 +2715,32 @@ fn check_width(body: &Brep, pk: &Picked, s: &Section, o: &Outline) -> Result<Vec
                 match spilled {
                     Some(sp) => spills.push(sp),
                     None => {
-                        return Err(Error::InvalidInput(format!(
+                        let refusal = Error::InvalidInput(format!(
                             "a blend {width} wide does not fit on face {}",
                             face_label(body, f)
-                        )));
+                        ));
+                        // Across a tangent edge the face goes smoothly on, and a ball's contact
+                        // slides onto the next face: a section no longer fixed, which the
+                        // rolling ball follows.
+                        return if run::tangent(body, c) {
+                            Ok(Fit::Slides(refusal))
+                        } else {
+                            Err(refusal)
+                        };
                     }
                 }
             }
         }
     }
-    Ok(spills)
+    Ok(Fit::Spills(spills))
+}
+
+/// How a blend's strips lie on their faces, [`check_width`] says.
+enum Fit {
+    /// On their faces, but where they run onto these faces, which trim the blend.
+    Spills(Vec<Spill>),
+    /// Over a tangent edge of a face onto the next: no constant section sweeps the blend.
+    Slides(Error),
 }
 
 /// The trim of a concave piece by the face `g` its strip runs onto at the points `crossing` of
