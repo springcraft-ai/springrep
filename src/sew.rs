@@ -186,6 +186,37 @@ fn simplest(s: Span) -> Span {
         .unwrap_or(s)
 }
 
+/// `s` on a B-spline of its own that runs over the span alone, where its curve is one that runs on
+/// past it. The sewing hands on each edge as its curve and its two end points, and finds the
+/// edge's stretch of the curve from them, as a file's edges are read: a curve through an end point
+/// twice, as a boundary line of a surface folded back over itself is, would give the edge the
+/// stretch from the wrong one. The stretch is cut out by inserting its ends as knots until they
+/// are full (Boehm 1980), which leaves the curve and its parameters as they were.
+fn own_stretch(s: Span) -> Span {
+    let Curve::Nurbs(n) = &s.curve else {
+        return s;
+    };
+    let (lo, hi) = n.domain();
+    let (a, z) = (s.t0.min(s.t1), s.t0.max(s.t1));
+    if !(lo <= a && a < z && z <= hi) || (a, z) == (lo, hi) {
+        return s;
+    }
+    let w = |i: usize| n.weights().map_or(1.0, |w| w[i]);
+    let h: Vec<[f64; 4]> = (n.control_points().iter().enumerate())
+        .map(|(i, p)| [p.x * w(i), p.y * w(i), p.z * w(i), w(i)])
+        .collect();
+    let (knots, pts) = crate::geom::spline_piece(n.degree(), n.knots(), &h, (a, z));
+    let ctrl = pts
+        .iter()
+        .map(|q| Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3]))
+        .collect();
+    let weights = n.weights().map(|_| pts.iter().map(|q| q[3]).collect());
+    match NurbsCurve::new(n.degree(), knots, ctrl, weights) {
+        Ok(c) if c.period().is_none() => Span::new(Curve::Nurbs(Box::new(c)), s.t0, s.t1),
+        _ => s,
+    }
+}
+
 /// The straight span a B-spline whose control points lie in order along one line traces, run
 /// backward when `back`: with positive weights it never leaves their hull, and a coordinate whose
 /// coefficients only rise only rises (de Boor 1978).
@@ -305,7 +336,11 @@ fn sew_in(ctx: &Ctx, pieces: &[Piece], tolerance: f64, feature: &str) -> Result<
             if lp.is_empty() {
                 return invalid(format!("piece {k} ({}) has an empty loop", piece.name));
             }
-            let mut lp: Vec<Span> = lp.iter().cloned().map(simplest).collect();
+            let mut lp: Vec<Span> = lp
+                .iter()
+                .cloned()
+                .map(|s| own_stretch(simplest(s)))
+                .collect();
             // A hole runs the other way round from the outer loop, whichever way it was given.
             if l > 0 && (area(&piece.surface, &lp) < 0.0) == reversed {
                 lp = lp

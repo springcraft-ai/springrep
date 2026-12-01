@@ -785,3 +785,106 @@ fn a_thread_and_a_rod_biting_into_it_intersect_either_way_round() {
     let (va, vb) = (measure::volume(&ab), measure::volume(&ba));
     assert!((va - vb).abs() <= 1e-7 * measure::area(&ab), "{va} vs {vb}");
 }
+
+#[test]
+fn a_block_sewn_under_a_patch_folded_over_its_rim_is_notched_across_the_rim() {
+    use springrep::{
+        geom::{Curve, NurbsSurface, Surface},
+        sew::{Piece, Span, sew},
+    };
+    // The quartic Bézier patch S(u, v) = (s², v, 1/2 + 3s⁴/10 + v/10), s = 2u − 1: the graph of
+    // f = 1/2 + 3x²/10 + y/10 over 0 ≤ x, y ≤ 1 twice, folded back along u = 1/2. Its boundary
+    // lines v = 0 and v = 1 are closed, and pass x = 9/100 at u = 7/20 and at u = 13/20.
+    let (xs, zs) = ([1.0, 0.0, -1.0 / 3.0, 0.0, 1.0], [0.8, 0.2, 0.8, 0.2, 0.8]);
+    let ctrl: Vec<Vec3> = (0..5)
+        .flat_map(|i| (0..2).map(move |j| Vec3::new(xs[i], j as f64, zs[i] + j as f64 / 10.0)))
+        .collect();
+    let mut knots = vec![0.0; 5];
+    knots.extend([1.0; 5]);
+    let patch = NurbsSurface::new(
+        (4, 1),
+        (knots, vec![0.0, 0.0, 1.0, 1.0]),
+        (5, 2),
+        ctrl,
+        None,
+    )
+    .unwrap();
+    // The top, the patch over 13/20 ≤ u ≤ 1, on the plan 9/100 ≤ x ≤ 1, 0 ≤ y ≤ 1, an upright
+    // wall under each of its sides and the floor z = 0.
+    let line = |along_v: bool, at: f64, t0: f64, t1: f64| {
+        Span::new(Curve::Nurbs(Box::new(patch.iso_curve(along_v, at))), t0, t1)
+    };
+    let sides = vec![
+        line(false, 0.0, 0.65, 1.0),
+        line(true, 1.0, 0.0, 1.0),
+        line(false, 1.0, 1.0, 0.65),
+        line(true, 0.65, 1.0, 0.0),
+    ];
+    let down = |p: Vec3| Vec3::new(p.x, p.y, 0.0);
+    let mut pieces = Vec::new();
+    let mut floor = Vec::new();
+    for (k, s) in sides.iter().enumerate() {
+        let (a, b) = (s.curve.eval(s.t0), s.curve.eval(s.t1));
+        let wall = vec![
+            Span::line(down(a), down(b)).unwrap(),
+            Span::line(down(b), b).unwrap(),
+            Span::new(s.curve.clone(), s.t1, s.t0),
+            Span::line(a, down(a)).unwrap(),
+        ];
+        pieces.push(Piece::planar(vec![wall], &format!("wall_{k}")).unwrap());
+        floor.push(Span::line(down(a), down(b)).unwrap());
+    }
+    pieces.push(Piece::planar(vec![floor], "floor").unwrap());
+    pieces.push(Piece::bounded(
+        Surface::Nurbs(Box::new(patch.clone())),
+        vec![sides],
+        "top",
+    ));
+    let block = sew(&pieces, 0.0, "block").unwrap();
+    assert!(check::check(&block).is_empty());
+    let notch = extrude(
+        &Profile::rect(Vec2::new(0.275, -0.25), 0.45, 1.5),
+        &Frame::new(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, Vec3::X).unwrap(),
+        4.0,
+        "notch",
+    )
+    .unwrap();
+    let notched = difference(&block, &notch).unwrap();
+    assert!(check::check(&notched).is_empty());
+    // The volume under f over a rectangle of the plan, in closed form; the solid is the block's
+    // plan less the notch's [9/100, 1/2] × [0, 1/2].
+    let under = |(x0, x1): (f64, f64), (y0, y1): (f64, f64)| {
+        (x1 - x0) * (y1 - y0) / 2.0
+            + (x1.powi(3) - x0.powi(3)) / 10.0 * (y1 - y0)
+            + (x1 - x0) * (y1 * y1 - y0 * y0) / 20.0
+    };
+    let volume = under((0.09, 1.0), (0.0, 1.0)) - under((0.09, 0.5), (0.0, 0.5));
+    // The top's area element √(1 + f_x² + f_y²) = √(a + b²x²), a = 101/100, b = 3/5, depends on
+    // x alone: ∫ √(a + b²x²) dx = (x/2)√(a + b²x²) + (a/2b) arsinh(bx/√a). Each wall is f
+    // integrated along its foot, and the floor is the L-shaped plan.
+    let (a, b) = (1.01f64, 0.6f64);
+    let g =
+        |x: f64| x / 2.0 * (a + b * b * x * x).sqrt() + a / (2.0 * b) * (b * x / a.sqrt()).asinh();
+    let top = (g(1.0) - g(0.09)) - 0.5 * (g(0.5) - g(0.09));
+    let along_x = |y: f64, (x0, x1): (f64, f64)| {
+        (x1 - x0) * (0.5 + y / 10.0) + (x1.powi(3) - x0.powi(3)) / 10.0
+    };
+    let along_y =
+        |x: f64, (y0, y1): (f64, f64)| (y1 - y0) * (0.5 + 0.3 * x * x) + (y1 * y1 - y0 * y0) / 20.0;
+    let walls = along_x(0.0, (0.5, 1.0))
+        + along_y(1.0, (0.0, 1.0))
+        + along_x(1.0, (0.09, 1.0))
+        + along_y(0.09, (0.5, 1.0))
+        + along_x(0.5, (0.09, 0.5))
+        + along_y(0.5, (0.0, 0.5));
+    let area = top + (0.91 - 0.41 * 0.5) + walls;
+    let (got_a, got_v) = measure::area_and_volume(&notched);
+    assert!(
+        (got_v - volume).abs() <= 1e-9 * volume,
+        "volume {got_v} vs {volume}"
+    );
+    assert!(
+        (got_a - area).abs() <= 1e-9 * area,
+        "area {got_a} vs {area}"
+    );
+}
