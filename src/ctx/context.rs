@@ -23,7 +23,7 @@ pub struct Ctx {
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct RunState {
-    cancelled: AtomicBool,
+    canceled: AtomicBool,
     /// Stage in the top 8 bits, the total in the next 28 and the count done in the lowest 28, so
     /// that one load reads all three as they were at one instant.
     progress: AtomicU64,
@@ -38,7 +38,7 @@ struct RunState {
 const MASK: u64 = (1 << 28) - 1;
 
 impl Ctx {
-    /// The empty context every function outside [`crate::ctx`] runs under: it is never cancelled,
+    /// The empty context every function outside [`crate::ctx`] runs under: it is never canceled,
     /// records no progress and allocates nothing.
     pub const NONE: Ctx = Ctx {
         run: None,
@@ -54,16 +54,16 @@ impl Ctx {
         }
     }
 
-    /// Asks every operation in this run to stop. Each returns [`Error::Cancelled`] at its next
-    /// poll. The run stays cancelled; [`reset`](Ctx::reset) starts a new one.
+    /// Asks every operation in this run to stop. Each returns [`Error::Canceled`] at its next
+    /// poll. The run stays canceled; [`reset`](Ctx::reset) starts a new one.
     pub fn cancel(&self) {
         if let Some(run) = &self.run {
-            run.cancelled.store(true, Ordering::Relaxed);
+            run.canceled.store(true, Ordering::Relaxed);
         }
     }
 
     /// Cancels this run, then readies the context for a new one, whose cancellation is new and
-    /// whose progress is idle. Clones made before stay with the run that was cancelled, so an
+    /// whose progress is idle. Clones made before stay with the run that was canceled, so an
     /// operation started with one of them stops however late it polls.
     pub fn reset(&mut self) {
         self.cancel();
@@ -72,12 +72,12 @@ impl Ctx {
         }
     }
 
-    /// Whether this run has been cancelled.
+    /// Whether this run has been canceled.
     #[must_use]
-    pub fn is_cancelled(&self) -> bool {
+    pub fn is_canceled(&self) -> bool {
         self.run
             .as_ref()
-            .is_some_and(|run| run.cancelled.load(Ordering::Relaxed))
+            .is_some_and(|run| run.canceled.load(Ordering::Relaxed))
     }
 
     /// Where the operation in this run has got to, read at one instant.
@@ -95,7 +95,7 @@ impl Ctx {
         }
     }
 
-    /// `Err(Error::Cancelled)` once this run is cancelled. Called at the top of each iteration of
+    /// `Err(Error::Canceled)` once this run is canceled. Called at the top of each iteration of
     /// a loop whose iteration costs microseconds or more, never in a tight loop.
     pub(crate) fn poll(&self) -> Result<()> {
         #[cfg(test)]
@@ -105,8 +105,8 @@ impl Ctx {
                 self.cancel();
             }
         }
-        if self.is_cancelled() {
-            Err(Error::Cancelled)
+        if self.is_canceled() {
+            Err(Error::Canceled)
         } else {
             Ok(())
         }
@@ -158,7 +158,7 @@ impl Ctx {
     }
 
     /// The same run without progress, for one operation to call another: the callee can be
-    /// cancelled with its caller, but cannot overwrite the caller's progress.
+    /// canceled with its caller, but cannot overwrite the caller's progress.
     #[must_use]
     pub(crate) fn clone_without_progress(&self) -> Ctx {
         Ctx {
@@ -170,7 +170,7 @@ impl Ctx {
     /// Tests only: a context that cancels itself at its `n`-th poll, counted from 1.
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn cancelling_at(n: u64) -> Ctx {
+    pub(crate) fn canceling_at(n: u64) -> Ctx {
         let ctx = Ctx::new();
         if let Some(run) = &ctx.run {
             run.cancel_at.store(n, Ordering::Relaxed);
@@ -285,7 +285,7 @@ mod tests {
         ctx.reset();
         ctx.enter(Stage::Building, Some(3));
         ctx.advance();
-        assert!(!ctx.is_cancelled());
+        assert!(!ctx.is_canceled());
         assert_eq!(ctx.poll(), Ok(()));
         let idle = Progress {
             stage: Stage::Idle,
@@ -314,8 +314,8 @@ mod tests {
         assert_eq!(ui.progress().fraction(), Some(0.5));
         assert_eq!(ctx.poll(), Ok(()));
         ui.cancel();
-        assert!(ctx.is_cancelled());
-        assert_eq!(ctx.poll(), Err(Error::Cancelled));
+        assert!(ctx.is_canceled());
+        assert_eq!(ctx.poll(), Err(Error::Canceled));
     }
 
     #[test]
@@ -325,15 +325,15 @@ mod tests {
         ctx.enter(Stage::Checking, Some(5));
         ctx.advance();
         ctx.reset();
-        assert!(old_run.is_cancelled() && !ctx.is_cancelled());
+        assert!(old_run.is_canceled() && !ctx.is_canceled());
         assert_eq!(old_run.progress().done, 1);
         assert_eq!(ctx.progress().stage, Stage::Idle);
-        assert_eq!(old_run.poll(), Err(Error::Cancelled));
+        assert_eq!(old_run.poll(), Err(Error::Canceled));
         assert_eq!(ctx.poll(), Ok(()));
     }
 
     #[test]
-    fn a_context_without_progress_is_cancelled_with_its_caller_but_writes_nothing() {
+    fn a_context_without_progress_is_canceled_with_its_caller_but_writes_nothing() {
         let ctx = Ctx::new();
         ctx.enter(Stage::Building, Some(2));
         let inner = ctx.clone_without_progress();
@@ -342,7 +342,7 @@ mod tests {
         assert_eq!(ctx.progress().stage, Stage::Building);
         assert_eq!(ctx.progress().done, 0);
         ctx.cancel();
-        assert_eq!(inner.poll(), Err(Error::Cancelled));
+        assert_eq!(inner.poll(), Err(Error::Canceled));
     }
 
     #[test]
@@ -417,10 +417,10 @@ mod tests {
 
     #[test]
     fn the_test_hook_cancels_at_the_poll_it_names() {
-        let ctx = Ctx::cancelling_at(3);
+        let ctx = Ctx::canceling_at(3);
         assert_eq!(ctx.poll(), Ok(()));
         assert_eq!(ctx.poll(), Ok(()));
-        assert_eq!(ctx.poll(), Err(Error::Cancelled));
+        assert_eq!(ctx.poll(), Err(Error::Canceled));
         assert_eq!(ctx.polls(), 3);
     }
 }

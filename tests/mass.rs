@@ -214,7 +214,7 @@ fn assert_volume_every_way(b: &Brep, want: f64, rel: f64) {
 #[test]
 fn a_lofted_cylinder_cut_on_a_slant_measures_its_closed_form_every_way() {
     // A smooth loft through equal circles is a cylinder on a rational spline surface. Below the
-    // plane z = h + x·tan θ it holds πr²h, the slant cancelling across the axis, and its area is
+    // plane z = h + x·tan θ it holds πr²h, the slant canceling across the axis, and its area is
     // the disc, the ellipse πr²/cos θ and the side 2πrh. The plane meets the spline side along a
     // fitted curve, so the boundary integrals there run through projections.
     let (r, h, theta) = (5.0, 7.0, 0.3);

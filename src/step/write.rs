@@ -645,7 +645,7 @@ pub(super) struct Writer {
     context_2d: Option<usize>,
     /// The faces in the order their `ADVANCED_FACE`s were written.
     faces: Vec<FaceId>,
-    /// What the write polls to be cancelled, and counts each face it writes to.
+    /// What the write polls to be canceled, and counts each face it writes to.
     ctx: Ctx,
 }
 

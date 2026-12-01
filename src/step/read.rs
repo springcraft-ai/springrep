@@ -776,7 +776,7 @@ impl<'a> Assembly<'a> {
     }
 }
 
-/// [`crate::step::sew`], under `ctx`. The sewing and healing are not cancelled once started.
+/// [`crate::step::sew`], under `ctx`. The sewing and healing are not canceled once started.
 pub fn sew(ctx: &Ctx, text: &[u8], tolerance: f64) -> Result<Brep> {
     ctx.finish((|| {
         ctx.enter(Stage::Reading, None);
@@ -787,14 +787,14 @@ pub fn sew(ctx: &Ctx, text: &[u8], tolerance: f64) -> Result<Brep> {
     })())
 }
 
-/// [`crate::step::read_part`], under `ctx`. The union of the solids at the end is not cancelled
+/// [`crate::step::read_part`], under `ctx`. The union of the solids at the end is not canceled
 /// once it has started.
 pub fn read_part(ctx: &Ctx, text: &[u8], feature: &str) -> Result<Brep> {
     ctx.finish(read_part_in(ctx, text, feature, &ReadOptions::default()))
 }
 
 /// [`crate::step::read_part_with`], under `ctx`. The union of the solids at the end is not
-/// cancelled once it has started.
+/// canceled once it has started.
 pub fn read_part_with(
     ctx: &Ctx,
     text: &[u8],
@@ -1252,7 +1252,7 @@ fn guarded<C, T>(
 /// ([`guarded`]).
 ///
 /// Each thread polls `ctx` before it takes a solid, and healing polls within a solid, so a cancel
-/// stops every thread at its next poll and the whole build returns [`Error::Cancelled`].
+/// stops every thread at its next poll and the whole build returns [`Error::Canceled`].
 fn build_all(ctx: &Ctx, file: &File, keys: &[Key], strict: bool) -> Result<HashMap<Key, Built>> {
     ctx.enter(Stage::Building, Some(keys.len()));
     let inner = ctx.clone_without_progress();
@@ -1290,8 +1290,8 @@ fn build_all(ctx: &Ctx, file: &File, keys: &[Key], strict: bool) -> Result<HashM
     for run in runs {
         built.extend(run?.into_iter().map(|(k, r)| (keys[k], r)));
     }
-    // A solid whose healing was cancelled is filed as failed, with its error as text; the run
-    // stays cancelled, so this poll returns the cancel rather than a read missing that solid.
+    // A solid whose healing was canceled is filed as failed, with its error as text; the run
+    // stays canceled, so this poll returns the cancel rather than a read missing that solid.
     ctx.poll()?;
     Ok(built)
 }

@@ -2639,7 +2639,7 @@ fn built(
             why => Some(why),
         }
     };
-    // A heal that failed because it was cancelled says nothing about the solid: stop here.
+    // A heal that failed because it was canceled says nothing about the solid: stop here.
     ctx.poll()?;
     // Geometry that cannot be made to meet within the kernel tolerance is kept as the file has
     // it, its edges and vertices given the tolerances it does meet within, whatever the file

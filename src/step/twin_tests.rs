@@ -1,5 +1,5 @@
 //! The functions of [`crate::ctx::step`] against their namesakes here: the same result under a
-//! context never cancelled, and either that result or [`Error::Cancelled`] under one cancelled at
+//! context never canceled, and either that result or [`Error::Canceled`] under one canceled at
 //! any poll.
 
 use super::tests::{rounded_block, with_rounds_grown};
@@ -73,34 +73,34 @@ fn files() -> Vec<(&'static str, Vec<u8>)> {
 }
 
 #[test]
-fn a_read_under_a_context_never_cancelled_is_the_plain_read() {
+fn a_read_under_a_context_never_canceled_is_the_plain_read() {
     for (name, text) in files() {
         let options = ReadOptions::default();
         let plain = read_with(&text, name, &options).unwrap();
         let ctx = Ctx::new();
         let watched = twins::read_with(&ctx, &text, name, &options).unwrap();
         assert!(same(&plain, &watched), "{name}");
-        assert!(!ctx.is_cancelled(), "{name}");
+        assert!(!ctx.is_canceled(), "{name}");
     }
 }
 
 #[test]
-fn a_read_cancelled_at_any_poll_is_cancelled_or_the_plain_read() {
+fn a_read_canceled_at_any_poll_is_canceled_or_the_plain_read() {
     for (name, text) in files() {
         let options = ReadOptions::default();
         let plain = read_with(&text, name, &options).unwrap();
         // Counts the polls of a whole read: a context that would cancel only past them all.
-        let counting = Ctx::cancelling_at(u64::MAX);
+        let counting = Ctx::canceling_at(u64::MAX);
         twins::read_with(&counting, &text, name, &options).unwrap();
         let polls = counting.polls();
         assert!(polls >= 4, "{name}: {polls} polls");
-        let mut cancelled = 0;
+        let mut canceled = 0;
         for n in 1..=polls + 1 {
-            let ctx = Ctx::cancelling_at(n);
+            let ctx = Ctx::canceling_at(n);
             match twins::read_with(&ctx, &text, name, &options) {
-                Err(Error::Cancelled) => {
-                    assert!(ctx.is_cancelled(), "{name}, poll {n}");
-                    cancelled += 1;
+                Err(Error::Canceled) => {
+                    assert!(ctx.is_canceled(), "{name}, poll {n}");
+                    canceled += 1;
                 }
                 Ok(read) => assert!(same(&plain, &read), "{name}, poll {n}"),
                 Err(e) => panic!("{name}, poll {n}: {e}"),
@@ -108,11 +108,11 @@ fn a_read_cancelled_at_any_poll_is_cancelled_or_the_plain_read() {
         }
         // Threads take solids in any order, so which polls fall where varies; but a cancel at
         // the first poll always cancels, and one past the last never does.
-        assert!(cancelled >= 1, "{name}");
+        assert!(canceled >= 1, "{name}");
         assert!(
             matches!(
-                twins::read_with(&Ctx::cancelling_at(1), &text, name, &options),
-                Err(Error::Cancelled)
+                twins::read_with(&Ctx::canceling_at(1), &text, name, &options),
+                Err(Error::Canceled)
             ),
             "{name}"
         );
@@ -127,7 +127,7 @@ fn healing_polls_within_a_solid() {
         let text = files().into_iter().find(|f| f.0 == name).unwrap().1;
         let plain = read_with(&text, name, &ReadOptions::default()).unwrap();
         assert_eq!(plain.healed.len(), 1, "{name}");
-        let counting = Ctx::cancelling_at(u64::MAX);
+        let counting = Ctx::canceling_at(u64::MAX);
         twins::read(&counting, &text, name).unwrap();
         assert!(
             counting.polls() >= 4 + extra,
@@ -154,23 +154,23 @@ fn a_read_reports_its_stages_and_ends_with_every_placed_solid_checked() {
 }
 
 #[test]
-fn a_read_under_a_context_already_cancelled_returns_at_once() {
+fn a_read_under_a_context_already_canceled_returns_at_once() {
     let ctx = Ctx::new();
     ctx.cancel();
     for (name, text) in files() {
         assert!(
-            matches!(twins::read(&ctx, &text, name), Err(Error::Cancelled)),
+            matches!(twins::read(&ctx, &text, name), Err(Error::Canceled)),
             "{name}"
         );
     }
     let text = assembly();
     assert!(matches!(
         twins::read_part(&ctx, &text, "part"),
-        Err(Error::Cancelled)
+        Err(Error::Canceled)
     ));
     assert!(matches!(
         twins::sew(&ctx, &text, 1e-3),
-        Err(Error::Cancelled)
+        Err(Error::Canceled)
     ));
 }
 
@@ -181,7 +181,7 @@ fn a_reset_lets_the_same_context_read_again() {
     ctx.cancel();
     assert!(matches!(
         twins::read(&ctx, &text, "a"),
-        Err(Error::Cancelled)
+        Err(Error::Canceled)
     ));
     ctx.reset();
     let read = twins::read(&ctx, &text, "a").unwrap();
@@ -192,7 +192,7 @@ fn a_reset_lets_the_same_context_read_again() {
 fn a_cancel_from_another_thread_stops_a_read_under_way() {
     let text = assembly();
     let ctx = Ctx::new();
-    // A context cancelled while a read runs on another thread, as an interface's would. A target
+    // A context canceled while a read runs on another thread, as an interface's would. A target
     // without threads refuses the spawn; the read then runs here, after the cancel.
     let read = || twins::read(&ctx, &text, "a");
     let result =
@@ -209,7 +209,7 @@ fn a_cancel_from_another_thread_stops_a_read_under_way() {
             },
         );
     match result {
-        Err(Error::Cancelled) => {}
+        Err(Error::Canceled) => {}
         // The read may finish before the cancel lands; it is then the whole read.
         Ok(read) => assert_eq!(read.bodies.len(), 4),
         Err(e) => panic!("{e}"),
@@ -217,11 +217,11 @@ fn a_cancel_from_another_thread_stops_a_read_under_way() {
 }
 
 #[test]
-fn a_write_cancelled_at_any_poll_is_cancelled_or_the_plain_write() {
+fn a_write_canceled_at_any_poll_is_canceled_or_the_plain_write() {
     let text = assembly();
     let read = read_with(&text, "a", &ReadOptions::default()).unwrap();
     let plain = super::write(&read.brep, "out").unwrap();
-    let counting = Ctx::cancelling_at(u64::MAX);
+    let counting = Ctx::canceling_at(u64::MAX);
     assert_eq!(twins::write(&counting, &read.brep, "out").unwrap(), plain);
     let polls = counting.polls();
     // A poll before the write, one before each solid, and one before each face.
@@ -229,8 +229,8 @@ fn a_write_cancelled_at_any_poll_is_cancelled_or_the_plain_write() {
     let faces = read.brep.face_count() as u64;
     assert_eq!(polls, 1 + solids + faces);
     for n in 1..=polls + 1 {
-        match twins::write(&Ctx::cancelling_at(n), &read.brep, "out") {
-            Err(Error::Cancelled) => assert!(n <= polls, "poll {n}"),
+        match twins::write(&Ctx::canceling_at(n), &read.brep, "out") {
+            Err(Error::Canceled) => assert!(n <= polls, "poll {n}"),
             Ok(out) => assert_eq!(out, plain, "poll {n}"),
             Err(e) => panic!("poll {n}: {e}"),
         }

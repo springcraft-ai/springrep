@@ -22,13 +22,13 @@
 //! draw_bar(p.stage, p.fraction());
 //! # let cancel_clicked = true;
 //! if cancel_clicked {
-//!     ctx.cancel(); // the read returns Err(Error::Cancelled) at its next poll
+//!     ctx.cancel(); // the read returns Err(Error::Canceled) at its next poll
 //! }
 //! # let _ = run.join();
 //! ```
 //!
-//! The functions at the crate root run under [`Ctx::NONE`], which is never cancelled. An
-//! operation's result never depends on its context: under one that is never cancelled, every
+//! The functions at the crate root run under [`Ctx::NONE`], which is never canceled. An
+//! operation's result never depends on its context: under one that is never canceled, every
 //! function here returns exactly what its namesake at the crate root does.
 
 pub mod blend;

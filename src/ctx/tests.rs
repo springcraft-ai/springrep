@@ -39,7 +39,7 @@ fn a_function_marks_its_context_done_when_it_returns_and_not_when_it_fails() {
     ctx.cancel();
     assert!(matches!(
         step::read(&ctx, text.as_bytes(), "r"),
-        Err(Error::Cancelled)
+        Err(Error::Canceled)
     ));
     assert_eq!(ctx.progress().stage, Stage::Reading);
 }
@@ -56,7 +56,7 @@ fn a_read_of_a_part_is_done_once_at_the_end() {
     ctx.cancel();
     assert!(matches!(
         step::read_part(&ctx, text.as_bytes(), "p"),
-        Err(Error::Cancelled)
+        Err(Error::Canceled)
     ));
 }
 

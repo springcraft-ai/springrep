@@ -14,9 +14,9 @@ pub enum Error {
     Numerical(String),
     /// The result would not be a valid closed manifold solid; the strings are the checker's issues.
     InvalidResult(Vec<String>),
-    /// The caller cancelled the operation through its [`Ctx`](crate::ctx::Ctx). Nothing was
+    /// The caller canceled the operation through its [`Ctx`](crate::ctx::Ctx). Nothing was
     /// changed: the inputs are as they were, and no partial result is returned.
-    Cancelled,
+    Canceled,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -30,7 +30,7 @@ impl fmt::Display for Error {
             Error::InvalidResult(issues) => {
                 write!(f, "invalid result: {}", issues.join("; "))
             }
-            Error::Cancelled => write!(f, "cancelled"),
+            Error::Canceled => write!(f, "canceled"),
         }
     }
 }

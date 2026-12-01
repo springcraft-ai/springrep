@@ -2870,7 +2870,7 @@ triangle of the mesh also uses is split at its middle, so no mesh edge is used m
 | `sheet`       | Sheets: faces in no solid, taken from a solid, turned over, thickened     |
 | `check`       | The validity checker                                                      |
 | `probe`       | Thin places in a valid solid: narrow faces, slivers and gaps, for hygiene |
-| `ctx/`        | The context slow operations run under: cancelling them, their progress    |
+| `ctx/`        | The context slow operations run under: canceling them, their progress    |
 
 Heavy tests stay out of this crate: its own tests are fast unit tests.
 
