@@ -38,6 +38,12 @@ struct Basis {
     /// `1 / (uₖ₊d − uₖ)` for each `k`, zero where the knots coincide, for `d` the degree and
     /// the degree less one: the derivative recurrence divides by these at every evaluation.
     inverse: [Vec<f64>; 2],
+    /// Whether every span is a Bézier piece (see [`Basis::bezier_span`]).
+    bezier: bool,
+    /// The number of `p`-knot pieces over the domain's width, and the last piece's index, where
+    /// every span is a Bézier one.
+    piece_scale: f64,
+    last_piece: f64,
 }
 
 impl Basis {
@@ -62,12 +68,21 @@ impl Basis {
                 })
                 .collect()
         });
-        let b = Basis {
+        let mut b = Basis {
             degree,
             knots,
             n,
             inverse,
+            bezier: false,
+            piece_scale: 0.0,
+            last_piece: 0.0,
         };
+        b.bezier = (degree..n).all(|i| b.knots[i] == b.knots[i + 1] || b.bezier_span(i));
+        if b.bezier {
+            let (a, z) = (b.knots[degree], b.knots[n]);
+            let pieces = ((n - 1) / degree) as f64;
+            (b.piece_scale, b.last_piece) = (pieces / (z - a), pieces - 1.0);
+        }
         let (a, z) = b.domain();
         if z - a <= 0.0 {
             return invalid("B-spline has an empty domain");
@@ -107,6 +122,19 @@ impl Basis {
             }
             return i;
         }
+        // Inside the domain the span is the one `i` with `uᵢ ≤ t < uᵢ₊₁`, the knots never falling,
+        // which the search below finds. The `k`-th of a Bézier basis's pieces, each `p` knots long,
+        // is span `(k + 1)·p`: the piece `t` would be in were the pieces even, or one beside it,
+        // is taken only where it is that span.
+        if self.bezier {
+            // At most the last piece, and the cast takes NaN to 0.
+            let k = ((t - u[p]) * self.piece_scale).clamp(0.0, self.last_piece) as usize;
+            for i in [(k + 1) * p, k * p, (k + 2) * p] {
+                if p <= i && i < m && u[i] <= t && t < u[i + 1] {
+                    return i;
+                }
+            }
+        }
         let (mut lo, mut hi) = (p, m);
         while hi - lo > 1 {
             let mid = (lo + hi) / 2;
@@ -121,6 +149,83 @@ impl Basis {
     /// `N` is any length past the degree: the arrays are only that long, so a low degree does
     /// not clear and copy the room a degree-15 basis needs.
     fn ders<const N: usize>(&self, i: usize, t: f64, nd: usize) -> [[f64; N]; 3] {
+        if self.bezier {
+            // The same sums with the degree a constant where a screw sweep has it, along the turn
+            // and along an arc or a line of its profile, so that they unroll.
+            return match self.degree {
+                7 => self.bezier_ders(i, t, nd, 7),
+                2 => self.bezier_ders(i, t, nd, 2),
+                1 => self.bezier_ders(i, t, nd, 1),
+                p => self.bezier_ders(i, t, nd, p),
+            };
+        }
+        self.ders_general(i, t, nd)
+    }
+
+    /// Whether span `i` is a Bézier piece: its start knot and its end knot are each repeated as
+    /// often as the degree, as between a screw sweep's Hermite pieces.
+    fn bezier_span(&self, i: usize) -> bool {
+        let (p, u) = (self.degree, &self.knots);
+        u[i + 1 - p] == u[i] && u[i] < u[i + 1] && u[i + 1] == u[i + p]
+    }
+
+    /// [`Basis::ders`] on a Bézier span `i`, the same sums in the same order, bit for bit, with
+    /// the quotients they share worked out once. On such a span, knots `a = uᵢ₊₁₋ₚ = … = uᵢ` and
+    /// `b = uᵢ₊₁ = … = uᵢ₊ₚ`, every quotient [`raised`] takes at every degree `q ≤ p` is
+    /// `(t − a)/(b − a)` or `(b − t)/(b − a)`: its knots `u_f` with `f` from `i − q + 1` to `i`
+    /// are all `a`, and `u_{f+q}`, `u_{f+q+1}` from `i + 1` to `i + q` all `b`, so no denominator
+    /// is zero. Likewise every reciprocal [`Basis::deriv`] reads is `1/(b − a)`, the one division
+    /// of those same knots that fills both rows of `inverse`.
+    /// `p` is the degree, passed in so that a constant one unrolls the sums.
+    #[inline(always)]
+    fn bezier_ders<const N: usize>(&self, i: usize, t: f64, nd: usize, p: usize) -> [[f64; N]; 3] {
+        debug_assert_eq!(p, self.degree);
+        let (a, b) = (self.knots[i], self.knots[i + 1]);
+        let (up, down) = ((t - a) / (b - a), (b - t) / (b - a));
+        // `Basis::deriv` with every reciprocal `c`.
+        let deriv = |x: &[f64; N], deg: usize, c: f64| -> [f64; N] {
+            let mut out = [0.0; N];
+            let d = deg as f64;
+            out[0] = d * (0.0 - x[0] * c);
+            for j in 1..deg {
+                out[j] = d * ((0.0 + x[j - 1] * c) - x[j] * c);
+            }
+            out[deg] = d * (0.0 + x[deg - 1] * c);
+            out
+        };
+        // The values raised in place, from the top down so that each reads the two below it
+        // before they are raised; only the last two degrees below `p` are kept. Each sum starts
+        // from zero as `raised` starts it: `0.0 + x` is `x` but for its sign at zero, kept so the
+        // result is the general path's bit for bit.
+        let mut n = [0.0; N];
+        let mut lower = [[0.0; N]; 2];
+        n[0] = 1.0;
+        for q in 1..=p {
+            if q + 1 == p {
+                lower[1] = n;
+            }
+            if q == p {
+                lower[0] = n;
+            }
+            n[q] = 0.0 + up * n[q - 1];
+            for j in (1..q).rev() {
+                n[j] = (0.0 + up * n[j - 1]) + down * n[j];
+            }
+            n[0] = 0.0 + down * n[0];
+        }
+        let mut out = [n, [0.0; N], [0.0; N]];
+        if nd >= 1 {
+            out[1] = deriv(&lower[0], p, self.inverse[0][i]);
+        }
+        if nd >= 2 && p >= 2 {
+            let below = deriv(&lower[1], p - 1, self.inverse[1][i]);
+            out[2] = deriv(&below, p, self.inverse[0][i]);
+        }
+        out
+    }
+
+    /// [`Basis::ders`] on any span, by the recurrence.
+    fn ders_general<const N: usize>(&self, i: usize, t: f64, nd: usize) -> [[f64; N]; 3] {
         let p = self.degree;
         // The values at the degree reached, then at one and two degrees below it.
         let mut n = [0.0; N];
@@ -238,6 +343,44 @@ fn check_weights(weights: &Option<Vec<f64>>, n: usize) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The homogeneous sums [`NurbsSurface::d2`] takes over the weighted net `net` (rows `stride`
+/// long) from index `first`, for the orders (0,0), (1,0), (0,1), (2,0), (1,1), (0,2), each row of
+/// the net summed along v first for the three v orders: each sum in four lanes, the point's three
+/// and the weight, as `+=` of a `Vec3` and of an `f64` takes them, term by term in the same order.
+/// `(pu, pv)` are the degrees, passed in so that constant ones unroll the sums.
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+fn d2_sums<const N: usize>(
+    net: &[[f64; 4]],
+    first: usize,
+    stride: usize,
+    (pu, pv): (usize, usize),
+    nu: &[[f64; N]; 3],
+    nv: &[[f64; N]; 3],
+) -> [[f64; 4]; 6] {
+    const ORD: [(usize, usize); 6] = [(0, 0), (1, 0), (0, 1), (2, 0), (1, 1), (0, 2)];
+    let mut h = [[0.0; 4]; 6];
+    for k in 0..=pu {
+        let row = &net[first + k * stride..][..=pv];
+        let mut r = [[0.0; 4]; 3];
+        for l in 0..=pv {
+            let pw = row[l];
+            for j in 0..3 {
+                for c in 0..4 {
+                    r[j][c] += pw[c] * nv[j][l];
+                }
+            }
+        }
+        for m in 0..6 {
+            let (du, dv) = ORD[m];
+            for c in 0..4 {
+                h[m][c] += r[dv][c] * nu[du][k];
+            }
+        }
+    }
+    h
 }
 
 /// The values at `t` of the degree-`q` B-spline functions of knots `u` nonzero on span `i`, from
@@ -927,7 +1070,12 @@ impl IsoLine<'_> {
             self.last_span.set(i);
             return self.d1_poly(free, i, t);
         }
-        free.ders_then(i, t, 1, |nf| self.d1_from(nf, p, i))
+        // The degree a constant where a screw sweep's face has it, so that the sums unroll.
+        free.ders_then(i, t, 1, |nf| match p {
+            7 => self.d1_from(nf, 7, i),
+            2 => self.d1_from(nf, 2, i),
+            _ => self.d1_from(nf, p, i),
+        })
     }
 
     /// [`IsoLine::d1`] by a Horner pass over the span polynomial in the free parameter.
@@ -997,6 +1145,7 @@ impl IsoLine<'_> {
             .collect()
     }
 
+    #[inline(always)]
     #[allow(clippy::needless_range_loop)]
     fn d1_from(&self, nf: [&[f64]; 3], p: usize, i: usize) -> (Point3, Vec3, Vec3) {
         // a[0], w[0]: the point; [1]: along the held parameter; [2]: along the free one.
@@ -1057,6 +1206,8 @@ struct Kept {
     polys: OnceLock<SpanPolys>,
     /// What projection's bounded search needs of each Bézier patch, by patch.
     bound_nets: OnceLock<Vec<OnceLock<Arc<BoundNets>>>>,
+    /// Each control point times its weight, and the weight: `(x·w, y·w, z·w, w)`.
+    weighted: OnceLock<Box<[[f64; 4]]>>,
 }
 
 /// The seeds of global projection: points of the surface with their parameters, row by row along
@@ -1278,30 +1429,30 @@ impl NurbsSurface {
         let (iu, iv) = (self.bu.span(u), self.bv.span(v));
         let nu = self.bu.ders::<N>(iu, u, 1);
         let nv = self.bv.ders::<N>(iv, v, 1);
-        let mut a = [Vec3::ZERO; 3];
-        let mut w = [0.0; 3];
+        // In four lanes, the point's three and the weight, as `NurbsSurface::d2_n` sums.
+        let mut h = [[0.0; 4]; 3];
         let stride = self.bv.n;
+        let net = self.weighted();
         for k in 0..=pu {
             let row = (iu - pu + k) * stride + iv - pv;
             // The row summed along v for the value and its v derivative.
-            let (mut r0, mut r1) = (Vec3::ZERO, Vec3::ZERO);
-            let (mut w0, mut w1) = (0.0, 0.0);
+            let mut r = [[0.0; 4]; 2];
             for l in 0..=pv {
-                let idx = row + l;
-                let wt = self.weights.as_ref().map_or(1.0, |w| w[idx]);
-                let pw = self.ctrl[idx] * wt;
-                r0 += pw * nv[0][l];
-                w0 += wt * nv[0][l];
-                r1 += pw * nv[1][l];
-                w1 += wt * nv[1][l];
+                let pw = net[row + l];
+                for j in 0..2 {
+                    for c in 0..4 {
+                        r[j][c] += pw[c] * nv[j][l];
+                    }
+                }
             }
-            a[0] += r0 * nu[0][k];
-            w[0] += w0 * nu[0][k];
-            a[1] += r0 * nu[1][k];
-            w[1] += w0 * nu[1][k];
-            a[2] += r1 * nu[0][k];
-            w[2] += w1 * nu[0][k];
+            for c in 0..4 {
+                h[0][c] += r[0][c] * nu[0][k];
+                h[1][c] += r[0][c] * nu[1][k];
+                h[2][c] += r[1][c] * nu[0][k];
+            }
         }
+        let a = h.map(|x| Vec3::new(x[0], x[1], x[2]));
+        let w = h.map(|x| x[3]);
         let s = a[0] / w[0];
         (s, (a[1] - s * w[1]) / w[0], (a[2] - s * w[2]) / w[0])
     }
@@ -1319,21 +1470,25 @@ impl NurbsSurface {
 
     /// The point over spans `iu` and `iv` from the basis values there, summed as
     /// [`NurbsSurface::d1`] sums its point.
+    #[allow(clippy::needless_range_loop)]
     fn point_from(&self, iu: usize, iv: usize, nu: &[f64], nv: &[f64]) -> Point3 {
         let (pu, pv) = (self.bu.degree, self.bv.degree);
-        let (mut a, mut w) = (Vec3::ZERO, 0.0);
+        let net = self.weighted();
+        let mut h = [0.0; 4];
         for (k, fu) in nu.iter().enumerate().take(pu + 1) {
             let row = (iu - pu + k) * self.bv.n + iv - pv;
-            let (mut r0, mut w0) = (Vec3::ZERO, 0.0);
+            let mut r = [0.0; 4];
             for (l, fv) in nv.iter().enumerate().take(pv + 1) {
-                let wt = self.weights.as_ref().map_or(1.0, |w| w[row + l]);
-                r0 += self.ctrl[row + l] * wt * *fv;
-                w0 += wt * *fv;
+                let pw = net[row + l];
+                for c in 0..4 {
+                    r[c] += pw[c] * *fv;
+                }
             }
-            a += r0 * *fu;
-            w += w0 * *fu;
+            for c in 0..4 {
+                h[c] += r[c] * *fu;
+            }
         }
-        a / w
+        Vec3::new(h[0], h[1], h[2]) / h[3]
     }
 
     /// [`NurbsSurface::eval`] at every pair of `us` and `vs`, row by row along `u`, each
@@ -2195,6 +2350,23 @@ impl NurbsSurface {
         self.bu.degree.max(self.bv.degree) <= MAX_POLY_DEGREE
     }
 
+    /// The control net in homogeneous form, `(x·w, y·w, z·w, w)` for each control point, `w` 1
+    /// where the surface has no weights: the products evaluation sums, each the one it would take
+    /// of the point and weight at every evaluation, so a sum of them is the same to the bit.
+    fn weighted(&self) -> &[[f64; 4]] {
+        self.kept.weighted.get_or_init(|| {
+            self.ctrl
+                .iter()
+                .enumerate()
+                .map(|(idx, &p)| {
+                    let wt = self.weights.as_ref().map_or(1.0, |w| w[idx]);
+                    let pw = p * wt;
+                    [pw.x, pw.y, pw.z, wt]
+                })
+                .collect()
+        })
+    }
+
     fn polys(&self) -> &SpanPolys {
         self.kept.polys.get_or_init(|| {
             let slots = |b: &Basis| {
@@ -2338,31 +2510,16 @@ impl NurbsSurface {
         let (iu, iv) = (self.bu.span(u), self.bv.span(v));
         let nu = self.bu.ders::<N>(iu, u, 2);
         let nv = self.bv.ders::<N>(iv, v, 2);
-        // Homogeneous sums for the orders (0,0), (1,0), (0,1), (2,0), (1,1), (0,2), each row of
-        // the net summed along v first for the three v orders.
-        const ORD: [(usize, usize); 6] = [(0, 0), (1, 0), (0, 1), (2, 0), (1, 1), (0, 2)];
-        let mut a = [Vec3::ZERO; 6];
-        let mut w = [0.0; 6];
-        let stride = self.bv.n;
-        for k in 0..=pu {
-            let row = (iu - pu + k) * stride + iv - pv;
-            let mut ra = [Vec3::ZERO; 3];
-            let mut rw = [0.0; 3];
-            for l in 0..=pv {
-                let idx = row + l;
-                let wt = self.weights.as_ref().map_or(1.0, |w| w[idx]);
-                let pw = self.ctrl[idx] * wt;
-                for j in 0..3 {
-                    ra[j] += pw * nv[j][l];
-                    rw[j] += wt * nv[j][l];
-                }
-            }
-            for m in 0..6 {
-                let (du, dv) = ORD[m];
-                a[m] += ra[dv] * nu[du][k];
-                w[m] += rw[dv] * nu[du][k];
-            }
-        }
+        let (net, stride) = (self.weighted(), self.bv.n);
+        let first = (iu - pu) * stride + iv - pv;
+        // The degrees a constant where a screw sweep's face has them, so that the sums unroll.
+        let h = match (pu, pv) {
+            (7, 2) => d2_sums(net, first, stride, (7, 2), &nu, &nv),
+            (7, 1) => d2_sums(net, first, stride, (7, 1), &nu, &nv),
+            _ => d2_sums(net, first, stride, (pu, pv), &nu, &nv),
+        };
+        let a = h.map(|x| Vec3::new(x[0], x[1], x[2]));
+        let w = h.map(|x| x[3]);
         let s = a[0] / w[0];
         let su = (a[1] - s * w[1]) / w[0];
         let sv = (a[2] - s * w[2]) / w[0];
@@ -3476,6 +3633,213 @@ pub(crate) mod tests {
         let weights = (0..9).map(|i| if i % 2 == 0 { 1.0 } else { w }).collect();
         let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
         NurbsCurve::new(2, knots, ctrl, Some(weights)).unwrap()
+    }
+
+    /// The basis on a Bézier span is the general recurrence's bit for bit, at every degree, on
+    /// random knots, inside the span, at its ends and a little past them; and a span whose knots
+    /// are not repeated so takes the general recurrence.
+    #[test]
+    fn bezier_span_basis_is_the_recurrence_bit_for_bit() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut checked = 0;
+        for p in 1..=MAX_DEGREE {
+            for _ in 0..40 {
+                // Breakpoints, each inner one repeated `p` times, the ends `p + 1`.
+                let pieces = 1 + (next() * 4.0) as usize;
+                let mut at = -3.0 + 6.0 * next();
+                let mut knots = vec![at; p + 1];
+                for k in 0..pieces {
+                    at += 1e-3 + 2.0 * next();
+                    let times = if k + 1 == pieces { p + 1 } else { p };
+                    knots.extend(std::iter::repeat_n(at, times));
+                }
+                let n = knots.len() - p - 1;
+                let b = Basis::new(p, knots.clone(), n).unwrap();
+                assert!(b.bezier, "degree {p}, {knots:?}");
+                let bits = |d: [[f64; M]; 3]| d.map(|r| r.map(f64::to_bits));
+                for _ in 0..20 {
+                    let (lo, hi) = b.domain();
+                    let t = match (next() * 6.0) as usize {
+                        0 => lo,
+                        1 => hi,
+                        2 => lo - 0.01 * next(),
+                        _ => lo + (hi - lo) * next(),
+                    };
+                    // The span is the one a scan of the knots finds: the last below `t`, held to
+                    // the domain's spans.
+                    let scan = (p..n).rfind(|&i| knots[i] <= t && knots[i] < knots[i + 1]);
+                    assert_eq!(b.span(t), scan.unwrap_or(p), "degree {p}, t {t}");
+                    // The span `t` is in, and any other span with `t` off it.
+                    let other = p + (next() * (n - p) as f64) as usize;
+                    for i in [b.span(t), other] {
+                        if knots[i] == knots[i + 1] {
+                            continue;
+                        }
+                        assert!(b.bezier_span(i), "degree {p}, span {i} of {knots:?}");
+                        for nd in 0..=2 {
+                            let fast = b.bezier_ders::<M>(i, t, nd, p);
+                            let slow = b.ders_general::<M>(i, t, nd);
+                            assert_eq!(bits(fast), bits(slow), "degree {p}, t {t}, order {nd}");
+                            assert_eq!(bits(b.ders::<M>(i, t, nd)), bits(slow));
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
+        // Single inner knots: no span of a cubic is a Bézier one.
+        let b = Basis::new(3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0], 6).unwrap();
+        assert!((3..6).all(|i| !b.bezier_span(i)) && !b.bezier);
+        // One Bézier span and one not: the basis takes the recurrence everywhere.
+        let b = Basis::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0], 6).unwrap();
+        assert!(b.bezier_span(2) && !b.bezier_span(4) && !b.bezier);
+    }
+
+    fn bits3(v: &[Vec3]) -> Vec<[u64; 3]> {
+        v.iter()
+            .map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
+            .collect()
+    }
+
+    /// What `NurbsSurface::d2_n`, `d1_n` and `point_from` summed before they read the weighted
+    /// net: each control point times its weight at every evaluation, the basis by the recurrence.
+    /// The point and first derivatives come out of `d2_n`'s sums alike, as `d1_n` and
+    /// `point_from` sum each of them term by term as `d2_n` does.
+    #[allow(clippy::needless_range_loop)]
+    fn d2_by_recurrence(s: &NurbsSurface, u: f64, v: f64) -> [Vec3; 6] {
+        let u = s.bu.wrap(u, s.u_period);
+        let v = s.bv.wrap(v, s.v_period);
+        let (pu, pv) = (s.bu.degree, s.bv.degree);
+        let (iu, iv) = (s.bu.span(u), s.bv.span(v));
+        let nu = s.bu.ders_general::<M>(iu, u, 2);
+        let nv = s.bv.ders_general::<M>(iv, v, 2);
+        const ORD: [(usize, usize); 6] = [(0, 0), (1, 0), (0, 1), (2, 0), (1, 1), (0, 2)];
+        let mut a = [Vec3::ZERO; 6];
+        let mut w = [0.0; 6];
+        for k in 0..=pu {
+            let row = (iu - pu + k) * s.bv.n + iv - pv;
+            let mut ra = [Vec3::ZERO; 3];
+            let mut rw = [0.0; 3];
+            for l in 0..=pv {
+                let idx = row + l;
+                let wt = s.weights.as_ref().map_or(1.0, |w| w[idx]);
+                let pw = s.ctrl[idx] * wt;
+                for j in 0..3 {
+                    ra[j] += pw * nv[j][l];
+                    rw[j] += wt * nv[j][l];
+                }
+            }
+            for (m, &(du, dv)) in ORD.iter().enumerate() {
+                a[m] += ra[dv] * nu[du][k];
+                w[m] += rw[dv] * nu[du][k];
+            }
+        }
+        let s0 = a[0] / w[0];
+        let su = (a[1] - s0 * w[1]) / w[0];
+        let sv = (a[2] - s0 * w[2]) / w[0];
+        let suu = (a[3] - su * (2.0 * w[1]) - s0 * w[3]) / w[0];
+        let suv = (a[4] - su * w[2] - sv * w[1] - s0 * w[4]) / w[0];
+        let svv = (a[5] - sv * (2.0 * w[2]) - s0 * w[5]) / w[0];
+        [s0, su, sv, suu, suv, svv]
+    }
+
+    /// A surface's point and derivatives from its weighted net and, on Bézier spans, from the
+    /// quotients they share, are the recurrence's sums over each point and weight bit for bit:
+    /// on screw sweeps' faces, rational degree 7 by 2 and 7 by 1, and on random nets with and
+    /// without weights and with knots of every multiplicity, inside the domain and past it.
+    #[test]
+    fn surface_sums_over_the_weighted_net_are_the_recurrence_bit_for_bit() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut surfaces = vec![tube(), warped()];
+        for k in 0..24 {
+            let (pu, pv) = (1 + (next() * 7.0) as usize, 1 + (next() * 4.0) as usize);
+            let mut knots = |p: usize| {
+                let mut out = vec![0.0; p + 1];
+                let mut at = 0.0;
+                for _ in 0..1 + (next() * 4.0) as usize {
+                    at += 0.1 + next();
+                    let times = if k % 2 == 0 {
+                        p
+                    } else {
+                        1 + (next() * p as f64) as usize
+                    };
+                    out.extend(std::iter::repeat_n(at, times));
+                }
+                out.extend(std::iter::repeat_n(at + 0.1 + next(), p + 1));
+                out
+            };
+            let (ku, kv) = (knots(pu), knots(pv));
+            let (nu, nv) = (ku.len() - pu - 1, kv.len() - pv - 1);
+            let ctrl = (0..nu * nv)
+                .map(|_| Vec3::new(next() * 4.0 - 2.0, next() * 4.0 - 2.0, next() * 4.0 - 2.0))
+                .collect();
+            let weights = (k % 3 != 0).then(|| (0..nu * nv).map(|_| 0.3 + next()).collect());
+            let s = NurbsSurface::new((pu, pv), (ku, kv), (nu, nv), ctrl, weights).unwrap();
+            surfaces.push(s);
+        }
+        let screw = crate::sweep::Helix {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            rise: 0.4,
+            sign: 1.0,
+        };
+        let meridian =
+            crate::math::Frame::new(Vec3::new(4.5, 0.0, 0.0), Vec3::Y, -Vec3::X).unwrap();
+        let mut screwed = 0;
+        for profile in [
+            crate::profile::Profile::circle(Vec2::ZERO, 1.2),
+            crate::profile::Profile::rect(Vec2::ZERO, 1.0, 1.4),
+        ] {
+            let solid = crate::sweep::helix(&profile, &meridian, &screw, 9.0, "h").unwrap();
+            for f in solid.face_ids() {
+                if let crate::geom::Surface::Nurbs(n) = &solid.face(f).surface {
+                    assert!(n.bu.bezier && n.bu.degree == 7);
+                    surfaces.push((**n).clone());
+                    screwed += 1;
+                }
+            }
+        }
+        assert!(screwed > 1);
+        for s in &surfaces {
+            let ((u0, u1), (v0, v1)) = s.domain();
+            for _ in 0..200 {
+                let u = u0 - 0.05 + (u1 - u0 + 0.1) * next();
+                let v = v0 - 0.05 + (v1 - v0 + 0.1) * next();
+                let want = d2_by_recurrence(s, u, v);
+                let got = if s.bu.degree.max(s.bv.degree) < 8 {
+                    s.d2_n::<8>(u, v)
+                } else {
+                    s.d2_n::<M>(u, v)
+                };
+                assert_eq!(bits3(&got), bits3(&want), "d2 at {u}, {v}");
+                let (p, pu, pv) = match s.bu.degree.max(s.bv.degree) {
+                    0..4 => s.d1_n::<4>(u, v),
+                    _ => s.d1_n::<8>(u, v),
+                };
+                assert_eq!(bits3(&[p, pu, pv]), bits3(&want[..3]), "d1 at {u}, {v}");
+                let (iu, iv) = (
+                    s.bu.span(s.bu.wrap(u, s.u_period)),
+                    s.bv.span(s.bv.wrap(v, s.v_period)),
+                );
+                let nu = s.bu.ders::<M>(iu, s.bu.wrap(u, s.u_period), 0)[0];
+                let nv = s.bv.ders::<M>(iv, s.bv.wrap(v, s.v_period), 0)[0];
+                let at = s.point_from(iu, iv, &nu, &nv);
+                assert_eq!(bits3(&[at]), bits3(&want[..1]), "point at {u}, {v}");
+            }
+        }
     }
 
     #[test]
