@@ -318,46 +318,98 @@ fn slid_section(gap: f64) -> f64 {
     pentagon - 0.5 * R * R * (FRAC_PI_2 - phi) - 0.5 * RIM * RIM * phi
 }
 
-/// Every point of each of `rounds` lies `R` from the centres' path, and each edge along it lies
-/// on the wall, the underside or the rim round, the fillet tangent to that face there.
-fn assert_rolled(b: &Brep, x0: f64, x1: f64) {
-    let (n, [at, ..]) = centre(x0, x1, 0.0);
-    let wall = at + n * -R;
-    let mut touched = [false; 3];
-    for f in rounds(b) {
-        let Surface::Nurbs(s) = &b.face(f).surface else {
-            panic!("a rolled fillet is a NURBS surface");
-        };
-        let ((u0, u1), (v0, v1)) = s.domain();
-        for i in 0..=64 {
-            let u = u0 + (u1 - u0) * i as f64 / 64.0;
-            for j in 0..=8 {
-                let v = v0 + (v1 - v0) * j as f64 / 8.0;
-                let p = s.eval(u, v);
-                assert!((from_centres(x0, x1, p) - R).abs() < 1e-7, "{p:?}");
-                if j != 0 && j != 8 {
-                    continue;
-                }
-                // A contact: on the wall, the flat or the round, the fillet's normal the face's.
-                let nrm = b.face(f).surface.normal(u, v);
-                let faces = [((p - wall).dot(n), n), (p.z - UNDER, -Vec3::Z), {
-                    let out = Vec3::new(p.x - AXIS.0, 0.0, p.z - AXIS.1);
-                    (out.norm() - RIM, out.unit().unwrap())
-                }];
-                let on = (0..3)
-                    .find(|&k| {
-                        let flat = k != 1 || p.x >= AXIS.0 - 1e-7;
-                        let round = k != 2 || p.x <= AXIS.0 + 1e-7;
-                        faces[k].0.abs() < 1e-7 && flat && round
-                    })
-                    .unwrap_or_else(|| panic!("a contact off every face at {p:?}"));
-                touched[on] = true;
-                let crease = nrm.cross(faces[on].1).norm();
-                assert!(crease < 1e-6, "a crease of {crease} rad at {p:?}");
+/// Points of face `f`'s surface over the box of parameters its edges span, each with the
+/// surface's unit normal there: a cylinder's as a fitted surface's.
+fn spread(b: &Brep, f: FaceId) -> Vec<(Vec3, Vec3)> {
+    let s = &b.face(f).surface;
+    let (mut lo, mut hi) = (Vec2::new(f64::MAX, f64::MAX), Vec2::new(f64::MIN, f64::MIN));
+    for &lp in &b.face(f).loops {
+        for &c in &b.lp(lp).coedges {
+            let (t0, t1) = b.edge(b.coedge(c).edge).range;
+            let ts: Vec<f64> = (0..=16).map(|i| t0 + (t1 - t0) * i as f64 / 16.0).collect();
+            for uv in b.coedge_uvs(c, &ts) {
+                lo = Vec2::new(lo.x.min(uv.x), lo.y.min(uv.y));
+                hi = Vec2::new(hi.x.max(uv.x), hi.y.max(uv.y));
             }
         }
     }
-    assert!(touched[0] && touched[2]);
+    let mut out = Vec::new();
+    for i in 0..=64 {
+        for j in 0..=8 {
+            let (u, v) = (
+                lo.x + (hi.x - lo.x) * i as f64 / 64.0,
+                lo.y + (hi.y - lo.y) * j as f64 / 8.0,
+            );
+            out.push((s.eval(u, v), s.normal(u, v)));
+        }
+    }
+    out
+}
+
+/// Face `f`'s outward unit normal at its point nearest `p`.
+fn normal_at(b: &Brep, f: FaceId, p: Vec3) -> Vec3 {
+    let s = &b.face(f).surface;
+    let uv = s.project(p);
+    let n = s.normal(uv.x, uv.y);
+    if b.face(f).reversed { -n } else { n }
+}
+
+/// Whether face `f` carries the name `feature.face`, or any face of `feature` where `face` is
+/// empty.
+fn named(b: &Brep, f: FaceId, feature: &str, face: &str) -> bool {
+    b.face(f)
+        .names
+        .iter()
+        .any(|n| n.feature == feature && (face.is_empty() || n.face == face))
+}
+
+/// Each fillet face meets the wall `house.<wall>`, the roof's underside and its rim's rounds
+/// tangentially all along the edges between them, and meets the wall and a round somewhere.
+fn assert_tangent_to_wall_and_roof(b: &Brep, wall: &str) {
+    let mut met = [false; 2];
+    for f in rounds(b) {
+        for &lp in &b.face(f).loops {
+            for &c in &b.lp(lp).coedges {
+                let e = b.coedge(c).edge;
+                let x = b.edge(e);
+                let Some(curve) = &x.curve else { continue };
+                let other = b
+                    .coedge_ids()
+                    .find(|&o| o != c && b.coedge(o).edge == e)
+                    .map(|o| b.coedge_face(o))
+                    .expect("every edge has two faces");
+                let on_wall = named(b, other, "house", wall);
+                let on_round = named(b, other, "rim", "");
+                if !(on_wall || on_round || named(b, other, "roof", "start")) {
+                    continue;
+                }
+                met[0] |= on_wall;
+                met[1] |= on_round;
+                for i in 1..34 {
+                    let p = curve.eval(x.range.0 + (x.range.1 - x.range.0) * i as f64 / 34.0);
+                    let (n, m) = (normal_at(b, f, p), normal_at(b, other, p));
+                    let crease = n.cross(m).norm();
+                    assert!(
+                        crease < 1e-6 && n.dot(m) > 0.0,
+                        "a crease of {crease} at {p:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(met[0] && met[1]);
+}
+
+/// Every point of each fillet face lies `R` from the centres' path beside the wall `house.a`
+/// from (`x0`, −3) to (`x1`, 3), and the fillet is tangent to the wall and the roof where it
+/// meets them.
+fn assert_rolled(b: &Brep, x0: f64, x1: f64) {
+    for f in rounds(b) {
+        for (p, _) in spread(b, f) {
+            assert!((from_centres(x0, x1, p) - R).abs() < 1e-7, "{p:?}");
+        }
+    }
+    assert_tangent_to_wall_and_roof(b, "a");
 }
 
 #[test]
@@ -369,7 +421,14 @@ fn a_fillet_too_wide_for_the_flat_beside_a_round_rolls_on_onto_the_round() {
     let b = fillet(&plain, &[("house.a", "roof.start")], R, "eave").unwrap();
     assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
     assert!(watertight(&b));
-    assert_eq!(rounds(&b).len(), 1);
+    // One section sweeps it, the ball against the wall and the round: a cylinder, exactly.
+    let [f] = rounds(&b)[..] else {
+        panic!("one face");
+    };
+    let Surface::Cylinder(c) = &b.face(f).surface else {
+        panic!("a cylinder");
+    };
+    assert!((c.radius - R).abs() < 1e-12);
     assert_rolled(&b, -4.2, -4.2);
 
     let added = measure::volume(&b) - measure::volume(&plain);
@@ -454,59 +513,31 @@ fn tilting(tilt: f64) -> Transform {
 /// Every point of each fillet face lies on a ball of radius `R` that touches the wall, the plane
 /// through `wall.0` with the unit normal `wall.1` out of the house, and the roof turned by
 /// `roof`: its flat underside or, past the tangent edge, its rim's round. The ball's centre lies
-/// `R` along the face's normal from the point. Each edge along the fillet lies on the face its
-/// ball touches there.
+/// `R` along the face's normal from the point. The fillet is tangent to the wall `house.v_min`
+/// and the roof where it meets them.
 fn assert_ball_touches(b: &Brep, wall: (Vec3, Vec3), roof: &Transform) {
     let back = roof.inverse();
-    let mut touched = [false; 3];
     for f in rounds(b) {
-        let s = &b.face(f).surface;
-        let Surface::Nurbs(n) = s else {
-            panic!("a rolled fillet is a NURBS surface");
-        };
-        let ((u0, u1), (v0, v1)) = n.domain();
-        for i in 0..=64 {
-            let u = u0 + (u1 - u0) * i as f64 / 64.0;
-            for j in 0..=8 {
-                let v = v0 + (v1 - v0) * j as f64 / 8.0;
-                let (p, nrm) = (s.eval(u, v), s.normal(u, v));
-                // The centre on the side of the face away from the wall's foot.
-                let c = [p + nrm * R, p - nrm * R]
-                    .into_iter()
-                    .max_by(|x, y| {
-                        (*x - wall.0)
-                            .dot(wall.1)
-                            .total_cmp(&(*y - wall.0).dot(wall.1))
-                    })
-                    .unwrap();
-                assert!(((c - wall.0).dot(wall.1) - R).abs() < 1e-6, "{p:?}");
-                // In the roof's own frame, the centre under the flat or beside the round: this
-                // wall runs along x, so the round's axis is the line y = `AXIS.0`, z = `AXIS.1`.
-                let (c, p) = (back.point(c), back.point(p));
-                let on_wall = (p - back.point(wall.0)).dot(back.vector(wall.1)).abs() < 1e-7;
-                if c.y >= AXIS.0 {
-                    assert!((UNDER - c.z - R).abs() < 1e-6, "{p:?}");
-                    touched[1] |= (j == 0 || j == 8) && (p.z - UNDER).abs() < 1e-7;
-                } else {
-                    let off = (c.y - AXIS.0).hypot(c.z - AXIS.1);
-                    assert!((off - RIM - R).abs() < 1e-6, "{p:?}");
-                    let on_round = ((p.y - AXIS.0).hypot(p.z - AXIS.1) - RIM).abs() < 1e-7;
-                    touched[2] |= (j == 0 || j == 8) && on_round;
-                }
-                touched[0] |= (j == 0 || j == 8) && on_wall;
-                if j == 0 || j == 8 {
-                    let on_flat = (p.z - UNDER).abs() < 1e-7 && p.y >= AXIS.0 - 1e-7;
-                    let on_round = ((p.y - AXIS.0).hypot(p.z - AXIS.1) - RIM).abs() < 1e-7
-                        && p.y <= AXIS.0 + 1e-7;
-                    assert!(
-                        on_wall || on_flat || on_round,
-                        "an edge off every face at {p:?}"
-                    );
-                }
+        for (p, nrm) in spread(b, f) {
+            // The centre on the side of the face away from the wall.
+            let off = |c: &Vec3| (*c - wall.0).dot(wall.1);
+            let c = [p + nrm * R, p - nrm * R]
+                .into_iter()
+                .max_by(|x, y| off(x).total_cmp(&off(y)))
+                .unwrap();
+            assert!((off(&c) - R).abs() < 1e-6, "{p:?}");
+            // In the roof's own frame, the centre under the flat or beside the round: this
+            // wall runs along x, so the round's axis is the line y = `AXIS.0`, z = `AXIS.1`.
+            let c = back.point(c);
+            if c.y >= AXIS.0 {
+                assert!((UNDER - c.z - R).abs() < 1e-6, "{p:?}");
+            } else {
+                let from_axis = (c.y - AXIS.0).hypot(c.z - AXIS.1);
+                assert!((from_axis - RIM - R).abs() < 1e-6, "{p:?}");
             }
         }
     }
-    assert!(touched[0] && touched[2]);
+    assert_tangent_to_wall_and_roof(b, "v_min");
 }
 
 /// The area between a wall, the roof and the ball in the section square to a wall that runs
@@ -553,7 +584,10 @@ fn a_fillet_under_a_tilted_roof_rolls_on_the_round_beside_a_leaning_wall() {
         let b = fillet(&plain, &[("house.v_min", "roof.start")], R, "eave").unwrap();
         assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
         assert!(watertight(&b));
-        assert_eq!(rounds(&b).len(), 1);
+        let [f] = rounds(&b)[..] else {
+            panic!("one face");
+        };
+        assert_eq!(b.face(f).surface.kind(), "cylinder");
         let foot = Vec3::new(0.0, -4.2, UNDER);
         let out = Transform::rotation(foot, along, lean).vector(-Vec3::Y);
         assert_ball_touches(&b, (foot, out), &tilting(tilt));

@@ -215,6 +215,7 @@ fn ridge_tool(
         m,
         n,
         trace: [Trace::Line; 2],
+        onto: [None, None],
         convex: true,
     };
     let o = outline(&section, Kind::Fillet { radius })?;
