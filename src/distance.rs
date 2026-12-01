@@ -15,7 +15,9 @@
 //! A whole arena that is one solid in closed form, a solid torus or a solid proved convex, is not
 //! meshed where the answer has a closed form (see `Form`): its nearest point to a point, a ball's
 //! distance from it, two convex polyhedra a plane parts or that meet, two convex solids turned
-//! about one axis, and two cylinders side by side.
+//! about one axis, and two cylinders side by side. Nor is anything a ball is measured against
+//! whose faces lie on planes, spheres and cylinders and whose edges are lines and circles: the
+//! ball's centre's nearest point of it has a closed form (see `ball_from`).
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
@@ -776,6 +778,25 @@ pub fn closest(a: &Brep, sa: &Selection, b: &Brep, sb: &Selection) -> Result<Clo
     }
     let (on_a, on_b) = (Extent::new(a, sa), Extent::new(b, sb));
     let (kept_a, kept_b) = (Domains::new(), Domains::new());
+    // A ball against anything whose faces' and edges' nearest points have closed forms.
+    if let Some((c, r)) = ball_of(b, sb)
+        && let Some((distance, on_a, on_b)) = ball_from(&on_a, &kept_a, c, r)
+    {
+        return Ok(Closest {
+            distance,
+            on_a,
+            on_b,
+        });
+    }
+    if let Some((c, r)) = ball_of(a, sa)
+        && let Some((distance, on_b, on_a)) = ball_from(&on_b, &kept_b, c, r)
+    {
+        return Ok(Closest {
+            distance,
+            on_a,
+            on_b,
+        });
+    }
     // Solids that share a point are no distance apart, whatever else of them lies where.
     let held = on_b
         .holds_point(&on_a, &kept_b)
@@ -793,6 +814,167 @@ pub fn closest(a: &Brep, sa: &Selection, b: &Brep, sb: &Selection) -> Result<Clo
         [&kept_a, &kept_b],
         None,
     )
+}
+
+/// The centre and radius of the ball that selection `sel` of `b` is: the whole arena, one solid
+/// whose faces all lie on spheres and that is proved convex with one region, a ball (see
+/// [`Form::ball`]).
+fn ball_of(b: &Brep, sel: &Selection) -> Option<(Point3, f64)> {
+    let spheres = b
+        .face_ids()
+        .all(|f| matches!(b.face(f).surface, Surface::Sphere(_)));
+    if !spheres {
+        return None;
+    }
+    Form::of(b, sel)?.ball()
+}
+
+/// The distance between extent `on` and the ball about `c` of radius `r`, a nearest point of `on`
+/// and one of the ball; where they meet, a point of both, twice. `None`, for the search, where
+/// [`extent_nearest`] has no answer, or `c` lies so near `on`'s boundary that whether its solids
+/// hold `c` is not asked.
+///
+/// The ball is the points within `r` of `c`, so a point `x` lies within `t` of it exactly where
+/// `|x − c| ≤ t + r`: the distance from any set to the ball is the distance of `c` from the set
+/// less `r`, or none where that is no more than `r`. The set is the extent's faces, edges and
+/// vertices, and its solids' insides. Where `c` is nearer the boundary than `r`, the nearest
+/// boundary point lies in the ball; else, a solid that holds `c` meets the ball at `c`, and where
+/// none does, `c` is as far from the set as from its boundary. Whether a solid holds `c` is asked
+/// of the exact faces as [`Extent::holds_point`] asks it, of a point clear of every face's surface
+/// by more than the tolerance.
+fn ball_from(on: &Extent, kept: &Domains, c: Point3, r: f64) -> Option<(f64, Point3, Point3)> {
+    let (d, q) = extent_nearest(on, kept, c)?;
+    if d <= r {
+        return Some((0.0, q, q));
+    }
+    if !on.solid_faces.is_empty() {
+        let faces = on.domains(kept);
+        let within = |bb: &Aabb| (0..3).all(|k| c[k] >= bb.min[k] && c[k] <= bb.max[k]);
+        let clear = |(dom, bb): &(&Domain, Aabb)| {
+            !within(bb) || signed_distance(&dom.surface, c).abs() > tol::LINEAR
+        };
+        if !faces.iter().all(clear) {
+            return None;
+        }
+        if classify::contains(&faces, c)? {
+            return Some((0.0, c, c));
+        }
+    }
+    Some((d - r, q, c + (q - c) * (r / d)))
+}
+
+/// The point of extent `on`'s faces, edges and vertices nearest `p`, and its distance, from closed
+/// forms; `None` where a face lies on a surface other than a plane, a sphere or a cylinder, in a
+/// frame that is not square, an edge on a curve other than a line or a circle, or `p` lies at a
+/// sphere's centre or on a cylinder's axis, where the nearest points are not alone.
+///
+/// The nearest point `q` lies inside a face, inside an edge, or at a vertex. Inside a face, it is
+/// nearest `p` of the face's points about it, so `p − q` is square to the surface there: `q` is a
+/// stationary point of the distance from `p` over the surface. Those are the foot on a plane; the
+/// two points of a sphere on the line through its centre and `p`; and the two points of a
+/// cylinder in the plane square to its axis through `p`, on the line through the axis and `p`.
+/// Each that the face's exact domain does not put outside the face is a candidate. Each edge's
+/// point nearest `p` (see [`on_edge`]) is one, and each vertex. Every candidate is a point of the
+/// extent, to within the tolerance the search's own results keep to their faces, and `q` is one
+/// of them, so the nearest candidate is the answer.
+fn extent_nearest(on: &Extent, kept: &Domains, p: Point3) -> Option<(f64, Point3)> {
+    let b = on.b;
+    // Every surface and curve one of the kinds, first: no domain is worked out for nothing.
+    for &f in &on.faces {
+        match &b.face(f).surface {
+            Surface::Plane(_) => {}
+            Surface::Sphere(s) if square(&s.frame) && s.radius > 0.0 => {}
+            Surface::Cylinder(s) if square(&s.frame) && s.radius > 0.0 => {}
+            _ => return None,
+        }
+    }
+    let mut curves = Vec::with_capacity(on.edges.len());
+    for &e in &on.edges {
+        let edge = b.edge(e);
+        // A pole has no curve, and its vertex stands for it.
+        let Some(c) = &edge.curve else { continue };
+        match c {
+            Curve::Line(_) => {}
+            Curve::Circle(ci) if orthonormal(&ci.frame) && ci.radius > 0.0 => {}
+            _ => return None,
+        }
+        let (t0, t1) = edge.range;
+        curves.push((c, t0.min(t1), t0.max(t1)));
+    }
+    let mut feet: Vec<(FaceId, Point3)> = Vec::new();
+    for &f in &on.faces {
+        match &b.face(f).surface {
+            Surface::Plane(s) => {
+                let n = s.frame.x.cross(s.frame.y).unit()?;
+                feet.push((f, p - n * (p - s.frame.origin).dot(n)));
+            }
+            Surface::Sphere(s) => {
+                let o = s.frame.origin;
+                let w = p - o;
+                if w.norm() <= ALONE * (s.radius + w.norm()) {
+                    return None;
+                }
+                let u = w.unit()?;
+                feet.push((f, o + u * s.radius));
+                feet.push((f, o - u * s.radius));
+            }
+            Surface::Cylinder(s) => {
+                let (o, z) = (s.frame.origin, s.frame.z);
+                let w = p - o;
+                let (along, x, out) = across(z, w);
+                if x <= ALONE * (s.radius + w.norm()) {
+                    return None;
+                }
+                let foot = o + z * along;
+                feet.push((f, foot + out * s.radius));
+                feet.push((f, foot - out * s.radius));
+            }
+            _ => unreachable!("every face's surface was checked"),
+        }
+    }
+    let mut best = (f64::INFINITY, p);
+    let offer = |best: &mut (f64, Point3), q: Point3| {
+        let d = p.dist(q);
+        if d < best.0 {
+            *best = (d, q);
+        }
+    };
+    for &(c, t0, t1) in &curves {
+        offer(&mut best, on_edge(c, t0, t1, p));
+    }
+    for &v in &on.vertices {
+        offer(&mut best, b.vertex(v).point);
+    }
+    // A foot no nearer than the best so far cannot better it, and its face is not asked.
+    if !on.solid_faces.is_empty() {
+        on.domains(kept);
+    }
+    let mut built: BTreeMap<FaceId, Domain> = BTreeMap::new();
+    for (f, q) in feet {
+        if p.dist(q) >= best.0 {
+            continue;
+        }
+        let dom = match on.domain(kept, f) {
+            Some(dom) => dom,
+            None => &*built.entry(f).or_insert_with(|| face_domain(b, f)),
+        };
+        if !matches!(dom.locate(q), Where::Outside) {
+            offer(&mut best, q);
+        }
+    }
+    best.0.is_finite().then_some(best)
+}
+
+/// How near, as a share of its size, a point may come to a sphere's centre or a cylinder's axis
+/// before [`extent_nearest`] leaves it to the search: there the direction to it is rounding.
+const ALONE: f64 = 1e-9;
+
+/// Whether a frame's three axes are unit and square to each other, within rounding.
+fn square(f: &crate::math::Frame) -> bool {
+    orthonormal(f)
+        && (f.z.norm() - 1.0).abs() <= 1e-9
+        && f.x.dot(f.z).abs() <= 1e-9
+        && f.y.dot(f.z).abs() <= 1e-9
 }
 
 /// Where `sa` of `a` and `sb` of `b` are each a whole arena that is one solid in closed form (see
@@ -2574,5 +2756,118 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn ball(c: [f64; 3], r: f64) -> Brep {
+        let frame = Frame::new(Vec3::from_array(c), Vec3::Z, Vec3::X).unwrap();
+        primitive::sphere(&frame, r, "s").unwrap()
+    }
+
+    /// A cube `w` across with a spherical cavity of radius `cavity` about its middle, and a ball
+    /// of radius `rad` whose centre lies `e` from the cavity's in direction `turn` round z: the
+    /// ball is `cavity − rad − e` from the cavity's wall, the nearest of the cube's points.
+    fn island(w: f64, cavity: f64, rad: f64, e: f64, turn: f64) -> (Brep, Brep, f64) {
+        let c = 0.5 * w;
+        let shell = boolean::difference(&block([0.0; 3], [w; 3]), &ball([c; 3], cavity)).unwrap();
+        let at = [c + e * turn.cos(), c + e * turn.sin(), c];
+        (shell, ball(at, rad), cavity - rad - e)
+    }
+
+    #[test]
+    fn a_ball_in_a_spherical_void_is_its_gap_from_the_wall_unmeshed() {
+        let mut lcg = Lcg(7);
+        let (mut err_fast, mut err_search, mut closer) = (0.0, 0.0, [0; 3]);
+        let n = 24;
+        for _ in 0..n {
+            let w = 8.0 + 6.0 * lcg.next();
+            let cavity = 0.5 * w * (0.4 + 0.4 * lcg.next());
+            let rad = cavity * (0.2 + 0.5 * lcg.next());
+            let e = (cavity - rad) * 0.8 * lcg.next();
+            let turn = std::f64::consts::TAU * lcg.next();
+            let (shell, inner, want) = island(w, cavity, rad, e, turn);
+            for (x, y) in [(&shell, &inner), (&inner, &shell)] {
+                let got = bodies(x, y);
+                assert!(
+                    (got.distance - want).abs() <= 1e-9,
+                    "{} {want}",
+                    got.distance
+                );
+                assert!((got.on_a.dist(got.on_b) - got.distance).abs() <= 1e-9);
+                err_fast += (got.distance - want).abs();
+            }
+            assert!(!is_meshed(&shell) && !is_meshed(&inner));
+            let (sa, sb) = (Selection::body(&shell), Selection::body(&inner));
+            let search = searched(&shell, &sa, &inner, &sb).distance;
+            assert!((search - want).abs() <= 1e-9, "{search} {want}");
+            err_search += 2.0 * (search - want).abs();
+            let fast = (bodies(&shell, &inner).distance - want).abs();
+            let slow = (search - want).abs();
+            closer[usize::from(fast > slow) + usize::from(fast >= slow)] += 1;
+        }
+        // For the record: how near each comes to the closed form, and how often the unmeshed
+        // answer is nearer, as near, or farther than the search's.
+        println!(
+            "mean error: unmeshed {:.3e}, search {:.3e}; nearer, level, farther: {closer:?}",
+            err_fast / (2 * n) as f64,
+            err_search / (2 * n) as f64
+        );
+    }
+
+    #[test]
+    fn a_ball_at_a_voids_centre_is_left_to_the_search() {
+        // Every point of the cavity's wall is as near the ball's centre: the search answers.
+        let (shell, inner, want) = island(10.0, 3.0, 1.0, 0.0, 0.0);
+        let d = bodies(&shell, &inner).distance;
+        assert!((d - want).abs() <= 1e-9, "{d}");
+        assert!(is_meshed(&shell));
+    }
+
+    #[test]
+    fn a_ball_against_a_bored_block_or_its_faces_agrees_with_the_search() {
+        // A block bored through by a cylinder, not convex, and balls drawn in and round it: deep
+        // in the material, across a wall, in the bore, and outside, near faces, edges and corners.
+        let frame = Frame::new(Vec3::new(2.0, 1.5, -1.0), Vec3::Z, Vec3::X).unwrap();
+        let bore = primitive::cylinder(&frame, 0.8, 5.0, "c").unwrap();
+        let bored = boolean::difference(&block([0.0; 3], [4.0, 3.0, 2.0]), &bore).unwrap();
+        let bb = Aabb {
+            min: Point3::new(0.0, 0.0, 0.0),
+            max: Point3::new(4.0, 3.0, 2.0),
+        };
+        let (mut lcg, mut zero, mut apart) = (Lcg(11), 0, 0);
+        let faces = Selection::faces(bored.face_ids());
+        for k in 0..40 {
+            let c = lcg.within(&bb, 0.3);
+            let r = 0.05 + 0.6 * lcg.next();
+            let b = ball([c.x, c.y, c.z], r);
+            let sb = Selection::body(&b);
+            // Asked of the whole solid, insides counted, and of its faces alone.
+            let sel = if k % 4 == 3 {
+                faces.clone()
+            } else {
+                Selection::body(&bored)
+            };
+            let on = Extent::new(&bored, &sel);
+            assert!(extent_nearest(&on, &Domains::new(), c).is_some(), "{c:?}");
+            let got = closest(&bored, &sel, &b, &sb).unwrap();
+            let want = searched(&bored, &sel, &b, &sb);
+            assert!(
+                (got.distance - want.distance).abs() <= 1e-9,
+                "{c:?} {r}: {} {}",
+                got.distance,
+                want.distance
+            );
+            let back = closest(&b, &sb, &bored, &sel).unwrap();
+            assert_eq!(back.distance, got.distance);
+            assert_eq!((back.on_a, back.on_b), (got.on_b, got.on_a));
+            if got.distance == 0.0 {
+                zero += 1;
+                assert_eq!(got.on_a, got.on_b);
+            } else {
+                apart += 1;
+                assert!((got.on_a.dist(got.on_b) - got.distance).abs() <= 1e-9);
+                assert!((got.on_b.dist(c) - r).abs() <= 1e-9, "{c:?} {r}");
+            }
+        }
+        assert!(zero >= 5 && apart >= 5, "{zero} {apart}");
     }
 }
