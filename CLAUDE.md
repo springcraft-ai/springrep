@@ -28,3 +28,10 @@ expected value from one. An expected value is a closed form, or a figure the tes
 springrep has no dependencies: do not add one, not a build or development dependency either. A
 check fails a pull request whose `Cargo.lock` lists any package but springrep. No compiled binary,
 no vendor SDK file, and no CAD file outside a folder named `fixtures`.
+
+## Keep caches on what they describe
+
+Never add a `thread_local!`, or a `static` that holds state, to keep work between calls. A cache
+lives in the memo of the face or solid it describes (`FaceMemo`, `ArenaMemo`), so it goes when
+that object goes. It is used only where its inputs match to the bit, and it never stores a
+cancellation or an error that came from the run rather than from the inputs.
