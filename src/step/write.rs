@@ -2,7 +2,7 @@
 //! arena, each face named by the names it carries.
 
 use crate::hash::HashMap;
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::fmt::Write as _;
 
 use super::{WRITER, part21::encode_string};
@@ -348,12 +348,17 @@ pub(super) enum Rebased {
 /// A face that fits no one turn of its surface, as a loop that runs round a closed direction and
 /// on across its own seam does, has no such form: it is `kept` on its surface as the kernel has
 /// it, and written without pcurves, which leaves a reader to find its course on the surface.
+///
+/// A face on a surface of revolution whose conic meridian crosses its axis is written on the half
+/// of the meridian it lies on ([`Half`]), and its pcurves are those of that surface, all of them
+/// in `pcurves`.
 pub(super) struct FaceForm {
     pub(super) ended: Ends,
     pub(super) shift: HashMap<CoedgeId, Vec2>,
     pcurves: HashMap<CoedgeId, Curve2>,
     pub(super) surface: Option<Rebased>,
     pub(super) kept: bool,
+    pub(super) half: Option<Half>,
 }
 
 impl FaceForm {
@@ -361,7 +366,7 @@ impl FaceForm {
     pub(super) fn pcurve(&self, b: &Brep, c: CoedgeId) -> Option<Curve2> {
         match self.pcurves.get(&c) {
             Some(c2) => Some(c2.clone()),
-            None if self.ended == (None, None) => pcurve(b, c),
+            None if self.ended == (None, None) && self.half.is_none() => pcurve(b, c),
             None => None,
         }
     }
@@ -471,7 +476,27 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
         pcurves: HashMap::default(),
         surface: None,
         kept: false,
+        half: None,
     };
+    if let Surface::Revolution(r) = s
+        && let Some(half) = Half::of(b, f, r)
+    {
+        let turned = Surface::Revolution(r.clone());
+        for &lp in &face.loops {
+            for &c in &b.lp(lp).coedges {
+                if let Some(c2) = half.pcurve(b, c, &turned) {
+                    form.pcurves.insert(c, c2);
+                }
+            }
+        }
+        form.surface = Some(Rebased::Revolution {
+            curve: conic_spline(&r.curve, (half.from, half.from + half.span)),
+            origin: r.origin,
+            axis: r.axis,
+        });
+        form.half = Some(half);
+        return form;
+    }
     let dom = [domains.0, domains.1];
     if dom == [None, None] {
         return form;
@@ -596,6 +621,133 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
         }
     }
     form
+}
+
+/// The half of a conic meridian a face of a surface of revolution lies on, where the meridian
+/// crosses the axis: from one of its two crossings to the other, `from` to `from + span` in the
+/// conic's angle. Turned whole, such a meridian covers each point of the surface twice, from
+/// either half half a turn apart, its natural normal opposite at the two; a reader that finds a
+/// face's edges on the surface finds them on both halves, and the face's material on either side.
+/// Written over its own half alone, as the rational quadratic arcs of [`conic_spline`], the face
+/// has one. The arcs' parameter `s` on [0, 1] runs with the angle: each of `pieces` equal arcs of
+/// angle `d`, over `s` from `k/n` to `(k + 1)/n`, has its point at angle `φ` from its start where
+/// `tan((φ − d/2)/2) = tan(d/4)·(2σ − 1)`, `σ` the fraction of the arc's own stretch of `s` (Piegl
+/// and Tiller, *The NURBS Book*, 2nd ed., §7.5: the circular arc of weights 1, cos(d/2), 1, and the
+/// ellipse its affine image).
+pub(super) struct Half {
+    pub(super) from: f64,
+    pub(super) span: f64,
+    pieces: usize,
+}
+
+impl Half {
+    /// The half face `f` on `r` lies on, where `r`'s meridian is a circle or an ellipse that
+    /// crosses the axis twice and every point of the face's edges lies on that half.
+    fn of(b: &Brep, f: FaceId, r: &crate::geom::Revolution) -> Option<Half> {
+        if !matches!(r.curve, Curve::Circle(_) | Curve::Ellipse(_)) {
+            return None;
+        }
+        let mut poles: Vec<f64> = crate::geom::revolution_poles(r)
+            .into_iter()
+            .map(|t| t.rem_euclid(TAU))
+            .collect();
+        poles.sort_by(f64::total_cmp);
+        poles.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+        if poles.len() != 2 {
+            return None;
+        }
+        let inside = crate::boolean::face_domain(b, f).interior_point()?;
+        let v = inside.y.rem_euclid(TAU);
+        let (from, span) = if v > poles[0] && v < poles[1] {
+            (poles[0], poles[1] - poles[0])
+        } else {
+            (poles[1], TAU - (poles[1] - poles[0]))
+        };
+        let pieces = (span / FRAC_PI_2 - 1e-9).ceil().max(1.0) as usize;
+        let half = Half { from, span, pieces };
+        let slack = 1e-7;
+        for &lp in &b.face(f).loops {
+            for &c in &b.lp(lp).coedges {
+                let edge = b.edge(b.coedge(c).edge);
+                if edge.is_degenerate() {
+                    continue;
+                }
+                let (t0, t1) = edge.range;
+                let ts: Vec<f64> = (0..=16).map(|i| t0 + (t1 - t0) * i as f64 / 16.0).collect();
+                if b.coedge_uvs(c, &ts)
+                    .iter()
+                    .any(|uv| !(-slack..=span + slack).contains(&half.along(uv.y)))
+                {
+                    return None;
+                }
+            }
+        }
+        Some(half)
+    }
+
+    /// Angle `v` of the conic from `from`, by whole turns nearest the half.
+    fn along(&self, v: f64) -> f64 {
+        let x = (v - self.from).rem_euclid(TAU);
+        if x > 0.5 * (self.span + TAU) {
+            x - TAU
+        } else {
+            x
+        }
+    }
+
+    /// The arcs' parameter at angle `v` of the conic.
+    pub(super) fn to_s(&self, v: f64) -> f64 {
+        let n = self.pieces as f64;
+        let d = self.span / n;
+        let x = self.along(v).clamp(0.0, self.span);
+        let k = (x / d).floor().clamp(0.0, n - 1.0);
+        let phi = x - k * d;
+        let sigma = 0.5 * (((phi - 0.5 * d) * 0.5).tan() / (0.25 * d).tan() + 1.0);
+        (k + sigma) / n
+    }
+
+    /// The conic's angle at the arcs' parameter `s`.
+    pub(super) fn to_v(&self, s: f64) -> f64 {
+        let n = self.pieces as f64;
+        let d = self.span / n;
+        let k = (s * n).floor().clamp(0.0, n - 1.0);
+        let sigma = s * n - k;
+        let phi = 0.5 * d + 2.0 * ((0.25 * d).tan() * (2.0 * sigma - 1.0)).atan();
+        self.from + k * d + phi
+    }
+
+    /// Coedge `c`'s pcurve on the surface written on this half: the line of a parallel where it
+    /// runs along one, else a cubic through its parameters mapped onto the arcs' (see [`fitted`]).
+    /// `surface` is the face's surface in the kernel's parameters.
+    fn pcurve(&self, b: &Brep, c: CoedgeId, surface: &Surface) -> Option<Curve2> {
+        let edge = b.edge(b.coedge(c).edge);
+        let curve = edge.curve.as_ref()?;
+        let own = pcurve(b, c)?;
+        if let Curve2::Line { origin, dir } = own
+            && dir.y == 0.0
+        {
+            return Some(Curve2::Line {
+                origin: Vec2::new(origin.x, self.to_s(origin.y)),
+                dir,
+            });
+        }
+        let sampled = |ts: &[f64]| -> Vec<Vec2> {
+            own.track(ts)
+                .into_iter()
+                .map(|uv| Vec2::new(uv.x, self.to_s(uv.y)))
+                .collect()
+        };
+        let off = |t: f64, us: Vec2| surface.eval(us.x, self.to_v(us.y)).dist(curve.eval(t));
+        let fit = fitted(edge.range, sampled, off)?;
+        Some(Curve2::Spline {
+            degree: fit.degree(),
+            knots: fit.knots().to_vec(),
+            ctrl: (fit.control_points().iter())
+                .map(|p| Vec2::new(p.x, p.y))
+                .collect(),
+            weights: None,
+        })
+    }
 }
 
 /// A closed NURBS surface over one turn from `start` along each direction that has one, in its own
@@ -1647,6 +1799,29 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
             });
         }
     }
+    let fit = fitted((t0, t1), sampled, |t, uv| {
+        s.eval(uv.x, uv.y).dist(curve.eval(t))
+    })?;
+    Some(Curve2::Spline {
+        degree: fit.degree(),
+        knots: fit.knots().to_vec(),
+        ctrl: fit
+            .control_points()
+            .iter()
+            .map(|p| scaled(Vec2::new(p.x, p.y)))
+            .collect(),
+        weights: None,
+    })
+}
+
+/// A cubic over `(t0, t1)` through the parameter-plane points `sampled` gives at enough edge
+/// parameters that `off`, how far the surface at a point of it lies from the edge's curve at its
+/// parameter, stays within [`PCURVE_FIT`]. `None` past [`MAX_PCURVE_SAMPLES`].
+fn fitted(
+    (t0, t1): (f64, f64),
+    sampled: impl Fn(&[f64]) -> Vec<Vec2>,
+    off: impl Fn(f64, Vec2) -> f64,
+) -> Option<BSpline> {
     let mut ts: Vec<f64> = (0..=8).map(|i| t0 + (t1 - t0) * i as f64 / 8.0).collect();
     while ts.len() <= MAX_PCURVE_SAMPLES {
         let uvs = sampled(&ts);
@@ -1654,7 +1829,7 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
         let fit = BSpline::interpolate_at(&pts, &ts).ok()?;
         let off = |t: f64| {
             let uv = fit.eval(t);
-            s.eval(uv.x, uv.y).dist(curve.eval(t))
+            off(t, Vec2::new(uv.x, uv.y))
         };
         // Points go in only where the fit strays, so the pcurve has about as many poles as the
         // curve needs there. Each span is read at seven points against 0.45 of the tolerance, so a
@@ -1669,16 +1844,7 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
         }
         next.push(t1);
         if next.len() == ts.len() {
-            return Some(Curve2::Spline {
-                degree: fit.degree(),
-                knots: fit.knots().to_vec(),
-                ctrl: fit
-                    .control_points()
-                    .iter()
-                    .map(|p| scaled(Vec2::new(p.x, p.y)))
-                    .collect(),
-                weights: None,
-            });
+            return Some(fit);
         }
         ts = next;
     }
