@@ -212,7 +212,7 @@ fn side_of(s: &Brep, n: FaceId, beside: &[FaceId]) -> Result<Side> {
     let (mut within, mut beyond) = (0, 0);
     for &d in beside {
         for (p, _) in measure::face_samples(s, d, 9) {
-            let uv = params_of(s, n, p, inside);
+            let uv = measure::face_params(s, n, p);
             let out = outward(s, n, uv, inside);
             let h = (p - face.surface.eval(uv.x, uv.y)).dot(out);
             if h < -eps {
@@ -450,7 +450,8 @@ fn prism(e: &Extrusion, reach: f64, mid: Point3) -> Result<Brep> {
 
 /// Whether `n`'s material lies in `tool`, a solid with a face on `n`'s surface: whether the two
 /// faces' outward normals agree, each read on the half of the meridian its own face uses where a
-/// surface of revolution covers its points twice, at points spread over `n`.
+/// surface of revolution covers its points twice ([`measure::face_params`]), at points spread over
+/// `n`.
 fn material_in(s: &Brep, n: FaceId, tool: &Brep) -> bool {
     let on: Vec<(FaceId, Option<Vec2>)> = (tool.face_ids())
         .filter(|&f| tool.face(f).names.contains(&run_on()))
@@ -459,7 +460,7 @@ fn material_in(s: &Brep, n: FaceId, tool: &Brep) -> bool {
     let mut agree = 0.0;
     for (p, out) in measure::face_samples(s, n, 9) {
         for &(f, inside) in &on {
-            let uv = params_of(tool, f, p, inside);
+            let uv = measure::face_params(tool, f, p);
             if tool.face(f).surface.eval(uv.x, uv.y).dist(p) > tol::LINEAR {
                 continue;
             }
@@ -512,34 +513,6 @@ fn material_inside(s: &Brep, n: FaceId) -> bool {
 /// the whole surface, and their normals there are opposite.
 fn inside_of(s: &Brep, n: FaceId) -> Option<Vec2> {
     boolean::face_domain(s, n).interior_point()
-}
-
-/// The parameters on face `n`'s surface of the point nearest `p`, which may lie off the face,
-/// from the half of the meridian the face uses, the one `inside` lies on, where the surface is one
-/// of revolution whose meridian crosses its axis: there each point has a pair from either half,
-/// and the face's outline cannot tell which is the face's for a point outside it. Elsewhere, and
-/// at a pole, [`measure::face_params`].
-fn params_of(s: &Brep, n: FaceId, p: Point3, inside: Option<Vec2>) -> Vec2 {
-    let surface = &s.face(n).surface;
-    if let (Surface::Revolution(r), Some(i)) = (surface, inside)
-        && let Some(z) = r.axis.unit()
-    {
-        let radial = |v: f64| {
-            let d = r.curve.eval(v) - r.origin;
-            d - z * d.dot(z)
-        };
-        let own = radial(i.y);
-        let all = surface.project_all(p);
-        if all.len() > 1
-            && let Some(uv) = all.into_iter().find(|uv| {
-                let at = radial(uv.y);
-                at.norm() > tol::LINEAR && at.dot(own) > 0.0
-            })
-        {
-            return uv;
-        }
-    }
-    measure::face_params(s, n, p)
 }
 
 /// Face `n`'s outward normal at `uv`, read at a pole from the side `inside` lies on.

@@ -1847,13 +1847,27 @@ pub(crate) fn face_params(b: &Brep, f: FaceId, p: Point3) -> Vec2 {
 }
 
 /// Of the pairs of parameters `all` of one point on `s`, the one in the face whose outline
-/// polygons are `polys`, or on its boundary.
+/// polygons are `polys`, or else the one from the half of the meridian the face uses.
 fn face_pair(s: &Surface, polys: &[Vec<Vec2>], all: Vec<Vec2>) -> Vec2 {
     if let Some(uv) = all.iter().find_map(|&uv| in_face(s, polys, uv)) {
         return uv;
     }
-    // On the face's boundary, where the polygon's winding is moot: the pair nearest its outline,
-    // which the face's own pair lies on and the other half's is a meridian's length from.
+    // Off the face, or on its boundary, where the polygon's winding is moot: the pairs from the
+    // face's half of the meridian, the side of the axis its outline lies on. Nearness to the
+    // outline alone cannot tell them off the face: a point past a cut not square to the axis can
+    // lie nearer the outline in the other half's parameters than in its own.
+    let own: Vec<Vec2> = match own_half(s, polys) {
+        Some(on_own) => all.iter().copied().filter(|uv| on_own(uv.y)).collect(),
+        None => Vec::new(),
+    };
+    // Among those, or at a pole where neither half is the face's own, the nearest its outline.
+    nearest_outline(s, polys, if own.is_empty() { all } else { own })
+}
+
+/// Of the pairs of parameters `all` of one point on `s`, the one nearest the outline polygons
+/// `polys`: on the face's boundary, the face's own pair lies on it and the other half's is a
+/// meridian's length from it.
+fn nearest_outline(s: &Surface, polys: &[Vec<Vec2>], all: Vec<Vec2>) -> Vec2 {
     let wrap = |d: f64, period: Option<f64>| match period {
         Some(t) => d - (d / t).round() * t,
         None => d,
@@ -1874,6 +1888,29 @@ fn face_pair(s: &Surface, polys: &[Vec<Vec2>], all: Vec<Vec2>) -> Vec2 {
     all.into_iter()
         .min_by(|&a, &b| gap(a).total_cmp(&gap(b)))
         .expect("at least one pair")
+}
+
+/// On a surface of revolution `s` whose face has the outline polygons `polys`, whether the
+/// meridian's point at `v` lies off the axis on the side the face's half of the meridian does, in
+/// the meridian's plane: the side of the outline's point farthest from the axis. `None` for
+/// another surface, or a face whose outline lies on its axis.
+fn own_half<'a>(s: &'a Surface, polys: &[Vec<Vec2>]) -> Option<impl Fn(f64) -> bool + 'a> {
+    let Surface::Revolution(r) = s else {
+        return None;
+    };
+    let z = r.axis.unit()?;
+    let radial = move |v: f64| {
+        let d = r.curve.eval(v) - r.origin;
+        d - z * d.dot(z)
+    };
+    let far = (polys.iter().flatten())
+        .map(|q| radial(q.y))
+        .max_by(|a, b| a.norm().total_cmp(&b.norm()))
+        .filter(|d| d.norm() > crate::tol::LINEAR)?;
+    Some(move |v: f64| {
+        let at = radial(v);
+        at.norm() > crate::tol::LINEAR && at.dot(far) > 0.0
+    })
 }
 
 pub(crate) fn uv_polygons(b: &Brep, f: FaceId) -> Vec<Vec<Vec2>> {
@@ -3168,5 +3205,78 @@ mod tests {
         let end = curvature(&rod, Point3::new(6.0, 2.0, 20.5)).unwrap();
         assert!(near(end, [0.0, 0.0]), "{end:?}");
         assert!(curvature(&rod, Point3::new(10.5, 0.0, 20.5)).is_none());
+    }
+
+    /// A spheroid, its half ellipse turned about the axis, less a block above a plane not square to
+    /// the axis. The ellipse crosses the axis, so the zone left covers each of its points twice.
+    /// Points of the flat face the cut leaves lie inside the spheroid, and their nearest points on
+    /// the zone's surface lie past the zone, in the cap the block took. Their parameters must come
+    /// from the zone's own half of the meridian, where the zone's outward normal points away from
+    /// them; the pair nearest the zone's outline is, for some of them, the other half's.
+    #[test]
+    fn a_point_off_a_face_of_revolution_takes_the_pair_of_its_own_half() {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+        let (a, c) = (3.0, 2.0);
+        let f = Frame::new(Point3::ZERO, Vec3::new(0.0, 0.2, 1.0), Vec3::X).unwrap();
+        let arc = Segment::Ellipse {
+            center: Vec2::ZERO,
+            rotation: 0.0,
+            major: a,
+            minor: c,
+            start: -FRAC_PI_2,
+            sweep: PI,
+        };
+        let axis = Segment::Line {
+            a: Vec2::new(0.0, c),
+            b: Vec2::new(0.0, -c),
+        };
+        let outline = Profile {
+            loops: vec![ProfileLoop {
+                segments: vec![
+                    NamedSegment::new(arc, "skin"),
+                    NamedSegment::new(axis, "axis"),
+                ],
+            }],
+        };
+        let xz = Frame::new(f.origin, -f.y, f.x).unwrap();
+        let body = crate::sweep::revolve(&outline, &xz, f.origin, f.z, TAU, "s").unwrap();
+        let up = f.dir_to_world(Vec3::new(0.3, -0.2, 1.0).unit().unwrap());
+        let cut = Frame::new(f.to_world(Vec3::new(0.0, 0.0, 0.8)), up, f.x).unwrap();
+        let corner = Frame {
+            origin: cut.to_world(Vec3::new(-10.0, -10.0, 0.0)),
+            ..cut
+        };
+        let lid = crate::primitive::block(&corner, Vec3::new(20.0, 20.0, 20.0), "lid").unwrap();
+        let out = crate::boolean::difference(&body, &lid).unwrap();
+        let zone = (out.face_ids())
+            .find(|&g| matches!(out.face(g).surface, Surface::Revolution(_)))
+            .unwrap();
+        let flat = (out.face_ids())
+            .find(|&g| matches!(out.face(g).surface, Surface::Plane(_)))
+            .unwrap();
+        let face = out.face(zone);
+        let s = &face.surface;
+        let polys = uv_polygons(&out, zone);
+        // How far `p` lies along the zone's outward normal at `uv`.
+        let height = |p: Point3, uv: Vec2| {
+            let n = s.normal(uv.x, uv.y) * if face.reversed { -1.0 } else { 1.0 };
+            (p - s.eval(uv.x, uv.y)).dot(n)
+        };
+        let mut wrong = 0;
+        for (p, _) in face_samples(&out, flat, 9) {
+            let all = s.project_all(p);
+            if all.len() < 2 || all.iter().any(|uv| in_face(s, &polys, *uv).is_some()) {
+                continue;
+            }
+            let uv = face_params(&out, zone, p);
+            assert!(height(p, uv) < 0.0, "{p:?} read outside the zone at {uv:?}");
+            if height(p, nearest_outline(s, &polys, all)) > 0.0 {
+                wrong += 1;
+            }
+        }
+        assert!(
+            wrong > 0,
+            "the nearest pair was the zone's own for every point"
+        );
     }
 }
