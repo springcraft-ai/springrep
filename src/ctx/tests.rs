@@ -824,3 +824,159 @@ fn every_other_blend_canceled_at_any_poll_is_canceled_or_the_plain_blend() {
         canceled_anywhere(name, run);
     }
 }
+
+/// A solid as bytes: its STEP file, then its volume and area to the last bit.
+fn bytes_of(b: Result<Brep>) -> Result<String> {
+    let b = b?;
+    Ok(format!(
+        "{}\n{:?} {:?}",
+        crate::step::write(&b, "r")?,
+        crate::measure::volume(&b).to_bits(),
+        crate::measure::area(&b).to_bits()
+    ))
+}
+
+/// One slow operation over inputs it made once, giving what it built as bytes.
+type Slow = Box<dyn Fn(&Ctx) -> Result<String>>;
+
+/// How one slow operation makes its inputs and runs on them.
+type Make = fn() -> Slow;
+
+/// Each slow operation a caller can cancel, by name, and how it makes its inputs and runs on them.
+fn slow() -> Vec<(&'static str, Make)> {
+    vec![
+        ("traced union", || {
+            // A torus off a cylinder's axis meets it in curves only a trace finds.
+            let can = primitive::cylinder(&at(0.0, 0.0, -5.0), 3.0, 10.0, "c").unwrap();
+            let ring = primitive::torus(&at(1.0, 0.5, 0.0), 3.0, 1.0, "r").unwrap();
+            Box::new(move |ctx| bytes_of(boolean::union(ctx, &can, &ring)))
+        }),
+        ("traced difference", || {
+            let can = primitive::cylinder(&at(0.0, 0.0, -5.0), 3.0, 10.0, "c").unwrap();
+            let ring = primitive::torus(&at(1.0, 0.5, 0.0), 3.0, 1.0, "r").unwrap();
+            Box::new(move |ctx| bytes_of(boolean::difference(ctx, &ring, &can)))
+        }),
+        ("mesh", || {
+            let (plate, bore) = plate_and_bore();
+            let drilled = crate::boolean::difference(&plate, &bore).unwrap();
+            let opt = crate::mesh::MeshOptions::within(0.05);
+            Box::new(move |ctx| Ok(format!("{:?}", mesh::tessellate(ctx, &drilled, &opt)?)))
+        }),
+        ("offset", || {
+            let u = slotted();
+            Box::new(move |ctx| bytes_of(edit::offset(ctx, &u, -1.5, "o")))
+        }),
+        ("thicken", || {
+            let u = slotted();
+            let wall = faces_named(&u, &["e4"]);
+            Box::new(move |ctx| bytes_of(edit::thicken(ctx, &u, &wall, 2.0)))
+        }),
+        ("solid sweep", || {
+            let cube = primitive::block(&at(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0), "c").unwrap();
+            let leaning = turn(Vec3::new(0.0, 1.0, 1.0), 2.0);
+            Box::new(move |ctx| bytes_of(sweep::solid(ctx, &cube, &leaning, "sw")))
+        }),
+        ("thin places", || {
+            let u = slotted();
+            Box::new(move |ctx| Ok(format!("{:?}", super::probe::thin_places(ctx, &u, 1.5)?)))
+        }),
+        ("deletion", || {
+            let (cut, flat) = cut_ball();
+            Box::new(move |ctx| bytes_of(edit::delete_faces(ctx, &cut, &flat)))
+        }),
+        ("measure", || {
+            let (plate, bore) = plate_and_bore();
+            let drilled = crate::boolean::difference(&plate, &bore).unwrap();
+            Box::new(move |ctx| {
+                Ok(format!(
+                    "{:?}",
+                    super::measure::mass_properties(ctx, &drilled)?
+                ))
+            })
+        }),
+        ("sewing", || {
+            let block =
+                primitive::block(&at(0.0, 0.0, 0.0), Vec3::new(4.0, 3.0, 2.0), "b").unwrap();
+            let text = crate::step::write(&block, "b").unwrap();
+            Box::new(move |ctx| bytes_of(step::sew(ctx, text.as_bytes(), 1e-6)))
+        }),
+        ("chamfer", || {
+            let block =
+                primitive::block(&at(0.0, 0.0, 0.0), Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
+            let edges: Vec<_> = block.edge_ids().collect();
+            Box::new(move |ctx| {
+                bytes_of(super::blend::chamfer_edges(ctx, &block, &edges, 1.0, "c"))
+            })
+        }),
+        ("fillet", || {
+            let d = sloped_d();
+            let foot = [("d.round_side", "slope.side")];
+            Box::new(move |ctx| bytes_of(super::blend::fillet(ctx, &d, &foot, 1.0, "foot")))
+        }),
+    ]
+}
+
+/// Where a child process puts what it gave, between these lines.
+const BEGIN: &str = "<<< springrep canceled: begin >>>";
+const END: &str = "<<< springrep canceled: end >>>";
+
+/// Set in a child process to the operation it runs alone.
+const CHILD: &str = "SPRINGREP_CANCELED_CHILD";
+
+// What a canceled run worked out and kept on its inputs' memos, it worked out from them alone,
+// and a cancel keeps nothing it did not finish: run again on the same inputs with no context,
+// each operation gives what it gives alone in a fresh process, after a cancel at any of some two
+// dozen polls through it.
+#[test]
+fn an_operation_canceled_part_way_then_run_again_gives_what_it_gives_alone() {
+    const TEST: &str =
+        "ctx::tests::an_operation_canceled_part_way_then_run_again_gives_what_it_gives_alone";
+    if let Ok(name) = std::env::var(CHILD) {
+        let (_, make) = slow().into_iter().find(|(n, _)| *n == name).unwrap();
+        let got = make()(&Ctx::NONE).unwrap();
+        println!("{BEGIN}\n{got}\n{END}");
+        return;
+    }
+    // A WebAssembly host runs no other process: each is held to a run on inputs made for it
+    // alone in this process.
+    let alone = |name: &str, make: Make| -> String {
+        if cfg!(target_family = "wasm") {
+            return make()(&Ctx::NONE).unwrap();
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD, name)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name}: {out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        stdout
+            .split_once(&format!("{BEGIN}\n"))
+            .and_then(|(_, rest)| rest.split_once(&format!("\n{END}")))
+            .map(|(got, _)| got.to_string())
+            .unwrap_or_else(|| panic!("{name} printed no result: {stdout}"))
+    };
+    for (name, make) in slow() {
+        let want = alone(name, make);
+        let counting = Ctx::canceling_at(u64::MAX);
+        assert!(make()(&counting).unwrap() == want, "{name}");
+        let polls = counting.polls();
+        assert!(polls >= 4, "{name}: {polls} polls");
+        // Some two dozen polls spread over the run, so a cancel falls in each of its stages:
+        // within a boolean's traces, its fits, its checks. Each is made on inputs made afresh,
+        // so the run canceled works out what it keeps from nothing kept, as a first run does.
+        let stride = (polls / 24).max(1) as usize;
+        for n in (1..=polls).step_by(stride).chain([polls]) {
+            let run = make();
+            assert!(
+                matches!(run(&Ctx::canceling_at(n)), Err(Error::Canceled)),
+                "{name}: poll {n} of {polls}"
+            );
+            assert!(
+                run(&Ctx::NONE).unwrap() == want,
+                "{name}: canceled at poll {n} of {polls}, then run again"
+            );
+        }
+    }
+}

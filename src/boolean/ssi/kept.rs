@@ -360,4 +360,103 @@ mod tests {
         assert!(kept(&a) > one);
         drop(others);
     }
+
+    #[test]
+    fn a_trace_is_given_again_only_for_the_same_faces_surfaces_region_and_seeds() {
+        use crate::{
+            boolean::{csi::signed_distance, ssi},
+            ctx::Ctx,
+            math::Transform,
+            topo::FaceId,
+        };
+        // A torus off a cylinder's axis passes through its wall twice: two loops, each traced
+        // only from a seed on it.
+        let at = |x: f64, y: f64, z: f64| Frame::new(Vec3::new(x, y, z), Vec3::Z, Vec3::X).unwrap();
+        let can = primitive::cylinder(&at(0.0, 0.0, -5.0), 3.0, 10.0, "c").unwrap();
+        let ring = primitive::torus(&at(1.0, 0.5, 0.0), 3.0, 1.0, "r").unwrap();
+        let face = |b: &crate::topo::Brep, cyl: bool| -> FaceId {
+            b.face_ids()
+                .find(|&f| matches!(b.face(f).surface, Surface::Cylinder(_)) == cyl)
+                .unwrap()
+        };
+        let (side, tube) = (face(&can, true), face(&ring, false));
+        let (sa, sb) = (&can.face(side).surface, &ring.face(tube).surface);
+        // Points of both surfaces: where the union's edges run along both.
+        let union = boolean::union(&can, &ring).unwrap();
+        let on: Vec<Point3> = union
+            .edge_ids()
+            .filter_map(|e| {
+                let e = union.edge(e);
+                let p = e.curve.as_ref()?.eval(0.5 * (e.range.0 + e.range.1));
+                (signed_distance(sa, p).abs() <= 1e-9 && signed_distance(sb, p).abs() <= 1e-9)
+                    .then_some(p)
+            })
+            .collect();
+        let first = on[0];
+        let far = on
+            .iter()
+            .copied()
+            .max_by(|p, q| p.dist(first).total_cmp(&q.dist(first)))
+            .unwrap();
+        assert!(far.dist(first) > 1.0);
+        let region = Aabb {
+            min: Vec3::new(-6.0, -6.0, -6.0),
+            max: Vec3::new(6.0, 6.0, 6.0),
+        };
+        let faces = Faces {
+            a: can.memo(side),
+            b: ring.held_memo(tube),
+        };
+        let swapped = Faces {
+            a: ring.memo(tube),
+            b: can.held_memo(side),
+        };
+        let bits = |r: Result<ssi::Ssi>| match r.unwrap() {
+            ssi::Ssi::Curves { curves, points } => {
+                let mut w = Writer::default();
+                for c in &curves {
+                    c.curve.put(&mut w);
+                    c.range.put(&mut w);
+                }
+                points.put(&mut w);
+                w.0
+            }
+            ssi::Ssi::Coincident => Vec::new(),
+        };
+        let traced = |faces: Faces, a: &Surface, b: &Surface, region: &Aabb, seed: Point3| {
+            bits(ssi::intersect_in(
+                &Ctx::NONE,
+                Some(faces),
+                a,
+                b,
+                region,
+                &mut || vec![seed],
+            ))
+        };
+        forget(&can);
+        forget(&ring);
+        let once = traced(faces, sa, sb, &region, first);
+        assert_eq!(kept(&can), 1);
+        // The same inputs are given again; each other input is traced and kept anew.
+        let was = hits();
+        assert!(traced(faces, sa, sb, &region, first) == once);
+        assert_eq!(hits(), was + 1);
+        let other = traced(faces, sa, sb, &region, far);
+        assert!(other != once, "the seeds choose the loops");
+        let wider = Aabb {
+            min: Vec3::new(-7.0, -6.0, -6.0),
+            ..region
+        };
+        traced(faces, sa, sb, &wider, first);
+        // A surface a hair away, as a face that took the memo of one a hair from it has.
+        let mut moved = can.clone();
+        moved.transform(&Transform::translation(Vec3::new(1e-12, 0.0, 0.0)));
+        traced(faces, &moved.face(side).surface, sb, &region, first);
+        assert_eq!(hits(), was + 1);
+        assert_eq!(kept(&can), 4);
+        // Swapped, the faces keep their own on the torus's face.
+        traced(swapped, sb, sa, &region, first);
+        assert_eq!(hits(), was + 1);
+        assert_eq!(kept(&ring), 1);
+    }
 }
