@@ -549,7 +549,7 @@ pub(crate) fn trace(
     }
     // A loop inside which the surfaces never part by more than the tolerance is where they touch:
     // it bounds no region of either.
-    branches.retain(|br| !br.closed || lens_depth(a, b, br) > tol::LINEAR);
+    branches.retain(|br| !br.closed || lens_deeper(a, b, br, tol::LINEAR));
     let crossings = merge_crossings(a, b, crossings, &mut branches, h_max);
     // A crossing found where the walk stalls in a band the surfaces share within the tolerance can
     // lie off the curve the walk was on, so no curve fits through both; the branch then ends where
@@ -592,11 +592,13 @@ pub(crate) fn trace(
     }
 }
 
-/// The deepest the surfaces part inside a closed branch: the gap from each to the other midway
-/// between each point and the nearest point of the far half of the loop.
-fn lens_depth(a: &Surface, b: &Surface, br: &Branch) -> f64 {
+/// Whether the surfaces part by more than `depth` somewhere inside a closed branch: the gap from
+/// each to the other midway between each point and the nearest point of the far half of the loop.
+/// The answer is whether the deepest of those gaps exceeds `depth`, and it is given at the first
+/// gap that does: the deepest is at least that one, and the gaps not yet worked out can only make
+/// it deeper. A loop that is a true cut parts at its first point, and is settled there.
+fn lens_deeper(a: &Surface, b: &Surface, br: &Branch, depth: f64) -> bool {
     let n = br.points.len();
-    let mut deepest: f64 = 0.0;
     for i in 0..n {
         let p = br.points[i];
         let across = (0..n)
@@ -618,11 +620,13 @@ fn lens_depth(a: &Surface, b: &Surface, br: &Branch) -> f64 {
                 let q = from.eval(uf.x, uf.y);
                 let ut = to.project_onward_at(q, hint_to).0;
                 let gap = (q - to.eval(ut.x, ut.y)).dot(to.normal(ut.x, ut.y)).abs();
-                deepest = deepest.max(gap);
+                if gap > depth {
+                    return true;
+                }
             }
         }
     }
-    deepest
+    false
 }
 
 /// Whether crossings `p` and `q` are one touching point: within a step of each other with every
@@ -1090,5 +1094,102 @@ mod tests {
         let (curves, _) = trace(&a, &b, &region, &seeds).unwrap();
         assert!(!curves.is_empty());
         assert_on_both(&a, &b, &curves);
+    }
+
+    /// The deepest gap [`lens_deeper`] holds to its depth, worked out over the whole loop.
+    fn lens_depth(a: &Surface, b: &Surface, br: &Branch) -> f64 {
+        let n = br.points.len();
+        let mut deepest: f64 = 0.0;
+        for i in 0..n {
+            let p = br.points[i];
+            let across = (0..n)
+                .filter(|&j| {
+                    let d = (i as isize - j as isize).unsigned_abs();
+                    d.min(n - d) >= n / 4
+                })
+                .min_by(|&j, &k| p.dist(br.points[j]).total_cmp(&p.dist(br.points[k])));
+            let Some(j) = across else {
+                continue;
+            };
+            let (ha, hb) = br.uvs[i];
+            for (from, to, hint_from, hint_to) in [(a, b, ha, hb), (b, a, hb, ha)] {
+                for f in [0.25, 0.5, 0.75] {
+                    let x = p.lerp(br.points[j], f);
+                    let uf = from.project_onward_at(x, hint_from).0;
+                    let q = from.eval(uf.x, uf.y);
+                    let ut = to.project_onward_at(q, hint_to).0;
+                    let gap = (q - to.eval(ut.x, ut.y)).dot(to.normal(ut.x, ut.y)).abs();
+                    deepest = deepest.max(gap);
+                }
+            }
+        }
+        deepest
+    }
+
+    #[test]
+    fn a_lens_is_deeper_than_a_depth_where_its_deepest_gap_is() {
+        // Planes at random tilts and heights across a cylinder cut it in closed loops, and a
+        // cylinder round a sphere's equator touches it along one: the loop's points lie on both.
+        // A hand-written LCG, so every run draws the same planes.
+        let mut s = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (s >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let rod = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 1.0,
+        });
+        let loop_on = |a: &Surface, b: &Surface, pts: Vec<Point3>| {
+            let all = pts.into_iter().map(|p| (p, params(a, b, p))).collect();
+            Branch::new(all, true, Vec::new())
+        };
+        let mut cases = Vec::new();
+        for _ in 0..12 {
+            let n = Vec3::new(next() - 0.5, next() - 0.5, 1.0).unit().unwrap();
+            let h = 4.0 * next() - 2.0;
+            let plane = Surface::Plane(Plane {
+                frame: Frame::new(Vec3::Z * h, n, n.cross(Vec3::Y).unit().unwrap()).unwrap(),
+            });
+            // Round the cylinder, at the height where each line along it meets the plane.
+            let pts = (0..48)
+                .map(|k| {
+                    let u = std::f64::consts::TAU * k as f64 / 48.0;
+                    let (x, y) = (u.cos(), u.sin());
+                    Vec3::new(x, y, h - (n.x * x + n.y * y) / n.z)
+                })
+                .collect();
+            cases.push((rod.clone(), plane.clone(), loop_on(&rod, &plane, pts)));
+        }
+        let ball = Surface::Sphere(crate::geom::Sphere {
+            frame: Frame::WORLD,
+            radius: 1.0,
+        });
+        let equator = (0..48)
+            .map(|k| {
+                let u = std::f64::consts::TAU * k as f64 / 48.0;
+                Vec3::new(u.cos(), u.sin(), 0.0)
+            })
+            .collect();
+        cases.push((ball.clone(), rod.clone(), loop_on(&ball, &rod, equator)));
+        let mut parted = 0;
+        for (a, b, br) in &cases {
+            let deepest = lens_depth(a, b, br);
+            parted += usize::from(deepest > tol::LINEAR);
+            for depth in [
+                0.0,
+                tol::LINEAR,
+                0.5 * deepest,
+                deepest.next_down(),
+                deepest,
+                deepest.next_up(),
+                2.0 * deepest + 1.0,
+            ] {
+                assert_eq!(lens_deeper(a, b, br, depth), deepest > depth, "{depth}");
+            }
+        }
+        assert_eq!(parted, 12, "every plane cuts and the sphere only touches");
     }
 }
