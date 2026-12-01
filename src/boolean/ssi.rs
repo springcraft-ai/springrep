@@ -13,6 +13,7 @@ use super::{domain::Domain, march};
 
 mod apex;
 mod conic;
+mod kept;
 mod orbits;
 mod sweep;
 use crate::{
@@ -746,7 +747,9 @@ pub(crate) fn intersect(
     if let Some(r) = apex::intersect(a, b) {
         return Ok(r);
     }
-    let (curves, points) = march::trace(a, b, region, &seeds())?;
+    let seeds = seeds();
+    let (curves, points) =
+        kept::traced(a, b, region, &seeds, || march::trace(a, b, region, &seeds))?;
     Ok(Ssi::Curves { curves, points })
 }
 
