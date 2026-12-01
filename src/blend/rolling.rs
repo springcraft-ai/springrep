@@ -189,6 +189,10 @@ struct End {
     vertex: VertexId,
     face: FaceId,
     surface: Surface,
+    /// The face's own parameters at the vertex: a surface of revolution whose meridian crosses its
+    /// axis gives each point a pair from each half of the meridian, with the natural normal the
+    /// other way at the other half's, and the face uses one.
+    at: Vec2,
     /// +1 or −1, so [`End::side`] is positive on the side the blend keeps.
     sign: f64,
     edges: [EdgeId; 2],
@@ -200,7 +204,10 @@ struct End {
 impl End {
     /// How far `p` lies from the end face's surface, along its normal, positive on the kept side.
     fn side(&self, p: Point3) -> f64 {
-        let uv = self.surface.project(p);
+        let uv = match self.surface {
+            Surface::Revolution(_) => self.surface.project_near(p, self.at),
+            _ => self.surface.project(p),
+        };
         let q = self.surface.eval(uv.x, uv.y);
         self.sign * (p - q).dot(self.surface.normal(uv.x, uv.y))
     }
@@ -1605,8 +1612,10 @@ impl Roll<'_> {
         if j.seam {
             let s = self.surface(j.before);
             let up = s.u_period().unwrap_or(f64::INFINITY);
-            let seam_u = s.project(j.at).x;
-            let u = s.project(sec.contact[k]).x;
+            // The face's own `u`: a surface of revolution whose meridian crosses its axis gives
+            // each point a pair from the other half too, half a turn round.
+            let seam_u = crate::measure::face_params(self.body, j.before, j.at).x;
+            let u = crate::measure::face_params(self.body, j.before, sec.contact[k]).x;
             return Ok((u - seam_u + 0.5 * up).rem_euclid(up) - 0.5 * up);
         }
         // The foot on the face before the junction, across the junction curve from it.
@@ -2790,7 +2799,7 @@ fn rolled(
             let surface = body.face(f).surface.clone();
             let back = tangent(l, at_start);
             let at = body.vertex(v).point;
-            let uv = surface.project(at);
+            let uv = crate::measure::face_params(body, f, at);
             let nrm = surface.normal(uv.x, uv.y);
             let sign = if nrm.dot(back) >= 0.0 { 1.0 } else { -1.0 };
             let s_end = if at_start { 0.0 } else { total };
@@ -2798,6 +2807,7 @@ fn rolled(
                 vertex: v,
                 face: f,
                 surface,
+                at: uv,
                 sign,
                 edges,
                 lo: s_end,

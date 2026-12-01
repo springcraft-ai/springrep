@@ -16,10 +16,11 @@ use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use springrep::{
+    blend::fillet_edges,
     boolean::intersection,
     check,
     edit::{move_faces_by, offset_faces},
-    geom::Surface,
+    geom::{Curve, Surface},
     math::{Frame, Transform, Vec2, Vec3},
     measure,
     primitive::block,
@@ -150,6 +151,70 @@ fn a_spheroid_caps_flat_face_moved_out_along_the_axis_lowers_the_cap() {
             let (ev, es) = assert_solid(&out, volume, area, 1e-9, &what);
             worst = (worst.0.max(ev), worst.1.max(es));
         }
+    }
+    println!(
+        "worst relative errors: volume {:.1e}, area {:.1e}",
+        worst.0, worst.1
+    );
+}
+
+#[test]
+fn a_spheroid_caps_rim_rounded_by_a_ball_loses_the_corner_the_ball_leaves() {
+    // A ball of radius r inside the cap touches the flat face from above, its centre at height
+    // h + r, and the skin from inside, its centre r in along the skin's normal from the point at
+    // parametric latitude φ, (a cos φ, c sin φ) in the half plane: φ solves c sin φ − r n_z = h + r,
+    // which the test bisects. The corner cut off is the region of the half plane bounded by the
+    // flat face, the ellipse and the ball's circle.
+    let mut worst = (0.0_f64, 0.0_f64);
+    for (f, a, c) in placements(&[(3.0, 2.0), (2.0, 3.0), (2.0, 2.0)]) {
+        let (h, r) = (0.5 * c, 0.3);
+        let what = format!("a = {a}, c = {c}, origin {:?}", f.origin);
+        let b = cap(&f, a, c, h);
+        let rim: Vec<_> = b
+            .edge_ids()
+            .filter(|&e| matches!(b.edge(e).curve, Some(Curve::Circle(_))))
+            .collect();
+        assert_eq!(rim.len(), 1, "{what}");
+        let out = fillet_edges(&b, &rim, r, "round").unwrap_or_else(|e| panic!("{what}: {e}"));
+        // The outward normal at latitude φ, and the ball's centre there.
+        let normal = |ph: f64| {
+            let g = Vec2::new(ph.cos() / a, ph.sin() / c);
+            g * (1.0 / g.norm())
+        };
+        let centre = |ph: f64| Vec2::new(a * ph.cos(), c * ph.sin()) - normal(ph) * r;
+        let ph_h = (h / c).asin();
+        let (mut lo, mut hi) = (ph_h, FRAC_PI_2);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if centre(mid).y < h + r {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let ph = 0.5 * (lo + hi);
+        let k = centre(ph);
+        let rho = a * ph_h.cos();
+        let n = normal(ph);
+        let top = n.y.atan2(n.x);
+        // ∮ x²/2 dz anticlockwise round the corner: along the ellipse from the rim up to the
+        // contact, then round the circle back down to the flat face (the flat stretch adds none).
+        let ellipse = |t: f64| 0.5 * a * a * c * (t.sin() - t.sin().powi(3) / 3.0);
+        let circle = |t: f64| {
+            0.5 * r
+                * (k.x * k.x * t.sin()
+                    + 2.0 * k.x * r * (0.5 * t + 0.25 * (2.0 * t).sin())
+                    + r * r * (t.sin() - t.sin().powi(3) / 3.0))
+        };
+        let corner = (ellipse(ph) - ellipse(ph_h)) + (circle(-FRAC_PI_2) - circle(top));
+        let (volume, area) = cap_measures(a, c, h);
+        let volume = volume - TAU * corner;
+        // The disc shrinks to radius k.x, the zone loses its stretch below the contact, and the
+        // ball's circle turned about the axis is added: 2π r ∫(k.x + r cos t) dt.
+        let swept = TAU * r * (k.x * (top + FRAC_PI_2) + r * (top.sin() + 1.0));
+        let area = area - PI * (rho * rho - k.x * k.x) - zone(a, c, h, c * ph.sin()) + swept;
+        let (ev, es) = assert_solid(&out, volume, area, 1e-9, &what);
+        worst = (worst.0.max(ev), worst.1.max(es));
     }
     println!(
         "worst relative errors: volume {:.1e}, area {:.1e}",

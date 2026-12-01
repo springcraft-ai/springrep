@@ -2029,7 +2029,7 @@ fn picked_at_vertices(body: &Brep, picked: &[Picked]) -> HashMap<VertexId, Vec<u
 /// A face's outward normal at a point on it.
 fn outward(body: &Brep, f: FaceId, p: Point3) -> Vec3 {
     let face = body.face(f);
-    let uv = face.surface.project(p);
+    let uv = crate::measure::face_params(body, f, p);
     let n = face.surface.normal(uv.x, uv.y);
     if face.reversed { -n } else { n }
 }

@@ -1040,7 +1040,7 @@ fn cut_at_seams(out: &Brep, seamed: &[Seamed], kept: &BTreeSet<EdgeId>) -> Resul
             };
             // The face lies left of the blend's edge, seen from outside.
             let along = ca.d1(ta).1 * if out.coedge(c).reversed { -1.0 } else { 1.0 };
-            let uv = face.surface.project(x);
+            let uv = crate::measure::face_params(out, *f, x);
             let n = face.surface.normal(uv.x, uv.y) * if face.reversed { -1.0 } else { 1.0 };
             let ours = cb.d1(tb).1.dot(n.cross(along)) > 0.0;
             let k = points.len();
