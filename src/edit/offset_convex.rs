@@ -233,9 +233,13 @@ pub(super) fn grown_faces(
     feature: &str,
 ) -> Result<(Brep, Vec<FaceId>, HashMap<FaceId, FaceId>)> {
     let mut out = Brep::new();
-    // The corner of each moved face at each of its vertices.
+    // The corner of each moved face at each of its vertices, and below each edge's copies, made in
+    // the solid's order of its vertices and edges: the result's are numbered in that order.
     let mut at: HashMap<(VertexId, FaceId), (VertexId, Point3)> = HashMap::default();
-    for (&v, fs) in &p.corner {
+    for v in s.vertex_ids() {
+        let Some(fs) = p.corner.get(&v) else {
+            continue;
+        };
         for &f in fs {
             let x = s.vertex(v).point + p.normal[&f].0 * d;
             at.insert((v, f), (out.add_vertex(x), x));
@@ -243,7 +247,10 @@ pub(super) fn grown_faces(
     }
     // Each edge's copy on each moved face, run as that face's loop runs the edge.
     let mut lines: HashMap<(EdgeId, FaceId), (EdgeId, f64)> = HashMap::default();
-    for (&e, &(fa, fb)) in &p.sides {
+    for e in s.edge_ids() {
+        let Some(&(fa, fb)) = p.sides.get(&e) else {
+            continue;
+        };
         let edge = s.edge(e);
         let (a, b) = (edge.start, edge.end);
         lines.insert((e, fa), line(&mut out, at[&(a, fa)], at[&(b, fa)])?);
