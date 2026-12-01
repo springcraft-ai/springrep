@@ -1213,7 +1213,16 @@ fn moved_meridian(
         .map(|&k| from.project_all(old.eval(t0 + (t1 - t0) * k)))
         .collect();
     let pole = |uv: Vec2| from.line_is_point(uv, false);
-    let (u, v) = pairs[1].iter().filter(|&&m| !pole(m)).find_map(|&m| {
+    // The runs of one `u` the pairs make, along which `v` goes one way through the middle. On a
+    // meridian that crosses the axis the other half's run is the same points with `v` turned the
+    // other way: the run along `v` is taken where there is one, which needs no reversing.
+    let (lo, hi) = r.curve.domain();
+    let held = |v: &[f64; 3]| v.iter().all(|&x| x >= lo - 1e-12 && x <= hi + 1e-12);
+    let shifts = from.v_period().map_or(vec![0.0], |p| {
+        (-3..=3).map(|k| k as f64 * p).collect::<Vec<f64>>()
+    });
+    let mut runs: Vec<(f64, [f64; 3])> = Vec::new();
+    for &m in pairs[1].iter().filter(|&&m| !pole(m)) {
         let turn = |a: f64| (a - m.x + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI;
         let on = |uv: &&Vec2| pole(**uv) || turn(uv.x).abs() <= tol::ANGULAR;
         // Each end taken a period nearer the middle: the old surface's period, as the moved one
@@ -1229,8 +1238,8 @@ fn moved_meridian(
             }
             x
         };
-        pairs[0].iter().filter(on).find_map(|a| {
-            pairs[2].iter().filter(on).find_map(|z| {
+        for a in pairs[0].iter().filter(on) {
+            for z in pairs[2].iter().filter(on) {
                 let v = [near(a.y), m.y, near(z.y)];
                 let one_way = (v[0] < v[1] && v[1] < v[2]) || (v[0] > v[1] && v[1] > v[2]);
                 // On the half of the meridian the moved one was fitted over. Projection reads a
@@ -1238,19 +1247,20 @@ fn moved_meridian(
                 // whole periods off (a groove's ellipse run from −3π/2 to −π/2): the moved
                 // meridian was fitted over the face's, so the run is shifted by whole periods
                 // onto it.
-                let (lo, hi) = r.curve.domain();
-                let held = |v: &[f64; 3]| v.iter().all(|&x| x >= lo - 1e-12 && x <= hi + 1e-12);
-                let shifts = from.v_period().map_or(vec![0.0], |p| {
-                    (-3..=3).map(|k| k as f64 * p).collect::<Vec<f64>>()
-                });
-                let v = shifts
-                    .into_iter()
-                    .map(|k| v.map(|x| x + k))
-                    .find(|v| held(v))?;
-                one_way.then_some((m.x, v))
-            })
-        })
-    })?;
+                if let Some(v) = shifts.iter().map(|&k| v.map(|x| x + k)).find(held)
+                    && one_way
+                {
+                    runs.push((m.x, v));
+                }
+            }
+        }
+    }
+    let ascending = |v: &[f64; 3]| v[0] < v[1] && v[1] < v[2];
+    let (u, v) = runs
+        .iter()
+        .find(|(_, v)| ascending(v))
+        .or(runs.first())
+        .copied()?;
     let curve = r
         .curve
         .transformed(&Transform::rotation(r.origin, r.axis, u));

@@ -137,7 +137,7 @@ fn a_spheroid_caps_flat_face_moved_out_along_the_axis_lowers_the_cap() {
     // below the old rim: the cap above z = h − d. The new rim's pcurve is followed on the face's
     // own half of the meridian.
     let mut worst = (0.0_f64, 0.0_f64);
-    for (f, a, c) in placements(&[(3.0, 2.0), (2.0, 2.0)]) {
+    for (f, a, c) in placements(&[(3.0, 2.0), (2.0, 3.0), (2.0, 2.0)]) {
         let (h, d) = (0.5 * c, 0.4);
         let what = format!("a = {a}, c = {c}, origin {:?}", f.origin);
         let b = cap(&f, a, c, h);
