@@ -4,7 +4,7 @@
 //! intersection without tracing or projecting anything. Only the faces whose boxes reach a face of
 //! the other solid are meshed: a large part touched in one corner costs that corner.
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
 
 use crate::{
     math::{Aabb, Point3},
@@ -71,7 +71,7 @@ impl Pieces {
             }
         }
         let mut segs = Vec::new();
-        let mut bare_edges = HashSet::new();
+        let mut bare_edges = HashSet::default();
         for (i, e) in b.edge_ids().enumerate().filter(|&(i, _)| edges[i]) {
             let edge = b.edge(e);
             let Some(c) = &edge.curve else {
@@ -97,9 +97,9 @@ impl Pieces {
 /// `x`'s order of the face each copy came from.
 fn faces_of(x: &Brep, keep: &[bool]) -> (Brep, HashMap<FaceId, usize>) {
     let mut out = Brep::new();
-    let mut verts: HashMap<VertexId, VertexId> = HashMap::new();
-    let mut edges: HashMap<EdgeId, EdgeId> = HashMap::new();
-    let mut index = HashMap::new();
+    let mut verts: HashMap<VertexId, VertexId> = HashMap::default();
+    let mut edges: HashMap<EdgeId, EdgeId> = HashMap::default();
+    let mut index = HashMap::default();
     let mut faces = Vec::new();
     for (i, f) in x.face_ids().enumerate().filter(|&(i, _)| keep[i]) {
         let face = x.face(f);
@@ -217,7 +217,7 @@ impl Near {
         let seg_bvh = ps.map(|p| Bvh::of_boxes(p.segs.iter().map(|s| seg_box(&s.1)).collect()));
         let mut found = Vec::new();
 
-        let mut faces = HashSet::new();
+        let mut faces = HashSet::default();
         for (fa, ta) in &pa.tris {
             tri_bvh[1].within(&tri_box(ta), margin, &mut found);
             for &j in &found {
@@ -227,7 +227,7 @@ impl Near {
                 }
             }
         }
-        let mut edges = HashSet::new();
+        let mut edges = HashSet::default();
         for (ea, sa) in &pa.segs {
             seg_bvh[1].within(&seg_box(sa), margin, &mut found);
             for &j in &found {
@@ -238,7 +238,7 @@ impl Near {
                 }
             }
         }
-        let mut edge_faces = HashSet::new();
+        let mut edge_faces = HashSet::default();
         for side in 0..2 {
             let (own, other) = (ps[side], ps[1 - side]);
             for (e, s) in &own.segs {

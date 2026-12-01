@@ -9,6 +9,9 @@
 //! test's own, and lengths, areas and volumes by Gauss–Legendre quadrature of `q` between them,
 //! each checked against the rule on twice as many panels.
 
+// `move_faces` and `offset_faces` take a standard map.
+#![allow(clippy::disallowed_types)]
+
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 

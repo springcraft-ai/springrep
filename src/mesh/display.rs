@@ -12,7 +12,8 @@
 //! its edge's index as `_EDGE` into a table of the edges' faces, turns and splits in the mesh's
 //! `extras`, and the seams and split edges as lines of their own.
 
-use std::collections::{BTreeMap, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeMap;
 
 use super::{MeshOptions, edge_params, tessellate};
 use crate::{
@@ -166,7 +167,7 @@ pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display
         faces.push(out);
     }
     // Each use of an edge: the face, and whether its coedge runs against the edge.
-    let mut uses: HashMap<EdgeId, Vec<(FaceId, bool)>> = HashMap::new();
+    let mut uses: HashMap<EdgeId, Vec<(FaceId, bool)>> = HashMap::default();
     for f in b.face_ids() {
         for &lp in &b.face(f).loops {
             for &c in &b.lp(lp).coedges {

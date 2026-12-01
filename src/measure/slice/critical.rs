@@ -402,7 +402,7 @@ impl Search {
     /// set that is a curve has one height along it, so a loop of the cut holds all of it or none.
     fn cell_points(&self) -> Vec<Vec2> {
         let w = 0.5f64.powi((DEPTH / 2) as i32);
-        let index: std::collections::HashMap<(i64, i64), usize> = self
+        let index: crate::hash::HashMap<(i64, i64), usize> = self
             .cells
             .iter()
             .enumerate()

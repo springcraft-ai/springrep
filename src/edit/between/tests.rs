@@ -337,6 +337,7 @@ fn a_solid_turned_and_moved_is_shelled_and_thickened_the_same() {
 }
 
 #[test]
+#[allow(clippy::disallowed_types)] // `offset_faces` takes the caller's map
 fn a_smaller_solid_that_reaches_out_of_the_larger_is_not_laid() {
     use super::{Pairing, between};
     use std::collections::HashMap;

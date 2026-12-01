@@ -6,7 +6,7 @@
 //! straight lines and short round it. A triangle is refined at its circumcentre in that plane, or
 //! at its worst sample when the circumcentre is outside the face.
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
 use std::f64::consts::FRAC_PI_2;
 
 use super::{
@@ -49,7 +49,9 @@ pub(super) struct FaceMesh {
     /// lower corner first: refinement weighs a side again from each triangle on it, and each time
     /// one of them is weighed afresh, and the answer is the same each time (see
     /// [`FaceMesh::side_stray`]).
-    strays: HashMap<(u32, u32), f64, Keyed>,
+    // Hashed with fixed keys, and only looked up.
+    #[allow(clippy::disallowed_types)]
+    strays: std::collections::HashMap<(u32, u32), f64, Keyed>,
 }
 
 /// A hasher for the mesher's memos, whose keys are a few corner indices: a multiply and a rotate
@@ -104,7 +106,7 @@ pub(super) fn mesh_face(
     let face = b.face(f);
     let surf = &face.surface;
     let mut loops: Loops = Vec::new();
-    let mut poles: HashMap<u32, Vec2> = HashMap::new();
+    let mut poles: HashMap<u32, Vec2> = HashMap::default();
     let mut runs: Vec<Vec<super::Run>> = Vec::new();
     // A point the face holds that is already a sample of its boundary (one on its seam) is
     // meshed there, and not again as a loop of its own.
@@ -167,7 +169,7 @@ pub(super) fn mesh_face(
         normal: vec![None; BOX as usize],
         scale,
         curved,
-        strays: HashMap::default(),
+        strays: Default::default(),
     };
     let all = loops.iter().flatten();
     let (mut lo, mut hi) = (

@@ -11,7 +11,7 @@
 //! four faces that the move cannot carry on pulls apart into two joined by a new edge. The move
 //! then goes on from there. An event that needs more ends it with the error the move gave.
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
 
 mod splits;
 
@@ -177,7 +177,7 @@ pub(crate) fn through(b: &Brep, paths: &HashMap<FaceId, Path>) -> Result<(Brep, 
     let mut changed = false;
     // `on` with its faces a share `s` of the way along their paths.
     let moved = |on: &Brep, from: &HashMap<FaceId, FaceId>, changed: bool, s: f64| {
-        let mut moved = HashMap::new();
+        let mut moved = HashMap::default();
         for f in on.face_ids() {
             if let Some(p) = paths.get(&from[&f]) {
                 moved.insert(f, p(s)?);
@@ -187,7 +187,7 @@ pub(crate) fn through(b: &Brep, paths: &HashMap<FaceId, Path>) -> Result<(Brep, 
                 moved.insert(f, on.face(f).surface.clone());
             }
         }
-        move_faces_pinned(on, &moved, &HashMap::new())
+        move_faces_pinned(on, &moved, &HashMap::default())
     };
     loop {
         let at = |s: f64| moved(&cur, &from, changed, s);
@@ -303,14 +303,14 @@ pub(crate) fn through(b: &Brep, paths: &HashMap<FaceId, Path>) -> Result<(Brep, 
         let closing = near.or_else(|| at(lo).ok()).and_then(|near| {
             // A corner carried onto an edge it did not touch splits the edge there.
             if let Some(split) = splits::split_at_vertices(&near, CLOSED) {
-                return collapse(&split, CLOSED, &HashSet::new());
+                return collapse(&split, CLOSED, &HashSet::default());
             }
-            let shrunk = if collapse(&near, CLOSED, &HashSet::new()).is_none() {
+            let shrunk = if collapse(&near, CLOSED, &HashSet::default()).is_none() {
                 at(s0)
                     .map(|start| shrinking(&start, &near))
                     .unwrap_or_default()
             } else {
-                HashSet::new()
+                HashSet::default()
             };
             collapse(&near, CLOSED, &shrunk)
         });
@@ -516,7 +516,7 @@ fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<O
             changed = true;
         }
     }
-    let mut by_ends: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    let mut by_ends: HashMap<(usize, usize), Vec<usize>> = HashMap::default();
     for e in b.edge_ids() {
         let x = b.edge(e);
         if into[e.index()].is_none() || x.curve.is_none() {
@@ -654,7 +654,7 @@ fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<O
     // A face running along an edge and back: a slit, which is no edge of the face. The edge goes
     // where no other face uses it, and stays a ridge where two others do (a top closed between two
     // walls drafted until they meet).
-    let mut uses: HashMap<usize, usize> = HashMap::new();
+    let mut uses: HashMap<usize, usize> = HashMap::default();
     for f in (0..nf).filter(|&f| !gone[f]) {
         for &(e, _, _) in loops[f].iter().flatten() {
             *uses.entry(e).or_default() += 1;
@@ -687,14 +687,14 @@ fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<O
         .flat_map(|f| loops[f].iter().flatten().map(|x| x.0).collect::<Vec<_>>())
         .collect();
     let mut out = Brep::new();
-    let mut verts: HashMap<usize, VertexId> = HashMap::new();
+    let mut verts: HashMap<usize, VertexId> = HashMap::default();
     let mut vertex = |out: &mut Brep, p: &mut Vec<usize>, v: VertexId| -> VertexId {
         let r = root(p, v.index());
         *verts
             .entry(r)
             .or_insert_with(|| out.add_vertex(b.vertex(vids[r]).point))
     };
-    let mut edges: HashMap<usize, EdgeId> = HashMap::new();
+    let mut edges: HashMap<usize, EdgeId> = HashMap::default();
     for &i in &used {
         if i >= ne {
             let s = vertex(&mut out, &mut parent, poles[i - ne].0);

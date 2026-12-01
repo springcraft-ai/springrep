@@ -389,7 +389,7 @@ fn a_turned_or_ruled_surface_keeps_its_tangent_plane_only_along_a_developable_li
 /// straight and shared where two faces run between the same two points; each face's front is the
 /// side its polygon runs counter-clockwise about.
 fn polygon_sheet(points: &[Vec3], faces: Vec<(Surface, Vec<usize>)>) -> Brep {
-    use std::collections::HashMap;
+    use crate::hash::HashMap;
 
     use crate::{
         geom::Line,
@@ -397,7 +397,7 @@ fn polygon_sheet(points: &[Vec3], faces: Vec<(Surface, Vec<usize>)>) -> Brep {
     };
     let mut sheet = Brep::new();
     let vs: Vec<_> = points.iter().map(|&p| sheet.add_vertex(p)).collect();
-    let mut edges = HashMap::new();
+    let mut edges = HashMap::default();
     let mut ids = Vec::new();
     for (surface, poly) in faces {
         let ring: Vec<Vec3> = poly.iter().map(|&i| points[i]).collect();

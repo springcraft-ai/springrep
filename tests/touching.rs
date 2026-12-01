@@ -4,6 +4,9 @@
 //! and a vertex by two fans. Each result is checked valid and measured against closed forms, and
 //! its Betti numbers are the point set's.
 
+// Counts kept for a test: nothing is built from their order.
+#![allow(clippy::disallowed_types)]
+
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 

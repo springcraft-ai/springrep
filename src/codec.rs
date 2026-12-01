@@ -3,7 +3,8 @@
 //! through `fields!`, which names every field without `..`: a field added to the struct and not
 //! to its encoding does not compile.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::{

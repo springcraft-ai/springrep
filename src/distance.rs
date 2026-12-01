@@ -19,8 +19,9 @@
 //! whose faces lie on planes, spheres and cylinders and whose edges are lines and circles: the
 //! ball's centre's nearest point of it has a closed form (see `ball_from`).
 
+use crate::hash::HashMap;
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::{
@@ -1901,7 +1902,7 @@ type Near = (f64, (Entity, Entity), Point3, Point3);
 /// weighed on the way came to, `most` of them at most: they are the near ones [`near_pairs`]
 /// gathers next.
 fn closest_pieces(a: &Meshed, b: &Meshed, most: usize) -> (f64, Known) {
-    let mut known = Known::new();
+    let mut known = Known::default();
     let best = a.tree.least(&b.tree, |i, j| {
         let found = piece_distance(&a.pieces[i], &b.pieces[j]);
         if known.len() < most && is_costly(&a.pieces[i], &b.pieces[j]) {

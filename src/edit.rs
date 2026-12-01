@@ -2,7 +2,7 @@
 //! distance or stretched, and the slab a face sweeps. Each builds exact tools and combines them
 //! with the booleans, blends and face moves.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::f64::consts::{PI, TAU};
 
 use crate::{

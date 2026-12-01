@@ -4,7 +4,7 @@
 //! a plane or the surface its band gives; where its piece on a row is a vertex, the face meets that
 //! row at a point: a triangle when flat, a pole of its surface otherwise.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 use super::{Piece, rail::Rail};
 use crate::{
@@ -161,8 +161,8 @@ pub(super) fn add_sides(
     let mut rows: Vec<usize> = bands.iter().flat_map(|bd| [bd.lo, bd.hi]).collect();
     rows.sort_unstable();
     rows.dedup();
-    let mut verts: HashMap<usize, Vec<VertexId>> = HashMap::new();
-    let mut sec_edges: HashMap<usize, Vec<Option<EdgeParam>>> = HashMap::new();
+    let mut verts: HashMap<usize, Vec<VertexId>> = HashMap::default();
+    let mut sec_edges: HashMap<usize, Vec<Option<EdgeParam>>> = HashMap::default();
     for &r in &rows {
         let v = row_vertices(b, &pieces[r]);
         let mut edges = Vec::with_capacity(k);
@@ -188,7 +188,7 @@ pub(super) fn add_sides(
     for band in bands {
         let (lo, hi) = (band.lo, band.hi);
         let (vl, vh) = (&verts[&lo], &verts[&hi]);
-        let mut by_ends: HashMap<(VertexId, VertexId), EdgeParam> = HashMap::new();
+        let mut by_ends: HashMap<(VertexId, VertexId), EdgeParam> = HashMap::default();
         let mut sides: Vec<EdgeParam> = Vec::with_capacity(k);
         for j in 0..k {
             let key = (vl[j], vh[j]);

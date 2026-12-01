@@ -34,7 +34,8 @@
 //! result is held to the full check, as the general fillet's is, and anything the construction
 //! does not cover, or a result the checker refuses, goes the general way.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use super::{Loop, MARGIN, Seg, affine, exceeds, line, on_plane, spec};

@@ -15,7 +15,7 @@ mod tests;
 pub(crate) use solid::from_indexed;
 pub use solid::solid;
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
 use std::f64::consts::FRAC_PI_2;
 use std::ops::Range;
 use std::sync::Arc;
@@ -374,7 +374,7 @@ fn tessellate_on(threads: usize, b: &Brep, opt: &MeshOptions) -> Result<Mesh> {
     let mut params = params;
     // Two edges between one pair of vertices, each drawn as one chord, would draw one segment
     // that all four of their faces use.
-    let mut by_ends: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    let mut by_ends: HashMap<(usize, usize), Vec<usize>> = HashMap::default();
     for (i, &e) in edges.iter().enumerate() {
         let edge = b.edge(e);
         if edge.curve.is_some() && params[i].len() == 2 && edge.start != edge.end {
@@ -494,7 +494,7 @@ fn uncross(
         if split.is_empty() {
             return;
         }
-        let mut by_edge: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut by_edge: HashMap<usize, Vec<usize>> = HashMap::default();
         for (e, k) in split {
             by_edge.entry(e).or_default().push(k);
         }
@@ -700,7 +700,7 @@ pub(super) fn snap_repeats(pts: &mut [(Vec2, u32)]) {
         hi = Vec2::new(hi.x.max(uv.x), hi.y.max(uv.y));
     }
     let near = 1e-9 * (hi - lo).norm();
-    let mut seen: HashMap<u32, Vec<Vec2>> = HashMap::new();
+    let mut seen: HashMap<u32, Vec<Vec2>> = HashMap::default();
     for (uv, g) in pts.iter_mut() {
         let images = seen.entry(*g).or_default();
         match images.iter().find(|q| (**q - *uv).norm() <= near) {
@@ -987,7 +987,7 @@ fn unfold(tris: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
         let k = (0..3).min_by_key(|&k| g[k]).unwrap_or(0);
         [g[k], g[(k + 1) % 3], g[(k + 2) % 3]]
     };
-    let mut open: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
+    let mut open: HashMap<[u32; 3], Vec<usize>> = HashMap::default();
     let mut folded = vec![false; tris.len()];
     for (i, &g) in tris.iter().enumerate() {
         let [a, b, c] = turned(g);
@@ -1018,7 +1018,7 @@ fn split_shared_chords(b: &Brep, ids: &[FaceId], meshes: &mut [face::FaceMesh]) 
         let g = tri.map(|v| fm.gid[v as usize]);
         (0..3).all(|k| g[k].is_none() || g[k] != g[(k + 1) % 3])
     };
-    let mut uses: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut uses: HashMap<(u32, u32), u32> = HashMap::default();
     for fm in meshes.iter() {
         for (_, tri) in fm.triangles().filter(|&(_, tri)| distinct(fm, tri)) {
             for k in 0..3 {
@@ -1097,7 +1097,7 @@ impl MeshReport {
 pub fn report(b: &Brep, mesh: &Mesh, solid: SolidId) -> MeshReport {
     let faces: HashSet<FaceId> = b.solid_faces(solid).into_iter().collect();
     let mut r = MeshReport::default();
-    let mut directed: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut directed: HashMap<(u32, u32), usize> = HashMap::default();
     for (f, range) in &mesh.faces {
         if !faces.contains(f) {
             continue;
@@ -1119,7 +1119,7 @@ pub fn report(b: &Brep, mesh: &Mesh, solid: SolidId) -> MeshReport {
             }
         }
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     for (&(a, c), &n_ab) in &directed {
         let k = if a < c { (a, c) } else { (c, a) };
         if !seen.insert(k) {

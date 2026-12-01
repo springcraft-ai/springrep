@@ -1,6 +1,9 @@
 //! Ruled lofts through square sections against the frustum and Cavalieri volumes, and faces
 //! thickened by moving them along their outward normals, flat walls and a bore's cylinder.
 
+// `move_faces` and `offset_faces` take a standard map.
+#![allow(clippy::disallowed_types)]
+
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 

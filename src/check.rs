@@ -1,7 +1,7 @@
 //! The validity checker: a solid is valid when its shells are closed oriented 2-manifolds, every
 //! edge lies on both its faces within tolerance, and each loop closes in its face's parameters.
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use std::fmt;
@@ -106,8 +106,11 @@ impl Hasher for IdHasher {
     }
 }
 
-type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
-type IdSet<K> = HashSet<K, BuildHasherDefault<IdHasher>>;
+// Fixed keys (see `IdHasher`), so a pass over one is taken in the same order in every run.
+#[allow(clippy::disallowed_types)]
+type IdMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<IdHasher>>;
+#[allow(clippy::disallowed_types)]
+type IdSet<K> = std::collections::HashSet<K, BuildHasherDefault<IdHasher>>;
 
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -2840,7 +2843,7 @@ pub(crate) fn vertex_fans(b: &Brep) -> HashMap<VertexId, usize> {
 /// either side of it are one corner.
 pub(crate) fn fans_at_vertices(b: &Brep) -> HashMap<VertexId, Vec<Vec<CoedgeId>>> {
     // A corner at a vertex: the coedge arriving there and the next one in its loop, leaving.
-    let mut corners: HashMap<VertexId, Vec<(CoedgeId, CoedgeId)>> = HashMap::new();
+    let mut corners: HashMap<VertexId, Vec<(CoedgeId, CoedgeId)>> = HashMap::default();
     for lp in b.loop_ids() {
         let cs = &b.lp(lp).coedges;
         for k in 0..cs.len() {
@@ -2851,7 +2854,7 @@ pub(crate) fn fans_at_vertices(b: &Brep) -> HashMap<VertexId, Vec<Vec<CoedgeId>>
             }
         }
     }
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for (&v, cs) in &corners {
         let by_arrival: HashMap<CoedgeId, usize> =
             cs.iter().enumerate().map(|(i, &(a, _))| (a, i)).collect();
@@ -3411,7 +3414,7 @@ mod tests {
         use crate::topo::{CoedgeSpec, PCurve};
         let mut b = Brep::new();
         let mut verts: Vec<(Vec3, VertexId)> = Vec::new();
-        let mut edges: HashMap<(VertexId, VertexId), EdgeId> = HashMap::new();
+        let mut edges: HashMap<(VertexId, VertexId), EdgeId> = HashMap::default();
         let mut ids = Vec::new();
         for corners in faces {
             let pts: Vec<Vec3> = corners.iter().map(|c| Vec3::from_array(*c)).collect();
@@ -4099,12 +4102,12 @@ mod tests {
         use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, TAU};
         let ball = crate::primitive::sphere(&Frame::WORLD, 10.0, "ball").unwrap();
         let mut b = Brep::new();
-        let mut vs = HashMap::new();
+        let mut vs = HashMap::default();
         let mut vertex = |b: &mut Brep, v: VertexId| {
             *vs.entry(v)
                 .or_insert_with(|| b.add_vertex(ball.vertex(v).point))
         };
-        let mut es = HashMap::new();
+        let mut es = HashMap::default();
         for e in ball.edge_ids() {
             let edge = ball.edge(e).clone();
             let (s, t) = (vertex(&mut b, edge.start), vertex(&mut b, edge.end));

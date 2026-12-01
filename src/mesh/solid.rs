@@ -1,7 +1,7 @@
 //! A solid from a closed triangle mesh: each triangle a plane face, so the kernel's booleans,
 //! distances and measures take a mesh another tool wrote as they take any solid.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 use crate::{
     check,
@@ -18,8 +18,8 @@ use crate::{
 pub(crate) fn from_indexed(points: &[Point3], triangles: &[[usize; 3]]) -> Result<Brep> {
     let mut b = Brep::new();
     let mut faces = Vec::new();
-    let mut vertices: HashMap<usize, VertexId> = HashMap::new();
-    let mut lines: HashMap<(VertexId, VertexId), EdgeId> = HashMap::new();
+    let mut vertices: HashMap<usize, VertexId> = HashMap::default();
+    let mut lines: HashMap<(VertexId, VertexId), EdgeId> = HashMap::default();
     for tri in triangles {
         if tri.iter().any(|&i| i >= points.len()) {
             return Err(Error::InvalidInput(
@@ -87,7 +87,7 @@ pub fn solid(positions: &[Point3], triangles: &[[u32; 3]]) -> Result<Brep> {
         let at = |x: f64| (x / tol::LINEAR).round() as i64;
         [at(p.x), at(p.y), at(p.z)]
     };
-    let mut cells: HashMap<[i64; 3], usize> = HashMap::new();
+    let mut cells: HashMap<[i64; 3], usize> = HashMap::default();
     let mut welded: Vec<usize> = Vec::with_capacity(positions.len());
     let mut points: Vec<Point3> = Vec::new();
     for &p in positions {

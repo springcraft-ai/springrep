@@ -17,7 +17,7 @@
 //! general way works in; and no face that keeps its loops may reach it unseen by the checker. The
 //! result passes the checker, or the general way runs instead.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::f64::consts::TAU;
 
 use crate::{
@@ -153,7 +153,7 @@ impl<'a> Around<'a> {
         }
         near.sort();
         near.dedup();
-        let mut names: HashMap<usize, usize> = HashMap::new();
+        let mut names: HashMap<usize, usize> = HashMap::default();
         let mut piece = vec![usize::MAX; nf];
         for &f in faces {
             let r = root(&mut group, f.index());
@@ -161,7 +161,7 @@ impl<'a> Around<'a> {
             piece[f.index()] = *names.entry(r).or_insert(n);
         }
         let mut walls: Vec<Wall> = Vec::new();
-        let mut wall_of = HashMap::new();
+        let mut wall_of = HashMap::default();
         for &n in &near {
             let face = s.face(n);
             let fine = match &face.surface {
@@ -233,7 +233,7 @@ impl<'a> Around<'a> {
         };
         // At most one edge that stays may reach each vertex of a piece's rim: the gap then lies
         // between the two faces that edge parts, or in the one face round the vertex.
-        let mut reach: HashMap<VertexId, usize> = HashMap::new();
+        let mut reach: HashMap<VertexId, usize> = HashMap::default();
         for e in s.edge_ids().filter(|&e| !around.cut(e)) {
             let x = s.edge(e);
             *reach.entry(x.start).or_default() += 1;

@@ -1,7 +1,7 @@
 //! Intersection curves of surface pairs with no closed form: a cubic B-spline through points
 //! refined onto both surfaces, with enough points that the spline stays within tolerance of both.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 use super::{BSpline, Surface, bspline::chord_params};
 use crate::{
@@ -591,7 +591,7 @@ impl IntersectionCurve {
             ss.push(range.1);
         }
         let gap = |p: Point3| distance_to(&a, p).max(distance_to(&b, p));
-        let mut known: HashMap<u64, Point3> = HashMap::new();
+        let mut known: HashMap<u64, Point3> = HashMap::default();
         let mut exact = |s: f64, near: Option<Point3>| {
             *known.entry(s.to_bits()).or_insert_with(|| sample(s, near))
         };

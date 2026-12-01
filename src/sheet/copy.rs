@@ -1,6 +1,6 @@
 //! Sheets copied from faces: the faces of a solid as a sheet, and a sheet turned over.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 use crate::{
     check,
@@ -35,8 +35,8 @@ pub fn flipped(sheet: &Brep) -> Result<Brep> {
 /// Copies of `faces` of `s` as a checked sheet, each turned over when `flip`.
 fn copied(s: &Brep, faces: &[FaceId], flip: bool) -> Result<Brep> {
     let mut out = Brep::new();
-    let mut vertices: HashMap<VertexId, VertexId> = HashMap::new();
-    let mut edges: HashMap<EdgeId, EdgeId> = HashMap::new();
+    let mut vertices: HashMap<VertexId, VertexId> = HashMap::default();
+    let mut edges: HashMap<EdgeId, EdgeId> = HashMap::default();
     let mut vertex = |out: &mut Brep, v: VertexId| {
         *vertices.entry(v).or_insert_with(|| {
             let w = out.add_vertex(s.vertex(v).point);

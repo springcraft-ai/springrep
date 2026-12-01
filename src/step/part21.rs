@@ -1,7 +1,7 @@
 //! The STEP exchange structure (ISO 10303-21): a parser of the header and the data section into
 //! entity instances, and the string encoding the writer uses.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 use crate::{Error, Result};
 

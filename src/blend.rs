@@ -44,7 +44,8 @@ pub use shaped::{
 };
 pub use shaped::{chamfer_variable, fillet_variable_section};
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 mod corner;
@@ -693,7 +694,7 @@ fn blend_with(
             .collect(),
         Kind::Chamfer { .. } => BTreeSet::new(),
     };
-    let mut sense: HashMap<VertexId, [bool; 2]> = HashMap::new();
+    let mut sense: HashMap<VertexId, [bool; 2]> = HashMap::default();
     for (pk, c) in picked.iter().zip(&convex) {
         let Some(c) = *c else { continue };
         let e = body.edge(pk.edge);
@@ -847,7 +848,7 @@ fn blend_settled(
         }
         Kind::Chamfer { .. } => Vec::new(),
     };
-    let mut corner_ends: HashMap<(EdgeId, VertexId), Clip> = HashMap::new();
+    let mut corner_ends: HashMap<(EdgeId, VertexId), Clip> = HashMap::default();
     for sw in &swallowed {
         for (e, v, clip) in sw.ends {
             corner_ends.insert((e, v), clip);
@@ -1851,7 +1852,7 @@ fn pick(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Resul
                 .any(|&q| c.eval(c.project(q, edge.range.0, edge.range.1)).dist(q) <= tol::LINEAR)
         })
     };
-    let mut uses: HashMap<EdgeId, Vec<CoedgeId>> = HashMap::new();
+    let mut uses: HashMap<EdgeId, Vec<CoedgeId>> = HashMap::default();
     for c in body.coedge_ids() {
         uses.entry(body.coedge(c).edge).or_default().push(c);
     }
@@ -1861,7 +1862,7 @@ fn pick(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Resul
         (fs[0] != fs[1]).then_some((fs, [cs[0], cs[1]]))
     };
     let mut out: Vec<Picked> = Vec::new();
-    let mut index: HashMap<EdgeId, usize> = HashMap::new();
+    let mut index: HashMap<EdgeId, usize> = HashMap::default();
     let carriers = |name: &str| -> BTreeSet<FaceId> {
         body.face_ids()
             .filter(|&f| has_name(body, f, name))
@@ -1939,7 +1940,7 @@ fn pick(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Resul
         )));
     }
 
-    let mut at_vertex: HashMap<VertexId, Vec<EdgeId>> = HashMap::new();
+    let mut at_vertex: HashMap<VertexId, Vec<EdgeId>> = HashMap::default();
     for e in body.edge_ids() {
         let edge = body.edge(e);
         if edge.curve.is_none() || edge.start == edge.end {
@@ -2024,7 +2025,7 @@ fn end_index(body: &Brep, e: EdgeId, v: VertexId) -> usize {
 
 /// The picked edges at each vertex.
 fn picked_at_vertices(body: &Brep, picked: &[Picked]) -> HashMap<VertexId, Vec<usize>> {
-    let mut out: HashMap<VertexId, Vec<usize>> = HashMap::new();
+    let mut out: HashMap<VertexId, Vec<usize>> = HashMap::default();
     for (i, pk) in picked.iter().enumerate() {
         let e = body.edge(pk.edge);
         if e.start == e.end {
@@ -3878,7 +3879,7 @@ pub(crate) fn glue(a: &Brep, b: &Brep) -> Option<Brep> {
     };
     let used_a = used(a, &caps.iter().map(|c| c.0).collect());
     let used_b = used(b, &caps.iter().map(|c| c.1).collect());
-    let mut a_of_b: HashMap<EdgeId, (EdgeId, bool)> = HashMap::new();
+    let mut a_of_b: HashMap<EdgeId, (EdgeId, bool)> = HashMap::default();
     for (_, _, m) in &caps {
         for &(e_a, e_b, flip) in m {
             if used_b.contains(&e_b) {
@@ -3905,8 +3906,8 @@ pub(crate) fn glue(a: &Brep, b: &Brep) -> Option<Brep> {
             None => out.add_degenerate_edge(s0, x.range),
         });
     }
-    let mut eb_to: HashMap<EdgeId, (EdgeId, bool)> = HashMap::new();
-    let mut vb_to: HashMap<VertexId, VertexId> = HashMap::new();
+    let mut eb_to: HashMap<EdgeId, (EdgeId, bool)> = HashMap::default();
+    let mut vb_to: HashMap<VertexId, VertexId> = HashMap::default();
     for (&e_b, &(e_a, flip)) in &a_of_b {
         eb_to.insert(e_b, (ea[e_a.index()].expect("kept"), flip));
         let (xa, xb) = (a.edge(e_a), b.edge(e_b));
@@ -4717,7 +4718,7 @@ fn parallelepiped(origin: Point3, w: [Vec3; 3]) -> Result<Brep> {
     };
     let mut b = Brep::new();
     let at = |c: [usize; 3]| origin + w[0] * c[0] as f64 + w[1] * c[1] as f64 + w[2] * c[2] as f64;
-    let mut vs = HashMap::new();
+    let mut vs = HashMap::default();
     for a in 0..2 {
         for bb in 0..2 {
             for c in 0..2 {
@@ -4725,7 +4726,7 @@ fn parallelepiped(origin: Point3, w: [Vec3; 3]) -> Result<Brep> {
             }
         }
     }
-    let mut edges: HashMap<([usize; 3], [usize; 3]), EdgeId> = HashMap::new();
+    let mut edges: HashMap<([usize; 3], [usize; 3]), EdgeId> = HashMap::default();
     let mut faces = Vec::new();
     for j in 0..3 {
         let (k, l) = ((j + 1) % 3, (j + 2) % 3);

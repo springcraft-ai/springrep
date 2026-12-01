@@ -3,7 +3,8 @@
 //! leaves such vertices where an imprint split an edge that the result then keeps whole on both
 //! sides; here each such pair of edges becomes one edge.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 
 use crate::{
     geom::Curve,
@@ -60,7 +61,7 @@ fn merge_once(b: &Brep) -> Option<Brep> {
     let (tol_vs, tol_es) = b.tolerant();
     let tolerant_v: BTreeSet<VertexId> = tol_vs.iter().map(|x| x.0).collect();
     let tolerant_e: BTreeSet<EdgeId> = tol_es.iter().map(|x| x.0).collect();
-    let mut at: HashMap<VertexId, Vec<EdgeId>> = HashMap::new();
+    let mut at: HashMap<VertexId, Vec<EdgeId>> = HashMap::default();
     for e in b.edge_ids() {
         let x = b.edge(e);
         at.entry(x.start).or_default().push(e);
@@ -68,7 +69,7 @@ fn merge_once(b: &Brep) -> Option<Brep> {
             at.entry(x.end).or_default().push(e);
         }
     }
-    let mut uses: HashMap<EdgeId, Vec<CoedgeId>> = HashMap::new();
+    let mut uses: HashMap<EdgeId, Vec<CoedgeId>> = HashMap::default();
     for c in b.coedge_ids() {
         uses.entry(b.coedge(c).edge).or_default().push(c);
     }
@@ -165,7 +166,7 @@ fn merge_once(b: &Brep) -> Option<Brep> {
         };
         emap[e.index()] = Some(ne);
     }
-    let mut cmap: HashMap<CoedgeId, CoedgeId> = HashMap::new();
+    let mut cmap: HashMap<CoedgeId, CoedgeId> = HashMap::default();
     let mut renamed: Vec<(FaceId, FaceId)> = Vec::new();
     for f in b.face_ids() {
         let face = b.face(f);

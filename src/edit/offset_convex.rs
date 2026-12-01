@@ -7,7 +7,7 @@
 //! a patch of the sphere of radius `d` about each vertex between its edges' cylinders. These are
 //! the faces the general offset makes, named as every grown solid is.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 use crate::{
     check,
@@ -75,9 +75,9 @@ pub(super) fn polytope_of(
     faces: Vec<FaceId>,
     convex: impl FnOnce() -> Result<Vec<EdgeId>>,
 ) -> Result<Polytope> {
-    let mut normal = HashMap::new();
-    let mut sides: HashMap<EdgeId, (Option<FaceId>, Option<FaceId>)> = HashMap::new();
-    let mut corner: HashMap<VertexId, Vec<FaceId>> = HashMap::new();
+    let mut normal = HashMap::default();
+    let mut sides: HashMap<EdgeId, (Option<FaceId>, Option<FaceId>)> = HashMap::default();
+    let mut corner: HashMap<VertexId, Vec<FaceId>> = HashMap::default();
     for &f in &faces {
         let face = s.face(f);
         let Surface::Plane(p) = &face.surface else {
@@ -234,7 +234,7 @@ pub(super) fn grown_faces(
 ) -> Result<(Brep, Vec<FaceId>, HashMap<FaceId, FaceId>)> {
     let mut out = Brep::new();
     // The corner of each moved face at each of its vertices.
-    let mut at: HashMap<(VertexId, FaceId), (VertexId, Point3)> = HashMap::new();
+    let mut at: HashMap<(VertexId, FaceId), (VertexId, Point3)> = HashMap::default();
     for (&v, fs) in &p.corner {
         for &f in fs {
             let x = s.vertex(v).point + p.normal[&f].0 * d;
@@ -242,7 +242,7 @@ pub(super) fn grown_faces(
         }
     }
     // Each edge's copy on each moved face, run as that face's loop runs the edge.
-    let mut lines: HashMap<(EdgeId, FaceId), (EdgeId, f64)> = HashMap::new();
+    let mut lines: HashMap<(EdgeId, FaceId), (EdgeId, f64)> = HashMap::default();
     for (&e, &(fa, fb)) in &p.sides {
         let edge = s.edge(e);
         let (a, b) = (edge.start, edge.end);
@@ -251,7 +251,7 @@ pub(super) fn grown_faces(
     }
 
     let mut faces = Vec::new();
-    let mut moved = HashMap::new();
+    let mut moved = HashMap::default();
     for &f in &p.faces {
         let face = s.face(f);
         let Surface::Plane(pl) = &face.surface else {
@@ -366,7 +366,7 @@ pub(super) fn grown_faces(
         .iter()
         .fold(Vec3::ZERO, |acc, &v| acc + s.vertex(v).point)
         * (1.0 / n);
-    let mut by_vertex: HashMap<VertexId, Vec<Arc>> = HashMap::new();
+    let mut by_vertex: HashMap<VertexId, Vec<Arc>> = HashMap::default();
     for (v, arc) in arcs {
         by_vertex.entry(v).or_default().push(arc);
     }

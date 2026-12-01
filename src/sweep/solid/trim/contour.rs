@@ -4,7 +4,7 @@
 //! grid line whose ends the moving body reaches differently is cut where it changes, by bisection,
 //! and the cuts in each cell are joined.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 use super::reach::Reach;
 use crate::{geom::Surface, math::Vec2};
@@ -69,8 +69,8 @@ pub(super) fn chains(s: &Surface, reach: &Reach, grid: Grid) -> (Vec<Chain>, Vec
         .map(|(i, j)| held(s, reach, grid.node(i, j)))
         .collect();
     let mut pts: Vec<Vec2> = Vec::new();
-    let mut along_x: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut along_y: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut along_x: HashMap<(usize, usize), usize> = HashMap::default();
+    let mut along_y: HashMap<(usize, usize), usize> = HashMap::default();
     for i in 0..=nx {
         for j in 0..=ny {
             let v = vals[at(i, j)];

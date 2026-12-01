@@ -1,5 +1,9 @@
+// `offset_faces` and `move_faces` take the caller's maps.
+#![allow(clippy::disallowed_types)]
+
 use super::*;
 use crate::{measure, profile::Profile, sweep, topo::FaceName};
+use std::collections::HashMap;
 
 fn cube() -> Brep {
     let p = Profile::rect(Vec2::ZERO, 10.0, 10.0);
@@ -23,7 +27,7 @@ fn raising_the_top_stretches_the_sides() {
     let b = cube();
     let top = face(&b, "end");
     let fr = frame(&b, top).translated(Vec3::Z * 5.0);
-    let out = move_planes(&b, &HashMap::from([(top, fr)])).unwrap();
+    let out = move_planes(&b, &crate::hash::HashMap::from_iter([(top, fr)])).unwrap();
     assert!((measure::volume(&out) - 1500.0).abs() < 1e-9);
     assert_eq!(out.face_count(), 6);
 }
@@ -39,7 +43,7 @@ fn tilting_a_side_about_its_foot_takes_off_a_wedge() {
     let tilted = (n * 10.0 + Vec3::Z * 2.0).unit().unwrap();
     let foot = old.origin - Vec3::Z * old.origin.z;
     let fr = Frame::new(foot, tilted, old.x).unwrap();
-    let out = move_planes(&b, &HashMap::from([(side, fr)])).unwrap();
+    let out = move_planes(&b, &crate::hash::HashMap::from_iter([(side, fr)])).unwrap();
     assert!((measure::volume(&out) - 900.0).abs() < 1e-9);
 }
 
@@ -51,7 +55,7 @@ fn a_draft_past_the_apex_is_refused() {
     let p = Profile::rect(Vec2::ZERO, 20.0, 20.0);
     let b = sweep::extrude(&p, &Frame::WORLD, 10.0, "box").unwrap();
     let drafted = |a: f64| {
-        let mut moved = HashMap::new();
+        let mut moved = crate::hash::HashMap::default();
         for name in ["u_min", "u_max", "v_min", "v_max"] {
             let f = face(&b, name);
             let fr = frame(&b, f);
@@ -78,7 +82,7 @@ fn a_curved_face_at_a_moved_corner_is_unsupported() {
     let top = face(&b, "end");
     let fr = frame(&b, top).translated(Vec3::Z * 5.0);
     assert!(matches!(
-        move_planes(&b, &HashMap::from([(top, fr)])),
+        move_planes(&b, &crate::hash::HashMap::from_iter([(top, fr)])),
         Err(Error::Unsupported(_))
     ));
 }
@@ -112,7 +116,7 @@ fn a_tip_moved_through_the_other_tip_is_refused() {
     let tip = face(&b, "e2");
     let raised = |dy: f64| {
         let fr = frame(&b, tip).translated(Vec3::Y * dy);
-        move_planes(&b, &HashMap::from([(tip, fr)]))
+        move_planes(&b, &crate::hash::HashMap::from_iter([(tip, fr)]))
     };
     let v0 = measure::volume(&b);
     assert!((measure::volume(&raised(5.0).unwrap()) - v0 - 200.0).abs() < 1e-9);

@@ -1,6 +1,9 @@
 //! Booleans of small swept solids against closed-form volume and area, each result checked valid
 //! and watertight, with face names following history.
 
+// `move_faces` and `offset_faces` take a standard map.
+#![allow(clippy::disallowed_types)]
+
 use std::f64::consts::{PI, TAU};
 
 use springrep::{

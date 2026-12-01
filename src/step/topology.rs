@@ -5,7 +5,7 @@
 //! A solid is read in three passes: the file's topology into [`Raw`], [`super::heal`] where the
 //! file's geometry disagrees with itself by more than the kernel tolerance, then the arena.
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
 
 use super::WRITER;
 use super::geometry::Geometry;
@@ -284,7 +284,7 @@ fn join_contacts(mut raw: Raw) -> Raw {
     let mut raw = without_null(raw, &null);
     // Edges between the same vertices that lie along each other: each later one is the first,
     // its uses turned where it runs the other way.
-    let mut ends: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    let mut ends: HashMap<(usize, usize), Vec<usize>> = HashMap::default();
     for (i, e) in raw.edges.iter().enumerate() {
         ends.entry((e.start.min(e.end), e.start.max(e.end)))
             .or_default()
@@ -2399,11 +2399,11 @@ pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Res
     let mut rd = Reader {
         geo,
         raw: Raw::default(),
-        vertices: HashMap::new(),
-        edges: HashMap::new(),
-        corners: HashMap::new(),
-        sides: HashMap::new(),
-        splits: HashMap::new(),
+        vertices: HashMap::default(),
+        edges: HashMap::default(),
+        corners: HashMap::default(),
+        sides: HashMap::default(),
+        splits: HashMap::default(),
     };
     let listed = rd.solid(id)?;
     let uncertainty = rd.geo.uncertainty();
@@ -2769,7 +2769,7 @@ fn tessellated(geo: &mut Geometry, id: u64) -> Result<Brep> {
     };
     // Corners index their own face's list; one list's point is one vertex wherever it is used.
     let mut points: Vec<Point3> = Vec::new();
-    let mut index: HashMap<(u64, usize), usize> = HashMap::new();
+    let mut index: HashMap<(u64, usize), usize> = HashMap::default();
     let mut triangles: Vec<[usize; 3]> = Vec::new();
     for item in solid.get(1).and_then(Param::as_list).unwrap_or(&[]) {
         let fid = geo.reference(id, Some(item))?;
@@ -2893,11 +2893,11 @@ pub(super) fn sew(geo: &mut Geometry, tolerance: f64) -> Result<Brep> {
     let mut rd = Reader {
         geo,
         raw: Raw::default(),
-        vertices: HashMap::new(),
-        edges: HashMap::new(),
-        corners: HashMap::new(),
-        sides: HashMap::new(),
-        splits: HashMap::new(),
+        vertices: HashMap::default(),
+        edges: HashMap::default(),
+        corners: HashMap::default(),
+        sides: HashMap::default(),
+        splits: HashMap::default(),
     };
     let mut faces = Vec::new();
     for sh in shells {
@@ -2937,7 +2937,7 @@ fn sew_raw(mut raw: Raw, tolerance: f64) -> Result<Brep> {
             }
         }
     }
-    let mut sum: HashMap<usize, (Point3, f64)> = HashMap::new();
+    let mut sum: HashMap<usize, (Point3, f64)> = HashMap::default();
     for i in 0..n {
         let r = root(&mut rep, i);
         let e = sum.entry(r).or_insert((Point3::ZERO, 0.0));
@@ -3007,7 +3007,7 @@ fn sew_raw(mut raw: Raw, tolerance: f64) -> Result<Brep> {
     }
     // Each face's neighbours across its edges, and whether they agree: a shared edge runs one way
     // in one face and the other way in the other.
-    let mut uses: HashMap<usize, Vec<(usize, bool)>> = HashMap::new();
+    let mut uses: HashMap<usize, Vec<(usize, bool)>> = HashMap::default();
     for (fi, f) in raw.faces.iter().enumerate() {
         for (_, us) in &f.bounds {
             for u in us {

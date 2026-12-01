@@ -16,7 +16,8 @@
 //! The result is held to the full check, as the general fillet's is; anything the construction does
 //! not cover, or a result the checker refuses, is left to the general fillet.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use super::Picked;
@@ -73,7 +74,7 @@ pub(super) fn rims(
         return None;
     };
     // How many edges end at each vertex.
-    let mut at_vertex: HashMap<VertexId, usize> = HashMap::new();
+    let mut at_vertex: HashMap<VertexId, usize> = HashMap::default();
     for e in body.edge_ids() {
         let x = body.edge(e);
         *at_vertex.entry(x.start).or_default() += 1;

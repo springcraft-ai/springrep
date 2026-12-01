@@ -857,7 +857,7 @@ fn gaps_wider_than_the_file_states_are_kept_and_counted() {
 /// leaves across it.
 fn with_edge_bent(b: &Brep, d: f64) -> String {
     let text = write(b, "b").unwrap().replace("'springrep'", "'other'");
-    let ents: std::collections::HashMap<&str, &str> =
+    let ents: crate::hash::HashMap<&str, &str> =
         text.lines().filter_map(|l| l.split_once('=')).collect();
     let refs = |s: &str| -> Vec<String> {
         s.split('#')
@@ -5021,7 +5021,7 @@ fn with_implied_knots(text: &str) -> String {
         id
     };
     // Each line's edge, by the line's id: its two vertices' points.
-    let mut ends: std::collections::HashMap<u64, (u64, u64)> = Default::default();
+    let mut ends: crate::hash::HashMap<u64, (u64, u64)> = Default::default();
     for line in text.lines() {
         let Some(id) = id_of(line) else { continue };
         let Some(e) = file.get(id).and_then(|e| e.part("EDGE_CURVE")) else {

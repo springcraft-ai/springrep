@@ -25,7 +25,8 @@
 //! edges are lines on a plane, and on the round, `curve(u) + v·axis`, the contacts run along `v`
 //! at the conic's ends and the caps' conics along `u` at the caps' heights.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 
 use super::super::prism::{MARGIN, SAME, affine, apart, exceeds, line, off, on_plane, plane, spec};
 use crate::{

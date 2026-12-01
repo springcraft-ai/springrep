@@ -8,7 +8,7 @@
 //! of its faces. Moving a surface costs more than moving a point, so surfaces move only where the
 //! points cannot close a gap on their own.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 use super::topology::Raw;
 use crate::{
@@ -393,7 +393,7 @@ fn control_groups(ctrl: &[Point3]) -> (Vec<usize>, usize) {
 fn control_groups_counted(ctrl: &[Point3]) -> (Vec<usize>, usize, usize) {
     let side = 2.0 * tol::LINEAR;
     let cell = |p: Point3| [p.x, p.y, p.z].map(|c| (c / side).floor() as i64);
-    let mut cells: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+    let mut cells: HashMap<[i64; 3], Vec<usize>> = HashMap::default();
     for (i, &p) in ctrl.iter().enumerate() {
         cells.entry(cell(p)).or_default().push(i);
     }
@@ -605,7 +605,7 @@ pub(super) fn adjust(
 /// Damped Gauss–Newton steps on the surfaces of `faces` and on `targets`; whether every target
 /// ends on its faces.
 fn gauss_newton(raw: &mut Raw, faces: &[usize], targets: &mut [Target]) -> bool {
-    let mut vars: HashMap<usize, Vars> = HashMap::new();
+    let mut vars: HashMap<usize, Vars> = HashMap::default();
     let mut next = 3 * targets.len();
     for &f in faces {
         let pts: Vec<Point3> = targets
@@ -642,7 +642,7 @@ fn gauss_newton(raw: &mut Raw, faces: &[usize], targets: &mut [Target]) -> bool 
     for w in inv_w.iter_mut().skip(3 * targets.len()) {
         *w = 1.0 / SURFACE_COST;
     }
-    let mut hints: HashMap<(usize, usize), Vec2> = HashMap::new();
+    let mut hints: HashMap<(usize, usize), Vec2> = HashMap::default();
     let mut state = linearize(raw, targets, &vars, &mut hints);
     let mut converged = false;
     for _round in 0..ROUNDS {

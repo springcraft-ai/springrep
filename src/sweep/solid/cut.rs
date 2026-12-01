@@ -1,7 +1,8 @@
 //! The body cut along its characteristic curves into the pieces of face the motion carries outward
 //! and the rest.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use super::contour::{self, Branch, Closed, Run};
@@ -292,7 +293,7 @@ pub(super) fn cut_by(
     }
     let mut places = Places {
         pool: b.vertex_ids().map(|v| b.vertex(v).point).collect(),
-        splits: HashMap::new(),
+        splits: HashMap::default(),
     };
     if let Some((o, axis)) = held {
         for e in b.edge_ids() {
@@ -362,7 +363,7 @@ pub(super) fn cut_by(
     // The edge pieces between splits, each edge's in order along it.
     let mut pieces: Vec<PieceGeom> = Vec::new();
     let mut whole: Vec<(f64, f64)> = Vec::new();
-    let mut of_edge: HashMap<EdgeId, Vec<(usize, f64, f64)>> = HashMap::new();
+    let mut of_edge: HashMap<EdgeId, Vec<(usize, f64, f64)>> = HashMap::default();
     for e in b.edge_ids() {
         let edge = b.edge(e);
         let mut cuts = splits.remove(&e).unwrap_or_default();

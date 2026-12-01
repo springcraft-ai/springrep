@@ -10,7 +10,8 @@
 //! face is gone; a piece its corner balls take whole has no tool, and the two balls are one patch.
 //! Where the pieces do not close up that way, the caller cuts the tools instead.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 
 use super::{Ball, Picked, SIDES, run::Beyond};
 use crate::{
@@ -101,7 +102,7 @@ struct Parts {
 
 /// Piece `i`'s blend faces in its tool, which other pieces' blends may share.
 fn parts(tool: &Brep, i: usize) -> Option<Parts> {
-    let mut faces_of: HashMap<EdgeId, Vec<FaceId>> = HashMap::new();
+    let mut faces_of: HashMap<EdgeId, Vec<FaceId>> = HashMap::default();
     for c in tool.coedge_ids() {
         faces_of
             .entry(tool.coedge(c).edge)
@@ -258,7 +259,7 @@ fn sewn_parts(
         .collect();
     // The body's vertices the blend takes away, each with the pieces that take it.
     let mut gone: BTreeSet<VertexId> = BTreeSet::new();
-    let mut near: HashMap<VertexId, BTreeSet<usize>> = HashMap::new();
+    let mut near: HashMap<VertexId, BTreeSet<usize>> = HashMap::default();
     for (i, pk) in picked.iter().enumerate() {
         let e = body.edge(pk.edge);
         for v in [e.start, e.end] {
@@ -299,7 +300,7 @@ fn sewn_parts(
 
     // The tools' vertices, one wherever two pieces' ends meet.
     let mut pool: Vec<VertexId> = Vec::new();
-    let mut tvmap: Vec<HashMap<VertexId, VertexId>> = vec![HashMap::new(); tools.len()];
+    let mut tvmap: Vec<HashMap<VertexId, VertexId>> = vec![HashMap::default(); tools.len()];
     for (i, tool) in tools.iter().enumerate() {
         let Some(tool) = tool else { continue };
         for &(e, _) in &parts[i].uses {
@@ -462,7 +463,7 @@ fn sewn_parts(
     }
 
     // The tools' edges; an end section two pieces share is one edge.
-    let mut tmap: Vec<HashMap<EdgeId, Mapped>> = vec![HashMap::new(); tools.len()];
+    let mut tmap: Vec<HashMap<EdgeId, Mapped>> = vec![HashMap::default(); tools.len()];
     let mut crosses: Vec<(EdgeId, Point3)> = Vec::new();
     // A crease between two pieces whose tools were joined is one edge of both.
     let mut creases: Vec<(EdgeId, Point3)> = Vec::new();
@@ -555,7 +556,7 @@ fn sewn_parts(
                     .any(|n| n.feature == super::corner::MARK && n.face == "patch")
             })
             .ok_or("a swing round a concave edge without its patch")?;
-        let mut map: HashMap<EdgeId, Mapped> = HashMap::new();
+        let mut map: HashMap<EdgeId, Mapped> = HashMap::default();
         for &lp in &tool.face(patch).loops {
             for &c in &tool.lp(lp).coedges {
                 let e = tool.coedge(c).edge;
@@ -1039,7 +1040,7 @@ fn is_seam(out: &Brep, f: FaceId, e: EdgeId) -> bool {
 fn cut_at_seams(out: &Brep, seamed: &[Seamed], kept: &BTreeSet<EdgeId>) -> Result<Brep, Point3> {
     // Each cut edge's parameters at its crossings, each with the crossing's point and, for a
     // seam, whether the stretch after it along the seam is the face's.
-    let mut cuts: HashMap<EdgeId, Vec<(f64, usize, bool)>> = HashMap::new();
+    let mut cuts: HashMap<EdgeId, Vec<(f64, usize, bool)>> = HashMap::default();
     let mut points: Vec<Point3> = Vec::new();
     // The vertex a crossing is, where it is the end of an edge along a seam.
     let mut at_vertex: Vec<Option<VertexId>> = Vec::new();
@@ -1123,7 +1124,7 @@ fn cut_at_seams(out: &Brep, seamed: &[Seamed], kept: &BTreeSet<EdgeId>) -> Resul
 
     // Each cut edge's stretches, kept or not, between its ends and crossings.
     let mut dropped: BTreeSet<EdgeId> = BTreeSet::new();
-    let mut stretches: HashMap<EdgeId, Vec<Stretch>> = HashMap::new();
+    let mut stretches: HashMap<EdgeId, Vec<Stretch>> = HashMap::default();
     for (&e, at) in &mut cuts {
         at.sort_by(|x, y| x.0.total_cmp(&y.0));
         let edge = out.edge(e);
@@ -1170,7 +1171,7 @@ fn cut_at_seams(out: &Brep, seamed: &[Seamed], kept: &BTreeSet<EdgeId>) -> Resul
     }
 
     let mut nb = Brep::new();
-    let mut vmap: HashMap<VertexId, VertexId> = HashMap::new();
+    let mut vmap: HashMap<VertexId, VertexId> = HashMap::default();
     let mut xmap: Vec<Option<VertexId>> = vec![None; points.len()];
     let mut vertex = |nb: &mut Brep, v: Option<VertexId>, x: Option<usize>| match (v, x) {
         (_, Some(k)) => match at_vertex[k] {
@@ -2039,7 +2040,7 @@ fn across(
 /// Whether a face the blend made or changed shares an edge with another face on its surface, so
 /// [`unify`] would merge them.
 fn mergeable(b: &Brep, sides: &[Option<usize>]) -> bool {
-    let mut faces_of: HashMap<EdgeId, Vec<FaceId>> = HashMap::new();
+    let mut faces_of: HashMap<EdgeId, Vec<FaceId>> = HashMap::default();
     for c in b.coedge_ids() {
         faces_of
             .entry(b.coedge(c).edge)

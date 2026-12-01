@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use crate::hash::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -63,9 +63,9 @@ impl Default for FaceMemo {
             clean: OnceLock::new(),
             images: OnceLock::new(),
             loose_box: OnceLock::new(),
-            apart: Mutex::new(HashSet::new()),
-            clear: Mutex::new(HashSet::new()),
-            beside: Mutex::new(HashSet::new()),
+            apart: Mutex::new(HashSet::default()),
+            clear: Mutex::new(HashSet::default()),
+            beside: Mutex::new(HashSet::default()),
         }
     }
 }

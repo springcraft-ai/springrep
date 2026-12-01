@@ -12,6 +12,9 @@
 //! round its section in the half plane (Green's theorem with Pappus's), and a surface turned
 //! about it area 2π∫x ds along its meridian.
 
+// `move_faces` and `offset_faces` take a standard map.
+#![allow(clippy::disallowed_types)]
+
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 

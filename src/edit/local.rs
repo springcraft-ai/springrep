@@ -8,7 +8,8 @@
 //! edges fill what is left, and a loop cut away whole is dropped or replaced. Loops are traced
 //! from those steps; faces a traced loop passes through become one face.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
 use super::tweak::{affine_on, near_uv};
@@ -222,8 +223,8 @@ impl<'a> Splice<'a> {
             alias: vec![None; edges.len()],
             touched: vec![false; edges.len()],
             edges,
-            steps: HashMap::new(),
-            absorbed: HashSet::new(),
+            steps: HashMap::default(),
+            absorbed: HashSet::default(),
             loops: Vec::new(),
             joins: Vec::new(),
         }
@@ -572,7 +573,7 @@ impl<'a> Splice<'a> {
             let (x, y) = (find(group, f.index()), find(group, g.index()));
             group[x.max(y)] = x.min(y);
         };
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         let mut traced: Vec<(FaceId, Vec<Item>, bool)> = Vec::new();
         for &c0 in &live {
             if visited.contains(&c0) || self.absorbed.contains(&c0) {
@@ -636,8 +637,8 @@ impl<'a> Splice<'a> {
         }
 
         let mut out = Brep::new();
-        let mut verts: HashMap<usize, VertexId> = HashMap::new();
-        let mut edges: HashMap<usize, EdgeId> = HashMap::new();
+        let mut verts: HashMap<usize, VertexId> = HashMap::default();
+        let mut edges: HashMap<usize, EdgeId> = HashMap::default();
         let mut edge = |out: &mut Brep, e: usize| -> EdgeId {
             if let Some(&id) = edges.get(&e) {
                 return id;

@@ -1750,8 +1750,8 @@ fn material_side(b: &Brep, faces: &[FaceId], v: VertexId, q: Point3) -> Option<b
 }
 
 pub fn betti(b: &Brep) -> [u64; 3] {
-    use std::collections::{HashMap, HashSet};
-    let mut verts: HashSet<VertexId> = HashSet::new();
+    use crate::hash::{HashMap, HashSet};
+    let mut verts: HashSet<VertexId> = HashSet::default();
     let (mut edges, mut pulled) = (0i64, 0i64);
     for e in b.edge_ids() {
         let edge = b.edge(e);
@@ -1816,7 +1816,7 @@ pub fn betti(b: &Brep) -> [u64; 3] {
             }
         }
     }
-    let mut groups: HashMap<usize, Vec<FaceId>> = HashMap::new();
+    let mut groups: HashMap<usize, Vec<FaceId>> = HashMap::default();
     for (i, &f) in ids.iter().enumerate() {
         groups.entry(root(&mut parent, i)).or_default().push(f);
     }

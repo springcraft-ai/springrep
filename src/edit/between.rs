@@ -8,7 +8,7 @@
 //! corner of one and the corner of the other. Nothing is intersected: every surface and curve is
 //! one of the two solids' own.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 use super::local;
 use crate::{
@@ -44,8 +44,8 @@ impl<'a> Side<'a> {
     fn new(b: &'a Brep) -> Side<'a> {
         Side {
             b,
-            verts: HashMap::new(),
-            edges: HashMap::new(),
+            verts: HashMap::default(),
+            edges: HashMap::default(),
         }
     }
 
@@ -173,7 +173,7 @@ pub(crate) fn between(p: &Pairing) -> Option<Brep> {
         inner.push(ss.face(&mut out, f, true));
     }
     // The stretch of each of `big`'s edges past `small`'s corner on it, by the edge and its end.
-    let mut pieces: HashMap<(EdgeId, bool), EdgeId> = HashMap::new();
+    let mut pieces: HashMap<(EdgeId, bool), EdgeId> = HashMap::default();
     let mut strips = 0;
     let mut seen = (vec![false; p.own_big.len()], vec![false; p.own_small.len()]);
     for &(n, m) in &p.same {

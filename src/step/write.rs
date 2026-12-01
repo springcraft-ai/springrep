@@ -1,7 +1,7 @@
 //! Writing solids as a STEP AP214 file: one part whose advanced B-rep holds every solid of the
 //! arena, each face named by the names it carries.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::fmt::Write as _;
 
@@ -409,8 +409,8 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
     let domains = ended(s);
     let mut form = FaceForm {
         ended: domains,
-        shift: HashMap::new(),
-        pcurves: HashMap::new(),
+        shift: HashMap::default(),
+        pcurves: HashMap::default(),
         surface: None,
         kept: false,
     };
@@ -435,8 +435,8 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
     // Each loop's coedges, each moved to start where the one before it ends, and the span the
     // loop then covers.
     let mut loops: Vec<(Vec<CoedgeId>, [f64; 2], [f64; 2])> = Vec::new();
-    let mut shift: HashMap<CoedgeId, [f64; 2]> = HashMap::new();
-    let mut fitted: HashMap<CoedgeId, Curve2> = HashMap::new();
+    let mut shift: HashMap<CoedgeId, [f64; 2]> = HashMap::default();
+    let mut fitted: HashMap<CoedgeId, Curve2> = HashMap::default();
     for &lp in &face.loops {
         let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         let (mut first, mut prev): (Option<[f64; 2]>, Option<[f64; 2]>) = (None, None);
@@ -664,13 +664,13 @@ impl Writer {
             out: String::new(),
             pcurves: options.pcurves,
             next: 1,
-            points: HashMap::new(),
-            directions: HashMap::new(),
-            vertices: HashMap::new(),
-            edges: HashMap::new(),
-            fans: HashMap::new(),
-            surfaces: HashMap::new(),
-            forms: HashMap::new(),
+            points: HashMap::default(),
+            directions: HashMap::default(),
+            vertices: HashMap::default(),
+            edges: HashMap::default(),
+            fans: HashMap::default(),
+            surfaces: HashMap::default(),
+            forms: HashMap::default(),
             context_2d: None,
             faces: Vec::new(),
             ctx: Ctx::NONE,
@@ -1137,7 +1137,7 @@ impl Writer {
             // of the face's piece. The loop between its two uses is a bound of its own.
             let mut stack: Vec<Vec<usize>> = vec![Vec::new()];
             let mut parts: Vec<(bool, Vec<usize>)> = Vec::new();
-            let mut opened = std::collections::HashSet::new();
+            let mut opened = crate::hash::HashSet::default();
             for &c in &b.lp(lp).coedges {
                 let co = b.coedge(c);
                 if b.edge(co.edge).is_degenerate() {

@@ -15,7 +15,7 @@
 //!
 //! A whole torus whose tube grows past its axis is the spindle torus about the same centre circle.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::{
@@ -284,7 +284,7 @@ fn line(s: &Brep, ax: &Axis, f: FaceId, a: Vec2, b: Vec2) -> Result<Piece> {
 /// The meridian of `s`, a chain of faces from the axis back to it with the solid on its left,
 /// where `s` is one solid of revolution of such faces.
 fn meridian(s: &Brep, ax: &Axis) -> Result<Vec<(FaceId, Piece, End, End)>> {
-    let mut ends: HashMap<FaceId, Vec<End>> = HashMap::new();
+    let mut ends: HashMap<FaceId, Vec<End>> = HashMap::default();
     for f in s.face_ids() {
         ends.insert(f, face_ends(s, ax, f)?);
     }

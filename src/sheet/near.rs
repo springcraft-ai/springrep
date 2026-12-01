@@ -6,7 +6,8 @@
 //! at the plane bisecting the crease where it closes to an acute wedge, and where two faces meet
 //! tangentially their slabs share a side.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
 use super::slab::sewn_slab;
@@ -441,7 +442,7 @@ fn sector(sheet: &Brep, e: EdgeId, d: f64, feature: &str) -> Result<Brep> {
 /// each other tangentially: the corners whose ball pieces the sectors leave uncovered. An error
 /// where such a vertex is on the sheet's boundary or on a crease turned the other way.
 fn corners(sheet: &Brep, convex: &[EdgeId]) -> Result<Vec<VertexId>> {
-    let mut leaving: HashMap<VertexId, Vec<Vec3>> = HashMap::new();
+    let mut leaving: HashMap<VertexId, Vec<Vec3>> = HashMap::default();
     for &e in convex {
         let x = sheet.edge(e);
         let Some(c) = &x.curve else { continue };

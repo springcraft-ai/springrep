@@ -4,7 +4,7 @@
 //! boolean takes such a pair from its topology instead of
 //! intersecting faces that lie on each other everywhere, which is where tracing is least stable.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 use super::{csi, domain::Domain, face_domain, ssi::same_domain};
 use crate::{
@@ -74,7 +74,7 @@ fn match_vertices(x: &Brep, y: &Brep) -> Option<Vec<VertexId>> {
 /// the sum of the two edges' tolerances of its own.
 fn match_edges(x: &Brep, y: &Brep, vmap: &[VertexId]) -> Option<Vec<EdgeId>> {
     let ends = |a: VertexId, b: VertexId| (a.min(b), a.max(b));
-    let mut by_ends: HashMap<(VertexId, VertexId), Vec<EdgeId>> = HashMap::new();
+    let mut by_ends: HashMap<(VertexId, VertexId), Vec<EdgeId>> = HashMap::default();
     for e in y.edge_ids() {
         let edge = y.edge(e);
         by_ends
@@ -126,7 +126,7 @@ fn match_faces(x: &Brep, y: &Brep, emap: &[EdgeId]) -> bool {
         es.sort();
         es
     };
-    let mut by_edges: HashMap<Vec<EdgeId>, Vec<FaceId>> = HashMap::new();
+    let mut by_edges: HashMap<Vec<EdgeId>, Vec<FaceId>> = HashMap::default();
     for f in y.face_ids() {
         by_edges.entry(edges_of(y, f, &|e| e)).or_default().push(f);
     }

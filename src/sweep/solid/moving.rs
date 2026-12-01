@@ -16,7 +16,7 @@ mod region;
 mod tests;
 mod zeros;
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::rc::Rc;
 
 use super::cut::{self, Cut};
@@ -367,7 +367,7 @@ impl<'a> Ctx<'a> {
         }
         let index: HashMap<FaceId, usize> =
             faces.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
-        let mut sides: HashMap<EdgeId, Vec<(CoedgeId, usize)>> = HashMap::new();
+        let mut sides: HashMap<EdgeId, Vec<(CoedgeId, usize)>> = HashMap::default();
         for f in &faces {
             for &lp in &body.face(f.id).loops {
                 for &c in &body.lp(lp).coedges {
@@ -425,8 +425,8 @@ impl<'a> Ctx<'a> {
             cut1,
             pool,
             pieces,
-            events: HashMap::new(),
-            paths: HashMap::new(),
+            events: HashMap::default(),
+            paths: HashMap::default(),
             grazes: Vec::new(),
             sides: Vec::new(),
         })

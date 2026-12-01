@@ -2,7 +2,8 @@
 //! outward, times the motion, capped by the rest of the body at the start and that region at the
 //! end.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use super::cut::Cut;
@@ -173,7 +174,7 @@ pub(super) fn product(
         }
     }
     // Each piece's uses by the parts: which part, and whether its trim runs along the piece.
-    let mut uses: HashMap<usize, Vec<(usize, bool)>> = HashMap::new();
+    let mut uses: HashMap<usize, Vec<(usize, bool)>> = HashMap::default();
     for (pi, part) in cut.parts.iter().enumerate() {
         for tr in part.loops.iter().flatten() {
             uses.entry(tr.piece).or_default().push((pi, tr.forward));
@@ -183,13 +184,13 @@ pub(super) fn product(
     keys.sort_unstable();
     // The path of each vertex the swept faces end on, made once and shared by the two faces
     // beside it.
-    let mut paths: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut paths: HashMap<usize, Vec<usize>> = HashMap::default();
     let names: BTreeSet<FaceName> = [FaceName::new(feature, FaceName::SIDE)].into();
     // A path is cut at each whole turn of a screw, as a screwed profile's are, so no edge winds
     // round the axis more than once.
     let stops = motion.stops();
     // Where each curve's face folds, on the curve at both ends of the motion.
-    let mut fold_at: HashMap<usize, Vec<f64>> = HashMap::new();
+    let mut fold_at: HashMap<usize, Vec<f64>> = HashMap::default();
     let mut swept_curves: Vec<(Curve, (f64, f64))> = Vec::new();
     for k in keys {
         let us = &uses[&k];
@@ -418,7 +419,7 @@ pub(super) fn product(
 /// Whether a face some curve of `cut` sweeps under `motion` folds.
 pub(super) fn folded(cut: &Cut, motion: &Steady) -> bool {
     let pose0 = motion.pose0();
-    let mut uses: HashMap<usize, Vec<bool>> = HashMap::new();
+    let mut uses: HashMap<usize, Vec<bool>> = HashMap::default();
     for part in &cut.parts {
         for tr in part.loops.iter().flatten() {
             uses.entry(tr.piece).or_default().push(part.front);

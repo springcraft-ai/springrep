@@ -3,7 +3,9 @@
 //! Two crossings closer than the linear tolerance are one touching point: a curve whose excursion
 //! past a surface is within [`tol::LINEAR`] touches it once, at the excursion's extreme.
 
-use std::{collections::HashMap, f64::consts::TAU};
+use std::f64::consts::TAU;
+
+use crate::hash::HashMap;
 
 use super::hulls;
 use crate::{

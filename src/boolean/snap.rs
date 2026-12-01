@@ -7,7 +7,7 @@
 //! in its seat is meant to be, and the volume moved is at most the gap times the face's area. Faces
 //! that cross at a steeper angle are left for the boolean, which places their crossing.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 use crate::{
     check::{self, coedge_params},
@@ -327,12 +327,12 @@ pub(crate) fn snapped(a: &Brep, b: &Brep, how: Reach) -> Option<Brep> {
         .filter(|&f| overlap(&measure::face_hull_box(a, f), &reach))
         .map(|f| (f, padded(&measure::face_box(a, f), SNAP_GRAZING)))
         .collect();
-    let mut moved: HashMap<FaceId, Surface> = HashMap::new();
+    let mut moved: HashMap<FaceId, Surface> = HashMap::default();
     let mut gap: f64 = SNAP;
     // Faces already within the tolerance of a face of `a`, moved onto it only when other faces
     // move: two nearly parallel faces meet at a vertex that slides along their line by the gap
     // over the angle between them, so one left a hair off would carry it past the tolerance.
-    let mut within: HashMap<FaceId, Surface> = HashMap::new();
+    let mut within: HashMap<FaceId, Surface> = HashMap::default();
     for fb in b.face_ids() {
         let sb = &b.face(fb).surface;
         let bb = measure::face_box(b, fb);
@@ -415,7 +415,7 @@ pub(crate) fn snapped(a: &Brep, b: &Brep, how: Reach) -> Option<Brep> {
     }
     let mut order: Vec<FaceId> = moved.keys().copied().collect();
     order.sort();
-    let mut kept: HashMap<FaceId, Surface> = HashMap::new();
+    let mut kept: HashMap<FaceId, Surface> = HashMap::default();
     let mut out = None;
     for f in order {
         let mut trial = kept.clone();

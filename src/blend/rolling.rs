@@ -61,7 +61,8 @@
 //! them, an end's plane gives up the corner the blend takes and gains its trim curve, and the
 //! segments' faces fill the strip.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
 use super::{Picked, Spine, outward, run};
@@ -2649,7 +2650,7 @@ fn rolled(
     let n = links.len();
     let total: f64 = links.iter().map(|l| l.len).sum();
     let chain_edges: BTreeSet<EdgeId> = links.iter().map(|l| l.edge).collect();
-    let mut uses: HashMap<EdgeId, Vec<CoedgeId>> = HashMap::new();
+    let mut uses: HashMap<EdgeId, Vec<CoedgeId>> = HashMap::default();
     for c in body.coedge_ids() {
         uses.entry(body.coedge(c).edge).or_default().push(c);
     }
@@ -3212,7 +3213,7 @@ fn rolled(
     // The body's edges: each junction cut back to where its side's contact crosses it, each end
     // face's edges with the sides cut back to the contacts' ends.
     // Per edge, the point its start is cut back to and the point its end is.
-    let mut cut_at: HashMap<EdgeId, [Option<Point3>; 2]> = HashMap::new();
+    let mut cut_at: HashMap<EdgeId, [Option<Point3>; 2]> = HashMap::default();
     let mut cut = |e: EdgeId, starts: bool, p: Point3| -> Result<()> {
         let slot = &mut cut_at.entry(e).or_default()[if starts { 0 } else { 1 }];
         if slot.replace(p).is_some() {

@@ -2,7 +2,7 @@
 //! of revolution, a ruled surface or a B-spline surface. It is sewn from the face, the face moved
 //! along its normal and the walls its edges sweep.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 use super::near::plane_fixed;
 use crate::{
@@ -39,7 +39,7 @@ pub(super) fn sewn_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Resul
     let surface = &face.surface;
     let natural = if face.reversed { -d } else { d };
     let moved = offset_fitted(surface, natural, face_box(sheet, f))?;
-    let mut uses: HashMap<EdgeId, usize> = HashMap::new();
+    let mut uses: HashMap<EdgeId, usize> = HashMap::default();
     for &lp in &face.loops {
         for &c in &sheet.lp(lp).coedges {
             *uses.entry(sheet.coedge(c).edge).or_default() += 1;

@@ -4,7 +4,8 @@
 //! near some face, edge or vertex at its foot, so the union over all of them, with the solid,
 //! is the solid grown; each piece is exact, and the booleans resolve where pieces meet.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
 use crate::{
@@ -671,7 +672,7 @@ fn revolved_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
                 })
         })
     };
-    let mut uses: HashMap<EdgeId, usize> = HashMap::new();
+    let mut uses: HashMap<EdgeId, usize> = HashMap::default();
     for &lp in &face.loops {
         for &c in &s.lp(lp).coedges {
             *uses.entry(s.coedge(c).edge).or_default() += 1;
@@ -953,7 +954,7 @@ fn turned_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
             .then(|| angle_of(off))
     };
     let mut meridians: Vec<f64> = Vec::new();
-    let mut uses: HashMap<EdgeId, usize> = HashMap::new();
+    let mut uses: HashMap<EdgeId, usize> = HashMap::default();
     for &lp in &face.loops {
         for &c in &s.lp(lp).coedges {
             *uses.entry(s.coedge(c).edge).or_default() += 1;
@@ -1253,7 +1254,7 @@ pub(crate) fn ball(p: Point3, r: f64, feature: &str) -> Result<Brep> {
 /// where the edges of `edges` do not just run on into each other tangentially, and the apexes of
 /// cones `apex` says are corners.
 pub(crate) fn corners(s: &Brep, edges: &[EdgeId], apex: impl Fn(FaceId) -> bool) -> Vec<VertexId> {
-    let mut leaving: HashMap<VertexId, Vec<Vec3>> = HashMap::new();
+    let mut leaving: HashMap<VertexId, Vec<Vec3>> = HashMap::default();
     for &e in edges {
         let x = s.edge(e);
         let Some(c) = &x.curve else { continue };

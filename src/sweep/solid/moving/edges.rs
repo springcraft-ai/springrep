@@ -2,7 +2,7 @@
 //! the motion at the edge, and the regions where the edge bounds what the motion carries outward,
 //! each swept into a face of the result.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 use std::rc::Rc;
 
 use super::region::{self, Along, Plane};
@@ -432,7 +432,7 @@ fn plane_of(ctx: &mut Ctx, e: usize) -> Result<Plane> {
     let mine: Vec<usize> = (0..ctx.grazes.len())
         .filter(|&k| ctx.grazes[k].edge == e)
         .collect();
-    let mut seen: HashMap<usize, ()> = HashMap::new();
+    let mut seen: HashMap<usize, ()> = HashMap::default();
     for k in mine {
         let gz = &ctx.grazes[k];
         if seen.insert(gz.piece, ()).is_some() {

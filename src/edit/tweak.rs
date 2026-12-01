@@ -6,7 +6,8 @@
 //! straight edges move with it. A move that would need anything else, or that turns a face inside
 //! out, is an error, never a solid with faces off their surfaces.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 use std::f64::consts::TAU;
 
 use crate::{
@@ -24,7 +25,7 @@ use crate::{
 
 /// The faces round each vertex.
 fn vertex_faces(b: &Brep) -> HashMap<VertexId, BTreeSet<FaceId>> {
-    let mut out: HashMap<VertexId, BTreeSet<FaceId>> = HashMap::new();
+    let mut out: HashMap<VertexId, BTreeSet<FaceId>> = HashMap::default();
     for f in b.face_ids() {
         for &lp in &b.face(f).loops {
             for &c in &b.lp(lp).coedges {
@@ -96,8 +97,8 @@ fn clear_of_contacts<'a>(b: &Brep, faces: impl IntoIterator<Item = &'a FaceId>) 
 /// outward normal turned towards the plane's normal: positive angles narrow the part along it.
 pub fn draft(b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<Brep> {
     let k = neutral.z;
-    let mut moved = HashMap::new();
-    let mut cones = HashMap::new();
+    let mut moved = HashMap::default();
+    let mut cones = HashMap::default();
     for &g in faces {
         let face = b.face(g);
         // A cylinder along the pull becomes the cone through its circle on the neutral plane:
@@ -133,7 +134,7 @@ pub fn draft(b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<
         moved.insert(g, Frame::new(hinge, z, fr.x)?);
     }
     // Where a face closes on the way, walls leaning until they meet, the draft is followed there.
-    let mut paths: HashMap<FaceId, through::Path> = HashMap::new();
+    let mut paths: HashMap<FaceId, through::Path> = HashMap::default();
     for (&g, &to) in &moved {
         let from = plane_of(&b.face(g).surface).expect("drafted planes are planes");
         paths.insert(
@@ -158,7 +159,7 @@ pub fn draft(b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<
         for (&g, &frame) in &moved {
             surfaces.insert(g, Surface::Plane(Plane { frame }));
         }
-        move_faces(b, &surfaces)
+        move_faces_pinned(b, &surfaces, &HashMap::default())
     };
     direct.or_else(|e| {
         through::through(b, &paths)
@@ -175,7 +176,7 @@ pub(crate) fn planes_or_faces(b: &Brep, moved: &HashMap<FaceId, Frame>) -> Resul
                 .iter()
                 .map(|(&f, &frame)| (f, Surface::Plane(Plane { frame })))
                 .collect();
-            move_faces(b, &surfaces)
+            move_faces_pinned(b, &surfaces, &HashMap::default())
         }
         r => r,
     }
@@ -183,8 +184,19 @@ pub(crate) fn planes_or_faces(b: &Brep, moved: &HashMap<FaceId, Frame>) -> Resul
 
 /// `b` with each face of `by` moved that far along its outward normal, onto its offset surface;
 /// empty where every face closes on the way.
-pub fn offset_faces(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
-    offset_faces_closing(b, by).map(|(out, _)| out)
+#[allow(clippy::disallowed_types)]
+pub fn offset_faces(b: &Brep, by: &std::collections::HashMap<FaceId, f64>) -> Result<Brep> {
+    offset_faces_closing(b, &fixed(by)).map(|(out, _)| out)
+}
+
+/// `map`'s entries in a map of the kernel's own, put in by key: a map built by the caller is
+/// hashed with the keys of the caller's process, and a pass over it would take its entries in
+/// another order in each process.
+#[allow(clippy::disallowed_types)]
+fn fixed<V: Clone>(map: &std::collections::HashMap<FaceId, V>) -> HashMap<FaceId, V> {
+    let mut entries: Vec<(FaceId, V)> = map.iter().map(|(&f, v)| (f, v.clone())).collect();
+    entries.sort_unstable_by_key(|e| e.0);
+    entries.into_iter().collect()
 }
 
 /// [`offset_faces`], and the faces of `b` that closed on the way.
@@ -207,7 +219,7 @@ pub(crate) fn offset_faces_traced(
     offset_kept(b, by)
         .map(|out| (out, Vec::new(), true))
         .or_else(|e| {
-            let mut paths: HashMap<FaceId, through::Path> = HashMap::new();
+            let mut paths: HashMap<FaceId, through::Path> = HashMap::default();
             for (&f, &d) in by {
                 let face = b.face(f);
                 let natural = if face.reversed { -d } else { d };
@@ -352,8 +364,8 @@ fn slabbed(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
 
 /// [`offset_faces`] with the solid's topology kept.
 fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
-    let mut planes = HashMap::new();
-    let mut surfaces = HashMap::new();
+    let mut planes = HashMap::default();
+    let mut surfaces = HashMap::default();
     // Faces on one surface moved by one distance share one moved surface: fitted on their own,
     // two halves of a curve drawn in two would each get a fit of their own, which meet at a kink
     // where the faces met tangentially. One fit over all their parameter boxes keeps them
@@ -416,7 +428,7 @@ fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
     if planes.len() == surfaces.len() {
         return planes_or_faces(b, &planes);
     }
-    move_faces(b, &surfaces)
+    move_faces_pinned(b, &surfaces, &HashMap::default())
 }
 
 /// `b` with each face of `moved` on its new plane, given by a frame whose `z` is the face's new
@@ -458,7 +470,7 @@ pub(crate) fn move_planes(b: &Brep, moved: &HashMap<FaceId, Frame>) -> Result<Br
         shifted[v.index()] = q.dist(p) > 0.0;
         verts.push(out.add_vertex(q));
     }
-    let mut edge_faces: HashMap<EdgeId, Vec<FaceId>> = HashMap::new();
+    let mut edge_faces: HashMap<EdgeId, Vec<FaceId>> = HashMap::default();
     for f in b.face_ids() {
         for &lp in &b.face(f).loops {
             for &c in &b.lp(lp).coedges {
@@ -1480,8 +1492,9 @@ fn on_pole(from: &Surface, to: &Surface, pcurve: &PCurve) -> PCurve {
 /// its topology kept: every vertex goes where its faces' surfaces meet, and every edge becomes the
 /// meeting of its two faces' surfaces between its new vertices (a straight one stays a line where
 /// that line lies on both), found in closed form where one exists and traced otherwise.
-pub fn move_faces(b: &Brep, moved: &HashMap<FaceId, Surface>) -> Result<Brep> {
-    move_faces_pinned(b, moved, &HashMap::new())
+#[allow(clippy::disallowed_types)]
+pub fn move_faces(b: &Brep, moved: &std::collections::HashMap<FaceId, Surface>) -> Result<Brep> {
+    move_faces_pinned(b, &fixed(moved), &HashMap::default())
 }
 
 /// `b` with each face of `faces` carried by the rigid motion `motion`, as [`move_faces`] puts
@@ -1501,7 +1514,7 @@ pub fn move_faces_by(b: &Brep, faces: &[FaceId], motion: &Transform) -> Result<B
         .iter()
         .map(|&f| (f, b.face(f).surface.transformed(motion)))
         .collect();
-    move_faces_carried(b, &moved, &HashMap::new(), Some(motion))
+    move_faces_carried(b, &moved, &HashMap::default(), Some(motion))
 }
 
 /// [`move_faces`], with each vertex of `pins` put at its point where that lies on every new surface
@@ -1527,7 +1540,7 @@ fn move_faces_carried(
     clear_of_contacts(b, moved.keys())?;
     let surface_of = |f: FaceId| moved.get(&f).unwrap_or(&b.face(f).surface);
     let around = vertex_faces(b);
-    let mut edge_faces: HashMap<EdgeId, Vec<FaceId>> = HashMap::new();
+    let mut edge_faces: HashMap<EdgeId, Vec<FaceId>> = HashMap::default();
     for f in b.face_ids() {
         for &lp in &b.face(f).loops {
             for &c in &b.lp(lp).coedges {
@@ -1538,7 +1551,7 @@ fn move_faces_carried(
     // A pole (a degenerate edge's vertex) goes to its surface's new pole exactly: its parameters
     // there are the old ones, while a point settled onto the surface sits off the pole by about √ε
     // in angle, where u is no longer free and projection gives any u at all.
-    let mut poles: HashMap<VertexId, Point3> = HashMap::new();
+    let mut poles: HashMap<VertexId, Point3> = HashMap::default();
     for c in b.coedge_ids() {
         let co = b.coedge(c);
         let edge = b.edge(co.edge);

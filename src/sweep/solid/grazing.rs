@@ -349,7 +349,7 @@ pub(super) fn fit_exact(
     size: f64,
 ) -> Result<(Curve, (f64, f64))> {
     // Each round's middles are the next round's points: each point is found once.
-    let seen: std::cell::RefCell<std::collections::HashMap<u64, Point3>> = Default::default();
+    let seen: std::cell::RefCell<crate::hash::HashMap<u64, Point3>> = Default::default();
     let at = |s: f64| -> Point3 {
         if let Some(&p) = seen.borrow().get(&s.to_bits()) {
             return p;

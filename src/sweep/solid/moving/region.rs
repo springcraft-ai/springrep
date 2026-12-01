@@ -2,7 +2,8 @@
 //! the surface fitted to where the plane's points are carried, its loops trims along the pieces the
 //! region's links stand for, and its side the one the body's outward normal there faces.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use super::graph::{self, Link, Region};
@@ -54,7 +55,7 @@ impl Plane {
             links: Vec::new(),
             along: Vec::new(),
             scale,
-            by_id: HashMap::new(),
+            by_id: HashMap::default(),
         }
     }
 

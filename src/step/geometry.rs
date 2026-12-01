@@ -1,6 +1,6 @@
 //! STEP geometry entities into kernel curves, surfaces and placements, in millimetres.
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
 
 use super::part21::{Entity, File, Param};
 use crate::{
@@ -169,11 +169,11 @@ impl<'a> Geometry<'a> {
         Geometry {
             file,
             units: Units::MM_RAD,
-            points: HashMap::new(),
-            curves: HashMap::new(),
-            surfaces: HashMap::new(),
+            points: HashMap::default(),
+            curves: HashMap::default(),
+            surfaces: HashMap::default(),
             uncertainty: None,
-            open: HashSet::new(),
+            open: HashSet::default(),
         }
     }
 

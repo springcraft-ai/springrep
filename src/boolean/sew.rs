@@ -3,7 +3,8 @@
 //! are the connected sets of faces, and a shell enclosing negative volume is a void of the shell
 //! around it. The result passes the checker or is an error.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -83,7 +84,7 @@ fn find(p: &mut [usize], i: usize) -> usize {
 
 /// Each piece's uses: `(face, loop, trim)`.
 fn uses(faces: &[OutFace]) -> HashMap<usize, Vec<(usize, usize, usize)>> {
-    let mut out: HashMap<usize, Vec<(usize, usize, usize)>> = HashMap::new();
+    let mut out: HashMap<usize, Vec<(usize, usize, usize)>> = HashMap::default();
     for (fi, f) in faces.iter().enumerate() {
         for (li, l) in f.loops.iter().enumerate() {
             for (ti, t) in l.iter().enumerate() {
@@ -148,8 +149,8 @@ fn around_uses(
     faces: &[OutFace],
     pieces: &[PieceGeom],
 ) -> Result<(HashMap<Use, Use>, HashMap<Use, Use>)> {
-    let mut out = HashMap::new();
-    let mut beside = HashMap::new();
+    let mut out = HashMap::default();
+    let mut beside = HashMap::default();
     let mut shared: Vec<(usize, Vec<Use>)> = uses(faces)
         .into_iter()
         .filter(|(p, us)| us.len() > 2 && pieces[*p].curve.is_some())
@@ -326,7 +327,7 @@ fn merge_group(
                 .collect(),
         );
     }
-    let mut uses: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut uses: HashMap<usize, Vec<(usize, usize)>> = HashMap::default();
     for (k, ts) in members.iter().enumerate() {
         for (i, t) in ts.iter().enumerate() {
             uses.entry(t.piece).or_default().push((k, i));
@@ -504,7 +505,7 @@ pub(super) fn merge_same_domain(
         let moved = std::mem::take(&mut members[other]);
         members[root].extend(moved);
     }
-    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::default();
     for i in 0..n {
         let r = find(&mut parent, i);
         groups.entry(r).or_default().push(i);
@@ -613,11 +614,11 @@ fn build(
     share: bool,
 ) -> (Brep, HashMap<Use, CoedgeId>) {
     let mut b = Brep::new();
-    let mut coedge_of: HashMap<Use, CoedgeId> = HashMap::new();
+    let mut coedge_of: HashMap<Use, CoedgeId> = HashMap::default();
     // One vertex per solid at each point: pieces of a solid that touch at a point share it, while
     // separate solids that touch there close round their own.
-    let mut verts: HashMap<(usize, usize), VertexId> = HashMap::new();
-    let mut edges: HashMap<(usize, usize), EdgeId> = HashMap::new();
+    let mut verts: HashMap<(usize, usize), VertexId> = HashMap::default();
+    let mut edges: HashMap<(usize, usize), EdgeId> = HashMap::default();
     let mut sheet = 0usize;
     for (si, (sheets, outer)) in solids.iter().enumerate() {
         let mut shell_ids = Vec::new();
@@ -754,7 +755,7 @@ fn assemble_checked(
     }
     let mut sheets: Vec<Vec<usize>> = Vec::new();
     let mut sheet_of = vec![0usize; n];
-    let mut index: HashMap<usize, usize> = HashMap::new();
+    let mut index: HashMap<usize, usize> = HashMap::default();
     for (i, sheet) in sheet_of.iter_mut().enumerate() {
         let r = find(&mut parent, i);
         let k = *index.entry(r).or_insert_with(|| {
@@ -818,7 +819,7 @@ fn assemble_checked(
             join(&mut group, sheet_of[w[0].0], sheet_of[w[1].0]);
         }
     }
-    let mut at_vertex: HashMap<usize, usize> = HashMap::new();
+    let mut at_vertex: HashMap<usize, usize> = HashMap::default();
     for (fi, f) in faces.iter().enumerate() {
         for t in f.loops.iter().flatten() {
             let pg = &pieces[t.piece];
@@ -832,7 +833,7 @@ fn assemble_checked(
             }
         }
     }
-    let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut members: HashMap<usize, Vec<usize>> = HashMap::default();
     for k in 0..m {
         members.entry(find(&mut group, k)).or_default().push(k);
     }

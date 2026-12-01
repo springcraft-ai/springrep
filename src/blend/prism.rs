@@ -42,7 +42,8 @@
 //! follow, is built as the general fillet builds it by [`swallowed`]. Anything the construction
 //! does not cover, or a result the checker refuses, is left to the general fillet.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 use std::f64::consts::FRAC_PI_2;
 
 use super::Picked;
@@ -370,7 +371,7 @@ pub(super) fn top_loop(
     }
     // Each vertex is where its two edges and one upright meet, the upright straight down the
     // walls, deeper than the radius; each wall's bottom stays below where the round reaches.
-    let mut at_vertex: HashMap<VertexId, usize> = HashMap::new();
+    let mut at_vertex: HashMap<VertexId, usize> = HashMap::default();
     for e in body.edge_ids() {
         let x = body.edge(e);
         for v in [x.start, x.end] {

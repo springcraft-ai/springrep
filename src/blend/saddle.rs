@@ -10,7 +10,8 @@
 //! meets each fillet G1. None of the body's faces reach inside. The cube is cut from the body and
 //! that solid is joined in its place.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 
 use super::{
     Picked,
@@ -181,7 +182,7 @@ impl Saddle {
     fn solid(&self, names: [&BTreeSet<FaceName>; 4]) -> Result<Brep> {
         let axes = self.axes();
         let mut tool = Brep::new();
-        let mut vs: HashMap<&str, (VertexId, Point3)> = HashMap::new();
+        let mut vs: HashMap<&str, (VertexId, Point3)> = HashMap::default();
         for (k, q) in [
             ("A", [0.0, 1.0, 1.0]),
             ("B", [1.0, -1.0, 0.0]),
@@ -205,7 +206,7 @@ impl Saddle {
             right: (concave_end(&axes[2], pt("B"), pt("C"))?, axes[2]),
         };
         let patch = saddle_patch::patch(&sides)?;
-        let mut edges: HashMap<(&str, &str), crate::topo::EdgeId> = HashMap::new();
+        let mut edges: HashMap<(&str, &str), crate::topo::EdgeId> = HashMap::default();
         let mut add =
             |tool: &mut Brep, from: &'static str, to: &'static str, curve: Curve, range| {
                 let e = tool.add_edge(curve, range, vs[from].0, vs[to].0);

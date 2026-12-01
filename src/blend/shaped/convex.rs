@@ -12,7 +12,8 @@
 //! each face the polygon its plane keeps of the others' half-spaces (I. E. Sutherland and G. W.
 //! Hodgman, "Reentrant polygon clipping", Communications of the ACM 17, 1974, pp. 32–42).
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 
 use crate::{
     geom::{Curve, Line, Plane, Surface},
@@ -255,8 +256,8 @@ fn polyhedron(bounds: &[Bound], scale: f64, margin: f64) -> Option<Brep> {
             return None;
         }
     }
-    let mut edges: HashMap<(VertexId, VertexId), EdgeId> = HashMap::new();
-    let mut uses: HashMap<EdgeId, usize> = HashMap::new();
+    let mut edges: HashMap<(VertexId, VertexId), EdgeId> = HashMap::default();
+    let mut uses: HashMap<EdgeId, usize> = HashMap::default();
     let mut faces = Vec::new();
     for (k, ids) in rings {
         let bound = &bounds[k];

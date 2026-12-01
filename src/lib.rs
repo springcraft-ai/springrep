@@ -12,6 +12,7 @@ pub mod draw;
 pub mod edit;
 mod error;
 pub mod geom;
+mod hash;
 pub mod loft;
 pub mod math;
 pub mod measure;

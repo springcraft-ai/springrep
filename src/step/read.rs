@@ -1,7 +1,8 @@
 //! Reading a STEP file: the product structure gives each solid's placements, and each solid is
 //! built once and copied to every placement.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
@@ -286,13 +287,13 @@ impl<'a> Assembly<'a> {
     fn new(file: &'a File) -> Assembly<'a> {
         let mut a = Assembly {
             file,
-            links: HashMap::new(),
-            reps: HashMap::new(),
-            children: HashMap::new(),
-            use_reps: HashMap::new(),
-            related: HashSet::new(),
+            links: HashMap::default(),
+            reps: HashMap::default(),
+            children: HashMap::default(),
+            use_reps: HashMap::default(),
+            related: HashSet::default(),
         };
-        let mut nauo_place: HashMap<u64, Rels> = HashMap::new();
+        let mut nauo_place: HashMap<u64, Rels> = HashMap::default();
         for (&id, e) in file.ids.iter().zip(&file.entities) {
             if let Some(p) = e.part("SHAPE_DEFINITION_REPRESENTATION") {
                 let (Some(pds), Some(rep)) = (
@@ -590,7 +591,7 @@ impl<'a> Assembly<'a> {
                 .get(id)
                 .is_some_and(|e| SOLIDS.contains(&e.kind()))
         };
-        let (mut reached, mut solid) = (HashSet::new(), HashSet::new());
+        let (mut reached, mut solid) = (HashSet::default(), HashSet::default());
         let mut todo: Vec<u64> = seeds.into_iter().collect();
         while let Some(rep) = todo.pop() {
             if !reached.insert(rep) {
@@ -611,7 +612,7 @@ impl<'a> Assembly<'a> {
     /// The shape representations of `pd`, of the products below it and of the uses between them,
     /// and the first use below it with a placing relationship.
     fn reps_below(&self, pd: u64) -> (Vec<u64>, Option<u64>) {
-        let (mut products, mut seen, mut reps) = (vec![pd], HashSet::from([pd]), Vec::new());
+        let (mut products, mut seen, mut reps) = (vec![pd], HashSet::from_iter([pd]), Vec::new());
         let mut related_use = None;
         while let Some(product) = products.pop() {
             reps.extend(self.reps.get(&product).into_iter().flatten());
@@ -654,7 +655,7 @@ impl<'a> Assembly<'a> {
         let shapes = uses().flat_map(|&(_, _, used)| use_shape(used));
         let placed = self.solid_reps(own.iter().copied().chain(shapes));
         let mut read = own.clone();
-        let mut below_children = HashMap::new();
+        let mut below_children = HashMap::default();
         for &(child, _, used) in uses() {
             let shape = use_shape(used);
             for &rep in &shape {
@@ -749,7 +750,7 @@ impl<'a> Assembly<'a> {
             .collect();
         roots.sort_unstable();
         roots.dedup();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for pd in roots {
             self.walk(
                 geo,
@@ -850,7 +851,7 @@ pub(super) fn read_in(
     if placements.is_empty() && rejected.is_empty() {
         // Without a product structure, a solid takes its units and uncertainty from a
         // representation that holds it, if one does.
-        let mut contexts: HashMap<u64, u64> = HashMap::new();
+        let mut contexts: HashMap<u64, u64> = HashMap::default();
         for &id in &file.ids {
             if let Some((items, Some(context))) = representation(&file, id) {
                 for it in items {
@@ -884,7 +885,7 @@ pub(super) fn read_in(
     let mut crossed = Vec::new();
     let mut separated = Vec::new();
     let mut turned_bounds = Vec::new();
-    let mut crossings: HashMap<Key, Vec<check::SelfCrossing>> = HashMap::new();
+    let mut crossings: HashMap<Key, Vec<check::SelfCrossing>> = HashMap::default();
     let mut counter = 0usize;
     let mut index = 0usize;
     let colours = colours(&file);
@@ -1108,7 +1109,7 @@ fn colour_under(file: &File, id: u64, depth: usize) -> Option<[f64; 3]> {
 fn colours(file: &File) -> HashMap<u64, [f64; 3]> {
     // Usage, side style, fill area, fill style, fill colour, colour.
     const DEPTH: usize = 6;
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for e in &file.entities {
         let Some(p) = e
             .part("STYLED_ITEM")

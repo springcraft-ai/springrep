@@ -13,7 +13,8 @@ mod section;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 pub(crate) use reach::Reach;
@@ -106,7 +107,7 @@ pub(super) fn assemble(
         .iter()
         .flat_map(|f| f.loops.iter().flatten().map(|t| t.piece))
         .collect();
-    let mut subs: HashMap<usize, Vec<Sub>> = HashMap::new();
+    let mut subs: HashMap<usize, Vec<Sub>> = HashMap::default();
     for &k in &used {
         let at = folds.get(&k).map_or(&[][..], |v| &v[..]);
         subs.insert(k, split(&mut pool, &mut pieces, k, reach, at));
@@ -166,7 +167,7 @@ fn partners(works: &[Work]) -> Result<HashMap<(usize, usize), (usize, usize)>> {
         .enumerate()
         .flat_map(|(w, work)| (0..work.runs.len()).map(move |r| (w, r)))
         .collect();
-    let mut partner: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
+    let mut partner: HashMap<(usize, usize), (usize, usize)> = HashMap::default();
     for i in 0..found.len() {
         if partner.contains_key(&found[i]) {
             continue;
@@ -217,7 +218,7 @@ fn shared(
 ) -> Result<Made> {
     let mut keys: Vec<&(usize, usize)> = partner.keys().collect();
     keys.sort_unstable();
-    let mut made: Made = HashMap::new();
+    let mut made: Made = HashMap::default();
     for &(wa, ra) in keys {
         if made.contains_key(&(wa, ra)) {
             continue;

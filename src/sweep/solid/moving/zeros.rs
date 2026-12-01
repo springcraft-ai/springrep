@@ -4,7 +4,7 @@
 //! sign change along a grid line pinned by bisection and the crossings in each cell joined. Where a
 //! cell holds a saddle of the function on its zero set, the four branches meet there.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 use crate::math::Vec2;
 
@@ -97,8 +97,8 @@ pub(super) fn chains(f: &dyn Fn(Vec2) -> f64, grid: Grid) -> Vec<Chain> {
     let pos = |v: f64| v >= 0.0;
     let mut pts: Vec<Vec2> = Vec::new();
     // The crossing on each grid line between neighbouring nodes, along x and along y.
-    let mut along_x: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut along_y: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut along_x: HashMap<(usize, usize), usize> = HashMap::default();
+    let mut along_y: HashMap<(usize, usize), usize> = HashMap::default();
     for i in 0..=nx {
         for j in 0..=ny {
             let v = vals[at(i, j)];

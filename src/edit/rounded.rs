@@ -3,7 +3,8 @@
 //! moved faces can be followed; otherwise they take the points near the faces, edges and corners
 //! away as the union of exact pieces (Rossignac and Requicha 1986).
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 
 use super::{Wall, closed_beside, convex_apex, edge_faces, near, tweak};
 use crate::{

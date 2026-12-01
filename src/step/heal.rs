@@ -11,7 +11,8 @@
 //! fails, or moves geometry further than the file says it meets, [`tolerate`] keeps the file's
 //! geometry and gives its edges and vertices the local tolerances it does meet within.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 
 use super::adjust::{Target, adjust};
 use super::topology::{Raw, edge_range, param_of};
@@ -680,7 +681,7 @@ fn attempt(
     // Each edge's curve before it was refitted or held, for a hold that fails to leave as it was.
     let curves: Vec<Curve> = raw.edges.iter().map(|e| e.curve.clone()).collect();
     let mut out = Vec::with_capacity(raw.edges.len());
-    let mut held_edges: HashMap<usize, f64> = HashMap::new();
+    let mut held_edges: HashMap<usize, f64> = HashMap::default();
     let reach = hold.unwrap_or(tol::LINEAR);
     for (e, &old) in ranges.iter().enumerate() {
         let edge = &raw.edges[e];
@@ -1092,7 +1093,7 @@ fn targets(
 ) -> Vec<Target> {
     let mut out = Vec::new();
     let mut vertices = BTreeSet::new();
-    let mut at_vertex: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut at_vertex: HashMap<usize, Vec<usize>> = HashMap::default();
     for (e, edge) in raw.edges.iter().enumerate() {
         at_vertex.entry(edge.start).or_default().push(e);
         at_vertex.entry(edge.end).or_default().push(e);
@@ -1239,8 +1240,8 @@ fn heal_holding(
     let mut surfaces: Vec<Surface> = file.faces.iter().map(|f| f.surface.clone()).collect();
     let mut chosen = BTreeSet::new();
     let mut failing = BTreeSet::new();
-    let mut start = HashMap::new();
-    let mut samples: HashMap<usize, Vec<Point3>> = HashMap::new();
+    let mut start = HashMap::default();
+    let mut samples: HashMap<usize, Vec<Point3>> = HashMap::default();
     let mut settled = true;
     let mut failed_before = usize::MAX;
     let with_surfaces = |surfaces: &[Surface]| {
@@ -1355,7 +1356,14 @@ fn first_failure(file: &Raw, failures: &[Failure]) -> (u64, String) {
 pub(super) fn heal_loosely(raw: &mut Raw, memo: &mut Held) -> Option<Healed> {
     let file = raw.clone();
     let loosely = |raw: &mut Raw, hold: Option<f64>, memo: &mut Held| {
-        let _ = attempt(raw, &HashMap::new(), &HashMap::new(), true, hold, memo);
+        let _ = attempt(
+            raw,
+            &HashMap::default(),
+            &HashMap::default(),
+            true,
+            hold,
+            memo,
+        );
         movement(&file, raw, &BTreeSet::new())
     };
     let healed = loosely(raw, raw.stated, memo);

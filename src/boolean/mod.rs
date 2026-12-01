@@ -35,7 +35,8 @@ pub use plane::{half_space, split};
 pub use ssi::same_domain;
 pub use unify::unify;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::f64::consts::PI;
 use std::rc::Rc;
 
@@ -422,9 +423,9 @@ type Copied = (Brep, HashMap<EdgeId, EdgeId>, HashMap<FaceId, FaceId>);
 /// [`solids_of`], with the copy's id of each edge and face copied.
 fn copy_solids(x: &Brep, solids: &[SolidId]) -> Copied {
     let mut out = Brep::new();
-    let mut verts: HashMap<VertexId, VertexId> = HashMap::new();
-    let mut edges: HashMap<EdgeId, EdgeId> = HashMap::new();
-    let mut face_ids: HashMap<FaceId, FaceId> = HashMap::new();
+    let mut verts: HashMap<VertexId, VertexId> = HashMap::default();
+    let mut edges: HashMap<EdgeId, EdgeId> = HashMap::default();
+    let mut face_ids: HashMap<FaceId, FaceId> = HashMap::default();
     for &s in solids {
         let mut shells = Vec::new();
         for &sh in &x.solid(s).shells {
@@ -862,7 +863,7 @@ impl<'a> Work<'a> {
             widest: tol::LINEAR,
             tolerant: Vec::new(),
             cap: tol::LINEAR,
-            grid: HashMap::new(),
+            grid: HashMap::default(),
             vmap: [Vec::new(), Vec::new()],
             faces: Vec::new(),
             face_of: [Vec::new(), Vec::new()],
@@ -878,8 +879,8 @@ impl<'a> Work<'a> {
             inputs: 0,
             met: Vec::new(),
             touch_points: Vec::new(),
-            unplaced: HashMap::new(),
-            meetings: HashMap::new(),
+            unplaced: HashMap::default(),
+            meetings: HashMap::default(),
             near: None,
         };
         for b in breps {
@@ -1479,7 +1480,7 @@ impl<'a> Work<'a> {
 
     /// Each edge base's faces, by face index.
     fn edge_faces(&self) -> HashMap<usize, Vec<usize>> {
-        let mut out: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut out: HashMap<usize, Vec<usize>> = HashMap::default();
         for (f, face) in self.faces.iter().enumerate() {
             let b = self.breps[face.side];
             for &lp in &b.face(face.id).loops {
@@ -1539,7 +1540,7 @@ impl<'a> Work<'a> {
                 .then_with(|| (a.base, a.face).cmp(&(b.base, b.face)))
         });
         let edge_faces = self.edge_faces();
-        let mut cuts: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+        let mut cuts: HashMap<(usize, usize), Vec<usize>> = HashMap::default();
         for (bi, base) in self.bases.iter().enumerate() {
             if let BaseKind::Cut {
                 fa,
@@ -2334,7 +2335,7 @@ impl<'a> Work<'a> {
         }
         // Each merged vertex at its members' centroid where that holds them all: two corners just
         // over the tolerance apart are each within it of their middle.
-        let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut groups: HashMap<usize, Vec<usize>> = HashMap::default();
         for v in 0..parent.len() {
             let r = root(&mut parent, v);
             if r != v {
@@ -2493,7 +2494,7 @@ impl<'a> Work<'a> {
             }
             r
         }
-        let mut by_ends: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+        let mut by_ends: HashMap<(usize, usize), Vec<usize>> = HashMap::default();
         for (i, p) in self.pieces.iter().enumerate() {
             if self.bases[p.base].curve.is_none() {
                 continue;
@@ -2709,7 +2710,7 @@ impl<'a> Work<'a> {
                 }
             }
         }
-        let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut members: HashMap<usize, Vec<usize>> = HashMap::default();
         for (pi, &c) in self.canon.iter().enumerate() {
             members.entry(c).or_default().push(pi);
         }
@@ -2766,7 +2767,7 @@ impl<'a> Work<'a> {
             // The pieces of each edge the face uses on both sides, as it does a contact it holds.
             let held: HashSet<usize> = {
                 let b = self.breps[face.side];
-                let mut uses: HashMap<EdgeId, usize> = HashMap::new();
+                let mut uses: HashMap<EdgeId, usize> = HashMap::default();
                 for &lp in &b.face(face.id).loops {
                     for &c in &b.lp(lp).coedges {
                         *uses.entry(b.coedge(c).edge).or_default() += 1;
@@ -2820,7 +2821,7 @@ impl<'a> Work<'a> {
         });
         let mut kept: Vec<OutFace> = Vec::new();
         let groups = self.clear_groups();
-        let mut group_class: HashMap<usize, Class> = HashMap::new();
+        let mut group_class: HashMap<usize, Class> = HashMap::default();
         for (fi, pieces) in frags.into_iter().enumerate() {
             let face = &self.faces[fi];
             let b = self.breps[face.side];

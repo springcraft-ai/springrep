@@ -5,7 +5,9 @@
 
 mod critical;
 
-use std::{cell::OnceCell, collections::HashMap, f64::consts::TAU};
+use std::{cell::OnceCell, f64::consts::TAU};
+
+use crate::hash::HashMap;
 
 use crate::{
     boolean::{
@@ -187,7 +189,7 @@ impl<'a> Slicer<'a> {
         };
         // Each edge's meetings with the plane, as nodes, and the edges lying in it.
         let mut nodes: Vec<Node> = Vec::new();
-        let mut meets: HashMap<EdgeId, Vec<usize>> = HashMap::new();
+        let mut meets: HashMap<EdgeId, Vec<usize>> = HashMap::default();
         let mut lying: Vec<EdgeId> = Vec::new();
         for (e, bb) in &self.edges {
             let te = JOIN.max(b.edge_tolerance(*e));
