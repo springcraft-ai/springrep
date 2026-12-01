@@ -834,7 +834,28 @@ impl Surface {
             // its edge is, can lie nearer the other nappe or the other tube circle, a part of the
             // surface the face does not reach, and must not come back there. The foot in `p`'s own
             // half plane is taken, which turns with `p` across a spindle torus's axis.
-            Surface::Cone(_) => self.project_in_half_plane(p),
+            //
+            // But a curve along a generator, as two cones sharing an apex meet in, runs on through
+            // the apex onto the other nappe along the same line: past the apex, `p` stands half a
+            // turn from the hint's `u`, its own half plane's foot is the apex or beyond, off by as
+            // far as `p` is from it, and the foot across the axis is the point itself, on the
+            // hint's generator. Where that is so, the point comes back at itself.
+            Surface::Cone(_) => {
+                let near = self.project_in_half_plane(p);
+                if self.eval(near.x, near.y).dist(p) <= tol::LINEAR {
+                    return near;
+                }
+                let far = self.project_across_axis(p);
+                let turn = |u: f64| {
+                    let d = (u - hint.x).rem_euclid(TAU);
+                    d.min(TAU - d)
+                };
+                if turn(far.x) < turn(near.x) && self.eval(far.x, far.y).dist(p) <= tol::LINEAR {
+                    far
+                } else {
+                    near
+                }
+            }
             // But a point of a face that lies on a spindle torus's tube circles past its axis, as
             // a lemon-shaped face does, stands half a turn from its own `u`, on the other tube
             // circle of its meridian plane: its own half plane's foot is off the surface and on

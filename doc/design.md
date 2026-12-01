@@ -82,7 +82,11 @@ natural normal turns over with the radius and so does the normal. The apex is wh
 zero to rounding (sixteen ulps of the frame's origin, the radius and the parameter it is computed
 from): a face's own apex parameter, placed from rounded figures, lands up to a hundred ulps either
 side of `−R / sin a`, so neither the sign of the rounded radius nor an exact comparison with that
-parameter tells the side.
+parameter tells the side. Projection from a hint onto a cone or a torus takes the foot in the point's
+own half plane, so that a point stepped off a face does not come back on the other nappe or tube
+circle, with two exceptions where the point lies on the surface and that foot is off it: a point of
+a spindle torus's far sheet with the hint there, and a point on a cone's generator through the hint
+continued past the apex, as two cones sharing an apex meet along. Each comes back at itself.
 Projection onto a B-spline searches only the knot spans whose control points' bounding ball could
 hold a nearer point, so its cost does not grow with the span count; an extrusion of one projects
 along its direction onto the curve. A B-spline's coordinate extremes are each span's quadratic
