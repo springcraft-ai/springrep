@@ -404,32 +404,32 @@ pub fn check_sheet(b: &Brep) -> Vec<Issue> {
     remembered(b, false, true, true, false, false, true)
 }
 
-/// Arenas [`checked`] found sound, each as the flags it was asked with, the digest of its key and
-/// its key: its content and its faces' memos (see [`remembered`]). The newest is last; at most
-/// [`SOUND_KEPT`] of them are kept, and [`SOUND_BYTES`] bytes of keys in all.
-static SOUND: std::sync::Mutex<Vec<(u8, u64, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
-const SOUND_KEPT: usize = 32;
-const SOUND_BYTES: usize = 1 << 25;
-
 // How many times this thread's checks were answered by the record, in tests.
 #[cfg(test)]
 thread_local! {
     static SOUND_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// [`checked`], answered at once for an arena it found sound before with the same flags, whose
-/// content, [`Brep::content`], is the same to the bit, compared in full and not only by digest,
-/// and whose faces have the same memos, by their ids, which are never used twice in a process.
+/// [`checked`], answered at once for an arena it found sound before with the same flags: the
+/// record of that, `ArenaMemo::sound`, is the checker's own, kept in the arena's memo, and nothing
+/// else kept there or anywhere is read here.
 ///
-/// That arena is the one checked before, as it was then: an operation's result checked again
-/// by its caller. Nothing the checker reads of it differs. It reads each entity, number and
-/// reference of the content. It never reads a face's names, nor do the parts of the kernel it
-/// calls, which copy names only onto faces they build. Its own maps' order changes nothing it
-/// reports (see [`IdHasher`]). And of what the memos keep, what the first check read there is
-/// still there, as each is set once or only grows, and what it wrote there is what it found of
-/// this arena: a face's loops sound, a pair of faces apart, a face's integrals. Read again, that
-/// leaves out only tests the first check made and passed. So the second check finds what the
-/// first found: no issue.
+/// An arena with that record is the one checked before, as it was then, its faces' memos and all.
+/// Its memo is shared only by copies of the arena made after it was first asked for, and every
+/// method that changes an entity, a number or a reference of the arena's content
+/// (`Brep::content`), or gives a face another memo, `Brep::share_memo` among them, drops it
+/// first. So the copies that share the memo have the same content to the bit and the same faces'
+/// memos, and have kept both since the arena was found sound: an operation's result checked again
+/// by its caller.
+///
+/// Nothing the checker reads of it differs. It reads each entity, number and reference of the
+/// content. It never reads a face's names, nor do the parts of the kernel it calls, which copy
+/// names only onto faces they build: renaming a face keeps the arena's memo. Its own maps' order
+/// changes nothing it reports (see [`IdHasher`]). And of what the faces' memos keep, what the
+/// first check read there is still there, as each is set once or only grows, and what it wrote
+/// there is what it found of this arena: a face's loops sound, a pair of faces apart, a face's
+/// integrals. Read again, that leaves out only tests the first check made and passed. So the
+/// second check finds what the first found: no issue.
 fn remembered(
     b: &Brep,
     each: bool,
@@ -442,15 +442,8 @@ fn remembered(
     let flags = [each, crossing, sheet, rays, first, signed]
         .iter()
         .fold(0u8, |acc, &x| (acc << 1) | u8::from(x));
-    let mut key = b.content();
-    for f in b.face_ids() {
-        key.extend_from_slice(&b.memo(f).id.to_le_bytes());
-    }
-    let digest = crate::codec::digest(&key);
-    let sound = SOUND.lock().is_ok_and(|kept| {
-        kept.iter()
-            .any(|(f, d, bytes)| *f == flags && *d == digest && *bytes == key)
-    });
+    let record = &b.arena().sound;
+    let sound = record.load(std::sync::atomic::Ordering::Acquire) & (1 << flags) != 0;
     // In tests every answer the record gives is held to the checker's own, and the record is
     // passed by where the checker's maps start from another word, so they are searched afresh.
     #[cfg(test)]
@@ -466,21 +459,8 @@ fn remembered(
         return Vec::new();
     }
     let issues = checked(b, each, crossing, sheet, rays, first, signed);
-    if issues.is_empty()
-        && key.len() <= SOUND_BYTES
-        && let Ok(mut kept) = SOUND.lock()
-    {
-        let mut total = key.len();
-        let mut from = kept.len();
-        while from > 0 && kept.len() - from < SOUND_KEPT - 1 {
-            if total + kept[from - 1].2.len() > SOUND_BYTES {
-                break;
-            }
-            total += kept[from - 1].2.len();
-            from -= 1;
-        }
-        kept.drain(..from);
-        kept.push((flags, digest, key));
+    if issues.is_empty() {
+        record.fetch_or(1 << flags, std::sync::atomic::Ordering::Release);
     }
     issues
 }
@@ -4835,9 +4815,9 @@ mod tests {
 
     // An arena found sound is known again, its copies and copies with other names among it, and
     // only it: every answer the record gives in tests is held to the checker's own, and the same
-    // content with new memos, an arena moved by a hair, one asked with other flags or one broken is
-    // checked afresh. A broken arena is never known as sound, and its issues come out the same
-    // each time.
+    // content with new memos, or with one face's memo handed another, an arena moved by a hair,
+    // one asked with other flags or one broken is checked afresh. A broken arena is never known as
+    // sound, and its issues come out the same each time.
     #[test]
     fn an_arena_found_sound_is_known_again_as_it_was() {
         let hits = || SOUND_HITS.with(|h| h.get());
@@ -4865,6 +4845,13 @@ mod tests {
                 .unwrap();
             assert_eq!(read[0].content(), b.content());
             assert!(check(&read[0]).is_empty());
+            assert_eq!(hits(), was + 2);
+            // A copy one of whose faces is given another memo is checked afresh.
+            let mut handed = b.clone();
+            let f = handed.face_ids().next().unwrap();
+            handed.share_memo(f, std::sync::Arc::default());
+            assert_eq!(handed.content(), b.content());
+            assert!(check(&handed).is_empty());
             assert_eq!(hits(), was + 2);
             // Another flag asks afresh.
             assert!(check_each(&b).is_empty());

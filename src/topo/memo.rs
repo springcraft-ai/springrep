@@ -181,6 +181,9 @@ pub(crate) struct ArenaMemo {
     pub faces: OnceLock<Result<Arc<crate::distance::Meshed>>>,
     /// The solid the arena is an affine image of, where [`crate::edit::affine`] built it so.
     pub preimage: OnceLock<crate::rays::Preimage>,
+    /// The checker's record of the flags it found the arena sound with, a bit for each (see
+    /// `check::remembered`): written and read by the checker alone.
+    pub sound: AtomicU64,
 }
 
 /// One arena's memo. A copy of the arena shares it, its geometry being the same, until either
@@ -295,6 +298,9 @@ mod tests {
             ("pair_radial", |b| b.pair_radial()),
             ("face_mut", |b| {
                 let _ = b.face_mut(FaceId::at(0));
+            }),
+            ("share_memo", |b| {
+                b.share_memo(FaceId::at(0), Arc::default())
             }),
             ("set_vertex_tolerance", |b| {
                 b.set_vertex_tolerance(VertexId::at(0), 1e-3)

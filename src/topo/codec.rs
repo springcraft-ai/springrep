@@ -218,6 +218,7 @@ impl Brep {
     /// variant, so no two contents give the same bytes; [`Codec`] reads every value back as it
     /// was (`codec::tests`), so the bytes hold all of each value. An edge's uses are worked out
     /// from its coedges.
+    #[cfg(test)]
     pub(crate) fn content(&self) -> Vec<u8> {
         let Brep {
             vertices,

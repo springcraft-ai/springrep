@@ -170,8 +170,9 @@ impl Brep {
         self.arena.0.get_or_init(Arc::default)
     }
 
-    /// Drops what was worked out about the whole arena: every method that adds an entity, or
-    /// changes one's geometry, tolerance or place in the topology, calls it first.
+    /// Drops what was worked out about the whole arena: every method that adds an entity,
+    /// changes one's geometry, tolerance or place in the topology, or gives a face another memo,
+    /// calls it first.
     fn changed(&mut self) {
         self.arena = memo::Arena::default();
     }
@@ -475,6 +476,8 @@ impl Brep {
     /// same order on edges of the same ranges: the memo keeps some of what it holds by a
     /// coedge's place, and an edge's parameters with it.
     pub(crate) fn share_memo(&mut self, id: FaceId, memo: Arc<FaceMemo>) {
+        // What is kept about the arena was kept with its faces' memos as they were.
+        self.changed();
         self.memos.0[id.index()] = memo;
         #[cfg(debug_assertions)]
         if let Some(was) = self.memo(id).layout.get() {
@@ -1270,6 +1273,7 @@ mod tests {
     fn fresh(b: &Brep) -> Brep {
         let mut c = b.clone();
         c.memos = memo::Memos(c.memos.0.iter().map(|_| Arc::default()).collect());
+        c.changed();
         c
     }
 
