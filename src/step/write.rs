@@ -248,6 +248,64 @@ pub(super) fn turn_from(curve: &Curve, range: (f64, f64)) -> Option<Spline> {
     Some(s)
 }
 
+/// A spline edge's curve as the edge is written: over the edge's own range, so that its ends are
+/// the edge's. A reader takes an edge from where its first vertex lies on its curve to where its
+/// second does, and a curve that passes through a vertex again beyond the edge, as the outline of
+/// a ring seen at a steep lean crosses itself where it is cut, gives it a choice the curve over
+/// the edge's range does not. The stretch keeps the curve's own parameter, so pcurves are as they
+/// were; it is cut out by knot insertion, an end within rounding of a knot taken at the knot. An
+/// edge past where a closed spline's turn ends is cut from the turn from its start ([`turn_from`]).
+/// `None` for an edge on a line or a conic, and for one that spans its curve.
+pub(super) fn edge_spline(curve: &Curve, range: (f64, f64)) -> Option<Spline> {
+    let turned = turn_from(curve, range);
+    let was_turned = turned.is_some();
+    let whole = match (turned, curve) {
+        (Some(turn), _) => turn,
+        (None, Curve::BSpline(s)) => Spline {
+            degree: s.degree(),
+            knots: s.knots().to_vec(),
+            ctrl: s.control_points().to_vec(),
+            weights: None,
+        },
+        (None, Curve::Intersection(ic)) => Spline {
+            degree: ic.approx.degree(),
+            knots: ic.approx.knots().to_vec(),
+            ctrl: ic.approx.control_points().to_vec(),
+            weights: None,
+        },
+        (None, Curve::Nurbs(n)) => Spline {
+            degree: n.degree(),
+            knots: n.knots().to_vec(),
+            ctrl: n.control_points().to_vec(),
+            weights: n.weights().map(<[f64]>::to_vec),
+        },
+        (None, _) => return None,
+    };
+    let p = whole.degree;
+    let (a, b) = (whole.knots[p], whole.knots[whole.knots.len() - 1 - p]);
+    let slack = 1e-12 * (b - a).abs().max(1.0);
+    let snap = |t: f64| {
+        let t = t.clamp(a, b);
+        (whole.knots.iter().copied())
+            .find(|k| (k - t).abs() <= slack)
+            .unwrap_or(t)
+    };
+    let (t0, t1) = (snap(range.0), snap(range.1));
+    let spans = t0 <= a && t1 >= b;
+    if spans || t0 >= t1 {
+        return was_turned.then_some(whole);
+    }
+    let rational = whole.weights.is_some();
+    let row = homogeneous(&whole.ctrl, whole.weights.as_deref());
+    let (knots, pts) = crate::geom::spline_piece(p, &whole.knots, &row, (t0, t1));
+    Some(Spline {
+        degree: p,
+        knots,
+        ctrl: cartesian(&pts),
+        weights: rational.then(|| pts.iter().map(|q| q[3]).collect()),
+    })
+}
+
 /// Refuses an edge that goes round its closed curve more than once, which no spline of one turn
 /// holds; the kernel's edges never do.
 fn goes_round_once(curve: &Curve, range: (f64, f64)) -> Result<()> {
@@ -1092,8 +1150,8 @@ impl Writer {
         };
         let s = self.vertex(b, edge.start, at_start)?;
         let t = self.vertex(b, edge.end, at_end)?;
-        let c = match turn_from(curve, edge.range) {
-            Some(turn) => self.spline_curve(&turn)?,
+        let c = match edge_spline(curve, edge.range) {
+            Some(own) => self.spline_curve(&own)?,
             None => self.curve(curve)?,
         };
         // The curve with its pcurve on each face that uses it, which other kernels integrate

@@ -4235,6 +4235,127 @@ fn a_plane_s_edge_past_the_end_of_a_closed_spline_has_that_spline_for_its_pcurve
     round_trip(&b);
 }
 
+/// A written file's entities by id, each the text between `=` and the closing `;`.
+fn entities(text: &str) -> crate::hash::HashMap<usize, &str> {
+    text.lines()
+        .filter_map(|l| {
+            let (id, body) = l.strip_prefix('#')?.split_once('=')?;
+            Some((id.parse().ok()?, body.strip_suffix(';')?))
+        })
+        .collect()
+}
+
+/// The ids an entity names, in order.
+fn named(body: &str) -> Vec<usize> {
+    body.split('#')
+        .skip(1)
+        .filter_map(|s| {
+            let digits: String = s.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        })
+        .collect()
+}
+
+/// A `CARTESIAN_POINT`'s point.
+fn cartesian_point(es: &crate::hash::HashMap<usize, &str>, id: usize) -> Point3 {
+    let body = es[&id];
+    let inner = &body[body.rfind('(').unwrap() + 1..body.find(')').unwrap()];
+    let xs: Vec<f64> = inner.split(',').map(|x| x.parse().unwrap()).collect();
+    Vec3::new(xs[0], xs[1], xs[2])
+}
+
+/// Each edge of a file written without pcurves whose curve is a B-spline, as its two vertices'
+/// points and its curve's first and last control points, which a clamped spline ends on.
+fn spline_edge_ends(text: &str) -> Vec<([Point3; 2], [Point3; 2])> {
+    let es = entities(text);
+    let vertex = |id: usize| cartesian_point(&es, named(es[&id])[0]);
+    let mut out = Vec::new();
+    for body in es.values() {
+        let Some(args) = body.strip_prefix("EDGE_CURVE(") else {
+            continue;
+        };
+        let [s, t, c] = named(args)[..] else {
+            panic!("an edge names two vertices and a curve: {body}");
+        };
+        if !es[&c].contains("B_SPLINE_CURVE") {
+            continue;
+        }
+        let ctrl = named(es[&c]);
+        let ends = [
+            cartesian_point(&es, ctrl[0]),
+            cartesian_point(&es, ctrl[ctrl.len() - 1]),
+        ];
+        out.push(([vertex(s), vertex(t)], ends));
+    }
+    out
+}
+
+/// A ring at a 65° lean pushed straight down into a block: below that lean the outline of the
+/// ring seen from above cusps and crosses itself, and the hole it leaves in the block's top is
+/// bounded by two edges along that one closed curve, each from one of its crossings to the
+/// other. The curve passes through each of the edges' vertices twice, so a reader taking each
+/// edge from where its first vertex lies on the whole curve to where its second does can take the
+/// wrong stretch: the file measured 1906.93 for the solid's 1907.0021. Each spline edge is now
+/// written over its own range, ending on its vertices, and the file reads back as the solid
+/// springrep built, against springrep's own measure of it, within two parts in 10⁸: the built
+/// solid is measured along its pcurves, fitted to its edges within the tolerance, the read one
+/// along its edges projected onto its faces.
+#[test]
+fn edges_along_a_curve_that_crosses_itself_are_written_over_their_own_ranges() {
+    let stock = block("block", [-8.0, -8.0, -8.0], [8.0, 8.0, 0.0]);
+    let lean = 65f64.to_radians();
+    let axis = Vec3::new(lean.sin(), 0.0, lean.cos());
+    let frame = Frame::new(Vec3::new(0.0, 0.0, 4.0), axis, Vec3::X).unwrap();
+    let ring = crate::primitive::torus(&frame, 3.0, 1.0, "ring").unwrap();
+    let motion = crate::sweep::Motion::Slide(Vec3::new(0.0, 0.0, -8.0));
+    let swept = crate::sweep::solid(&ring, &motion, "push").unwrap();
+    let b = boolean::difference(&stock, &swept).unwrap();
+    assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+    let (volume, area) = (measure::volume(&b), measure::area(&b));
+
+    // Within its range the edge's curve is the solid's, and it passes through a vertex of its own
+    // again beyond the range: the edges of the hole in the top are such.
+    let crossing = b.edge_ids().any(|e| {
+        let edge = b.edge(e);
+        let Some(curve @ Curve::BSpline(_)) = &edge.curve else {
+            return false;
+        };
+        let (a, z) = curve.domain();
+        let (t0, t1) = edge.range;
+        let start = b.vertex(edge.start).point;
+        (0..=4000).any(|i| {
+            let t = a + (z - a) * i as f64 / 4000.0;
+            let beyond = (t - t0).abs().min((t - t1).abs()) > 0.1 && (t < t0 || t > t1);
+            beyond && curve.eval(t).dist(start) < 1e-3
+        })
+    });
+    assert!(crossing, "an edge's curve passes through its vertex again");
+
+    let bare = write_with(&b, "part", &WriteOptions::default().pcurves(false)).unwrap();
+    let ends = spline_edge_ends(&bare);
+    assert!(!ends.is_empty());
+    // Within a tenth of the tolerance: the solid's vertices lie within rounding of their curves.
+    let near = 0.1 * crate::tol::LINEAR;
+    for ([s, t], [first, last]) in ends {
+        assert!(
+            s.dist(first) < near && t.dist(last) < near,
+            "{s:?} {t:?} {first:?} {last:?}"
+        );
+    }
+    for text in [bare, write(&b, "part").unwrap()] {
+        let back = read(text.as_bytes(), "imp").unwrap();
+        assert!(back.rejected.is_empty(), "{:?}", back.rejected);
+        let c = back.brep;
+        assert!(check::check(&c).is_empty(), "{:?}", check::check(&c));
+        for (got, want, what) in [
+            (measure::volume(&c), volume, "volume"),
+            (measure::area(&c), area, "area"),
+        ] {
+            assert!((got - want).abs() <= 2e-8 * want, "{what} {got} vs {want}");
+        }
+    }
+}
+
 #[test]
 fn a_rational_circle_is_turned_to_start_where_its_edge_does() {
     // The unit circle as a rational quadratic in four quarter arcs, each a unit of parameter: by
