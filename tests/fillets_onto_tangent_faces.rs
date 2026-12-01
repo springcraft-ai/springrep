@@ -363,41 +363,47 @@ fn named(b: &Brep, f: FaceId, feature: &str, face: &str) -> bool {
         .any(|n| n.feature == feature && (face.is_empty() || n.face == face))
 }
 
-/// Each fillet face meets the wall `house.<wall>`, the roof's underside and its rim's rounds
-/// tangentially all along the edges between them, and meets the wall and a round somewhere.
-fn assert_tangent_to_wall_and_roof(b: &Brep, wall: &str) {
+/// The fillet face `f` meets the wall `house.<wall>`, the roof's underside and its rim's rounds
+/// tangentially all along the edges between them, and meets the wall and a round or the
+/// underside somewhere.
+fn assert_tangent_to_wall_and_roof_of(b: &Brep, f: FaceId, wall: &str) {
     let mut met = [false; 2];
-    for f in rounds(b) {
-        for &lp in &b.face(f).loops {
-            for &c in &b.lp(lp).coedges {
-                let e = b.coedge(c).edge;
-                let x = b.edge(e);
-                let Some(curve) = &x.curve else { continue };
-                let other = b
-                    .coedge_ids()
-                    .find(|&o| o != c && b.coedge(o).edge == e)
-                    .map(|o| b.coedge_face(o))
-                    .expect("every edge has two faces");
-                let on_wall = named(b, other, "house", wall);
-                let on_round = named(b, other, "rim", "");
-                if !(on_wall || on_round || named(b, other, "roof", "start")) {
-                    continue;
-                }
-                met[0] |= on_wall;
-                met[1] |= on_round;
-                for i in 1..34 {
-                    let p = curve.eval(x.range.0 + (x.range.1 - x.range.0) * i as f64 / 34.0);
-                    let (n, m) = (normal_at(b, f, p), normal_at(b, other, p));
-                    let crease = n.cross(m).norm();
-                    assert!(
-                        crease < 1e-6 && n.dot(m) > 0.0,
-                        "a crease of {crease} at {p:?}"
-                    );
-                }
+    for &lp in &b.face(f).loops {
+        for &c in &b.lp(lp).coedges {
+            let e = b.coedge(c).edge;
+            let x = b.edge(e);
+            let Some(curve) = &x.curve else { continue };
+            let other = b
+                .coedge_ids()
+                .find(|&o| o != c && b.coedge(o).edge == e)
+                .map(|o| b.coedge_face(o))
+                .expect("every edge has two faces");
+            let on_wall = named(b, other, "house", wall);
+            let on_roof = named(b, other, "rim", "") || named(b, other, "roof", "start");
+            if !(on_wall || on_roof) {
+                continue;
+            }
+            met[0] |= on_wall;
+            met[1] |= on_roof;
+            for i in 1..34 {
+                let p = curve.eval(x.range.0 + (x.range.1 - x.range.0) * i as f64 / 34.0);
+                let (n, m) = (normal_at(b, f, p), normal_at(b, other, p));
+                let crease = n.cross(m).norm();
+                assert!(
+                    crease < 1e-6 && n.dot(m) > 0.0,
+                    "a crease of {crease} at {p:?}"
+                );
             }
         }
     }
     assert!(met[0] && met[1]);
+}
+
+/// [`assert_tangent_to_wall_and_roof_of`] every fillet face.
+fn assert_tangent_to_wall_and_roof(b: &Brep, wall: &str) {
+    for f in rounds(b) {
+        assert_tangent_to_wall_and_roof_of(b, f, wall);
+    }
 }
 
 /// Every point of each fillet face lies `R` from the centres' path beside the wall `house.a`
@@ -614,4 +620,295 @@ fn a_fillet_under_a_tilted_roof_crosses_onto_the_round_beside_a_wall_leaning_ask
     assert_ball_touches(&b, (foot, out), &tilting(tilt));
     let added = measure::volume(&b) - measure::volume(&plain);
     assert!(added > 0.0);
+}
+
+/// The four wall tops of a box house under the roof, in the order its fillets are named.
+const WALLS: [&str; 4] = ["u_min", "v_min", "u_max", "v_max"];
+
+/// The roof of [`eaves`], turned `tilt` about the y axis through its underside, on a box house
+/// from (`x.0`, `y.0`) to (`x.1`, `y.1`) that stands into it: every wall top is an eave, and at
+/// each corner of the house two of them meet across the sharp edge between their walls.
+fn house_under_roof(tilt: f64, x: (f64, f64), y: (f64, f64)) -> Brep {
+    let roof = extrude(
+        &Profile::rect(Vec2::ZERO, 10.0, 10.0),
+        &up(UNDER),
+        3.0,
+        "roof",
+    )
+    .unwrap();
+    let rim = ["u_min", "u_max", "v_min", "v_max"].map(|side| format!("roof.{side}"));
+    let edges = rim.each_ref().map(|side| ("roof.start", side.as_str()));
+    let mut roof = fillet(&roof, &edges, RIM, "rim").unwrap();
+    roof.transform(&tilting(tilt));
+    let centre = Vec2::new(0.5 * (x.0 + x.1), 0.5 * (y.0 + y.1));
+    let footprint = Profile::rect(centre, x.1 - x.0, y.1 - y.0);
+    union(&roof, &extrude(&footprint, &up(0.0), 3.6, "house").unwrap()).unwrap()
+}
+
+/// A wall's fillet in the section square to its top edge, which runs along the roof's rim: x
+/// from the rim round's tangent edge along the flat underside to the wall, y up into the roof.
+/// The wall's line passes through (`gap`, 0) with the unit normal `n` out of the house.
+struct Eave {
+    gap: f64,
+    n: Vec2,
+}
+
+impl Eave {
+    /// The wall's direction down from its top.
+    fn down(&self) -> Vec2 {
+        if self.n.perp().y < 0.0 {
+            self.n.perp()
+        } else {
+            -self.n.perp()
+        }
+    }
+
+    /// The ball's centre, its contact on the wall and its contact on the roof. The centre lies
+    /// `R` off the wall's line and `RIM + R` from the round's centre (0, `RIM`), the lower of
+    /// the two such points; or, where that lies on the flat's side of the tangent edge, `R`
+    /// under the flat.
+    fn ball(&self) -> (Vec2, Vec2, Vec2) {
+        let (a, top, down) = (Vec2::new(0.0, RIM), Vec2::new(self.gap, 0.0), self.down());
+        let from = top + self.n * R;
+        let d = from - a;
+        let half = down.dot(d);
+        let t = -half + (half * half - d.dot(d) + (RIM + R).powi(2)).sqrt();
+        let c = from + down * t;
+        if c.x < 0.0 {
+            return (c, c - self.n * R, a + (c - a) * (RIM / (RIM + R)));
+        }
+        let c = from + down * ((-R - from.y) / down.y);
+        (c, c - self.n * R, Vec2::new(c.x, 0.0))
+    }
+
+    /// The section's area: the polygon through the wall's top, the contact on the wall, the
+    /// ball's centre and the contact on the flat, less the ball's sector between its contacts;
+    /// where the ball touches the round, the polygon runs on through the round's centre and the
+    /// tangent edge instead, and the round's sector to its contact goes too.
+    fn area(&self) -> f64 {
+        let (c, on_wall, on_roof) = self.ball();
+        let (a, top) = (Vec2::new(0.0, RIM), Vec2::new(self.gap, 0.0));
+        let turn = |x: Vec2, y: Vec2| x.cross(y).abs().atan2(x.dot(y));
+        let mut ring = vec![top, on_wall, c];
+        let mut sectors = 0.5 * R * R * turn(on_wall - c, on_roof - c);
+        if c.x < 0.0 {
+            ring.extend([a, Vec2::ZERO]);
+            sectors += 0.5 * RIM * RIM * turn(Vec2::ZERO - a, c - a);
+        } else {
+            ring.push(on_roof);
+        }
+        let k = ring.len();
+        let twice: f64 = (0..k).map(|i| ring[i].cross(ring[(i + 1) % k])).sum();
+        0.5 * twice.abs() - sectors
+    }
+
+    /// How wide the section is at the height `y`, and how wide it is carried on into the roof:
+    /// from the ball's arc to the wall's line, the first only out to the round above the flat,
+    /// the second from the roof's contact above it.
+    fn widths(&self, y: f64) -> (f64, f64) {
+        let (c, on_wall, on_roof) = self.ball();
+        let down = self.down();
+        let wall = self.gap + y * down.x / down.y;
+        if y < on_wall.y {
+            return (0.0, 0.0);
+        }
+        if y > on_roof.y {
+            return (0.0, wall - on_roof.x);
+        }
+        let arc = c.x + (R * R - (y - c.y).powi(2)).max(0.0).sqrt();
+        let round = -(RIM * RIM - (y - RIM).powi(2)).max(0.0).sqrt();
+        (if y > 0.0 { round - arc } else { wall - arc }, wall - arc)
+    }
+}
+
+/// The volume two eaves add past the corner of the house between their walls, which stand
+/// square to each other in plan: what lies past both walls, outside both balls and under the
+/// roof, within each fillet's width of its wall.
+///
+/// At the height `y` over the flat, the sections carried on into the roof cross in a rectangle
+/// `La × Lb`, and the roof takes the part of it over both rounds, `(La − la) × (Lb − lb)` with
+/// `la`, `lb` the sections' own widths: `∫ la·Lb + lb·La − la·lb dy`, by Gauss–Legendre
+/// quadrature between the heights of the contacts, its nodes drawn to each piece's ends, where
+/// the widths' square roots start.
+fn corner_volume(a: &Eave, b: &Eave) -> f64 {
+    let rule = gauss_legendre(16);
+    let mut cuts = vec![0.0];
+    for e in [a, b] {
+        let (_, on_wall, on_roof) = e.ball();
+        cuts.extend([on_wall.y, on_roof.y]);
+    }
+    cuts.sort_by(f64::total_cmp);
+    let mut sum = 0.0;
+    for w in cuts.windows(2) {
+        for p in 0..32 {
+            for &(x, wt) in &rule {
+                let t = (p as f64 + 0.5 + 0.5 * x) / 32.0;
+                // y = lo + (hi − lo)·t²(3 − 2t), so dy = 6t(1 − t)(hi − lo) dt.
+                let y = w[0] + (w[1] - w[0]) * t * t * (3.0 - 2.0 * t);
+                let ((la, wide_a), (lb, wide_b)) = (a.widths(y), b.widths(y));
+                let slice = la * wide_b + lb * wide_a - la * lb;
+                sum += slice * 6.0 * t * (1.0 - t) * (w[1] - w[0]) * 0.5 * wt / 32.0;
+            }
+        }
+    }
+    sum
+}
+
+/// The eaves of [`house_under_roof`] in the order of [`WALLS`], each with its length between
+/// the corners. In the roof's own frame the walls along x stand upright, their tops as long as
+/// the house is across the tilt; the walls along y lean with the tilt, and meet the underside
+/// 1/cos `tilt` as far from the middle as they stand.
+fn eaves_of(tilt: f64, x: (f64, f64), y: (f64, f64)) -> [(Eave, f64); 4] {
+    let (sin, cos) = tilt.sin_cos();
+    let upright = |gap: f64| Eave {
+        gap,
+        n: Vec2::new(-1.0, 0.0),
+    };
+    [
+        (
+            Eave {
+                gap: x.0 / cos - AXIS.0,
+                n: Vec2::new(-cos, -sin),
+            },
+            y.1 - y.0,
+        ),
+        (upright(y.0 - AXIS.0), (x.1 - x.0) / cos),
+        (
+            Eave {
+                gap: -AXIS.0 - x.1 / cos,
+                n: Vec2::new(-cos, sin),
+            },
+            y.1 - y.0,
+        ),
+        (upright(-AXIS.0 - y.1), (x.1 - x.0) / cos),
+    ]
+}
+
+/// All four eaves of [`house_under_roof`] filleted in one call: valid and watertight, one round
+/// to each wall, each an exact cylinder of radius `R` whose axis lies `R` from its wall and `R`
+/// under the flat or `RIM + R` from the axis of the rim's round beside it, tangent to the wall
+/// and the roof all along; and the volume added is each section's area along its wall, with
+/// each corner's.
+fn assert_house_eaves(tilt: f64, x: (f64, f64), y: (f64, f64), slid: [bool; 4]) {
+    let plain = house_under_roof(tilt, x, y);
+    let pairs = WALLS.map(|w| format!("house.{w}"));
+    let pairs = pairs.each_ref().map(|w| (w.as_str(), "roof.start"));
+    let b = fillet(&plain, &pairs, R, "eave").unwrap();
+    assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+    assert!(watertight(&b));
+    assert_eq!(rounds(&b).len(), 4);
+
+    let back = tilting(tilt).inverse();
+    // Each wall's plane in the roof's frame, by a point and its normal out of the house, and
+    // the rim round's axis beside it, by a point and its direction.
+    let walls = [
+        (
+            Vec3::new(x.0, 0.0, UNDER),
+            -Vec3::X,
+            Vec3::new(AXIS.0, 0.0, AXIS.1),
+            Vec3::Y,
+        ),
+        (
+            Vec3::new(0.0, y.0, UNDER),
+            -Vec3::Y,
+            Vec3::new(0.0, AXIS.0, AXIS.1),
+            Vec3::X,
+        ),
+        (
+            Vec3::new(x.1, 0.0, UNDER),
+            Vec3::X,
+            Vec3::new(-AXIS.0, 0.0, AXIS.1),
+            Vec3::Y,
+        ),
+        (
+            Vec3::new(0.0, y.1, UNDER),
+            Vec3::Y,
+            Vec3::new(0.0, -AXIS.0, AXIS.1),
+            Vec3::X,
+        ),
+    ];
+    for (i, (at, out, on_axis, along)) in walls.into_iter().enumerate() {
+        let (at, out) = (back.point(at), back.vector(out));
+        let [f] = b
+            .face_ids()
+            .filter(|&f| named(&b, f, "eave", &format!("round_{i}")))
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("one round to a wall");
+        };
+        let Surface::Cylinder(c) = &b.face(f).surface else {
+            panic!("a cylinder");
+        };
+        assert!((c.radius - R).abs() < 1e-9);
+        let (centre, axis) = (back.point(c.frame.origin), back.vector(c.frame.z));
+        assert!(axis.cross(along).norm() < 1e-9);
+        assert!(((centre - at).dot(out) - R).abs() < 1e-9, "wall {i}");
+        let off = centre - on_axis;
+        let from_axis = (off - along * off.dot(along)).norm();
+        if slid[i] {
+            assert!((from_axis - RIM - R).abs() < 1e-9, "wall {i}: {from_axis}");
+        } else {
+            assert!((UNDER - centre.z - R).abs() < 1e-9, "wall {i}");
+        }
+        assert_tangent_to_wall_and_roof_of(&b, f, WALLS[i]);
+    }
+
+    let sides = eaves_of(tilt, x, y);
+    for (i, (eave, _)) in sides.iter().enumerate() {
+        assert_eq!(eave.ball().0.x < 0.0, slid[i], "wall {i}");
+    }
+    let expected: f64 = (0..4)
+        .map(|i| {
+            let ((eave, length), (next, _)) = (&sides[i], &sides[(i + 1) % 4]);
+            eave.area() * length + corner_volume(eave, next)
+        })
+        .sum();
+    let added = measure::volume(&b) - measure::volume(&plain);
+    assert!((added - expected).abs() < 1e-7, "{added} {expected}");
+}
+
+#[test]
+fn eaves_round_a_house_meet_at_its_corners_where_one_rolls_onto_the_rim() {
+    // One wall stands 0.4 from the rim's round, the other three 1.6: its eave rolls on the
+    // round and theirs on the flat, and at its two corners the rounds cross where the flat
+    // gives way to the round under one of them only.
+    assert!(
+        (Eave {
+            gap: 0.4,
+            n: Vec2::new(-1.0, 0.0)
+        }
+        .area()
+            - slid_section(0.4))
+        .abs()
+            < 1e-15
+    );
+    let flat = Eave {
+        gap: 1.6,
+        n: Vec2::new(-1.0, 0.0),
+    };
+    assert!((flat.area() - (1.0 - PI / 4.0) * R * R).abs() < 1e-15);
+    // Two fillets on a flat cross past a square corner in what the cube of their radius keeps
+    // outside both quarter cylinders: at the height t under the flat, a square of side
+    // R − √(R² − t²), and ∫ (R − √(R² − t²))² dt over the cube's height is R³(5/3 − π/2).
+    let crossed = R.powi(3) * (5.0 / 3.0 - PI / 2.0);
+    assert!((corner_volume(&flat, &flat) - crossed).abs() < 1e-9);
+    assert_house_eaves(0.0, (-4.2, 3.0), (-3.0, 3.0), [true, false, false, false]);
+}
+
+#[test]
+fn eaves_round_a_house_meet_at_its_corners_where_all_roll_onto_the_rim() {
+    // Every wall stands near the rim, 0.4 or 0.3 from its round: no flat is left along any
+    // eave, and at each corner two rounds cross under the corner of the roof, each tangent to
+    // its own rim's round.
+    assert_house_eaves(0.0, (-4.2, 4.2), (-4.2, 4.2), [true; 4]);
+    assert_house_eaves(0.0, (-4.3, 4.2), (-4.2, 4.3), [true; 4]);
+}
+
+#[test]
+fn eaves_round_a_house_under_a_tilted_roof_meet_at_its_corners() {
+    // Under a roof that climbs 5.5° the walls across the climb lean to it, and their eaves'
+    // sections with them.
+    let tilt = 5.5f64.to_radians();
+    assert_house_eaves(tilt, (-4.15, 4.15), (-4.2, 4.2), [true; 4]);
+    assert_house_eaves(tilt, (-4.15, 3.0), (-4.2, 3.0), [true, true, false, false]);
 }

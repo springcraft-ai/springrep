@@ -29,7 +29,10 @@
 //! the next rolls on over the edge between them: along a straight edge beside a cylinder along
 //! it, its section is the ball against that cylinder, with the plane's strip and the cylinder's
 //! out to the contact for its side ([`Onto`]), and the piece is added or cut as a tool; where no
-//! one section holds all along, the rolling ball follows the contact ([`rolling`]). Three or more fillets meeting at a corner of planes, or three at a
+//! one section holds all along, the rolling ball follows the contact ([`rolling`]). Two such
+//! pieces, or one and a piece that fits its face, cross past the sharp edge between their walls
+//! as two that fit do, each section carried on into the body there, since the faces they touch
+//! past the corner are no longer one. Three or more fillets meeting at a corner of planes, or three at a
 //! corner where some of the faces are cylinders, cones, spheres or tori, close with the sphere
 //! touching them all, the rolling ball's corner (Rossignac and Requicha 1984), or where no one ball
 //! touches four planes, with two such corners and a round between them ([`ridge`]). Where
@@ -1171,7 +1174,17 @@ fn blend_settled(
                 // Pieces that meet at an angle stay separate tools, cut one after the other: the
                 // second cut meets the first's blend surface across it and leaves their crease,
                 // where a union of the two would have to resolve their shared faces at a seam.
-                if let Some([ci, cj]) = mitre(body, &picked, (*i, *j), v)? {
+                // A piece run on onto the next face is no mirror image of its neighbour: the
+                // faces they touch past the corner are not one.
+                let run_on = [*i, *j]
+                    .iter()
+                    .any(|&k| sections[k].onto.iter().any(Option::is_some));
+                let mitred = if run_on {
+                    None
+                } else {
+                    mitre(body, &picked, (*i, *j), v)?
+                };
+                if let Some([ci, cj]) = mitred {
                     ends[*i][ei] = End::Trim(ci);
                     ends[*j][ej] = End::Trim(cj);
                     let Clip::Plane { origin, keep } = ci else {
@@ -1461,7 +1474,11 @@ fn blend_settled(
     let balls: Vec<(Vec<usize>, Ball)> = corners;
     let crossed_tools = crossings
         .iter()
-        .map(|&pair| crossing_tool(&sections, &outlines, &ends, &names, pair, kind, feature))
+        .map(|&pair| {
+            crossing_tool(
+                &picked, &sections, &outlines, &ends, &names, pair, kind, feature,
+            )
+        })
         .collect::<Result<Vec<_>>>();
 
     // Each corner tool, the pieces it lies between, and whether it joins the first of them.
@@ -1715,6 +1732,7 @@ fn compare(
 /// piece's run there.
 #[allow(clippy::too_many_arguments)]
 fn crossing_tool(
+    picked: &[Picked],
     sections: &[Section],
     outlines: &[Outline],
     ends: &[[End; 2]],
@@ -1730,19 +1748,106 @@ fn crossing_tool(
             .map(|r| r.1)
             .fold(outlines[k].radius, f64::max)
     };
-    let run_on = |a: usize, ea: usize, b: usize| -> Result<Brep> {
-        let End::Trim(Clip::Plane { origin, keep }) = ends[a][ea] else {
+    // Where a piece has run on onto the next face, the face the two share is not one surface
+    // past the corner, and each piece's section stops short of the other's there: the corner
+    // is what lies outside both balls, up to whichever face is the body's. Each section is
+    // carried on into the body instead, as far as either rises off the shared face and a little
+    // more, and the body takes what of the corner lies inside it when the corner is added.
+    let slid = [i, j]
+        .iter()
+        .any(|&k| sections[k].onto.iter().any(Option::is_some));
+    let shared =
+        |a: usize, b: usize| (0..2).find(|&k| picked[b].faces.contains(&picked[a].faces[k]));
+    let rise = |a: usize, b: usize| -> f64 {
+        let Some(k) = shared(a, b) else {
+            return 0.0;
+        };
+        let (s, o) = (&sections[a], &outlines[a]);
+        let (dir, w) = o.reach[k];
+        (dir * w).dot(-s.n[k]).max(0.0)
+    };
+    let lift = rise(i, j).max(rise(j, i)) + 0.05 * outlines[i].radius.min(outlines[j].radius);
+    let carried = |a: usize, b: usize| -> Result<Outline> {
+        let (s, o) = (&sections[a], &outlines[a]);
+        let Some(k) = shared(a, b) else {
             return Err(Error::Unsupported(format!(
-                "{} that cross past a corner off a wall's plane",
+                "{} that cross past a corner of no shared face",
                 plural(kind)
             )));
+        };
+        let contact = s.p + o.reach[k].0 * o.reach[k].1;
+        // Up into the body from the shared face, and back along the wall past the edge: the
+        // wall's plane ends the other piece there, so the section is carried on along it.
+        let (up, back) = (-s.n[k], -s.m[1 - k]);
+        if back.dot(up) <= 0.1 {
+            return Err(Error::Unsupported(format!(
+                "{} that cross past a corner where a wall lies back along the face they share",
+                plural(kind)
+            )));
+        }
+        let (q1, q2) = (
+            contact + up * (lift - (contact - s.p).dot(up)),
+            s.p + back * (lift / back.dot(up)),
+        );
+        let own: Vec<NamedSegment> = o.profile.loops[0]
+            .segments
+            .iter()
+            .filter(|sg| {
+                let side = SIDES[k];
+                !sg.names.iter().any(|n| n == side || n.starts_with(ONTO))
+            })
+            .cloned()
+            .collect();
+        let segments = if k == 0 {
+            let mut all = vec![
+                line(s.p, q2, OVER),
+                line(q2, q1, OVER),
+                line(q1, contact, OVER),
+            ];
+            all.extend(own);
+            all
+        } else {
+            let mut all = own;
+            all.extend([
+                line(contact, q1, OVER),
+                line(q1, q2, OVER),
+                line(q2, s.p, OVER),
+            ]);
+            all
+        };
+        Ok(Outline {
+            profile: Profile {
+                loops: vec![ProfileLoop { segments }],
+            },
+            reach: o.reach,
+            radius: o.radius.max(lift),
+            pole: false,
+        })
+    };
+    let run_on = |a: usize, ea: usize, b: usize| -> Result<Brep> {
+        let carried = if slid { Some(carried(a, b)?) } else { None };
+        let outline = carried.as_ref().unwrap_or(&outlines[a]);
+        // The wall's plane the piece ends on: the one it is trimmed by, or where it ends square,
+        // the plane square to its edge through the corner.
+        let (origin, keep) = match (ends[a][ea], sections[a].path) {
+            (End::Trim(Clip::Plane { origin, keep }), _) => (origin, keep),
+            (End::Exact, Path::Prism { frame, .. }) if ea == 0 => (frame.origin, frame.z),
+            (End::Exact, Path::Prism { frame, length }) => {
+                (frame.origin + frame.z * length, -frame.z)
+            }
+            _ => {
+                return Err(Error::Unsupported(format!(
+                    "{} that cross past a corner off a wall's plane",
+                    plural(kind)
+                )));
+            }
         };
         let far = 2.0 * (width(a) + width(b));
         // The other end square at its vertex: trimmed on its own neighbour's wall, a short piece
         // could be cut back into this corner.
         let mut run = [End::Exact; 2];
         run[ea] = End::Short(-far);
-        let tool = piece(&sections[a], &outlines[a], run, feature)?;
+        let tool = piece(&sections[a], outline, run, feature)?;
         // Kept past the wall alone: the whole tool lies within the box about the corner.
         let mut bb = crate::math::Aabb::EMPTY;
         for f in tool.face_ids() {
