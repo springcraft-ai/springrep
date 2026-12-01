@@ -1286,7 +1286,7 @@ fn build_all(ctx: &Ctx, file: &File, keys: &[Key], strict: bool) -> Result<HashM
         }
         Ok(mine)
     });
-    let mut built = HashMap::new();
+    let mut built = HashMap::default();
     for run in runs {
         built.extend(run?.into_iter().map(|(k, r)| (keys[k], r)));
     }

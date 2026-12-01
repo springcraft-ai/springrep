@@ -1,8 +1,6 @@
 //! The functions of [`crate::edit`], with a [`Ctx`] first. Each polls before it starts and
 //! marks its context done when it returns.
 
-use std::collections::HashMap;
-
 use crate::{
     Result,
     ctx::Ctx,
@@ -83,13 +81,23 @@ pub fn draft(ctx: &Ctx, b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64)
 }
 
 /// [`crate::edit::offset_faces`], under `ctx`.
-pub fn offset_faces(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
+#[allow(clippy::disallowed_types)]
+pub fn offset_faces(
+    ctx: &Ctx,
+    b: &Brep,
+    by: &std::collections::HashMap<FaceId, f64>,
+) -> Result<Brep> {
     ctx.poll()?;
     ctx.finish(crate::edit::offset_faces(b, by))
 }
 
 /// [`crate::edit::move_faces`], under `ctx`.
-pub fn move_faces(ctx: &Ctx, b: &Brep, moved: &HashMap<FaceId, Surface>) -> Result<Brep> {
+#[allow(clippy::disallowed_types)]
+pub fn move_faces(
+    ctx: &Ctx,
+    b: &Brep,
+    moved: &std::collections::HashMap<FaceId, Surface>,
+) -> Result<Brep> {
     ctx.poll()?;
     ctx.finish(crate::edit::move_faces(b, moved))
 }
