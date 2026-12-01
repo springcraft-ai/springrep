@@ -104,13 +104,20 @@ pub(super) fn traced(
         #[cfg(test)]
         HITS.with(|h| h.set(h.get() + 1));
         #[cfg(test)]
-        assert!(
-            alike(&answer, &trace()),
-            "a kept trace differs from the trace made again"
-        );
+        {
+            let again = trace();
+            assert!(
+                matches!(again, Err(crate::Error::Canceled)) || alike(&answer, &again),
+                "a kept trace differs from the trace made again"
+            );
+        }
         return answer;
     }
     let answer = trace();
+    // A trace that was canceled found nothing, and is traced again when next asked.
+    if matches!(answer, Err(crate::Error::Canceled)) {
+        return answer;
+    }
     TRACES.with(|t| {
         let mut t = t.borrow_mut();
         if t.len() == KEPT {
@@ -153,10 +160,16 @@ thread_local! {
     static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Forgets every kept trace, for a test that counts traces made.
+/// Forgets every kept trace, for a test that counts traces made or must trace afresh.
 #[cfg(test)]
-pub(super) fn forget() {
+pub(crate) fn forget() {
     TRACES.with(|t| t.borrow_mut().clear());
+}
+
+/// How many traces this thread keeps.
+#[cfg(test)]
+pub(crate) fn kept() -> usize {
+    TRACES.with(|t| t.borrow().len())
 }
 
 #[cfg(test)]

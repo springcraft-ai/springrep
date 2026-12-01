@@ -14,10 +14,13 @@ use super::{domain::Domain, march};
 mod apex;
 mod conic;
 mod kept;
+#[cfg(test)]
+pub(crate) use kept::{forget, kept};
 mod orbits;
 mod sweep;
 use crate::{
     Result,
+    ctx::Ctx,
     geom::{Circle, Curve, Ellipse, Line, Surface},
     math::{Aabb, Frame, Point3, Vec2, Vec3},
     tol,
@@ -735,6 +738,17 @@ pub(crate) fn intersect(
     region: &Aabb,
     seeds: &mut dyn FnMut() -> Vec<Point3>,
 ) -> Result<Ssi> {
+    intersect_in(&Ctx::NONE, a, b, region, seeds)
+}
+
+/// [`intersect`], polling `ctx` as it traces.
+pub(crate) fn intersect_in(
+    ctx: &Ctx,
+    a: &Surface,
+    b: &Surface,
+    region: &Aabb,
+    seeds: &mut dyn FnMut() -> Vec<Point3>,
+) -> Result<Ssi> {
     if same_domain(a, b) {
         return Ok(Ssi::Coincident);
     }
@@ -748,8 +762,10 @@ pub(crate) fn intersect(
         return Ok(r);
     }
     let seeds = seeds();
-    let (curves, points) =
-        kept::traced(a, b, region, &seeds, || march::trace(a, b, region, &seeds))?;
+    ctx.poll()?;
+    let (curves, points) = kept::traced(a, b, region, &seeds, || {
+        march::trace(ctx, a, b, region, &seeds)
+    })?;
     Ok(Ssi::Curves { curves, points })
 }
 

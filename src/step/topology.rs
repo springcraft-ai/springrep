@@ -2881,7 +2881,7 @@ fn strips_and_fans(strips: &[Vec<i64>], fans: &[Vec<i64>]) -> Vec<Vec<i64>> {
 /// vertices within `tolerance` of each other become one, edges that then share their ends and lie
 /// together become one, faces are turned so each shared edge runs opposite ways in its two faces,
 /// and the solid is healed onto its faces' surfaces as a read one is.
-pub(super) fn sew(geo: &mut Geometry, tolerance: f64) -> Result<Brep> {
+pub(super) fn sew(ctx: &Ctx, geo: &mut Geometry, tolerance: f64) -> Result<Brep> {
     let shells: Vec<u64> = geo
         .file
         .ids
@@ -2903,6 +2903,7 @@ pub(super) fn sew(geo: &mut Geometry, tolerance: f64) -> Result<Brep> {
     for sh in shells {
         let (_, p) = rd.params(sh, &["OPEN_SHELL", "CLOSED_SHELL"])?;
         for f in p.get(1).and_then(Param::as_list).unwrap_or(&[]) {
+            ctx.poll()?;
             faces.push(rd.face(rd.geo.reference(sh, Some(f))?, false)?);
         }
     }
@@ -2911,11 +2912,16 @@ pub(super) fn sew(geo: &mut Geometry, tolerance: f64) -> Result<Brep> {
             "STEP: the file holds no faces to sew".into(),
         ));
     }
-    sew_raw(own_nappes(without_split(rd.raw, &rd.splits))?, tolerance)
+    sew_raw(
+        ctx,
+        own_nappes(without_split(rd.raw, &rd.splits))?,
+        tolerance,
+    )
 }
 
-/// The faces of `raw`, each with its own vertices and edges, sewn into one solid as [`sew`] does.
-fn sew_raw(mut raw: Raw, tolerance: f64) -> Result<Brep> {
+/// The faces of `raw`, each with its own vertices and edges, sewn into one solid as [`sew`] does,
+/// polling `ctx` as it goes.
+fn sew_raw(ctx: &Ctx, mut raw: Raw, tolerance: f64) -> Result<Brep> {
     // Points within the tolerance of each other are one, at their mean.
     let n = raw.points.len();
     let mut rep: Vec<usize> = (0..n).collect();
@@ -2928,6 +2934,7 @@ fn sew_raw(mut raw: Raw, tolerance: f64) -> Result<Brep> {
         r
     }
     for i in 0..n {
+        ctx.poll()?;
         for j in i + 1..n {
             if raw.points[i].dist(raw.points[j]) <= tolerance {
                 let (a, b) = (root(&mut rep, i), root(&mut rep, j));
@@ -2958,6 +2965,7 @@ fn sew_raw(mut raw: Raw, tolerance: f64) -> Result<Brep> {
         if keep[i] != i {
             continue;
         }
+        ctx.poll()?;
         let (a, b) = ends(&raw.edges[i], &mut rep);
         // Points a quarter, half and three quarters along an edge: two curves between one pair of
         // points can both pass nearest the middle of their chord at one of its ends.
@@ -3101,7 +3109,7 @@ fn sew_raw(mut raw: Raw, tolerance: f64) -> Result<Brep> {
         }
     }
     raw.shells = vec![(0..raw.faces.len()).collect()];
-    let (ranges, _) = heal::heal(&mut raw)?;
+    let (ranges, _) = heal::heal_remembering(ctx, &mut raw, &mut heal::Held::default())?;
     assemble(&raw, &ranges, None)
 }
 
@@ -3276,9 +3284,9 @@ pub(crate) fn solid_of(parts: &Parts) -> Result<Brep> {
 /// The faces `parts` describe, each with its own points and edges, sewn into one solid as a STEP
 /// file's open shells are ([`sew`]): points within `tolerance` become one, and so do the edges
 /// that then lie together.
-pub(crate) fn sewn(parts: &Parts, tolerance: f64) -> Result<Brep> {
+pub(crate) fn sewn(ctx: &Ctx, parts: &Parts, tolerance: f64) -> Result<Brep> {
     let (raw, order) = raw_of(parts);
-    let mut out = sew_raw(raw, tolerance)?;
+    let mut out = sew_raw(ctx, raw, tolerance)?;
     named(&mut out, parts, &order);
     Ok(out)
 }

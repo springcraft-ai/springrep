@@ -1,21 +1,16 @@
-//! The functions of [`crate::probe`], with a [`Ctx`] first. Each polls before it starts and
-//! marks its context done when it returns.
+//! The functions of [`crate::probe`], with a [`Ctx`] first, each marking its context done when it
+//! returns.
+//!
+//! Finding thin places reports [`Stage::Meshing`](super::Stage::Meshing), then
+//! [`Stage::Probing`](super::Stage::Probing), and polls as it goes. The other functions poll before
+//! they start.
 
-use crate::{
-    Result,
-    ctx::Ctx,
-    probe::{Narrow, Thin},
-    topo::Brep,
-};
+pub use crate::probe::twins::*;
+
+use crate::{Result, ctx::Ctx, probe::Narrow, topo::Brep};
 
 /// [`crate::probe::narrow_faces`], under `ctx`.
 pub fn narrow_faces(ctx: &Ctx, b: &Brep, below: f64) -> Result<Vec<Narrow>> {
     ctx.poll()?;
     ctx.finish(Ok(crate::probe::narrow_faces(b, below)))
-}
-
-/// [`crate::probe::thin_places`], under `ctx`.
-pub fn thin_places(ctx: &Ctx, b: &Brep, below: f64) -> Result<Vec<Thin>> {
-    ctx.poll()?;
-    ctx.finish(crate::probe::thin_places(b, below))
 }

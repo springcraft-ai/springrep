@@ -95,6 +95,11 @@ impl Ctx {
         }
     }
 
+    /// Whether anyone can cancel or watch this context: false for [`Ctx::NONE`].
+    pub(crate) fn is_watched(&self) -> bool {
+        self.run.is_some()
+    }
+
     /// `Err(Error::Canceled)` once this run is canceled. Called at the top of each iteration of
     /// a loop whose iteration costs microseconds or more, never in a tight loop.
     pub(crate) fn poll(&self) -> Result<()> {
@@ -257,6 +262,33 @@ pub enum Stage {
     Writing = 4,
     /// The operation finished. Reads 1 of 1.
     Done = 5,
+    /// Meshing each face. Counts faces.
+    Meshing = 6,
+    /// A boolean finding where the faces of its inputs meet. Counts pairs of faces whose boxes
+    /// meet.
+    Intersecting = 7,
+    /// A boolean cutting each face of its inputs along where they meet. Counts faces.
+    Cutting = 8,
+    /// A boolean choosing which pieces of each face to keep, before sewing them into the result.
+    /// Counts faces.
+    Sewing = 9,
+    /// A run of booleans, as one union of many solids. Counts booleans; each reports nothing of
+    /// its own.
+    Combining = 10,
+    /// Moving faces by a distance, as an offset or a thickening does, with the booleans that
+    /// takes. Counts nothing.
+    Offsetting = 11,
+    /// Sweeping a solid along a motion, with the booleans that takes. Counts nothing.
+    Sweeping = 12,
+    /// Probing a solid's mesh, as finding its thin places does. Counts faces.
+    Probing = 13,
+    /// Deleting faces and closing the gap they leave, with the booleans that takes. Counts
+    /// nothing.
+    Deleting = 14,
+    /// Integrating the faces of an arena for its area, volume or mass properties. Counts faces.
+    Measuring = 15,
+    /// Rounding or chamfering edges, with the fits and booleans that takes. Counts nothing.
+    Blending = 16,
 }
 
 impl Stage {
@@ -268,6 +300,17 @@ impl Stage {
             3 => Stage::Checking,
             4 => Stage::Writing,
             5 => Stage::Done,
+            6 => Stage::Meshing,
+            7 => Stage::Intersecting,
+            8 => Stage::Cutting,
+            9 => Stage::Sewing,
+            10 => Stage::Combining,
+            11 => Stage::Offsetting,
+            12 => Stage::Sweeping,
+            13 => Stage::Probing,
+            14 => Stage::Deleting,
+            15 => Stage::Measuring,
+            16 => Stage::Blending,
             _ => Stage::Idle,
         }
     }

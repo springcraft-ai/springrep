@@ -5,6 +5,7 @@
 use super::ssi::SsiCurve;
 use crate::{
     Error, Result,
+    ctx::Ctx,
     geom::{Curve, IntersectionCurve, Surface, UvPair, distance_to, refine_across},
     geom::{refine_on_contour, refine_onto_both_near},
     math::{Aabb, Point3, Vec2, Vec3},
@@ -450,7 +451,10 @@ fn on_both(a: &Surface, b: &Surface, p: Point3) -> Option<(Point3, UvPair)> {
 
 /// Every branch of `a ∩ b` through the seeds, within `region`, and the points where branches
 /// cross because the surfaces touch there.
+///
+/// It polls `ctx` before each seed, each crossing and each fit of the branches.
 pub(crate) fn trace(
+    ctx: &Ctx,
     a: &Surface,
     b: &Surface,
     region: &Aabb,
@@ -460,6 +464,7 @@ pub(crate) fn trace(
     let mut branches: Vec<Branch> = Vec::new();
     let mut crossings = Vec::new();
     for &s in seeds {
+        ctx.poll()?;
         // A seed already on both to the tolerance, as an edge's meeting with the other face is,
         // starts a branch where Newton's steps cannot settle it closer: beside a bounded surface's
         // edge, where its nearest point stalls on the boundary, or where the surfaces cross at so
@@ -487,6 +492,7 @@ pub(crate) fn trace(
     // Every branch through a crossing is traced from it, since seeds may reach only one of them.
     let mut k = 0;
     while k < crossings.len() {
+        ctx.poll()?;
         let c = crossings[k];
         k += 1;
         if crossings[..k - 1]
@@ -556,6 +562,7 @@ pub(crate) fn trace(
     // the walk stopped, as it would have without the crossing.
     let mut crossings = crossings;
     loop {
+        ctx.poll()?;
         match fit_branches(a, b, &branches) {
             Ok(out) => return Ok((out, crossings)),
             Err((i, e)) => {
@@ -807,7 +814,7 @@ mod tests {
             Vec3::new(-5.0, -10.0, 30.0),
             Vec3::new(5.0, -10.0, 30.0),
         ];
-        let (curves, crossings) = trace(side, &moved, &region, &seeds).unwrap();
+        let (curves, crossings) = trace(&Ctx::NONE, side, &moved, &region, &seeds).unwrap();
         assert_eq!(crossings.len(), 1, "{crossings:?}");
         let ends: Vec<Point3> = curves
             .iter()
@@ -846,7 +853,7 @@ mod tests {
             max: Vec3::new(7.0, 2.0, 14.0),
         };
         let seeds = [Vec3::new(0.5 * d, y, 7.5), Vec3::new(0.5 * d, -y, 7.5)];
-        let (curves, _) = trace(side, &moved, &region, &seeds).unwrap();
+        let (curves, _) = trace(&Ctx::NONE, side, &moved, &region, &seeds).unwrap();
         assert_eq!(curves.len(), 2);
         for c in &curves {
             for k in 0..=4 {
@@ -894,7 +901,7 @@ mod tests {
         // From this seed on the second side face, refinement used to land each step behind the
         // last, and the walk went back and forth between two points to its 20 000-step cap.
         let side = &tool.face(tool.face_ids().nth(1).unwrap()).surface;
-        for c in trace(&plane, side, &region, &seeds).unwrap().0 {
+        for c in trace(&Ctx::NONE, &plane, side, &region, &seeds).unwrap().0 {
             let Curve::Intersection(fit) = &c.curve else {
                 continue;
             };
@@ -933,7 +940,7 @@ mod tests {
             max: Vec3::new(11.0, 11.0, 31.0),
         };
         let seeds: Vec<Point3> = a.vertex_ids().map(|v| a.vertex(v).point).collect();
-        let (curves, _) = trace(&sa, &sb, &region, &seeds).unwrap();
+        let (curves, _) = trace(&Ctx::NONE, &sa, &sb, &region, &seeds).unwrap();
         assert!(!curves.is_empty());
     }
 
@@ -952,7 +959,7 @@ mod tests {
             max: Vec3::new(4.0, 6.0, 6.0),
         };
         let seeds = [Vec3::new(3.0, 4.0, 0.0), Vec3::new(-3.0, -4.0, 0.0)];
-        let curves = trace(&a, &b, &region, &seeds).unwrap().0;
+        let curves = trace(&Ctx::NONE, &a, &b, &region, &seeds).unwrap().0;
         assert_eq!(curves.len(), 2);
         for c in &curves {
             assert!(c.closed);
@@ -982,7 +989,7 @@ mod tests {
         };
         let seeds = [Vec3::new(4.0, 0.0, 7.0)];
         for (a, b) in [(&rod, &across), (&across, &rod)] {
-            let curves = trace(a, b, &region, &seeds).unwrap().0;
+            let curves = trace(&Ctx::NONE, a, b, &region, &seeds).unwrap().0;
             assert_eq!(curves.len(), 1);
             let c = &curves[0];
             assert!(c.closed);
@@ -1029,7 +1036,7 @@ mod tests {
         };
         // On the mirror plane x = 3, which holds one branch through the touching point.
         let seeds = [Vec3::new(3.0, 4.5, 0.03)];
-        let (curves, crossings) = trace(&a, &b, &region, &seeds).unwrap();
+        let (curves, crossings) = trace(&Ctx::NONE, &a, &b, &region, &seeds).unwrap();
         let touch = Vec3::new(3.0, 4.0, 0.0);
         assert!(
             crossings.iter().any(|c| c.dist(touch) <= 1e-9),
@@ -1065,7 +1072,7 @@ mod tests {
         };
         let (s, c) = 22.5f64.to_radians().sin_cos();
         let seed = touch + Vec3::new(c, 0.0, s) * 8e-8;
-        let (curves, crossings) = trace(&a, &b, &region, &[seed]).unwrap();
+        let (curves, crossings) = trace(&Ctx::NONE, &a, &b, &region, &[seed]).unwrap();
         assert!(crossings.iter().any(|c| c.dist(touch) <= tol::LINEAR));
         assert_on_both(&a, &b, &curves);
         let ends = curves
@@ -1091,7 +1098,7 @@ mod tests {
             max: Vec3::new(21.0, 21.0, 17.1),
         };
         let seeds = [Vec3::new(20.0, 0.0, 17.0077), Vec3::new(20.0, 0.0, 16.9923)];
-        let (curves, _) = trace(&a, &b, &region, &seeds).unwrap();
+        let (curves, _) = trace(&Ctx::NONE, &a, &b, &region, &seeds).unwrap();
         assert!(!curves.is_empty());
         assert_on_both(&a, &b, &curves);
     }

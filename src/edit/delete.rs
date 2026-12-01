@@ -10,6 +10,7 @@ use std::f64::consts::TAU;
 use crate::{
     blend::shaped::plane_of,
     boolean::{self, half_space, same_domain, solids_of},
+    ctx::Ctx,
     edit::{near, tweak},
     error::{Error, Result},
     geom::{Curve, Extrusion, Revolution, Surface, revolution_poles},
@@ -55,18 +56,42 @@ enum Side {
 /// the closing adds or removes must be bounded by the deleted faces and the neighbours' surfaces
 /// alone, or the call is refused.
 pub fn delete_faces(s: &Brep, faces: &[FaceId]) -> Result<Brep> {
+    twins::delete_faces(&Ctx::NONE, s, faces)
+}
+
+/// The function of [`crate::ctx::edit`] that polls as it goes: [`delete_faces`], with a [`Ctx`]
+/// first.
+pub(crate) mod twins {
+    use crate::{
+        Result,
+        ctx::{Ctx, Stage},
+        topo::{Brep, FaceId},
+    };
+
+    /// [`crate::edit::delete_faces`], under `ctx`. It reports
+    /// [`Stage::Deleting`](crate::ctx::Stage::Deleting), and runs its booleans under the same
+    /// context without progress of their own.
+    pub fn delete_faces(ctx: &Ctx, s: &Brep, faces: &[FaceId]) -> Result<Brep> {
+        ctx.poll()?;
+        ctx.enter(Stage::Deleting, None);
+        let inner = ctx.clone_without_progress();
+        ctx.finish(super::delete_faces_in(&inner, s, faces))
+    }
+}
+
+fn delete_faces_in(ctx: &Ctx, s: &Brep, faces: &[FaceId]) -> Result<Brep> {
     if faces.is_empty() {
         return Err(Error::InvalidInput("no faces to delete".into()));
     }
     match direct::direct(s, faces) {
         Some(out) => Ok(out),
-        None => general(s, faces),
+        None => general(ctx, s, faces),
     }
 }
 
 /// [`delete_faces`] for any gap: the neighbours' material built as solids and combined, and the
 /// pieces of it at the deleted faces added to the solid or cut from it.
-fn general(s: &Brep, faces: &[FaceId]) -> Result<Brep> {
+fn general(ctx: &Ctx, s: &Brep, faces: &[FaceId]) -> Result<Brep> {
     let near = neighbours(s, faces);
     if near.is_empty() {
         return Err(Error::InvalidInput(
@@ -86,6 +111,7 @@ fn general(s: &Brep, faces: &[FaceId]) -> Result<Brep> {
     let mut seen: Vec<(Surface, bool, Side)> = Vec::new();
     let mut holders: Vec<FaceId> = Vec::new();
     for (n, beside) in &near {
+        ctx.poll()?;
         let face = s.face(*n);
         if faces
             .iter()
@@ -98,7 +124,7 @@ fn general(s: &Brep, faces: &[FaceId]) -> Result<Brep> {
         let side = side_of(s, *n, beside)?;
         if side == Side::Within {
             holders.push(*n);
-            if let Some(cut) = sector_cut(s, *n, faces, &bound)? {
+            if let Some(cut) = sector_cut(ctx, s, *n, faces, &bound)? {
                 cuts.push(cut);
                 continue;
             }
@@ -115,27 +141,29 @@ fn general(s: &Brep, faces: &[FaceId]) -> Result<Brep> {
             (Side::Within, false) => within.push(tool),
             (Side::Within, true) => within_outside.push(tool),
             (Side::Beyond, false) => beyond.push(tool),
-            (Side::Beyond, true) => beyond.push(boolean::difference(&block(&bound)?, &tool)?),
+            (Side::Beyond, true) => {
+                beyond.push(boolean::twins::difference_in(ctx, &block(&bound)?, &tool)?)
+            }
         }
     }
     let mut q = None;
     if !within.is_empty() || !within_outside.is_empty() {
         let mut w = match within.split_first() {
-            Some((first, rest)) => rest
-                .iter()
-                .try_fold(first.clone(), |a, b| boolean::intersection(&a, b))?,
+            Some((first, rest)) => rest.iter().try_fold(first.clone(), |a, b| {
+                boolean::twins::intersection_in(ctx, &a, b)
+            })?,
             None => block(&bound)?,
         };
         for t in within_outside.iter().chain(&cuts) {
-            w = boolean::difference(&w, t)?;
+            w = boolean::twins::difference_in(ctx, &w, t)?;
         }
         q = Some(w);
     }
     if !beyond.is_empty() {
         let refs: Vec<&Brep> = beyond.iter().collect();
-        let u = boolean::union_all(&refs)?;
+        let u = boolean::twins::union_all_in(ctx, &refs)?;
         q = Some(match q {
-            Some(w) => boolean::intersection(&w, &u)?,
+            Some(w) => boolean::twins::intersection_in(ctx, &w, &u)?,
             None => u,
         });
     }
@@ -154,8 +182,8 @@ fn general(s: &Brep, faces: &[FaceId]) -> Result<Brep> {
         names.insert(holder());
         marked.set_face_names(n, names);
     }
-    let lost = gap_pieces(&boolean::difference(&marked, &q)?, true)?;
-    let gained = gap_pieces(&boolean::difference(&q, &marked)?, false)?;
+    let lost = gap_pieces(&boolean::twins::difference_in(ctx, &marked, &q)?, true)?;
+    let gained = gap_pieces(&boolean::twins::difference_in(ctx, &q, &marked)?, false)?;
     if lost.is_none() && gained.is_none() {
         return Err(Error::Unsupported(
             "the faces round the gap run on along the deleted faces themselves".into(),
@@ -163,10 +191,10 @@ fn general(s: &Brep, faces: &[FaceId]) -> Result<Brep> {
     }
     let mut out = marked;
     if let Some(lost) = lost {
-        out = boolean::difference(&out, &lost)?;
+        out = boolean::twins::difference_in(ctx, &out, &lost)?;
     }
     if let Some(gained) = gained {
-        out = boolean::union(&out, &gained)?;
+        out = boolean::twins::union_in(ctx, &out, &gained)?;
     }
     if out.face_ids().any(|f| out.face(f).names.contains(&gone())) {
         return Err(Error::Unsupported(
@@ -544,7 +572,13 @@ fn on_surface(s: &Brep, n: FaceId, mut tool: Brep) -> Brep {
 /// For a cylinder `n` whose material holds the gap and which has a straight edge off the gap,
 /// the part of the sector between those edges that lies outside the cylinder: there the
 /// cylinder does not run on, and its neighbours across those edges bound the solid instead.
-fn sector_cut(s: &Brep, n: FaceId, faces: &[FaceId], bound: &Aabb) -> Result<Option<Brep>> {
+fn sector_cut(
+    ctx: &Ctx,
+    s: &Brep,
+    n: FaceId,
+    faces: &[FaceId],
+    bound: &Aabb,
+) -> Result<Option<Brep>> {
     let face = s.face(n);
     let Surface::Cylinder(c) = &face.surface else {
         return Ok(None);
@@ -588,7 +622,7 @@ fn sector_cut(s: &Brep, n: FaceId, faces: &[FaceId], bound: &Aabb) -> Result<Opt
             };
             let half = on_surface(s, n, half_space(s, c.frame.origin, towards)?);
             sector = Some(match sector {
-                Some(w) => boolean::intersection(&w, &half)?,
+                Some(w) => boolean::twins::intersection_in(ctx, &w, &half)?,
                 None => half,
             });
         }
@@ -597,7 +631,7 @@ fn sector_cut(s: &Brep, n: FaceId, faces: &[FaceId], bound: &Aabb) -> Result<Opt
         return Ok(None);
     };
     let (cyl, _) = material(s, n, bound)?;
-    Ok(Some(boolean::difference(&sector, &cyl)?))
+    Ok(Some(boolean::twins::difference_in(ctx, &sector, &cyl)?))
 }
 
 /// The box `b` as a solid with unnamed faces.

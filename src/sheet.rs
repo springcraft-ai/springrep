@@ -8,6 +8,7 @@ mod slab;
 mod thicken;
 
 pub use copy::{flipped, from_faces};
+pub(crate) use thicken::twins;
 pub use thicken::{Corners, thicken};
 
 #[cfg(test)]

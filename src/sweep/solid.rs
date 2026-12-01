@@ -22,7 +22,8 @@ pub use motion::Motion;
 use std::f64::consts::{PI, TAU};
 
 use crate::{
-    Error, Result, boolean, error::invalid, math::Transform, sweep::Helix, tol, topo::Brep,
+    Error, Result, boolean, ctx::Ctx, error::invalid, math::Transform, sweep::Helix, tol,
+    topo::Brep,
 };
 
 #[cfg(test)]
@@ -35,6 +36,31 @@ thread_local! {
 /// `M(τ)·body`. The faces the body's faces are cut from keep their names; each face a curve sweeps
 /// is `feature.side`.
 pub fn solid(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
+    twins::solid(&Ctx::NONE, body, motion, feature)
+}
+
+/// The function of [`crate::ctx::sweep`] that polls as it goes: [`solid`], with a [`Ctx`] first.
+pub(crate) mod twins {
+    use crate::{
+        Result,
+        ctx::{Ctx, Stage},
+        sweep::Motion,
+        topo::Brep,
+    };
+
+    /// [`crate::sweep::solid`], under `ctx`. It reports
+    /// [`Stage::Sweeping`](crate::ctx::Stage::Sweeping), and runs its booleans under the same
+    /// context without progress of their own.
+    pub fn solid(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
+        ctx.poll()?;
+        ctx.enter(Stage::Sweeping, None);
+        let inner = ctx.clone_without_progress();
+        ctx.finish(super::solid_in(&inner, body, motion, feature))
+    }
+}
+
+/// [`solid`] under `ctx`, leaving it as it is.
+fn solid_in(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
     motion.validate()?;
     let mut solids = body.solid_ids();
     let (Some(s), None) = (solids.next(), solids.next()) else {
@@ -43,14 +69,14 @@ pub fn solid(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
     if body.solid(s).shells.len() != 1 {
         return Err(Error::Unsupported("a sweep of a solid with a void".into()));
     }
-    sweep(body, motion, feature, 0)
+    sweep(ctx, body, motion, feature, 0)
 }
 
 /// Most halvings of a slide, a turn or a screw whose sweep in parts is refused.
 const HALVINGS: usize = 3;
 
 /// The sweep of [`solid`], `depth` halvings of the motion down.
-fn sweep(body: &Brep, motion: &Motion, feature: &str, depth: usize) -> Result<Brep> {
+fn sweep(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str, depth: usize) -> Result<Brep> {
     // A whole turn ends where it starts, so its two ends would be one; it is two half turns. Turns
     // about one line compose, so the second half's sweep is the first's turned half a turn.
     if let Motion::Turn {
@@ -68,26 +94,27 @@ fn sweep(body: &Brep, motion: &Motion, feature: &str, depth: usize) -> Result<Br
             from: a,
             to: a + step,
         };
-        let a = sweep(body, &half(from), feature, depth)?;
+        let a = sweep(ctx, body, &half(from), feature, depth)?;
         #[cfg(test)]
         let again = SWEEP_BOTH_HALVES.get();
         #[cfg(not(test))]
         let again = false;
         let b = if again {
-            sweep(body, &half(from + step), feature, depth)?
+            sweep(ctx, body, &half(from + step), feature, depth)?
         } else {
             let mut b = a.clone();
             b.transform(&Transform::rotation(origin, axis, step));
             b
         };
         let facts = crate::blend::shared_edges(&a, &b);
-        return boolean::boolean_with(&a, &b, boolean::Op::Union, &facts);
+        return boolean::boolean_in(ctx, &a, &b, boolean::Op::Union, &facts);
     }
     let (Some(steady), Some(twist)) = (sheet::Steady::of(motion), motion.steady()) else {
-        return moving::sweep(body, motion, feature);
+        return moving::sweep(ctx, body, motion, feature);
     };
     let field = move |p| twist.at(p);
     let cut = cut::cut(body, &field, steady.held())?;
+    ctx.poll()?;
     // Where the envelope folds, the faces are trimmed to what the moving body never reaches into.
     if product::folded(&cut, &steady)
         && let Some(reach) = trim::Reach::new(body, motion, (0.0, 1.0))
@@ -95,7 +122,7 @@ fn sweep(body: &Brep, motion: &Motion, feature: &str, depth: usize) -> Result<Br
         return product::product(&cut, &steady, feature, None, Some(&reach));
     }
     match product::product(&cut, &steady, feature, None, None) {
-        Err(Error::InvalidResult(_)) => match in_parts(&cut, &steady, feature) {
+        Err(Error::InvalidResult(_)) => match in_parts(ctx, &cut, &steady, feature) {
             // The longer the motion, the more of what one piece sweeps the others' sweeps overlap,
             // and the unions of the parts can be refused where those of a shorter motion are not.
             // The motion is a one-parameter group, so the sweep over its second half is the
@@ -105,12 +132,12 @@ fn sweep(body: &Brep, motion: &Motion, feature: &str, depth: usize) -> Result<Br
                 let Some((first, on)) = halves(motion) else {
                     return Err(Error::InvalidResult(why));
                 };
-                let a = sweep(body, &first, feature, depth + 1)
-                    .map_err(|_| Error::InvalidResult(why))?;
+                let a = sweep(ctx, body, &first, feature, depth + 1)
+                    .map_err(crate::error::unless_canceled(Error::InvalidResult(why)))?;
                 let mut b = a.clone();
                 b.transform(&on);
                 let facts = crate::blend::shared_edges(&a, &b);
-                boolean::boolean_with(&a, &b, boolean::Op::Union, &facts)
+                boolean::boolean_in(ctx, &a, &b, boolean::Op::Union, &facts)
             }
             other => other,
         },
@@ -159,15 +186,16 @@ fn halves(motion: &Motion) -> Option<(Motion, Transform)> {
 /// outward sweeps on its own, for where the body's other faces at the start and the pieces at the
 /// end cross each other: a plane turned past the line it grazes along crosses where it started
 /// beyond that line, and a sheet swept from a concave edge runs into the body.
-fn in_parts(cut: &cut::Cut, steady: &sheet::Steady, feature: &str) -> Result<Brep> {
+fn in_parts(ctx: &Ctx, cut: &cut::Cut, steady: &sheet::Steady, feature: &str) -> Result<Brep> {
     let mut out = product::start(cut, steady)?;
     for (i, part) in cut.parts.iter().enumerate() {
         if part.front {
+            ctx.poll()?;
             let piece = product::product(cut, steady, feature, Some(&[i]), None)?;
             // The piece's sweep starts on the body's face, and grazes it along the curves that
             // bound the piece there.
             let facts = crate::blend::shared_edges(&out, &piece);
-            out = boolean::boolean_with(&out, &piece, boolean::Op::Union, &facts)?;
+            out = boolean::boolean_in(ctx, &out, &piece, boolean::Op::Union, &facts)?;
         }
     }
     Ok(out)

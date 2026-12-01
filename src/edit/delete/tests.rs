@@ -102,7 +102,7 @@ fn assert_same(a: &Brep, b: &Brep) {
 /// Deletes `faces` both ways, asserts the results are one solid, and gives it.
 fn both(b: &Brep, faces: &[FaceId]) -> Brep {
     let fast = direct(b, faces).expect("the gap closes in place");
-    assert_same(&fast, &general(b, faces).unwrap());
+    assert_same(&fast, &general(&crate::ctx::Ctx::NONE, b, faces).unwrap());
     fast
 }
 
@@ -319,7 +319,7 @@ fn walls_that_would_run_on_through_a_bore_are_left_to_the_general_way() {
     assert!(direct(&bored, &flat).is_none());
     assert_eq!(
         delete_faces(&bored, &flat).is_ok(),
-        general(&bored, &flat).is_ok()
+        general(&crate::ctx::Ctx::NONE, &bored, &flat).is_ok()
     );
 }
 
@@ -362,7 +362,10 @@ fn a_plane_that_cuts_the_plug_leaves_a_bore_to_the_general_way() {
     let b = boolean::difference(&plate, &cut).unwrap();
     let bore = named(&b, &["bore"]);
     assert!(direct(&b, &bore).is_none());
-    assert_eq!(delete_faces(&b, &bore).is_ok(), general(&b, &bore).is_ok());
+    assert_eq!(
+        delete_faces(&b, &bore).is_ok(),
+        general(&crate::ctx::Ctx::NONE, &b, &bore).is_ok()
+    );
 }
 
 #[test]

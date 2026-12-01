@@ -1,5 +1,12 @@
-//! The functions of [`crate::edit`], with a [`Ctx`] first. Each polls before it starts and
-//! marks its context done when it returns.
+//! The functions of [`crate::edit`], with a [`Ctx`] first, each marking its context done when it
+//! returns.
+//!
+//! Offsetting, moving faces and thickening report
+//! [`Stage::Offsetting`](super::Stage::Offsetting), and deleting faces
+//! [`Stage::Deleting`](super::Stage::Deleting); they poll as they go, within the booleans they
+//! run. The other functions poll before they start.
+
+pub use crate::edit::twins::*;
 
 use crate::{
     Result,
@@ -23,28 +30,10 @@ pub fn shell(
     ctx.finish(crate::edit::shell(s, open, thickness, wall, feature))
 }
 
-/// [`crate::edit::offset`], under `ctx`.
-pub fn offset(ctx: &Ctx, s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::edit::offset(s, distance, feature))
-}
-
-/// [`crate::edit::thicken`], under `ctx`.
-pub fn thicken(ctx: &Ctx, s: &Brep, faces: &[FaceId], thickness: f64) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::edit::thicken(s, faces, thickness))
-}
-
 /// [`crate::edit::affine`], under `ctx`.
 pub fn affine(ctx: &Ctx, b: &Brep, a: &Affine) -> Result<Brep> {
     ctx.poll()?;
     ctx.finish(crate::edit::affine(b, a))
-}
-
-/// [`crate::edit::delete_faces`], under `ctx`.
-pub fn delete_faces(ctx: &Ctx, s: &Brep, faces: &[FaceId]) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::edit::delete_faces(s, faces))
 }
 
 /// [`crate::edit::draft_parted`], under `ctx`.
@@ -78,17 +67,6 @@ pub fn shell_rounded(
 pub fn draft(ctx: &Ctx, b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<Brep> {
     ctx.poll()?;
     ctx.finish(crate::edit::draft(b, faces, neutral, angle))
-}
-
-/// [`crate::edit::offset_faces`], under `ctx`.
-#[allow(clippy::disallowed_types)]
-pub fn offset_faces(
-    ctx: &Ctx,
-    b: &Brep,
-    by: &std::collections::HashMap<FaceId, f64>,
-) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::edit::offset_faces(b, by))
 }
 
 /// [`crate::edit::move_faces`], under `ctx`.

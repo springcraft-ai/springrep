@@ -40,3 +40,10 @@ impl std::error::Error for Error {}
 pub(crate) fn invalid<T>(msg: impl Into<String>) -> Result<T> {
     Err(Error::InvalidInput(msg.into()))
 }
+
+/// What a fallback tried after an operation failed with `first` reports when it fails too:
+/// [`Error::Canceled`] where the fallback was canceled, so a cancel is never taken for the
+/// first failure, and `first` otherwise.
+pub(crate) fn unless_canceled(first: Error) -> impl FnOnce(Error) -> Error {
+    move |e| if e == Error::Canceled { e } else { first }
+}

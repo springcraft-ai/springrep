@@ -212,7 +212,9 @@ fn a_branch_is_traced_both_ways_from_a_seed_in_its_middle() {
         max: Vec3::new(7.0, 6.0, 6.0),
     };
     let seed = Vec3::new(11f64.sqrt(), 5.0, 0.0);
-    let curves = march::trace(&a, &b, &region, &[seed]).unwrap().0;
+    let curves = march::trace(&crate::ctx::Ctx::NONE, &a, &b, &region, &[seed])
+        .unwrap()
+        .0;
     assert_eq!(curves.len(), 1);
     let c = &curves[0];
     let (p, q) = (c.curve.eval(c.range.0), c.curve.eval(c.range.1));
@@ -353,7 +355,7 @@ fn edges_meetings_are_placed_whatever_order_they_were_found_in() {
     let (a, b) = hair_moved();
     let placed = |reverse: bool| {
         let mut w = Work::new([&a, &b]);
-        w.pierce();
+        w.pierce().unwrap();
         w.cross_edges();
         w.intersect_faces().unwrap();
         if reverse {
@@ -551,7 +553,8 @@ fn branches_through_two_touching_points_a_step_apart_reach_both() {
         Vec3::new(0.05, 0.5, 0.0),
         Vec3::new(-0.05, -0.5, 0.0),
     ];
-    let (curves, crossings) = march::trace(&plane, &saddle, &region, &seeds).unwrap();
+    let (curves, crossings) =
+        march::trace(&crate::ctx::Ctx::NONE, &plane, &saddle, &region, &seeds).unwrap();
     assert_eq!(crossings.len(), 2);
     for x in [-0.02, 0.02] {
         let c = Vec3::new(x, 0.0, 0.0);
@@ -1230,7 +1233,7 @@ fn a_hair_moved_copy_whose_meeting_passes_a_hair_from_its_poles_combines_with_it
 }
 
 fn combined_unsnapped(a: &Brep, b: &Brep, op: Op) -> Result<Brep> {
-    combine(a, b, op, &Facts::default())
+    combine(&crate::ctx::Ctx::NONE, a, b, op, &Facts::default())
 }
 
 #[test]

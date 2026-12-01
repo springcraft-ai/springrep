@@ -7,7 +7,9 @@ use super::{
     near::{ON_SHEET, front},
 };
 use crate::{
-    boolean, check, edit,
+    boolean, check,
+    ctx::Ctx,
+    edit,
     error::{Error, Result, invalid},
     tol,
     topo::{Brep, FaceId},
@@ -36,6 +38,47 @@ pub fn thicken(
     corners: Corners,
     feature: &str,
 ) -> Result<Brep> {
+    twins::thicken(&Ctx::NONE, sheet, front, back, corners, feature)
+}
+
+/// The functions of [`crate::ctx::sheet`] that poll as they go: thickening, with a [`Ctx`] first.
+pub(crate) mod twins {
+    use super::Corners;
+    use crate::{
+        Result,
+        ctx::{Ctx, Stage},
+        topo::Brep,
+    };
+
+    /// [`crate::sheet::thicken`], under `ctx`. It reports
+    /// [`Stage::Offsetting`](crate::ctx::Stage::Offsetting), and runs its booleans under the same
+    /// context without progress of their own.
+    pub fn thicken(
+        ctx: &Ctx,
+        sheet: &Brep,
+        front: f64,
+        back: f64,
+        corners: Corners,
+        feature: &str,
+    ) -> Result<Brep> {
+        ctx.poll()?;
+        ctx.enter(Stage::Offsetting, None);
+        let inner = ctx.clone_without_progress();
+        ctx.finish(super::thicken_in(
+            &inner, sheet, front, back, corners, feature,
+        ))
+    }
+}
+
+/// [`thicken`] under `ctx`, which its booleans poll; it records no progress.
+fn thicken_in(
+    ctx: &Ctx,
+    sheet: &Brep,
+    front: f64,
+    back: f64,
+    corners: Corners,
+    feature: &str,
+) -> Result<Brep> {
     if !(front >= 0.0 && back >= 0.0 && (front + back).is_finite()) {
         return invalid("a sheet's thickness on each side must be finite and at least zero");
     }
@@ -52,13 +95,14 @@ pub fn thicken(
     }
     let mut parts = Vec::new();
     if front > tol::LINEAR {
-        parts.push(one_side(sheet, front, corners, feature)?);
+        parts.push(one_side(ctx, sheet, front, corners, feature)?);
     }
     if back > tol::LINEAR {
-        parts.push(one_side(&flipped(sheet)?, back, corners, feature)?);
+        ctx.poll()?;
+        parts.push(one_side(ctx, &flipped(sheet)?, back, corners, feature)?);
     }
     let mut out = match &parts[..] {
-        [a, b] => boolean::union(a, b)?,
+        [a, b] => boolean::twins::union_in(ctx, a, b)?,
         _ => parts.pop().expect("one side is thicker than the tolerance"),
     };
     for g in out.face_ids().collect::<Vec<_>>() {
@@ -84,7 +128,7 @@ pub fn thicken(
 /// the sheet's faces moved `d` out of the solid of the points within `d` of it on its back, whose
 /// faces beside the sheet's boundary lie along the sheet's normals there: that solid with them
 /// moved, less it.
-fn one_side(sheet: &Brep, d: f64, corners: Corners, feature: &str) -> Result<Brep> {
+fn one_side(ctx: &Ctx, sheet: &Brep, d: f64, corners: Corners, feature: &str) -> Result<Brep> {
     match corners {
         Corners::Rounded => front(sheet, d, feature),
         Corners::Sharp => {
@@ -102,7 +146,7 @@ fn one_side(sheet: &Brep, d: f64, corners: Corners, feature: &str) -> Result<Bre
             // with a margin; where the sharp corner carries the moved face further than that, or
             // past the end of a B-spline surface's domain, the move fails. That is the limit of
             // the fit, not a fault in the sheet, and is refused as unsupported.
-            edit::thicken(&behind, &faces, d).map_err(|e| match e {
+            edit::thicken_in(ctx, &behind, &faces, d).map_err(|e| match e {
                 Error::InvalidInput(_) | Error::InvalidResult(_) if fitted(sheet) => {
                     Error::Unsupported(format!(
                         "sharp corners of a sheet with a face whose offset is fitted, where its \

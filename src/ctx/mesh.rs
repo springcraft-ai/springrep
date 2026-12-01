@@ -1,5 +1,10 @@
-//! The functions of [`crate::mesh`], with a [`Ctx`] first. Each polls before it starts and
-//! marks its context done when it returns.
+//! The functions of [`crate::mesh`], with a [`Ctx`] first, each marking its context done when it
+//! returns.
+//!
+//! Tessellating reports [`Stage::Meshing`](super::Stage::Meshing), counting faces, and polls
+//! before each. The other functions are quick, and poll before they start.
+
+pub use crate::mesh::twins::*;
 
 use crate::{
     Result,
@@ -20,12 +25,6 @@ pub fn edge_params(
 ) -> Result<Vec<f64>> {
     ctx.poll()?;
     ctx.finish(Ok(crate::mesh::edge_params(curve, t0, t1, opt)))
-}
-
-/// [`crate::mesh::tessellate`], under `ctx`.
-pub fn tessellate(ctx: &Ctx, b: &Brep, opt: &MeshOptions) -> Result<Mesh> {
-    ctx.poll()?;
-    ctx.finish(crate::mesh::tessellate(b, opt))
 }
 
 /// [`crate::mesh::report`], under `ctx`.

@@ -15,6 +15,7 @@ pub(crate) use helix::SCREW_FIT;
 #[cfg(test)]
 pub(crate) use helix::sheet as screw_sheet;
 pub use helix::{Helix, helix};
+pub(crate) use solid::twins;
 pub use solid::{Motion, solid};
 pub use until::{Meet, extrude_to_next, revolve_to_next};
 

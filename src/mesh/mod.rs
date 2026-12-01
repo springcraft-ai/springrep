@@ -26,6 +26,7 @@ use predicates::orient;
 
 use crate::{
     Error, Result,
+    ctx::{Ctx, Stage},
     geom::{Curve, Surface},
     math::{Point3, Vec2, Vec3},
     threads,
@@ -332,12 +333,38 @@ fn plain(b: &Brep) -> bool {
 
 /// Tessellates every face of `b` within `opt`.
 pub fn tessellate(b: &Brep, opt: &MeshOptions) -> Result<Mesh> {
-    let threads = if plain(b) { 1 } else { usize::MAX };
-    tessellate_on(threads, b, opt)
+    twins::tessellate(&Ctx::NONE, b, opt)
 }
 
-/// [`tessellate`] on at most `threads` threads: the mesh is the same on any number.
-fn tessellate_on(threads: usize, b: &Brep, opt: &MeshOptions) -> Result<Mesh> {
+/// The functions of [`crate::ctx::mesh`]: tessellation, with a [`Ctx`] first.
+pub(crate) mod twins {
+    use super::{Mesh, MeshOptions};
+    use crate::{Result, ctx::Ctx, topo::Brep};
+
+    /// [`crate::mesh::tessellate`], under `ctx`. It reports
+    /// [`Stage::Meshing`](crate::ctx::Stage::Meshing), counting faces; the edges are sampled
+    /// before the first face is counted.
+    pub fn tessellate(ctx: &Ctx, b: &Brep, opt: &MeshOptions) -> Result<Mesh> {
+        ctx.finish(super::tessellate_in(ctx, b, opt))
+    }
+}
+
+/// [`tessellate`] under `ctx`, leaving it at [`Stage::Meshing`](crate::ctx::Stage::Meshing) for
+/// another operation to go on.
+pub(crate) fn tessellate_in(ctx: &Ctx, b: &Brep, opt: &MeshOptions) -> Result<Mesh> {
+    let threads = if plain(b) { 1 } else { usize::MAX };
+    tessellate_on(ctx, threads, b, opt)
+}
+
+/// [`tessellate`] under `ctx`, on at most `threads` threads: the mesh is the same on any number.
+pub(crate) fn tessellate_on(
+    ctx: &Ctx,
+    threads: usize,
+    b: &Brep,
+    opt: &MeshOptions,
+) -> Result<Mesh> {
+    ctx.enter(Stage::Meshing, Some(b.face_count()));
+    ctx.poll()?;
     let positive = |x: f64| x > 0.0 && x.is_finite();
     if !positive(opt.linear) || !positive(opt.angular) {
         return Err(Error::InvalidInput(format!(
@@ -372,6 +399,7 @@ fn tessellate_on(threads: usize, b: &Brep, opt: &MeshOptions) -> Result<Mesh> {
         }
     });
     let mut params = params;
+    ctx.poll()?;
     // Two edges between one pair of vertices, each drawn as one chord, would draw one segment
     // that all four of their faces use.
     let mut by_ends: HashMap<(usize, usize), Vec<usize>> = HashMap::default();
@@ -413,7 +441,8 @@ fn tessellate_on(threads: usize, b: &Brep, opt: &MeshOptions) -> Result<Mesh> {
     held_points_on_edges(b, &mut samples);
     uncross(threads, b, &edges, &mut samples, &mut mesh.positions);
     drop_unresolved(b, &edges, &mut samples);
-    faces(threads, b, opt, &samples, &mut mesh)?;
+    ctx.poll()?;
+    faces(ctx, threads, b, opt, &samples, &mut mesh)?;
     Ok(mesh)
 }
 
@@ -920,8 +949,9 @@ fn fit_faces(
 }
 
 /// Meshes every face, on as many threads as the machine offers and at most `threads`, and appends
-/// them to `mesh`.
+/// them to `mesh`. Each face polls `ctx` before it starts and counts as done when it is meshed.
 fn faces(
+    ctx: &Ctx,
     threads: usize,
     b: &Brep,
     opt: &MeshOptions,
@@ -930,9 +960,22 @@ fn faces(
 ) -> Result<()> {
     let ids: Vec<FaceId> = b.face_ids().collect();
     let positions = &mesh.positions;
-    let results = par_map(threads, ids.len(), |i| {
-        face::mesh_face(b, ids[i], opt, samples, positions)
-    });
+    // Unwatched, the loop is the one it was before contexts: polls in it, even ones that can never
+    // fire, lead the compiler to build the meshing about 0.3% slower in counted instructions.
+    let results = if ctx.is_watched() {
+        par_map(threads, ids.len(), |i| {
+            ctx.poll()?;
+            let meshed = face::mesh_face(b, ids[i], opt, samples, positions);
+            ctx.advance();
+            meshed
+        })
+    } else {
+        par_map(threads, ids.len(), |i| {
+            face::mesh_face(b, ids[i], opt, samples, positions)
+        })
+    };
+    // A face that failed before a cancel landed elsewhere is not the answer: the run was canceled.
+    ctx.poll()?;
     let mut meshes = Vec::with_capacity(ids.len());
     for (r, &f) in results.into_iter().zip(&ids) {
         let named = |m: String| {

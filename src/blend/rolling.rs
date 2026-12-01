@@ -73,6 +73,7 @@ use crate::{
         face_domain,
     },
     check,
+    ctx::Ctx,
     geom::{BSpline, Circle, Curve, NurbsCurve, NurbsSurface, Pipe, Surface, Torus},
     math::{Frame, Point3, Vec2, Vec3},
     tol,
@@ -2012,13 +2013,14 @@ impl Trim {
     }
 }
 
-fn fit_trim(roll: &Roll, e: &End, from: f64) -> Result<Trim> {
+fn fit_trim(ctx: &Ctx, roll: &Roll, e: &End, from: f64) -> Result<Trim> {
     for &n in &SAMPLES {
         let vs: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
         let mut samples = Vec::with_capacity(n + 1);
         let mut pts = Vec::with_capacity(n + 1);
         let mut last = from;
         for &v in &vs {
+            ctx.poll()?;
             let s = roll.trim_at(e, v, last)?;
             last = s;
             samples.push((v, s));
@@ -2027,6 +2029,7 @@ fn fit_trim(roll: &Roll, e: &End, from: f64) -> Result<Trim> {
         let curve = BSpline::interpolate_at(&pts, &vs)?;
         let mut worst = 0.0f64;
         for (i, &(_, near)) in samples[..n].iter().enumerate() {
+            ctx.poll()?;
             let v = (i as f64 + 0.5) / n as f64;
             let s = roll.trim_at(e, v, near)?;
             let p = roll.section(s, None)?.at(v)?;
@@ -2040,11 +2043,11 @@ fn fit_trim(roll: &Roll, e: &End, from: f64) -> Result<Trim> {
 }
 
 /// Each end's trim, and its least and greatest `s*` set on the end.
-fn trims_of(roll: &Roll, ends: &mut [End]) -> Result<Vec<Trim>> {
+fn trims_of(ctx: &Ctx, roll: &Roll, ends: &mut [End]) -> Result<Vec<Trim>> {
     let mut trims = Vec::with_capacity(ends.len());
     for (k, e) in ends.iter_mut().enumerate() {
         let from = if k == 0 { 0.0 } else { roll.total };
-        let t = fit_trim(roll, e, from)?;
+        let t = fit_trim(ctx, roll, e, from)?;
         e.lo = t.samples.iter().map(|x| x.1).fold(f64::INFINITY, f64::min);
         e.hi = t
             .samples
@@ -2510,6 +2513,7 @@ fn chain(body: &Brep, picked: &[Picked]) -> Option<(Vec<Link>, bool)> {
 /// nearest `from`. Only a ball's sections may stand square to the centres' path or run on through
 /// tangent chain vertices: a circle's or a bevel's stand square to the chain, cut at each vertex.
 pub(super) fn swept(
+    ctx: &Ctx,
     body: &Brep,
     picked: &[Picked],
     shape: Shape,
@@ -2522,7 +2526,7 @@ pub(super) fn swept(
         Shape::Circle { .. } => Some("a round of varying radius along a curved edge"),
         Shape::Bevel { .. } | Shape::Angled { .. } => Some("a chamfer along a curved edge"),
     };
-    let made = swept_either(body, picked, shape, from, names, spines);
+    let made = swept_either(ctx, body, picked, shape, from, names, spines);
     match (made, what) {
         (Err(Error::Unsupported(m)), Some(what)) => Err(Error::Unsupported(m.replacen(
             "a rolling-ball fillet",
@@ -2535,6 +2539,7 @@ pub(super) fn swept(
 
 /// [`swept`] along the curves past an open chain's ends, falling back to straight.
 fn swept_either(
+    ctx: &Ctx,
     body: &Brep,
     picked: &[Picked],
     shape: Shape,
@@ -2544,11 +2549,20 @@ fn swept_either(
 ) -> Result<Brep> {
     #[cfg(test)]
     if let Some(past) = PAST.get() {
-        return swept_past(body, picked, shape, from, names, spines, past);
+        return swept_past(ctx, body, picked, shape, from, names, spines, past);
     }
     let open = chain(body, picked).is_some_and(|(_, closed)| !closed);
-    match swept_past(body, picked, shape, from, names, spines, Past::Curve) {
-        Err(_) if open => swept_past(body, picked, shape, from, names, spines, Past::Straight),
+    match swept_past(ctx, body, picked, shape, from, names, spines, Past::Curve) {
+        Err(e) if e != Error::Canceled && open => swept_past(
+            ctx,
+            body,
+            picked,
+            shape,
+            from,
+            names,
+            spines,
+            Past::Straight,
+        ),
         made => made,
     }
 }
@@ -2572,7 +2586,9 @@ thread_local! {
 /// that refuse, it is made again with a cut at every vertex as well, as it was before it ran on
 /// through them. Run on straight, the fallback that is the fillet as it was made before, it is cut
 /// at every vertex.
+#[allow(clippy::too_many_arguments)]
 fn swept_past(
+    ctx: &Ctx,
     body: &Brep,
     picked: &[Picked],
     shape: Shape,
@@ -2589,7 +2605,7 @@ fn swept_past(
     let join = join && shape.ball();
     let roll = |spine: bool, join: bool, joined: &mut bool| {
         rolled(
-            body, picked, shape, from, names, spine, join, joined, spines, past,
+            ctx, body, picked, shape, from, names, spine, join, joined, spines, past,
         )
     };
     roll(false, join, &mut joined)
@@ -2617,6 +2633,7 @@ fn swept_past(
 /// any.
 #[allow(clippy::too_many_arguments)]
 fn rolled(
+    ctx: &Ctx,
     body: &Brep,
     picked: &[Picked],
     shape: Shape,
@@ -2816,7 +2833,7 @@ fn rolled(
             });
         }
     }
-    let mut trims = trims_of(&roll, &mut ends)?;
+    let mut trims = trims_of(ctx, &roll, &mut ends)?;
 
     // Where each side's contact crosses its junction at each inner vertex.
     let mut crossing: Vec<[Option<f64>; 2]> = Vec::with_capacity(inner);
@@ -2904,7 +2921,7 @@ fn rolled(
         roll.stretches = stretches;
         // The trims again, in the blend's parameter.
         if !closed {
-            trims = trims_of(&roll, &mut ends)?;
+            trims = trims_of(ctx, &roll, &mut ends)?;
         }
     }
 
@@ -3720,6 +3737,7 @@ pub(in crate::blend) fn round_section_along(
     let picked = picked_alone(body, e, None)?;
     let names = [BTreeSet::from([FaceName::new(feature, "round")])];
     swept(
+        &Ctx::NONE,
         body,
         &[picked],
         Shape::Circle { radius },
@@ -3760,6 +3778,7 @@ pub(in crate::blend) fn chamfer_along(
     let picked = picked_alone(body, e, Some(first))?;
     let names = [BTreeSet::from([FaceName::new(feature, "bevel")])];
     swept(
+        &Ctx::NONE,
         body,
         &[picked],
         Shape::Bevel {

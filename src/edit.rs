@@ -9,6 +9,7 @@ use crate::{
     blend,
     blend::shaped::plane_of,
     boolean,
+    ctx::Ctx,
     error::{Error, Result},
     geom::{Curve, Surface},
     math::{Aabb, Frame, Point3, Vec2, Vec3},
@@ -32,6 +33,7 @@ mod parallel;
 mod parted;
 mod rounded;
 pub(crate) mod tweak;
+pub(crate) mod twins;
 
 pub use affine::{Affine, affine};
 use between::{Pairing, between};
@@ -73,7 +75,7 @@ pub fn shell(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &st
             .map(|f| (f, if open.contains(&f) { open_by } else { by }))
             .filter(|&(_, d)| d != 0.0)
             .collect();
-        let (out, closed, kept) = tweak::offset_faces_traced(s, &by)?;
+        let (out, closed, kept) = tweak::offset_faces_traced(&Ctx::NONE, s, &by)?;
         closed_beside(
             s,
             &turned,
@@ -221,7 +223,7 @@ fn hollowed(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
         .filter(|f| !open.contains(f))
         .map(|f| (f, -t))
         .collect();
-    let closed = tweak::offset_faces_closing(s, &by)
+    let closed = tweak::offset_faces_closing(&Ctx::NONE, s, &by)
         .map(|(_, closed)| closed)
         .unwrap_or_default();
     for &e in &concave_edges(s)? {
@@ -235,7 +237,7 @@ fn hollowed(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
     if rounded::square_openings(s, open).is_err() {
         return refuse();
     }
-    let mut cavity = rounded::near_inside(s, open, t, feature)?;
+    let mut cavity = rounded::near_inside(&Ctx::NONE, s, open, t, feature)?;
     let inner = FaceName::new(feature, FaceName::INNER);
     for f in cavity.face_ids().collect::<Vec<_>>() {
         cavity.set_face_names(f, std::iter::once(inner.clone()).collect());
@@ -261,11 +263,16 @@ fn hollowed(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
 /// on the way, `s` less a slab for each face, a tube about each concave edge and a ball about each
 /// concave corner. A solid the shrink splits keeps every piece.
 pub fn offset(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
+    twins::offset(&Ctx::NONE, s, distance, feature)
+}
+
+/// [`offset`] under `ctx`, which its booleans poll; it records no progress.
+pub(crate) fn offset_in(ctx: &Ctx, s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
     if distance == 0.0 {
         return Ok(s.clone());
     }
     if distance < 0.0 {
-        return rounded::shrunk(s, -distance, feature);
+        return rounded::shrunk(ctx, s, -distance, feature);
     }
     // A convex polyhedron, one drilled straight through by round holes, a solid of revolution and
     // a torus grown past its axis are built in closed form; anything those decline, the general
@@ -277,7 +284,8 @@ pub fn offset(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
     {
         return Ok(out);
     }
-    moved_and_rounded(s, distance, feature).or_else(|e| grown(s, distance, feature).map_err(|_| e))
+    moved_and_rounded(ctx, s, distance, feature)
+        .or_else(|e| grown(ctx, s, distance, feature).map_err(crate::error::unless_canceled(e)))
 }
 
 /// Whether face `f` is a cone whose apex is a convex point: its outward normal leans away from
@@ -299,10 +307,10 @@ fn convex_apex(s: &Brep, f: FaceId) -> bool {
 
 /// `s` grown by `distance` as the union of `s` with the points near each face, each convex edge
 /// and each corner (Rossignac and Requicha 1986).
-fn grown(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
+fn grown(ctx: &Ctx, s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
     let edges = convex_edges(s)?;
     let mut parts = vec![s.clone()];
-    parts.extend(near::slabs(s, s.face_ids(), distance, feature)?);
+    parts.extend(near::slabs(ctx, s, s.face_ids(), distance, feature)?);
     for &e in &edges {
         parts.push(round_tube(s, &edges, e, distance, feature)?);
     }
@@ -310,12 +318,12 @@ fn grown(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
         parts.push(corner_ball(s.vertex(v).point, distance, feature)?);
     }
     let refs: Vec<&Brep> = parts.iter().collect();
-    boolean::union_all(&refs)
+    boolean::twins::union_all_in(ctx, &refs)
 }
 
 /// [`offset`] by moving the faces and rounding the convex edges.
-fn moved_and_rounded(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
-    moved_and_rounded_by(s, distance, feature, round_spine)
+fn moved_and_rounded(ctx: &Ctx, s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
+    moved_and_rounded_by(ctx, s, distance, feature, round_spine)
 }
 
 /// What finds the edge of the solid a blend round rolls along, where the move did not keep the
@@ -325,6 +333,7 @@ type SpineFinder = fn(&Brep, &[EdgeId], &Brep, FaceId, f64) -> Option<usize>;
 /// [`moved_and_rounded`], each round's edge found by `spine` where the move did not keep the
 /// topology; an error where it finds none, which leaves the offset to [`grown`].
 fn moved_and_rounded_by(
+    ctx: &Ctx,
     s: &Brep,
     distance: f64,
     feature: &str,
@@ -339,7 +348,7 @@ fn moved_and_rounded_by(
         ));
     }
     let by: HashMap<FaceId, f64> = s.face_ids().map(|f| (f, distance)).collect();
-    let (moved, closed, same_topology) = tweak::offset_faces_traced(s, &by)?;
+    let (moved, closed, same_topology) = tweak::offset_faces_traced(ctx, s, &by)?;
     // A hole's rim is rounded by the dimple below; any other convex edge beside a face that
     // closed would leave its round missing.
     let closed: Vec<FaceId> = closed
@@ -394,7 +403,8 @@ fn moved_and_rounded_by(
     } else {
         // The blend names its faces under a feature of its own, renamed below after the convex
         // edges of `s`, so a face of `s` that already carries `<feature>.round_<i>` keeps it.
-        let rounded = blend::fillet_edges_mitred_about(&moved, &edges, distance, &spines, BLEND)?;
+        let rounded =
+            blend::fillet_edges_mitred_about(ctx, &moved, &edges, distance, &spines, BLEND)?;
         let index = |g: FaceId, j: usize| -> Option<usize> {
             // A move that kept the topology keeps every edge's id.
             if same_topology && let Some(i) = convex.iter().position(|&e| e == edges[j]) {
@@ -448,20 +458,21 @@ fn moved_and_rounded_by(
                 let (_, up) = plane_of(s, g)?;
                 let hollow = dimple(rim.frame.origin, up, radius, distance, feature)?;
                 let hollow = rim_named(hollow, &convex, e, feature);
-                let hollow = not_near_others(s, hollow, &[g], &walls, &convex, distance, feature)?;
+                let hollow =
+                    not_near_others(ctx, s, hollow, &[g], &walls, &convex, distance, feature)?;
                 if hollow.face_count() > 0 {
-                    out = boolean::difference(&out, &hollow)?;
+                    out = boolean::twins::difference_in(ctx, &out, &hollow)?;
                 }
             }
         }
     }
     for &g in &beside {
-        kept.push(near::slab(s, g, distance, feature)?);
+        kept.push(near::slab(ctx, s, g, distance, feature)?);
     }
     if !kept.is_empty() {
         let mut parts = vec![&out];
         parts.extend(kept.iter());
-        out = boolean::union_all(&parts)?;
+        out = boolean::twins::union_all_in(ctx, &parts)?;
     }
     Ok(out)
 }
@@ -471,7 +482,9 @@ fn moved_and_rounded_by(
 /// a boss's edge beside the hole, stays open. The points near the rest are the slabs of its faces,
 /// the tubes about its convex edges `convex` and the balls about its corners (Rossignac and
 /// Requicha 1986), each taken where its box meets the dimple's.
+#[allow(clippy::too_many_arguments)]
 fn not_near_others(
+    ctx: &Ctx,
     s: &Brep,
     mut hollow: Brep,
     skip: &[FaceId],
@@ -492,7 +505,7 @@ fn not_near_others(
             && !walls.contains(&h)
             && overlap(&grown(measure::face_bbox(s, h)), &reach)
         {
-            near.push(near::slab(s, h, distance, feature)?);
+            near.push(near::slab(ctx, s, h, distance, feature)?);
         }
     }
     let on_wall = |e: EdgeId| {
@@ -530,7 +543,8 @@ fn not_near_others(
     }
     for piece in &near {
         if overlap(&measure::bbox(piece), &reach) {
-            hollow = boolean::difference(&hollow, piece)?;
+            ctx.poll()?;
+            hollow = boolean::twins::difference_in(ctx, &hollow, piece)?;
             if hollow.face_count() == 0 {
                 break;
             }
@@ -719,8 +733,13 @@ fn dimple(o: Point3, up: Vec3, r: f64, d: f64, feature: &str) -> Result<Brep> {
 /// The solid `faces` sweep moving from 0 to `thickness` along their outward normals, inward where
 /// it is negative: `s` with them moved, less `s`, or `s` less `s` with them moved in.
 pub fn thicken(s: &Brep, faces: &[FaceId], thickness: f64) -> Result<Brep> {
+    twins::thicken(&Ctx::NONE, s, faces, thickness)
+}
+
+/// [`thicken`] under `ctx`, which its booleans poll; it records no progress.
+pub(crate) fn thicken_in(ctx: &Ctx, s: &Brep, faces: &[FaceId], thickness: f64) -> Result<Brep> {
     let by: HashMap<FaceId, f64> = faces.iter().map(|&f| (f, thickness)).collect();
-    let (moved, _, kept) = tweak::offset_faces_traced(s, &by)?;
+    let (moved, _, kept) = tweak::offset_faces_traced(ctx, s, &by)?;
     let (big, small) = if thickness > 0.0 {
         (&moved, s)
     } else {
@@ -741,7 +760,7 @@ pub fn thicken(s: &Brep, faces: &[FaceId], thickness: f64) -> Result<Brep> {
     });
     match slab.and_then(|p| between(&p)) {
         Some(out) => Ok(out),
-        None => boolean::difference(big, small),
+        None => boolean::twins::difference_in(ctx, big, small),
     }
 }
 

@@ -62,10 +62,12 @@ mod rolling;
 mod run;
 mod sew;
 mod strip;
+pub(crate) mod twins;
 
 use crate::pick::faces_named;
 use crate::{
     Error, Result, boolean, check,
+    ctx::Ctx,
     error::invalid,
     geom::{Curve, Surface},
     math::{Frame, Point3, Vec2, Vec3},
@@ -114,7 +116,17 @@ fn by_surface<'a>(pairs: &[(&'a str, &'a str)]) -> Vec<EdgeName<'a>> {
 /// face. Along a tangent chain with an edge no constant section sweeps (an ellipse, a spline), the
 /// bevel is swept square to the chain and fitted within a tenth of the linear tolerance.
 pub fn chamfer(body: &Brep, pairs: &[(&str, &str)], distance: f64, feature: &str) -> Result<Brep> {
-    chamfer_named(body, &by_surface(pairs), distance, feature)
+    twins::chamfer(&Ctx::NONE, body, pairs, distance, feature)
+}
+
+fn chamfer_in(
+    ctx: &Ctx,
+    body: &Brep,
+    pairs: &[(&str, &str)],
+    distance: f64,
+    feature: &str,
+) -> Result<Brep> {
+    chamfer_named_in(ctx, body, &by_surface(pairs), distance, feature)
 }
 
 /// [`chamfer`] of the edges `pairs` name.
@@ -124,7 +136,18 @@ pub fn chamfer_named(
     distance: f64,
     feature: &str,
 ) -> Result<Brep> {
+    twins::chamfer_named(&Ctx::NONE, body, pairs, distance, feature)
+}
+
+fn chamfer_named_in(
+    ctx: &Ctx,
+    body: &Brep,
+    pairs: &[EdgeName],
+    distance: f64,
+    feature: &str,
+) -> Result<Brep> {
     blend(
+        ctx,
         body,
         pairs,
         Kind::Chamfer {
@@ -143,7 +166,19 @@ pub fn chamfer_two_named(
     along_b: f64,
     feature: &str,
 ) -> Result<Brep> {
+    twins::chamfer_two_named(&Ctx::NONE, body, pairs, along_a, along_b, feature)
+}
+
+fn chamfer_two_named_in(
+    ctx: &Ctx,
+    body: &Brep,
+    pairs: &[EdgeName],
+    along_a: f64,
+    along_b: f64,
+    feature: &str,
+) -> Result<Brep> {
     blend(
+        ctx,
         body,
         pairs,
         Kind::Chamfer {
@@ -156,17 +191,38 @@ pub fn chamfer_two_named(
 /// Fillets every edge where a face named `pairs[i].0` meets one named `pairs[i].1`, in one
 /// operation; the round faces are `<feature>.round_<i>` and a vertex blend `<feature>.corner`.
 pub fn fillet(body: &Brep, pairs: &[(&str, &str)], radius: f64, feature: &str) -> Result<Brep> {
-    fillet_named(body, &by_surface(pairs), radius, feature)
+    twins::fillet(&Ctx::NONE, body, pairs, radius, feature)
+}
+
+fn fillet_in(
+    ctx: &Ctx,
+    body: &Brep,
+    pairs: &[(&str, &str)],
+    radius: f64,
+    feature: &str,
+) -> Result<Brep> {
+    fillet_named_in(ctx, body, &by_surface(pairs), radius, feature)
 }
 
 /// [`fillet`] of `edges` themselves, each between two faces. Every face keeps its names.
 pub fn fillet_edges(body: &Brep, edges: &[EdgeId], radius: f64, feature: &str) -> Result<Brep> {
+    twins::fillet_edges(&Ctx::NONE, body, edges, radius, feature)
+}
+
+fn fillet_edges_in(
+    ctx: &Ctx,
+    body: &Brep,
+    edges: &[EdgeId],
+    radius: f64,
+    feature: &str,
+) -> Result<Brep> {
     let (apart, names, skip) = apart_names(body, edges)?;
     let pairs: Vec<EdgeName> = names
         .iter()
         .map(|(a, b)| EdgeName { a, b, exact: true })
         .collect();
     let out = blend_with(
+        ctx,
         &apart,
         &pairs,
         &skip,
@@ -181,6 +237,16 @@ pub fn fillet_edges(body: &Brep, edges: &[EdgeId], radius: f64, feature: &str) -
 
 /// [`chamfer`] of `edges` themselves, each between two faces, set back `distance` on both.
 pub fn chamfer_edges(body: &Brep, edges: &[EdgeId], distance: f64, feature: &str) -> Result<Brep> {
+    twins::chamfer_edges(&Ctx::NONE, body, edges, distance, feature)
+}
+
+fn chamfer_edges_in(
+    ctx: &Ctx,
+    body: &Brep,
+    edges: &[EdgeId],
+    distance: f64,
+    feature: &str,
+) -> Result<Brep> {
     let (apart, names, skip) = apart_names(body, edges)?;
     let pairs: Vec<EdgeName> = names
         .iter()
@@ -189,7 +255,7 @@ pub fn chamfer_edges(body: &Brep, edges: &[EdgeId], distance: f64, feature: &str
     let kind = Kind::Chamfer {
         setback: [distance; 2],
     };
-    let out = blend_with(&apart, &pairs, &skip, kind, feature, true, &[])
+    let out = blend_with(ctx, &apart, &pairs, &skip, kind, feature, true, &[])
         .map_err(|e| own_error(body, e))?;
     Ok(own_names(body, out))
 }
@@ -197,6 +263,26 @@ pub fn chamfer_edges(body: &Brep, edges: &[EdgeId], distance: f64, feature: &str
 /// A chamfer of `edge` itself set back `along_first` on face `first`, one of the two it lies
 /// between, and `along_other` on the other.
 pub fn chamfer_two_edges(
+    body: &Brep,
+    edge: EdgeId,
+    first: FaceId,
+    along_first: f64,
+    along_other: f64,
+    feature: &str,
+) -> Result<Brep> {
+    twins::chamfer_two_edges(
+        &Ctx::NONE,
+        body,
+        edge,
+        first,
+        along_first,
+        along_other,
+        feature,
+    )
+}
+
+fn chamfer_two_edges_in(
+    ctx: &Ctx,
     body: &Brep,
     edge: EdgeId,
     first: FaceId,
@@ -218,7 +304,7 @@ pub fn chamfer_two_edges(
     let kind = Kind::Chamfer {
         setback: [along_first, along_other],
     };
-    let out = blend_with(&apart, &[pair], &skip, kind, feature, true, &[])
+    let out = blend_with(ctx, &apart, &[pair], &skip, kind, feature, true, &[])
         .map_err(|e| own_error(body, e))?;
     Ok(own_names(body, out))
 }
@@ -231,6 +317,18 @@ pub fn chamfer_two_edges(
 /// distance runs with the faces' angle, and the bevel is swept square to the chain and fitted
 /// within a tenth of the linear tolerance.
 pub fn chamfer_distance_angle(
+    body: &Brep,
+    edge: EdgeId,
+    first: FaceId,
+    distance: f64,
+    angle: f64,
+    feature: &str,
+) -> Result<Brep> {
+    twins::chamfer_distance_angle(&Ctx::NONE, body, edge, first, distance, angle, feature)
+}
+
+fn chamfer_distance_angle_in(
+    ctx: &Ctx,
     body: &Brep,
     edge: EdgeId,
     first: FaceId,
@@ -276,7 +374,7 @@ pub fn chamfer_distance_angle(
             })
             .collect();
         let shape = rolling::Shape::Angled { distance, angle };
-        let out = rolling::swept(&apart, &picked, shape, None, &names, &[])
+        let out = rolling::swept(ctx, &apart, &picked, shape, None, &names, &[])
             .map_err(|e| own_error(body, e))?;
         return Ok(own_names(body, out));
     }
@@ -289,7 +387,7 @@ pub fn chamfer_distance_angle(
     let kind = Kind::Chamfer {
         setback: [distance, other],
     };
-    let out = blend_with(&apart, &[pair], &skip, kind, feature, true, &[])
+    let out = blend_with(ctx, &apart, &[pair], &skip, kind, feature, true, &[])
         .map_err(|e| own_error(body, e))?;
     Ok(own_names(body, out))
 }
@@ -360,18 +458,20 @@ fn bevel_reach(s: &Section, distance: f64, angle: f64) -> Result<f64> {
 /// ball kept from swinging round it: the solid `body` grown by `radius` rounds this way, whose
 /// faces moved out meet over the concave edge where the growth leaves it sharp.
 pub(crate) fn fillet_edges_mitred(
+    ctx: &Ctx,
     body: &Brep,
     edges: &[EdgeId],
     radius: f64,
     feature: &str,
 ) -> Result<Brep> {
-    fillet_edges_mitred_about(body, edges, radius, &[], feature)
+    fillet_edges_mitred_about(ctx, body, edges, radius, &[], feature)
 }
 
 /// [`fillet_edges_mitred`], told of `spines`: curves the ball's centres run along beside some of
 /// the edges, as an offset knows them, so the rolling ball's surface there is the pipe about
 /// them, fitted from its exact form ([`Spine`]).
 pub(crate) fn fillet_edges_mitred_about(
+    ctx: &Ctx,
     body: &Brep,
     edges: &[EdgeId],
     radius: f64,
@@ -384,6 +484,7 @@ pub(crate) fn fillet_edges_mitred_about(
         .map(|(a, b)| EdgeName { a, b, exact: true })
         .collect();
     let out = blend_with(
+        ctx,
         &apart,
         &pairs,
         &skip,
@@ -521,7 +622,17 @@ fn apart_names(body: &Brep, edges: &[EdgeId]) -> Result<Apart> {
 
 /// [`fillet`] of the edges `pairs` name.
 pub fn fillet_named(body: &Brep, pairs: &[EdgeName], radius: f64, feature: &str) -> Result<Brep> {
-    blend(body, pairs, Kind::Fillet { radius }, feature)
+    twins::fillet_named(&Ctx::NONE, body, pairs, radius, feature)
+}
+
+fn fillet_named_in(
+    ctx: &Ctx,
+    body: &Brep,
+    pairs: &[EdgeName],
+    radius: f64,
+    feature: &str,
+) -> Result<Brep> {
+    blend(ctx, body, pairs, Kind::Fillet { radius }, feature)
 }
 
 /// A picked edge: `faces[k]` is the face `coedges[k]` belongs to, `faces[0]` the one carrying the
@@ -656,13 +767,21 @@ enum Clip {
     },
 }
 
-pub(crate) fn blend(body: &Brep, pairs: &[EdgeName], kind: Kind, feature: &str) -> Result<Brep> {
-    blend_with(body, pairs, &[], kind, feature, true, &[])
+pub(crate) fn blend(
+    ctx: &Ctx,
+    body: &Brep,
+    pairs: &[EdgeName],
+    kind: Kind,
+    feature: &str,
+) -> Result<Brep> {
+    blend_with(ctx, body, pairs, &[], kind, feature, true, &[])
 }
 
 /// [`blend`], the ball's swing round concave edges between its rounds put back where `swing`, and
 /// no edge through a point of `skip` picked by the pairs' names.
+#[allow(clippy::too_many_arguments)]
 fn blend_with(
+    ctx: &Ctx,
     body: &Brep,
     pairs: &[EdgeName],
     skip: &[Point3],
@@ -711,17 +830,20 @@ fn blend_with(
             .filter(|(_, c)| **c == Some(false))
             .map(|(pk, _)| pk.clone())
             .collect();
-        let out = blend_picked(body, pairs, skip, concave, kind, feature, swing, spines)?;
+        let out = blend_picked(
+            ctx, body, pairs, skip, concave, kind, feature, swing, spines,
+        )?;
         let again = pick(&out, pairs, skip, false)?;
-        return blend_picked(&out, pairs, skip, again, kind, feature, swing, spines);
+        return blend_picked(ctx, &out, pairs, skip, again, kind, feature, swing, spines);
     }
-    blend_picked(body, pairs, skip, picked, kind, feature, swing, spines)
+    blend_picked(ctx, body, pairs, skip, picked, kind, feature, swing, spines)
 }
 
 /// [`blend`] of the edges `picked` from `pairs`; where `swing`, a fillet's ball swings round each
 /// sharp concave edge two of its pieces meet over ([`corner::sharp`]).
 #[allow(clippy::too_many_arguments)]
 fn blend_picked(
+    ctx: &Ctx,
     body: &Brep,
     pairs: &[EdgeName],
     skip: &[Point3],
@@ -732,7 +854,7 @@ fn blend_picked(
     spines: &[Spine],
 ) -> Result<Brep> {
     blend_settled(
-        body, pairs, skip, picked, kind, feature, swing, false, spines,
+        ctx, body, pairs, skip, picked, kind, feature, swing, false, spines,
     )
 }
 
@@ -740,6 +862,7 @@ fn blend_picked(
 /// one at which its corner balls take an edge whole ([`whole_edge`]).
 #[allow(clippy::too_many_arguments)]
 fn blend_settled(
+    ctx: &Ctx,
     body: &Brep,
     pairs: &[EdgeName],
     skip: &[Point3],
@@ -823,7 +946,7 @@ fn blend_settled(
                     setback: setback.map(|d| [d; 2]),
                 },
             };
-            let out = rolling::swept(body, &chain, shape, None, &names, spines)?;
+            let out = rolling::swept(ctx, body, &chain, shape, None, &names, spines)?;
             if groups.len() == 1 {
                 return Ok(out);
             }
@@ -832,7 +955,7 @@ fn blend_settled(
             return if rest.is_empty() {
                 Ok(out)
             } else {
-                blend_picked(&out, pairs, skip, rest, kind, feature, swing, spines)
+                blend_picked(ctx, &out, pairs, skip, rest, kind, feature, swing, spines)
             };
         }
     }
@@ -884,7 +1007,7 @@ fn blend_settled(
         return if rest.is_empty() {
             Ok(out)
         } else {
-            blend_picked(&out, pairs, skip, rest, kind, feature, swing, spines)
+            blend_picked(ctx, &out, pairs, skip, rest, kind, feature, swing, spines)
         };
     }
     check_apart(body, &picked, &sections, &outlines)?;
@@ -1124,7 +1247,9 @@ fn blend_settled(
         let kind = Kind::Fillet {
             radius: full * radius,
         };
-        return blend_settled(body, pairs, skip, asked, kind, feature, swing, true, spines);
+        return blend_settled(
+            ctx, body, pairs, skip, asked, kind, feature, swing, true, spines,
+        );
     }
 
     // Where every piece ends square, on a plane or at a corner with one other, each blend face is
@@ -1365,6 +1490,7 @@ fn blend_settled(
         Some(Method::Sewn) => return sewn.map_err(Error::Unsupported),
         Some(Method::Tools) => {
             return saddled(by_tools(
+                ctx,
                 body,
                 &picked,
                 &sections,
@@ -1383,6 +1509,7 @@ fn blend_settled(
     let tooled = |tools| {
         let out = crossed_tools.clone().and_then(|crossed_tools| {
             saddled(by_tools(
+                ctx,
                 body,
                 &picked,
                 &sections,
@@ -1620,6 +1747,7 @@ fn ended_at_vertices(mut tool: Brep) -> Brep {
 /// no tool ([`vanishes`]) takes nothing.
 #[allow(clippy::too_many_arguments)]
 fn by_tools(
+    ctx: &Ctx,
     body: &Brep,
     picked: &[Picked],
     sections: &[Section],
@@ -1665,7 +1793,7 @@ fn by_tools(
             ));
         };
         let facts = shared_edges(&pieces[pi].1, corner);
-        pieces[pi].1 = boolean::boolean_with(&pieces[pi].1, corner, boolean::Op::Union, &facts)?;
+        pieces[pi].1 = boolean::boolean_in(ctx, &pieces[pi].1, corner, boolean::Op::Union, &facts)?;
     }
     // The corner two pieces cross past joins the first of them, which it meets face to face on
     // the other's wall.
@@ -1681,7 +1809,7 @@ fn by_tools(
             ));
         };
         let facts = shared_edges(&pieces[pi].1, corner);
-        pieces[pi].1 = boolean::boolean_with(&pieces[pi].1, corner, boolean::Op::Union, &facts)?;
+        pieces[pi].1 = boolean::boolean_in(ctx, &pieces[pi].1, corner, boolean::Op::Union, &facts)?;
     }
     let mut cuts = joined(joints, cut_pieces)?;
     let mut adds = joined(joints, add_pieces)?;
@@ -1708,11 +1836,11 @@ fn by_tools(
     let mut out = body.clone();
     for tool in adds {
         let (tool, facts) = sides_on_body(tool, body, picked, &out);
-        out = boolean::boolean_with(&out, &tool, boolean::Op::Union, &facts)?;
+        out = boolean::boolean_in(ctx, &out, &tool, boolean::Op::Union, &facts)?;
     }
     for tool in cuts {
         let (tool, facts) = sides_on_body(tool, body, picked, &out);
-        out = boolean::boolean_with(&out, &tool, boolean::Op::Difference, &facts)?;
+        out = boolean::boolean_in(ctx, &out, &tool, boolean::Op::Difference, &facts)?;
     }
     Ok(out)
 }

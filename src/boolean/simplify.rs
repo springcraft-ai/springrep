@@ -290,7 +290,8 @@ mod tests {
         let a = block(&Frame::WORLD, Vec3::new(2.0, 1.0, 1.0), "a").unwrap();
         let at = Frame::new(Vec3::new(1.0, 0.0, 0.0), Vec3::Z, Vec3::X).unwrap();
         let b = block(&at, Vec3::new(2.0, 1.0, 1.0), "b").unwrap();
-        let joined = combined(&a, &b, Op::Union, &Facts::default()).unwrap();
+        let joined =
+            combined(&crate::ctx::Ctx::NONE, &a, &b, Op::Union, &Facts::default()).unwrap();
         assert!(crate::check::check(&joined).is_empty());
         let merged = merge_edges(joined.clone());
         assert!(merged.edge_ids().count() < joined.edge_ids().count());

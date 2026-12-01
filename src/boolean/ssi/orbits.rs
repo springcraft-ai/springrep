@@ -503,7 +503,7 @@ mod tests {
             .iter()
             .map(|c| c.curve.eval(0.5 * (c.range.0 + c.range.1)))
             .collect();
-        let (traced, _) = march::trace(a, b, &region(), &seeds).unwrap();
+        let (traced, _) = march::trace(&crate::ctx::Ctx::NONE, a, b, &region(), &seeds).unwrap();
         assert_eq!(traced.len(), cs.len());
         let near = |c: &SsiCurve, p: Point3| {
             let t = c.curve.project(p, c.range.0, c.range.1);

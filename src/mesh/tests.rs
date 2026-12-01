@@ -552,8 +552,12 @@ fn a_small_solid_of_flat_faces_is_meshed_alone_as_it_is_on_every_thread() {
         (&rod, false),
     ] {
         assert_eq!(super::plain(solid), alone);
-        let one = super::tessellate_on(1, solid, &opt).unwrap();
-        assert_eq!(one, super::tessellate_on(usize::MAX, solid, &opt).unwrap());
+        let none = &crate::ctx::Ctx::NONE;
+        let one = super::tessellate_on(none, 1, solid, &opt).unwrap();
+        assert_eq!(
+            one,
+            super::tessellate_on(none, usize::MAX, solid, &opt).unwrap()
+        );
         assert_eq!(one, tessellate(solid, &opt).unwrap());
     }
 }

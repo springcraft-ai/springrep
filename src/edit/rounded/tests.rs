@@ -72,11 +72,11 @@ fn an_l_prism_shrunk_rounds_its_concave_edge_both_ways() {
     let d = 1.0;
     let want = (8.0 - 2.0 * d) * (150.0 - 70.0 * d + (5.0 - PI / 4.0) * d * d);
     close(
-        measure::volume(&moved_and_rounded(&b, &[], -d, "o").unwrap()),
+        measure::volume(&moved_and_rounded(&Ctx::NONE, &b, &[], -d, "o").unwrap()),
         want,
     );
     close(
-        measure::volume(&near_inside(&b, &[], d, "o").unwrap()),
+        measure::volume(&near_inside(&Ctx::NONE, &b, &[], d, "o").unwrap()),
         want,
     );
 }

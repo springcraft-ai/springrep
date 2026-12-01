@@ -1,19 +1,11 @@
-//! The functions of [`crate::sew`], with a [`Ctx`] first. Each polls before it starts and
-//! marks its context done when it returns.
+//! The functions of [`crate::sew`], with a [`Ctx`] first, each marking its context done when it
+//! returns.
+//!
+//! Sewing polls as it goes. The other functions poll before they start.
 
-use crate::{
-    Result,
-    ctx::Ctx,
-    geom::NurbsSurface,
-    sew::{Piece, Span},
-    topo::Brep,
-};
+pub use crate::sew::twins::*;
 
-/// [`crate::sew::sew`], under `ctx`.
-pub fn sew(ctx: &Ctx, pieces: &[Piece], tolerance: f64, feature: &str) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::sew::sew(pieces, tolerance, feature))
-}
+use crate::{Result, ctx::Ctx, geom::NurbsSurface, sew::Span};
 
 /// [`crate::sew::coons`], under `ctx`.
 pub fn coons(ctx: &Ctx, boundary: &[Span; 4]) -> Result<NurbsSurface> {

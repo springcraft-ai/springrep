@@ -6,6 +6,7 @@ use std::f64::consts::TAU;
 
 use crate::{
     Error, Result, check,
+    ctx::Ctx,
     error::invalid,
     geom::{Circle, Curve, NurbsCurve, NurbsSurface, Plane, Surface},
     math::{Frame, Point3, Vec2, Vec3},
@@ -272,6 +273,23 @@ fn area(s: &Surface, lp: &[Span]) -> f64 {
 /// volume they close. Each face is named `feature.<piece's name>`. Pieces that do not close a
 /// volume, or meet anywhere but along their shared edges, are an error.
 pub fn sew(pieces: &[Piece], tolerance: f64, feature: &str) -> Result<Brep> {
+    twins::sew(&Ctx::NONE, pieces, tolerance, feature)
+}
+
+/// The function of [`crate::ctx::sew`] that polls as it goes: [`sew`], with a [`Ctx`] first.
+pub(crate) mod twins {
+    use super::Piece;
+    use crate::{Result, ctx::Ctx, topo::Brep};
+
+    /// [`crate::sew::sew`], under `ctx`. It polls as it sews the pieces' points and edges
+    /// together, and once per round of healing them.
+    pub fn sew(ctx: &Ctx, pieces: &[Piece], tolerance: f64, feature: &str) -> Result<Brep> {
+        ctx.poll()?;
+        ctx.finish(super::sew_in(ctx, pieces, tolerance, feature))
+    }
+}
+
+fn sew_in(ctx: &Ctx, pieces: &[Piece], tolerance: f64, feature: &str) -> Result<Brep> {
     if !(tolerance.is_finite() && tolerance >= 0.0) {
         return invalid("a sewing tolerance that is not a finite length");
     }
@@ -325,7 +343,7 @@ pub fn sew(pieces: &[Piece], tolerance: f64, feature: &str) -> Result<Brep> {
             shell: 0,
         });
     }
-    let b = sewn(&parts, tolerance)?;
+    let b = sewn(ctx, &parts, tolerance)?;
     let issues = check::check(&b);
     if issues.is_empty() {
         Ok(b)

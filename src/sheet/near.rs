@@ -13,6 +13,7 @@ use std::f64::consts::{PI, TAU};
 use super::slab::sewn_slab;
 use crate::{
     boolean,
+    ctx::Ctx,
     edit::near::{ball, group_slab_of, slab_groups, slab_of},
     error::{Error, Result},
     geom::{Curve, Surface},
@@ -98,7 +99,7 @@ fn face_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Result<Brep> {
         Surface::Revolution(_) | Surface::Ruled(_) | Surface::Nurbs(_) => {
             sewn_slab(sheet, f, d, feature)?
         }
-        _ => slab_of(sheet, f, d, feature)?,
+        _ => slab_of(&Ctx::NONE, sheet, f, d, feature)?,
     };
     let surface = &sheet.face(f).surface;
     let side: BTreeSet<FaceName> = std::iter::once(FaceName::new(feature, "side")).collect();
@@ -120,7 +121,7 @@ fn face_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Result<Brep> {
 /// surface or on its offset after the sheet face it lies on or over, or after all of them where
 /// its middle lies over none.
 fn group_slab(sheet: &Brep, group: &[FaceId], d: f64, feature: &str) -> Result<Brep> {
-    let mut out = group_slab_of(sheet, group, d, feature)?;
+    let mut out = group_slab_of(&Ctx::NONE, sheet, group, d, feature)?;
     let surface = &sheet.face(group[0]).surface;
     let side: BTreeSet<FaceName> = std::iter::once(FaceName::new(feature, "side")).collect();
     // The sheet face of `group` that the point of the surface nearest `p` lies in.

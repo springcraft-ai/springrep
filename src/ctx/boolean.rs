@@ -1,55 +1,26 @@
-//! The functions of [`crate::boolean`], with a [`Ctx`] first. Each polls before it starts and
-//! marks its context done when it returns.
+//! The functions of [`crate::boolean`], with a [`Ctx`] first, each marking its context done when it
+//! returns.
+//!
+//! A boolean reports [`Stage::Intersecting`](super::Stage::Intersecting) for each pair of faces
+//! whose boxes meet, then [`Stage::Cutting`](super::Stage::Cutting) and
+//! [`Stage::Sewing`](super::Stage::Sewing) for each face, polling as it goes. `union_all` and
+//! `difference_all` report [`Stage::Combining`](super::Stage::Combining) where they run several
+//! booleans. The other functions are quick, and poll before they start.
+
+pub use crate::boolean::twins::*;
 
 use crate::{
     Result,
-    boolean::Op,
     ctx::Ctx,
     geom::Surface,
     math::{Point3, Vec3},
     topo::{Brep, SolidId},
 };
 
-/// [`crate::boolean::union`], under `ctx`.
-pub fn union(ctx: &Ctx, a: &Brep, b: &Brep) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::boolean::union(a, b))
-}
-
-/// [`crate::boolean::difference`], under `ctx`.
-pub fn difference(ctx: &Ctx, a: &Brep, b: &Brep) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::boolean::difference(a, b))
-}
-
-/// [`crate::boolean::intersection`], under `ctx`.
-pub fn intersection(ctx: &Ctx, a: &Brep, b: &Brep) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::boolean::intersection(a, b))
-}
-
 /// [`crate::boolean::apart_groups`], under `ctx`.
 pub fn apart_groups(ctx: &Ctx, parts: &[&Brep]) -> Result<Vec<Vec<usize>>> {
     ctx.poll()?;
     ctx.finish(Ok(crate::boolean::apart_groups(parts)))
-}
-
-/// [`crate::boolean::union_all`], under `ctx`.
-pub fn union_all(ctx: &Ctx, parts: &[&Brep]) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::boolean::union_all(parts))
-}
-
-/// [`crate::boolean::difference_all`], under `ctx`.
-pub fn difference_all(ctx: &Ctx, target: &Brep, tools: &[&Brep]) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::boolean::difference_all(target, tools))
-}
-
-/// [`crate::boolean::boolean`], under `ctx`.
-pub fn boolean(ctx: &Ctx, a: &Brep, b: &Brep, op: Op) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::boolean::boolean(a, b, op))
 }
 
 /// [`crate::boolean::solids_of`], under `ctx`.

@@ -10,6 +10,7 @@ use std::f64::consts::{PI, TAU};
 
 use crate::{
     boolean,
+    ctx::Ctx,
     edit::parallel,
     error::{Error, Result},
     geom::{Curve, Surface},
@@ -30,8 +31,8 @@ fn unsupported<T>(why: &str) -> Result<T> {
 
 /// The solid of the points swept by `f` moving `by` along its outward normal (inward where `by`
 /// is negative), every face of it named as `f` is.
-pub(crate) fn slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
-    let mut out = slab_of(s, f, by, feature)?;
+pub(crate) fn slab(ctx: &Ctx, s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
+    let mut out = slab_of(ctx, s, f, by, feature)?;
     let names = s.face(f).names.clone();
     for g in out.face_ids().collect::<Vec<_>>() {
         out.set_face_names(g, names.clone());
@@ -44,6 +45,7 @@ pub(crate) fn slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> 
 /// the curve's radius of curvature is trimmed only as a whole ([`extruded_slab_of`]). Each slab's
 /// faces are named as all the faces it is of.
 pub(crate) fn slabs(
+    ctx: &Ctx,
     s: &Brep,
     fs: impl IntoIterator<Item = FaceId>,
     by: f64,
@@ -51,17 +53,22 @@ pub(crate) fn slabs(
 ) -> Result<Vec<Brep>> {
     let mut out = Vec::new();
     for g in slab_groups(s, fs) {
+        ctx.poll()?;
         if g.len() == 1 {
-            out.push(slab(s, g[0], by, feature)?);
+            out.push(slab(ctx, s, g[0], by, feature)?);
             continue;
         }
         // Faces that do not make one band round the curve (bands stacked along it) take a slab
         // each, where each has one.
-        let mut b = match group_slab_of(s, &g, by, feature) {
+        let mut b = match group_slab_of(ctx, s, &g, by, feature) {
             Ok(b) => b,
+            Err(Error::Canceled) => return Err(Error::Canceled),
             Err(e) => {
                 for &f in &g {
-                    out.push(slab(s, f, by, feature).map_err(|_| e.clone())?);
+                    out.push(
+                        slab(ctx, s, f, by, feature)
+                            .map_err(crate::error::unless_canceled(e.clone()))?,
+                    );
                 }
                 continue;
             }
@@ -98,22 +105,28 @@ pub(crate) fn slab_groups(s: &Brep, fs: impl IntoIterator<Item = FaceId>) -> Vec
 /// The slab of a set of faces [`slab_groups`] gives, its faces named as the pieces it is built
 /// from name them: [`slab_of`] for one face, [`extruded_slab_of`] for faces on one closed
 /// extrusion.
-pub(crate) fn group_slab_of(s: &Brep, g: &[FaceId], by: f64, feature: &str) -> Result<Brep> {
+pub(crate) fn group_slab_of(
+    ctx: &Ctx,
+    s: &Brep,
+    g: &[FaceId],
+    by: f64,
+    feature: &str,
+) -> Result<Brep> {
     match g {
-        [f] => slab_of(s, *f, by, feature),
-        _ => extruded_slab_of(s, g, by, feature),
+        [f] => slab_of(ctx, s, *f, by, feature),
+        _ => extruded_slab_of(ctx, s, g, by, feature),
     }
 }
 
 /// [`slab`] with the faces named as the pieces it is built from name them.
-pub(crate) fn slab_of(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
+pub(crate) fn slab_of(ctx: &Ctx, s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
     Ok(match &s.face(f).surface {
         Surface::Plane(_) => plane_slab(s, f, by, feature)?,
         Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) | Surface::Torus(_) => {
             turned_slab(s, f, by, feature)?
         }
-        Surface::Extrusion(_) => extruded_slab(s, f, by, feature)?,
-        Surface::Revolution(_) => revolved_slab(s, f, by, feature)?,
+        Surface::Extrusion(_) => extruded_slab(ctx, s, f, by, feature)?,
+        Surface::Revolution(_) => revolved_slab(ctx, s, f, by, feature)?,
         other => {
             return unsupported(&format!(
                 "the points near {} face: its slab is not built",
@@ -275,14 +288,14 @@ fn plane_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
 /// normal, bounded by the curve and its parallel at that distance with the parallel's loops past
 /// the curve's radius of curvature trimmed where it crosses itself (Farouki and Neff 1990),
 /// extruded. The points of those loops lie nearer the curve elsewhere, so the trim loses nothing.
-fn extruded_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
-    extruded_slab_of(s, &[f], by, feature)
+fn extruded_slab(ctx: &Ctx, s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
+    extruded_slab_of(ctx, s, &[f], by, feature)
 }
 
 /// [`extruded_slab`] of faces `fs` together, all on one extrusion and facing one way, which
 /// between them run round its whole curve: a closed curve split into stretches, as an ellipse
 /// drawn in two halves, whose parallel past its radius of curvature can only be trimmed whole.
-fn extruded_slab_of(s: &Brep, fs: &[FaceId], by: f64, feature: &str) -> Result<Brep> {
+fn extruded_slab_of(ctx: &Ctx, s: &Brep, fs: &[FaceId], by: f64, feature: &str) -> Result<Brep> {
     let f = fs[0];
     let face = s.face(f);
     let Surface::Extrusion(ex) = &face.surface else {
@@ -302,7 +315,7 @@ fn extruded_slab_of(s: &Brep, fs: &[FaceId], by: f64, feature: &str) -> Result<B
         if fs.len() > 1 {
             return unsupported("the slab of extrusion faces of an open curve together");
         }
-        return open_extruded_slab(s, f, curve, up, by, feature);
+        return open_extruded_slab(ctx, s, f, curve, up, by, feature);
     };
     let u0 = curve.domain().0;
     let base = curve.eval(u0);
@@ -350,7 +363,7 @@ fn extruded_slab_of(s: &Brep, fs: &[FaceId], by: f64, feature: &str) -> Result<B
     // One face on a stretch of the closed curve is the slab of that stretch.
     let short = |h: f64| rim(h) < (1.0 - 1e-3) * whole;
     if fs.len() == 1 && hi - lo > tol::LINEAR && !rims.iter().any(|r| off(r.0)) && short(lo) {
-        return open_extruded_slab(s, f, curve, up, by, feature);
+        return open_extruded_slab(ctx, s, f, curve, up, by, feature);
     }
     if hi - lo <= tol::LINEAR
         || rims.iter().any(|r| off(r.0))
@@ -425,6 +438,7 @@ fn extruded_slab_of(s: &Brep, fs: &[FaceId], by: f64, feature: &str) -> Result<B
 /// ends, extruded. The parallel must not run past the curve's radius of curvature anywhere, where
 /// it would turn back on itself.
 fn open_extruded_slab(
+    ctx: &Ctx,
     s: &Brep,
     f: FaceId,
     curve: &Curve,
@@ -568,7 +582,7 @@ fn open_extruded_slab(
             feature,
         )?);
     }
-    union_of(parts)
+    union_of(ctx, parts)
 }
 
 /// The rational Bézier `ctrl`, `weights` over `s ∈ [0, 1]`, cut to `[s0, s1]` and run over
@@ -621,7 +635,7 @@ fn bezier_part(ctrl: &[Point3], weights: &[f64], s0: f64, s1: f64) -> (Vec<Point
 /// slab. Past the meridian's radius of curvature its parallel loops over itself and is trimmed
 /// where it crosses itself (Farouki and Neff 1990), as an extrusion's is. A region reaching past
 /// the axis is refused.
-fn revolved_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
+fn revolved_slab(ctx: &Ctx, s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
     let face = s.face(f);
     let surface = &face.surface;
     let Surface::Revolution(r) = surface else {
@@ -800,7 +814,7 @@ fn revolved_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
             feature,
         )?);
     }
-    union_of(parts)
+    union_of(ctx, parts)
 }
 
 /// `(t0, t1)` cut where the parallel of the stretch `stretch_of` gives over it crosses a distant
@@ -854,11 +868,11 @@ fn parted<'a>(
 }
 
 /// The union of `parts`, or the one part.
-fn union_of(mut parts: Vec<Brep>) -> Result<Brep> {
+fn union_of(ctx: &Ctx, mut parts: Vec<Brep>) -> Result<Brep> {
     if parts.len() == 1 {
         return Ok(parts.pop().expect("one part"));
     }
-    boolean::union_all(&parts.iter().collect::<Vec<_>>())
+    boolean::twins::union_all_in(ctx, &parts.iter().collect::<Vec<_>>())
 }
 
 /// The loop of the whole closed `curve` drawn in `fr`'s xy plane, in two halves where it is no

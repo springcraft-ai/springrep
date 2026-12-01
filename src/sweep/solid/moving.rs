@@ -28,6 +28,7 @@ use crate::{
         face_domain,
         sew::{self, OutFace, PieceGeom},
     },
+    ctx::Ctx as Run,
     geom::{Curve, Surface},
     math::{Point3, Transform, Vec3},
     measure, tol,
@@ -37,8 +38,9 @@ use crate::{
 /// Most halvings of the motion where its sweep runs into itself.
 const DEPTH: usize = 2;
 
-/// The solid `body` passes through as `motion` carries it.
-pub(super) fn sweep(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
+/// The solid `body` passes through as `motion` carries it, its booleans run under `run`. The
+/// sweep's own context, [`Ctx`], is what it builds the faces with.
+pub(super) fn sweep(run: &Run, body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
     // Where a face moves within its own surface for an instant, the side of it the motion carries
     // outward changes over at once; the sweep is the union of the sweeps either side.
     let mut stops = vec![0.0];
@@ -54,25 +56,33 @@ pub(super) fn sweep(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep>
             at: (w[0], w[1]),
             held: (i > 0 || ends.0, i < last || ends.1),
         };
-        let part = within(body, motion, feature, span, 0)?;
+        run.poll()?;
+        let part = within(run, body, motion, feature, span, 0)?;
         out = Some(match out {
             None => part,
-            Some(o) => union(&o, &part)?,
+            Some(o) => union(run, &o, &part)?,
         });
     }
     out.ok_or_else(|| Error::Numerical("a sweep over no motion".into()))
 }
 
-fn union(a: &Brep, b: &Brep) -> Result<Brep> {
+fn union(run: &Run, a: &Brep, b: &Brep) -> Result<Brep> {
     let facts = crate::blend::shared_edges(a, b);
-    boolean::boolean_with(a, b, boolean::Op::Union, &facts)
+    boolean::boolean_in(run, a, b, boolean::Op::Union, &facts)
 }
 
 /// The sweep over `span` of the motion. Where its boundary runs into itself, it is the body at the
 /// span's start united with what each face sweeps where the motion carries it outward (a point the
 /// body reaches is in it at the start or is crossed by such a face on the way), and where one of
 /// those runs into itself too, the union of the sweeps over the span's two halves.
-fn within(body: &Brep, motion: &Motion, feature: &str, whole: Span, depth: usize) -> Result<Brep> {
+fn within(
+    run: &Run,
+    body: &Brep,
+    motion: &Motion,
+    feature: &str,
+    whole: Span,
+    depth: usize,
+) -> Result<Brep> {
     let span = whole.at;
     let mut ctx = Ctx::new(body, motion, whole)?;
     ctx.laterals(feature)?;
@@ -89,6 +99,7 @@ fn within(body: &Brep, motion: &Motion, feature: &str, whole: Span, depth: usize
         if !ctx.moves_out(f) {
             continue;
         }
+        run.poll()?;
         match ctx.assemble(Some(f)) {
             Ok(b) => parts.push(b),
             Err(Error::InvalidResult(_)) if depth < DEPTH => {
@@ -101,9 +112,9 @@ fn within(body: &Brep, motion: &Motion, feature: &str, whole: Span, depth: usize
                     at: (mid, span.1),
                     held: (false, whole.held.1),
                 };
-                let a = within(body, motion, feature, first, depth + 1)?;
-                let b = within(body, motion, feature, second, depth + 1)?;
-                return union(&a, &b);
+                let a = within(run, body, motion, feature, first, depth + 1)?;
+                let b = within(run, body, motion, feature, second, depth + 1)?;
+                return union(run, &a, &b);
             }
             Err(e) => return Err(e),
         }
@@ -111,7 +122,7 @@ fn within(body: &Brep, motion: &Motion, feature: &str, whole: Span, depth: usize
     let mut out = body.clone();
     out.transform(&motion.rate(span.0).0);
     for p in &parts {
-        out = union(&out, p)?;
+        out = union(run, &out, p)?;
     }
     Ok(out)
 }

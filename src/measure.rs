@@ -10,6 +10,7 @@
 mod sample;
 mod section;
 mod slice;
+pub(crate) mod twins;
 
 pub use sample::{
     edge_length, extent, face_extent, face_samples, face_uv_bounds, solid_area, solid_bbox,
@@ -23,7 +24,9 @@ use std::{
 };
 
 use crate::{
+    Error, Result,
     check::coedge_params,
+    ctx::{Ctx, Stage},
     geom::{Curve, IsoLine, NurbsSurface, Patch, Surface, revolution_poles},
     math::{Aabb, Frame, Point3, Vec2, Vec3},
     numeric::{KRONROD_7, KRONROD_15, gauss, solve2},
@@ -1277,11 +1280,7 @@ pub fn face_area(b: &Brep, f: FaceId) -> f64 {
 
 /// The area of every face in the arena.
 pub fn area(b: &Brep) -> f64 {
-    let (c, scale) = moment_reference(b);
-    let faces: Vec<FaceId> = b.face_ids().collect();
-    each_face(b, &faces, |f| face_exact(b, f, c, scale).0)
-        .into_iter()
-        .sum()
+    twins::area(&Ctx::NONE, b).expect("a context never canceled")
 }
 
 /// `work` on each of `faces`, in their order, spread over the machine's threads where there is
@@ -1301,6 +1300,30 @@ fn each_face<T: Send>(b: &Brep, faces: &[FaceId], work: impl Fn(FaceId) -> T + S
     // than starting threads would.
     let most = (order.iter().map(|w| w.0).sum::<usize>() / PIECES_PER_THREAD).min(faces.len());
     each_face_on(most, faces, order, work)
+}
+
+/// [`each_face`] under `ctx`, reporting [`Stage::Measuring`] and counting faces as they are
+/// done; [`Error::Canceled`] where `ctx` is canceled before the last face. Unwatched, it is
+/// [`each_face`] itself, with no poll in its loop.
+fn each_face_in<T: Send>(
+    ctx: &Ctx,
+    b: &Brep,
+    faces: &[FaceId],
+    work: impl Fn(FaceId) -> T + Sync,
+) -> Result<Vec<T>> {
+    if !ctx.is_watched() {
+        return Ok(each_face(b, faces, work));
+    }
+    ctx.enter(Stage::Measuring, Some(faces.len()));
+    let out = each_face(b, faces, |f| {
+        ctx.poll().ok()?;
+        let r = work(f);
+        ctx.advance();
+        Some(r)
+    });
+    out.into_iter()
+        .collect::<Option<Vec<T>>>()
+        .ok_or(Error::Canceled)
 }
 
 /// How many smooth pieces face `f`'s boundary integrals take at the least: one per span of each
@@ -1517,11 +1540,7 @@ fn integrate_vec(g: &dyn Fn(f64) -> Vec3, a: f64, b: f64, tol: f64) -> Vec3 {
 
 /// The volume of every solid in the arena.
 pub fn volume(b: &Brep) -> f64 {
-    let (c, scale) = moment_reference(b);
-    let faces: Vec<FaceId> = b.solid_ids().flat_map(|s| b.solid_faces(s)).collect();
-    each_face(b, &faces, |f| face_exact(b, f, c, scale).1)
-        .into_iter()
-        .sum()
+    twins::volume(&Ctx::NONE, b).expect("a context never canceled")
 }
 
 /// [`volume`] to `rel` of the model's size cubed rather than to the last digits: each face's
@@ -1532,20 +1551,7 @@ pub fn volume_to(b: &Brep, rel: f64) -> f64 {
 
 /// [`area`] and [`volume`] together, integrating each face once.
 pub fn area_and_volume(b: &Brep) -> (f64, f64) {
-    let (c, scale) = moment_reference(b);
-    let faces: Vec<FaceId> = b.face_ids().collect();
-    let per = each_face(b, &faces, |f| face_exact(b, f, c, scale));
-    let area = per.iter().map(|x| x.0).sum();
-    let volume = b
-        .solid_ids()
-        .map(|s| {
-            b.solid_faces(s)
-                .into_iter()
-                .map(|f| per[f.index()].1)
-                .sum::<f64>()
-        })
-        .sum();
-    (area, volume)
+    twins::area_and_volume(&Ctx::NONE, b).expect("a context never canceled")
 }
 
 /// Volume, centre and inertia of solids at unit density, in mm: `inertia` is the tensor
@@ -1561,15 +1567,7 @@ pub struct MassProperties {
 
 /// The mass properties of every solid in the arena together.
 pub fn mass_properties(b: &Brep) -> MassProperties {
-    let (c, scale) = moment_reference(b);
-    let faces: Vec<FaceId> = b.solid_ids().flat_map(|s| b.solid_faces(s)).collect();
-    let mut m = [0.0; 10];
-    for fm in each_face(b, &faces, |f| face_moments(b, f, c, scale)) {
-        for i in 0..10 {
-            m[i] += fm[i];
-        }
-    }
-    from_moments(m, c)
+    twins::mass_properties(&Ctx::NONE, b).expect("a context never canceled")
 }
 
 /// The mass properties of one solid.

@@ -10,13 +10,14 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Result,
+    Error, Result,
+    ctx::{Ctx, Stage},
     math::{Aabb, Point3, Vec3},
     measure,
     mesh::{
         MeshOptions,
         bvh::{Bvh, ray_triangle},
-        tessellate,
+        tessellate_in,
     },
     numeric,
     topo::{Brep, FaceId},
@@ -140,14 +141,34 @@ fn on_face(b: &Brep, f: FaceId, p: Point3) -> (Point3, Vec3) {
 /// ways along the exact normal; a crossing of another face's triangle that faces it is measured
 /// again between the exact surfaces. The mesh's chord error widens the search, never the verdict.
 pub fn thin_places(b: &Brep, below: f64) -> Result<Vec<Thin>> {
+    twins::thin_places(&Ctx::NONE, b, below)
+}
+
+/// The function of [`crate::ctx::probe`] that polls as it goes: [`thin_places`], with a [`Ctx`]
+/// first.
+pub(crate) mod twins {
+    use super::Thin;
+    use crate::{Result, ctx::Ctx, topo::Brep};
+
+    /// [`crate::probe::thin_places`], under `ctx`. It reports
+    /// [`Stage::Meshing`](crate::ctx::Stage::Meshing) as it meshes the solid, then
+    /// [`Stage::Probing`](crate::ctx::Stage::Probing), counting faces.
+    pub fn thin_places(ctx: &Ctx, b: &Brep, below: f64) -> Result<Vec<Thin>> {
+        ctx.poll()?;
+        ctx.finish(super::thin_places_in(ctx, b, below))
+    }
+}
+
+fn thin_places_in(ctx: &Ctx, b: &Brep, below: f64) -> Result<Vec<Thin>> {
     let mut last = None;
     let mut mesh = None;
     for opt in MESHES {
-        match tessellate(b, &opt) {
+        match tessellate_in(ctx, b, &opt) {
             Ok(m) => {
                 mesh = Some((m, opt.linear));
                 break;
             }
+            Err(Error::Canceled) => return Err(Error::Canceled),
             Err(e) => last = Some(e),
         }
     }
@@ -162,7 +183,8 @@ pub fn thin_places(b: &Brep, below: f64) -> Result<Vec<Thin>> {
     let reach = below + 2.0 * chord;
     let mut found: BTreeMap<(FaceId, FaceId, bool), Thin> = BTreeMap::new();
     let mut near = Vec::new();
-    for (f, range) in &mesh.faces {
+    for (f, range) in ctx.counting(Stage::Probing, mesh.faces.iter()) {
+        ctx.poll()?;
         for ti in range.clone() {
             let [i, j, k] = mesh.triangles[ti].map(|i| mesh.positions[i as usize]);
             let area = 0.5 * (j - i).cross(k - i).norm();

@@ -1,10 +1,14 @@
-//! The functions of [`crate::sheet`], with a [`Ctx`] first. Each polls before it starts and
-//! marks its context done when it returns.
+//! The functions of [`crate::sheet`], with a [`Ctx`] first, each marking its context done when it
+//! returns.
+//!
+//! Thickening reports [`Stage::Offsetting`](super::Stage::Offsetting) and polls as it goes,
+//! within the booleans it runs. The other functions poll before they start.
+
+pub use crate::sheet::twins::*;
 
 use crate::{
     Result,
     ctx::Ctx,
-    sheet::Corners,
     topo::{Brep, FaceId},
 };
 
@@ -18,17 +22,4 @@ pub fn from_faces(ctx: &Ctx, s: &Brep, faces: &[FaceId]) -> Result<Brep> {
 pub fn flipped(ctx: &Ctx, sheet: &Brep) -> Result<Brep> {
     ctx.poll()?;
     ctx.finish(crate::sheet::flipped(sheet))
-}
-
-/// [`crate::sheet::thicken`], under `ctx`.
-pub fn thicken(
-    ctx: &Ctx,
-    sheet: &Brep,
-    front: f64,
-    back: f64,
-    corners: Corners,
-    feature: &str,
-) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.finish(crate::sheet::thicken(sheet, front, back, corners, feature))
 }

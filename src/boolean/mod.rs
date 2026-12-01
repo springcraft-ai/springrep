@@ -29,6 +29,7 @@ pub(crate) mod sew;
 mod simplify;
 mod snap;
 pub(crate) mod ssi;
+pub(crate) mod twins;
 mod unify;
 
 pub use plane::{half_space, split};
@@ -49,6 +50,7 @@ use self::{
 use crate::{
     Error, Result,
     check::coedge_params,
+    ctx::{Ctx, Stage},
     geom::{Curve, Surface},
     math::{Aabb, Frame, Point3, Vec2, Vec3},
     measure,
@@ -68,16 +70,16 @@ pub enum Op {
 }
 
 pub fn union(a: &Brep, b: &Brep) -> Result<Brep> {
-    boolean(a, b, Op::Union)
+    twins::union(&Ctx::NONE, a, b)
 }
 
 /// `a` with `b` taken away.
 pub fn difference(a: &Brep, b: &Brep) -> Result<Brep> {
-    boolean(a, b, Op::Difference)
+    twins::difference(&Ctx::NONE, a, b)
 }
 
 pub fn intersection(a: &Brep, b: &Brep) -> Result<Brep> {
-    boolean(a, b, Op::Intersection)
+    twins::intersection(&Ctx::NONE, a, b)
 }
 
 /// The operands sorted into groups whose members' boxes are apart from each other, each operand
@@ -120,26 +122,14 @@ fn gathered(parts: &[&Brep], group: &[usize]) -> Brep {
 /// The union of every operand. Operands apart from each other are gathered and combined in one
 /// boolean, so a pattern costs as many booleans as its overlaps need, not one for each solid.
 pub fn union_all(parts: &[&Brep]) -> Result<Brep> {
-    let mut groups = apart_groups(parts).into_iter();
-    let Some(first) = groups.next() else {
-        return Ok(Brep::new());
-    };
-    let mut out = gathered(parts, &first);
-    for g in groups {
-        out = union(&out, &gathered(parts, &g))?;
-    }
-    Ok(out)
+    twins::union_all(&Ctx::NONE, parts)
 }
 
 /// `target` with every tool taken away. Tools apart from each other are gathered and cut in one
 /// boolean, so a drilled pattern costs as many booleans as its overlaps need, not one for each
 /// hole.
 pub fn difference_all(target: &Brep, tools: &[&Brep]) -> Result<Brep> {
-    let mut out = target.clone();
-    for g in apart_groups(tools) {
-        out = difference(&out, &gathered(tools, &g))?;
-    }
-    Ok(out)
+    twins::difference_all(&Ctx::NONE, target, tools)
 }
 
 /// Combines every solid of `a` with every solid of `b`. The result passes [`crate::check`], or the
@@ -148,32 +138,38 @@ pub fn difference_all(target: &Brep, tools: &[&Brep]) -> Result<Brep> {
 /// A result with no material, such as a solid minus itself or the common
 /// part of disjoint solids, is an empty arena: no solids, which callers must check for.
 pub fn boolean(a: &Brep, b: &Brep, op: Op) -> Result<Brep> {
-    boolean_with(a, b, op, &Facts::default())
+    twins::boolean(&Ctx::NONE, a, b, op)
 }
 
 /// [`boolean`], taking `facts` the caller's construction makes true instead of computing them. A
 /// fact that does not hold is [`Error::InvalidInput`]. Facts name the inputs' own ids; where some
 /// solids pass through untouched, the facts about the rest follow them into the copies combined.
 pub(crate) fn boolean_with(a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
-    Ok(simplify::merge_edges(combined(a, b, op, facts)?))
+    boolean_in(&Ctx::NONE, a, b, op, facts)
+}
+
+/// [`boolean_with`] under `ctx`.
+pub(crate) fn boolean_in(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
+    Ok(simplify::merge_edges(combined(ctx, a, b, op, facts)?))
 }
 
 /// [`boolean_with`] before redundant vertices are dissolved.
-fn combined(a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
+fn combined(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
     // Facts name `b`'s own faces and edges, which a snapped copy would renumber.
     if !facts.on_face.is_empty() {
-        return combined_as(a, b, op, facts).and_then(|out| not_lost(a, b, op, out));
+        return combined_as(ctx, a, b, op, facts).and_then(|out| not_lost(a, b, op, out));
     }
     let snapped = snap::snapped(a, b, snap::Reach::Exact);
     let used = snapped.as_ref().unwrap_or(b);
-    let first = combined_as(a, used, op, facts).and_then(|out| not_lost(a, used, op, out));
-    if first.is_ok() {
+    let first = combined_as(ctx, a, used, op, facts).and_then(|out| not_lost(a, used, op, out));
+    // A boolean that was canceled is not retried.
+    if first.is_ok() || first == Err(Error::Canceled) {
         return first;
     }
     // Shapes a hair off each other that the boolean could not place, retried with them on one
     // surface: the answer then differs from the exact one by at most the gap times their area.
     match snap::snapped(a, b, snap::Reach::Grazing) {
-        Some(wide) => combined_as(a, &wide, op, facts)
+        Some(wide) => combined_as(ctx, a, &wide, op, facts)
             .and_then(|out| not_lost(a, &wide, op, out))
             .or(first),
         None => first,
@@ -192,9 +188,10 @@ fn not_lost(a: &Brep, b: &Brep, op: Op, out: Brep) -> Result<Brep> {
     ))
 }
 
-fn combined_as(a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
+fn combined_as(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
+    ctx.poll()?;
     let (ba, bb) = (SolidBoxes::new(a), SolidBoxes::new(b));
-    if let Some(out) = without_coincident(a, &ba, b, &bb, op, facts)? {
+    if let Some(out) = without_coincident(ctx, a, &ba, b, &bb, op, facts)? {
         return Ok(out);
     }
     let near = |own: &SolidBoxes, others: &SolidBoxes| -> Vec<bool> {
@@ -204,7 +201,7 @@ fn combined_as(a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
     };
     let (na, nb) = (near(&ba, &bb), near(&bb, &ba));
     if na.iter().chain(&nb).all(|&n| n) {
-        return combine(a, b, op, facts);
+        return combine(ctx, a, b, op, facts);
     }
     let pick = |boxes: &SolidBoxes, n: &[bool], want: bool| -> Vec<SolidId> {
         boxes
@@ -221,7 +218,7 @@ fn combined_as(a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
         Brep::new()
     } else {
         let (sa, sb) = (copy_solids(a, &near_a), copy_solids(b, &near_b));
-        combine(&sa.0, &sb.0, op, &follow(facts, Some(&sa), Some(&sb)))?
+        combine(ctx, &sa.0, &sb.0, op, &follow(facts, Some(&sa), Some(&sb)))?
     };
     match op {
         Op::Union => {
@@ -240,6 +237,7 @@ fn combined_as(a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
 /// ([`same::same_solid`]), from the rest: such a pair is its own union and intersection, and takes
 /// all of itself from a difference. `None` when no solid of `a` is one of `b`'s.
 fn without_coincident(
+    ctx: &Ctx,
     a: &Brep,
     ba: &SolidBoxes,
     b: &Brep,
@@ -297,14 +295,14 @@ fn without_coincident(
         Op::Union if rest_b.is_empty() => a.clone(),
         Op::Union => {
             let cb = copy_solids(b, &rest_b);
-            boolean_with(a, &cb.0, op, &follow(facts, None, Some(&cb)))?
+            boolean_in(ctx, a, &cb.0, op, &follow(facts, None, Some(&cb)))?
         }
         Op::Intersection => {
             let mut out = if rest_a.is_empty() || rest_b.is_empty() {
                 Brep::new()
             } else {
                 let (ca, cb) = (copy_solids(a, &rest_a), copy_solids(b, &rest_b));
-                boolean_with(&ca.0, &cb.0, op, &follow(facts, Some(&ca), Some(&cb)))?
+                boolean_in(ctx, &ca.0, &cb.0, op, &follow(facts, Some(&ca), Some(&cb)))?
             };
             out.append(&solids_of(a, &pick(ba, &matched, true)));
             out
@@ -314,7 +312,7 @@ fn without_coincident(
         Op::Difference if rest_a.is_empty() => Brep::new(),
         Op::Difference => {
             let ca = copy_solids(a, &rest_a);
-            boolean_with(&ca.0, b, op, &follow(facts, Some(&ca), None))?
+            boolean_in(ctx, &ca.0, b, op, &follow(facts, Some(&ca), None))?
         }
     }))
 }
@@ -478,8 +476,10 @@ fn copy_solids(x: &Brep, solids: &[SolidId]) -> Copied {
     (out, edges, face_ids)
 }
 
-fn combine(a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
+fn combine(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
+    ctx.poll()?;
     let mut w = Work::new([a, b]);
+    w.ctx = ctx;
     if w.many_pairs() {
         w.find_near();
     }
@@ -550,6 +550,8 @@ struct Piece {
 
 struct Work<'a> {
     breps: [&'a Brep; 2],
+    /// What the boolean polls to be canceled, and reports its progress to.
+    ctx: &'a Ctx,
     /// The polylines and boxes of the trims of the pieces' domains, worked out once.
     sampler: Sampler,
     pool: Vec<Point3>,
@@ -954,6 +956,7 @@ impl<'a> Work<'a> {
     fn new(breps: [&'a Brep; 2]) -> Work<'a> {
         let mut w = Work {
             breps,
+            ctx: &Ctx::NONE,
             sampler: Sampler::default(),
             pool: Vec::new(),
             vtol: Vec::new(),
@@ -1286,14 +1289,17 @@ impl<'a> Work<'a> {
     fn finish(mut self, op: Op, facts: &Facts) -> Result<Brep> {
         self.take_facts(facts)?;
         self.meet()?;
+        self.ctx.poll()?;
         self.split_curves();
         self.imprint_on_faces();
         self.dedup();
+        self.ctx.poll()?;
         let (frags, poles, intact) = self.split_faces()?;
         let mut kept = self.select(frags, &intact, op)?;
         let mut geoms = self.piece_geoms();
         geoms.extend(poles);
         self.touch_loops(&mut kept, &mut geoms);
+        self.ctx.poll()?;
         sew::assemble_sampled(kept, &self.pool, &self.vtol, &geoms, &self.sampler)
     }
 
@@ -1401,7 +1407,7 @@ impl<'a> Work<'a> {
         })
     }
 
-    fn pierce(&mut self) {
+    fn pierce(&mut self) -> Result<()> {
         let mut found: Vec<Hit> = Vec::new();
         let mut on = Vec::new();
         // An edge one face uses on both sides (a seam, or a slit a contact left) bounds no
@@ -1418,6 +1424,7 @@ impl<'a> Work<'a> {
             for &bi in &self.edge_base[side] {
                 let base = &self.bases[bi];
                 let Some(curve) = &base.curve else { continue };
+                self.ctx.poll()?;
                 let bounds_nothing = one_face.contains(&bi);
                 let mut boxes = csi::CurveBoxes::default();
                 for &fi in self.other(side) {
@@ -1501,6 +1508,7 @@ impl<'a> Work<'a> {
         }
         self.hits = found;
         self.on_face.extend(on);
+        Ok(())
     }
 
     /// Records each fact that an edge lies on a face, once it is checked at the edge's ends and
@@ -1589,9 +1597,12 @@ impl<'a> Work<'a> {
     /// Step 1: every meeting point. Edges' meetings with faces are placed last, once the faces'
     /// intersection curves are known.
     fn meet(&mut self) -> Result<()> {
-        self.pierce();
+        self.ctx.enter(Stage::Intersecting, None);
+        self.pierce()?;
+        self.ctx.poll()?;
         self.sheet_hits()?;
         self.cross_edges();
+        self.ctx.poll()?;
         self.intersect_faces()?;
         self.place_hits();
         Ok(())
@@ -1939,7 +1950,9 @@ impl<'a> Work<'a> {
             })
             .collect();
         let owners = self.edge_faces();
-        for (fa, fb) in pairs {
+        let ctx = self.ctx;
+        for (fa, fb) in ctx.counting(Stage::Intersecting, pairs.into_iter()) {
+            ctx.poll()?;
             let (sa, sb) = (&self.faces[fa].dom.surface, &self.faces[fb].dom.surface);
             if ssi::same_domain_faces(&self.faces[fa].dom, &self.faces[fb].dom) {
                 self.sheets_cross(fa, fb)?;
@@ -2034,8 +2047,9 @@ impl<'a> Work<'a> {
                     });
                     out
                 };
-                match ssi::intersect(sa, sb, &region, &mut seeds) {
+                match ssi::intersect_in(ctx, sa, sb, &region, &mut seeds) {
                     Ok(r) => r,
+                    Err(Error::Canceled) => return Err(Error::Canceled),
                     // Faces that meet along a tolerant edge lying on both are that contact, as
                     // Jackson's face-face step leaves to edge-face coincidence; the checker still
                     // reads the result for faces that pass through each other elsewhere.
@@ -2787,7 +2801,8 @@ impl<'a> Work<'a> {
         let mut out = Vec::with_capacity(self.faces.len());
         let mut poles: Vec<PieceGeom> = Vec::new();
         let mut intact = Vec::with_capacity(self.faces.len());
-        for (fi, face_cuts) in cuts.iter().enumerate() {
+        for (fi, face_cuts) in self.ctx.counting(Stage::Cutting, cuts.iter().enumerate()) {
+            self.ctx.poll()?;
             let mut boundary = self.boundary_trims(fi);
             let on_boundary: BTreeSet<usize> = boundary.iter().flatten().map(|t| t.piece).collect();
             let trims: Vec<Trim> = face_cuts
@@ -2892,7 +2907,11 @@ impl<'a> Work<'a> {
         let mut kept: Vec<OutFace> = Vec::new();
         let groups = self.clear_groups();
         let mut group_class: HashMap<usize, Class> = HashMap::default();
-        for (fi, pieces) in frags.into_iter().enumerate() {
+        for (fi, pieces) in self
+            .ctx
+            .counting(Stage::Sewing, frags.into_iter().enumerate())
+        {
+            self.ctx.poll()?;
             let face = &self.faces[fi];
             let b = self.breps[face.side];
             let names = &b.face(face.id).names;

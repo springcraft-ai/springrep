@@ -12,6 +12,7 @@ use std::f64::consts::TAU;
 
 use crate::{
     Error, Result, check,
+    ctx::Ctx,
     error::invalid,
     geom::{
         Circle, Cone, Curve, Cylinder, Line, Plane, Revolution, Sphere, Surface, Torus,
@@ -195,14 +196,14 @@ pub(crate) fn planes_or_faces(b: &Brep, moved: &HashMap<FaceId, Frame>) -> Resul
 /// empty where every face closes on the way.
 #[allow(clippy::disallowed_types)]
 pub fn offset_faces(b: &Brep, by: &std::collections::HashMap<FaceId, f64>) -> Result<Brep> {
-    offset_faces_closing(b, &fixed(by)).map(|(out, _)| out)
+    super::twins::offset_faces(&Ctx::NONE, b, by)
 }
 
 /// `map`'s entries in a map of the kernel's own, put in by key: a map built by the caller is
 /// hashed with the keys of the caller's process, and a pass over it would take its entries in
 /// another order in each process.
 #[allow(clippy::disallowed_types)]
-fn fixed<V: Clone>(map: &std::collections::HashMap<FaceId, V>) -> HashMap<FaceId, V> {
+pub(super) fn fixed<V: Clone>(map: &std::collections::HashMap<FaceId, V>) -> HashMap<FaceId, V> {
     let mut entries: Vec<(FaceId, V)> = map.iter().map(|(&f, v)| (f, v.clone())).collect();
     entries.sort_unstable_by_key(|e| e.0);
     entries.into_iter().collect()
@@ -210,15 +211,17 @@ fn fixed<V: Clone>(map: &std::collections::HashMap<FaceId, V>) -> HashMap<FaceId
 
 /// [`offset_faces`], and the faces of `b` that closed on the way.
 pub(crate) fn offset_faces_closing(
+    ctx: &Ctx,
     b: &Brep,
     by: &HashMap<FaceId, f64>,
 ) -> Result<(Brep, Vec<FaceId>)> {
-    offset_faces_traced(b, by).map(|(out, closed, _)| (out, closed))
+    offset_faces_traced(ctx, b, by).map(|(out, closed, _)| (out, closed))
 }
 
 /// [`offset_faces_closing`], and whether the solid kept its topology: its vertices, edges, loops
 /// and faces are then `b`'s, one for one in `b`'s order.
 pub(crate) fn offset_faces_traced(
+    ctx: &Ctx,
     b: &Brep,
     by: &HashMap<FaceId, f64>,
 ) -> Result<(Brep, Vec<FaceId>, bool)> {
@@ -252,13 +255,15 @@ pub(crate) fn offset_faces_traced(
             // however it is followed there: only its slab, trimmed where its parallel crosses
             // itself, builds it.
             if matches!(&e, Error::Unsupported(why) if why == FOLDED || why == CROSSED) {
-                return slabbed(b, by)
+                return slabbed(ctx, b, by)
                     .map(|out| (out, Vec::new(), false))
                     .map_err(refused);
             }
             let followed = through::through(b, &paths).or_else(|r| match r {
                 Error::InvalidInput(_) => Err(r),
-                _ => slabbed(b, by).map(|out| (out, Vec::new())).map_err(refused),
+                _ => slabbed(ctx, b, by)
+                    .map(|out| (out, Vec::new()))
+                    .map_err(refused),
             });
             followed.map(|(out, closed)| (out, closed, false))
         })
@@ -271,7 +276,7 @@ pub(crate) fn offset_faces_traced(
 /// that stays meets it square, so the slab's side lies on the other face; two faces moved by one
 /// distance meet where the slabs leave a sharp corner (moved in at a convex edge, out at a concave
 /// one) or tangentially. Otherwise an error.
-fn slabbed(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
+fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
     let refuse = || unsupported("moving faces whose slabs do not make the moved solid");
     let convex = crate::pick::convex_edges(b)?;
     let concave = crate::pick::concave_edges(b)?;
@@ -356,19 +361,19 @@ fn slabbed(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
     distances.dedup();
     for d in distances {
         let faces = b.face_ids().filter(|f| by.get(f) == Some(&d));
-        let slabs = super::near::slabs(b, faces, d, feature)?;
+        let slabs = super::near::slabs(ctx, b, faces, d, feature)?;
         if d > 0.0 {
             grow.extend(slabs);
         } else {
             cut.extend(slabs);
         }
     }
-    let grown = crate::boolean::union_all(&grow.iter().collect::<Vec<_>>())?;
+    let grown = crate::boolean::twins::union_all_in(ctx, &grow.iter().collect::<Vec<_>>())?;
     if cut.is_empty() {
         return Ok(grown);
     }
-    let cut = crate::boolean::union_all(&cut.iter().collect::<Vec<_>>())?;
-    crate::boolean::difference(&grown, &cut)
+    let cut = crate::boolean::twins::union_all_in(ctx, &cut.iter().collect::<Vec<_>>())?;
+    crate::boolean::twins::difference_in(ctx, &grown, &cut)
 }
 
 /// [`offset_faces`] with the solid's topology kept.

@@ -1,5 +1,11 @@
-//! The functions of [`crate::measure`], with a [`Ctx`] first. Each polls before it starts and
-//! marks its context done when it returns.
+//! The functions of [`crate::measure`], with a [`Ctx`] first, each marking its context done when
+//! it returns.
+//!
+//! The measures of a whole arena, [`area`], [`volume`], [`area_and_volume`] and
+//! [`mass_properties`], report [`Stage::Measuring`](super::Stage::Measuring), counting faces, and
+//! poll before each face. The other functions poll before they start.
+
+pub use crate::measure::twins::*;
 
 use crate::{
     Result,
@@ -15,12 +21,6 @@ pub fn face_area(ctx: &Ctx, b: &Brep, f: FaceId) -> Result<f64> {
     ctx.finish(Ok(crate::measure::face_area(b, f)))
 }
 
-/// [`crate::measure::area`], under `ctx`.
-pub fn area(ctx: &Ctx, b: &Brep) -> Result<f64> {
-    ctx.poll()?;
-    ctx.finish(Ok(crate::measure::area(b)))
-}
-
 /// [`crate::measure::solid_volume`], under `ctx`.
 pub fn solid_volume(ctx: &Ctx, b: &Brep, s: SolidId) -> Result<f64> {
     ctx.poll()?;
@@ -33,28 +33,10 @@ pub fn solid_volume_sign(ctx: &Ctx, b: &Brep, s: SolidId) -> Result<f64> {
     ctx.finish(Ok(crate::measure::solid_volume_sign(b, s)))
 }
 
-/// [`crate::measure::volume`], under `ctx`.
-pub fn volume(ctx: &Ctx, b: &Brep) -> Result<f64> {
-    ctx.poll()?;
-    ctx.finish(Ok(crate::measure::volume(b)))
-}
-
 /// [`crate::measure::volume_to`], under `ctx`.
 pub fn volume_to(ctx: &Ctx, b: &Brep, rel: f64) -> Result<f64> {
     ctx.poll()?;
     ctx.finish(Ok(crate::measure::volume_to(b, rel)))
-}
-
-/// [`crate::measure::area_and_volume`], under `ctx`.
-pub fn area_and_volume(ctx: &Ctx, b: &Brep) -> Result<(f64, f64)> {
-    ctx.poll()?;
-    ctx.finish(Ok(crate::measure::area_and_volume(b)))
-}
-
-/// [`crate::measure::mass_properties`], under `ctx`.
-pub fn mass_properties(ctx: &Ctx, b: &Brep) -> Result<MassProperties> {
-    ctx.poll()?;
-    ctx.finish(Ok(crate::measure::mass_properties(b)))
 }
 
 /// [`crate::measure::solid_mass_properties`], under `ctx`.

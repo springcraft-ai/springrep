@@ -451,8 +451,8 @@ pub(super) mod tests {
     pub(in crate::edit) fn assert_routes_agree(fast: &Brep, s: &Brep, d: f64) {
         assert!(check::check(fast).is_empty(), "{:?}", check::check(fast));
         let routes = [
-            super::super::moved_and_rounded(s, d, "o"),
-            super::super::grown(s, d, "o"),
+            super::super::moved_and_rounded(&crate::ctx::Ctx::NONE, s, d, "o"),
+            super::super::grown(&crate::ctx::Ctx::NONE, s, d, "o"),
         ];
         assert!(routes.iter().any(|r| r.is_ok()), "{routes:?}");
         for general in routes.iter().flatten() {
@@ -579,8 +579,8 @@ pub(super) mod tests {
     /// volume and area, and at least one does. Returns what they made.
     fn general_routes_agree(s: &Brep, d: f64) -> Vec<Brep> {
         let routes: Vec<Brep> = [
-            super::super::moved_and_rounded(s, d, "o"),
-            super::super::grown(s, d, "o"),
+            super::super::moved_and_rounded(&crate::ctx::Ctx::NONE, s, d, "o"),
+            super::super::grown(&crate::ctx::Ctx::NONE, s, d, "o"),
         ]
         .into_iter()
         .flatten()
@@ -709,7 +709,7 @@ pub(super) mod tests {
         // The blend's way builds it, and is the way the offset takes. The union of pieces about
         // the ellipse's pipes turns on the last bits of the platform's sines and is refused on
         // some, so it is compared where it is built ([`general_routes_agree`]).
-        let blend = super::super::moved_and_rounded(&drum, 1.0, "o");
+        let blend = super::super::moved_and_rounded(&crate::ctx::Ctx::NONE, &drum, 1.0, "o");
         assert!(blend.is_ok(), "{blend:?}");
         named_by_edges(&drum, 1.0);
         let got = super::super::offset(&drum, 1.0, "o").unwrap().name_counts();
@@ -725,12 +725,18 @@ pub(super) mod tests {
     /// of slabs, tubes and balls: that must succeed and give what the blend gave, in names, volume
     /// and area. Whether the finding failed for `s` grown by `d`.
     fn falls_back_alike(s: &Brep, d: f64) -> bool {
-        let blend = super::super::moved_and_rounded(s, d, "o").unwrap();
-        let blind = super::super::moved_and_rounded_by(s, d, "o", |_, _, _, _, _| None);
+        let blend = super::super::moved_and_rounded(&crate::ctx::Ctx::NONE, s, d, "o").unwrap();
+        let blind = super::super::moved_and_rounded_by(
+            &crate::ctx::Ctx::NONE,
+            s,
+            d,
+            "o",
+            |_, _, _, _, _| None,
+        );
         if blind.is_ok() {
             return false;
         }
-        let union = super::super::grown(s, d, "o").unwrap();
+        let union = super::super::grown(&crate::ctx::Ctx::NONE, s, d, "o").unwrap();
         assert_eq!(blend.name_counts(), union.name_counts());
         let (vb, vu) = (measure::volume(&blend), measure::volume(&union));
         assert!((vb - vu).abs() <= 1e-9 * vu, "{vb} against {vu}");

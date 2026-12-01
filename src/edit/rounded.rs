@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use super::{Wall, closed_beside, convex_apex, edge_faces, near, tweak};
 use crate::{
     blend, boolean,
+    ctx::Ctx,
     error::{Error, Result},
     geom::Surface,
     math::Point3,
@@ -31,9 +32,9 @@ fn concave_apex(s: &Brep, f: FaceId) -> bool {
 /// The points of `s` at least `d` from its outside: every face moved in by `d` and each concave
 /// edge rounded at `d`, or, where that cannot be followed, `s` less the points within `d` of its
 /// faces, concave edges and concave corners. A solid the distance splits keeps every piece.
-pub(super) fn shrunk(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
-    moved_and_rounded(s, &[], -d, feature)
-        .or_else(|e| near_inside(s, &[], d, feature).map_err(|_| e))
+pub(super) fn shrunk(ctx: &Ctx, s: &Brep, d: f64, feature: &str) -> Result<Brep> {
+    moved_and_rounded(ctx, s, &[], -d, feature)
+        .or_else(|e| near_inside(ctx, s, &[], d, feature).map_err(crate::error::unless_canceled(e)))
 }
 
 /// `s` with every face but those of `open` moved `by` along its outward normal, the faces of
@@ -43,7 +44,7 @@ pub(super) fn shrunk(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
 /// `open` carry [`opening`] besides their names. An error where a face beside an edge rounded
 /// closes on the way, where a concave edge to round has a face of `open` beside it (the moved
 /// face does not reach the round), or where a cone's apex is a point the move turns about.
-fn moved_and_rounded(s: &Brep, open: &[FaceId], by: f64, feature: &str) -> Result<Brep> {
+fn moved_and_rounded(ctx: &Ctx, s: &Brep, open: &[FaceId], by: f64, feature: &str) -> Result<Brep> {
     let turned_about = |f: FaceId| {
         if by > 0.0 {
             convex_apex(s, f)
@@ -95,7 +96,7 @@ fn moved_and_rounded(s: &Brep, open: &[FaceId], by: f64, feature: &str) -> Resul
         .filter(|f| !open.contains(f))
         .map(|f| (f, by))
         .collect();
-    let (moved, closed) = tweak::offset_faces_closing(&marked, &moves)?;
+    let (moved, closed) = tweak::offset_faces_closing(ctx, &marked, &moves)?;
     closed_beside(
         s,
         &rounded,
@@ -121,7 +122,7 @@ fn moved_and_rounded(s: &Brep, open: &[FaceId], by: f64, feature: &str) -> Resul
     if edges.is_empty() {
         return Ok(moved);
     }
-    blend::fillet_edges_mitred(&moved, &edges, by.abs(), feature)
+    blend::fillet_edges_mitred(ctx, &moved, &edges, by.abs(), feature)
 }
 
 /// `s` less the points within `t` of its faces other than `open`: the union of those faces' slabs
@@ -130,13 +131,19 @@ fn moved_and_rounded(s: &Brep, open: &[FaceId], by: f64, feature: &str) -> Resul
 /// point inside `s` within `t` of them has its foot inside a face, on a concave edge or at a
 /// concave corner, so the union takes away exactly those points. A solid the distance splits
 /// keeps every piece.
-pub(super) fn near_inside(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
+pub(super) fn near_inside(
+    ctx: &Ctx,
+    s: &Brep,
+    open: &[FaceId],
+    t: f64,
+    feature: &str,
+) -> Result<Brep> {
     let kept = |f: FaceId| !open.contains(&f);
     let concave: Vec<EdgeId> = concave_edges(s)?
         .into_iter()
         .filter(|&e| edge_faces(s, e).is_some_and(|(f, g)| kept(f) || kept(g)))
         .collect();
-    let mut parts = near::slabs(s, s.face_ids().filter(|&f| kept(f)), -t, feature)?;
+    let mut parts = near::slabs(ctx, s, s.face_ids().filter(|&f| kept(f)), -t, feature)?;
     for &e in &concave {
         parts.push(near::tube(s, e, t, feature)?);
     }
@@ -144,7 +151,8 @@ pub(super) fn near_inside(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> R
         parts.push(near::ball(s.vertex(v).point, t, feature)?);
     }
     let refs: Vec<&Brep> = parts.iter().collect();
-    boolean::difference(s, &boolean::union_all(&refs)?)
+    let near = boolean::twins::union_all_in(ctx, &refs)?;
+    boolean::twins::difference_in(ctx, s, &near)
 }
 
 /// An error unless each face of `open` meets the faces beside it at a right angle or less, where
@@ -202,18 +210,19 @@ pub fn shell_rounded(
         std::iter::once(FaceName::new(feature, FaceName::INNER)).collect();
     match wall {
         Wall::Inward => {
-            let mut cavity = moved_and_rounded(s, open, -thickness, feature).or_else(|e| {
-                square_openings(s, open)
-                    .and_then(|()| near_inside(s, open, thickness, feature))
-                    .map_err(|_| e)
-            })?;
+            let mut cavity =
+                moved_and_rounded(&Ctx::NONE, s, open, -thickness, feature).or_else(|e| {
+                    square_openings(s, open)
+                        .and_then(|()| near_inside(&Ctx::NONE, s, open, thickness, feature))
+                        .map_err(|_| e)
+                })?;
             for f in cavity.face_ids().collect::<Vec<_>>() {
                 cavity.set_face_names(f, inner.clone());
             }
             boolean::difference(s, &cavity)
         }
         Wall::Outward => {
-            let mut outer = moved_and_rounded(s, open, thickness, feature)?;
+            let mut outer = moved_and_rounded(&Ctx::NONE, s, open, thickness, feature)?;
             for f in outer.face_ids().collect::<Vec<_>>() {
                 let mut names = outer.face(f).names.clone();
                 if !names.remove(&opening()) {

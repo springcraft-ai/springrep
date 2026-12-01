@@ -2,11 +2,18 @@
 //! there, every twin has its function, and a twin marks its context done when it returns, and only
 //! then.
 
-use super::{Ctx, Progress, Stage, step};
+use std::fmt::Debug;
+
+use super::{Ctx, Progress, Stage, boolean, edit, mesh, step, sweep};
 use crate::{
-    Error,
-    math::{Frame, Vec3},
+    Error, Result,
+    math::{Frame, Vec2, Vec3},
     primitive,
+    profile::Profile,
+    sheet::Corners,
+    sweep::Motion,
+    sweep::extrude,
+    topo::{Brep, FaceId},
 };
 
 /// Whether `ctx` reads done: the outermost operation under it has returned.
@@ -58,6 +65,166 @@ fn a_read_of_a_part_is_done_once_at_the_end() {
         step::read_part(&ctx, text.as_bytes(), "p"),
         Err(Error::Canceled)
     ));
+}
+
+fn at(x: f64, y: f64, z: f64) -> Frame {
+    Frame::new(Vec3::new(x, y, z), Vec3::Z, Vec3::X).unwrap()
+}
+
+/// A plate and a bore through it.
+fn plate_and_bore() -> (Brep, Brep) {
+    let plate = extrude(
+        &Profile::rect(Vec2::ZERO, 60.0, 40.0),
+        &at(0.0, 0.0, 0.0),
+        8.0,
+        "plate",
+    )
+    .unwrap();
+    let bore = extrude(
+        &Profile::circle(Vec2::ZERO, 12.0),
+        &at(0.0, 0.0, -1.0),
+        10.0,
+        "bore",
+    )
+    .unwrap();
+    (plate, bore)
+}
+
+/// Cylinders in a row, each overlapping every other: their union takes one boolean for each after
+/// the first.
+fn chain() -> Vec<Brep> {
+    (0..4)
+        .map(|k| primitive::cylinder(&at(f64::from(k), 0.0, 0.0), 2.0, 5.0, "c").unwrap())
+        .collect()
+}
+
+/// Runs `run` under contexts canceled at each of its polls, or a spread of them where they are
+/// many, and holds each result to be [`Error::Canceled`] or the result with no context.
+fn canceled_anywhere<T: PartialEq + Debug>(name: &str, run: impl Fn(&Ctx) -> Result<T>) {
+    let plain = run(&Ctx::NONE).unwrap();
+    let counting = Ctx::canceling_at(u64::MAX);
+    assert_eq!(run(&counting).unwrap(), plain, "{name}");
+    let polls = counting.polls();
+    assert!(polls >= 2, "{name}: {polls} polls");
+    let stride = (polls / 120).max(1) as usize;
+    let mut ns: Vec<u64> = (1..=polls).step_by(stride).collect();
+    ns.extend([polls, polls + 1]);
+    for n in ns {
+        match run(&Ctx::canceling_at(n)) {
+            Err(Error::Canceled) => assert!(n <= polls, "{name}: canceled at {n} of {polls}"),
+            Ok(out) => assert_eq!(out, plain, "{name}, poll {n}"),
+            Err(e) => panic!("{name}, poll {n}: {e}"),
+        }
+    }
+    assert!(
+        matches!(run(&Ctx::canceling_at(1)), Err(Error::Canceled)),
+        "{name}"
+    );
+}
+
+#[test]
+fn a_boolean_canceled_at_any_poll_is_canceled_or_the_plain_boolean() {
+    let (plate, bore) = plate_and_bore();
+    canceled_anywhere("difference", |ctx| boolean::difference(ctx, &plate, &bore));
+    let ball = primitive::sphere(&at(30.0, 20.0, 4.0), 9.0, "ball").unwrap();
+    canceled_anywhere("intersection", |ctx| {
+        boolean::intersection(ctx, &plate, &ball)
+    });
+    canceled_anywhere("union", |ctx| boolean::union(ctx, &plate, &ball));
+    let parts = chain();
+    let parts: Vec<&Brep> = parts.iter().collect();
+    canceled_anywhere("union_all", |ctx| boolean::union_all(ctx, &parts));
+    let holes: Vec<Brep> = [-20.0, -16.0, 0.0, 20.0]
+        .into_iter()
+        .map(|x| primitive::cylinder(&at(x, 0.0, -1.0), 3.0, 10.0, "hole").unwrap())
+        .collect();
+    let holes: Vec<&Brep> = holes.iter().collect();
+    canceled_anywhere("difference_all", |ctx| {
+        boolean::difference_all(ctx, &plate, &holes)
+    });
+}
+
+#[test]
+fn a_quick_function_returns_what_its_namesake_does() {
+    let (plate, bore) = plate_and_bore();
+    let ctx = Ctx::new();
+    let p = crate::math::Point3::new(30.0, 20.0, 4.0);
+    assert_eq!(
+        super::measure::volume(&ctx, &plate),
+        Ok(crate::measure::volume(&plate))
+    );
+    assert_eq!(
+        super::measure::bbox(&ctx, &bore),
+        Ok(crate::measure::bbox(&bore))
+    );
+    assert_eq!(
+        super::measure::face_at(&ctx, &plate, p),
+        Ok(crate::measure::face_at(&plate, p))
+    );
+    assert_eq!(
+        super::check::check(&ctx, &plate),
+        Ok(crate::check::check(&plate))
+    );
+    assert_eq!(
+        super::boolean::solids_of(&ctx, &plate, &[]),
+        Ok(crate::boolean::solids_of(&plate, &[]))
+    );
+}
+
+#[test]
+fn a_boolean_reports_its_stages_and_ends_with_every_face_counted() {
+    let (plate, bore) = plate_and_bore();
+    let ctx = Ctx::new();
+    let facts = crate::topo::Facts::default();
+    crate::boolean::boolean_in(&ctx, &plate, &bore, crate::boolean::Op::Difference, &facts)
+        .unwrap();
+    let p = ctx.progress();
+    assert_eq!(p.stage, Stage::Sewing);
+    assert_eq!(p.total, Some(p.done));
+    assert_eq!(p.done as usize, plate.face_count() + bore.face_count());
+}
+
+#[test]
+fn a_union_of_several_booleans_counts_them_and_one_of_one_reports_its_own_stages() {
+    let parts = chain();
+    let refs: Vec<&Brep> = parts.iter().collect();
+    let ctx = Ctx::new();
+    crate::boolean::twins::union_all_in(&ctx, &refs).unwrap();
+    let p = ctx.progress();
+    assert_eq!(p.stage, Stage::Combining);
+    assert_eq!(p.total, Some(p.done));
+    assert_eq!(p.done, 3, "{p:?}");
+    let ctx = Ctx::new();
+    crate::boolean::twins::union_all_in(&ctx, &refs[..2]).unwrap();
+    assert_eq!(ctx.progress().stage, Stage::Sewing);
+    let ctx = Ctx::new();
+    boolean::union_all(&ctx, &refs).unwrap();
+    assert!(done(&ctx));
+}
+
+#[test]
+fn a_mesh_canceled_at_any_poll_is_canceled_or_the_plain_mesh() {
+    let opt = crate::mesh::MeshOptions::within(0.05);
+    let torus = primitive::torus(&at(0.0, 0.0, 0.0), 5.0, 1.5, "torus").unwrap();
+    canceled_anywhere("torus", |ctx| mesh::tessellate(ctx, &torus, &opt));
+    let (plate, bore) = plate_and_bore();
+    let drilled = crate::boolean::difference(&plate, &bore).unwrap();
+    canceled_anywhere("drilled", |ctx| mesh::tessellate(ctx, &drilled, &opt));
+}
+
+#[test]
+fn a_mesh_reports_each_face() {
+    let (plate, bore) = plate_and_bore();
+    let drilled = crate::boolean::difference(&plate, &bore).unwrap();
+    let ctx = Ctx::new();
+    let opt = crate::mesh::MeshOptions::within(0.1);
+    crate::mesh::tessellate_on(&ctx, 4, &drilled, &opt).unwrap();
+    let p = ctx.progress();
+    let faces = drilled.face_count() as u32;
+    assert_eq!(
+        (p.stage, p.done, p.total),
+        (Stage::Meshing, faces, Some(faces))
+    );
 }
 
 /// The module a source file's public functions are reached by, `None` for one outside the tree the
@@ -152,4 +319,340 @@ fn every_public_function_has_a_twin() {
     assert!(missing.is_empty(), "no twin in crate::ctx: {missing:?}");
     let orphans: Vec<_> = twins.difference(&plain).collect();
     assert!(orphans.is_empty(), "a twin of nothing: {orphans:?}");
+}
+
+/// A part 9 by 6 by 4 with a slot 1 wide cut 4 deep into one side, its walls `u.e3` to `u.e6`.
+/// Grown by 1 the slot closes, and shrunk by 1.5 the part thins to bars; either way the offset
+/// takes its booleans.
+fn slotted() -> Brep {
+    let pts = [
+        (0.0, 0.0),
+        (9.0, 0.0),
+        (9.0, 6.0),
+        (5.0, 6.0),
+        (5.0, 2.0),
+        (4.0, 2.0),
+        (4.0, 6.0),
+        (0.0, 6.0),
+    ]
+    .map(|(x, y)| Vec2::new(x, y));
+    let names = ["e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7"];
+    extrude(
+        &Profile::polygon(&pts, &names),
+        &at(0.0, 0.0, 0.0),
+        4.0,
+        "u",
+    )
+    .unwrap()
+}
+
+fn faces_named(b: &Brep, names: &[&str]) -> Vec<FaceId> {
+    names
+        .iter()
+        .map(|n| {
+            b.face_ids()
+                .find(|&f| b.face(f).names.iter().any(|m| m.face == *n))
+                .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn an_offset_canceled_at_any_poll_is_canceled_or_the_plain_offset() {
+    let u = slotted();
+    canceled_anywhere("grown", |ctx| edit::offset(ctx, &u, 1.0, "o"));
+    assert!(crate::edit::offset(&u, -1.5, "o").unwrap().face_count() > 0);
+    canceled_anywhere("shrunk", |ctx| edit::offset(ctx, &u, -1.5, "o"));
+    let thin = primitive::block(&at(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 2.0), "t").unwrap();
+    canceled_anywhere("shrunk through", |ctx| edit::offset(ctx, &thin, -1.5, "o"));
+    let wall = faces_named(&u, &["e4"]);
+    canceled_anywhere("thickened", |ctx| edit::thicken(ctx, &u, &wall, 2.0));
+    let sheet = crate::sheet::from_faces(&u, &faces_named(&u, &["e3", "e4", "e5", "e6"])).unwrap();
+    canceled_anywhere("sheet thickened", |ctx| {
+        super::sheet::thicken(ctx, &sheet, 1.5, 0.5, Corners::Rounded, "s")
+    });
+}
+
+#[test]
+fn an_offset_reports_offsetting_and_ends_done_once() {
+    let u = slotted();
+    let ctx = Ctx::new();
+    edit::offset(&ctx, &u, 1.0, "o").unwrap();
+    assert!(done(&ctx));
+    // A closed form takes no boolean, and still ends done.
+    let block = primitive::block(&at(0.0, 0.0, 0.0), Vec3::new(3.0, 2.0, 1.0), "b").unwrap();
+    edit::offset(&ctx, &block, 1.0, "o").unwrap();
+    assert!(done(&ctx));
+    // Its booleans run without progress of their own: the stage stays the offset's.
+    let watched = Ctx::canceling_at(u64::MAX);
+    let ok = edit::offset(&watched, &u, -1.5, "o");
+    assert!(ok.is_ok() && done(&watched));
+    let stopped = Ctx::canceling_at(watched.polls() / 2);
+    assert!(matches!(
+        edit::offset(&stopped, &u, -1.5, "o"),
+        Err(Error::Canceled)
+    ));
+    assert_eq!(stopped.progress().stage, Stage::Offsetting);
+}
+
+/// The turn about the line through the origin along `axis`, through `to` radians.
+fn turn(axis: Vec3, to: f64) -> Motion {
+    Motion::Turn {
+        origin: Vec3::ZERO,
+        axis,
+        from: 0.0,
+        to,
+    }
+}
+
+#[test]
+fn a_solid_sweep_canceled_at_any_poll_is_canceled_or_the_plain_sweep() {
+    // A whole turn is the union of two half turns.
+    let cube = primitive::block(&at(2.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0), "cube").unwrap();
+    let whole = turn(Vec3::Z, std::f64::consts::TAU);
+    canceled_anywhere("whole turn", |ctx| sweep::solid(ctx, &cube, &whole, "sw"));
+}
+
+#[test]
+fn a_solid_sweep_reports_sweeping_and_ends_done() {
+    // Turned about a leaning line, the cube's sweep is built in parts united by booleans.
+    let cube = primitive::block(&at(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0), "cube").unwrap();
+    let leaning = turn(Vec3::new(0.0, 1.0, 1.0), 2.0);
+    let counting = Ctx::canceling_at(u64::MAX);
+    let plain = sweep::solid(&counting, &cube, &leaning, "sw").unwrap();
+    assert!(done(&counting));
+    let polls = counting.polls();
+    assert!(polls > 100, "{polls} polls");
+    for n in [2, polls / 2, polls - 1] {
+        let stopped = Ctx::canceling_at(n);
+        let got = sweep::solid(&stopped, &cube, &leaning, "sw");
+        assert!(matches!(got, Err(Error::Canceled)), "poll {n}");
+        assert_eq!(stopped.progress().stage, Stage::Sweeping, "poll {n}");
+    }
+    assert_eq!(
+        sweep::solid(&Ctx::canceling_at(polls + 1), &cube, &leaning, "sw").unwrap(),
+        plain
+    );
+}
+
+#[test]
+fn thin_places_canceled_at_any_poll_are_canceled_or_the_plain_ones() {
+    let u = slotted();
+    // The slot is 1 wide.
+    let plain = crate::probe::thin_places(&u, 1.5).unwrap();
+    assert!(!plain.is_empty());
+    canceled_anywhere("thin places", |ctx| super::probe::thin_places(ctx, &u, 1.5));
+    let ctx = Ctx::new();
+    super::probe::thin_places(&ctx, &u, 1.5).unwrap();
+    assert!(done(&ctx));
+    let counting = Ctx::canceling_at(u64::MAX);
+    super::probe::thin_places(&counting, &u, 1.5).unwrap();
+    // The last poll is in the probe, after every face is meshed.
+    let last = Ctx::canceling_at(counting.polls());
+    assert!(matches!(
+        super::probe::thin_places(&last, &u, 1.5),
+        Err(Error::Canceled)
+    ));
+    let p = last.progress();
+    assert_eq!(p.stage, Stage::Probing);
+    assert_eq!(p.total, Some(u.face_count() as u32));
+}
+
+/// A ball of radius 5 cut flat at z = 3, and its flat: deleting the flat takes the general way,
+/// its booleans closing the gap with the ball's own surface.
+fn cut_ball() -> (Brep, Vec<FaceId>) {
+    let ball = primitive::sphere(&Frame::WORLD, 5.0, "ball").unwrap();
+    let above = crate::boolean::half_space(&ball, crate::math::Point3::new(0.0, 0.0, 3.0), Vec3::Z)
+        .unwrap();
+    let cut = crate::boolean::difference(&ball, &above).unwrap();
+    let flat = cut
+        .face_ids()
+        .filter(|&f| cut.face(f).names.iter().any(|n| n.feature == "half"))
+        .collect();
+    (cut, flat)
+}
+
+#[test]
+fn a_deletion_canceled_at_any_poll_is_canceled_or_the_plain_deletion() {
+    let (cut, flat) = cut_ball();
+    canceled_anywhere("deleted", |ctx| edit::delete_faces(ctx, &cut, &flat));
+    let counting = Ctx::canceling_at(u64::MAX);
+    edit::delete_faces(&counting, &cut, &flat).unwrap();
+    assert!(done(&counting));
+    let stopped = Ctx::canceling_at(counting.polls() / 2);
+    assert!(matches!(
+        edit::delete_faces(&stopped, &cut, &flat),
+        Err(Error::Canceled)
+    ));
+    assert_eq!(stopped.progress().stage, Stage::Deleting);
+}
+
+#[test]
+fn a_measure_canceled_at_any_poll_is_canceled_or_the_plain_measure() {
+    let (plate, bore) = plate_and_bore();
+    let drilled = crate::boolean::difference(&plate, &bore).unwrap();
+    canceled_anywhere("area", |ctx| super::measure::area(ctx, &drilled));
+    canceled_anywhere("volume", |ctx| super::measure::volume(ctx, &drilled));
+    canceled_anywhere("area and volume", |ctx| {
+        super::measure::area_and_volume(ctx, &drilled)
+    });
+    canceled_anywhere("mass properties", |ctx| {
+        super::measure::mass_properties(ctx, &drilled)
+    });
+}
+
+#[test]
+fn a_measure_counts_each_face() {
+    let (plate, bore) = plate_and_bore();
+    let drilled = crate::boolean::difference(&plate, &bore).unwrap();
+    let faces = drilled.face_count() as u32;
+    let counting = Ctx::canceling_at(u64::MAX);
+    super::measure::volume(&counting, &drilled).unwrap();
+    assert!(done(&counting));
+    // The last poll is before the last face, which is then counted no more.
+    let last = Ctx::canceling_at(counting.polls());
+    assert!(matches!(
+        super::measure::volume(&last, &drilled),
+        Err(Error::Canceled)
+    ));
+    let p = last.progress();
+    assert_eq!(
+        (p.stage, p.done, p.total),
+        (Stage::Measuring, faces - 1, Some(faces))
+    );
+}
+
+#[test]
+fn sewing_canceled_at_any_poll_is_canceled_or_the_plain_sewing() {
+    // A block's faces as a STEP file's: sewn, its points and edges become one again.
+    let block = primitive::block(&at(0.0, 0.0, 0.0), Vec3::new(4.0, 3.0, 2.0), "b").unwrap();
+    let text = crate::step::write(&block, "b").unwrap();
+    canceled_anywhere("step sew", |ctx| step::sew(ctx, text.as_bytes(), 1e-6));
+    // The same block from its six faces as pieces.
+    use crate::sew::{Piece, Span};
+    let p = |x: f64, y: f64, z: f64| crate::math::Point3::new(4.0 * x, 3.0 * y, 2.0 * z);
+    let quad = |c: [crate::math::Point3; 4], name: &str| {
+        let lp = (0..4)
+            .map(|k| Span::line(c[k], c[(k + 1) % 4]).unwrap())
+            .collect();
+        Piece::planar(vec![lp], name).unwrap()
+    };
+    let pieces = [
+        quad(
+            [p(0., 0., 0.), p(0., 1., 0.), p(1., 1., 0.), p(1., 0., 0.)],
+            "bottom",
+        ),
+        quad(
+            [p(0., 0., 1.), p(1., 0., 1.), p(1., 1., 1.), p(0., 1., 1.)],
+            "top",
+        ),
+        quad(
+            [p(0., 0., 0.), p(1., 0., 0.), p(1., 0., 1.), p(0., 0., 1.)],
+            "front",
+        ),
+        quad(
+            [p(0., 1., 0.), p(0., 1., 1.), p(1., 1., 1.), p(1., 1., 0.)],
+            "back",
+        ),
+        quad(
+            [p(0., 0., 0.), p(0., 0., 1.), p(0., 1., 1.), p(0., 1., 0.)],
+            "left",
+        ),
+        quad(
+            [p(1., 0., 0.), p(1., 1., 0.), p(1., 1., 1.), p(1., 0., 1.)],
+            "right",
+        ),
+    ];
+    let sewn = crate::sew::sew(&pieces, 1e-6, "s").unwrap();
+    assert!((crate::measure::volume(&sewn) - 24.0).abs() < 1e-9);
+    canceled_anywhere("sew", |ctx| super::sew::sew(ctx, &pieces, 1e-6, "s"));
+}
+
+/// A 20 by 20 block with its top cut to the plane z = 7.5 − x/4, and a D, its round side of
+/// radius 3 and its flat back on x = 0, standing 14 high through the slope: the D's round side
+/// meets the slope along an open curve, half an ellipse, whose round the rolling ball fits and
+/// trims by the flat back at each end.
+fn sloped_d() -> Brep {
+    use crate::{
+        loft::{Section, loft},
+        profile::NamedSegment,
+    };
+    let up = |z: f64| at(0.0, 0.0, z);
+    let block = extrude(
+        &Profile::rect(Vec2::ZERO, 20.0, 20.0),
+        &up(0.0),
+        10.0,
+        "block",
+    )
+    .unwrap();
+    let sections = [(4.0, 14.0, 16.0), (11.0, -14.0, 16.0)].map(|(z, x0, x1): (f64, f64, f64)| {
+        Section::new(
+            Profile::rect(Vec2::new(0.5 * (x0 + x1), 0.0), x1 - x0, 30.0),
+            up(z),
+        )
+    });
+    let sloped =
+        crate::boolean::difference(&block, &loft(&sections, true, "slope").unwrap()).unwrap();
+    let half = std::f64::consts::FRAC_PI_2;
+    let d = Profile::outline(vec![
+        NamedSegment::arc(Vec2::ZERO, 3.0, half, std::f64::consts::PI, "round_side"),
+        NamedSegment::line(Vec2::new(0.0, -3.0), Vec2::new(0.0, 3.0), "back"),
+    ]);
+    crate::boolean::union(&sloped, &extrude(&d, &up(0.0), 14.0, "d").unwrap()).unwrap()
+}
+
+#[test]
+fn a_blend_canceled_at_any_poll_is_canceled_or_the_plain_blend() {
+    // Chamfered, the block's edges are cut by booleans.
+    let block = primitive::block(&at(0.0, 0.0, 0.0), Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
+    let edges: Vec<_> = block.edge_ids().collect();
+    canceled_anywhere("chamfered", |ctx| {
+        super::blend::chamfer_edges(ctx, &block, &edges, 1.0, "c")
+    });
+    // Rounded, the D's foot is fitted by the rolling ball, polling as it fits each end's trim.
+    let d = sloped_d();
+    let foot = [("d.round_side", "slope.side")];
+    let counting = Ctx::canceling_at(u64::MAX);
+    let plain = super::blend::fillet(&counting, &d, &foot, 1.0, "foot").unwrap();
+    assert!(done(&counting));
+    let polls = counting.polls();
+    assert!(polls > 20, "{polls} polls");
+    for n in [polls / 3, 2 * polls / 3, polls] {
+        let stopped = Ctx::canceling_at(n);
+        let got = super::blend::fillet(&stopped, &d, &foot, 1.0, "foot");
+        assert!(matches!(got, Err(Error::Canceled)), "poll {n}");
+        assert_eq!(stopped.progress().stage, Stage::Blending, "poll {n}");
+    }
+    assert_eq!(
+        super::blend::fillet(&Ctx::canceling_at(polls + 1), &d, &foot, 1.0, "foot").unwrap(),
+        plain
+    );
+}
+
+#[test]
+fn a_canceled_trace_is_not_kept_for_the_next_boolean() {
+    // A torus off a cylinder's axis meets it in curves only a trace finds, which this thread
+    // keeps for a boolean that asks again. One canceled within the trace keeps nothing.
+    let cyl = primitive::cylinder(&at(0.0, 0.0, -5.0), 3.0, 10.0, "c").unwrap();
+    let ring = primitive::torus(&at(1.0, 0.5, 0.0), 3.0, 1.0, "r").unwrap();
+    crate::boolean::ssi::forget();
+    let plain = crate::boolean::union(&cyl, &ring).unwrap();
+    let counting = Ctx::canceling_at(u64::MAX);
+    crate::boolean::ssi::forget();
+    boolean::union(&counting, &cyl, &ring).unwrap();
+    assert_eq!(
+        crate::boolean::ssi::kept(),
+        1,
+        "the meeting is traced and kept"
+    );
+    let polls = counting.polls();
+    for n in (1..=polls).step_by((polls / 40).max(1) as usize) {
+        crate::boolean::ssi::forget();
+        let _ = boolean::union(&Ctx::canceling_at(n), &cyl, &ring);
+        assert_eq!(
+            crate::boolean::union(&cyl, &ring).unwrap(),
+            plain,
+            "canceled at poll {n}"
+        );
+    }
 }

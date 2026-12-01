@@ -450,8 +450,8 @@ mod tests {
     fn same_as_general(s: &Brep, d: f64) {
         let fast = grown_drilled(s, d, "o").unwrap();
         assert_routes_agree(&fast, s, d);
-        let general = super::super::moved_and_rounded(s, d, "o")
-            .or_else(|_| super::super::grown(s, d, "o"))
+        let general = super::super::moved_and_rounded(&crate::ctx::Ctx::NONE, s, d, "o")
+            .or_else(|_| super::super::grown(&crate::ctx::Ctx::NONE, s, d, "o"))
             .unwrap();
         assert_eq!(fast.edge_ids().count(), general.edge_ids().count());
         assert_eq!(fast.vertex_ids().count(), general.vertex_ids().count());

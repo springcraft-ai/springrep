@@ -776,25 +776,26 @@ impl<'a> Assembly<'a> {
     }
 }
 
-/// [`crate::step::sew`], under `ctx`. The sewing and healing are not canceled once started.
+/// [`crate::step::sew`], under `ctx`. It reports [`Stage::Reading`], and polls as it reads each
+/// face, as it sews their points and edges together, and once per healing round.
 pub fn sew(ctx: &Ctx, text: &[u8], tolerance: f64) -> Result<Brep> {
     ctx.finish((|| {
         ctx.enter(Stage::Reading, None);
         let file = part21::parse(text)?;
         ctx.poll()?;
         let mut geo = Geometry::new(&file);
-        topology::sew(&mut geo, tolerance)
+        topology::sew(ctx, &mut geo, tolerance)
     })())
 }
 
-/// [`crate::step::read_part`], under `ctx`. The union of the solids at the end is not canceled
-/// once it has started.
+/// [`crate::step::read_part`], under `ctx`. The union of the solids at the end reports as
+/// [`crate::ctx::boolean::union_all`] does.
 pub fn read_part(ctx: &Ctx, text: &[u8], feature: &str) -> Result<Brep> {
     ctx.finish(read_part_in(ctx, text, feature, &ReadOptions::default()))
 }
 
-/// [`crate::step::read_part_with`], under `ctx`. The union of the solids at the end is not
-/// canceled once it has started.
+/// [`crate::step::read_part_with`], under `ctx`. The union of the solids at the end reports as
+/// [`crate::ctx::boolean::union_all`] does.
 pub fn read_part_with(
     ctx: &Ctx,
     text: &[u8],
@@ -818,7 +819,7 @@ fn read_part_in(ctx: &Ctx, text: &[u8], feature: &str, options: &ReadOptions) ->
     ctx.poll()?;
     match &pieces[..] {
         [one] => Ok(one.clone()),
-        _ => crate::boolean::union_all(&pieces.iter().collect::<Vec<_>>()),
+        _ => crate::boolean::twins::union_all_in(ctx, &pieces.iter().collect::<Vec<_>>()),
     }
 }
 
