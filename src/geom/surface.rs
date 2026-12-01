@@ -694,7 +694,25 @@ impl Surface {
     /// nearest `hint`. At a pole, where every `u` is the same point, `u` stays at the hint's, so a
     /// curve through the pole keeps the `u` it arrived with.
     pub fn project_near(&self, p: Point3, hint: Vec2) -> Vec2 {
-        self.project_near_at(p, hint).0
+        // [`Surface::project_near_at`]'s parameters, without the normal it works out beside them.
+        let uv = self.project_near_raw(p, hint);
+        let (_, su, _) = self.d1(uv.x, uv.y);
+        self.toward(uv, hint, su)
+    }
+
+    /// [`Surface::project_near`] with the partial derivatives at the parameters it gives, as
+    /// [`Surface::d1`] gives them there. The evaluation that places the parameters is at the
+    /// projection's own; where placing them moves neither, as on a surface without a period away
+    /// from a pole, its derivatives are those, and the surface is evaluated once.
+    pub(crate) fn project_near_with_d1(&self, p: Point3, hint: Vec2) -> (Vec2, Vec3, Vec3) {
+        let raw = self.project_near_raw(p, hint);
+        let (_, su, sv) = self.d1(raw.x, raw.y);
+        let uv = self.toward(raw, hint, su);
+        if uv.x.to_bits() == raw.x.to_bits() && uv.y.to_bits() == raw.y.to_bits() {
+            return (uv, su, sv);
+        }
+        let (_, su, sv) = self.d1(uv.x, uv.y);
+        (uv, su, sv)
     }
 
     /// [`Surface::project_near`] with the surface point there and its unit natural normal, from
@@ -1217,6 +1235,69 @@ mod tests {
                 b_range: (0.0, TAU),
             })),
         ]
+    }
+
+    /// A bicubic height field over the unit square on 6 × 5 coefficients, as a slab's top is.
+    fn height_field() -> Surface {
+        let knots = |n: usize| {
+            let mut k = vec![0.0; 4];
+            k.extend((1..n - 3).map(|i| i as f64 / (n - 3) as f64));
+            k.extend([1.0; 4]);
+            k
+        };
+        let (nu, nv) = (6, 5);
+        let ctrl = (0..nu)
+            .flat_map(|i| (0..nv).map(move |j| (i, j)))
+            .map(|(i, j)| {
+                let z = 3.0 + ((i * 7 + j * 3) % 5) as f64 * 0.6;
+                Vec3::new(
+                    i as f64 / (nu - 1) as f64 * 8.0,
+                    j as f64 / (nv - 1) as f64 * 6.0,
+                    z,
+                )
+            })
+            .collect();
+        let n = NurbsSurface::new((3, 3), (knots(nu), knots(nv)), (nu, nv), ctrl, None).unwrap();
+        Surface::Nurbs(Box::new(n))
+    }
+
+    /// `project_near_with_d1` gives `project_near`'s parameters and `d1`'s derivatives there, to
+    /// the last bit, from points about every kind of surface and hints near and far, on and off
+    /// the periodic seams and poles.
+    #[test]
+    fn projection_with_derivatives_is_projection_then_derivatives() {
+        let mut seed = 0x5eed_u64;
+        let mut unit = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let bits = |v: Vec3| v.to_array().map(f64::to_bits);
+        for s in all().into_iter().chain([height_field()]) {
+            for _ in 0..60 {
+                let uv = Vec2::new(unit() * 7.0 - 0.5, unit() * 1.4 - 0.2);
+                let off = Vec3::new(unit() - 0.5, unit() - 0.5, unit() - 0.5) * 0.4;
+                let p = s.eval(uv.x, uv.y) + off;
+                let hint = uv + Vec2::new(unit() - 0.5, unit() - 0.5) * 0.3;
+                let (got, su, sv) = s.project_near_with_d1(p, hint);
+                let want = s.project_near(p, hint);
+                let (_, wu, wv) = s.d1(want.x, want.y);
+                assert_eq!(
+                    (got.x.to_bits(), got.y.to_bits()),
+                    (want.x.to_bits(), want.y.to_bits()),
+                    "{}",
+                    s.kind()
+                );
+                assert_eq!((bits(su), bits(sv)), (bits(wu), bits(wv)), "{}", s.kind());
+                // And `project_near` places the parameters as `project_near_at` does.
+                let at = s.project_near_at(p, hint).0;
+                assert_eq!(
+                    (at.x.to_bits(), at.y.to_bits()),
+                    (want.x.to_bits(), want.y.to_bits())
+                );
+            }
+        }
     }
 
     #[test]

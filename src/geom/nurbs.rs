@@ -3,7 +3,7 @@
 //! parameter: evaluation wraps into the knot domain, so an edge or loop may run across the join.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU32, Ordering},
@@ -892,6 +892,9 @@ pub struct IsoLine<'a> {
     /// For each free span and end used so far, the span polynomial with the held parameter put
     /// in: the homogeneous point's series and its held derivative's, by power of the free one.
     series: RefCell<Vec<(usize, usize, IsoSeries)>>,
+    /// The free span the span polynomials last evaluated the line on, `usize::MAX` before the
+    /// first: a rule along the line takes its points span by span.
+    last_span: Cell<usize>,
 }
 
 /// An iso line's homogeneous point and held derivative over one free span, by power of the free
@@ -907,9 +910,21 @@ impl IsoLine<'_> {
         } else {
             (&s.bu, s.u_period)
         };
+        // A `t` strictly between the knots that bound the span last evaluated on is in that span:
+        // [`Basis::span`] gives the `i` with `knots[i] ≤ t < knots[i + 1]`, and that span's knots
+        // bound `t` so, while any other's lie wholly at or below `knots[i]` or at or above
+        // `knots[i + 1]`, the knots never falling. Without a period `wrap` gives `t` itself, so the
+        // span polynomials are summed exactly as below, without the search.
+        if self.held.is_some() && period.is_none() {
+            let i = self.last_span.get();
+            if i != usize::MAX && free.knots[i] < t && t < free.knots[i + 1] {
+                return self.d1_poly(free, i, t);
+            }
+        }
         let t = free.wrap(t, period);
         let (p, i) = (free.degree, free.span(t));
         if self.held.is_some() {
+            self.last_span.set(i);
             return self.d1_poly(free, i, t);
         }
         free.ders_then(i, t, 1, |nf| self.d1_from(nf, p, i))
@@ -1100,6 +1115,38 @@ struct SpanPolys {
 impl PartialEq for NurbsSurface {
     fn eq(&self, o: &NurbsSurface) -> bool {
         self.bu == o.bu && self.bv == o.bv && self.ctrl == o.ctrl && self.weights == o.weights
+    }
+}
+
+impl NurbsSurface {
+    /// Whether `o` is this surface to the last bit: the same degrees, knots, control points,
+    /// weights and periods, and the same sweep. Everything either works out of itself then comes
+    /// out alike, since it depends on those alone: [`Kept`] is what copies share for that reason.
+    /// Equality as numbers is not enough for that, as `0.0 == -0.0`.
+    pub(crate) fn same_bits(&self, o: &NurbsSurface) -> bool {
+        let bits = |a: &[f64], b: &[f64]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+        let basis =
+            |a: &Basis, b: &Basis| a.degree == b.degree && a.n == b.n && bits(&a.knots, &b.knots);
+        let point = |a: &Point3, b: &Point3| bits(&a.to_array(), &b.to_array());
+        let period = |a: Option<f64>, b: Option<f64>| a.map(f64::to_bits) == b.map(f64::to_bits);
+        basis(&self.bu, &o.bu)
+            && basis(&self.bv, &o.bv)
+            && self.ctrl.len() == o.ctrl.len()
+            && self.ctrl.iter().zip(&o.ctrl).all(|(a, b)| point(a, b))
+            && match (&self.weights, &o.weights) {
+                (None, None) => true,
+                (Some(a), Some(b)) => bits(a, b),
+                _ => false,
+            }
+            && period(self.u_period, o.u_period)
+            && period(self.v_period, o.v_period)
+            && match (&self.swept, &o.swept) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
     }
 }
 
@@ -1548,6 +1595,7 @@ impl NurbsSurface {
                 rows: Vec::new(),
                 held: Some((i, x, end, w)),
                 series: RefCell::new(Vec::new()),
+                last_span: Cell::new(usize::MAX),
             };
         }
         let rows = held.ders_then(i, at, 1, |nh| {
@@ -1578,6 +1626,7 @@ impl NurbsSurface {
             rows,
             held: None,
             series: RefCell::new(Vec::new()),
+            last_span: Cell::new(usize::MAX),
         }
     }
 
@@ -3910,6 +3959,80 @@ pub(crate) mod tests {
 
     fn bits(p: Point3) -> [u64; 3] {
         p.to_array().map(f64::to_bits)
+    }
+
+    /// One iso line asked at points in any order, as a rule along it asks span by span and as
+    /// other callers ask at random, answers at each exactly as a fresh line asked there alone:
+    /// at knots, beside them by one unit in the last place, inside spans, past the domain's ends
+    /// and on periodic lines, for both parameters held.
+    #[test]
+    fn an_iso_line_answers_alike_whatever_it_was_asked_before() {
+        let mut seed = 0x1505_u64;
+        let mut unit = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let flat = NurbsSurface::new(
+            (3, 3),
+            (
+                vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0, 1.0, 1.0],
+            ),
+            (7, 6),
+            (0..42)
+                .map(|k| Vec3::new((k / 6) as f64, (k % 6) as f64, 1.0 + ((k * 5) % 7) as f64))
+                .collect(),
+            None,
+        )
+        .unwrap();
+        for s in [flat, warped(), tube()] {
+            for along_v in [false, true] {
+                let free = if along_v { &s.bv } else { &s.bu };
+                let (lo, hi) = free.domain();
+                let mut ts: Vec<f64> = Vec::new();
+                for &k in &free.knots {
+                    ts.extend([k, k.next_down(), k.next_up()]);
+                }
+                for _ in 0..200 {
+                    ts.push(lo - 0.1 * (hi - lo) + 1.2 * (hi - lo) * unit());
+                }
+                // Runs along one span, then jumps back and forth.
+                let mut order: Vec<f64> = ts.clone();
+                order.sort_by(f64::total_cmp);
+                order.extend(ts.iter().rev());
+                for at in [0.13, 0.5, 0.91] {
+                    let line = s.iso(along_v, at);
+                    for &t in &order {
+                        let (p, su, sv) = line.d1(t);
+                        let (q, qu, qv) = s.iso(along_v, at).d1(t);
+                        assert_eq!(
+                            (bits(p), bits(su), bits(sv)),
+                            (bits(q), bits(qu), bits(qv)),
+                            "{along_v} {at} {t}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A copy is its surface to the last bit; one control point moved by one unit in the last
+    /// place, or a zero turned negative, is not, nor is a surface with other knots.
+    #[test]
+    fn only_a_surface_to_the_last_bit_is_the_same() {
+        let s = warped();
+        assert!(s.same_bits(&s.clone()));
+        let mut moved = s.clone();
+        moved.ctrl[7].x = moved.ctrl[7].x.next_up();
+        assert!(!s.same_bits(&moved) && s == s.clone());
+        let mut flat = s.clone();
+        flat.ctrl[0] = Vec3::new(0.0, 0.0, 0.0);
+        let mut signed = flat.clone();
+        signed.ctrl[0] = Vec3::new(-0.0, 0.0, 0.0);
+        assert!(flat == signed && !flat.same_bits(&signed));
+        assert!(!s.same_bits(&tube()) && !tube().same_bits(&s));
     }
 
     #[test]

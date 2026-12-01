@@ -275,11 +275,10 @@ fn cylinder_derivatives_clear(f: &crate::math::Frame, radius: f64) -> bool {
 /// [`project_on`] on any surface, with the pole tests asked.
 fn project_on_poles(s: &Surface, curve: &Curve, t: f64, toward: f64, hint: Vec2) -> Vec2 {
     let (p, dp, ddp) = curve.d2(t);
-    let uv = s.project_near(p, hint);
+    let (uv, su, sv) = s.project_near_with_d1(p, hint);
     let away = dp * (toward - t).signum();
     // The way the curve bends: its second derivative less its part along the curve.
     let bend = dp.unit().map(|d| ddp - d * ddp.dot(d));
-    let (_, su, sv) = s.d1(uv.x, uv.y);
     match pole_param(s, p, uv, (su, sv), away, bend, hint, false) {
         Some(u) => Vec2::new(u, uv.y),
         None => match pole_param(s, p, uv, (su, sv), away, None, hint, true) {
@@ -294,13 +293,15 @@ fn project_on_poles(s: &Surface, curve: &Curve, t: f64, toward: f64, hint: Vec2)
 /// past one), `v` stays at the hint's, as the analytic surfaces keep a free `u`. A line along which
 /// the surface only stands still is no pole: its `v` names a point of its own.
 pub(crate) fn project_past(s: &Surface, p: Point3, hint: Vec2) -> Vec2 {
-    let uv = s.project_near(p, hint);
     // A plane's `v` derivative is its frame's `y` and a cylinder's its axis `z` at every `uv`,
     // as the surface's own derivatives give them, so neither is worked out there.
-    let sv = match s {
-        Surface::Plane(x) => x.frame.y,
-        Surface::Cylinder(x) => x.frame.z,
-        _ => s.d1(uv.x, uv.y).2,
+    let (uv, sv) = match s {
+        Surface::Plane(x) => (s.project_near(p, hint), x.frame.y),
+        Surface::Cylinder(x) => (s.project_near(p, hint), x.frame.z),
+        _ => {
+            let (uv, _, sv) = s.project_near_with_d1(p, hint);
+            (uv, sv)
+        }
     };
     if sv.norm() <= tol::LINEAR && s.line_is_point(uv, true) {
         Vec2::new(uv.x, hint.y)

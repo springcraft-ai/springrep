@@ -10,7 +10,7 @@ use crate::{
     boolean::{
         classify,
         csi::{
-            CurveBoxes, curve_curve, curve_distance, curve_surface_in, line_crossings,
+            CurveBoxes, Hits, curve_curve, curve_distance, curve_surface_in, line_crossings,
             line_crossings_known, ray_surface_is_closed_form, signed_distance,
         },
         domain::{Domain, Where},
@@ -2165,6 +2165,10 @@ fn in_box(p: Point3, bb: &Aabb) -> bool {
     (0..3).all(|k| p[k] >= bb.min[k] && p[k] <= bb.max[k])
 }
 
+/// An edge's crossings of a face's spline surface over a stretch: the bits of the stretch's ends,
+/// the face, and the crossings.
+type SplineHits = ((u64, u64), FaceId, Hits);
+
 /// What the pair tests of one check share: each face's domain, built when a point is first
 /// located in it, each edge's box and its boxes over stretches, and each edge's meeting with each
 /// face.
@@ -2183,6 +2187,11 @@ struct PairCache {
     edge_boxes: IdMap<EdgeId, Aabb>,
     curve_boxes: IdMap<EdgeId, CurveBoxes>,
     meetings: IdMap<(EdgeId, FaceId), Option<Point3>>,
+    /// Where each edge, over a stretch given by the bits of its ends, meets the spline surface of
+    /// a face it was tested against, by that face. Faces on one spline surface, as a freeform top
+    /// a cut has parted is, ask the same of an edge: their surfaces equal to the last bit, the
+    /// search finds the same crossings for each (see [`NurbsSurface::same_bits`]).
+    spline_hits: IdMap<EdgeId, Vec<SplineHits>>,
 }
 
 impl PairCache {
@@ -2648,8 +2657,24 @@ fn edge_meets_face(
     } else {
         near_ranges(curve, edge.range, whole, s, bound, boxes)
     };
+    let spline = match s {
+        Surface::Nurbs(n) => Some(n),
+        _ => None,
+    };
+    let kept = cache.spline_hits.entry(e).or_default();
     for range in ranges {
-        let hits = curve_surface_in(curve, range, s, boxes);
+        let key = (range.0.to_bits(), range.1.to_bits());
+        let same = |f: FaceId| matches!(&b.face(f).surface, Surface::Nurbs(m) if spline.is_some_and(|n| m.same_bits(n)));
+        let hits = match kept.iter().find(|k| k.0 == key && same(k.1)) {
+            Some(k) => k.2.clone(),
+            None => {
+                let hits = curve_surface_in(curve, range, s, boxes);
+                if spline.is_some() {
+                    kept.push((key, y, hits.clone()));
+                }
+                hits
+            }
+        };
         if !hits.on_surface {
             found.extend(
                 hits.ts
@@ -4504,6 +4529,66 @@ mod tests {
                 assert!(!issues.is_empty());
                 assert_eq!(check_oriented(&broken), issues);
             }
+        }
+    }
+
+    /// A ridge across a freeform slab, shaved off by a box, leaves the slab's top as faces on one
+    /// spline surface either side of the cut. An edge asked against each of them takes the
+    /// crossings found against the first, and gives each face exactly what a search of its own
+    /// gives, in whatever order the pairs come.
+    #[test]
+    fn faces_on_one_spline_surface_share_an_edge_s_crossings() {
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0, 1.0, 1.0];
+        let kv = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let heights: Vec<Vec<f64>> = [2.0, 2.2, 6.0, 6.5, 2.1, 1.9]
+            .iter()
+            .enumerate()
+            .map(|(i, &h)| (0..5).map(|j| h + 0.1 * ((i + j) % 3) as f64).collect())
+            .collect();
+        let slab = crate::primitive::slab(&Frame::WORLD, [8.0, 6.0], (&knots, &kv), &heights, "s")
+            .unwrap();
+        let cut = Frame::new(Vec3::new(-1.0, -1.0, 4.0), Vec3::Z, Vec3::X).unwrap();
+        let block = crate::primitive::block(&cut, Vec3::new(10.0, 8.0, 10.0), "b").unwrap();
+        let b = crate::boolean::difference(&slab, &block).unwrap();
+        assert!(check(&b).is_empty(), "{:?}", check(&b));
+        let tops: Vec<FaceId> = b
+            .face_ids()
+            .filter(|&f| matches!(b.face(f).surface, Surface::Nurbs(_)))
+            .collect();
+        assert!(tops.len() >= 2, "{} spline faces", tops.len());
+        let own = |y: FaceId| -> Vec<VertexId> {
+            b.face(y)
+                .loops
+                .iter()
+                .flat_map(|&lp| b.lp(lp).coedges.iter())
+                .flat_map(|&c| {
+                    let e = b.edge(b.coedge(c).edge);
+                    [e.start, e.end]
+                })
+                .collect()
+        };
+        let mut pairs: Vec<(EdgeId, FaceId)> = b
+            .edge_ids()
+            .flat_map(|e| tops.iter().map(move |&y| (e, y)))
+            .collect();
+        let mut rng = Lcg(29);
+        for round in 0..3 {
+            if round > 0 {
+                for i in (1..pairs.len()).rev() {
+                    pairs.swap(i, rng.below(i as u64 + 1) as usize);
+                }
+            }
+            let mut shared = PairCache::default();
+            for &(e, y) in &pairs {
+                let bound = PairCache::default().face_box(&b, y);
+                let got = edge_meets_face(&b, e, y, &bound, &own(y), &mut shared);
+                let alone = edge_meets_face(&b, e, y, &bound, &own(y), &mut PairCache::default());
+                assert_eq!(
+                    got.map(|p| p.to_array().map(f64::to_bits)),
+                    alone.map(|p| p.to_array().map(f64::to_bits))
+                );
+            }
+            assert!(shared.spline_hits.values().any(|v| v.len() < tops.len()));
         }
     }
 
