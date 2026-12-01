@@ -2797,3 +2797,35 @@ fn rounds_all_round_a_post_that_overhangs_its_ball_are_cut_beside_its_overhangs(
         "volume {v} vs {volume}"
     );
 }
+
+#[test]
+fn a_ribs_end_rounded_a_hair_under_half_its_width_keeps_its_two_rounds_apart() {
+    // The rib 4 wide, 8 long and 5 tall, the two upright edges of its end y = 8 rounded to 5e-8
+    // under half its width: the end's strip between the rounds is 1e-7 wide, the kernel's
+    // tolerance, and closes up. The rounds' axes are 1e-7 apart, so their cylinders are one
+    // domain, but each round's edges lie on its own cylinder and only within 1e-7 of the other's:
+    // merged into one face, the far round's edges were 1.0005e-7 off it.
+    let (w, l, h) = (4.0, 8.0, 5.0);
+    let r = w / 2.0 - 5e-8;
+    let rib = springrep::primitive::block(&at_z(0.0), Vec3::new(w, l, h), "rib").unwrap();
+    let edges = [("rib.v_max", "rib.u_min"), ("rib.v_max", "rib.u_max")];
+    let b = fillet(&rib, &edges, r, "round").unwrap();
+    assert!(check::check(&b).is_empty());
+    let rounds = b
+        .face_ids()
+        .filter(|&f| matches!(b.face(f).surface, Surface::Cylinder(_)))
+        .count();
+    assert_eq!(rounds, 2);
+    // Each round takes the corner square r by r less its quarter disc off the rib's plan; the end
+    // keeps its strip w − 2r wide, and each round is a quarter cylinder πr/2 round.
+    let corner = (1.0 - PI / 4.0) * r * r;
+    let volume = w * l * h - 2.0 * corner * h;
+    let area =
+        2.0 * (w * l - 2.0 * corner) + 2.0 * (l - r) * h + w * h + (w - 2.0 * r) * h + PI * r * h;
+    let (a, v) = measure::area_and_volume(&b);
+    assert!(
+        (v - volume).abs() <= 1e-12 * volume,
+        "volume {v} vs {volume}"
+    );
+    assert!((a - area).abs() <= 1e-12 * area, "area {a} vs {area}");
+}

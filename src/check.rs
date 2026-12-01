@@ -157,7 +157,8 @@ impl fmt::Display for Issue {
     }
 }
 
-const SAMPLES: usize = 16;
+/// The points along each coedge at which it is tested to lie on its face's surface.
+pub(crate) const SAMPLES: usize = 16;
 /// A loop whose sampled outline encloses less than this times its perimeter squared is a sliver: a
 /// circle encloses 1/4π of it, a strip a hundred times longer than it is wide 1/400.
 const SLIVER_AREA: f64 = 1e-3;

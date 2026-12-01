@@ -303,11 +303,15 @@ pub(super) fn uv_affine(base: &Surface, m: &Surface) -> Option<UvAffine> {
 /// face with closed parameter-plane loops and a single outer loop. Each member is mapped onto the
 /// first's parameters and moved by whole periods to meet its neighbours; an edge two members share
 /// at one place in the parameter plane is inside the merged face, and one they share a period
-/// apart is its seam.
+/// apart is its seam. `None` too where an edge of a member on another surface lies off the
+/// first's by more than the edge's tolerance: two surfaces within the tolerance of each other are
+/// one domain, but a member's edges lie on its own surface, and on the first's only to within the
+/// gap between the two, which alone can take up the whole tolerance.
 fn merge_group(
     faces: &[OutFace],
     group: &[usize],
     vtol: &[f64],
+    pieces: &[PieceGeom],
     contact: &BTreeSet<usize>,
 ) -> Option<OutFace> {
     // An imported vertex's edges end anywhere in its sphere, so their images part by up to twice
@@ -351,14 +355,18 @@ fn merge_group(
         }
     }
     let mut trims: Vec<Trim> = Vec::new();
+    // Whether each trim is carried over from another surface than the first's.
+    let mut moved: Vec<bool> = Vec::new();
     for (k, ts) in members.iter().enumerate() {
         let d = shift[k]?;
+        let other = faces[group[k]].surface != *s;
         for t in ts {
             let mut t = t.clone();
             t.uv0 = t.uv0 + d;
             t.uv1 = t.uv1 + d;
             t.map = t.map.mapped(&|p| p + d);
             trims.push(t);
+            moved.push(other);
         }
     }
     let mids: Vec<Vec2> = trims.iter().map(|t| t.mid_uv(s)).collect();
@@ -378,8 +386,10 @@ fn merge_group(
     let trims: Vec<Trim> = trims
         .into_iter()
         .zip(inside)
-        .filter_map(|(t, i)| (!i).then_some(t))
-        .collect();
+        .zip(moved)
+        .filter(|((_, i), _)| !*i)
+        .map(|((t, _), m)| (!m || on_surface(s, &t, pieces[t.piece].tol)).then_some(t))
+        .collect::<Option<_>>()?;
     let mut used = vec![false; trims.len()];
     let mut loops: Vec<Vec<Trim>> = Vec::new();
     while let Some(first) = used.iter().position(|u| !u) {
@@ -439,6 +449,18 @@ fn merge_group(
         loops: ordered,
         memo: None,
         side,
+    })
+}
+
+/// Whether `t`'s image on `s` lies within `within` of its curve, at as many points as the checker
+/// tests a coedge at.
+fn on_surface(s: &Surface, t: &Trim, within: f64) -> bool {
+    let Some(c) = &t.curve else { return true };
+    let n = check::SAMPLES;
+    let uvs = t.polyline(s, n);
+    uvs.iter().enumerate().all(|(j, uv)| {
+        let want = c.eval(t.param(j as f64 / n as f64));
+        tol::within(s.eval(uv.x, uv.y).dist(want), within, want)
     })
 }
 
@@ -534,7 +556,7 @@ pub(super) fn merge_same_domain(
             out.push(faces[g[0]].clone());
             continue;
         }
-        match merge_group(&faces, g, vtol, &contact) {
+        match merge_group(&faces, g, vtol, pieces, &contact) {
             Some(f) => out.push(f),
             None => out.extend(g.iter().map(|&i| faces[i].clone())),
         }
