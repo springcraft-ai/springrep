@@ -13,7 +13,7 @@ use crate::{
     Error, Result,
     error::invalid,
     geom::Curve,
-    loft::rail::{Rail, hom, interpolation_pieces, point},
+    loft::rail::{Across, Hom, Rail, hom, interpolation_pieces, point},
     math::{Frame, Point3, Vec3},
     profile::Profile,
     sweep::extrude,
@@ -248,7 +248,7 @@ pub fn along_curve(
                 let ctrl = across.apply(&data);
                 (0..n)
                     .map(|k| {
-                        let got = point(across.eval(&ctrl, fine[2 * k + 1]));
+                        let got = point(column_at(&across, &ctrl, fine[2 * k + 1]));
                         got.dist(all[2 * k + 1].place(xy))
                     })
                     .fold(0.0, f64::max)
@@ -289,6 +289,69 @@ pub fn along_curve(
     assemble(&loops, frame, &motion, feature)
 }
 
+/// `across.eval(ctrl, t)`, the column through `ctrl` at `t`, from the basis functions of `t`'s
+/// own span alone, to the last bit.
+///
+/// [`Across::eval`] runs the Cox–de Boor recurrence (de Boor, "A Practical Guide to Splines",
+/// 1978, ch. IX) over every knot, which costs as many steps as the column has knots at each of
+/// its points. Only the `degree + 1` functions on the span `knots[i] ≤ t < knots[i + 1]` can be
+/// other than zero there: the recurrence starts from one at `i` and zero elsewhere, and each step
+/// mixes a function only with its right neighbour, so after `d` steps every function outside
+/// `i − d ..= i` is a multiple of zeros. This works out the functions on the span with the same
+/// expressions in the same order, a neighbour outside it taken as zero, so each that is not zero
+/// is the same to the bit; a zero can differ only in its sign, since `x · 0` is `±0` and a
+/// nonzero `y + ±0` is `y`. The sum over the control points then adds the same products in the
+/// same order and leaves out only signed zeros: it starts at `+0`, `+0 + ±0` is `+0`, and a sum
+/// of nonzero terms is never `−0`, so adding a signed zero changes nothing. A `t` outside the
+/// interior spans, where the recurrence's last span takes the domain's end, goes to
+/// [`Across::eval`] itself.
+fn column_at(across: &Across, ctrl: &[Hom], t: f64) -> Hom {
+    let (p, knots) = (across.degree, &across.knots[..]);
+    let n = knots.len() - p - 1;
+    if ctrl.len() != n || !(t >= knots[p] && t < knots[n]) {
+        return across.eval(ctrl, t);
+    }
+    // The span: the last `i` below `n` with `knots[i] ≤ t`, which has `t < knots[i + 1]`.
+    let i = knots[..n].partition_point(|&k| k <= t) - 1;
+    if i < p {
+        return across.eval(ctrl, t);
+    }
+    // `nb[j]` is the recurrence's function `i − p + j`.
+    let mut nb = [0.0; 8];
+    if p >= nb.len() {
+        return across.eval(ctrl, t);
+    }
+    nb[p] = 1.0;
+    for d in 1..=p {
+        for j in 0..=p {
+            let g = i - p + j;
+            let here = nb[j];
+            let right = if j < p { nb[j + 1] } else { 0.0 };
+            let l = knots[g + d] - knots[g];
+            let r = knots[g + d + 1] - knots[g + 1];
+            let a = if l > 0.0 {
+                (t - knots[g]) / l * here
+            } else {
+                0.0
+            };
+            let b = if r > 0.0 {
+                (knots[g + d + 1] - t) / r * right
+            } else {
+                0.0
+            };
+            nb[j] = a + b;
+        }
+    }
+    let mut out = [0.0; 4];
+    for j in 0..=p {
+        let c = ctrl[i - p + j];
+        for k in 0..4 {
+            out[k] += nb[j] * c[k];
+        }
+    }
+    out
+}
+
 /// The path's arc length from `a` to `b`.
 fn arc_length(path: &Curve, a: f64, b: f64) -> f64 {
     let n = 256 * (path.breakpoints(a, b).len() + 1);
@@ -318,6 +381,45 @@ mod tests {
         knots.extend([1.0; 4]);
         let pts = ctrl.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect();
         Curve::BSpline(BSpline::new(3, knots, pts).unwrap())
+    }
+
+    #[test]
+    fn a_column_from_its_span_alone_is_the_column_from_every_knot_to_the_last_bit() {
+        // A hand-written LCG, so every run draws the same stations and data.
+        let mut s = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (s >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for per in [3, 4, 8, 16, 32] {
+            for pieces in 1..=4 {
+                // Uneven stations, as a path's spans give, and data of mixed signs and sizes.
+                let mut us = vec![0.0];
+                for _ in 0..per * pieces {
+                    let last = us[us.len() - 1];
+                    us.push(last + 0.01 + next());
+                }
+                let across = interpolation_pieces(&us, per).unwrap();
+                let data: Vec<Hom> = us
+                    .iter()
+                    .map(|_| [next() - 0.5, 1e3 * next(), -next(), 1.0])
+                    .collect();
+                let ctrl = across.apply(&data);
+                let (lo, hi) = (us[0], us[us.len() - 1]);
+                let mut ts: Vec<f64> = (0..200).map(|_| lo + (hi - lo) * next()).collect();
+                // The knots themselves, either side of them, and the ends.
+                for &k in &across.knots {
+                    ts.extend([k, k.next_up(), k.next_down()]);
+                }
+                ts.extend([lo, hi, hi.next_down()]);
+                for t in ts.into_iter().filter(|t| (lo..=hi).contains(t)) {
+                    let (got, want) = (column_at(&across, &ctrl, t), across.eval(&ctrl, t));
+                    assert_eq!(got.map(f64::to_bits), want.map(f64::to_bits), "at {t}");
+                }
+            }
+        }
     }
 
     #[test]
