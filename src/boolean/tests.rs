@@ -403,6 +403,33 @@ fn a_face_no_cut_reaches_keeps_its_memo_and_a_cut_one_does_not() {
 }
 
 #[test]
+fn a_face_whose_edge_is_kept_over_another_range_keeps_no_memo() {
+    // The cube with a hole down into its top: no cut reaches the floor, and it keeps the input's
+    // memo. Where one of its edges is kept as one piece over a range a hair off the edge's own,
+    // as where the other solid meets the edge at its vertex a rounding away from its end and the
+    // piece shorter than the tolerance there is dropped, the memo, which holds the edge's
+    // parameters, is not the face's.
+    let a = block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let hole = rod([5.0, 5.0, 4.0], [0.0, 0.0, 1.0], 1.0, 10.0);
+    let mut w = Work::new([&a, &hole]);
+    w.meet().unwrap();
+    w.split_curves();
+    w.dedup();
+    let floor = face_named(&w, 0, "start");
+    assert!(w.split_faces().unwrap().2[floor]);
+    let face = w.faces[floor].id;
+    let lp = a.face(face).loops[0];
+    let edge = a.coedge(a.lp(lp).coedges[0]).edge;
+    let base = w.edge_base[0][edge.index()];
+    let [piece] = w.base_pieces[base][..] else {
+        panic!("the floor's edge is one piece");
+    };
+    let (t0, t1) = w.pieces[piece].range;
+    w.pieces[piece].range = (t0 + 1e-15 * (t1 - t0), t1);
+    assert!(!w.split_faces().unwrap().2[floor]);
+}
+
+#[test]
 fn a_piece_read_at_its_cut_lies_where_a_ray_puts_it() {
     // A slanted rod through a cube: every piece with a clean cut is classified both ways.
     let a = block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);

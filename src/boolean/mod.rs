@@ -2820,15 +2820,20 @@ impl<'a> Work<'a> {
             // Each of its edges whole and its own: where an edge lies along one of the other
             // input, the piece both take is one of the two, and on the other's the face runs
             // along another curve over another range, which its memo knows nothing of. A trim
-            // names the piece taken, so the edge's own is looked up.
+            // names the piece taken, so the edge's own is looked up. So is an edge whose one piece
+            // runs over another range than the edge's, as where its end is moved onto a vertex of
+            // the other input a hair from its own: the memo holds the edge's parameters.
             let own = {
                 let face = &self.faces[fi];
                 let b = self.breps[face.side];
                 b.face(face.id).loops.iter().all(|&lp| {
                     b.lp(lp).coedges.iter().all(|&c| {
-                        let bi = self.edge_base[face.side][b.coedge(c).edge.index()];
+                        let e = b.coedge(c).edge;
+                        let bi = self.edge_base[face.side][e.index()];
                         let ps = &self.base_pieces[bi];
-                        ps.len() == 1 && self.canon[ps[0]] == ps[0]
+                        ps.len() == 1
+                            && self.canon[ps[0]] == ps[0]
+                            && self.pieces[ps[0]].range == b.edge(e).range
                     })
                 })
             };
