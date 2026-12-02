@@ -912,20 +912,40 @@ fn blend_settled(
     // edge between their walls, crosses that round past the corner as it would had the two
     // been asked for together ([`Earlier`]): the piece stops on the earlier one's wall, where
     // its edge ended before that round was made, and an edge that lies wholly past it has none.
+    // A round no picked edge runs out to the end of, every edge it is found by lying wholly past
+    // its wall, is crossed by nothing: those edges are blended as they lie, against the round's
+    // surface ([`glancing_run`]).
+    let found: Vec<Vec<Earlier>> = picked
+        .iter()
+        .map(|pk| match kind {
+            Kind::Fillet { .. } => earlier_rounds(body, pk),
+            Kind::Chamfer { .. } => Vec::new(),
+        })
+        .collect();
+    let crossed = |e: &Earlier| {
+        found.iter().flatten().any(|o| {
+            o.end.is_some()
+                && o.names == e.names
+                && o.wall.0.dist(e.wall.0) <= tol::LINEAR
+                && o.wall.1.dot(e.wall.1) > 0.0
+                && parallel(o.wall.1, e.wall.1)
+        })
+    };
     let mut earlier: Vec<Earlier> = Vec::new();
     let mut meets: HashMap<EdgeId, [Option<usize>; 2]> = HashMap::default();
     let mut whole: Vec<bool> = Vec::with_capacity(picked.len());
-    for pk in &picked {
+    for (pk, found) in picked.iter().zip(&found) {
         let mut met = [None, None];
         let mut past = false;
-        if let Kind::Fillet { .. } = kind {
-            for found in earlier_rounds(body, pk) {
-                match found.end {
-                    Some(end) => met[end] = Some(earlier.len()),
-                    None => past = true,
-                }
-                earlier.push(found);
+        for e in found {
+            if !crossed(e) {
+                continue;
             }
+            match e.end {
+                Some(end) => met[end] = Some(earlier.len()),
+                None => past = true,
+            }
+            earlier.push(e.clone());
         }
         meets.insert(pk.edge, met);
         whole.push(past);
@@ -2677,6 +2697,7 @@ fn section(body: &Brep, pk: &Picked) -> Result<Section> {
 /// wall, under the roof both walls meet. Had the two been asked for together they would cross
 /// past the corner ([`crossing_tool`]); the earlier round is given the section it was made with
 /// again, from its own cylinder and the faces it touches, so they cross the same way now.
+#[derive(Clone)]
 struct Earlier {
     /// The earlier round's section and radius, on a path that starts at the corner and runs
     /// back along its wall.

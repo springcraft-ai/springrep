@@ -258,3 +258,93 @@ fn a_step_s_rim_round_ending_where_the_waists_leave_its_wall_dies_into_them() {
     assert_eq!(b.face_count(), body.face_count() + 1);
     assert_eq!(b.name_counts().get("rim.round_0").copied(), Some(1));
 }
+
+/// A lug under the plate's end on its back half only, x in [−30, 0] and y in [10, 20], 10 tall
+/// from z = −10: its side y = 10, `cut`, lies on the plane of the bridge's back, so its inner side
+/// x = 0 meets the plate's underside only under the waist, from y = 10 to 15.
+fn half_lugged() -> Brep {
+    let profile = Profile::outline(vec![
+        line((-30.0, 10.0), (0.0, 10.0), "cut"),
+        line((0.0, 10.0), (0.0, 20.0), "inner"),
+        line((0.0, 20.0), (-30.0, 20.0), "side"),
+        line((-30.0, 20.0), (-30.0, 10.0), "side"),
+    ]);
+    let lug = extrude(&profile, &up(-10.0), 10.0, "lug").unwrap();
+    union(&plate(0.0), &lug).unwrap()
+}
+
+#[test]
+fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
+    // The lug's roots, R 2: along its side y = 10 from x = −30 to 0, and along its inner side
+    // x = 0 from y = 10 to 15, where the plate's underside narrows to nothing between the root
+    // and the waist. The two meet round the lug's corner in a mitre on the plane x + y = 10. The
+    // inner root lies wholly past the plane of the back, which the waist is tangent to, so the
+    // waist is a round of the corner between the back and the lug's inner side; no root runs out
+    // to its end there, and the inner root is cut off by the waist as the whole lug's is.
+    let body = half_lugged();
+    let roots = [("lug.cut", "plate.start"), ("lug.inner", "plate.start")];
+    let named: Vec<EdgeName> = roots
+        .iter()
+        .map(|&(a, b)| EdgeName { a, b, exact: true })
+        .collect();
+    // In the section square to a root, `x` from the wall: its spandrel is w(x) = R − √(x(2R − x))
+    // deep. The side's root is 30 long and its section (1 − π/4)·R². Each root runs on past the
+    // lug's corner to the mitre, the point `x` from its wall a further `x`: ∫ x·w dx over [0, R],
+    // with x = R(1 − cos ψ), is R³(5/6 − π/4), and its round there R²(π/2 − 1). The inner root
+    // keeps L(x) = WAIST − √(x(2·WAIST − x)) of its length, as in `expected`, and adds its patch
+    // to the waist.
+    let section = (1.0 - PI / 4.0) * R * R;
+    let past = R.powi(3) * (5.0 / 6.0 - PI / 4.0);
+    let on_arc = |psi: f64| {
+        let x = R * (1.0 - psi.cos());
+        let sqrt_x = (2.0 * R).sqrt() * (psi / 2.0).sin();
+        let length = WAIST - sqrt_x * (2.0 * WAIST - x).sqrt();
+        (length, R - R * psi.sin(), R * psi.sin())
+    };
+    let n = 2000;
+    let inner = simpson(
+        |psi| {
+            let (l, w, dx) = on_arc(psi);
+            w * l * dx
+        },
+        0.0,
+        FRAC_PI_2,
+        n,
+    );
+    let face = simpson(
+        |psi| {
+            let (l, _, dx) = on_arc(psi);
+            l * dx
+        },
+        0.0,
+        FRAC_PI_2,
+        n,
+    );
+    let round = R * simpson(|psi| on_arc(psi).0, 0.0, FRAC_PI_2, n);
+    let (_, _, patch) = expected();
+    let volume = 30.0 * section + inner + 2.0 * past;
+    // The side's round, its strips on the lug and the underside, and its end on the plate's side
+    // x = −30; the corner's rounds and the square of underside under them; the inner root's
+    // round and strips; and the waist's patch.
+    let area = 30.0 * (FRAC_PI_2 * R - 2.0 * R) + section + 2.0 * R * R * (FRAC_PI_2 - 1.0) - R * R
+        + round
+        - R * WAIST
+        - face
+        + patch;
+    let b = fillet_named(&body, &named, R, "root").unwrap();
+    sound(&b);
+    near(
+        "volume added",
+        measure::volume(&b) - measure::volume(&body),
+        volume,
+        1e-8,
+    );
+    near(
+        "area gained",
+        measure::area(&b) - measure::area(&body),
+        area,
+        1e-8,
+    );
+    assert_eq!(b.name_counts().get("root.round_1").copied(), Some(1));
+    near("waist's foot", waist_floor(&b), -R, 1e-6);
+}
