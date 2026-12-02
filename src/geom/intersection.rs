@@ -544,6 +544,30 @@ impl IntersectionCurve {
             nodes = forward(distinct(nodes, closed)?, closed)?;
             let pts: Vec<Point3> = nodes.iter().map(|n| n.p).collect();
             let params = chord_params(&pts, closed).map_err(numerical)?;
+            // How fast the curve runs by its parameter at point `at`, along the unit direction
+            // `dir`: the derivative there of the polynomial through the points `idx`, which
+            // holds `at`. The parameters are chord lengths, so the curve runs at the chords'
+            // speed and not at one: a derivative held at unit length bends the span beside it
+            // to make up the difference. One where the points give no speed along `dir`.
+            let speed = |idx: &[usize], at: usize, dir: Vec3| {
+                let mut d = Vec3::ZERO;
+                for &j in idx {
+                    let l = if j == at {
+                        (idx.iter().filter(|&&m| m != j))
+                            .map(|&m| 1.0 / (params[j] - params[m]))
+                            .sum::<f64>()
+                    } else {
+                        (idx.iter().filter(|&&m| m != j && m != at))
+                            .map(|&m| (params[at] - params[m]) / (params[j] - params[m]))
+                            .product::<f64>()
+                            / (params[j] - params[at])
+                    };
+                    d += pts[j] * l;
+                }
+                let s = d.dot(dir);
+                if s > 0.0 && s.is_finite() { s } else { 1.0 }
+            };
+            let n_pts = pts.len();
             let joined: Vec<(usize, Vec3, Vec3)> = (1..nodes.len().saturating_sub(1))
                 .filter_map(|j| {
                     let &(_, side, k, x, c0) = joins.iter().find(|q| q.0 == nodes[j].p)?;
@@ -566,6 +590,7 @@ impl IntersectionCurve {
                     };
                     if !c0 {
                         let t = tangent(0.0)?;
+                        let t = t * speed(&[j - 1, j, j + 1], j, t);
                         return Some((j, t, t));
                     }
                     // Which way along the curve the line's parameter grows, from the nodes either
@@ -577,11 +602,19 @@ impl IntersectionCurve {
                     let rising = at(&nodes[j + 1]) > at(&nodes[j - 1]);
                     let nudge = 1e-11 * x.abs().max(1.0);
                     let (before, after) = (tangent(-nudge)?, tangent(nudge)?);
-                    Some(if rising {
-                        (j, before, after)
+                    let (before, after) = if rising {
+                        (before, after)
                     } else {
-                        (j, after, before)
-                    })
+                        (after, before)
+                    };
+                    // Each side's speed from that side's own points.
+                    let back: Vec<usize> = (j.saturating_sub(2)..=j).collect();
+                    let on: Vec<usize> = (j..=(j + 2).min(n_pts - 1)).collect();
+                    Some((
+                        j,
+                        before * speed(&back, j, before),
+                        after * speed(&on, j, after),
+                    ))
                 })
                 .collect();
             // An open curve's end, where its surfaces cross at an angle, runs along their normals'
@@ -591,7 +624,14 @@ impl IntersectionCurve {
                 let t = heading(&nodes[i]);
                 (t.norm() > 1e-3).then(|| {
                     let t = t.unit_or_zero();
-                    if t.dot(way) < 0.0 { -t } else { t }
+                    let t = if t.dot(way) < 0.0 { -t } else { t };
+                    // The four points nearest the end, as an end left to its points takes.
+                    let near: Vec<usize> = if i == 0 {
+                        (0..n_pts.min(4)).collect()
+                    } else {
+                        (n_pts.saturating_sub(4)..n_pts).collect()
+                    };
+                    t * speed(&near, i, t)
                 })
             };
             let last = pts.len() - 1;
