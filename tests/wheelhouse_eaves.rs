@@ -698,3 +698,19 @@ fn eaves_cross_past_a_house_corner_that_stands_near_the_roof_s_rounded_corner() 
     let expected = eaves_volume([true; 4]);
     assert!((added - expected).abs() < 5e-6, "{added} {expected}");
 }
+
+#[test]
+fn eaves_that_roll_onto_the_rim_and_meet_at_a_sharp_corner_are_refused_for_that() {
+    // With the rims rounded first every eave rolls onto the rim's rounds, and no one section
+    // sweeps any of them: the rounds turn the roof's corners beside each wall's ends. All four
+    // asked for at once meet at the house's sharp corners, which no rolling ball turns, and
+    // the refusal says so.
+    let body = wheelhouse(true);
+    let refused = fillet_edges(&body, &eave_edges(&body), R, "eave").unwrap_err();
+    let why = refused.to_string();
+    assert!(why.contains("does not fit on face roof.start"), "{why}");
+    assert!(
+        why.contains("along a chain that turns a sharp corner"),
+        "{why}"
+    );
+}

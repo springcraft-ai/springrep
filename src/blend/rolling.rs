@@ -2941,6 +2941,11 @@ fn rolled(
     let mut vertices: Vec<VertexId> = Vec::with_capacity(inner);
     for i in 0..inner {
         let (l, m) = (&links[i], &links[(i + 1) % n]);
+        // The ball rolls on through a vertex only where the chain runs on through it: round a
+        // sharp corner its centre has no path from the one edge's to the next's.
+        if (tangent(l, false) + tangent(m, true)).norm() > 0.1 {
+            return unsupported("along a chain that turns a sharp corner");
+        }
         let v = body.coedge_end(picked[l.pk].coedges[0]);
         vertices.push(v);
         let at = body.vertex(v).point;
