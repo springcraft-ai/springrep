@@ -1281,10 +1281,11 @@ fn a_corner_round_up_between_eaves_rolled_onto_the_rim_is_refused() {
     // With the rims rounded first the eaves roll onto the rim's rounds, fitted surfaces that
     // cross past each corner of the house. Rolling the corner's ball on up between them, as it
     // rolls between the eaves' cylinders, is three rounds of two sizes meeting where two are
-    // fitted, which is not built: a fitted round's contact edge on its wall is tangent to the
-    // corner's edge only to its fit, not to the tangency tolerance, so the crease is not taken
-    // as the corner's edge run on, and the corner's edge ends where two faces other than its
-    // walls meet it. The round is refused there.
+    // fitted, which is not built. A fitted round's contact edge on its wall leaves the corner's
+    // vertex along the two surfaces' own tangent, so the crease is taken as the corner's edge
+    // run on, as between the cylinders; but where the two fitted eaves cross, their crease
+    // meets the walls' edge at a vertex a few microns loose, and no ball is rolled along a
+    // chain on a body with local tolerances. The round is refused there.
     let body = on_deck(true);
     let eaves = fillet_edges(&body, &eave_edges(&body), R, "eave").unwrap();
     let edges: Vec<EdgeId> = corner_edges(&eaves).iter().map(|c| c.0).collect();
@@ -1292,5 +1293,5 @@ fn a_corner_round_up_between_eaves_rolled_onto_the_rim_is_refused() {
     let why = fillet_edges(&eaves, &edges, CORNER, "corner")
         .unwrap_err()
         .to_string();
-    assert!(why.contains("ends where more than one other face"), "{why}");
+    assert!(why.contains("on a body with local tolerances"), "{why}");
 }
