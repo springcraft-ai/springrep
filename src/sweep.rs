@@ -306,18 +306,20 @@ pub(crate) fn tube_along(
 mod pipe_tests;
 
 /// A bound below the radius of curvature of plane curve `c`, in the plane of unit normal `n`,
-/// over `range`, exactly: none for a line; the circle's radius; an ellipse's least, `b²/a`, at
-/// the ends of its long axis; for a polynomial spline, on each knot span its Bézier form's, from
-/// its curvature `|c′ × c″| / |c′|³`: the cross is no more than the largest cross of a control
-/// point of `c′` with one of `c″`, as both are weighted means of theirs, and `|c′|` no less than
-/// the distance from the origin to its control points' hull (Farin, *Curves and Surfaces for
-/// CAGD*, 5th ed., chapters 4 and 5: the derivatives' Bézier forms and the convex hull). `None`
-/// where no bound is known: a rational spline, or a span whose hull of `c′` holds the origin.
+/// over `range`, exactly: none for a line; the circle's radius; an ellipse's least over the range
+/// ([`ellipse_least_bend`]); for a polynomial spline, on each knot span its Bézier form's. A
+/// quadratic span is an arc of a parabola, whose least radius of curvature is had in closed form
+/// ([`parabola_least_bend`]). Of a higher degree, from its curvature `|c′ × c″| / |c′|³`: the
+/// cross is no more than the largest cross of a control point of `c′` with one of `c″`, as both
+/// are weighted means of theirs, and `|c′|` no less than the distance from the origin to its
+/// control points' hull (Farin, *Curves and Surfaces for CAGD*, 5th ed., chapters 4 and 5: the
+/// derivatives' Bézier forms and the convex hull). `None` where no bound is known: a rational
+/// spline, or a span whose hull of `c′` holds the origin.
 pub(crate) fn least_bend_radius(c: &Curve, (t0, t1): (f64, f64), n: Vec3) -> Option<f64> {
     let spline = match c {
         Curve::Line(_) => return Some(f64::INFINITY),
         Curve::Circle(k) => return Some(k.radius),
-        Curve::Ellipse(e) => return Some(e.minor * e.minor / e.major),
+        Curve::Ellipse(e) => return Some(ellipse_least_bend(e.major, e.minor, (t0, t1))),
         Curve::BSpline(s) => s.clone(),
         Curve::Intersection(x) => x.approx.clone(),
         Curve::Nurbs(_) => return None,
@@ -363,6 +365,10 @@ pub(crate) fn least_bend_radius(c: &Curve, (t0, t1): (f64, f64), n: Vec3) -> Opt
             .windows(2)
             .map(|z| (z[1] - z[0]) * ((p - 1) as f64 / span))
             .collect();
+        if p == 2 {
+            least = least.min(parabola_least_bend(d[0], d[1], e[0])?);
+            continue;
+        }
         let most_cross = d
             .iter()
             .flat_map(|di| e.iter().map(move |ej| di.cross(*ej).abs()))
@@ -643,6 +649,49 @@ fn hulls_gap(a: &[Vec2], b: &[Vec2]) -> f64 {
         }
     }
     least
+}
+
+/// The least radius of curvature over `range` of the ellipse `a·cos t·x + b·sin t·y`. It is
+/// `(a² sin² t + b² cos² t)^(3/2) / ab`, the speed cubed over the cross of the first two
+/// derivatives, `ab`; the speed squared runs monotonically in `sin² t` between the vertices, the
+/// multiples of a quarter turn, so the least lies at an end of the range or at a vertex inside it:
+/// `b²/a` at the ends of the long axis, which a range short of them need not reach.
+pub(crate) fn ellipse_least_bend(a: f64, b: f64, (t0, t1): (f64, f64)) -> f64 {
+    let rho = |t: f64| {
+        let (s, c) = t.sin_cos();
+        ((a * s).powi(2) + (b * c).powi(2)).powf(1.5) / (a * b)
+    };
+    let quarter = 0.5 * std::f64::consts::PI;
+    let mut least = rho(t0).min(rho(t1));
+    if t1 - t0 >= TAU {
+        return least.min(b * b / a).min(a * a / b);
+    }
+    let mut k = (t0 / quarter).ceil();
+    while k * quarter <= t1 {
+        least = least.min(rho(k * quarter));
+        k += 1.0;
+    }
+    least
+}
+
+/// The least radius of curvature of the parabola arc whose derivative runs straight from `d0` to
+/// `d1` over its span, its second derivative the fixed `e`: `|c′|³ / |c′ × c″|`, the cross the
+/// same all along, least where the speed is, at the foot of the origin on the segment from `d0` to
+/// `d1`, the arc's vertex where it lies inside. `None` for a straight span, which bends nowhere and
+/// is bounded by infinity, as is a line: `Some(∞)` then.
+fn parabola_least_bend(d0: Vec2, d1: Vec2, e: Vec2) -> Option<f64> {
+    let cross = d0.cross(e).abs();
+    if cross == 0.0 {
+        return Some(f64::INFINITY);
+    }
+    let w = d1 - d0;
+    let s = if w.dot(w) > 0.0 {
+        (-d0.dot(w) / w.dot(w)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let speed = (d0 + w * s).norm();
+    (speed > 0.0).then(|| speed.powi(3) / cross)
 }
 
 /// The distance from the origin to the convex hull of `pts`, or `None` where the hull holds it:

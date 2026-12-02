@@ -258,3 +258,40 @@ fn omega(gap: f64) -> Curve {
     pts.push(Point3::new(12.0, -6.0, 0.0));
     Curve::BSpline(BSpline::interpolate(&pts).unwrap())
 }
+
+#[test]
+fn an_ellipses_least_bend_over_a_range_short_of_its_long_axis_is_at_the_ranges_end() {
+    // The ellipse 10 × 2 bends to 2²/10 = 0.4 at the ends of its long axis, t = 0 and π, but over
+    // t in [1, 2], about the end of its short axis, no tighter than at t = 1, where sin² t is
+    // least: (100 sin² 1 + 4 cos² 1)^(3/2) / 20.
+    let spine = ellipse(10.0, 2.0);
+    let at = |t: f64| (100.0 * t.sin().powi(2) + 4.0 * t.cos().powi(2)).powf(1.5) / 20.0;
+    let least = super::least_bend_radius(&spine, (1.0, 2.0), Vec3::Z).unwrap();
+    assert!((least - at(1.0)).abs() <= 1e-12 * at(1.0), "{least}");
+    // Each vertex the range holds counts: the long axis's end, and the short axis's.
+    let least = super::least_bend_radius(&spine, (-0.5, 0.5), Vec3::Z).unwrap();
+    assert!((least - 0.4).abs() <= 1e-15, "{least}");
+    let least = super::least_bend_radius(&spine, (2.0, 3.0), Vec3::Z).unwrap();
+    assert!((least - at(3.0)).abs() <= 1e-12 * at(3.0), "{least}");
+    // A tube of radius 1, wider than the whole ellipse's least bend, is built over that range,
+    // and holds the disc along its length.
+    let (r, range) = (1.0, (1.0, 2.0));
+    let tube = tube_along(&spine, range, r, "t").unwrap();
+    assert!(check::check(&tube).is_empty(), "{:?}", check::check(&tube));
+    assert_tube_volume(&tube, r, length(&spine, range));
+}
+
+#[test]
+fn a_parabolas_least_bend_is_at_its_vertex_or_the_nearer_end() {
+    // The quadratic through (−1, 1), (0, −1), (1, 1) is the parabola y = x²: its radius of
+    // curvature (1 + 4x²)^(3/2) / 2 is least, 1/2, at its vertex x = 0, and over x in [1/2, 1],
+    // the parameters [3/4, 1], √2 at x = 1/2.
+    let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let spine =
+        Curve::BSpline(BSpline::new(2, knots, vec![p(-1., 1.), p(0., -1.), p(1., 1.)]).unwrap());
+    let least = super::least_bend_radius(&spine, (0.0, 1.0), Vec3::Z).unwrap();
+    assert!((least - 0.5).abs() <= 1e-15, "{least}");
+    let least = super::least_bend_radius(&spine, (0.75, 1.0), Vec3::Z).unwrap();
+    assert!((least - 2f64.sqrt()).abs() <= 1e-14, "{least}");
+}
