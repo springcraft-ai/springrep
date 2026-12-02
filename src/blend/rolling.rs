@@ -38,9 +38,20 @@
 //! blend is trimmed by that plane: for each `v` across it, `s*(v)` is where the true section
 //! meets the plane, and the trim curve through those points is fitted like the blend. Where an end
 //! edge's curve carried on curls too sharply for that to fit, the chain runs on straight along its
-//! tangent instead, as it did before it followed the curve, and its ends are cut ([`Past`]). A
-//! chain whose two faces come to touch at an open end, where a round would shrink to a point, is
-//! refused: no blend dies out so.
+//! tangent instead, as it did before it followed the curve, and its ends are cut ([`Past`]).
+//!
+//! Where a chain's two faces become tangent at an open end, the ball's two offset surfaces touch
+//! there too, the radius off the end along the faces' common normal: the centres' path runs into
+//! that point, the section's arc closes to nothing on the end, and the blend dies out there
+//! ([`Vanish`]). It runs on past no such end and nothing trims it: its last section is the end
+//! itself, the last row of the fitted face's control points all on it, so the face closes on the
+//! end in a pole, a degenerate edge, as a cone's on its apex, and the contacts on the two faces
+//! end on the vertex, which stays. Near the end Newton's two rows across, the faces' normals,
+//! close on each other, so a section there is reached from further along ([`Roll::toward_vanish`]),
+//! and the path's rate, along their cross product, is not found well enough to run a [`Stretch`]
+//! there: one is cut short of the end. A circle's radius may vary, and a ball's plane square to the
+//! centres' path is nothing at the end, so only a ball square to the chain dies out; any other
+//! such section is refused.
 //!
 //! The blend is cut into segments wherever a contact curve crosses onto the next face, at a joint
 //! over a slide's edge partway along a link or from one slide's far face onto another's, or over a
@@ -622,6 +633,32 @@ struct Roll<'a> {
     /// Whether a ball's segments end on the limits of the sections between ([`Roll::limits`]),
     /// and its sections at a kinked chain vertex stand between the links ([`Roll::chain_at`]).
     limits: bool,
+    /// At each end of an open chain, start and end, where its two faces become tangent so the
+    /// ball's section shrinks to a point there ([`Vanish`]).
+    vanish: [Option<Vanish>; 2],
+}
+
+/// An open chain's end where its two faces become tangent: the ball's contacts close on the
+/// chain's end vertex, and its section there is that one point. The ball's centre lies the radius
+/// off it along the faces' common normal, where the two offset surfaces touch, and its sections
+/// before it shrink smoothly to the point: the blend's face ends there in a pole, its last row
+/// of control points all at the vertex. The ball runs on past no such end, and nothing trims it.
+#[derive(Clone, Copy, Debug)]
+struct Vanish {
+    /// The raw chain parameter of the end, 0 or the chain's length.
+    s: f64,
+    vertex: VertexId,
+    point: Point3,
+    centre: Point3,
+    /// How far the end link's tangent at the end leans off the faces' tangent plane there, along
+    /// their normal, and the link's length in `s`. The edge's curve holds the faces' crossing
+    /// only to the tolerance, and where the faces touch its tangent is least sure: tilted so,
+    /// the plane square to the chain at the end would miss the end's centre, and the sections
+    /// would close not on the point but on a ball beside it. So along the end link the plane's
+    /// normal is the chain's tangent less this lean, in full at the end and none at the link's
+    /// other end ([`Roll::frame`]).
+    lean: Vec3,
+    span: f64,
 }
 
 /// A ball rolled round a closed chain of circles about one axis, between two faces each a surface
@@ -1192,15 +1229,32 @@ impl Roll<'_> {
         }
     }
 
-    /// The chain's point and unit tangent at `at`, and the link it lies on.
+    /// The chain's point and unit tangent at `at`, and the link it lies on: along the end link of
+    /// an end where the blend dies out, the tangent less its lean there ([`Vanish`]).
     fn frame(&self, at: Place) -> Result<(Point3, Vec3, usize)> {
-        match at {
-            Place::Raw(s) => self.chain_at(s),
+        let (p, along, i) = match at {
+            Place::Raw(s) => self.chain_at(s)?,
             Place::On(i, d) => {
                 let (p, along) = self.on_link(i, d)?;
-                Ok((p, along, i))
+                (p, along, i)
+            }
+        };
+        let raw = self.raw_of(at);
+        let end_link = |w: usize| if w == 0 { 0 } else { self.links.len() - 1 };
+        for (w, end) in self.vanish.iter().enumerate() {
+            if let Some(end) = end
+                && i == end_link(w)
+            {
+                let near = 1.0 - (raw - end.s).abs() / end.span;
+                if near > 0.0 {
+                    let Some(along) = (along - end.lean * near).unit() else {
+                        return unsupported("on an edge with no tangent");
+                    };
+                    return Ok((p, along, i));
+                }
             }
         }
+        Ok((p, along, i))
     }
 
     /// The blend parameter of the section at raw chain parameter `s`.
@@ -1539,6 +1593,41 @@ impl Roll<'_> {
             Shape::Bevel { .. } => return self.bevel(at),
             Shape::Angled { distance, angle } => return self.angled(at, distance, angle),
         }
+        // At an end where the faces become tangent, the section is the one point there: its Newton
+        // rows, the two faces' normals, are one ([`Vanish`]).
+        let raw = self.raw_of(at);
+        if let Some(end) = self
+            .vanish
+            .iter()
+            .flatten()
+            .find(|end| (raw - end.s).abs() <= 1e-12 * (1.0 + self.total))
+        {
+            let (_, _, i) = self.frame(at)?;
+            return Ok(Section {
+                centre: end.centre,
+                contact: [end.point; 2],
+                face: self.links[i].faces,
+                radius: Some(self.radius),
+            });
+        }
+        let (_, _, i) = self.frame(at)?;
+        self.ball(at, guess).or_else(|err| {
+            // Near an end where the blend dies out the two faces' normals, Newton's rows, are
+            // nearly one, and Newton settles only from near the centre: it is reached from
+            // further along the chain ([`Roll::toward_vanish`]).
+            match self.vanish.iter().flatten().find(|end| {
+                let d = raw - end.s;
+                d != 0.0 && d.abs() <= 0.5 * self.links[i].len
+            }) {
+                Some(end) => self.toward_vanish(at, raw, end).map_err(|_| err),
+                None => Err(err),
+            }
+        })
+    }
+
+    /// The ball's section square to the chain at `at`, Newton started from `guess`, as
+    /// [`Roll::section_at`] seeks it away from an end where the blend dies out.
+    fn ball(&self, at: Place, guess: Option<Point3>) -> Result<Section> {
         let (e, _, i) = self.frame(at)?;
         // The centre of the ball in the wedge of the two faces' tangent planes at the edge, `r`
         // from both: `(na + nb)·r/(1 + na·nb)` off it.
@@ -1565,6 +1654,36 @@ impl Roll<'_> {
                 .settled(at, wedge())
                 .or_else(|err| pivoted(wedge()).ok_or(err)),
         }
+    }
+
+    /// The section at `at`, `raw` along the chain, near the end `end` where the blend dies out:
+    /// the centres' path runs smoothly into the end's centre, where the two faces' offset
+    /// surfaces touch, and across the chain Newton's two rows close on each other as the faces'
+    /// normals do, so it settles only from within a distance that shrinks with the distance from
+    /// the end. So the section is found first halfway along the link from the end, where the rows
+    /// lie well apart, and then at half that distance from the end again and again, each from the
+    /// end's centre carried on along the line through the section before it, which misses the
+    /// path by the square of the step, until the distance is `raw`'s.
+    fn toward_vanish(&self, at: Place, raw: f64, end: &Vanish) -> Result<Section> {
+        let (_, _, i) = self.frame(at)?;
+        let delta = raw - end.s;
+        let shifted = |d: f64| match at {
+            Place::Raw(_) => Place::Raw(end.s + d),
+            Place::On(j, x) => Place::On(j, x - delta + d),
+        };
+        let mut d = delta.signum() * 0.5 * self.links[i].len;
+        let mut sec = self.ball(shifted(d), None)?;
+        while d.abs() > delta.abs() {
+            let next = if 0.5 * d.abs() > delta.abs() {
+                0.5 * d
+            } else {
+                delta
+            };
+            let guess = end.centre + (sec.centre - end.centre) * (next / d);
+            sec = self.settled(shifted(next), guess)?;
+            d = next;
+        }
+        Ok(sec)
     }
 
     /// Whether, from `c`, the foot on the surface of any of either side's faces about link `i` is
@@ -1806,6 +1925,16 @@ impl Roll<'_> {
                 }
                 at => at,
             };
+            // Where the blend dies out its end is the point itself ([`Vanish`]).
+            let raw = self.raw_of(at);
+            if self
+                .vanish
+                .iter()
+                .flatten()
+                .any(|end| (raw - end.s).abs() <= 1e-12 * (1.0 + self.total))
+            {
+                continue;
+            }
             let from = if j == 0 {
                 secs[1].centre
             } else {
@@ -2805,11 +2934,40 @@ fn fit_trim(ctx: &Ctx, roll: &Roll, e: &End, from: f64) -> Result<Trim> {
     unsupported("whose trim by its end face does not fit within the tolerance")
 }
 
+/// The index among `ends` of the chain's start where `at_start`, else of its end: `None` where
+/// the blend dies out there ([`Vanish`]).
+fn end_index(ends: &[End], at_start: bool) -> Option<usize> {
+    ends.iter().position(|e| (e.onward < 0.0) == at_start)
+}
+
+/// Where the blend ends at `v` across, at the chain's start where `at_start`, else at its end:
+/// on that end's trim, or on the end itself where the blend dies out there.
+fn end_s(roll: &Roll, ends: &[End], trims: &[Trim], at_start: bool, v: f64) -> f64 {
+    match end_index(ends, at_start) {
+        Some(ti) => trims[ti].s_at(v),
+        None => vanish_s(roll, at_start),
+    }
+}
+
+/// The least `s*` of the chain's start where `at_start`, else the greatest of its end.
+fn end_lo(roll: &Roll, ends: &[End], at_start: bool) -> f64 {
+    match end_index(ends, at_start) {
+        Some(ti) if at_start => ends[ti].lo,
+        Some(ti) => ends[ti].hi,
+        None => vanish_s(roll, at_start),
+    }
+}
+
+/// The raw parameter of the chain's start where `at_start`, else of its end.
+fn vanish_s(roll: &Roll, at_start: bool) -> f64 {
+    if at_start { 0.0 } else { roll.total }
+}
+
 /// Each end's trim, and its least and greatest `s*` set on the end.
 fn trims_of(ctx: &Ctx, roll: &Roll, ends: &mut [End]) -> Result<Vec<Trim>> {
     let mut trims = Vec::with_capacity(ends.len());
-    for (k, e) in ends.iter_mut().enumerate() {
-        let from = if k == 0 { 0.0 } else { roll.total };
+    for e in ends.iter_mut() {
+        let from = if e.onward < 0.0 { 0.0 } else { roll.total };
         if let Some((side, _)) = e.tangent {
             let touch = roll.touching(e, side)?;
             e.tangent = Some((side, touch));
@@ -3518,8 +3676,12 @@ fn rolled(
     {
         return unsupported("on a chain that is convex in places and concave in others");
     }
-    // Where an open chain's faces come to touch at its end, a round's contacts close on the edge
-    // there and its section shrinks to a point: a blend that dies out so is not built.
+    // Where an open chain's faces come to touch at its end, a ball's contacts close on the edge
+    // there and its section shrinks to a point: the blend dies out there ([`Vanish`]). Only a
+    // ball of one radius, its sections square to the chain, is so built: a circle's radius may
+    // vary, and square to the centres' path the plane is the faces' normals' cross product, which
+    // is nothing there.
+    let mut vanishing: [Option<VertexId>; 2] = [None, None];
     if !closed && matches!(shape, Shape::Ball { .. } | Shape::Circle { .. }) {
         let ends = [
             (&links[0], body.coedge_start(picked[links[0].pk].coedges[0])),
@@ -3528,17 +3690,21 @@ fn rolled(
                 body.coedge_end(picked[links[links.len() - 1].pk].coedges[0]),
             ),
         ];
-        for (link, v) in ends {
+        for (w, (link, v)) in ends.into_iter().enumerate() {
             let at = body.vertex(v).point;
             let [a, b] = link.faces.map(|f| outward(body, f, at));
-            if super::tangent(a, b) {
+            if !super::tangent(a, b) {
+                continue;
+            }
+            if !matches!(shape, Shape::Ball { .. }) || spine || square.is_some() {
                 return unsupported(&format!(
                     "whose faces become tangent where its chain ends, at ({:.6}, {:.6}, {:.6}): \
                      its section would shrink to nothing there, and a blend that dies out to a \
-                     point is not built",
+                     point is built only by a ball of one radius square to the chain",
                     at.x, at.y, at.z
                 ));
             }
+            vanishing[w] = Some(v);
         }
     }
     let n = links.len();
@@ -3704,7 +3870,26 @@ fn rolled(
         stretches: Vec::new(),
         ring: None,
         limits,
+        vanish: [None, None],
     };
+    for (w, v) in vanishing.into_iter().enumerate() {
+        let Some(vertex) = v else {
+            continue;
+        };
+        let point = body.vertex(vertex).point;
+        let li = if w == 0 { 0 } else { n - 1 };
+        let link = &roll.links[li];
+        let nrm = outward(body, link.faces[0], point);
+        let (_, along) = roll.on_link(li, if w == 0 { 0.0 } else { link.len })?;
+        roll.vanish[w] = Some(Vanish {
+            s: if w == 0 { 0.0 } else { total },
+            vertex,
+            point,
+            centre: point + nrm * (roll.side * roll.radius),
+            lean: nrm * along.dot(nrm),
+            span: link.len,
+        });
+    }
     roll.exact = exact_spine(&roll);
     roll.ring = ring_of(&roll);
     roll.along = along_of(&roll, from)?;
@@ -3728,6 +3913,10 @@ fn rolled(
     let mut ends: Vec<End> = Vec::new();
     if !closed && square.is_none() {
         for (at_start, li) in [(true, 0), (false, n - 1)] {
+            // Where the faces become tangent, the blend dies out on the chain's end, untrimmed.
+            if roll.vanish[usize::from(!at_start)].is_some() {
+                continue;
+            }
             let l = &roll.links[li];
             let v = if at_start {
                 body.coedge_start(picked[l.pk].coedges[0])
@@ -3826,7 +4015,10 @@ fn rolled(
         let (lo, hi) = match square {
             _ if closed => (-seam, total - seam),
             Some((_, span)) => span,
-            None => (trims[0].s_at(v), trims[1].s_at(v)),
+            None => (
+                end_s(&roll, &ends, &trims, true, v),
+                end_s(&roll, &ends, &trims, false, v),
+            ),
         };
         let found = roll.slid(k, own, lo, hi)?;
         let margin = 1e-9 * total.max(1.0);
@@ -3876,6 +4068,30 @@ fn rolled(
     if closed && anchors.is_empty() {
         anchors.push(0.0);
     }
+    // Near an end where the blend dies out the path's rate is ill found: it runs along the two
+    // faces' normals' cross product, which closes to nothing there. A stretch that would run on
+    // to such an end is cut short halfway from its last vertex to the end, and the blend runs on
+    // from there in the raw parameter, in which nothing kinks.
+    for (w, end) in roll.vanish.iter().enumerate() {
+        let Some(end) = end else {
+            continue;
+        };
+        let beyond = |t: f64| {
+            if w == 0 {
+                anchors.iter().all(|&a| a > t)
+            } else {
+                anchors.iter().all(|&a| a < t)
+            }
+        };
+        let nearest = (0..inner)
+            .filter(|&i| runs_on(i))
+            .map(at_vertex_s)
+            .filter(|&t| beyond(t))
+            .min_by(|a, b| (a - end.s).abs().total_cmp(&(b - end.s).abs()));
+        if let Some(t) = nearest {
+            anchors.push(0.5 * (t + end.s));
+        }
+    }
     anchors.sort_by(f64::total_cmp);
     anchors.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * total.max(1.0));
     let near_anchor = |t: f64| {
@@ -3910,7 +4126,7 @@ fn rolled(
         let reach = match square {
             _ if closed => (0.0, total),
             Some((_, span)) => span,
-            None => (ends[0].lo, ends[1].hi),
+            None => (end_lo(&roll, &ends, true), end_lo(&roll, &ends, false)),
         };
         let crossings: Vec<(f64, usize, usize)> = crossing
             .iter()
@@ -3948,7 +4164,7 @@ fn rolled(
             if !sliding {
                 continue;
             }
-            let own = roll.links[if ti == 0 { 0 } else { n - 1 }].faces[k];
+            let own = roll.links[if e.onward < 0.0 { 0 } else { n - 1 }].faces[k];
             let sec = roll.section(trims[ti].s_at(k as f64), None)?;
             let Some(si) = roll
                 .slides
@@ -4045,7 +4261,20 @@ fn rolled(
     let (lo, hi) = match square {
         _ if closed => (0.0, total),
         Some((_, span)) => span,
-        None => (ends[0].lo - margin, ends[1].hi + margin),
+        None => (
+            end_lo(&roll, &ends, true)
+                - if roll.vanish[0].is_some() {
+                    0.0
+                } else {
+                    margin
+                },
+            end_lo(&roll, &ends, false)
+                + if roll.vanish[1].is_some() {
+                    0.0
+                } else {
+                    margin
+                },
+        ),
     };
     if !closed {
         cuts.retain(|&t| t > lo && t < hi);
@@ -4149,8 +4378,8 @@ fn rolled(
     }
 
     // Where each segment is kept: `s` from `lower(v)` to `upper(v)`.
-    let start_trim = (!closed).then(|| &trims[0]);
-    let end_trim = (!closed).then(|| &trims[1]);
+    let start_trim = end_index(&ends, true).map(|ti| &trims[ti]);
+    let end_trim = end_index(&ends, false).map(|ti| &trims[ti]);
     let lower = |j: usize, v: f64| match start_trim {
         Some(t) => segments[j].a.max(t.s_at(v)),
         None => segments[j].a,
@@ -4177,7 +4406,13 @@ fn rolled(
     }
 
     // Vertices on each segment's corners and on the trims, shared by position.
-    let mut pool: Vec<VertexId> = Vec::new();
+    // A vertex where the blend dies out stays, and its contacts end on it.
+    let mut pool: Vec<VertexId> = roll
+        .vanish
+        .iter()
+        .flatten()
+        .filter_map(|end| vmap[end.vertex.index()])
+        .collect();
     let mut vertex_at = |out: &mut Brep, p: Point3| -> VertexId {
         if let Some(&w) = pool
             .iter()
@@ -4259,6 +4494,11 @@ fn rolled(
             }
             let a = vertex_at(&mut out, curve.eval(w[0]));
             let c = vertex_at(&mut out, curve.eval(w[1]));
+            // Where the blend dies out its section is a point, the pole the face closes on.
+            if roll.vanish.iter().flatten().any(|end| close(end.s, b)) {
+                arcs[bi].push((w[0], w[1], out.add_degenerate_edge(a, (w[0], w[1]))));
+                continue;
+            }
             let e = match &roll.ring {
                 Some(ring) if w[0] == 0.0 && w[1] == 1.0 => {
                     let (arc, range, _) = ring.arc(b, roll.radius);
@@ -4936,8 +5176,7 @@ fn rolled(
                     ));
                 }
             }
-            let ti = if at_start { 0 } else { 1 };
-            if !closed {
+            if let Some(ti) = end_index(&ends, at_start) {
                 for (&OrderedF64(v0), &e) in &trim_edges[ti] {
                     let x = out.edge(e);
                     let mid = 0.5 * (x.range.0 + x.range.1);

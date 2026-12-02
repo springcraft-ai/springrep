@@ -4,13 +4,13 @@
 //! vertex: the fillet stops there and the waist, carried on past its face, cuts it back. A round
 //! that runs round the waist the other way, onto a wall the waist leaves along its tangent, stops
 //! there the same way, cut back by that wall's plane. Each result is measured against a volume
-//! and an area worked from its sections. A round whose faces come to touch where its edge ends,
-//! so that it would shrink to nothing there, is refused.
+//! and an area worked from its sections. A round whose faces become tangent where its edge ends
+//! narrows to nothing there and dies out on that point: along two crossed cylinders that touch
+//! there, and down the curve where a waist meets a lug's root.
 
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use springrep::{
-    Error,
     blend::{EdgeName, fillet, fillet_edges, fillet_named},
     boolean::{difference, union},
     check,
@@ -19,6 +19,7 @@ use springrep::{
     measure,
     mesh::{self, MeshOptions},
     profile::{NamedSegment, Profile},
+    step,
     sweep::extrude,
     topo::Brep,
 };
@@ -442,18 +443,468 @@ fn a_round_running_round_the_waist_onto_the_lug_s_inner_side_is_cut_off_by_it() 
     );
 }
 
+/// The root of `f` between `lo` and `hi`, where it changes sign, by bisection.
+fn bisect(f: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> f64 {
+    let below = f(lo) < 0.0;
+    for _ in 0..100 {
+        let mid = 0.5 * (lo + hi);
+        if (f(mid) < 0.0) == below {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// What the round of radius R along [`half_lugged`]'s back takes away once its roots are
+/// filleted, R too: along the back, round the waist, and down the curve where the waist meets
+/// the inner root, to (0, 15, −2), where it dies out.
+///
+/// Along the back, from the tip x = 40 to the waist, it takes the spandrel (1 − π/4)R². Round the
+/// waist, on the underside, every half plane through the waist's axis holds the same spandrel,
+/// the square [WAIST, ρ] × [0, R] in distance from the axis and height, ρ = WAIST + R, less the
+/// quarter disc about (ρ, R): by Pappus's theorem it takes ∫ (distance) dA, R²(WAIST + R/2) −
+/// (π/4)R²(ρ − 4R/(3π)), per unit of the angle turned, until the contact on the underside reaches
+/// the root's, x = R, at the turn asin((WAIST − R)/ρ) from the back. From there the ball touches
+/// the waist and the root, its centre on the cylinders of radius ρ about the waist's axis and
+/// q = 2R about the root's: c(α) = (R − q sin α, 15 − √(ρ² − (c_x − WAIST)²), −R + q cos α), α
+/// from 0 to π/2, where the two offset cylinders touch r behind (0, 15, −2). As in
+/// [`crossed_round`], the round there is the pipe of radius R about c, and it takes ∫ (S − κ·M)
+/// dσ: S the section in the plane square to c between the arc and the traces there of the root
+/// (and, until the chain leaves the underside, of the underside) and of the waist, and M its
+/// first moment about c, by Green's theorem round it. The root's trace is
+/// (R − R sin β, y, −R + R cos β) and the waist's (WAIST + WAIST cos θ, 15 + WAIST sin θ, z), y
+/// and z each found from the plane, and the corner is where the plane meets the chain, on the
+/// waist's curve with the root or with the underside, found by bisection. At α = 0 the plane is
+/// upright and the waist's trace the upright line through its contact.
+fn lug_back_round() -> f64 {
+    let (r, w, h) = (R, WAIST, HALF);
+    let (rho, q) = (w + r, 2.0 * R);
+    let n = 200;
+    let straight = (40.0 - w) * (1.0 - PI / 4.0) * r * r;
+    let ring = (r * r * (w + r / 2.0) - PI / 4.0 * r * r * (rho - 4.0 * r / (3.0 * PI)))
+        * ((w - R) / rho).asin();
+    // ρ² − (c_x − WAIST)² = 2q·sin²(π/4 − α/2)·(ρ + WAIST − R + q sin α), so c_y is smooth to the
+    // end: c_y = 15 − √(2q)·g·f, g = sin(π/4 − α/2) and f = √(ρ + WAIST − R + q sin α).
+    let spine = |a: f64| -> (Vec3, Vec3, Vec3) {
+        let (s, c) = a.sin_cos();
+        let k = w + rho - R;
+        let f = (k + q * s).sqrt();
+        let df = q * c / (2.0 * f);
+        let ddf = -q * s / (2.0 * f) - q * c * df / (2.0 * f * f);
+        let g = (FRAC_PI_4 - a / 2.0).sin();
+        let dg = -0.5 * (FRAC_PI_4 - a / 2.0).cos();
+        let ddg = -0.25 * g;
+        let m = (2.0 * q).sqrt();
+        (
+            Vec3::new(R - q * s, h - m * g * f, -R + q * c),
+            Vec3::new(-q * c, -m * (dg * f + g * df), -q * s),
+            Vec3::new(q * s, -m * (ddg * f + 2.0 * dg * df + g * ddf), -q * c),
+        )
+    };
+    let dying = simpson(
+        |a| {
+            if a == FRAC_PI_2 {
+                return 0.0;
+            }
+            let (c, d1, d2) = spine(a);
+            let speed = d1.norm();
+            let t = d1 / speed;
+            let kappa = (d2 - t * d2.dot(t)) / (speed * speed);
+            let on_waist = Vec3::new(w, h, c.z);
+            let pw = on_waist + (c - on_waist) * (w / rho);
+            let on_root = Vec3::new(R, c.y, -R);
+            let pr = on_root + (c - on_root) * (R / q);
+            let (m0, m1) = ((pw - c) / r, (pr - c) / r);
+            let dphi = m0.cross(m1).norm().atan2(m0.dot(m1));
+            let u = (m1 - m0 * m0.dot(m1)).unit().unwrap();
+            let e1 = kappa.unit().unwrap();
+            let e2 = t.cross(e1);
+            let plane = |p: Vec3| t.dot(p - c);
+            // ½∮(X dY − Y dX) and ½∮X² dY along a piece of the section's boundary, X along κ.
+            let green = |path: &dyn Fn(f64) -> (Vec3, Vec3), from: f64, to: f64| -> [f64; 2] {
+                let part = |moment: bool| {
+                    simpson(
+                        |x| {
+                            let (p, dp) = path(x);
+                            let (a, b) = ((p - c).dot(e1), (p - c).dot(e2));
+                            let (da, db) = (dp.dot(e1), dp.dot(e2));
+                            if moment {
+                                0.5 * a * a * db
+                            } else {
+                                0.5 * (a * db - b * da)
+                            }
+                        },
+                        from,
+                        to,
+                        n,
+                    )
+                };
+                [part(false), part(true)]
+            };
+            let arc = |f: f64| {
+                let (sf, cf) = f.sin_cos();
+                (c + (m0 * cf + u * sf) * r, (u * cf - m0 * sf) * r)
+            };
+            let root = |b: f64| {
+                let (sb, cb) = b.sin_cos();
+                let (x, z) = (R - R * sb, -R + R * cb);
+                let (dx, dz) = (-R * cb, -R * sb);
+                let y = c.y - (t.x * (x - c.x) + t.z * (z - c.z)) / t.y;
+                let dy = -(t.x * dx + t.z * dz) / t.y;
+                (Vec3::new(x, y, z), Vec3::new(dx, dy, dz))
+            };
+            let underside = |x: f64| {
+                let y = c.y - (t.x * (x - c.x) - t.z * c.z) / t.y;
+                (Vec3::new(x, y, 0.0), Vec3::new(1.0, -t.x / t.y, 0.0))
+            };
+            let waist_y = |x: f64| h - (w * w - (x - w) * (x - w)).sqrt();
+            let chain_on_root = |b: f64| {
+                let x = R - R * b.sin();
+                Vec3::new(x, waist_y(x), -R + R * b.cos())
+            };
+            let chain_on_underside = |x: f64| Vec3::new(x, waist_y(x), 0.0);
+            let mut pieces = vec![green(&arc, 0.0, dphi)];
+            let corner =
+                if a > 0.0 && plane(chain_on_root(0.0)) * plane(chain_on_root(FRAC_PI_2)) < 0.0 {
+                    let b = bisect(|b| plane(chain_on_root(b)), 0.0, FRAC_PI_2);
+                    pieces.push(green(&root, a, b));
+                    chain_on_root(b)
+                } else {
+                    let x = bisect(|x| plane(chain_on_underside(x)), R, w);
+                    pieces.push(green(&root, a, 0.0));
+                    pieces.push(green(&underside, R, x));
+                    chain_on_underside(x)
+                };
+            let around = |p: Vec3| (p.y - h).atan2(p.x - w);
+            if a == 0.0 {
+                let upright = |z: f64| (Vec3::new(pw.x, pw.y, z), Vec3::Z);
+                pieces.push(green(&upright, corner.z, pw.z));
+            } else {
+                let waist = |th: f64| {
+                    let (st, ct) = th.sin_cos();
+                    let (x, y) = (w + w * ct, h + w * st);
+                    let (dx, dy) = (-w * st, w * ct);
+                    let z = c.z + (t.x * (c.x - x) + t.y * (c.y - y)) / t.z;
+                    let dz = -(t.x * dx + t.y * dy) / t.z;
+                    (Vec3::new(x, y, z), Vec3::new(dx, dy, dz))
+                };
+                let to = around(pw);
+                let from = to + (around(corner) - to + PI).rem_euclid(2.0 * PI) - PI;
+                pieces.push(green(&waist, from, to));
+            }
+            let [s, m] = pieces
+                .iter()
+                .fold([0.0, 0.0], |acc, x| [acc[0] + x[0], acc[1] + x[1]]);
+            speed * (s.abs() - kappa.norm() * m * s.signum())
+        },
+        0.0,
+        FRAC_PI_2,
+        n,
+    );
+    straight + ring + dying
+}
+
 #[test]
-fn a_round_whose_faces_become_tangent_where_its_chain_ends_is_refused_for_that() {
-    // Named by their surfaces, the lug's roots pick the bridge's back as well: its edge with the
-    // underside lies on the plane of the lug's side y = 10. The roots are filleted first, and the
-    // back's round then runs on round the waist and down the curve where the waist meets the
-    // inner root, to the root's contact on the lug at (0, 15, −2). There the waist, the root and
-    // the lug's side all touch, and the round would have to shrink to nothing.
+fn a_round_whose_faces_become_tangent_where_its_chain_ends_dies_out_there() {
+    // Named by their surfaces, the lug's roots pick the bridge's back as well, whose edge with
+    // the underside lies on the plane of the lug's side y = 10, and the plate's inner side x = 0
+    // in front, y from −20 to −15, whose edge with the underside lies on the plane of the lug's
+    // inner side. The roots are filleted first. The back's round then runs on round the waist and
+    // down the curve where the waist meets the inner root, to the root's contact on the lug at
+    // (0, 15, −2), where the waist, the root and the lug's side all touch: there it dies out.
+    // The front's runs round the other waist and along the front, apart from it.
     let body = half_lugged();
     let roots = [("lug.cut", "plate.start"), ("lug.inner", "plate.start")];
-    let Err(Error::Unsupported(why)) = fillet(&body, &roots, R, "root") else {
-        panic!("a round shrinking to nothing is refused");
+    let named: Vec<EdgeName> = roots
+        .iter()
+        .map(|&(a, b)| EdgeName { a, b, exact: true })
+        .collect();
+    let rooted = fillet_named(&body, &named, R, "root").unwrap();
+    let edge = |p: Point3| {
+        let (e, d) = measure::edge_at(&rooted, p).unwrap();
+        assert!(d < 1e-9);
+        e
     };
-    assert!(why.contains("become tangent where its chain ends"), "{why}");
-    assert!(why.contains("(0.000000, 15.000000, -2.000000)"), "{why}");
+    let back = fillet_edges(&rooted, &[edge(Point3::new(20.0, 10.0, 0.0))], R, "rim").unwrap();
+    sound(&back);
+    let taken = |b: &Brep| measure::volume(&rooted) - measure::volume(b);
+    let gained = |b: &Brep| measure::area(b) - measure::area(&rooted);
+    near("back's volume taken", taken(&back), lug_back_round(), 1e-8);
+    let front = fillet_edges(&rooted, &[edge(Point3::new(20.0, -10.0, 0.0))], R, "rim").unwrap();
+    sound(&front);
+    // Plain `fillet` makes both, apart, after the roots.
+    let plain = fillet(&body, &roots, R, "root").unwrap();
+    sound(&plain);
+    near(
+        "volume taken",
+        taken(&plain),
+        taken(&back) + taken(&front),
+        1e-9,
+    );
+    near(
+        "area gained",
+        gained(&plain),
+        gained(&back) + gained(&front),
+        1e-9,
+    );
+    // Written and read back, it is the same solid.
+    let text = step::write(&plain, "lug").unwrap();
+    let read = step::read_part(text.as_bytes(), "lug").unwrap();
+    sound(&read);
+    near(
+        "volume read",
+        measure::volume(&read),
+        measure::volume(&plain),
+        1e-9,
+    );
+    near(
+        "area read",
+        measure::area(&read),
+        measure::area(&plain),
+        1e-9,
+    );
+}
+
+/// The radius of the two crossed cylinders of [`crossed`].
+const CROSSED: f64 = 5.0;
+
+/// A block x in [−6, 5], y in [−12, 6], z in [−6, 12] that keeps, past the plane x = 0, only
+/// what lies outside two cylinders of radius 5 standing on that plane: `w` about the line
+/// x = 5, y = 0 along z, kept on its side y < 0, and `t` about the line x = 5, z = 0 along y,
+/// kept on its side z > 0. Each touches the plane x = 0 along a line, the two lines crossing at
+/// the origin, where both cylinders and the plane are tangent. The cylinders, of one radius,
+/// cross square to each other in a quarter of an ellipse in the plane y = −z, a convex edge
+/// from the origin to (5, −5, 5) on the block's end x = 5.
+fn crossed() -> Brep {
+    let a = CROSSED;
+    let frame = |o: Vec3, z: Vec3| Frame::new(o, z, Vec3::X).unwrap();
+    let block = extrude(
+        &Profile::outline(vec![
+            line((-6.0, -12.0), (a, -12.0), "side"),
+            line((a, -12.0), (a, 6.0), "end"),
+            line((a, 6.0), (-6.0, 6.0), "side"),
+            line((-6.0, 6.0), (-6.0, -12.0), "side"),
+        ]),
+        &frame(Vec3::new(0.0, 0.0, -6.0), Vec3::Z),
+        18.0,
+        "block",
+    )
+    .unwrap();
+    // y > −√(2ax − x²) past x = 0, drawn in x and y and carried along z.
+    let w = extrude(
+        &Profile::outline(vec![
+            NamedSegment::arc(Vec2::new(a, 0.0), a, PI, PI, "w"),
+            line((2.0 * a, 0.0), (2.0 * a, 8.0), "cut"),
+            line((2.0 * a, 8.0), (0.0, 8.0), "cut"),
+            line((0.0, 8.0), (0.0, 0.0), "cut"),
+        ]),
+        &frame(Vec3::new(0.0, 0.0, -8.0), Vec3::Z),
+        22.0,
+        "w",
+    )
+    .unwrap();
+    // z < √(2ax − x²) past x = 0, drawn in x and z and carried along y.
+    let t = extrude(
+        &Profile::outline(vec![
+            NamedSegment::arc(Vec2::new(a, 0.0), a, PI, -PI, "t"),
+            line((2.0 * a, 0.0), (2.0 * a, -8.0), "cut"),
+            line((2.0 * a, -8.0), (0.0, -8.0), "cut"),
+            line((0.0, -8.0), (0.0, 0.0), "cut"),
+        ]),
+        &frame(Vec3::new(0.0, 8.0, 0.0), -Vec3::Y),
+        22.0,
+        "t",
+    )
+    .unwrap();
+    difference(&difference(&block, &w).unwrap(), &t).unwrap()
+}
+
+/// The volume the round of radius `r` along [`crossed`]'s edge takes away, and the area of its
+/// face.
+///
+/// The ball's centres run where the cylinders of radius ρ = a + r about the same axes meet: the
+/// quarter ellipse c(ψ) = (a + ρ cos ψ, ρ sin ψ, −ρ sin ψ), ψ from π, r behind the origin where
+/// the two faces touch, to 3π/2, on the end x = a. The ball touches `w` along
+/// m₀ = (−cos ψ, −sin ψ, 0) from its centre and `t` along m₁ = (−cos ψ, 0, sin ψ), both square
+/// to c′, so the round is the pipe of radius r about c, its section the arc from m₀ to m₁ in the
+/// plane square to c, whose angle closes to nothing at ψ = π. With σ the length along c and κ
+/// its curvature vector, the pipe's area element is r(1 − r κ·m) dφ dσ, and a point q of the
+/// plane square to c sweeps (1 − κ·(q − c)) dA dσ (the tube formula; Gray, Tubes, 2nd ed.,
+/// 2004). So the face's area is ∫ r(Δφ − r κ·∫m dφ) dσ, ∫m dφ over the arc being
+/// sin Δφ m₀ + (1 − cos Δφ) u, u the unit in the arc's plane square to m₀ toward m₁; and the
+/// volume is ∫ (S − κ·M) dσ, S the area of the section between the arc and the cylinders'
+/// traces in the plane and M its first moment about c, each by Green's theorem round it.
+///
+/// On `w`, x = a + a cos θ and y = a sin θ, and its trace in the plane at ψ is
+/// z = a sin(θ − ψ)/cos ψ − ρ sin ψ, from the contact at θ = ψ to the edge, where it meets `t`,
+/// z = −a sin θ. `t`'s trace is `w`'s mirrored in the plane y = −z, (x, y, z) to (x, −z, −y),
+/// which carries the pipe to itself. At ψ = 3π/2 the plane is the end x = a and the section the
+/// square of side r less its quarter disc, its moment toward the curvature (√2/6)r³ with
+/// |κ| = √2/ρ there.
+fn crossed_round(r: f64) -> (f64, f64) {
+    let a = CROSSED;
+    let rho = a + r;
+    let n = 200;
+    // The centre, the speed of c in ψ, the unit tangent, κ, contact 0's direction, the unit
+    // toward contact 1's square to it, and the arc's angle.
+    let at = |p: f64| {
+        let (s, c) = p.sin_cos();
+        let centre = Vec3::new(a + rho * c, rho * s, -rho * s);
+        let d1 = Vec3::new(-s, c, -c) * rho;
+        let d2 = Vec3::new(-c, -s, s) * rho;
+        let g = d1.norm();
+        let tangent = d1 / g;
+        let kappa = (d2 - tangent * d2.dot(tangent)) / (g * g);
+        let m0 = Vec3::new(-c, -s, 0.0);
+        let m1 = Vec3::new(-c, 0.0, s);
+        let dphi = m0.cross(m1).norm().atan2(m0.dot(m1));
+        let u = (m1 - m0 * m0.dot(m1)).unit().unwrap();
+        (centre, g, tangent, kappa, m0, u, dphi)
+    };
+    let area = simpson(
+        |p| {
+            if p == PI {
+                return 0.0;
+            }
+            let (_, g, _, kappa, m0, u, dphi) = at(p);
+            let swept = m0 * dphi.sin() + u * (1.0 - dphi.cos());
+            r * (dphi - r * kappa.dot(swept)) * g
+        },
+        PI,
+        1.5 * PI,
+        n,
+    );
+    let volume = simpson(
+        |p| {
+            if p == PI {
+                return 0.0;
+            }
+            if p == 1.5 * PI {
+                return rho * (1.0 - PI / 4.0) * r * r - r.powi(3) / 3.0;
+            }
+            let (centre, g, tangent, kappa, m0, u, dphi) = at(p);
+            let (s, c) = p.sin_cos();
+            let e1 = kappa.unit().unwrap();
+            let e2 = tangent.cross(e1);
+            // θ − ψ where `w`'s trace meets the edge, by Newton's method on
+            // 2a cos ψ sin θ − a sin ψ cos θ = ρ sin ψ cos ψ.
+            let mut d = 0.0f64;
+            for _ in 0..50 {
+                let th = p + d;
+                let f = 2.0 * a * c * th.sin() - a * s * th.cos() - rho * s * c;
+                let df = 2.0 * a * c * th.cos() + a * s * th.sin();
+                d -= f / df;
+            }
+            // `w`'s trace at t in [0, 1] from its contact to the edge, and its rate in t.
+            let on_w = |t: f64| {
+                let th = p + t * d;
+                (
+                    Vec3::new(
+                        a + a * th.cos(),
+                        a * th.sin(),
+                        a * (t * d).sin() / c - rho * s,
+                    ),
+                    Vec3::new(-a * th.sin(), a * th.cos(), a * (t * d).cos() / c) * d,
+                )
+            };
+            let mirror = |v: Vec3| Vec3::new(v.x, -v.z, -v.y);
+            // ½∮(X dY − Y dX) and ½∮X² dY along a piece of the section's boundary, X along κ.
+            let green = |path: &dyn Fn(f64) -> (Vec3, Vec3), to: f64| -> (f64, f64) {
+                let part = |moment: bool| {
+                    simpson(
+                        |t| {
+                            let (q, dq) = path(t);
+                            let (x, y) = ((q - centre).dot(e1), (q - centre).dot(e2));
+                            let (dx, dy) = (dq.dot(e1), dq.dot(e2));
+                            if moment {
+                                0.5 * x * x * dy
+                            } else {
+                                0.5 * (x * dy - y * dx)
+                            }
+                        },
+                        0.0,
+                        to,
+                        n,
+                    )
+                };
+                (part(false), part(true))
+            };
+            let arc = |f: f64| {
+                let (sf, cf) = f.sin_cos();
+                (centre + (m0 * cf + u * sf) * r, (u * cf - m0 * sf) * r)
+            };
+            let to_t = |t: f64| {
+                let (q, dq) = on_w(t);
+                (mirror(q), mirror(dq))
+            };
+            let back_w = |t: f64| {
+                let (q, dq) = on_w(1.0 - t);
+                (q, -dq)
+            };
+            // The arc from `w`'s contact to `t`'s, `t`'s trace to the edge, and `w`'s back.
+            let (sa, sm) = [green(&arc, dphi), green(&to_t, 1.0), green(&back_w, 1.0)]
+                .iter()
+                .fold((0.0, 0.0), |acc, x| (acc.0 + x.0, acc.1 + x.1));
+            g * (sa.abs() - kappa.norm() * sm * sa.signum())
+        },
+        PI,
+        1.5 * PI,
+        n,
+    );
+    (volume, area)
+}
+
+#[test]
+fn a_round_whose_faces_become_tangent_where_its_edge_ends_dies_out_there() {
+    // The cylinders' edge runs from the block's end down to the origin, where the cylinders and
+    // the plane x = 0 are all tangent: the round, r 2, narrows there to that point, its face
+    // closing on it, and touches the plane only there. Each cylinder loses the strip between the
+    // edge and the round's contact, r|sin θ| wide on `w` at x = a + a cos θ (the contact lies
+    // ρ|sin θ| from the plane z = 0, the edge a|sin θ|): a·r each. The end loses the section
+    // there, (1 − π/4)r².
+    let r = 2.0;
+    let a = CROSSED;
+    let body = crossed();
+    let (s, c) = (1.25 * PI).sin_cos();
+    let (edge, d) = measure::edge_at(&body, Point3::new(a + a * c, a * s, -a * s)).unwrap();
+    assert!(d < 1e-9);
+    let (volume, round) = crossed_round(r);
+    let area = round - 2.0 * a * r - (1.0 - PI / 4.0) * r * r;
+    let b = fillet_edges(&body, &[edge], r, "round").unwrap();
+    sound(&b);
+    near(
+        "volume taken",
+        measure::volume(&body) - measure::volume(&b),
+        volume,
+        1e-8,
+    );
+    near(
+        "area gained",
+        measure::area(&b) - measure::area(&body),
+        area,
+        1e-8,
+    );
+    // The round's face closes on the origin, a pole of its surface, which stays a vertex of the
+    // solid: its contacts end there.
+    let poles: Vec<_> = b
+        .edge_ids()
+        .filter(|&e| b.edge(e).is_degenerate())
+        .collect();
+    assert_eq!(poles.len(), 1);
+    assert!(b.vertex(b.edge(poles[0]).start).point.norm() < 1e-12);
+    assert_eq!(b.face_count(), body.face_count() + 1);
+    assert_eq!(b.name_counts().get("round.round_0").copied(), Some(1));
+    // Written and read back, it is the same solid.
+    let text = step::write(&b, "crossed").unwrap();
+    let read = step::read_part(text.as_bytes(), "crossed").unwrap();
+    sound(&read);
+    near(
+        "volume read",
+        measure::volume(&read),
+        measure::volume(&b),
+        1e-9,
+    );
+    near("area read", measure::area(&read), measure::area(&b), 1e-9);
 }
