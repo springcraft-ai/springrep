@@ -619,6 +619,9 @@ struct Roll<'a> {
     /// The ring a ball rolls round a closed circle between two faces of revolution about its
     /// axis, where the round is a torus ([`ring_of`]).
     ring: Option<Ring>,
+    /// Whether a ball's segments end on the limits of the sections between ([`Roll::limits`]),
+    /// and its sections at a kinked chain vertex stand between the links ([`Roll::chain_at`]).
+    limits: bool,
 }
 
 /// A ball rolled round a closed chain of circles about one axis, between two faces each a surface
@@ -966,6 +969,21 @@ impl Roll<'_> {
         let i = self.link_at(s);
         let l = &self.links[i];
         let (p, d) = self.on_link(i, (s - l.s0).clamp(0.0, l.len))?;
+        // At a vertex between two links, which meet tangentially only to within the chain's
+        // tolerance, the section square to either stands off the other's by the kink times the
+        // ball's reach. Where the segments end on the limits of their sections, the section
+        // there stands square to neither but between: shared by the segments either side, each
+        // of which runs on to it from the section square to its own link ([`Roll::limits`]), it
+        // lies half that step from each.
+        if s == l.s0 && (i > 0 || self.closed) {
+            let h = (i + self.links.len() - 1) % self.links.len();
+            let (_, before) = self.on_link(h, self.links[h].len)?;
+            if self.limits
+                && let Some(mean) = (before + d).unit()
+            {
+                return Ok((p, mean, i));
+            }
+        }
         Ok((p, d, i))
     }
 
@@ -1678,13 +1696,26 @@ impl Roll<'_> {
     }
 
     /// The section square to the chain at `at` by Newton steps from the centre `c`.
-    fn settled(&self, at: Place, mut c: Point3) -> Result<Section> {
+    fn settled(&self, at: Place, c: Point3) -> Result<Section> {
+        self.settled_on(at, c, None)
+    }
+
+    /// [`Roll::settled`], each side's contact on face `on[k]`'s surface where given, run on past
+    /// the face's edges, rather than on whichever of that side's faces holds it.
+    fn settled_on(&self, at: Place, mut c: Point3, on: Option<[FaceId; 2]>) -> Result<Section> {
         let (e, along, i) = self.frame(at)?;
+        let foot = |k: usize, q: Point3| match on {
+            Some(faces) => {
+                let (p, n) = self.foot_on(faces[k], q);
+                (p, n, faces[k])
+            }
+            None => self.foot(i, k, q),
+        };
         // The centres' path runs along both contact normals' cross product: square to it, the
         // plane through the centre holds both contacts.
         let off_plane = |q: Point3| {
-            let (_, na, _) = self.foot(i, 0, q);
-            let (_, nb, _) = self.foot(i, 1, q);
+            let (_, na, _) = foot(0, q);
+            let (_, nb, _) = foot(1, q);
             (q - e).dot(na.cross(nb).unit_or_zero())
         };
         let third = |q: Point3| {
@@ -1703,8 +1734,8 @@ impl Roll<'_> {
             ]
         };
         for _ in 0..60 {
-            let (pa, na, _) = self.foot(i, 0, c);
-            let (pb, nb, _) = self.foot(i, 1, c);
+            let (pa, na, _) = foot(0, c);
+            let (pb, nb, _) = foot(1, c);
             // The plane's direction turns with the centre, so its row is the gradient of the
             // distance from the plane, by central differences.
             let row = if self.spine {
@@ -1720,8 +1751,8 @@ impl Roll<'_> {
             })?;
             c -= step;
             if step.norm() <= 1e-3 * tol::LINEAR {
-                let (a, na, fa) = self.foot(i, 0, c);
-                let (b, nb, fb) = self.foot(i, 1, c);
+                let (a, na, fa) = foot(0, c);
+                let (b, nb, fb) = foot(1, c);
                 // Settled only where every condition is met there too: near the axis of a side's
                 // cylinder of the ball's radius, where every point of a circle of it is as near,
                 // the plane's row is as steep as the foot there turns fast, so a negligible step
@@ -1742,6 +1773,51 @@ impl Roll<'_> {
             }
         }
         unsupported("whose ball's centre does not settle")
+    }
+
+    /// A ball's sections `secs` at even steps over `a` to `b` on link `link`, their first and last
+    /// made the limits there of those between, where they are not.
+    ///
+    /// A section at a segment's end is shared with the next segment, and is found as the next
+    /// finds it where the segment ends at a chain vertex or where a contact crosses onto another
+    /// face. Where the links meet at a slight kink, within [`tol::TANGENT`], it stands square to
+    /// the next link's tangent; where the two faces a contact crosses between meet at a slight
+    /// crease, the ball touches the next face. Either moves the ball along the centres' path by
+    /// the kink or crease times its reach, a step no cubic through the sections follows: the fit
+    /// would fall no lower than half of it (3.2e-8 on a boat's gunwale, whose sheer runs between
+    /// arcs meeting within 6e-7 of tangent). So each end is taken again square to the segment's
+    /// own link and with its contacts on its own faces, those of the section in its middle, both
+    /// run on past their ends; where that differs from it, the limit stands for the section.
+    /// The segment's face then ends a step within the tolerance off the arc it shares with the
+    /// next.
+    fn limits(&self, link: usize, (a, b): (f64, f64), secs: &mut [Section]) -> Result<()> {
+        let n = secs.len() - 1;
+        let mid = self.section_at(self.place_in(link, 0.5 * (a + b)), Some(secs[n / 2].centre))?;
+        for (j, t) in [(0, a), (n, b)] {
+            let at = match self.place_in(link, t) {
+                Place::Raw(s) if self.closed || (s > 0.0 && s < self.total) => {
+                    let (i, d) = self.on(link, s);
+                    Place::On(i, d)
+                }
+                at => at,
+            };
+            let from = if j == 0 {
+                secs[1].centre
+            } else {
+                secs[n - 1].centre
+            };
+            let limit = self.settled_on(at, from, Some(mid.face));
+            let Ok(limit) = limit else {
+                continue;
+            };
+            let off = (0..2).fold(limit.centre.dist(secs[j].centre), |m, k| {
+                m.max(limit.contact[k].dist(secs[j].contact[k]))
+            });
+            if off > SETTLED {
+                secs[j] = limit;
+            }
+        }
+        Ok(())
     }
 
     /// The raw chain parameter of `at`.
@@ -2504,6 +2580,9 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
             secs.push(s);
         }
         guess = Some(secs[0].centre);
+        if roll.limits && roll.shape.ball() && roll.ring.is_none() {
+            roll.limits(link, (a, b), &mut secs)?;
+        }
         // Across, the section's control points from contact 0 to contact 1, homogeneous, and an
         // arc's middle weight: a bevel's two points have none.
         let across = secs[0].rows()?.len();
@@ -3268,7 +3347,9 @@ thread_local! {
 /// the curves, a ball runs on first through the chain's tangent vertices ([`Stretch`]); should
 /// that refuse, it is made again with a cut at every vertex as well, as it was before it ran on
 /// through them. Run on straight, the fallback that is the fillet as it was made before, it is cut
-/// at every vertex.
+/// at every vertex. Where a ball refuses every way, it is made again, run on through its tangent
+/// vertices and cut at each, with its segments' ends taken as the limits of the sections between
+/// ([`Roll::limits`]), the first refusal kept.
 #[allow(clippy::too_many_arguments)]
 fn swept_past(
     ctx: &Ctx,
@@ -3289,7 +3370,12 @@ fn swept_past(
     let join = join && shape.ball();
     let roll = |spine: bool, join: bool, joined: &mut bool| {
         rolled(
-            ctx, body, picked, shape, from, names, spine, join, joined, spines, past, square,
+            ctx, body, picked, shape, from, names, spine, join, joined, spines, past, square, false,
+        )
+    };
+    let limited = |join: bool, joined: &mut bool| {
+        rolled(
+            ctx, body, picked, shape, from, names, false, join, joined, spines, past, square, true,
         )
     };
     roll(false, join, &mut joined)
@@ -3308,6 +3394,14 @@ fn swept_past(
             } else {
                 Err(e)
             }
+        })
+        .or_else(|e| {
+            if e == Error::Canceled || !shape.ball() {
+                return Err(e);
+            }
+            limited(join, &mut joined)
+                .or_else(|_| limited(false, &mut joined))
+                .map_err(|_| e)
         })
 }
 
@@ -3329,6 +3423,7 @@ fn rolled(
     spines: &[Spine],
     past: Past,
     square: Option<&tool::Spec>,
+    limits: bool,
 ) -> Result<Brep> {
     *joined = false;
     if body.has_tolerances() {
@@ -3534,6 +3629,7 @@ fn rolled(
         exact: None,
         stretches: Vec::new(),
         ring: None,
+        limits,
     };
     roll.exact = exact_spine(&roll);
     roll.ring = ring_of(&roll);

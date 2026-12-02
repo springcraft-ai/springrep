@@ -1,6 +1,7 @@
 //! Rolling balls along plates whose plan runs from one arc into the next at a slight kink, as an
 //! outline written to a few digits does: past an end where the next arc's wall runs on all but
-//! tangentially from the round's wall. Each round is forced to roll, though a torus sweeps it, so its volume
+//! tangentially from the round's wall, and through a vertex where the chain itself kinks within
+//! the tangency tolerance. Each round is forced to roll, though a torus sweeps it, so its volume
 //! is held to one worked from its sections and every point of it to its ball's.
 
 use std::f64::consts::PI;
@@ -152,4 +153,24 @@ fn a_rolled_round_ending_where_the_next_arc_runs_on_all_but_tangentially_is_trim
     // More than the round to the vertex alone, by Pappus's centroid theorem.
     let (area, depth) = section();
     assert!(taken > area * (r1 - depth) * (turn - start) + 1e-3);
+}
+
+#[test]
+fn a_rolled_round_through_a_vertex_kinked_within_the_tolerance_fits_either_side() {
+    // The big arc runs on into the small one at a kink of 1e-7, within the tangency tolerance,
+    // so the round runs round both as one chain. Its sections square to either arc's edge at the
+    // vertex stand 1e-7 apart along the ball's path, a step no cubic through them follows: each
+    // side's segment ends on its own, and the two share the section between. What the round
+    // takes is each arc's section turned about the arc's centre, by Pappus's centroid theorem,
+    // the front and back being half planes through those centres.
+    let (r1, r2) = (30.0, 20.0);
+    let (start, sweep) = (-PI / 6.0, 2.0 * PI / 9.0);
+    let (body, c2) = bent_plate(r1, r2, start, 0.0, 1e-7, sweep);
+    let out = rounded(&body);
+    sound(&out);
+    assert!(off_balls(&out, &[(Vec2::ZERO, r1 - R), (c2, r2 - R)]) < 1e-6);
+    let (area, depth) = section();
+    let expected = area * ((r1 - depth) * -start + (r2 - depth) * sweep);
+    let taken = measure::volume(&body) - measure::volume(&out);
+    assert!((taken - expected).abs() < 1e-6, "{taken} {expected}");
 }
