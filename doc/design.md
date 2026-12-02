@@ -2302,12 +2302,15 @@ of the edge is moved to the fold, and a curve on a sheet whose partner is a cap 
 sign change of the body's own depth at that end of the motion, `d(M(τₑ)⁻¹·p)`, which is smooth; the
 cap's pcurve is then the curve projected onto the cap.
 
-The reach is poorly conditioned at a vertex where two sheets part, too: its depth rises only with
-the square of the distance from the vertex, so the hair is reached about `1e-5` of the body's size
-off it. A cut of an edge that close to its end, where the body already reaches past rounding into
-the stretch between, is the end itself; and a curve is cut at a vertex of another that it is
-settled within `1e-4` of the size of, as where two sheets cross at a shallow angle the depth rises
-slowly across the curve and is read a few hairs short where the body only touches. Where two swept
+Where the faces are trimmed because two sheets cross, not because a face folds, the reach is poorly
+conditioned at a vertex where the sheets part, too: its depth rises only with the square of the
+distance from the vertex, so the hair is reached about `1e-5` of the body's size off it. There a
+cut of an edge that close to its end, where the body already reaches past rounding into the
+stretch between, is the end itself; and a curve is cut at a vertex of another that it is settled
+within `1e-4` of the size of, as where the sheets cross at a shallow angle the depth rises slowly
+across the curve and is read a few hairs short where the body only touches. A folded sweep keeps
+its edges' cuts where they are found, and cuts a curve at a vertex settled within `1e-6` of the
+size. Where two swept
 sheets cross, both lie along the motion's orbits, so their curve is an arc of one orbit: where the
 curve's points lie on the path of the end the motion reaches first, it is that path, the other
 end's small gap from it spread along it, as a fitted curve's are. Where nothing folds, a curve

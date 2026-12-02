@@ -123,7 +123,7 @@ pub(super) fn assemble(
     let mut subs: HashMap<usize, Vec<Sub>> = HashMap::default();
     for &k in &used {
         let at = folds.get(&k).map_or(&[][..], |v| &v[..]);
-        subs.insert(k, split(&mut pool, &mut pieces, k, reach, at));
+        subs.insert(k, split(&mut pool, &mut pieces, k, reach, why, at));
     }
     let mut works: Vec<Work> = Vec::with_capacity(faces.len());
     for face in faces {
@@ -148,7 +148,7 @@ pub(super) fn assemble(
             let uvs = densify(w, &w.runs[k], reach);
             w.runs[k].uvs = uvs;
         }
-        cut_runs(w, &marks, &pool, reach, size);
+        cut_runs(w, &marks, &pool, reach, why, size);
     }
     let partner = partners(&works)?;
     let made = shared(
@@ -410,6 +410,7 @@ fn split(
     pieces: &mut Vec<PieceGeom>,
     k: usize,
     reach: &Reach,
+    why: Trimming,
     folds: &[f64],
 ) -> Vec<Sub> {
     let pg = pieces[k].clone();
@@ -453,18 +454,22 @@ fn split(
             cuts.push(near.unwrap_or(t));
         }
     }
-    // Where the reach begins at an end of the piece, at a vertex where two sheets of the sweep
-    // part, its depth may rise only with the square of the distance from the vertex, and the
-    // hair's level is found a little along the piece: the cut is the vertex, and the stretch
-    // between them, which the body reaches into by less than the hair, is the rest's.
+    // Where two sheets of a sweep that runs into itself cross, and the reach begins at an end of
+    // the piece, at a vertex where the sheets part, its depth may rise only with the square of the
+    // distance from the vertex, and the hair's level is found a little along the piece: the cut
+    // is the vertex, and the stretch between them, which the body reaches into by less than the
+    // hair, is the rest's.
+    let crossings = why == Trimming::Crossings;
     let mut held = hs[0];
     if let Some(&t) = cuts.first()
+        && crossings
         && begins_at(reach, &|f| curve.eval(a + (t - a) * f))
     {
         cuts.remove(0);
         held = !held;
     }
     if let Some(&t) = cuts.last()
+        && crossings
         && begins_at(reach, &|f| curve.eval(b + (t - b) * f))
     {
         cuts.pop();
@@ -785,7 +790,19 @@ fn crossing(work: &Work, a: Vec2, b: Vec2) -> Result<(usize, Vec2)> {
 }
 
 /// Cuts each run of `work` at each vertex of `marks` that lies on it, between its ends.
-fn cut_runs(work: &mut Work, marks: &[usize], pool: &[Point3], reach: &Reach, size: f64) {
+fn cut_runs(
+    work: &mut Work,
+    marks: &[usize],
+    pool: &[Point3],
+    reach: &Reach,
+    why: Trimming,
+    size: f64,
+) {
+    // How near the curve is settled to a vertex that lies on it.
+    let on = match why {
+        Trimming::Folds => 1e-6,
+        Trimming::Crossings => AT_VERTEX,
+    } * size.max(1.0);
     let s = work.face.surface.clone();
     let mut k = 0;
     while k < work.runs.len() {
@@ -811,13 +828,13 @@ fn cut_runs(work: &mut Work, marks: &[usize], pool: &[Point3], reach: &Reach, si
                     continue;
                 }
                 // On the curve itself, not just beside it: the curve's exact point there is the
-                // vertex. Where the faces that meet there cross at a shallow angle, as two sheets of
-                // a sweep do where the far end of a drum screwed about a line far off sweeps them,
-                // the depth rises slowly across the curve and is read a few hairs short where the
-                // body only touches, so the hair's level is settled that much further off.
+                // vertex. Where two sheets of a sweep that runs into itself cross at a shallow
+                // angle, as those the far end of a drum screwed about a line far off sweeps, the
+                // depth rises slowly across the curve and is read a few hairs short where the body
+                // only touches, so the hair's level is settled that much further off.
                 let across = across(work.cell, run.uvs[i + 1] - run.uvs[i]);
                 if let Some(q) = contour::settle(&s, reach, uv, across, 0.25)
-                    && s.eval(q.x, q.y).dist(p) <= AT_VERTEX * size.max(1.0)
+                    && s.eval(q.x, q.y).dist(p) <= on
                 {
                     hit = Some((i, v, uv));
                     break 'marks;
@@ -844,10 +861,12 @@ fn cut_runs(work: &mut Work, marks: &[usize], pool: &[Point3], reach: &Reach, si
 }
 
 /// How far off a vertex, as a share of the body's size, the reach may be found to begin where it
-/// begins at the vertex. Where two sheets of the sweep part at a vertex, the depth the body
-/// reaches to rises only with the square of the distance from it, about as `d²/size`, so the
-/// hair (`1e-10` of the size) is reached some `1e-5` of the size off; where two faces cross at a
-/// shallow angle it rises slowly across their curve. This allows ten times that.
+/// begins at the vertex, only where the faces are trimmed because two sheets of the sweep cross
+/// ([`Trimming::Crossings`]); a folded sweep keeps a millionth. Where the two sheets part at a
+/// vertex, the depth the body reaches to rises only with the square of the distance from it,
+/// about as `d²/size`, so the hair (`1e-10` of the size) is reached some `1e-5` of the size off;
+/// where they cross at a shallow angle it rises slowly across their curve. This allows ten times
+/// that.
 const AT_VERTEX: f64 = 1e-4;
 
 /// Whether the reach begins at `at(0)`, a vertex, though the hair's level was found at `at(1)`
