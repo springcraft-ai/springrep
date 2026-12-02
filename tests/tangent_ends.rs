@@ -1,8 +1,10 @@
 //! A fillet whose edge runs on tangentially into a rounded edge: a lug's root, or a step's rim,
 //! along a straight wall that a waist of the plate leaves along its tangent. The waist's cylinder
 //! touches the fillet's end section along the wall, so it takes in the whole section at the
-//! vertex: the fillet stops there and the waist, carried on past its face, cuts it back. Each
-//! result is measured against a volume and an area worked from its sections.
+//! vertex: the fillet stops there and the waist, carried on past its face, cuts it back. A round
+//! that runs round the waist the other way, onto a wall the waist leaves along its tangent, stops
+//! there the same way, cut back by that wall's plane. Each result is measured against a volume
+//! and an area worked from its sections.
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -347,4 +349,93 @@ fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
     );
     assert_eq!(b.name_counts().get("root.round_1").copied(), Some(1));
     near("waist's foot", waist_floor(&b), -R, 1e-6);
+}
+
+#[test]
+fn a_round_running_round_the_waist_onto_the_lug_s_inner_side_is_cut_off_by_it() {
+    // The bridge's back, y = 10, meets the underside in a convex edge from x = 40 to the waist,
+    // whose own edge runs on round it to (0, 15) and there leaves the lug's inner side x = 0
+    // along its tangent. Its round, r 1.5, runs round the waist and stops there: the lug's side,
+    // carried up past the underside into the plate's end, cuts it off.
+    let r = 1.5;
+    let body = half_lugged();
+    let (back, d) = measure::edge_at(&body, Point3::new(20.0, 10.0, 0.0)).unwrap();
+    assert!(d < 1e-9);
+    // Along the back, from x = 5 to 40, the round's spandrel, (1 − π/4)·r², is taken away, and
+    // its end on the tip x = 40 with it. Round the waist, the point `u` out from its edge at
+    // ρ = WAIST + u from its axis lies past the plane x = 0 beyond the turn asin(WAIST/ρ) from
+    // the back; with ρ = WAIST·sec β that turn is π/2 − β. The spandrel is w(u) = r − √(u(2r − u))
+    // deep at `u`, so the ring takes away ∫ ρ·(π/2 − β)·w dρ. The underside loses ∫ ρ·(π/2 − β)
+    // dρ, the waist WAIST·(π/2)·r, and the back r on each of its faces; the round gains, at the
+    // point θ round its arc, `u` = r(1 − cos θ), r·ρ·(π/2 − β) dθ, and the lug's side gains the
+    // section the plane cuts, ∫ w(WAIST·sec β − WAIST)·WAIST·sec²β dβ along y.
+    let spandrel = (1.0 - PI / 4.0) * r * r;
+    let reach = (WAIST / (WAIST + r)).acos();
+    let w = |sqrt_u: f64, u: f64| r - sqrt_u * (2.0 * r - u).max(0.0).sqrt();
+    // in β: u = WAIST(sec β − 1), √u = √(2·WAIST)·sin(β/2)/√cos β, dρ = WAIST·sec β·tan β dβ
+    let in_beta = |b: f64| {
+        let u = WAIST * (1.0 / b.cos() - 1.0);
+        let sqrt_u = (2.0 * WAIST).sqrt() * (b / 2.0).sin() / b.cos().sqrt();
+        let rho = WAIST / b.cos();
+        (u, sqrt_u, rho, WAIST * b.tan() / b.cos())
+    };
+    let n = 2000;
+    let ring = simpson(
+        |b| {
+            let (u, su, rho, d) = in_beta(b);
+            rho * (FRAC_PI_2 - b) * w(su, u) * d
+        },
+        0.0,
+        reach,
+        n,
+    );
+    let underside = simpson(
+        |b| {
+            let (_, _, rho, d) = in_beta(b);
+            rho * (FRAC_PI_2 - b) * d
+        },
+        0.0,
+        reach,
+        n,
+    );
+    let cap = simpson(
+        |b| {
+            let (u, su, _, _) = in_beta(b);
+            w(su, u) * WAIST / (b.cos() * b.cos())
+        },
+        0.0,
+        reach,
+        n,
+    );
+    // in θ: √u = √(2r)·sin(θ/2), and β = atan(√(u(2·WAIST + u))/WAIST)
+    let round = simpson(
+        |t| {
+            let u = r * (1.0 - t.cos());
+            let sqrt_u = (2.0 * r).sqrt() * (t / 2.0).sin();
+            let b = (sqrt_u * (2.0 * WAIST + u).sqrt()).atan2(WAIST);
+            r * (WAIST + u) * (FRAC_PI_2 - b)
+        },
+        0.0,
+        FRAC_PI_2,
+        n,
+    );
+    let straight = 40.0 - WAIST;
+    let volume = straight * spandrel + ring;
+    let area =
+        straight * (FRAC_PI_2 * r - 2.0 * r) - spandrel + round - WAIST * FRAC_PI_2 * r - underside
+            + cap;
+    let b = fillet_edges(&body, &[back], r, "rim").unwrap();
+    sound(&b);
+    near(
+        "volume taken",
+        measure::volume(&body) - measure::volume(&b),
+        volume,
+        1e-8,
+    );
+    near(
+        "area gained",
+        measure::area(&b) - measure::area(&body),
+        area,
+        1e-8,
+    );
 }
