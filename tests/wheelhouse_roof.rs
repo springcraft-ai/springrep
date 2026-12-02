@@ -3,13 +3,14 @@
 //! underside, go round the house as one loop under a roof whose rims are still sharp; then the
 //! rim's round is rolled along the roof's outline, its contact running from the roof's side onto
 //! the eave rounds, no strip of the underside left between them. A box house under a roof whose
-//! outline is the house's grown is held to a volume worked by Pappus's centroid theorem, and to
-//! the ball that touches the roof's side and the eave's round at every point.
+//! outline is the house's grown is held to a volume worked by Pappus's centroid theorem; the
+//! wheelhouse of a public-domain bench boat, by its planes and outline, to the ball that touches
+//! the roof's side and the eave's round at every point, worked in the test from its planes.
 use std::f64::consts::TAU;
 
 use springrep::{
     blend::{fillet, fillet_edges},
-    boolean::union,
+    boolean::{half_space, intersection, union},
     check,
     geom::Surface,
     math::{Frame, Vec2, Vec3},
@@ -24,6 +25,27 @@ use springrep::{
 /// A corner of an outline, and the centre of the short arc on to the next corner where there is
 /// one (else a line).
 type Corner = ([f64; 2], Option<[f64; 2]>);
+
+/// The roof's outline in its plane, its corners rounded to 1.4.
+#[rustfmt::skip]
+const EAVES: [Corner; 8] = [
+    ([-5.288448, -7.284383], Some([-3.888448, -7.284383])), ([-3.969252, -8.68205], None),
+    ([16.229302, -9.849796], Some([16.310106, -8.45213])), ([17.710106, -8.45213], None),
+    ([17.710106, 8.45213], Some([16.310106, 8.45213])), ([16.229302, 9.849796], None),
+    ([-3.969252, 8.68205], Some([-3.888448, 7.284383])), ([-5.288448, 7.284383], None)];
+/// The sines and cosines of the leans: the wheelhouse's back 1.5°, its front 4.5°, the roof 5.5°.
+const S15: f64 = 0.02618;
+const C15: f64 = 0.99966;
+const S45: f64 = 0.07846;
+const C45: f64 = 0.99692;
+const S55: f64 = 0.09585;
+const C55: f64 = 0.99540;
+/// The wheelhouse's planes, each a·x + b·y + c·z ≤ d on the solid's side: its back, front, floor,
+/// sides and top.
+#[rustfmt::skip]
+const HOUSE: [[f64; 4]; 6] = [
+    [-C15, 0., -S15, 6.7751], [C45, 0., -S45, 10.2992], [0., 0., -1., -8.],
+    [-0.05545, 0.99812, -0.02618, 7.1525], [-0.05545, -0.99812, -0.02618, 7.1525], [0., 0., 1., 38.]];
 
 /// The arc about `center` from `from` to `to`, anticlockwise if `ccw` and else clockwise.
 fn arc_to(center: Vec2, from: Vec2, to: Vec2, ccw: bool, name: &str) -> NamedSegment {
@@ -60,6 +82,18 @@ fn outline(corners: &[Corner]) -> Vec<NamedSegment> {
     out
 }
 
+/// The common part of the half-spaces a·x + b·y + c·z ≤ d and the box |x|, |y|, |z| ≤ 60.
+fn convex(planes: &[[f64; 4]]) -> Brep {
+    let at = Frame::new(Vec3::new(-60., -60., -60.), Vec3::Z, Vec3::X).unwrap();
+    let mut body = block(&at, Vec3::new(120., 120., 120.), "house").unwrap();
+    for &[a, b, c, d] in planes {
+        let n = Vec3::new(a, b, c);
+        let keep = half_space(&body, n * (d / n.dot(n)), -n).unwrap();
+        body = intersection(&body, &keep).unwrap();
+    }
+    body
+}
+
 /// The roof's lower rim: its underside against its straight sides and its rounded corners.
 const RIMS: [(&str, &str); 2] = [("roof.start", "roof.side"), ("roof.start", "roof.round")];
 
@@ -93,6 +127,100 @@ const R: f64 = 0.75;
 const RIM: f64 = 0.4;
 /// The radius of the rounds on the house's upright corners.
 const CORNER: f64 = 0.5;
+
+/// The roof's frame: its underside's plane, x up the slope, z into the roof.
+fn roof_frame() -> Frame {
+    let n = Vec3::new(-S55, 0., C55);
+    Frame::new(n * 35.7974, n, Vec3::new(C55, 0., S55)).unwrap()
+}
+
+/// The roof, a slab 3 thick leaning 5.5°, its rims sharp.
+fn roof() -> Brep {
+    extrude(
+        &Profile::outline(outline(&EAVES)),
+        &roof_frame(),
+        3.,
+        "roof",
+    )
+    .unwrap()
+}
+
+/// The centres of the roof outline's corner arcs: the outline is the quadrilateral through them
+/// grown by the arcs' radius, 1.4.
+fn corners() -> [Vec2; 4] {
+    [1, 3, 5, 7].map(|k| {
+        let [x, y] = EAVES[(k + 7) % 8].1.expect("an arc's centre");
+        Vec2::new(x, y)
+    })
+}
+
+/// How far `at` lies from the convex polygon `q`, zero inside it.
+fn off_polygon(q: &[Vec2], at: Vec2) -> f64 {
+    let n = q.len();
+    let mut inside = true;
+    let mut best = f64::INFINITY;
+    for i in 0..n {
+        let (a, b) = (q[i], q[(i + 1) % n]);
+        let along = (b - a) * (1.0 / (b - a).norm());
+        if (at - a).cross(along) * (q[(i + 2) % n] - a).cross(along) < 0.0 {
+            inside = false;
+        }
+        let t = (at - a).dot(along).clamp(0.0, (b - a).norm());
+        best = best.min((a + along * t - at).norm());
+    }
+    if inside { 0.0 } else { best }
+}
+
+/// Wall `k` of the wheelhouse (0 the back, 1 the front, 3 and 4 the sides): its unit normal out
+/// of the house and its distance from the origin.
+fn wall(k: usize) -> (Vec3, f64) {
+    let [a, b, c, d] = HOUSE[k];
+    let n = Vec3::new(a, b, c);
+    (n * (1.0 / n.norm()), d / n.norm())
+}
+
+/// How far `p` lies outside the convex region `n·x ≤ d` of `planes`, each `n` a unit vector: the
+/// nearest of the feet on single planes and on the lines where two meet that lie in the region.
+fn off_convex(planes: &[(Vec3, f64)], p: Vec3) -> f64 {
+    let within = |q: Vec3| planes.iter().all(|&(n, d)| n.dot(q) - d <= 1e-9);
+    if within(p) {
+        return 0.0;
+    }
+    let mut best = f64::INFINITY;
+    for (i, &(n, d)) in planes.iter().enumerate() {
+        let foot = p - n * (n.dot(p) - d);
+        if within(foot) {
+            best = best.min((p - foot).norm());
+        }
+        for &(m, e) in &planes[i + 1..] {
+            let dir = n.cross(m);
+            let w = dir.dot(dir);
+            if w < 1e-12 {
+                continue;
+            }
+            // The point of the line on both planes nearest the origin, then the foot of `p`.
+            let o = (m.cross(dir) * d + dir.cross(n) * e) * (1.0 / w);
+            let u = dir * (1.0 / w.sqrt());
+            let foot = o + u * (p - o).dot(u);
+            if within(foot) {
+                best = best.min((p - foot).norm());
+            }
+        }
+    }
+    best
+}
+
+/// The core of the house whose upright corners are rounded `CORNER`: its four walls moved in by
+/// that, so the house about the eaves is every point within `CORNER` of the core.
+fn core() -> Vec<(Vec3, f64)> {
+    [0, 1, 3, 4]
+        .into_iter()
+        .map(|k| {
+            let (n, d) = wall(k);
+            (n, d - CORNER)
+        })
+        .collect()
+}
 
 /// The house's upright corners as edges of `body`: each edge between faces on the planes of the
 /// back or the front wall and of a side wall.
@@ -159,6 +287,93 @@ fn rim_centres(b: &Brep, feature: &str, inside: impl Fn(Vec3) -> bool) -> (Vec<V
         }
     }
     (out, faces)
+}
+
+/// Halving: the root of `f` between `lo`, where it is negative, and `hi`, where it is not.
+fn halve(f: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> f64 {
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if f(mid) < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// The least of `f` over [`lo`, `hi`], where it falls and then rises: golden-section search
+/// (Kiefer 1953).
+fn least(f: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> f64 {
+    let g = 0.5 * (5f64.sqrt() - 1.0);
+    let (mut x1, mut x2) = (hi - g * (hi - lo), lo + g * (hi - lo));
+    let (mut f1, mut f2) = (f(x1), f(x2));
+    for _ in 0..200 {
+        if f1 < f2 {
+            hi = x2;
+            (x2, f2) = (x1, f1);
+            x1 = hi - g * (hi - lo);
+            f1 = f(x1);
+        } else {
+            lo = x1;
+            (x1, f1) = (x2, f2);
+            x2 = lo + g * (hi - lo);
+            f2 = f(x2);
+        }
+    }
+    f1.min(f2)
+}
+
+#[test]
+fn a_rim_rolled_over_the_wheelhouse_s_eaves_round_its_rounded_corners_touches_the_side_and_eaves() {
+    // The house's upright corners are rounded first, so its edges under the roof run on into
+    // each other, and the eaves go round them as one loop: a straight round along each wall and
+    // a round about each corner's. Every wall stands nearer the roof's outline than the eave's
+    // round and the rim's together are wide, so the rim's round asked for after them touches the
+    // roof's side and the eave round all the way round, and no strip of the underside is left.
+    // Its chain, the roof's outline, runs on from each straight side into each corner's arc,
+    // tangent only to within the outline's six figures.
+    let house = convex(&HOUSE);
+    let walls: Vec<(Vec3, f64)> = (0..6).map(wall).collect();
+    let upright = corner_edges(&house, &walls, &[(0, 3), (0, 4), (1, 3), (1, 4)]);
+    assert_eq!(upright.len(), 4);
+    let house = fillet_edges(&house, &upright, CORNER, "corner").unwrap();
+    let body = union(&house, &roof()).unwrap();
+    let edges = eave_edges(&body);
+    assert_eq!(edges.len(), 8);
+    let eaved = fillet_edges(&body, &edges, R, "eave").unwrap();
+    let b = fillet(&eaved, &RIMS, RIM, "rim").unwrap();
+    assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+    assert!(watertight(&b));
+    assert!(springrep::pick::faces_named(&b, "roof.start").is_empty());
+    let roof = roof_frame();
+    let q = corners();
+    let core = core();
+    // In the roof's frame, the eave's ball runs `R` under the underside and `R` off the house:
+    // `R + CORNER` off the core. A point of that plane along the ray from inside the house at
+    // angle `phi`.
+    let o = roof.to_local(Vec3::new(1.75, 0.0, 35.0));
+    let path = |phi: f64| {
+        let ray = |t: f64| roof.to_world(Vec3::new(o.x + t * phi.cos(), o.y + t * phi.sin(), -R));
+        let t = halve(|t| off_convex(&core, ray(t)) - (R + CORNER), 0.0, 40.0);
+        ray(t)
+    };
+    let inside = |c: Vec3| {
+        let l = roof.to_local(c);
+        l.z > 0.0 && off_polygon(&q, Vec2::new(l.x, l.y)) < 1.4
+    };
+    let (centres, faces) = rim_centres(&b, "rim", inside);
+    assert!(faces > 0);
+    for c in centres {
+        // `RIM` inside the roof's side, the quadrilateral of arc centres grown by 1.4.
+        let l = roof.to_local(c);
+        let side = 1.4 - off_polygon(&q, Vec2::new(l.x, l.y));
+        assert!((side - RIM).abs() < 1e-6, "{c:?} {side}");
+        // `RIM` off the eave's round: `R + RIM` from the nearest point of its ball's path.
+        let toward = (l.y - o.y).atan2(l.x - o.x);
+        let near = least(|phi| (path(phi) - c).norm(), toward - 0.5, toward + 0.5);
+        assert!((near - R - RIM).abs() < 1e-6, "{c:?} {near}");
+    }
 }
 
 /// How far `(x, y)` lies from the rectangle |x| ≤ `a`, |y| ≤ `b`, zero inside it.
