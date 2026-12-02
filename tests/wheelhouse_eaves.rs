@@ -1002,3 +1002,20 @@ fn eaves_that_roll_onto_the_rim_cross_past_the_house_s_sharp_corners() {
         "{added} {pieces} {corners}"
     );
 }
+
+#[test]
+fn a_rim_rolled_after_all_four_eaves_is_refused_where_their_crease_runs_out_through_the_rim() {
+    // With the rims still sharp all four eaves are filleted at once, and at each corner of the
+    // house the two cross past the wall between them in a crease. The house's corner stands
+    // nearer the roof's rounded corner than the point where the two eaves' contacts with the
+    // underside would cross, so the crease runs out through the roof's side, nearly level with
+    // the underside: the rim's chain turns there, between two rounds, and its ball would have to
+    // pass over the crease. A creased crossing of the rim's runs there meets at a glancing
+    // angle; the corner needs a patch tangent to the rounds, and the refusal says so.
+    let body = wheelhouse(false);
+    let edges = eave_edges(&body);
+    let b = fillet_edges(&body, &edges, R, "eave").unwrap();
+    let why = fillet(&b, &RIMS, RIM, "rim").unwrap_err().to_string();
+    assert!(why.contains("cross in a crease"), "{why}");
+    assert!(why.contains("a patch tangent to the rounds"), "{why}");
+}
