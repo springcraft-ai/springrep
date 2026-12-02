@@ -90,7 +90,7 @@ use crate::{
     },
     check,
     ctx::Ctx,
-    geom::{BSpline, Circle, Curve, NurbsCurve, NurbsSurface, Pipe, Surface, Torus},
+    geom::{BSpline, Circle, Curve, NurbsCurve, NurbsSurface, Pipe, Sphere, Surface, Torus},
     math::{Aabb, Frame, Point3, Vec2, Vec3},
     tol,
     topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, PCurve, VertexId},
@@ -3783,8 +3783,8 @@ fn rolled(
     }
     // Each kept segment's two contact pieces. Where the ball stops at a corner rounded as it is
     // and only turns there ([`Roll::pivoted`]), its contact on the other side stays at one point
-    // while the segment runs on: that piece is a pole of the segment's face, which its side's face
-    // passes by at the point.
+    // while the segment runs on: that piece is no edge, the segment's face a piece of the ball
+    // whose two arcs meet at the point, and its side's face passes by the point.
     let mut pieces: Vec<[Option<EdgeId>; 2]> = vec![[None, None]; m];
     let mut poles: Vec<[bool; 2]> = vec![[false, false]; m];
     for j in 0..m {
@@ -3807,7 +3807,6 @@ fn rolled(
                     <= tol::LINEAR
             });
             if still {
-                pieces[j][k] = Some(out.add_degenerate_edge(va, (a, b)));
                 poles[j][k] = true;
                 continue;
             }
@@ -4269,7 +4268,9 @@ fn rolled(
                     run += 1;
                 }
                 let mut mine: Vec<usize> = (0..m)
-                    .filter(|&j| pieces[j][k].is_some() && segments[j].face[k] == f)
+                    .filter(|&j| {
+                        (pieces[j][k].is_some() || poles[j][k]) && segments[j].face[k] == f
+                    })
                     .collect();
                 // A loop the chain passes through more than once (a closed chain across the
                 // face's seam) takes for each run only the contact between the crossings at its
@@ -4477,6 +4478,40 @@ fn rolled(
             return Err(Error::Numerical(
                 "a rolling-ball fillet's face came out facing into the body".into(),
             ));
+        }
+        // Where the ball only turns, the face is the ball itself: its fitted surface collapses a
+        // row to the point the ball touches on the other side, where a point's distance from it
+        // is not well found, and a sphere is exact. The sphere's poles stand square to the plane
+        // of that point, the centre and the middle of the other contact, and its seam half a turn
+        // from the face, which so lies clear of both.
+        if let Some(k) = (0..2).find(|&k| poles[j][k]) {
+            let mid = roll.section(0.5 * (sg.a + sg.b), None)?;
+            let (at, round) = (mid.contact[k] - mid.centre, mid.contact[1 - k] - mid.centre);
+            let (Some(z), Some(x)) = (at.cross(round).unit(), (-(at + round)).unit()) else {
+                return unsupported("whose ball turns through a half turn");
+            };
+            let sphere = Surface::Sphere(Sphere {
+                frame: Frame::new(mid.centre, z, x)?,
+                radius: roll.radius,
+            });
+            let coedges: Vec<CoedgeId> = out
+                .face(bf)
+                .loops
+                .iter()
+                .flat_map(|&lp| out.lp(lp).coedges.clone())
+                .collect();
+            let seeds: Vec<(CoedgeId, Vec2)> = coedges
+                .iter()
+                .map(|&c| (c, sphere.project(out.vertex(out.coedge_start(c)).point)))
+                .collect();
+            let face = out.face_mut(bf);
+            face.surface = sphere;
+            // The sphere's natural normal points away from its centre: out of the body round a
+            // convex chain.
+            face.reversed = !convex;
+            for (c, seed) in seeds {
+                out.set_pcurve(c, PCurve::Projected { seed });
+            }
         }
         blends.push(bf);
     }

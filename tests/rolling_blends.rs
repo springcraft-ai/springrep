@@ -1177,7 +1177,9 @@ fn a_rolling_ball_rounds_a_drafted_box_s_rims_stopping_at_corners_rounded_as_it_
             })
             .fold(f64::INFINITY, f64::min)
     };
-    let mut seen = [0, 0];
+    // Where the ball turns at a corner, its round is the ball: a sphere of radius 25 about the
+    // corner of the shrunk box's rectangle.
+    let mut seen = [[0, 0], [0, 0]];
     for f in b.face_ids() {
         let names = &b.face(f).names;
         let Some(k) = ["rim", "lid"]
@@ -1186,27 +1188,128 @@ fn a_rolling_ball_rounds_a_drafted_box_s_rims_stopping_at_corners_rounded_as_it_
         else {
             continue;
         };
-        seen[k] += 1;
-        let Surface::Nurbs(s) = &b.face(f).surface else {
-            panic!("a rim's round is a NURBS surface");
-        };
-        let ((u0, u1), (v0, v1)) = s.domain();
-        for i in 0..=32 {
-            for j in 0..=8 {
-                let p = s.eval(
-                    u0 + (u1 - u0) * i as f64 / 32.0,
-                    v0 + (v1 - v0) * j as f64 / 8.0,
-                );
-                let d = from_sides(p, if k == 0 { &bottom } else { &top });
-                assert!(
-                    (d - r).abs() < 1e-8,
-                    "{}: {p:?} lies {d} off",
-                    ["rim", "lid"][k]
-                );
+        let sides = if k == 0 { &bottom } else { &top };
+        match &b.face(f).surface {
+            Surface::Sphere(ball) => {
+                seen[k][1] += 1;
+                assert!((ball.radius - r).abs() < 1e-12, "{}", ball.radius);
+                let off = sides
+                    .iter()
+                    .map(|&c| c.dist(ball.frame.origin))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(off < 1e-9, "{:?} lies {off} off", ball.frame.origin);
             }
+            Surface::Nurbs(s) => {
+                seen[k][0] += 1;
+                let ((u0, u1), (v0, v1)) = s.domain();
+                for i in 0..=32 {
+                    for j in 0..=8 {
+                        let p = s.eval(
+                            u0 + (u1 - u0) * i as f64 / 32.0,
+                            v0 + (v1 - v0) * j as f64 / 8.0,
+                        );
+                        let d = from_sides(p, sides);
+                        assert!(
+                            (d - r).abs() < 1e-8,
+                            "{}: {p:?} lies {d} off",
+                            ["rim", "lid"][k]
+                        );
+                    }
+                }
+            }
+            other => panic!("a rim's round on {}", other.kind()),
         }
     }
-    // On each rim, a face along each wall and three about each corner: where the ball rolls on
-    // along the wall past the chain's vertex, where it stops and turns, and on again.
-    assert_eq!(seen, [16, 16]);
+    // On each rim, a face along each wall and three about each corner, cut at the chain's
+    // vertices either side of the corner's round. Below, the ball rolls on along the wall past
+    // each vertex before it stops, and only the middle one is the ball; above, where the walls
+    // lean out, it stops before it reaches the vertex, and all three are.
+    assert_eq!(seen, [[12, 4], [4, 12]]);
+}
+
+/// The lines of the closed polygon `pts` each moved `d` to its left, inward for an anticlockwise
+/// one, meeting at new corners.
+fn inset(pts: &[Vec2], d: f64) -> Vec<Vec2> {
+    let n = pts.len();
+    let line = |i: usize| {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        let t = (b - a) * (1.0 / (b - a).norm());
+        (a + Vec2::new(-t.y, t.x) * d, t)
+    };
+    (0..n)
+        .map(|i| {
+            let (a, t) = line((i + n - 1) % n);
+            let (b, u) = line(i);
+            a + t * ((b - a).cross(u) / t.cross(u))
+        })
+        .collect()
+}
+
+#[test]
+fn a_rolling_ball_rounds_a_drafted_tub_s_floor_stopping_at_its_convex_corners() {
+    // A tub of eight walls, its outline a rectangle 500 wide whose back is narrowed by slants to
+    // 350 (two convex corners at each slant, a concave one where each slant meets the neck),
+    // moved in 40 square to its walls, standing from z = −290 to 10, its walls drafted 2° about
+    // z = 0. Its upright edges rounded 25, the convex ones at once and each concave one alone,
+    // then its floor's rim rounded 25 along the walls and all eight rounds. At each convex corner
+    // the ball stops on the round's axis and turns: its round there is the ball, centred on the
+    // corner of the outline moved in as far as the balls' centres, 25 above the floor.
+    let outline = [
+        (-250.0, 0.0),
+        (250.0, 0.0),
+        (250.0, 400.0),
+        (175.0, 530.0),
+        (175.0, 780.0),
+        (-175.0, 780.0),
+        (-175.0, 530.0),
+        (-250.0, 400.0),
+    ]
+    .map(|(x, y)| Vec2::new(x, y));
+    let walls = [
+        "front", "side_r", "slant_r", "neck_r", "back", "neck_l", "slant_l", "side_l",
+    ];
+    let (r, alpha, z0, z1) = (25.0, 2f64.to_radians(), -290.0, 10.0);
+    let pts = inset(&outline, 40.0 / alpha.cos());
+    let prism = extrude(&Profile::polygon(&pts, &walls), &up(z0), z1 - z0, "tub").unwrap();
+    let w: Vec<String> = walls.iter().map(|s| format!("tub.{s}")).collect();
+    let faces: Vec<_> = w.iter().flat_map(|s| faces_named(&prism, s)).collect();
+    let top = Frame::new(Vec3::ZERO, -Vec3::Z, Vec3::X).unwrap();
+    let prism = draft(&prism, &faces, &top, alpha).unwrap();
+    let convex = [(0, 1), (1, 2), (3, 4), (4, 5), (6, 7), (7, 0)];
+    let pairs: Vec<(&str, &str)> = convex.iter().map(|&(a, c)| (&*w[a], &*w[c])).collect();
+    let mut b = fillet(&prism, &pairs, r, "corner").unwrap();
+    for (i, (a, c)) in [(2, 3), (6, 5)].into_iter().enumerate() {
+        b = fillet(&b, &[(&*w[a], &*w[c])], r, &format!("inner{i}")).unwrap();
+    }
+    let mut sides: Vec<String> = w.clone();
+    sides.extend((0..6).map(|i| format!("corner.round_{i}")));
+    sides.extend((0..2).map(|i| format!("inner{i}.round_0")));
+    let rim: Vec<(&str, &str)> = sides.iter().map(|s| ("tub.start", s.as_str())).collect();
+    let b = fillet(&b, &rim, r, "floor").unwrap();
+    let issues = check::check(&b);
+    assert!(issues.is_empty(), "{issues:?}");
+
+    // A wall moved in r square to itself lies r/cos α + (z − 0)·tan α in from its line on z = 0
+    // at height z (the walls narrow downward).
+    let zc = z0 + r;
+    let centres = inset(&pts, r / alpha.cos() - zc * alpha.tan());
+    let corners = [0, 1, 2, 4, 5, 7].map(|i| Vec3::new(centres[i].x, centres[i].y, zc));
+    let mut balls = 0;
+    for f in b.face_ids() {
+        if !b.face(f).names.iter().any(|n| n.feature == "floor") {
+            continue;
+        }
+        if let Surface::Sphere(ball) = &b.face(f).surface {
+            balls += 1;
+            assert!((ball.radius - r).abs() < 1e-12, "{}", ball.radius);
+            let off = corners
+                .iter()
+                .map(|c| c.dist(ball.frame.origin))
+                .fold(f64::INFINITY, f64::min);
+            assert!(off < 1e-9, "{:?} lies {off} off", ball.frame.origin);
+        }
+    }
+    // One at each convex corner: the floor's walls lean in, and each ball rolls on past the chain's
+    // vertex before it stops.
+    assert_eq!(balls, 6);
 }
