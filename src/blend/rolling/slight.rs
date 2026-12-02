@@ -1,0 +1,155 @@
+//! Rolling balls along plates whose plan runs from one arc into the next at a slight kink, as an
+//! outline written to a few digits does: past an end where the next arc's wall runs on all but
+//! tangentially from the round's wall. Each round is forced to roll, though a torus sweeps it, so its volume
+//! is held to one worked from its sections and every point of it to its ball's.
+
+use std::f64::consts::PI;
+
+use crate::{
+    blend::{fillet, force_rolling},
+    check,
+    geom::Surface,
+    math::{Frame, Point3, Vec2, Vec3},
+    measure,
+    mesh::{self, MeshOptions},
+    numeric::gauss_fixed,
+    profile::{NamedSegment, Profile},
+    sweep::extrude,
+    topo::Brep,
+};
+
+/// The plates' height and the round's radius.
+const H: f64 = 10.0;
+const R: f64 = 1.0;
+
+/// A plate `H` high on a plan that runs from the origin out along the angle `start` to the arc
+/// `big` of radius `r1` about the origin, round it to the angle `turn`, on along the arc `small`
+/// of radius `r2` that leaves there along the first's tangent turned inward by `kink`, through
+/// `sweep`, and straight back to the second arc's centre and to the origin. The second arc's
+/// centre with the plate.
+fn bent_plate(r1: f64, r2: f64, start: f64, turn: f64, kink: f64, sweep: f64) -> (Brep, Vec2) {
+    let at = |c: Vec2, r: f64, a: f64| c + Vec2::new(a.cos(), a.sin()) * r;
+    let p = at(Vec2::ZERO, r1, turn);
+    let c2 = at(p, -r2, turn + kink);
+    let q = at(c2, r2, turn + kink + sweep);
+    let s0 = at(Vec2::ZERO, r1, start);
+    let profile = Profile::outline(vec![
+        NamedSegment::arc(Vec2::ZERO, r1, start, turn - start, "big"),
+        NamedSegment::arc(c2, r2, turn + kink, sweep, "small"),
+        NamedSegment::line(q, c2, "back"),
+        NamedSegment::line(c2, Vec2::ZERO, "mid"),
+        NamedSegment::line(Vec2::ZERO, s0, "front"),
+    ]);
+    let frame = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+    (extrude(&profile, &frame, H, "p").unwrap(), c2)
+}
+
+/// The top's rim along the wall `big` rounded `R`, made by the rolling ball.
+fn rounded(body: &Brep) -> Brep {
+    force_rolling(true);
+    let out = fillet(body, &[("p.end", "p.big")], R, "g");
+    force_rolling(false);
+    out.unwrap()
+}
+
+/// The result valid and watertight.
+fn sound(b: &Brep) {
+    let issues = check::check(b);
+    assert!(issues.is_empty(), "{issues:?}");
+    let m = mesh::tessellate(b, &MeshOptions::new(0.05, 0.3)).unwrap();
+    for s in b.solid_ids() {
+        assert!(mesh::report(b, &m, s).watertight());
+    }
+}
+
+/// The largest distance of any point of the round's faces, at even steps of their parameters,
+/// from the nearest ball `R` round a point of one of the circles `centres` (each a centre and a
+/// radius in plan, at the height `H − R`).
+fn off_balls(b: &Brep, centres: &[(Vec2, f64)]) -> f64 {
+    let mut worst = 0.0f64;
+    for f in b.face_ids() {
+        if !b.face(f).names.iter().any(|n| n.feature == "g") {
+            continue;
+        }
+        let Surface::Nurbs(s) = &b.face(f).surface else {
+            panic!("a rolled round is a spline surface");
+        };
+        let ((u0, u1), (v0, v1)) = s.domain();
+        for i in 0..=32 {
+            for j in 0..=8 {
+                let p: Point3 = s.eval(
+                    u0 + (u1 - u0) * i as f64 / 32.0,
+                    v0 + (v1 - v0) * j as f64 / 8.0,
+                );
+                let off = centres
+                    .iter()
+                    .map(|&(c, rho)| {
+                        let across = (Vec2::new(p.x, p.y) - c).norm() - rho;
+                        (across.hypot(p.z - (H - R)) - R).abs()
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                worst = worst.max(off);
+            }
+        }
+    }
+    worst
+}
+
+/// The round's section on a wall standing square to the top: the corner square of side `R` less
+/// the quarter disk, its area and its centroid's depth into the wall,
+/// R(5/6 − π/4)/(1 − π/4).
+fn section() -> (f64, f64) {
+    let area = R * R * (1.0 - PI / 4.0);
+    (area, R * (5.0 / 6.0 - PI / 4.0) / (1.0 - PI / 4.0))
+}
+
+#[test]
+fn a_rolled_round_ending_where_the_next_arc_runs_on_all_but_tangentially_is_trimmed_by_it() {
+    // The big arc's wall runs on into the small one's at a kink of 5e-4, too much for the round
+    // to run on round it and too little for the small wall's surface to cut the contact on the
+    // big one where the two all but touch. The round rolls on past the end, a torus about the
+    // origin, and the small wall's cylinder trims it: in each half plane about the origin, a
+    // point of the section at depth u into the big wall, ρ = r1 − u from the origin, is taken
+    // from the front's plane at `start` round to where the circle ρ about the origin leaves the
+    // small arc's disk, past the kink. That angle is the circles' crossing, α + acos(a/ρ), α the
+    // small arc's centre's angle and a = (ρ² − r2² + d²)/2d, d its distance; the section's height
+    // at depth u is R − √(2Ru − u²). So what the round takes is ∫ h(u)·(φ(ρ) − start)·ρ du over
+    // u in [0, R], by Gauss–Legendre quadrature (Davis and Rabinowitz, Methods of Numerical
+    // Integration, 1984) in w = √u, on panels graded toward the wall, where both h and φ turn
+    // fast: φ moves as √(θ² + 2κu), θ the kink and κ the arcs' curvatures' difference.
+    let (r1, r2) = (30.0, 6.0);
+    let (start, turn) = (-PI / 6.0, PI / 6.0);
+    let (body, c2) = bent_plate(r1, r2, start, turn, 5e-4, PI / 3.0);
+    let out = rounded(&body);
+    sound(&out);
+    assert!(off_balls(&out, &[(Vec2::ZERO, r1 - R)]) < 1e-6);
+
+    let (d, alpha) = (c2.norm(), c2.y.atan2(c2.x));
+    let leaves = |rho: f64| {
+        let a = (rho * rho - r2 * r2 + d * d) / (2.0 * d);
+        alpha + (a / rho).clamp(-1.0, 1.0).acos()
+    };
+    let mut taken_at = |w: f64| {
+        let u = w * w;
+        let rho = r1 - u;
+        let h = R - (2.0 * R * u - u * u).max(0.0).sqrt();
+        h * (leaves(rho) - start) * rho * 2.0 * w
+    };
+    let top = R.sqrt();
+    let grades = [0.0, 1e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 0.1, 0.3, 1.0];
+    let expected: f64 = grades
+        .windows(2)
+        .map(|g| gauss_fixed(&mut taken_at, g[0] * top, g[1] * top, 24))
+        .sum();
+    // The same with half the panels' nodes, to show the quadrature has settled.
+    let coarse: f64 = grades
+        .windows(2)
+        .map(|g| gauss_fixed(&mut taken_at, g[0] * top, g[1] * top, 16))
+        .sum();
+    assert!((expected - coarse).abs() < 1e-10, "{expected} {coarse}");
+    let taken = measure::volume(&body) - measure::volume(&out);
+    assert!((taken - expected).abs() < 1e-6, "{taken} {expected}");
+    // More than the round to the vertex alone, by Pappus's centroid theorem.
+    let (area, depth) = section();
+    assert!(taken > area * (r1 - depth) * (turn - start) + 1e-3);
+}

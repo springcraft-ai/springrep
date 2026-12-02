@@ -84,6 +84,8 @@ use std::f64::consts::{PI, TAU};
 
 use super::{Picked, Spine, outward, run};
 
+#[cfg(test)]
+mod slight;
 pub(super) mod tool;
 use crate::{
     Error, Result,
@@ -102,6 +104,13 @@ use crate::{
 
 /// How far a sampled blend may stray from the true one, as a fraction of the linear tolerance.
 const FIT: f64 = 0.1;
+/// The sine of the angle, at most, at which an open chain's end face meets a side's face, across
+/// an edge no tangent one, for the end to be trimmed as one where the end face runs on from the
+/// side's ([`Roll::trim_tangent`]). At no more, the side's contact crosses the end face's surface
+/// where the two all but touch, a crossing known only to the sections' own error over that sine,
+/// and the end face's surface lies within that sine squared over the two faces' curvatures'
+/// difference, below the tolerance, of the side's between that crossing and their edge.
+const NEARLY_TANGENT: f64 = 1e-3;
 /// Even steps along the chain at which an angled bevel's reach is measured.
 const REACH_STEPS: usize = 16;
 /// How far a settled section may miss any of its conditions, each a distance: a tenth of what the
@@ -273,6 +282,12 @@ struct End {
     /// `s*` at `v` = 0, 1 and the extreme values between.
     lo: f64,
     hi: f64,
+    /// Where the face runs on from one side's face all but tangentially ([`NEARLY_TANGENT`]), as
+    /// one arc of an outline written to a few digits runs on into the next: that side, and the `s`
+    /// at which its contact crosses their edge ([`Roll::trim_tangent`]).
+    tangent: Option<(usize, f64)>,
+    /// −1 at the chain's start and +1 at its end: the way `s` runs on past the end.
+    onward: f64,
 }
 
 impl End {
@@ -2181,6 +2196,9 @@ impl Roll<'_> {
     /// steps from `from`, each section's Newton started from the last centre; a search for a sign
     /// change and bisection where the secant strays.
     fn trim_at(&self, e: &End, v: f64, from: f64) -> Result<f64> {
+        if let Some((k, touch)) = e.tangent {
+            return self.trim_tangent(e, k, touch, v, from);
+        }
         let guess = std::cell::Cell::new(None);
         let g = |s: f64| -> Result<f64> {
             let sec = self.section(s, guess.get())?;
@@ -2229,6 +2247,164 @@ impl Roll<'_> {
         }
         unsupported("whose end face never crosses it")
     }
+
+    /// Where side `k`'s contact crosses the edge `e.edges[k]` between its face and end `e`'s face,
+    /// which runs on from it all but tangentially: the `s` near the chain's end at which the contact's
+    /// offset across the edge, within the side's face, changes sign, by steps either way that
+    /// double until it does, and bisection.
+    fn touching(&self, e: &End, k: usize) -> Result<f64> {
+        let x = self.body.edge(e.edges[k]);
+        let Some(c) = x.curve.as_ref() else {
+            return unsupported("ending on a face whose edge with a side has no curve");
+        };
+        let side = self.links[if e.onward < 0.0 {
+            0
+        } else {
+            self.links.len() - 1
+        }]
+        .faces[k];
+        let guess = std::cell::Cell::new(None);
+        let g = |s: f64| -> Result<f64> {
+            let sec = self.section(s, guess.get())?;
+            guess.set(Some(sec.centre));
+            let p = sec.contact[k];
+            let t = nearest_param(c, p, x.range)?;
+            let (q, d) = c.d1(t);
+            let (_, n) = self.foot_on(side, q);
+            let Some(across) = d.cross(n).unit() else {
+                return unsupported("ending on a face whose edge with a side has no direction");
+            };
+            Ok((p - q).dot(across))
+        };
+        let from = if e.onward < 0.0 { 0.0 } else { self.total };
+        // The nearer of the first changes either way.
+        let step = 1e-3 * self.radius;
+        let mut h = step;
+        let g0 = g(from)?;
+        let mut last = [(from, g0); 2];
+        while h <= 1e3 * self.radius {
+            for (i, way) in [1.0, -1.0].into_iter().enumerate() {
+                let b = from + way * h;
+                let gb = g(b)?;
+                if gb == 0.0 || gb.signum() != g0.signum() {
+                    let (a, ga) = last[i];
+                    return if a < b {
+                        bisect(a, b, ga, g)
+                    } else {
+                        bisect(b, a, gb, g)
+                    };
+                }
+                last[i] = (b, gb);
+            }
+            h *= 2.0;
+        }
+        unsupported("whose contact never crosses its end face's edge")
+    }
+
+    /// `s*(v)` at end `e`, whose face runs on from side `k`'s at no more than a crease too slight
+    /// to tell a crossing by ([`NEARLY_TANGENT`]), that side's contact crossing the edge between
+    /// them at `touch` ([`Roll::touching`]).
+    ///
+    /// There the end face's surface all but touches the blend: running on from the side's face,
+    /// it parts from it at second order, as the blend's arc does, so near the vertex the section's
+    /// point at `v` crosses it twice, once either side of `touch`, the two crossings meeting there
+    /// as `v` comes to `k`; where the end face bends the other way from the side's face than the
+    /// arc, once. Taken at a crossing of its own, `s*` would be no better known than the slight
+    /// crease lets it be, and the two crossings could be told apart only near `touch`. So `s*` at
+    /// `k` is `touch`, where the contact crosses the edge itself, and elsewhere the crossing on
+    /// from it past the chain's end, or where there is none, back toward the chain: the first
+    /// change of sign that way from `from` where that lies on the same side of `touch` and on the
+    /// kept side of the end face, else from `touch`, by steps that double until it changes, and
+    /// bisection.
+    fn trim_tangent(&self, e: &End, k: usize, touch: f64, v: f64, from: f64) -> Result<f64> {
+        if v == k as f64 {
+            return Ok(touch);
+        }
+        let guess = std::cell::Cell::new(None);
+        let g = |s: f64| -> Result<f64> {
+            let sec = self.section(s, guess.get())?;
+            guess.set(Some(sec.centre));
+            Ok(e.side(sec.at(v)?))
+        };
+        let step = 1e-3 * self.radius;
+        let gt = g(touch)?;
+        if from != touch {
+            let way = (from - touch).signum();
+            let gf = g(from)?;
+            if gf > 0.0 {
+                if let Some(s) = first_change(from, way, step, self.radius, &g)? {
+                    return Ok(s);
+                }
+            } else if gt > 0.0 {
+                return if touch < from {
+                    bisect(touch, from, gt, g)
+                } else {
+                    bisect(from, touch, gf, g)
+                };
+            }
+        }
+        for way in [e.onward, -e.onward] {
+            if let Some(s) = first_change(touch, way, step, self.radius, &g)? {
+                return Ok(s);
+            }
+        }
+        unsupported("whose end face never crosses it")
+    }
+
+    /// How far a point `q` of the fitted trim at `v` lies from the true one, `s` its true `s*`
+    /// there: off the end face's surface, or off the blend's, whichever is the more, the latter
+    /// across its tangent plane at the true point. Where the end face only touches the blend at
+    /// one end of the trim, `s*` near there is ill-conditioned, the end face parting from the
+    /// blend at second order, and the true point is as uncertain along the blend; this measures
+    /// only how far the fitted curve strays from the two surfaces it lies on.
+    fn trim_miss(&self, e: &End, v: f64, s: f64, q: Point3) -> Result<f64> {
+        let sec = self.section(s, None)?;
+        let p = sec.at(v)?;
+        let h = 1e-4;
+        let across = sec.at((v + h).min(1.0))? - sec.at((v - h).max(0.0))?;
+        let step = 1e-4 * self.radius;
+        let along = self.section(s + step, Some(sec.centre))?.at(v)?
+            - self.section(s - step, Some(sec.centre))?.at(v)?;
+        let Some(n) = across.cross(along).unit() else {
+            return unsupported("whose trim crosses a section that closes up");
+        };
+        Ok(e.side(q).abs().max((q - p).dot(n).abs()))
+    }
+}
+
+/// The root of `g` nearest `from` going `way` (±1), the first change of its sign from `g(from)`
+/// by steps from `step` that double, out to `reach` times a thousand, and then bisection between
+/// the last two points; or none.
+fn first_change(
+    from: f64,
+    way: f64,
+    step: f64,
+    reach: f64,
+    g: &dyn Fn(f64) -> Result<f64>,
+) -> Result<Option<f64>> {
+    let g0 = g(from)?;
+    if g0 == 0.0 {
+        return Ok(Some(from));
+    }
+    let (mut a, mut ga) = (from, g0);
+    let mut h = step;
+    while h <= 1e3 * reach {
+        let b = from + way * h;
+        let gb = g(b)?;
+        if gb == 0.0 {
+            return Ok(Some(b));
+        }
+        if gb.signum() != g0.signum() {
+            return if a < b {
+                bisect(a, b, ga, g).map(Some)
+            } else {
+                bisect(b, a, gb, g).map(Some)
+            };
+        }
+        (a, ga) = (b, gb);
+        h *= 2.0;
+    }
+    Ok(None)
 }
 
 /// Where the foot of `q` on spline surface `n` lies past the edge of its parameters, the
@@ -2487,8 +2663,12 @@ fn fit_trim(ctx: &Ctx, roll: &Roll, e: &End, from: f64) -> Result<Trim> {
             ctx.poll()?;
             let v = (i as f64 + 0.5) / n as f64;
             let s = roll.trim_at(e, v, near)?;
-            let p = roll.section(s, None)?.at(v)?;
-            worst = worst.max(curve.eval(v).dist(p));
+            let miss = if e.tangent.is_some() {
+                roll.trim_miss(e, v, s, curve.eval(v))?
+            } else {
+                curve.eval(v).dist(roll.section(s, None)?.at(v)?)
+            };
+            worst = worst.max(miss);
         }
         if worst <= FIT * tol::LINEAR {
             return Ok(Trim { samples, curve });
@@ -2502,6 +2682,10 @@ fn trims_of(ctx: &Ctx, roll: &Roll, ends: &mut [End]) -> Result<Vec<Trim>> {
     let mut trims = Vec::with_capacity(ends.len());
     for (k, e) in ends.iter_mut().enumerate() {
         let from = if k == 0 { 0.0 } else { roll.total };
+        if let Some((side, _)) = e.tangent {
+            let touch = roll.touching(e, side)?;
+            e.tangent = Some((side, touch));
+        }
         let t = fit_trim(ctx, roll, e, from)?;
         e.lo = t.samples.iter().map(|x| x.1).fold(f64::INFINITY, f64::min);
         e.hi = t
@@ -3402,13 +3586,35 @@ fn rolled(
             if at_vertex(v).len() != 3 {
                 return unsupported("ending at a vertex where other edges meet");
             }
-            // The side the chain comes from: a point a little way back along it.
+            // The side the chain comes from: a point a little way back along it. Where the face
+            // runs on all but tangentially from a side's face, the chain runs along it there and
+            // that tells nothing: the side kept is then the ball's.
             let surface = body.face(f).surface.clone();
             let back = tangent(l, at_start);
             let at = body.vertex(v).point;
             let uv = crate::measure::face_params(body, f, at);
             let nrm = surface.normal(uv.x, uv.y);
-            let sign = if nrm.dot(back) >= 0.0 { 1.0 } else { -1.0 };
+            let end_normal = outward(body, f, at);
+            let smooth: Vec<usize> = (0..2)
+                .filter(|&k| {
+                    let side = outward(body, l.faces[k], at);
+                    side.dot(end_normal) > 0.0 && side.cross(end_normal).norm() <= NEARLY_TANGENT
+                })
+                .collect();
+            let tangent_side = match smooth[..] {
+                [] => None,
+                [k] => Some((k, 0.0)),
+                _ => return unsupported("ending on a face tangent to both its sides"),
+            };
+            // Kept by a face running on from a side's, the blend lies on the ball's side of it as
+            // of the side's face: under the body's faces past a convex chain, over them past a
+            // concave one.
+            let sign = match tangent_side {
+                Some(_) if body.face(f).reversed == convex => 1.0,
+                Some(_) => -1.0,
+                None if nrm.dot(back) >= 0.0 => 1.0,
+                None => -1.0,
+            };
             let s_end = if at_start { 0.0 } else { total };
             ends.push(End {
                 vertex: v,
@@ -3419,6 +3625,8 @@ fn rolled(
                 edges,
                 lo: s_end,
                 hi: s_end,
+                tangent: tangent_side,
+                onward: if at_start { -1.0 } else { 1.0 },
             });
         }
     }
