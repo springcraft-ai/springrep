@@ -2261,7 +2261,9 @@ impl Roll<'_> {
     /// the face's surface is less than C³: its normal there, and so the section, loses its second
     /// derivative. The contacts are read at [`KNOT_STEPS`] even steps. The contact crosses those
     /// lines where the chain does only where the section stands square to them (a wall standing
-    /// square to a flat top); elsewhere (the same wall under a slope) a little way off.
+    /// square to a flat top); elsewhere (the same wall under a slope) a little way off. Each
+    /// crossing costs a search of its own in sections, so they are looked for only where the
+    /// blend's fit from `a` to `b` falls too slowly to take it whole.
     fn face_knots(&self, a: f64, b: f64) -> Result<Vec<f64>> {
         let mut steps = Vec::with_capacity(KNOT_STEPS + 1);
         let mut guess = None;
@@ -4071,8 +4073,10 @@ fn rolled(
     // Each span between those bounds is fitted whole where its fit falls fast enough. Where it does
     // not, it is cut wherever the chain or a contact's face loses the smoothness the sections need
     // (see [`Roll::edge_knots`] and [`Roll::face_knots`]): each piece's rows are then C² at least,
-    // and its fit falls at the third order or better. Where the blend gives way to a known pipe,
-    // its fit only places the contacts, and is not cut.
+    // and its fit falls at the third order or better. Those places are looked for only once the
+    // whole span's fit has fallen too slowly: a contact may cross many knot lines of a finely
+    // knotted face, each found by a search of its own, where the span fits whole. Where the blend
+    // gives way to a known pipe, its fit only places the contacts, and is not cut.
     let edge_knots = if roll.exact.is_none() {
         roll.edge_knots()?
     } else {
@@ -4091,43 +4095,48 @@ fn rolled(
         } else {
             bounds[0] + total
         };
-        let mut knots: Vec<f64> = Vec::new();
-        if roll.exact.is_none() {
-            // The chain's knots are in its raw parameter, which is the blend's outside a stretch.
-            // Inside one the blend's parameter is the centres' path's length, and the sections at
-            // a length are the path's, whatever the chain's tangent: its knots kink them no more.
-            if roll.stretch_of(0.5 * (a + b)).is_none() {
-                knots.extend(edge_knots.iter().filter(|&&t| t > a && t < b));
-            }
-            knots.extend(roll.face_knots(a, b)?);
-            knots.sort_by(f64::total_cmp);
-            // A cut within [`KNOT_MERGE`] of another would leave a sliver of a face: there the
-            // other stands for it, the section's loss of smoothness lying that near its end.
-            let mut kept: Vec<(f64, Section)> = Vec::new();
-            for t in [a, b] {
-                kept.push((t, roll.section(t, None)?));
-            }
-            for t in knots {
-                if kept.iter().any(|&(k, _)| close(t, k)) {
-                    continue;
-                }
-                let sec = roll.section(t, None)?;
-                let near = |o: &(f64, Section)| {
-                    (0..2).all(|k| o.1.contact[k].dist(sec.contact[k]) <= KNOT_MERGE)
-                };
-                if !kept.iter().any(near) {
-                    kept.push((t, sec));
-                }
-            }
-            knots = kept[2..].iter().map(|x| x.0).collect();
-            knots.sort_by(f64::total_cmp);
-        }
-        if knots.is_empty() {
+        if roll.exact.is_some() {
             segments.push(fit(&roll, a, b)?);
             continue;
         }
+        // The whole span first, given up as soon as its fit falls too slowly; where it fits so,
+        // it fits as it would given every sample count.
         if let Some(sg) = fit_or_slow(&roll, a, b, true)? {
             segments.push(sg);
+            continue;
+        }
+        // The chain's knots are in its raw parameter, which is the blend's outside a stretch.
+        // Inside one the blend's parameter is the centres' path's length, and the sections at a
+        // length are the path's, whatever the chain's tangent: its knots kink them no more.
+        let mut knots: Vec<f64> = Vec::new();
+        if roll.stretch_of(0.5 * (a + b)).is_none() {
+            knots.extend(edge_knots.iter().filter(|&&t| t > a && t < b));
+        }
+        knots.extend(roll.face_knots(a, b)?);
+        knots.sort_by(f64::total_cmp);
+        // A cut within [`KNOT_MERGE`] of another would leave a sliver of a face: there the other
+        // stands for it, the section's loss of smoothness lying that near its end.
+        let mut kept: Vec<(f64, Section)> = Vec::new();
+        for t in [a, b] {
+            kept.push((t, roll.section(t, None)?));
+        }
+        for t in knots {
+            if kept.iter().any(|&(k, _)| close(t, k)) {
+                continue;
+            }
+            let sec = roll.section(t, None)?;
+            let near = |o: &(f64, Section)| {
+                (0..2).all(|k| o.1.contact[k].dist(sec.contact[k]) <= KNOT_MERGE)
+            };
+            if !kept.iter().any(near) {
+                kept.push((t, sec));
+            }
+        }
+        let mut knots: Vec<f64> = kept[2..].iter().map(|x| x.0).collect();
+        knots.sort_by(f64::total_cmp);
+        // With nowhere to cut, the span's fit carries on through every sample count.
+        if knots.is_empty() {
+            segments.push(fit(&roll, a, b)?);
             continue;
         }
         let mut from = a;
