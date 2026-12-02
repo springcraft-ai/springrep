@@ -2769,25 +2769,101 @@ impl NurbsSurface {
             }
             // A full step from far off can overshoot on a strongly curved or twisted patch; halve
             // it until it gets nearer, or stop where no fraction of it does.
-            let mut f = 1.0;
-            let next = loop {
-                let next = clamp(Vec2::new(uv.x + f * du, uv.y + f * dv));
-                let there = self.d2(next.x, next.y);
-                if there[0].dist(p) <= r.norm() * (1.0 + 1e-12) + 1e-15 {
-                    break Some((next, there));
-                }
-                f *= 0.5;
-                if f < 1e-3 {
-                    break None;
+            let is_nearer =
+                |there: &[Vec3; 6]| there[0].dist(p) <= r.norm() * (1.0 + 1e-12) + 1e-15;
+            let nearer = |du: f64, dv: f64| {
+                let mut f = 1.0;
+                loop {
+                    let next = clamp(Vec2::new(uv.x + f * du, uv.y + f * dv));
+                    let there = self.d2(next.x, next.y);
+                    if is_nearer(&there) {
+                        break Some((next, there));
+                    }
+                    f *= 0.5;
+                    if f < 1e-3 {
+                        break None;
+                    }
                 }
             };
+            // Newton's model of half the squared distance falls by half the step's product with
+            // the gradient. Where that fall, as a fall of the distance, is below what the test of
+            // a nearer point leaves to rounding, no point along the step can be told nearer: the
+            // first-order condition holds to rounding, and this is the foot. Where the two rates
+            // nearly run together, the step along the direction the surface barely moves in is
+            // the gradient's rounding magnified, and moves the point by more than a short step.
+            let rounded = |du: f64, dv: f64| {
+                (0.5 * (g0 * du + g1 * dv)).abs() <= r.norm() * (1e-12 * r.norm() + 1e-15)
+            };
+            let mut next = nearer(du, dv);
+            let mut to_side = false;
+            // A step solved in both parameters may leave the domain across a side though nearer
+            // points lie inside, where the two rates nearly run together and the squared distance
+            // barely bends across them: cut back to the side, it moves the other parameter by the
+            // whole step, far past the nearest point along the side, and no fraction of it short
+            // enough to near the foot is tried. From inside, the step goes as far as the side it
+            // meets first; from the side, the parameter it would leave by is held and the step is
+            // taken along the side alone, as an active-set method adds a constraint that blocks
+            // its step to its working set (J. Nocedal and S. J. Wright, *Numerical Optimization*,
+            // 2nd ed., 2006, §16.5). From the nearest point along the side the step in both points
+            // in, or the foot is that point.
+            if next.is_none() && !hold_u && !hold_v {
+                // The share of the step that reaches a side of the domain, 1 where it stays inside.
+                let reach = |x: f64, lo: f64, hi: f64, d: f64, free: bool| {
+                    if free || d == 0.0 {
+                        1.0
+                    } else if d < 0.0 {
+                        ((x - lo) / -d).max(0.0)
+                    } else {
+                        ((hi - x) / d).max(0.0)
+                    }
+                };
+                let (ru, rv) = (
+                    reach(uv.x, u0, u1, du, self.u_period.is_some()),
+                    reach(uv.y, v0, v1, dv, self.v_period.is_some()),
+                );
+                let f = ru.min(rv);
+                if f > 0.0 && f < 1.0 {
+                    // Onto the side exactly, so the next step starts on it.
+                    let mut side = clamp(Vec2::new(uv.x + f * du, uv.y + f * dv));
+                    let on = |d: f64, lo: f64, hi: f64| if d < 0.0 { lo } else { hi };
+                    if ru <= rv {
+                        side.x = on(du, u0, u1);
+                    } else {
+                        side.y = on(dv, v0, v1);
+                    }
+                    let there = self.d2(side.x, side.y);
+                    next = if is_nearer(&there) {
+                        to_side = true;
+                        Some((side, there))
+                    } else {
+                        nearer(f * du, f * dv)
+                    };
+                } else if f == 0.0 {
+                    let along = match (ru == 0.0, rv == 0.0) {
+                        (true, false) => one(g1, hd, d).map(|dv| (0.0, dv)),
+                        (false, true) => one(g0, ha, a).map(|du| (du, 0.0)),
+                        _ => None,
+                    };
+                    if let Some((du, dv)) = along {
+                        if (su * du + sv * dv).norm() <= 1e-6 * tol::LINEAR || rounded(du, dv) {
+                            return (self.wrapped(uv), r.norm(), true);
+                        }
+                        next = nearer(du, dv);
+                    }
+                }
+            }
             let Some((next, there)) = next else {
+                if rounded(du, dv) {
+                    return (self.wrapped(uv), r.norm(), true);
+                }
                 break;
             };
             let moved = (next.x - uv.x).abs() + (next.y - uv.y).abs();
             uv = next;
             at = there;
-            if moved <= 1e-15 * (1.0 + uv.x.abs() + uv.y.abs()) {
+            // A step onto a side, however short, leaves the next one to start on it.
+            if moved <= 1e-15 * (1.0 + uv.x.abs() + uv.y.abs()) && !to_side {
+                settled |= rounded(du, dv);
                 break;
             }
         }

@@ -821,10 +821,70 @@ fn uv_rate(su: Vec3, sv: Vec3, dp: Vec3) -> Vec2 {
     .unwrap_or(Vec2::ZERO)
 }
 
+/// How fast the foot `uv` on a spline of a point `p` of a curve moves as the point moves at `dp`:
+/// the derivative of the foot by the implicit function theorem on its condition `S_u·(S − p) =
+/// S_v·(S − p) = 0`, `H·(u′, v′) = (S_u·dp, S_v·dp)` with `H` the Hessian of half the squared
+/// distance, the first fundamental form plus `(S − p)` against the second derivatives. On a side
+/// of the domain that the foot is held to, as a curve that runs just off it puts its nearest
+/// points there, the parameter across the side stays put and the one along it moves by its own
+/// row of `H`. `None` where `H`, or that row, is singular.
+///
+/// [`uv_rate`] drops the second derivatives, and so is the foot's rate only where the curve lies
+/// on the surface. A curve off it by its tolerance turns the foot by that distance against the
+/// surface's curvature, and where the two rates nearly run together, on a spline whose parameter
+/// lines lie within a fraction of a degree of each other, the first fundamental form is nearly
+/// singular across them and that turn is no longer small beside it: the rate from it drifts off
+/// the foot's own, there by half, and an integral along it runs round some other region than
+/// the one its points bound.
+fn foot_rate(n: &NurbsSurface, p: Point3, uv: Vec2, dp: Vec3) -> Option<Vec2> {
+    let [q, su, sv, suu, suv, svv] = n.d2(uv.x, uv.y);
+    let r = q - p;
+    let (a, b, d) = (
+        su.dot(su) + suu.dot(r),
+        su.dot(sv) + suv.dot(r),
+        sv.dot(sv) + svv.dot(r),
+    );
+    let (gu, gv) = (su.dot(dp), sv.dot(dp));
+    match held_sides(n, uv, su.dot(r), sv.dot(r)) {
+        (false, false) => solve2(a, b, b, d, gu, gv).map(|(du, dv)| Vec2::new(du, dv)),
+        (true, false) => (d > 0.0).then(|| Vec2::new(0.0, gv / d)),
+        (false, true) => (a > 0.0).then(|| Vec2::new(gu / a, 0.0)),
+        (true, true) => Some(Vec2::ZERO),
+    }
+}
+
+/// Whether the foot `uv` on a spline is held to a side of the domain across `u`, and across `v`,
+/// as the projection holds it: on a side with the nearer points beyond it, the gradient of half
+/// the squared distance, `(gu, gv)`, pointing out across it.
+fn held_sides(n: &NurbsSurface, uv: Vec2, gu: f64, gv: f64) -> (bool, bool) {
+    let ((u0, u1), (v0, v1)) = n.domain();
+    let held = |x: f64, lo: f64, hi: f64, g: f64, period: Option<f64>| {
+        period.is_none() && ((x <= lo && g > 0.0) || (x >= hi && g < 0.0))
+    };
+    (
+        held(uv.x, u0, u1, gu, n.u_period()),
+        held(uv.y, v0, v1, gv, n.v_period()),
+    )
+}
+
+/// The steps a side-held foot is looked for at along a projected pcurve on a spline, where its
+/// table has an entry on a side of the domain.
+const SIDE_STEPS: usize = 1024;
+
 /// How near a surface's two rates come to running together, as the squared sine of the angle
 /// between them, below which a projected pcurve's rate is not taken from them ([`chords`]), and
 /// below which the STEP writer takes an edge's end to lie on a fold of its face's surface.
 pub(crate) const FOLD: f64 = 1e-4;
+
+/// How near a surface's two rates come to running together at a coedge's end, as the squared sine
+/// of the angle between them, for the end to lie on a fold, where [`chords`] takes the stretch
+/// from it. A projected pcurve's rate is solved from the rates' products, by a determinant that is
+/// that squared sine of their sizes, and the rounding in it, a few ε of their sizes, is above
+/// [`NOISE`] of the rate below it: the rate is then a quotient of two roundings. Above it, however
+/// near together the rates run, as on a regular spline whose parameter lines all lie within a
+/// fraction of a degree of each other, the rate is good to within what the adaptive rules take as
+/// noise, and a coedge whose ends lie there is integrated as any other.
+const ON_FOLD: f64 = f64::EPSILON / NOISE;
 
 /// `∮ G dv` (or `−∮ H du`) along the stretch `(from, to)` of an edge's parameter, by chords
 /// between its parameter-plane points `uv`, the number of them doubled until the sum moves by no
@@ -902,6 +962,17 @@ fn coedge_integral<const K: usize>(
         let s = x - k as f64;
         table[k] * (1.0 - s) + table[k + 1] * s
     };
+    // A coedge that ends on a pole of a spline has a foot there that is no function of its point,
+    // every parameter along the pole being the same point, so neither the foot's rate below nor
+    // the sides it is held to say anything there: the rate from the first fundamental form, which
+    // its integrals have always taken, is kept along all of it.
+    let to_pole = match (&coedge.pcurve, surface) {
+        (PCurve::Projected { .. }, Surface::Nurbs(_)) => [table.first(), table.last()]
+            .into_iter()
+            .flatten()
+            .any(|&uv| surface.line_is_point(uv, true) || surface.line_is_point(uv, false)),
+        _ => false,
+    };
     let uv_and_rate = |t: f64| -> (Vec2, Vec2) {
         match &coedge.pcurve {
             PCurve::Affine { origin, dir } => (*origin + *dir * t, *dir),
@@ -910,7 +981,11 @@ fn coedge_integral<const K: usize>(
                 let curve = edge.curve.as_ref().expect("projected pcurves have curves");
                 let (p, dp) = curve.d1(t);
                 let (uv, su, sv) = surface.project_near_d1(p, hint(t));
-                (uv, uv_rate(su, sv, dp))
+                let rate = match surface {
+                    Surface::Nurbs(n) if !to_pole => foot_rate(n, p, uv, dp),
+                    _ => None,
+                };
+                (uv, rate.unwrap_or_else(|| uv_rate(su, sv, dp)))
             }
         }
     };
@@ -956,6 +1031,51 @@ fn coedge_integral<const K: usize>(
             }
         }
         cuts.sort_by(f64::total_cmp);
+    }
+    // Where a curve just off a spline's side puts its nearest points on the side for a stretch,
+    // the foot's rate jumps where the stretch starts and ends: the parameter across the side
+    // stops, and the one along it moves by its own row of the Hessian. Across such a jump the
+    // adaptive rules' halves disagree by its size at every depth, and near it the foot's hold
+    // turns on rounding, so a halving takes some points from either side of it: the rules settled
+    // on the hull face's deck as much as 1e-10 of its area off at each jump. The jumps are cut at, each found between two of
+    // [`SIDE_STEPS`] even steps where the hold changes, by bisection; the pieces between them are
+    // smooth.
+    if let (PCurve::Projected { .. }, Surface::Nurbs(n)) = (&coedge.pcurve, surface) {
+        let ((u0, u1), (v0, v1)) = n.domain();
+        let side = |p: &Vec2| {
+            (n.u_period().is_none() && (p.x <= u0 || p.x >= u1))
+                || (n.v_period().is_none() && (p.y <= v0 || p.y >= v1))
+        };
+        if !to_pole && iso_line(table).is_none() && table.iter().any(side) {
+            let curve = edge.curve.as_ref().expect("projected pcurves have curves");
+            let hold = |t: f64| {
+                let p = curve.eval(t);
+                let uv = surface.project_near(p, hint(t));
+                let (q, su, sv) = n.d1(uv.x, uv.y);
+                held_sides(n, uv, su.dot(q - p), sv.dot(q - p))
+            };
+            let at = |k: usize| t0 + (t1 - t0) * k as f64 / SIDE_STEPS as f64;
+            let mut last = hold(t0);
+            for k in 1..=SIDE_STEPS {
+                let now = hold(at(k));
+                if now != last {
+                    let (mut lo, mut hi) = (at(k - 1), at(k));
+                    for _ in 0..60 {
+                        let m = 0.5 * (lo + hi);
+                        if hold(m) == last {
+                            lo = m;
+                        } else {
+                            hi = m;
+                        }
+                    }
+                    if lo > t0 && lo < t1 {
+                        cuts.push(lo);
+                    }
+                }
+                last = now;
+            }
+            cuts.sort_by(f64::total_cmp);
+        }
     }
     cuts.push(t1);
     let mut sum = match iso_line(table) {
@@ -1017,12 +1137,13 @@ fn coedge_integral<const K: usize>(
             Some(polar) => past_poles(polar, &uv_and_rate, table, (a, z), cuts, tol, rel),
             None => {
                 let projected = matches!(coedge.pcurve, PCurve::Projected { .. });
-                let folded = |t: f64| {
+                let below = |t: f64, share: f64| {
                     let uv = uv_and_rate(t).0;
                     let (_, su, sv) = surface.d1(uv.x, uv.y);
                     let n = su.cross(sv);
-                    n.dot(n) < FOLD * su.dot(su) * sv.dot(sv)
+                    n.dot(n) < share * su.dot(su) * sv.dot(sv)
                 };
+                let folded = |t: f64| below(t, FOLD);
                 let g = |uv: Vec2| {
                     if inner_v {
                         inner(uv.x, uv.y)
@@ -1034,7 +1155,7 @@ fn coedge_integral<const K: usize>(
                 let (mut lo, mut hi) = (t0, t1);
                 for at_start in [true, false] {
                     let (end, toward) = if at_start { (t0, hi) } else { (t1, lo) };
-                    if !projected || end == toward || !folded(end) {
+                    if !projected || end == toward || !below(end, ON_FOLD) {
                         continue;
                     }
                     // Where the stretch from the end that lies along the fold stops, by bisection.
@@ -3382,5 +3503,299 @@ mod tests {
             wrong > 0,
             "the nearest pair was the zone's own for every point"
         );
+    }
+
+    /// A face of a boat's hull as read from a STEP file (brep-bench's `benchy`, CC0): a bicubic
+    /// patch of 11 × 4 poles over [0, 1]², whose parameter lines run within a sixth of a degree
+    /// of each other across its first knot spans in `u` and come together at the corner (0, 1),
+    /// bounded by six edges. Its keel and deck run up to 3.5e-5 off the patch's sides `v = 0`
+    /// and `v = 1`, so their nearest points lie on the sides for stretches and just inside them
+    /// between; its bow runs along the side `u = 0`, and two short edges cut a notch off the
+    /// corner.
+    fn hull_face() -> (Brep, FaceId) {
+        use crate::geom::{Circle, Line, NurbsCurve, NurbsSurface};
+        use crate::topo::{CoedgeSpec, PCurve};
+        let knots = |s: &str| -> Vec<f64> { s.split(' ').map(|x| x.parse().unwrap()).collect() };
+        let p = |q: &[(f64, f64, f64)]| -> Vec<Point3> {
+            q.iter().map(|&(x, y, z)| Point3::new(x, y, z)).collect()
+        };
+        let net = p(&[
+            (-2.835095494304, -14.31810013521, 10.917261992121),
+            (-2.199024714055, -14.42862043123, 11.042524707423),
+            (-1.564263859337, -14.54088215734, 11.173663659373),
+            (-0.930807666435, -14.65486787054, 11.310665232757),
+            (-2.743543690611, -14.33374547595, 10.935291866655),
+            (-2.115055629052, -14.44317898948, 11.059509354642),
+            (-1.487876555134, -14.55435268625, 11.189598871966),
+            (-0.86200120891, -14.66724913576, 11.325546813158),
+            (-2.37749176224, -14.39678630069, 11.007885937125),
+            (-1.779399340507, -14.50163511997, 11.128394386675),
+            (-1.182493125776, -14.60806089648, 11.254224079975),
+            (-0.586768351472, -14.71604783468, 11.38536268773),
+            (-1.920421269206, -14.47496098272, 11.10107498729),
+            (-1.359959524282, -14.5728295125, 11.215771005483),
+            (-0.800719979843, -14.67232284969, 11.335949731753),
+            (-0.242697724682, -14.77342471944, 11.461598462685),
+            (-1.463960414819, -14.5537085323, 11.196678318685),
+            (-0.941155840319, -14.64352378417, 11.306317214749),
+            (-0.419370208542, -14.73469363023, 11.420527018413),
+            (0.101400574962, -14.82720450222, 11.539297138907),
+            (-1.098921979292, -14.61576067775, 11.274155122144),
+            (-0.606160770973, -14.69892266517, 11.379452845888),
+            (-0.114291871722, -14.78327089853, 11.488753407293),
+            (0.376688304054, -14.86879349584, 11.6020475318),
+            (-0.09450117923035, -14.77125532391, 11.491523612362),
+            (0.315693917133, -14.83889993467, 11.583232011997),
+            (0.725117698374, -14.90756994063, 11.678400478701),
+            (1.133773263891, -14.97725507097, 11.777020995516),
+            (1.734297686663, -14.97008707208, 11.913000044694),
+            (1.993517381354, -15.02568539859, 11.976459978816),
+            (2.252251420195, -15.08192936159, 12.04209853198),
+            (2.510501754711, -15.13881249405, 12.109910656334),
+            (3.566957186609, -15.02429628179, 12.382319012663),
+            (3.674301896404, -15.09454549008, 12.409118521417),
+            (3.781136846232, -15.16547237915, 12.438204778644),
+            (3.887464084475, -15.23707016102, 12.469572485958),
+            (4.667818706535, -15.00035092776, 12.6836501377),
+            (4.683263938916, -15.09033771544, 12.687112681851),
+            (4.698540309527, -15.1805489899, 12.691332728395),
+            (4.71364849691, -15.27098250258, 12.696308522204),
+            (4.851423891399, -14.9946427433, 12.734079001094),
+            (4.851423891399, -15.08841309693, 12.734079001094),
+            (4.851423891399, -15.18218345057, 12.734079001094),
+            (4.851423891399, -15.2759538042, 12.734079001094),
+        ]);
+        let surface = NurbsSurface::new(
+            (3, 3),
+            (
+                knots(
+                    "0.0 0.0 0.0 0.0 0.03571428571429 0.142857142857 0.178571428571 \
+                     0.214285714286 0.285714285714 0.571428571429 0.928571428571 1.0 1.0 1.0 1.0",
+                ),
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            ),
+            (11, 4),
+            net,
+            None,
+        )
+        .unwrap();
+        let spline = |k: Vec<f64>, poles: &[(f64, f64, f64)]| {
+            Curve::Nurbs(Box::new(NurbsCurve::new(3, k, p(poles), None).unwrap()))
+        };
+        let mut b = Brep::new();
+        let [v0, v1, v2, v3, v4, v5] = [
+            (-2.835095494296, -14.31810013521, 10.917261992122),
+            (4.851423891399, -14.9946427433, 12.734079001094),
+            (4.851423891399, -15.2759538042, 12.734079001094),
+            (-0.929191814597, -14.65515859759, 11.311014716609),
+            (-0.930807666449, -14.65486787055, 11.310665232753),
+            (-0.931575496911, -14.65472970388, 11.310499169489),
+        ]
+        .map(|(x, y, z)| b.add_vertex(Point3::new(x, y, z)));
+        let keel = spline(
+            knots(
+                "0.02454015336405 0.02454015336405 0.02454015336405 0.02454015336405 \
+                 0.02553189385887 0.02577982898258 0.02577982898258 0.02602776410628 \
+                 0.02602776410628 0.0265236343537 0.02751537484852 0.02751537484852 \
+                 0.02850711534335 0.02850711534335 0.02949885583817 0.030490596333 \
+                 0.03148233682782 0.03148233682782 0.03197820707524 0.03197820707524 \
+                 0.03222614219894 0.03222614219894 0.03247407732265 0.03247407732265 \
+                 0.03247407732265 0.03247407732265",
+            ),
+            &[
+                (-2.835095494304, -14.31810013521, 10.917261992121),
+                (-2.514684702096, -14.37307168972, 10.980361142546),
+                (-2.114597122578, -14.44179675198, 11.061096212594),
+                (-1.715031315964, -14.51042998607, 11.144158251921),
+                (-1.55524651686, -14.53787376775, 11.17756923858),
+                (-1.475375705911, -14.55159938339, 11.194367642345),
+                (-1.235820228274, -14.59270740463, 11.245043187824),
+                (-0.756574697892, -14.67093880861, 11.347588862926),
+                (-0.276952305376, -14.73742635983, 11.453741919309),
+                (0.362844352185, -14.81592400939, 11.598510273758),
+                (0.682893553341, -14.85009540975, 11.672506940147),
+                (1.323267228131, -14.90849527331, 11.823746339663),
+                (1.963915603179, -14.95695221052, 11.978234307924),
+                (2.925649931157, -15.00024711885, 12.219788810156),
+                (3.567283844412, -15.00969206309, 12.387427083991),
+                (4.048680971477, -15.00951965396, 12.515652593041),
+                (4.209175334824, -15.00825242625, 12.558810574007),
+                (4.449959270291, -15.00453661991, 12.624174498438),
+                (4.53022777287, -15.00299225487, 12.646067878433),
+                (4.690778342173, -14.99931121164, 12.690060427013),
+                (4.771085266828, -14.99714175595, 12.712065370998),
+                (4.851423891399, -14.9946427433, 12.734079001094),
+            ],
+        );
+        let stern = Curve::Line(Line {
+            origin: Point3::new(4.851423891399, -14.9946427433, 12.734079001094),
+            dir: Vec3::new(0.0, -1.0, 0.0),
+        });
+        let deck = spline(
+            knots(
+                "0.0 0.0 0.0 0.0 0.0001870986637221 0.0001870986637221 0.0003741973274443 \
+                 0.0003741973274443 0.0007483946548886 0.001496789309777 0.002993578619554 \
+                 0.002993578619554 0.004490367929331 0.004490367929331 0.00598548340249 \
+                 0.00598548340249 0.00598548340249 0.00598548340249",
+            ),
+            &[
+                (4.851423891399, -15.2759538042, 12.734079001094),
+                (4.791145028175, -15.2737813928, 12.717561957085),
+                (4.73087962221, -15.27147566973, 12.701048600508),
+                (4.610375702456, -15.26659782161, 12.668029256092),
+                (4.550136839302, -15.26403045556, 12.65152260402),
+                (4.369407245835, -15.25592876409, 12.602230507931),
+                (4.007949511411, -15.2381261452, 12.50434080964),
+                (3.164562830953, -15.18537793357, 12.2807807314),
+                (2.441701420356, -15.12089442934, 12.097429071956),
+                (1.477957587366, -15.01763233373, 11.860239761825),
+                (0.996121049368, -14.9573594334, 11.745286075465),
+                (0.03310049169091, -14.81938797994, 11.522706383671),
+                (-0.448084416543, -14.74171038107, 11.415074812725),
+                (-0.929191814597, -14.65515859759, 11.311014716609),
+            ],
+        );
+        let step = spline(
+            knots(
+                "0.00598548340249 0.00598548340249 0.00598548340249 0.00598548340249 \
+                 0.005987157239109 0.005987157239109 0.005987157239109 0.005987157239109",
+            ),
+            &[
+                (-0.929191814597, -14.65515859759, 11.311014716609),
+                (-0.929730431978, -14.6550616997, 11.310898217514),
+                (-0.930269049261, -14.65496479068, 11.310781722895),
+                (-0.930807666448, -14.65486787054, 11.310665232753),
+            ],
+        );
+        let notch = spline(
+            knots(
+                "-6.033967004295e-5 -6.033967004295e-5 -6.033967004295e-5 -6.033967004295e-5 \
+                 -5.93537385556e-5 -5.93537385556e-5 -5.598867770018e-5 -5.598867770018e-5 \
+                 -4.609417958163e-5 -4.609417958163e-5 0.0 0.0 0.0 0.0",
+            ),
+            &[
+                (-0.931575498572, -14.65472970583, 11.31049917186),
+                (-0.931564760654, -14.65473163802, 11.310501494134),
+                (-0.931554023978, -14.65473356997, 11.31050381614),
+                (-0.931506642048, -14.65474209589, 11.310514063373),
+                (-0.931469993456, -14.65474869045, 11.310521989341),
+                (-0.931325584334, -14.6547746755, 11.310553220691),
+                (-0.931207697944, -14.6547958881, 11.310578716324),
+                (-0.931116495285, -14.65481229923, 11.310598440942),
+                (-0.930955571416, -14.65484125614, 11.310633244412),
+                (-0.930807666378, -14.65486787055, 11.310665232769),
+            ],
+        );
+        let bow = Curve::Circle(Circle {
+            frame: Frame {
+                origin: Point3::new(-26.84367692263, -42.65686971931, 107.82269529807),
+                x: Vec3::new(
+                    0.24969187415702018,
+                    0.26982239028174804,
+                    -0.9299730349223029,
+                ),
+                y: Vec3::new(
+                    0.9626248956488677,
+                    -0.17322281841735032,
+                    0.20819982098108641,
+                ),
+                z: Vec3::new(
+                    -0.10491557680802947,
+                    -0.9472009991982662,
+                    -0.30299008046608517,
+                ),
+            },
+            radius: 103.77938546723,
+        });
+        let edges = [
+            b.add_edge(keel, (0.02454015336405, 0.03247407732265), v0, v1),
+            b.add_edge(stern, (0.0, 0.28131106090000024), v1, v2),
+            b.add_edge(deck, (0.0, 0.00598548340249), v2, v3),
+            b.add_edge(step, (0.00598548340249, 0.005987157239109), v3, v4),
+            b.add_edge(notch, (-6.033967004295e-5, 0.0), v5, v4),
+            b.add_edge(bow, (6.26416923631446, 6.283177621253591), v0, v5),
+        ];
+        let seeds = [
+            (false, 0.0, 0.0),
+            (false, 1.0, 0.0),
+            (false, 1.0, 1.0),
+            (false, 0.00028295816477045583, 0.9999896961264231),
+            (true, 9.843252673090296e-12, 1.0),
+            (true, 0.0, 0.9995959569270721),
+        ];
+        let f = b.add_face(Surface::Nurbs(Box::new(surface)), false, []);
+        let coedges = edges
+            .iter()
+            .zip(seeds)
+            .map(|(&edge, (reversed, u, v))| CoedgeSpec {
+                edge,
+                reversed,
+                pcurve: PCurve::Projected {
+                    seed: Vec2::new(u, v),
+                },
+            })
+            .collect();
+        b.add_loop(f, coedges);
+        (b, f)
+    }
+
+    // The hull face's area took minutes and was 2.2e-7 off. Every end of its edges lay where the
+    // two rates run within half a degree of each other, the threshold for a fold, so each edge was
+    // integrated by chords, doubled to their limit; thousands of their points' projections
+    // stalled beside a side of the patch and went to the global search. It now takes
+    // milliseconds.
+    //
+    // The area is found again here by Green's theorem with the inner integral along `u` where
+    // measure's runs along `v`: `∮ A dv`, `A(u, v) = ∫ |S_u × S_v| ds` from `s = 0` to `u` by a
+    // 24-point Gauss rule on each knot span, the boundary by the trapezoid rule on chords between
+    // the coedges' own points, 4096 to an edge, closed by straight steps to the vertices' feet.
+    // No rate of a pcurve is taken, and no point is integrated past. Its own error, from the
+    // trapezoid rule, is about 1e-10 (with 16384 chords to an edge, and each span cut in eight,
+    // it moves by that and no more).
+    #[test]
+    fn a_face_whose_parameter_lines_nearly_run_together_has_the_area_its_outline_bounds() {
+        let (b, f) = hull_face();
+        let s = &b.face(f).surface;
+        let Surface::Nurbs(n) = s else {
+            unreachable!("the hull face is a spline")
+        };
+        let area = face_area(&b, f);
+        let mut knots = n.knots().0.to_vec();
+        knots.dedup();
+        let a = |u: f64, v: f64| -> f64 {
+            let mut sum = 0.0;
+            for w in knots.windows(2) {
+                let (lo, hi) = (w[0], w[1].min(u));
+                if hi <= lo {
+                    break;
+                }
+                let (m, h) = (0.5 * (lo + hi), 0.5 * (hi - lo));
+                for &(x, wt) in gauss(24) {
+                    let (_, su, sv) = s.d1(m + h * x, v);
+                    sum += wt * h * su.cross(sv).norm();
+                }
+            }
+            sum
+        };
+        let chord = |p: Vec2, q: Vec2| 0.5 * (a(p.x, p.y) + a(q.x, q.y)) * (q.y - p.y);
+        let steps = 4096;
+        let mut want = 0.0;
+        for &co in &b.lp(b.face(f).loops[0]).coedges {
+            let (e, reversed) = (b.edge(b.coedge(co).edge), b.coedge(co).reversed);
+            let ((t0, t1), (v0, v1)) = if reversed {
+                ((e.range.1, e.range.0), (e.end, e.start))
+            } else {
+                (e.range, (e.start, e.end))
+            };
+            let ts: Vec<f64> = (0..=steps)
+                .map(|k| t0 + (t1 - t0) * k as f64 / steps as f64)
+                .collect();
+            let uvs = b.coedge_uvs(co, &ts);
+            let (first, last) = (uvs[0], uvs[steps]);
+            want += chord(s.project_near(b.vertex(v0).point, first), first);
+            want += uvs.windows(2).map(|w| chord(w[0], w[1])).sum::<f64>();
+            want += chord(last, s.project_near(b.vertex(v1).point, last));
+        }
+        assert!((area - want).abs() <= 1e-9, "{area} against {want}");
     }
 }
