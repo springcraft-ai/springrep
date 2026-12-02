@@ -1109,6 +1109,66 @@ fn plane_patch(p: &Frame, n: &crate::geom::NurbsSurface) -> Option<Ssi> {
     None
 }
 
+/// A plane holding the axis of a surface of revolution whose curve lies in one plane through that
+/// axis, a meridian, cuts it in that meridian turned into each half of the plane: the curve turned
+/// about the axis onto the plane, and turned on half a turn. The surface's normal along a meridian
+/// lies in the meridian's plane, so the plane crosses it there, not touching it. Where the curve
+/// turned half a turn is the same curve, a meridian symmetric about the axis, it is given once.
+/// `None` for a curve with no ends, or one off every plane through the axis.
+fn plane_through_revolution_axis(r: &crate::geom::Revolution, p: &Frame) -> Option<Ssi> {
+    let a = r.axis.unit()?;
+    let n = p.z;
+    if n.dot(a).abs() > tol::ANGULAR || n.dot(p.origin - r.origin).abs() > tol::LINEAR {
+        return None;
+    }
+    let c = &r.curve;
+    let (d0, d1) = c.domain();
+    if !(d0.is_finite() && d1.is_finite()) {
+        return None;
+    }
+    let at = |k: usize| c.eval(d0 + (d1 - d0) * k as f64 / 32.0);
+    let off = |q: Point3| (q - r.origin) - a * (q - r.origin).dot(a);
+    // The meridian's own half plane, toward its point farthest from the axis.
+    let far = (0..=32)
+        .map(at)
+        .max_by(|x, y| off(*x).norm().total_cmp(&off(*y).norm()))?;
+    let e0 = off(far).unit()?;
+    let m = a.cross(e0);
+    let flat = |q: Point3| (q - r.origin).dot(m).abs() <= tol::LINEAR;
+    if !((0..=32).all(|k| flat(at(k)))
+        && c.extremes(m, d0, d1).into_iter().all(|t| flat(c.eval(t))))
+    {
+        return None;
+    }
+    let toward = n.cross(a);
+    let phi = e0.cross(toward).dot(a).atan2(e0.dot(toward));
+    let turned = |angle: f64| c.transformed(&crate::math::Transform::rotation(r.origin, a, angle));
+    let symmetric = (0..=8).all(|k| {
+        let q = c.eval(d0 + (d1 - d0) * k as f64 / 8.0);
+        // Half a turn about the axis.
+        let q = q - off(q) * 2.0;
+        c.eval(c.project(q, d0, d1)).dist(q) <= tol::LINEAR
+    });
+    let angles: &[f64] = if symmetric {
+        &[0.0]
+    } else {
+        &[0.0, std::f64::consts::PI]
+    };
+    let curves = angles
+        .iter()
+        .map(|&k| SsiCurve {
+            curve: turned(phi + k),
+            range: (d0, d1),
+            closed: c.period().is_some(),
+            tangent: false,
+        })
+        .collect();
+    Some(Ssi::Curves {
+        curves,
+        points: Vec::new(),
+    })
+}
+
 /// With `fitted`, the pairs whose branches are evaluated along a sweeping family and fitted too.
 fn closed_form(a: &Surface, b: &Surface, region: &Aabb, fitted: bool) -> Option<Ssi> {
     let sweep = |a: &Surface, b: &Surface| fitted.then(|| sweep::intersect(a, b, region)).flatten();
@@ -1126,6 +1186,11 @@ fn closed_form(a: &Surface, b: &Surface, region: &Aabb, fitted: bool) -> Option<
             return Some(plane_cylinder(&p.frame, c, region));
         }
         (Surface::Plane(p), Surface::Sphere(s)) => return Some(plane_sphere(&p.frame, s)),
+        (Surface::Plane(p), Surface::Revolution(r)) => {
+            if let Some(x) = plane_through_revolution_axis(r, &p.frame) {
+                return Some(x);
+            }
+        }
         (Surface::Plane(p), Surface::Nurbs(n)) => return plane_patch(&p.frame, n),
         (Surface::Plane(p), Surface::Torus(t)) => {
             if let Some(r) = sweep::plane_through_axis(t, p) {
@@ -1239,6 +1304,65 @@ mod tests {
             let uv = ext.project(p);
             assert!((p.z + 5.0).abs() < 1e-12 && ext.eval(uv.x, uv.y).dist(p) < 1e-12);
         }
+    }
+
+    // A circle of radius 8 in the plane y = 0 about a point 1 off the z axis, turned about it: a
+    // spindle. A plane through the axis at 30° to x cuts it in the circle turned onto each half of
+    // the plane, two circles that cross on the axis. A circle about a point of the axis, turned,
+    // is a sphere, and its two turned halves are one circle, given once.
+    #[test]
+    fn a_plane_through_its_axis_cuts_a_surface_of_revolution_in_its_turned_meridians() {
+        use crate::geom::Revolution;
+        let circle = |cx: f64| {
+            let frame = Frame::new(Vec3::new(cx, 0.0, -3.0), -Vec3::Y, Vec3::X).unwrap();
+            Curve::Circle(Circle { frame, radius: 8.0 })
+        };
+        let revolved = |curve: Curve| {
+            Surface::Revolution(Box::new(Revolution {
+                curve,
+                origin: Vec3::new(0.0, 0.0, 2.0),
+                axis: -Vec3::Z,
+            }))
+        };
+        let a = 30f64.to_radians();
+        let plane = Surface::Plane(Plane {
+            frame: Frame::new(
+                Vec3::new(0.0, 0.0, 7.0),
+                Vec3::new(-a.sin(), a.cos(), 0.0),
+                Vec3::Z,
+            )
+            .unwrap(),
+        });
+        for (cx, count) in [(-1.0, 2), (0.0, 1)] {
+            let s = revolved(circle(cx));
+            let Some(Ssi::Curves { curves, .. }) = closed_form(&plane, &s, &Aabb::EMPTY, false)
+            else {
+                panic!("a plane through the axis meets the surface in closed form");
+            };
+            assert_eq!(curves.len(), count);
+            for c in &curves {
+                assert!(c.closed && !c.tangent);
+                for k in 0..32 {
+                    let p = c.curve.eval(TAU * k as f64 / 32.0);
+                    let uv = plane.project(p);
+                    assert!(
+                        plane.eval(uv.x, uv.y).dist(p) < 1e-12,
+                        "{p:?} off the plane"
+                    );
+                    // On the surface: the meridian circle, `(x − cx)² + (z + 3)² = 64` in the
+                    // plane y = 0, holds a point as far from the axis on one side or the other.
+                    let rho = p.x.hypot(p.y);
+                    let gap = |x: f64| ((x - cx).hypot(p.z + 3.0) - 8.0).abs();
+                    assert!(gap(rho).min(gap(-rho)) < 1e-12, "{p:?} off the surface");
+                }
+            }
+        }
+        // A plane beside the axis, parallel to it, holds no meridian.
+        let Surface::Revolution(r) = revolved(circle(-1.0)) else {
+            unreachable!()
+        };
+        let beside = Frame::new(Vec3::new(0.5, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+        assert!(plane_through_revolution_axis(&r, &beside).is_none());
     }
 
     #[test]

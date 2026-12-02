@@ -63,6 +63,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 mod corner;
 mod flat_corner;
+mod mixed;
 mod ridge;
 mod saddle;
 mod saddle_patch;
@@ -1051,6 +1052,24 @@ fn blend_settled(
                     .all(|&i| swept(&picked[i]) && slides(&picked[i]).is_none())
         });
         if let Some(group) = rolled {
+            // Edges that are no one chain, three meeting at a vertex: the corners there first,
+            // then the rest, run on round them ([`mixed`]).
+            if let Kind::Fillet { .. } = kind
+                && let Some(first) = mixed::first(body, &picked, group, |i| {
+                    !(swept(&picked[i]) && slides(&picked[i]).is_none())
+                })
+            {
+                let corners: Vec<Picked> = first.iter().map(|&i| picked[i].clone()).collect();
+                let out = blend_picked(
+                    ctx, body, pairs, skip, corners, kind, feature, swing, spines,
+                )?;
+                let rest = pick(&out, pairs, skip, false)?;
+                return if rest.is_empty() {
+                    Ok(out)
+                } else {
+                    blend_picked(ctx, &out, pairs, skip, rest, kind, feature, swing, spines)
+                };
+            }
             let refusal = if !rolling_forced() && group.iter().all(|&i| swept(&picked[i])) {
                 group.iter().find_map(|&i| slides(&picked[i]))
             } else {

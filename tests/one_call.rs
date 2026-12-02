@@ -80,6 +80,30 @@ fn a_sharp_turn_is_filled_by_the_outside_of_the_profile_turned_about_the_corner(
 }
 
 #[test]
+fn a_sharp_turn_through_a_negative_angle_is_filled_on_its_own_outside() {
+    // A 2 × 2 square 5 mm up z, from x = −0.5 to 1.5, turned a quarter the other way about y, to
+    // run 5 mm along −x: the outside of that turn is the profile's side toward +x, 1.5 wide, which
+    // turns a quarter cylinder of radius 1.5, 2 long, about the corner. The legs, each 20 mm³,
+    // share the 0.5 × 0.5 × 2 inside the turn. Through −90° about y, or 90° about −y, the same.
+    let p = Profile::rect(Vec2::new(0.5, 0.0), 2.0, 2.0);
+    let want = 40.0 - 0.5 + 9.0 * PI / 8.0;
+    for (angle, axis) in [(-FRAC_PI_2, Vec3::Y), (FRAC_PI_2, -Vec3::Y)] {
+        let legs = [
+            Leg::Line { length: 5.0 },
+            Leg::Turn { angle, axis },
+            Leg::Line { length: 5.0 },
+        ];
+        let b = sweep::along(&p, &Frame::WORLD, &legs, "swp").unwrap();
+        valid(&b);
+        let v = measure::volume(&b);
+        assert!((v - want).abs() < 1e-9 * want, "{v} against {want}");
+        let bb = measure::bbox(&b);
+        assert!((bb.min.x + 5.0).abs() < 1e-9 && (bb.max.x - 1.5).abs() < 1e-9);
+        assert!((bb.max.z - 6.5).abs() < 1e-9);
+    }
+}
+
+#[test]
 fn mitered_legs_meet_in_the_plane_that_bisects_their_corner() {
     // A 2 × 2 square along z for 5, a turn of 120° about y, then 5 on: each leg cut by the miter's
     // plane holds the section times its length on the path, and the faces either side of the

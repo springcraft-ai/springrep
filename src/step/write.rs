@@ -849,6 +849,94 @@ fn net_over_face(b: &Brep, f: FaceId, n: &crate::geom::NurbsSurface) -> Option<R
     })
 }
 
+/// The parameters at which coedge `c`'s edge is cut as it is written, where the coedge's face lies
+/// on an open NURBS surface and an end of the coedge lies on a fold of it, where the surface's two
+/// rates run together (their angle's squared sine under [`crate::measure::FOLD`]): from each such
+/// end, where the coedge's pcurve first crosses a knot line of the surface, one the end does not
+/// lie on. Nothing for any other coedge, or where the pcurve crosses no knot line.
+///
+/// A reader may find an edge on a face by inverting its points onto the face's surface by Newton's
+/// method, each from the last, and from a fold, where the surface's derivative loses its rank, the
+/// iteration converges slowly where it converges at all. A solid sweep's canal surface folds where
+/// the tube about a helix tighter than its ball turns back on itself, and the edge where the end
+/// ball meets a side face starts on that fold and runs on round the helix for most of a turn,
+/// through 23 of the surface's spans: an independent reader lost that edge from its start and read
+/// the solid, ten times larger, 0.7% short of its volume. Cut at the first knot line, the stretch
+/// from the fold lies on one span of the surface, and the rest of the edge has an end the reader
+/// inverts afresh where the surface is regular; the edge's curve, and the face, are as they were.
+fn fold_cuts(b: &Brep, c: CoedgeId) -> Vec<f64> {
+    let face = b.face(b.coedge_face(c));
+    let Surface::Nurbs(n) = &face.surface else {
+        return Vec::new();
+    };
+    if ended(&face.surface) != (None, None) || b.edge(b.coedge(c).edge).is_degenerate() {
+        return Vec::new();
+    }
+    let Some(c2 @ (Curve2::Line { .. } | Curve2::Spline { .. })) = pcurve(b, c) else {
+        return Vec::new();
+    };
+    let (t0, t1) = b.edge(b.coedge(c).edge).range;
+    if t0 >= t1 {
+        return Vec::new();
+    }
+    let (du, dv) = n.domain();
+    let interior = |knots: &[f64], (a, z): (f64, f64)| -> Vec<f64> {
+        let mut ks: Vec<f64> = knots.iter().copied().filter(|&k| a < k && k < z).collect();
+        ks.dedup();
+        ks
+    };
+    let lines = [interior(n.knots().0, du), interior(n.knots().1, dv)];
+    // The span the point lies in along each direction.
+    let span = |p: Vec2| -> [usize; 2] {
+        [
+            lines[0].partition_point(|&k| k <= p.x),
+            lines[1].partition_point(|&k| k <= p.y),
+        ]
+    };
+    let folded = |p: Vec2| {
+        let (_, su, sv) = n.d1(p.x, p.y);
+        let m = su.cross(sv);
+        m.dot(m) < crate::measure::FOLD * su.dot(su) * sv.dot(sv)
+    };
+    // Steps along the edge, the first a millionth of it, so a knot line through the end itself is
+    // stepped off and a cut never leaves a sliver of an edge.
+    const STEPS: usize = 512;
+    let margin = 1e-6 * (t1 - t0);
+    let mut cuts = Vec::new();
+    for (from, to) in [(t0, t1), (t1, t0)] {
+        if !c2.track(&[from]).first().is_some_and(|&p| folded(p)) {
+            continue;
+        }
+        let at = |k: usize| {
+            let s = margin + (1.0 - 2.0 * margin / (t1 - t0)) * (t1 - t0) * k as f64 / STEPS as f64;
+            if to > from { from + s } else { from - s }
+        };
+        let ts: Vec<f64> = (0..=STEPS).map(at).collect();
+        let pts = c2.track(&ts);
+        if pts.len() != ts.len() {
+            continue;
+        }
+        let first = span(pts[0]);
+        let Some(k) = pts.iter().position(|&p| span(p) != first) else {
+            continue;
+        };
+        // Bisect between the last step in the end's span and the first past it.
+        let (mut inside, mut past) = (ts[k - 1], ts[k]);
+        for _ in 0..64 {
+            let mid = 0.5 * (inside + past);
+            if mid == inside || mid == past {
+                break;
+            }
+            match c2.track(&[mid]).first() {
+                Some(&p) if span(p) == first => inside = mid,
+                _ => past = mid,
+            }
+        }
+        cuts.push(past);
+    }
+    cuts
+}
+
 /// A closed NURBS surface over one turn from `start` along each direction that has one, in its own
 /// parameters there. `None` where its rows' scales would move it by more than a tenth of the
 /// tolerance ([`scaled_rows_move`]); a surface the kernel finds closed meets at one scale but for
@@ -943,8 +1031,9 @@ pub(super) struct Writer {
     /// each piece has its own.
     vertices: HashMap<(VertexId, usize), usize>,
     /// Each edge written, once for each pair of partner coedges, named by the first: where
-    /// pieces touch along an edge, each piece has its own.
-    edges: HashMap<(EdgeId, CoedgeId), usize>,
+    /// pieces touch along an edge, each piece has its own. An edge cut where it leaves a fold of
+    /// a face's surface ([`fold_cuts`]) is written as its stretches, in its own direction.
+    edges: HashMap<(EdgeId, CoedgeId), Vec<usize>>,
     /// The fan each coedge arriving at a vertex belongs to there.
     fans: HashMap<CoedgeId, usize>,
     /// Each face's surface, written before any of its edges so their pcurves can name it.
@@ -1377,13 +1466,15 @@ impl Writer {
         Ok(id)
     }
 
-    /// The edge coedge `co` uses, as the one it and its partner share.
-    fn edge(&mut self, b: &Brep, co: CoedgeId) -> Result<usize> {
+    /// The edge coedge `co` uses, as the one it and its partner share: its stretches from its
+    /// start to its end, more than one where it is cut where it leaves a fold of a face's surface
+    /// ([`fold_cuts`]), each on the edge's own curve.
+    fn edge(&mut self, b: &Brep, co: CoedgeId) -> Result<Vec<usize>> {
         let e = b.coedge(co).edge;
         let mate = b.partner(co).unwrap_or(co);
         let first = co.min(mate);
-        if let Some(&id) = self.edges.get(&(e, first)) {
-            return Ok(id);
+        if let Some(ids) = self.edges.get(&(e, first)) {
+            return Ok(ids.clone());
         }
         let edge = b.edge(e);
         let curve = edge
@@ -1428,9 +1519,23 @@ impl Writer {
                 refs(&pcurves)
             )),
         };
-        let id = self.add(format!("EDGE_CURVE('',#{s},#{t},#{geometry},.T.)"));
-        self.edges.insert((e, first), id);
-        Ok(id)
+        let (t0, t1) = edge.range;
+        let mut cuts: Vec<f64> = uses.iter().flat_map(|&c| fold_cuts(b, c)).collect();
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|x, y| (*x - *y).abs() <= 1e-9 * (t1 - t0));
+        let mut ends = vec![s];
+        for at in cuts {
+            let p = self.point(curve.eval(at))?;
+            ends.push(self.add(format!("VERTEX_POINT('',#{p})")));
+        }
+        ends.push(t);
+        let mut ids = Vec::with_capacity(ends.len() - 1);
+        for w in ends.windows(2) {
+            let (s, t) = (w[0], w[1]);
+            ids.push(self.add(format!("EDGE_CURVE('',#{s},#{t},#{geometry},.T.)")));
+        }
+        self.edges.insert((e, first), ids.clone());
+        Ok(ids)
     }
 
     /// A face; `void` writes it as part of a void's shell, which STEP stores turned inside out.
@@ -1464,10 +1569,15 @@ impl Writer {
                     }
                     continue;
                 }
-                let e = self.edge(b, c)?;
+                let mut pieces = self.edge(b, c)?;
+                if co.reversed {
+                    pieces.reverse();
+                }
                 let o = if co.reversed { ".F." } else { ".T." };
-                let oe = self.add(format!("ORIENTED_EDGE('',*,*,#{e},{o})"));
-                stack.last_mut().expect("never empty").push(oe);
+                for e in pieces {
+                    let oe = self.add(format!("ORIENTED_EDGE('',*,*,#{e},{o})"));
+                    stack.last_mut().expect("never empty").push(oe);
+                }
             }
             for rest in stack.into_iter().rev() {
                 if !rest.is_empty() {

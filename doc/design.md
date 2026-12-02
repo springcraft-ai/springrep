@@ -923,6 +923,7 @@ surfaces lie within `LINEAR` of each other is a contact, not a sliver to trace. 
 | parallel cylinders; equal cylinders whose axes cross                                    | lines; two ellipses and their two touching points                                                                             | the axes' distance                                                        |
 | plane–cone, axis not square to the plane                                                | exact ellipse; hyperbola or parabola along the generators; through the apex two generators, one tangent generator or the apex | the plane's distance from the apex and its angle to the nearest generator |
 | plane–torus holding the axis                                                            | the two meridian circles                                                                                                      | the plane's distance from the axis                                        |
+| plane–surface of revolution of a bounded curve in a plane through its axis, holding it  | the curve turned onto each half of the plane (once where it is symmetric about the axis)                                      | the plane's distance from the axis                                        |
 | cylinder–cylinder (axes not parallel), cylinder–sphere, plane–torus, sphere–torus       | branches evaluated along a sweeping family, fitted; touching points; nodes                                                    | the family's margins (below)                                              |
 | plane–rational spline, its control points on the plane or to one side of it             | nothing; a one-span patch's side, tangent or crossing, or its corners; otherwise traced by `march.rs`                         | the control points' heights over the plane (below)                        |
 | cylinder–cone, cone–cone, cylinder–torus, cone–torus, torus–torus, sphere–cone off axis | traced by `march.rs`                                                                                                          | Newton steps where the normals are parallel: sensitive near tangency      |
@@ -2051,6 +2052,15 @@ cylinder or sphere it moves is no longer one.
   scale the same way: a plane's both, a cylinder's or cone's height, an extrusion's sweep. Edge
   ranges, affine and spline pcurves and the local tolerances scale with them.
 
+`edit::affine` ([`edit/affine.rs`](../src/edit/affine.rs)) takes any invertible affine map. A map
+that is a similarity to within rounding (its rows square and of one length to 1e-13) is moved by
+`transform_similar`, so a mirrored solid keeps every face's kind, its names and its topology. Any
+other map rebuilds the solid face by face: a plane or line maps to one, a conic to an ellipse, an
+analytic surface of revolution or a surface of revolution of a line, conic or spline to the image
+of its exact rational form, an extrusion to the extrusion of its mapped curve and a ruled surface to
+the one between its mapped rails, and the pcurves are found again. An edge on an intersection
+curve, and a surface of revolution of one, have no exact image under such a map, and are refused.
+
 ## Sweeps of solids
 
 [`sweep::solid`](../src/sweep/solid.rs) builds everything a solid passes through as it moves
@@ -2231,7 +2241,13 @@ lying nearly across a screw's axis carries a sliver of its far end outward and t
 where the sliver went.
 
 A product with either kind of crossing is invalid, and is built in parts or refused as any other
-overlap is; without these tests it was a solid that bounded the overlap twice.
+overlap is; without these tests it was a solid that bounded the overlap twice. The parts' unions
+cannot always be built: every piece of one curve sweeps a face on the one surface the whole curve
+sweeps, and where faces of two parts lie on two sheets of it that cross, overlaying them on its
+parameters misses the crossing, so the boolean refuses them. A drum screwed about a line far past
+its end does this: its far end nearly slides in its own plane, and the sheets the two halves of
+its rim sweep cross along an orbit. Where the parts are refused so, the product's faces are
+trimmed to what the moving body never reaches into, as where a face folds (see [Folds](#folds)).
 
 A body that is itself a union, as a ball on a stem, may instead be swept a piece at a time,
 since the sweep of a union is the union of the sweeps.
@@ -2295,6 +2311,22 @@ the distance from the curve. So where the curve lies on the body to rounding at 
 of the edge is moved to the fold, and a curve on a sheet whose partner is a cap is found as the
 sign change of the body's own depth at that end of the motion, `d(M(τₑ)⁻¹·p)`, which is smooth; the
 cap's pcurve is then the curve projected onto the cap.
+
+Where the faces are trimmed because two sheets cross, not because a face folds, the reach is poorly
+conditioned at a vertex where the sheets part, too: its depth rises only with the square of the
+distance from the vertex, so the hair is reached about `1e-5` of the body's size off it. There a
+cut of an edge that close to its end, where the body already reaches past rounding into the
+stretch between, is the end itself; and a curve is cut at a vertex of another that it is settled
+within `1e-4` of the size of, as where the sheets cross at a shallow angle the depth rises slowly
+across the curve and is read a few hairs short where the body only touches. A folded sweep keeps
+its edges' cuts where they are found, and cuts a curve at a vertex settled within `1e-6` of the
+size. Where two swept
+sheets cross, both lie along the motion's orbits, so their curve is an arc of one orbit: where the
+curve's points lie on the path of the end the motion reaches first, it is that path, the other
+end's small gap from it spread along it, as a fitted curve's are. Where nothing folds, a curve
+where a swept sheet crosses an end of the sweep is found on the sheet as the sign change of the
+body's own depth at that end, as at a fold's cap: the reach over a long motion reads the whole
+motion for each point, and a screw of four turns took minutes a curve.
 
 Only the sheets of slides, turns and screws are trimmed so far, and only bodies of revolution have
 a depth.

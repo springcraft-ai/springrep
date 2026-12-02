@@ -13,6 +13,7 @@ use springrep::{
     loft::{Section, loft},
     math::{Frame, Vec2, Vec3},
     measure,
+    mesh::{self, MeshOptions},
     pick::faces_named,
     profile::{NamedSegment, PointsInterp, Profile, Segment},
     sweep::extrude,
@@ -1312,4 +1313,169 @@ fn a_rolling_ball_rounds_a_drafted_tub_s_floor_stopping_at_its_convex_corners() 
     // One at each convex corner: the floor's walls lean in, and each ball rolls on past the chain's
     // vertex before it stops.
     assert_eq!(balls, 6);
+}
+
+/// A 200 × 120 box with upright walls, its floor tilted `degrees` about the y axis to the plane
+/// z = −100 + x·tan(degrees), and its top the plane z = 0. Its walls are `box.start` and
+/// `box.end` at y = ±60, and `box.b` and `box.d` at x = ±100.
+fn tilted_floor_box(degrees: f64) -> Brep {
+    let t = degrees.to_radians().tan();
+    // In the plane y = 60, x along x and up along z, swept to y = −60.
+    let outline = [
+        Vec2::new(-100.0, -100.0 - 100.0 * t),
+        Vec2::new(100.0, -100.0 + 100.0 * t),
+        Vec2::new(100.0, 0.0),
+        Vec2::new(-100.0, 0.0),
+    ];
+    let frame = Frame::new(Vec3::new(0.0, 60.0, 0.0), -Vec3::Y, Vec3::X).unwrap();
+    extrude(
+        &Profile::polygon(&outline, &["floor", "b", "top", "d"]),
+        &frame,
+        120.0,
+        "box",
+    )
+    .unwrap()
+}
+
+/// The tilted-floor box's upright edges rounded 5, then its floor's rim rounded 5, checked.
+///
+/// The rim's ball is as large as the corner rounds, so at each corner it stops with its centre on
+/// the round's axis and only turns there. The walls are upright and the floor tilted, so the
+/// centres' path is sloped along `box.start` and `box.end` and level along `box.b` and `box.d`:
+/// it kinks where the ball stops, which is a little way into the round's link at two corners and
+/// a little way into the wall's at the other two.
+///
+/// Every edge but the top's rounded alike, the solid is the box moved in by r on its walls and
+/// floor, K, grown by r and cut back to the top's plane. Below that plane the parallel body of
+/// the convex K holds a slab of depth r over each wall and the floor, a wedge of radius r about
+/// each edge but the top's, as wide as the angle between its faces' normals, and a piece of the
+/// ball of radius r at each bottom corner, the four of them the lower half of the ball: the
+/// normals at K's bottom corners fill the lower half of the sphere of directions (Steiner's
+/// formula, the pieces over the top dropped). Its area is likewise the top's rectangle grown by
+/// r, K's walls and floor, each wedge's side, r times its angle times its edge's length, and half
+/// the sphere.
+fn tilted_floor_rim(degrees: f64) {
+    let r = 5.0;
+    let corners = [
+        ("box.start", "box.b"),
+        ("box.b", "box.end"),
+        ("box.end", "box.d"),
+        ("box.d", "box.start"),
+    ];
+    let b = fillet(&tilted_floor_box(degrees), &corners, r, "corner").unwrap();
+    let mut pairs: Vec<(String, String)> = ["start", "b", "end", "d"]
+        .iter()
+        .map(|w| ("box.floor".to_string(), format!("box.{w}")))
+        .collect();
+    pairs.extend((0..4).map(|i| ("box.floor".to_string(), format!("corner.round_{i}"))));
+    let pairs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(a, c)| (a.as_str(), c.as_str()))
+        .collect();
+    let b = fillet(&b, &pairs, r, "rim").unwrap();
+    let issues = check::check(&b);
+    assert!(issues.is_empty(), "{degrees}°: {issues:?}");
+    let m = mesh::tessellate(&b, &MeshOptions::new(0.5, 0.3)).unwrap();
+    for s in b.solid_ids() {
+        assert!(mesh::report(&b, &m, s).watertight(), "{degrees}°");
+    }
+
+    // K: x within ±a, y within ±w, from its floor, the box's moved up r along its normal, to z = 0.
+    let alpha = degrees.to_radians();
+    let (c, t) = (alpha.cos(), alpha.tan());
+    let (a, w) = (95.0, 55.0);
+    let floor = |x: f64| -100.0 + x * t + r / c;
+    // Its depth at x = 0, its mean depth: the floor's height is linear in x.
+    let h = -floor(0.0);
+    let v_k = 4.0 * a * w * h;
+    // Its floor, and its walls: those at y = ±w each 2a wide and h deep on average, those at
+    // x = ±a 2w wide, their depths h ∓ a·tan α summing to 2h.
+    let floor_area = 4.0 * a * w / c;
+    let walls = 2.0 * (2.0 * a * h) + 2.0 * (2.0 * w * h);
+    // Each of the floor's edges' length times the angle between its faces' normals: along y = ±w,
+    // 2a/cos α long, the walls' normals (0, ∓1, 0) square to the floor's (sin α, 0, −cos α); along
+    // x = ±a, 2w long, the angle between (±1, 0, 0) and the floor's π/2 ∓ α, the two π together.
+    // The upright edges' likewise, π/2 each, 4h long in all.
+    let floor_edges = 2.0 * (2.0 * a / c) * FRAC_PI_2 + 2.0 * w * PI;
+    let upright = 4.0 * h * FRAC_PI_2;
+    let volume = v_k
+        + r * (floor_area + walls)
+        + 0.5 * r * r * (floor_edges + upright)
+        + 2.0 * PI * r.powi(3) / 3.0;
+    let top = 4.0 * a * w + 2.0 * r * (2.0 * a + 2.0 * w) + PI * r * r;
+    let area = top + floor_area + walls + r * (floor_edges + upright) + 2.0 * PI * r * r;
+    let (v, s) = (measure::volume(&b), measure::area(&b));
+    assert!(
+        (v - volume).abs() <= 1e-9 * volume,
+        "{degrees}°: volume {v} against {volume}"
+    );
+    assert!(
+        (s - area).abs() <= 1e-9 * area,
+        "{degrees}°: area {s} against {area}"
+    );
+
+    // The balls' centres run round K's floor's rectangle: every point of the rim's round lies r
+    // from it, and where the ball turns its round is a sphere of radius r about a corner of it.
+    let rect = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        .map(|(sx, sy): (f64, f64)| Vec3::new(sx * a, sy * w, floor(sx * a)));
+    let from_rect = |p: Vec3| -> f64 {
+        (0..4)
+            .map(|i| {
+                let (p0, p1) = (rect[i], rect[(i + 1) % 4]);
+                let u = ((p - p0).dot(p1 - p0) / (p1 - p0).dot(p1 - p0)).clamp(0.0, 1.0);
+                p.dist(p0 + (p1 - p0) * u)
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut seen = [0, 0];
+    for f in b.face_ids() {
+        if !b.face(f).names.iter().any(|x| x.feature == "rim") {
+            continue;
+        }
+        match &b.face(f).surface {
+            Surface::Sphere(ball) => {
+                seen[1] += 1;
+                assert!((ball.radius - r).abs() < 1e-12, "{}", ball.radius);
+                let off = rect
+                    .iter()
+                    .map(|&q| q.dist(ball.frame.origin))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    off < 1e-9,
+                    "{degrees}°: {:?} lies {off} off",
+                    ball.frame.origin
+                );
+            }
+            Surface::Nurbs(n) => {
+                seen[0] += 1;
+                let ((u0, u1), (v0, v1)) = n.domain();
+                for i in 0..=32 {
+                    for j in 0..=8 {
+                        let p = n.eval(
+                            u0 + (u1 - u0) * i as f64 / 32.0,
+                            v0 + (v1 - v0) * j as f64 / 8.0,
+                        );
+                        let d = from_rect(p);
+                        assert!((d - r).abs() < 1e-8, "{degrees}°: {p:?} lies {d} off");
+                    }
+                }
+            }
+            other => panic!("a rim's round on {}", other.kind()),
+        }
+    }
+    // A face along each wall, and one more along the round before the ball stops at the two
+    // corners where it stops a little way into the round's link. Where it turns, one ball at
+    // those two, and two at the others, cut at the chain's vertex: there the ball turns on into
+    // the wall's link, and stops turning a little way along it.
+    assert_eq!(seen, [6, 6], "{degrees}°");
+}
+
+#[test]
+fn a_rolling_ball_rounds_a_tilted_floor_s_rim_stopping_at_corners_rounded_as_it_is() {
+    tilted_floor_rim(3.0);
+}
+
+#[test]
+fn a_rolling_ball_rounds_a_steeply_tilted_floor_s_rim_stopping_at_corners_rounded_as_it_is() {
+    tilted_floor_rim(10.0);
 }

@@ -4614,6 +4614,15 @@ fn a_face_turned_from_an_arc_centred_past_its_axis_closes_on_the_axis_as_built()
 /// area and 7.0e-7 of the volume, and the read is 5e-10 off (aarch64 macOS, x86_64 Windows,
 /// wasm32); on x86_64 Linux the sweep makes the edge where the end ball meets one side face a
 /// tolerant one, 7.7e-6, the bounds are 1.0e-6 and 4.2e-6, and the read is 2.1e-7 and 2.3e-7 off.
+///
+/// Two edges where the end ball meets a side face end on the fold: the ball's circle across the
+/// tube, and the edge that runs on from the fold round the helix for most of a turn, through 23 of
+/// the side face's knot spans. An independent reader, inverting that edge's points onto the surface
+/// from its end on the fold, lost it, and read the solid ten times larger 6.8e-3 short. Each edge
+/// is now written cut where it first crosses a knot line of the surface, so its stretch from the
+/// fold lies on one span: read back, every edge of a side face with an end on the fold, where the
+/// solid springrep built has one, passes through one span of its surface, where on the previous
+/// commit the two pass through 23 and 2.
 #[test]
 fn a_spline_face_is_written_on_its_surface_cut_to_the_face() {
     let screw = crate::sweep::Motion::Screw {
@@ -4645,10 +4654,25 @@ fn a_spline_face_is_written_on_its_surface_cut_to_the_face() {
         .fold(0.0f64, f64::max)
         * 3f64.sqrt();
     let open = [reach * strips / 3.0, strips];
+    let folds = fold_courses(&b);
+    assert!(!folds.is_empty());
+    assert!(folds.iter().all(|&(_, spans)| spans > 1), "{folds:?}");
     let bare = write_with(&b, "part", &WriteOptions::default().pcurves(false)).unwrap();
     for text in [bare, write(&b, "part").unwrap()] {
         let back = read(text.as_bytes(), "imp").unwrap().brep;
         assert!(check::check(&back).is_empty(), "{:?}", check::check(&back));
+        let read_folds = fold_courses(&back);
+        for &(p, _) in &folds {
+            let at: Vec<usize> = read_folds
+                .iter()
+                .filter(|(q, _)| q.dist(p) <= 1e-6)
+                .map(|&(_, spans)| spans)
+                .collect();
+            assert!(
+                !at.is_empty() && at.iter().all(|&spans| spans == 1),
+                "the edges from the fold at {p:?} pass through {at:?} spans"
+            );
+        }
         let got = [measure::volume(&back), measure::area(&back)];
         for ((got, want), open) in got.into_iter().zip(want).zip(open) {
             assert!((got - want).abs() <= open, "{got} vs {want}, within {open}");
@@ -4671,6 +4695,61 @@ fn a_spline_face_is_written_on_its_surface_cut_to_the_face() {
         }
         assert_eq!(splines, 2);
     }
+}
+
+/// Each end of a coedge of a B-spline face that lies on a fold of the face's surface, where its two
+/// rates run together, as the end's point and the number of the surface's knot spans the coedge's
+/// course passes through, from 63 points strictly inside it.
+fn fold_courses(b: &Brep) -> Vec<(Point3, usize)> {
+    let mut out = Vec::new();
+    for f in b.face_ids() {
+        let Surface::Nurbs(n) = &b.face(f).surface else {
+            continue;
+        };
+        let (du, dv) = n.domain();
+        let interior = |knots: &[f64], (a, z): (f64, f64)| {
+            let mut ks: Vec<f64> = knots.iter().copied().filter(|&k| a < k && k < z).collect();
+            ks.dedup();
+            ks
+        };
+        let lines = [interior(n.knots().0, du), interior(n.knots().1, dv)];
+        let folded = |p: Vec2| {
+            let (_, su, sv) = n.d1(p.x, p.y);
+            let m = su.cross(sv);
+            m.dot(m) < measure::FOLD * su.dot(su) * sv.dot(sv)
+        };
+        for &lp in &b.face(f).loops {
+            for &c in &b.lp(lp).coedges {
+                let co = b.coedge(c);
+                if b.edge(co.edge).is_degenerate() {
+                    continue;
+                }
+                let (t0, t1) = b.edge(co.edge).range;
+                let (from, to) = if co.reversed { (t1, t0) } else { (t0, t1) };
+                let ts: Vec<f64> = (0..=64)
+                    .map(|k| from + (to - from) * f64::from(k) / 64.0)
+                    .collect();
+                let uvs = b.coedge_uvs(c, &ts);
+                let mut spans: Vec<[usize; 2]> = uvs[1..64]
+                    .iter()
+                    .map(|p| {
+                        [
+                            lines[0].partition_point(|&k| k <= p.x),
+                            lines[1].partition_point(|&k| k <= p.y),
+                        ]
+                    })
+                    .collect();
+                spans.sort_unstable();
+                spans.dedup();
+                for (end, v) in [(uvs[0], b.coedge_start(c)), (uvs[64], b.coedge_end(c))] {
+                    if folded(end) {
+                        out.push((b.vertex(v).point, spans.len()));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// An edge's curve that loops back through the edge's start vertex reads from the curve's start,

@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use super::cut::Cut;
 use super::sheet::Steady;
-use super::trim::Reach;
+use super::trim::{Reach, Trimming};
 use crate::{
     Error, Result,
     boolean::{
@@ -96,13 +96,14 @@ fn folds(motion: &Steady, curve: &Curve, range: (f64, f64)) -> bool {
 /// The solid `cut` sweeps under `motion`, its swept faces named after `feature`: the pieces of face
 /// the motion carries outward at the end, the rest at the start, and what the curves between them
 /// sweep. With `only`, the solid just those pieces of face sweep instead, each at both ends, which
-/// the body at the start is united with.
+/// the body at the start is united with. With `trim`, the faces are trimmed to what the moving
+/// body never reaches into, for the reason given.
 pub(super) fn product(
     cut: &Cut,
     motion: &Steady,
     feature: &str,
     only: Option<&[usize]>,
-    trim: Option<&Reach>,
+    trim: Option<(&Reach, Trimming)>,
 ) -> Result<Brep> {
     let (pose0, pose1) = (motion.pose0(), motion.pose1());
     let n = cut.pool.len();
@@ -215,7 +216,7 @@ pub(super) fn product(
             (pg.range.1, pg.range.0)
         };
         let placed = curve.transformed(&pose0);
-        if let Some(reach) = trim {
+        if let Some((reach, _)) = trim {
             // A fold is a place the reached part begins at exactly only where the curve lies on
             // the body to rounding there; a fitted curve's stray moves it by far more.
             let places: Vec<f64> = fold_places(motion, &placed, pg.range)
@@ -386,8 +387,8 @@ pub(super) fn product(
             side: None,
         });
     }
-    if let Some(reach) = trim {
-        return super::trim::assemble(faces, pool, pieces, reach, &fold_at);
+    if let Some((reach, why)) = trim {
+        return super::trim::assemble(faces, pool, pieces, reach, motion, why, &fold_at);
     }
     // The checker pairs only faces that share no edge, and never a face with itself.
     let mut bounds = Aabb::EMPTY;
@@ -401,11 +402,7 @@ pub(super) fn product(
     if super::orbit::crossed(motion, &swept_curves, size)
         || super::orbit::pierced(motion, &swept_curves, &caps)?
     {
-        return Err(Error::InvalidResult(vec![
-            "a face a curve sweeps passes through itself, another such face or an end of the \
-             sweep"
-                .into(),
-        ]));
+        return Err(Error::InvalidResult(vec![RUNS_INTO_ITSELF.into()]));
     }
     let vtol = vec![tol::LINEAR; pool.len()];
     if only.is_none() {
@@ -415,6 +412,11 @@ pub(super) fn product(
     }
     sew::assemble(faces, &pool, &vtol, &pieces)
 }
+
+/// Why a product is refused whose swept faces pass through themselves, each other or an end of
+/// the sweep: the sweep runs into itself, and part of those faces lies inside the solid.
+pub(super) const RUNS_INTO_ITSELF: &str =
+    "a face a curve sweeps passes through itself, another such face or an end of the sweep";
 
 /// Whether a face some curve of `cut` sweeps under `motion` folds.
 pub(super) fn folded(cut: &Cut, motion: &Steady) -> bool {
