@@ -8,7 +8,7 @@
 //! crown's round, and to a volume the test works out itself: the crossing of the rounds is the
 //! material that lies under both the hub and crown with the crown's round and the hub and flat
 //! with the flat's, so over each point of the plan the material stands to the lower of those two
-//! tops, and what is added is integrated over the plan by Gauss–Legendre quadrature, the crown's
+//! tops, and what is added is integrated over the plan by adaptive Gauss–Legendre quadrature, the crown's
 //! round's height over a point being the lowest of the balls of its radius that touch the hub and
 //! the crown there, found by golden-section search.
 use std::f64::consts::{PI, TAU};
@@ -197,54 +197,56 @@ fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// ∫∫ `f`(a, b) over a from `a0` to `a1` in `pa` panels, b between `lims`(a) in `pb` panels, an
-/// 8-point Gauss–Legendre rule on each.
-fn integrate(
-    (a0, a1, pa): (f64, f64, usize),
-    lims: &dyn Fn(f64) -> (f64, f64),
-    pb: usize,
-    f: &dyn Fn(f64, f64) -> f64,
-) -> f64 {
-    let g = gauss_legendre(8);
-    let ha = (a1 - a0) / pa as f64;
-    let mut sum = 0.0;
-    for i in 0..pa {
-        for &(xa, wa) in &g {
-            let a = a0 + ha * (i as f64 + 0.5 * (xa + 1.0));
-            let (b0, b1) = lims(a);
-            if b1 <= b0 {
-                continue;
-            }
-            let hb = (b1 - b0) / pb as f64;
-            let mut inner = 0.0;
-            for j in 0..pb {
-                for &(xb, wb) in &g {
-                    inner += 0.5 * hb * wb * f(a, b0 + hb * (j as f64 + 0.5 * (xb + 1.0)));
-                }
-            }
-            sum += 0.5 * ha * wa * inner;
+/// ∫ `f` over [`a`, `b`] by an 8-point Gauss–Legendre rule, the interval halved where the two
+/// halves' sum differs from the whole's by more than `tol`, each half then held to half of it, so
+/// panels gather about the kinks where one top passes below the other.
+fn adaptive(f: &dyn Fn(f64) -> f64, a: f64, b: f64, tol: f64, g: &[(f64, f64)]) -> f64 {
+    let rule = |a: f64, b: f64| {
+        let (m, h) = (0.5 * (a + b), 0.5 * (b - a));
+        g.iter().map(|&(x, w)| h * w * f(m + h * x)).sum::<f64>()
+    };
+    fn halve(
+        rule: &dyn Fn(f64, f64) -> f64,
+        a: f64,
+        b: f64,
+        whole: f64,
+        tol: f64,
+        floor: f64,
+        depth: usize,
+    ) -> f64 {
+        let m = 0.5 * (a + b);
+        let (l, r) = (rule(a, m), rule(m, b));
+        if (l + r - whole).abs() <= tol || depth == 0 {
+            return l + r;
         }
+        // Halved no finer than a thousandth of the whole's tolerance: an integrand that is itself
+        // a quadrature holds its own figures no closer, and no halving would reach past that.
+        let next = (0.5 * tol).max(floor);
+        halve(rule, a, m, l, next, floor, depth - 1) + halve(rule, m, b, r, next, floor, depth - 1)
     }
-    sum
+    halve(&rule, a, b, rule(a, b), tol, 1e-3 * tol, 30)
 }
 
-/// The least of `f` over [`lo`, `hi`] about its least sample, by golden-section search (Kiefer,
-/// "Sequential minimax search for a maximum", Proc. AMS 4, 1953).
+/// The least of the unimodal `f` over [`lo`, `hi`], by golden-section search (Kiefer,
+/// "Sequential minimax search for a maximum", Proc. AMS 4, 1953), carried on until the bracket
+/// stops shrinking.
 fn least(f: &dyn Fn(f64) -> f64, lo: f64, hi: f64) -> (f64, f64) {
-    let n = 64;
-    let h = (hi - lo) / n as f64;
-    let at = (0..=n)
-        .map(|k| lo + h * k as f64)
-        .min_by(|&a, &b| f(a).total_cmp(&f(b)))
-        .unwrap();
     let q = 0.5 * (5f64.sqrt() - 1.0);
-    let (mut a, mut b) = (at - h, at + h);
-    for _ in 0..100 {
-        let (c, d) = (b - q * (b - a), a + q * (b - a));
-        if f(c) < f(d) {
-            b = d;
+    let (mut a, mut b) = (lo, hi);
+    let (mut c, mut d) = (b - q * (b - a), a + q * (b - a));
+    let (mut fc, mut fd) = (f(c), f(d));
+    while b - a > 1e-15 * (1.0 + a.abs()) {
+        if fc < fd {
+            (b, d, fd) = (d, c, fc);
+            c = b - q * (b - a);
+            fc = f(c);
         } else {
-            a = c;
+            (a, c, fc) = (c, d, fd);
+            d = a + q * (b - a);
+            fd = f(d);
+        }
+        if !(c > a && d < b) {
+            break;
         }
     }
     let t = 0.5 * (a + b);
@@ -270,8 +272,15 @@ fn crown_round(x: f64, y: f64) -> Option<f64> {
             f64::INFINITY
         }
     };
+    // The balls over the point: those whose centres lie within R of it across, an arc of the
+    // centres' circle about the point's angle.
     let about = y.atan2(-x);
-    let span = 1.05 * (R / rho).asin();
+    let r = x.hypot(y);
+    let cos = (r * r + rho * rho - R * R) / (2.0 * r * rho);
+    if cos >= 1.0 {
+        return None;
+    }
+    let span = cos.max(-1.0).acos();
     let (t, z) = least(&low, about - span, about + span);
     if !z.is_finite() {
         return None;
@@ -301,12 +310,28 @@ fn x_hub(y: f64) -> f64 {
 }
 
 fn bar_plan(f: &dyn Fn(f64, f64) -> f64) -> f64 {
-    integrate(
-        (0.0, W, 320),
-        &|y| (x_hub(y) - 2.0 * R, x_hub(y)),
-        32,
-        &|y, x| f(x, y),
-    )
+    let g = gauss_legendre(8);
+    // Across, x = x_hub − u²: the rounds stand up the hub's side, their height growing as the
+    // square root of the distance from it, which u takes out.
+    let reach = (2.0 * R).sqrt();
+    let across = |y: f64| {
+        let xh = x_hub(y);
+        let inner = |a: f64, b: f64| adaptive(&|u| 2.0 * u * f(xh - u * u, y), a, b, 1e-12, &g);
+        // Split where the flat's round passes through the crown, its torus as high as the crown
+        // there: the tops kink there, the lower of the two changing.
+        let rise = FLAT + R - crown(y);
+        if rise > 0.0 && rise < R {
+            let rho = HUB + R - (R * R - rise * rise).sqrt();
+            let u = (xh + (rho * rho - y * y).sqrt()).max(0.0).sqrt();
+            if u > 0.0 && u < reach {
+                return inner(0.0, u) + inner(u, reach);
+            }
+        }
+        inner(0.0, reach)
+    };
+    // Along, split where the crown passes through the flat's plane.
+    let yf = (RC * RC - (FLAT - ZC).powi(2)).sqrt();
+    adaptive(&across, 0.0, yf, 1e-8, &g) + adaptive(&across, yf, W, 1e-8, &g)
 }
 
 /// What the crown's round adds over the plan point (`x`, `y`) where the flat's round was made
@@ -332,10 +357,10 @@ fn flat_alone() -> f64 {
 }
 
 fn assert_close(what: &str, got: f64, expected: f64) {
-    // The quadrature's integrands kink where one top passes below the other, so it converges
-    // slowly: its figures here lie within 3e-5 of their own limit.
+    // The quadrature holds its figures to 2e-9 of their own limit; the fitted rounds' volumes
+    // lie within 2e-8 of them.
     assert!(
-        (got - expected).abs() <= 1e-4 * expected,
+        (got - expected).abs() <= 1e-7 * expected,
         "{what}: {got} {expected}"
     );
 }
