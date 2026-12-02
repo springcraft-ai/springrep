@@ -78,7 +78,9 @@ fn sharp_turn(
     let face = Region::of(profile)?;
     let local = |v: Vec3| Vec2::new(v.dot(fr.x), v.dot(fr.y));
     let along = local(n);
-    let outward = local(fr.z.cross(n));
+    // The path turns toward `n × z` through a positive angle, and away from it through a negative
+    // one: the outside of the turn is the other side.
+    let outward = local(fr.z.cross(n)) * if angle < 0.0 { -1.0 } else { 1.0 };
     let mut reach: f64 = 1.0;
     for s in face.segs() {
         for t in [0.0, 0.5, 1.0] {

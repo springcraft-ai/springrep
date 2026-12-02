@@ -2,14 +2,17 @@
 //!
 //! [`crate::edit::affine`] records, with the image it builds, the solid `S` it mapped and the map
 //! `A(x) = m·x + t`, composed through earlier maps back to a solid that is no image. `S` keeps its
-//! own faces, planes and quadrics that rays meet in closed form, while the image's are rational
-//! splines that must be meshed and searched. A point `p` is mapped back to `q` with an inverse
-//! of `m` and classified against `S`, where that is proved to give the answer the image would.
+//! own faces, planes and quadrics that rays meet in closed form, while the image's are, under a
+//! map that is no similarity, rational splines that must be meshed and searched. A point `p` is
+//! mapped back to `q` with an inverse of `m` and classified against `S`, where that is proved to
+//! give the answer the image would.
 //!
 //! **Why it holds.** Let `S′` be the image as built. Its vertices, curves and surfaces are those
-//! of `S` mapped by `A`, exactly but for rounding (planes and lines map to planes and lines,
-//! conics and quadrics to the images of their exact rational forms, splines by their control
-//! points), and `edit::affine` records `S` only where the image holds that geometry as built,
+//! of `S` mapped by `A`, exactly but for rounding: under a similarity each moved as it stands,
+//! keeping its kind, and `A` then the similarity that moved it; under any other map planes and
+//! lines map to planes and lines, conics and surfaces of revolution to the images of their exact
+//! rational forms, extrusions and ruled surfaces to those of their mapped curves, splines by their
+//! control points. `edit::affine` records `S` only where the image holds that geometry as built,
 //! unmoved by healing. So the boundary of `S′` lies within [`BUILT`] times the image's size of
 //! `A(∂S)`, and the two bound the same set away from that band. An invertible affine map is a
 //! homeomorphism of space, so `A` maps the inside of `S` onto the inside of `A(S)`, whatever the

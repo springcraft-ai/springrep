@@ -822,8 +822,9 @@ fn uv_rate(su: Vec3, sv: Vec3, dp: Vec3) -> Vec2 {
 }
 
 /// How near a surface's two rates come to running together, as the squared sine of the angle
-/// between them, below which a projected pcurve's rate is not taken from them ([`chords`]).
-const FOLD: f64 = 1e-4;
+/// between them, below which a projected pcurve's rate is not taken from them ([`chords`]), and
+/// below which the STEP writer takes an edge's end to lie on a fold of its face's surface.
+pub(crate) const FOLD: f64 = 1e-4;
 
 /// `∮ G dv` (or `−∮ H du`) along the stretch `(from, to)` of an edge's parameter, by chords
 /// between its parameter-plane points `uv`, the number of them doubled until the sum moves by no
