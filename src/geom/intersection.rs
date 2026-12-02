@@ -341,6 +341,10 @@ fn knot_crossing(
     best
 }
 
+/// How small the cross product of a surface's two derivatives is at a pole or an apex, as a
+/// share of the square of the longer: there the surface has no one normal.
+const POLE: f64 = 1e-9;
+
 /// What a branch too short to fit a curve through is refused with.
 pub(crate) const SHORT_BRANCH: &str = "an intersection branch is shorter than the tolerance";
 
@@ -453,6 +457,17 @@ impl IntersectionCurve {
         let heading = |n: &Node| {
             let (ua, ub) = n.uv;
             a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y))
+        };
+        // Whether both surfaces have a normal at parameters `uv`, to tell the branch's direction
+        // by: at a pole or an apex, where a surface's two derivatives span no plane, every
+        // meridian that comes to the point has a normal of its own, and the one the surface
+        // gives there says nothing of the branch.
+        let regular = |(ua, ub): UvPair| {
+            let plane = |s: &Surface, uv: Vec2| {
+                let (_, du, dv) = s.d1(uv.x, uv.y);
+                du.cross(dv).norm() > POLE * du.norm().max(dv.norm()).powi(2)
+            };
+            plane(&a, ua) && plane(&b, ub)
         };
         // Where the surfaces touch, refinement has no unique step; a point there already within
         // half the tolerance of both is as near as the fit needs.
@@ -583,7 +598,7 @@ impl IntersectionCurve {
                             uv.y = x + by;
                         }
                         let t = a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y));
-                        (t.norm() > 1e-3).then(|| {
+                        (t.norm() > 1e-3 && regular((ua, ub))).then(|| {
                             let t = t.unit_or_zero();
                             if t.dot(way) < 0.0 { -t } else { t }
                         })
@@ -622,7 +637,7 @@ impl IntersectionCurve {
             // curve's own tangent there, as a curve run on past its end needs.
             let end = |i: usize, way: Vec3| {
                 let t = heading(&nodes[i]);
-                (t.norm() > 1e-3).then(|| {
+                (t.norm() > 1e-3 && regular(nodes[i].uv)).then(|| {
                     let t = t.unit_or_zero();
                     let t = if t.dot(way) < 0.0 { -t } else { t };
                     // The four points nearest the end, as an end left to its points takes.
