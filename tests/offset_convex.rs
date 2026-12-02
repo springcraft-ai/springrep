@@ -380,11 +380,18 @@ fn ellipse_turning(alpha: f64) -> f64 {
 /// 60π and the top ellipse's 9π/cos α; and its integrated mean curvature `M` is the side's 10π (its
 /// area times the mean curvature 1/6), the bottom rim's 3π²/2 (half a right angle along 6π) and
 /// half the ellipse's [`ellipse_turning`]. The round about the ellipse is the pipe of radius `d`
-/// about it, round its whole period.
+/// about it, round its whole period, one B-spline face; the bottom rim's round is a torus, and the
+/// bottom, the top and the side stay a plane, a plane and a cylinder.
 fn slant_cut_cylinder_grows_by_steiner_s_polynomial(degrees: f64, d: f64) {
     let alpha = degrees.to_radians();
     let out = edit::offset(&slant_cut_cylinder(alpha), d, "o").unwrap();
     assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+    let mut kinds = BTreeMap::new();
+    for f in out.face_ids() {
+        *kinds.entry(out.face(f).surface.kind()).or_insert(0) += 1;
+    }
+    let want = BTreeMap::from([("cylinder", 1), ("nurbs", 1), ("plane", 2), ("torus", 1)]);
+    assert_eq!(kinds, want, "the grown solid's faces");
     let v = 90.0 * PI;
     let s = 69.0 * PI + 9.0 * PI / alpha.cos();
     let m = 10.0 * PI + 1.5 * PI * PI + 0.5 * ellipse_turning(alpha);
