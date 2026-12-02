@@ -38,7 +38,9 @@
 //! blend is trimmed by that plane: for each `v` across it, `s*(v)` is where the true section
 //! meets the plane, and the trim curve through those points is fitted like the blend. Where an end
 //! edge's curve carried on curls too sharply for that to fit, the chain runs on straight along its
-//! tangent instead, as it did before it followed the curve, and its ends are cut ([`Past`]).
+//! tangent instead, as it did before it followed the curve, and its ends are cut ([`Past`]). A
+//! chain whose two faces come to touch at an open end, where a round would shrink to a point, is
+//! refused: no blend dies out so.
 //!
 //! The blend is cut into segments wherever a contact curve crosses onto the next face, at a joint
 //! over a slide's edge partway along a link or from one slide's far face onto another's, or over a
@@ -2908,6 +2910,29 @@ fn rolled(
         .any(|pk| run::convex(body, pk.coedges[0]) != Some(convex))
     {
         return unsupported("on a chain that is convex in places and concave in others");
+    }
+    // Where an open chain's faces come to touch at its end, a round's contacts close on the edge
+    // there and its section shrinks to a point: a blend that dies out so is not built.
+    if !closed && matches!(shape, Shape::Ball { .. } | Shape::Circle { .. }) {
+        let ends = [
+            (&links[0], body.coedge_start(picked[links[0].pk].coedges[0])),
+            (
+                &links[links.len() - 1],
+                body.coedge_end(picked[links[links.len() - 1].pk].coedges[0]),
+            ),
+        ];
+        for (link, v) in ends {
+            let at = body.vertex(v).point;
+            let [a, b] = link.faces.map(|f| outward(body, f, at));
+            if super::tangent(a, b) {
+                return unsupported(&format!(
+                    "whose faces become tangent where its chain ends, at ({:.6}, {:.6}, {:.6}): \
+                     its section would shrink to nothing there, and a blend that dies out to a \
+                     point is not built",
+                    at.x, at.y, at.z
+                ));
+            }
+        }
     }
     let n = links.len();
     let total: f64 = links.iter().map(|l| l.len).sum();

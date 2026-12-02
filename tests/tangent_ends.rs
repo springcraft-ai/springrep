@@ -4,11 +4,13 @@
 //! vertex: the fillet stops there and the waist, carried on past its face, cuts it back. A round
 //! that runs round the waist the other way, onto a wall the waist leaves along its tangent, stops
 //! there the same way, cut back by that wall's plane. Each result is measured against a volume
-//! and an area worked from its sections.
+//! and an area worked from its sections. A round whose faces come to touch where its edge ends,
+//! so that it would shrink to nothing there, is refused.
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use springrep::{
+    Error,
     blend::{EdgeName, fillet, fillet_edges, fillet_named},
     boolean::{difference, union},
     check,
@@ -438,4 +440,20 @@ fn a_round_running_round_the_waist_onto_the_lug_s_inner_side_is_cut_off_by_it() 
         area,
         1e-8,
     );
+}
+
+#[test]
+fn a_round_whose_faces_become_tangent_where_its_chain_ends_is_refused_for_that() {
+    // Named by their surfaces, the lug's roots pick the bridge's back as well: its edge with the
+    // underside lies on the plane of the lug's side y = 10. The roots are filleted first, and the
+    // back's round then runs on round the waist and down the curve where the waist meets the
+    // inner root, to the root's contact on the lug at (0, 15, −2). There the waist, the root and
+    // the lug's side all touch, and the round would have to shrink to nothing.
+    let body = half_lugged();
+    let roots = [("lug.cut", "plate.start"), ("lug.inner", "plate.start")];
+    let Err(Error::Unsupported(why)) = fillet(&body, &roots, R, "root") else {
+        panic!("a round shrinking to nothing is refused");
+    };
+    assert!(why.contains("become tangent where its chain ends"), "{why}");
+    assert!(why.contains("(0.000000, 15.000000, -2.000000)"), "{why}");
 }
