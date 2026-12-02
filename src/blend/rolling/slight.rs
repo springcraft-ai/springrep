@@ -1,8 +1,10 @@
 //! Rolling balls along plates whose plan runs from one arc into the next at a slight kink, as an
 //! outline written to a few digits does: past an end where the next arc's wall runs on all but
 //! tangentially from the round's wall, and through a vertex where the chain itself kinks within
-//! the tangency tolerance. Each round is forced to roll, though a torus sweeps it, so its volume
-//! is held to one worked from its sections and every point of it to its ball's.
+//! the tangency tolerance. Each round is forced to roll, though a torus sweeps it, and comes out
+//! that torus where the rolling ball builds it outright, its section the same all along, and
+//! fitted elsewhere. Its volume is held to one worked from its sections and every point of it to
+//! its ball's.
 
 use std::f64::consts::PI;
 
@@ -72,10 +74,27 @@ fn off_balls(b: &Brep, centres: &[(Vec2, f64)]) -> f64 {
         if !b.face(f).names.iter().any(|n| n.feature == "g") {
             continue;
         }
-        let Surface::Nurbs(s) = &b.face(f).surface else {
-            panic!("a rolled round is a spline surface");
+        let s = &b.face(f).surface;
+        // A fitted face over its whole domain; a torus over the rectangle of parameters between
+        // its corners, its edges on parameter lines.
+        let ((u0, u1), (v0, v1)) = match s {
+            Surface::Nurbs(n) => n.domain(),
+            Surface::Torus(_) => {
+                let corners: Vec<Point3> = b
+                    .face(f)
+                    .loops
+                    .iter()
+                    .flat_map(|&lp| b.lp(lp).coedges.clone())
+                    .map(|c| b.vertex(b.coedge_start(c)).point)
+                    .collect();
+                let first = s.project(corners[0]);
+                let uv: Vec<Vec2> = corners.iter().map(|&p| s.project_near(p, first)).collect();
+                let lo = |g: fn(&Vec2) -> f64| uv.iter().map(g).fold(f64::INFINITY, f64::min);
+                let hi = |g: fn(&Vec2) -> f64| uv.iter().map(g).fold(f64::NEG_INFINITY, f64::max);
+                ((lo(|q| q.x), hi(|q| q.x)), (lo(|q| q.y), hi(|q| q.y)))
+            }
+            other => panic!("a rolled round is fitted or a torus, not {}", other.kind()),
         };
-        let ((u0, u1), (v0, v1)) = s.domain();
         for i in 0..=32 {
             for j in 0..=8 {
                 let p: Point3 = s.eval(
@@ -124,6 +143,25 @@ fn a_rolled_round_ending_where_the_next_arc_runs_on_all_but_tangentially_is_trim
     let out = rounded(&body);
     sound(&out);
     assert!(off_balls(&out, &[(Vec2::ZERO, r1 - R)]) < 1e-6);
+    // Its section the same all along the big arc, the round is the torus about the origin of the
+    // circle `r1 − R` out and `H − R` up and of the ball's radius, built outright.
+    let rounds: Vec<&Surface> = out
+        .face_ids()
+        .filter(|&f| out.face(f).names.iter().any(|n| n.feature == "g"))
+        .map(|f| &out.face(f).surface)
+        .collect();
+    let [Surface::Torus(t)] = rounds[..] else {
+        panic!("the round is one torus, not {rounds:?}");
+    };
+    assert!(
+        (t.major - (r1 - R)).abs() < 1e-12 && (t.minor - R).abs() < 1e-12,
+        "{t:?}"
+    );
+    assert!(t.frame.z.cross(Vec3::Z).norm() < 1e-12, "{t:?}");
+    assert!(
+        t.frame.origin.dist(Vec3::new(0.0, 0.0, H - R)) < 1e-12,
+        "{t:?}"
+    );
 
     let (d, alpha) = (c2.norm(), c2.y.atan2(c2.x));
     let leaves = |rho: f64| {
@@ -149,7 +187,7 @@ fn a_rolled_round_ending_where_the_next_arc_runs_on_all_but_tangentially_is_trim
         .sum();
     assert!((expected - coarse).abs() < 1e-10, "{expected} {coarse}");
     let taken = measure::volume(&body) - measure::volume(&out);
-    assert!((taken - expected).abs() < 1e-6, "{taken} {expected}");
+    assert!((taken - expected).abs() < 1e-9, "{taken} {expected}");
     // More than the round to the vertex alone, by Pappus's centroid theorem.
     let (area, depth) = section();
     assert!(taken > area * (r1 - depth) * (turn - start) + 1e-3);

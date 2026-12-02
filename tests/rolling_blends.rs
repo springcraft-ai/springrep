@@ -17,7 +17,7 @@ use springrep::{
     pick::faces_named,
     profile::{NamedSegment, PointsInterp, Profile, Segment},
     sweep::extrude,
-    topo::{Brep, EdgeId},
+    topo::{Brep, EdgeId, FaceId},
 };
 
 fn up(z: f64) -> Frame {
@@ -96,6 +96,47 @@ fn along(b: &Brep, e: EdgeId) -> Vec<Vec3> {
     let curve = x.curve.as_ref().unwrap();
     (0..=16)
         .map(|k| curve.eval(x.range.0 + (x.range.1 - x.range.0) * k as f64 / 16.0))
+        .collect()
+}
+
+/// Points of a rolled face `f` in `along` steps along its chain, each row `across` steps from one
+/// contact to the other: a fitted face's runs along `u` and across `v`; a cylinder built outright
+/// runs along its `v` and across its `u`, a torus along its `u` and across its `v`, each over the
+/// rectangle of parameters between its corners, its edges on parameter lines.
+fn rows(b: &Brep, f: FaceId, along: usize, across: usize) -> Vec<Vec<Vec3>> {
+    let s = &b.face(f).surface;
+    let ((u0, u1), (v0, v1)) = match s {
+        Surface::Nurbs(n) => n.domain(),
+        Surface::Cylinder(_) | Surface::Torus(_) => {
+            let corners: Vec<Vec3> = b
+                .face(f)
+                .loops
+                .iter()
+                .flat_map(|&lp| b.lp(lp).coedges.clone())
+                .map(|c| b.vertex(b.coedge_start(c)).point)
+                .collect();
+            let first = s.project(corners[0]);
+            let uv: Vec<Vec2> = corners.iter().map(|&p| s.project_near(p, first)).collect();
+            let lo = |g: fn(&Vec2) -> f64| uv.iter().map(g).fold(f64::INFINITY, f64::min);
+            let hi = |g: fn(&Vec2) -> f64| uv.iter().map(g).fold(f64::NEG_INFINITY, f64::max);
+            ((lo(|q| q.x), hi(|q| q.x)), (lo(|q| q.y), hi(|q| q.y)))
+        }
+        other => panic!(
+            "a rolled face is fitted, a cylinder or a torus, not {}",
+            other.kind()
+        ),
+    };
+    let swap = matches!(s, Surface::Cylinder(_));
+    (0..=along)
+        .map(|i| {
+            (0..=across)
+                .map(|j| {
+                    let (x, y) = (i as f64 / along as f64, j as f64 / across as f64);
+                    let (x, y) = if swap { (y, x) } else { (x, y) };
+                    s.eval(u0 + (u1 - u0) * x, v0 + (v1 - v0) * y)
+                })
+                .collect()
+        })
         .collect()
 }
 
@@ -282,17 +323,11 @@ fn a_rolling_ball_rounds_a_slot_through_a_slope_across_its_tangent_faces() {
         .collect();
     assert!(blends.len() >= 4, "{} blend faces", blends.len());
     for f in blends {
-        let Surface::Nurbs(s) = &b.face(f).surface else {
-            panic!("the blend is a NURBS surface");
-        };
-        let ((u0, u1), (v0, v1)) = s.domain();
-        for i in 0..=40 {
-            let u = u0 + (u1 - u0) * i as f64 / 40.0;
-            for j in 0..=8 {
-                let p = s.eval(u, v0 + (v1 - v0) * j as f64 / 8.0);
+        for row in rows(&b, f, 40, 8) {
+            for &p in &row {
                 assert!((from_centres(p) - r).abs() < 1e-8, "{p:?}");
             }
-            let (a, c) = (s.eval(u, v0), s.eval(u, v1));
+            let (a, c) = (row[0], row[8]);
             assert!(
                 on_slot(a) && on_slope(c) || on_slope(a) && on_slot(c),
                 "{a:?} {c:?}"
@@ -594,17 +629,11 @@ fn a_rolling_ball_round_an_open_chain_runs_on_through_its_tangent_vertices() {
         .collect();
     assert_eq!(blends.len(), 3, "{} blend faces", blends.len());
     for f in blends {
-        let Surface::Nurbs(s) = &b.face(f).surface else {
-            panic!("the blend is a NURBS surface");
-        };
-        let ((u0, u1), (v0, v1)) = s.domain();
-        for i in 0..=40 {
-            let u = u0 + (u1 - u0) * i as f64 / 40.0;
-            for j in 0..=8 {
-                let p = s.eval(u, v0 + (v1 - v0) * j as f64 / 8.0);
+        for row in rows(&b, f, 40, 8) {
+            for &p in &row {
                 assert!((from_centres(p) - r).abs() < 1e-8, "{p:?}");
             }
-            let (a, c) = (s.eval(u, v0), s.eval(u, v1));
+            let (a, c) = (row[0], row[8]);
             assert!(
                 on_u(a) && on_slope(c) || on_slope(a) && on_u(c),
                 "{a:?} {c:?}"
@@ -697,17 +726,11 @@ fn a_rolling_ball_round_a_vane_on_a_crown_is_a_face_a_side_and_end() {
         wall.abs() < 1e-8
     };
     for f in rounds {
-        let Surface::Nurbs(s) = &b.face(f).surface else {
-            panic!("the round is a NURBS surface");
-        };
-        let ((u0, u1), (v0, v1)) = s.domain();
-        for i in 0..=40 {
-            let u = u0 + (u1 - u0) * i as f64 / 40.0;
-            for j in 0..=8 {
-                let p = s.eval(u, v0 + (v1 - v0) * j as f64 / 8.0);
+        for row in rows(&b, f, 40, 8) {
+            for &p in &row {
                 assert!((from_centres(p) - r).abs() < 1e-8, "{p:?}");
             }
-            let (a, e) = (s.eval(u, v0), s.eval(u, v1));
+            let (a, e) = (row[0], row[8]);
             assert!(
                 on_crown(a) && on_vane(e) || on_vane(a) && on_crown(e),
                 "{a:?} {e:?}"

@@ -119,7 +119,7 @@ pub(super) fn solid(
     let mut q2s: Vec<BSpline> = Vec::with_capacity(segments.len());
     for sg in segments {
         ctx.poll()?;
-        let count = sg.contact[0].control_points().len();
+        let count = sg.contact()[0].control_points().len();
         if count < 4 {
             return unsupported("made as a solid of too few sections");
         }
@@ -139,7 +139,7 @@ pub(super) fn solid(
             BSpline::interpolate_at(&a2, &params)?,
         );
         let same = |c: &BSpline| {
-            let (x, y) = (c.knots(), sg.contact[kl].knots());
+            let (x, y) = (c.knots(), sg.contact()[kl].knots());
             x.len() == y.len()
                 && x.iter()
                     .zip(y)
@@ -224,8 +224,8 @@ pub(super) fn solid(
         let contact = |out: &mut Brep, c: &BSpline, from: VertexId, to: VertexId| {
             vec![out.add_edge(Curve::BSpline(c.clone()), (sg.a, sg.b), from, to)]
         };
-        let ck = contact(&mut out, &sg.contact[kk], lo[0], hi[0]);
-        let cl = contact(&mut out, &sg.contact[kl], lo[1], hi[1]);
+        let ck = contact(&mut out, &sg.contact()[kk], lo[0], hi[0]);
+        let cl = contact(&mut out, &sg.contact()[kl], lo[1], hi[1]);
         let e1 = out.add_edge(Curve::BSpline(q1s[j].clone()), (sg.a, sg.b), lo[2], hi[2]);
         let e2 = out.add_edge(Curve::BSpline(q2s[j].clone()), (sg.a, sg.b), lo[3], hi[3]);
         contacts.push([ck, cl]);
@@ -268,7 +268,7 @@ pub(super) fn solid(
             })
         };
         // The blend face, facing the ball.
-        let surface = Surface::Nurbs(Box::new(sg.surface.clone()));
+        let surface = Surface::Nurbs(Box::new(sg.surface().clone()));
         let x = surface.eval(mid, 0.5);
         let mut blend = forward(c0, row(0.0));
         blend.push((hi.arc, false, arc_col(b)));
@@ -301,7 +301,7 @@ pub(super) fn solid(
         };
         for (s0, s1, bottom, top, side_lo, side_hi) in [
             (
-                &sg.contact[kl],
+                &sg.contact()[kl],
                 &q1s[j],
                 cl.clone(),
                 e1,
@@ -453,7 +453,7 @@ fn lifted(
     let mut qs: Vec<[BSpline; 3]> = Vec::with_capacity(segments.len());
     for sg in segments {
         ctx.poll()?;
-        let count = sg.contact[0].control_points().len();
+        let count = sg.contact()[0].control_points().len();
         if count < 4 {
             return unsupported("made as a solid of too few sections");
         }
@@ -475,13 +475,13 @@ fn lifted(
             BSpline::interpolate_at(&rows[2], &params)?,
         ];
         let same = |c: &BSpline| {
-            let (x, y) = (c.knots(), sg.contact[0].knots());
+            let (x, y) = (c.knots(), sg.contact()[0].knots());
             x.len() == y.len()
                 && x.iter()
                     .zip(y)
                     .all(|(p, q)| (p - q).abs() <= 1e-12 * (1.0 + p.abs()))
         };
-        if !q.iter().all(same) || !same(&sg.contact[1]) {
+        if !q.iter().all(same) || !same(&sg.contact()[1]) {
             return unsupported("made as a solid of a segment not fitted on even steps");
         }
         qs.push(q);
@@ -576,8 +576,8 @@ fn lifted(
             out.add_edge(Curve::BSpline(c.clone()), (a, b), lo.v[k], hi.v[k])
         };
         let c = [
-            along(&mut out, &sg.contact[0], 0),
-            along(&mut out, &sg.contact[1], 1),
+            along(&mut out, &sg.contact()[0], 0),
+            along(&mut out, &sg.contact()[1], 1),
         ];
         let e = [
             along(&mut out, &qs[j][0], 2),
@@ -586,7 +586,7 @@ fn lifted(
         ];
         let inside = behind(mid, None)?;
         // The blend face, facing the ball.
-        let surface = Surface::Nurbs(Box::new(sg.surface.clone()));
+        let surface = Surface::Nurbs(Box::new(sg.surface().clone()));
         let x = surface.eval(mid, 0.5);
         let arc_col = |u: f64| {
             Some(PCurve::Affine {
@@ -613,11 +613,11 @@ fn lifted(
             (inside.contact[0] + inside.contact[1] + inside.q[0] + inside.q[1] + inside.q[2] + x)
                 / 6.0;
         let curves = [
-            (&sg.contact[0], c[0]),
+            (&sg.contact()[0], c[0]),
             (&qs[j][0], e[0]),
             (&qs[j][1], e[1]),
             (&qs[j][2], e[2]),
-            (&sg.contact[1], c[1]),
+            (&sg.contact()[1], c[1]),
         ];
         for w in 0..4 {
             // The last runs from contact 1 to the curve behind it, as its lines do.

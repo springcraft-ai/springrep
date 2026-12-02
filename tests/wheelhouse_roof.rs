@@ -19,7 +19,7 @@ use springrep::{
     primitive::block,
     profile::{NamedSegment, Profile},
     sweep::extrude,
-    topo::{Brep, EdgeId},
+    topo::{Brep, EdgeId, FaceId},
 };
 
 /// A corner of an outline, and the centre of the short arc on to the next corner where there is
@@ -256,6 +256,42 @@ fn watertight(b: &Brep) -> bool {
     mesh::report(b, &mesh, solid).watertight()
 }
 
+/// A grid of `nu` by `nv` steps over face `f`, each point with the surface's normal there: over a
+/// fitted face's whole domain, and over the rectangle of parameters between a closed-form face's
+/// corners, which a rolled round's cylinder or torus covers, its edges on parameter lines.
+fn face_grid(b: &Brep, f: FaceId, nu: usize, nv: usize) -> Vec<(Vec3, Vec3)> {
+    let s = &b.face(f).surface;
+    let ((u0, u1), (v0, v1)) = match s {
+        Surface::Nurbs(fitted) => fitted.domain(),
+        Surface::Cylinder(_) | Surface::Torus(_) => {
+            let corners: Vec<Vec3> = b
+                .face(f)
+                .loops
+                .iter()
+                .flat_map(|&lp| b.lp(lp).coedges.clone())
+                .map(|c| b.vertex(b.coedge_start(c)).point)
+                .collect();
+            let first = s.project(corners[0]);
+            let uv: Vec<Vec2> = corners.iter().map(|&p| s.project_near(p, first)).collect();
+            let lo = |g: fn(&Vec2) -> f64| uv.iter().map(g).fold(f64::INFINITY, f64::min);
+            let hi = |g: fn(&Vec2) -> f64| uv.iter().map(g).fold(f64::NEG_INFINITY, f64::max);
+            ((lo(|q| q.x), hi(|q| q.x)), (lo(|q| q.y), hi(|q| q.y)))
+        }
+        other => panic!("a rolled round is fitted, a cylinder or a torus, not {other:?}"),
+    };
+    let mut out = Vec::new();
+    for i in 0..=nu {
+        for j in 0..=nv {
+            let (u, v) = (
+                u0 + (u1 - u0) * i as f64 / nu as f64,
+                v0 + (v1 - v0) * j as f64 / nv as f64,
+            );
+            out.push((s.eval(u, v), s.normal(u, v)));
+        }
+    }
+    out
+}
+
 /// The centre of the ball of `RIM` at each of a grid of points of every face of `feature`, from
 /// the point along its normal into the material, with the count of faces.
 fn rim_centres(b: &Brep, feature: &str, inside: impl Fn(Vec3) -> bool) -> (Vec<Vec3>, usize) {
@@ -266,24 +302,12 @@ fn rim_centres(b: &Brep, feature: &str, inside: impl Fn(Vec3) -> bool) -> (Vec<V
             continue;
         }
         faces += 1;
-        let s = &b.face(f).surface;
-        let Surface::Nurbs(fitted) = s else {
-            panic!("a rolled round is a NURBS surface");
-        };
-        let ((u0, u1), (v0, v1)) = fitted.domain();
-        for i in 0..=24 {
-            for j in 0..=6 {
-                let (u, v) = (
-                    u0 + (u1 - u0) * i as f64 / 24.0,
-                    v0 + (v1 - v0) * j as f64 / 6.0,
-                );
-                let (p, n) = (s.eval(u, v), s.normal(u, v));
-                let c = [p + n * RIM, p - n * RIM]
-                    .into_iter()
-                    .find(|&c| inside(c))
-                    .expect("one side of the round is the material");
-                out.push(c);
-            }
+        for (p, n) in face_grid(b, f, 24, 6) {
+            let c = [p + n * RIM, p - n * RIM]
+                .into_iter()
+                .find(|&c| inside(c))
+                .expect("one side of the round is the material");
+            out.push(c);
         }
     }
     (out, faces)
@@ -479,5 +503,41 @@ fn a_rim_rolled_over_eaves_round_a_rounded_box_house_takes_one_section_all_round
     let straight = 2.0 * (12.0 - 2.0 * CORNER) + 2.0 * (8.0 - 2.0 * CORNER);
     let expected = area.abs() * (straight + TAU * (CORNER + centroid));
     let taken = measure::volume(&eaved) - measure::volume(&b);
-    assert!((taken - expected).abs() < 1e-6, "{taken} {expected}");
+    assert!(
+        (taken - expected).abs() < 1e-12 * expected,
+        "{taken} {expected}"
+    );
+
+    // The section the same all along each wall and turned about each corner's axis, the rim is
+    // built outright, no face of it fitted: along each wall the cylinder of `RIM` about the line
+    // of the ball's centres, `rho − RIM` out from the core's side and `yc` above the underside,
+    // and about each corner the torus of that circle about the corner's axis.
+    let (mut cylinders, mut tori) = (0, 0);
+    let height = UNDER + yc;
+    for f in b.face_ids() {
+        if !b.face(f).names.iter().any(|n| n.feature == "rim") {
+            continue;
+        }
+        match &b.face(f).surface {
+            Surface::Cylinder(c) => {
+                cylinders += 1;
+                let (o, z) = (c.frame.origin, c.frame.z);
+                assert!((c.radius - RIM).abs() < 1e-12);
+                assert!(z.z.abs() < 1e-12 && (o.z - height).abs() < 1e-12, "{c:?}");
+                let along_y = z.x.abs() < 1e-12 && (o.x.abs() - (cx + rho - RIM)).abs() < 1e-12;
+                let along_x = z.y.abs() < 1e-12 && (o.y.abs() - (cy + rho - RIM)).abs() < 1e-12;
+                assert!(along_x || along_y, "{c:?}");
+            }
+            Surface::Torus(t) => {
+                tori += 1;
+                let o = t.frame.origin;
+                assert!((t.minor - RIM).abs() < 1e-12 && (t.major - (rho - RIM)).abs() < 1e-12);
+                assert!(t.frame.z.cross(Vec3::Z).norm() < 1e-12, "{t:?}");
+                assert!((o.x.abs() - cx).abs() < 1e-12 && (o.y.abs() - cy).abs() < 1e-12);
+                assert!((o.z - height).abs() < 1e-12, "{t:?}");
+            }
+            other => panic!("the rim is fitted: {other:?}"),
+        }
+    }
+    assert_eq!((cylinders, tori), (4, 4));
 }

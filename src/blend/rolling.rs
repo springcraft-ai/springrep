@@ -74,7 +74,11 @@
 //!
 //! Round a ring, a closed chain of circles about one axis between two faces each turned about it,
 //! every half plane through the axis holds the same section, turned: the round is a torus and its
-//! contacts circles, built outright from the one section ([`Ring`]) rather than fitted.
+//! contacts circles, built outright from the one section ([`Ring`]) rather than fitted. So is any
+//! one segment whose section is the same all along it, moved or turned: between two faces each
+//! the same in every plane square to one direction, a cylinder; between two faces turned about one
+//! axis, a torus ([`piece`]). Its arcs at its ends are circles, shared as they are with a fitted
+//! segment beside it, which takes its edge there by projection.
 //!
 //! The result is sewn by surgery: each face gives up the strip between the chain and its contact
 //! curve, the edges and seams at the chain's vertices are cut back to where the contact curves cross
@@ -95,6 +99,7 @@ use std::f64::consts::{PI, TAU};
 
 use super::{Picked, Spine, outward, run};
 
+mod piece;
 #[cfg(test)]
 mod slight;
 pub(super) mod tool;
@@ -669,6 +674,7 @@ struct Vanish {
 /// [`super::rim`] builds a hole's rim). The section is found once, by Newton steps as anywhere,
 /// and turned to every other; the round's face is the torus outright, its contacts and the arcs
 /// across it at its cuts exact circles.
+#[derive(Clone, Debug)]
 struct Ring {
     /// About the axis, `z` the way the chain runs round it counter-clockwise, `x` towards the
     /// chain's start, so the angle round the axis is the chain's raw `s`.
@@ -2791,14 +2797,52 @@ fn solve3(r: [Vec3; 3], f: [f64; 3]) -> Option<Vec3> {
     Some((c0 * f[0] + c1 * f[1] + c2 * f[2]) / det)
 }
 
-/// One segment's fitted blend from `a` to `b`.
+/// One segment's blend from `a` to `b`, on the faces `face`.
 struct Segment {
     a: f64,
     b: f64,
     link: usize,
     face: [FaceId; 2],
-    surface: NurbsSurface,
-    contact: [BSpline; 2],
+    form: Form,
+}
+
+/// A piece of the section arc at a bound: its range across, from 0 to 1, its edge, and the segment
+/// whose closed-form piece made it, on whose surface it runs along a parameter line.
+type Arc = (f64, f64, EdgeId, Option<usize>);
+
+/// What a segment's surface is: fitted, or a closed form built outright ([`piece`]).
+enum Form {
+    Fitted {
+        surface: Box<NurbsSurface>,
+        contact: Box<[BSpline; 2]>,
+    },
+    Exact(Box<piece::Exact>),
+}
+
+impl Segment {
+    /// The fitted surface, of a segment that is fitted.
+    fn surface(&self) -> &NurbsSurface {
+        match &self.form {
+            Form::Fitted { surface, .. } => surface,
+            Form::Exact(_) => unreachable!("a fitted segment"),
+        }
+    }
+
+    /// The fitted contact curves, of a segment that is fitted.
+    fn contact(&self) -> &[BSpline; 2] {
+        match &self.form {
+            Form::Fitted { contact, .. } => contact,
+            Form::Exact(_) => unreachable!("a fitted segment"),
+        }
+    }
+
+    /// The closed-form piece, of a segment that is one.
+    fn exact(&self) -> Option<&piece::Exact> {
+        match &self.form {
+            Form::Exact(p) => Some(p),
+            Form::Fitted { .. } => None,
+        }
+    }
 }
 
 /// The blend from `a` to `b`, its control rows interpolated by cubics in `s` through 8, 16, …
@@ -2945,13 +2989,13 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
                 b,
                 link,
                 face: mid.face,
-                surface,
-                contact: [c0, c1],
+                form: Form::Fitted {
+                    surface: Box::new(surface),
+                    contact: Box::new([c0, c1]),
+                },
             }
         };
-        // Round a ring the face is the torus and its edges circles, built outright: the fit only
-        // stands in for them until then.
-        if worst <= FIT * tol::LINEAR || roll.ring.is_some() {
+        if worst <= FIT * tol::LINEAR {
             return Ok(Some(segment(splines, surface)));
         }
         // Where the blend's face is the pipe about a known spine, fitted from its exact form, this
@@ -4416,6 +4460,20 @@ fn rolled(
         } else {
             bounds[0] + total
         };
+        // A segment whose section is the same all along, moved or turned, is its cylinder or
+        // torus outright ([`piece`]). A piece made as a solid of its own is fitted throughout.
+        if square.is_none()
+            && let Some(p) = piece::exact_of(&roll, a, b)
+        {
+            segments.push(Segment {
+                a,
+                b,
+                link: roll.link_at(0.5 * (a + b)),
+                face: p.piece.face(),
+                form: Form::Exact(Box::new(p)),
+            });
+            continue;
+        }
         if roll.exact.is_some() {
             segments.push(fit(&roll, a, b)?);
             continue;
@@ -4564,9 +4622,20 @@ fn rolled(
         }
     }
     // Each inner bound's arc, split where a trim crosses it, kept where some segment keeps it.
-    let mut arcs: Vec<Vec<(f64, f64, EdgeId)>> = vec![Vec::new(); bounds.len()];
+    // Where a segment either side is a closed-form piece, the arc is that piece's circle, and its
+    // parameter curve on that segment's surface is known: the segment is kept with the arc.
+    let mut arcs: Vec<Vec<Arc>> = vec![Vec::new(); bounds.len()];
     for (bi, &b) in bounds.iter().enumerate() {
-        let sec = roll.section(b, None)?;
+        let owner = (0..m).find_map(|j| {
+            let sg = &segments[j];
+            let s = [sg.a, sg.b].into_iter().find(|&s| close(s, b))?;
+            let ex = sg.exact()?;
+            Some((j, ex.end(s), &ex.piece))
+        });
+        let sec = match owner {
+            Some((_, t, p)) => p.section(t, roll.radius),
+            None => roll.section(b, None)?,
+        };
         let curve = sec.curve()?;
         let mut vs = vec![0.0, 1.0];
         let _ = b;
@@ -4597,18 +4666,22 @@ fn rolled(
             let c = vertex_at(&mut out, curve.eval(w[1]));
             // Where the blend dies out its section is a point, the pole the face closes on.
             if roll.vanish.iter().flatten().any(|end| close(end.s, b)) {
-                arcs[bi].push((w[0], w[1], out.add_degenerate_edge(a, (w[0], w[1]))));
+                arcs[bi].push((w[0], w[1], out.add_degenerate_edge(a, (w[0], w[1])), None));
                 continue;
             }
-            let e = match &roll.ring {
-                Some(ring) if w[0] == 0.0 && w[1] == 1.0 => {
-                    let (arc, range, _) = ring.arc(b, roll.radius);
-                    out.add_edge(arc, range, a, c)
+            let e = match owner {
+                Some((_, t, p)) => {
+                    let (arc, range, _) = p.arc(t, roll.radius);
+                    let at = |v: f64| match v {
+                        0.0 => range.0,
+                        1.0 => range.1,
+                        _ => p.on_arc(t, roll.radius, curve.eval(v)),
+                    };
+                    out.add_edge(arc, (at(w[0]), at(w[1])), a, c)
                 }
-                Some(_) => return unsupported("whose ring's arc is cut"),
                 None => out.add_edge(Curve::Nurbs(Box::new(curve.clone())), (w[0], w[1]), a, c),
             };
-            arcs[bi].push((w[0], w[1], e));
+            arcs[bi].push((w[0], w[1], e, owner.map(|o| o.0)));
         }
     }
     // Each kept segment's two contact pieces. Where the ball stops at a corner rounded as it is
@@ -4626,9 +4699,14 @@ fn rolled(
             if b <= a + 1e-9 {
                 continue;
             }
-            let c = match &roll.ring {
-                Some(ring) => ring.about(ring.contact[k]),
-                None => Curve::BSpline(segments[j].contact[k].clone()),
+            // A piece's contact runs in its place, the fitted one in the blend's parameter.
+            let (c, a, b) = match segments[j].exact() {
+                Some(ex) => (
+                    ex.piece.contact(k, roll.radius),
+                    ex.at_u(&roll, a)?,
+                    ex.at_u(&roll, b)?,
+                ),
+                None => (Curve::BSpline(segments[j].contact()[k].clone()), a, b),
             };
             let va = vertex_at(&mut out, c.eval(a));
             let still = (1..=KNOT_STEPS).all(|i| {
@@ -5202,36 +5280,38 @@ fn rolled(
     }
 
     // The segments' faces: side 0's contact against its use there, then round by the arcs and
-    // trims at its start, side 1's contact, and the arcs and trims at its end.
-    // Round a ring, the torus's: each contact runs round the axis at its tube angle, each arc
-    // round the tube at its angle round the axis.
-    let row = |v: f64| PCurve::Affine {
-        origin: Vec2::new(
-            0.0,
-            roll.ring
-                .as_ref()
-                .map_or(v, |r| r.tube[usize::from(v > 0.5)]),
-        ),
-        dir: Vec2::new(1.0, 0.0),
-    };
-    let at_u = |u: f64| match &roll.ring {
-        Some(ring) => ring.arc(u, roll.radius).2,
-        None => PCurve::Affine {
-            origin: Vec2::new(u, 0.0),
-            dir: Vec2::new(0.0, 1.0),
-        },
-    };
+    // trims at its start, side 1's contact, and the arcs and trims at its end. On a fitted
+    // surface each contact runs along `u` at its `v`, each arc along `v` at its `u`; on a
+    // closed-form piece each runs along its own parameter line ([`piece::Piece`]).
     let mut blends = Vec::with_capacity(m);
     for (j, sg) in segments.iter().enumerate() {
         if !alive[j] {
             continue;
         }
         let pk = roll.links[sg.link].pk;
-        // The torus's natural normal points away from its spine, the centres: out of the body
-        // round a convex chain. The fitted surface's points into it.
-        let (surface, reversed) = match &roll.ring {
-            Some(ring) => (ring.torus(roll.radius), !convex),
-            None => (Surface::Nurbs(Box::new(sg.surface.clone())), true),
+        let row = |k: usize| match sg.exact() {
+            Some(ex) => ex.piece.row(k),
+            None => PCurve::Affine {
+                origin: Vec2::new(0.0, k as f64),
+                dir: Vec2::new(1.0, 0.0),
+            },
+        };
+        // An arc's parameter curve: along `v` at `u` on a fitted surface, made from that
+        // surface's own section; on a piece, made from the piece's own circle, its parameter
+        // line; and otherwise found by projection, the arc being a neighbour's.
+        let at_u = |u: f64, mine: bool, seed: &dyn Fn() -> Vec2| match sg.exact() {
+            Some(ex) if mine => ex.piece.arc(ex.end(u), roll.radius).2,
+            None if mine => PCurve::Affine {
+                origin: Vec2::new(u, 0.0),
+                dir: Vec2::new(0.0, 1.0),
+            },
+            _ => PCurve::Projected { seed: seed() },
+        };
+        // A closed-form piece's natural normal points away from its spine, the centres: out of
+        // the body round a convex chain. The fitted surface's points into it.
+        let (surface, reversed) = match sg.exact() {
+            Some(ex) => (ex.piece.surface(roll.radius), !convex),
+            None => (Surface::Nurbs(Box::new(sg.surface().clone())), true),
         };
         let bf = out.add_face(surface.clone(), reversed, names[pk].iter().cloned());
         let mut specs = Vec::new();
@@ -5239,19 +5319,21 @@ fn rolled(
             let x = out.edge(e);
             let t = if reversed { x.range.1 } else { x.range.0 };
             let p = x.curve.as_ref().expect("a curve").eval(t);
+            let seed = match sg.exact() {
+                Some(ex) => ex.piece.uv(p, ex.at(hint.x, p)),
+                None => surface.project_near(p, hint),
+            };
             CoedgeSpec {
                 edge: e,
                 reversed,
-                pcurve: PCurve::Projected {
-                    seed: surface.project_near(p, hint),
-                },
+                pcurve: PCurve::Projected { seed },
             }
         };
         if let Some(e) = pieces[j][0] {
             specs.push(CoedgeSpec {
                 edge: e,
                 reversed: true,
-                pcurve: row(0.0),
+                pcurve: row(0),
             });
         }
         // The start side, v rising: the arc at `a` where kept, the start trim where it cuts.
@@ -5259,7 +5341,7 @@ fn rolled(
             let b_here = if at_start { sg.a } else { sg.b };
             let bi = bound_index(b_here).expect("a segment ends on a bound");
             let mut parts: Vec<(f64, CoedgeSpec)> = Vec::new();
-            for &(v0, v1, e) in &arcs[bi] {
+            for &(v0, v1, e, owner) in &arcs[bi] {
                 let mid = 0.5 * (v0 + v1);
                 let edge_here = if at_start {
                     close(lower(j, mid), b_here)
@@ -5267,12 +5349,27 @@ fn rolled(
                     close(upper(j, mid), b_here)
                 };
                 if edge_here {
+                    // A piece's own circle, or the fitted surface's own section, is on its
+                    // parameter line; a neighbour's is projected, from its start.
+                    let mine = match sg.exact() {
+                        Some(_) => owner == Some(j),
+                        None => owner.is_none(),
+                    };
+                    let seed = || {
+                        let x = out.edge(e);
+                        let t = if at_start { x.range.0 } else { x.range.1 };
+                        let start = x.curve.as_ref().expect("an arc's curve").eval(t);
+                        match sg.exact() {
+                            Some(ex) => ex.piece.uv(start, ex.at(b_here, start)),
+                            None => Vec2::new(b_here, if at_start { v0 } else { v1 }),
+                        }
+                    };
                     parts.push((
                         v0,
                         CoedgeSpec {
                             edge: e,
                             reversed: !at_start,
-                            pcurve: at_u(b_here),
+                            pcurve: at_u(b_here, mine, &seed),
                         },
                     ));
                 }
@@ -5298,7 +5395,7 @@ fn rolled(
             specs.push(CoedgeSpec {
                 edge: e,
                 reversed: false,
-                pcurve: row(1.0),
+                pcurve: row(1),
             });
         }
         side_run(false, &mut specs, &out);
@@ -5306,14 +5403,16 @@ fn rolled(
         // Its outward side faces away from a ball inside the body, towards one outside it.
         let s = &out.face(bf).surface;
         let u = 0.5 * (lower(j, 0.5) + upper(j, 0.5));
-        let v = roll
-            .ring
-            .as_ref()
-            .map_or(0.5, |r| 0.5 * (r.tube[0] + r.tube[1]));
-        let p = s.eval(u, v);
-        let sec = roll.section(u, None)?;
+        let (uv, sec) = match sg.exact() {
+            Some(ex) => {
+                let t = ex.at_u(&roll, u)?;
+                (ex.piece.middle(t), ex.piece.section(t, roll.radius))
+            }
+            None => (Vec2::new(u, 0.5), roll.section(u, None)?),
+        };
+        let p = s.eval(uv.x, uv.y);
         let away = (p - sec.centre) * if convex { 1.0 } else { -1.0 };
-        let outward = s.normal(u, v) * if reversed { -1.0 } else { 1.0 };
+        let outward = s.normal(uv.x, uv.y) * if reversed { -1.0 } else { 1.0 };
         if outward.dot(away) <= 0.0 {
             return Err(Error::Numerical(
                 "a rolling-ball fillet's face came out facing into the body".into(),

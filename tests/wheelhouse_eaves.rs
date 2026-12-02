@@ -22,7 +22,7 @@ use springrep::{
     primitive::block,
     profile::{NamedSegment, Profile},
     sweep::extrude,
-    topo::{Brep, EdgeId},
+    topo::{Brep, EdgeId, FaceId},
 };
 
 /// A corner of an outline, and the centre of the short arc on to the next corner where there is
@@ -1178,6 +1178,42 @@ fn the_house_s_upright_corners_round_from_the_deck_to_the_roof_s_underside() {
     assert!((area - added).abs() < 1e-9, "{area} {added}");
 }
 
+/// A grid of `nu` by `nv` steps over face `f`, each point with the surface's normal there: over a
+/// fitted face's whole domain, and over the rectangle of parameters between a closed-form face's
+/// corners, which a rolled round's cylinder or torus covers, its edges on parameter lines.
+fn face_grid(b: &Brep, f: FaceId, nu: usize, nv: usize) -> Vec<(Vec3, Vec3)> {
+    let s = &b.face(f).surface;
+    let ((u0, u1), (v0, v1)) = match s {
+        Surface::Nurbs(fitted) => fitted.domain(),
+        Surface::Cylinder(_) | Surface::Torus(_) => {
+            let corners: Vec<Vec3> = b
+                .face(f)
+                .loops
+                .iter()
+                .flat_map(|&lp| b.lp(lp).coedges.clone())
+                .map(|c| b.vertex(b.coedge_start(c)).point)
+                .collect();
+            let first = s.project(corners[0]);
+            let uv: Vec<Vec2> = corners.iter().map(|&p| s.project_near(p, first)).collect();
+            let lo = |g: fn(&Vec2) -> f64| uv.iter().map(g).fold(f64::INFINITY, f64::min);
+            let hi = |g: fn(&Vec2) -> f64| uv.iter().map(g).fold(f64::NEG_INFINITY, f64::max);
+            ((lo(|q| q.x), hi(|q| q.x)), (lo(|q| q.y), hi(|q| q.y)))
+        }
+        other => panic!("a rolled round is fitted, a cylinder or a torus, not {other:?}"),
+    };
+    let mut out = Vec::new();
+    for i in 0..=nu {
+        for j in 0..=nv {
+            let (u, v) = (
+                u0 + (u1 - u0) * i as f64 / nu as f64,
+                v0 + (v1 - v0) * j as f64 / nv as f64,
+            );
+            out.push((s.eval(u, v), s.normal(u, v)));
+        }
+    }
+    out
+}
+
 /// Every point of each face of `feature` in `b` lies on a ball of `CORNER` that touches two of
 /// the house's walls and its eaves' rounds of `R`: its centre `CORNER` in from a wall's plane, or
 /// `R + CORNER` from an eave's axis, for two of them.
@@ -1214,21 +1250,9 @@ fn assert_on_corner_balls(b: &Brep, feature: &str) {
             continue;
         }
         faces += 1;
-        let s = &b.face(f).surface;
-        let Surface::Nurbs(fitted) = s else {
-            panic!("a rolled fillet is a NURBS surface");
-        };
-        let ((u0, u1), (v0, v1)) = fitted.domain();
-        for i in 0..=32 {
-            for j in 0..=8 {
-                let (u, v) = (
-                    u0 + (u1 - u0) * i as f64 / 32.0,
-                    v0 + (v1 - v0) * j as f64 / 8.0,
-                );
-                let (p, nrm) = (s.eval(u, v), s.normal(u, v));
-                let off = second(p + nrm * CORNER).min(second(p - nrm * CORNER));
-                assert!(off < 1e-8, "{p:?} {off}");
-            }
+        for (p, nrm) in face_grid(b, f, 32, 8) {
+            let off = second(p + nrm * CORNER).min(second(p - nrm * CORNER));
+            assert!(off < 1e-8, "{p:?} {off}");
         }
     }
     assert!(faces > 0);
