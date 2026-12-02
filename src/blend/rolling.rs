@@ -3102,7 +3102,7 @@ fn swept_past(
     let join = past == Past::Curve && !EVERY_VERTEX.get();
     #[cfg(not(test))]
     let join = past == Past::Curve;
-    let join = join && shape.ball();
+    let join = join && shape.ball() && square.is_none_or(|s| s.join);
     let roll = |spine: bool, join: bool, joined: &mut bool| {
         rolled(
             ctx, body, picked, shape, from, names, spine, join, joined, spines, past, square,

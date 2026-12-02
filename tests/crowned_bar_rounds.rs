@@ -1,0 +1,368 @@
+//! The roots of a bar laid across a turned hub, its top a crown cut flat a little below its
+//! highest line, rounded where the hub stands out of it: the crown's round to the hub, which no
+//! constant section sweeps, made after the hub's round to the flat, or with it in one fillet, so
+//! it runs over that round and crosses it. The part is the bar and hub of NIST's CTC-05 test
+//! part, its numbers in inches, here in millimetres.
+//!
+//! Each result is held to the ball that touches the hub and the crown at every point of the
+//! crown's round, and to a volume the test works out itself: the crossing of the rounds is the
+//! material that lies under both the hub and crown with the crown's round and the hub and flat
+//! with the flat's, so over each point of the plan the material stands to the lower of those two
+//! tops, and what is added is integrated over the plan by Gauss–Legendre quadrature, the crown's
+//! round's height over a point being the lowest of the balls of its radius that touch the hub and
+//! the crown there, found by golden-section search.
+use std::f64::consts::{PI, TAU};
+
+use springrep::{
+    blend::fillet,
+    boolean::{difference, half_space, union},
+    check,
+    geom::Surface,
+    math::{Frame, Vec2, Vec3},
+    measure,
+    mesh::{self, MeshOptions},
+    profile::{NamedSegment, Profile},
+    sweep::{extrude, revolve},
+    topo::Brep,
+};
+
+/// An inch.
+const IN: f64 = 25.4;
+/// Every round's radius.
+const R: f64 = 0.25 * IN;
+/// The hub's radius, and the height of its top.
+const HUB: f64 = 6.0 * IN;
+const HUB_TOP: f64 = 5.0 * IN;
+/// The flange's radius and thickness.
+const FLANGE: f64 = 11.0 * IN;
+const T: f64 = 1.0 * IN;
+/// The crown's radius and the height of its axis, which runs along x.
+const RC: f64 = 8.0 * IN;
+const ZC: f64 = -5.75 * IN;
+/// The height of the flat cut across the crown.
+const FLAT: f64 = 2.15 * IN;
+/// The bar's half width.
+const W: f64 = 2.75 * IN;
+/// How far each way along x the bar runs.
+const ENDS: f64 = 10.375 * IN;
+
+const HUB_FLAT: (&str, &str) = ("turn.hub", "bar.flat");
+const HUB_CROWN: (&str, &str) = ("turn.hub", "bar.crown");
+
+fn p(x: f64, y: f64) -> Vec2 {
+    Vec2::new(x, y)
+}
+
+/// The arc about `center` from `from` to `to`, anticlockwise if `ccw`.
+fn arc_to(center: Vec2, from: Vec2, to: Vec2, ccw: bool, name: &str) -> NamedSegment {
+    let angle = |q: Vec2| (q.y - center.y).atan2(q.x - center.x);
+    let start = angle(from);
+    let mut sweep = (angle(to) - start).rem_euclid(TAU);
+    if !ccw {
+        sweep -= TAU;
+    }
+    NamedSegment::arc(center, (from - center).norm(), start, sweep, name)
+}
+
+/// The height of the crown at `y`.
+fn crown(y: f64) -> f64 {
+    ZC + (RC * RC - y * y).sqrt()
+}
+
+/// The flange and the hub turned about z, and the bar across them along x, its top the crown
+/// cut flat, its walls at y = ±W, cut off at x = ±ENDS.
+fn body() -> Brep {
+    let turned = Profile::outline(vec![
+        NamedSegment::line(p(0.0, 0.0), p(FLANGE, 0.0), "bottom"),
+        NamedSegment::line(p(FLANGE, 0.0), p(FLANGE, T), "rim"),
+        NamedSegment::line(p(FLANGE, T), p(HUB, T), "top"),
+        NamedSegment::line(p(HUB, T), p(HUB, HUB_TOP), "hub"),
+        NamedSegment::line(p(HUB, HUB_TOP), p(0.0, HUB_TOP), "hub_top"),
+        NamedSegment::line(p(0.0, HUB_TOP), p(0.0, 0.0), "axis"),
+    ]);
+    let plane = Frame::new(Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::X).unwrap();
+    let turned = revolve(&turned, &plane, Vec3::ZERO, Vec3::Z, TAU, "turn").unwrap();
+    let zw = crown(W);
+    let yf = (RC * RC - (FLAT - ZC).powi(2)).sqrt();
+    let bar = Profile::outline(vec![
+        NamedSegment::line(p(-W, 12.0), p(W, 12.0), "base"),
+        NamedSegment::line(p(W, 12.0), p(W, zw), "wall"),
+        arc_to(p(0.0, ZC), p(W, zw), p(yf, FLAT), true, "crown"),
+        NamedSegment::line(p(yf, FLAT), p(-yf, FLAT), "flat"),
+        arc_to(p(0.0, ZC), p(-yf, FLAT), p(-W, zw), true, "crown"),
+        NamedSegment::line(p(-W, zw), p(-W, 12.0), "wall"),
+    ]);
+    let along = Frame::new(Vec3::new(-12.0 * IN, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+    let bar = extrude(&bar, &along, 24.0 * IN, "bar").unwrap();
+    let mut out = union(&turned, &bar).unwrap();
+    for sx in [1.0, -1.0] {
+        let past = half_space(
+            &out,
+            Vec3::new(sx * ENDS, 0.0, 0.0),
+            Vec3::new(sx, 0.0, 0.0),
+        );
+        out = difference(&out, &past.unwrap()).unwrap();
+    }
+    out
+}
+
+/// Fillets of radius `R` in turn, each a list of pairs under its own feature `s<i>`.
+fn rounded(steps: &[&[(&str, &str)]]) -> Brep {
+    let mut b = body();
+    for (i, pairs) in steps.iter().enumerate() {
+        b = fillet(&b, pairs, R, &format!("s{i}"))
+            .unwrap_or_else(|e| panic!("fillet {i} of {pairs:?}: {e}"));
+        assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+    }
+    b
+}
+
+fn watertight(b: &Brep) -> bool {
+    let opt = MeshOptions::new(0.05, 0.2);
+    let mesh = mesh::tessellate(b, &opt).expect("the result meshes");
+    let solid = b.solid_ids().next().expect("one solid");
+    mesh::report(b, &mesh, solid).watertight()
+}
+
+/// The crown's round: every face of `feature` that is a spline surface, and every point of it on
+/// a ball of radius `R` that touches the hub and the crown, `R` along its normal from it and `R`
+/// off both their surfaces. The rest of `feature`'s faces are the flat's round asked for with it,
+/// a torus about the hub's axis. Returns how many crown faces there are.
+fn assert_ball_touches(b: &Brep, feature: &str) -> usize {
+    let mut crowns = 0;
+    for f in b.face_ids() {
+        if !b
+            .face(f)
+            .names
+            .iter()
+            .any(|n| n.feature == feature && n.face.starts_with("round"))
+        {
+            continue;
+        }
+        let s = &b.face(f).surface;
+        let Surface::Nurbs(fitted) = s else {
+            assert!(matches!(s, Surface::Torus(_)), "{s:?}");
+            continue;
+        };
+        crowns += 1;
+        let ((u0, u1), (v0, v1)) = fitted.domain();
+        for i in 0..=64 {
+            for j in 0..=8 {
+                let (u, v) = (
+                    u0 + (u1 - u0) * i as f64 / 64.0,
+                    v0 + (v1 - v0) * j as f64 / 8.0,
+                );
+                let (q, n) = (s.eval(u, v), s.normal(u, v));
+                // The centre: the side of the surface away from both the hub's axis and the
+                // crown's.
+                let off = |c: Vec3| (c.x.hypot(c.y) - HUB, c.y.hypot(c.z - ZC) - RC);
+                let c = [q + n * R, q - n * R]
+                    .into_iter()
+                    .max_by(|a, b| {
+                        let (x, y) = (off(*a), off(*b));
+                        (x.0 + x.1).total_cmp(&(y.0 + y.1))
+                    })
+                    .unwrap();
+                let (off_hub, off_crown) = off(c);
+                assert!((off_hub - R).abs() < 1e-6, "{q:?} {off_hub}");
+                assert!((off_crown - R).abs() < 1e-6, "{q:?} {off_crown}");
+            }
+        }
+    }
+    crowns
+}
+
+/// The `n` nodes and weights of Gauss–Legendre quadrature on [−1, 1], each node by Newton steps
+/// on the Legendre polynomial from the usual cosine estimate (Abramowitz and Stegun 1964, 25.4.29).
+fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
+    (0..n)
+        .map(|i| {
+            let mut x = (PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
+            let mut dp = 1.0;
+            for _ in 0..100 {
+                let (mut p0, mut p1) = (1.0, x);
+                for k in 2..=n {
+                    let k = k as f64;
+                    (p0, p1) = (p1, ((2.0 * k - 1.0) * x * p1 - (k - 1.0) * p0) / k);
+                }
+                dp = n as f64 * (x * p1 - p0) / (x * x - 1.0);
+                let step = p1 / dp;
+                x -= step;
+                if step.abs() <= 1e-16 {
+                    break;
+                }
+            }
+            (x, 2.0 / ((1.0 - x * x) * dp * dp))
+        })
+        .collect()
+}
+
+/// ∫∫ `f`(a, b) over a from `a0` to `a1` in `pa` panels, b between `lims`(a) in `pb` panels, an
+/// 8-point Gauss–Legendre rule on each.
+fn integrate(
+    (a0, a1, pa): (f64, f64, usize),
+    lims: &dyn Fn(f64) -> (f64, f64),
+    pb: usize,
+    f: &dyn Fn(f64, f64) -> f64,
+) -> f64 {
+    let g = gauss_legendre(8);
+    let ha = (a1 - a0) / pa as f64;
+    let mut sum = 0.0;
+    for i in 0..pa {
+        for &(xa, wa) in &g {
+            let a = a0 + ha * (i as f64 + 0.5 * (xa + 1.0));
+            let (b0, b1) = lims(a);
+            if b1 <= b0 {
+                continue;
+            }
+            let hb = (b1 - b0) / pb as f64;
+            let mut inner = 0.0;
+            for j in 0..pb {
+                for &(xb, wb) in &g {
+                    inner += 0.5 * hb * wb * f(a, b0 + hb * (j as f64 + 0.5 * (xb + 1.0)));
+                }
+            }
+            sum += 0.5 * ha * wa * inner;
+        }
+    }
+    sum
+}
+
+/// The least of `f` over [`lo`, `hi`] about its least sample, by golden-section search (Kiefer,
+/// "Sequential minimax search for a maximum", Proc. AMS 4, 1953).
+fn least(f: &dyn Fn(f64) -> f64, lo: f64, hi: f64) -> (f64, f64) {
+    let n = 64;
+    let h = (hi - lo) / n as f64;
+    let at = (0..=n)
+        .map(|k| lo + h * k as f64)
+        .min_by(|&a, &b| f(a).total_cmp(&f(b)))
+        .unwrap();
+    let q = 0.5 * (5f64.sqrt() - 1.0);
+    let (mut a, mut b) = (at - h, at + h);
+    for _ in 0..100 {
+        let (c, d) = (b - q * (b - a), a + q * (b - a));
+        if f(c) < f(d) {
+            b = d;
+        } else {
+            a = c;
+        }
+    }
+    let t = 0.5 * (a + b);
+    (t, f(t))
+}
+
+/// The height of the crown's round over the plan point (`x`, `y`), x < 0 < y: where the lowest of
+/// the balls that touch the hub and the crown and stand over it meets the line up from it, if
+/// that point lies on the ball's arc between its two contacts; else none, the round not standing
+/// over the point.
+fn crown_round(x: f64, y: f64) -> Option<f64> {
+    let rho = HUB + R;
+    let centre = |t: f64| {
+        let (cx, cy) = (-rho * t.cos(), rho * t.sin());
+        Vec3::new(cx, cy, ZC + ((RC + R).powi(2) - cy * cy).sqrt())
+    };
+    let low = |t: f64| {
+        let c = centre(t);
+        let d2 = (x - c.x).powi(2) + (y - c.y).powi(2);
+        if d2 < R * R {
+            c.z - (R * R - d2).sqrt()
+        } else {
+            f64::INFINITY
+        }
+    };
+    let about = y.atan2(-x);
+    let span = 1.05 * (R / rho).asin();
+    let (t, z) = least(&low, about - span, about + span);
+    if !z.is_finite() {
+        return None;
+    }
+    let c = centre(t);
+    let u = Vec3::new(x, y, z) - c;
+    let to_hub = Vec3::new(t.cos(), -t.sin(), 0.0);
+    let to_crown = Vec3::new(0.0, -c.y, ZC - c.z) * (1.0 / c.y.hypot(c.z - ZC));
+    let n = to_hub.cross(to_crown);
+    (to_hub.cross(u).dot(n) >= 0.0 && u.cross(to_crown).dot(n) >= 0.0).then_some(z)
+}
+
+/// The height of the flat and its round to the hub over the plan point at `rho` from the axis.
+fn flat_round(rho: f64) -> f64 {
+    let d = HUB + R - rho;
+    if d > 0.0 && d < R {
+        FLAT + R - (R * R - d * d).sqrt()
+    } else {
+        FLAT
+    }
+}
+
+/// The plan of the bar's quarter x < 0 < y outside the hub: y from 0 to W, x from the hub out by
+/// twice the round's radius, all either round can reach.
+fn x_hub(y: f64) -> f64 {
+    -(HUB * HUB - y * y).sqrt()
+}
+
+fn bar_plan(f: &dyn Fn(f64, f64) -> f64) -> f64 {
+    integrate(
+        (0.0, W, 320),
+        &|y| (x_hub(y) - 2.0 * R, x_hub(y)),
+        32,
+        &|y, x| f(x, y),
+    )
+}
+
+/// What the crown's round adds over the plan point (`x`, `y`) where the flat's round was made
+/// before it: from the lower of the flat's round and the crown, the top the flat's round left,
+/// to the lower of the flat's round and the crown's.
+fn crown_after_flat(x: f64, y: f64) -> f64 {
+    let flat = flat_round(x.hypot(y));
+    let top = crown_round(x, y).map_or(crown(y), |t| t.max(crown(y)));
+    flat.min(top) - flat.min(crown(y))
+}
+
+/// The volume the crown's round adds after the flat's, over the plan's four quarters.
+fn crown_over_flat() -> f64 {
+    4.0 * bar_plan(&crown_after_flat)
+}
+
+/// The volume the flat's round adds: under the crown, which cut it.
+fn flat_alone() -> f64 {
+    4.0 * bar_plan(&|x, y| {
+        let c = crown(y);
+        flat_round(x.hypot(y)).min(c) - FLAT.min(c)
+    })
+}
+
+fn assert_close(what: &str, got: f64, expected: f64) {
+    // The quadrature's integrands kink where one top passes below the other, so it converges
+    // slowly: its figures here lie within 3e-5 of their own limit.
+    assert!(
+        (got - expected).abs() <= 1e-4 * expected,
+        "{what}: {got} {expected}"
+    );
+}
+
+#[test]
+fn the_crown_s_round_crosses_the_flat_s_round_made_first() {
+    // The flat lies a little below the crown's highest line, so the crown cut the flat's round
+    // all along when that was made; the crown's round, run on over the flat, puts back what lies
+    // inside both, and the two rounds crease where they cross, past the flat's edge.
+    let flat = rounded(&[&[HUB_FLAT]]);
+    let both = rounded(&[&[HUB_FLAT], &[HUB_CROWN]]);
+    assert!(watertight(&both));
+    assert!(assert_ball_touches(&both, "s1") >= 4);
+    let added = measure::volume(&both) - measure::volume(&flat);
+    assert_close("the crown's round", added, crown_over_flat());
+}
+
+#[test]
+fn the_crown_s_round_and_the_flat_s_in_one_fillet_cross_as_made_one_after_the_other() {
+    // In one fillet the flat's round, swept, is made first and the crown's rolled over it.
+    let b = body();
+    let both = rounded(&[&[HUB_CROWN, HUB_FLAT]]);
+    assert!(watertight(&both));
+    assert!(assert_ball_touches(&both, "s0") >= 4);
+    assert_close(
+        "the two rounds",
+        measure::volume(&both) - measure::volume(&b),
+        flat_alone() + crown_over_flat(),
+    );
+}

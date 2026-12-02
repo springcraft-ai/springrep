@@ -6,11 +6,14 @@
 //! In each section the solid is the ball's arc between its contacts, closed behind them: on the
 //! side `keep`, whose face is one plane, along that plane from the contact past the chain's
 //! point; on the other side, carried a little way off the face from the contact, away from the
-//! ball, and straight across to the first. The faces there are no part of the blend: past a
-//! concave edge they lie inside the body, which takes them in when the piece is added, and past a
-//! convex one outside it, where cutting the piece takes nothing. The faces along the chain are the
-//! fitted segments' own blend surfaces and contact curves, each closing face a ruled surface on
-//! the same knots, and the two ends are the sections there, which lie in planes.
+//! ball, and straight across to the first. Where neither side's face is a plane, both contacts
+//! are carried off their faces so, and the section closes through a point the same way behind the
+//! chain's ([`lifted`]): a piece rolled over a round made earlier (`over_rounds`). The faces
+//! there are no part of the blend: past a concave edge they lie inside the body, which takes them
+//! in when the piece is added, and past a convex one outside it, where cutting the piece takes
+//! nothing. The faces along the chain are the fitted segments' own blend surfaces and contact
+//! curves, each closing face a ruled surface on the same knots, and the two ends are the sections
+//! there, which lie in planes.
 
 use std::collections::BTreeSet;
 
@@ -33,10 +36,14 @@ pub(in crate::blend) const MARK: &str = "#rolled";
 pub(in crate::blend) struct Spec {
     /// How far past each end of its chain the piece runs on, along the chain continued.
     pub run: f64,
-    /// The side whose face, one plane all along, the piece's side lies on.
-    pub keep: usize,
+    /// The side whose face, one plane all along, the piece's side lies on; none where neither
+    /// side's face is, and the piece is closed off both its faces ([`lifted`]).
+    pub keep: Option<usize>,
     /// How far the piece is carried past its faces behind its contacts.
     pub lift: f64,
+    /// Whether the piece may run on through its chain's tangent vertices as one face, as a
+    /// blend sewn into the body does ([`super::Stretch`]), or is cut at each.
+    pub join: bool,
 }
 
 /// One coedge of a loop being built: the edge, whether against its parameter, and its parameter
@@ -52,7 +59,10 @@ pub(super) fn solid(
     names: &[BTreeSet<FaceName>],
     spec: &Spec,
 ) -> Result<Brep> {
-    let (kk, kl) = (spec.keep, 1 - spec.keep);
+    let Some(kk) = spec.keep else {
+        return lifted(ctx, roll, segments, names, spec);
+    };
+    let kl = 1 - kk;
     let keep_face = roll.links[0].faces[kk];
     if roll.links.iter().any(|l| l.faces[kk] != keep_face) {
         return unsupported("made as a solid whose side changes face");
@@ -369,6 +379,298 @@ pub(super) fn solid(
                 (b.lifted, true, None),
             ]
         };
+        faces.push(plane_face(
+            &mut out,
+            plane,
+            normal,
+            loop_,
+            [FaceName::new(MARK, "behind")],
+        )?);
+    }
+    let shell = out.add_shell(faces);
+    out.add_solid(vec![shell]);
+    let problems = check::check(&out);
+    if !problems.is_empty() {
+        return unsupported(&format!(
+            "made as a solid that does not check: {}",
+            problems[0]
+        ));
+    }
+    Ok(out)
+}
+
+/// The piece made from `segments` where neither side's face is a plane all along: each section
+/// closed behind both its contacts, each carried a little way off its face away from the ball,
+/// and from each of those straight to a point the same way behind the chain's, so the section
+/// takes in the corner between its faces. The faces behind the contacts are ruled surfaces on
+/// the segments' own knots, as [`solid`]'s are, and the two ends lie in the end sections' planes.
+fn lifted(
+    ctx: &Ctx,
+    roll: &Roll,
+    segments: &[Segment],
+    names: &[BTreeSet<FaceName>],
+    spec: &Spec,
+) -> Result<Brep> {
+    if segments.is_empty() {
+        return unsupported("made as a solid of no segment");
+    }
+    let lift = spec.lift;
+    // A section's contacts and centre, and the points behind it: off contact 0, behind the
+    // chain's point, and off contact 1, each away from the ball.
+    struct Behind {
+        contact: [Point3; 2],
+        q: [Point3; 3],
+        centre: Point3,
+    }
+    let behind = |t: f64, guess: Option<Point3>| -> Result<Behind> {
+        let sec = roll.section(t, guess)?;
+        // The chain's point, taken into the plane of the section's arc, which a section square
+        // to the centres' path need not hold it in.
+        let (p, _, _) = roll.frame(roll.place(t))?;
+        let Some(normal) = (sec.contact[0] - sec.centre)
+            .cross(sec.contact[1] - sec.centre)
+            .unit()
+        else {
+            return unsupported("made as a solid whose section closes up");
+        };
+        let p = p - normal * (p - sec.centre).dot(normal);
+        let away = |from: Point3| (from - sec.centre).unit();
+        let (Some(a0), Some(a1), Some(ap)) = (away(sec.contact[0]), away(sec.contact[1]), away(p))
+        else {
+            return unsupported("made as a solid whose section closes up");
+        };
+        Ok(Behind {
+            contact: sec.contact,
+            q: [
+                sec.contact[0] + a0 * lift,
+                p + ap * lift,
+                sec.contact[1] + a1 * lift,
+            ],
+            centre: sec.centre,
+        })
+    };
+    // Each segment's three curves behind its contacts, interpolated at its own parameters.
+    let mut qs: Vec<[BSpline; 3]> = Vec::with_capacity(segments.len());
+    for sg in segments {
+        ctx.poll()?;
+        let count = sg.contact[0].control_points().len();
+        if count < 4 {
+            return unsupported("made as a solid of too few sections");
+        }
+        let params: Vec<f64> = (0..count)
+            .map(|i| sg.a + (sg.b - sg.a) * i as f64 / (count - 1) as f64)
+            .collect();
+        let mut guess = None;
+        let mut rows: [Vec<Point3>; 3] = std::array::from_fn(|_| Vec::with_capacity(count));
+        for &t in &params {
+            let b = behind(t, guess)?;
+            guess = Some(b.centre);
+            for (row, q) in rows.iter_mut().zip(b.q) {
+                row.push(q);
+            }
+        }
+        let q = [
+            BSpline::interpolate_at(&rows[0], &params)?,
+            BSpline::interpolate_at(&rows[1], &params)?,
+            BSpline::interpolate_at(&rows[2], &params)?,
+        ];
+        let same = |c: &BSpline| {
+            let (x, y) = (c.knots(), sg.contact[0].knots());
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|(p, q)| (p - q).abs() <= 1e-12 * (1.0 + p.abs()))
+        };
+        if !q.iter().all(same) || !same(&sg.contact[1]) {
+            return unsupported("made as a solid of a segment not fitted on even steps");
+        }
+        qs.push(q);
+    }
+
+    let mut out = Brep::new();
+    let mut pool: Vec<VertexId> = Vec::new();
+    let mut vertex_at = |out: &mut Brep, p: Point3| -> VertexId {
+        if let Some(&w) = pool
+            .iter()
+            .find(|&&w| out.vertex(w).point.dist(p) <= tol::LINEAR)
+        {
+            return w;
+        }
+        let w = out.add_vertex(p);
+        pool.push(w);
+        w
+    };
+    let line = |out: &mut Brep, a: (VertexId, Point3), b: (VertexId, Point3)| -> Result<EdgeId> {
+        let Some((l, len)) = Line::through(a.1, b.1) else {
+            return unsupported("made as a solid whose section closes up");
+        };
+        Ok(out.add_edge(Curve::Line(l), (0.0, len), a.0, b.0))
+    };
+
+    // At each bound: the section's arc, and the lines round behind it from contact 0 to contact
+    // 1, through the three points behind ([`Behind`]); and its five points, the contacts first.
+    let mut bounds: Vec<f64> = segments.iter().map(|sg| sg.a).collect();
+    bounds.push(segments.last().expect("checked above").b);
+    let last = bounds.len() - 1;
+    struct Bound {
+        arc: EdgeId,
+        // Contact 0 to q0, q0 to q1, q1 to q2, and contact 1 to q2.
+        lines: [EdgeId; 4],
+        v: [VertexId; 5],
+        centre: Point3,
+    }
+    let mut at: Vec<Bound> = Vec::with_capacity(bounds.len());
+    for &s in &bounds {
+        let sec = roll.section(s, None)?;
+        let b = behind(s, Some(sec.centre))?;
+        let (c, q) = (b.contact, b.q);
+        let v = [c[0], c[1], q[0], q[1], q[2]].map(|p| vertex_at(&mut out, p));
+        let arc = out.add_edge(Curve::Nurbs(Box::new(sec.curve()?)), (0.0, 1.0), v[0], v[1]);
+        let lines = [
+            line(&mut out, (v[0], c[0]), (v[2], q[0]))?,
+            line(&mut out, (v[2], q[0]), (v[3], q[1]))?,
+            line(&mut out, (v[3], q[1]), (v[4], q[2]))?,
+            line(&mut out, (v[1], c[1]), (v[4], q[2]))?,
+        ];
+        at.push(Bound {
+            arc,
+            lines,
+            v,
+            centre: b.centre,
+        });
+    }
+    let row = |v: f64| {
+        Some(PCurve::Affine {
+            origin: Vec2::new(0.0, v),
+            dir: Vec2::new(1.0, 0.0),
+        })
+    };
+    let column = |u: f64, out: &Brep, e: EdgeId| {
+        let len = out.edge(e).range.1;
+        Some(PCurve::Affine {
+            origin: Vec2::new(u, 0.0),
+            dir: Vec2::new(0.0, 1.0 / len),
+        })
+    };
+    let ruled = |p: &BSpline, q: &BSpline| -> Result<NurbsSurface> {
+        let count = p.control_points().len();
+        let mut ctrl = Vec::with_capacity(2 * count);
+        for i in 0..count {
+            ctrl.extend([p.control_points()[i], q.control_points()[i]]);
+        }
+        NurbsSurface::new(
+            (3, 1),
+            (p.knots().to_vec(), vec![0.0, 0.0, 1.0, 1.0]),
+            (count, 2),
+            ctrl,
+            None,
+        )
+    };
+    let mut faces = Vec::new();
+    for (j, sg) in segments.iter().enumerate() {
+        ctx.poll()?;
+        let (a, b) = (sg.a, sg.b);
+        let mid = 0.5 * (a + b);
+        let (lo, hi) = (&at[j], &at[j + 1]);
+        let along = |out: &mut Brep, c: &BSpline, k: usize| {
+            out.add_edge(Curve::BSpline(c.clone()), (a, b), lo.v[k], hi.v[k])
+        };
+        let c = [
+            along(&mut out, &sg.contact[0], 0),
+            along(&mut out, &sg.contact[1], 1),
+        ];
+        let e = [
+            along(&mut out, &qs[j][0], 2),
+            along(&mut out, &qs[j][1], 3),
+            along(&mut out, &qs[j][2], 4),
+        ];
+        let inside = behind(mid, None)?;
+        // The blend face, facing the ball.
+        let surface = Surface::Nurbs(Box::new(sg.surface.clone()));
+        let x = surface.eval(mid, 0.5);
+        let arc_col = |u: f64| {
+            Some(PCurve::Affine {
+                origin: Vec2::new(u, 0.0),
+                dir: Vec2::new(0.0, 1.0),
+            })
+        };
+        let blend = vec![
+            (c[0], false, row(0.0)),
+            (hi.arc, false, arc_col(b)),
+            (c[1], true, row(1.0)),
+            (lo.arc, true, arc_col(a)),
+        ];
+        let pk = roll.links[sg.link].pk;
+        faces.push(spline_face(
+            &mut out,
+            surface,
+            (mid, inside.centre - x),
+            blend,
+            names[pk].iter().cloned(),
+        )?);
+        // Round behind the section, each face facing away from its middle.
+        let middle =
+            (inside.contact[0] + inside.contact[1] + inside.q[0] + inside.q[1] + inside.q[2] + x)
+                / 6.0;
+        let curves = [
+            (&sg.contact[0], c[0]),
+            (&qs[j][0], e[0]),
+            (&qs[j][1], e[1]),
+            (&qs[j][2], e[2]),
+            (&sg.contact[1], c[1]),
+        ];
+        for w in 0..4 {
+            // The last runs from contact 1 to the curve behind it, as its lines do.
+            let (bottom, top) = if w == 3 {
+                (curves[4], curves[3])
+            } else {
+                (curves[w], curves[w + 1])
+            };
+            let surface = Surface::Nurbs(Box::new(ruled(bottom.0, top.0)?));
+            let x = surface.eval(mid, 0.5);
+            let loop_ = vec![
+                (bottom.1, false, row(0.0)),
+                (hi.lines[w], false, column(b, &out, hi.lines[w])),
+                (top.1, true, row(1.0)),
+                (lo.lines[w], true, column(a, &out, lo.lines[w])),
+            ];
+            faces.push(spline_face(
+                &mut out,
+                surface,
+                (mid, x - middle),
+                loop_,
+                [FaceName::new(MARK, "behind")],
+            )?);
+        }
+    }
+    // The two ends, each in its section's plane, facing on along the chain.
+    for (bi, outward) in [(0, -1.0), (last, 1.0)] {
+        let s = bounds[bi];
+        let b = &at[bi];
+        let step = 1e-3 * roll.radius;
+        let ahead = roll.section(s + step, Some(b.centre))?.centre;
+        let behind_ = roll.section(s - step, Some(b.centre))?.centre;
+        let along = (ahead - behind_) * outward;
+        let pts = b.v.map(|v| out.vertex(v).point);
+        let normal = (pts[1] - pts[0]).cross(pts[3] - pts[0]);
+        let normal = if normal.dot(along) < 0.0 {
+            -normal
+        } else {
+            normal
+        };
+        let Some(normal) = normal.unit() else {
+            return unsupported("made as a solid whose end section closes up");
+        };
+        let plane = Plane {
+            frame: Frame::new(pts[0], normal, pts[1] - pts[0])?,
+        };
+        let loop_ = vec![
+            (b.arc, false, None),
+            (b.lines[3], false, None),
+            (b.lines[2], true, None),
+            (b.lines[1], true, None),
+            (b.lines[0], true, None),
+        ];
         faces.push(plane_face(
             &mut out,
             plane,
