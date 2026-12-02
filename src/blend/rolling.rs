@@ -1398,9 +1398,25 @@ impl Roll<'_> {
                     }
                     (Some(si), None) | (None, Some(si)) => {
                         let sl = &self.slides[si];
-                        let at = root(&|x| {
+                        let g = |x: f64| -> Result<Option<f64>> {
                             Ok(self.beyond(sl, self.foot_on(sl.own, section(x)?.centre).0))
-                        })?;
+                        };
+                        // The contact passes between the two faces only over the edge between
+                        // them. Where it leaves the far face elsewhere, over an edge the far
+                        // face does not meet its own face tangentially along, as at a round's
+                        // flat end, the ball's contact jumps from one face to the other there.
+                        if !matches!(
+                            (g(wide_a)?, g(wide_b)?),
+                            (Some(ga), Some(gb)) if ga.signum() != gb.signum()
+                        ) {
+                            return unsupported(
+                                "whose contact runs off the next face other than back over the \
+                                 tangent edge it came by: there the ball's contact would jump \
+                                 from that face back onto its own, and no ball rolls on touching \
+                                 both",
+                            );
+                        }
+                        let at = root(&g)?;
                         out.crossings.push((si, at));
                         from = at;
                     }

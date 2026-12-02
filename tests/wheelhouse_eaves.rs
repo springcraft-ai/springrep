@@ -913,6 +913,21 @@ fn eaves_cross_past_a_house_corner_that_stands_near_the_roof_s_rounded_corner() 
 }
 
 #[test]
+fn a_rim_rolled_on_one_eave_is_refused_where_its_contact_would_jump_off_the_eave_s_end() {
+    // With the rims still sharp, one eave fits on the flat and is swept as its exact cylinder,
+    // ending square on the planes of the walls either side. The rim's round asked for after it
+    // runs on over the eave's round, where the flat between the two is narrower than the rim's
+    // strip, but the eave's round stops at its flat ends: there the rim's ball would leave the
+    // round over a sharp edge and land back on the flat, its contact jumping from the one to
+    // the other, as no rolling ball's does. The refusal says so.
+    let body = wheelhouse(false);
+    let edges = eave_edges(&body);
+    let b = fillet_edges(&body, &[edges[0]], R, "eave").unwrap();
+    let why = fillet(&b, &RIMS, RIM, "rim").unwrap_err().to_string();
+    assert!(why.contains("contact would jump"), "{why}");
+}
+
+#[test]
 fn eaves_that_roll_onto_the_rim_cross_past_the_house_s_sharp_corners() {
     // With the rims rounded first every eave rolls onto the rim's rounds, and no one section
     // sweeps any of them: the rounds turn the roof's corners beside each wall's ends. All four
