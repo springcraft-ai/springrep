@@ -23,7 +23,11 @@
 //! whose edge runs into one other face is extended past it and
 //! trimmed by that face's surface, and by the faces past any short edge its contact runs beyond
 //! (`run`); on a curved
-//! face met at a glancing angle it runs on only until that surface takes in its whole section. A
+//! face met at a glancing angle it runs on only until that surface takes in its whole section, or,
+//! where its edge runs on tangentially into the face's own rounded edge, stops at its vertex and is
+//! cut back by that surface carried on past the face; a piece round a circular edge that leaves
+//! the plane it ends on along its tangent stops at its vertex the same way, cut back by that
+//! plane carried on past the face. A
 //! concave piece whose strip is wider than its face runs over the face's convex edge and is
 //! trimmed by the face past it. A fillet wider than a plane face that runs on tangentially into
 //! the next rolls on over the edge between them: along a straight edge beside a cylinder along
@@ -911,20 +915,40 @@ fn blend_settled(
     // edge between their walls, crosses that round past the corner as it would had the two
     // been asked for together ([`Earlier`]): the piece stops on the earlier one's wall, where
     // its edge ended before that round was made, and an edge that lies wholly past it has none.
+    // A round no picked edge runs out to the end of, every edge it is found by lying wholly past
+    // its wall, is crossed by nothing: those edges are blended as they lie, against the round's
+    // surface ([`glancing_run`]).
+    let found: Vec<Vec<Earlier>> = picked
+        .iter()
+        .map(|pk| match kind {
+            Kind::Fillet { .. } => earlier_rounds(body, pk),
+            Kind::Chamfer { .. } => Vec::new(),
+        })
+        .collect();
+    let crossed = |e: &Earlier| {
+        found.iter().flatten().any(|o| {
+            o.end.is_some()
+                && o.names == e.names
+                && o.wall.0.dist(e.wall.0) <= tol::LINEAR
+                && o.wall.1.dot(e.wall.1) > 0.0
+                && parallel(o.wall.1, e.wall.1)
+        })
+    };
     let mut earlier: Vec<Earlier> = Vec::new();
     let mut meets: HashMap<EdgeId, [Option<usize>; 2]> = HashMap::default();
     let mut whole: Vec<bool> = Vec::with_capacity(picked.len());
-    for pk in &picked {
+    for (pk, found) in picked.iter().zip(&found) {
         let mut met = [None, None];
         let mut past = false;
-        if let Kind::Fillet { .. } = kind {
-            for found in earlier_rounds(body, pk) {
-                match found.end {
-                    Some(end) => met[end] = Some(earlier.len()),
-                    None => past = true,
-                }
-                earlier.push(found);
+        for e in found {
+            if !crossed(e) {
+                continue;
             }
+            match e.end {
+                Some(end) => met[end] = Some(earlier.len()),
+                None => past = true,
+            }
+            earlier.push(e.clone());
         }
         meets.insert(pk.edge, met);
         whole.push(past);
@@ -2686,6 +2710,7 @@ fn section(body: &Brep, pk: &Picked) -> Result<Section> {
 /// wall, under the roof both walls meet. Had the two been asked for together they would cross
 /// past the corner ([`crossing_tool`]); the earlier round is given the section it was made with
 /// again, from its own cylinder and the faces it touches, so they cross the same way now.
+#[derive(Clone)]
 struct Earlier {
     /// The earlier round's section and radius, on a path that starts at the corner and runs
     /// back along its wall.
@@ -3687,7 +3712,15 @@ fn overlap(
                     let (q2, inside) = in_section(&sections[i], q);
                     let reach = (q2 - sections[i].p).dot(dir);
                     let off = (q2 - sections[i].p).cross(dir).abs();
-                    if inside && reach > tol::LINEAR && reach < wa + wb - tol::LINEAR && off < wa {
+                    // Strips that overlap by the tolerance meet, however the overlap rounds: read
+                    // with its few ulps to spare, as the sewing reads the gap between their
+                    // contacts, which it joins in one vertex.
+                    let over = wa + wb - reach;
+                    if inside
+                        && reach > tol::LINEAR
+                        && !tol::within(over, tol::LINEAR, q)
+                        && off < wa
+                    {
                         return Some(Overlap {
                             edges: [i, j],
                             sides: [k, l],
@@ -4085,7 +4118,11 @@ const GLANCING: f64 = 0.05;
 /// bound, where the curved surface takes in its whole section within a short run. The run is the
 /// middle of the first stretch past the end over which every point of the end section lies on
 /// the side `clip` takes away, and with it how far back along the piece any point lies on that
-/// side. None where the end is not of that kind, or no such stretch exists.
+/// side. Where no such stretch exists but the end section already lies on that side or on the
+/// surface at the vertex, as where the edge runs on tangentially into a rounded edge and the
+/// surface touches the section along one of its faces, the run is nil: the piece stops at the
+/// vertex and the surface, carried on past its face, cuts it back. None where the end is not of
+/// that kind, or neither holds.
 fn glancing_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64, f64)> {
     let Path::Prism { frame, .. } = s.path else {
         return None;
@@ -4107,24 +4144,10 @@ fn glancing_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64,
     if (radial - axis * slope).unit_or_zero().dot(onward).abs() >= GLANCING {
         return None;
     }
-    const ARC_SAMPLES: usize = 16;
-    let mut cap: Vec<Vec2> = Vec::new();
-    for sg in o.profile.loops.iter().flat_map(|l| &l.segments) {
-        match sg.segment {
-            Segment::Arc {
-                center,
-                radius,
-                start,
-                sweep,
-            } => cap.extend((0..ARC_SAMPLES).map(|i| {
-                let a = start + sweep * i as f64 / ARC_SAMPLES as f64;
-                center + Vec2::new(a.cos(), a.sin()) * radius
-            })),
-            _ => cap.push(sg.segment.start()),
-        }
-    }
+    let cap = cap_points(o);
     // Each cap point p + onward·t lies off the surface by f(t) = A·t² + 2B·t + C, negative inside.
-    let quadratics: Vec<[f64; 3]> = cap
+    // With it, how far off zero f may be for a point the tolerance puts on the surface.
+    let quadratics: Vec<[f64; 4]> = cap
         .iter()
         .map(|&q| {
             let p = s.path.place(q, k == 1) - origin;
@@ -4135,18 +4158,28 @@ fn glancing_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64,
                 arho.dot(arho) - slope * slope * ah * ah,
                 rho.dot(arho) - slope * ah * r,
                 rho.dot(rho) - r * r,
+                2.0 * r.abs() * tol::LINEAR,
             ]
         })
         .collect();
     let gone = |t: f64| {
-        quadratics.iter().all(|&[a, b, c]| {
+        quadratics.iter().all(|&[a, b, c, _]| {
             let f = a * t * t + 2.0 * b * t + c;
             if inside { f > 0.0 } else { f < 0.0 }
         })
     };
+    // The surface already takes the end section in at the vertex, every point of it on the side
+    // the clip takes away or on the surface itself, where the surface touches one of the piece's
+    // faces along its line through the vertex. The piece stops there and the surface trims it
+    // back.
+    let at_end = quadratics.iter().all(
+        |&[_, _, c, slack]| {
+            if inside { c > -slack } else { c < slack }
+        },
+    );
     let mut roots: Vec<f64> = quadratics
         .iter()
-        .flat_map(|&[a, b, c]| {
+        .flat_map(|&[a, b, c, _]| {
             let disc = b * b - a * c;
             if a.abs() <= f64::EPSILON || disc < 0.0 {
                 return Vec::new();
@@ -4167,7 +4200,79 @@ fn glancing_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64,
         }
     }
     let last = *roots.last()?;
-    gone(last + o.radius).then_some((last + o.radius, back))
+    if gone(last + o.radius) {
+        return Some((last + o.radius, back));
+    }
+    at_end.then_some((0.0, back))
+}
+
+/// Points round the outline of a piece's section: each segment's start, and along each arc.
+fn cap_points(o: &Outline) -> Vec<Vec2> {
+    const ARC_SAMPLES: usize = 16;
+    let mut cap: Vec<Vec2> = Vec::new();
+    for sg in o.profile.loops.iter().flat_map(|l| &l.segments) {
+        match sg.segment {
+            Segment::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => cap.extend((0..ARC_SAMPLES).map(|i| {
+                let a = start + sweep * i as f64 / ARC_SAMPLES as f64;
+                center + Vec2::new(a.cos(), a.sin()) * radius
+            })),
+            _ => cap.push(sg.segment.start()),
+        }
+    }
+    cap
+}
+
+/// A ring's run past end `k` onto a plane its edge runs along there, as where a rounded edge
+/// leaves the wall it ends on along its tangent: the plane's normal lies square to the edge, so
+/// its tangent plane gives no run, and the ring turned on only comes back towards the plane.
+/// Where the whole end section already lies on the side the plane takes away, or on the plane, at
+/// the vertex, the piece stops there and the plane, carried on past its face, cuts it back. The
+/// run is nil, and with it how far from the vertex the plane takes material: the farthest any
+/// point of the end section, turned back along the ring, gets before it comes out on the side the
+/// plane keeps. None where the end is not of that kind.
+fn ring_stop(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64, f64)> {
+    let Path::Ring {
+        circle,
+        t0,
+        span,
+        full: false,
+    } = s.path
+    else {
+        return None;
+    };
+    let Clip::Plane { origin, keep } = *clip else {
+        return None;
+    };
+    let end = if k == 1 { t0 + span } else { t0 };
+    if circle.z.cross(circle.radial(end)).dot(keep).abs() >= GLANCING {
+        return None;
+    }
+    let off = |p: Point3| (p - origin).dot(keep);
+    let cap = cap_points(o);
+    if cap
+        .iter()
+        .any(|&q| off(s.path.place(q, k == 1)) > tol::LINEAR)
+    {
+        return None;
+    }
+    const STEPS: usize = 64;
+    let at = s.path.place(s.p, k == 1);
+    let back = if k == 1 { -span } else { span };
+    let mut most: f64 = 0.0;
+    for q in cap {
+        let out = (1..=STEPS).find_map(|i| {
+            let a = end + back * i as f64 / STEPS as f64;
+            let p = circle.origin + circle.radial(a) * q.x + circle.z * q.y;
+            (off(p) >= 0.0).then(|| p.dist(at))
+        })?;
+        most = most.max(out);
+    }
+    Some((0.0, most))
 }
 
 /// Where end `k` of a piece lies on its edge, how far past it the piece's material reaches, and
@@ -4186,7 +4291,8 @@ fn end_reach(s: &Section, o: &Outline, end: End, k: usize) -> Result<(Point3, f6
     let (ext, back) = match end {
         End::Exact => (0.0, 0.0),
         End::Short(d) => (-d, 0.0),
-        End::Trim(clip) => match glancing_run(s, o, &clip, k) {
+        End::Trim(clip) => match glancing_run(s, o, &clip, k).or_else(|| ring_stop(s, o, &clip, k))
+        {
             Some(run) => run,
             None => {
                 let ext = overrun(o, &clip, at, along)?;

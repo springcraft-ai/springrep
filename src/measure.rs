@@ -821,6 +821,59 @@ fn uv_rate(su: Vec3, sv: Vec3, dp: Vec3) -> Vec2 {
     .unwrap_or(Vec2::ZERO)
 }
 
+/// How near a surface's two rates come to running together, as the squared sine of the angle
+/// between them, below which a projected pcurve's rate is not taken from them ([`chords`]).
+const FOLD: f64 = 1e-4;
+
+/// `∮ G dv` (or `−∮ H du`) along the stretch `(from, to)` of an edge's parameter, by chords
+/// between its parameter-plane points `uv`, the number of them doubled until the sum moves by no
+/// more than `tol`.
+///
+/// Along a fold of its surface, where the two rates run together (the edge of an envelope's sheet,
+/// where a swept body's face stops), a projected pcurve's rate, the curve's direction resolved
+/// along them, is a quotient of two roundings, and its points are found only to within as much
+/// across the fold, where the surface barely moves. Taken between the points themselves, the
+/// integral runs round the region they bound, which differs from the face's by slivers where
+/// `|su × sv|` vanishes, and so not in its measures.
+fn chords<const K: usize>(
+    uv: &dyn Fn(f64) -> Vec2,
+    g: &dyn Fn(Vec2) -> [f64; K],
+    inner_v: bool,
+    (from, to): (f64, f64),
+    tol: [f64; K],
+) -> [f64; K] {
+    let sum = |n: usize| -> [f64; K] {
+        let mut out = [0.0; K];
+        let mut prev = (uv(from), g(uv(from)));
+        for k in 1..=n {
+            let at = uv(from + (to - from) * k as f64 / n as f64);
+            let next = g(at);
+            let d = if inner_v {
+                prev.0.x - at.x
+            } else {
+                at.y - prev.0.y
+            };
+            for i in 0..K {
+                out[i] += 0.5 * (prev.1[i] + next[i]) * d;
+            }
+            prev = (at, next);
+        }
+        out
+    };
+    let mut n = 64;
+    let mut last = sum(n);
+    while n < 1 << 16 {
+        n *= 2;
+        let next = sum(n);
+        let settled = (0..K).all(|i| (next[i] - last[i]).abs() <= tol[i]);
+        last = next;
+        if settled {
+            break;
+        }
+    }
+    last
+}
+
 /// `∮ G dv` (or `−∮ H du`) along one coedge, in its direction, each value to its own tolerance.
 /// `table` is its entry of [`pcurve_tables`]; `polar` takes it past its surface's poles.
 #[allow(clippy::too_many_arguments)]
@@ -961,7 +1014,59 @@ fn coedge_integral<const K: usize>(
                     || at_pole(table.last()))
         }) {
             Some(polar) => past_poles(polar, &uv_and_rate, table, (a, z), cuts, tol, rel),
-            None => integrate_pieces(&f, &cuts, tol, rel),
+            None => {
+                let projected = matches!(coedge.pcurve, PCurve::Projected { .. });
+                let folded = |t: f64| {
+                    let uv = uv_and_rate(t).0;
+                    let (_, su, sv) = surface.d1(uv.x, uv.y);
+                    let n = su.cross(sv);
+                    n.dot(n) < FOLD * su.dot(su) * sv.dot(sv)
+                };
+                let g = |uv: Vec2| {
+                    if inner_v {
+                        inner(uv.x, uv.y)
+                    } else {
+                        inner(uv.y, uv.x)
+                    }
+                };
+                let mut sum = [0.0; K];
+                let (mut lo, mut hi) = (t0, t1);
+                for at_start in [true, false] {
+                    let (end, toward) = if at_start { (t0, hi) } else { (t1, lo) };
+                    if !projected || end == toward || !folded(end) {
+                        continue;
+                    }
+                    // Where the stretch from the end that lies along the fold stops, by bisection.
+                    let (mut inside, mut outside) = (end, toward);
+                    for _ in 0..60 {
+                        let m = 0.5 * (inside + outside);
+                        if folded(m) {
+                            inside = m;
+                        } else {
+                            outside = m;
+                        }
+                    }
+                    let part = chords(&|t| uv_and_rate(t).0, &g, inner_v, (end, outside), tol);
+                    for i in 0..K {
+                        sum[i] += if at_start { part[i] } else { -part[i] };
+                    }
+                    if at_start {
+                        lo = outside;
+                    } else {
+                        hi = outside;
+                    }
+                }
+                if lo < hi {
+                    let mut pieces = vec![lo];
+                    pieces.extend(cuts.into_iter().filter(|&c| c > lo && c < hi));
+                    pieces.push(hi);
+                    let rest = integrate_pieces(&f, &pieces, tol, rel);
+                    for i in 0..K {
+                        sum[i] += rest[i];
+                    }
+                }
+                sum
+            }
         },
     };
     // A fitted curve ends within the tolerance of its vertices, not on them, and the feet of its

@@ -4498,6 +4498,181 @@ fn a_spheroid_turned_from_a_whole_ellipse_is_written_on_the_half_its_face_lies_o
     round_trip(&hollow);
 }
 
+/// An arc whose centre lies past the axis it is turned about, run from the axis, where it meets
+/// it at an angle, turns into a face that closes on the axis in a point (#255): the round of a
+/// recess's corner turned about the corner's axis. The arc's circle crosses the axis twice, and
+/// turned a whole turn it covers each point twice; written with the whole circle for its meridian,
+/// such a face was measured off by the benchmark's reader, a recess cutter's volume short by
+/// 12447 in 1752043 and its area long by 5218, and the corner turned alone was read as a volume of
+/// -815 for its 1861. Since #260 the face is written on the half of the circle it lies on.
+///
+/// The profile is the circle of radius `R` about `(-c, 0)` beyond the axis `x = 0`, from where it
+/// crosses the axis down to where it crosses it again (a lemon), or down only to its widest point
+/// and back to the axis along a line (half a lemon, with a flat face that closes on the axis too),
+/// turned a whole turn and through 100°, upright and on a tilted frame. Each surface of revolution
+/// of the file has a spline meridian whose control points lie on one side of its axis, and the
+/// file, with pcurves and without, reads back as Pappus gives the solid: turned through `θ`, its
+/// volume is `θ·∫x dA` over the profile, and its turned faces' area `θ·∫x ds` along their
+/// meridians, with the profile's area twice over for the two ends of a partial turn. With
+/// `α = acos(c/R)`, the lemon's profile has area `A = R²(α − sin α cos α)` and `∫x dA =
+/// (2/3)R³sin³α − cA`, and its arc `∫x ds = 2R(R sin α − cα)`; half a lemon has half of each, and
+/// its line `∫x ds = (R − c)²/2`.
+#[test]
+fn a_face_turned_from_an_arc_centred_past_its_axis_closes_on_the_axis_as_built() {
+    let (c, r) = (1.0f64, 2.0f64);
+    let alpha = (c / r).acos();
+    let (sa, ca) = alpha.sin_cos();
+    let y0 = r * sa;
+    let centre = Vec2::new(-c, 0.0);
+    let arc = |from: f64, sweep: f64| NamedSegment::arc(centre, r, from, sweep, "round");
+    let lemon = Profile::outline(vec![
+        arc(alpha, -2.0 * alpha),
+        NamedSegment::line(Vec2::new(0.0, -y0), Vec2::new(0.0, y0), "axis"),
+    ]);
+    let half = Profile::outline(vec![
+        arc(alpha, -alpha),
+        NamedSegment::line(Vec2::new(r - c, 0.0), Vec2::ZERO, "floor"),
+        NamedSegment::line(Vec2::ZERO, Vec2::new(0.0, y0), "axis"),
+    ]);
+    let area = r * r * (alpha - sa * ca);
+    let moment = 2.0 / 3.0 * r.powi(3) * sa.powi(3) - c * area;
+    let along = 2.0 * r * (r * sa - c * alpha);
+    // (profile, its area, ∫x dA, ∫x ds along its turned faces' meridians)
+    let shapes = [
+        (&lemon, area, moment, along),
+        (
+            &half,
+            0.5 * area,
+            0.5 * moment,
+            0.5 * along + 0.5 * (r - c).powi(2),
+        ),
+    ];
+    let tilted = Frame::new(
+        Vec3::new(1.0, -2.0, 0.5),
+        Vec3::new(0.3, -0.4, 0.8),
+        Vec3::new(0.8, 0.6, 0.0),
+    )
+    .unwrap();
+    for (profile, a, m, s) in shapes {
+        for theta in [TAU, 100f64.to_radians()] {
+            let volume = theta * m;
+            let ends = if theta < TAU { 2.0 * a } else { 0.0 };
+            let want_area = theta * s + ends;
+            for place in [Frame::WORLD, tilted] {
+                let frame = Frame::new(place.origin, place.y * -1.0, place.x).unwrap();
+                let b = revolve(profile, &frame, place.origin, place.z, theta, "corner").unwrap();
+                for (got, want) in [
+                    (measure::volume(&b), volume),
+                    (measure::area(&b), want_area),
+                ] {
+                    assert!((got - want).abs() <= 1e-12 * want, "{got} vs {want}");
+                }
+                let bare = write_with(&b, "part", &WriteOptions::default().pcurves(false)).unwrap();
+                let meridians = revolution_meridians(&bare);
+                assert!(!meridians.is_empty());
+                for (meridian, signed) in meridians {
+                    assert!(
+                        meridian.contains("B_SPLINE_CURVE"),
+                        "a meridian written as {meridian}"
+                    );
+                    assert!(
+                        signed.iter().all(|&x| x >= -1e-12),
+                        "a meridian across its axis: {signed:?}"
+                    );
+                }
+                for text in [bare, write(&b, "part").unwrap()] {
+                    let back = read(text.as_bytes(), "imp").unwrap().brep;
+                    assert!(check::check(&back).is_empty(), "{:?}", check::check(&back));
+                    let got = [measure::volume(&back), measure::area(&back)];
+                    for (got, want) in got.into_iter().zip([volume, want_area]) {
+                        assert!((got - want).abs() <= 1e-12 * want, "{got} vs {want}");
+                    }
+                }
+                round_trip(&b);
+            }
+        }
+    }
+}
+
+/// A ball of radius 2 screwed two turns round a helix of radius 1.5 rising 3 a turn, tighter than
+/// the ball, sweeps a tube that folds: each side face's canal surface runs on past the line of its
+/// own parameters where it turns back on itself, and the face stops at that fold where the end
+/// ball meets it, an edge starting there. Written on its whole surface, the face let an independent
+/// reader find that edge on the sheet past the fold, and the solid read 245.85 for its 253.45 (the
+/// same ten times larger, and on a tilted axis). Each B-spline face is now written on its surface
+/// cut to the face's own box of parameters, so no written surface reaches past its face (on the
+/// previous commit the side faces' surfaces reach 0.005 past them).
+///
+/// The file, with pcurves and without, reads back as the solid springrep built within what its
+/// edges' tolerances leave open. The reader finds each face's boundary by projecting its edges'
+/// curves onto the face's surface, and a point of the boundary it finds and the one springrep
+/// holds each lie within the edge's tolerance of the same point of the curve, so within twice that
+/// of each other: the face between the two is a strip no wider. The area read moves by no more
+/// than `δA = Σ 2·tol·length` over the edges' uses, and the volume, the integral of `p·n/3` over
+/// the boundary, by no more than `R·δA/3`, `R` the furthest the solid's box reaches from the
+/// origin. Where the sweep's edges are all within 1e-7 of their faces the bounds are 1.7e-7 of the
+/// area and 7.0e-7 of the volume, and the read is 5e-10 off (aarch64 macOS, x86_64 Windows,
+/// wasm32); on x86_64 Linux the sweep makes the edge where the end ball meets one side face a
+/// tolerant one, 7.7e-6, the bounds are 1.0e-6 and 4.2e-6, and the read is 2.1e-7 and 2.3e-7 off.
+#[test]
+fn a_spline_face_is_written_on_its_surface_cut_to_the_face() {
+    let screw = crate::sweep::Motion::Screw {
+        screw: crate::sweep::Helix {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            rise: 3.0 / TAU,
+            sign: 1.0,
+        },
+        from: 0.0,
+        to: 2.0 * TAU,
+    };
+    let at = Frame::new(Vec3::new(1.5, 0.0, 0.0), Vec3::Z, Vec3::X).unwrap();
+    let ball = crate::primitive::sphere(&at, 2.0, "ball").unwrap();
+    let b = crate::sweep::solid(&ball, &screw, "screw").unwrap();
+    assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+    let want = [measure::volume(&b), measure::area(&b)];
+    let mut strips = 0.0;
+    for e in b.edge_ids() {
+        if b.edge(e).curve.is_some() {
+            let uses = b.edge_uses(e).len() as f64;
+            strips += uses * 2.0 * b.edge_tolerance(e) * measure::edge_length(&b, e);
+        }
+    }
+    let bbox = measure::bbox(&b);
+    let reach = [bbox.min, bbox.max]
+        .iter()
+        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+        .fold(0.0f64, f64::max)
+        * 3f64.sqrt();
+    let open = [reach * strips / 3.0, strips];
+    let bare = write_with(&b, "part", &WriteOptions::default().pcurves(false)).unwrap();
+    for text in [bare, write(&b, "part").unwrap()] {
+        let back = read(text.as_bytes(), "imp").unwrap().brep;
+        assert!(check::check(&back).is_empty(), "{:?}", check::check(&back));
+        let got = [measure::volume(&back), measure::area(&back)];
+        for ((got, want), open) in got.into_iter().zip(want).zip(open) {
+            assert!((got - want).abs() <= open, "{got} vs {want}, within {open}");
+        }
+        let mut splines = 0;
+        for f in back.face_ids() {
+            let Surface::Nurbs(n) = &back.face(f).surface else {
+                continue;
+            };
+            splines += 1;
+            let (lo, hi) = measure::face_uv_bounds(&back, f);
+            let (du, dv) = n.domain();
+            for ((a, z), (l, h)) in [(du, (lo.x, hi.x)), (dv, (lo.y, hi.y))] {
+                let slack = 1e-6 * (z - a);
+                assert!(
+                    a >= l - slack && z <= h + slack,
+                    "a surface over {a}..{z} for a face over {l}..{h}"
+                );
+            }
+        }
+        assert_eq!(splines, 2);
+    }
+}
+
 /// An edge's curve that loops back through the edge's start vertex reads from the curve's start,
 /// not from where it passes the vertex again. The cubic through seven points, at parameters 0 to
 /// 6, starts a twentieth of the tolerance off the origin, loops round through (2, 0, 0) and

@@ -499,6 +499,9 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
     }
     let dom = [domains.0, domains.1];
     if dom == [None, None] {
+        if let Surface::Nurbs(n) = s {
+            form.surface = net_over_face(b, f, n);
+        }
         return form;
     }
     let kept = |mut form: FaceForm| {
@@ -748,6 +751,102 @@ impl Half {
             weights: None,
         })
     }
+}
+
+/// An open NURBS surface over the box in its parameters that face `f` lies in, along each direction
+/// in which the face stops short of an end of the surface's domain by more than a millionth of it,
+/// cut out by knot insertion in the surface's own parameters, so the face's pcurves are as they
+/// were; an end within rounding of a knot is taken at the knot. The box is that of the face's
+/// pcurves, a line's ends and a spline's control points over its edge's range, which hold it.
+/// `None` where the face reaches the ends, or where a coedge has no such pcurve.
+///
+/// A reader finds a face's edges on its surface by inverting their points, and a surface that runs
+/// on past the face may hold the same points again. A solid sweep's canal surface that folds along
+/// a line of its own parameters, where the tube about a helix tighter than its ball turns back on
+/// itself, ran on past the fold and back under the face, and an edge of the face starts on the
+/// fold: an independent reader found the edge on the sheet past the fold, and read the face 5.5%
+/// short of its area.
+fn net_over_face(b: &Brep, f: FaceId, n: &crate::geom::NurbsSurface) -> Option<Rebased> {
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for &lp in &b.face(f).loops {
+        for &c in &b.lp(lp).coedges {
+            let co = b.coedge(c);
+            let (t0, t1) = b.edge(co.edge).range;
+            let pts = if b.edge(co.edge).is_degenerate() {
+                b.coedge_uvs(c, &[t0, t1])
+            } else {
+                let c2 = pcurve(b, c)?;
+                if !matches!(c2, Curve2::Line { .. } | Curve2::Spline { .. }) {
+                    return None;
+                }
+                let (_, bounds) = course(b, c, Some(&c2));
+                bounds.to_vec()
+            };
+            for p in pts {
+                for (i, x) in [p.x, p.y].into_iter().enumerate() {
+                    lo[i] = lo[i].min(x);
+                    hi[i] = hi[i].max(x);
+                }
+            }
+        }
+    }
+    let (pu, pv) = n.degrees();
+    let (mut ku, mut kv) = (n.knots().0.to_vec(), n.knots().1.to_vec());
+    let (mut nu, mut nv) = n.counts();
+    let mut net = homogeneous(n.control_points(), n.weights());
+    let (du, dv) = n.domain();
+    // The stretch of each direction to keep, where the face stops short of an end by more than a
+    // millionth of the domain.
+    let keep = |(a, z): (f64, f64), i: usize, knots: &[f64]| -> Option<(f64, f64)> {
+        let slack = 1e-12 * (z - a).abs().max(1.0);
+        let snap = |t: f64| {
+            let t = t.clamp(a, z);
+            (knots.iter().copied())
+                .find(|k| (k - t).abs() <= slack)
+                .unwrap_or(t)
+        };
+        let short = 1e-6 * (z - a);
+        let (s0, s1) = (snap(lo[i]), snap(hi[i]));
+        let s0 = if s0 - a > short { s0 } else { a };
+        let s1 = if z - s1 > short { s1 } else { z };
+        ((s0, s1) != (a, z) && s0 < s1).then_some((s0, s1))
+    };
+    let (cut_u, cut_v) = (keep(du, 0, &ku), keep(dv, 1, &kv));
+    if cut_u.is_none() && cut_v.is_none() {
+        return None;
+    }
+    if let Some(range) = cut_u {
+        let mut cols = Vec::with_capacity(nv);
+        let mut knots = Vec::new();
+        for j in 0..nv {
+            let col: Row = (0..nu).map(|i| net[i * nv + j]).collect();
+            let (k, pts) = crate::geom::spline_piece(pu, &ku, &col, range);
+            knots = k;
+            cols.push(pts);
+        }
+        nu = cols[0].len();
+        net = (0..nu * nv).map(|x| cols[x % nv][x / nv]).collect();
+        ku = knots;
+    }
+    if let Some(range) = cut_v {
+        let mut rows = Vec::with_capacity(nu);
+        let mut knots = Vec::new();
+        for row in net.chunks(nv) {
+            let (k, pts) = crate::geom::spline_piece(pv, &kv, row, range);
+            knots = k;
+            rows.push(pts);
+        }
+        nv = rows[0].len();
+        net = rows.concat();
+        kv = knots;
+    }
+    Some(Rebased::Nurbs {
+        degrees: (pu, pv),
+        knots: (ku, kv),
+        counts: (nu, nv),
+        ctrl: cartesian(&net),
+        weights: n.weights().map(|_| net.iter().map(|q| q[3]).collect()),
+    })
 }
 
 /// A closed NURBS surface over one turn from `start` along each direction that has one, in its own
