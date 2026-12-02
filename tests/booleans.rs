@@ -8,11 +8,14 @@ use std::f64::consts::{PI, TAU};
 
 use springrep::{
     Error,
+    blend::fillet_edges,
     boolean::{difference, intersection, union},
     check,
+    geom::Curve,
     math::{Frame, Transform, Vec2, Vec3},
     measure,
     mesh::{self, MeshOptions},
+    primitive::slab,
     profile::{NamedSegment, PointsInterp, Profile, ProfileLoop, Segment},
     sweep::{extrude, revolve},
     topo::Brep,
@@ -887,4 +890,116 @@ fn a_block_sewn_under_a_patch_folded_over_its_rim_is_notched_across_the_rim() {
         (got_a - area).abs() <= 1e-9 * area,
         "area {got_a} vs {area}"
     );
+}
+
+/// The `n` nodes and weights of Gauss–Legendre quadrature on [−1, 1], each node by Newton steps
+/// on the Legendre polynomial from the usual cosine estimate (Abramowitz and Stegun 1964, 25.4.29).
+fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
+    (0..n)
+        .map(|i| {
+            let mut x = (PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
+            let mut dp = 1.0;
+            for _ in 0..100 {
+                let (mut p0, mut p1) = (1.0, x);
+                for k in 2..=n {
+                    let k = k as f64;
+                    (p0, p1) = (p1, ((2.0 * k - 1.0) * x * p1 - (k - 1.0) * p0) / k);
+                }
+                dp = n as f64 * (x * p1 - p0) / (x * x - 1.0);
+                let step = p1 / dp;
+                x -= step;
+                if step.abs() <= 1e-16 {
+                    break;
+                }
+            }
+            (x, 2.0 / ((1.0 - x * x) * dp * dp))
+        })
+        .collect()
+}
+
+#[test]
+fn a_cut_across_a_spline_tops_c1_knot_follows_its_tangent_and_rounds() {
+    // A slab 20 × 20 whose top z = F(x) is the cubic B-spline on the knots 0, 0, 0, 0, ½, ½, 1, 1,
+    // 1, 1 over x/20, its heights 3, 3, 3, 7, 7, 7: C¹ only at the double knot, x = 10, where its
+    // curvature turns from 0.12 to −0.12. Inserting that knot once more splits it into the Béziers
+    // 3, 3, 3, 5 and 5, 7, 7, 7, so with s the fraction along each half, z = 3 + 2s³ and then
+    // z = 7 − 2(1 − s)³. Cut along y = 10, the top meets the cut in a traced curve that crosses
+    // the knot. A C² interpolant through that curve's points rings about the knot, its tangent off
+    // the true one by far more than its points are off the curve; joined only C¹ at the knot, it
+    // follows the tangent on either side.
+    let heights: Vec<Vec<f64>> = [3.0, 3.0, 3.0, 7.0, 7.0, 7.0].map(|h| vec![h; 2]).to_vec();
+    let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let across = [0.0, 0.0, 1.0, 1.0];
+    let top = slab(
+        &Frame::WORLD,
+        [20.0, 20.0],
+        (&knots, &across),
+        &heights,
+        "s",
+    )
+    .unwrap();
+    let cut = difference(&top, &block("cut", [-1.0, 10.0, -1.0], [21.0, 30.0, 20.0])).unwrap();
+    assert!(check::check(&cut).is_empty());
+    let traced: Vec<_> = cut
+        .edge_ids()
+        .filter(|&e| matches!(cut.edge(e).curve, Some(Curve::Intersection(_))))
+        .collect();
+    assert_eq!(traced.len(), 1);
+    let x = cut.edge(traced[0]);
+    let Some(Curve::Intersection(c)) = &x.curve else {
+        unreachable!()
+    };
+    let [a, b] = &c.surfaces;
+    // The curve's tangent against the true one, the cross product of the two surfaces' normals,
+    // finely enough to see a ring a few of the trace's spans wide: it was 2.4e-5 about the knot,
+    // and as much at the ends, where the spline was left not-a-knot.
+    let mut worst = 0.0f64;
+    for i in 0..=100_000 {
+        let t = x.range.0 + (x.range.1 - x.range.0) * f64::from(i) / 100_000.0;
+        let [p, d, _] = c.approx.eval_ders(t, 1);
+        let (ua, ub) = (a.project(p), b.project(p));
+        let true_way = a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y));
+        worst = worst.max(d.cross(true_way).norm() / (d.norm() * true_way.norm()));
+    }
+    assert!(
+        worst <= 1e-6,
+        "the traced curve's tangent is off by {worst:e}"
+    );
+
+    // Rounded 1, the round's section is the corner between the cut's plane and the top, square
+    // everywhere since the top's normal has no part along y, less the quarter disc: A = 1 − π/4,
+    // its centroid off the curve by a fixed amount. Pappus's theorem for a section swept square
+    // to a plane curve takes A times the curve's length, less A times the centroid's offset times
+    // the curve's turning, which is nothing here, F being flat at both ends. The length is
+    // ∫₀¹ √(20² + F'(u)²) du, F' = 12s² on the first half and 12(1 − s)² on the second, du = ds/2:
+    // ∫₀¹ √(400 + 144s⁴) ds, by Gauss–Legendre, the rules agreeing.
+    let length = |n: usize| {
+        let rule = gauss_legendre(n);
+        let pieces = 64;
+        (0..pieces)
+            .map(|k| {
+                let (lo, hi) = (k as f64 / pieces as f64, (k + 1) as f64 / pieces as f64);
+                rule.iter()
+                    .map(|&(x, w)| {
+                        let s = lo + 0.5 * (x + 1.0) * (hi - lo);
+                        0.5 * (hi - lo) * w * (400.0 + 144.0 * s.powi(4)).sqrt()
+                    })
+                    .sum::<f64>()
+            })
+            .sum::<f64>()
+    };
+    let (l16, l24) = (length(16), length(24));
+    assert!((l16 - l24).abs() <= 1e-12 * l24);
+    // The slab's half: 10 times ∫₀²⁰ F dx = 200 (½(3 + ½) + ½(7 − ½)).
+    let half = 1000.0;
+    assert!((measure::volume(&cut) - half).abs() <= 1e-9 * half);
+    let round = fillet_edges(&cut, &traced, 1.0, "r").unwrap();
+    assert!(check::check(&round).is_empty());
+    let expected = half - (1.0 - PI / 4.0) * l24;
+    let v = measure::volume(&round);
+    assert!((v - expected).abs() <= 1e-6, "volume {v} vs {expected}");
+    let m = mesh::tessellate(&round, &COARSE).unwrap();
+    for s in round.solid_ids() {
+        assert!(mesh::report(&round, &m, s).watertight());
+    }
 }

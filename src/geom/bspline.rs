@@ -9,7 +9,7 @@ use crate::{
     Result,
     error::invalid,
     math::{Aabb, Transform, Vec3},
-    numeric::{solve_banded, solve_cyclic},
+    numeric::{SparseRow, solve_banded, solve_cyclic},
     tol,
 };
 
@@ -542,6 +542,92 @@ impl BSpline {
         let x = solve_banded(rows, b, 3)?;
         let ctrl = x.chunks(3).map(|c| Vec3::new(c[0], c[1], c[2])).collect();
         BSpline::new(p, shape.knots, ctrl)
+    }
+
+    /// [`BSpline::interpolate_at`], a cubic, its derivative held at either end where `ends` gives
+    /// one, and joined only C¹ or C⁰ at each of `joins`: an inner point's index and the curve's
+    /// derivative there before and after it. An end without a derivative is not-a-knot. A join
+    /// whose two derivatives are one is a double knot, C¹, its derivative an extra condition; one
+    /// whose two differ is a triple knot, C⁰, each derivative a condition on its own side. Either
+    /// side of a join the cubic follows its own piece, and nothing of a jump in curvature or
+    /// tangent there spreads into its neighbours' spans, as an interpolant C² throughout rings
+    /// about one. A join that leaves a piece at a not-a-knot end fewer than three points, or one
+    /// at a held end fewer than two, or comes out of order, is dropped; with nothing held it is
+    /// [`BSpline::interpolate_at`]. A knot repeated with as many derivatives at the point there,
+    /// and an end's derivative in place of its not-a-knot condition, meet the Schoenberg–Whitney
+    /// conditions as the points alone do, so the system has one solution (C. de Boor, *A Practical
+    /// Guide to Splines*, rev. ed., Springer, 2001).
+    pub(crate) fn interpolate_held(
+        points: &[Vec3],
+        params: &[f64],
+        ends: [Option<Vec3>; 2],
+        joins: &[(usize, Vec3, Vec3)],
+    ) -> Result<BSpline> {
+        let n = points.len();
+        let held = ends.iter().flatten().count();
+        if params.len() != n || n + held < 4 {
+            return BSpline::interpolate_at(points, params);
+        }
+        let (first, last) = (
+            if ends[0].is_some() { 1 } else { 2 },
+            if ends[1].is_some() {
+                n - 2
+            } else {
+                n.saturating_sub(3)
+            },
+        );
+        let mut kept: Vec<(usize, Vec3, Vec3)> = Vec::with_capacity(joins.len());
+        for &(j, d0, d1) in joins {
+            if j >= first && j <= last && kept.last().is_none_or(|k| k.0 < j) {
+                kept.push((j, d0, d1));
+            }
+        }
+        if kept.is_empty() && held == 0 {
+            return BSpline::interpolate_at(points, params);
+        }
+        let mut knots = vec![params[0]; 4];
+        let mut at = kept.iter().peekable();
+        for (j, &t) in params.iter().enumerate().take(n - 1).skip(1) {
+            if let Some(&&(_, d0, d1)) = at.peek().filter(|k| k.0 == j) {
+                at.next();
+                knots.extend(std::iter::repeat_n(t, if d0 == d1 { 2 } else { 3 }));
+            } else if !(j == 1 && ends[0].is_none() || j == n - 2 && ends[1].is_none()) {
+                knots.push(t);
+            }
+        }
+        knots.extend([params[n - 1]; 4]);
+        let shape = BSpline {
+            degree: 3,
+            ctrl: vec![Vec3::ZERO; knots.len() - 4],
+            knots,
+            periodic: false,
+            spans: SpanCache::default(),
+            polys: PolyCache::default(),
+            last_span: SpanHint::default(),
+        };
+        let mut rows: Vec<SparseRow> = params.iter().map(|&t| shape.basis_row(t)).collect();
+        let mut b: Vec<f64> = points.iter().flat_map(|p| p.to_array()).collect();
+        let mut slope = |i: usize, t: f64, d: Vec3| {
+            rows.push((i - 3, shape.basis_ders(i, t, 1)[1][..=3].to_vec()));
+            b.extend(d.to_array());
+        };
+        for (k, t) in [(0, params[0]), (1, params[n - 1])] {
+            if let Some(d) = ends[k] {
+                slope(shape.span(t), t, d);
+            }
+        }
+        for &(j, d0, d1) in &kept {
+            let t = params[j];
+            slope(shape.span(t), t, d1);
+            if d0 != d1 {
+                // The span that ends at the knot, the last whose start lies before it.
+                let before = shape.knots.iter().rposition(|&k| k < t).unwrap_or(3);
+                slope(before, t, d0);
+            }
+        }
+        let x = solve_banded(rows, b, 3)?;
+        let ctrl = x.chunks(3).map(|c| Vec3::new(c[0], c[1], c[2])).collect();
+        BSpline::new(3, shape.knots, ctrl)
     }
 
     /// The open cubic through `points` at chord-length parameters, with a knot at every inner
