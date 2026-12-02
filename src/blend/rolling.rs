@@ -3329,6 +3329,13 @@ pub(super) fn solid(
     }
 }
 
+/// Whether a test pins the one way past an open chain's ends its rolling balls run: the chain is
+/// then swept that way alone, and made no other way.
+#[cfg(test)]
+pub(super) fn pinned() -> bool {
+    PAST.get().is_some()
+}
+
 #[cfg(test)]
 thread_local! {
     /// The one way past an open chain's ends this thread's rolling balls run, in tests, in place

@@ -72,6 +72,7 @@ pub(crate) use saddle::corner as saddle_corner;
 mod prism;
 mod rim;
 mod rolled_cross;
+mod rolled_into;
 mod rolling;
 mod run;
 mod sew;
@@ -1083,6 +1084,21 @@ fn blend_settled(
                 Ok(Some(out)) => Ok(out),
                 Ok(None) => rolling::swept(ctx, body, &chain, shape, None, &names, spines),
                 Err(e) => Err(e),
+            };
+            // Where that refuses, a chain whose ends and sharp corners close round its groove is
+            // rolled a run at a time on into the walls there ([`rolled_into`]).
+            let made = match (made, kind) {
+                (Err(Error::Unsupported(why)), Kind::Fillet { radius }) if spines.is_empty() => {
+                    match rolled_into::blend(ctx, body, &picked, group, radius, kind, feature) {
+                        Ok(Some(out)) => Ok(out),
+                        Ok(None) => Err(Error::Unsupported(why)),
+                        Err(Error::Unsupported(also)) => {
+                            Err(Error::Unsupported(format!("{why}; {also}")))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                (made, _) => made,
             };
             let out = match (made, refusal) {
                 (Err(Error::Unsupported(why)), Some(Error::InvalidInput(fit))) => {
