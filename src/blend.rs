@@ -67,6 +67,7 @@ mod saddle_patch;
 pub(crate) use saddle::corner as saddle_corner;
 mod prism;
 mod rim;
+mod rolled_cross;
 mod rolling;
 mod run;
 mod sew;
@@ -1046,10 +1047,20 @@ fn blend_settled(
                     setback: setback.map(|d| [d; 2]),
                 },
             };
-            let out = match (
-                rolling::swept(ctx, body, &chain, shape, None, &names, spines),
-                refusal,
-            ) {
+            // A chain that turns a sharp corner is rolled a run at a time, the runs crossing
+            // past each corner ([`rolled_cross`]).
+            let crossed = match kind {
+                Kind::Fillet { radius } if spines.is_empty() => {
+                    rolled_cross::blend(ctx, body, &picked, group, radius, kind, feature)
+                }
+                _ => Ok(None),
+            };
+            let made = match crossed {
+                Ok(Some(out)) => Ok(out),
+                Ok(None) => rolling::swept(ctx, body, &chain, shape, None, &names, spines),
+                Err(e) => Err(e),
+            };
+            let out = match (made, refusal) {
                 (Err(Error::Unsupported(why)), Some(Error::InvalidInput(fit))) => {
                     return Err(Error::InvalidInput(format!(
                         "{fit}, nor does its contact run on over the edge onto the next face: {why}"

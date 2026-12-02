@@ -454,6 +454,219 @@ fn added_volume(k: usize, ends: [usize; 2], span: (f64, f64)) -> f64 {
     pieced(span, 60, 6, &rule, bounds, slice)
 }
 
+/// The path of the ball's centre beside wall `k`, tabulated on even steps `h` from `t0` with its
+/// derivative and the angle of the roof's contact from the wall's in the plane square to it, and
+/// read between steps off the cubic Hermite interpolant (de Boor, A Practical Guide to Splines,
+/// 1978, chapter IV), the angle linearly: where the roof does not reach, none.
+struct Tabled {
+    /// The wall's unit outward normal and distance from the origin, and the path's direction.
+    wall: (Vec3, f64),
+    e: Vec3,
+    t0: f64,
+    h: f64,
+    at: Vec<Option<(Vec3, Vec3, f64)>>,
+}
+
+impl Tabled {
+    fn of(k: usize, (lo, hi): (f64, f64), h: f64) -> Tabled {
+        let path = Path::of(k);
+        let (n, _) = wall(k);
+        let step = 1e-5;
+        let count = ((hi - lo) / h).ceil() as usize + 1;
+        let at = (0..count)
+            .map(|i| {
+                let t = lo + h * i as f64;
+                let (a, c, b) = (path.at(t - step)?, path.at(t)?, path.at(t + step)?);
+                let d = (b - a) * (0.5 / step);
+                let m = (-n).cross(d.unit().unwrap());
+                let m = if m.dot(roof_frame().z) < 0.0 { -m } else { m };
+                let g = |v: Vec3| (off_roof(c + v * 1e-6).0 - off_roof(c - v * 1e-6).0) / 2e-6;
+                let to_roof = -Vec3::new(g(Vec3::X), g(Vec3::Y), g(Vec3::Z));
+                Some((c, d, to_roof.dot(m).atan2(to_roof.dot(-n))))
+            })
+            .collect();
+        Tabled {
+            wall: wall(k),
+            e: path.e,
+            t0: lo,
+            h,
+            at,
+        }
+    }
+
+    /// The point, first and second derivatives and the roof's contact's angle at `t`.
+    fn eval(&self, t: f64) -> Option<(Vec3, Vec3, Vec3, f64)> {
+        let x = (t - self.t0) / self.h;
+        let i = x.floor();
+        if i < 0.0 || i as usize + 1 >= self.at.len() {
+            return None;
+        }
+        let i = i as usize;
+        let ((p0, d0, l0), (p1, d1, l1)) = (self.at[i]?, self.at[i + 1]?);
+        let (s, h) = (x - i as f64, self.h);
+        let (s2, s3) = (s * s, s * s * s);
+        let p = p0 * (2.0 * s3 - 3.0 * s2 + 1.0)
+            + d0 * (h * (s3 - 2.0 * s2 + s))
+            + p1 * (-2.0 * s3 + 3.0 * s2)
+            + d1 * (h * (s3 - s2));
+        let d = (p0 * (6.0 * s2 - 6.0 * s) + p1 * (-6.0 * s2 + 6.0 * s)) * (1.0 / h)
+            + d0 * (3.0 * s2 - 4.0 * s + 1.0)
+            + d1 * (3.0 * s2 - 2.0 * s);
+        let dd = (p0 * (12.0 * s - 6.0) + p1 * (-12.0 * s + 6.0)) * (1.0 / (h * h))
+            + (d0 * (6.0 * s - 4.0) + d1 * (6.0 * s - 2.0)) * (1.0 / h);
+        Some((p, d, dd, l0 + (l1 - l0) * s))
+    }
+
+    /// Whether `p`, a point under the roof, lies in the fillet beside the wall, run on past the
+    /// walls it ends on: past the wall, and in the plane square to the path through it, out past
+    /// the ball and between the directions of its contacts with the wall and the roof.
+    fn holds(&self, p: Vec3) -> bool {
+        let (n, d) = self.wall;
+        if p.dot(n) <= d {
+            return false;
+        }
+        // The foot on the path, by Newton steps on (p − c)·c′ from the point's place along it.
+        let mut t = p.dot(self.e);
+        for _ in 0..6 {
+            let Some((c, d1, d2, _)) = self.eval(t) else {
+                return false;
+            };
+            t -= (p - c).dot(d1) / ((p - c).dot(d2) - d1.dot(d1));
+        }
+        let Some((c, d1, _, last)) = self.eval(t) else {
+            return false;
+        };
+        let r = p - c;
+        if r.norm() < R {
+            return false;
+        }
+        let b = -n;
+        let m = b.cross(d1.unit().unwrap());
+        let m = if m.dot(roof_frame().z) < 0.0 { -m } else { m };
+        let theta = r.dot(m).atan2(r.dot(b));
+        (0.0..=last).contains(&theta)
+    }
+}
+
+/// The corner of the house where walls `a` and `b` meet the roof's underside.
+fn house_corner(a: usize, b: usize) -> Vec3 {
+    let roof = roof_frame();
+    let rows = [wall(a), wall(b), (roof.z, roof.z.dot(roof.origin))];
+    let det = |m: [Vec3; 3]| m[0].dot(m[1].cross(m[2]));
+    let cols = [
+        Vec3::new(rows[0].0.x, rows[1].0.x, rows[2].0.x),
+        Vec3::new(rows[0].0.y, rows[1].0.y, rows[2].0.y),
+        Vec3::new(rows[0].0.z, rows[1].0.z, rows[2].0.z),
+    ];
+    let rhs = Vec3::new(rows[0].1, rows[1].1, rows[2].1);
+    let whole = det(cols);
+    Vec3::new(
+        det([rhs, cols[1], cols[2]]) / whole,
+        det([cols[0], rhs, cols[2]]) / whole,
+        det([cols[0], cols[1], rhs]) / whole,
+    )
+}
+
+/// The volume the fillets beside walls `a` and `b` share past the corner between them, where
+/// each runs on past the other's wall: [`added_volume`]'s integral over the sections of `a`'s
+/// fillet about the corner, each ray kept where it lies in `b`'s ([`Tabled::holds`]), cut where
+/// that changes.
+fn corner_volume(a: usize, b: usize) -> f64 {
+    let rule = gauss_legendre(8);
+    let corner = house_corner(a, b);
+    let path = Path::of(a);
+    let (pb, ea) = (Path::of(b), path.e);
+    let around = |e: Vec3| (corner.dot(e) - 4.0 * R, corner.dot(e) + 4.0 * R);
+    let other = Tabled::of(b, around(pb.e), 1e-3);
+    // The sections of `a`'s fillet past `b`'s wall: from a little short of the corner to well
+    // past `b`'s fillet's reach.
+    let past = wall(b).0.dot(ea).signum();
+    let (t0, t1) = (
+        corner.dot(ea) - past * 0.25 * R,
+        corner.dot(ea) + past * 2.5 * R,
+    );
+    let span = (t0.min(t1), t0.max(t1));
+    let (n, _) = wall(a);
+    let wall_dir = -n;
+    let h = 1e-4;
+    let plane = |t: f64| -> Option<(Vec3, Vec3, f64, f64, f64)> {
+        let (c0, c, c1) = (path.at(t - h)?, path.at(t)?, path.at(t + h)?);
+        let (d1, d2) = ((c1 - c0) * (0.5 / h), (c1 - c * 2.0 + c0) * (1.0 / (h * h)));
+        let speed = d1.norm();
+        let m = wall_dir.cross(d1 * (1.0 / speed));
+        let m = if m.dot(roof_frame().z) < 0.0 { -m } else { m };
+        let g = |v: Vec3| (off_roof(c + v * 1e-6).0 - off_roof(c - v * 1e-6).0) / 2e-6;
+        let to_roof = -Vec3::new(g(Vec3::X), g(Vec3::Y), g(Vec3::Z));
+        let last = to_roof.dot(m).atan2(to_roof.dot(wall_dir));
+        Some((c, m, speed, d2.dot(m) / (speed * speed), last))
+    };
+    // Along a ray from the centre, out past the ball to the wall or the roof, the stretches that
+    // lie in the other fillet.
+    const SAMPLES: usize = 8;
+    let kept = |c: Vec3, m: Vec3, theta: f64| -> Vec<(f64, f64)> {
+        let d = wall_dir * theta.cos() + m * theta.sin();
+        let mut far = R / theta.cos().max(1e-300);
+        let off = |rho: f64| off_roof(c + d * rho).0;
+        if off(far) < 0.0 {
+            let (mut lo, mut hi) = (R, far);
+            for _ in 0..48 {
+                let mid = 0.5 * (lo + hi);
+                if off(mid) > 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            far = 0.5 * (lo + hi);
+        }
+        if far <= R {
+            return Vec::new();
+        }
+        let inside = |rho: f64| other.holds(c + d * rho);
+        let at = |i: usize| R + (far - R) * i as f64 / SAMPLES as f64;
+        let mut cuts = vec![R];
+        for i in 0..SAMPLES {
+            changes(
+                &inside,
+                (at(i), inside(at(i))),
+                (at(i + 1), inside(at(i + 1))),
+                &mut cuts,
+            );
+        }
+        cuts.push(far);
+        cuts.windows(2)
+            .filter(|w| inside(0.5 * (w[0] + w[1])))
+            .map(|w| (w[0], w[1]))
+            .collect()
+    };
+    const STEPS: usize = 8;
+    let slice = |t: f64| -> f64 {
+        let Some((c, m, speed, curvature, last)) = plane(t) else {
+            return 0.0;
+        };
+        let across = |theta: f64| {
+            let part = |rho: f64| rho * rho / 2.0 - curvature * theta.sin() * rho.powi(3) / 3.0;
+            kept(c, m, theta)
+                .into_iter()
+                .map(|(lo, hi)| part(hi) - part(lo))
+                .sum::<f64>()
+        };
+        let kind = |theta: f64| kept(c, m, theta).len();
+        speed * pieced((0.0, last), STEPS, 2, &rule, kind, across)
+    };
+    let kinds = |t: f64| {
+        let Some((c, m, .., last)) = plane(t) else {
+            return Vec::new();
+        };
+        let mut all: Vec<usize> = (0..=STEPS)
+            .map(|i| kept(c, m, last * i as f64 / STEPS as f64).len())
+            .collect();
+        all.dedup();
+        all
+    };
+    pieced(span, 8, 3, &rule, kinds, slice)
+}
+
 fn watertight(b: &Brep) -> bool {
     let opt = MeshOptions::new(0.01, 0.2);
     let mesh = mesh::tessellate(b, &opt).expect("the result meshes");
@@ -700,17 +913,77 @@ fn eaves_cross_past_a_house_corner_that_stands_near_the_roof_s_rounded_corner() 
 }
 
 #[test]
-fn eaves_that_roll_onto_the_rim_and_meet_at_a_sharp_corner_are_refused_for_that() {
+fn eaves_that_roll_onto_the_rim_cross_past_the_house_s_sharp_corners() {
     // With the rims rounded first every eave rolls onto the rim's rounds, and no one section
     // sweeps any of them: the rounds turn the roof's corners beside each wall's ends. All four
-    // asked for at once meet at the house's sharp corners, which no rolling ball turns, and
-    // the refusal says so.
+    // asked for at once meet at the house's sharp corners, which no ball rolls round. Each eave
+    // is rolled alone, run on past the walls it ends on, and at each corner the two cross: the
+    // corner is what lies in both fillets past both walls.
     let body = wheelhouse(true);
-    let refused = fillet_edges(&body, &eave_edges(&body), R, "eave").unwrap_err();
-    let why = refused.to_string();
-    assert!(why.contains("does not fit on face roof.start"), "{why}");
+    let edges = eave_edges(&body);
+    let b = fillet_edges(&body, &edges, R, "eave").unwrap();
+    assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+    assert!(watertight(&b));
+    // Every point of every round lies on a ball against one of the walls and the rounded roof,
+    // past the corners as along the walls.
+    let mut walls: Vec<usize> = Vec::new();
+    for f in b.face_ids() {
+        if !b.face(f).names.iter().any(|name| name.feature == "eave") {
+            continue;
+        }
+        let s = &b.face(f).surface;
+        let Surface::Nurbs(fitted) = s else {
+            panic!("a rolled fillet is a NURBS surface");
+        };
+        let ((u0, u1), (v0, v1)) = fitted.domain();
+        let centre = |u: f64, v: f64, k: usize| {
+            let (p, nrm) = (s.eval(u, v), s.normal(u, v));
+            let (n, _) = wall(k);
+            [p + nrm * R, p - nrm * R]
+                .into_iter()
+                .max_by(|x, y| x.dot(n).total_cmp(&y.dot(n)))
+                .unwrap()
+        };
+        let mid = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        let k = [0, 1, 3, 4]
+            .into_iter()
+            .find(|&k| {
+                let (n, d) = wall(k);
+                (centre(mid.0, mid.1, k).dot(n) - d - R).abs() < 1e-6
+            })
+            .expect("a round beside a wall");
+        walls.push(k);
+        let (n, d) = wall(k);
+        for i in 0..=64 {
+            for j in 0..=8 {
+                let (u, v) = (
+                    u0 + (u1 - u0) * i as f64 / 64.0,
+                    v0 + (v1 - v0) * j as f64 / 8.0,
+                );
+                let c = centre(u, v, k);
+                assert!((c.dot(n) - d - R).abs() < 1e-6, "{c:?}");
+                assert!((off_roof(c).0 - R).abs() < 1e-6, "{c:?}");
+            }
+        }
+    }
+    walls.sort();
+    walls.dedup();
+    assert_eq!(walls, [0, 1, 3, 4]);
+    // The rounds meet the rim's rounds with no strip of the underside left between them, as
+    // the walls stand nearer the rim than the eaves are wide.
+    assert!(springrep::pick::faces_named(&b, "roof.start").is_empty());
+    let added = measure::volume(&b) - measure::volume(&body);
+    let pieces: f64 = EAVE_WALLS
+        .into_iter()
+        .enumerate()
+        .map(|(i, (k, ends))| added_volume(k, ends, span_of(&body, edges[i], k)))
+        .sum();
+    let corners: f64 = [(0, 3), (0, 4), (1, 3), (1, 4)]
+        .into_iter()
+        .map(|(a, b)| corner_volume(a, b))
+        .sum();
     assert!(
-        why.contains("along a chain that turns a sharp corner"),
-        "{why}"
+        (added - pieces - corners).abs() < 1e-6,
+        "{added} {pieces} {corners}"
     );
 }

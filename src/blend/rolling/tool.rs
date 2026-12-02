@@ -1,0 +1,475 @@
+//! A rolling-ball fillet's piece as a solid of its own, run on square past both ends of its chain,
+//! for a fillet whose pieces cross past a sharp corner where its chain turns: no ball rolls round
+//! that corner, so each piece is made alone, and the pieces and what they share past the corner
+//! are cut from each other and joined to the body by booleans, as swept pieces are.
+//!
+//! In each section the solid is the ball's arc between its contacts, closed behind them: on the
+//! side `keep`, whose face is one plane, along that plane from the contact past the chain's
+//! point; on the other side, carried a little way off the face from the contact, away from the
+//! ball, and straight across to the first. The faces there are no part of the blend: past a
+//! concave edge they lie inside the body, which takes them in when the piece is added, and past a
+//! convex one outside it, where cutting the piece takes nothing. The faces along the chain are the
+//! fitted segments' own blend surfaces and contact curves, each closing face a ruled surface on
+//! the same knots, and the two ends are the sections there, which lie in planes.
+
+use std::collections::BTreeSet;
+
+use super::{Roll, Segment, unsupported};
+use crate::{
+    Result, check,
+    ctx::Ctx,
+    geom::{BSpline, Curve, Line, NurbsSurface, Plane, Surface},
+    math::{Frame, Point3, Vec2, Vec3},
+    tol,
+    topo::{Brep, CoedgeSpec, EdgeId, FaceName, PCurve, VertexId},
+};
+
+/// The feature a piece's faces behind its contacts are named by: `keep` for the side on its plane
+/// face, `behind` for every other.
+pub(in crate::blend) const MARK: &str = "#rolled";
+
+/// How a piece is made as a solid.
+#[derive(Clone, Debug)]
+pub(in crate::blend) struct Spec {
+    /// How far past each end of its chain the piece runs on, along the chain continued.
+    pub run: f64,
+    /// The side whose face, one plane all along, the piece's side lies on.
+    pub keep: usize,
+    /// How far the piece is carried past its faces behind its contacts.
+    pub lift: f64,
+}
+
+/// One coedge of a loop being built: the edge, whether against its parameter, and its parameter
+/// curve where it is a line of the face's own parameters.
+type Use = (EdgeId, bool, Option<PCurve>);
+
+/// The piece made from `segments`, the fitted blend along the chain from the first's start to the
+/// last's end ([`Spec`]).
+pub(super) fn solid(
+    ctx: &Ctx,
+    roll: &Roll,
+    segments: &[Segment],
+    names: &[BTreeSet<FaceName>],
+    spec: &Spec,
+) -> Result<Brep> {
+    let (kk, kl) = (spec.keep, 1 - spec.keep);
+    let keep_face = roll.links[0].faces[kk];
+    if roll.links.iter().any(|l| l.faces[kk] != keep_face) {
+        return unsupported("made as a solid whose side changes face");
+    }
+    let Surface::Plane(keep_plane) = &roll.body.face(keep_face).surface else {
+        return unsupported("made as a solid on no plane face");
+    };
+    let keep_plane = keep_plane.clone();
+    if segments.is_empty() {
+        return unsupported("made as a solid of no segment");
+    }
+    let lift = spec.lift;
+    // The points behind a section's contacts: off the lifted side's face, away from the ball,
+    // and along the kept side's plane past the chain's point.
+    struct Behind {
+        keep: Point3,
+        lifted: Point3,
+        q1: Point3,
+        q2: Point3,
+        centre: Point3,
+    }
+    // Both lie in the plane of the section's arc, which a contact off the plane square to the
+    // chain takes out of that plane: `q2` where the arc's plane meets the kept plane, past the
+    // chain's line there.
+    let n_keep = keep_plane.frame.z;
+    let behind = |t: f64, guess: Option<Point3>| -> Result<Behind> {
+        let sec = roll.section(t, guess)?;
+        let (p, d, _) = roll.frame(roll.place(t))?;
+        let (ck, cl) = (sec.contact[kk], sec.contact[kl]);
+        let arc_normal = (sec.contact[0] - sec.centre).cross(sec.contact[1] - sec.centre);
+        let (Some(off), Some(on)) = ((cl - sec.centre).unit(), arc_normal.cross(n_keep).unit())
+        else {
+            return unsupported("made as a solid whose section closes up");
+        };
+        let on = if on.dot(p - ck) < 0.0 { -on } else { on };
+        // Where the line from `ck` along `on` crosses the chain's line through `p` along `d`.
+        let across = on.cross(d);
+        if across.norm() <= 0.1 {
+            return unsupported("made as a solid whose section runs along its chain");
+        }
+        let reach = (p - ck).cross(d).dot(across) / across.dot(across);
+        Ok(Behind {
+            keep: ck,
+            lifted: cl,
+            q1: cl + off * lift,
+            q2: ck + on * (reach + lift),
+            centre: sec.centre,
+        })
+    };
+
+    // Each segment's two curves behind its contacts, interpolated at its own parameters, so they
+    // share its knots and each closing face is the ruled surface between two of them.
+    let mut q1s: Vec<BSpline> = Vec::with_capacity(segments.len());
+    let mut q2s: Vec<BSpline> = Vec::with_capacity(segments.len());
+    for sg in segments {
+        ctx.poll()?;
+        let count = sg.contact[0].control_points().len();
+        if count < 4 {
+            return unsupported("made as a solid of too few sections");
+        }
+        let params: Vec<f64> = (0..count)
+            .map(|i| sg.a + (sg.b - sg.a) * i as f64 / (count - 1) as f64)
+            .collect();
+        let mut guess = None;
+        let (mut a1, mut a2) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        for &t in &params {
+            let b = behind(t, guess)?;
+            guess = Some(b.centre);
+            a1.push(b.q1);
+            a2.push(b.q2);
+        }
+        let (q1, q2) = (
+            BSpline::interpolate_at(&a1, &params)?,
+            BSpline::interpolate_at(&a2, &params)?,
+        );
+        let same = |c: &BSpline| {
+            let (x, y) = (c.knots(), sg.contact[kl].knots());
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|(p, q)| (p - q).abs() <= 1e-12 * (1.0 + p.abs()))
+        };
+        if !same(&q1) || !same(&q2) {
+            return unsupported("made as a solid of a segment not fitted on even steps");
+        }
+        q1s.push(q1);
+        q2s.push(q2);
+    }
+
+    let mut out = Brep::new();
+    let mut pool: Vec<VertexId> = Vec::new();
+    let mut vertex_at = |out: &mut Brep, p: Point3| -> VertexId {
+        if let Some(&w) = pool
+            .iter()
+            .find(|&&w| out.vertex(w).point.dist(p) <= tol::LINEAR)
+        {
+            return w;
+        }
+        let w = out.add_vertex(p);
+        pool.push(w);
+        w
+    };
+    let line = |out: &mut Brep, a: (VertexId, Point3), b: (VertexId, Point3)| -> Result<EdgeId> {
+        let Some((l, len)) = Line::through(a.1, b.1) else {
+            return unsupported("made as a solid whose section closes up");
+        };
+        Ok(out.add_edge(Curve::Line(l), (0.0, len), a.0, b.0))
+    };
+
+    // At each bound: the section's arc, the lines behind its contacts, and its four points.
+    let mut bounds: Vec<f64> = segments.iter().map(|sg| sg.a).collect();
+    bounds.push(segments.last().expect("checked above").b);
+    let last = bounds.len() - 1;
+    struct Bound {
+        arc: EdgeId,
+        // Contact `kl` to `q1`, `q1` to `q2`, and on the kept plane contact `kk` to `q2`.
+        lifted: EdgeId,
+        across: EdgeId,
+        kept: Option<EdgeId>,
+        v: [VertexId; 4],
+        centre: Point3,
+    }
+    let mut at: Vec<Bound> = Vec::with_capacity(bounds.len());
+    for (bi, &s) in bounds.iter().enumerate() {
+        let sec = roll.section(s, None)?;
+        let b = behind(s, Some(sec.centre))?;
+        let vk = vertex_at(&mut out, b.keep);
+        let vl = vertex_at(&mut out, b.lifted);
+        let v1 = vertex_at(&mut out, b.q1);
+        let v2 = vertex_at(&mut out, b.q2);
+        let ends = if kk == 0 { [vk, vl] } else { [vl, vk] };
+        let arc = out.add_edge(
+            Curve::Nurbs(Box::new(sec.curve()?)),
+            (0.0, 1.0),
+            ends[0],
+            ends[1],
+        );
+        let lifted = line(&mut out, (vl, b.lifted), (v1, b.q1))?;
+        let across = line(&mut out, (v1, b.q1), (v2, b.q2))?;
+        let kept = if bi == 0 || bi == last {
+            Some(line(&mut out, (vk, b.keep), (v2, b.q2))?)
+        } else {
+            None
+        };
+        at.push(Bound {
+            arc,
+            lifted,
+            across,
+            kept,
+            v: [vk, vl, v1, v2],
+            centre: sec.centre,
+        });
+    }
+    // Each segment's contact pieces and the two curves behind them.
+    let mut contacts: Vec<[Vec<EdgeId>; 2]> = Vec::with_capacity(segments.len());
+    let mut pieces: Vec<[EdgeId; 2]> = Vec::with_capacity(segments.len());
+    for (j, sg) in segments.iter().enumerate() {
+        let (lo, hi) = (&at[j].v, &at[j + 1].v);
+        let contact = |out: &mut Brep, c: &BSpline, from: VertexId, to: VertexId| {
+            vec![out.add_edge(Curve::BSpline(c.clone()), (sg.a, sg.b), from, to)]
+        };
+        let ck = contact(&mut out, &sg.contact[kk], lo[0], hi[0]);
+        let cl = contact(&mut out, &sg.contact[kl], lo[1], hi[1]);
+        let e1 = out.add_edge(Curve::BSpline(q1s[j].clone()), (sg.a, sg.b), lo[2], hi[2]);
+        let e2 = out.add_edge(Curve::BSpline(q2s[j].clone()), (sg.a, sg.b), lo[3], hi[3]);
+        contacts.push([ck, cl]);
+        pieces.push([e1, e2]);
+    }
+    // A contact's pieces run forward along it, or back.
+    let forward = |es: &[EdgeId], pc: Option<PCurve>| -> Vec<Use> {
+        es.iter().map(|&e| (e, false, pc.clone())).collect()
+    };
+    let back = |es: &[EdgeId], pc: Option<PCurve>| -> Vec<Use> {
+        es.iter().rev().map(|&e| (e, true, pc.clone())).collect()
+    };
+
+    let row = |v: f64| {
+        Some(PCurve::Affine {
+            origin: Vec2::new(0.0, v),
+            dir: Vec2::new(1.0, 0.0),
+        })
+    };
+    let column = |u: f64, out: &Brep, e: EdgeId| {
+        let len = out.edge(e).range.1;
+        Some(PCurve::Affine {
+            origin: Vec2::new(u, 0.0),
+            dir: Vec2::new(0.0, 1.0 / len),
+        })
+    };
+    let mut faces = Vec::new();
+    for (j, sg) in segments.iter().enumerate() {
+        ctx.poll()?;
+        let (a, b) = (sg.a, sg.b);
+        let mid = 0.5 * (a + b);
+        let inside = behind(mid, None)?;
+        let ([e1, e2], lo, hi) = (pieces[j], &at[j], &at[j + 1]);
+        let (ck, cl) = (&contacts[j][0], &contacts[j][1]);
+        let (c0, c1) = if kk == 0 { (ck, cl) } else { (cl, ck) };
+        let arc_col = |u: f64| {
+            Some(PCurve::Affine {
+                origin: Vec2::new(u, 0.0),
+                dir: Vec2::new(0.0, 1.0),
+            })
+        };
+        // The blend face, facing the ball.
+        let surface = Surface::Nurbs(Box::new(sg.surface.clone()));
+        let x = surface.eval(mid, 0.5);
+        let mut blend = forward(c0, row(0.0));
+        blend.push((hi.arc, false, arc_col(b)));
+        blend.extend(back(c1, row(1.0)));
+        blend.push((lo.arc, true, arc_col(a)));
+        let pk = roll.links[sg.link].pk;
+        faces.push(spline_face(
+            &mut out,
+            surface,
+            (mid, inside.centre - x),
+            blend,
+            names[pk].iter().cloned(),
+        )?);
+        // Behind the lifted contact, and across to the kept side, each facing away from the
+        // section's middle.
+        let middle = (inside.keep + inside.lifted + inside.q1 + inside.q2 + x) / 5.0;
+        let ruled = |p: &BSpline, q: &BSpline| -> Result<NurbsSurface> {
+            let count = p.control_points().len();
+            let mut ctrl = Vec::with_capacity(2 * count);
+            for i in 0..count {
+                ctrl.extend([p.control_points()[i], q.control_points()[i]]);
+            }
+            NurbsSurface::new(
+                (3, 1),
+                (p.knots().to_vec(), vec![0.0, 0.0, 1.0, 1.0]),
+                (count, 2),
+                ctrl,
+                None,
+            )
+        };
+        for (s0, s1, bottom, top, side_lo, side_hi) in [
+            (
+                &sg.contact[kl],
+                &q1s[j],
+                cl.clone(),
+                e1,
+                lo.lifted,
+                hi.lifted,
+            ),
+            (&q1s[j], &q2s[j], vec![e1], e2, lo.across, hi.across),
+        ] {
+            let surface = Surface::Nurbs(Box::new(ruled(s0, s1)?));
+            let x = surface.eval(mid, 0.5);
+            let mut loop_ = forward(&bottom, row(0.0));
+            loop_.extend([
+                (side_hi, false, column(b, &out, side_hi)),
+                (top, true, row(1.0)),
+                (side_lo, true, column(a, &out, side_lo)),
+            ]);
+            faces.push(spline_face(
+                &mut out,
+                surface,
+                (mid, x - middle),
+                loop_,
+                [FaceName::new(MARK, "behind")],
+            )?);
+        }
+    }
+    // The kept side, on its plane, facing away from the ball.
+    let kept_first = at[0].kept.expect("an end's line");
+    let kept_last = at[last].kept.expect("an end's line");
+    let mut keep: Vec<Use> = contacts.iter().flat_map(|c| forward(&c[0], None)).collect();
+    keep.push((kept_last, false, None));
+    keep.extend(pieces.iter().rev().map(|p| (p[1], true, None)));
+    keep.push((kept_first, true, None));
+    let mid = 0.5 * (segments[0].a + segments[0].b);
+    let inside = behind(mid, None)?;
+    faces.push(plane_face(
+        &mut out,
+        keep_plane,
+        inside.keep - inside.centre,
+        keep,
+        [FaceName::new(MARK, "keep")],
+    )?);
+    // The two ends, each in its section's plane, facing on along the chain.
+    for (bi, outward) in [(0, -1.0), (last, 1.0)] {
+        let s = bounds[bi];
+        let b = &at[bi];
+        let step = 1e-3 * roll.radius;
+        let ahead = roll.section(s + step, Some(b.centre))?.centre;
+        let behind_ = roll.section(s - step, Some(b.centre))?.centre;
+        let along = (ahead - behind_) * outward;
+        let pts = [b.v[0], b.v[1], b.v[2], b.v[3]].map(|v| out.vertex(v).point);
+        let normal = (pts[1] - pts[0]).cross(pts[3] - pts[0]);
+        let normal = if normal.dot(along) < 0.0 {
+            -normal
+        } else {
+            normal
+        };
+        let Some(normal) = normal.unit() else {
+            return unsupported("made as a solid whose end section closes up");
+        };
+        let plane = Plane {
+            frame: Frame::new(pts[0], normal, pts[1] - pts[0])?,
+        };
+        let loop_ = if kl == 1 {
+            vec![
+                (b.arc, false, None),
+                (b.lifted, false, None),
+                (b.across, false, None),
+                (b.kept.expect("an end's line"), true, None),
+            ]
+        } else {
+            vec![
+                (b.arc, false, None),
+                (b.kept.expect("an end's line"), false, None),
+                (b.across, true, None),
+                (b.lifted, true, None),
+            ]
+        };
+        faces.push(plane_face(
+            &mut out,
+            plane,
+            normal,
+            loop_,
+            [FaceName::new(MARK, "behind")],
+        )?);
+    }
+    let shell = out.add_shell(faces);
+    out.add_solid(vec![shell]);
+    let problems = check::check(&out);
+    if !problems.is_empty() {
+        return unsupported(&format!(
+            "made as a solid that does not check: {}",
+            problems[0]
+        ));
+    }
+    Ok(out)
+}
+
+/// The face on spline `surface` whose loop `uses` runs anticlockwise in its parameters, facing
+/// `outward` at its parameter `u` and middle across: the loop turned round where the surface's
+/// own normal faces the other way.
+fn spline_face(
+    out: &mut Brep,
+    surface: Surface,
+    (u, outward): (f64, Vec3),
+    uses: Vec<Use>,
+    names: impl IntoIterator<Item = FaceName>,
+) -> Result<crate::topo::FaceId> {
+    let reversed = surface.normal(u, 0.5).dot(outward) < 0.0;
+    let uses = if reversed { turned(uses) } else { uses };
+    let f = out.add_face(surface, reversed, names);
+    let specs = specs(out, f, uses);
+    out.add_loop(f, specs);
+    Ok(f)
+}
+
+/// The face on `plane` facing `outward`, its loop `uses` turned round where it runs clockwise
+/// about that.
+fn plane_face(
+    out: &mut Brep,
+    plane: Plane,
+    outward: Vec3,
+    uses: Vec<Use>,
+    names: impl IntoIterator<Item = FaceName>,
+) -> Result<crate::topo::FaceId> {
+    let mut pts: Vec<Point3> = Vec::new();
+    for &(e, rev, _) in &uses {
+        let x = out.edge(e);
+        let c = x.curve.as_ref().expect("a new edge has a curve");
+        for k in 0..8 {
+            let f = k as f64 / 8.0;
+            let f = if rev { 1.0 - f } else { f };
+            pts.push(c.eval(x.range.0 + (x.range.1 - x.range.0) * f));
+        }
+    }
+    let o = pts[0];
+    let mut area = Vec3::ZERO;
+    for i in 0..pts.len() {
+        area = area + (pts[i] - o).cross(pts[(i + 1) % pts.len()] - o);
+    }
+    let uses = if area.dot(outward) < 0.0 {
+        turned(uses)
+    } else {
+        uses
+    };
+    let reversed = plane.frame.z.dot(outward) < 0.0;
+    let f = out.add_face(Surface::Plane(plane), reversed, names);
+    let specs = specs(out, f, uses);
+    out.add_loop(f, specs);
+    Ok(f)
+}
+
+/// A loop run the other way round.
+fn turned(uses: Vec<Use>) -> Vec<Use> {
+    uses.into_iter()
+        .rev()
+        .map(|(e, rev, pc)| (e, !rev, pc))
+        .collect()
+}
+
+/// The coedges of a loop of face `f`: a parameter line's own curve where given, else the edge
+/// projected onto the surface from where the coedge starts.
+fn specs(out: &Brep, f: crate::topo::FaceId, uses: Vec<Use>) -> Vec<CoedgeSpec> {
+    let surface = &out.face(f).surface;
+    uses.into_iter()
+        .map(|(edge, reversed, pcurve)| {
+            let pcurve = pcurve.unwrap_or_else(|| {
+                let x = out.edge(edge);
+                let t = if reversed { x.range.1 } else { x.range.0 };
+                let p = x.curve.as_ref().expect("a new edge has a curve").eval(t);
+                PCurve::Projected {
+                    seed: surface.project(p),
+                }
+            });
+            CoedgeSpec {
+                edge,
+                reversed,
+                pcurve,
+            }
+        })
+        .collect()
+}

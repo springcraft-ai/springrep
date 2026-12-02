@@ -81,6 +81,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
 use super::{Picked, Spine, outward, run};
+
+pub(super) mod tool;
 use crate::{
     Error, Result,
     boolean::{
@@ -2794,10 +2796,20 @@ fn swept_either(
 ) -> Result<Brep> {
     #[cfg(test)]
     if let Some(past) = PAST.get() {
-        return swept_past(ctx, body, picked, shape, from, names, spines, past);
+        return swept_past(ctx, body, picked, shape, from, names, spines, past, None);
     }
     let open = chain(body, picked).is_some_and(|(_, closed)| !closed);
-    match swept_past(ctx, body, picked, shape, from, names, spines, Past::Curve) {
+    match swept_past(
+        ctx,
+        body,
+        picked,
+        shape,
+        from,
+        names,
+        spines,
+        Past::Curve,
+        None,
+    ) {
         Err(e) if e != Error::Canceled && open => swept_past(
             ctx,
             body,
@@ -2807,7 +2819,41 @@ fn swept_either(
             names,
             spines,
             Past::Straight,
+            None,
         ),
+        made => made,
+    }
+}
+
+/// The fillet of `radius` along the open tangent chain `picked` as a solid of its own, run on
+/// square past both of its ends as `spec` says ([`tool`]): a piece that crosses its neighbour
+/// past a sharp corner of a longer chain, cut and joined to the body by booleans. Along the
+/// curves past the ends, and where that refuses, straight, as [`swept`] runs.
+pub(super) fn solid(
+    ctx: &Ctx,
+    body: &Brep,
+    picked: &[Picked],
+    radius: f64,
+    names: &[BTreeSet<FaceName>],
+    spines: &[Spine],
+    spec: &tool::Spec,
+) -> Result<Brep> {
+    let shape = Shape::Ball { radius };
+    let made = |past: Past| {
+        swept_past(
+            ctx,
+            body,
+            picked,
+            shape,
+            None,
+            names,
+            spines,
+            past,
+            Some(spec),
+        )
+    };
+    match made(Past::Curve) {
+        Err(e) if e != Error::Canceled => made(Past::Straight).map_err(|_| e),
         made => made,
     }
 }
@@ -2841,6 +2887,7 @@ fn swept_past(
     names: &[BTreeSet<FaceName>],
     spines: &[Spine],
     past: Past,
+    square: Option<&tool::Spec>,
 ) -> Result<Brep> {
     let mut joined = false;
     #[cfg(test)]
@@ -2850,7 +2897,7 @@ fn swept_past(
     let join = join && shape.ball();
     let roll = |spine: bool, join: bool, joined: &mut bool| {
         rolled(
-            ctx, body, picked, shape, from, names, spine, join, joined, spines, past,
+            ctx, body, picked, shape, from, names, spine, join, joined, spines, past, square,
         )
     };
     roll(false, join, &mut joined)
@@ -2889,6 +2936,7 @@ fn rolled(
     joined: &mut bool,
     spines: &[Spine],
     past: Past,
+    square: Option<&tool::Spec>,
 ) -> Result<Brep> {
     *joined = false;
     if body.has_tolerances() {
@@ -3085,9 +3133,15 @@ fn rolled(
         }
     }
 
-    // An open chain's ends, each on the plane of the one other face there.
+    // An open chain's ends, each on the plane of the one other face there. A piece made as a
+    // solid of its own has none: it runs on square past both ([`tool`]).
+    let square = match square {
+        Some(_) if closed => return unsupported("made as a solid round a closed chain"),
+        Some(spec) => Some((spec, (-spec.run, total + spec.run))),
+        None => None,
+    };
     let mut ends: Vec<End> = Vec::new();
-    if !closed {
+    if !closed && square.is_none() {
         for (at_start, li) in [(true, 0), (false, n - 1)] {
             let l = &roll.links[li];
             let v = if at_start {
@@ -3156,10 +3210,10 @@ fn rolled(
     let sides: BTreeSet<(usize, FaceId)> = roll.slides.iter().map(|sl| (sl.k, sl.own)).collect();
     for (k, own) in sides {
         let v = k as f64;
-        let (lo, hi) = if closed {
-            (0.0, total)
-        } else {
-            (trims[0].s_at(v), trims[1].s_at(v))
+        let (lo, hi) = match square {
+            _ if closed => (0.0, total),
+            Some((_, span)) => span,
+            None => (trims[0].s_at(v), trims[1].s_at(v)),
         };
         let found = roll.slid(k, own, lo, hi)?;
         let margin = 1e-9 * total.max(1.0);
@@ -3231,10 +3285,10 @@ fn rolled(
             edges.push(f64::INFINITY);
             edges.windows(2).map(|w| (w[0], w[1])).collect()
         };
-        let reach = if closed {
-            (0.0, total)
-        } else {
-            (ends[0].lo, ends[1].hi)
+        let reach = match square {
+            _ if closed => (0.0, total),
+            Some((_, span)) => span,
+            None => (ends[0].lo, ends[1].hi),
         };
         let crossings: Vec<(f64, usize, usize)> = crossing
             .iter()
@@ -3366,10 +3420,10 @@ fn rolled(
     // there, which no one cubic follows.
     let mut cuts = anchors.clone();
     let margin = 0.25 * roll.radius;
-    let (lo, hi) = if closed {
-        (0.0, total)
-    } else {
-        (ends[0].lo - margin, ends[1].hi + margin)
+    let (lo, hi) = match square {
+        _ if closed => (0.0, total),
+        Some((_, span)) => span,
+        None => (ends[0].lo - margin, ends[1].hi + margin),
     };
     if !closed {
         cuts.retain(|&t| t > lo && t < hi);
@@ -3468,6 +3522,9 @@ fn rolled(
     let m = segments.len();
     let bound_index =
         |t: f64| -> Option<usize> { (0..bounds.len()).find(|&x| close(t, bounds[x])) };
+    if let Some((spec, _)) = square {
+        return tool::solid(ctx, &roll, &segments, names, spec);
+    }
 
     // Where each segment is kept: `s` from `lower(v)` to `upper(v)`.
     let start_trim = (!closed).then(|| &trims[0]);
