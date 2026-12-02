@@ -27,7 +27,7 @@ use crate::{
     tol,
 };
 #[cfg(test)]
-pub(crate) use orbits::{TEST_LOCK, TRACE_ONLY};
+pub(crate) use orbits::TRACE_ONLY;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SsiCurve {

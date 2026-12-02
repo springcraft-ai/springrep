@@ -339,15 +339,13 @@ fn starts(a: &Sheet, b: &Surface, other: Option<&Sheet>, runs: &mut Vec<Run>) ->
     Some(())
 }
 
-/// Held by a test for as long as it needs [`TRACE_ONLY`] to stay as it is.
 #[cfg(test)]
-pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Set by a test that holds [`TEST_LOCK`] to leave every pair to the trace, for a build to compare
-/// against.
-#[cfg(test)]
-pub(crate) static TRACE_ONLY: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// Set by a test to leave every pair this thread meets to the trace, for a build to compare
+    /// against. A boolean runs on the thread that called it, so a test that sets it changes its
+    /// own booleans and no other test's.
+    pub(crate) static TRACE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn overlaps(a: &Aabb, b: &Aabb) -> bool {
     (0..3).all(|k| a.min[k] <= b.max[k] && b.min[k] <= a.max[k])
@@ -358,7 +356,7 @@ fn overlaps(a: &Aabb, b: &Aabb) -> bool {
 /// trace.
 pub(super) fn intersect(a: &Surface, b: &Surface, region: &Aabb) -> Option<Ssi> {
     #[cfg(test)]
-    if TRACE_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+    if TRACE_ONLY.get() {
         return None;
     }
     let sheet = Sheet::of(a)?;
@@ -415,10 +413,6 @@ mod tests {
         math::Transform,
         sweep::screw_sheet,
     };
-
-    fn hold() -> std::sync::MutexGuard<'static, ()> {
-        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
 
     fn screw(rise: f64) -> Helix {
         Helix {
@@ -526,7 +520,6 @@ mod tests {
     // turn through 1.5, so each arc is 1.5 less that angle.
     #[test]
     fn sheets_of_one_turn_meet_in_arcs_both_cover() {
-        let _held = hold();
         let (a, b) = turned();
         let cs = curves(&a, &b);
         assert_eq!(cs.len(), 2);
@@ -552,7 +545,6 @@ mod tests {
 
     #[test]
     fn sheets_of_one_screw_meet_in_helices() {
-        let _held = hold();
         let (a, b) = screwed(&screw(0.5));
         let cs = curves(&a, &b);
         assert_eq!(cs.len(), 1);
@@ -601,7 +593,6 @@ mod tests {
     // z = 1 to 3.
     #[test]
     fn sheets_of_one_slide_meet_in_lines_both_cover() {
-        let _held = hold();
         let a = slid([[-1.0, 1.0, 0.0], [1.0, 1.0, 0.0]], [0.0, -1.0, 0.0]);
         let b = slid([[-1.0, -0.5, 1.0], [1.0, -0.5, 1.0]], [0.0, 1.5, 1.0]);
         let cs = curves(&a, &b);
@@ -622,7 +613,6 @@ mod tests {
     // ½ and 1½, and nearest it, at 2, at height 1.
     #[test]
     fn a_turned_sheet_meets_surfaces_about_its_axis_in_arcs_of_its_own_length() {
-        let _held = hold();
         let (a, _) = turned();
         let about_z = |radius: f64| {
             Surface::Cylinder(Cylinder {
@@ -668,7 +658,6 @@ mod tests {
 
     #[test]
     fn a_screwed_sheet_meets_a_cylinder_about_its_axis_in_helices() {
-        let _held = hold();
         let (a, _) = screwed(&screw(0.5));
         let rod = Surface::Cylinder(Cylinder {
             frame: Frame::WORLD,
@@ -691,7 +680,6 @@ mod tests {
 
     #[test]
     fn pairs_the_orbits_do_not_settle_are_left_to_the_trace() {
-        let _held = hold();
         let s = screw(0.5);
         let (a, b) = screwed(&s);
         // Another pitch, another hand and another axis are other motions.

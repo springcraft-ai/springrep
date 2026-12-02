@@ -1019,9 +1019,7 @@ fn a_leaning_block_slid_adds_the_prism_of_its_shadow() {
 // sheets, which meet each other and the sweep's cones and cylinders along the motion's orbits.
 #[test]
 fn a_sweep_built_on_orbits_is_the_one_built_on_traces() {
-    use crate::boolean::ssi::{TEST_LOCK, TRACE_ONLY};
-    use std::sync::atomic::Ordering;
-    let _held = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use crate::boolean::ssi::TRACE_ONLY;
     let (s, c) = 20f64.to_radians().sin_cos();
     let (v, n) = (Vec3::new(0.0, c, -s), Vec3::new(0.0, s, c));
     let leaning = Frame::new(Vec3::X * 10.0 - v * 2.0 - n * 4.0, n, Vec3::X).unwrap();
@@ -1051,9 +1049,9 @@ fn a_sweep_built_on_orbits_is_the_one_built_on_traces() {
             _ => false,
         };
         assert!(built.face_ids().any(swept));
-        TRACE_ONLY.store(true, Ordering::Relaxed);
+        TRACE_ONLY.set(true);
         let traced = solid(&bar, &motion, "sw");
-        TRACE_ONLY.store(false, Ordering::Relaxed);
+        TRACE_ONLY.set(false);
         assert_same_solid(&built, &traced.unwrap(), 1e-7);
     }
 }

@@ -564,12 +564,7 @@ fn threads_of_one_screw() -> (Brep, Brep) {
 // from the axis all along, and builds what tracing every pair builds.
 #[test]
 fn threads_of_one_screw_meet_along_its_helices() {
-    use crate::boolean::{
-        self, Op,
-        ssi::{TEST_LOCK, TRACE_ONLY},
-    };
-    use std::sync::atomic::Ordering;
-    let _held = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use crate::boolean::{self, Op, ssi::TRACE_ONLY};
     let (a, b) = threads_of_one_screw();
     let faces = |s: &Brep| {
         let mut out: Vec<(&'static str, f64)> = s
@@ -582,9 +577,9 @@ fn threads_of_one_screw_meet_along_its_helices() {
     for op in [Op::Union, Op::Intersection, Op::Difference] {
         let built = boolean::boolean(&a, &b, op).unwrap();
         assert!(check::check(&built).is_empty());
-        TRACE_ONLY.store(true, Ordering::Relaxed);
+        TRACE_ONLY.set(true);
         let traced = boolean::boolean(&a, &b, op);
-        TRACE_ONLY.store(false, Ordering::Relaxed);
+        TRACE_ONLY.set(false);
         let traced = traced.unwrap();
         assert_eq!(built.name_counts(), traced.name_counts());
         let (fa, fb) = (faces(&built), faces(&traced));

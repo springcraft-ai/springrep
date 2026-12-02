@@ -45,7 +45,7 @@ const ANGLE_SLACK: f64 = 1e-9;
 /// The intersection of `a` and `b` where it is a cone's apex alone: nothing.
 pub(super) fn intersect(a: &Surface, b: &Surface) -> Option<Ssi> {
     #[cfg(test)]
-    if super::TRACE_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+    if super::TRACE_ONLY.get() {
         return None;
     }
     let alone = match (a, b) {
@@ -125,7 +125,6 @@ mod tests {
         primitive::{cone, sphere},
         topo::Brep,
     };
-    use std::sync::atomic::Ordering;
 
     use super::super::TRACE_ONLY;
 
@@ -165,6 +164,24 @@ mod tests {
         // An apex off the sphere by more than the tolerance meets it round a small loop.
         let off = sphere_surface(Vec3::new(0.0, 0.0, -3.0 - 1e-6), 3.0);
         assert!(!on_sphere(&cone_surface(Vec3::ZERO, Vec3::Z, 0.5), &off));
+    }
+
+    #[test]
+    fn a_thread_that_leaves_its_pairs_to_the_trace_leaves_other_threads_their_closed_forms() {
+        // An upright cone standing on its apex on the top of a sphere: met at the apex alone.
+        let pair = || {
+            let cone = Surface::Cone(cone_surface(Vec3::ZERO, Vec3::Z, PI / 6.0));
+            let ball = Surface::Sphere(sphere_surface(Vec3::new(0.0, 0.0, -3.0), 3.0));
+            intersect(&cone, &ball).is_some()
+        };
+        assert!(pair());
+        TRACE_ONLY.set(true);
+        assert!(!pair());
+        // Another thread, as another test runs on, still has the closed form while this one
+        // has set it aside.
+        assert!(std::thread::spawn(pair).join().unwrap());
+        TRACE_ONLY.set(false);
+        assert!(pair());
     }
 
     #[test]
@@ -227,9 +244,6 @@ mod tests {
     /// of letting its side cross the other: every boolean of the two is the one the trace gives.
     #[test]
     fn booleans_at_a_lone_apex_are_those_the_trace_gives() {
-        let _held = super::super::TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let mut r = Lcg(0x5eed_a9e3);
         let mut fast = 0;
         for k in 0..8 {
@@ -273,9 +287,9 @@ mod tests {
             for op in [union, intersection, difference] {
                 for (x, y) in [(&a, &b), (&b, &a)] {
                     let quick = op(x, y);
-                    TRACE_ONLY.store(true, Ordering::Relaxed);
+                    TRACE_ONLY.set(true);
                     let traced = op(x, y);
-                    TRACE_ONLY.store(false, Ordering::Relaxed);
+                    TRACE_ONLY.set(false);
                     same(&quick, &traced);
                 }
             }
