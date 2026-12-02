@@ -63,6 +63,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 mod corner;
 mod flat_corner;
+mod mixed;
 mod ridge;
 mod saddle;
 mod saddle_patch;
@@ -73,6 +74,7 @@ mod over_rounds;
 mod prism;
 mod rim;
 mod rolled_cross;
+mod rolled_into;
 mod rolling;
 mod run;
 mod sew;
@@ -1051,6 +1053,24 @@ fn blend_settled(
                     .all(|&i| swept(&picked[i]) && slides(&picked[i]).is_none())
         });
         if let Some(group) = rolled {
+            // Edges that are no one chain, three meeting at a vertex: the corners there first,
+            // then the rest, run on round them ([`mixed`]).
+            if let Kind::Fillet { .. } = kind
+                && let Some(first) = mixed::first(body, &picked, group, |i| {
+                    !(swept(&picked[i]) && slides(&picked[i]).is_none())
+                })
+            {
+                let corners: Vec<Picked> = first.iter().map(|&i| picked[i].clone()).collect();
+                let out = blend_picked(
+                    ctx, body, pairs, skip, corners, kind, feature, swing, spines,
+                )?;
+                let rest = pick(&out, pairs, skip, false)?;
+                return if rest.is_empty() {
+                    Ok(out)
+                } else {
+                    blend_picked(ctx, &out, pairs, skip, rest, kind, feature, swing, spines)
+                };
+            }
             let refusal = if !rolling_forced() && group.iter().all(|&i| swept(&picked[i])) {
                 group.iter().find_map(|&i| slides(&picked[i]))
             } else {
@@ -1099,58 +1119,69 @@ fn blend_settled(
                         Ok(None) => rolling::swept(ctx, body, &chain, shape, None, &names, spines),
                         Err(e) => Err(e),
                     };
-                    // A chain whose rolled runs and swept ones do not cross at its sharp corners
-                    // is made a part at a time: the swept edges first, each running past a
-                    // corner into the face it meets there, then every edge left picked again
-                    // from that and rolled over the rounds just made ([`over_rounds`]), which
-                    // crosses them as the two would have crossed together.
-                    let made = match (made, kind) {
-                        (Err(e), Kind::Fillet { .. }) if e != Error::Canceled => {
-                            // Every such chain's swept edges at once, so the rolled ones are all
-                            // made from the one body that follows, which no boolean has yet
-                            // given local tolerances.
-                            let alone =
-                                |i: usize| swept(&picked[i]) && slides(&picked[i]).is_none();
-                            let first: Vec<Picked> = groups
-                                .iter()
-                                .filter(|g| {
-                                    g.iter().any(|&i| alone(i)) && !g.iter().all(|&i| alone(i))
-                                })
-                                .flatten()
-                                .filter(|&&i| alone(i))
-                                .map(|&i| picked[i].clone())
-                                .collect();
-                            if first.is_empty() || group.iter().all(|&i| alone(i)) {
-                                Err(e)
-                            } else {
-                                let parts = blend_picked(
-                                    ctx, body, pairs, skip, first, kind, feature, swing, spines,
-                                )
-                                .and_then(|part| {
-                                    let rest = pick(&part, pairs, skip, false)?;
-                                    if rest.is_empty() {
-                                        Ok(part)
-                                    } else {
-                                        blend_picked(
-                                            ctx, &part, pairs, skip, rest, kind, feature, swing,
-                                            spines,
-                                        )
-                                    }
-                                });
-                                match parts {
-                                    Ok(out) => return Ok(out),
-                                    Err(Error::Canceled) => return Err(Error::Canceled),
-                                    Err(_) => Err(e),
-                                }
-                            }
-                        }
-                        (made, _) => made,
-                    };
                     match (made, over) {
                         (Err(e), Err(first)) if e != Error::Canceled => Err(first),
                         (made, _) => made,
                     }
                 }
+            };
+            // Where that refuses, a chain whose ends and sharp corners close round its groove is
+            // rolled a run at a time on into the walls there ([`rolled_into`]).
+            let made = match (made, kind) {
+                (Err(Error::Unsupported(why)), Kind::Fillet { radius }) if spines.is_empty() => {
+                    match rolled_into::blend(ctx, body, &picked, group, radius, kind, feature) {
+                        Ok(Some(out)) => Ok(out),
+                        Ok(None) => Err(Error::Unsupported(why)),
+                        Err(Error::Unsupported(also)) => {
+                            Err(Error::Unsupported(format!("{why}; {also}")))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                (made, _) => made,
+            };
+            // Where that refuses too, a chain whose rolled runs and swept ones do not cross at its
+            // sharp corners is made a part at a time: the swept edges first, each running past a
+            // corner into the face it meets there, then every edge left picked again
+            // from that and rolled over the rounds just made ([`over_rounds`]), which
+            // crosses them as the two would have crossed together.
+            let made = match (made, kind) {
+                (Err(e), Kind::Fillet { .. }) if e != Error::Canceled => {
+                    // Every such chain's swept edges at once, so the rolled ones are all
+                    // made from the one body that follows, which no boolean has yet
+                    // given local tolerances.
+                    let alone = |i: usize| swept(&picked[i]) && slides(&picked[i]).is_none();
+                    let first: Vec<Picked> = groups
+                        .iter()
+                        .filter(|g| g.iter().any(|&i| alone(i)) && !g.iter().all(|&i| alone(i)))
+                        .flatten()
+                        .filter(|&&i| alone(i))
+                        .map(|&i| picked[i].clone())
+                        .collect();
+                    if first.is_empty() || group.iter().all(|&i| alone(i)) {
+                        Err(e)
+                    } else {
+                        let parts = blend_picked(
+                            ctx, body, pairs, skip, first, kind, feature, swing, spines,
+                        )
+                        .and_then(|part| {
+                            let rest = pick(&part, pairs, skip, false)?;
+                            if rest.is_empty() {
+                                Ok(part)
+                            } else {
+                                blend_picked(
+                                    ctx, &part, pairs, skip, rest, kind, feature, swing, spines,
+                                )
+                            }
+                        });
+                        match parts {
+                            Ok(out) => return Ok(out),
+                            Err(Error::Canceled) => return Err(Error::Canceled),
+                            Err(_) => Err(e),
+                        }
+                    }
+                }
+                (made, _) => made,
             };
             let out = match (made, refusal) {
                 (Err(Error::Unsupported(why)), Some(Error::InvalidInput(fit))) => {

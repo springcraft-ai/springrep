@@ -157,6 +157,28 @@ pub(super) fn blend(
         let plane = |f: Option<FaceId>| {
             f.is_some_and(|f| matches!(body.face(f).surface, Surface::Plane(_)))
         };
+        let at_v = body.vertex(v).point;
+        // A rim rolled after earlier rounds that cross in a crease, the crease running out
+        // through the face the two share: no ball rolls over the crease, and the runs either
+        // side meet past it at the angle between the rounds, far from square.
+        if !concave
+            && shared.len() == 1
+            && faces_at(body, v).len() == 3
+            && let (Some(a), Some(b)) = (wall(i, j), wall(j, i))
+            && !plane(Some(a))
+            && !plane(Some(b))
+        {
+            let cos = outward(body, a, at_v).dot(outward(body, b, at_v));
+            return unsupported(&format!(
+                "where the faces it runs on beside the corner at ({:.3}, {:.3}, {:.3}), earlier \
+                 rounds, cross in a crease {:.1}° deep that runs out through the face the two \
+                 share: closing that corner needs a patch tangent to the rounds there",
+                at_v.x,
+                at_v.y,
+                at_v.z,
+                cos.clamp(-1.0, 1.0).acos().to_degrees()
+            ));
+        }
         if shared.len() != 1
             || faces_at(body, v).len() != 3
             || !plane(wall(i, j))
