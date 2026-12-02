@@ -2013,12 +2013,32 @@ impl Roll<'_> {
     /// contact rather than the foot: where the ball stops at a corner rounded as it is, its
     /// centre on the round's axis, its foot on the face before stays on the junction while its
     /// contact turns round the round ([`Roll::pivoted`]).
+    ///
+    /// But the foot only where it lies on the face before, or runs on past the junction no
+    /// farther than the ball's radius from it, and the contact elsewhere. Where the face before
+    /// is that round, its junction the one onto the wall after it, and the ball still rolls on
+    /// the wall before the round, its centre a little short of the round's axis, the foot on the
+    /// round's cylinder lies across the axis from the ball: off the face, twice the radius from
+    /// the junction. So it is where the floor under the rim is tilted along the wall before the
+    /// round: the sections lean with the floor, the ball's contacts lie behind the chain's point
+    /// by the radius times the tilt's sine, and the chain turns onto the round while the ball
+    /// still rolls on the wall. That foot says nothing of how far the contact has to go, and level
+    /// with the junction across it, as it lay there, it read as the contact crossing the junction
+    /// before it ever reached the round. The contact itself lies short of the junction, and runs
+    /// on smoothly onto the round.
     fn toward(&self, sec: &Section, k: usize, j: &Junction) -> Point3 {
         if self.shape.ball() && sec.face[k] != j.before && sec.face[k] != j.after {
-            self.foot_on(j.before, sec.centre).0
-        } else {
-            sec.contact[k]
+            let foot = self.foot_on(j.before, sec.centre).0;
+            let x = self.body.edge(j.edge);
+            let near = || {
+                let jc = x.curve.as_ref().expect("a junction has a curve");
+                nearest_param(jc, foot, x.range).is_ok_and(|t| jc.eval(t).dist(foot) <= self.radius)
+            };
+            if self.on_face(j.before, foot) || near() {
+                return foot;
+            }
         }
+        sec.contact[k]
     }
 
     /// Where, near the joint at the end of link `i`, side `k`'s contact crosses its junction.
@@ -3157,11 +3177,29 @@ fn swept_past(
         })
         .or_else(|e| {
             if shape.ball() {
-                roll(true, false, &mut joined).map_err(|_| e)
+                roll(true, false, &mut joined).map_err(|fallback| both_refused(e, fallback))
             } else {
                 Err(e)
             }
         })
+}
+
+/// The refusal where a ball's sections square to the chain refuse with `first` and those square
+/// to the centres' path then refuse with `fallback`: the first's reason, then the fallback's,
+/// which is the nearer one where only the fallback can follow the ball, as where it stops and
+/// turns at a corner ([`Roll::pivoted`]). A cancellation is that, whichever attempt it ends.
+fn both_refused(first: Error, fallback: Error) -> Error {
+    let why = match fallback {
+        Error::Canceled => return Error::Canceled,
+        Error::Unsupported(m) | Error::Numerical(m) | Error::InvalidInput(m) => m,
+        Error::InvalidResult(ms) => ms.join("; "),
+    };
+    match first {
+        Error::Unsupported(m) => Error::Unsupported(format!(
+            "{m}; with its sections square to the centres' path instead, {why}"
+        )),
+        other => other,
+    }
 }
 
 /// [`swept`], a ball's sections square to the centres' path where `spine`, else to the chain, and
@@ -5284,6 +5322,35 @@ mod tests {
         assert_eq!(
             measure::area(&made).to_bits(),
             measure::area(&straight).to_bits()
+        );
+    }
+
+    #[test]
+    fn a_ball_refused_both_ways_gives_both_reasons_and_a_cancellation_as_one() {
+        let first = || Error::Unsupported("a rolling-ball fillet whose A".into());
+        assert_eq!(
+            both_refused(
+                first(),
+                Error::Unsupported("a rolling-ball fillet that B".into())
+            ),
+            Error::Unsupported(
+                "a rolling-ball fillet whose A; with its sections square to the centres' path \
+                 instead, a rolling-ball fillet that B"
+                    .into()
+            )
+        );
+        assert_eq!(
+            both_refused(first(), Error::InvalidResult(vec!["C".into(), "D".into()])),
+            Error::Unsupported(
+                "a rolling-ball fillet whose A; with its sections square to the centres' path \
+                 instead, C; D"
+                    .into()
+            )
+        );
+        assert_eq!(both_refused(first(), Error::Canceled), Error::Canceled);
+        assert_eq!(
+            both_refused(Error::Numerical("E".into()), Error::Unsupported("F".into())),
+            Error::Numerical("E".into())
         );
     }
 
