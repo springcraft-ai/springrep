@@ -3441,20 +3441,33 @@ fn rolled(
     let sides: BTreeSet<(usize, FaceId)> = roll.slides.iter().map(|sl| (sl.k, sl.own)).collect();
     for (k, own) in sides {
         let v = k as f64;
+        // Round a closed chain from the middle of its last link, not from its first vertex: a
+        // contact that crosses or hops there, as round a loop whose every piece turns where the
+        // chain does, lies on the scan's seam, where it would be missed.
+        let seam = 0.5 * roll.links[n - 1].len;
         let (lo, hi) = match square {
-            _ if closed => (0.0, total),
+            _ if closed => (-seam, total - seam),
             Some((_, span)) => span,
             None => (trims[0].s_at(v), trims[1].s_at(v)),
         };
         let found = roll.slid(k, own, lo, hi)?;
         let margin = 1e-9 * total.max(1.0);
-        let inside = |t: f64| t > lo + margin && t < hi - margin;
+        let inside = |t: f64| closed || (t > lo + margin && t < hi - margin);
         for (si, t) in found.crossings {
             if inside(t) {
-                slid[si].push(t);
+                slid[si].push(roll.wrap(t));
             }
         }
-        hops.extend(found.hops.into_iter().filter(|h| inside(h.at)));
+        hops.extend(
+            found
+                .hops
+                .into_iter()
+                .filter(|h| inside(h.at))
+                .map(|mut h| {
+                    h.at = roll.wrap(h.at);
+                    h
+                }),
+        );
         for (si, far) in found.far.into_iter().enumerate() {
             onto_far[si] |= far;
         }
@@ -4115,12 +4128,19 @@ fn rolled(
     let mut fmap: Vec<Option<FaceId>> = vec![None; body.face_ids().count()];
     for f in body.face_ids() {
         let face = body.face(f);
-        let nf = out.add_face(
-            face.surface.clone(),
-            face.reversed,
-            face.names.iter().cloned(),
-        );
-        fmap[f.index()] = Some(nf);
+        // Made with its first loop: a face whose every edge the blend takes, its whole strip
+        // under it, as a rim's under earlier rounds wider than the strip of flat between them
+        // and the rim, keeps none, and goes.
+        let mut nf: Option<FaceId> = None;
+        let mut made = |out: &mut Brep| {
+            *nf.get_or_insert_with(|| {
+                out.add_face(
+                    face.surface.clone(),
+                    face.reversed,
+                    face.names.iter().cloned(),
+                )
+            })
+        };
         let end_here: Vec<usize> = (0..ends.len()).filter(|&t| ends[t].face == f).collect();
         let push_new = |specs: &mut Vec<CoedgeSpec>,
                         hint: &mut Option<Vec2>,
@@ -4290,8 +4310,10 @@ fn rolled(
                         None => push_new(&mut specs, &mut hint, &out, e, reversed),
                     }
                 }
-                out.add_loop(nf, specs);
+                let id = made(&mut out);
+                out.add_loop(id, specs);
             }
+            fmap[f.index()] = nf;
             continue;
         }
         for &lp in &face.loops {
@@ -4454,8 +4476,10 @@ fn rolled(
                 }
                 i += run;
             }
-            out.add_loop(nf, specs);
+            let id = made(&mut out);
+            out.add_loop(id, specs);
         }
+        fmap[f.index()] = nf;
     }
 
     // The segments' faces: side 0's contact against its use there, then round by the arcs and
@@ -4619,7 +4643,7 @@ fn rolled(
             .shell(sh)
             .faces
             .iter()
-            .map(|f| fmap[f.index()].expect("every face is copied"))
+            .filter_map(|f| fmap[f.index()])
             .collect();
         if body.shell(sh).faces.contains(&picked[0].faces[0]) {
             faces.extend(&blends);
