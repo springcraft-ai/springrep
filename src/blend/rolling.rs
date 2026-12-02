@@ -1425,8 +1425,13 @@ impl Roll<'_> {
                 let (wide_a, wide_b) = ((a - reach).max(from), (b + reach).min(t));
                 let root = |g: &dyn Fn(f64) -> Result<Option<f64>>| -> Result<f64> {
                     match (g(wide_a)?, g(wide_b)?) {
+                        // By halving, not [`bracketed_root`]: the offset is zero wherever the
+                        // contact lies on neither face, and near the edge no truer than the
+                        // sections it is measured from, so interpolation settles at another
+                        // point of that blur than halving, and the contact changes face a hair
+                        // elsewhere.
                         (Some(ga), Some(gb)) if ga.signum() != gb.signum() => {
-                            bisect(wide_a, wide_b, ga, |x| Ok(g(x)?.unwrap_or(0.0)))
+                            halve(wide_a, wide_b, ga, |x| Ok(g(x)?.unwrap_or(0.0)))
                         }
                         _ => Ok(0.5 * (a + b)),
                     }
@@ -2170,8 +2175,13 @@ impl Roll<'_> {
             }
             if let Some((tp, dp)) = prev {
                 let wraps = j.seam && (d - dp).abs() > 1.0;
+                // By halving, not [`bracketed_root`]: between two steps the offset need not
+                // cross zero once. Where the ball stops at a corner rounded as it is, it jumps
+                // across zero, then comes back down all but to touch it again by the far step.
+                // Halving finds the jump, the crossing the segments are cut at; interpolation,
+                // drawn by the small offset at the far step, finds the touch.
                 if dp.signum() != d.signum() && !wraps {
-                    return Ok(Some(bisect(tp, t, dp, |x| Ok(g(x, guess)?.0))?));
+                    return Ok(Some(halve(tp, t, dp, |x| Ok(g(x, guess)?.0))?));
                 }
             }
             prev = Some((t, d));
@@ -2297,7 +2307,7 @@ impl Roll<'_> {
 
     /// `s*(v)`: where the section's arc point at `v` meets end `e`'s plane, near `from`. Secant
     /// steps from `from`, each section's Newton started from the last centre; a search for a sign
-    /// change and bisection where the secant strays.
+    /// change and a bracketed root ([`bracketed_root`]) where the secant strays.
     fn trim_at(&self, e: &End, v: f64, from: f64) -> Result<f64> {
         if let Some((k, touch)) = e.tangent {
             return self.trim_tangent(e, k, touch, v, from);
@@ -2341,9 +2351,9 @@ impl Roll<'_> {
                 if gb.signum() != g0.signum() {
                     let gp = g(p)?;
                     return if p < b {
-                        bisect(p, b, gp, g)
+                        bracketed_root(p, b, gp, gb, g)
                     } else {
-                        bisect(b, p, gb, g)
+                        bracketed_root(b, p, gb, gp, g)
                     };
                 }
             }
@@ -2354,7 +2364,7 @@ impl Roll<'_> {
     /// Where side `k`'s contact crosses the edge `e.edges[k]` between its face and end `e`'s face,
     /// which runs on from it all but tangentially: the `s` near the chain's end at which the contact's
     /// offset across the edge, within the side's face, changes sign, by steps either way that
-    /// double until it does, and bisection.
+    /// double until it does, and a bracketed root ([`bracketed_root`]).
     fn touching(&self, e: &End, k: usize) -> Result<f64> {
         let x = self.body.edge(e.edges[k]);
         let Some(c) = x.curve.as_ref() else {
@@ -2392,9 +2402,9 @@ impl Roll<'_> {
                 if gb == 0.0 || gb.signum() != g0.signum() {
                     let (a, ga) = last[i];
                     return if a < b {
-                        bisect(a, b, ga, g)
+                        bracketed_root(a, b, ga, gb, g)
                     } else {
-                        bisect(b, a, gb, g)
+                        bracketed_root(b, a, gb, ga, g)
                     };
                 }
                 last[i] = (b, gb);
@@ -2417,8 +2427,8 @@ impl Roll<'_> {
     /// `k` is `touch`, where the contact crosses the edge itself, and elsewhere the crossing on
     /// from it past the chain's end, or where there is none, back toward the chain: the first
     /// change of sign that way from `from` where that lies on the same side of `touch` and on the
-    /// kept side of the end face, else from `touch`, by steps that double until it changes, and
-    /// bisection.
+    /// kept side of the end face, else from `touch`, by steps that double until it changes, and a
+    /// bracketed root ([`bracketed_root`]).
     fn trim_tangent(&self, e: &End, k: usize, touch: f64, v: f64, from: f64) -> Result<f64> {
         if v == k as f64 {
             return Ok(touch);
@@ -2440,9 +2450,9 @@ impl Roll<'_> {
                 }
             } else if gt > 0.0 {
                 return if touch < from {
-                    bisect(touch, from, gt, g)
+                    bracketed_root(touch, from, gt, gf, g)
                 } else {
-                    bisect(from, touch, gf, g)
+                    bracketed_root(from, touch, gf, gt, g)
                 };
             }
         }
@@ -2476,8 +2486,8 @@ impl Roll<'_> {
 }
 
 /// The root of `g` nearest `from` going `way` (±1), the first change of its sign from `g(from)`
-/// by steps from `step` that double, out to `reach` times a thousand, and then bisection between
-/// the last two points; or none.
+/// by steps from `step` that double, out to `reach` times a thousand, and then the root bracketed
+/// between the last two points ([`bracketed_root`]); or none.
 fn first_change(
     from: f64,
     way: f64,
@@ -2499,9 +2509,9 @@ fn first_change(
         }
         if gb.signum() != g0.signum() {
             return if a < b {
-                bisect(a, b, ga, g).map(Some)
+                bracketed_root(a, b, ga, gb, g).map(Some)
             } else {
-                bisect(b, a, gb, g).map(Some)
+                bracketed_root(b, a, gb, ga, g).map(Some)
             };
         }
         (a, ga) = (b, gb);
@@ -2542,8 +2552,90 @@ fn extended_foot(n: &NurbsSurface, q: Point3, uv: Vec2) -> Option<Vec2> {
     None
 }
 
-/// The root of `g` between `lo` and `hi`, `g(lo)` having the sign of `glo`.
-fn bisect(mut lo: f64, mut hi: f64, glo: f64, g: impl Fn(f64) -> Result<f64>) -> Result<f64> {
+/// The root of `g` between `lo` and `hi`, where `g` is `glo` and `ghi`, of opposite signs:
+/// Brent's method, which keeps the root bracketed, stepping by inverse quadratic or linear
+/// interpolation where that closes on it fast enough and by halving where it does not (R. P.
+/// Brent, *Algorithms for Minimization without Derivatives*, Prentice-Hall, 1973, ch. 4). It
+/// stops once the bracket is a few units in the last place of the root wide, or, for a root at
+/// zero, as wide as halving `hi − lo` eighty times leaves it. Where `g` crosses zero once between
+/// `lo` and `hi`, that is the root halving finds, to the noise in `g`, in a few evaluations
+/// rather than eighty; where more than once, it may find another. Where `glo` or `ghi` is zero,
+/// or the two share a sign, it halves ([`halve`]).
+fn bracketed_root(
+    lo: f64,
+    hi: f64,
+    glo: f64,
+    ghi: f64,
+    g: impl Fn(f64) -> Result<f64>,
+) -> Result<f64> {
+    let bracketed = glo != 0.0 && ghi != 0.0 && glo.signum() != ghi.signum();
+    if !bracketed || !lo.is_finite() || !hi.is_finite() {
+        return halve(lo, hi, glo, g);
+    }
+    // The width halving eighty times would leave.
+    let floor = 0.5 * (hi - lo).abs() * 2f64.powi(-80);
+    // `b` the best estimate, `c` across the root from it, `a` the estimate before `b`.
+    let (mut a, mut fa) = (lo, glo);
+    let (mut b, mut fb) = (hi, ghi);
+    let (mut c, mut fc) = (a, fa);
+    let mut d = b - a;
+    let mut e = d;
+    // Brent's safeguards bound the steps by about the square of halving's count; the bound here
+    // is only a stop, far past what any root takes.
+    for _ in 0..400 {
+        if fb.signum() == fc.signum() {
+            (c, fc) = (a, fa);
+            d = b - a;
+            e = d;
+        }
+        if fc.abs() < fb.abs() {
+            (a, fa) = (b, fb);
+            (b, fb) = (c, fc);
+            (c, fc) = (a, fa);
+        }
+        let tol = 2.0 * f64::EPSILON * b.abs() + floor;
+        let m = 0.5 * (c - b);
+        if m.abs() <= tol || fb == 0.0 {
+            return Ok(b);
+        }
+        if e.abs() >= tol && fa.abs() > fb.abs() {
+            let s = fb / fa;
+            let (mut p, mut q) = if a == c {
+                // Linear interpolation.
+                (2.0 * m * s, 1.0 - s)
+            } else {
+                // Inverse quadratic interpolation.
+                let (q, r) = (fa / fc, fb / fc);
+                (
+                    s * (2.0 * m * q * (q - r) - (b - a) * (r - 1.0)),
+                    (q - 1.0) * (r - 1.0) * (s - 1.0),
+                )
+            };
+            if p > 0.0 {
+                q = -q;
+            } else {
+                p = -p;
+            }
+            if 2.0 * p < (3.0 * m * q - (tol * q).abs()).min((e * q).abs()) {
+                e = d;
+                d = p / q;
+            } else {
+                d = m;
+                e = d;
+            }
+        } else {
+            d = m;
+            e = d;
+        }
+        (a, fa) = (b, fb);
+        b += if d.abs() > tol { d } else { tol.copysign(m) };
+        fb = g(b)?;
+    }
+    Ok(b)
+}
+
+/// The root of `g` between `lo` and `hi`, `g(lo)` having the sign of `glo`, by halving.
+fn halve(mut lo: f64, mut hi: f64, glo: f64, g: impl Fn(f64) -> Result<f64>) -> Result<f64> {
     let mut glo = glo;
     for _ in 0..80 {
         let mid = 0.5 * (lo + hi);
@@ -3970,7 +4062,7 @@ fn rolled(
                 let (a, b) = (at(m), at(m + 1));
                 let (ga, gb) = (g(a), g(b));
                 if ga == 0.0 || ga.signum() != gb.signum() {
-                    let q = c.eval(bisect(a, b, ga, |t| Ok(g(t)))?);
+                    let q = c.eval(bracketed_root(a, b, ga, gb, |t| Ok(g(t)))?);
                     if best.is_none_or(|o| q.dist(p) < o.dist(p)) {
                         best = Some(q);
                     }
@@ -4210,7 +4302,7 @@ fn rolled(
                 if (s0 - b) * (s1 - b) < 0.0 {
                     // Exactly where the true trim meets the bound's arc, so the two share a vertex.
                     let g = |v: f64| Ok(roll.trim_at(&ends[ti], v, s0)? - b);
-                    let v = bisect(v0, v1, s0 - b, g)?;
+                    let v = bracketed_root(v0, v1, s0 - b, s1 - b, g)?;
                     vs.push(v);
                     meets.push((bi, v));
                 }
@@ -5294,9 +5386,9 @@ fn old_u(s: &Surface) -> (f64, f64) {
 
 /// Where a point running from `p0` at `t0` to `p1` at `t1`, `at(t)` between, crosses a line of
 /// `surface`'s parameters across which the surface is less than C^`need`: the lines between the
-/// two points' parameters, each met by bisection on `at`, and `t0` where `p0` lies on one that
-/// `p1` does not (`p1` lying on one is left to the step that starts there). The point is taken
-/// not to wander back over a line between the two steps.
+/// two points' parameters, each met by a bracketed root on `at` ([`bracketed_root`]), and `t0`
+/// where `p0` lies on one that `p1` does not (`p1` lying on one is left to the step that starts
+/// there). The point is taken not to wander back over a line between the two steps.
 fn line_crossings(
     surface: &Surface,
     need: usize,
@@ -5343,7 +5435,7 @@ fn line_crossings(
                 continue;
             }
             let g = |t: f64| Ok(near(pick(surface.project(at(t)?)), x0) - line);
-            out.push(bisect(t0, t1, x0 - line, g)?);
+            out.push(bracketed_root(t0, t1, x0 - line, x1 - line, g)?);
         }
     }
     Ok(out)
