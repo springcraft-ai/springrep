@@ -102,10 +102,19 @@ pub(super) fn param_of(c: &Curve, p: Point3) -> f64 {
 }
 
 /// The parameter range of an edge of `c` from `ps` to `pe`; `closed` when both are one vertex.
+///
+/// A vertex within [`tol::LINEAR`] of an end of a curve that does not close by its period is at
+/// that end, the start's at the start and the end's at the end, though the curve pass through it
+/// again further along: a curve that folds back or crosses itself through its edge's vertex gives
+/// the nearest point there as nearly as at the end, and an edge read from it runs over the fold
+/// and back, or stops at the crossing. A writer that ends each curve on its edge's vertices, as
+/// springrep's does, is so read whatever the curve does between them.
 pub(super) fn edge_range(c: &Curve, ps: Point3, pe: Point3, closed: bool) -> Option<(f64, f64)> {
     let (d0, d1) = c.domain();
-    let t0 = param_of(c, ps);
-    let mut t1 = param_of(c, pe);
+    let bounded = c.period().is_none() && d0.is_finite() && d1.is_finite();
+    let at_end = |p: Point3, end: f64| bounded && c.eval(end).dist(p) <= tol::LINEAR;
+    let t0 = if at_end(ps, d0) { d0 } else { param_of(c, ps) };
+    let mut t1 = if at_end(pe, d1) { d1 } else { param_of(c, pe) };
     match c.period() {
         Some(p) if closed => t1 = t0 + p,
         Some(p) => {

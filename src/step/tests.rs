@@ -4498,6 +4498,41 @@ fn a_spheroid_turned_from_a_whole_ellipse_is_written_on_the_half_its_face_lies_o
     round_trip(&hollow);
 }
 
+/// An edge's curve that loops back through the edge's start vertex reads from the curve's start,
+/// not from where it passes the vertex again. The cubic through seven points, at parameters 0 to
+/// 6, starts a twentieth of the tolerance off the origin, loops round through (2, 0, 0) and
+/// passes through the origin itself at 4 before it ends at (-2, 0, 0): the origin's nearest point
+/// on it is at 4, and the edge from the origin to (-2, 0, 0) was read as the stretch from 4 to 6,
+/// a third of it. It reads as all of it, from 0 to 6, and the same from its end where the curve
+/// passes through its end vertex before it gets there. A patch folded onto itself along its
+/// rim, sewn, gives such an edge.
+#[test]
+fn an_edge_whose_curve_passes_its_vertex_again_is_read_from_the_curve_s_end() {
+    let off = 0.05 * crate::tol::LINEAR;
+    let pts = [
+        Vec3::new(off, 0.0, 0.0),
+        Vec3::new(1.0, 1.0, 0.0),
+        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(1.0, -1.0, 0.0),
+        Vec3::ZERO,
+        Vec3::new(-1.0, 1.0, 0.0),
+        Vec3::new(-2.0, 0.0, 0.0),
+    ];
+    let ts = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let looped = crate::geom::BSpline::interpolate_at(&pts, &ts).unwrap();
+    let curve = Curve::BSpline(looped);
+    assert!(curve.eval(4.0).dist(Vec3::ZERO) < curve.eval(0.0).dist(Vec3::ZERO));
+    let range = super::topology::edge_range(&curve, Vec3::ZERO, pts[6], false);
+    assert_eq!(range, Some((0.0, 6.0)));
+
+    // The same curve run the other way: its end vertex is passed at 2 before the end at 6.
+    let back: Vec<Vec3> = pts.iter().rev().copied().collect();
+    let curve = Curve::BSpline(crate::geom::BSpline::interpolate_at(&back, &ts).unwrap());
+    assert!(curve.eval(2.0).dist(Vec3::ZERO) < curve.eval(6.0).dist(Vec3::ZERO));
+    let range = super::topology::edge_range(&curve, back[0], Vec3::ZERO, false);
+    assert_eq!(range, Some((0.0, 6.0)));
+}
+
 #[test]
 fn a_rational_circle_is_turned_to_start_where_its_edge_does() {
     // The unit circle as a rational quadratic in four quarter arcs, each a unit of parameter: by
