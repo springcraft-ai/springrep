@@ -1424,6 +1424,12 @@ fn blend_settled(
                 && outlines.iter().all(|o| !o.pole)
                 && sections.iter().all(|s| s.onto.iter().all(Option::is_none))
         });
+    // A corner that runs off the shared face is trimmed by the face past it, as a tool.
+    let outright = outright.filter(|_| {
+        crossings.iter().all(|&[(i, _), (j, _)]| {
+            corner_spills(body, &picked, &sections, &outlines, [i, j]).is_empty()
+        })
+    });
     #[cfg(test)]
     let outright = outright.filter(|_| !matches!(FORCE.get(), Some(Method::Tools)));
     let outright = outright.map(|closes| {
@@ -1587,7 +1593,7 @@ fn blend_settled(
             )
             .map(|pair| {
                 crossing_tool(
-                    &picked, count, &sections, &outlines, &ends, &names, pair, kind, feature,
+                    body, &picked, count, &sections, &outlines, &ends, &names, pair, kind, feature,
                 )
             })
             .collect::<Result<Vec<_>>>()
@@ -1843,6 +1849,7 @@ fn compare(
 /// piece's run there.
 #[allow(clippy::too_many_arguments)]
 fn crossing_tool(
+    body: &Brep,
     picked: &[Picked],
     asked: usize,
     sections: &[Section],
@@ -1999,7 +2006,63 @@ fn crossing_tool(
     };
     let (a, b) = (run_on(i, ei, j)?, run_on(j, ej, i)?);
     let corner = ended_at_vertices(boolean::boolean(&a, &b, boolean::Op::Intersection)?);
-    Ok((i, corner))
+    // Past a convex edge of the face the two share the body ends, and the corner with it.
+    let over = corner_spills(body, picked, sections, outlines, [i, j]);
+    Ok((i, spilled(body, corner, &over, feature)?))
+}
+
+/// Where the corner two concave pieces `pair` cross past runs off the face they share over that
+/// face's convex edges: the corner lies within each piece's strip of that face, and an edge of
+/// the face inside both strips bounds the body there, as it does under one piece's strip
+/// ([`Spill`]). The faces past such edges, which trim the corner.
+fn corner_spills(
+    body: &Brep,
+    picked: &[Picked],
+    sections: &[Section],
+    outlines: &[Outline],
+    pair: [usize; 2],
+) -> Vec<Spill> {
+    const SAMPLES: usize = 16;
+    let [i, j] = pair;
+    let mut spills = Vec::new();
+    if sections[i].convex || sections[j].convex || i >= outlines.len() || j >= outlines.len() {
+        return spills;
+    }
+    let Some(k) = (0..2).find(|&k| picked[j].faces.contains(&picked[i].faces[k])) else {
+        return spills;
+    };
+    let shared = picked[i].faces[k];
+    // Within a piece's strip of the shared face, across its edge.
+    let within = |a: usize, q: Point3| {
+        let Some(ka) = (0..2).find(|&ka| picked[a].faces[ka] == shared) else {
+            return false;
+        };
+        let (s, o) = (&sections[a], &outlines[a]);
+        let (dir, width) = o.reach[ka];
+        let reach = (in_section(s, q).0 - s.p).dot(dir);
+        reach > tol::LINEAR && reach < width - tol::LINEAR
+    };
+    for &lp in &body.face(shared).loops {
+        for &c in &body.lp(lp).coedges {
+            let edge = body.edge(body.coedge(c).edge);
+            let Some(curve) = &edge.curve else { continue };
+            let (t0, t1) = edge.range;
+            let crossing: Vec<Point3> = (0..=SAMPLES)
+                .map(|m| curve.eval(t0 + (t1 - t0) * m as f64 / SAMPLES as f64))
+                .filter(|&q| within(i, q) && within(j, q))
+                .collect();
+            if crossing.is_empty() || run::convex(body, c) != Some(true) {
+                continue;
+            }
+            let width = outlines[i].radius.max(outlines[j].radius);
+            if let Some(sp) =
+                run::across(body, c).and_then(|g| spill(body, g, &crossing, width, &outlines[i]))
+            {
+                spills.push(sp);
+            }
+        }
+    }
+    spills
 }
 
 /// `tool` with each of its edges on a curve of intersection that misses one of its own vertices

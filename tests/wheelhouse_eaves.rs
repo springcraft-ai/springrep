@@ -533,3 +533,168 @@ fn an_eave_under_a_roof_whose_rim_turns_its_corners_rolls_from_one_round_onto_th
         );
     }
 }
+
+/// How far over the roof's underside the fillets' material stands at the point (`u`, `v`) of it,
+/// in the roof's frame, where every wall's eave is filleted on a roof whose rims are sharp: the
+/// length of the line down from the point that the fillets fill.
+///
+/// The material is what lies under the underside, within the roof's outline and outside the
+/// house, in the section of every wall it lies past: between that wall, the underside and the
+/// ball of `R` against both, so past one wall in its fillet and past two in what both fillets
+/// share, the corner they cross in. Down the line each of those bounds is crossed where a
+/// linear or a quadratic form of the depth vanishes, and the material is the stretches between
+/// crossings whose middles are in it.
+fn depth_filled(u: f64, v: f64, made: [bool; 4]) -> (f64, Vec<bool>) {
+    let roof = roof_frame();
+    // Within the outline: the quadrilateral of arc centres grown by 1.4.
+    // At the core's level a point lies off the rounded roof by what it lies outside the core,
+    // less `RIM`: outside the outline where that is positive.
+    let outside = off_roof(roof.to_world(Vec3::new(u, v, RIM))).0 > 0.0;
+    if outside {
+        return (0.0, Vec::new());
+    }
+    // Each wall in the roof's frame, with its ball's axis: a point of it and its direction.
+    let walls: Vec<(Vec3, f64, Vec3, Vec3)> = [0, 1, 3, 4]
+        .into_iter()
+        .map(|k| {
+            let (n, d) = wall(k);
+            let n_local = Vec3::new(n.dot(roof.x), n.dot(roof.y), n.dot(roof.z));
+            let d_local = d - n.dot(roof.origin);
+            let along = n_local.cross(Vec3::Z).unit().unwrap();
+            // R past the wall and R under the underside.
+            let across = Vec3::new(n_local.x, n_local.y, 0.0);
+            let foot = across * ((d_local + R + n_local.z * R) / across.dot(across));
+            (n_local, d_local, foot - Vec3::Z * R, along)
+        })
+        .collect();
+    let at = |z: f64| Vec3::new(u, v, z);
+    let inside = |z: f64| -> bool {
+        let p = at(z);
+        let mut past_any = false;
+        for (i, &(n, d, c0, along)) in walls.iter().enumerate() {
+            if n.dot(p) - d <= 0.0 {
+                continue;
+            }
+            if !made[i] {
+                return false;
+            }
+            past_any = true;
+            let r = p - c0 - along * (p - c0).dot(along);
+            // r = a·(−n) + b·z, both square to the axis.
+            let (e, f) = (-n, Vec3::Z);
+            let (ee, ef, ff) = (e.dot(e), e.dot(f), f.dot(f));
+            let (re, rf) = (r.dot(e), r.dot(f));
+            let det = ee * ff - ef * ef;
+            let (a, b) = ((re * ff - rf * ef) / det, (rf * ee - re * ef) / det);
+            if !(r.norm() >= R && a >= 0.0 && b >= 0.0) {
+                return false;
+            }
+        }
+        past_any
+    };
+    // The depths at which a bound is crossed.
+    let mut cuts = vec![-2.0 * R, 0.0];
+    for &(n, d, c0, along) in &walls {
+        let p0 = at(0.0);
+        if n.z.abs() > 1e-300 {
+            cuts.push(-(n.dot(p0) - d) / n.z);
+        }
+        let r0 = p0 - c0 - along * (p0 - c0).dot(along);
+        // |r0 + z·ẑ| = R, ẑ square to the axis.
+        let (half, rest) = (r0.z, r0.dot(r0) - R * R);
+        if half * half >= rest {
+            let root = (half * half - rest).sqrt();
+            cuts.extend([-half - root, -half + root]);
+        }
+        // The sides of the wedge between the ball's contacts.
+        let (e, f) = (-n, Vec3::Z);
+        let (ee, ef, ff) = (e.dot(e), e.dot(f), f.dot(f));
+        let (re, rf) = (r0.dot(e), r0.dot(f));
+        // With r·e = re + z·ef and r·f = rf + z·ff, the side b = 0 is where
+        // (rf + z·ff)·ee − (re + z·ef)·ef vanishes; the side a = 0 runs straight down.
+        if (ef * ef - ff * ee).abs() > 1e-300 {
+            cuts.push(-(rf * ee - re * ef) / (ff * ee - ef * ef));
+        }
+    }
+    cuts.retain(|z| (-2.0 * R..=0.0).contains(z));
+    cuts.sort_by(f64::total_cmp);
+    let mut filled = 0.0;
+    let mut kinds = Vec::with_capacity(cuts.len());
+    for w in cuts.windows(2) {
+        let is_in = w[1] > w[0] && inside(0.5 * (w[0] + w[1]));
+        kinds.push(is_in);
+        if is_in {
+            filled += w[1] - w[0];
+        }
+    }
+    (filled, kinds)
+}
+
+/// The volume the four eaves' fillets add under a roof whose rims are sharp: [`depth_filled`]
+/// over the underside, by Gauss–Legendre quadrature on pieces cut wherever the stretches filled
+/// down a line change.
+fn eaves_volume(made: [bool; 4]) -> f64 {
+    let rule = gauss_legendre(8);
+    const STEPS: usize = 220;
+    let (lo, hi) = (-11.0, 11.0);
+    let strip = |u: f64| -> f64 {
+        pieced(
+            (lo, hi),
+            STEPS,
+            4,
+            &rule,
+            |v| depth_filled(u, v, made).1,
+            |v| depth_filled(u, v, made).0,
+        )
+    };
+    let cuts_across = |u: f64| {
+        let mut all: Vec<Vec<bool>> = (0..=STEPS)
+            .map(|i| depth_filled(u, lo + (hi - lo) * i as f64 / STEPS as f64, made).1)
+            .collect();
+        all.dedup();
+        all
+    };
+    pieced((-6.0, 19.0), 250, 3, &rule, cuts_across, strip)
+}
+
+#[test]
+fn eaves_cross_past_a_house_corner_that_stands_near_the_roof_s_rounded_corner() {
+    // On the roof with its rims still sharp every eave fits on the flat, and at each corner of
+    // the house two of them cross past the sharp edge between their walls. The house's corner
+    // stands 0.85 inside the roof's rounded corner and the fillets are 0.8 wide along both
+    // walls, so what the two share past the corner reaches beyond the roof's outline: the
+    // roof's side bounds the body there, and trims the corner as it would a fillet's own strip.
+    let body = wheelhouse(false);
+    let edges = eave_edges(&body);
+    let b = fillet_edges(&body, &edges, R, "eave").unwrap();
+    assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+    assert!(watertight(&b));
+    let roof = roof_frame();
+    let mut walls: Vec<usize> = Vec::new();
+    for f in b.face_ids() {
+        if !b.face(f).names.iter().any(|name| name.feature == "eave") {
+            continue;
+        }
+        // Each round an exact cylinder of the radius, its axis that far from a wall and from
+        // the underside.
+        let Surface::Cylinder(c) = &b.face(f).surface else {
+            panic!("a cylinder");
+        };
+        assert!((c.radius - R).abs() < 1e-9);
+        assert!((roof.to_local(c.frame.origin).z + R).abs() < 1e-9);
+        assert!(c.frame.z.dot(roof.z).abs() < 1e-9);
+        let k = [0, 1, 3, 4]
+            .into_iter()
+            .find(|&k| {
+                let (n, d) = wall(k);
+                (c.frame.origin.dot(n) - d - R).abs() < 1e-9 && c.frame.z.dot(n).abs() < 1e-9
+            })
+            .expect("a round along a wall");
+        walls.push(k);
+    }
+    walls.sort();
+    assert_eq!(walls, [0, 1, 3, 4]);
+    let added = measure::volume(&b) - measure::volume(&body);
+    let expected = eaves_volume([true; 4]);
+    assert!((added - expected).abs() < 5e-6, "{added} {expected}");
+}
