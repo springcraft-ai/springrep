@@ -921,6 +921,30 @@ mod tests {
     }
 
     #[test]
+    fn crossed_rods_mirror_with_their_intersection_curves() {
+        let rod = |o: Vec3, z: Vec3, x: Vec3, r: f64| {
+            let f = Frame::new(o, z, x).unwrap();
+            crate::primitive::cylinder(&f, r, 10.0, "rod").unwrap()
+        };
+        let upright = rod(Vec3::new(0.0, 0.0, -5.0), Vec3::Z, Vec3::X, 2.0);
+        let across = rod(Vec3::new(-5.0, 0.5, 0.0), Vec3::X, Vec3::Y, 1.5);
+        let b = crate::boolean::union(&upright, &across).unwrap();
+        let on = |b: &Brep| {
+            b.edge_ids()
+                .any(|e| matches!(b.edge(e).curve, Some(Curve::Intersection(_))))
+        };
+        assert!(on(&b));
+        mirrors_hold(&b, "cylinder");
+        assert!(on(&affine(&b, &mirrors()[2]).unwrap()));
+        // A stretch has no exact image of a traced curve to give it.
+        let refused = affine(&b, &maps()[0]).unwrap_err();
+        assert!(
+            matches!(&refused, Error::Unsupported(m) if m.contains("intersection curve")),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
     fn a_scaled_mirror_is_a_similarity_and_a_written_one_is_not() {
         let mut a = mirror(Vec3::new(1.0, 2.0, 2.0), 1.5);
         a.m = a.m.map(|row| row.map(|x| 2.5 * x));
