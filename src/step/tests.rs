@@ -4594,6 +4594,61 @@ fn a_face_turned_from_an_arc_centred_past_its_axis_closes_on_the_axis_as_built()
     }
 }
 
+/// A ball of radius 2 screwed two turns round a helix of radius 1.5 rising 3 a turn, tighter than
+/// the ball, sweeps a tube that folds: each side face's canal surface runs on past the line of its
+/// own parameters where it turns back on itself, and the face stops at that fold where the end
+/// ball meets it, an edge starting there. Written on its whole surface, the face let an independent
+/// reader find that edge on the sheet past the fold, and the solid read 245.85 for its 253.45 (the
+/// same ten times larger, and on a tilted axis). Each B-spline face is now written on its surface
+/// cut to the face's own box of parameters, so no written surface reaches past its face (on the
+/// previous commit the side faces' surfaces reach 0.005 past them), and the file, with pcurves and
+/// without, reads back as the solid springrep built within a part in 10⁷, the tolerance's reach
+/// on a solid of this size (the read is 4e-8 off in volume and 7.5e-8 in area).
+#[test]
+fn a_spline_face_is_written_on_its_surface_cut_to_the_face() {
+    let screw = crate::sweep::Motion::Screw {
+        screw: crate::sweep::Helix {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            rise: 3.0 / TAU,
+            sign: 1.0,
+        },
+        from: 0.0,
+        to: 2.0 * TAU,
+    };
+    let at = Frame::new(Vec3::new(1.5, 0.0, 0.0), Vec3::Z, Vec3::X).unwrap();
+    let ball = crate::primitive::sphere(&at, 2.0, "ball").unwrap();
+    let b = crate::sweep::solid(&ball, &screw, "screw").unwrap();
+    assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+    let want = [measure::volume(&b), measure::area(&b)];
+    let bare = write_with(&b, "part", &WriteOptions::default().pcurves(false)).unwrap();
+    for text in [bare, write(&b, "part").unwrap()] {
+        let back = read(text.as_bytes(), "imp").unwrap().brep;
+        assert!(check::check(&back).is_empty(), "{:?}", check::check(&back));
+        let got = [measure::volume(&back), measure::area(&back)];
+        for (got, want) in got.into_iter().zip(want) {
+            assert!((got - want).abs() <= 1e-7 * want, "{got} vs {want}");
+        }
+        let mut splines = 0;
+        for f in back.face_ids() {
+            let Surface::Nurbs(n) = &back.face(f).surface else {
+                continue;
+            };
+            splines += 1;
+            let (lo, hi) = measure::face_uv_bounds(&back, f);
+            let (du, dv) = n.domain();
+            for ((a, z), (l, h)) in [(du, (lo.x, hi.x)), (dv, (lo.y, hi.y))] {
+                let slack = 1e-6 * (z - a);
+                assert!(
+                    a >= l - slack && z <= h + slack,
+                    "a surface over {a}..{z} for a face over {l}..{h}"
+                );
+            }
+        }
+        assert_eq!(splines, 2);
+    }
+}
+
 /// An edge's curve that loops back through the edge's start vertex reads from the curve's start,
 /// not from where it passes the vertex again. The cubic through seven points, at parameters 0 to
 /// 6, starts a twentieth of the tolerance off the origin, loops round through (2, 0, 0) and
