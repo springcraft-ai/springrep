@@ -47,6 +47,7 @@ const W: f64 = 2.75 * IN;
 const ENDS: f64 = 10.375 * IN;
 
 const HUB_FLAT: (&str, &str) = ("turn.hub", "bar.flat");
+const HUB_WALL: (&str, &str) = ("turn.hub", "bar.wall");
 const HUB_CROWN: (&str, &str) = ("turn.hub", "bar.crown");
 
 fn p(x: f64, y: f64) -> Vec2 {
@@ -127,7 +128,8 @@ fn watertight(b: &Brep) -> bool {
 /// The crown's round: every face of `feature` that is a spline surface, and every point of it on
 /// a ball of radius `R` that touches the hub and the crown, `R` along its normal from it and `R`
 /// off both their surfaces. The rest of `feature`'s faces are the flat's round asked for with it,
-/// a torus about the hub's axis. Returns how many crown faces there are.
+/// a torus about the hub's axis, or a wall's, a cylinder beside it. Returns how many crown faces
+/// there are.
 fn assert_ball_touches(b: &Brep, feature: &str) -> usize {
     let mut crowns = 0;
     for f in b.face_ids() {
@@ -141,7 +143,10 @@ fn assert_ball_touches(b: &Brep, feature: &str) -> usize {
         }
         let s = &b.face(f).surface;
         let Surface::Nurbs(fitted) = s else {
-            assert!(matches!(s, Surface::Torus(_)), "{s:?}");
+            assert!(
+                matches!(s, Surface::Torus(_) | Surface::Cylinder(_)),
+                "{s:?}"
+            );
             continue;
         };
         crowns += 1;
@@ -376,6 +381,37 @@ fn the_crown_s_round_crosses_the_flat_s_round_made_first() {
     assert!(assert_ball_touches(&both, "s1") >= 4);
     let added = measure::volume(&both) - measure::volume(&flat);
     assert_close("the crown's round", added, crown_over_flat());
+}
+
+#[test]
+fn the_crown_s_round_runs_over_the_walls_rounds_made_first_or_with_it() {
+    // The hub's round to each wall of the bar is a cylinder standing beside the hub, and the
+    // crown falls to the wall: the crown's round to the hub ends on that cylinder, where it
+    // was refused, as ending on a face that is no plane. It is rolled on over the wall's round
+    // and kept where it lies inside the bar or inside that round, made again whole.
+    for steps in [
+        &[&[HUB_WALL][..], &[HUB_CROWN][..]][..],
+        &[&[HUB_CROWN, HUB_WALL][..]][..],
+    ] {
+        let b = rounded(steps);
+        assert!(watertight(&b));
+        let crown = format!("s{}", steps.len() - 1);
+        assert!(assert_ball_touches(&b, &crown) >= 4);
+        // Where the crown's round, a wall's round and the hub meet, all three share one tangent
+        // plane, and the crease between the two rounds is closed on a vertex about a micron
+        // loose: no looser, and no edge shorter than the rounds are wide is left there.
+        let (vertices, edges) = b.tolerant();
+        assert!(edges.is_empty(), "{edges:?}");
+        assert!(vertices.iter().all(|&(_, t)| t < 2e-6), "{vertices:?}");
+        for e in b.edge_ids() {
+            let x = b.edge(e);
+            if let Some(c) = &x.curve {
+                let at = |k: usize| c.eval(x.range.0 + (x.range.1 - x.range.0) * k as f64 / 8.0);
+                let len: f64 = (0..8).map(|k| at(k).dist(at(k + 1))).sum();
+                assert!(len > 1e-2, "an edge {len} long at {:?}", at(4));
+            }
+        }
+    }
 }
 
 #[test]
