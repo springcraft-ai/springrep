@@ -342,12 +342,26 @@ pub(super) fn blend(
             let at_v = point(c.vertex);
             let (_, na) = wall_of(a, b, at_v);
             let (_, nb) = wall_of(b, a, at_v);
-            let corner = (|| {
-                let past_a = clip(&tools[ra], at_v, nb)?;
-                let past_b = clip(&tools[rb], at_v, na)?;
-                boolean::boolean(&past_a, &past_b, boolean::Op::Intersection)
-            })()
-            .map_err(|e| crossing(c, "what the two share", e))?;
+            // The same solid three ways: both runs cut back to past the other's wall and then
+            // intersected, or one of them cut first and the other's plane cut from what the two
+            // share. Where the faces of the two runs meet nearly along a cut, one way can leave
+            // an edge a rounding too short that another does not; the first that comes out is
+            // taken.
+            let inter = |x: &Brep, y: &Brep| boolean::boolean(x, y, boolean::Op::Intersection);
+            let ways: [&dyn Fn() -> Result<Brep>; 3] = [
+                &|| inter(&clip(&tools[ra], at_v, nb)?, &clip(&tools[rb], at_v, na)?),
+                &|| clip(&inter(&clip(&tools[ra], at_v, nb)?, &tools[rb])?, at_v, na),
+                &|| clip(&inter(&tools[ra], &clip(&tools[rb], at_v, na)?)?, at_v, nb),
+            ];
+            let mut corner = Err(Error::Canceled);
+            for way in ways {
+                ctx.poll()?;
+                corner = way();
+                if corner.is_ok() {
+                    break;
+                }
+            }
+            let corner = corner.map_err(|e| crossing(c, "what the two share", e))?;
             let facts = shared_edges(&pieces[ra], &corner);
             pieces[ra] = boolean::boolean_in(ctx, &pieces[ra], &corner, boolean::Op::Union, &facts)
                 .map_err(|e| crossing(c, "the corner joined to its piece", e))?;
