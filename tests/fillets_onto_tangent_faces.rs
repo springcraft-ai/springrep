@@ -853,18 +853,24 @@ fn assert_house_eaves(tilt: f64, x: (f64, f64), y: (f64, f64), slid: [bool; 4]) 
         assert_tangent_to_wall_and_roof_of(&b, f, WALLS[i]);
     }
 
-    let sides = eaves_of(tilt, x, y);
-    for (i, (eave, _)) in sides.iter().enumerate() {
+    for (i, (eave, _)) in eaves_of(tilt, x, y).iter().enumerate() {
         assert_eq!(eave.ball().0.x < 0.0, slid[i], "wall {i}");
     }
-    let expected: f64 = (0..4)
+    let added = measure::volume(&b) - measure::volume(&plain);
+    let expected = eaves_volume(tilt, x, y);
+    assert!((added - expected).abs() < 1e-7, "{added} {expected}");
+}
+
+/// The volume the four eaves of [`house_under_roof`] add: each section's area along its wall,
+/// and each corner's volume.
+fn eaves_volume(tilt: f64, x: (f64, f64), y: (f64, f64)) -> f64 {
+    let sides = eaves_of(tilt, x, y);
+    (0..4)
         .map(|i| {
             let ((eave, length), (next, _)) = (&sides[i], &sides[(i + 1) % 4]);
             eave.area() * length + corner_volume(eave, next)
         })
-        .sum();
-    let added = measure::volume(&b) - measure::volume(&plain);
-    assert!((added - expected).abs() < 1e-7, "{added} {expected}");
+        .sum()
 }
 
 #[test]
@@ -911,4 +917,44 @@ fn eaves_round_a_house_under_a_tilted_roof_meet_at_its_corners() {
     let tilt = 5.5f64.to_radians();
     assert_house_eaves(tilt, (-4.15, 4.15), (-4.2, 4.2), [true; 4]);
     assert_house_eaves(tilt, (-4.15, 3.0), (-4.2, 3.0), [true, true, false, false]);
+}
+
+#[test]
+fn eaves_made_one_after_another_cross_at_the_corners_as_those_made_together() {
+    // Each eave made alone ends on the planes of the walls either side. The next one's edge
+    // runs out to that end, and crosses the earlier round past the corner as it would had the
+    // two been asked for together: whatever the order, the house's eaves come out the same.
+    let houses = [
+        (0.0, (-3.0, 3.0), (-3.0, 3.0)),
+        (0.0, (-4.2, 3.0), (-3.0, 3.0)),
+        (0.0, (-4.3, 4.2), (-4.2, 4.3)),
+        (5.5f64.to_radians(), (-4.15, 3.0), (-4.2, 3.0)),
+    ];
+    for (tilt, x, y) in houses {
+        let plain = house_under_roof(tilt, x, y);
+        let expected = eaves_volume(tilt, x, y);
+        for order in [[0, 1, 2, 3], [0, 2, 1, 3], [3, 2, 1, 0], [1, 3, 0, 2]] {
+            let mut b = plain.clone();
+            for i in order {
+                let wall = format!("house.{}", WALLS[i]);
+                b = fillet(&b, &[(wall.as_str(), "roof.start")], R, "eave")
+                    .unwrap_or_else(|e| panic!("{x:?} {y:?} {order:?} at {i}: {e}"));
+            }
+            assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+            assert!(watertight(&b));
+            let made = rounds(&b);
+            assert_eq!(made.len(), 4);
+            for f in made {
+                let Surface::Cylinder(c) = &b.face(f).surface else {
+                    panic!("a cylinder");
+                };
+                assert!((c.radius - R).abs() < 1e-9);
+            }
+            let added = measure::volume(&b) - measure::volume(&plain);
+            assert!(
+                (added - expected).abs() < 1e-7,
+                "{order:?}: {added} {expected}"
+            );
+        }
+    }
 }

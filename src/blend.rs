@@ -32,7 +32,9 @@
 //! one section holds all along, the rolling ball follows the contact ([`rolling`]). Two such
 //! pieces, or one and a piece that fits its face, cross past the sharp edge between their walls
 //! as two that fit do, each section carried on into the body there, since the faces they touch
-//! past the corner are no longer one. Three or more fillets meeting at a corner of planes, or three at a
+//! past the corner are no longer one. A fillet whose edge runs out to the end of a round made
+//! earlier, across such an edge, crosses it the same way: the earlier round is given its section
+//! again from its own cylinder ([`Earlier`]). Three or more fillets meeting at a corner of planes, or three at a
 //! corner where some of the faces are cylinders, cones, spheres or tori, close with the sphere
 //! touching them all, the rolling ball's corner (Rossignac and Requicha 1984), or where no one ball
 //! touches four planes, with two such corners and a round between them ([`ridge`]). Where
@@ -904,6 +906,50 @@ fn blend_settled(
     settled: bool,
     spines: &[Spine],
 ) -> Result<Brep> {
+    // A fillet's edge that runs out to the end of an earlier fillet's round, across the sharp
+    // edge between their walls, crosses that round past the corner as it would had the two
+    // been asked for together ([`Earlier`]): the piece stops on the earlier one's wall, where
+    // its edge ended before that round was made, and an edge that lies wholly past it has none.
+    let mut earlier: Vec<Earlier> = Vec::new();
+    let mut meets: HashMap<EdgeId, [Option<usize>; 2]> = HashMap::default();
+    let mut whole: Vec<bool> = Vec::with_capacity(picked.len());
+    for pk in &picked {
+        let mut met = [None, None];
+        let mut past = false;
+        if let Kind::Fillet { .. } = kind {
+            for found in earlier_rounds(body, pk) {
+                match found.end {
+                    Some(end) => met[end] = Some(earlier.len()),
+                    None => past = true,
+                }
+                earlier.push(found);
+            }
+        }
+        meets.insert(pk.edge, met);
+        whole.push(past);
+    }
+    // So has an edge picked as one that runs on from such an edge, round the earlier round's
+    // end: all of it lies past that wall, within the two fillets' reach of the corner.
+    let size = match kind {
+        Kind::Fillet { radius } => radius,
+        Kind::Chamfer { .. } => 0.0,
+    };
+    for (pk, past) in picked.iter().zip(&mut whole) {
+        let edge = body.edge(pk.edge);
+        let Some(curve) = &edge.curve else { continue };
+        *past |= earlier.iter().any(|e| {
+            let (corner, out) = e.wall;
+            (0..=16).all(|i| {
+                let q = curve.eval(edge.range.0 + (edge.range.1 - edge.range.0) * i as f64 / 16.0);
+                (q - corner).dot(out) >= -tol::LINEAR && q.dist(corner) <= 4.0 * (e.radius + size)
+            })
+        });
+    }
+    let mut kept = whole.iter().map(|past| !past);
+    let picked: Vec<Picked> = picked
+        .into_iter()
+        .filter(|_| kept.next().expect("one to a picked edge"))
+        .collect();
     let asked = picked.clone();
     // A prism's whole top loop, over walls square to its top, and holes' rims are rounded
     // outright.
@@ -965,7 +1011,12 @@ fn blend_settled(
             if !matches!(kind, Kind::Fillet { .. }) {
                 return None;
             }
-            fitted(body, pk, kind).ok()?.err()
+            let past: Vec<(Point3, Vec3)> = meets[&pk.edge]
+                .iter()
+                .flatten()
+                .map(|&g| earlier[g].wall)
+                .collect();
+            fitted(body, pk, kind, &past).ok()?.err()
         };
         let rolled = groups.iter().find(|g| {
             rolling_forced()
@@ -1051,7 +1102,23 @@ fn blend_settled(
     let mut outlines = Vec::with_capacity(picked.len());
     let mut spills = Vec::with_capacity(picked.len());
     for pk in &picked {
-        let (s, o, sp) = fitted(body, pk, kind)??;
+        let met = meets[&pk.edge];
+        let past: Vec<(Point3, Vec3)> = met.iter().flatten().map(|&g| earlier[g].wall).collect();
+        let (mut s, o, sp) = fitted(body, pk, kind, &past)??;
+        for (end, g) in met.iter().enumerate() {
+            let (Some(g), Path::Prism { frame, length }) = (g, s.path) else {
+                continue;
+            };
+            let at = frame.to_local(earlier[*g].wall.0).z;
+            s.path = if end == 0 {
+                Path::Prism {
+                    frame: frame.translated(frame.z * at),
+                    length: length - at,
+                }
+            } else {
+                Path::Prism { frame, length: at }
+            };
+        }
         spills.push(sp);
         sections.push(s);
         outlines.push(o);
@@ -1082,6 +1149,8 @@ fn blend_settled(
     let mut crossed: Option<String> = None;
     // The ends of each two pieces that cross past a corner.
     let mut crossings: Vec<[(usize, usize); 2]> = Vec::new();
+    // The ends that cross an earlier fillet's round past a corner, each with that round.
+    let mut met_earlier: Vec<(usize, usize, usize)> = Vec::new();
     let mut beyonds: Vec<[std::result::Result<run::Beyond, String>; 2]> =
         vec![[Ok(run::Beyond::default()), Ok(run::Beyond::default())]; picked.len()];
     let mut cornered = false;
@@ -1093,6 +1162,24 @@ fn blend_settled(
         match at.as_slice() {
             [i] => {
                 let end = end_index(body, picked[*i].edge, v);
+                let met = meets[&picked[*i].edge][end];
+                if let (Some(g), Path::Prism { frame, .. }) = (met, sections[*i].path) {
+                    let (origin, out) = earlier[g].wall;
+                    ends[*i][end] = if parallel(out, frame.z) {
+                        End::Exact
+                    } else {
+                        End::Trim(Clip::Plane { origin, keep: -out })
+                    };
+                    met_earlier.push((*i, end, g));
+                    crossed.get_or_insert(format!(
+                        "{} that cross an earlier one past the corner at ({:.3}, {:.3}, {:.3})",
+                        plural(kind),
+                        origin.x,
+                        origin.y,
+                        origin.z
+                    ));
+                    continue;
+                }
                 if let Some(&clip) = corner_ends.get(&(picked[*i].edge, v)) {
                     ends[*i][end] = End::Trim(clip);
                     continue;
@@ -1472,15 +1559,39 @@ fn blend_settled(
         .collect();
     let convex: Vec<bool> = sections.iter().map(|s| s.convex).collect();
     let balls: Vec<(Vec<usize>, Ball)> = corners;
-    let crossed_tools = crossings
-        .iter()
-        .map(|&pair| {
-            crossing_tool(
-                &picked, &sections, &outlines, &ends, &names, pair, kind, feature,
+    // An earlier round stands in as a piece of its own past the pieces asked for: its section
+    // as it was made, ending on the wall its end lies on.
+    let crossed_tools = (|| {
+        let count = picked.len();
+        let mut picked = picked.clone();
+        let mut sections = sections.clone();
+        let mut outlines = sections
+            .iter()
+            .map(|s| outline(s, kind))
+            .collect::<Result<Vec<_>>>()?;
+        let (mut ends, mut names) = (ends.clone(), names.clone());
+        for e in &earlier {
+            picked.push(e.picked.clone());
+            sections.push(e.section);
+            outlines.push(outline(&e.section, Kind::Fillet { radius: e.radius })?);
+            ends.push([e.stop, End::Exact]);
+            names.push(e.names.clone());
+        }
+        crossings
+            .iter()
+            .copied()
+            .chain(
+                met_earlier
+                    .iter()
+                    .map(|&(i, end, g)| [(i, end), (count + g, 0)]),
             )
-        })
-        .collect::<Result<Vec<_>>>();
-
+            .map(|pair| {
+                crossing_tool(
+                    &picked, count, &sections, &outlines, &ends, &names, pair, kind, feature,
+                )
+            })
+            .collect::<Result<Vec<_>>>()
+    })();
     // Each corner tool, the pieces it lies between, and whether it joins the first of them.
     let mut corner_tools: Vec<(usize, usize, Brep, bool)> = Vec::new();
     // The swings round sharp concave edges, which sewing closes with their patches.
@@ -1733,6 +1844,7 @@ fn compare(
 #[allow(clippy::too_many_arguments)]
 fn crossing_tool(
     picked: &[Picked],
+    asked: usize,
     sections: &[Section],
     outlines: &[Outline],
     ends: &[[End; 2]],
@@ -1753,9 +1865,10 @@ fn crossing_tool(
     // is what lies outside both balls, up to whichever face is the body's. Each section is
     // carried on into the body instead, as far as either rises off the shared face and a little
     // more, and the body takes what of the corner lies inside it when the corner is added.
-    let slid = [i, j]
-        .iter()
-        .any(|&k| sections[k].onto.iter().any(Option::is_some));
+    let slid = i.max(j) >= asked
+        || [i, j]
+            .iter()
+            .any(|&k| sections[k].onto.iter().any(Option::is_some));
     let shared =
         |a: usize, b: usize| (0..2).find(|&k| picked[b].faces.contains(&picked[a].faces[k]));
     let rise = |a: usize, b: usize| -> f64 {
@@ -1866,7 +1979,23 @@ fn crossing_tool(
             reach,
             feature,
         )?;
-        Ok(marked(past, a, &names[a]))
+        let mut past = marked(past, a, &names[a]);
+        // A piece not asked for, an earlier round, has no place among the pieces the sides are
+        // found by: its sides lie on its own faces of the body, named by their place there.
+        if a >= asked {
+            for f in past.face_ids().collect::<Vec<_>>() {
+                for k in 0..2 {
+                    let mark = FaceName::new(SIDE_MARK, format!("{a}_{k}"));
+                    if past.face(f).names.contains(&mark) {
+                        past.face_mut(f).names = BTreeSet::from([FaceName::new(
+                            SIDE_MARK,
+                            format!("r_{}", picked[a].faces[k].index()),
+                        )]);
+                    }
+                }
+            }
+        }
+        Ok(past)
     };
     let (a, b) = (run_on(i, ei, j)?, run_on(j, ej, i)?);
     let corner = ended_at_vertices(boolean::boolean(&a, &b, boolean::Op::Intersection)?);
@@ -2478,6 +2607,198 @@ fn section(body: &Brep, pk: &Picked) -> Result<Section> {
     })
 }
 
+/// The round of a fillet made earlier, where the edge of one asked for now runs out to its end
+/// across the sharp edge between their walls: an eave's round that ends on the plane of the next
+/// wall, under the roof both walls meet. Had the two been asked for together they would cross
+/// past the corner ([`crossing_tool`]); the earlier round is given the section it was made with
+/// again, from its own cylinder and the faces it touches, so they cross the same way now.
+struct Earlier {
+    /// The earlier round's section and radius, on a path that starts at the corner and runs
+    /// back along its wall.
+    section: Section,
+    radius: f64,
+    /// Its wall and the face the two fillets share, as the faces of a piece.
+    picked: Picked,
+    names: BTreeSet<FaceName>,
+    /// How its end at the corner stops on the later piece's wall.
+    stop: End,
+    /// The corner, where the two walls and the shared face meet, and the earlier round's
+    /// wall's outward normal: past that wall the later piece's edge is the corner's.
+    wall: (Point3, Vec3),
+    /// The end of the later piece's edge that lies past the wall, or none where the whole edge
+    /// does.
+    end: Option<usize>,
+}
+
+/// The rounds of earlier fillets that the straight concave edge of `pk` runs out to the end of,
+/// each across the sharp edge between a wall of `pk` and its own ([`Earlier`]). One is found by
+/// its end: an arc of the wall's boundary where the wall cuts a cylinder that stands across it,
+/// whose own wall, a plane it meets along a line, crosses `pk`'s edge. It counts where the
+/// ball of its radius against that wall and the other face of `pk`, or the cylinder that face
+/// runs on into, has its centre on the cylinder's axis.
+fn earlier_rounds(body: &Brep, pk: &Picked) -> Vec<Earlier> {
+    let mut out: Vec<Earlier> = Vec::new();
+    let Ok(s) = section(body, pk) else {
+        return out;
+    };
+    let Path::Prism { frame, length } = s.path else {
+        return out;
+    };
+    if s.convex {
+        return out;
+    }
+    let plane_of = |f: FaceId, at: Point3| match &body.face(f).surface {
+        Surface::Plane(_) => Some(outward(body, f, at)),
+        _ => None,
+    };
+    for kw in 0..2 {
+        let (wall, shared) = (pk.faces[kw], pk.faces[1 - kw]);
+        let (Some(n_wall), Some(n_shared)) =
+            (plane_of(wall, frame.origin), plane_of(shared, frame.origin))
+        else {
+            continue;
+        };
+        for &lp in &body.face(wall).loops {
+            for &c in &body.lp(lp).coedges {
+                let edge = body.edge(body.coedge(c).edge);
+                // The end of a round: a circle or an ellipse, where the wall cuts its cylinder.
+                let Some(Curve::Circle(_) | Curve::Ellipse(_)) = &edge.curve else {
+                    continue;
+                };
+                let Some(round) = run::across(body, c) else {
+                    continue;
+                };
+                let Surface::Cylinder(cy) = &body.face(round).surface else {
+                    continue;
+                };
+                if cy.frame.z.dot(n_wall).abs() <= tol::TANGENT
+                    || out.iter().any(|e| e.picked.coedges[0] == c)
+                {
+                    continue;
+                }
+                // The earlier round's own wall: a plane it meets along a line, other than the
+                // face the two fillets share.
+                let own = body.face(round).loops.iter().find_map(|&lp| {
+                    body.lp(lp).coedges.iter().find_map(|&rc| {
+                        let line =
+                            matches!(body.edge(body.coedge(rc).edge).curve, Some(Curve::Line(_)));
+                        let f = run::across(body, rc)?;
+                        let n = plane_of(f, body.vertex(body.coedge_start(rc)).point)?;
+                        let square = n.dot(cy.frame.z).abs() <= tol::TANGENT;
+                        (line && f != shared && f != wall && square).then_some((f, n))
+                    })
+                });
+                let Some((own, n_own)) = own else {
+                    continue;
+                };
+                // The corner: where both walls and the shared face meet.
+                let on = |n: Vec3, f: FaceId| match &body.face(f).surface {
+                    Surface::Plane(p) => n.dot(p.frame.origin),
+                    _ => 0.0,
+                };
+                let rows = [n_own, n_wall, n_shared].map(|n| [n.x, n.y, n.z]);
+                let level = [on(n_own, own), on(n_wall, wall), on(n_shared, shared)];
+                let Some(x) = solve3(rows, level) else {
+                    continue;
+                };
+                let corner = Point3::new(x[0], x[1], x[2]);
+                // The earlier round's section, on a path from the corner back along its wall,
+                // on the inner side of the later piece's.
+                let along = if cy.frame.z.dot(n_wall) < 0.0 {
+                    cy.frame.z
+                } else {
+                    -cy.frame.z
+                };
+                let Ok(path) = Frame::new(corner, along, along.any_perpendicular()) else {
+                    continue;
+                };
+                let to2 = |v: Vec3| Vec2::new(v.dot(path.x), v.dot(path.y));
+                let away = |n: Vec3, from: Vec3| unit2(to2(n - from * n.dot(from)));
+                let (Some(m_own), Some(m_shared), Some(n2_own), Some(n2_shared)) = (
+                    away(n_shared, n_own),
+                    away(n_own, n_shared),
+                    unit2(to2(n_own)),
+                    unit2(to2(n_shared)),
+                ) else {
+                    continue;
+                };
+                let ghost = Picked {
+                    edge: pk.edge,
+                    pairs: BTreeSet::new(),
+                    faces: [own, shared],
+                    coedges: [c, c],
+                };
+                let mut section = Section {
+                    path: Path::Prism {
+                        frame: path,
+                        length: cy.radius,
+                    },
+                    p: Vec2::ZERO,
+                    m: [m_own, m_shared],
+                    n: [n2_own, n2_shared],
+                    trace: [Trace::Line; 2],
+                    onto: [None, None],
+                    convex: false,
+                };
+                // Where the earlier round touches a cylinder the shared face runs on into, its
+                // section does: over the tangent edge between the two that runs along it.
+                let onto = body.face(shared).loops.iter().find_map(|&lp| {
+                    body.lp(lp).coedges.iter().find_map(|&sc| {
+                        let next = run::across(body, sc)?;
+                        let touches = body.face(round).loops.iter().any(|&lp| {
+                            body.lp(lp)
+                                .coedges
+                                .iter()
+                                .any(|&rc| run::across(body, rc) == Some(next))
+                        });
+                        if !touches || !run::tangent(body, sc) {
+                            return None;
+                        }
+                        run_onto(body, &ghost, &section, 1, sc)
+                    })
+                });
+                if let Some(onto) = onto {
+                    section = onto;
+                }
+                let Ok(centre) = fillet_centre(&section, cy.radius, 1.0) else {
+                    continue;
+                };
+                let centre = path.to_world(Vec3::new(centre.x, centre.y, 0.0)) - cy.frame.origin;
+                if centre.cross(cy.frame.z).norm() > 10.0 * tol::LINEAR {
+                    continue;
+                }
+                // Past the earlier round's wall, the later piece's edge is the corner's.
+                let at = frame.to_local(corner).z;
+                if at < -tol::LINEAR || at > length + tol::LINEAR {
+                    continue;
+                }
+                let end = if frame.z.dot(n_own) > 0.0 {
+                    (at > tol::LINEAR).then_some(1)
+                } else {
+                    (at < length - tol::LINEAR).then_some(0)
+                };
+                out.push(Earlier {
+                    section,
+                    radius: cy.radius,
+                    picked: ghost,
+                    names: body.face(round).names.clone(),
+                    stop: if parallel(n_wall, along) {
+                        End::Exact
+                    } else {
+                        End::Trim(Clip::Plane {
+                            origin: corner,
+                            keep: -n_wall,
+                        })
+                    },
+                    wall: (corner, n_own),
+                    end,
+                });
+            }
+        }
+    }
+    out
+}
+
 /// The name a section's side on the next face past a joint sweeps into a face with: the body's
 /// face it lies on, by its place among the body's faces.
 const ONTO: &str = "onto_";
@@ -2846,7 +3167,13 @@ struct Spill {
 /// convex edge onto a plane, cylinder or cone, which then trims what the blend adds. A strip that
 /// would cross an edge its face meets the next face tangentially along is [`Fit::Slides`], with
 /// the refusal a blend of one fixed section answers it with.
-fn check_width(body: &Brep, pk: &Picked, s: &Section, o: &Outline) -> Result<Fit> {
+fn check_width(
+    body: &Brep,
+    pk: &Picked,
+    s: &Section,
+    o: &Outline,
+    past: &[(Point3, Vec3)],
+) -> Result<Fit> {
     const SAMPLES: usize = 16;
     let picked = body.edge(pk.edge);
     let ends = [picked.start, picked.end];
@@ -2855,8 +3182,14 @@ fn check_width(body: &Brep, pk: &Picked, s: &Section, o: &Outline) -> Result<Fit
         let f = pk.faces[k];
         let (dir, width) = o.reach[k];
         // Edges past a short edge at an end are the end's to trim, by the faces across them.
+        // An end at the wall of an earlier round is finished by crossing that round, not by
+        // the faces past it: nothing there is left to it.
         let answered: Vec<EdgeId> = ends
             .iter()
+            .filter(|&&v| {
+                let at = body.vertex(v).point;
+                !past.iter().any(|&(o, n)| (at - o).dot(n) >= -tol::LINEAR)
+            })
             .flat_map(|&v| run::chain(body, pk, s, o, k, v))
             .collect();
         for &lp in &body.face(f).loops {
@@ -2888,6 +3221,14 @@ fn check_width(body: &Brep, pk: &Picked, s: &Section, o: &Outline) -> Result<Fit
                     Some(cv) => cv.eval(t0 + (t1 - t0) * i as f64 / SAMPLES as f64),
                     None => body.vertex(edge.start).point,
                 };
+                // Past the wall of an earlier round the piece stops short of, its strip takes
+                // nothing: what lies there is that round's end, which the corner covers.
+                if past
+                    .iter()
+                    .any(|&(o, n)| (0..=SAMPLES).all(|i| (at(i) - o).dot(n) >= -tol::LINEAR))
+                {
+                    continue;
+                }
                 // A side run on over a joint takes its face out to the joint: the strip crosses
                 // the edge along it and lies on the next face from there.
                 if let Some(onto) = s.onto[k] {
@@ -2973,6 +3314,14 @@ fn check_width(body: &Brep, pk: &Picked, s: &Section, o: &Outline) -> Result<Fit
                 let edge = body.edge(body.coedge(c).edge);
                 let Some(cv) = &edge.curve else { continue };
                 let (t0, t1) = edge.range;
+                if past.iter().any(|&(o, n)| {
+                    (0..=SAMPLES).all(|i| {
+                        let q = cv.eval(t0 + (t1 - t0) * i as f64 / SAMPLES as f64);
+                        (q - o).dot(n) >= -tol::LINEAR
+                    })
+                }) {
+                    continue;
+                }
                 let crossed = (0..=SAMPLES).any(|i| {
                     let q = cv.eval(t0 + (t1 - t0) * i as f64 / SAMPLES as f64);
                     let (q2, along_inside) = in_section(s, q);
@@ -2998,11 +3347,11 @@ fn check_width(body: &Brep, pk: &Picked, s: &Section, o: &Outline) -> Result<Fit
 /// section follows it, `Err` of the refusal a fixed section answers with, in `Ok`.
 type Fitted = std::result::Result<(Section, Outline, Vec<Spill>), Error>;
 
-fn fitted(body: &Brep, pk: &Picked, kind: Kind) -> Result<Fitted> {
+fn fitted(body: &Brep, pk: &Picked, kind: Kind, past: &[(Point3, Vec3)]) -> Result<Fitted> {
     let mut s = section(body, pk)?;
     loop {
         let o = outline(&s, kind)?;
-        match check_width(body, pk, &s, &o)? {
+        match check_width(body, pk, &s, &o, past)? {
             Fit::Spills(spills) => return Ok(Ok((s, o, spills))),
             Fit::Slides(refusal, k, c) => {
                 let on = match kind {
