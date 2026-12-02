@@ -1,0 +1,259 @@
+//! A fillet whose edge runs on tangentially into a rounded edge: a lug's root, or a step's rim,
+//! along a straight wall that a waist of the plate leaves along its tangent. The waist's cylinder
+//! touches the fillet's end section along the wall, so it takes in the whole section at the
+//! vertex: the fillet stops there and the waist, carried on past its face, cuts it back. Each
+//! result is measured against a volume and an area worked from its sections.
+
+use std::f64::consts::{FRAC_PI_2, PI};
+
+use springrep::{
+    blend::{EdgeName, fillet, fillet_edges, fillet_named},
+    boolean::{difference, union},
+    check,
+    geom::Surface,
+    math::{Frame, Point3, Vec2, Vec3},
+    measure,
+    mesh::{self, MeshOptions},
+    profile::{NamedSegment, Profile},
+    sweep::extrude,
+    topo::Brep,
+};
+
+/// The fillet's radius, the waists' radius, and half the length of the edge between them.
+const R: f64 = 2.0;
+const WAIST: f64 = 5.0;
+const HALF: f64 = 15.0;
+
+fn up(z: f64) -> Frame {
+    Frame::new(Vec3::new(0.0, 0.0, z), Vec3::Z, Vec3::X).unwrap()
+}
+
+fn line(a: (f64, f64), b: (f64, f64), name: &str) -> NamedSegment {
+    NamedSegment::line(Vec2::new(a.0, a.1), Vec2::new(b.0, b.1), name)
+}
+
+/// A plate 10 thick from z = `z`: an end on x in [−30, 0], y in [−20, 20], and a bridge on to
+/// x = 40 for |y| ≤ 10, its two reflex corners rounded by the waists about (5, ±15). Each waist
+/// leaves the end's inner side x = 0 along its tangent at y = ±15.
+fn plate(z: f64) -> Brep {
+    let profile = Profile::outline(vec![
+        line((-30.0, -20.0), (0.0, -20.0), "side"),
+        line((0.0, -20.0), (0.0, -HALF), "inner"),
+        NamedSegment::arc(Vec2::new(WAIST, -HALF), WAIST, PI, -FRAC_PI_2, "waist"),
+        line((WAIST, -10.0), (40.0, -10.0), "front"),
+        line((40.0, -10.0), (40.0, 10.0), "tip"),
+        line((40.0, 10.0), (WAIST, 10.0), "back"),
+        NamedSegment::arc(
+            Vec2::new(WAIST, HALF),
+            WAIST,
+            -FRAC_PI_2,
+            -FRAC_PI_2,
+            "waist",
+        ),
+        line((0.0, HALF), (0.0, 20.0), "inner"),
+        line((0.0, 20.0), (-30.0, 20.0), "side"),
+        line((-30.0, 20.0), (-30.0, -20.0), "side"),
+    ]);
+    extrude(&profile, &up(z), 10.0, "plate").unwrap()
+}
+
+/// The end's footprint, x in [−30, 0] and y in [−20, 20], its side x = 0 named `inner`, 10 tall
+/// from z = `z`.
+fn end_block(z: f64, id: &str) -> Brep {
+    let profile = Profile::outline(vec![
+        line((-30.0, -20.0), (0.0, -20.0), "side"),
+        line((0.0, -20.0), (0.0, 20.0), "inner"),
+        line((0.0, 20.0), (-30.0, 20.0), "side"),
+        line((-30.0, 20.0), (-30.0, -20.0), "side"),
+    ]);
+    extrude(&profile, &up(z), 10.0, id).unwrap()
+}
+
+/// The plate on z in [0, 10] with a lug under its end, z in [−10, 0]: the lug's inner side meets
+/// the plate's underside in a concave edge from y = −15 to 15.
+fn lugged() -> Brep {
+    union(&plate(0.0), &end_block(-10.0, "lug")).unwrap()
+}
+
+/// The plate on z in [0, 10] with its end cut down to z = 5: the step's wall x = 0 meets the
+/// bridge's top in a convex edge from y = −15 to 15.
+fn stepped() -> Brep {
+    difference(&plate(0.0), &end_block(5.0, "step")).unwrap()
+}
+
+/// Simpson's rule for `f` over [a, b] in `n` (even) steps.
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
+    let h = (b - a) / n as f64;
+    let inner: f64 = (1..n)
+        .map(|i| [2.0, 4.0][i % 2] * f(a + h * i as f64))
+        .sum();
+    (f(a) + inner + f(b)) * h / 3.0
+}
+
+/// What the fillet adds or takes away; how it changes the area but for the waists; and the patch
+/// of each waist its end lies on.
+///
+/// In the section square to the edge, `x` from the wall and the depth from the other face, the
+/// fillet's spandrel at `x` in [0, R] is `w(x) = R − √(x(2R − x))` deep. Along the edge, a point
+/// `x` from the wall lies inside a waist's cylinder within `√(x(2·WAIST − x))` of either end, so
+/// the length kept is `L(x) = 2·HALF − 2√(x(2·WAIST − x))`. The volume is ∫ w·L dx over [0, R].
+/// The area loses the strip `R × 2·HALF` on the wall and ∫ L dx on the face, and gains the
+/// fillet's face, `R·∫ L dψ` along its arc. On each waist, the patch past the face it bounds,
+/// `WAIST·∫ w dφ` round the waist from its tangent line to where it meets the fillet's contact,
+/// is the fillet's end: a fillet that adds material adds the patch to the waist, and one that
+/// takes material away takes it from the waist.
+///
+/// The fillet meets each waist on a curve the kernel holds to its tolerance, not in closed form,
+/// so the results are good to that.
+///
+/// Every integral is taken over an angle, on which its integrand is smooth: along the fillet's
+/// arc `x = R(1 − cos ψ)`, so `√x = √(2R)·sin(ψ/2)` and `√(x(2R − x)) = R·sin ψ`; round the waist
+/// `x = WAIST(1 − cos φ)`, so `√x = √(2·WAIST)·sin(φ/2)`.
+fn expected() -> (f64, f64, f64) {
+    let length = |x: f64, sqrt_x: f64| 2.0 * HALF - 2.0 * sqrt_x * (2.0 * WAIST - x).sqrt();
+    let on_arc = |psi: f64| {
+        let x = R * (1.0 - psi.cos());
+        let sqrt_x = (2.0 * R).sqrt() * (psi / 2.0).sin();
+        (x, sqrt_x, R - R * psi.sin(), R * psi.sin())
+    };
+    let n = 2000;
+    // ∫ w·L dx with dx = R·sin ψ dψ, and ∫ L dx likewise
+    let volume = simpson(
+        |psi| {
+            let (x, sx, w, dx) = on_arc(psi);
+            w * length(x, sx) * dx
+        },
+        0.0,
+        FRAC_PI_2,
+        n,
+    );
+    let face = simpson(
+        |psi| {
+            let (x, sx, _, dx) = on_arc(psi);
+            length(x, sx) * dx
+        },
+        0.0,
+        FRAC_PI_2,
+        n,
+    );
+    let round = R * simpson(
+        |psi| {
+            let (x, sx, _, _) = on_arc(psi);
+            length(x, sx)
+        },
+        0.0,
+        FRAC_PI_2,
+        n,
+    );
+    let reach = (1.0 - R / WAIST).acos();
+    let patch = WAIST
+        * simpson(
+            |phi| {
+                let x = WAIST * (1.0 - phi.cos());
+                let sqrt_x = (2.0 * WAIST).sqrt() * (phi / 2.0).sin();
+                R - sqrt_x * (2.0 * R - x).max(0.0).sqrt()
+            },
+            0.0,
+            reach,
+            n,
+        );
+    (volume, round - R * 2.0 * HALF - face, patch)
+}
+
+/// Whether the result is valid and closed.
+fn sound(b: &Brep) {
+    let issues = check::check(b);
+    assert!(issues.is_empty(), "{issues:?}");
+    let m = mesh::tessellate(b, &MeshOptions::new(0.05, 0.3)).unwrap();
+    for s in b.solid_ids() {
+        assert!(mesh::report(b, &m, s).watertight());
+    }
+}
+
+/// The relative error of `got` against `want`, printed, and held under `rel`.
+fn near(what: &str, got: f64, want: f64, rel: f64) {
+    let err = (got - want).abs() / want.abs();
+    println!("{what}: {got} against {want}, relative error {err:.1e}");
+    assert!(err < rel, "{what}: {got} against {want}");
+}
+
+/// The lowest vertex of any face on a cylinder of the waists' radius: how far a waist runs down.
+fn waist_floor(b: &Brep) -> f64 {
+    let mut low = f64::INFINITY;
+    for f in b.face_ids() {
+        let Surface::Cylinder(c) = &b.face(f).surface else {
+            continue;
+        };
+        if (c.radius - WAIST).abs() > 1e-9 {
+            continue;
+        }
+        for &lp in &b.face(f).loops {
+            for &c in &b.lp(lp).coedges {
+                low = low.min(b.vertex(b.coedge_start(c)).point.z);
+            }
+        }
+    }
+    low
+}
+
+#[test]
+fn a_lug_root_fillet_ending_where_the_plate_s_waists_leave_its_side_is_cut_off_by_them() {
+    // The lug's root, R 2, runs along x = 0 from y = −15 to 15, where the plate's underside
+    // narrows to nothing between the root and each waist. The waists, carried down past the
+    // underside, cut the fillet off: they run down to its contact on the lug, 2 below.
+    let body = lugged();
+    let (volume, area, patch) = expected();
+    let root = [EdgeName {
+        a: "lug.inner",
+        b: "plate.start",
+        exact: true,
+    }];
+    let named = fillet_named(&body, &root, R, "root").unwrap();
+    let plain = fillet(&body, &[("lug.inner", "plate.start")], R, "root").unwrap();
+    for b in [&named, &plain] {
+        sound(b);
+        near(
+            "volume added",
+            measure::volume(b) - measure::volume(&body),
+            volume,
+            1e-8,
+        );
+        near(
+            "area gained",
+            measure::area(b) - measure::area(&body),
+            area + 2.0 * patch,
+            1e-8,
+        );
+        assert_eq!(b.face_count(), body.face_count() + 1);
+        assert_eq!(b.name_counts().get("root.round_0").copied(), Some(1));
+        near("waists' foot", waist_floor(b), -R, 1e-6);
+    }
+}
+
+#[test]
+fn a_step_s_rim_round_ending_where_the_waists_leave_its_wall_dies_into_them() {
+    // The convex twin: the plate's end cut down to z = 5 leaves a step whose wall x = 0 meets
+    // the bridge's top at z = 10 from y = −15 to 15. Its round, R 2, takes away what the root
+    // fillet adds, mirrored: it dies into the waists, and their top edges dip down to its
+    // contact on the wall.
+    let body = stepped();
+    let (volume, area, patch) = expected();
+    let (rim, d) = measure::edge_at(&body, Point3::new(0.0, 0.0, 10.0)).unwrap();
+    assert!(d < 1e-9);
+    let b = fillet_edges(&body, &[rim], R, "rim").unwrap();
+    sound(&b);
+    near(
+        "volume taken",
+        measure::volume(&body) - measure::volume(&b),
+        volume,
+        1e-8,
+    );
+    near(
+        "area gained",
+        measure::area(&b) - measure::area(&body),
+        area - 2.0 * patch,
+        1e-8,
+    );
+    assert_eq!(b.face_count(), body.face_count() + 1);
+    assert_eq!(b.name_counts().get("rim.round_0").copied(), Some(1));
+}

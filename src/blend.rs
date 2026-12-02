@@ -23,7 +23,9 @@
 //! whose edge runs into one other face is extended past it and
 //! trimmed by that face's surface, and by the faces past any short edge its contact runs beyond
 //! (`run`); on a curved
-//! face met at a glancing angle it runs on only until that surface takes in its whole section. A
+//! face met at a glancing angle it runs on only until that surface takes in its whole section, or,
+//! where its edge runs on tangentially into the face's own rounded edge, stops at its vertex and is
+//! cut back by that surface carried on past the face. A
 //! concave piece whose strip is wider than its face runs over the face's convex edge and is
 //! trimmed by the face past it. Three or more fillets meeting at a corner of planes, or three at a
 //! corner where some of the faces are cylinders, cones, spheres or tori, close with the sphere
@@ -3324,7 +3326,11 @@ const GLANCING: f64 = 0.05;
 /// bound, where the curved surface takes in its whole section within a short run. The run is the
 /// middle of the first stretch past the end over which every point of the end section lies on
 /// the side `clip` takes away, and with it how far back along the piece any point lies on that
-/// side. None where the end is not of that kind, or no such stretch exists.
+/// side. Where no such stretch exists but the end section already lies on that side or on the
+/// surface at the vertex, as where the edge runs on tangentially into a rounded edge and the
+/// surface touches the section along one of its faces, the run is nil: the piece stops at the
+/// vertex and the surface, carried on past its face, cuts it back. None where the end is not of
+/// that kind, or neither holds.
 fn glancing_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64, f64)> {
     let Path::Prism { frame, .. } = s.path else {
         return None;
@@ -3363,7 +3369,8 @@ fn glancing_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64,
         }
     }
     // Each cap point p + onward·t lies off the surface by f(t) = A·t² + 2B·t + C, negative inside.
-    let quadratics: Vec<[f64; 3]> = cap
+    // With it, how far off zero f may be for a point the tolerance puts on the surface.
+    let quadratics: Vec<[f64; 4]> = cap
         .iter()
         .map(|&q| {
             let p = s.path.place(q, k == 1) - origin;
@@ -3374,18 +3381,28 @@ fn glancing_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64,
                 arho.dot(arho) - slope * slope * ah * ah,
                 rho.dot(arho) - slope * ah * r,
                 rho.dot(rho) - r * r,
+                2.0 * r.abs() * tol::LINEAR,
             ]
         })
         .collect();
     let gone = |t: f64| {
-        quadratics.iter().all(|&[a, b, c]| {
+        quadratics.iter().all(|&[a, b, c, _]| {
             let f = a * t * t + 2.0 * b * t + c;
             if inside { f > 0.0 } else { f < 0.0 }
         })
     };
+    // The surface already takes the end section in at the vertex, every point of it on the side
+    // the clip takes away or on the surface itself, where the surface touches one of the piece's
+    // faces along its line through the vertex. The piece stops there and the surface trims it
+    // back.
+    let at_end = quadratics.iter().all(
+        |&[_, _, c, slack]| {
+            if inside { c > -slack } else { c < slack }
+        },
+    );
     let mut roots: Vec<f64> = quadratics
         .iter()
-        .flat_map(|&[a, b, c]| {
+        .flat_map(|&[a, b, c, _]| {
             let disc = b * b - a * c;
             if a.abs() <= f64::EPSILON || disc < 0.0 {
                 return Vec::new();
@@ -3406,7 +3423,10 @@ fn glancing_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64,
         }
     }
     let last = *roots.last()?;
-    gone(last + o.radius).then_some((last + o.radius, back))
+    if gone(last + o.radius) {
+        return Some((last + o.radius, back));
+    }
+    at_end.then_some((0.0, back))
 }
 
 /// Where end `k` of a piece lies on its edge, how far past it the piece's material reaches, and
