@@ -1,37 +1,49 @@
 //! A segment of a rolling ball's blend that is a closed-form surface, built outright rather than
-//! fitted: wherever the section the ball makes is the same all along the segment, moved or turned.
+//! fitted: wherever the ball's centres run on a known curve, the one where its two faces, each
+//! moved by its radius, cross.
 //!
 //! Between two faces each of which is the same in every plane square to one direction (two planes,
 //! the direction their crossing's; or a plane and a cylinder or an extrusion along a direction the
 //! plane holds; or two such cylinders or extrusions), every plane square to it meets the faces in
-//! the same two curves, moved: the ball's centre runs on a line along it, at the radius from both,
-//! its contacts on lines too, and the round is the cylinder of the ball's radius about the
-//! centres' line ([`Tube`]). Between two faces each turned about one axis (a plane square to it, or
-//! a cylinder, cone, sphere, torus or surface of revolution about it), every half plane through the
-//! axis meets the faces in the same two meridians, turned: the centre runs on a circle about the
-//! axis, the contacts on circles about it, and the round is the torus of the centres' circle and
-//! the ball's radius ([`Ring`]). Both are the constant-radius blends of Rossignac and Requicha
-//! (Constant-radius blending in solid modelling, Computers in Mechanical Engineering 3, 1984), the
-//! rolling ball's surface where its section is constant. Which edge of the chain the ball rolls
-//! along does not matter: the ball touching those two faces is on that cylinder or torus wherever
-//! the chain's planes cut its path, so a segment that runs on through a chain vertex, from a line
-//! into a curve, is as much one piece as one along a single line.
+//! the same two curves, moved: the ball's centre runs on a line along it, its contacts on lines
+//! too, and the round is the cylinder of the ball's radius about the centres' line ([`Tube`]).
+//! Between two faces each turned about one axis (a plane square to it, or a cylinder, cone,
+//! sphere, torus or surface of revolution about it), every half plane through the axis meets the
+//! faces in the same two meridians, turned: the centre runs on a circle about the axis, the
+//! contacts on circles about it, and the round is the torus of the centres' circle and the ball's
+//! radius ([`Ring`]). These are the constant-radius blends of Rossignac and Requicha
+//! (Constant-radius blending in solid modelling, Computers in Mechanical Engineering 3, 1984).
+//! Between a plane and a cylinder whose axis is oblique to it, the centre runs on the ellipse
+//! where the two, each moved by the radius, cross, found by their own intersection, and the round
+//! is the pipe about it ([`Spun`]), stored as the pipe's B-spline surface, exact round it and
+//! fitted along it ([`Pipe::fitted`]); its contacts are that ellipse moved back to the plane and
+//! drawn in to the cylinder, ellipses. Its fold is certified by the spine's least radius of
+//! curvature over the places it takes. Which edge of the chain the ball rolls along does not
+//! matter: the ball touching those two faces is on that surface wherever the chain's planes cut
+//! its path, so a segment that runs on through a chain vertex, from a line into a curve, is as
+//! much one piece as one along a single line.
 //!
-//! The section is found once, by Newton steps as anywhere, and moved or turned to every other. It
-//! is checked against the sections Newton finds at even steps across the segment, which must lie
-//! on the same faces and on the piece to within what a settled section may miss. The segment's
-//! face is then the cylinder or the torus, its contacts lines or circles, and the arcs across it
-//! at its ends circles, each along one of the surface's parameter lines. A section's place on the
-//! piece is its centre's: its height along the line, or its angle round the axis ([`Exact::at`]).
+//! The first section is found by Newton steps as anywhere, and the curve the centres run on put
+//! through it. The piece is checked against the sections Newton finds at even steps across the
+//! segment, which must lie on the same faces and on the piece to within what a fit is allowed.
+//! The segment's face is then the cylinder, the torus or the pipe, its contacts lines, circles or
+//! ellipses, and the arcs across it at its ends circles; on a cylinder or a torus each runs along
+//! one of the surface's parameter lines, and on a pipe's fitted surface each is found by
+//! projection. A section's place on the piece is its centre's: its height along the line, its
+//! angle round the axis, or its parameter on the ellipse ([`Exact::at`]).
 
-use super::{Ring, Roll, SETTLED, Section};
+use super::{FIT, Ring, Roll, Section};
 use crate::{
-    geom::{Circle, Curve, Cylinder, Line, Surface},
-    math::{Frame, Point3, Vec2, Vec3},
+    boolean::ssi::{Ssi, intersect},
+    geom::{Circle, Curve, Cylinder, Ellipse, Line, Pipe, Plane, Surface},
+    math::{Aabb, Frame, Point3, Vec2, Vec3},
     tol,
     topo::{FaceId, PCurve},
 };
 use std::f64::consts::{PI, TAU};
+
+#[cfg(test)]
+mod tests;
 
 /// A ball rolled between two faces each the same in every plane square to one direction: the
 /// round is a cylinder about the centres' line.
@@ -46,12 +58,37 @@ pub(super) struct Tube {
     tube: [f64; 2],
 }
 
+/// A ball rolled between a plane and a cylinder whose axis is oblique to it: its centre lies on
+/// the plane moved by the radius and on the cylinder moved by it, coaxial, whose crossing is an
+/// ellipse, and the round is the pipe about that ellipse ([`Pipe`]). Its contact on the plane is
+/// the ellipse moved back by the radius along the plane's normal; on the cylinder, the ellipse
+/// drawn in towards the axis in the ratio of the two cylinders' radii, an affine map, which takes
+/// an ellipse to an ellipse: a plane's section of the cylinder.
+#[derive(Clone, Debug)]
+pub(super) struct Spun {
+    /// The centres' ellipse, its parameter the place, running the way the chain does.
+    spine: Ellipse,
+    /// Each contact's ellipse and the place less its own parameter there.
+    contact: [(Ellipse, f64); 2],
+    face: [FaceId; 2],
+    /// The pipe's B-spline surface over the segment's places, once they are known: exact round the
+    /// pipe and within a tenth of the tolerance of it along the spine ([`Pipe::fitted`]).
+    surface: Option<Surface>,
+}
+
 /// A segment's closed-form surface: its place is a height along a [`Tube`], an angle round a
-/// [`Ring`]'s axis.
+/// [`Ring`]'s axis, the spine's parameter along a [`Spun`] pipe.
 #[derive(Clone, Debug)]
 pub(super) enum Piece {
     Tube(Tube),
     Ring(Ring),
+    Pipe(Box<Spun>),
+}
+
+/// The point of the ellipse `e` at `t`.
+fn on_ellipse(e: &Ellipse, t: f64) -> Point3 {
+    let f = &e.frame;
+    f.origin + f.x * (e.major * t.cos()) + f.y * (e.minor * t.sin())
 }
 
 /// The value nearest `near` of the angle `a`, by whole turns.
@@ -60,11 +97,12 @@ fn unwrap(a: f64, near: f64) -> f64 {
 }
 
 impl Piece {
-    /// Each contact's angle round the ball's section.
+    /// Each contact's angle round the ball's section; a pipe's runs round no fixed frame.
     fn tube(&self) -> [f64; 2] {
         match self {
             Piece::Tube(t) => t.tube,
             Piece::Ring(r) => r.tube,
+            Piece::Pipe(_) => [0.0, 0.0],
         }
     }
 
@@ -72,7 +110,14 @@ impl Piece {
         match self {
             Piece::Tube(t) => t.face,
             Piece::Ring(r) => r.face,
+            Piece::Pipe(p) => p.face,
         }
+    }
+
+    /// Whether the piece's surface is fitted along its spine, so that the parameter curves of its
+    /// edges are found on it by projection rather than known.
+    pub(super) fn projected(&self) -> bool {
+        matches!(self, Piece::Pipe(_))
     }
 
     /// Whether the section's arc runs with the angle round the tube, or against it.
@@ -90,6 +135,11 @@ impl Piece {
                 let d = p - r.frame.origin;
                 unwrap(d.dot(r.frame.y).atan2(d.dot(r.frame.x)), near)
             }
+            Piece::Pipe(pp) => {
+                let e = &pp.spine;
+                let q = e.frame.to_local(p);
+                unwrap((q.y / e.minor).atan2(q.x / e.major), near)
+            }
         }
     }
 
@@ -106,6 +156,15 @@ impl Piece {
                 }
             }
             Piece::Ring(r) => r.section(t, radius),
+            Piece::Pipe(pp) => Section {
+                centre: on_ellipse(&pp.spine, t),
+                contact: pp
+                    .contact
+                    .each_ref()
+                    .map(|(e, shift)| on_ellipse(e, t - shift)),
+                face: pp.face,
+                radius: Some(radius),
+            },
         }
     }
 
@@ -117,22 +176,31 @@ impl Piece {
                 radius,
             }),
             Piece::Ring(r) => r.torus(radius),
+            Piece::Pipe(pp) => pp
+                .surface
+                .clone()
+                .expect("a pipe's surface is fitted once it is made"),
         }
     }
 
-    /// Contact `k`'s curve, its parameter the place.
-    pub(super) fn contact(&self, k: usize, radius: f64) -> Curve {
+    /// Contact `k`'s curve, and the place less its parameter there.
+    pub(super) fn contact(&self, k: usize, radius: f64) -> (Curve, f64) {
         match self {
-            Piece::Tube(t) => Curve::Line(Line {
-                origin: t.frame.origin + t.frame.radial(t.tube[k]) * radius,
-                dir: t.frame.z,
-            }),
-            Piece::Ring(r) => r.about(r.contact[k]),
+            Piece::Tube(t) => (
+                Curve::Line(Line {
+                    origin: t.frame.origin + t.frame.radial(t.tube[k]) * radius,
+                    dir: t.frame.z,
+                }),
+                0.0,
+            ),
+            Piece::Ring(r) => (r.about(r.contact[k]), 0.0),
+            Piece::Pipe(pp) => (Curve::Ellipse(pp.contact[k].0.clone()), pp.contact[k].1),
         }
     }
 
     /// Contact `k`'s parameter curve on [`Piece::surface`], in the contact's own parameter.
-    pub(super) fn row(&self, k: usize) -> PCurve {
+    /// A pipe's are projected, from `seed`.
+    pub(super) fn row(&self, k: usize, seed: &dyn Fn() -> Vec2) -> PCurve {
         let a = self.tube()[k];
         match self {
             Piece::Tube(_) => PCurve::Affine {
@@ -143,14 +211,34 @@ impl Piece {
                 origin: Vec2::new(0.0, a),
                 dir: Vec2::new(1.0, 0.0),
             },
+            Piece::Pipe(_) => PCurve::Projected { seed: seed() },
         }
     }
 
     /// The arc of the section at place `t` from contact 0 to contact 1, as a circle whose
     /// parameter runs with the angle round the tube or against it, its range, and its parameter
-    /// curve on [`Piece::surface`].
+    /// curve on [`Piece::surface`]: a pipe's, from the circle's start, projected.
     pub(super) fn arc(&self, t: f64, radius: f64) -> (Curve, (f64, f64), PCurve) {
         match self {
+            Piece::Pipe(_) => {
+                let sec = self.section(t, radius);
+                let (a, b) = (sec.contact[0] - sec.centre, sec.contact[1] - sec.centre);
+                let x = a.unit_or_zero();
+                let z = a.cross(b).unit_or_zero();
+                let y = z.cross(x);
+                let turn = a.cross(b).norm().atan2(a.dot(b));
+                let curve = Curve::Circle(Circle {
+                    frame: Frame {
+                        origin: sec.centre,
+                        x,
+                        y,
+                        z,
+                    },
+                    radius,
+                });
+                let seed = self.uv(sec.contact[0], t);
+                (curve, (0.0, turn), PCurve::Projected { seed })
+            }
             Piece::Tube(tb) => {
                 let sense = self.sense();
                 let f = &tb.frame;
@@ -201,16 +289,28 @@ impl Piece {
                 let a = d.dot(r.frame.z).atan2(d.dot(r.frame.radial(u)));
                 Vec2::new(u, unwrap(a, half))
             }
+            // The pipe's surface starts its circles half a turn from the face's middle, so that
+            // lies halfway along `v`.
+            Piece::Pipe(pp) => pp
+                .surface
+                .as_ref()
+                .expect("a pipe's surface is fitted once it is made")
+                .project_near(p, Vec2::new(t, 0.5)),
         }
     }
 
     /// The surface's parameters at place `t` halfway round the section.
-    pub(super) fn middle(&self, t: f64) -> Vec2 {
+    pub(super) fn middle(&self, t: f64, radius: f64) -> Vec2 {
         let tube = self.tube();
         let half = 0.5 * (tube[0] + tube[1]);
         match self {
             Piece::Tube(_) => Vec2::new(half, t),
             Piece::Ring(_) => Vec2::new(t, half),
+            Piece::Pipe(_) => {
+                let sec = self.section(t, radius);
+                let mid = (sec.contact[0] + sec.contact[1] - sec.centre * 2.0).unit_or_zero();
+                self.uv(sec.centre + mid * radius, t)
+            }
         }
     }
 }
@@ -280,22 +380,25 @@ pub(super) fn exact_of(roll: &Roll, a: f64, b: f64) -> Option<Exact> {
         Some(ring) => Piece::Ring(ring.clone()),
         None => {
             let (_, along, _) = roll.frame(roll.place(mid)).ok()?;
-            tube(roll, &sec, along).or_else(|| ring(roll, &sec, along))?
+            tube(roll, &sec, along)
+                .or_else(|| ring(roll, &sec, along))
+                .or_else(|| spun(roll, &sec, along))?
         }
     };
     // Checked against Newton's sections across the segment, each on the same faces inside it and
     // all where the piece puts them, their places running on the way the blend's parameter does.
-    let mut guess = Some(sec.centre);
+    // Each is sought from the chain, not from the one before, which may lie far along it: the
+    // plane square to a closed chain crosses it again across the loop, and Newton from a centre
+    // there would settle on the ball there.
     let mut places = Vec::with_capacity(CHECKS + 1);
     let mut last = piece.place(sec.centre, 0.0);
     let middle = last;
     for j in (0..=CHECKS / 2).rev().chain(CHECKS / 2 + 1..=CHECKS) {
         if j == CHECKS / 2 + 1 {
-            (last, guess) = (middle, Some(sec.centre));
+            last = middle;
         }
         let u = a + (b - a) * j as f64 / CHECKS as f64;
-        let found = roll.section(u, guess).ok()?;
-        guess = Some(found.centre);
+        let found = roll.section(u, None).ok()?;
         let t = piece.place(found.centre, last);
         last = t;
         let made = piece.section(t, roll.radius);
@@ -305,7 +408,7 @@ pub(super) fn exact_of(roll: &Roll, a: f64, b: f64) -> Option<Exact> {
         let miss = (0..2)
             .map(|k| found.contact[k].dist(made.contact[k]))
             .fold(found.centre.dist(made.centre), f64::max);
-        if miss > SETTLED {
+        if miss > FIT * tol::LINEAR {
             return None;
         }
         places.push((j, t));
@@ -314,11 +417,168 @@ pub(super) fn exact_of(roll: &Roll, a: f64, b: f64) -> Option<Exact> {
     if places.windows(2).any(|w| w[1].1 <= w[0].1) {
         return None;
     }
+    let places = (places[0].1, places[CHECKS].1);
+    let mut piece = piece;
+    if let Piece::Pipe(pp) = &mut piece {
+        pp.surface = Some(pipe_surface(pp, places, roll.radius, &sec)?);
+    }
     Some(Exact {
         piece,
         ends: (a, b),
-        places: (places[0].1, places[CHECKS].1),
+        places,
     })
+}
+
+/// The pipe of `radius` about `pp`'s spine over `places`, where it is certified not to fold, the
+/// radius below the spine's least radius of curvature over those places
+/// ([`crate::sweep::least_bend_radius`]), as its B-spline surface, its circles started half a turn
+/// from the middle of `sec`'s arc so the face keeps clear of the surface's seam.
+fn pipe_surface(pp: &Spun, places: (f64, f64), radius: f64, sec: &Section) -> Option<Surface> {
+    let spine = Curve::Ellipse(pp.spine.clone());
+    let pipe = Pipe::new(spine.clone(), places, radius)?;
+    let least = crate::sweep::least_bend_radius(&spine, places, pipe.normal)?;
+    if radius >= least {
+        return None;
+    }
+    let t = pp.spine.frame.to_local(sec.centre);
+    let t = (t.y / pp.spine.minor).atan2(t.x / pp.spine.major);
+    let t = unwrap(t, 0.5 * (places.0 + places.1));
+    let (c, _, m, _) = pipe.frame(t);
+    let p = sec.centre + (sec.contact[0] + sec.contact[1] - sec.centre * 2.0).unit()? * radius;
+    let angle = (p - c).dot(m).atan2((p - c).dot(pipe.normal));
+    Some(Surface::Nurbs(Box::new(pipe.fitted(angle + PI)?)))
+}
+
+/// The [`Spun`] pipe through `sec`, the chain running along `dir` there, where one of its faces
+/// is a plane and the other a cylinder whose axis is oblique to it: the ellipse where the plane
+/// and the cylinder each moved by the ball's radius towards the centre cross, found by the
+/// surfaces' own intersection, and its images on the two faces.
+fn spun(roll: &Roll, sec: &Section, dir: Vec3) -> Option<Piece> {
+    let r = roll.radius;
+    let (kp, plane, cyl) = match (roll.surface(sec.face[0]), roll.surface(sec.face[1])) {
+        (Surface::Plane(p), Surface::Cylinder(c)) => (0, p, c),
+        (Surface::Cylinder(c), Surface::Plane(p)) => (1, p, c),
+        _ => return None,
+    };
+    let n = plane.frame.z;
+    let (o, z) = (cyl.frame.origin, cyl.frame.z);
+    // Each surface moved by the radius towards the centre.
+    let side = (sec.centre - plane.frame.origin).dot(n).signum();
+    let moved = Plane {
+        frame: Frame {
+            origin: plane.frame.origin + n * (side * r),
+            ..plane.frame
+        },
+    };
+    let radial = |p: Point3| {
+        let d = p - o;
+        d - z * d.dot(z)
+    };
+    let out = (radial(sec.centre).norm() - cyl.radius).signum();
+    let grown = cyl.radius + out * r;
+    if grown <= tol::LINEAR {
+        return None;
+    }
+    let offset = Cylinder {
+        radius: grown,
+        ..cyl.clone()
+    };
+    let reach = 10.0 * (grown + r + sec.centre.dist(o));
+    let region = Aabb {
+        min: sec.centre - Vec3::new(reach, reach, reach),
+        max: sec.centre + Vec3::new(reach, reach, reach),
+    };
+    let crossing = intersect(
+        &Surface::Plane(moved),
+        &Surface::Cylinder(offset),
+        &region,
+        &mut Vec::new,
+    )
+    .ok()?;
+    let Ssi::Curves { curves, .. } = crossing else {
+        return None;
+    };
+    // The branch nearest the ball's centre: a plane cuts a cylinder in one ellipse. Where the
+    // axis lies within a hair of along the plane, the intersection gives the two lines within a
+    // tenth of the tolerance of that ellipse's long sides, and the round about the nearer is the
+    // cylinder about it, held to its sections as any piece is.
+    let mut lines = curves.iter().filter_map(|c| match &c.curve {
+        Curve::Line(l) => Some(l),
+        _ => None,
+    });
+    if let Some(near) = lines.next() {
+        let off = |l: &Line| {
+            let d = sec.centre - l.origin;
+            (d - l.dir * d.dot(l.dir)).norm()
+        };
+        let line = lines.fold(near, |a, b| if off(b) < off(a) { b } else { a });
+        if off(line) > FIT * tol::LINEAR {
+            return None;
+        }
+        return tube_along(sec, line.dir, dir);
+    }
+    let mut spine = curves.into_iter().find_map(|c| match c.curve {
+        Curve::Ellipse(e) => Some(e),
+        _ => None,
+    })?;
+    let t = Curve::Ellipse(spine.clone()).project(sec.centre, 0.0, TAU);
+    if on_ellipse(&spine, t).dist(sec.centre) > FIT * tol::LINEAR {
+        return None;
+    }
+    // Its parameter run the way the chain does.
+    let along = spine.frame.y * (spine.minor * t.cos()) - spine.frame.x * (spine.major * t.sin());
+    if along.dot(dir) < 0.0 {
+        spine.frame.y = -spine.frame.y;
+        spine.frame.z = -spine.frame.z;
+    }
+    // On the plane, the spine moved back by the radius.
+    let flat = Ellipse {
+        frame: Frame {
+            origin: spine.frame.origin - n * (side * r),
+            ..spine.frame
+        },
+        ..spine.clone()
+    };
+    // On the cylinder, the spine drawn in to it about the axis, `c + U cos t + V sin t` with its
+    // conjugate semi-diameters turned by `phi` to its axes, square to each other.
+    let scale = cyl.radius / grown;
+    let lin = |v: Vec3| z * v.dot(z) + (v - z * v.dot(z)) * scale;
+    let c = o + lin(spine.frame.origin - o);
+    let (u, v) = (
+        lin(spine.frame.x) * spine.major,
+        lin(spine.frame.y) * spine.minor,
+    );
+    let mut phi = 0.5 * (2.0 * u.dot(v)).atan2(u.dot(u) - v.dot(v));
+    let axes = |phi: f64| {
+        let (s, co) = phi.sin_cos();
+        (u * co + v * s, v * co - u * s)
+    };
+    let (mut p, mut q) = axes(phi);
+    if p.norm() < q.norm() {
+        phi += 0.5 * PI;
+        (p, q) = axes(phi);
+    }
+    let (x, y) = (p.unit()?, q.unit()?);
+    let drawn = Ellipse {
+        frame: Frame {
+            origin: c,
+            x,
+            y,
+            z: x.cross(y),
+        },
+        major: p.norm(),
+        minor: q.norm(),
+    };
+    let mut contact = [(flat.clone(), 0.0), (drawn.clone(), phi)];
+    if kp == 1 {
+        contact.swap(0, 1);
+    }
+    Some(Piece::Pipe(Box::new(Spun {
+        spine,
+        contact,
+        face: sec.face,
+        surface: None,
+    })))
 }
 
 /// Whether the direction `d` lies along the unit vector `z`.
@@ -351,6 +611,11 @@ fn tube(roll: &Roll, sec: &Section, dir: Vec3) -> Option<Piece> {
     if !sec.face.iter().all(|&f| constant(f)) {
         return None;
     }
+    tube_along(sec, z, dir)
+}
+
+/// The [`Tube`] about the line through `sec`'s centre along `z`, the chain running along `dir`.
+fn tube_along(sec: &Section, z: Vec3, dir: Vec3) -> Option<Piece> {
     // The way the chain runs along the line, which must not stand square to it.
     let z = match z.dot(dir) {
         d if d > 0.1 => z,

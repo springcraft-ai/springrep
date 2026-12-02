@@ -77,8 +77,9 @@
 //! contacts circles, built outright from the one section ([`Ring`]) rather than fitted. So is any
 //! one segment whose section is the same all along it, moved or turned: between two faces each
 //! the same in every plane square to one direction, a cylinder; between two faces turned about one
-//! axis, a torus ([`piece`]). Its arcs at its ends are circles, shared as they are with a fitted
-//! segment beside it, which takes its edge there by projection.
+//! axis, a torus; and between a plane and a cylinder oblique to it, the pipe about the ellipse
+//! where the two moved by the radius cross ([`piece`]). Its arcs at its ends are circles, shared
+//! as they are with a fitted segment beside it, which takes its edge there by projection.
 //!
 //! The result is sewn by surgery: each face gives up the strip between the chain and its contact
 //! curve, the edges and seams at the chain's vertices are cut back to where the contact curves cross
@@ -4701,11 +4702,10 @@ fn rolled(
             }
             // A piece's contact runs in its place, the fitted one in the blend's parameter.
             let (c, a, b) = match segments[j].exact() {
-                Some(ex) => (
-                    ex.piece.contact(k, roll.radius),
-                    ex.at_u(&roll, a)?,
-                    ex.at_u(&roll, b)?,
-                ),
+                Some(ex) => {
+                    let (c, shift) = ex.piece.contact(k, roll.radius);
+                    (c, ex.at_u(&roll, a)? - shift, ex.at_u(&roll, b)? - shift)
+                }
                 None => (Curve::BSpline(segments[j].contact()[k].clone()), a, b),
             };
             let va = vertex_at(&mut out, c.eval(a));
@@ -5289,8 +5289,13 @@ fn rolled(
             continue;
         }
         let pk = roll.links[sg.link].pk;
-        let row = |k: usize| match sg.exact() {
-            Some(ex) => ex.piece.row(k),
+        let row = |k: usize, e: EdgeId, reversed: bool, out: &Brep| match sg.exact() {
+            Some(ex) => ex.piece.row(k, &|| {
+                let x = out.edge(e);
+                let t = if reversed { x.range.1 } else { x.range.0 };
+                let p = x.curve.as_ref().expect("a contact's curve").eval(t);
+                ex.piece.uv(p, ex.end(if reversed { sg.b } else { sg.a }))
+            }),
             None => PCurve::Affine {
                 origin: Vec2::new(0.0, k as f64),
                 dir: Vec2::new(1.0, 0.0),
@@ -5300,7 +5305,7 @@ fn rolled(
         // surface's own section; on a piece, made from the piece's own circle, its parameter
         // line; and otherwise found by projection, the arc being a neighbour's.
         let at_u = |u: f64, mine: bool, seed: &dyn Fn() -> Vec2| match sg.exact() {
-            Some(ex) if mine => ex.piece.arc(ex.end(u), roll.radius).2,
+            Some(ex) if mine && !ex.piece.projected() => ex.piece.arc(ex.end(u), roll.radius).2,
             None if mine => PCurve::Affine {
                 origin: Vec2::new(u, 0.0),
                 dir: Vec2::new(0.0, 1.0),
@@ -5333,7 +5338,7 @@ fn rolled(
             specs.push(CoedgeSpec {
                 edge: e,
                 reversed: true,
-                pcurve: row(0),
+                pcurve: row(0, e, true, &out),
             });
         }
         // The start side, v rising: the arc at `a` where kept, the start trim where it cuts.
@@ -5395,7 +5400,7 @@ fn rolled(
             specs.push(CoedgeSpec {
                 edge: e,
                 reversed: false,
-                pcurve: row(1),
+                pcurve: row(1, e, false, &out),
             });
         }
         side_run(false, &mut specs, &out);
@@ -5406,7 +5411,10 @@ fn rolled(
         let (uv, sec) = match sg.exact() {
             Some(ex) => {
                 let t = ex.at_u(&roll, u)?;
-                (ex.piece.middle(t), ex.piece.section(t, roll.radius))
+                (
+                    ex.piece.middle(t, roll.radius),
+                    ex.piece.section(t, roll.radius),
+                )
             }
             None => (Vec2::new(u, 0.5), roll.section(u, None)?),
         };
