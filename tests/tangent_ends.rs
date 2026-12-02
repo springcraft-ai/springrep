@@ -1,12 +1,16 @@
 //! A fillet whose edge runs on tangentially into a rounded edge: a lug's root, or a step's rim,
 //! along a straight wall that a waist of the plate leaves along its tangent. The waist's cylinder
 //! touches the fillet's end section along the wall, so it takes in the whole section at the
-//! vertex: the fillet stops there and the waist, carried on past its face, cuts it back. Each
-//! result is measured against a volume and an area worked from its sections.
+//! vertex: the fillet stops there and the waist, carried on past its face, cuts it back. A round
+//! that runs round the waist the other way, onto a wall the waist leaves along its tangent, stops
+//! there the same way, cut back by that wall's plane. Each result is measured against a volume
+//! and an area worked from its sections. A round whose faces come to touch where its edge ends,
+//! so that it would shrink to nothing there, is refused.
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use springrep::{
+    Error,
     blend::{EdgeName, fillet, fillet_edges, fillet_named},
     boolean::{difference, union},
     check,
@@ -257,4 +261,199 @@ fn a_step_s_rim_round_ending_where_the_waists_leave_its_wall_dies_into_them() {
     );
     assert_eq!(b.face_count(), body.face_count() + 1);
     assert_eq!(b.name_counts().get("rim.round_0").copied(), Some(1));
+}
+
+/// A lug under the plate's end on its back half only, x in [−30, 0] and y in [10, 20], 10 tall
+/// from z = −10: its side y = 10, `cut`, lies on the plane of the bridge's back, so its inner side
+/// x = 0 meets the plate's underside only under the waist, from y = 10 to 15.
+fn half_lugged() -> Brep {
+    let profile = Profile::outline(vec![
+        line((-30.0, 10.0), (0.0, 10.0), "cut"),
+        line((0.0, 10.0), (0.0, 20.0), "inner"),
+        line((0.0, 20.0), (-30.0, 20.0), "side"),
+        line((-30.0, 20.0), (-30.0, 10.0), "side"),
+    ]);
+    let lug = extrude(&profile, &up(-10.0), 10.0, "lug").unwrap();
+    union(&plate(0.0), &lug).unwrap()
+}
+
+#[test]
+fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
+    // The lug's roots, R 2: along its side y = 10 from x = −30 to 0, and along its inner side
+    // x = 0 from y = 10 to 15, where the plate's underside narrows to nothing between the root
+    // and the waist. The two meet round the lug's corner in a mitre on the plane x + y = 10. The
+    // inner root lies wholly past the plane of the back, which the waist is tangent to, so the
+    // waist is a round of the corner between the back and the lug's inner side; no root runs out
+    // to its end there, and the inner root is cut off by the waist as the whole lug's is.
+    let body = half_lugged();
+    let roots = [("lug.cut", "plate.start"), ("lug.inner", "plate.start")];
+    let named: Vec<EdgeName> = roots
+        .iter()
+        .map(|&(a, b)| EdgeName { a, b, exact: true })
+        .collect();
+    // In the section square to a root, `x` from the wall: its spandrel is w(x) = R − √(x(2R − x))
+    // deep. The side's root is 30 long and its section (1 − π/4)·R². Each root runs on past the
+    // lug's corner to the mitre, the point `x` from its wall a further `x`: ∫ x·w dx over [0, R],
+    // with x = R(1 − cos ψ), is R³(5/6 − π/4), and its round there R²(π/2 − 1). The inner root
+    // keeps L(x) = WAIST − √(x(2·WAIST − x)) of its length, as in `expected`, and adds its patch
+    // to the waist.
+    let section = (1.0 - PI / 4.0) * R * R;
+    let past = R.powi(3) * (5.0 / 6.0 - PI / 4.0);
+    let on_arc = |psi: f64| {
+        let x = R * (1.0 - psi.cos());
+        let sqrt_x = (2.0 * R).sqrt() * (psi / 2.0).sin();
+        let length = WAIST - sqrt_x * (2.0 * WAIST - x).sqrt();
+        (length, R - R * psi.sin(), R * psi.sin())
+    };
+    let n = 2000;
+    let inner = simpson(
+        |psi| {
+            let (l, w, dx) = on_arc(psi);
+            w * l * dx
+        },
+        0.0,
+        FRAC_PI_2,
+        n,
+    );
+    let face = simpson(
+        |psi| {
+            let (l, _, dx) = on_arc(psi);
+            l * dx
+        },
+        0.0,
+        FRAC_PI_2,
+        n,
+    );
+    let round = R * simpson(|psi| on_arc(psi).0, 0.0, FRAC_PI_2, n);
+    let (_, _, patch) = expected();
+    let volume = 30.0 * section + inner + 2.0 * past;
+    // The side's round, its strips on the lug and the underside, and its end on the plate's side
+    // x = −30; the corner's rounds and the square of underside under them; the inner root's
+    // round and strips; and the waist's patch.
+    let area = 30.0 * (FRAC_PI_2 * R - 2.0 * R) + section + 2.0 * R * R * (FRAC_PI_2 - 1.0) - R * R
+        + round
+        - R * WAIST
+        - face
+        + patch;
+    let b = fillet_named(&body, &named, R, "root").unwrap();
+    sound(&b);
+    near(
+        "volume added",
+        measure::volume(&b) - measure::volume(&body),
+        volume,
+        1e-8,
+    );
+    near(
+        "area gained",
+        measure::area(&b) - measure::area(&body),
+        area,
+        1e-8,
+    );
+    assert_eq!(b.name_counts().get("root.round_1").copied(), Some(1));
+    near("waist's foot", waist_floor(&b), -R, 1e-6);
+}
+
+#[test]
+fn a_round_running_round_the_waist_onto_the_lug_s_inner_side_is_cut_off_by_it() {
+    // The bridge's back, y = 10, meets the underside in a convex edge from x = 40 to the waist,
+    // whose own edge runs on round it to (0, 15) and there leaves the lug's inner side x = 0
+    // along its tangent. Its round, r 1.5, runs round the waist and stops there: the lug's side,
+    // carried up past the underside into the plate's end, cuts it off.
+    let r = 1.5;
+    let body = half_lugged();
+    let (back, d) = measure::edge_at(&body, Point3::new(20.0, 10.0, 0.0)).unwrap();
+    assert!(d < 1e-9);
+    // Along the back, from x = 5 to 40, the round's spandrel, (1 − π/4)·r², is taken away, and
+    // its end on the tip x = 40 with it. Round the waist, the point `u` out from its edge at
+    // ρ = WAIST + u from its axis lies past the plane x = 0 beyond the turn asin(WAIST/ρ) from
+    // the back; with ρ = WAIST·sec β that turn is π/2 − β. The spandrel is w(u) = r − √(u(2r − u))
+    // deep at `u`, so the ring takes away ∫ ρ·(π/2 − β)·w dρ. The underside loses ∫ ρ·(π/2 − β)
+    // dρ, the waist WAIST·(π/2)·r, and the back r on each of its faces; the round gains, at the
+    // point θ round its arc, `u` = r(1 − cos θ), r·ρ·(π/2 − β) dθ, and the lug's side gains the
+    // section the plane cuts, ∫ w(WAIST·sec β − WAIST)·WAIST·sec²β dβ along y.
+    let spandrel = (1.0 - PI / 4.0) * r * r;
+    let reach = (WAIST / (WAIST + r)).acos();
+    let w = |sqrt_u: f64, u: f64| r - sqrt_u * (2.0 * r - u).max(0.0).sqrt();
+    // in β: u = WAIST(sec β − 1), √u = √(2·WAIST)·sin(β/2)/√cos β, dρ = WAIST·sec β·tan β dβ
+    let in_beta = |b: f64| {
+        let u = WAIST * (1.0 / b.cos() - 1.0);
+        let sqrt_u = (2.0 * WAIST).sqrt() * (b / 2.0).sin() / b.cos().sqrt();
+        let rho = WAIST / b.cos();
+        (u, sqrt_u, rho, WAIST * b.tan() / b.cos())
+    };
+    let n = 2000;
+    let ring = simpson(
+        |b| {
+            let (u, su, rho, d) = in_beta(b);
+            rho * (FRAC_PI_2 - b) * w(su, u) * d
+        },
+        0.0,
+        reach,
+        n,
+    );
+    let underside = simpson(
+        |b| {
+            let (_, _, rho, d) = in_beta(b);
+            rho * (FRAC_PI_2 - b) * d
+        },
+        0.0,
+        reach,
+        n,
+    );
+    let cap = simpson(
+        |b| {
+            let (u, su, _, _) = in_beta(b);
+            w(su, u) * WAIST / (b.cos() * b.cos())
+        },
+        0.0,
+        reach,
+        n,
+    );
+    // in θ: √u = √(2r)·sin(θ/2), and β = atan(√(u(2·WAIST + u))/WAIST)
+    let round = simpson(
+        |t| {
+            let u = r * (1.0 - t.cos());
+            let sqrt_u = (2.0 * r).sqrt() * (t / 2.0).sin();
+            let b = (sqrt_u * (2.0 * WAIST + u).sqrt()).atan2(WAIST);
+            r * (WAIST + u) * (FRAC_PI_2 - b)
+        },
+        0.0,
+        FRAC_PI_2,
+        n,
+    );
+    let straight = 40.0 - WAIST;
+    let volume = straight * spandrel + ring;
+    let area =
+        straight * (FRAC_PI_2 * r - 2.0 * r) - spandrel + round - WAIST * FRAC_PI_2 * r - underside
+            + cap;
+    let b = fillet_edges(&body, &[back], r, "rim").unwrap();
+    sound(&b);
+    near(
+        "volume taken",
+        measure::volume(&body) - measure::volume(&b),
+        volume,
+        1e-8,
+    );
+    near(
+        "area gained",
+        measure::area(&b) - measure::area(&body),
+        area,
+        1e-8,
+    );
+}
+
+#[test]
+fn a_round_whose_faces_become_tangent_where_its_chain_ends_is_refused_for_that() {
+    // Named by their surfaces, the lug's roots pick the bridge's back as well: its edge with the
+    // underside lies on the plane of the lug's side y = 10. The roots are filleted first, and the
+    // back's round then runs on round the waist and down the curve where the waist meets the
+    // inner root, to the root's contact on the lug at (0, 15, −2). There the waist, the root and
+    // the lug's side all touch, and the round would have to shrink to nothing.
+    let body = half_lugged();
+    let roots = [("lug.cut", "plate.start"), ("lug.inner", "plate.start")];
+    let Err(Error::Unsupported(why)) = fillet(&body, &roots, R, "root") else {
+        panic!("a round shrinking to nothing is refused");
+    };
+    assert!(why.contains("become tangent where its chain ends"), "{why}");
+    assert!(why.contains("(0.000000, 15.000000, -2.000000)"), "{why}");
 }
