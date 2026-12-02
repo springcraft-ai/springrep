@@ -19,6 +19,15 @@ use std::rc::Rc;
 
 pub(crate) use reach::Reach;
 
+/// Why a sweep's faces are trimmed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Trimming {
+    /// A swept face folds, and its sheet past the fold lies inside the solid.
+    Folds,
+    /// Nothing folds, but swept faces cross each other or an end of the sweep.
+    Crossings,
+}
+
 #[cfg(test)]
 thread_local! {
     /// Set by a test to search as the plain methods do: every sample of a path's depth, a peak
@@ -35,13 +44,15 @@ fn plain_search() -> bool {
 
 use super::grazing::fit_exact;
 use super::moving::graph::{self, Link};
+use super::sheet::Steady;
 use crate::{
     Error, Result,
     boolean::{
+        csi,
         domain::{Domain, Trim, UvMap},
         sew::{self, OutFace, PieceGeom},
     },
-    geom::Surface,
+    geom::{Curve, Surface},
     math::{Point3, Vec2},
     tol,
     topo::{Brep, pcurve::fit_spline},
@@ -100,6 +111,8 @@ pub(super) fn assemble(
     mut pool: Vec<Point3>,
     mut pieces: Vec<PieceGeom>,
     reach: &Reach,
+    motion: &Steady,
+    why: Trimming,
     folds: &HashMap<usize, Vec<f64>>,
 ) -> Result<Brep> {
     let size = reach.size;
@@ -138,7 +151,16 @@ pub(super) fn assemble(
         cut_runs(w, &marks, &pool, reach, size);
     }
     let partner = partners(&works)?;
-    let made = shared(&works, &partner, &pool, &mut pieces, reach, folds)?;
+    let made = shared(
+        &works,
+        &partner,
+        &pool,
+        &mut pieces,
+        reach,
+        motion,
+        why,
+        folds,
+    )?;
     let mut out: Vec<OutFace> = Vec::new();
     for (w, work) in works.iter().enumerate() {
         match work.state {
@@ -208,12 +230,15 @@ fn partners(works: &[Work]) -> Result<HashMap<(usize, usize), (usize, usize)>> {
 
 /// The piece of the result each pair of partner runs is, fitted once through the exact points of
 /// one of them, and the map of each run's trim on its face: the spline through the run's points.
+#[allow(clippy::too_many_arguments)]
 fn shared(
     works: &[Work],
     partner: &HashMap<(usize, usize), (usize, usize)>,
     pool: &[Point3],
     pieces: &mut Vec<PieceGeom>,
     reach: &Reach,
+    motion: &Steady,
+    why: Trimming,
     folds: &HashMap<usize, Vec<f64>>,
 ) -> Result<Made> {
     let mut keys: Vec<&(usize, usize)> = partner.keys().collect();
@@ -242,9 +267,21 @@ fn shared(
         };
         let exact = !folds.is_empty();
         let near_end = |w: usize, r: usize| near_end(w, r).filter(|_| exact);
-        let (fw, fr, end) = match (near_end(wa, ra), near_end(wb, rb)) {
-            (Some(e), _) => (wa, ra, Some(e)),
-            (None, Some(e)) => (wb, rb, Some(e)),
+        // Where nothing folds and the sweep only runs into itself, a curve where a swept sheet
+        // crosses a face the sweep starts or ends on is where the sheet passes into the body
+        // there: found on the sheet as the sign change of the body's own depth at that end, as
+        // at a fold's cap, not by the reach over the whole motion. (Past a fold the sheet can
+        // meet a cap along its own edge, where that depth does not change sign.)
+        let cap = |w: usize| match works[w].face.side {
+            Some(s) if why == Trimming::Crossings => Some(Some(s == 1)),
+            Some(_) => Some(None),
+            None => None,
+        };
+        let (fw, fr, end) = match (near_end(wa, ra), near_end(wb, rb), cap(wa), cap(wb)) {
+            (Some(e), ..) => (wa, ra, Some(e)),
+            (None, Some(e), ..) => (wb, rb, Some(e)),
+            (.., Some(Some(e)), None) => (wb, rb, Some(e)),
+            (.., None, Some(Some(e))) => (wa, ra, Some(e)),
             _ => (wa, ra, None),
         };
         let g = move |p: Point3| match end {
@@ -268,21 +305,42 @@ fn shared(
         };
         let gaps = (end_gap(0.0, ends.0), end_gap(1.0, ends.1));
         let at = |s: f64| along(&works[fw], a, s, &g) + gaps.0 * (1.0 - s) + gaps.1 * s;
-        let (curve, range) = fit_exact(&at, (0.0, 1.0), ends, reach.size)?;
+        // Two sheets of one steady sweep each lie along the motion's orbits, so where they cross
+        // their curve is an arc of one orbit: the path of the end the motion reaches first, to
+        // the other. The other end, found where the reach begins along an edge, lies a little
+        // off it where the sheets cross at a shallow angle, and that gap is spread along the
+        // path, as a fitted run's are.
+        let sheets = works[wa].face.side.is_none() && works[wb].face.side.is_none();
+        let arc = if sheets {
+            orbit_arc(motion, a.ends, pool, &at, reach.size)
+        } else {
+            None
+        };
+        let on_orbit = arc.is_some();
+        let ((curve, range), order) = match arc {
+            Some((path, t, (u, v))) => {
+                let gap = pool[v] - path.eval(t);
+                let on = |s: f64| path.eval(s * t) + gap * s;
+                let ends = (pool[u], pool[v]);
+                (fit_exact(&on, (0.0, 1.0), ends, reach.size)?, (u, v))
+            }
+            None => (fit_exact(&at, (0.0, 1.0), ends, reach.size)?, a.ends),
+        };
         let curve = Rc::new(curve);
         pieces.push(PieceGeom {
             curve: Some(curve.clone()),
             range,
-            v0: a.ends.0,
-            v1: a.ends.1,
+            v0: order.0,
+            v1: order.1,
             tol: tol::LINEAR,
         });
         let id = pieces.len() - 1;
         for (w, r) in [(wa, ra), (wb, rb)] {
             let run = &works[w].runs[r];
-            let forward = run.ends == a.ends;
+            let forward = run.ends == order;
             let face = &works[w].face.surface;
-            let mut pts = if (w, r) == (fw, fr) {
+            let own = (w, r) == (fw, fr) && !on_orbit;
+            let mut pts = if own {
                 // The fitted run's own exact points, moved onto the curve as it was found.
                 let n = (2 * run.uvs.len()).max(64);
                 let mut pts: Vec<Vec2> = (0..=n)
@@ -297,7 +355,7 @@ fn shared(
             if !forward {
                 pts.reverse();
             }
-            let fitted = if (w, r) == (fw, fr) {
+            let fitted = if own {
                 fit_spline(face, &curve, range, &pts)
             } else {
                 projected(face, &curve, range, &pts)
@@ -316,6 +374,33 @@ fn shared(
         }
     }
     Ok(made)
+}
+
+/// The orbit of `motion` from one of `ends` to the other, where the run between them, whose
+/// points are `at(s)` for `s` from 0 to 1, lies along it: the path of the end the motion reaches
+/// first, how far along it the other end lies, and the ends in that order. Each end and the run's
+/// points lie within a millionth of the body's size of the path, as near as the reach finds them
+/// where two sheets cross at a shallow angle.
+fn orbit_arc(
+    motion: &Steady,
+    ends: (usize, usize),
+    pool: &[Point3],
+    at: &dyn Fn(f64) -> Point3,
+    size: f64,
+) -> Option<(Curve, f64, (usize, usize))> {
+    let span = motion.span();
+    let near = 1e-6 * size.max(1.0);
+    for (u, v) in [ends, (ends.1, ends.0)] {
+        let path = motion.path(pool[u]).ok()?;
+        let (d, t) = csi::curve_distance(&path, (0.0, span), pool[v]);
+        if d > near || t <= 0.0 {
+            continue;
+        }
+        if (1..8).all(|k| csi::curve_distance(&path, (0.0, t), at(f64::from(k) / 8.0)).0 <= near) {
+            return Some((path, t, (u, v)));
+        }
+    }
+    None
 }
 
 /// Cuts piece `k` where the body begins to reach into it, adding the vertices there to `pool`
@@ -368,12 +453,27 @@ fn split(
             cuts.push(near.unwrap_or(t));
         }
     }
+    // Where the reach begins at an end of the piece, at a vertex where two sheets of the sweep
+    // part, its depth may rise only with the square of the distance from the vertex, and the
+    // hair's level is found a little along the piece: the cut is the vertex, and the stretch
+    // between them, which the body reaches into by less than the hair, is the rest's.
+    let mut held = hs[0];
+    if let Some(&t) = cuts.first()
+        && begins_at(reach, &|f| curve.eval(a + (t - a) * f))
+    {
+        cuts.remove(0);
+        held = !held;
+    }
+    if let Some(&t) = cuts.last()
+        && begins_at(reach, &|f| curve.eval(b + (t - b) * f))
+    {
+        cuts.pop();
+    }
     if cuts.is_empty() {
-        return whole(hs[0]);
+        return whole(held);
     }
     let mut out = Vec::with_capacity(cuts.len() + 1);
     let mut from = (a, pg.v0);
-    let mut held = hs[0];
     for (i, &t) in cuts.iter().chain(std::iter::once(&b)).enumerate() {
         let to = if i == cuts.len() {
             pg.v1
@@ -711,10 +811,13 @@ fn cut_runs(work: &mut Work, marks: &[usize], pool: &[Point3], reach: &Reach, si
                     continue;
                 }
                 // On the curve itself, not just beside it: the curve's exact point there is the
-                // vertex.
+                // vertex. Where the faces that meet there cross at a shallow angle, as two sheets of
+                // a sweep do where the far end of a drum screwed about a line far off sweeps them,
+                // the depth rises slowly across the curve and is read a few hairs short where the
+                // body only touches, so the hair's level is settled that much further off.
                 let across = across(work.cell, run.uvs[i + 1] - run.uvs[i]);
                 if let Some(q) = contour::settle(&s, reach, uv, across, 0.25)
-                    && s.eval(q.x, q.y).dist(p) <= 1e-6 * size.max(1.0)
+                    && s.eval(q.x, q.y).dist(p) <= AT_VERTEX * size.max(1.0)
                 {
                     hit = Some((i, v, uv));
                     break 'marks;
@@ -738,6 +841,23 @@ fn cut_runs(work: &mut Work, marks: &[usize], pool: &[Point3], reach: &Reach, si
             ends: (v, run.ends.1),
         });
     }
+}
+
+/// How far off a vertex, as a share of the body's size, the reach may be found to begin where it
+/// begins at the vertex. Where two sheets of the sweep part at a vertex, the depth the body
+/// reaches to rises only with the square of the distance from it, about as `d²/size`, so the
+/// hair (`1e-10` of the size) is reached some `1e-5` of the size off; where two faces cross at a
+/// shallow angle it rises slowly across their curve. This allows ten times that.
+const AT_VERTEX: f64 = 1e-4;
+
+/// Whether the reach begins at `at(0)`, a vertex, though the hair's level was found at `at(1)`
+/// beside it, `at` running between them: they lie within [`AT_VERTEX`] of the size, and the body
+/// already reaches a quarter of the way along, by less than the hair but by a hundredth of it. On
+/// the swept solid's boundary the body only touches, and the depth reads no more than rounding
+/// there (or a little short, where the search for the deepest place misses the touch), so where
+/// the reach begins a step off the vertex, the point a quarter of the way along shows none.
+fn begins_at(reach: &Reach, at: &dyn Fn(f64) -> Point3) -> bool {
+    at(0.0).dist(at(1.0)) <= AT_VERTEX * reach.size && reach.deepest(at(0.25)) > 1e-2 * reach.hair
 }
 
 /// The points of `run` with exact points added between any two more than half a cell apart, so

@@ -119,28 +119,68 @@ fn sweep(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str, depth: usize) -
     if product::folded(&cut, &steady)
         && let Some(reach) = trim::Reach::new(body, motion, (0.0, 1.0))
     {
-        return product::product(&cut, &steady, feature, None, Some(&reach));
+        let why = trim::Trimming::Folds;
+        return product::product(&cut, &steady, feature, None, Some((&reach, why)));
     }
-    match product::product(&cut, &steady, feature, None, None) {
-        Err(Error::InvalidResult(_)) => match in_parts(ctx, &cut, &steady, feature) {
-            // The longer the motion, the more of what one piece sweeps the others' sweeps overlap,
-            // and the unions of the parts can be refused where those of a shorter motion are not.
-            // The motion is a one-parameter group, so the sweep over its second half is the
-            // first's moved on by half the motion, and the whole is their union, as for a whole
-            // turn.
-            Err(Error::InvalidResult(why)) if depth < HALVINGS => {
-                let Some((first, on)) = halves(motion) else {
-                    return Err(Error::InvalidResult(why));
-                };
-                let a = sweep(ctx, body, &first, feature, depth + 1)
-                    .map_err(crate::error::unless_canceled(Error::InvalidResult(why)))?;
-                let mut b = a.clone();
-                b.transform(&on);
-                let facts = crate::blend::shared_edges(&a, &b);
-                boolean::boolean_in(ctx, &a, &b, boolean::Op::Union, &facts)
+    let built = match product::product(&cut, &steady, feature, None, None) {
+        Err(Error::InvalidResult(why)) => {
+            let runs_into_itself = why.iter().any(|w| w == product::RUNS_INTO_ITSELF);
+            (
+                in_parts_or_halves(ctx, body, motion, &cut, &steady, feature, depth),
+                runs_into_itself,
+            )
+        }
+        other => (other, false),
+    };
+    match built {
+        // Where swept faces pass through each other on one spline surface, as the two sheets that
+        // the parts of a drum's far rim sweep when it is screwed about a line far from its end, the
+        // unions of the parts are refused: overlaying faces on one surface's parameters misses
+        // where its sheets cross. The product's faces are then trimmed to what the moving body
+        // never reaches into, as where a face folds, and that is the sweep.
+        (Err(e), true) if e != Error::Canceled => {
+            ctx.poll()?;
+            match trim::Reach::new(body, motion, (0.0, 1.0)) {
+                Some(reach) => {
+                    let why = trim::Trimming::Crossings;
+                    product::product(&cut, &steady, feature, None, Some((&reach, why)))
+                        .map_err(crate::error::unless_canceled(e))
+                }
+                None => Err(e),
             }
-            other => other,
-        },
+        }
+        (r, _) => r,
+    }
+}
+
+/// The sweep of [`sweep`] where the whole product is refused: built in parts, or where the unions
+/// of the parts are refused, as the union of the sweeps over the motion's two halves.
+fn in_parts_or_halves(
+    ctx: &Ctx,
+    body: &Brep,
+    motion: &Motion,
+    cut: &cut::Cut,
+    steady: &sheet::Steady,
+    feature: &str,
+    depth: usize,
+) -> Result<Brep> {
+    match in_parts(ctx, cut, steady, feature) {
+        // The longer the motion, the more of what one piece sweeps the others' sweeps overlap,
+        // and the unions of the parts can be refused where those of a shorter motion are not.
+        // The motion is a one-parameter group, so the sweep over its second half is the
+        // first's moved on by half the motion, and the whole is their union, as for a whole
+        // turn.
+        Err(Error::InvalidResult(why)) if depth < HALVINGS => {
+            let Some((first, on)) = halves(motion) else {
+                return Err(Error::InvalidResult(why));
+            };
+            let a = sweep(ctx, body, &first, feature, depth + 1)
+                .map_err(crate::error::unless_canceled(Error::InvalidResult(why)))?;
+            let mut b = a.clone();
+            b.transform(&on);
+            let facts = crate::blend::shared_edges(&a, &b);
+            boolean::boolean_in(ctx, &a, &b, boolean::Op::Union, &facts)
+        }
         other => other,
     }
 }

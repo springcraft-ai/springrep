@@ -2231,7 +2231,13 @@ lying nearly across a screw's axis carries a sliver of its far end outward and t
 where the sliver went.
 
 A product with either kind of crossing is invalid, and is built in parts or refused as any other
-overlap is; without these tests it was a solid that bounded the overlap twice.
+overlap is; without these tests it was a solid that bounded the overlap twice. The parts' unions
+cannot always be built: every piece of one curve sweeps a face on the one surface the whole curve
+sweeps, and where faces of two parts lie on two sheets of it that cross, overlaying them on its
+parameters misses the crossing, so the boolean refuses them. A drum screwed about a line far past
+its end does this: its far end nearly slides in its own plane, and the sheets the two halves of
+its rim sweep cross along an orbit. Where the parts are refused so, the product's faces are
+trimmed to what the moving body never reaches into, as where a face folds (see [Folds](#folds)).
 
 A body that is itself a union, as a ball on a stem, may instead be swept a piece at a time,
 since the sweep of a union is the union of the sweeps.
@@ -2295,6 +2301,19 @@ the distance from the curve. So where the curve lies on the body to rounding at 
 of the edge is moved to the fold, and a curve on a sheet whose partner is a cap is found as the
 sign change of the body's own depth at that end of the motion, `d(M(τₑ)⁻¹·p)`, which is smooth; the
 cap's pcurve is then the curve projected onto the cap.
+
+The reach is poorly conditioned at a vertex where two sheets part, too: its depth rises only with
+the square of the distance from the vertex, so the hair is reached about `1e-5` of the body's size
+off it. A cut of an edge that close to its end, where the body already reaches past rounding into
+the stretch between, is the end itself; and a curve is cut at a vertex of another that it is
+settled within `1e-4` of the size of, as where two sheets cross at a shallow angle the depth rises
+slowly across the curve and is read a few hairs short where the body only touches. Where two swept
+sheets cross, both lie along the motion's orbits, so their curve is an arc of one orbit: where the
+curve's points lie on the path of the end the motion reaches first, it is that path, the other
+end's small gap from it spread along it, as a fitted curve's are. Where nothing folds, a curve
+where a swept sheet crosses an end of the sweep is found on the sheet as the sign change of the
+body's own depth at that end, as at a fold's cap: the reach over a long motion reads the whole
+motion for each point, and a screw of four turns took minutes a curve.
 
 Only the sheets of slides, turns and screws are trimmed so far, and only bodies of revolution have
 a depth.

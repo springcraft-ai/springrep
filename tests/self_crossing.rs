@@ -2,13 +2,13 @@
 //! two of its sheets. Overlaying such faces on the surface's parameters misses where they cross,
 //! so the sweep is refused as unsupported, never built wrong.
 
-use std::f64::consts::{FRAC_1_SQRT_2, PI};
+use std::f64::consts::FRAC_1_SQRT_2;
 
 use springrep::{
     Error,
     math::{Frame, Point3, Vec3},
-    primitive::{block, cylinder},
-    sweep::{Helix, Motion, solid},
+    primitive::block,
+    sweep::{Motion, solid},
 };
 
 fn unsupported(r: springrep::Result<springrep::topo::Brep>) {
@@ -47,24 +47,4 @@ fn a_tumbling_cube_whose_edge_sweeps_a_sheet_crossing_itself_is_refused() {
         }),
     );
     unsupported(solid(&cube, &motion, "tumble"));
-}
-
-// A drum's end screwed four turns about the z axis, 6 a turn: the sheet its end's rim sweeps
-// crosses itself, the rim turned on passing back through where it was, and the pieces of the sweep
-// lie on it on two of its sheets there.
-#[test]
-fn a_drum_end_screwed_along_a_sheet_crossing_itself_is_refused() {
-    let end = Frame::new(Vec3::new(4.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
-    let mill = cylinder(&end, 1.2, 8.0, "mill").unwrap();
-    let motion = Motion::Screw {
-        screw: Helix {
-            origin: Point3::ZERO,
-            axis: Vec3::Z,
-            rise: 6.0 / (2.0 * PI),
-            sign: 1.0,
-        },
-        from: -0.5 * PI,
-        to: 7.5 * PI,
-    };
-    unsupported(solid(&mill, &motion, "screw"));
 }
