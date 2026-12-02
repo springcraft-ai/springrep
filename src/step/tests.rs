@@ -4601,9 +4601,19 @@ fn a_face_turned_from_an_arc_centred_past_its_axis_closes_on_the_axis_as_built()
 /// reader find that edge on the sheet past the fold, and the solid read 245.85 for its 253.45 (the
 /// same ten times larger, and on a tilted axis). Each B-spline face is now written on its surface
 /// cut to the face's own box of parameters, so no written surface reaches past its face (on the
-/// previous commit the side faces' surfaces reach 0.005 past them), and the file, with pcurves and
-/// without, reads back as the solid springrep built within a part in 10⁷, the tolerance's reach
-/// on a solid of this size (the read is 4e-8 off in volume and 7.5e-8 in area).
+/// previous commit the side faces' surfaces reach 0.005 past them).
+///
+/// The file, with pcurves and without, reads back as the solid springrep built within what its
+/// edges' tolerances leave open. The reader finds each face's boundary by projecting its edges'
+/// curves onto the face's surface, and a point of the boundary it finds and the one springrep
+/// holds each lie within the edge's tolerance of the same point of the curve, so within twice that
+/// of each other: the face between the two is a strip no wider. The area read moves by no more
+/// than `δA = Σ 2·tol·length` over the edges' uses, and the volume, the integral of `p·n/3` over
+/// the boundary, by no more than `R·δA/3`, `R` the furthest the solid's box reaches from the
+/// origin. Where the sweep's edges are all within 1e-7 of their faces the bounds are 1.7e-7 of the
+/// area and 7.0e-7 of the volume, and the read is 5e-10 off (aarch64 macOS, x86_64 Windows,
+/// wasm32); on x86_64 Linux the sweep makes the edge where the end ball meets one side face a
+/// tolerant one, 7.7e-6, the bounds are 1.0e-6 and 4.2e-6, and the read is 2.1e-7 and 2.3e-7 off.
 #[test]
 fn a_spline_face_is_written_on_its_surface_cut_to_the_face() {
     let screw = crate::sweep::Motion::Screw {
@@ -4621,13 +4631,27 @@ fn a_spline_face_is_written_on_its_surface_cut_to_the_face() {
     let b = crate::sweep::solid(&ball, &screw, "screw").unwrap();
     assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
     let want = [measure::volume(&b), measure::area(&b)];
+    let mut strips = 0.0;
+    for e in b.edge_ids() {
+        if b.edge(e).curve.is_some() {
+            let uses = b.edge_uses(e).len() as f64;
+            strips += uses * 2.0 * b.edge_tolerance(e) * measure::edge_length(&b, e);
+        }
+    }
+    let bbox = measure::bbox(&b);
+    let reach = [bbox.min, bbox.max]
+        .iter()
+        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+        .fold(0.0f64, f64::max)
+        * 3f64.sqrt();
+    let open = [reach * strips / 3.0, strips];
     let bare = write_with(&b, "part", &WriteOptions::default().pcurves(false)).unwrap();
     for text in [bare, write(&b, "part").unwrap()] {
         let back = read(text.as_bytes(), "imp").unwrap().brep;
         assert!(check::check(&back).is_empty(), "{:?}", check::check(&back));
         let got = [measure::volume(&back), measure::area(&back)];
-        for (got, want) in got.into_iter().zip(want) {
-            assert!((got - want).abs() <= 1e-7 * want, "{got} vs {want}");
+        for ((got, want), open) in got.into_iter().zip(want).zip(open) {
+            assert!((got - want).abs() <= open, "{got} vs {want}, within {open}");
         }
         let mut splines = 0;
         for f in back.face_ids() {
