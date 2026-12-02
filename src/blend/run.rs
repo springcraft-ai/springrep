@@ -178,6 +178,14 @@ pub(super) fn convex(body: &Brep, c: CoedgeId) -> Option<bool> {
     (bend.abs() > tol::TANGENT * m.norm()).then_some(bend < 0.0)
 }
 
+/// Whether the edge of coedge `c` is tangent: its two faces meet along it without a bend, so the
+/// one goes smoothly on into the other.
+pub(super) fn tangent(body: &Brep, c: CoedgeId) -> bool {
+    partner(body, c).is_some()
+        && body.edge(body.coedge(c).edge).curve.is_some()
+        && convex(body, c).is_none()
+}
+
 /// The edges of face `k`'s loop past `v` that the end at `v` answers for: each one the strip covers
 /// wholly, then the first its contact curve crosses. Empty when the face turns away from the strip
 /// at `v`.

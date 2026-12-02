@@ -24,7 +24,13 @@
 //! centres' path through the chain's point, where the ball's circle of contact lies. A side's contact is
 //! the nearest point on whichever of that side's faces holds it: where a side changes face at a
 //! joint, between faces that meet tangentially, the ball's contact slides from one onto the other,
-//! and a foot counts only on its own face's side of the edge between them.
+//! and a foot counts only on its own face's side of the edge between them. A ball's contact
+//! slides the same way off the chain's vertices, wherever its strip is wider than its face and the
+//! face runs on tangentially into the next across an edge within the ball's reach ([`Slide`]): a
+//! wall's fillet under a slab whose rim is rounded, the wall nearer the rim than the fillet is
+//! wide, touches the rim's round and not the slab's flat. Where the rim turns a corner the
+//! contact passes from one such face straight onto the next, over the edge between the two
+//! ([`Hop`]).
 //!
 //! An open chain ends where one other face, a plane, meets each end. Past an end the chain runs on
 //! along its end edge's own curve, continued past the edge's range as the same line, conic or end
@@ -34,7 +40,8 @@
 //! edge's curve carried on curls too sharply for that to fit, the chain runs on straight along its
 //! tangent instead, as it did before it followed the curve, and its ends are cut ([`Past`]).
 //!
-//! The blend is cut into segments wherever a contact curve crosses onto the next face or over a
+//! The blend is cut into segments wherever a contact curve crosses onto the next face, at a joint
+//! over a slide's edge partway along a link or from one slide's far face onto another's, or over a
 //! face's seam, and at each inner chain vertex it does not run on through, so each segment is
 //! smooth. It runs on through a vertex where the chain is tangent and the edges either side name
 //! it alike: there its parameter is the length of the ball centres' path, in which the sections do
@@ -59,7 +66,15 @@
 //! The result is sewn by surgery: each face gives up the strip between the chain and its contact
 //! curve, the edges and seams at the chain's vertices are cut back to where the contact curves cross
 //! them, an end's plane gives up the corner the blend takes and gains its trim curve, and the
-//! segments' faces fill the strip.
+//! segments' faces fill the strip. Where a contact has slid over a slide's edge, the edge is split
+//! where the contact crosses it and loses what lies under the strip; the face it bounds gives up
+//! its strip out to that edge, the face across it the strip from the edge to the contact, and
+//! both are put together again from their edges' ends. Where the contact hops between two far
+//! faces, the vertex their slides' edges meet at goes with the strip, and the edge between the
+//! two faces is cut back to the contact. An end the contact reaches on the far face
+//! lies under the body that overhangs its end face: the end face's edge with the side's own face
+//! runs on to the slide's edge, and from there the curve its surface cuts the far face in closes
+//! the end to the contact ([`Cap`]).
 
 use crate::hash::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,11 +86,12 @@ use crate::{
     boolean::{
         domain::{Domain, Where},
         face_domain,
+        ssi::{Ssi, intersect, intersect_closed},
     },
     check,
     ctx::Ctx,
     geom::{BSpline, Circle, Curve, NurbsCurve, NurbsSurface, Pipe, Surface, Torus},
-    math::{Frame, Point3, Vec2, Vec3},
+    math::{Aabb, Frame, Point3, Vec2, Vec3},
     tol,
     topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, PCurve, VertexId},
 };
@@ -183,6 +199,55 @@ struct Junction {
     before: FaceId,
     after: FaceId,
     seam: bool,
+}
+
+/// An edge of a side's own face, away from the chain's vertices, that the face meets its neighbour
+/// tangentially along: where the strip is wider than the face there, the ball's contact slides
+/// over the edge onto that neighbour, as it does at a [`Junction`].
+struct Slide {
+    edge: EdgeId,
+    /// The side whose contact may cross.
+    k: usize,
+    /// The link's own face on that side, and the face across the edge from it.
+    own: FaceId,
+    onto: FaceId,
+    /// Whether the own face uses the edge against its parameter.
+    reversed: bool,
+}
+
+/// Where a contact passes from one slide's far face straight onto another's, over the edge
+/// between the two, which ends where the two slides' edges meet: there the own face is narrower
+/// than the strip either side of that vertex, as under a rim that turns a corner.
+struct Hop {
+    /// The side.
+    k: usize,
+    /// The edge between the two far faces, and its end the slides' edges meet at, which the
+    /// strip covers.
+    edge: EdgeId,
+    vertex: VertexId,
+    /// Where along the chain the contact lies on that edge.
+    at: f64,
+}
+
+/// What a side's contact does about its slides ([`Roll::slid`]).
+struct Slid {
+    /// Each crossing of a slide's edge: the slide, and where along the chain.
+    crossings: Vec<(usize, f64)>,
+    hops: Vec<Hop>,
+    /// Whether the contact lies on each slide's far face anywhere.
+    far: Vec<bool>,
+}
+
+/// Where an open chain's end face, carried on past its corner, closes the blend's end on a
+/// [`Slide`]'s far face: the contact there ends off the end face's own boundary, under the body
+/// that overhangs it.
+struct Cap {
+    /// The slide whose far face holds the contact's end.
+    slide: usize,
+    /// Where the slide's edge meets the end face's surface: the end face's edge with the side's
+    /// own face runs on to here, and from here the far face's cut by the end face's surface runs
+    /// to the contact's end.
+    at: Point3,
 }
 
 /// A free end of an open chain: the vertex, the one other face there, and that face's edges at the
@@ -517,6 +582,8 @@ struct Roll<'a> {
     past: Past,
     /// `joints[i][k]`: the junction on side `k` where link `i` ends and the next begins.
     joints: Vec<[Option<Junction>; 2]>,
+    /// The tangent edges a side's contact may slide over, off the chain's vertices.
+    slides: Vec<Slide>,
     /// The trimmed domain of every face a side has, to tell whether a foot lies in the face.
     domains: HashMap<FaceId, Domain>,
     /// The curves the ball's centres run along beside some edges, as the caller knows them.
@@ -1138,10 +1205,29 @@ impl Roll<'_> {
         out
     }
 
+    /// How far the point `p` of slide `sl`'s own face's surface lies past its edge, off the face:
+    /// across the edge's nearest point, square to it in the surface. None where no point of the
+    /// edge itself is nearest, `p` lying off either end of it.
+    fn beyond(&self, sl: &Slide, p: Point3) -> Option<f64> {
+        let x = self.body.edge(sl.edge);
+        let c = x.curve.as_ref()?;
+        let t = nearest_param(c, p, x.range).ok()?;
+        let slack = 1e-9 * (x.range.1 - x.range.0);
+        if t < x.range.0 - slack || t > x.range.1 + slack {
+            return None;
+        }
+        let (q, d) = c.d1(t);
+        // The face lies on the left of its own use of the edge, seen from outside.
+        let along = if sl.reversed { -d } else { d };
+        let into = outward(self.body, sl.own, q).cross(along).unit()?;
+        Some(-(p - q).dot(into))
+    }
+
     /// Side `k`'s contact for a centre `q` near link `i`: the nearest foot on that side's faces
-    /// about the link that lies in its face, by the face's own trimmed domain. Where none does (past
-    /// an open chain's end, or where the strip runs off its face) the ball rolls on the link's own
-    /// face's surface.
+    /// about the link that lies in its face, by the face's own trimmed domain. A foot on the face
+    /// across a [`Slide`] counts only where the own face's foot lies past the edge between them.
+    /// Where none does (past an open chain's end, or where the strip runs off its face over an
+    /// edge that is not tangent) the ball rolls on the link's own face's surface.
     fn foot(&self, i: usize, k: usize, q: Point3) -> (Point3, Vec3, FaceId) {
         let own = self.links[i].faces[k];
         let near = self.near(i, k);
@@ -1153,15 +1239,22 @@ impl Roll<'_> {
         };
         // A foot on the own face's surface can lie in another face only where the two surfaces meet,
         // along the curve between them: far from every such curve it is the contact.
-        let far = near.iter().filter(|j| !j.seam).all(|j| {
-            let x = self.body.edge(j.edge);
+        let far_from = |e: EdgeId| {
+            let x = self.body.edge(e);
             match x.curve.as_ref() {
                 Some(c @ (Curve::Line(_) | Curve::Circle(_))) => nearest_param(c, p, x.range)
                     .map(|t| c.eval(t).dist(p) > 4.0 * self.radius)
                     .unwrap_or(false),
                 _ => false,
             }
-        });
+        };
+        let slides = || {
+            self.slides
+                .iter()
+                .filter(move |sl| sl.k == k && sl.own == own)
+        };
+        let far = near.iter().filter(|j| !j.seam).all(|j| far_from(j.edge))
+            && slides().all(|sl| far_from(sl.edge));
         // With no other face on this side about the link, or a foot in the link's own face, that
         // is the contact: a foot lies inside at most one face.
         if far || in_face(own, p) {
@@ -1173,6 +1266,11 @@ impl Roll<'_> {
                 if !faces.contains(&f) {
                     faces.push(f);
                 }
+            }
+        }
+        for sl in slides() {
+            if !faces.contains(&sl.onto) && self.beyond(sl, p).is_some_and(|d| d > 0.0) {
+                faces.push(sl.onto);
             }
         }
         let mut best: Option<(f64, Point3, Vec3, FaceId)> = None;
@@ -1191,6 +1289,153 @@ impl Roll<'_> {
             Some((_, p, nrm, f)) => (p, nrm, f),
             None => (p, nrm, own),
         }
+    }
+
+    /// What side `k`'s contact does between `lo` and `hi` about the slides of the own face
+    /// `own`: where it crosses each one's edge, between the own face and the far one; where it
+    /// passes from one slide's far face straight onto another's ([`Hop`]); and which slides' far
+    /// faces it lies on anywhere there.
+    fn slid(&self, k: usize, own: FaceId, lo: f64, hi: f64) -> Result<Slid> {
+        let mine: Vec<usize> = (0..self.slides.len())
+            .filter(|&si| self.slides[si].k == k && self.slides[si].own == own)
+            .collect();
+        let steps = (((hi - lo) / (0.25 * self.radius)).ceil() as usize).clamp(64, 1024);
+        let guess = std::cell::Cell::new(None);
+        let section = |t: f64| -> Result<Section> {
+            let sec = self.raw_section(t, guess.get())?;
+            guess.set(Some(sec.centre));
+            Ok(sec)
+        };
+        // The slide whose far face holds the contact, if any does.
+        let on = |t: f64| -> Result<Option<usize>> {
+            let face = section(t)?.face[k];
+            Ok(mine
+                .iter()
+                .copied()
+                .find(|&si| self.slides[si].onto == face))
+        };
+        let mut out = Slid {
+            crossings: Vec::new(),
+            hops: Vec::new(),
+            far: vec![false; self.slides.len()],
+        };
+        let step = (hi - lo) / steps as f64;
+        let mut before = on(lo)?;
+        for m in 1..=steps {
+            let t = lo + step * m as f64;
+            let here = on(t)?;
+            for si in [before, here].into_iter().flatten() {
+                out.far[si] = true;
+            }
+            // Every change between this step and the last, each found by halving and then to
+            // the edge it happens on: where the own face's foot reaches the slide's edge, or
+            // the one far face's foot the edge between it and the other.
+            let (mut from, mut was) = (t - step, before);
+            let mut turns = 0;
+            while was != here {
+                turns += 1;
+                if turns > 8 {
+                    return unsupported("whose contact changes face too often to follow");
+                }
+                let (mut a, mut b) = (from, t);
+                let mut next = here;
+                for _ in 0..24 {
+                    let mid = 0.5 * (a + b);
+                    let at = on(mid)?;
+                    if at == was {
+                        a = mid;
+                    } else {
+                        (b, next) = (mid, at);
+                    }
+                }
+                // Between two far faces the contact may find itself in neither for a hair's
+                // breadth, on the edge between them: it has passed from the one onto the other.
+                if was.is_some() && next.is_none() {
+                    let hair = (1e-6 * self.radius).min(0.5 * (t - b));
+                    if let Some(q) = on(b + hair)?
+                        && Some(q) != was
+                    {
+                        (b, next) = (b + hair, Some(q));
+                    }
+                }
+                if let Some(si) = next {
+                    out.far[si] = true;
+                }
+                let reach = 0.25 * step;
+                let (wide_a, wide_b) = ((a - reach).max(from), (b + reach).min(t));
+                let root = |g: &dyn Fn(f64) -> Result<Option<f64>>| -> Result<f64> {
+                    match (g(wide_a)?, g(wide_b)?) {
+                        (Some(ga), Some(gb)) if ga.signum() != gb.signum() => {
+                            bisect(wide_a, wide_b, ga, |x| Ok(g(x)?.unwrap_or(0.0)))
+                        }
+                        _ => Ok(0.5 * (a + b)),
+                    }
+                };
+                match (was, next) {
+                    (Some(p), Some(q)) => {
+                        let (Some(vertex), Some(edge)) = self.between(p, q) else {
+                            return unsupported(
+                                "whose contact passes between two faces that share no edge",
+                            );
+                        };
+                        let j = Junction {
+                            edge,
+                            at: self.body.vertex(vertex).point,
+                            before: self.slides[p].onto,
+                            after: self.slides[q].onto,
+                            seam: false,
+                        };
+                        let at = root(&|x| Ok(Some(self.across(&j, k, &section(x)?)?)))?;
+                        out.hops.push(Hop {
+                            k,
+                            edge,
+                            vertex,
+                            at,
+                        });
+                        from = at;
+                    }
+                    (Some(si), None) | (None, Some(si)) => {
+                        let sl = &self.slides[si];
+                        let at = root(&|x| {
+                            Ok(self.beyond(sl, self.foot_on(sl.own, section(x)?.centre).0))
+                        })?;
+                        out.crossings.push((si, at));
+                        from = at;
+                    }
+                    (None, None) => unreachable!("a change is between two states"),
+                }
+                from = from.max(b);
+                was = next;
+            }
+            before = here;
+        }
+        Ok(out)
+    }
+
+    /// The vertex the edges of slides `p` and `q` share, and the edge there between their far
+    /// faces.
+    fn between(&self, p: usize, q: usize) -> (Option<VertexId>, Option<EdgeId>) {
+        let ends = |si: usize| {
+            let x = self.body.edge(self.slides[si].edge);
+            [x.start, x.end]
+        };
+        let Some(vertex) = ends(p).into_iter().find(|v| ends(q).contains(v)) else {
+            return (None, None);
+        };
+        let faces = BTreeSet::from([self.slides[p].onto, self.slides[q].onto]);
+        let edge = self.body.edge_ids().find(|&e| {
+            let x = self.body.edge(e);
+            (x.start == vertex || x.end == vertex)
+                && x.curve.is_some()
+                && self
+                    .body
+                    .edge_uses(e)
+                    .iter()
+                    .map(|&c| self.body.coedge_face(c))
+                    .collect::<BTreeSet<FaceId>>()
+                    == faces
+        });
+        (Some(vertex), edge)
     }
 
     /// The section at blend parameter `u` ([`Roll::place`]).
@@ -2696,6 +2941,11 @@ fn rolled(
     let mut vertices: Vec<VertexId> = Vec::with_capacity(inner);
     for i in 0..inner {
         let (l, m) = (&links[i], &links[(i + 1) % n]);
+        // The ball rolls on through a vertex only where the chain runs on through it: round a
+        // sharp corner its centre has no path from the one edge's to the next's.
+        if (tangent(l, false) + tangent(m, true)).norm() > 0.1 {
+            return unsupported("along a chain that turns a sharp corner");
+        }
         let v = body.coedge_end(picked[l.pk].coedges[0]);
         vertices.push(v);
         let at = body.vertex(v).point;
@@ -2737,6 +2987,58 @@ fn rolled(
         }
         joints.push(pair);
     }
+    // The tangent edges of each side's own faces its contact may slide over: off the chain's
+    // vertices and within the ball's reach of the chain, the face across each no side's own.
+    let mut slides: Vec<Slide> = Vec::new();
+    if shape.ball() {
+        let reach = 4.0 * shape.reach();
+        let ends_of = |e: EdgeId| [body.edge(e).start, body.edge(e).end];
+        let chain_vertices: BTreeSet<VertexId> =
+            links.iter().flat_map(|l| ends_of(l.edge)).collect();
+        let sides: BTreeSet<FaceId> = links.iter().flat_map(|l| l.faces).collect();
+        for l in &links {
+            let e = body.edge(l.edge);
+            let ec = e.curve.as_ref().expect("checked above");
+            let along: Vec<Point3> = (0..=16)
+                .map(|m| ec.eval(e.range.0 + (e.range.1 - e.range.0) * m as f64 / 16.0))
+                .collect();
+            let gap = along.windows(2).fold(0.0f64, |g, w| g.max(w[0].dist(w[1])));
+            for k in 0..2 {
+                let own = l.faces[k];
+                for &lp in &body.face(own).loops {
+                    for &c in &body.lp(lp).coedges {
+                        let co = body.coedge(c);
+                        let x = body.edge(co.edge);
+                        let (Some(curve), &[a, b]) = (x.curve.as_ref(), &uses[&co.edge][..]) else {
+                            continue;
+                        };
+                        let onto = body.coedge_face(if a == c { b } else { a });
+                        if sides.contains(&onto)
+                            || ends_of(co.edge).iter().any(|v| chain_vertices.contains(v))
+                            || slides.iter().any(|sl| sl.edge == co.edge && sl.k == k)
+                        {
+                            continue;
+                        }
+                        let near = along.iter().any(|&p| {
+                            nearest_param(curve, p, x.range).is_ok_and(|t| {
+                                let t = t.clamp(x.range.0, x.range.1);
+                                curve.eval(t).dist(p) <= reach + 0.5 * gap
+                            })
+                        });
+                        if near && run::convex(body, c).is_none() {
+                            slides.push(Slide {
+                                edge: co.edge,
+                                k,
+                                own,
+                                onto,
+                                reversed: co.reversed,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut roll = Roll {
         body,
         links,
@@ -2758,11 +3060,13 @@ fn rolled(
                     .flatten()
                     .flat_map(|j| [j.before, j.after]),
             )
+            .chain(slides.iter().map(|sl| sl.onto))
             .collect::<BTreeSet<FaceId>>()
             .into_iter()
             .map(|f| (f, face_domain(body, f)))
             .collect(),
         joints,
+        slides,
         spines,
         exact: None,
         stretches: Vec::new(),
@@ -2844,13 +3148,42 @@ fn rolled(
         }
         crossing.push(c);
     }
+    // Where each side's contact crosses a slide's edge between the blend's ends, and whether it
+    // lies on the slide's far face anywhere there.
+    let mut slid: Vec<Vec<f64>> = vec![Vec::new(); roll.slides.len()];
+    let mut onto_far: Vec<bool> = vec![false; roll.slides.len()];
+    let mut hops: Vec<Hop> = Vec::new();
+    let sides: BTreeSet<(usize, FaceId)> = roll.slides.iter().map(|sl| (sl.k, sl.own)).collect();
+    for (k, own) in sides {
+        let v = k as f64;
+        let (lo, hi) = if closed {
+            (0.0, total)
+        } else {
+            (trims[0].s_at(v), trims[1].s_at(v))
+        };
+        let found = roll.slid(k, own, lo, hi)?;
+        let margin = 1e-9 * total.max(1.0);
+        let inside = |t: f64| t > lo + margin && t < hi - margin;
+        for (si, t) in found.crossings {
+            if inside(t) {
+                slid[si].push(t);
+            }
+        }
+        hops.extend(found.hops.into_iter().filter(|h| inside(h.at)));
+        for (si, far) in found.far.into_iter().enumerate() {
+            onto_far[si] |= far;
+        }
+    }
+    let sliding = onto_far.contains(&true);
     // The cuts: every crossing, and each inner vertex the blend does not run on through. It runs
     // on through a vertex where the chain is tangent, the edges either side name the blend alike,
-    // and the sections lie square to the chain about no exactly known pipe ([`Stretch`]).
+    // the sections lie square to the chain about no exactly known pipe, and no contact slides
+    // over an edge off the chain's vertices ([`Stretch`]).
     let at_vertex_s = |i: usize| roll.links[(i + 1) % n].s0;
     let runs_on = |i: usize| {
         let (l, m) = (&roll.links[i], &roll.links[(i + 1) % n]);
         join && !spine
+            && !sliding
             && past == Past::Curve
             && roll.exact.is_none()
             && names[l.pk] == names[m.pk]
@@ -2858,6 +3191,8 @@ fn rolled(
     };
     let mut anchors: Vec<f64> = crossing.iter().flatten().flatten().copied().collect();
     anchors.extend((0..inner).filter(|&i| !runs_on(i)).map(at_vertex_s));
+    anchors.extend(slid.iter().flatten().copied());
+    anchors.extend(hops.iter().map(|h| h.at));
     // Run on straight, an open chain's own ends are cuts too: the sections' turning kinks there.
     if !closed && past == Past::Straight {
         anchors.extend([0.0, total]);
@@ -2927,12 +3262,61 @@ fn rolled(
 
     // From each end's vertex along its face's boundary, on each side, to the edge that side's
     // contact ends on: the edges passed over and the vertices between them go with the blend.
+    // Where a contact has slid onto the face across a slide's edge by its end, it ends off the
+    // end face's boundary: that side's edge of the end face runs on instead to where the slide's
+    // edge meets the end face's surface, and the end is capped from there ([`Cap`]).
+    let mut caps: Vec<[Option<Cap>; 2]> = Vec::with_capacity(ends.len());
+    for (ti, e) in ends.iter().enumerate() {
+        let mut pair = [None, None];
+        for (k, cap) in pair.iter_mut().enumerate() {
+            if !sliding {
+                continue;
+            }
+            let own = roll.links[if ti == 0 { 0 } else { n - 1 }].faces[k];
+            let sec = roll.section(trims[ti].s_at(k as f64), None)?;
+            let Some(si) = roll
+                .slides
+                .iter()
+                .position(|sl| sl.k == k && sl.own == own && sl.onto == sec.face[k])
+            else {
+                continue;
+            };
+            let p = trims[ti].curve.eval(k as f64);
+            let x = body.edge(roll.slides[si].edge);
+            let c = x.curve.as_ref().expect("a slide's edge has a curve");
+            let g = |t: f64| e.side(c.eval(t));
+            let steps = 64;
+            let at = |m: usize| x.range.0 + (x.range.1 - x.range.0) * m as f64 / steps as f64;
+            let mut best: Option<Point3> = None;
+            for m in 0..steps {
+                let (a, b) = (at(m), at(m + 1));
+                let (ga, gb) = (g(a), g(b));
+                if ga == 0.0 || ga.signum() != gb.signum() {
+                    let q = c.eval(bisect(a, b, ga, |t| Ok(g(t)))?);
+                    if best.is_none_or(|o| q.dist(p) < o.dist(p)) {
+                        best = Some(q);
+                    }
+                }
+            }
+            let Some(q) = best else {
+                return unsupported(
+                    "whose contact ends on the next face, across an edge its end face never meets",
+                );
+            };
+            *cap = Some(Cap { slide: si, at: q });
+        }
+        caps.push(pair);
+    }
     let mut last: Vec<[(EdgeId, bool); 2]> = Vec::with_capacity(ends.len());
     let mut dropped_edges: BTreeSet<EdgeId> = BTreeSet::new();
     let mut dropped_vertices: BTreeSet<VertexId> = BTreeSet::new();
     for (ti, e) in ends.iter().enumerate() {
         let mut found = Vec::with_capacity(2);
-        for k in 0..2 {
+        for (k, cap) in caps[ti].iter().enumerate() {
+            if cap.is_some() {
+                found.push((e.edges[k], body.edge(e.edges[k]).start == e.vertex));
+                continue;
+            }
             let p = trims[ti].curve.eval(k as f64);
             let (mut edge, mut from) = (e.edges[k], e.vertex);
             let mut steps = 0;
@@ -3105,6 +3489,7 @@ fn rolled(
     let mut gone: BTreeSet<VertexId> = vertices.iter().copied().collect();
     gone.extend(ends.iter().map(|e| e.vertex));
     gone.extend(dropped_vertices.iter().copied());
+    gone.extend(hops.iter().map(|h| h.vertex));
     let mut vmap: Vec<Option<VertexId>> = vec![None; body.vertex_ids().count()];
     for w in body.vertex_ids() {
         if !gone.contains(&w) {
@@ -3251,12 +3636,135 @@ fn rolled(
     }
     for (ti, l) in last.iter().enumerate() {
         for (k, &(edge, starts)) in l.iter().enumerate() {
-            cut(edge, starts, trims[ti].curve.eval(k as f64))?;
+            let p = match &caps[ti][k] {
+                Some(cap) => cap.at,
+                None => trims[ti].curve.eval(k as f64),
+            };
+            cut(edge, starts, p)?;
         }
     }
+    // The edge between two far faces a contact hops over is cut back to the contact there.
+    for h in &hops {
+        if bound_index(h.at).is_none() {
+            return unsupported("whose crossing is not a segment's end");
+        }
+        let p = roll.section(h.at, None)?.contact[h.k];
+        cut(h.edge, body.edge(h.edge).start == h.vertex, p)?;
+    }
+    // Each slide's edge its contact crosses, or an end's cap reaches, split there: the pieces
+    // between, under the strip, go with the blend. An end of the edge lies under the strip
+    // where the contact hops over it, and clear of it otherwise: from a clear end the first
+    // piece stays, and every other after it.
+    let covered = |v: VertexId| hops.iter().any(|h| h.vertex == v);
+    let mut events: Vec<Vec<Point3>> = vec![Vec::new(); roll.slides.len()];
+    for (si, ts) in slid.iter().enumerate() {
+        for &t in ts {
+            if bound_index(t).is_none() {
+                return unsupported("whose crossing is not a segment's end");
+            }
+            events[si].push(roll.section(t, None)?.contact[roll.slides[si].k]);
+        }
+    }
+    for cap in caps.iter().flatten().flatten() {
+        events[cap.slide].push(cap.at);
+    }
+    let mut split: HashMap<EdgeId, Vec<EdgeId>> = HashMap::default();
+    for (si, sl) in roll.slides.iter().enumerate() {
+        let x = body.edge(sl.edge);
+        let under = [covered(x.start), covered(x.end)];
+        if events[si].is_empty() && under == [false, false] {
+            if onto_far[si] {
+                return unsupported("whose contact lies on the next face all round a closed chain");
+            }
+            continue;
+        }
+        let c = x.curve.as_ref().expect("a slide's edge has a curve");
+        let mut at: Vec<(f64, Option<Point3>)> = Vec::with_capacity(events[si].len() + 2);
+        for &p in &events[si] {
+            let t = nearest_param(c, p, x.range)?;
+            if c.eval(t).dist(p) > tol::LINEAR {
+                return unsupported(
+                    "whose contact crosses onto the next face off the edge between",
+                );
+            }
+            at.push((t, Some(p)));
+        }
+        at.sort_by(|a, b| a.0.total_cmp(&b.0));
+        at.insert(0, (x.range.0, None));
+        at.push((x.range.1, None));
+        // The pieces stay and go by turns, and the last must end as the edge's own end does.
+        if at.len().is_multiple_of(2) != (under[0] == under[1]) {
+            return unsupported(
+                "whose contact runs onto the next face and round the end of the edge between",
+            );
+        }
+        let mut kept = Vec::with_capacity(at.len() / 2);
+        for (i, w) in at.windows(2).enumerate() {
+            if (i % 2 == 0) == under[0] {
+                continue;
+            }
+            let ((ta, pa), (tb, pb)) = (w[0], w[1]);
+            if tb - ta <= tol::LINEAR {
+                return unsupported(
+                    "whose contact crosses onto the next face at the end of the edge between",
+                );
+            }
+            let va = match pa {
+                Some(p) => Some(vertex_at(&mut out, p)),
+                None => vmap[x.start.index()],
+            };
+            let vb = match pb {
+                Some(p) => Some(vertex_at(&mut out, p)),
+                None => vmap[x.end.index()],
+            };
+            let (Some(va), Some(vb)) = (va, vb) else {
+                return unsupported("whose contact slides over an edge that ends on the chain");
+            };
+            kept.push(out.add_edge(c.clone(), (ta, tb), va, vb));
+        }
+        split.insert(sl.edge, kept);
+    }
+    // Each cap's edge, from where the slide's edge meets the end face's surface to the contact's
+    // end, along the curve the end face's surface cuts the slide's far face in; and whether it
+    // runs that way along the curve's parameter.
+    let mut cap_edges: Vec<[Option<(EdgeId, bool)>; 2]> = vec![[None, None]; caps.len()];
+    for (ti, pair) in caps.iter().enumerate() {
+        for (k, cap) in pair.iter().enumerate() {
+            let Some(cap) = cap else {
+                continue;
+            };
+            let p = trims[ti].curve.eval(k as f64);
+            let far = roll.surface(roll.slides[cap.slide].onto);
+            let (curve, tq, tp) = met_through(&ends[ti].surface, far, cap.at, p, roll.radius)?;
+            let (vq, vp) = (vertex_at(&mut out, cap.at), vertex_at(&mut out, p));
+            cap_edges[ti][k] = Some(if tq < tp {
+                (out.add_edge(curve, (tq, tp), vq, vp), true)
+            } else {
+                (out.add_edge(curve, (tp, tq), vp, vq), false)
+            });
+        }
+    }
+    // Whether an end face's loop comes to the blend's end along its edge with side `k`, and
+    // leaves it along the other's.
+    let comes_in = |ti: usize, k: usize| {
+        let (edge, starts) = last[ti][k];
+        body.face(ends[ti].face).loops.iter().any(|&lp| {
+            body.lp(lp).coedges.iter().any(|&c| {
+                let co = body.coedge(c);
+                co.edge == edge && co.reversed == starts
+            })
+        })
+    };
+    // The faces either side of a split edge are put together again from their edges' ends.
+    let stitched: BTreeSet<FaceId> = roll
+        .slides
+        .iter()
+        .filter(|sl| split.contains_key(&sl.edge))
+        .flat_map(|sl| [sl.own, sl.onto])
+        .collect();
     let mut emap: Vec<Option<EdgeId>> = vec![None; body.edge_ids().count()];
     for e in body.edge_ids() {
-        if chain_edges.contains(&e) || dropped_edges.contains(&e) {
+        if chain_edges.contains(&e) || dropped_edges.contains(&e) || split.contains_key(&e) {
             continue;
         }
         let x = body.edge(e);
@@ -3313,6 +3821,178 @@ fn rolled(
         );
         fmap[f.index()] = Some(nf);
         let end_here: Vec<usize> = (0..ends.len()).filter(|&t| ends[t].face == f).collect();
+        let push_new = |specs: &mut Vec<CoedgeSpec>,
+                        hint: &mut Option<Vec2>,
+                        out: &Brep,
+                        e: EdgeId,
+                        reversed: bool| {
+            let x = out.edge(e);
+            let curve = x.curve.as_ref().expect("a new edge has a curve");
+            let (ta, tb) = if reversed {
+                (x.range.1, x.range.0)
+            } else {
+                (x.range.0, x.range.1)
+            };
+            let start = curve.eval(ta);
+            let seed = match *hint {
+                Some(h) => face.surface.project_near(start, h),
+                None => face.surface.project(start),
+            };
+            let mut uv = seed;
+            for q in 1..=32 {
+                let t = ta + (tb - ta) * q as f64 / 32.0;
+                uv = face.surface.project_near(curve.eval(t), uv);
+            }
+            *hint = Some(uv);
+            specs.push(CoedgeSpec {
+                edge: e,
+                reversed,
+                pcurve: PCurve::Projected { seed },
+            });
+        };
+        // The body's coedge `c` on its edge as copied, `ne`: the whole edge, cut back or run on,
+        // or a piece of it.
+        let push_old = |specs: &mut Vec<CoedgeSpec>,
+                        hint: &mut Option<Vec2>,
+                        out: &Brep,
+                        c: CoedgeId,
+                        ne: EdgeId| {
+            let co = body.coedge(c);
+            let x = out.edge(ne);
+            let (from, to) = if co.reversed {
+                (x.end, x.start)
+            } else {
+                (x.start, x.end)
+            };
+            let orig = body.edge(co.edge);
+            let orig_end = if co.reversed {
+                orig.range.0
+            } else {
+                orig.range.1
+            };
+            let end_uv = body.coedge_uvs(c, &[orig_end])[0];
+            let pcurve = match &co.pcurve {
+                PCurve::Projected { seed } => PCurve::Projected {
+                    seed: face.surface.project_near(out.vertex(from).point, *seed),
+                },
+                other => other.clone(),
+            };
+            specs.push(CoedgeSpec {
+                edge: ne,
+                reversed: co.reversed,
+                pcurve,
+            });
+            *hint = Some(face.surface.project_near(out.vertex(to).point, end_uv));
+        };
+        if stitched.contains(&f) {
+            // A face a slide's edge is split on: its loops are walked afresh from every edge it
+            // keeps or gains, each with the body's coedge it copies, by the vertices they share.
+            // The own face's strip reaches its boundary there, joining the chain's loop to the
+            // slide's; the far face gains the contact on it and each cap's edge.
+            if !end_here.is_empty() {
+                return unsupported("whose contact slides onto an end's face");
+            }
+            let mut parts: Vec<(EdgeId, bool, Option<CoedgeId>)> = Vec::new();
+            for &lp in &face.loops {
+                for &c in &body.lp(lp).coedges {
+                    let co = body.coedge(c);
+                    if chain_edges.contains(&co.edge) || dropped_edges.contains(&co.edge) {
+                        continue;
+                    }
+                    match split.get(&co.edge) {
+                        Some(kept) => parts.extend(kept.iter().map(|&e| (e, co.reversed, Some(c)))),
+                        None => {
+                            let ne = emap[co.edge.index()].expect("every other edge is copied");
+                            parts.push((ne, co.reversed, Some(c)));
+                        }
+                    }
+                }
+            }
+            for (j, pair) in pieces.iter().enumerate() {
+                for (k, piece) in pair.iter().enumerate() {
+                    if let Some(e) = *piece
+                        && segments[j].face[k] == f
+                    {
+                        parts.push((e, k == 1, None));
+                    }
+                }
+            }
+            // A cap's edge runs on the far face against its use on the end face.
+            for (ti, pair) in caps.iter().enumerate() {
+                for (k, cap) in pair.iter().enumerate() {
+                    if let (Some(cap), Some((e, forward))) = (cap, cap_edges[ti][k])
+                        && roll.slides[cap.slide].onto == f
+                    {
+                        parts.push((e, forward == comes_in(ti, k), None));
+                    }
+                }
+            }
+            let from = |x: &(EdgeId, bool, Option<CoedgeId>)| {
+                let e = out.edge(x.0);
+                if x.1 { e.end } else { e.start }
+            };
+            let to = |x: &(EdgeId, bool, Option<CoedgeId>)| {
+                let e = out.edge(x.0);
+                if x.1 { e.start } else { e.end }
+            };
+            let mut leaving: HashMap<VertexId, usize> = HashMap::default();
+            for (i, x) in parts.iter().enumerate() {
+                if leaving.insert(from(x), i).is_some() {
+                    return unsupported(
+                        "whose contact slides over an edge of a face that meets itself",
+                    );
+                }
+            }
+            let mut walked = vec![false; parts.len()];
+            let mut loops: Vec<Vec<usize>> = Vec::new();
+            for first in 0..parts.len() {
+                if walked[first] {
+                    continue;
+                }
+                let mut lp = Vec::new();
+                let mut at = first;
+                loop {
+                    walked[at] = true;
+                    lp.push(at);
+                    match leaving.get(&to(&parts[at])) {
+                        Some(&next) if next == first => break,
+                        Some(&next) if !walked[next] => at = next,
+                        _ => {
+                            return unsupported(
+                                "whose contact slides over an edge and leaves its faces open",
+                            );
+                        }
+                    }
+                }
+                // From an edge the body had, whose parameters on the face are known.
+                if let Some(known) = lp.iter().position(|&i| parts[i].2.is_some()) {
+                    lp.rotate_left(known);
+                }
+                loops.push(lp);
+            }
+            // The outer loop is the one that keeps an edge of the outer loop.
+            let outer = |lp: &Vec<usize>| {
+                lp.iter().any(|&i| {
+                    parts[i]
+                        .2
+                        .is_some_and(|c| body.coedge(c).lp == face.loops[0])
+                })
+            };
+            loops.sort_by_key(|lp| !outer(lp));
+            for lp in loops {
+                let mut specs: Vec<CoedgeSpec> = Vec::new();
+                let mut hint: Option<Vec2> = None;
+                for i in lp {
+                    let (e, reversed, old) = parts[i];
+                    match old {
+                        Some(c) => push_old(&mut specs, &mut hint, &out, c, e),
+                        None => push_new(&mut specs, &mut hint, &out, e, reversed),
+                    }
+                }
+                out.add_loop(nf, specs);
+            }
+            continue;
+        }
         for &lp in &face.loops {
             let coedges = &body.lp(lp).coedges;
             let is_chain = |c: CoedgeId| chain_edges.contains(&body.coedge(c).edge);
@@ -3325,35 +4005,6 @@ fn rolled(
             let runs = (0..order.len())
                 .filter(|&x| is_chain(order[x]) && (x == 0 || !is_chain(order[x - 1])))
                 .count();
-            let push_new = |specs: &mut Vec<CoedgeSpec>,
-                            hint: &mut Option<Vec2>,
-                            out: &Brep,
-                            e: EdgeId,
-                            reversed: bool| {
-                let x = out.edge(e);
-                let curve = x.curve.as_ref().expect("a new edge has a curve");
-                let (ta, tb) = if reversed {
-                    (x.range.1, x.range.0)
-                } else {
-                    (x.range.0, x.range.1)
-                };
-                let start = curve.eval(ta);
-                let seed = match *hint {
-                    Some(h) => face.surface.project_near(start, h),
-                    None => face.surface.project(start),
-                };
-                let mut uv = seed;
-                for q in 1..=32 {
-                    let t = ta + (tb - ta) * q as f64 / 32.0;
-                    uv = face.surface.project_near(curve.eval(t), uv);
-                }
-                *hint = Some(uv);
-                specs.push(CoedgeSpec {
-                    edge: e,
-                    reversed,
-                    pcurve: PCurve::Projected { seed },
-                });
-            };
             let mut i = 0;
             while i < order.len() {
                 let c = order[i];
@@ -3364,31 +4015,7 @@ fn rolled(
                 if !is_chain(c) {
                     let co = body.coedge(c);
                     let ne = emap[co.edge.index()].expect("every other edge is copied");
-                    let x = out.edge(ne);
-                    let (from, to) = if co.reversed {
-                        (x.end, x.start)
-                    } else {
-                        (x.start, x.end)
-                    };
-                    let orig = body.edge(co.edge);
-                    let orig_end = if co.reversed {
-                        orig.range.0
-                    } else {
-                        orig.range.1
-                    };
-                    let end_uv = body.coedge_uvs(c, &[orig_end])[0];
-                    let pcurve = match &co.pcurve {
-                        PCurve::Projected { seed } => PCurve::Projected {
-                            seed: face.surface.project_near(out.vertex(from).point, *seed),
-                        },
-                        other => other.clone(),
-                    };
-                    specs.push(CoedgeSpec {
-                        edge: ne,
-                        reversed: co.reversed,
-                        pcurve,
-                    });
-                    hint = Some(face.surface.project_near(out.vertex(to).point, end_uv));
+                    push_old(&mut specs, &mut hint, &out, c, ne);
                     // At an end face's corner, its trim curve runs from this edge to the next.
                     for &t in &end_here {
                         // The walked-to edge on side k, cut where this coedge now ends.
@@ -3406,6 +4033,15 @@ fn rolled(
                             for r in &mut run {
                                 r.1 = true;
                             }
+                        }
+                        // Round a cap, the end face's boundary leaves its edge with the side's
+                        // own face along the cap's edge to the contact's end, and comes back
+                        // from the other contact's end the same way.
+                        if let Some((ce, forward)) = cap_edges[t][k] {
+                            run.insert(0, (ce, !forward));
+                        }
+                        if let Some((ce, forward)) = cap_edges[t][1 - k] {
+                            run.push((ce, forward));
                         }
                         for (te, rev) in run {
                             push_new(&mut specs, &mut hint, &out, te, rev);
@@ -4055,6 +4691,46 @@ impl Ord for OrderedF64 {
     fn cmp(&self, o: &Self) -> std::cmp::Ordering {
         self.0.total_cmp(&o.0)
     }
+}
+
+/// The curve surfaces `a` and `b` meet in through both `p` and `q`, with its parameter at each:
+/// round a closed conic, the shorter way from the one to the other. `reach` is the blend's size.
+fn met_through(
+    a: &Surface,
+    b: &Surface,
+    p: Point3,
+    q: Point3,
+    reach: f64,
+) -> Result<(Curve, f64, f64)> {
+    let pad = p.dist(q) + reach;
+    let pad = Vec3::new(pad, pad, pad);
+    let region = Aabb {
+        min: p - pad,
+        max: p + pad,
+    };
+    let met = match intersect_closed(a, b, &region) {
+        Some(met) => met,
+        None => intersect(a, b, &region, &mut || vec![p, q])?,
+    };
+    let Ssi::Curves { curves, .. } = met else {
+        return unsupported("whose end face lies along the face its contact slides onto");
+    };
+    for c in curves {
+        let on = |x: Point3| {
+            nearest_param(&c.curve, x, c.range)
+                .ok()
+                .filter(|&t| c.curve.eval(t).dist(x) <= tol::LINEAR)
+        };
+        let (Some(tp), Some(tq)) = (on(p), on(q)) else {
+            continue;
+        };
+        let tq = match c.curve {
+            Curve::Circle(_) | Curve::Ellipse(_) => tp + (tq - tp + PI).rem_euclid(TAU) - PI,
+            _ => tq,
+        };
+        return Ok((c.curve, tp, tq));
+    }
+    unsupported("whose end face meets the face its contact slides onto in no curve through its end")
 }
 
 /// The parameter of curve `c` nearest `p`: a line's or circle's in closed form (a circle's within
