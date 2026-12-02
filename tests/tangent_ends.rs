@@ -82,7 +82,7 @@ fn stepped() -> Brep {
 }
 
 /// The composite Simpson's rule for `f` over [a, b] in `n` (even) steps (Davis and Rabinowitz,
-/// Methods of Numerical Integration, 2nd ed., §2.2).
+/// Methods of Numerical Integration, 2nd ed., 1984).
 fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
     let h = (b - a) / n as f64;
     let inner: f64 = (1..n)
