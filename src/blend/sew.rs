@@ -298,33 +298,48 @@ fn sewn_parts(
         }
     }
 
-    // The tools' vertices, one wherever two pieces' ends meet.
-    let mut pool: Vec<VertexId> = Vec::new();
-    let mut tvmap: Vec<HashMap<VertexId, VertexId>> = vec![HashMap::default(); tools.len()];
+    // The tools' vertices, one wherever two pieces' ends meet: ends within the tolerance of the
+    // first end found there, read with its few ulps to spare, as two strips' contacts exactly the
+    // tolerance apart are. The vertex stands in the middle of the box of its ends, so that each
+    // edge ending there ends within the tolerance of it as computed, however the gap rounds.
+    let mut found: Vec<(Point3, Point3, Point3)> = Vec::new();
+    let mut tvfound: Vec<HashMap<VertexId, usize>> = vec![HashMap::default(); tools.len()];
     for (i, tool) in tools.iter().enumerate() {
         let Some(tool) = tool else { continue };
         for &(e, _) in &parts[i].uses {
             let edge = tool.edge(e);
             for v in [edge.start, edge.end] {
-                if tvmap[i].contains_key(&v) {
+                if tvfound[i].contains_key(&v) {
                     continue;
                 }
                 let p = tool.vertex(v).point;
-                let id = match pool
+                let k = match found
                     .iter()
-                    .find(|&&w| out.vertex(w).point.dist(p) <= tol::LINEAR)
+                    .position(|f| tol::within(f.0.dist(p), tol::LINEAR, p))
                 {
-                    Some(&w) => w,
+                    Some(k) => {
+                        let (_, lo, hi) = &mut found[k];
+                        *lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+                        *hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+                        k
+                    }
                     None => {
-                        let w = out.add_vertex(p);
-                        pool.push(w);
-                        w
+                        found.push((p, p, p));
+                        found.len() - 1
                     }
                 };
-                tvmap[i].insert(v, id);
+                tvfound[i].insert(v, k);
             }
         }
     }
+    let pool: Vec<VertexId> = found
+        .iter()
+        .map(|&(_, lo, hi)| out.add_vertex(lo + (hi - lo) * 0.5))
+        .collect();
+    let tvmap: Vec<HashMap<VertexId, VertexId>> = tvfound
+        .into_iter()
+        .map(|m| m.into_iter().map(|(v, k)| (v, pool[k])).collect())
+        .collect();
     let points: Vec<BTreeSet<VertexId>> = hosts
         .iter()
         .map(|&h| tvmap[h].values().copied().collect())
@@ -499,13 +514,16 @@ fn sewn_parts(
                     let xe = out.edge(x);
                     let ends_match =
                         (xe.start == s && xe.end == t) || (xe.start == t && xe.end == s);
-                    // Two pieces' cuts of one curve need not run along it at the same pace.
+                    // Two pieces' cuts of one curve need not run along it at the same pace. Two
+                    // rounds' contacts the tolerance apart, however it rounds, are one curve, as
+                    // their ends are one vertex.
+                    let near = |d: f64| tol::within(d, tol::LINEAR, mid);
                     let on = || {
-                        m.dist(mid) <= tol::LINEAR
+                        near(m.dist(mid))
                             || xe
                                 .curve
                                 .as_ref()
-                                .is_some_and(|c| curve_distance(c, xe.range, mid).0 <= tol::LINEAR)
+                                .is_some_and(|c| near(curve_distance(c, xe.range, mid).0))
                     };
                     (ends_match && on()).then_some((x, xe.start != s))
                 });

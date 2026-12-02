@@ -3678,7 +3678,15 @@ fn overlap(
                     let (q2, inside) = in_section(&sections[i], q);
                     let reach = (q2 - sections[i].p).dot(dir);
                     let off = (q2 - sections[i].p).cross(dir).abs();
-                    if inside && reach > tol::LINEAR && reach < wa + wb - tol::LINEAR && off < wa {
+                    // Strips that overlap by the tolerance meet, however the overlap rounds: read
+                    // with its few ulps to spare, as the sewing reads the gap between their
+                    // contacts, which it joins in one vertex.
+                    let over = wa + wb - reach;
+                    if inside
+                        && reach > tol::LINEAR
+                        && !tol::within(over, tol::LINEAR, q)
+                        && off < wa
+                    {
                         return Some(Overlap {
                             edges: [i, j],
                             sides: [k, l],

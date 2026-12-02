@@ -2829,3 +2829,122 @@ fn a_ribs_end_rounded_a_hair_under_half_its_width_keeps_its_two_rounds_apart() {
     );
     assert!((a - area).abs() <= 1e-12 * area, "area {a} vs {area}");
 }
+
+/// The rib 4 wide, 8 long and 5 tall, the two upright edges of its end y = 8 rounded to `r`.
+fn rib_end_rounded(r: f64) -> springrep::Result<Brep> {
+    let rib = springrep::primitive::block(&at_z(0.0), Vec3::new(4.0, 8.0, 5.0), "rib").unwrap();
+    fillet(
+        &rib,
+        &[("rib.v_max", "rib.u_min"), ("rib.v_max", "rib.u_max")],
+        r,
+        "round",
+    )
+}
+
+/// The volume and area of the rib 4 by 8 by 5 whose end's upright edges are rounded to `r`: each
+/// round takes the corner square r by r less its quarter disc off the plan, the end keeps a strip
+/// w − 2r wide, and each round is a quarter cylinder πr/2 round.
+fn rib_end(r: f64) -> (f64, f64) {
+    let (w, l, h) = (4.0, 8.0, 5.0);
+    let corner = (1.0 - PI / 4.0) * r * r;
+    (
+        w * l * h - 2.0 * corner * h,
+        2.0 * (w * l - 2.0 * corner) + 2.0 * (l - r) * h + w * h + (w - 2.0 * r) * h + PI * r * h,
+    )
+}
+
+/// The double `k` steps from `r`.
+fn ulps(r: f64, k: i64) -> f64 {
+    f64::from_bits(r.to_bits().wrapping_add_signed(k))
+}
+
+#[test]
+fn a_ribs_end_rounded_near_half_its_width_keeps_its_strip_only_past_the_tolerance() {
+    // What lies at exactly the tolerance is within it, however its coordinates round
+    // (`tol::within`). So the end keeps its strip while the strip is wider than the tolerance;
+    // once it is no wider, its two edges are one edge and the rounds meet along it; they meet too
+    // where they would overlap by no more than the tolerance; and past that the ball does not fit
+    // across the rib. Radius 2 − 5e-8 (#248) leaves a strip 1e-7 wide as written, 9.99999998e-8 as
+    // computed, and 2 + 5e-8 an overlap of 1e-7 as written, 1.0000000003e-7 as computed: both are
+    // the tolerance.
+    let (w, l, h) = (4.0, 8.0, 5.0);
+    let corner = Vec3::new(w, l, h);
+    let (under, over) = (w / 2.0 - 5e-8, w / 2.0 + 5e-8);
+    let exact = |b: &Brep, r: f64, what: &str| {
+        let issues = check::check(b);
+        assert!(issues.is_empty(), "{what}: {issues:?}");
+        let (volume, area) = rib_end(r);
+        let (a, v) = measure::area_and_volume(b);
+        assert!(
+            (v - volume).abs() <= 1e-12 * volume,
+            "{what}: volume {v} vs {volume}"
+        );
+        assert!(
+            (a - area).abs() <= 1e-12 * area,
+            "{what}: area {a} vs {area}"
+        );
+    };
+
+    // Under by more than the tolerance, from 1e-13 past #248 to a micrometre: the end is a strip
+    // w − 2r wide between two quarter rounds.
+    for r in [
+        under - 1e-13,
+        w / 2.0 - 6e-8,
+        w / 2.0 - 1e-7,
+        w / 2.0 - 2e-7,
+        w / 2.0 - 1e-6,
+    ] {
+        let width = w - 2.0 * r;
+        assert!(!tol::within(width, tol::LINEAR, corner), "{r}");
+        let b = rib_end_rounded(r).unwrap_or_else(|e| panic!("{r}: {e}"));
+        exact(&b, r, &format!("{r} under"));
+        assert_eq!(b.face_count(), 8, "{r}");
+        assert_eq!(kinds(&b, "cylinder"), 2, "{r}");
+        let strip: Vec<_> = b
+            .face_ids()
+            .filter(|&f| b.face(f).names.iter().any(|n| n.to_string() == "rib.v_max"))
+            .collect();
+        assert_eq!(strip.len(), 1, "{r}");
+        let across = measure::face_area(&b, strip[0]) / h;
+        assert!(
+            (across - width).abs() <= 64.0 * f64::EPSILON * w,
+            "{r}: strip {across} wide, not {width}"
+        );
+    }
+
+    // At the tolerance, under or over by it to a few steps of the doubles: no strip, and the two
+    // rounds meet along one edge, each a quarter cylinder of its own, the far one carried across
+    // the strip or cut short by the overlap, which w − 2r, below nought, takes off the area.
+    let mut at = vec![under - 1e-14, under + 1e-14, over - 1e-14, over + 1e-14];
+    for k in -3..=3 {
+        at.extend([ulps(under, k), ulps(over, k)]);
+    }
+    for r in at {
+        assert!(tol::within((w - 2.0 * r).abs(), tol::LINEAR, corner), "{r}");
+        let b = rib_end_rounded(r).unwrap_or_else(|e| panic!("{r}: {e}"));
+        exact(&b, r, &format!("{r} at the tolerance"));
+        assert_eq!(b.face_count(), 7, "{r}");
+        assert_eq!(kinds(&b, "cylinder"), 2, "{r}");
+        assert_eq!(names(&b, "rib.v_max"), 0, "{r}");
+    }
+
+    // Exactly half: one half cylinder across the end.
+    let b = rib_end_rounded(w / 2.0).unwrap();
+    exact(&b, w / 2.0, "half");
+    assert_eq!(b.face_count(), 6);
+    assert_eq!(kinds(&b, "cylinder"), 1);
+    assert_eq!(names(&b, "rib.v_max"), 0);
+
+    // Over by more than the tolerance, from 1e-13 past it: the ball does not fit across the rib.
+    // Up to 1.5e-14 past 2 + 5e-8 these made rounds that crossed, which the boolean refused as
+    // invalid.
+    for r in [over + 1e-13, w / 2.0 + 1e-7, w / 2.0 + 1e-6] {
+        assert!(!tol::within(2.0 * r - w, tol::LINEAR, corner), "{r}");
+        let out = rib_end_rounded(r);
+        assert!(
+            matches!(out, Err(Error::InvalidInput(_) | Error::Unsupported(_))),
+            "{r}: {:?}",
+            out.map(|b| b.face_count())
+        );
+    }
+}
