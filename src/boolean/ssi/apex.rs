@@ -178,8 +178,10 @@ mod tests {
         TRACE_ONLY.set(true);
         assert!(!pair());
         // Another thread, as another test runs on, still has the closed form while this one
-        // has set it aside.
-        assert!(std::thread::spawn(pair).join().unwrap());
+        // has set it aside. A WebAssembly host has no other thread to ask.
+        if !cfg!(target_family = "wasm") {
+            assert!(std::thread::spawn(pair).join().unwrap());
+        }
         TRACE_ONLY.set(false);
         assert!(pair());
     }
