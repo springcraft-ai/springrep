@@ -293,8 +293,9 @@ pub(super) fn blend(
     let clip = |tool: &Brep, origin: Point3, keep: Vec3| {
         clipped(tool, &Clip::Plane { origin, keep }, origin, reach, feature)
     };
-    // Each run's piece: cut at a free end by its end face's plane, and where it adds material at
-    // each corner by the other's wall.
+    // Each run's piece: cut at a free end by its end face's plane, keeping the side its edge lies
+    // on (the face may stand across the edge as well as fall away behind it), and where it adds
+    // material at each corner by the other's wall.
     let mut pieces: Vec<Brep> = Vec::with_capacity(runs.len());
     for (r, members) in runs.iter().enumerate() {
         let mut piece = tools[r].clone();
@@ -315,7 +316,9 @@ pub(super) fn blend(
                     return unsupported("ending on a face that is no plane");
                 }
                 let at_v = point(v);
-                piece = clip(&piece, at_v, -outward(body, f, at_v))?;
+                let n = outward(body, f, at_v);
+                let back = leaving(body, picked[i].edge, v).expect("checked above");
+                piece = clip(&piece, at_v, if back.dot(n) > 0.0 { n } else { -n })?;
             }
         }
         if concave {
@@ -563,6 +566,44 @@ mod tests {
         let straight = 10.0 + 4.0 + 5.0 + 5.0 + 4.0 + 10.0;
         let expected = area * straight + PI / 2.0 * area * (1.0 + depth)
             - 5.0 * r.powi(3) * (5.0 / 3.0 - PI / 2.0);
+        assert!((taken - expected).abs() < 1e-6, "{taken} {expected}");
+    }
+
+    #[test]
+    fn a_rolled_rim_ends_where_the_next_wall_stands_across_its_edge() {
+        // An L-shaped block's top rim rounded along two of its sides, rolled: the two crease at
+        // the convex corner between them, and each runs out to a wall at its other end, one past
+        // a convex corner, the other into the inner corner, where the next wall stands across the
+        // edge, on the edge's side of it, and the piece keeps that side. Each takes the section,
+        // a square of side r less a quarter disk, along its whole edge, and at the corner the two
+        // share r³(5/3 − π/2), taken once.
+        let pts = [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 4.0),
+            (4.0, 4.0),
+            (4.0, 10.0),
+            (0.0, 10.0),
+        ]
+        .map(|(x, y)| crate::math::Vec2::new(x, y));
+        let names = ["a", "b", "c", "d", "e", "f"];
+        let at = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+        let body = crate::sweep::extrude(
+            &crate::profile::Profile::polygon(&pts, &names),
+            &at,
+            5.0,
+            "l",
+        )
+        .unwrap();
+        let r = 0.5;
+        force_rolling(true);
+        let out = fillet(&body, &[("l.end", "l.b"), ("l.end", "l.c")], r, "rim");
+        force_rolling(false);
+        let out = out.unwrap();
+        assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+        assert!(rolled(&out, "rim"));
+        let taken = measure::volume(&body) - measure::volume(&out);
+        let expected = r * r * (1.0 - PI / 4.0) * (4.0 + 6.0) - r.powi(3) * (5.0 / 3.0 - PI / 2.0);
         assert!((taken - expected).abs() < 1e-6, "{taken} {expected}");
     }
 }
