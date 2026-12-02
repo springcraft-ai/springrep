@@ -429,7 +429,7 @@ fn plane_face(
     let o = pts[0];
     let mut area = Vec3::ZERO;
     for i in 0..pts.len() {
-        area = area + (pts[i] - o).cross(pts[(i + 1) % pts.len()] - o);
+        area += (pts[i] - o).cross(pts[(i + 1) % pts.len()] - o);
     }
     let uses = if area.dot(outward) < 0.0 {
         turned(uses)
