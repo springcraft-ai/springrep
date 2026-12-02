@@ -5,7 +5,11 @@
 //! outline. Each result is held to the ball that touches its wall and the rounded roof at every
 //! point, and to a volume worked by hand from the planes square to the path the ball's centre
 //! runs on.
-use std::f64::consts::TAU;
+//!
+//! Then the house's upright corners, where two leaning walls meet, rounded smaller than the eaves:
+//! from a deck up to the roof's underside, held to the prism of the round's section cut by those
+//! planes, and up between eaves crossing past the corner, held to the balls it rolls.
+use std::f64::consts::{PI, TAU};
 
 use springrep::{
     blend::{fillet, fillet_edges},
@@ -1018,4 +1022,251 @@ fn a_rim_rolled_after_all_four_eaves_is_refused_where_their_crease_runs_out_thro
     let why = fillet(&b, &RIMS, RIM, "rim").unwrap_err().to_string();
     assert!(why.contains("cross in a crease"), "{why}");
     assert!(why.contains("a patch tangent to the rounds"), "{why}");
+}
+
+/// The deck's top, z = `DECK`.
+const DECK: f64 = 8.5;
+/// The radius of the rounds on the house's upright corners.
+const CORNER: f64 = 0.5;
+
+/// The house standing on a deck, a plate up to `DECK` round its foot, under its roof: with
+/// `rims`, the roof's lower rim rounded first.
+fn on_deck(rims: bool) -> Brep {
+    let at = Frame::new(Vec3::new(-20., -15., 0.), Vec3::Z, Vec3::X).unwrap();
+    let deck = block(&at, Vec3::new(45., 30., DECK), "deck").unwrap();
+    union(&deck, &wheelhouse(rims)).unwrap()
+}
+
+/// The house's upright corners as edges of `body`: each edge between faces on the planes of the
+/// back or the front wall and of a side wall, with those two walls.
+fn corner_edges(body: &Brep) -> Vec<(EdgeId, usize, usize)> {
+    let on = |f, k: usize| {
+        let Surface::Plane(p) = &body.face(f).surface else {
+            return false;
+        };
+        let (n, d) = wall(k);
+        p.frame.z.cross(n).norm() < 1e-12 && (p.frame.origin.dot(n) - d).abs() < 1e-9
+    };
+    let mut out = Vec::new();
+    for id in body.edge_ids() {
+        let uses: Vec<_> = body
+            .coedge_ids()
+            .filter(|&c| body.coedge(c).edge == id)
+            .map(|c| body.coedge_face(c))
+            .collect();
+        let [f, g] = uses[..] else { continue };
+        for (a, b) in [(0, 3), (0, 4), (1, 3), (1, 4)] {
+            if (on(f, a) && on(g, b)) || (on(f, b) && on(g, a)) {
+                out.push((id, a, b));
+            }
+        }
+    }
+    out
+}
+
+/// The round of `CORNER` on the upright corner where walls `a` and `b` meet, from the deck up to
+/// the roof's underside: a prism along the corner, cut by those two planes.
+///
+/// With the walls' outward normals at an angle β, the material between them takes in α = π − β.
+/// Square to the corner the round takes off the kite between its tangents, r²·cot(α/2), less the
+/// ball's sector of half-angle φ = β/2, r²·φ; its strip on each wall is r·cot(α/2) wide, and its
+/// face is the arc of 2rφ. As the length between two planes along the corner is affine across the
+/// section, a prism cut by them holds its section's area times the length through the section's
+/// centroid, and a strip or the arc on its side its width times the length through its own
+/// centroid. Each end plane gains the section over the cosine of its slant to the corner.
+///
+/// Returns the volume the round takes off and the area it adds, less than none.
+fn corner_round(a: usize, b: usize) -> (f64, f64) {
+    let r = CORNER;
+    let ((na, da), (nb, db)) = (wall(a), wall(b));
+    let e = na.cross(nb).unit().unwrap();
+    // A point of the corner: on both walls and on the plane through the origin square to it.
+    let v = (nb.cross(e) * da + e.cross(na) * db) * (1.0 / na.dot(nb.cross(e)));
+    let beta = na.dot(nb).acos();
+    let (half, phi) = (0.5 * (PI - beta), 0.5 * beta);
+    // Into the material along the bisector: the ball's centre is r/sin(α/2) in, its contacts
+    // r·cot(α/2) along each wall from the corner.
+    let u = -(na + nb).unit().unwrap();
+    let centre = r / half.sin();
+    let tangent = r / half.tan();
+    // The kite as two right triangles corner, contact, centre, each's centroid the mean of its
+    // corners along u; the sector's centroid 2r·sin φ/(3φ) from the centre towards the corner.
+    let kite = r * tangent;
+    let kite_at = (tangent * half.cos() + centre) / 3.0;
+    let sector = r * r * phi;
+    let sector_at = centre - 2.0 * r * phi.sin() / (3.0 * phi);
+    let area = kite - sector;
+    let at = (kite * kite_at - sector * sector_at) / area;
+    // The length along the corner through `p`, between the deck and the underside.
+    let roof = roof_frame();
+    let length = |p: Vec3| {
+        let up = (roof.z.dot(roof.origin) - roof.z.dot(p)) / roof.z.dot(e);
+        let down = (DECK - p.z) / e.z;
+        (up - down).abs()
+    };
+    let volume = area * length(v + u * at);
+    // The arc's centroid r·sin φ/φ from the centre towards the corner; each strip's halfway
+    // from the corner to its contact, r along the wall's normal from the centre.
+    let arc = 2.0 * r * phi * length(v + u * (centre - r * phi.sin() / phi));
+    let c = v + u * centre;
+    let strips: f64 = [na, nb]
+        .into_iter()
+        .map(|n| tangent * length((v + c + n * r) * 0.5))
+        .sum();
+    let ends = area / e.z.abs() + area / roof.z.dot(e).abs();
+    (volume, arc - strips + ends)
+}
+
+#[test]
+fn the_house_s_upright_corners_round_from_the_deck_to_the_roof_s_underside() {
+    // Each corner of the house is where an end wall leaning out 1.5° at the back or 4.5° at the
+    // front meets a side wall turned 3.2° in plan and leaning out 1.5°, so the edge stands off
+    // the upright and both the deck and the tilted roof meet it aslant. Each round is the
+    // cylinder of `CORNER` along its corner, cut by the deck and by the underside.
+    let body = on_deck(false);
+    let corners = corner_edges(&body);
+    assert_eq!(corners.len(), 4);
+    let edges: Vec<EdgeId> = corners.iter().map(|c| c.0).collect();
+    let b = fillet_edges(&body, &edges, CORNER, "corner").unwrap();
+    assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+    assert!(watertight(&b));
+    // Each round an exact cylinder along its corner, its axis `CORNER` in from both walls, so
+    // every point of it lies on a ball against both; every vertex of its face on it, and on a
+    // wall, the deck or the underside.
+    let roof = roof_frame();
+    let mut found = Vec::new();
+    for f in b.face_ids() {
+        if !b.face(f).names.iter().any(|name| name.feature == "corner") {
+            continue;
+        }
+        let Surface::Cylinder(c) = &b.face(f).surface else {
+            panic!("a round of a straight edge between planes is a cylinder");
+        };
+        assert!((c.radius - CORNER).abs() < 1e-12);
+        let &(_, a, k) = corners
+            .iter()
+            .find(|&&(_, a, k)| {
+                let ((na, da), (nb, db)) = (wall(a), wall(k));
+                (c.frame.origin.dot(na) - da + CORNER).abs() < 1e-9
+                    && (c.frame.origin.dot(nb) - db + CORNER).abs() < 1e-9
+                    && c.frame.z.cross(na.cross(nb).unit().unwrap()).norm() < 1e-9
+            })
+            .expect("a round along a corner, its axis the radius in from both walls");
+        found.push((a, k));
+        let ((na, da), (nb, db)) = (wall(a), wall(k));
+        for &lp in &b.face(f).loops {
+            for &ce in &b.lp(lp).coedges {
+                let p = b.vertex(b.coedge_start(ce)).point;
+                let off = p - c.frame.origin;
+                let radial = off - c.frame.z * off.dot(c.frame.z);
+                assert!((radial.norm() - CORNER).abs() < 1e-9, "{p:?}");
+                let on_wall = (p.dot(na) - da).abs() < 1e-9 || (p.dot(nb) - db).abs() < 1e-9;
+                let on_end = (p.z - DECK).abs() < 1e-9 || roof.to_local(p).z.abs() < 1e-9;
+                assert!(on_wall || on_end, "{p:?}");
+            }
+        }
+    }
+    found.sort();
+    assert_eq!(found, [(0, 3), (0, 4), (1, 3), (1, 4)]);
+    let (taken, added) = corners
+        .iter()
+        .map(|&(_, a, k)| corner_round(a, k))
+        .fold((0.0, 0.0), |(v, s), (dv, ds)| (v + dv, s + ds));
+    let volume = measure::volume(&body) - measure::volume(&b);
+    let area = measure::area(&b) - measure::area(&body);
+    assert!((volume - taken).abs() < 1e-9, "{volume} {taken}");
+    assert!((area - added).abs() < 1e-9, "{area} {added}");
+}
+
+/// Every point of each face of `feature` in `b` lies on a ball of `CORNER` that touches two of
+/// the house's walls and its eaves' rounds of `R`: its centre `CORNER` in from a wall's plane, or
+/// `R + CORNER` from an eave's axis, for two of them.
+fn assert_on_corner_balls(b: &Brep, feature: &str) {
+    let axes: Vec<(Vec3, Vec3)> = b
+        .face_ids()
+        .filter_map(|f| match &b.face(f).surface {
+            Surface::Cylinder(c) if (c.radius - R).abs() < 1e-12 => {
+                Some((c.frame.origin, c.frame.z))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(axes.len(), 4);
+    // How far a ball centred at `c` is from touching its second-nearest wall or eave.
+    let second = |c: Vec3| {
+        let mut off: Vec<f64> = [0, 1, 3, 4]
+            .into_iter()
+            .map(|k| {
+                let (n, d) = wall(k);
+                (c.dot(n) - d + CORNER).abs()
+            })
+            .collect();
+        off.extend(axes.iter().map(|&(o, z)| {
+            let q = c - o;
+            ((q - z * q.dot(z)).norm() - R - CORNER).abs()
+        }));
+        off.sort_by(f64::total_cmp);
+        off[1]
+    };
+    let mut faces = 0;
+    for f in b.face_ids() {
+        if !b.face(f).names.iter().any(|name| name.feature == feature) {
+            continue;
+        }
+        faces += 1;
+        let s = &b.face(f).surface;
+        let Surface::Nurbs(fitted) = s else {
+            panic!("a rolled fillet is a NURBS surface");
+        };
+        let ((u0, u1), (v0, v1)) = fitted.domain();
+        for i in 0..=32 {
+            for j in 0..=8 {
+                let (u, v) = (
+                    u0 + (u1 - u0) * i as f64 / 32.0,
+                    v0 + (v1 - v0) * j as f64 / 8.0,
+                );
+                let (p, nrm) = (s.eval(u, v), s.normal(u, v));
+                let off = second(p + nrm * CORNER).min(second(p - nrm * CORNER));
+                assert!(off < 1e-8, "{p:?} {off}");
+            }
+        }
+    }
+    assert!(faces > 0);
+}
+
+#[test]
+fn the_house_s_corners_round_up_between_its_eaves_where_those_cross_past_them() {
+    // With the rims sharp the eaves are cylinders of `R` that cross past each corner of the
+    // house, in a crease that runs on from the corner's edge, tangent to it. The corner's round
+    // of `CORNER`, smaller than the eaves', rolls on from between the two walls to between a
+    // wall and the other wall's eave, and up the crease between the two eaves, to the roof's
+    // underside: three rounds of two sizes meet at each corner, closed by the smallest ball
+    // rolling between the other two.
+    let body = on_deck(false);
+    let eaves = fillet_edges(&body, &eave_edges(&body), R, "eave").unwrap();
+    let edges: Vec<EdgeId> = corner_edges(&eaves).iter().map(|c| c.0).collect();
+    assert_eq!(edges.len(), 4);
+    let b = fillet_edges(&eaves, &edges, CORNER, "corner").unwrap();
+    assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+    assert!(watertight(&b));
+    assert_on_corner_balls(&b, "corner");
+}
+
+#[test]
+fn a_corner_round_up_between_eaves_rolled_onto_the_rim_is_refused() {
+    // With the rims rounded first the eaves roll onto the rim's rounds, fitted surfaces that
+    // cross past each corner of the house. Rolling the corner's ball on up between them, as it
+    // rolls between the eaves' cylinders, is three rounds of two sizes meeting where two are
+    // fitted, which is not built: a fitted round's contact edge on its wall is tangent to the
+    // corner's edge only to its fit, not to the tangency tolerance, so the crease is not taken
+    // as the corner's edge run on, and the corner's edge ends where two faces other than its
+    // walls meet it. The round is refused there.
+    let body = on_deck(true);
+    let eaves = fillet_edges(&body, &eave_edges(&body), R, "eave").unwrap();
+    let edges: Vec<EdgeId> = corner_edges(&eaves).iter().map(|c| c.0).collect();
+    assert_eq!(edges.len(), 4);
+    let why = fillet_edges(&eaves, &edges, CORNER, "corner")
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("ends where more than one other face"), "{why}");
 }
