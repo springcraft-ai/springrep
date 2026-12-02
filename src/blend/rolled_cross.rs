@@ -500,4 +500,55 @@ mod tests {
             r * r * (1.0 - PI / 4.0) * 2.0 * (6.0 + 4.0) - 4.0 * r.powi(3) * (5.0 / 3.0 - PI / 2.0);
         assert!((taken - expected).abs() < 1e-6, "{taken} {expected}");
     }
+
+    #[test]
+    fn a_rim_rolled_round_a_rounded_inner_corner_creases_at_the_sharp_outer_ones() {
+        // An L-shaped block, its inner upright corner rounded 1 first, then the whole rim of its
+        // foot rounded 0.5, rolled: one closed chain that runs on smoothly round the inner
+        // corner's round and turns five sharp outer corners, as a tub's foot whose inner corners
+        // are rounded before its rim. Along each straight edge the rim takes the section, a
+        // square of side r less a quarter disk; round the inner round, the same section turned a
+        // quarter turn about the round's axis, which by Pappus's centroid theorem takes the
+        // section's area times the path of its centroid, 1 + ū from the axis, ū the centroid's
+        // depth into the wall, (∫u dA)/A = r(5/6 − π/4)/(1 − π/4); at each sharp corner the two
+        // rims share r³(5/3 − π/2), taken once.
+        let pts = [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 4.0),
+            (4.0, 4.0),
+            (4.0, 10.0),
+            (0.0, 10.0),
+        ]
+        .map(|(x, y)| crate::math::Vec2::new(x, y));
+        let names = ["a", "b", "c", "d", "e", "f"];
+        let at = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+        let body = crate::sweep::extrude(
+            &crate::profile::Profile::polygon(&pts, &names),
+            &at,
+            5.0,
+            "l",
+        )
+        .unwrap();
+        let body = fillet(&body, &[("l.c", "l.d")], 1.0, "inner").unwrap();
+        let r = 0.5;
+        let pairs: Vec<(&str, &str)> = ["l.a", "l.b", "l.c", "l.d", "l.e", "l.f", "inner.round_0"]
+            .into_iter()
+            .map(|w| ("l.start", w))
+            .collect();
+        force_rolling(true);
+        let out = fillet(&body, &pairs, r, "rim");
+        force_rolling(false);
+        let out = out.unwrap();
+        assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+        assert!(rolled(&out, "rim"));
+        let taken = measure::volume(&body) - measure::volume(&out);
+        let area = r * r * (1.0 - PI / 4.0);
+        let depth = r * (5.0 / 6.0 - PI / 4.0) / (1.0 - PI / 4.0);
+        // The straight edges, the inner corner's round taking 1 from each of its walls.
+        let straight = 10.0 + 4.0 + 5.0 + 5.0 + 4.0 + 10.0;
+        let expected = area * straight + PI / 2.0 * area * (1.0 + depth)
+            - 5.0 * r.powi(3) * (5.0 / 3.0 - PI / 2.0);
+        assert!((taken - expected).abs() < 1e-6, "{taken} {expected}");
+    }
 }
