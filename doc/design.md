@@ -923,6 +923,7 @@ surfaces lie within `LINEAR` of each other is a contact, not a sliver to trace. 
 | parallel cylinders; equal cylinders whose axes cross                                    | lines; two ellipses and their two touching points                                                                             | the axes' distance                                                        |
 | plane–cone, axis not square to the plane                                                | exact ellipse; hyperbola or parabola along the generators; through the apex two generators, one tangent generator or the apex | the plane's distance from the apex and its angle to the nearest generator |
 | plane–torus holding the axis                                                            | the two meridian circles                                                                                                      | the plane's distance from the axis                                        |
+| plane–surface of revolution of a bounded curve in a plane through its axis, holding it  | the curve turned onto each half of the plane (once where it is symmetric about the axis)                                      | the plane's distance from the axis                                        |
 | cylinder–cylinder (axes not parallel), cylinder–sphere, plane–torus, sphere–torus       | branches evaluated along a sweeping family, fitted; touching points; nodes                                                    | the family's margins (below)                                              |
 | plane–rational spline, its control points on the plane or to one side of it             | nothing; a one-span patch's side, tangent or crossing, or its corners; otherwise traced by `march.rs`                         | the control points' heights over the plane (below)                        |
 | cylinder–cone, cone–cone, cylinder–torus, cone–torus, torus–torus, sphere–cone off axis | traced by `march.rs`                                                                                                          | Newton steps where the normals are parallel: sensitive near tangency      |
@@ -2050,6 +2051,15 @@ cylinder or sphere it moves is no longer one.
   direction stays a unit vector), a conic's and a spline's not at all. Each surface's parameters
   scale the same way: a plane's both, a cylinder's or cone's height, an extrusion's sweep. Edge
   ranges, affine and spline pcurves and the local tolerances scale with them.
+
+`edit::affine` ([`edit/affine.rs`](../src/edit/affine.rs)) takes any invertible affine map. A map
+that is a similarity to within rounding (its rows square and of one length to 1e-13) is moved by
+`transform_similar`, so a mirrored solid keeps every face's kind, its names and its topology. Any
+other map rebuilds the solid face by face: a plane or line maps to one, a conic to an ellipse, an
+analytic surface of revolution or a surface of revolution of a line, conic or spline to the image
+of its exact rational form, an extrusion to the extrusion of its mapped curve and a ruled surface to
+the one between its mapped rails, and the pcurves are found again. An edge on an intersection
+curve, and a surface of revolution of one, have no exact image under such a map, and are refused.
 
 ## Sweeps of solids
 
