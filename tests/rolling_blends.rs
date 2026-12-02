@@ -8,10 +8,12 @@ use springrep::{
     blend::fillet,
     boolean::{difference, unify, union},
     check,
+    edit::draft,
     geom::{Curve, Surface},
     loft::{Section, loft},
     math::{Frame, Vec2, Vec3},
     measure,
+    pick::faces_named,
     profile::{NamedSegment, PointsInterp, Profile, Segment},
     sweep::extrude,
     topo::{Brep, EdgeId},
@@ -1063,4 +1065,148 @@ fn a_rolling_ball_rounds_a_groove_s_mouths_in_tori() {
         (cut - 2.0 * ring).abs() < 1e-11 * ring,
         "{cut} against {ring} twice"
     );
+}
+
+/// The box 200 × 120 from z = −100 up to its top at z = 0, its four walls drafted `degrees` about
+/// the top, narrowing downward.
+fn drafted_box(degrees: f64) -> Brep {
+    let walls = ["a", "b", "c", "d"];
+    let corners = [
+        (-100.0, -60.0),
+        (100.0, -60.0),
+        (100.0, 60.0),
+        (-100.0, 60.0),
+    ];
+    let outline = corners.map(|(x, y)| Vec2::new(x, y));
+    let b = extrude(
+        &Profile::polygon(&outline, &walls),
+        &up(-100.0),
+        100.0,
+        "box",
+    )
+    .unwrap();
+    let faces: Vec<_> = walls
+        .iter()
+        .flat_map(|w| faces_named(&b, &format!("box.{w}")))
+        .collect();
+    let top = Frame::new(Vec3::ZERO, -Vec3::Z, Vec3::X).unwrap();
+    draft(&b, &faces, &top, degrees.to_radians()).unwrap()
+}
+
+#[test]
+fn a_rolling_ball_rounds_a_drafted_box_s_rims_stopping_at_corners_rounded_as_it_is() {
+    // The drafted box's upright edges rounded 25, then its bottom rim and its top rim 25 each. At
+    // each corner the rim's ball has its centre on the corner round's axis, where it touches the
+    // whole of a circle of the round: it stops there and turns, and its round is a piece of the
+    // ball. Every edge rounded alike, the box is the box shrunk by 25, each face moved in, grown
+    // by 25 (Steiner): V' + S'r + M'r² + 4πr³/3 and S' + 2M'r + 4πr², M' each edge's length times
+    // half the angle between its faces' normals. And every point of a rim's round lies 25 from
+    // the shrunk box's bottom or top rectangle's sides, along which its ball's centre runs.
+    let (r, degrees) = (25.0, 2.0);
+    let rim_of = |b: &Brep, end: &str, name: &str| -> Brep {
+        let mut pairs: Vec<(String, String)> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|w| (format!("box.{end}"), format!("box.{w}")))
+            .collect();
+        pairs.extend((0..4).map(|i| (format!("box.{end}"), format!("corner.round_{i}"))));
+        let pairs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(a, c)| (a.as_str(), c.as_str()))
+            .collect();
+        let made = fillet(b, &pairs, r, name).unwrap();
+        assert!(check::check(&made).is_empty(), "{name}");
+        made
+    };
+    let corners = [
+        ("box.a", "box.b"),
+        ("box.b", "box.c"),
+        ("box.c", "box.d"),
+        ("box.d", "box.a"),
+    ];
+    let b = fillet(&drafted_box(degrees), &corners, r, "corner").unwrap();
+    let b = rim_of(&b, "start", "rim");
+    let b = rim_of(&b, "end", "lid");
+
+    // The shrunk box: at height z its section is the rectangle of half-widths d − r/cos α +
+    // z·tan α, from z = −100 + r up to z = −r.
+    let alpha = degrees.to_radians();
+    let (sa, ca, ta) = (alpha.sin(), alpha.cos(), alpha.tan());
+    let half = |d: f64, z: f64| d - r / ca + z * ta;
+    let (z0, z1) = (-100.0 + r, -r);
+    let corner = |z: f64, sx: f64, sy: f64| Vec3::new(sx * half(100.0, z), sy * half(60.0, z), z);
+    let signs = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    let bottom = signs.map(|(sx, sy)| corner(z0, sx, sy));
+    let top = signs.map(|(sx, sy)| corner(z1, sx, sy));
+    let area = |z: f64| 4.0 * half(100.0, z) * half(60.0, z);
+    let h = z1 - z0;
+    // A section quadratic in z: the prismatoid's volume is exact.
+    let v_in = h / 6.0 * (area(z0) + 4.0 * area(0.5 * (z0 + z1)) + area(z1));
+    // Each wall a trapezoid, its outward normal (h cos α, −sin α) for its outward direction h.
+    let normals = [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)]
+        .map(|(x, y)| Vec3::new(x * ca, y * ca, -sa));
+    let mut s_in = area(z0) + area(z1);
+    let mut m_in = 0.0;
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        let (b0, b1, t0, t1) = (bottom[i], bottom[j], top[i], top[j]);
+        s_in += 0.5 * (b0.dist(b1) + t0.dist(t1)) * h / ca;
+        let n = normals[i];
+        m_in += 0.5 * b0.dist(b1) * n.dot(-Vec3::Z).acos();
+        m_in += 0.5 * t0.dist(t1) * n.dot(Vec3::Z).acos();
+        // The upright edge from bottom[j] to top[j], between walls i and j.
+        m_in += 0.5 * b1.dist(t1) * n.dot(normals[j]).acos();
+    }
+    let volume = v_in + s_in * r + m_in * r * r + 4.0 * PI * r.powi(3) / 3.0;
+    let surface = s_in + 2.0 * m_in * r + 4.0 * PI * r * r;
+    let (v, a) = (measure::volume(&b), measure::area(&b));
+    assert!(
+        (v - volume).abs() <= 1e-9 * volume,
+        "volume {v} against {volume}"
+    );
+    assert!(
+        (a - surface).abs() <= 1e-9 * surface,
+        "area {a} against {surface}"
+    );
+
+    let from_sides = |p: Vec3, sides: &[Vec3; 4]| -> f64 {
+        (0..4)
+            .map(|i| {
+                let (a, c) = (sides[i], sides[(i + 1) % 4]);
+                let t = ((p - a).dot(c - a) / (c - a).dot(c - a)).clamp(0.0, 1.0);
+                p.dist(a + (c - a) * t)
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut seen = [0, 0];
+    for f in b.face_ids() {
+        let names = &b.face(f).names;
+        let Some(k) = ["rim", "lid"]
+            .iter()
+            .position(|n| names.iter().any(|x| x.feature == *n))
+        else {
+            continue;
+        };
+        seen[k] += 1;
+        let Surface::Nurbs(s) = &b.face(f).surface else {
+            panic!("a rim's round is a NURBS surface");
+        };
+        let ((u0, u1), (v0, v1)) = s.domain();
+        for i in 0..=32 {
+            for j in 0..=8 {
+                let p = s.eval(
+                    u0 + (u1 - u0) * i as f64 / 32.0,
+                    v0 + (v1 - v0) * j as f64 / 8.0,
+                );
+                let d = from_sides(p, if k == 0 { &bottom } else { &top });
+                assert!(
+                    (d - r).abs() < 1e-8,
+                    "{}: {p:?} lies {d} off",
+                    ["rim", "lid"][k]
+                );
+            }
+        }
+    }
+    // On each rim, a face along each wall and three about each corner: where the ball rolls on
+    // along the wall past the chain's vertex, where it stops and turns, and on again.
+    assert_eq!(seen, [16, 16]);
 }

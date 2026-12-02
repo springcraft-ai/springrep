@@ -100,6 +100,9 @@ use crate::{
 const FIT: f64 = 0.1;
 /// Even steps along the chain at which an angled bevel's reach is measured.
 const REACH_STEPS: usize = 16;
+/// How far a settled section may miss any of its conditions, each a distance: a tenth of what the
+/// fit allows ([`FIT`]), so the fit's error is its own.
+const SETTLED: f64 = 0.1 * FIT * tol::LINEAR;
 /// Section counts tried in turn for a segment; the last that still misses [`FIT`] refuses.
 const SAMPLES: [usize; 10] = [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
 /// Even steps along an edge, or between two bounds, at which the edge's or the contacts' face
@@ -1223,11 +1226,38 @@ impl Roll<'_> {
         Some(-(p - q).dot(into))
     }
 
+    /// Side `k`'s faces about link `i`: its own, and those at the junctions at either end of the
+    /// link and of the links either side of it. At a chain vertex a section is made on the link
+    /// after it; where the ball stops at a corner rounded as it is and turns there, its contact
+    /// may still lie on the face before the corner's round, one junction back, and a foot on the
+    /// link's own face's surface off that face would stand for it.
+    fn about(&self, i: usize, k: usize) -> Vec<FaceId> {
+        let n = self.links.len();
+        let mut faces = vec![self.links[i].faces[k]];
+        let mut links = vec![i];
+        if self.closed || i > 0 {
+            links.push((i + n - 1) % n);
+        }
+        if self.closed || i + 1 < n {
+            links.push((i + 1) % n);
+        }
+        for l in links {
+            for j in self.near(l, k) {
+                for f in [j.before, j.after] {
+                    if !faces.contains(&f) {
+                        faces.push(f);
+                    }
+                }
+            }
+        }
+        faces
+    }
+
     /// Side `k`'s contact for a centre `q` near link `i`: the nearest foot on that side's faces
-    /// about the link that lies in its face, by the face's own trimmed domain. A foot on the face
-    /// across a [`Slide`] counts only where the own face's foot lies past the edge between them.
-    /// Where none does (past an open chain's end, or where the strip runs off its face over an
-    /// edge that is not tangent) the ball rolls on the link's own face's surface.
+    /// about the link ([`Roll::about`]) that lies in its face, by the face's own trimmed domain. A
+    /// foot on the face across a [`Slide`] counts only where the own face's foot lies past the edge
+    /// between them. Where none does (past an open chain's end, or where the strip runs off its
+    /// face over an edge that is not tangent) the ball rolls on the link's own face's surface.
     fn foot(&self, i: usize, k: usize, q: Point3) -> (Point3, Vec3, FaceId) {
         let own = self.links[i].faces[k];
         let near = self.near(i, k);
@@ -1260,21 +1290,14 @@ impl Roll<'_> {
         if far || in_face(own, p) {
             return (p, nrm, own);
         }
-        let mut faces = vec![own];
-        for j in near {
-            for f in [j.before, j.after] {
-                if !faces.contains(&f) {
-                    faces.push(f);
-                }
-            }
-        }
+        let mut faces = self.about(i, k);
         for sl in slides() {
             if !faces.contains(&sl.onto) && self.beyond(sl, p).is_some_and(|d| d > 0.0) {
                 faces.push(sl.onto);
             }
         }
         let mut best: Option<(f64, Point3, Vec3, FaceId)> = None;
-        for &f in &faces {
+        for f in faces {
             if f == own {
                 continue;
             }
@@ -1463,53 +1486,215 @@ impl Roll<'_> {
             Shape::Bevel { .. } => return self.bevel(at),
             Shape::Angled { distance, angle } => return self.angled(at, distance, angle),
         }
+        let (e, _, i) = self.frame(at)?;
+        // The centre of the ball in the wedge of the two faces' tangent planes at the edge, `r`
+        // from both: `(na + nb)·r/(1 + na·nb)` off it.
+        let wedge = || {
+            let na = outward(self.body, self.links[i].faces[0], e);
+            let nb = outward(self.body, self.links[i].faces[1], e);
+            let k = self.side * self.radius / (1.0 + na.dot(nb)).max(1e-3);
+            e + (na + nb) * k
+        };
+        let pivoted = |c: Point3| (0..2).rev().find_map(|k| self.pivoted(at, k, c).ok());
         match guess {
-            Some(g) => self.settled(at, g).or_else(|_| self.section_at(at, None)),
-            None => {
-                let (e, _, i) = self.frame(at)?;
-                // The centre of the ball in the wedge of the two faces' tangent planes at the
-                // edge, `r` from both: `(na + nb)·r/(1 + na·nb)` off it.
-                let na = outward(self.body, self.links[i].faces[0], e);
-                let nb = outward(self.body, self.links[i].faces[1], e);
-                let k = self.side * self.radius / (1.0 + na.dot(nb)).max(1e-3);
-                self.settled(at, e + (na + nb) * k)
+            // Where the neighbouring section's ball stopped and turned, this one most likely turns
+            // too: it is sought from that centre first, then by Newton from it, then from the edge.
+            Some(g) if self.focal(i, g) => pivoted(g).map_or_else(
+                || self.settled(at, g).or_else(|_| self.settled(at, wedge())),
+                Ok,
+            ),
+            Some(g) => self.settled(at, g).or_else(|err| {
+                pivoted(g)
+                    .map_or_else(|| self.settled(at, wedge()), Ok)
+                    .map_err(|_| err)
+            }),
+            None => self
+                .settled(at, wedge())
+                .or_else(|err| pivoted(wedge()).ok_or(err)),
+        }
+    }
+
+    /// Whether, from `c`, the foot on the surface of any of either side's faces about link `i` is
+    /// not one point: whether it moves a thousand times as far as the centre does, as it does near
+    /// a centre of curvature of the surface, the axis of a round as large as the ball
+    /// ([`Roll::pivoted`]). The centre is moved along one direction lined up with no axis of the
+    /// world's, along which such a round's axis is unlikely to run; where it does, the section is
+    /// only sought in the other order, by Newton on the centre first.
+    fn focal(&self, i: usize, c: Point3) -> bool {
+        let h = 1e-6 * self.radius;
+        let v = Vec3::new(0.48, 0.6, 0.64);
+        (0..2).any(|k| {
+            self.about(i, k)
+                .into_iter()
+                .any(|f| self.foot_on(f, c + v * h).0.dist(self.foot_on(f, c).0) > 1e3 * h)
+        })
+    }
+
+    /// Whether `p` lies on face `f`, by its trimmed domain.
+    fn on_face(&self, f: FaceId, p: Point3) -> bool {
+        self.domains
+            .get(&f)
+            .is_some_and(|d| d.locate(p) != Where::Outside)
+    }
+
+    /// The section at `at` found from side `k`'s contact rather than from the centre, where
+    /// [`Roll::settled`] does not settle because the centre lies where side `k`'s nearest point
+    /// is not one point: on the axis of a cylinder of the ball's radius, a convex corner rounded as
+    /// the ball is, every point of a circle about the axis is as near. There the ball stops while
+    /// the chain runs on round the corner, and its contact on the round turns round that circle
+    /// with the section's plane, though the centre does not move. So the unknowns are the
+    /// contact's own parameters on its face, the centre the point the ball's radius off it along
+    /// its normal (the centre lies on that side's offset surface, as in Choi and Ju,
+    /// Constant-radius blending in surface modelling, 1989), and the two conditions the other
+    /// side's distance and the section's plane, by Newton steps whose rows are taken by central
+    /// differences. The contact must be the nearest point of its side to the centre, inside its
+    /// face, and on the chain's side of the centre.
+    fn pivoted(&self, at: Place, k: usize, guess: Point3) -> Result<Section> {
+        let (_, _, i) = self.frame(at)?;
+        // The face the guessed centre's foot lies on first: the round the ball turns on.
+        let first = self.foot(i, k, guess).2;
+        let mut faces = self.about(i, k);
+        faces.retain(|&f| f != first);
+        faces.insert(0, first);
+        faces
+            .into_iter()
+            .find_map(|f| self.pivoted_on(at, k, f, guess).ok())
+            .map_or_else(|| unsupported("whose ball's centre does not settle"), Ok)
+    }
+
+    /// [`Roll::pivoted`] with side `k`'s contact on face `f`.
+    fn pivoted_on(&self, at: Place, k: usize, f: FaceId, guess: Point3) -> Result<Section> {
+        let (e, along, i) = self.frame(at)?;
+        let r = self.radius;
+        let surface = self.surface(f);
+        let reversed = self.body.face(f).reversed;
+        // Start from the point of the face toward the chain from the guessed centre, so the
+        // contact found lies on the chain's side of it rather than across the circle.
+        let Some(toward) = (e - guess).unit() else {
+            return unsupported("whose ball's centre does not settle");
+        };
+        let mut uv = surface.project(guess + toward * r);
+        let ball = |uv: Vec2| -> (Point3, Point3, [f64; 2]) {
+            let p = surface.eval(uv.x, uv.y);
+            let n = surface.normal(uv.x, uv.y) * if reversed { -1.0 } else { 1.0 };
+            let c = p + n * (self.side * r);
+            let (q, m, _) = self.foot(i, 1 - k, c);
+            let third = if self.spine {
+                let d = if k == 1 { m.cross(n) } else { n.cross(m) };
+                (c - e).dot(d.unit_or_zero())
+            } else {
+                (c - e).dot(along)
+            };
+            (p, c, [(c - q).dot(m) - self.side * r, third])
+        };
+        for _ in 0..60 {
+            let (_, du, dv) = surface.d1(uv.x, uv.y);
+            let (hu, hv) = (
+                1e-6 * r / du.norm().max(1e-300),
+                1e-6 * r / dv.norm().max(1e-300),
+            );
+            let (_, _, f0) = ball(uv);
+            let (_, _, fu0) = ball(uv - Vec2::new(hu, 0.0));
+            let (_, _, fu1) = ball(uv + Vec2::new(hu, 0.0));
+            let (_, _, fv0) = ball(uv - Vec2::new(0.0, hv));
+            let (_, _, fv1) = ball(uv + Vec2::new(0.0, hv));
+            let ju = [
+                (fu1[0] - fu0[0]) / (2.0 * hu),
+                (fu1[1] - fu0[1]) / (2.0 * hu),
+            ];
+            let jv = [
+                (fv1[0] - fv0[0]) / (2.0 * hv),
+                (fv1[1] - fv0[1]) / (2.0 * hv),
+            ];
+            let Some((su, sv)) = crate::numeric::solve2(ju[0], jv[0], ju[1], jv[1], f0[0], f0[1])
+            else {
+                return unsupported("whose ball's centre does not settle");
+            };
+            uv = uv - Vec2::new(su, sv);
+            if (du * su + dv * sv).norm() <= 1e-3 * tol::LINEAR {
+                if f0.iter().any(|x| x.abs() > SETTLED) {
+                    return unsupported("whose ball's centre does not settle");
+                }
+                let (p, c, _) = ball(uv);
+                let (q, _, g) = self.foot(i, 1 - k, c);
+                let nearest = self.foot(i, k, c).0.dist(c);
+                if (nearest - r).abs() > tol::LINEAR
+                    || !self.on_face(f, p)
+                    || (p - c).dot(e - c) <= 0.0
+                    || p.dist(e) > 10.0 * r
+                    || q.dist(e) > 10.0 * r
+                {
+                    return unsupported("whose ball's centre does not settle");
+                }
+                let (contact, face) = if k == 1 {
+                    ([q, p], [g, f])
+                } else {
+                    ([p, q], [f, g])
+                };
+                return Ok(Section {
+                    centre: c,
+                    contact,
+                    face,
+                    radius: Some(r),
+                });
             }
         }
+        unsupported("whose ball's centre does not settle")
     }
 
     /// The section square to the chain at `at` by Newton steps from the centre `c`.
     fn settled(&self, at: Place, mut c: Point3) -> Result<Section> {
         let (e, along, i) = self.frame(at)?;
+        // The centres' path runs along both contact normals' cross product: square to it, the
+        // plane through the centre holds both contacts.
+        let off_plane = |q: Point3| {
+            let (_, na, _) = self.foot(i, 0, q);
+            let (_, nb, _) = self.foot(i, 1, q);
+            (q - e).dot(na.cross(nb).unit_or_zero())
+        };
+        let third = |q: Point3| {
+            if self.spine {
+                off_plane(q)
+            } else {
+                (q - e).dot(along)
+            }
+        };
+        // Each condition's miss at `q`, a distance: from each side, and from the plane.
+        let misses = |q: Point3, na: Vec3, pa: Point3, nb: Vec3, pb: Point3| {
+            [
+                (q - pa).dot(na) - self.side * self.radius,
+                (q - pb).dot(nb) - self.side * self.radius,
+                third(q),
+            ]
+        };
         for _ in 0..60 {
             let (pa, na, _) = self.foot(i, 0, c);
             let (pb, nb, _) = self.foot(i, 1, c);
-            // The centres' path runs along both contact normals' cross product: square to it, the
-            // plane through the centre holds both contacts. That direction turns with the centre,
-            // so its row is the gradient of the distance from the plane, by central differences.
-            let off_plane = |q: Point3| {
-                let (_, na, _) = self.foot(i, 0, q);
-                let (_, nb, _) = self.foot(i, 1, q);
-                (q - e).dot(na.cross(nb).unit_or_zero())
-            };
-            let (row, third) = if self.spine {
+            // The plane's direction turns with the centre, so its row is the gradient of the
+            // distance from the plane, by central differences.
+            let row = if self.spine {
                 let h = 1e-6 * (1.0 + self.radius);
                 let d = |v: Vec3| (off_plane(c + v * h) - off_plane(c - v * h)) / (2.0 * h);
-                (Vec3::new(d(Vec3::X), d(Vec3::Y), d(Vec3::Z)), off_plane(c))
+                Vec3::new(d(Vec3::X), d(Vec3::Y), d(Vec3::Z))
             } else {
-                (along, (c - e).dot(along))
+                along
             };
-            let f = [
-                (c - pa).dot(na) - self.side * self.radius,
-                (c - pb).dot(nb) - self.side * self.radius,
-                third,
-            ];
+            let f = misses(c, na, pa, nb, pb);
             let step = solve3([na, nb, row], f).ok_or_else(|| {
                 Error::Unsupported("a rolling-ball fillet whose faces are parallel".into())
             })?;
             c -= step;
             if step.norm() <= 1e-3 * tol::LINEAR {
-                let (a, _, fa) = self.foot(i, 0, c);
-                let (b, _, fb) = self.foot(i, 1, c);
+                let (a, na, fa) = self.foot(i, 0, c);
+                let (b, nb, fb) = self.foot(i, 1, c);
+                // Settled only where every condition is met there too: near the axis of a side's
+                // cylinder of the ball's radius, where every point of a circle of it is as near,
+                // the plane's row is as steep as the foot there turns fast, so a negligible step
+                // can leave the plane missed by far, and the foot taken again may lie anywhere
+                // round the circle ([`Roll::pivoted`]).
+                if misses(c, na, a, nb, b).iter().any(|x| x.abs() > SETTLED) {
+                    return unsupported("whose ball's centre does not settle");
+                }
                 if a.dist(e) > 10.0 * self.radius || b.dist(e) > 10.0 * self.radius {
                     return unsupported("whose ball leaves the edge");
                 }
@@ -1786,15 +1971,18 @@ impl Roll<'_> {
         unsupported("whose round's centre does not settle")
     }
 
-    /// Side `k`'s point of the section `sec` to measure across a junction from face `f`, the face
-    /// before it: the ball's foot on `f`'s surface, which runs on smoothly past the junction; or
-    /// the trace's contact itself, on whichever face holds it. Square to the chain away from the
-    /// joint, the plane need not meet `f`'s surface at all (a slot's round end, seen from far
-    /// along its flat side), but the contact moves smoothly from face to face, which meet
-    /// tangentially there.
-    fn toward(&self, sec: &Section, k: usize, f: FaceId) -> Point3 {
-        if self.shape.ball() {
-            self.foot_on(f, sec.centre).0
+    /// Side `k`'s point of the section `sec` to measure across the junction `j` from the face
+    /// before it: the contact itself where it lies on either face of the junction, which meet
+    /// tangentially there, so it moves smoothly from one onto the other; elsewhere the ball's foot
+    /// on the face before's surface, which runs on smoothly past the junction. Square to the chain
+    /// away from the joint, the plane need not meet that surface at all (a slot's round end, seen
+    /// from far along its flat side), and a trace's contact is measured wherever it lies. The
+    /// contact rather than the foot: where the ball stops at a corner rounded as it is, its
+    /// centre on the round's axis, its foot on the face before stays on the junction while its
+    /// contact turns round the round ([`Roll::pivoted`]).
+    fn toward(&self, sec: &Section, k: usize, j: &Junction) -> Point3 {
+        if self.shape.ball() && sec.face[k] != j.before && sec.face[k] != j.after {
+            self.foot_on(j.before, sec.centre).0
         } else {
             sec.contact[k]
         }
@@ -1822,12 +2010,14 @@ impl Roll<'_> {
                 .map_or(1.0, |c| c.d1(t).1.norm())
                 .max(1e-12)
         };
-        let back = self.links[i]
-            .len
-            .min(4.0 * self.radius / speed(i, self.links[i].len));
-        let fwd = self.links[next]
-            .len
-            .min(4.0 * self.radius / speed(next, 0.0));
+        // Short of each link's far end, by a millionth of it: the section there, at the next
+        // vertex, belongs to the link beyond, whose faces about it need not hold this junction's
+        // contact. Where the ball stops at a corner rounded as it is, the whole round's contact
+        // passes in a link a few steps long, and there a foot on that link's face found off the
+        // face would stand for it ([`Roll::foot`]).
+        let short = 1.0 - 1e-6;
+        let back = (self.links[i].len * short).min(4.0 * self.radius / speed(i, self.links[i].len));
+        let fwd = (self.links[next].len * short).min(4.0 * self.radius / speed(next, 0.0));
         let g = |t: f64, guess: Option<Point3>| -> Result<(f64, Point3)> {
             let sec = self.raw_section(t, guess)?;
             Ok((self.across(j, k, &sec)?, sec.centre))
@@ -1868,7 +2058,7 @@ impl Roll<'_> {
         // The foot on the face before the junction, across the junction curve from it.
         let x = self.body.edge(j.edge);
         let jc = x.curve.as_ref().expect("a junction has a curve");
-        let p = self.toward(sec, k, j.before);
+        let p = self.toward(sec, k, j);
         let tq = nearest_param(jc, p, x.range)?;
         let (q, tj) = jc.d1(tq);
         let across = outward(self.body, j.before, q).cross(tj).unit_or_zero();
@@ -3591,8 +3781,12 @@ fn rolled(
             arcs[bi].push((w[0], w[1], e));
         }
     }
-    // Each kept segment's two contact pieces.
+    // Each kept segment's two contact pieces. Where the ball stops at a corner rounded as it is
+    // and only turns there ([`Roll::pivoted`]), its contact on the other side stays at one point
+    // while the segment runs on: that piece is a pole of the segment's face, which its side's face
+    // passes by at the point.
     let mut pieces: Vec<[Option<EdgeId>; 2]> = vec![[None, None]; m];
+    let mut poles: Vec<[bool; 2]> = vec![[false, false]; m];
     for j in 0..m {
         if !alive[j] {
             continue;
@@ -3607,6 +3801,16 @@ fn rolled(
                 None => Curve::BSpline(segments[j].contact[k].clone()),
             };
             let va = vertex_at(&mut out, c.eval(a));
+            let still = (1..=KNOT_STEPS).all(|i| {
+                c.eval(a + (b - a) * i as f64 / KNOT_STEPS as f64)
+                    .dist(c.eval(a))
+                    <= tol::LINEAR
+            });
+            if still {
+                pieces[j][k] = Some(out.add_degenerate_edge(va, (a, b)));
+                poles[j][k] = true;
+                continue;
+            }
             let vb = vertex_at(&mut out, c.eval(b));
             pieces[j][k] = Some(out.add_edge(c, (a, b), va, vb));
         }
@@ -4143,6 +4347,9 @@ fn rolled(
                     mine.reverse();
                 }
                 for j in mine {
+                    if poles[j][k] {
+                        continue;
+                    }
                     let e = pieces[j][k].expect("filtered above");
                     push_new(&mut specs, &mut hint, &out, e, !along);
                 }
