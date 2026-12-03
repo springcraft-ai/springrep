@@ -6353,6 +6353,43 @@ mod tests {
     }
 
     #[test]
+    fn a_tolerance_left_far_from_a_rolled_rim_does_not_stop_it_one_on_the_rim_does() {
+        // A 20 × 20 × 10 block with a ⌀6 hole down its middle, its top rim rounded R1 by the
+        // rolling ball. A vertex a boolean left with a tolerance of its own, where two solids
+        // grazed, is none of the rim's business at the block's far bottom corner, beyond the
+        // ball's reach: the rim comes out as it does with none. On the rim itself, it stops it.
+        let rod = sweep::extrude(&Profile::circle(Vec2::ZERO, 6.0), &up(0.0), 12.0, "rod").unwrap();
+        let body = boolean::difference(&block(), &rod).unwrap();
+        let round = |b: &Brep| {
+            force_rolling(true);
+            let out = fillet(b, &[("rod.side", "block.end")], 1.0, "rim");
+            force_rolling(false);
+            out
+        };
+        let plain = round(&body).unwrap();
+        let vertex_at = |pick: &dyn Fn(Point3) -> bool| {
+            body.vertex_ids()
+                .find(|&v| pick(body.vertex(v).point))
+                .expect("the vertex")
+        };
+        let mut far = body.clone();
+        let corner = vertex_at(&|p| p.z.abs() < 1e-9 && p.x < -9.0 && p.y < -9.0);
+        far.set_vertex_tolerance(corner, 1e-5);
+        assert!(far.has_tolerances());
+        let out = round(&far).unwrap();
+        assert!(check::check(&out).is_empty());
+        assert!((measure::volume(&out) - measure::volume(&plain)).abs() < 1e-9);
+        let mut near = body.clone();
+        let on_rim =
+            vertex_at(&|p| (p.z - 10.0).abs() < 1e-9 && (p.x.hypot(p.y) - 3.0).abs() < 1e-9);
+        near.set_vertex_tolerance(on_rim, 1e-5);
+        assert!(matches!(
+            round(&near),
+            Err(Error::Unsupported(m)) if m.contains("local tolerances")
+        ));
+    }
+
+    #[test]
     fn the_rolling_ball_round_a_circular_rim_is_the_exact_torus() {
         // On a circle about both faces' axis the exact blend is a torus; the rolling ball's fitted
         // surface must give the same solid to well within its tenth of the tolerance.

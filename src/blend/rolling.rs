@@ -3789,6 +3789,66 @@ fn both_refused(first: Error, fallback: Error) -> Error {
     }
 }
 
+/// Whether a vertex or edge of `body` carries a tolerance of its own within the blend's reach of the
+/// chain `picked`: four times the section's size from it, as far as a contact may slide over a
+/// tangent edge, and a piece's run on past its ends besides. The blend reads the body's geometry
+/// nowhere else, so a vertex a boolean left tolerant elsewhere, where two solids grazed, takes
+/// nothing from it.
+fn tolerant_near(
+    body: &Brep,
+    picked: &[Picked],
+    shape: Shape,
+    square: Option<&tool::Spec>,
+) -> bool {
+    if !body.has_tolerances() {
+        return false;
+    }
+    // The chain as the segments between points 1/16 of each edge apart.
+    let mut segments: Vec<(Point3, Point3)> = Vec::new();
+    for pk in picked {
+        let x = body.edge(pk.edge);
+        let Some(c) = &x.curve else {
+            return true;
+        };
+        let at = |m: usize| c.eval(x.range.0 + (x.range.1 - x.range.0) * m as f64 / 16.0);
+        segments.extend((0..16).map(|m| (at(m), at(m + 1))));
+    }
+    // A segment strays from its arc by at most a quarter of its length where the arc turns less
+    // than a right angle over it; the reach takes that in.
+    let longest = segments
+        .iter()
+        .map(|(a, b)| a.dist(*b))
+        .fold(0.0f64, f64::max);
+    let reach = 4.0 * shape.reach() + square.map_or(0.0, |s| s.run) + 0.25 * longest;
+    let near = |p: Point3| {
+        segments.iter().any(|&(a, b)| {
+            let d = b - a;
+            let t = if d.dot(d) > 0.0 {
+                ((p - a).dot(d) / d.dot(d)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            p.dist(a + d * t) <= reach
+        })
+    };
+    let loose = |t: f64| t > tol::LINEAR;
+    body.vertex_ids()
+        .any(|v| loose(body.vertex_tolerance(v)) && near(body.vertex(v).point))
+        || body.edge_ids().any(|e| {
+            if !loose(body.edge_tolerance(e)) {
+                return false;
+            }
+            let x = body.edge(e);
+            near(body.vertex(x.start).point)
+                || near(body.vertex(x.end).point)
+                || x.curve.as_ref().is_some_and(|c| {
+                    (1..16).any(|m| {
+                        near(c.eval(x.range.0 + (x.range.1 - x.range.0) * m as f64 / 16.0))
+                    })
+                })
+        })
+}
+
 /// [`swept`], a ball's sections square to the centres' path where `spine`, else to the chain, and
 /// the chain run on past an open chain's ends as `past` says. Where `join`, the blend runs on
 /// through each tangent chain vertex it may ([`Stretch`]), and `joined` is set where it does at
@@ -3810,7 +3870,7 @@ fn rolled(
     limits: bool,
 ) -> Result<Brep> {
     *joined = false;
-    if body.has_tolerances() {
+    if tolerant_near(body, picked, shape, square) {
         return unsupported("on a body with local tolerances");
     }
     if picked.iter().any(|pk| body.edge(pk.edge).curve.is_none()) {
