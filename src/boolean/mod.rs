@@ -2336,25 +2336,20 @@ impl<'a> Work<'a> {
             let cut = Some((fa.min(fb), fa.max(fb)));
             let (sa, sb) = (&self.faces[fa].dom.surface, &self.faces[fb].dom.surface);
             let (lo, hi) = self.bases[bi].range;
-            let mut onto: Vec<(usize, f64)> = Vec::new();
             let at: Vec<(f64, Point3, f64)> = self
                 .splits(bi, points, indexed)
                 .into_iter()
                 .filter(|&(_, v, d)| d > self.vtol[v] && self.branch_point(cut, v, d))
                 .filter_map(|(t, v, _)| {
                     let p = self.pool[v];
-                    contact::crossing_reach(sa, sb, p).map(|r| (t, v, p, r))
+                    contact::crossing_reach(sa, sb, p).map(|r| (t, p, r))
                 })
                 // Only where the curve runs on past the point by more than its reach either
                 // way. One that ends within the reach is left to the vertex's tolerance, as it
                 // was: carried onto its point too, a rim rolled on one eave of a house (a test of
                 // the eaves) goes on from an exact vertex to roll for some minutes before it is
                 // refused as it is today at once, which is not yet understood.
-                .filter(|&(t, _, _, r)| t - lo > r && hi - t > r)
-                .map(|(t, v, p, r)| {
-                    onto.push((v, r));
-                    (t, p, r)
-                })
+                .filter(|&(t, _, r)| t - lo > r && hi - t > r)
                 .collect();
             let Some(curve) = self.bases[bi].curve.clone().filter(|_| !at.is_empty()) else {
                 continue;
@@ -2422,30 +2417,6 @@ impl<'a> Work<'a> {
             base.bbox = curve_bbox(&again, range);
             base.range = range;
             base.curve = Some(Rc::new(again));
-            // A vertex an edge of one of the two faces made where it grazes the other stands
-            // anywhere in the graze's band, as far from the meeting as its reach
-            // ([`Work::meetings`]). One that stands within that reach of the point, and within
-            // the point's own, is the same meeting of the two faces, placed less well: it
-            // stands on the point now, where the cut passes, and is one vertex with it.
-            for (v, r) in onto {
-                let p = self.pool[v];
-                for u in 0..self.pool.len() {
-                    let reach = (self.meetings.get(&u).into_iter().flatten())
-                        .filter(|m| Some((m.0, m.1)) == cut)
-                        .map(|m| m.2)
-                        .fold(0.0, f64::max);
-                    let off = self.pool[u].dist(p);
-                    if u == v || off == 0.0 || off > reach.min(r) {
-                        continue;
-                    }
-                    let was = cell(self.pool[u]);
-                    if let Some(ids) = self.grid.get_mut(&was) {
-                        ids.retain(|&i| i != u);
-                    }
-                    self.pool[u] = p;
-                    self.grid.entry(cell(p)).or_default().push(u);
-                }
-            }
         }
     }
 
