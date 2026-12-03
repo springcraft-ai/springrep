@@ -607,18 +607,73 @@ fn apart_names(body: &Brep, edges: &[EdgeId]) -> Result<Apart> {
             std::iter::once(FaceName::new(APART, format!("f{}", f.index()))).collect(),
         );
     }
-    let mut names: Vec<(String, String)> = Vec::new();
+    // Each edge's two coedges, the first of each named first. Along a chain the edges' first
+    // faces must lie on one side, which the order a face lists its coedges in does not give: so
+    // each edge's first is the coedge that starts where its neighbour's first ends, or ends where
+    // it starts, carried from edge to edge through each vertex two of the edges meet at.
+    let mut uses: Vec<[CoedgeId; 2]> = Vec::with_capacity(edges.len());
     for &e in edges {
-        let faces: Vec<FaceId> = body
+        let cs: Vec<CoedgeId> = body
             .coedge_ids()
             .filter(|&c| body.coedge(c).edge == e)
-            .map(|c| body.coedge_face(c))
             .collect();
-        let [f, g] = faces[..] else {
+        let [c, d] = cs[..] else {
             return invalid("a filleted edge must lie between two faces");
         };
-        names.push((name(f), name(g)));
+        if body.coedge_face(c) == body.coedge_face(d) {
+            return invalid("a filleted edge must lie between two faces");
+        }
+        uses.push([c, d]);
     }
+    let ends = |e: EdgeId| [body.edge(e).start, body.edge(e).end];
+    let mut at: HashMap<VertexId, Vec<usize>> = HashMap::default();
+    for (i, &e) in edges.iter().enumerate() {
+        for v in ends(e) {
+            at.entry(v).or_default().push(i);
+        }
+    }
+    let mut done = vec![false; edges.len()];
+    for seed in 0..edges.len() {
+        if done[seed] {
+            continue;
+        }
+        done[seed] = true;
+        let mut stack = vec![seed];
+        while let Some(i) = stack.pop() {
+            for v in ends(edges[i]) {
+                let [j] = at[&v]
+                    .iter()
+                    .copied()
+                    .filter(|&j| j != i)
+                    .collect::<Vec<_>>()[..]
+                else {
+                    continue;
+                };
+                if done[j] {
+                    continue;
+                }
+                let first = uses[i][0];
+                let leaves = body.coedge_end(first) == v;
+                let [c, d] = uses[j];
+                let fits = |x: CoedgeId| {
+                    if leaves {
+                        body.coedge_start(x) == v
+                    } else {
+                        body.coedge_end(x) == v
+                    }
+                };
+                if !fits(c) && fits(d) {
+                    uses[j] = [d, c];
+                }
+                done[j] = true;
+                stack.push(j);
+            }
+        }
+    }
+    let names: Vec<(String, String)> = uses
+        .iter()
+        .map(|&[c, d]| (name(body.coedge_face(c)), name(body.coedge_face(d))))
+        .collect();
     let faces_of = |e: EdgeId| -> BTreeSet<FaceId> {
         body.edge_uses(e)
             .iter()
@@ -6239,6 +6294,62 @@ mod tests {
         let rounded = fillet(&body, &[("rod.side", "block.end")], 1.0, "rim");
         force_rolling(false);
         rounded.unwrap()
+    }
+
+    #[test]
+    fn edges_given_round_a_pocket_s_floor_are_one_chain_however_their_faces_list_them() {
+        // A 10 × 10 × 5 block with a square pocket 3 deep cut into its top, and in that pocket's
+        // floor a second pocket, 4 square with its corners rounded 1, 1 deeper. The booleans
+        // leave the second pocket's floor edges listing their faces in mixed order: the floor's
+        // coedge first on some, the wall's on others. Given as edges, they must still be named
+        // the same side first all round, or the rolling ball finds no chain through them. The
+        // round, 0.5, adds the section `A = r²(1 − π/4)` along the four straight sides, each 2
+        // long, and about each corner's axis a quarter turn of it at `R − x̄` from the axis, its
+        // centroid `x̄ = r(5/6 − π/4)/(1 − π/4)` from the wall (Pappus).
+        let a = crate::primitive::block(&up(0.0), Vec3::new(10.0, 10.0, 5.0), "a").unwrap();
+        let first = crate::primitive::block(
+            &Frame::new(Vec3::new(2.0, 2.0, 2.0), Vec3::Z, Vec3::X).unwrap(),
+            Vec3::new(6.0, 6.0, 5.0),
+            "p",
+        )
+        .unwrap();
+        let body = boolean::difference(&a, &first).unwrap();
+        let p = Vec2::new;
+        let (r0, half) = (1.0f64, std::f64::consts::FRAC_PI_2);
+        let outline = Profile::outline(vec![
+            NamedSegment::line(p(5.0, 4.0), p(7.0, 4.0), "w"),
+            NamedSegment::arc(p(7.0, 5.0), r0, -half, half, "w"),
+            NamedSegment::line(p(8.0, 5.0), p(8.0, 7.0), "w"),
+            NamedSegment::arc(p(7.0, 7.0), r0, 0.0, half, "w"),
+            NamedSegment::line(p(7.0, 8.0), p(5.0, 8.0), "w"),
+            NamedSegment::arc(p(5.0, 7.0), r0, half, half, "w"),
+            NamedSegment::line(p(4.0, 7.0), p(4.0, 5.0), "w"),
+            NamedSegment::arc(p(5.0, 5.0), r0, 2.0 * half, half, "w"),
+        ]);
+        let second = sweep::extrude(&outline, &up(1.0), 5.0, "q").unwrap();
+        let body = boolean::difference(&body, &second).unwrap();
+        let floor: Vec<EdgeId> = body
+            .edge_ids()
+            .filter(|&e| {
+                let x = body.edge(e);
+                [x.start, x.end]
+                    .iter()
+                    .all(|&v| (body.vertex(v).point.z - 1.0).abs() < 1e-9)
+            })
+            .collect();
+        assert_eq!(floor.len(), 8);
+        force_rolling(true);
+        let out = fillet_edges(&body, &floor, 0.5, "f");
+        force_rolling(false);
+        let out = out.unwrap();
+        assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+        let r = 0.5f64;
+        let area = r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+        let centroid =
+            r * (5.0 / 6.0 - std::f64::consts::FRAC_PI_4) / (1.0 - std::f64::consts::FRAC_PI_4);
+        let added = area * (8.0 + 2.0 * std::f64::consts::PI * (r0 - centroid));
+        let got = measure::volume(&out) - measure::volume(&body);
+        assert!((got - added).abs() < 1e-6, "{got} {added}");
     }
 
     #[test]
