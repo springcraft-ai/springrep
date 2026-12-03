@@ -13,8 +13,10 @@
 //!   takes material away. Past a convex edge between two plane walls, taking material away, that
 //!   is the crease [`super::rolled_cross`] leaves.
 //! - **Across a crease** ([`super::rolled_cross`]), where the two runs share one face and their
-//!   walls are planes meeting at an edge that bends the other way from the chain's: each run stops
-//!   on the plane of the other's wall, and what both share past both walls is joined to the first.
+//!   walls, each a plane or a cylinder, meet at an edge that bends the other way from the chain's:
+//!   each run stops on the other's wall, cut by that wall's own surface, and what both share past
+//!   both walls is joined to the first. A rod's foot round crosses so where the rod stands through
+//!   a plane wall into a cylindrical deck above it.
 //!   Adding material, that is an eave's corner, under a house's convex corner; taking it away it is
 //!   the same turned inside out, a rim round over a concave corner of its walls.
 //! - **Cut at a free end**, where the chain ends on one other face, a plane, across which the
@@ -160,6 +162,13 @@ pub(super) fn blend(
         })
     };
     let plane = |f: FaceId| matches!(body.face(f).surface, Surface::Plane(_));
+    // A wall a crease's runs can be cut at: a plane, or a cylinder, cut by its own surface.
+    let cuttable = |f: FaceId| {
+        matches!(
+            body.face(f).surface,
+            Surface::Plane(_) | Surface::Cylinder(_)
+        )
+    };
     // The wall of picked edge `i` that `j` does not share.
     let wall = |i: usize, j: usize| {
         picked[i]
@@ -216,13 +225,13 @@ pub(super) fn blend(
                     .count();
                 let crease = shared == 1
                     && faces_at(body, v).len() == 3
-                    && wall(i, j).is_some_and(plane)
-                    && wall(j, i).is_some_and(plane)
+                    && wall(i, j).is_some_and(cuttable)
+                    && wall(j, i).is_some_and(cuttable)
                     && bend_between(body, picked, (i, j), v) == Some(concave);
                 if !crease {
                     return unsupported(&format!(
                         "turning a corner at {} whose walls neither close round the groove nor \
-                         are planes meeting at an edge that bends the other way",
+                         are planes or cylinders meeting at an edge that bends the other way",
                         at(point(v))
                     ));
                 }
@@ -396,6 +405,26 @@ pub(super) fn blend(
     let clip = |tool: &Brep, origin: Point3, keep: Vec3| {
         clipped(tool, &Clip::Plane { origin, keep }, origin, reach, feature)
     };
+    // Cut at wall `f` through `p`, keeping the side its outward normal there, times `sign`,
+    // points to: by its plane, or by the cylinder it lies on, its inside or its outside.
+    let clip_at_wall = |tool: &Brep, f: FaceId, p: Point3, sign: f64| -> Result<Brep> {
+        let keep = outward(body, f, p) * sign;
+        match &body.face(f).surface {
+            Surface::Cylinder(c) => {
+                let (o, axis) = (c.frame.origin, c.frame.z);
+                let off = (p - o) - axis * (p - o).dot(axis);
+                let cut = Clip::About {
+                    origin: o,
+                    axis,
+                    r0: c.radius,
+                    slope: 0.0,
+                    inside: keep.dot(off) < 0.0,
+                };
+                clipped(tool, &cut, p, reach, feature)
+            }
+            _ => clip(tool, p, keep),
+        }
+    };
     let refused = |what: &str, v: VertexId, e: Error| -> Error {
         let why = match e {
             Error::Unsupported(m) | Error::Numerical(m) | Error::InvalidInput(m) => m,
@@ -426,8 +455,9 @@ pub(super) fn blend(
                     piece = clip(&piece, p, keep).map_err(|e| refused("its cut end", v, e))?;
                 }
                 End::Cross(j) => {
-                    let n = outward(body, wall(j, i).expect("checked above"), p);
-                    piece = clip(&piece, p, -n * side).map_err(|e| refused("its piece", v, e))?;
+                    let f = wall(j, i).expect("checked above");
+                    piece = clip_at_wall(&piece, f, p, -side)
+                        .map_err(|e| refused("its piece", v, e))?;
                 }
             }
         }
@@ -446,13 +476,17 @@ pub(super) fn blend(
         ctx.poll()?;
         let (ra, rb) = (run_index(a), run_index(b));
         let p = point(v);
-        let na = outward(body, wall(a, b).expect("checked above"), p) * side;
-        let nb = outward(body, wall(b, a).expect("checked above"), p) * side;
+        let (wa, wb) = (
+            wall(a, b).expect("checked above"),
+            wall(b, a).expect("checked above"),
+        );
+        let past_a = |x: &Brep| clip_at_wall(x, wa, p, side);
+        let past_b = |x: &Brep| clip_at_wall(x, wb, p, side);
         let inter = |x: &Brep, y: &Brep| boolean::boolean(x, y, boolean::Op::Intersection);
         let ways: [&dyn Fn() -> Result<Brep>; 3] = [
-            &|| inter(&clip(&tools[ra], p, nb)?, &clip(&tools[rb], p, na)?),
-            &|| clip(&inter(&clip(&tools[ra], p, nb)?, &tools[rb])?, p, na),
-            &|| clip(&inter(&tools[ra], &clip(&tools[rb], p, na)?)?, p, nb),
+            &|| inter(&past_b(&tools[ra])?, &past_a(&tools[rb])?),
+            &|| past_a(&inter(&past_b(&tools[ra])?, &tools[rb])?),
+            &|| past_b(&inter(&tools[ra], &past_a(&tools[rb])?)?),
         ];
         let mut corner = Err(Error::Canceled);
         for way in ways {
@@ -792,6 +826,94 @@ mod tests {
         let expected = area() * edges - 4.0 * shared();
         let added = measure::volume(&out) - measure::volume(&body);
         assert!((added - expected).abs() < 1e-6, "{added} {expected}");
+    }
+
+    #[test]
+    fn a_leaning_rod_s_foot_round_crosses_from_a_plane_wall_onto_a_cylindrical_deck() {
+        // A floor 2 thick with a wall at x ≤ 0 standing on it, the wall's top the cylinder of
+        // radius 20 about the line x = −2.5, z = −16 along y, and a rod of radius 1.5 leaning back
+        // into the wall through the floor and out above the wall's top, as a boat's rod holder
+        // stands at its transom. The rod's foot is rounded 0.2 to all three. Where the rod leaves
+        // the wall for its top the chain turns over the wall's convex top edge: the runs cross
+        // there, each stopping on the other's wall, the top cut by its own cylinder. Every point
+        // of the round lies on a ball of the round's radius touching the rod and one of the three.
+        let r = 0.2;
+        let p = Vec2::new;
+        let (xc, zc, big) = (-2.5f64, -16.0f64, 20.0f64);
+        let top_x = |x: f64| zc + (big * big - (x - xc).powi(2)).sqrt();
+        // The arc from the wall's top at x = 0 back to x = −5, anticlockwise about its centre.
+        let (from, to) = (((0.0 - xc) / big).acos(), ((-5.0 - xc) / big).acos());
+        let section = Profile::outline(vec![
+            NamedSegment::line(p(-5.0, 0.0), p(20.0, 0.0), "under"),
+            NamedSegment::line(p(20.0, 0.0), p(20.0, 2.0), "end"),
+            NamedSegment::line(p(20.0, 2.0), p(0.0, 2.0), "floor"),
+            NamedSegment::line(p(0.0, 2.0), p(0.0, top_x(0.0)), "wall"),
+            NamedSegment::arc(p(xc, zc), big, from, to - from, "top"),
+            NamedSegment::line(p(-5.0, top_x(-5.0)), p(-5.0, 0.0), "back"),
+        ]);
+        let across = Frame::new(
+            Vec3::new(0.0, 10.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::X,
+        )
+        .unwrap();
+        let body = extrude(&section, &across, 20.0, "b").unwrap();
+        let lean = Vec3::new(-0.28, 0.0, 0.96).unit().unwrap();
+        let foot = Point3::new(0.74, 0.0, 0.5);
+        let axis = Frame::from_axis(foot, lean).unwrap();
+        let rod = crate::primitive::cylinder(&axis, 1.5, 14.0, "rod").unwrap();
+        let body = crate::boolean::union(&body, &rod).unwrap();
+        let pairs = [
+            ("rod.side", "b.floor"),
+            ("rod.side", "b.wall"),
+            ("rod.side", "b.top"),
+        ];
+        force_rolling(true);
+        let out = fillet(&body, &pairs, r, "w");
+        force_rolling(false);
+        let out = out.unwrap();
+        sound(&out);
+        // Each point of the round, its ball's centre the round's radius along its normal, either
+        // way: that centre is 1.5 + r from the rod's axis, and r from the floor, the wall or the
+        // top's cylinder, outside it.
+        let off_rod = |c: Point3| ((c - foot).cross(lean).norm() - (1.5 + r)).abs();
+        let off_walls = |c: Point3| {
+            let floor = (c.z - 2.0 - r).abs();
+            let wall = (c.x - r).abs();
+            let top = ((c.x - xc).hypot(c.z - zc) - (big + r)).abs();
+            floor.min(wall).min(top)
+        };
+        let mut worst = 0.0f64;
+        let mut faces = 0;
+        for f in out.face_ids() {
+            if !out.face(f).names.iter().any(|n| n.feature == "w") {
+                continue;
+            }
+            let surface = &out.face(f).surface;
+            let Surface::Nurbs(s) = surface else {
+                continue;
+            };
+            faces += 1;
+            let ((u0, u1), (v0, v1)) = s.domain();
+            for i in 0..=16 {
+                for j in 0..=8 {
+                    let (u, v) = (
+                        u0 + (u1 - u0) * i as f64 / 16.0,
+                        v0 + (v1 - v0) * j as f64 / 8.0,
+                    );
+                    let (q, n) = (surface.eval(u, v), surface.normal(u, v));
+                    let off = [q + n * r, q - n * r]
+                        .into_iter()
+                        .map(|c| off_rod(c).max(off_walls(c)))
+                        .fold(f64::INFINITY, f64::min);
+                    worst = worst.max(off);
+                }
+            }
+        }
+        assert!(faces > 0);
+        assert!(worst < 1e-6, "{worst}");
+        // The round adds material at the rod's foot.
+        assert!(measure::volume(&out) > measure::volume(&body));
     }
 
     #[test]
