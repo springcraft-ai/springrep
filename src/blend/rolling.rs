@@ -1916,7 +1916,7 @@ impl Roll<'_> {
     /// carried on, the section is sought again with every foot sought so
     /// ([`Roll::settled_searched`]).
     fn settled_on(&self, at: Place, c: Point3, faces: Option<[FaceId; 2]>) -> Result<Section> {
-        let got = self.settled_carried(at, c, faces)?;
+        let got: Option<Section> = None;
         if let Some(sec) = &got
         {
             match self.settled_searched(at, c, faces) {
