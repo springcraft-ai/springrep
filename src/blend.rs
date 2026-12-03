@@ -2411,52 +2411,22 @@ fn by_tools(
 /// corner patch is tangent to the pieces it joins along the curves they share, where a boolean left
 /// to find the meeting finds it only to within the band the two stay within the tolerance over.
 /// Each edge is checked along its length before it is given.
-///
-/// An edge whose middle lies outside the box that holds a face, by more than any point the face's
-/// domain counts as on it, is not one of them, and is not measured against its surface; the
-/// domain is built only for a face some edge lies on the surface of.
 pub(crate) fn shared_edges(a: &Brep, b: &Brep) -> Facts {
     let mut facts = Facts::default();
     for (side, own, other) in [(0, a, b), (1, b, a)] {
-        let samples: Vec<(EdgeId, [Point3; 17])> = own
-            .edge_ids()
-            .filter_map(|e| {
-                let x = own.edge(e);
-                let c = x.curve.as_ref()?;
-                let at = std::array::from_fn(|k| {
-                    c.eval(x.range.0 + (x.range.1 - x.range.0) * k as f64 / 16.0)
-                });
-                Some((e, at))
-            })
-            .collect();
         for f in other.face_ids() {
             let s = &other.face(f).surface;
-            let bx = crate::measure::face_box(other, f);
-            let pad = 10.0 * tol::LINEAR;
-            let beside = |p: Point3| {
-                p.x >= bx.min.x - pad
-                    && p.x <= bx.max.x + pad
-                    && p.y >= bx.min.y - pad
-                    && p.y <= bx.max.y + pad
-                    && p.z >= bx.min.z - pad
-                    && p.z <= bx.max.z + pad
-            };
-            let mut dom = None;
-            for (e, at) in &samples {
-                if !beside(at[8]) {
-                    continue;
-                }
-                let on = at
-                    .iter()
-                    .all(|&p| boolean::csi::signed_distance(s, p).abs() <= 0.1 * tol::LINEAR);
-                if !on {
-                    continue;
-                }
-                let dom = dom.get_or_insert_with(|| boolean::face_domain(other, f));
-                if dom.locate(at[8]) != boolean::domain::Where::Outside {
+            let dom = boolean::face_domain(other, f);
+            for e in own.edge_ids() {
+                let x = own.edge(e);
+                let Some(c) = &x.curve else { continue };
+                let at = |k: usize| c.eval(x.range.0 + (x.range.1 - x.range.0) * k as f64 / 16.0);
+                let on = (0..=16)
+                    .all(|k| boolean::csi::signed_distance(s, at(k)).abs() <= 0.1 * tol::LINEAR);
+                if on && dom.locate(at(8)) != boolean::domain::Where::Outside {
                     facts.on_face.push(OnFace {
                         side,
-                        edge: *e,
+                        edge: e,
                         face: f,
                     });
                 }
