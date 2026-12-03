@@ -4046,7 +4046,28 @@ fn rolled(
     // solid of its own has none: it runs on square past both ([`tool`]).
     let square = match square {
         Some(_) if closed => return unsupported("made as a solid round a closed chain"),
-        Some(spec) => Some((spec, (-spec.run, total + spec.run))),
+        Some(spec) => {
+            // The run is a distance. Run on straight it is the chain's parameter past its end;
+            // along an end edge's curve continued it is taken in that curve's own parameter, at
+            // its speed there: round an arc, by the angle it subtends.
+            let run = |li: usize, at_end: bool| -> f64 {
+                let link = &roll.links[li];
+                let e = body.edge(link.edge);
+                let t = if link.forward == at_end {
+                    e.range.1
+                } else {
+                    e.range.0
+                };
+                let speed = e.curve.as_ref().map_or(1.0, |c| c.d1(t).1.norm());
+                if past == Past::Straight || speed <= 0.0 {
+                    spec.run
+                } else {
+                    spec.run / speed
+                }
+            };
+            let last = roll.links.len() - 1;
+            Some((spec, (-run(0, false), total + run(last, true))))
+        }
         None => None,
     };
     let mut ends: Vec<End> = Vec::new();

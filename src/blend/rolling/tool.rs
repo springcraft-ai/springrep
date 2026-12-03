@@ -775,3 +775,78 @@ fn specs(out: &Brep, f: crate::topo::FaceId, uses: Vec<Use>) -> Vec<CoedgeSpec> 
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::f64::consts::FRAC_PI_2;
+
+    use super::{MARK, Spec};
+    use crate::{
+        blend::{EdgeName, pick, rolling},
+        ctx::Ctx,
+        geom::Surface,
+        math::{Frame, Point3, Vec2, Vec3},
+        profile::{NamedSegment, Profile},
+        sweep::extrude,
+    };
+
+    #[test]
+    fn a_piece_runs_on_past_an_arc_s_ends_by_its_length_not_its_angle() {
+        // A plate 5 high on a half disc of radius 10, its top rim along the arc rolled as a solid
+        // run on 1 past both ends. Along the arc continued that is 1/10 of a radian, so each end
+        // section's contact on the arc's wall lies at the angle π/2 + 1/10 from the x axis, the ball's radius down it, at
+        // (∓10 sin 0.1, ±10 cos 0.1, 4), and the piece's farthest point back past x = 0 is the
+        // point carried the lift off the wall behind it, at radius 10 + 0.1. Taken as an angle,
+        // the run would carry them a whole radian round.
+        let (r, h, ball, run) = (10.0, 5.0, 1.0, 1.0);
+        let outline = Profile::outline(vec![
+            NamedSegment::arc(Vec2::ZERO, r, -FRAC_PI_2, 2.0 * FRAC_PI_2, "arc"),
+            NamedSegment::line(Vec2::new(0.0, r), Vec2::new(0.0, -r), "cut"),
+        ]);
+        let at = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+        let body = extrude(&outline, &at, h, "p").unwrap();
+        let pair = EdgeName {
+            a: "p.end",
+            b: "p.arc",
+            exact: false,
+        };
+        let chain = pick(&body, &[pair], &[], true).unwrap();
+        assert_eq!(chain.len(), 1);
+        let keep = (0..2)
+            .find(|&k| matches!(body.face(chain[0].faces[k]).surface, Surface::Plane(_)))
+            .unwrap();
+        let spec = Spec {
+            run,
+            keep: Some(keep),
+            lift: 0.1 * ball,
+            join: true,
+        };
+        let names = vec![BTreeSet::new()];
+        let piece = rolling::solid(&Ctx::NONE, &body, &chain, ball, &names, &[], &spec).unwrap();
+        let back = piece
+            .vertex_ids()
+            .map(|v| piece.vertex(v).point.x)
+            .fold(f64::INFINITY, f64::min);
+        let angle = run / r;
+        assert!(
+            (back + (r + spec.lift) * angle.sin()).abs() < 1e-9,
+            "{back}"
+        );
+        let ends: Vec<Point3> = [1.0, -1.0]
+            .map(|s| Point3::new(-r * angle.sin(), s * r * angle.cos(), h - ball))
+            .to_vec();
+        for e in ends {
+            let near = piece
+                .vertex_ids()
+                .map(|v| piece.vertex(v).point.dist(e))
+                .fold(f64::INFINITY, f64::min);
+            assert!(near < 1e-9, "{near}");
+        }
+        assert!(
+            piece
+                .face_ids()
+                .any(|f| piece.face(f).names.iter().any(|n| n.feature == MARK))
+        );
+    }
+}
