@@ -172,6 +172,7 @@ fn piece(
         // Cut at each tangent vertex of the chain: run on through them as one face, its contacts
         // lie off the faces they touch by more than the booleans take as on them.
         join: false,
+        own_past: false,
     };
     ctx.poll()?;
     let tool = rolling::solid(ctx, body, &chain, radius, &names, &[], &spec)?;

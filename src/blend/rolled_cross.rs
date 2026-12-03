@@ -297,6 +297,7 @@ pub(super) fn blend(
             keep: Some(keep),
             lift,
             join: true,
+            own_past: false,
         };
         let tool = rolling::solid(ctx, body, &chain, radius, &names, &[], &spec)?;
         tools.push(tool);

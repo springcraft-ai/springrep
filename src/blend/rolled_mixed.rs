@@ -10,8 +10,11 @@
 //! - **Into the walls** ([`super::rolled_into`]), where every other edge at the vertex bends as
 //!   the chain's edges do: the run is carried on behind the walls there and joined whole, the
 //!   body taking in what lies behind them where the fillet adds material, and the air where it
-//!   takes material away. Past a convex edge between two plane walls, taking material away, that
-//!   is the crease [`super::rolled_cross`] leaves.
+//!   takes material away. Past a convex edge between the walls, taking material away, that is the
+//!   crease [`super::rolled_cross`] leaves: the runs pass each other, each run on, over its own
+//!   two faces continued, only to the plane halving the corner, beyond which the other's ball cuts
+//!   deeper. A gunwale's top round passes so where the transom meets the rounds of the sides, the
+//!   plan turning only a few degrees there.
 //! - **Across a crease** ([`super::rolled_cross`]), where the two runs share one face and their
 //!   walls, each a plane or a cylinder, meet at an edge that bends the other way from the chain's:
 //!   each run stops on the other's wall, cut by that wall's own surface, and what both share past
@@ -188,8 +191,8 @@ pub(super) fn blend(
                 [i, j] => {
                     !concave
                         && faces_at(body, v).len() == 3
-                        && wall(i, j).is_some_and(plane)
-                        && wall(j, i).is_some_and(plane)
+                        && wall(i, j).is_some()
+                        && wall(j, i).is_some()
                 }
                 _ => false,
             };
@@ -335,6 +338,22 @@ pub(super) fn blend(
             let p = point(v);
             match end {
                 End::Into | End::Past => {
+                    // Past a corner the runs pass, this run's ball cuts no deeper than the next
+                    // run's beyond the plane bisecting the corner, the two rolling on the face
+                    // they share: across its strip this run need reach only that plane, which
+                    // where the chain turns slightly lies close past the corner.
+                    let bisector = match end {
+                        End::Past => at_v[&v]
+                            .iter()
+                            .find(|&&j| j != i)
+                            .and_then(|&j| leaving(body, picked[j].edge, v))
+                            .map(|next| {
+                                let turn = (-along.dot(next)).clamp(-1.0, 1.0).acos();
+                                1.25 * (width(i, p) + 2.0 * lift) * (0.5 * turn).tan()
+                            }),
+                        _ => None,
+                    };
+                    let mut behind = 0.0f64;
                     for f in faces_at(body, v) {
                         if picked[i].faces.contains(&f) {
                             continue;
@@ -350,8 +369,9 @@ pub(super) fn blend(
                         } else {
                             2.0
                         };
-                        far = far.max(reach * (width(i, p) + 2.0 * lift) / sine);
+                        behind = behind.max(reach * (width(i, p) + 2.0 * lift) / sine);
                     }
+                    far = far.max(bisector.map_or(behind, |b| b.min(behind)));
                 }
                 End::Cross(j) => {
                     // What the two share past both walls reaches along the crease as far as
@@ -370,6 +390,10 @@ pub(super) fn blend(
             keep,
             lift,
             join: true,
+            // Past a corner the runs pass the ball rolls on the run's own two faces continued,
+            // only as far as the plane halving the corner: the faces beyond are the next run's,
+            // whose ball cuts deeper there.
+            own_past: ends_of(members).iter().any(|&(_, _, e)| e == End::Past),
         };
         tools.push(rolling::solid(
             ctx,
@@ -710,7 +734,7 @@ mod tests {
 
     use crate::{
         blend::{fillet, force_rolling},
-        boolean::difference,
+        boolean::{self, difference, domain::Where},
         check,
         geom::Surface,
         math::{Frame, Point3, Vec2, Vec3},
@@ -729,6 +753,11 @@ mod tests {
     /// `R` less the quarter disk, `R²(1 − π/4)`.
     fn area() -> f64 {
         R * R * (1.0 - PI / 4.0)
+    }
+
+    /// The section of a round of radius `r` in the corner of two faces square to each other.
+    fn area_of(r: f64) -> f64 {
+        r * r * (1.0 - PI / 4.0)
     }
 
     /// What two such rounds crossing square at a corner share, the cube of side `R` in the corner
@@ -914,6 +943,115 @@ mod tests {
         assert!(worst < 1e-6, "{worst}");
         // The round adds material at the rod's foot.
         assert!(measure::volume(&out) > measure::volume(&body));
+    }
+
+    #[test]
+    fn a_block_s_top_rim_passes_the_slight_corners_where_its_end_wall_meets_its_rounds() {
+        // A block like a boat's gunwale. Its top is flat at height 3 for |y| ≤ 5.085 and either
+        // side falls away as the cylinder of radius 30 about the line y = ±5.085, z = −27 along
+        // x, meeting the flat tangentially. Its plan is near the rectangle 20 by 16 with its
+        // corners rounded 3, but the east corners' rounds turn 2.4° short of a quarter turn
+        // each, and the east wall, a plane, meets them at convex corners of 2.4°, 0.04 past the
+        // top's joins, as a boat's transom meets the rounds of its sides. The top rim is rounded
+        // 0.5 by the rolling ball. At the slight corners the chain all but runs on: the runs pass
+        // each other there, each run on only as far as the plane halving the corner, beyond
+        // which the other's ball cuts deeper, its ball rolling on its own surfaces continued.
+        // Every point of the round, as trimmed, lies on a ball of the round's radius touching
+        // the top and a wall.
+        let r = 0.5;
+        let p = Vec2::new;
+        let (yj, top, rt) = (5.085f64, 3.0f64, 30.0f64);
+        let z_end = top - rt + (rt * rt - (10.0 - yj).powi(2)).sqrt();
+        let from = ((10.0 - yj) / rt).acos();
+        let section = Profile::outline(vec![
+            NamedSegment::line(p(-10.0, 0.0), p(10.0, 0.0), "under"),
+            NamedSegment::line(p(10.0, 0.0), p(10.0, z_end), "end"),
+            NamedSegment::arc(p(yj, top - rt), rt, from, PI / 2.0 - from, "top"),
+            NamedSegment::line(p(yj, top), p(-yj, top), "top"),
+            NamedSegment::arc(p(-yj, top - rt), rt, PI / 2.0, PI / 2.0 - from, "top"),
+            NamedSegment::line(p(-10.0, z_end), p(-10.0, 0.0), "back"),
+        ]);
+        let along = Frame::new(Vec3::new(-2.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+        let block = extrude(&section, &along, 24.0, "s").unwrap();
+        let kink = 2.4f64.to_radians();
+        let xe = 17.0 + 3.0 * kink.cos();
+        let ye = 5.0 + 3.0 * kink.sin();
+        let plan = Profile::outline(vec![
+            NamedSegment::line(p(3.0, -8.0), p(17.0, -8.0), "side"),
+            NamedSegment::arc(p(17.0, -5.0), 3.0, -PI / 2.0, PI / 2.0 - kink, "side"),
+            NamedSegment::line(p(xe, -ye), p(xe, ye), "east"),
+            NamedSegment::arc(p(17.0, 5.0), 3.0, kink, PI / 2.0 - kink, "side"),
+            NamedSegment::line(p(17.0, 8.0), p(3.0, 8.0), "side"),
+            NamedSegment::arc(p(3.0, 5.0), 3.0, PI / 2.0, PI / 2.0, "side"),
+            NamedSegment::line(p(0.0, 5.0), p(0.0, -5.0), "side"),
+            NamedSegment::arc(p(3.0, -5.0), 3.0, PI, PI / 2.0, "side"),
+        ]);
+        let up = Frame::new(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, Vec3::X).unwrap();
+        let prism = extrude(&plan, &up, 6.0, "p").unwrap();
+        let body = crate::boolean::intersection(&block, &prism).unwrap();
+        force_rolling(true);
+        let out = fillet(&body, &[("s.top", "p.side"), ("s.top", "p.east")], r, "w");
+        force_rolling(false);
+        let out = out.unwrap();
+        sound(&out);
+        // A ball's centre is `r` under the top, flat or round, and `r` in from a wall: a flat
+        // one or a corner's round.
+        let off_top = |c: Point3| {
+            if c.y.abs() <= yj {
+                (c.z - (top - r)).abs()
+            } else {
+                ((c.y.abs() - yj).hypot(c.z - (top - rt)) - (rt - r)).abs()
+            }
+        };
+        let off_wall = |c: Point3| {
+            let flat = [c.x - r, xe - r - c.x, c.y + 8.0 - r, 8.0 - r - c.y]
+                .into_iter()
+                .map(f64::abs)
+                .fold(f64::INFINITY, f64::min);
+            let corners = [(17.0, -5.0), (17.0, 5.0), (3.0, 5.0), (3.0, -5.0)]
+                .into_iter()
+                .map(|(x, y)| ((c.x - x).hypot(c.y - y) - (3.0 - r)).abs())
+                .fold(f64::INFINITY, f64::min);
+            flat.min(corners)
+        };
+        let mut worst = 0.0f64;
+        let mut faces = 0;
+        for f in out.face_ids() {
+            if !out.face(f).names.iter().any(|n| n.feature == "w") {
+                continue;
+            }
+            let surface = &out.face(f).surface;
+            let Surface::Nurbs(s) = surface else {
+                continue;
+            };
+            faces += 1;
+            let ((u0, u1), (v0, v1)) = s.domain();
+            let trim = boolean::face_domain(&out, f);
+            for i in 0..=32 {
+                for j in 0..=8 {
+                    let (u, v) = (
+                        u0 + (u1 - u0) * i as f64 / 32.0,
+                        v0 + (v1 - v0) * j as f64 / 8.0,
+                    );
+                    let (q, n) = (surface.eval(u, v), surface.normal(u, v));
+                    // Only the face as trimmed: its run on past a corner is cut away.
+                    if !matches!(trim.locate(q), Where::Inside(_)) {
+                        continue;
+                    }
+                    let off = [q + n * r, q - n * r]
+                        .into_iter()
+                        .map(|c| off_top(c).max(off_wall(c)))
+                        .fold(f64::INFINITY, f64::min);
+                    worst = worst.max(off);
+                }
+            }
+        }
+        assert!(faces > 0);
+        assert!(worst < 1e-6, "{worst}");
+        // The round takes material away, less than its section all round the rim.
+        let taken = measure::volume(&body) - measure::volume(&out);
+        let rim = 28.0 + 12.0 * PI + 2.0 * ye;
+        assert!(taken > 0.0 && taken < 1.1 * area_of(r) * rim, "{taken}");
     }
 
     #[test]

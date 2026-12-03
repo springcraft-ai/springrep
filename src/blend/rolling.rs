@@ -642,6 +642,9 @@ struct Roll<'a> {
     /// At each end of an open chain, start and end, where its two faces become tangent so the
     /// ball's section shrinks to a point there ([`Vanish`]).
     vanish: [Option<Vanish>; 2],
+    /// Whether past an open chain's ends the ball rolls on the end links' own two surfaces
+    /// continued ([`tool::Spec::own_past`]).
+    own_past: bool,
 }
 
 /// An open chain's end where its two faces become tangent: the ball's contacts close on the
@@ -1649,6 +1652,16 @@ impl Roll<'_> {
             let k = self.side * self.radius / (1.0 + na.dot(nb)).max(1e-3);
             e + (na + nb) * k
         };
+        // Run on past an open chain's end where the caller asks, the ball rolls on the end
+        // link's own two surfaces continued: a face met past the end is no side of it.
+        let raw = self.raw_of(at);
+        if self.own_past && !self.closed && (raw < 0.0 || raw > self.total) {
+            let own = Some(self.links[i].faces);
+            let start = guess.unwrap_or_else(wedge);
+            return self
+                .settled_on(at, start, own)
+                .or_else(|err| self.settled_on(at, wedge(), own).map_err(|_| err));
+        }
         let pivoted = |c: Point3| (0..2).rev().find_map(|k| self.pivoted(at, k, c).ok());
         match guess {
             // Where the neighbouring section's ball stopped and turned, this one most likely turns
@@ -4010,6 +4023,7 @@ fn rolled(
         ring: None,
         limits,
         vanish: [None, None],
+        own_past: square.is_some_and(|s| s.own_past),
     };
     for (w, v) in vanishing.into_iter().enumerate() {
         let Some(vertex) = v else {

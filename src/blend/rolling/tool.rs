@@ -44,6 +44,10 @@ pub(in crate::blend) struct Spec {
     /// Whether the piece may run on through its chain's tangent vertices as one face, as a
     /// blend sewn into the body does ([`super::Stretch`]), or is cut at each.
     pub join: bool,
+    /// Whether past its chain's ends the ball rolls on the end links' own two surfaces
+    /// continued, whatever faces of the body lie there, as where the piece runs on past a corner
+    /// into the air ([`super::super::rolled_mixed`]).
+    pub own_past: bool,
 }
 
 /// One coedge of a loop being built: the edge, whether against its parameter, and its parameter
@@ -821,6 +825,7 @@ mod tests {
             keep: Some(keep),
             lift: 0.1 * ball,
             join: true,
+            own_past: false,
         };
         let names = vec![BTreeSet::new()];
         let piece = rolling::solid(&Ctx::NONE, &body, &chain, ball, &names, &[], &spec).unwrap();
