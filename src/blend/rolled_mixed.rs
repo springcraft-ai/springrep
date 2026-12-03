@@ -1,0 +1,842 @@
+//! A rolling-ball fillet along a chain whose sharp corners are not all of one kind: a pocket's
+//! floor round that turns the pocket's inner corners, where its walls close round the groove, and
+//! crosses a crease where its floor folds over convexly from a ramp onto a slope, and ends where
+//! the floor runs out through an opening in its end wall; or a boat's gunwale round, along the top
+//! of a hull whose plan turns outward at some corners and inward at others. Each run between two
+//! sharp corners is rolled alone as a closed solid run on past both ends ([`rolling::solid`]), as
+//! [`super::rolled_cross`] and [`super::rolled_into`] roll theirs, closed off both its faces where
+//! neither is a plane, and each of its ends is treated as the corner or end there suits:
+//!
+//! - **Into the walls** ([`super::rolled_into`]), where every other edge at the vertex bends as
+//!   the chain's edges do: the run is carried on behind the walls there and joined whole, the
+//!   body taking in what lies behind them where the fillet adds material, and the air where it
+//!   takes material away. Past a convex edge between two plane walls, taking material away, that
+//!   is the crease [`super::rolled_cross`] leaves.
+//! - **Across a crease** ([`super::rolled_cross`]), where the two runs share one face and their
+//!   walls are planes meeting at an edge that bends the other way from the chain's: each run stops
+//!   on the plane of the other's wall, and what both share past both walls is joined to the first.
+//!   Adding material, that is an eave's corner, under a house's convex corner; taking it away it is
+//!   the same turned inside out, a rim round over a concave corner of its walls.
+//! - **Cut at a free end**, where the chain ends on one other face, a plane, across which the
+//!   chain's other edges bend both ways: the run is cut by that plane, keeping the side its edge
+//!   lies on, as a free end's trim is.
+//!
+//! Each piece is checked, as those modules check theirs, to lie behind its contacts on the side of
+//! the body's faces the boolean takes in, and, past an end run on into walls that close round the
+//! groove, to roll no ball the walls do not stop. A chain whose ends all run on into such walls is
+//! [`super::rolled_into`]'s alone, and is left to it.
+
+use std::collections::BTreeSet;
+
+use super::{
+    Clip, Kind, Picked, SIDE_MARK, bend_between, clipped, faces_at, leaving, outward,
+    rolled_into::contacts_on_body, rolling, run, shared_edges, sides_on_body,
+};
+use crate::{
+    Error, Result, boolean,
+    boolean::domain::Where,
+    check,
+    ctx::Ctx,
+    geom::Surface,
+    hash::HashMap,
+    math::{Aabb, Point3, Vec3},
+    rays::{Rays, Side},
+    topo::{Brep, FaceId, FaceName, VertexId},
+};
+
+fn unsupported<T>(why: &str) -> Result<T> {
+    Err(Error::Unsupported(format!(
+        "a rolling-ball fillet along a chain whose sharp corners differ in kind, {why}"
+    )))
+}
+
+/// The point `p` written to three places, for a refusal.
+fn at(p: Point3) -> String {
+    format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)
+}
+
+/// The vertices where a chain's runs stop are those where it turns by more than this, `|a + b|`
+/// of its edges' unit tangents leaving the vertex, about the angle in radians: a chain that kinks
+/// by less is rolled on through the vertex, as [`rolling`] rolls a chain whose outline was written
+/// to a few figures.
+pub(super) const KINK: f64 = 1e-3;
+
+/// How one end of a run is made.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    /// Carried on behind the walls at the vertex, which close round the groove.
+    Into,
+    /// Carried on into the air past a convex edge between plane walls, taking material away.
+    Past,
+    /// Across a crease between the run's wall and the next run's, both planes meeting at a convex
+    /// edge, under the face the two runs share: the next run's picked edge.
+    Cross(usize),
+    /// Cut by the plane of the one other face at a free end.
+    Cut(FaceId),
+}
+
+/// The fillet of `radius` along the picked edges `group` of `picked`, a chain whose ends and sharp
+/// corners need more than one of the treatments above, or none where they all need the same one,
+/// or where the chain is closed with no sharp corner or its edges bend both ways.
+pub(super) fn blend(
+    ctx: &Ctx,
+    body: &Brep,
+    picked: &[Picked],
+    group: &[usize],
+    radius: f64,
+    kind: Kind,
+    feature: &str,
+) -> Result<Option<Brep>> {
+    #[cfg(test)]
+    if rolling::pinned() {
+        return Ok(None);
+    }
+    // The group's edges at each vertex.
+    let mut at_v: HashMap<VertexId, Vec<usize>> = HashMap::default();
+    for &i in group {
+        let e = body.edge(picked[i].edge);
+        if e.start == e.end {
+            return Ok(None);
+        }
+        at_v.entry(e.start).or_default().push(i);
+        at_v.entry(e.end).or_default().push(i);
+    }
+    // Every edge bends the same way.
+    let concave = match run::convex(body, picked[group[0]].coedges[0]) {
+        Some(convex) => !convex,
+        None => return Ok(None),
+    };
+    if group
+        .iter()
+        .any(|&i| run::convex(body, picked[i].coedges[0]) != Some(!concave))
+    {
+        return Ok(None);
+    }
+    // Runs: edges joined across the vertices where the chain goes straight on.
+    let mut run_of: HashMap<usize, usize> = group.iter().map(|&i| (i, i)).collect();
+    fn root(run_of: &HashMap<usize, usize>, mut i: usize) -> usize {
+        while run_of[&i] != i {
+            i = run_of[&i];
+        }
+        i
+    }
+    let mut stops: Vec<VertexId> = Vec::new();
+    let mut vertices: Vec<VertexId> = at_v.keys().copied().collect();
+    vertices.sort();
+    for &v in &vertices {
+        match at_v[&v][..] {
+            [_] => stops.push(v),
+            [i, j] => {
+                let (Some(a), Some(b)) = (
+                    leaving(body, picked[i].edge, v),
+                    leaving(body, picked[j].edge, v),
+                ) else {
+                    return Ok(None);
+                };
+                if (a + b).norm() > KINK {
+                    stops.push(v);
+                } else {
+                    let (ri, rj) = (root(&run_of, i), root(&run_of, j));
+                    run_of.insert(ri, rj);
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+    if stops.is_empty() {
+        return Ok(None);
+    }
+    let point = |v: VertexId| body.vertex(v).point;
+    let chain_edges: BTreeSet<_> = group.iter().map(|&i| picked[i].edge).collect();
+    // Whether every edge at `v` off the chain bends as the chain's edges do.
+    let closed_round = |v: VertexId| {
+        body.coedge_ids().all(|c| {
+            let e = body.coedge(c).edge;
+            let x = body.edge(e);
+            body.coedge_start(c) != v
+                || chain_edges.contains(&e)
+                || x.start == x.end
+                || run::convex(body, c) == Some(!concave)
+        })
+    };
+    let plane = |f: FaceId| matches!(body.face(f).surface, Surface::Plane(_));
+    // The wall of picked edge `i` that `j` does not share.
+    let wall = |i: usize, j: usize| {
+        picked[i]
+            .faces
+            .into_iter()
+            .find(|f| !picked[j].faces.contains(f))
+    };
+    // How each end of each picked edge at a stop is made, by (edge, vertex).
+    let mut ends: HashMap<(usize, VertexId), End> = HashMap::default();
+    for &v in &stops {
+        let here = &at_v[&v];
+        if closed_round(v) {
+            // Taking material away past a convex edge between plane walls, the two run on into the
+            // air past each other's walls and are cut one after the other, leaving their crease,
+            // as [`super::rolled_cross`] makes them: no ball past the corner can stay in the body.
+            let past = match here[..] {
+                [i, j] => {
+                    !concave
+                        && faces_at(body, v).len() == 3
+                        && wall(i, j).is_some_and(plane)
+                        && wall(j, i).is_some_and(plane)
+                }
+                _ => false,
+            };
+            for &i in here {
+                ends.insert((i, v), if past { End::Past } else { End::Into });
+            }
+            continue;
+        }
+        match here[..] {
+            [i] => {
+                let others: Vec<FaceId> = faces_at(body, v)
+                    .into_iter()
+                    .filter(|f| !picked[i].faces.contains(f))
+                    .collect();
+                match others[..] {
+                    [f] if plane(f) => {
+                        ends.insert((i, v), End::Cut(f));
+                    }
+                    _ => {
+                        return unsupported(&format!(
+                            "ending at {} where the other edges bend both ways, on more than \
+                             one other face or a face that is no plane",
+                            at(point(v))
+                        ));
+                    }
+                }
+            }
+            [i, j] => {
+                let shared = picked[i]
+                    .faces
+                    .into_iter()
+                    .filter(|f| picked[j].faces.contains(f))
+                    .count();
+                let crease = shared == 1
+                    && faces_at(body, v).len() == 3
+                    && wall(i, j).is_some_and(plane)
+                    && wall(j, i).is_some_and(plane)
+                    && bend_between(body, picked, (i, j), v) == Some(concave);
+                if !crease {
+                    return unsupported(&format!(
+                        "turning a corner at {} whose walls neither close round the groove nor \
+                         are planes meeting at an edge that bends the other way",
+                        at(point(v))
+                    ));
+                }
+                ends.insert((i, v), End::Cross(j));
+                ends.insert((j, v), End::Cross(i));
+            }
+            _ => return Ok(None),
+        }
+    }
+    // A chain whose ends all run on into walls that close round it is [`super::rolled_into`]'s.
+    if ends.values().all(|&e| e == End::Into) {
+        return Ok(None);
+    }
+
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut index: HashMap<usize, usize> = HashMap::default();
+    for &i in group {
+        let r = root(&run_of, i);
+        let k = *index.entry(r).or_insert_with(|| {
+            runs.push(Vec::new());
+            runs.len() - 1
+        });
+        runs[k].push(i);
+    }
+    let run_index = |i: usize| index[&root(&run_of, i)];
+    // How wide a fillet of `radius` is across picked edge `i` at `p`: the strip a ball between two
+    // planes meeting at that angle takes.
+    let width = |i: usize, p: Point3| {
+        let [f, g] = picked[i].faces;
+        let c = outward(body, f, p)
+            .dot(outward(body, g, p))
+            .clamp(-1.0, 1.0);
+        radius * (0.5 * c.acos()).tan().min(4.0)
+    };
+    // How far a piece is carried off its faces behind its contacts, at least.
+    let lift = 0.1 * radius;
+    let names_of = |i: usize| -> BTreeSet<FaceName> {
+        picked[i]
+            .pairs
+            .iter()
+            .map(|&p| kind.face_name(feature, p))
+            .collect()
+    };
+    let mut blend_names: BTreeSet<FaceName> = BTreeSet::new();
+    for &i in group {
+        blend_names.extend(names_of(i));
+    }
+    // Each run's ends: its picked edge there, the vertex and how it is made.
+    let ends_of = |members: &[usize]| -> Vec<(usize, VertexId, End)> {
+        let mut out = Vec::new();
+        for &i in members {
+            let e = body.edge(picked[i].edge);
+            for v in [e.start, e.end] {
+                if let Some(&end) = ends.get(&(i, v)) {
+                    out.push((i, v, end));
+                }
+            }
+        }
+        out
+    };
+
+    // Each run made as a solid, run on past each end far enough for its whole section to pass
+    // behind the walls there, across the next run's strip, or past the plane that cuts it.
+    let mut tools: Vec<Brep> = Vec::with_capacity(runs.len());
+    let mut keeps: Vec<Option<usize>> = Vec::with_capacity(runs.len());
+    let mut totals: Vec<f64> = Vec::with_capacity(runs.len());
+    let count = runs.len() as f64;
+    for (r, members) in runs.iter().enumerate() {
+        ctx.poll()?;
+        // Each run carried its own way off the faces behind its contacts: two runs that share a
+        // plane face, carried as far off it, would close behind it on one plane, which no
+        // boolean between them can cut cleanly.
+        let lift = if concave {
+            lift * (1.0 + 0.3 * r as f64 / count)
+        } else {
+            lift
+        };
+        let chain: Vec<Picked> = members.iter().map(|&i| picked[i].clone()).collect();
+        let names: Vec<BTreeSet<FaceName>> = members.iter().map(|&i| names_of(i)).collect();
+        // The side kept on its face: one plane all along, the one the runs beyond its corners do
+        // not share where both are; where neither is, the piece is closed off both its faces.
+        let one_plane = |k: usize| {
+            let f = chain[0].faces[k];
+            chain.iter().all(|pk| pk.faces[k] == f) && plane(f)
+        };
+        let shared = |k: usize| {
+            let f = chain[0].faces[k];
+            group
+                .iter()
+                .any(|&j| !members.contains(&j) && picked[j].faces.contains(&f))
+        };
+        let candidates: Vec<usize> = (0..2).filter(|&k| one_plane(k)).collect();
+        let keep = match candidates[..] {
+            [k] => Some(k),
+            [a, b] => Some(if shared(a) { b } else { a }),
+            _ => None,
+        };
+        let mut far = 0.0f64;
+        for (i, v, end) in ends_of(members) {
+            let along = leaving(body, picked[i].edge, v).expect("checked above");
+            let p = point(v);
+            match end {
+                End::Into | End::Past => {
+                    for f in faces_at(body, v) {
+                        if picked[i].faces.contains(&f) {
+                            continue;
+                        }
+                        // Far enough for the section to pass behind the wall's plane, with a
+                        // quarter more for a wall that curves: adding material, or past plane
+                        // walls, no farther, where a narrow wall has the body's outside close
+                        // behind it; taking material away past a curved wall, twice as far into
+                        // the air, so the balls past the end clear the walls by enough to tell.
+                        let sine = along.dot(outward(body, f, p)).abs().max(0.2);
+                        let reach = if concave || end == End::Past {
+                            1.25
+                        } else {
+                            2.0
+                        };
+                        far = far.max(reach * (width(i, p) + 2.0 * lift) / sine);
+                    }
+                }
+                End::Cross(j) => {
+                    // What the two share past both walls reaches along the crease as far as
+                    // the next run's strip takes to cross this one's wall, which is long where
+                    // the walls meet at a slight angle: each run must reach that far, or the
+                    // corner is cut short.
+                    let n = outward(body, wall(j, i).expect("checked above"), p);
+                    let sine = along.dot(n).abs().max(0.05);
+                    far = far.max((width(j, p) + 2.0 * lift) / sine);
+                }
+                End::Cut(_) => far = far.max(2.0 * (width(i, p) + 2.0 * lift)),
+            }
+        }
+        let spec = rolling::tool::Spec {
+            run: far + 0.25 * radius,
+            keep,
+            lift,
+            join: true,
+        };
+        tools.push(rolling::solid(
+            ctx,
+            body,
+            &chain,
+            radius,
+            &names,
+            &[],
+            &spec,
+        )?);
+        keeps.push(keep);
+        totals.push(
+            chain
+                .iter()
+                .map(|pk| {
+                    let x = body.edge(pk.edge);
+                    x.range.1 - x.range.0
+                })
+                .sum(),
+        );
+    }
+
+    // The box a cut cuts within: about the whole of every run.
+    let mut bb = Aabb::EMPTY;
+    for t in &tools {
+        for f in t.face_ids() {
+            let fb = crate::measure::face_box(t, f);
+            bb.add(fb.min);
+            bb.add(fb.max);
+        }
+    }
+    let reach = 2.0 * (bb.max - bb.min).norm();
+    let clip = |tool: &Brep, origin: Point3, keep: Vec3| {
+        clipped(tool, &Clip::Plane { origin, keep }, origin, reach, feature)
+    };
+    let refused = |what: &str, v: VertexId, e: Error| -> Error {
+        let why = match e {
+            Error::Unsupported(m) | Error::Numerical(m) | Error::InvalidInput(m) => m,
+            Error::InvalidResult(ms) => ms.join("; "),
+            other => return other,
+        };
+        Error::Unsupported(format!(
+            "a rolling-ball fillet along a chain whose sharp corners differ in kind, but {what} at \
+             {} does not come out: {why}",
+            at(point(v))
+        ))
+    };
+    // Each run's piece: cut at a free end by the plane there, and, adding material, at each crease
+    // by the plane of the other run's wall.
+    // Taking material away is the same turned inside out: the walls' outward sides swap.
+    let side = if concave { 1.0 } else { -1.0 };
+    let mut pieces: Vec<Brep> = Vec::with_capacity(runs.len());
+    for (r, members) in runs.iter().enumerate() {
+        let mut piece = tools[r].clone();
+        for (i, v, end) in ends_of(members) {
+            let p = point(v);
+            match end {
+                End::Into | End::Past => {}
+                End::Cut(f) => {
+                    let n = outward(body, f, p);
+                    let back = leaving(body, picked[i].edge, v).expect("checked above");
+                    let keep = if back.dot(n) > 0.0 { n } else { -n };
+                    piece = clip(&piece, p, keep).map_err(|e| refused("its cut end", v, e))?;
+                }
+                End::Cross(j) => {
+                    let n = outward(body, wall(j, i).expect("checked above"), p);
+                    piece = clip(&piece, p, -n * side).map_err(|e| refused("its piece", v, e))?;
+                }
+            }
+        }
+        pieces.push(piece);
+    }
+    // What each two runs that cross at a crease share past it joins the first of them, which it
+    // meets face to face on the other's wall: the same solid three ways, as
+    // [`super::rolled_cross`] makes it, the first that comes out taken.
+    let mut crossed: BTreeSet<VertexId> = BTreeSet::new();
+    let mut corners: Vec<(usize, Brep)> = Vec::new();
+    for &v in &stops {
+        let [a, b] = at_v[&v][..] else { continue };
+        if ends.get(&(a, v)) != Some(&End::Cross(b)) || !crossed.insert(v) {
+            continue;
+        }
+        ctx.poll()?;
+        let (ra, rb) = (run_index(a), run_index(b));
+        let p = point(v);
+        let na = outward(body, wall(a, b).expect("checked above"), p) * side;
+        let nb = outward(body, wall(b, a).expect("checked above"), p) * side;
+        let inter = |x: &Brep, y: &Brep| boolean::boolean(x, y, boolean::Op::Intersection);
+        let ways: [&dyn Fn() -> Result<Brep>; 3] = [
+            &|| inter(&clip(&tools[ra], p, nb)?, &clip(&tools[rb], p, na)?),
+            &|| clip(&inter(&clip(&tools[ra], p, nb)?, &tools[rb])?, p, na),
+            &|| clip(&inter(&tools[ra], &clip(&tools[rb], p, na)?)?, p, nb),
+        ];
+        let mut corner = Err(Error::Canceled);
+        for way in ways {
+            ctx.poll()?;
+            corner = way();
+            if corner.is_ok() {
+                break;
+            }
+        }
+        let mut corner =
+            corner.map_err(|e| refused("what the two runs share past the crease", v, e))?;
+        // Past both walls, neither run's kept side lies on its wall: the corner's pieces of them
+        // are named as no face of the body, so nothing joins them to one.
+        for f in corner.face_ids().collect::<Vec<FaceId>>() {
+            if corner
+                .face(f)
+                .names
+                .iter()
+                .any(|n| n.feature == rolling::tool::MARK && n.face == "keep")
+            {
+                corner.face_mut(f).names = BTreeSet::new();
+            }
+        }
+        // The corner joins the first run's piece face to face on the other's wall, or where the
+        // boolean does not close round the crease between them there, the second's on the
+        // first's wall. Where it joins neither (the walls meeting at a slight angle, and the
+        // corner a sliver along a piece's face), it is joined to the body alone, after both
+        // pieces, to the same effect.
+        let union = |x: &Brep, y: &Brep| {
+            let facts = shared_edges(x, y);
+            boolean::boolean_in(ctx, x, y, boolean::Op::Union, &facts)
+        };
+        match union(&pieces[ra], &corner) {
+            Ok(joined) => pieces[ra] = joined,
+            Err(Error::Canceled) => return Err(Error::Canceled),
+            Err(_) => match union(&pieces[rb], &corner) {
+                Ok(joined) => pieces[rb] = joined,
+                Err(Error::Canceled) => return Err(Error::Canceled),
+                Err(_) => corners.push((ra, corner)),
+            },
+        }
+    }
+
+    // Every piece's faces behind its contacts lie inside the body where it adds material, and
+    // outside it where it takes material away.
+    let rays = Rays::new(body)?;
+    let pieces: Vec<(usize, Brep)> = pieces.into_iter().enumerate().chain(corners).collect();
+    for (_, piece) in pieces.iter() {
+        for f in piece.face_ids() {
+            if !piece
+                .face(f)
+                .names
+                .iter()
+                .any(|n| n.feature == rolling::tool::MARK && n.face == "behind")
+            {
+                continue;
+            }
+            let Surface::Nurbs(s) = &piece.face(f).surface else {
+                continue;
+            };
+            let dom = boolean::face_domain(piece, f);
+            let ((u0, u1), (v0, v1)) = s.domain();
+            for i in 1..8 {
+                for j in 1..4 {
+                    let q = s.eval(
+                        u0 + (u1 - u0) * i as f64 / 8.0,
+                        v0 + (v1 - v0) * j as f64 / 4.0,
+                    );
+                    if !matches!(dom.locate(q), Where::Inside(_)) {
+                        continue;
+                    }
+                    let wrong = match rays.side(q) {
+                        Side::Inside => !concave,
+                        Side::Outside => concave,
+                        _ => false,
+                    };
+                    if wrong {
+                        return unsupported(
+                            "whose piece reaches past the body behind its contacts",
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Run on past an end into the walls, every ball of a piece is stopped by the body, as
+    // [`super::rolled_into`] checks its own: it reaches into the walls where the piece adds
+    // material, and out of the body where it takes material away. Each is the circle through its
+    // section's ends and middle, tried at 26 points round it a hair inside its radius; an end is
+    // told by the vertex nearest the ball's section.
+    let mut round: Vec<Vec3> = Vec::with_capacity(26);
+    for x in [-1.0f64, 0.0, 1.0] {
+        for y in [-1.0f64, 0.0, 1.0] {
+            for z in [-1.0f64, 0.0, 1.0] {
+                if let Some(d) = Vec3::new(x, y, z).unit() {
+                    round.push(d * (0.999 * radius));
+                }
+            }
+        }
+    }
+    for (r, members) in runs.iter().enumerate() {
+        let run_ends = ends_of(members);
+        for f in tools[r].face_ids() {
+            let names = &tools[r].face(f).names;
+            if names.is_empty() || !names.iter().all(|n| blend_names.contains(n)) {
+                continue;
+            }
+            let Surface::Nurbs(s) = &tools[r].face(f).surface else {
+                continue;
+            };
+            let ((u0, u1), _) = s.domain();
+            for k in 0..8 {
+                let u = u0 + (u1 - u0) * (k as f64 + 0.5) / 8.0;
+                if (0.0..=totals[r]).contains(&u) {
+                    continue;
+                }
+                let [a, m, b] = [0.0, 0.5, 1.0].map(|v| s.eval(u, v));
+                let Some(&(_, v, end)) = run_ends
+                    .iter()
+                    .min_by(|x, y| point(x.1).dist(m).total_cmp(&point(y.1).dist(m)))
+                else {
+                    continue;
+                };
+                if end != End::Into {
+                    continue;
+                }
+                let Some(centre) = circumcentre(a, m, b) else {
+                    continue;
+                };
+                let stopped = round.iter().any(|&d| match rays.side(centre + d) {
+                    Side::Inside => concave,
+                    Side::Outside => !concave,
+                    _ => true,
+                });
+                if !stopped {
+                    return unsupported(&format!(
+                        "whose ball rolls on clear of the walls past its end at {}",
+                        at(point(v))
+                    ));
+                }
+            }
+        }
+    }
+    // The kept side lies on its face of the body; every other face but the blend's is cut away.
+    let faces_of = |members: &[usize]| -> BTreeSet<FaceId> {
+        members.iter().flat_map(|&i| picked[i].faces).collect()
+    };
+    // A piece the boolean does not take is tried again once after the rest: where its faces meet
+    // the body's nearly along a contact, as where a neighbour's piece has just cut a face it lies
+    // on, joining it to the body the neighbour left can come out where joining it before does not.
+    // A piece closed off both its faces lies on neither, and its contacts are found on the
+    // body's faces whole, before the other pieces cut them: those go first.
+    let mut pieces = pieces;
+    pieces.sort_by_key(|(r, _)| keeps[*r].is_some());
+    let mut queue: std::collections::VecDeque<(usize, Brep, bool)> =
+        pieces.into_iter().map(|(r, p)| (r, p, false)).collect();
+    let mut out = body.clone();
+    while let Some((r, mut piece, again)) = queue.pop_front() {
+        ctx.poll()?;
+        for f in piece.face_ids().collect::<Vec<FaceId>>() {
+            let names = &piece.face(f).names;
+            let kept = names
+                .iter()
+                .any(|n| n.feature == rolling::tool::MARK && n.face == "keep");
+            let blend = !names.is_empty() && names.iter().all(|n| blend_names.contains(n));
+            piece.face_mut(f).names = if let (true, Some(k)) = (kept, keeps[r]) {
+                BTreeSet::from([FaceName::new(SIDE_MARK, format!("{}_{}", runs[r][0], k))])
+            } else if blend {
+                names.clone()
+            } else {
+                BTreeSet::new()
+            };
+        }
+        let (tool, mut facts) = sides_on_body(piece.clone(), body, picked, &out);
+        // Its contacts lie on the faces of the body they touch.
+        let touching = shared_edges(&out, &tool);
+        facts.on_face.extend(touching.on_face);
+        if keeps[r].is_none() {
+            facts
+                .on_face
+                .extend(contacts_on_body(&tool, body, &faces_of(&runs[r]), &out));
+        }
+        let op = if concave {
+            boolean::Op::Union
+        } else {
+            boolean::Op::Difference
+        };
+        match boolean::boolean_in(ctx, &out, &tool, op, &facts) {
+            Ok(joined) => out = joined,
+            Err(Error::Canceled) => return Err(Error::Canceled),
+            Err(_) if !again && !queue.is_empty() => queue.push_back((r, piece, true)),
+            Err(e) => {
+                return Err(Error::Unsupported(format!(
+                    "a rolling-ball fillet along a chain whose sharp corners differ in kind, \
+                     whose piece does not join the body: {e}"
+                )));
+            }
+        }
+    }
+    let problems = check::check(&out);
+    if !problems.is_empty() {
+        return unsupported(&format!("whose result does not check: {}", problems[0]));
+    }
+    Ok(Some(out))
+}
+
+/// The centre of the circle through `a`, `b` and `c`, or none where they lie on a line.
+fn circumcentre(a: Point3, b: Point3, c: Point3) -> Option<Point3> {
+    let (u, v) = (b - a, c - a);
+    let n = u.cross(v);
+    let nn = n.dot(n);
+    if nn <= 1e-24 {
+        return None;
+    }
+    Some(a + (n.cross(u) * v.dot(v) + v.cross(n) * u.dot(u)) / (2.0 * nn))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::PI;
+
+    use crate::{
+        blend::{fillet, force_rolling},
+        boolean::difference,
+        check,
+        geom::Surface,
+        math::{Frame, Point3, Vec2, Vec3},
+        measure,
+        mesh::{self, MeshOptions},
+        primitive::block,
+        profile::{NamedSegment, Profile},
+        sweep::extrude,
+        topo::Brep,
+    };
+
+    /// The round's radius.
+    const R: f64 = 1.0;
+
+    /// The round's section in the corner of two faces square to each other: the square of side
+    /// `R` less the quarter disk, `R²(1 − π/4)`.
+    fn area() -> f64 {
+        R * R * (1.0 - PI / 4.0)
+    }
+
+    /// What two such rounds crossing square at a corner share, the cube of side `R` in the corner
+    /// less the two quarter cylinders: `∫ (R − √(R² − t²))² dt` over `t` in `[0, R]`, which is
+    /// `R³(5/3 − π/2)`.
+    fn shared() -> f64 {
+        R.powi(3) * (5.0 / 3.0 - PI / 2.0)
+    }
+
+    /// The result valid and watertight.
+    fn sound(b: &Brep) {
+        let issues = check::check(b);
+        assert!(issues.is_empty(), "{issues:?}");
+        let m = mesh::tessellate(b, &MeshOptions::new(0.05, 0.3)).unwrap();
+        for s in b.solid_ids() {
+            assert!(mesh::report(b, &m, s).watertight());
+        }
+    }
+
+    /// The largest distance of any point of the faces of feature `w`, at even steps of their
+    /// parameters, from the nearest ball `R` round a point of the lines `centres`, each a point
+    /// and a unit direction.
+    fn off_balls(b: &Brep, centres: &[(Point3, Vec3)]) -> f64 {
+        let mut worst = 0.0f64;
+        for f in b.face_ids() {
+            if !b.face(f).names.iter().any(|n| n.feature == "w") {
+                continue;
+            }
+            let Surface::Nurbs(s) = &b.face(f).surface else {
+                panic!("a rolled round is a spline surface");
+            };
+            let ((u0, u1), (v0, v1)) = s.domain();
+            for i in 0..=32 {
+                for j in 0..=8 {
+                    let p = s.eval(
+                        u0 + (u1 - u0) * i as f64 / 32.0,
+                        v0 + (v1 - v0) * j as f64 / 8.0,
+                    );
+                    let off = centres
+                        .iter()
+                        .map(|&(o, d)| ((p - o).cross(d).norm() - R).abs())
+                        .fold(f64::INFINITY, f64::min);
+                    worst = worst.max(off);
+                }
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn a_pocket_floor_s_round_turns_its_inner_corners_and_is_cut_where_a_slot_opens_its_end() {
+        // A block 30 × 20 × 10 with a pocket sunk 6 into its top over x in [5, 25], y in [5, 15],
+        // and a slot 4 wide through its end wall at x = 5, its floor the pocket's: the floor's rim
+        // from one side of the slot round to the other is rounded `R`. At the four inner corners,
+        // where the walls close round the groove, the runs run on into the walls and share
+        // `shared()` there; at the slot's sides, where the slot's floor edge bends the other way
+        // from its corner with the end wall, each end wall's run is cut by the slot's side, square
+        // to it, so it ends on its own section.
+        let at = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+        let body = block(&at, Vec3::new(30.0, 20.0, 10.0), "b").unwrap();
+        let p = Vec2::new;
+        let sunk = Frame::new(Vec3::new(0.0, 0.0, 4.0), Vec3::Z, Vec3::X).unwrap();
+        let pocket = Profile::outline(vec![
+            NamedSegment::line(p(5.0, 5.0), p(25.0, 5.0), "front"),
+            NamedSegment::line(p(25.0, 5.0), p(25.0, 15.0), "right"),
+            NamedSegment::line(p(25.0, 15.0), p(5.0, 15.0), "back"),
+            NamedSegment::line(p(5.0, 15.0), p(5.0, 5.0), "left"),
+        ]);
+        let pocket = extrude(&pocket, &sunk, 7.0, "pocket").unwrap();
+        let slot = Profile::outline(vec![
+            NamedSegment::line(p(-1.0, 8.0), p(6.0, 8.0), "side"),
+            NamedSegment::line(p(6.0, 8.0), p(6.0, 12.0), "in"),
+            NamedSegment::line(p(6.0, 12.0), p(-1.0, 12.0), "side"),
+            NamedSegment::line(p(-1.0, 12.0), p(-1.0, 8.0), "out"),
+        ]);
+        let slot = extrude(&slot, &sunk, 7.0, "slot").unwrap();
+        let body = difference(&difference(&body, &pocket).unwrap(), &slot).unwrap();
+        let walls = ["front", "right", "back", "left"];
+        let names: Vec<String> = walls.iter().map(|w| format!("pocket.{w}")).collect();
+        let pairs: Vec<(&str, &str)> = names.iter().map(|w| ("pocket.start", w.as_str())).collect();
+        force_rolling(true);
+        let out = fillet(&body, &pairs, R, "w");
+        force_rolling(false);
+        let out = out.unwrap();
+        sound(&out);
+        let z = 4.0 + R;
+        let centres = [
+            (Point3::new(0.0, 5.0 + R, z), Vec3::X),
+            (Point3::new(0.0, 15.0 - R, z), Vec3::X),
+            (Point3::new(5.0 + R, 0.0, z), Vec3::Y),
+            (Point3::new(25.0 - R, 0.0, z), Vec3::Y),
+        ];
+        assert!(off_balls(&out, &centres) < 1e-6);
+        let edges = 20.0 + 10.0 + 20.0 + (10.0 - 4.0);
+        let expected = area() * edges - 4.0 * shared();
+        let added = measure::volume(&out) - measure::volume(&body);
+        assert!((added - expected).abs() < 1e-6, "{added} {expected}");
+    }
+
+    #[test]
+    fn an_l_block_s_top_rim_crosses_its_inner_corner_as_an_eave_turned_inside_out() {
+        // An L-shaped block 10 high, its plan the square of side 20 less the square of side 10 at
+        // one corner, its top rim rounded `R` by the rolling ball. At its five outer corners the
+        // runs carry on into the air past each other's walls and are cut one after the other:
+        // what both would take there they share, `shared()`. At its inner corner, where its walls
+        // meet at a concave edge, each run stops on the plane of the other's wall, and what both
+        // take past both walls, within the material behind the corner, is taken as well: the
+        // same `shared()` again, as an eave's corner fills it under a house's convex corner.
+        let at = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+        let p = Vec2::new;
+        let outline = Profile::outline(vec![
+            NamedSegment::line(p(0.0, 0.0), p(20.0, 0.0), "s"),
+            NamedSegment::line(p(20.0, 0.0), p(20.0, 10.0), "s"),
+            NamedSegment::line(p(20.0, 10.0), p(10.0, 10.0), "s"),
+            NamedSegment::line(p(10.0, 10.0), p(10.0, 20.0), "s"),
+            NamedSegment::line(p(10.0, 20.0), p(0.0, 20.0), "s"),
+            NamedSegment::line(p(0.0, 20.0), p(0.0, 0.0), "s"),
+        ]);
+        let body = extrude(&outline, &at, 10.0, "l").unwrap();
+        force_rolling(true);
+        let out = fillet(&body, &[("l.end", "l.s")], R, "w");
+        force_rolling(false);
+        let out = out.unwrap();
+        sound(&out);
+        let z = 10.0 - R;
+        let mut centres = Vec::new();
+        for (o, d) in [
+            (p(0.0, 0.0), p(1.0, 0.0)),
+            (p(20.0, 0.0), p(0.0, 1.0)),
+            (p(20.0, 10.0), p(-1.0, 0.0)),
+            (p(10.0, 10.0), p(0.0, 1.0)),
+            (p(10.0, 20.0), p(-1.0, 0.0)),
+            (p(0.0, 20.0), p(0.0, -1.0)),
+        ] {
+            // In from the wall, to the left of its direction round the plan.
+            let q = o + p(-d.y, d.x) * R;
+            centres.push((Point3::new(q.x, q.y, z), Vec3::new(d.x, d.y, 0.0)));
+        }
+        assert!(off_balls(&out, &centres) < 1e-6);
+        let perimeter = 80.0;
+        let expected = area() * perimeter - 5.0 * shared() + shared();
+        let taken = measure::volume(&body) - measure::volume(&out);
+        assert!((taken - expected).abs() < 1e-6, "{taken} {expected}");
+    }
+}

@@ -75,6 +75,7 @@ mod prism;
 mod rim;
 mod rolled_cross;
 mod rolled_into;
+mod rolled_mixed;
 mod rolling;
 mod run;
 mod sew;
@@ -1130,6 +1131,22 @@ fn blend_settled(
             let made = match (made, kind) {
                 (Err(Error::Unsupported(why)), Kind::Fillet { radius }) if spines.is_empty() => {
                     match rolled_into::blend(ctx, body, &picked, group, radius, kind, feature) {
+                        Ok(Some(out)) => Ok(out),
+                        Ok(None) => Err(Error::Unsupported(why)),
+                        Err(Error::Unsupported(also)) => {
+                            Err(Error::Unsupported(format!("{why}; {also}")))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                (made, _) => made,
+            };
+            // Where that refuses as well, a chain whose ends and sharp corners need more than one
+            // of those treatments is rolled a run at a time, each end treated as it suits
+            // ([`rolled_mixed`]).
+            let made = match (made, kind) {
+                (Err(Error::Unsupported(why)), Kind::Fillet { radius }) if spines.is_empty() => {
+                    match rolled_mixed::blend(ctx, body, &picked, group, radius, kind, feature) {
                         Ok(Some(out)) => Ok(out),
                         Ok(None) => Err(Error::Unsupported(why)),
                         Err(Error::Unsupported(also)) => {
