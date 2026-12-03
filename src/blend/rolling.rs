@@ -1765,12 +1765,27 @@ impl Roll<'_> {
         let v = Vec3::new(0.48, 0.6, 0.64);
         // The foot from the moved centre is carried on from the one found from `c`: near a centre
         // of curvature Newton's own point moves as far as the nearest does.
-        (0..2).any(|k| {
+        let new = (0..2).any(|k| {
             self.about(i, k).into_iter().any(|f| {
                 let (p, _, uv) = self.foot_on_at(f, c);
                 self.foot_near(f, c + v * h, uv).0.dist(p) > 1e3 * h
             })
-        })
+        });
+        if true {
+            let old = (0..2).any(|k| {
+                self.about(i, k)
+                    .into_iter()
+                    .any(|f| self.foot_on(f, c + v * h).0.dist(self.foot_on(f, c).0) > 1e3 * h)
+            });
+            let ratios: Vec<f64> = (0..2).flat_map(|k| self.about(i, k).into_iter().map(move |f| (k, f))).map(|(_, f)| {
+                let (p, _, uv) = self.foot_on_at(f, c);
+                self.foot_near(f, c + v * h, uv).0.dist(p) / h
+            }).collect();
+            let oldr: Vec<f64> = (0..2).flat_map(|k| self.about(i, k).into_iter().map(move |f| (k, f))).map(|(_, f)| self.foot_on(f, c + v * h).0.dist(self.foot_on(f, c).0) / h).collect();
+            if old != new { eprintln!("ZZF focal differs old {old} new {new} ratios new {ratios:?} old {oldr:?}"); }
+            
+        }
+        new
     }
 
     /// Whether `p` lies on face `f`, by its trimmed domain.
@@ -1901,7 +1916,18 @@ impl Roll<'_> {
     /// carried on, the section is sought again with every foot sought so
     /// ([`Roll::settled_searched`]).
     fn settled_on(&self, at: Place, c: Point3, faces: Option<[FaceId; 2]>) -> Result<Section> {
-        match self.settled_carried(at, c, faces)? {
+        let got = self.settled_carried(at, c, faces)?;
+        if let Some(sec) = &got
+        {
+            match self.settled_searched(at, c, faces) {
+                Ok(old) if old.centre.dist(sec.centre) > 1e-7 => {
+                    eprintln!("ZZC differs {:.3e} start {:?}", old.centre.dist(sec.centre), c)
+                }
+                Err(_) => eprintln!("ZZC old fails"),
+                _ => {}
+            }
+        }
+        match got {
             Some(sec) => Ok(sec),
             None => self.settled_searched(at, c, faces),
         }
@@ -1923,28 +1949,55 @@ impl Roll<'_> {
             }
             None => self.foot_at(i, k, q),
         };
+        // Feet are carried on only over short steps: from afar Newton's first steps move far,
+        // and a foot carried on along with them would keep to the part of its face it started on,
+        // where the nearest point may have passed to another, and the ball settle elsewhere than
+        // where the feet sought at each step take it. Until a step is shorter than a thousandth
+        // of the radius, the feet are sought.
         let start = [search(0, c), search(1, c)];
-        let face = [start[0].2, start[1].2];
+        let mut face = [start[0].2, start[1].2];
         let mut uv = [start[0].3, start[1].3];
-        let off_plane = |q: Point3, uv: [Vec2; 2]| {
-            let (_, na, _) = self.foot_near(face[0], q, uv[0]);
-            let (_, nb, _) = self.foot_near(face[1], q, uv[1]);
-            (q - e).dot(na.cross(nb).unit_or_zero())
+        let mut carried = false;
+        let off_plane = |q: Point3, face: [FaceId; 2], uv: [Vec2; 2], carried: bool| {
+            let n = |k: usize| {
+                if carried {
+                    self.foot_near(face[k], q, uv[k]).1
+                } else {
+                    search(k, q).1
+                }
+            };
+            (q - e).dot(n(0).cross(n(1)).unit_or_zero())
         };
-        let third = |q: Point3, uv: [Vec2; 2]| {
+        let third = |q: Point3, face: [FaceId; 2], uv: [Vec2; 2], carried: bool| {
             if self.spine {
-                off_plane(q, uv)
+                off_plane(q, face, uv, carried)
             } else {
                 (q - e).dot(along)
             }
         };
-        for _ in 0..60 {
-            let (pa, na, ua) = self.foot_near(face[0], c, uv[0]);
-            let (pb, nb, ub) = self.foot_near(face[1], c, uv[1]);
-            uv = [ua, ub];
+        for step_count in 0..60 {
+            let (pa, na, pb, nb) = if carried {
+                let (pa, na, ua) = self.foot_near(face[0], c, uv[0]);
+                let (pb, nb, ub) = self.foot_near(face[1], c, uv[1]);
+                uv = [ua, ub];
+                (pa, na, pb, nb)
+            } else {
+                let (sa, sb) = if step_count == 0 {
+                    (start[0], start[1])
+                } else {
+                    (search(0, c), search(1, c))
+                };
+                face = [sa.2, sb.2];
+                uv = [sa.3, sb.3];
+                (sa.0, sa.1, sb.0, sb.1)
+            };
             let row = if self.spine {
                 let h = 1e-6 * (1.0 + self.radius);
-                let d = |v: Vec3| (off_plane(c + v * h, uv) - off_plane(c - v * h, uv)) / (2.0 * h);
+                let d = |v: Vec3| {
+                    (off_plane(c + v * h, face, uv, carried)
+                        - off_plane(c - v * h, face, uv, carried))
+                        / (2.0 * h)
+                };
                 Vec3::new(d(Vec3::X), d(Vec3::Y), d(Vec3::Z))
             } else {
                 along
@@ -1952,12 +2005,13 @@ impl Roll<'_> {
             let f = [
                 (c - pa).dot(na) - self.side * self.radius,
                 (c - pb).dot(nb) - self.side * self.radius,
-                third(c, uv),
+                third(c, face, uv, carried),
             ];
             let Some(step) = solve3([na, nb, row], f) else {
                 return Ok(None);
             };
             c -= step;
+            carried = true;
             if step.norm() <= 1e-3 * tol::LINEAR {
                 // Settled where the feet sought over the faces are the ones carried on.
                 let (a, na, fa, _) = search(0, c);
@@ -1973,7 +2027,7 @@ impl Roll<'_> {
                 let misses = [
                     (c - a).dot(na) - self.side * self.radius,
                     (c - b).dot(nb) - self.side * self.radius,
-                    third(c, uv),
+                    third(c, face, uv, true),
                 ];
                 if misses.iter().any(|x| x.abs() > SETTLED) {
                     return Ok(None);
