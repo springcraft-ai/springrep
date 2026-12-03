@@ -158,9 +158,35 @@ struct Section {
     contact: [Point3; 2],
     face: [FaceId; 2],
     radius: Option<f64>,
+    /// Each contact's parameters on its face's surface, where the section was found by Newton on
+    /// them ([`Roll::settled_on`]).
+    feet: Option<[Vec2; 2]>,
+}
+
+/// Where Newton starts a section from: a centre, and where it is a neighbouring section's, that
+/// section's contact faces and its contacts' parameters on them, from which the new section's
+/// feet are carried on rather than sought over the faces ([`Roll::settled_on`]).
+#[derive(Clone, Copy, Debug)]
+struct Guess {
+    centre: Point3,
+    feet: Option<([FaceId; 2], [Vec2; 2])>,
+}
+
+impl From<Point3> for Guess {
+    fn from(centre: Point3) -> Guess {
+        Guess { centre, feet: None }
+    }
 }
 
 impl Section {
+    /// This section as where the next one's Newton starts.
+    fn guess(&self) -> Guess {
+        Guess {
+            centre: self.centre,
+            feet: self.feet.map(|uv| (self.face, uv)),
+        }
+    }
+
     /// The rational quadratic arc from contact 0 to contact 1: its middle control point and weight.
     fn arc(&self, radius: f64) -> Result<(Point3, f64)> {
         let (a, b) = (self.contact[0] - self.centre, self.contact[1] - self.centre);
@@ -705,6 +731,7 @@ impl Ring {
             contact: self.contact.map(|q| self.point(q, a)),
             face: self.face,
             radius: Some(radius),
+            feet: None,
         }
     }
 
@@ -1484,7 +1511,7 @@ impl Roll<'_> {
         let guess = std::cell::Cell::new(None);
         let section = |t: f64| -> Result<Section> {
             let sec = self.raw_section(t, guess.get())?;
-            guess.set(Some(sec.centre));
+            guess.set(Some(sec.guess()));
             Ok(sec)
         };
         // The slide whose far face holds the contact, if any does.
@@ -1641,19 +1668,19 @@ impl Roll<'_> {
     }
 
     /// The section at blend parameter `u` ([`Roll::place`]).
-    fn section(&self, u: f64, guess: Option<Point3>) -> Result<Section> {
+    fn section(&self, u: f64, guess: Option<Guess>) -> Result<Section> {
         self.section_at(self.place(u), guess)
     }
 
     /// The section at raw chain parameter `s`.
-    fn raw_section(&self, s: f64, guess: Option<Point3>) -> Result<Section> {
+    fn raw_section(&self, s: f64, guess: Option<Guess>) -> Result<Section> {
         self.section_at(Place::Raw(s), guess)
     }
 
     /// The section square to the chain at `at`, starting Newton from `guess`, and from the chain
     /// where there is none or Newton does not settle from it: a neighbouring section's centre lies
     /// far off where a large ball rolls round a tight bend.
-    fn section_at(&self, at: Place, guess: Option<Point3>) -> Result<Section> {
+    fn section_at(&self, at: Place, guess: Option<Guess>) -> Result<Section> {
         if let Some(ring) = &self.ring {
             let (e, _, _) = self.frame(at)?;
             let d = e - ring.frame.origin;
@@ -1680,6 +1707,7 @@ impl Roll<'_> {
                 contact: [end.point; 2],
                 face: self.links[i].faces,
                 radius: Some(self.radius),
+                feet: None,
             });
         }
         let (_, _, i) = self.frame(at)?;
@@ -1699,7 +1727,7 @@ impl Roll<'_> {
 
     /// The ball's section square to the chain at `at`, Newton started from `guess`, as
     /// [`Roll::section_at`] seeks it away from an end where the blend dies out.
-    fn ball(&self, at: Place, guess: Option<Point3>) -> Result<Section> {
+    fn ball(&self, at: Place, guess: Option<Guess>) -> Result<Section> {
         let (e, _, i) = self.frame(at)?;
         // The centre of the ball in the wedge of the two faces' tangent planes at the edge, `r`
         // from both: `(na + nb)·r/(1 + na·nb)` off it.
@@ -1714,26 +1742,29 @@ impl Roll<'_> {
         let raw = self.raw_of(at);
         if self.own_past && !self.closed && (raw < 0.0 || raw > self.total) {
             let own = Some(self.links[i].faces);
-            let start = guess.unwrap_or_else(wedge);
+            let start = guess.unwrap_or_else(|| wedge().into());
             return self
                 .settled_on(at, start, own)
-                .or_else(|err| self.settled_on(at, wedge(), own).map_err(|_| err));
+                .or_else(|err| self.settled_on(at, wedge().into(), own).map_err(|_| err));
         }
         let pivoted = |c: Point3| (0..2).rev().find_map(|k| self.pivoted(at, k, c).ok());
         match guess {
             // Where the neighbouring section's ball stopped and turned, this one most likely turns
             // too: it is sought from that centre first, then by Newton from it, then from the edge.
-            Some(g) if self.focal(i, g) => pivoted(g).map_or_else(
-                || self.settled(at, g).or_else(|_| self.settled(at, wedge())),
+            Some(g) if self.focal(i, g) => pivoted(g.centre).map_or_else(
+                || {
+                    self.settled(at, g)
+                        .or_else(|_| self.settled(at, wedge().into()))
+                },
                 Ok,
             ),
             Some(g) => self.settled(at, g).or_else(|err| {
-                pivoted(g)
-                    .map_or_else(|| self.settled(at, wedge()), Ok)
+                pivoted(g.centre)
+                    .map_or_else(|| self.settled(at, wedge().into()), Ok)
                     .map_err(|_| err)
             }),
             None => self
-                .settled(at, wedge())
+                .settled(at, wedge().into())
                 .or_else(|err| pivoted(wedge()).ok_or(err)),
         }
     }
@@ -1762,7 +1793,7 @@ impl Roll<'_> {
                 delta
             };
             let guess = end.centre + (sec.centre - end.centre) * (next / d);
-            sec = self.settled(shifted(next), guess)?;
+            sec = self.settled(shifted(next), guess.into())?;
             d = next;
         }
         Ok(sec)
@@ -1774,9 +1805,21 @@ impl Roll<'_> {
     /// ([`Roll::pivoted`]). The centre is moved along one direction lined up with no axis of the
     /// world's, along which such a round's axis is unlikely to run; where it does, the section is
     /// only sought in the other order, by Newton on the centre first.
-    fn focal(&self, i: usize, c: Point3) -> bool {
+    ///
+    /// From a neighbouring section's guess, only the faces that section touched are read, each
+    /// foot carried on from its own: a round the ball turns on is one it was touching. A ball
+    /// that has rolled onto another face reads as not turning, is sought by Newton on its centre
+    /// first, and turns where that does not settle ([`Roll::ball`]).
+    fn focal(&self, i: usize, g: Guess) -> bool {
         let h = 1e-6 * self.radius;
         let v = Vec3::new(0.48, 0.6, 0.64);
+        let c = g.centre;
+        if let Some((faces, uv)) = g.feet {
+            return (0..2).any(|k| {
+                let (p, _, u) = self.foot_near(faces[k], c, uv[k]);
+                self.foot_near(faces[k], c + v * h, u).0.dist(p) > 1e3 * h
+            });
+        }
         // The foot from the moved centre is carried on from the one found from `c`: near a centre
         // of curvature Newton's own point moves as far as the nearest does.
         (0..2).any(|k| {
@@ -1893,6 +1936,7 @@ impl Roll<'_> {
                     contact,
                     face,
                     radius: Some(r),
+                    feet: None,
                 });
             }
         }
@@ -1900,7 +1944,7 @@ impl Roll<'_> {
     }
 
     /// The section square to the chain at `at` by Newton steps from the centre `c`.
-    fn settled(&self, at: Place, c: Point3) -> Result<Section> {
+    fn settled(&self, at: Place, c: Guess) -> Result<Section> {
         self.settled_on(at, c, None)
     }
 
@@ -1914,10 +1958,10 @@ impl Roll<'_> {
     /// start and where they settle; where the faces or the feet found there differ from those
     /// carried on, the section is sought again with every foot sought so
     /// ([`Roll::settled_searched`]).
-    fn settled_on(&self, at: Place, c: Point3, faces: Option<[FaceId; 2]>) -> Result<Section> {
+    fn settled_on(&self, at: Place, c: Guess, faces: Option<[FaceId; 2]>) -> Result<Section> {
         match self.settled_carried(at, c, faces)? {
             Some(sec) => Ok(sec),
-            None => self.settled_searched(at, c, faces),
+            None => self.settled_searched(at, c.centre, faces),
         }
     }
 
@@ -1926,10 +1970,11 @@ impl Roll<'_> {
     fn settled_carried(
         &self,
         at: Place,
-        mut c: Point3,
+        guess: Guess,
         faces: Option<[FaceId; 2]>,
     ) -> Result<Option<Section>> {
         let (e, along, i) = self.frame(at)?;
+        let mut c = guess.centre;
         let search = |k: usize, q: Point3| match faces {
             Some(f) => {
                 let (p, n, uv) = self.foot_on_at(f[k], q);
@@ -1941,11 +1986,20 @@ impl Roll<'_> {
         // and a foot carried on along with them would keep to the part of its face it started on,
         // where the nearest point may have passed to another, and the ball settle elsewhere than
         // where the feet sought at each step take it. Until a step is shorter than a thousandth
-        // of the radius, the feet are sought.
-        let start = [search(0, c), search(1, c)];
-        let mut face = [start[0].2, start[1].2];
-        let mut uv = [start[0].3, start[1].3];
-        let mut carried = false;
+        // of the radius, the feet are sought. A neighbouring section's feet on the faces sought
+        // are carried on into the first step; where that step is a long one, it is taken again
+        // from feet sought.
+        let hinted = guess.feet.filter(|(f, _)| faces.is_none_or(|g| g == *f));
+        let (mut face, mut uv, mut carried) = match hinted {
+            Some((f, uv)) => (f, uv, true),
+            None => {
+                let start = [search(0, c), search(1, c)];
+                ([start[0].2, start[1].2], [start[0].3, start[1].3], false)
+            }
+        };
+        // Whether `face` and `uv` are feet just sought at `c`, and whether a step has been taken.
+        let mut fresh = hinted.is_none();
+        let mut stepped = false;
         let off_plane = |q: Point3, face: [FaceId; 2], uv: [Vec2; 2], carried: bool| {
             let n = |k: usize| {
                 if carried {
@@ -1963,15 +2017,19 @@ impl Roll<'_> {
                 (q - e).dot(along)
             }
         };
-        for step_count in 0..60 {
+        for _ in 0..61 {
             let (pa, na, pb, nb) = if carried {
                 let (pa, na, ua) = self.foot_near(face[0], c, uv[0]);
                 let (pb, nb, ub) = self.foot_near(face[1], c, uv[1]);
                 uv = [ua, ub];
                 (pa, na, pb, nb)
             } else {
-                let (sa, sb) = if step_count == 0 {
-                    (start[0], start[1])
+                // Feet just sought at `c` are not sought again.
+                let (sa, sb) = if fresh {
+                    let found = |k: usize| (self.foot_near(face[k], c, uv[k]), face[k]);
+                    let ((pa, na, ua), fa) = found(0);
+                    let ((pb, nb, ub), fb) = found(1);
+                    ((pa, na, fa, ua), (pb, nb, fb, ub))
                 } else {
                     (search(0, c), search(1, c))
                 };
@@ -1998,6 +2056,17 @@ impl Roll<'_> {
             let Some(step) = solve3([na, nb, row], f) else {
                 return Ok(None);
             };
+            fresh = false;
+            if carried && !stepped && step.norm() > 1e-3 * self.radius {
+                // A long first step from a neighbour's feet: taken again from feet sought.
+                carried = false;
+                fresh = true;
+                let start = [search(0, c), search(1, c)];
+                face = [start[0].2, start[1].2];
+                uv = [start[0].3, start[1].3];
+                continue;
+            }
+            stepped = true;
             c -= step;
             carried = step.norm() <= 1e-3 * self.radius;
             if step.norm() <= 1e-3 * tol::LINEAR {
@@ -2028,6 +2097,7 @@ impl Roll<'_> {
                     contact: [a, b],
                     face: [fa, fb],
                     radius: Some(self.radius),
+                    feet: Some(uv),
                 }));
             }
         }
@@ -2042,12 +2112,16 @@ impl Roll<'_> {
         faces: Option<[FaceId; 2]>,
     ) -> Result<Section> {
         let (e, along, i) = self.frame(at)?;
-        let foot = |k: usize, q: Point3| match faces {
+        let found = |k: usize, q: Point3| match faces {
             Some(f) => {
-                let (p, n) = self.foot_on(f[k], q);
-                (p, n, f[k])
+                let (p, n, uv) = self.foot_on_at(f[k], q);
+                (p, n, f[k], uv)
             }
-            None => self.foot(i, k, q),
+            None => self.foot_at(i, k, q),
+        };
+        let foot = |k: usize, q: Point3| {
+            let (p, n, f, _) = found(k, q);
+            (p, n, f)
         };
         // The centres' path runs along both contact normals' cross product: square to it, the
         // plane through the centre holds both contacts.
@@ -2089,8 +2163,8 @@ impl Roll<'_> {
             })?;
             c -= step;
             if step.norm() <= 1e-3 * tol::LINEAR {
-                let (a, na, fa) = foot(0, c);
-                let (b, nb, fb) = foot(1, c);
+                let (a, na, fa, ua) = found(0, c);
+                let (b, nb, fb, ub) = found(1, c);
                 // Settled only where every condition is met there too: near the axis of a side's
                 // cylinder of the ball's radius, where every point of a circle of it is as near,
                 // the plane's row is as steep as the foot there turns fast, so a negligible step
@@ -2107,6 +2181,7 @@ impl Roll<'_> {
                     contact: [a, b],
                     face: [fa, fb],
                     radius: Some(self.radius),
+                    feet: Some([ua, ub]),
                 });
             }
         }
@@ -2155,9 +2230,9 @@ impl Roll<'_> {
                 continue;
             }
             let from = if j == 0 {
-                secs[1].centre
+                secs[1].guess()
             } else {
-                secs[n - 1].centre
+                secs[n - 1].guess()
             };
             let limit = self.settled_on(at, from, Some(faces));
             let Ok(limit) = limit else {
@@ -2304,6 +2379,7 @@ impl Roll<'_> {
             contact: [a, b],
             face: [fa, fb],
             radius: None,
+            feet: None,
         })
     }
 
@@ -2371,6 +2447,7 @@ impl Roll<'_> {
             contact: [a, b],
             face: [fa, fb],
             radius: None,
+            feet: None,
         })
     }
 
@@ -2429,6 +2506,7 @@ impl Roll<'_> {
                     contact: [a, b],
                     face: [fa, fb],
                     radius: Some(r),
+                    feet: None,
                 });
             }
         }
@@ -2502,9 +2580,9 @@ impl Roll<'_> {
         let short = 1.0 - 1e-6;
         let back = (self.links[i].len * short).min(4.0 * self.radius / speed(i, self.links[i].len));
         let fwd = (self.links[next].len * short).min(4.0 * self.radius / speed(next, 0.0));
-        let g = |t: f64, guess: Option<Point3>| -> Result<(f64, Point3)> {
+        let g = |t: f64, guess: Option<Guess>| -> Result<(f64, Guess)> {
             let sec = self.raw_section(t, guess)?;
-            Ok((self.across(j, k, &sec)?, sec.centre))
+            Ok((self.across(j, k, &sec)?, sec.guess()))
         };
         let steps = 32;
         let mut guess = None;
@@ -2623,7 +2701,7 @@ impl Roll<'_> {
         for i in 0..=KNOT_STEPS {
             let t = a + (b - a) * i as f64 / KNOT_STEPS as f64;
             let sec = self.section(t, guess)?;
-            guess = Some(sec.centre);
+            guess = Some(sec.guess());
             steps.push((t, sec));
         }
         let mut out = Vec::new();
@@ -2633,10 +2711,10 @@ impl Roll<'_> {
                 if s0.face[k] != s1.face[k] {
                     continue;
                 }
-                let guess = std::cell::Cell::new(Some(s0.centre));
+                let guess = std::cell::Cell::new(Some(s0.guess()));
                 let at = |t: f64| -> Result<Point3> {
                     let sec = self.section(t, guess.get())?;
-                    guess.set(Some(sec.centre));
+                    guess.set(Some(sec.guess()));
                     Ok(sec.contact[k])
                 };
                 let surface = self.surface(s0.face[k]);
@@ -2658,7 +2736,7 @@ impl Roll<'_> {
         let guess = std::cell::Cell::new(None);
         let g = |s: f64| -> Result<f64> {
             let sec = self.section(s, guess.get())?;
-            guess.set(Some(sec.centre));
+            guess.set(Some(sec.guess()));
             Ok(e.side(sec.at(v)?))
         };
         let g0 = g(from)?;
@@ -2722,7 +2800,7 @@ impl Roll<'_> {
         let guess = std::cell::Cell::new(None);
         let g = |s: f64| -> Result<f64> {
             let sec = self.section(s, guess.get())?;
-            guess.set(Some(sec.centre));
+            guess.set(Some(sec.guess()));
             let p = sec.contact[k];
             let t = nearest_param(c, p, x.range)?;
             let (q, d) = c.d1(t);
@@ -2779,7 +2857,7 @@ impl Roll<'_> {
         let guess = std::cell::Cell::new(None);
         let g = |s: f64| -> Result<f64> {
             let sec = self.section(s, guess.get())?;
-            guess.set(Some(sec.centre));
+            guess.set(Some(sec.guess()));
             Ok(e.side(sec.at(v)?))
         };
         let step = 1e-3 * self.radius;
@@ -2819,8 +2897,8 @@ impl Roll<'_> {
         let h = 1e-4;
         let across = sec.at((v + h).min(1.0))? - sec.at((v - h).max(0.0))?;
         let step = 1e-4 * self.radius;
-        let along = self.section(s + step, Some(sec.centre))?.at(v)?
-            - self.section(s - step, Some(sec.centre))?.at(v)?;
+        let along = self.section(s + step, Some(sec.guess()))?.at(v)?
+            - self.section(s - step, Some(sec.guess()))?.at(v)?;
         let Some(n) = across.cross(along).unit() else {
             return unsupported("whose trim crosses a section that closes up");
         };
@@ -3152,11 +3230,14 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
         let mut secs = Vec::with_capacity(n + 1);
         for &t in &params {
             let s = roll.section_at(roll.place_in(link, t), guess)?;
-            guess = Some(s.centre);
+            guess = Some(s.guess());
             secs.push(s);
         }
-        guess = Some(secs[0].centre);
-        let mid = roll.section_at(roll.place_in(link, 0.5 * (a + b)), Some(secs[n / 2].centre))?;
+        guess = Some(secs[0].guess());
+        let mid = roll.section_at(
+            roll.place_in(link, 0.5 * (a + b)),
+            Some(secs[n / 2].guess()),
+        )?;
         // A ball's end section at a junction or a vertex where the faces either side meet, and
         // the chain runs on, tangent only to within the tolerance (an outline whose line and arc
         // are given to six figures) is the ball on the faces beyond, square to the link beyond:
@@ -3179,7 +3260,7 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
                         Place::On(i, d)
                     }
                 };
-                if let Ok(s) = roll.settled_on(own, secs[idx].centre, Some(mid.face)) {
+                if let Ok(s) = roll.settled_on(own, secs[idx].guess(), Some(mid.face)) {
                     secs[idx] = s;
                 }
             }
@@ -3240,7 +3321,7 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
         let mut worst = 0.0f64;
         for (i, near) in secs[..n].iter().enumerate() {
             let t = a + (b - a) * (i as f64 + 0.5) / n as f64;
-            let s = roll.section_at(roll.place_in(link, t), Some(near.centre))?;
+            let s = roll.section_at(roll.place_in(link, t), Some(near.guess()))?;
             if s.face != mid.face {
                 return unsupported("whose contact changes face inside a segment");
             }
@@ -3647,7 +3728,7 @@ fn stretch(
     let mut f = |i: usize, s: f64, afresh: bool| -> Result<f64> {
         let at = roll.on(i, s);
         let sec = roll.section_at(Place::On(at.0, at.1), if afresh { None } else { guess })?;
-        guess = Some(sec.centre);
+        guess = Some(sec.guess());
         roll.speed(at, &sec)
     };
     // The raw intervals between the stretch's ends and vertices, each with the link its sections
@@ -3704,7 +3785,7 @@ fn stretch(
                 continue;
             }
             let shared = roll.section_at(on_place(roll, owner, cut), None)?;
-            let own = roll.section_at(on_place(roll, link, cut), Some(shared.centre))?;
+            let own = roll.section_at(on_place(roll, link, cut), Some(shared.guess()))?;
             run_to(roll, link, cut, &own, shared.centre)?
         };
         if at_end {
@@ -3872,7 +3953,7 @@ fn along_of(roll: &Roll, from: Option<Point3>) -> Result<Option<Along>> {
 /// without a gap.
 fn meet(roll: &Roll, a: usize, b: usize, v: f64) -> Result<(f64, f64)> {
     let ca = roll.section_at(on_place(roll, a, v), None)?;
-    let cb = roll.section_at(on_place(roll, b, v), Some(ca.centre))?;
+    let cb = roll.section_at(on_place(roll, b, v), Some(ca.guess()))?;
     let path = path_at(roll, a, v, &ca)?;
     let ahead = (cb.centre - ca.centre).dot(path);
     // Run the one behind on to the other.
@@ -3893,7 +3974,7 @@ fn cross_on(roll: &Roll, i: usize, v: f64, at: usize, k: usize) -> Result<f64> {
     let mut guess = None;
     let mut g = |s: f64| -> Result<f64> {
         let sec = roll.section_at(on_place(roll, i, s), guess)?;
-        guess = Some(sec.centre);
+        guess = Some(sec.guess());
         roll.across(j, k, &sec)
     };
     let step = 1e-6 * roll.radius.max(1e-3);
@@ -3941,11 +4022,11 @@ fn path_at(roll: &Roll, i: usize, v: f64, sec: &Section) -> Result<Vec3> {
 fn run_to(roll: &Roll, i: usize, v: f64, from: &Section, to: Point3) -> Result<f64> {
     let path = path_at(roll, i, v, from)?;
     let mut d = 0.0;
-    let mut guess = Some(from.centre);
+    let mut guess = Some(from.guess());
     for _ in 0..8 {
         let at = roll.on(i, v + d);
         let sec = roll.section_at(on_place(roll, i, v + d), guess)?;
-        guess = Some(sec.centre);
+        guess = Some(sec.guess());
         let gap = (sec.centre - to).dot(path);
         if gap.abs() <= 1e-15 * (1.0 + roll.radius) {
             break;

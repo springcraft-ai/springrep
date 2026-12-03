@@ -153,6 +153,7 @@ impl Piece {
                     contact: tb.tube.map(|a| centre + tb.frame.radial(a) * radius),
                     face: tb.face,
                     radius: Some(radius),
+                    feet: None,
                 }
             }
             Piece::Ring(r) => r.section(t, radius),
@@ -164,6 +165,7 @@ impl Piece {
                     .map(|(e, shift)| on_ellipse(e, t - shift)),
                 face: pp.face,
                 radius: Some(radius),
+                feet: None,
             },
         }
     }

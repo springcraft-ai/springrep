@@ -87,12 +87,13 @@ pub(super) fn solid(
         q1: Point3,
         q2: Point3,
         centre: Point3,
+        guess: super::Guess,
     }
     // Both lie in the plane of the section's arc, which a contact off the plane square to the
     // chain takes out of that plane: `q2` where the arc's plane meets the kept plane, past the
     // chain's line there.
     let n_keep = keep_plane.frame.z;
-    let behind = |t: f64, guess: Option<Point3>| -> Result<Behind> {
+    let behind = |t: f64, guess: Option<super::Guess>| -> Result<Behind> {
         let sec = roll.section(t, guess)?;
         let (p, d, _) = roll.frame(roll.place(t))?;
         let (ck, cl) = (sec.contact[kk], sec.contact[kl]);
@@ -114,6 +115,7 @@ pub(super) fn solid(
             q1: cl + off * lift,
             q2: ck + on * (reach + lift),
             centre: sec.centre,
+            guess: sec.guess(),
         })
     };
 
@@ -144,7 +146,7 @@ pub(super) fn solid(
                     continue;
                 }
                 let b = behind(t, guess)?;
-                guess = Some(b.centre);
+                guess = Some(b.guess);
                 r1.push(b.q1);
                 r2.push(b.q2);
             }
@@ -205,7 +207,7 @@ pub(super) fn solid(
     let mut at: Vec<Bound> = Vec::with_capacity(bounds.len());
     for (bi, &s) in bounds.iter().enumerate() {
         let sec = roll.section(s, None)?;
-        let b = behind(s, Some(sec.centre))?;
+        let b = behind(s, Some(sec.guess()))?;
         let vk = vertex_at(&mut out, b.keep);
         let vl = vertex_at(&mut out, b.lifted);
         let v1 = vertex_at(&mut out, b.q1);
@@ -365,8 +367,8 @@ pub(super) fn solid(
         let s = bounds[bi];
         let b = &at[bi];
         let step = 1e-3 * roll.radius;
-        let ahead = roll.section(s + step, Some(b.centre))?.centre;
-        let behind_ = roll.section(s - step, Some(b.centre))?.centre;
+        let ahead = roll.section(s + step, Some(b.centre.into()))?.centre;
+        let behind_ = roll.section(s - step, Some(b.centre.into()))?.centre;
         let along = (ahead - behind_) * outward;
         let pts = [b.v[0], b.v[1], b.v[2], b.v[3]].map(|v| out.vertex(v).point);
         let normal = (pts[1] - pts[0]).cross(pts[3] - pts[0]);
@@ -438,8 +440,9 @@ fn lifted(
         contact: [Point3; 2],
         q: [Point3; 3],
         centre: Point3,
+        guess: super::Guess,
     }
-    let behind = |t: f64, guess: Option<Point3>| -> Result<Behind> {
+    let behind = |t: f64, guess: Option<super::Guess>| -> Result<Behind> {
         let sec = roll.section(t, guess)?;
         // The chain's point, taken into the plane of the section's arc, which a section square
         // to the centres' path need not hold it in.
@@ -464,6 +467,7 @@ fn lifted(
                 sec.contact[1] + a1 * lift,
             ],
             centre: sec.centre,
+            guess: sec.guess(),
         })
     };
     // Each segment's three curves behind its contacts, interpolated at its own parameters.
@@ -488,7 +492,7 @@ fn lifted(
                     continue;
                 }
                 let b = behind(t, guess)?;
-                guess = Some(b.centre);
+                guess = Some(b.guess);
                 for (row, q) in piece.iter_mut().zip(b.q) {
                     row.push(q);
                 }
@@ -550,7 +554,7 @@ fn lifted(
     let mut at: Vec<Bound> = Vec::with_capacity(bounds.len());
     for &s in &bounds {
         let sec = roll.section(s, None)?;
-        let b = behind(s, Some(sec.centre))?;
+        let b = behind(s, Some(sec.guess()))?;
         let (c, q) = (b.contact, b.q);
         let v = [c[0], c[1], q[0], q[1], q[2]].map(|p| vertex_at(&mut out, p));
         let arc = out.add_edge(Curve::Nurbs(Box::new(sec.curve()?)), (0.0, 1.0), v[0], v[1]);
@@ -676,8 +680,8 @@ fn lifted(
         let s = bounds[bi];
         let b = &at[bi];
         let step = 1e-3 * roll.radius;
-        let ahead = roll.section(s + step, Some(b.centre))?.centre;
-        let behind_ = roll.section(s - step, Some(b.centre))?.centre;
+        let ahead = roll.section(s + step, Some(b.centre.into()))?.centre;
+        let behind_ = roll.section(s - step, Some(b.centre.into()))?.centre;
         let along = (ahead - behind_) * outward;
         let pts = b.v.map(|v| out.vertex(v).point);
         let normal = (pts[1] - pts[0]).cross(pts[3] - pts[0]);
