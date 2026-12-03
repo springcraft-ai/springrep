@@ -123,24 +123,37 @@ pub(super) fn solid(
     let mut q2s: Vec<BSpline> = Vec::with_capacity(segments.len());
     for sg in segments {
         ctx.poll()?;
-        let count = sg.contact()[0].control_points().len();
-        if count < 4 {
+        let steps = sg.even_steps();
+        if steps.iter().any(|p| p.len() < 4) {
             return unsupported("made as a solid of too few sections");
         }
-        let params: Vec<f64> = (0..count)
-            .map(|i| sg.a + (sg.b - sg.a) * i as f64 / (count - 1) as f64)
-            .collect();
+        // Piece by piece, each piece's first point the one before's last, found once.
         let mut guess = None;
-        let (mut a1, mut a2) = (Vec::with_capacity(count), Vec::with_capacity(count));
-        for &t in &params {
-            let b = behind(t, guess)?;
-            guess = Some(b.centre);
-            a1.push(b.q1);
-            a2.push(b.q2);
+        let (mut a1, mut a2): (Vec<Vec<Point3>>, Vec<Vec<Point3>>) = (Vec::new(), Vec::new());
+        for params in &steps {
+            let (mut r1, mut r2) = (
+                Vec::with_capacity(params.len()),
+                Vec::with_capacity(params.len()),
+            );
+            for (i, &t) in params.iter().enumerate() {
+                if i == 0
+                    && let (Some(p1), Some(p2)) = (a1.last(), a2.last())
+                {
+                    r1.push(*p1.last().expect("a point"));
+                    r2.push(*p2.last().expect("a point"));
+                    continue;
+                }
+                let b = behind(t, guess)?;
+                guess = Some(b.centre);
+                r1.push(b.q1);
+                r2.push(b.q2);
+            }
+            a1.push(r1);
+            a2.push(r2);
         }
         let (q1, q2) = (
-            BSpline::interpolate_at(&a1, &params)?,
-            BSpline::interpolate_at(&a2, &params)?,
+            super::interpolated_pieces(&a1, &steps)?,
+            super::interpolated_pieces(&a2, &steps)?,
         );
         let same = |c: &BSpline| {
             let (x, y) = (c.knots(), sg.contact()[kl].knots());
@@ -457,26 +470,37 @@ fn lifted(
     let mut qs: Vec<[BSpline; 3]> = Vec::with_capacity(segments.len());
     for sg in segments {
         ctx.poll()?;
-        let count = sg.contact()[0].control_points().len();
-        if count < 4 {
+        let steps = sg.even_steps();
+        if steps.iter().any(|p| p.len() < 4) {
             return unsupported("made as a solid of too few sections");
         }
-        let params: Vec<f64> = (0..count)
-            .map(|i| sg.a + (sg.b - sg.a) * i as f64 / (count - 1) as f64)
-            .collect();
+        // Piece by piece, each piece's first point the one before's last, found once.
         let mut guess = None;
-        let mut rows: [Vec<Point3>; 3] = std::array::from_fn(|_| Vec::with_capacity(count));
-        for &t in &params {
-            let b = behind(t, guess)?;
-            guess = Some(b.centre);
-            for (row, q) in rows.iter_mut().zip(b.q) {
-                row.push(q);
+        let mut rows: [Vec<Vec<Point3>>; 3] = std::array::from_fn(|_| Vec::new());
+        for params in &steps {
+            let mut piece: [Vec<Point3>; 3] =
+                std::array::from_fn(|_| Vec::with_capacity(params.len()));
+            for (i, &t) in params.iter().enumerate() {
+                if i == 0 && !rows[0].is_empty() {
+                    for (row, done) in piece.iter_mut().zip(&rows) {
+                        row.push(*done.last().and_then(|r| r.last()).expect("a point"));
+                    }
+                    continue;
+                }
+                let b = behind(t, guess)?;
+                guess = Some(b.centre);
+                for (row, q) in piece.iter_mut().zip(b.q) {
+                    row.push(q);
+                }
+            }
+            for (row, p) in rows.iter_mut().zip(piece) {
+                row.push(p);
             }
         }
         let q = [
-            BSpline::interpolate_at(&rows[0], &params)?,
-            BSpline::interpolate_at(&rows[1], &params)?,
-            BSpline::interpolate_at(&rows[2], &params)?,
+            super::interpolated_pieces(&rows[0], &steps)?,
+            super::interpolated_pieces(&rows[1], &steps)?,
+            super::interpolated_pieces(&rows[2], &steps)?,
         ];
         let same = |c: &BSpline| {
             let (x, y) = (c.knots(), sg.contact()[0].knots());

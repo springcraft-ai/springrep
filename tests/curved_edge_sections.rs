@@ -298,8 +298,10 @@ fn a_spline_prisms_rim_takes_a_chamfer_by_pappus() {
     close(measure::volume(&out), area0 * h - removed, 1e-11, "volume");
     let area = 2.0 * area0 + l * h - (d * l - PI * d * d) - d * l + SQRT_2 * d * (l - PI * d);
     close(measure::area(&out), area, 1e-11, "area");
-    // A bevel face for each of the ten cubic pieces, beside the prism's three faces.
-    assert_eq!((faces_of(&out, "c"), out.face_count()), (10, 13));
+    // One bevel face all round, beside the prism's three faces: the bevel is fitted piece by
+    // piece between the outline's knots, and the pieces are joined into one spline with knots
+    // where they meet.
+    assert_eq!((faces_of(&out, "c"), out.face_count()), (1, 4));
 }
 
 /// A 20 × 20 block 10 high, its top cut to the plane z = 7.5 − x/4.
@@ -717,5 +719,6 @@ fn a_spline_prisms_rim_takes_a_chamfer_of_a_distance_and_an_angle_by_pappus() {
     let area = 2.0 * area0 + l * h - (d * l - PI * d * d) - wall * l
         + (d * d + wall * wall).sqrt() * (l - PI * d);
     close(measure::area(&out), area, 1e-11, "area");
-    assert_eq!((faces_of(&out, "c"), out.face_count()), (10, 13));
+    // One bevel face all round, its pieces joined as the chamfer's of a distance are.
+    assert_eq!((faces_of(&out, "c"), out.face_count()), (1, 4));
 }

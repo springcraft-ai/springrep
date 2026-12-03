@@ -2818,6 +2818,9 @@ struct Segment {
     link: usize,
     face: [FaceId; 2],
     form: Form,
+    /// Where the segment is fitted pieces joined ([`joined_pieces`]), each piece's span and how
+    /// many sections it was fitted through, evenly; empty where it is fitted whole.
+    pieces: Vec<(f64, f64, usize)>,
 }
 
 /// A piece of the section arc at a bound: its range across, from 0 to 1, its edge, and the segment
@@ -2834,6 +2837,24 @@ enum Form {
 }
 
 impl Segment {
+    /// The parameters a fitted segment's sections were taken at, piece by piece: each piece's
+    /// even steps, the first of each after the first being the last of the one before.
+    fn even_steps(&self) -> Vec<Vec<f64>> {
+        let even = |a: f64, b: f64, count: usize| -> Vec<f64> {
+            (0..count)
+                .map(|i| a + (b - a) * i as f64 / (count.max(2) - 1) as f64)
+                .collect()
+        };
+        if self.pieces.is_empty() {
+            return vec![even(
+                self.a,
+                self.b,
+                self.contact()[0].control_points().len(),
+            )];
+        }
+        self.pieces.iter().map(|&(a, b, n)| even(a, b, n)).collect()
+    }
+
     /// The fitted surface, of a segment that is fitted.
     fn surface(&self) -> &NurbsSurface {
         match &self.form {
@@ -3007,6 +3028,7 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
                     surface: Box::new(surface),
                     contact: Box::new([c0, c1]),
                 },
+                pieces: Vec::new(),
             }
         };
         if worst <= FIT * tol::LINEAR {
@@ -3031,6 +3053,168 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
         last = Some(worst);
     }
     Ok(best.map(|(_, s)| s))
+}
+
+/// Fitted segments that follow one another along one span, each cut from the next only where the
+/// sections lose their smoothness at a knot ([`Roll::face_knots`], [`Roll::edge_knots`]), as one
+/// segment: its surface and contact curves each the pieces' own, run on one after another, their
+/// knot vectors joined with the degree's multiplicity where they meet, so the face is exactly the
+/// pieces' and smooth only as far as they are there. None where the pieces do not touch the same
+/// faces, or their rows where they meet, which each fits through the section there, differ by more
+/// than a hundredth of the fit's tolerance.
+fn joined_pieces(roll: &Roll, pieces: &[Segment]) -> Option<Segment> {
+    let first = pieces.first()?;
+    if pieces.len() < 2 {
+        return None;
+    }
+    let mut surfaces = Vec::with_capacity(pieces.len());
+    let mut contacts: [Vec<&BSpline>; 2] = [Vec::new(), Vec::new()];
+    for sg in pieces {
+        let Form::Fitted { surface, contact } = &sg.form else {
+            return None;
+        };
+        if sg.face != first.face {
+            return None;
+        }
+        surfaces.push(surface.as_ref());
+        contacts[0].push(&contact[0]);
+        contacts[1].push(&contact[1]);
+    }
+    let near = 0.01 * FIT * tol::LINEAR;
+    let surface = joined_surface(&surfaces, near)?;
+    let contact = [
+        joined_curve(&contacts[0], near)?,
+        joined_curve(&contacts[1], near)?,
+    ];
+    let (a, b) = (first.a, pieces.last()?.b);
+    Some(Segment {
+        a,
+        b,
+        link: roll.link_at(0.5 * (a + b)),
+        face: first.face,
+        form: Form::Fitted {
+            surface: Box::new(surface),
+            contact: Box::new(contact),
+        },
+        pieces: pieces
+            .iter()
+            .map(|sg| (sg.a, sg.b, sg.contact()[0].control_points().len()))
+            .collect(),
+    })
+}
+
+/// The curve through `points` at `params`, piece by piece as a segment's [`Segment::even_steps`]
+/// are, each piece interpolated at its own and the pieces joined ([`joined_curve`]): a curve with
+/// the knots of the segment's own contact curves.
+fn interpolated_pieces(points: &[Vec<Point3>], params: &[Vec<f64>]) -> Result<BSpline> {
+    let curves: Vec<BSpline> = points
+        .iter()
+        .zip(params)
+        .map(|(p, t)| BSpline::interpolate_at(p, t))
+        .collect::<Result<_>>()?;
+    if curves.len() == 1 {
+        return Ok(curves.into_iter().next().expect("one curve"));
+    }
+    let refs: Vec<&BSpline> = curves.iter().collect();
+    joined_curve(&refs, tol::LINEAR).map_or_else(
+        || unsupported("made as a solid of pieces that do not join"),
+        Ok,
+    )
+}
+
+/// Clamped knot vectors of degree `p`, each ending where the next starts, as one: each inner
+/// meeting kept `p` times.
+fn joined_knots(knots: &[&[f64]], p: usize) -> Option<Vec<f64>> {
+    let mut out: Vec<f64> = Vec::new();
+    for (j, k) in knots.iter().enumerate() {
+        let n = k.len();
+        if n < 2 * (p + 1) {
+            return None;
+        }
+        if j == 0 {
+            out.extend_from_slice(&k[..n - 1]);
+        } else {
+            if (k[0] - out[out.len() - 1]).abs() > 1e-12 * (1.0 + k[0].abs()) {
+                return None;
+            }
+            let last = j + 1 == knots.len();
+            out.extend_from_slice(&k[p + 1..if last { n } else { n - 1 }]);
+        }
+    }
+    Some(out)
+}
+
+/// Cubic curves, each ending where the next starts to within `near`, as one ([`joined_knots`]).
+fn joined_curve(curves: &[&BSpline], near: f64) -> Option<BSpline> {
+    let p = curves[0].degree();
+    if curves.iter().any(|c| c.degree() != p || c.is_periodic()) {
+        return None;
+    }
+    let knots: Vec<&[f64]> = curves.iter().map(|c| c.knots()).collect();
+    let knots = joined_knots(&knots, p)?;
+    let mut ctrl: Vec<Vec3> = curves[0].control_points().to_vec();
+    for c in &curves[1..] {
+        let pts = c.control_points();
+        if ctrl.last()?.dist(pts[0]) > near {
+            return None;
+        }
+        ctrl.extend_from_slice(&pts[1..]);
+    }
+    BSpline::new(p, knots, ctrl).ok()
+}
+
+/// Surfaces fitted along `u`, each starting where the one before ends to within `near` and alike
+/// across, as one ([`joined_knots`]).
+fn joined_surface(surfaces: &[&NurbsSurface], near: f64) -> Option<NurbsSurface> {
+    let s0 = surfaces[0];
+    let (pu, pv) = s0.degrees();
+    let across = s0.counts().1;
+    let vk = s0.knots().1.to_vec();
+    if surfaces.iter().any(|s| {
+        s.degrees() != (pu, pv)
+            || s.counts().1 != across
+            || s.knots().1 != vk.as_slice()
+            || s.weights().is_some() != s0.weights().is_some()
+            || s.u_period().is_some()
+    }) {
+        return None;
+    }
+    let knots: Vec<&[f64]> = surfaces.iter().map(|s| s.knots().0).collect();
+    let knots = joined_knots(&knots, pu)?;
+    let mut ctrl: Vec<Vec3> = Vec::new();
+    let mut weights: Vec<f64> = Vec::new();
+    for (j, s) in surfaces.iter().enumerate() {
+        let pts = s.control_points();
+        let w = s.weights();
+        let skip = if j == 0 { 0 } else { across };
+        if j > 0 {
+            // The row where they meet: the one before's last, which this one's first must match.
+            let n = ctrl.len();
+            for k in 0..across {
+                if ctrl[n - across + k].dist(pts[k]) > near {
+                    return None;
+                }
+                if let Some(w) = w
+                    && (weights[n - across + k] - w[k]).abs() > 1e-9
+                {
+                    return None;
+                }
+            }
+        }
+        ctrl.extend_from_slice(&pts[skip..]);
+        if let Some(w) = w {
+            weights.extend_from_slice(&w[skip..]);
+        }
+    }
+    let count = ctrl.len() / across;
+    NurbsSurface::new(
+        (pu, pv),
+        (knots, vk),
+        (count, across),
+        ctrl,
+        s0.weights().is_some().then_some(weights),
+    )
+    .ok()
 }
 
 /// An end's trim: `s*` against `v`, and the fitted curve of the points where it meets the plane.
@@ -4567,6 +4751,7 @@ fn rolled(
                 link: roll.link_at(0.5 * (a + b)),
                 face: p.piece.face(),
                 form: Form::Exact(Box::new(p)),
+                pieces: Vec::new(),
             });
             continue;
         }
@@ -4615,9 +4800,15 @@ fn rolled(
             continue;
         }
         let mut from = a;
+        let mut pieces = Vec::with_capacity(knots.len() + 1);
         for t in knots.into_iter().chain([b]) {
-            segments.push(fit(&roll, from, t)?);
+            pieces.push(fit(&roll, from, t)?);
             from = t;
+        }
+        // The pieces are one face: a spline whose knots stand where they meet.
+        match joined_pieces(&roll, &pieces) {
+            Some(whole) => segments.push(whole),
+            None => segments.extend(pieces),
         }
     }
     // The bounds, the segments' own.

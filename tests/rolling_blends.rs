@@ -870,8 +870,9 @@ fn a_rolling_ball_rounds_the_rim_of_a_spline_prism() {
         "volume {v} against {volume}"
     );
     assert!((a - area).abs() < 1e-9 * area, "area {a} against {area}");
-    // A blend face for each of the ten cubic pieces, beside the prism's three.
-    assert_eq!(b.face_count(), 13);
+    // One blend face all round, beside the prism's three: it is fitted piece by piece between the
+    // outline's knots, and the pieces are joined into one spline with knots where they meet.
+    assert_eq!(b.face_count(), 4);
 }
 
 #[test]
@@ -904,9 +905,9 @@ fn a_rolling_ball_rounds_the_foot_of_a_spline_boss() {
         "volume {v} against {volume}"
     );
     assert!((a - area).abs() < 1e-9 * area, "area {a} against {area}");
-    // A blend face for each of the ten cubic pieces, beside the plate's six faces and the bean's
-    // wall and top.
-    assert_eq!(b.face_count(), 18);
+    // One blend face all round, its pieces joined, beside the plate's six faces and the bean's wall
+    // and top.
+    assert_eq!(b.face_count(), 9);
 }
 
 #[test]
@@ -983,8 +984,8 @@ fn a_rolling_ball_rounds_a_spline_prism_cut_by_a_slope() {
     }
     // The wall's contact crosses the wall's seam off the rim's vertex, so the round runs on through
     // the vertex in the centres' path's length, where the rim's own knots kink nothing: one blend
-    // face for each of the ten cubic pieces, cut where the wall's contact crosses its knot lines.
-    assert_eq!(blends, 10);
+    // face, fitted piece by piece where the wall's contact crosses its knot lines and joined.
+    assert_eq!(blends, 1);
 }
 
 /// The solid turned about y from a cylinder of radius 6 and height 12 round which runs a groove:
