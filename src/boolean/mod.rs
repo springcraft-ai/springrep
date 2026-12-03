@@ -593,6 +593,9 @@ struct Work<'a> {
     /// Each vertex an edge of one face met another face at: the two faces, and how far along the
     /// graze the meeting may lie from where their intersection curve runs.
     meetings: HashMap<usize, Vec<(usize, usize, f64)>>,
+    /// Pairs of vertices that are one meeting of two faces, the first stood on the second
+    /// ([`Work::through_branch_points`]): made one vertex when the curves are split.
+    stood: Vec<(usize, usize)>,
     /// Which faces and edges of the two inputs come near each other; every pair where unknown.
     near: Option<near::Near>,
 }
@@ -981,6 +984,7 @@ impl<'a> Work<'a> {
             touch_points: Vec::new(),
             unplaced: HashMap::default(),
             meetings: HashMap::default(),
+            stood: Vec::new(),
             near: None,
         };
         for b in breps {
@@ -2444,6 +2448,7 @@ impl<'a> Work<'a> {
                     }
                     self.pool[u] = p;
                     self.grid.entry(cell(p)).or_default().push(u);
+                    self.stood.push((u, v));
                 }
             }
         }
@@ -2557,6 +2562,11 @@ impl<'a> Work<'a> {
                     .collect()
             })
             .collect();
+        // And a vertex stood on another is one with it, whether or not one curve passes both.
+        for &(u, v) in &self.stood {
+            let (a, b) = (root(&mut parent, u), root(&mut parent, v));
+            parent[a.max(b)] = a.min(b);
+        }
         for ((_, ts, vs), short) in plans.iter().zip(&shorts) {
             for k in 0..ts.len().saturating_sub(1) {
                 if vs[k] != vs[k + 1] && short[k] {
