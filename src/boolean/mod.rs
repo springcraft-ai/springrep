@@ -51,7 +51,7 @@ use crate::{
     Error, Result,
     check::coedge_params,
     ctx::{Ctx, Stage},
-    geom::{Curve, Surface},
+    geom::{Curve, IntersectionCurve, Surface},
     math::{Aabb, Frame, Point3, Vec2, Vec3},
     measure,
     mesh::bvh::Bvh,
@@ -2307,6 +2307,119 @@ impl<'a> Work<'a> {
         on(sa) && on(sb) && contact::crossing_reach(sa, sb, p).is_some_and(|r| d <= r)
     }
 
+    /// Before step 2a: each open cut that runs on past a branch point ([`Work::branch_point`]) and
+    /// passes off it, by more than the vertex there holds, is carried onto the point itself.
+    ///
+    /// Where two faces' surfaces are tangent at a point and cross, a trace of their intersection
+    /// comes to the point only to within the reach it keeps to there: the two surfaces part too
+    /// slowly near it for the trace to tell where its curve runs. But the point is known apart
+    /// from the trace, as where edges that lie on the two surfaces cross, and it lies on both
+    /// surfaces: it is a point of the curve. Within that reach of the point the two surfaces lie
+    /// within the tolerance of each other, and so does anything between them: the curve is
+    /// shifted there onto the point, by the whole of what it missed it by at the point and by
+    /// nothing a reach away, and is the same curve elsewhere. The vertex there is then as exact
+    /// as any, and no stretch of curve a few tolerances long is left beside it. A curve that
+    /// does not come out on both surfaces so is left as it was, and the vertex says how far off
+    /// it lies.
+    fn through_branch_points(&mut self, points: &Bvh, indexed: usize) {
+        /// How many places the curve is taken at over each of its own spans, and either side
+        /// of a point within its reach.
+        const BETWEEN: usize = 4;
+        const ABOUT: i32 = 8;
+        for bi in 0..self.bases.len() {
+            let BaseKind::Cut { fa, fb, .. } = self.bases[bi].kind else {
+                continue;
+            };
+            if self.bases[bi].closed {
+                continue;
+            }
+            let cut = Some((fa.min(fb), fa.max(fb)));
+            let (sa, sb) = (&self.faces[fa].dom.surface, &self.faces[fb].dom.surface);
+            let (lo, hi) = self.bases[bi].range;
+            let at: Vec<(f64, Point3, f64)> = self
+                .splits(bi, points, indexed)
+                .into_iter()
+                .filter(|&(_, v, d)| d > self.vtol[v] && self.branch_point(cut, v, d))
+                .filter_map(|(t, v, _)| {
+                    let p = self.pool[v];
+                    contact::crossing_reach(sa, sb, p).map(|r| (t, p, r))
+                })
+                // Only where the curve runs on past the point by more than its reach either
+                // way. One that ends within the reach is left to the vertex's tolerance, as it
+                // was: carried onto its point too, a rim rolled on one eave of a house (a test of
+                // the eaves) goes on from an exact vertex to roll for some minutes before it is
+                // refused as it is today at once, which is not yet understood.
+                .filter(|&(t, _, r)| t - lo > r && hi - t > r)
+                .collect();
+            let Some(curve) = self.bases[bi].curve.clone().filter(|_| !at.is_empty()) else {
+                continue;
+            };
+            let Curve::Intersection(old) = &*curve else {
+                continue;
+            };
+            // Where the curve is taken: at its own breaks and between them, and closer about
+            // each point, with the point's own place among them.
+            let mut sites: Vec<f64> = Vec::new();
+            let breaks = old.approx.breakpoints(lo, hi);
+            let stops: Vec<f64> = std::iter::once(lo).chain(breaks).chain([hi]).collect();
+            for w in stops.windows(2) {
+                sites
+                    .extend((0..BETWEEN).map(|k| w[0] + (w[1] - w[0]) * k as f64 / BETWEEN as f64));
+            }
+            sites.push(hi);
+            for &(t, _, r) in &at {
+                sites.extend((-ABOUT..=ABOUT).map(|k| t + r * f64::from(k) / f64::from(ABOUT)));
+            }
+            sites.retain(|&t| t >= lo && t <= hi);
+            sites.sort_by(f64::total_cmp);
+            sites.dedup_by(|x, y| (*x - *y).abs() <= 1e-9 * (hi - lo));
+            // Each point's shift, the whole of it at the point and none a reach away along the
+            // curve, by a bump with two derivatives none at its ends.
+            let shifts: Vec<(f64, Vec3, f64)> = at
+                .iter()
+                .map(|&(t, p, r)| (t, p - curve.eval(t), r))
+                .collect();
+            let moved: Vec<Point3> = sites
+                .iter()
+                .map(|&t| {
+                    shifts.iter().fold(curve.eval(t), |q, &(at, by, r)| {
+                        let x = (t - at) / r;
+                        if x.abs() >= 1.0 {
+                            q
+                        } else {
+                            q + by * (1.0 - x * x).powi(3)
+                        }
+                    })
+                })
+                .collect();
+            let Ok(approx) = crate::geom::BSpline::interpolate_at(&moved, &sites) else {
+                continue;
+            };
+            let again = Curve::Intersection(Box::new(IntersectionCurve {
+                approx,
+                surfaces: old.surfaces.clone(),
+            }));
+            let range = (lo, hi);
+            // It holds each point, and between its sites lies on both surfaces as it did.
+            let on = |q: Point3| {
+                csi::signed_distance(sa, q).abs() <= tol::LINEAR
+                    && csi::signed_distance(sb, q).abs() <= tol::LINEAR
+            };
+            if (at.iter()).any(|&(_, p, _)| csi::curve_distance(&again, range, p).0 > tol::LINEAR)
+                || !sites
+                    .windows(2)
+                    .all(|w| on(again.eval(0.5 * (w[0] + w[1]))))
+            {
+                continue;
+            }
+            let base = &mut self.bases[bi];
+            base.pole = again.eval(range.0);
+            base.bbox = curve_bbox(&again, range);
+            base.range = range;
+            base.curve = Some(Rc::new(again));
+        }
+    }
+
     /// Step 2a: every base split at its vertices into pieces; intersection pieces outside either
     /// face are dropped.
     fn split_curves(&mut self) {
@@ -2314,6 +2427,7 @@ impl<'a> Work<'a> {
         let mut plans: Vec<(usize, Vec<f64>, Vec<usize>)> = Vec::new();
         let indexed = self.pool.len();
         let points = Bvh::of_boxes(self.pool.iter().map(|&p| Aabb { min: p, max: p }).collect());
+        self.through_branch_points(&points, indexed);
         for bi in 0..self.bases.len() {
             let sp: Vec<(f64, usize)> = self
                 .splits(bi, &points, indexed)
