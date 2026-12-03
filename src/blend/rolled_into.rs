@@ -34,7 +34,8 @@ use crate::{
     hash::HashMap,
     math::Point3,
     rays::{Rays, Side},
-    topo::{Brep, FaceId, FaceName, VertexId},
+    tol,
+    topo::{Brep, FaceId, FaceName, OnFace, VertexId},
 };
 
 fn unsupported<T>(why: &str) -> Result<T> {
@@ -166,7 +167,7 @@ pub(super) fn blend(
     // Each run made as a solid, run on past each end across every face there, the walls of the
     // run beyond a corner among them, far enough for its whole section to pass behind them.
     let mut pieces: Vec<Brep> = Vec::with_capacity(runs.len());
-    let mut keeps: Vec<usize> = Vec::with_capacity(runs.len());
+    let mut keeps: Vec<Option<usize>> = Vec::with_capacity(runs.len());
     let mut totals: Vec<f64> = Vec::with_capacity(runs.len());
     for members in &runs {
         ctx.poll()?;
@@ -186,16 +187,12 @@ pub(super) fn blend(
                 .iter()
                 .any(|&j| !members.contains(&j) && picked[j].faces.contains(&f))
         };
+        // Where neither side is, the piece is closed off both its faces, behind both contacts
+        // ([`rolling::tool::Spec::keep`]).
         let keep = match candidates[..] {
-            [k] => k,
-            [a, b] => {
-                if shared(a) {
-                    b
-                } else {
-                    a
-                }
-            }
-            _ => return unsupported("where a run has no plane face all along either side"),
+            [k] => Some(k),
+            [a, b] => Some(if shared(a) { b } else { a }),
+            _ => None,
         };
         let mut far = 0.0f64;
         for &i in members {
@@ -217,7 +214,7 @@ pub(super) fn blend(
         }
         let spec = rolling::tool::Spec {
             run: far + 0.25 * radius,
-            keep: Some(keep),
+            keep,
             lift,
             join: true,
         };
@@ -331,7 +328,11 @@ pub(super) fn blend(
     // The kept side lies on its face of the body; every other face but the blend's is cut away.
     let first_of: Vec<usize> = runs.iter().map(|m| m[0]).collect();
     let mut out = body.clone();
-    for (r, mut piece) in pieces.into_iter().enumerate() {
+    // A piece closed off both its faces lies on neither, and its contacts are found on the
+    // body's faces whole, before the other pieces cut them: those go first.
+    let mut order: Vec<(usize, Brep)> = pieces.into_iter().enumerate().collect();
+    order.sort_by_key(|(r, _)| keeps[*r].is_some());
+    for (r, mut piece) in order {
         ctx.poll()?;
         for f in piece.face_ids().collect::<Vec<FaceId>>() {
             let names = &piece.face(f).names;
@@ -339,11 +340,8 @@ pub(super) fn blend(
                 .iter()
                 .any(|n| n.feature == rolling::tool::MARK && n.face == "keep");
             let blend = !names.is_empty() && names.iter().all(|n| blend_names.contains(n));
-            piece.face_mut(f).names = if kept {
-                BTreeSet::from([FaceName::new(
-                    SIDE_MARK,
-                    format!("{}_{}", first_of[r], keeps[r]),
-                )])
+            piece.face_mut(f).names = if let (true, Some(k)) = (kept, keeps[r]) {
+                BTreeSet::from([FaceName::new(SIDE_MARK, format!("{}_{}", first_of[r], k))])
             } else if blend {
                 names.clone()
             } else {
@@ -354,6 +352,12 @@ pub(super) fn blend(
         // Its contacts lie on the faces of the body they touch.
         let touching = shared_edges(&out, &tool);
         facts.on_face.extend(touching.on_face);
+        if keeps[r].is_none() {
+            let faces: BTreeSet<FaceId> = runs[r].iter().flat_map(|&i| picked[i].faces).collect();
+            facts
+                .on_face
+                .extend(contacts_on_body(&tool, body, &faces, &out));
+        }
         let op = if concave {
             boolean::Op::Union
         } else {
@@ -372,6 +376,48 @@ pub(super) fn blend(
         return unsupported(&format!("whose result does not check: {}", problems[0]));
     }
     Ok(Some(out))
+}
+
+/// The facts that the contact edges of `tool`, a piece closed off both its faces behind its
+/// contacts ([`rolling::tool::Spec::keep`] none), lie on the faces of `out` on the surfaces of the
+/// chain's faces `faces` of `body` they touch: no side of such a piece lies on a face for
+/// [`sides_on_body`] to tell, and the boolean is told its contacts are on the body instead. An
+/// edge lies on a face where its middle lies on the face's surface, inside the face.
+pub(super) fn contacts_on_body(
+    tool: &Brep,
+    body: &Brep,
+    faces: &BTreeSet<FaceId>,
+    out: &Brep,
+) -> Vec<OnFace> {
+    let mut on = Vec::new();
+    let walls: Vec<FaceId> = out
+        .face_ids()
+        .filter(|&g| {
+            faces
+                .iter()
+                .any(|&f| boolean::same_domain(&out.face(g).surface, &body.face(f).surface))
+        })
+        .collect();
+    for e in tool.edge_ids() {
+        let x = tool.edge(e);
+        let Some(c) = &x.curve else { continue };
+        let mid = c.eval(0.5 * (x.range.0 + x.range.1));
+        for &g in &walls {
+            let s = &out.face(g).surface;
+            let uv = s.project(mid);
+            if s.eval(uv.x, uv.y).dist(mid) > tol::LINEAR
+                || boolean::face_domain(out, g).locate(mid) == Where::Outside
+            {
+                continue;
+            }
+            on.push(OnFace {
+                side: 1,
+                edge: e,
+                face: g,
+            });
+        }
+    }
+    on
 }
 
 /// The centre of the circle through `a`, `b` and `c`, or none where they lie on a line.
@@ -547,5 +593,150 @@ mod tests {
         let expected = area() * 2.0 * (20.0 + 10.0) - 4.0 * R.powi(3) * (5.0 / 3.0 - PI / 2.0);
         let added = measure::volume(&out) - measure::volume(&body);
         assert!((added - expected).abs() < 1e-6, "{added} {expected}");
+    }
+
+    #[test]
+    fn a_lens_s_round_between_its_two_cylinders_runs_on_into_the_air_past_its_ends() {
+        // A prism 20 high on a lens, the common part of two disks of radius 10 whose centres
+        // a = (−6, 0) and b = (6, 0) lie 12 apart, its tips at (0, ±8). The loop of its edge at
+        // each tip, where the two cylinders meet, and of the arc of a's cylinder round its top and
+        // its bottom, is rounded `R`: the edges at the tips run between two cylinders, so neither
+        // side is a plane and each run is closed off both its faces; at the loop's four corners
+        // each run carries on into the air past the other's wall and the two are cut one after
+        // the other. So the volume taken is each run's alone less what each two take at a corner:
+        //
+        // - At a tip, the region `T` between the two circles and the ball's circle of radius `R`
+        //   touching both, centre c = (0, √((10 − R)² − 36)), all along the height: in polar
+        //   coordinates about c, `∫∫ s ds dφ` from `R` out to where the ray leaves the lens.
+        // - Round the arc, at each radius `r` from a within `R` of its wall, the height
+        //   `h(r) = R − √(R² − (r − 10 + R)²)` taken under the top over the angle `Θ(r)` the
+        //   circle of radius `r` keeps inside b's disk, `2 acos((r² + 12² − 10²)/(24 r))`.
+        // - At a corner, `∫∫ h(r_a) dA` over `T`, the arc's height over the tip's region.
+        //
+        // Each by Gauss–Legendre quadrature (Davis and Rabinowitz, Methods of Numerical
+        // Integration, 1984), each square root at a wall taken out by `s = s₁ − t²`.
+        let (rho, half, height): (f64, f64, f64) = (10.0, 6.0, 20.0);
+        let tip = (rho * rho - half * half).sqrt();
+        let p = Vec2::new;
+        let open = (tip / half).atan();
+        let outline = Profile::outline(vec![
+            NamedSegment::arc(p(-half, 0.0), rho, -open, 2.0 * open, "a"),
+            NamedSegment::arc(p(half, 0.0), rho, PI - open, 2.0 * open, "b"),
+        ]);
+        let at = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+        let body = extrude(&outline, &at, height, "lens").unwrap();
+        let pairs = [
+            ("lens.a", "lens.b"),
+            ("lens.end", "lens.a"),
+            ("lens.start", "lens.a"),
+        ];
+        force_rolling(true);
+        let out = fillet(&body, &pairs, R, "w");
+        force_rolling(false);
+        let out = out.unwrap();
+        sound(&out);
+
+        // Every point of the round on a ball: about the tips' vertical lines of centres, or the
+        // circles of centres round a's axis under the top and over the bottom.
+        let yc = ((rho - R).powi(2) - half * half).sqrt();
+        let mut worst = 0.0f64;
+        for f in out.face_ids() {
+            if !out.face(f).names.iter().any(|n| n.feature == "w") {
+                continue;
+            }
+            let Surface::Nurbs(s) = &out.face(f).surface else {
+                panic!("a rolled round is a spline surface");
+            };
+            let ((u0, u1), (v0, v1)) = s.domain();
+            for i in 0..=32 {
+                for j in 0..=8 {
+                    let q = s.eval(
+                        u0 + (u1 - u0) * i as f64 / 32.0,
+                        v0 + (v1 - v0) * j as f64 / 8.0,
+                    );
+                    let ra = (q.x + half).hypot(q.y);
+                    let off = [
+                        (q.x.hypot(q.y - yc) - R).abs(),
+                        (q.x.hypot(q.y + yc) - R).abs(),
+                        ((ra - (rho - R)).hypot(q.z - (height - R)) - R).abs(),
+                        ((ra - (rho - R)).hypot(q.z - R) - R).abs(),
+                    ]
+                    .into_iter()
+                    .fold(f64::INFINITY, f64::min);
+                    worst = worst.max(off);
+                }
+            }
+        }
+        assert!(worst < 1e-6, "{worst}");
+
+        let h = |r: f64| {
+            let x = (r - (rho - R)).clamp(0.0, R);
+            R - (R * R - x * x).max(0.0).sqrt()
+        };
+        let (wx, wy) = (half, yc);
+        // Where the ray from c at angle φ leaves the lens, and the angle of the ball's contact
+        // with a's wall; the one with b's is its mirror, π less it.
+        let exit = |phi: f64| {
+            let (ux, uy) = (phi.cos(), phi.sin());
+            let leave = |cx: f64| {
+                let (dx, dy) = (cx, wy);
+                let b = ux * dx + uy * dy;
+                -b + (b * b - (dx * dx + dy * dy - rho * rho)).sqrt()
+            };
+            leave(wx).min(leave(-wx))
+        };
+        let first = wy.atan2(wx);
+        let integrate = |n: usize, g: &dyn Fn(f64, f64) -> f64| {
+            // ∫∫ g(s, φ) s ds dφ over T, φ split at the tip, s = s₁ − t².
+            let mut total = 0.0;
+            for (lo, hi) in [(first, PI / 2.0), (PI / 2.0, PI - first)] {
+                total += gauss_fixed(
+                    &mut |phi: f64| {
+                        let s1 = exit(phi);
+                        let top = (s1 - R).max(0.0).sqrt();
+                        gauss_fixed(
+                            &mut |t: f64| {
+                                let s = s1 - t * t;
+                                g(s, phi) * s * 2.0 * t
+                            },
+                            0.0,
+                            top,
+                            n,
+                        )
+                    },
+                    lo,
+                    hi,
+                    n,
+                );
+            }
+            total
+        };
+        let region = |n: usize| integrate(n, &|_, _| 1.0);
+        let corner = |n: usize| {
+            integrate(n, &|s: f64, phi: f64| {
+                let (x, y) = (s * phi.cos(), yc + s * phi.sin());
+                h((x + half).hypot(y))
+            })
+        };
+        let arc = |n: usize| {
+            gauss_fixed(
+                &mut |t: f64| {
+                    let r = rho - t * t;
+                    let keep = 2.0
+                        * ((r * r + 4.0 * half * half - rho * rho) / (4.0 * half * r))
+                            .clamp(-1.0, 1.0)
+                            .acos();
+                    h(r) * r * keep * 2.0 * t
+                },
+                0.0,
+                R.sqrt(),
+                n,
+            )
+        };
+        let taken = |n: usize| 2.0 * region(n) * height + 2.0 * arc(n) - 4.0 * corner(n);
+        let (fine, coarse) = (taken(64), taken(48));
+        assert!((fine - coarse).abs() < 1e-9, "{fine} {coarse}");
+        let got = measure::volume(&body) - measure::volume(&out);
+        assert!((got - fine).abs() < 1e-6, "{got} {fine}");
     }
 }
