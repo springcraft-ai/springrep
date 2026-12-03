@@ -20,8 +20,8 @@
 //! own, as the hub's round to a wall the crown falls to. The second's contact on the hub is a
 //! line the chain's own contact comes to, and there the chain's round, the earlier round and the
 //! hub all share one tangent plane: the crease between the two rounds starts at that point with
-//! no angle between them. A trace of the crease comes to the point only to about a micron; the
-//! booleans carry it onto the point, which they know as where the two contacts cross.
+//! no angle between them. A trace of the crease comes to the point only to about a micron, and
+//! the booleans close it on a vertex that loose.
 //!
 //! A chain that runs over rounds of both kinds, as the crown's does where the hub was rounded to
 //! the walls and to the flat before it, is refused still: what the first kind's piece keeps of
