@@ -9,9 +9,11 @@
 mod charmap;
 mod edges;
 mod faces;
+mod fins;
 mod fit;
 pub(super) mod graph;
 mod region;
+mod tails;
 #[cfg(test)]
 mod tests;
 mod zeros;
@@ -176,6 +178,13 @@ struct Ctx<'a> {
     paths: HashMap<(usize, usize), usize>,
     grazes: Vec<Graze>,
     sides: Vec<Side>,
+    /// Pieces cut where the curves of a fold cross them: each one's stretches, in order along it.
+    subs: HashMap<usize, Vec<usize>>,
+    /// Stretches of the faces' grazing curves at the span's ends that no kept swept face runs
+    /// along: the part of the body's face beside each lies inside the sweep.
+    dropped: crate::hash::HashSet<usize>,
+    /// Cuts across the body's faces at the span's ends where a swept face folds.
+    chords: Vec<fins::Chord>,
 }
 
 /// A swept face: the body face whose outward-moving part's sweep it bounds, faced out of that
@@ -440,6 +449,9 @@ impl<'a> Ctx<'a> {
             paths: HashMap::default(),
             grazes: Vec::new(),
             sides: Vec::new(),
+            subs: HashMap::default(),
+            dropped: Default::default(),
+            chords: Vec::new(),
         })
     }
 
@@ -583,8 +595,50 @@ impl<'a> Ctx<'a> {
                 if start && only.is_some() {
                     face.flip();
                 }
-                out.push(face);
+                fins::expand(self, &mut face);
+                // Cut along the fins' chords that run across it.
+                let end = if start { 0 } else { 1 };
+                let verts: crate::hash::HashSet<usize> =
+                    face.loops.iter().flatten().map(|t| t.v0).collect();
+                // A chord runs from the face's boundary to its boundary, or to another chord where
+                // it crosses a seam of the sheet inside the face.
+                let mut chords: Vec<&fins::Chord> = self
+                    .chords
+                    .iter()
+                    .filter(|c| c.end == end && c.face == part.face)
+                    .collect();
+                loop {
+                    let ends = |v: usize, me: usize, chords: &[&fins::Chord]| {
+                        verts.contains(&v)
+                            || chords.iter().enumerate().any(|(k, c)| {
+                                let pg = &self.pieces[c.piece];
+                                k != me && (pg.v0 == v || pg.v1 == v)
+                            })
+                    };
+                    let keep: Vec<bool> = (0..chords.len())
+                        .map(|k| {
+                            let pg = &self.pieces[chords[k].piece];
+                            ends(pg.v0, k, &chords) && ends(pg.v1, k, &chords)
+                        })
+                        .collect();
+                    if keep.iter().all(|&x| x) {
+                        break;
+                    }
+                    let mut k = 0;
+                    chords.retain(|_| {
+                        k += 1;
+                        keep[k - 1]
+                    });
+                }
+                if chords.is_empty() || only.is_some() {
+                    out.push(face);
+                } else {
+                    out.extend(fins::cut_cap(self, &face, &chords)?);
+                }
             }
+        }
+        for face in out.iter_mut() {
+            fins::expand(self, face);
         }
         let vtol = vec![tol::LINEAR; self.pool.len()];
         if only.is_none() {

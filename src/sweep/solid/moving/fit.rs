@@ -118,11 +118,18 @@ pub(super) fn surface(
 }
 
 /// The increasing `lines` with a line at each of `sites` inside them: the nearest inner line moved
-/// there where it is within a quarter of a spacing, else one more line.
+/// there where it is within a quarter of a spacing, else one more line. A site within rounding of
+/// a line already there, one placed for another site or a bound, is taken to be on it: two lines
+/// that close would make a span of no width, over which the sheet's polynomials run wild.
 fn through(mut lines: Vec<f64>, sites: impl Iterator<Item = f64>) -> Vec<f64> {
     let (lo, hi) = (lines[0], lines[lines.len() - 1]);
+    let same = 1e-9 * (hi - lo);
     for x in sites {
-        if x.is_nan() || x <= lo || x >= hi || lines.contains(&x) {
+        if x.is_nan()
+            || x <= lo + same
+            || x >= hi - same
+            || lines.iter().any(|&l| (l - x).abs() <= same)
+        {
             continue;
         }
         let i = lines.partition_point(|&l| l < x);
@@ -328,6 +335,25 @@ pub(super) fn fit_curve(at: &dyn Fn(f64) -> Point3, range: (f64, f64)) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Two values of one place, found apart and a rounding from each other, are one site: the grid
+    // has one line there, not two with a span of no width between.
+    #[test]
+    fn sites_a_rounding_apart_are_one_line() {
+        let x = 0.935_629_237_084_957_2;
+        let lines = through(
+            vec![0.0, 0.25, 0.5, 0.75, 1.0],
+            [x, x + 4e-14, x - 3e-14].into_iter(),
+        );
+        assert_eq!(
+            lines.iter().filter(|&&l| (l - x).abs() < 1e-9).count(),
+            1,
+            "{lines:?}"
+        );
+        // A site a rounding from a bound adds no line beside it.
+        let lines = through(vec![0.0, 0.5, 1.0], [1e-15, 1.0 - 1e-15].into_iter());
+        assert_eq!(lines, vec![0.0, 0.5, 1.0]);
+    }
 
     // A sheet that rises by 1 across a band a hundredth wide, `z = tanh((y − ½) / 0.01)`, needs
     // grid lines a few thousandths apart in the band and few elsewhere: the grid is refined only

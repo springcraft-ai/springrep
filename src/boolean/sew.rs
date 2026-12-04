@@ -98,14 +98,29 @@ fn uses(faces: &[OutFace]) -> HashMap<usize, Vec<(usize, usize, usize)>> {
 /// A face's use of a piece: the face, the loop and the trim.
 pub(super) type Use = (usize, usize, usize);
 
-/// Takes out each slit no other face uses: a loop that runs along a piece and straight back, as a
-/// face does along a contact, where the result keeps nothing on the contact's other side. A loop
-/// left with nothing is dropped.
+/// Takes out each slit no other face uses: a loop that runs along a piece and straight back in
+/// the face's parameters, as a face does along a contact, where the result keeps nothing on the
+/// contact's other side. A loop left with nothing is dropped. A face that meets itself along a
+/// crease, as a swept sheet does along the curve where it crosses itself, runs along the piece on
+/// one image and back along another: that is no slit.
 fn drop_lone_slits(faces: &mut [OutFace]) {
     loop {
         let all = uses(faces);
         let mut changed = false;
         for f in faces.iter_mut() {
+            let periods = [f.surface.u_period(), f.surface.v_period()];
+            let same = |p: Vec2, q: Vec2| {
+                let d = p - q;
+                let off = |x: f64, per: Option<f64>| match per {
+                    Some(per) => {
+                        let r = x.rem_euclid(per);
+                        r.min(per - r)
+                    }
+                    None => x.abs(),
+                };
+                let scale = 1.0 + p.x.abs().max(p.y.abs());
+                off(d.x, periods[0]).max(off(d.y, periods[1])) <= 1e-6 * scale
+            };
             for l in &mut f.loops {
                 let n = l.len();
                 if n < 2 {
@@ -116,6 +131,7 @@ fn drop_lone_slits(faces: &mut [OutFace]) {
                     a.piece == b.piece
                         && a.forward != b.forward
                         && all.get(&a.piece).is_some_and(|us| us.len() == 2)
+                        && same(a.uv0, b.uv1)
                 });
                 if let Some(i) = back {
                     let j = (i + 1) % n;

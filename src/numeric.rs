@@ -1,5 +1,7 @@
 //! Quadrature, linear solves and root finding shared by the geometry and measurement modules.
 
+pub(crate) mod jet;
+
 use std::sync::OnceLock;
 
 use crate::{Error, Result};

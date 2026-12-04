@@ -6,9 +6,11 @@ use std::f64::consts::PI;
 use springrep::{
     boolean::{intersection, union},
     check,
+    geom::Surface,
     math::{Frame, Point3, Vec3},
     measure,
     primitive::torus,
+    step,
     sweep::{Motion, solid},
     topo::Brep,
 };
@@ -126,4 +128,78 @@ fn halves_of_a_ring_tumbling_about_nearly_square_axes_unite() {
     );
     let books = (su + si - sa - sb).abs() / (sa + sb);
     assert!(books <= 1e-8, "area off by {books}");
+}
+
+/// A ring of major radius 1 about (3, 0, 2) turned a quarter, or `rate`, as fast about the z axis
+/// through (2, 0, 0) as the frame it is seen from turns about a line through (0, h cos λ, h sin λ).
+fn tumbling(minor: f64, rate: f64, lean: f64, tilt: f64) -> Tumble {
+    Tumble {
+        centre: Vec3::new(3.0, 0.0, 2.0),
+        minor,
+        rate,
+        lean,
+        tilt,
+        h: 0.5f64.sqrt(),
+    }
+}
+
+/// No spline face of `b` has two knots closer than a billionth of its domain: a span of no
+/// width, where two values of one place were taken for two, makes the patch run wild just off it.
+fn knots_apart(b: &Brep, what: &str) {
+    for f in b.face_ids() {
+        let Surface::Nurbs(n) = &b.face(f).surface else {
+            continue;
+        };
+        let ((u0, u1), (v0, v1)) = n.domain();
+        let s = &b.face(f).surface;
+        for (ks, w) in [
+            (s.u_breakpoints(u0, u1), u1 - u0),
+            (s.v_breakpoints(v0, v1), v1 - v0),
+        ] {
+            let mut all = vec![if w == u1 - u0 { u0 } else { v0 }];
+            all.extend(ks);
+            for k in all.windows(2) {
+                assert!(k[1] - k[0] > 1e-9 * w, "{what}: face {f:?} has knots {k:?}");
+            }
+        }
+    }
+}
+
+/// The sweep of `t` from `from` to `to` degrees: valid, its spline faces' knots apart, and read
+/// back from the STEP it writes whole, with nothing rejected, to the volume and area it has.
+fn tumbles_and_reads_back(t: &Tumble, from: f64, to: f64, what: &str) {
+    let b = t.sweep(from, to, what);
+    knots_apart(&b, what);
+    let (area, volume) = (measure::area(&b), measure::volume(&b));
+    let text = step::write(&b, "tumble").unwrap();
+    let back = step::read(text.as_bytes(), "back").unwrap();
+    assert!(back.rejected.is_empty(), "{what}: {:?}", back.rejected);
+    valid(&back.brep, what);
+    let off = |got: f64, want: f64| (got - want).abs() / want;
+    let v = off(measure::volume(&back.brep), volume);
+    assert!(v <= 1e-8, "{what}: volume read back off by {v}");
+    let a = off(measure::area(&back.brep), area);
+    assert!(a <= 1e-8, "{what}: area read back off by {a}");
+}
+
+// The sheets these tumbles sweep fold over themselves: each has swallowtail points, where a double
+// curve along which the sheet meets itself ends on a cusp edge. The sweep keeps the faces outside
+// the double curve, cut along lines of constant x and τ through each swallowtail point, so that
+// the point is a corner of every face round it. There the sheet's map drops rank, and a point
+// near it found by projection runs off along the map's kernel: the faces' pcurves and their
+// patches' knots come from the lines exactly, and a reader takes the file's pcurves where they
+// lie on their edges' curves.
+#[test]
+fn a_torus_tumbling_over_its_fold_reads_back_whole() {
+    tumbles_and_reads_back(&tumbling(0.5, 0.25, 45.0, 0.0), -75.0, 75.0, "plain");
+}
+
+#[test]
+fn a_thin_torus_tumbling_over_its_fold_reads_back_whole() {
+    tumbles_and_reads_back(&tumbling(0.015, 0.25, 45.0, 0.0), -75.0, 75.0, "thin");
+}
+
+#[test]
+fn a_torus_tumbling_half_a_turn_about_a_leaning_axis_reads_back_whole() {
+    tumbles_and_reads_back(&tumbling(0.16, 0.375, 30.0, 20.0), -90.0, 90.0, "half");
 }

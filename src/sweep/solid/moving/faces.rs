@@ -4,11 +4,14 @@
 //! the span starts and ends.
 
 use super::charmap::CharMap;
+use super::fins::{self, Applied};
+use super::graph::{self, Region};
 use super::region::{self, Along, Plane};
 use super::{Ctx, Side};
 use crate::{
     Error, Result,
     boolean::domain::Where,
+    hash::{HashMap, HashSet},
     math::{Point3, Vec2},
 };
 
@@ -19,12 +22,133 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
         if ctx.faces[f].still {
             continue;
         }
-        for map in CharMap::of(ctx, f)? {
-            made.extend(branch(ctx, &map, f, feature)?);
+        let n = CharMap::of(ctx, f)?.len();
+        for k in 0..n {
+            // Where the sheet folds past a cusp edge, the cuts that trim its fins off; where they
+            // cannot be found, the sheet is left whole, and the fold is caught where its faces
+            // are made.
+            let plan = {
+                let maps = CharMap::of(ctx, f)?;
+                fins::plan(ctx, &maps[k], f)
+            };
+            let applied = match plan {
+                Ok(Some(plan)) => Some(fins::apply(ctx, f, plan)?),
+                Ok(None) | Err(Error::Unsupported(_) | Error::Numerical(_)) => None,
+                Err(e) => return Err(e),
+            };
+            let maps = CharMap::of(ctx, f)?;
+            let (sides, dropped) = branch(ctx, &maps[k], f, feature, applied.as_ref())?;
+            made.extend(sides);
+            ctx.dropped.extend(dropped);
         }
     }
     ctx.sides.extend(made);
     Ok(())
+}
+
+/// Which regions of a face's plane lie inside the sweep: those that hold a place on a cusp edge,
+/// and from them on, across each link, the same, but across a link that `cuts` names, the other.
+/// A region two ways reach with different answers is refused.
+fn inside(
+    plane: &Plane,
+    regions: &[Region],
+    cuts: &HashSet<usize>,
+    folds: &[Vec2],
+) -> Result<Vec<bool>> {
+    let mut by_link: HashMap<usize, Vec<usize>> = HashMap::default();
+    for (r, reg) in regions.iter().enumerate() {
+        for &(k, _) in reg.loops.iter().flatten() {
+            by_link.entry(k).or_default().push(r);
+        }
+    }
+    let mut state: Vec<Option<bool>> = vec![None; regions.len()];
+    let mut queue = std::collections::VecDeque::new();
+    for (r, reg) in regions.iter().enumerate() {
+        if folds.iter().any(|&p| graph::holds(&plane.links, reg, p)) {
+            state[r] = Some(true);
+            queue.push_back(r);
+        }
+    }
+    while let Some(r) = queue.pop_front() {
+        let here = state[r].expect("a queued region has a state");
+        for &(k, _) in regions[r].loops.iter().flatten() {
+            let want = here ^ cuts.contains(&k);
+            for &o in by_link.get(&k).into_iter().flatten() {
+                if o == r {
+                    continue;
+                }
+                match state[o] {
+                    None => {
+                        state[o] = Some(want);
+                        queue.push_back(o);
+                    }
+                    Some(s) if s != want => {
+                        return Err(Error::Numerical(
+                            "a folded face's regions are both inside and outside the sweep".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(state.into_iter().map(|s| s == Some(true)).collect())
+}
+
+/// Splits `pts`, a link's polyline, at the places `at` (in order along it), each moved by whole
+/// periods `period` to the nearest place of the polyline: the pieces between, each starting and
+/// ending at its cut.
+fn split_polyline(
+    pts: &[Vec2],
+    at: &[Vec2],
+    period: Option<f64>,
+    scale: Vec2,
+) -> Result<Vec<Vec<Vec2>>> {
+    let unit = |d: Vec2| Vec2::new(d.x / scale.x, d.y / scale.y).norm();
+    let mut out = Vec::new();
+    let mut cur = vec![pts[0]];
+    let mut k = 0;
+    for &a in at {
+        let reps: Vec<Vec2> = match period {
+            Some(p) => [-p, 0.0, p]
+                .iter()
+                .map(|&d| Vec2::new(a.x, a.y + d))
+                .collect(),
+            None => vec![a],
+        };
+        // The segment from `k` on nearest to the cut.
+        let mut best: Option<(f64, usize, Vec2)> = None;
+        for j in k..pts.len() - 1 {
+            for &r in &reps {
+                let (p, q) = (pts[j], pts[j + 1]);
+                let d = q - p;
+                let t = if d.dot(d) > 0.0 {
+                    ((r - p).dot(d) / d.dot(d)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let e = unit(p + d * t - r);
+                if best.is_none_or(|b| e < b.0) {
+                    best = Some((e, j, r));
+                }
+            }
+        }
+        let Some((e, j, r)) = best else {
+            return Err(Error::Numerical(
+                "a cut falls past the end of its link".into(),
+            ));
+        };
+        if e > 1e-3 {
+            return Err(Error::Numerical(format!("a cut falls {e:e} off its link")));
+        }
+        cur.extend(&pts[k + 1..=j]);
+        cur.push(r);
+        out.push(std::mem::replace(&mut cur, vec![r]));
+        k = j;
+    }
+    cur.extend(&pts[k + 1..]);
+    out.push(cur);
+    Ok(out)
 }
 
 /// The coordinate along `map` of the body point `p`, a point of the face, at `tau`, taken on the
@@ -45,17 +169,27 @@ fn coord_of(
     map.coord(tau, uv)
 }
 
-/// The faces the grazing curve of face `f` sweeps.
-fn branch(ctx: &Ctx, map: &CharMap, f: usize, feature: &str) -> Result<Vec<Side>> {
-    let (n0, np0) = (ctx.cut0.pool.len(), ctx.cut0.pieces.len());
+/// The faces the grazing curve of face `f` sweeps, and the stretches of its grazing curves at the
+/// span's ends that none of them runs along, where its fins are cut off by `applied`.
+fn branch(
+    ctx: &Ctx,
+    map: &CharMap,
+    f: usize,
+    feature: &str,
+    applied: Option<&Applied>,
+) -> Result<(Vec<Side>, Vec<usize>)> {
+    let period = map.period();
+    let mut cuts: HashSet<usize> = HashSet::default();
+    let mut ends: Vec<(usize, usize)> = Vec::new();
+    let np0 = ctx.cut0.pieces.len();
     let range = map.range();
     let mut plane = Plane::new(Vec2::new(ctx.span.1 - ctx.span.0, range.1 - range.0));
     let mut any = false;
     for (tau, first) in [(ctx.span.0, true), (ctx.span.1, false)] {
-        let (cut, shift, pshift) = if first {
-            (&ctx.cut0, 0, 0)
+        let (cut, pshift) = if first {
+            (&ctx.cut0, 0)
         } else {
-            (&ctx.cut1, n0, np0)
+            (&ctx.cut1, np0)
         };
         for &pid in &cut.curves[f] {
             let pg = &cut.pieces[pid];
@@ -79,14 +213,41 @@ fn branch(ctx: &Ctx, map: &CharMap, f: usize, feature: &str) -> Result<Vec<Side>
                     "a face's grazing curve where the span starts or ends has no place".into(),
                 ));
             };
-            let a = plane.node(Vec2::new(tau, xa), Some(pg.v0 + shift));
-            let b = plane.node(Vec2::new(tau, xb), Some(pg.v1 + shift));
-            plane.link(
-                a,
-                b,
-                vec![Vec2::new(tau, xa), Vec2::new(tau, xb)],
-                Along::Piece(pid + pshift, true),
-            );
+            // Cut where the fins' curves meet it, each stretch a link of its own.
+            let subs = fins::leaves(ctx, pid + pshift);
+            let mut xs = vec![xa];
+            for &q in &subs[..subs.len() - 1] {
+                let v = ctx.pieces[q].v1;
+                let Some(at) = applied.and_then(|a| a.at.get(&v)) else {
+                    return Err(Error::Numerical(
+                        "a grazing curve is cut at no known place".into(),
+                    ));
+                };
+                let (l, h) = (xa.min(xb), xa.max(xb));
+                let x = match period {
+                    Some(p) => l + (at.y - l).rem_euclid(p),
+                    None => at.y,
+                };
+                if x > h + 1e-9 * (h - l) {
+                    return Err(Error::Numerical(
+                        "a grazing curve is cut off its stretch".into(),
+                    ));
+                }
+                xs.push(x);
+            }
+            xs.push(xb);
+            for (i, &q) in subs.iter().enumerate() {
+                let pq = &ctx.pieces[q];
+                let a = plane.node(Vec2::new(tau, xs[i]), Some(pq.v0));
+                let b = plane.node(Vec2::new(tau, xs[i + 1]), Some(pq.v1));
+                plane.link(
+                    a,
+                    b,
+                    vec![Vec2::new(tau, xs[i]), Vec2::new(tau, xs[i + 1])],
+                    Along::Piece(q, true),
+                );
+                ends.push((plane.links.len() - 1, q));
+            }
             any = true;
         }
     }
@@ -121,17 +282,83 @@ fn branch(ctx: &Ctx, map: &CharMap, f: usize, feature: &str) -> Result<Vec<Side>
                 continue;
             }
             seen.push((gz.piece, first));
-            let a = plane.node(pts[0], Some(gz.ends.0));
-            let b = plane.node(*pts.last().expect("a piece has points"), Some(gz.ends.1));
-            plane.link(a, b, pts, Along::Piece(gz.piece, true));
+            let subs = fins::leaves(ctx, gz.piece);
+            let mut at = Vec::new();
+            for &q in &subs[..subs.len() - 1] {
+                let v = ctx.pieces[q].v1;
+                let Some(p) = applied.and_then(|a| a.at.get(&v)) else {
+                    return Err(Error::Numerical(
+                        "a grazing curve is cut at no known place".into(),
+                    ));
+                };
+                at.push(*p);
+            }
+            let parts = split_polyline(&pts, &at, period, plane.scale())?;
+            for (&q, part) in subs.iter().zip(parts) {
+                let pq = &ctx.pieces[q];
+                let a = plane.node(part[0], Some(pq.v0));
+                let b = plane.node(*part.last().expect("a piece has points"), Some(pq.v1));
+                plane.link(a, b, part, Along::Piece(q, true));
+            }
             any = true;
         }
     }
     if !any {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
+    }
+    // The fins' cuts.
+    if let Some(app) = applied {
+        for fins::Made {
+            piece,
+            ends: (v0, v1),
+            images,
+            divide,
+        } in &app.stretches
+        {
+            for img in images {
+                let a = plane.node(img[0], Some(*v0));
+                let b = plane.node(*img.last().expect("an image has points"), Some(*v1));
+                let before = plane.links.len();
+                plane.link(a, b, img.clone(), Along::Piece(*piece, true));
+                if plane.links.len() > before && !divide {
+                    cuts.insert(before);
+                }
+            }
+        }
     }
     let reach = 1e-3 * (ctx.span.1 - ctx.span.0).min(range.1 - range.0);
     let regions = plane.regions(reach)?;
+    // The places on cusp edges away from the cuts' ends, where a cusp edge meets them.
+    let folds: Vec<Vec2> = match applied {
+        Some(app) => {
+            let scale = plane.scale();
+            let marks: Vec<Vec2> = app
+                .stretches
+                .iter()
+                .flat_map(|s| s.images.iter().flat_map(|img| [img[0], img[img.len() - 1]]))
+                .collect();
+            app.folds
+                .iter()
+                .copied()
+                .filter(|p| {
+                    marks.iter().all(|m| {
+                        let d = *p - *m;
+                        let dy = match period {
+                            Some(per) => {
+                                let r = d.y.rem_euclid(per);
+                                r.min(per - r)
+                            }
+                            None => d.y,
+                        };
+                        Vec2::new(d.x / scale.x, dy / scale.y).norm() > 1e-2
+                    })
+                })
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    let removed = inside(&plane, &regions, &cuts, &folds)?;
+    let mut used: HashSet<usize> = HashSet::default();
     let place = |q: Vec2| -> Point3 {
         let p = map.point(q.x, q.y).unwrap_or(Point3::ZERO);
         ctx.pose(q.x).point(p)
@@ -158,7 +385,11 @@ fn branch(ctx: &Ctx, map: &CharMap, f: usize, feature: &str) -> Result<Vec<Side>
     // each region.
     let mut sheet: Option<Option<region::Sheet>> = None;
     let mut made = Vec::new();
-    for region in &regions {
+    for (r, region) in regions.iter().enumerate() {
+        if removed[r] {
+            continue;
+        }
+        used.extend(region.loops.iter().flatten().map(|&(k, _)| k));
         let at = plane
             .inside(region, reach)
             .ok_or_else(|| Error::Numerical("a region of a face's sweep has no inside".into()))?;
@@ -174,7 +405,7 @@ fn branch(ctx: &Ctx, map: &CharMap, f: usize, feature: &str) -> Result<Vec<Side>
         // on the outer side of a turn the curve bounds what that side sweeps from within.
         let side = if map.rise(at.x, uv) >= 0.0 { 1.0 } else { -1.0 };
         let outward = ctx.pose(at.x).vector(map.normal(uv) * side);
-        if sheet.is_none() {
+        if sheet.is_none() && applied.is_none() {
             sheet = Some(region::sheet(ctx, &plane, &place, &care).ok());
         }
         let own;
@@ -193,5 +424,13 @@ fn branch(ctx: &Ctx, map: &CharMap, f: usize, feature: &str) -> Result<Vec<Side>
             folds,
         });
     }
-    Ok(made)
+    let dropped = if applied.is_some() {
+        ends.iter()
+            .filter(|(k, _)| !used.contains(k))
+            .map(|&(_, q)| q)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok((made, dropped))
 }

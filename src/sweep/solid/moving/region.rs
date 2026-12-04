@@ -118,7 +118,7 @@ pub(super) fn sheet<'a>(
 }
 
 /// The surface through `map` over `region` of `plane` alone, where the map runs off over the
-/// rest of the plane.
+/// rest of the plane, or where the face is cut where its sweep folds.
 pub(super) fn sheet_of<'a>(
     ctx: &Ctx,
     plane: &Plane,

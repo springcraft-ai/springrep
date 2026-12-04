@@ -6,12 +6,12 @@ use super::part21::{Entity, File, Param};
 use crate::{
     Error, Result,
     geom::{
-        Circle, Cone, Curve, Cylinder, Ellipse, Extrusion, Line, NurbsCurve, NurbsSurface, Plane,
-        Revolution, Sphere, Surface, Torus,
+        BSpline, Circle, Cone, Curve, Cylinder, Ellipse, Extrusion, Line, NurbsCurve, NurbsSurface,
+        Plane, Revolution, Sphere, Surface, Torus,
     },
-    math::{Frame, Point3, Transform, Vec3},
+    math::{Frame, Point3, Transform, Vec2, Vec3},
     tol,
-    topo::Brep,
+    topo::{Brep, PCurve},
 };
 
 /// The largest shape factor w₁²/(w₀w₂) of one piece of a hyperbola's arc read from a file.
@@ -544,6 +544,84 @@ impl<'a> Geometry<'a> {
         }
         let c = NurbsCurve::new(2, knots, ctrl, Some(weights))?;
         Ok(Some(Curve::Nurbs(Box::new(c))))
+    }
+
+    /// The surface `PCURVE` `id` lies on, and its curve in that surface's parameter plane over the
+    /// parameter of its edge's curve: a line, or a B-spline that is no rational one; `None` for
+    /// any other, or one this reader cannot read. Nothing of a read rests on it: a face takes it
+    /// only where it lies on its edge's curve.
+    pub(super) fn pcurve(&self, id: u64) -> Option<(u64, PCurve)> {
+        let a = self.params(id, "PCURVE").ok()?;
+        let surface = self.reference(id, a.get(1)).ok()?;
+        let rep = self.reference(id, a.get(2)).ok()?;
+        let r = self.params(rep, "DEFINITIONAL_REPRESENTATION").ok()?;
+        let [item] = r.get(1)?.as_list()? else {
+            return None;
+        };
+        Some((
+            surface,
+            self.curve_2d(self.reference(rep, Some(item)).ok()?)?,
+        ))
+    }
+
+    /// The pcurves `SURFACE_CURVE` or `SEAM_CURVE` `id` gives its curve, each with the surface it
+    /// lies on ([`Self::pcurve`]); none for any other curve.
+    pub(super) fn pcurves_of(&self, id: u64) -> Vec<(u64, PCurve)> {
+        let Ok(e) = self.entity(id) else {
+            return Vec::new();
+        };
+        let Some(a) = e.part("SURFACE_CURVE").or_else(|| e.part("SEAM_CURVE")) else {
+            return Vec::new();
+        };
+        a.get(2)
+            .and_then(Param::as_list)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|p| self.pcurve(self.reference(id, Some(p)).ok()?))
+            .collect()
+    }
+
+    /// Two finite coordinates of a point or a direction in a parameter plane.
+    fn coords_2d(&self, id: u64, kind: &str) -> Option<Vec2> {
+        let a = self.params(id, kind).ok()?;
+        match self.reals(id, a.get(1)).ok()?[..] {
+            [x, y] if x.is_finite() && y.is_finite() => Some(Vec2::new(x, y)),
+            _ => None,
+        }
+    }
+
+    fn curve_2d(&self, id: u64) -> Option<PCurve> {
+        let e = self.entity(id).ok()?;
+        if e.has(SPLINE_CURVES[0]) && !e.has("RATIONAL_B_SPLINE_CURVE") {
+            let k = self.params(id, SPLINE_CURVES[0]).ok()?;
+            let (head, knots): (&[Param], &[Param]) = match e.part("B_SPLINE_CURVE") {
+                Some(h) => (h, k),
+                None if k.len() >= 9 => (&k[1..6], &k[6..]),
+                None => return None,
+            };
+            let degree = self.degree(id, head.first()).ok()?;
+            let ctrl = head
+                .get(1)?
+                .as_list()?
+                .iter()
+                .map(|p| {
+                    let q = self.coords_2d(self.reference(id, Some(p)).ok()?, "CARTESIAN_POINT")?;
+                    Some(Vec3::new(q.x, q.y, 0.0))
+                })
+                .collect::<Option<Vec<Vec3>>>()?;
+            let knots = self.knot_vector(id, knots.first(), knots.get(1)).ok()?;
+            return BSpline::new(degree, knots, ctrl)
+                .ok()
+                .map(|uv| PCurve::Spline { uv });
+        }
+        let a = e.part("LINE")?;
+        let origin = self.coords_2d(self.reference(id, a.get(1)).ok()?, "CARTESIAN_POINT")?;
+        let v = self.reference(id, a.get(2)).ok()?;
+        let va = self.params(v, "VECTOR").ok()?;
+        let dir = self.coords_2d(self.reference(v, va.get(1)).ok()?, "DIRECTION")?;
+        let length = va.get(2)?.as_f64()?;
+        let dir = dir / dir.norm() * length;
+        (dir.x.is_finite() && dir.y.is_finite()).then_some(PCurve::Affine { origin, dir })
     }
 
     fn make_curve(&mut self, id: u64) -> Result<Curve> {

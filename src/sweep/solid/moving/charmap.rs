@@ -13,7 +13,57 @@ use crate::{
     Error, Result,
     geom::Surface,
     math::{Point3, Vec2, Vec3},
+    numeric::jet::{Jet, Jet3},
 };
+
+/// The point of a plane, cylinder, cone, sphere or torus at the jets `u` and `v`, and its normal as
+/// [`Surface::normal`] gives it there; `None` for any other surface.
+pub(super) fn surface_jet(s: &Surface, u: Jet, v: Jet) -> Option<(Jet3, Jet3)> {
+    let c = Jet3::constant;
+    let radial = |f: &crate::math::Frame| c(f.x).scale(u.cos()) + c(f.y).scale(u.sin());
+    let (p, n) = match s {
+        Surface::Plane(s) => {
+            let f = &s.frame;
+            (c(f.origin) + c(f.x).scale(u) + c(f.y).scale(v), c(f.z))
+        }
+        Surface::Cylinder(s) => {
+            let f = &s.frame;
+            let e = radial(f);
+            (c(f.origin) + e.times(s.radius) + c(f.z).scale(v), e)
+        }
+        Surface::Cone(s) => {
+            let f = &s.frame;
+            let (sa, ca) = s.half_angle.sin_cos();
+            let e = radial(f);
+            let rho = v * sa + s.radius;
+            (
+                c(f.origin) + e.scale(rho) + c(f.z).scale(v * ca),
+                e.times(ca) - c(f.z).times(sa),
+            )
+        }
+        Surface::Sphere(s) => {
+            let f = &s.frame;
+            let e = radial(f);
+            let n = e.scale(v.cos()) + c(f.z).scale(v.sin());
+            (c(f.origin) + n.times(s.radius), n)
+        }
+        Surface::Torus(s) => {
+            let f = &s.frame;
+            let e = radial(f);
+            let n = e.scale(v.cos()) + c(f.z).scale(v.sin());
+            (c(f.origin) + e.times(s.major) + n.times(s.minor), n)
+        }
+        _ => return None,
+    };
+    // The natural normal turns over past a cone's apex or a torus's axis: the surface's own says
+    // which way it faces.
+    let own = s.normal(u.value(), v.value());
+    Some(if own.dot(n.value()) < 0.0 {
+        (p, -n)
+    } else {
+        (p, n)
+    })
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Kind {
@@ -167,6 +217,23 @@ impl<'c, 'a> CharMap<'c, 'a> {
         &self.ctx.faces[self.face].surface
     }
 
+    /// The period the coordinate closes round with where the face spans a whole one of it: the
+    /// plane's two sides along `x` are then one seam.
+    pub(super) fn period(&self) -> Option<f64> {
+        let (lo, hi) = self.range();
+        let p = match self.kind {
+            Kind::Line => None,
+            Kind::Linear | Kind::Harmonic { .. } => self.surface().u_period(),
+            Kind::Across { .. } => self.surface().v_period(),
+        }?;
+        ((hi - lo - p).abs() <= 1e-9 * p).then_some(p)
+    }
+
+    /// The face's surface, in the body's frame.
+    pub(super) fn surface_of(&self) -> &Surface {
+        self.surface()
+    }
+
     /// The rate the face moves outward at `uv` at `tau`.
     fn rate(&self, tau: f64, uv: Vec2) -> f64 {
         let s = self.surface();
@@ -248,6 +315,73 @@ impl<'c, 'a> CharMap<'c, 'a> {
         }
         let (mid, off) = (b.atan2(a), (-c / r).acos());
         Some((mid + off, mid - off))
+    }
+
+    /// The curve's point at `x` at `tau` in the face's parameters, as jets in `tau` (variable 0)
+    /// and `x` (variable 1), by the closed forms [`CharMap::uv`] reads, the velocity a jet too.
+    /// `None` where those do not hold, at an end where the face moves within its own surface,
+    /// or where the motion's velocity has no jet.
+    pub(super) fn uv_jet(&self, tau: f64, x: f64) -> Option<(Jet, Jet)> {
+        let (span, len) = (self.ctx.span, self.ctx.span.1 - self.ctx.span.0);
+        let hair = 1e-9 * len;
+        if (self.ends[0].is_some() && tau <= span.0 + hair)
+            || (self.ends[1].is_some() && tau >= span.1 - hair)
+        {
+            return None;
+        }
+        let (t, xj) = (Jet::var(0, tau), Jet::var(1, x));
+        let (omega, vel) = self.ctx.motion.body_twist_jet(t)?;
+        let out = self.ctx.faces[self.face].out;
+        let surface = self.surface();
+        let rate = |u: Jet, v: Jet| -> Option<Jet> {
+            let (p, n) = surface_jet(surface, u, v)?;
+            Some(n.dot(omega.cross(p) + vel) * out)
+        };
+        let k = Jet::constant;
+        match self.kind {
+            Kind::Line => {
+                let c = rate(k(0.0), k(0.0))?;
+                let a = rate(k(1.0), k(0.0))? - c;
+                let b = rate(k(0.0), k(1.0))? - c;
+                let l = (a * a + b * b).sqrt();
+                let g = a * self.centre.x + b * self.centre.y + c;
+                let (mx, my) = (a / l, b / l);
+                let (fx, fy) = (
+                    k(self.centre.x) - mx * (g / l),
+                    k(self.centre.y) - my * (g / l),
+                );
+                // `dir = m.perp() = (−m.y, m.x)`.
+                Some((fx - my * xj, fy + mx * xj))
+            }
+            Kind::Linear => {
+                let dom = &self.ctx.faces[self.face].dom;
+                let (v0, v1) = (dom.lo.y, dom.hi.y);
+                let g0 = rate(xj, k(v0))?;
+                let g1 = rate(xj, k(v1))?;
+                Some((xj, k(v0) - g0 * (v1 - v0) / (g1 - g0)))
+            }
+            Kind::Harmonic { half } => {
+                let a = rate(xj, k(0.0))?;
+                let b = rate(xj, k(FRAC_PI_2))?;
+                Some((xj, Jet::atan2(-a, b) + if half { PI } else { 0.0 }))
+            }
+            Kind::Across { minus } => {
+                let g0 = rate(k(0.0), xj)?;
+                let g1 = rate(k(FRAC_PI_2), xj)?;
+                let g2 = rate(k(PI), xj)?;
+                let c = (g0 + g2) * 0.5;
+                let (a, b) = ((g0 - g2) * 0.5, g1 - c);
+                let r = (a * a + b * b).sqrt();
+                let (mid, off) = (Jet::atan2(b, a), (-c / r).acos());
+                Some((if minus { mid - off } else { mid + off }, xj))
+            }
+        }
+    }
+
+    /// The face's point and outward normal at the jets `uv`, in the body's frame.
+    pub(super) fn point_jet(&self, uv: (Jet, Jet)) -> Option<(Jet3, Jet3)> {
+        let (p, n) = surface_jet(self.surface(), uv.0, uv.1)?;
+        Some((p, n.times(self.ctx.faces[self.face].out)))
     }
 
     /// Whether the face's point `uv` lies on this curve rather than the face's other one.

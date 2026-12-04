@@ -80,6 +80,11 @@ pub(super) struct Raw {
     /// How many vertices and edges healing held where their faces touch, within the kernel
     /// tolerance or not.
     pub holds: usize,
+    /// The pcurves the file gives each edge, by its `EDGE_CURVE`, each with the instance of the
+    /// surface it lies on.
+    pub pcurves: HashMap<u64, Vec<(u64, PCurve)>>,
+    /// The instance of each face's surface, by the face's.
+    pub surface_ids: HashMap<u64, u64>,
 }
 
 /// The parameter of the point of `c` nearest `p`; a periodic curve's within its first period.
@@ -500,6 +505,10 @@ impl<'g, 'a> Reader<'g, 'a> {
                 Some(c) => c,
                 None => self.geo.curve(curve_id)?,
             };
+        let pcurves = self.geo.pcurves_of(curve_id);
+        if !pcurves.is_empty() {
+            self.raw.pcurves.insert(id, pcurves);
+        }
         self.raw.edges.push(RawEdge {
             id,
             curve,
@@ -1278,7 +1287,9 @@ impl<'g, 'a> Reader<'g, 'a> {
     fn face(&mut self, id: u64, flip_face: bool) -> Result<usize> {
         let (_, a) = self.params(id, &["ADVANCED_FACE", "FACE_SURFACE"])?;
         let name = a.first().and_then(Param::as_str).unwrap_or("").to_string();
-        let mut surface = self.geo.surface(self.geo.reference(id, a.get(2))?)?;
+        let surface_id = self.geo.reference(id, a.get(2))?;
+        self.raw.surface_ids.insert(id, surface_id);
+        let mut surface = self.geo.surface(surface_id)?;
         let same_sense = a.get(3).and_then(Param::as_bool) != Some(false);
         let mut bounds = Vec::new();
         let mut apexes = Vec::new();
@@ -1450,11 +1461,13 @@ impl<'g, 'a> Reader<'g, 'a> {
     }
 }
 
-/// One coedge's samples in the parameter plane, in its own direction.
+/// One coedge's samples in the parameter plane, in its own direction, and the file's pcurve they
+/// were read off, where they were.
 #[derive(Clone, Debug)]
 struct Track {
     ts: Vec<f64>,
     uvs: Vec<Vec2>,
+    pcurve: Option<PCurve>,
 }
 
 /// Builds the arena of a read (and, where needed, healed) solid.
@@ -1462,6 +1475,9 @@ struct Builder {
     b: Brep,
     vertices: Vec<VertexId>,
     edges: Vec<EdgeId>,
+    /// The file's pcurves of each edge, each with the instance of the surface it lies on.
+    pcurves: Vec<Vec<(u64, PCurve)>>,
+    surface_ids: HashMap<u64, u64>,
 }
 
 impl Builder {
@@ -1474,19 +1490,31 @@ impl Builder {
             .zip(ranges)
             .map(|(e, &r)| b.add_edge(e.curve.clone(), r, vertices[e.start], vertices[e.end]))
             .collect();
-        Builder { b, vertices, edges }
+        let pcurves = raw
+            .edges
+            .iter()
+            .map(|e| raw.pcurves.get(&e.id).cloned().unwrap_or_default())
+            .collect();
+        Builder {
+            b,
+            vertices,
+            edges,
+            pcurves,
+            surface_ids: raw.surface_ids.clone(),
+        }
     }
 
     fn face(&mut self, f: &RawFace) -> Result<()> {
         let surface = &f.surface;
         let want = if f.reversed { -1.0 } else { 1.0 };
         let single = f.bounds.len() == 1;
+        let on = self.surface_ids.get(&f.id).copied();
         let mut tracks: Vec<(bool, &[Use], Vec<Track>)> = Vec::new();
         for (outer, uses) in &f.bounds {
             let sign = (*outer || single).then_some(want);
             let t = self
-                .track_loop(surface, uses, sign)
-                .or_else(|| self.track_loop(surface, uses, None));
+                .track_loop(surface, on, uses, sign)
+                .or_else(|| self.track_loop(surface, on, uses, None));
             let Some(t) = t else {
                 return Err(Error::InvalidInput(format!(
                     "STEP #{}: a loop of this {} face does not close in its parameters",
@@ -1521,6 +1549,7 @@ impl Builder {
             let mut at = [Track {
                 ts: vec![0.0],
                 uvs: vec![surface.project(self.b.vertex(v).point)],
+                pcurve: None,
             }];
             shift_into(surface, &mut at, lo, hi);
             let edge = self.b.add_degenerate_edge(v, (0.0, 1.0));
@@ -1544,6 +1573,7 @@ impl Builder {
             let (edge, reversed) = (self.edges[uses[k].edge], uses[k].reversed);
             let tr = &tracks[k];
             let pcurve = match (s, &self.b.edge(edge).curve) {
+                _ if tr.pcurve.is_some() => tr.pcurve.clone().expect("just found"),
                 (Surface::Plane(_), Some(Curve::Line(_))) => {
                     let (t0, t1) = (tr.ts[0], tr.ts[tr.ts.len() - 1]);
                     let (a, z) = (tr.uvs[0], tr.uvs[tr.uvs.len() - 1]);
@@ -1608,14 +1638,20 @@ impl Builder {
     /// Each use's parameter-plane samples, continuous along the loop and closing back on its
     /// start; `None` if no choice of periods closes it. Where a loop leaves a pole the period it
     /// leaves in is free, and `sign`, when given, picks the choice that encloses area that way.
-    fn track_loop(&self, s: &Surface, uses: &[Use], sign: Option<f64>) -> Option<Vec<Track>> {
+    fn track_loop(
+        &self,
+        s: &Surface,
+        on: Option<u64>,
+        uses: &[Use],
+        sign: Option<f64>,
+    ) -> Option<Vec<Track>> {
         let samples: Vec<(Vec<f64>, Vec<Point3>)> = uses.iter().map(|&u| self.samples(u)).collect();
         let start = s.project(samples[0].1[0]);
         // A search over each use's choices in turn, backing up where a later use finds none, kept
         // on a stack of its own: a loop of hundreds of edges, as a gear's outline is, would
         // otherwise nest a call per edge, past the 1 MiB a WebAssembly program's stack holds.
         let mut acc: Vec<Track> = Vec::with_capacity(uses.len());
-        let mut choices = vec![self.choices(s, uses, &samples, &acc, start).into_iter()];
+        let mut choices = vec![self.choices(s, on, uses, &samples, &acc, start).into_iter()];
         while let Some(next) = choices.last_mut() {
             let Some(track) = next.next() else {
                 // Every choice for this use failed: back up to the one before.
@@ -1627,7 +1663,7 @@ impl Builder {
             acc.push(track);
             let k = acc.len();
             if k < uses.len() {
-                choices.push(self.choices(s, uses, &samples, &acc, end).into_iter());
+                choices.push(self.choices(s, on, uses, &samples, &acc, end).into_iter());
                 continue;
             }
             let (last, first) = (acc[k - 1].uvs[acc[k - 1].uvs.len() - 1], acc[0].uvs[0]);
@@ -1641,10 +1677,12 @@ impl Builder {
     }
 
     /// The samples use `acc.len()` may take, starting near `hint` where the uses before it end, in
-    /// the order they are tried: those that are not a slit, then those that are.
+    /// the order they are tried: those read off the file's pcurves on the face's surface, the
+    /// instance `on`, then those that are not a slit, then those that are.
     fn choices(
         &self,
         s: &Surface,
+        on: Option<u64>,
         uses: &[Use],
         samples: &[(Vec<f64>, Vec<Point3>)],
         acc: &[Track],
@@ -1680,6 +1718,24 @@ impl Builder {
         }
         let curve = self.b.edge(self.edges[uses[k].edge]).curve.as_ref();
         let (mut plain, mut slits) = (Vec::new(), Vec::new());
+        // A seam's two pcurves are both on its surface: one read back over the other's
+        // parameters is a slit, as a projection's would be.
+        let mut file_slits = Vec::new();
+        if let (Some(on), Some(c)) = (on, curve) {
+            let first = (k > 0).then_some(hint);
+            for (_, pc) in self.pcurves[uses[k].edge]
+                .iter()
+                .filter(|(id, _)| *id == on)
+            {
+                if let Some(track) = file_track(s, c, pc, ts, pts, first, hint) {
+                    if coincides_with_twin(uses, acc, k, &track.uvs) {
+                        file_slits.push(track);
+                    } else {
+                        plain.push(track);
+                    }
+                }
+            }
+        }
         for st in starts {
             let mut uvs = Vec::with_capacity(pts.len());
             uvs.push(st);
@@ -1705,6 +1761,7 @@ impl Builder {
             let track = Track {
                 ts: ts.clone(),
                 uvs,
+                pcurve: None,
             };
             if slit {
                 slits.push(track);
@@ -1712,6 +1769,7 @@ impl Builder {
                 plain.push(track);
             }
         }
+        plain.extend(file_slits);
         plain.extend(slits);
         plain
     }
@@ -1826,8 +1884,65 @@ fn shift_into(s: &Surface, tracks: &mut [Track], lo: Vec2, hi: Vec2) {
             for uv in &mut t.uvs {
                 *uv = *uv + d;
             }
+            t.pcurve = t.pcurve.as_ref().map(|pc| pc.mapped(&|q| q + d));
         }
     }
+}
+
+/// The samples of a use read off `pc`, a pcurve the file gives its edge on a spline surface `s`,
+/// moved by whole periods to start nearest `hint`; `None` where they do not start at `first`,
+/// where the use before ends, or where the surface over them, or between them, leaves the edge's
+/// curve `c` by more than the kernel tolerance. Such a pcurve is the curve's own place on the
+/// surface, which a projection cannot find where the surface's map nearly drops rank: there its
+/// nearest point runs off along the map's kernel.
+fn file_track(
+    s: &Surface,
+    c: &Curve,
+    pc: &PCurve,
+    ts: &[f64],
+    pts: &[Point3],
+    first: Option<Vec2>,
+    hint: Vec2,
+) -> Option<Track> {
+    let Surface::Nurbs(n) = s else {
+        return None;
+    };
+    let at = |t: f64| match pc {
+        PCurve::Affine { origin, dir } => Some(*origin + *dir * t),
+        PCurve::Spline { uv } => Some(crate::topo::pcurve::spline_uv(uv, t)),
+        PCurve::Projected { .. } => None,
+    };
+    let start = at(ts[0])?;
+    let whole = |d: f64, p: Option<f64>| p.map_or(0.0, |p| (d / p).round() * p);
+    let d = Vec2::new(
+        whole(hint.x - start.x, s.u_period()),
+        whole(hint.y - start.y, s.v_period()),
+    );
+    let ((u0, u1), (v0, v1)) = n.domain();
+    if let Some(f) = first {
+        let q = start + d;
+        if (q.x - f.x).abs() > 1e-9 * (u1 - u0) || (q.y - f.y).abs() > 1e-9 * (v1 - v0) {
+            return None;
+        }
+    }
+    let on = |t: f64, want: Point3| {
+        let uv = at(t).map(|q| q + d)?;
+        let got = s.eval(uv.x, uv.y);
+        tol::within(got.dist(want), tol::LINEAR, want).then_some(uv)
+    };
+    let mut uvs = Vec::with_capacity(ts.len());
+    for (i, (&t, &p)) in ts.iter().zip(pts).enumerate() {
+        uvs.push(on(t, p)?);
+        if let Some(&next) = ts.get(i + 1) {
+            let m = 0.5 * (t + next);
+            on(m, c.eval(m))?;
+        }
+    }
+    Some(Track {
+        ts: ts.to_vec(),
+        uvs,
+        pcurve: Some(pc.mapped(&|q| q + d)),
+    })
 }
 
 /// A solid read, its faces' STEP ids and names in order, how far healing moved the geometry of
