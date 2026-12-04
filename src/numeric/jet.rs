@@ -366,11 +366,14 @@ mod tests {
     // d/dy = x/(x² + y²); acos′ = −1/√(1 − x²), acos″ = −x/(1 − x²)^{3/2}.
     #[test]
     fn atan2_and_acos_carry_their_derivatives() {
+        // The value is the library's, but a compiler may work out the one it is checked against
+        // itself, which on some targets differs in the last place.
+        let near = |a: f64, b: f64| (a - b).abs() <= 4.0 * f64::EPSILON * b.abs();
         let (x0, y0) = (-0.4, 1.3);
         let (x, y) = (Jet::var(0, x0), Jet::var(1, y0));
         let a = Jet::atan2(y, x);
         let r2 = x0 * x0 + y0 * y0;
-        assert_eq!(a.value(), y0.atan2(x0));
+        assert!(near(a.value(), y0.atan2(x0)), "{}", a.value());
         assert!((a.d([1, 0, 0]) + y0 / r2).abs() < 1e-14);
         assert!((a.d([0, 1, 0]) - x0 / r2).abs() < 1e-14);
         // ∂²/∂x² atan2 = 2xy/(x² + y²)²; ∂³/∂x³ = 2y(y² − 3x²)/(x² + y²)³.
@@ -378,7 +381,7 @@ mod tests {
         let third = 2.0 * y0 * (y0 * y0 - 3.0 * x0 * x0) / (r2 * r2 * r2);
         assert!((a.d([3, 0, 0]) - third).abs() < 1e-13);
         let c = Jet::var(0, 0.3).acos();
-        assert_eq!(c.value(), 0.3f64.acos());
+        assert!(near(c.value(), 0.3f64.acos()), "{}", c.value());
         assert!((c.d([1, 0, 0]) + 1.0 / (1.0 - 0.09f64).sqrt()).abs() < 1e-14);
         assert!((c.d([2, 0, 0]) + 0.3 / (1.0 - 0.09f64).powf(1.5)).abs() < 1e-14);
     }
