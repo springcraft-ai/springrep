@@ -416,7 +416,22 @@ fn branch(
                 &own
             }
         };
-        let (face, folds) = region::face(ctx, &plane, region, sh, at, outward, feature)?;
+        let (mut face, mut folds) = region::face(ctx, &plane, region, sh, at, outward, feature)?;
+        // Fitted again where a parameter curve runs past the surface's domain. Each fit moves the
+        // curves by no more than the last moved the surface, so a second holds them.
+        for _ in 0..3 {
+            let Some(wider) = region::outgrown(&face) else {
+                break;
+            };
+            let held = region::sheet_holding(ctx, &plane, &place, &care, wider)?;
+            (face, folds) = region::face(ctx, &plane, region, &held, at, outward, feature)?;
+        }
+        if region::outgrown(&face).is_some() {
+            return Err(Error::Numerical(
+                "a face of a sweep has a parameter curve its surface cannot be fitted to hold"
+                    .into(),
+            ));
+        }
         made.push(Side {
             face,
             owner: f,

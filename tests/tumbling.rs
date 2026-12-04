@@ -165,11 +165,44 @@ fn knots_apart(b: &Brep, what: &str) {
     }
 }
 
-/// The sweep of `t` from `from` to `to` degrees: valid, its spline faces' knots apart, and read
-/// back from the STEP it writes whole, with nothing rejected, to the volume and area it has.
+/// Each coedge of a spline face of `b` runs within its surface's domain, along each parameter that
+/// does not close round, to a billionth of it: off its domain a B-spline surface is no surface, and
+/// a reader finds the edge off its face. Each is read at 4096 even steps.
+fn coedges_on_their_surfaces(b: &Brep, what: &str) {
+    for f in b.face_ids() {
+        let s = &b.face(f).surface;
+        let Surface::Nurbs(n) = s else {
+            continue;
+        };
+        let ((u0, u1), (v0, v1)) = n.domain();
+        let (eu, ev) = (1e-9 * (u1 - u0), 1e-9 * (v1 - v0));
+        for &lp in &b.face(f).loops {
+            for &c in &b.lp(lp).coedges {
+                let (t0, t1) = b.edge(b.coedge(c).edge).range;
+                let ts: Vec<f64> = (0..=4096)
+                    .map(|i| t0 + (t1 - t0) * i as f64 / 4096.0)
+                    .collect();
+                for (t, uv) in ts.iter().zip(b.coedge_uvs(c, &ts)) {
+                    let out_u = s.u_period().is_none() && (uv.x < u0 - eu || uv.x > u1 + eu);
+                    let out_v = s.v_period().is_none() && (uv.y < v0 - ev || uv.y > v1 + ev);
+                    assert!(
+                        !out_u && !out_v,
+                        "{what}: coedge {c:?} of face {f:?} at {t} is at {uv:?}, off ({u0}, {u1}) \
+                         by ({v0}, {v1})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The sweep of `t` from `from` to `to` degrees: valid, its spline faces' knots apart and its
+/// coedges on their surfaces, and read back from the STEP it writes whole, with nothing rejected,
+/// to the volume and area it has.
 fn tumbles_and_reads_back(t: &Tumble, from: f64, to: f64, what: &str) {
     let b = t.sweep(from, to, what);
     knots_apart(&b, what);
+    coedges_on_their_surfaces(&b, what);
     let (area, volume) = (measure::area(&b), measure::volume(&b));
     let text = step::write(&b, "tumble").unwrap();
     let back = step::read(text.as_bytes(), "back").unwrap();
