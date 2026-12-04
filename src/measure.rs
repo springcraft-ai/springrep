@@ -1103,7 +1103,7 @@ fn coedge_integral<const K: usize>(
             (n.u_period().is_none() && (p.x <= u0 || p.x >= u1))
                 || (n.v_period().is_none() && (p.y <= v0 || p.y >= v1))
         };
-        if !to_pole && iso_line(table).is_none() && table.iter().any(side) {
+        if !to_pole && iso_line(surface, table).is_none() && table.iter().any(side) {
             let curve = edge.curve.as_ref().expect("projected pcurves have curves");
             let hold = |t: f64| {
                 let p = curve.eval(t);
@@ -1135,7 +1135,7 @@ fn coedge_integral<const K: usize>(
         }
     }
     cuts.push(t1);
-    let mut sum = match iso_line(table) {
+    let mut sum = match iso_line(surface, table) {
         Some((v_fixed, at)) => {
             // Along a parameter line of the surface the integral runs along that parameter
             // between the edge's two ends, and no point of the edge is projected. Beside a cusp of
@@ -1252,7 +1252,7 @@ fn coedge_integral<const K: usize>(
     // ends miss the vertices' feet, where the coedges beside it end, by as much: the straight
     // steps between them close the loop the face's integral runs round, through the same points
     // for every face and every solid that shares the vertex.
-    if matches!(coedge.pcurve, PCurve::Projected { .. }) && iso_line(table).is_none() {
+    if matches!(coedge.pcurve, PCurve::Projected { .. }) && iso_line(surface, table).is_none() {
         let step = |p: Vec2, q: Vec2| -> [f64; K] {
             let d = q - p;
             let mut out = [0.0; K];
@@ -1357,16 +1357,45 @@ fn past_poles<const K: usize>(
 
 /// Whether a projected coedge's table runs along one parameter line of its surface: `v` the same
 /// at every entry (`true`) or `u`, and that value.
-fn iso_line(table: &[Vec2]) -> Option<(bool, f64)> {
+///
+/// Or, on a spline, along a side of its domain: the point of the side at each entry's other
+/// parameter within [`tol::LINEAR`](crate::tol::LINEAR) of the entry's own. A curve running
+/// along a side, within its tolerance of it, has feet on the side and just inside it by turns,
+/// and where the surface nearly drops rank, as toward a corner its side shrinks into, the feet
+/// just inside it wander across by far more in the parameter than in space. Their rate then
+/// jumps from the side's along it to the inside's, a quotient of two small numbers, at every
+/// turn, and an adaptive rule can settle it only by halving to rounding. The region along the
+/// side differs from the one the feet bound by a sliver within the tolerance.
+fn iso_line(surface: &Surface, table: &[Vec2]) -> Option<(bool, f64)> {
     let first = *table.first()?;
     let same = |x: f64, y: f64| (x - y).abs() <= 1e-12 * (1.0 + y.abs());
     if table.iter().all(|p| same(p.y, first.y)) {
-        Some((true, first.y))
-    } else if table.iter().all(|p| same(p.x, first.x)) {
-        Some((false, first.x))
-    } else {
-        None
+        return Some((true, first.y));
     }
+    if table.iter().all(|p| same(p.x, first.x)) {
+        return Some((false, first.x));
+    }
+    let Surface::Nurbs(n) = surface else {
+        return None;
+    };
+    let ((u0, u1), (v0, v1)) = n.domain();
+    let sides = [
+        (true, v0, n.v_period()),
+        (true, v1, n.v_period()),
+        (false, u0, n.u_period()),
+        (false, u1, n.u_period()),
+    ];
+    sides.into_iter().find_map(|(v_fixed, at, period)| {
+        let on = |p: &Vec2| {
+            let q = if v_fixed {
+                Vec2::new(p.x, at)
+            } else {
+                Vec2::new(at, p.y)
+            };
+            (n.eval(q.x, q.y) - n.eval(p.x, p.y)).norm() <= crate::tol::LINEAR
+        };
+        (period.is_none() && table.iter().all(on)).then_some((v_fixed, at))
+    })
 }
 
 /// `∫ f` over the pieces between successive `cuts`, each value to its own tolerance in `tol`.

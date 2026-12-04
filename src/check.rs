@@ -486,8 +486,8 @@ fn remembered(
 /// Both give the same issues: a ray settles only a solid whose volume is positive, and whenever
 /// any issue is found after a ray settled a solid, the whole check is made again by the integral.
 /// With `first`, the search for faces passing through each other ends at the first pair found.
-/// Without `signed`, no solid's volume is tested for its sign: for a caller that has proved it
-/// positive.
+/// Without `signed`, no solid's volume is tested for its sign, nor any shell for the way it
+/// faces: for a caller that has proved both.
 fn checked(
     b: &Brep,
     each: bool,
@@ -817,7 +817,7 @@ fn checked(
             }
         }
     }
-    if out.is_empty() {
+    if out.is_empty() && signed {
         let turned = turned_shells_but(&Ctx::NONE, b, &outward);
         for (s, sh, outer) in turned.expect("a context never canceled") {
             let what = if outer { "an outer sheet" } else { "a void" };

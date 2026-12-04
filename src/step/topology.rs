@@ -2818,6 +2818,13 @@ fn assemble(
     let refused = |issues: Vec<check::Issue>| {
         Error::InvalidResult(issues.into_iter().map(|i| i.to_string()).collect())
     };
+    // What the check finds but for each solid's sense is found the same whichever way its shells
+    // face, and refuses a solid before the volume integral below, which on a broken one may take
+    // long and mean nothing.
+    let issues = check::check_oriented(&b);
+    if !issues.is_empty() {
+        return Err(refused(issues));
+    }
     // Some systems write a void's faces facing into it and turn its shell as well, which reads
     // inside out: a shell is the way the volume it encloses says, outer positive, void negative.
     let turned = check::turned_shells(ctx, &b)?;
