@@ -1810,10 +1810,10 @@ fn symmetric_midway(a: &Surface, b: &Surface, c: &Curve, points: &[Point3]) -> O
 /// The share of an edge's length that its tolerance, or that of a vertex it ends at, may reach:
 /// the spheres of its two ends then cover at most half of it. Past that the ends cannot be told
 /// apart, and the solid has no definite shape.
-const MAX_SHARE: f64 = 0.25;
+pub(super) const MAX_SHARE: f64 = 0.25;
 
 /// An edge's length over `r`, near enough to judge a tolerance against.
-fn edge_length(c: &Curve, r: (f64, f64)) -> f64 {
+pub(super) fn edge_length(c: &Curve, r: (f64, f64)) -> f64 {
     let at = |k: usize| c.eval(r.0 + (r.1 - r.0) * k as f64 / 32.0);
     (0..32).map(|k| at(k).dist(at(k + 1))).sum()
 }

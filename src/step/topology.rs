@@ -2850,21 +2850,35 @@ fn assemble(
 /// ([`check::image_gaps`]), where that is within `stated`, the file's uncertainty: an edge the
 /// largest gap times [`heal::GAP_MARGIN`], a vertex half the largest step between two images of
 /// it, the check's own allowance for rounding taken off, times the same. The file is accurate to
-/// that, and the edge or vertex is kept as accurate as the file. A gap past it is left for the
-/// check to refuse.
+/// that, and the edge or vertex is kept as accurate as the file. A gap past it, or a tolerance
+/// past [`heal::MAX_SHARE`] of an edge it would hold, is left for the check to refuse.
 fn hold_images(b: &mut Brep, stated: f64) {
     let (edges, vertices) = check::image_gaps(b);
+    // Each edge's length, and the shortest edge ending at each vertex.
+    let mut lengths: HashMap<EdgeId, f64> = HashMap::default();
+    let mut shortest: HashMap<VertexId, f64> = HashMap::default();
+    for e in b.edge_ids() {
+        let edge = b.edge(e);
+        let Some(curve) = &edge.curve else { continue };
+        let length = heal::edge_length(curve, edge.range);
+        lengths.insert(e, length);
+        for v in [edge.start, edge.end] {
+            let least = shortest.entry(v).or_insert(f64::INFINITY);
+            *least = least.min(length);
+        }
+    }
+    let room = |length: Option<&f64>| heal::MAX_SHARE * length.copied().unwrap_or(f64::INFINITY);
     for (e, gap) in edges {
-        let want = heal::GAP_MARGIN * gap;
-        if gap <= stated && want > b.edge_tolerance(e) {
-            b.set_edge_tolerance(e, want.min(stated));
+        let want = (heal::GAP_MARGIN * gap).min(stated);
+        if gap <= stated && want > b.edge_tolerance(e) && want <= room(lengths.get(&e)) {
+            b.set_edge_tolerance(e, want);
         }
     }
     for (v, step) in vertices {
         let need = tol::LINEAR + 0.5 * (step - 10.0 * tol::LINEAR);
-        let want = heal::GAP_MARGIN * need;
-        if need <= stated && want > b.vertex_tolerance(v) {
-            b.set_vertex_tolerance(v, want.min(stated));
+        let want = (heal::GAP_MARGIN * need).min(stated);
+        if need <= stated && want > b.vertex_tolerance(v) && want <= room(shortest.get(&v)) {
+            b.set_vertex_tolerance(v, want);
         }
     }
 }
