@@ -1445,7 +1445,6 @@ impl Roll<'_> {
     /// [`Roll::foot`] with the foot's parameters on its face's surface.
     fn foot_at(&self, i: usize, k: usize, q: Point3) -> (Point3, Vec3, FaceId, Vec2) {
         let own = self.links[i].faces[k];
-        let near = self.near(i, k);
         let (p, nrm, uv) = self.foot_on_at(own, q);
         let in_face = |f: FaceId, p: Point3| {
             self.domains
@@ -1468,11 +1467,33 @@ impl Roll<'_> {
                 .iter()
                 .filter(move |sl| sl.k == k && sl.own == own)
         };
-        let far = near.iter().filter(|j| !j.seam).all(|j| far_from(j.edge))
+        // Every junction whose faces [`Roll::about`] searches: this link's and its neighbours'.
+        // A face beyond one at the neighbour's far end is searched too, and a foot on the own
+        // surface near it, though far from this link's own, may lie off the own face.
+        let n = self.links.len();
+        let mut links = vec![i];
+        if self.closed || i > 0 {
+            links.push((i + n - 1) % n);
+        }
+        if self.closed || i + 1 < n {
+            links.push((i + 1) % n);
+        }
+        let far = links
+            .iter()
+            .flat_map(|&l| self.near(l, k))
+            .filter(|j| !j.seam)
+            .all(|j| far_from(j.edge))
             && slides().all(|sl| far_from(sl.edge));
         // With no other face on this side about the link, or a foot in the link's own face, that
         // is the contact: a foot lies inside at most one face.
-        if far || in_face(own, p) {
+        // A foot is the nearest point only where the way to `q` stands square to the surface:
+        // past the edge of a spline's parameters the point found is the edge's, at an angle, and
+        // on the face's boundary there, which a foot on the face beyond stands for.
+        let square = |p: Point3, n: Vec3| {
+            let d = q - p;
+            (d - n * d.dot(n)).norm() <= 1e-6 * (d.norm() + self.radius)
+        };
+        if (far || in_face(own, p)) && square(p, nrm) {
             return (p, nrm, own, uv);
         }
         let mut faces = self.about(i, k);
@@ -1487,7 +1508,7 @@ impl Roll<'_> {
                 continue;
             }
             let (p, nrm, uv) = self.foot_on_at(f, q);
-            let inside = in_face(f, p);
+            let inside = in_face(f, p) && square(p, nrm);
             let d = p.dist(q);
             if inside && best.is_none_or(|b| d < b.0) {
                 best = Some((d, p, nrm, f, uv));
@@ -2578,8 +2599,40 @@ impl Roll<'_> {
         // passes in a link a few steps long, and there a foot on that link's face found off the
         // face would stand for it ([`Roll::foot`]).
         let short = 1.0 - 1e-6;
-        let back = (self.links[i].len * short).min(4.0 * self.radius / speed(i, self.links[i].len));
-        let fwd = (self.links[next].len * short).min(4.0 * self.radius / speed(next, 0.0));
+        // Over as many links as four radii take, past links shorter than the ball either side:
+        // where a round's chain runs on off a wall's corner into the short edge a later round cut
+        // there, the contact crosses the junction a link or two beyond it.
+        let reach = |forward: bool| -> f64 {
+            let mut need = 4.0 * self.radius;
+            let mut out = 0.0;
+            let mut li = if forward { next } else { i };
+            for _ in 0..n {
+                let len = self.links[li].len;
+                let rate = speed(li, if forward { 0.0 } else { len });
+                let take = (len * short).min(need / rate);
+                out += take;
+                need -= take * rate;
+                let at_end = !self.closed && if forward { li + 1 == n } else { li == 0 };
+                // Only past a link shorter than the ball: across a longer one, as a round the
+                // ball's own size that its contact turns round in a few steps, the crossing
+                // beyond belongs to that link's own joint.
+                if take < len * short || need <= 0.0 || at_end || len * rate >= self.radius {
+                    break;
+                }
+                // The rest of the link, the millionth short of its end, joins the next.
+                out += len - take;
+                li = if forward {
+                    (li + 1) % n
+                } else {
+                    (li + n - 1) % n
+                };
+                if li == i || li == next {
+                    break;
+                }
+            }
+            out
+        };
+        let (back, fwd) = (reach(false), reach(true));
         let g = |t: f64, guess: Option<Guess>| -> Result<(f64, Guess)> {
             let sec = self.raw_section(t, guess)?;
             Ok((self.across(j, k, &sec)?, sec.guess()))
@@ -3222,6 +3275,14 @@ fn fit(roll: &Roll, a: f64, b: f64) -> Result<Segment> {
 /// last fall, at most 16, carried on to the last count, must reach the fit.
 fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segment>> {
     let link = roll.link_at(0.5 * (a + b));
+    let dies_out = roll.shape.ball()
+        && [a, b].into_iter().any(|t| {
+            let raw = roll.raw_of(roll.place_in(link, t));
+            roll.vanish
+                .iter()
+                .flatten()
+                .any(|end| (raw - end.s).abs() <= 1e-12 * (1.0 + roll.total))
+        });
     let mut guess = None;
     let mut best: Option<(f64, Segment)> = None;
     let mut last: Option<f64> = None;
@@ -3326,7 +3387,22 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
                 return unsupported("whose contact changes face inside a segment");
             }
             for v in [0.0, 0.25, 0.5, 0.75, 1.0] {
-                worst = worst.max(surface.eval(t, v).dist(s.at(v)?));
+                let (p, q) = (surface.eval(t, v), s.at(v)?);
+                // Near an end where the blend dies out its faces close on each other, and a
+                // section's contacts lie there only as surely as the faces lie on their true
+                // surfaces over the sine of the angle between them: the sections slide along the
+                // faces and the chain by many times that. The fit must hold the ball's shape, its
+                // points the radius from the centre; along the chain, where a point slid so is
+                // still on the blend, only the tolerance.
+                let miss = if dies_out {
+                    let (_, along, _) = roll.frame(roll.place_in(link, t))?;
+                    let slide = (p - q).dot(along).abs();
+                    let off = (p.dist(s.centre) - roll.radius).abs();
+                    if slide > tol::LINEAR { slide } else { off }
+                } else {
+                    p.dist(q)
+                };
+                worst = worst.max(miss);
             }
             for (k, v) in [(0, 0.0), (1, 1.0)] {
                 let p = surface.eval(t, v);

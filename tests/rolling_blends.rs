@@ -5,7 +5,7 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use springrep::{
-    blend::fillet,
+    blend::{fillet, fillet_edges},
     boolean::{difference, unify, union},
     check,
     edit::draft,
@@ -1725,4 +1725,123 @@ fn a_rolling_ball_as_big_as_a_valley_round_run_on_into_an_end_wall_is_the_ball_i
         "the ball stops at {centre:?}"
     );
     assert!(measure::volume(&out) > measure::volume(&body));
+}
+
+/// A floor against a wall bowed in plan (a spline through points of y = 5 + `bow`·x²) and an end
+/// wall that leans back from it by 0.29 a unit of height, the floor rounded `r` into both: the two
+/// rounds run on into each other's walls and meet in a crease down to the floor. Then the walls'
+/// corner is rounded 0.6, smaller than the floor's round, on down that crease: along the corner
+/// edge, the short edge where the wall meets the end wall's round, and the crease between the two
+/// rounds, where it dies out at the floor, the two rounds tangent to each other there.
+fn corner_round_run_down_a_floor_crease(bow: f64, r: f64) {
+    let lean = -0.29;
+    let base = extrude(
+        &Profile::rect(Vec2::new(-1.0, 0.0), 22.0, 24.0),
+        &up(-5.0),
+        5.0,
+        "base",
+    )
+    .unwrap();
+    let mut pts: Vec<Vec2> = (-13..=11)
+        .map(|i| Vec2::new(i as f64, 5.0 + bow * (i * i) as f64))
+        .collect();
+    pts.extend([Vec2::new(11.0, 12.0), Vec2::new(-13.0, 12.0)]);
+    let outline = Profile::points(&pts, PointsInterp::Smooth { corner: 0.5 }, "face").unwrap();
+    let wall = extrude(&outline, &up(-1.0), 12.0, "wall").unwrap();
+    // The end wall's face x = −6 + lean·z, drawn on the xz plane and run along y.
+    let q = |x: f64, z: f64| Vec2::new(x, -z);
+    let end = extrude(
+        &Profile::outline(vec![
+            NamedSegment::line(q(-12.0, -1.0), q(-6.0 - lean, -1.0), "foot"),
+            NamedSegment::line(q(-6.0 - lean, -1.0), q(-6.0 + 11.0 * lean, 11.0), "face"),
+            NamedSegment::line(q(-6.0 + 11.0 * lean, 11.0), q(-12.0, 11.0), "top"),
+            NamedSegment::line(q(-12.0, 11.0), q(-12.0, -1.0), "back"),
+        ]),
+        &Frame::new(Vec3::new(0.0, -12.0, 0.0), Vec3::Y, Vec3::X).unwrap(),
+        24.0,
+        "end",
+    )
+    .unwrap();
+    let body = union(&union(&base, &wall).unwrap(), &end).unwrap();
+    let floored = fillet(
+        &body,
+        &[("wall.face", "base.end"), ("end.face", "base.end")],
+        r,
+        "floor",
+    )
+    .unwrap();
+    assert!(check::check(&floored).is_empty());
+    // The creases at the corner: where two of the walls' faces and the floor's rounds meet at an
+    // angle. (The wall's outline's other faces share its face's name, away from the corner.)
+    let side = |f: FaceId| {
+        floored.face(f).names.iter().any(|n| {
+            (n.feature == "wall" && n.face == "face")
+                || (n.feature == "end" && n.face == "face")
+                || n.feature == "floor"
+        })
+    };
+    let normal = |f: FaceId, p: Vec3| {
+        let s = &floored.face(f).surface;
+        let uv = s.project(p);
+        s.normal(uv.x, uv.y) * if floored.face(f).reversed { -1.0 } else { 1.0 }
+    };
+    let creases: Vec<EdgeId> = floored
+        .edge_ids()
+        .filter(|&k| {
+            let x = floored.edge(k);
+            let Some(c) = &x.curve else { return false };
+            let fs: Vec<FaceId> = floored
+                .edge_uses(k)
+                .iter()
+                .map(|&u| floored.coedge_face(u))
+                .collect();
+            let m = c.eval(0.5 * (x.range.0 + x.range.1));
+            fs.len() == 2
+                && side(fs[0])
+                && side(fs[1])
+                && [x.start, x.end]
+                    .iter()
+                    .all(|&v| (floored.vertex(v).point.x + 5.5).abs() < 2.5)
+                && normal(fs[0], m).cross(normal(fs[1], m)).norm() > 1e-3
+        })
+        .collect();
+    // The crease's end on the floor, where the round dies out.
+    let foot = creases
+        .iter()
+        .flat_map(|&k| [floored.edge(k).start, floored.edge(k).end])
+        .map(|v| floored.vertex(v).point)
+        .min_by(|a, b| a.z.total_cmp(&b.z))
+        .unwrap();
+    assert!(
+        foot.z.abs() < 1e-9,
+        "the crease ends on the floor, at {foot:?}"
+    );
+    let out = fillet_edges(&floored, &creases, 0.6, "corner").unwrap();
+    assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+    // The corner's round adds material, and no crease is left at the corner: every edge there
+    // between two of those faces and the round's is smooth, to the tangency its fit holds.
+    assert!(measure::volume(&out) > measure::volume(&floored));
+    let round = |f: FaceId| out.face(f).names.iter().any(|n| n.feature == "corner");
+    assert!(out.face_ids().any(round));
+    let died = out
+        .face_ids()
+        .filter(|&f| round(f))
+        .flat_map(|f| out.face(f).loops.clone())
+        .flat_map(|lp| out.lp(lp).coedges.clone())
+        .map(|c| out.vertex(out.coedge_start(c)).point.dist(foot))
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        died < 1e-6,
+        "the round ends {died:e} from the crease's foot"
+    );
+}
+
+#[test]
+fn a_corner_round_smaller_than_the_floor_s_runs_on_down_the_crease_between_its_rounds() {
+    corner_round_run_down_a_floor_crease(0.002, 1.0);
+}
+
+#[test]
+fn a_corner_round_dies_out_where_a_wider_floor_s_rounds_come_tangent() {
+    corner_round_run_down_a_floor_crease(0.003, 1.5);
 }
