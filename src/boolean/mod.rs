@@ -2290,8 +2290,57 @@ impl<'a> Work<'a> {
                 }
             }
         }
-        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // A trace that ends at no vertex stopped where it came near a branch point, a point of
+        // both surfaces where they are tangent and their intersection's branches cross: it passes
+        // the point only to within the reach there, which may be wider than a graze's.
         let span = base.range.1 - base.range.0;
+        if cut.is_some() && !base.closed {
+            for (end, free) in [
+                (base.range.0, base.v0.is_none()),
+                (base.range.1, base.v1.is_none()),
+            ] {
+                if !free || out.iter().any(|x| (x.0 - end).abs() <= 1e-6 * span) {
+                    continue;
+                }
+                let q = curve.eval(end);
+                let wide = contact::widest_crossing_reach();
+                let mut near = Vec::new();
+                points.query(&padded(&Aabb { min: q, max: q }, wide), &mut near);
+                near.extend(indexed..self.pool.len());
+                let best = near
+                    .into_iter()
+                    .filter(|&vi| {
+                        Some(vi) != base.v0 && Some(vi) != base.v1 && !out.iter().any(|x| x.1 == vi)
+                    })
+                    .map(|vi| (self.pool[vi].dist(q), vi))
+                    .filter(|&(d, vi)| d <= wide && self.branch_point(cut, vi, d))
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                // Where the stretch from the end on to the curve's next vertex lies along another
+                // curve, an edge the faces already meet along, that curve gives it: the trace ran
+                // along the edge into the point, and its end carries nothing on to it.
+                let next = out
+                    .iter()
+                    .map(|x| x.0)
+                    .min_by(|a, b| (a - end).abs().total_cmp(&(b - end).abs()))
+                    .unwrap_or(base.range.0 + base.range.1 - end);
+                let mid = curve.eval(0.5 * (end + next));
+                let along = self.bases.iter().enumerate().any(|(bj, b)| {
+                    bj != bi
+                        && b.curve.as_ref().is_some_and(|c| {
+                            let pad = tol::between(base.tol, b.tol);
+                            (0..3).all(|k| {
+                                mid[k] >= b.bbox.min[k] - pad && mid[k] <= b.bbox.max[k] + pad
+                            }) && csi::curve_distance(c, b.range, mid).0 <= pad
+                        })
+                });
+                if let Some((d, vi)) = best
+                    && !along
+                {
+                    out.push((end, vi, d));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
         out.dedup_by(|x, y| x.1 == y.1 && (x.0 - y.0).abs() <= 1e-6 * span);
         out
     }

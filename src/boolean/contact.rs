@@ -272,6 +272,11 @@ pub(crate) fn crossing_reach(a: &Surface, b: &Surface, p: Point3) -> Option<f64>
         .then(|| (2.0 * tol::LINEAR / most).sqrt())
 }
 
+/// The widest [`crossing_reach`] any point gives: that of the flattest gap taken to cross.
+pub(crate) fn widest_crossing_reach() -> f64 {
+    (2.0 * tol::LINEAR / CROSSING_BEND).sqrt()
+}
+
 /// The least bend of the gap, per mm, at which two tangent surfaces are taken to cross at a point:
 /// flatter, they stay within the tolerance of each other for over a hundredth of a millimetre all
 /// round, as two nearly flat faces of a milled floor do, and any vertex there would be taken as on

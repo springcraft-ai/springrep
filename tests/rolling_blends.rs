@@ -1566,3 +1566,91 @@ fn a_rolling_ball_rounds_a_tilted_floor_s_rim_stopping_at_corners_rounded_as_it_
 fn a_rolling_ball_rounds_a_steeply_tilted_floor_s_rim_stopping_at_corners_rounded_as_it_is() {
     tilted_floor_rim(10.0);
 }
+
+/// A post R1.75 standing on a floor (z = 10) and sunk into a wall that leans back from it, the
+/// post's axis leaning with the wall, 0.8 in front of it along x at the floor; the wall's top edge
+/// is rounded first so its face runs on into its top. Rounded R0.5 into the floor and the wall
+/// together, the round turns an inner corner at each side where floor and wall meet the post:
+/// each run is rolled on past it into the other's wall, and the two rounds cross on the post. They
+/// are tangent to each other there, both being tangent to the post, so the curve they cross along
+/// is traced to that point only to within the reach its gap's curvature allows (some 1e-5 here),
+/// where it runs into the point the two rounds' contacts with the post cross at: the corner of the
+/// round, where the ball touching the post, floor and wall at once touches the post.
+#[test]
+fn a_rolling_ball_round_a_posts_foot_turns_the_inner_corners_where_floor_and_wall_meet_it() {
+    let (big, rho, ahead, lean, tilt) = (1.75, 0.5, 0.8, -0.287, -0.29);
+    let block = extrude(
+        &Profile::rect(Vec2::ZERO, 20.0, 20.0),
+        &up(0.0),
+        10.0,
+        "block",
+    )
+    .unwrap();
+    // The wall's face x = −5 + lean·(z − 10), drawn on the xz plane and run along y.
+    let q = |x: f64, z: f64| Vec2::new(x, -z);
+    let wall = extrude(
+        &Profile::outline(vec![
+            NamedSegment::line(q(-10.0, 9.0), q(-5.0 - lean, 9.0), "foot"),
+            NamedSegment::line(q(-5.0 - lean, 9.0), q(-5.0 + 6.0 * lean, 16.0), "face"),
+            NamedSegment::line(q(-5.0 + 6.0 * lean, 16.0), q(-10.0, 16.0), "top"),
+            NamedSegment::line(q(-10.0, 16.0), q(-10.0, 9.0), "back"),
+        ]),
+        &Frame::new(Vec3::new(0.0, -10.0, 0.0), Vec3::Y, Vec3::X).unwrap(),
+        20.0,
+        "wall",
+    )
+    .unwrap();
+    let body = union(&block, &wall).unwrap();
+    let body = fillet(&body, &[("wall.face", "wall.top")], 1.0, "brow").unwrap();
+    let axis = Vec3::new(tilt, 0.0, 1.0).unit().unwrap();
+    let at_floor = Vec3::new(-5.0 + ahead, 0.0, 10.0);
+    let frame = Frame::new(at_floor - axis * (1.0 / axis.z), axis, -Vec3::Y).unwrap();
+    let post = springrep::primitive::cylinder(&frame, big, 9.0, "post").unwrap();
+    let body = union(&body, &post).unwrap();
+    let out = fillet(
+        &body,
+        &[("post.side", "block.end"), ("post.side", "wall.face")],
+        rho,
+        "foot",
+    )
+    .unwrap();
+    assert!(check::check(&out).is_empty());
+    assert!(measure::volume(&out) > measure::volume(&body));
+    // The ball in each corner: its centre ρ above the floor, ρ in front of the wall, R + ρ from the
+    // post's axis; it touches the post at the point on the line from the axis to it, R out.
+    let x = -5.0 + lean * rho + rho * (1.0 + lean * lean).sqrt();
+    let d = Vec3::new(x, 0.0, 10.0 + rho) - at_floor;
+    let along = d.x * axis.x + d.z * axis.z;
+    let y = ((big + rho).powi(2) - d.x * d.x - d.z * d.z + along * along).sqrt();
+    for side in [1.0, -1.0] {
+        let centre = Vec3::new(x, side * y, 10.0 + rho);
+        let foot = at_floor + axis * (centre - at_floor).dot(axis);
+        let touch = foot + (centre - foot).unit().unwrap() * big;
+        let (gap, v) = out
+            .vertex_ids()
+            .map(|v| (out.vertex(v).point.dist(touch), v))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap();
+        assert!(
+            gap < 1e-6,
+            "the corner {gap:e} off the ball's touch {touch:?}"
+        );
+        // The post and both rounds meet there.
+        let mut names = std::collections::BTreeSet::new();
+        for e in out.edge_ids() {
+            if out.edge(e).start != v && out.edge(e).end != v {
+                continue;
+            }
+            for &u in out.edge_uses(e) {
+                for n in &out.face(out.coedge_face(u)).names {
+                    names.insert(format!("{}.{}", n.feature, n.face));
+                }
+            }
+        }
+        let rounds = names.iter().filter(|n| n.starts_with("foot.")).count();
+        assert!(
+            names.contains("post.side") && rounds == 2,
+            "{names:?} meet at the corner"
+        );
+    }
+}
