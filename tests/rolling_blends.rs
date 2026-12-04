@@ -1220,6 +1220,7 @@ fn a_rolling_ball_rounds_a_drafted_box_s_rims_stopping_at_corners_rounded_as_it_
     // Where the ball turns at a corner, its round is the ball: a sphere of radius 25 about the
     // corner of the shrunk box's rectangle.
     let mut seen = [[0, 0], [0, 0]];
+    let mut cylinders = [0, 0];
     for f in b.face_ids() {
         let names = &b.face(f).names;
         let Some(k) = ["rim", "lid"]
@@ -1238,6 +1239,28 @@ fn a_rolling_ball_rounds_a_drafted_box_s_rims_stopping_at_corners_rounded_as_it_
                     .map(|&c| c.dist(ball.frame.origin))
                     .fold(f64::INFINITY, f64::min);
                 assert!(off < 1e-9, "{:?} lies {off} off", ball.frame.origin);
+            }
+            // A stretch whose section is the same all along is its cylinder outright: its edges,
+            // on the face, held to the ball as a fitted face's points are.
+            Surface::Cylinder(c) => {
+                seen[k][0] += 1;
+                cylinders[k] += 1;
+                assert!((c.radius - r).abs() < 1e-12, "{}", c.radius);
+                for &lp in &b.face(f).loops {
+                    for &co in &b.lp(lp).coedges {
+                        let x = b.edge(b.coedge(co).edge);
+                        let Some(cv) = &x.curve else { continue };
+                        for i in 0..=8 {
+                            let p = cv.eval(x.range.0 + (x.range.1 - x.range.0) * i as f64 / 8.0);
+                            let d = from_sides(p, sides);
+                            assert!(
+                                (d - r).abs() < 1e-8,
+                                "{}: {p:?} lies {d} off",
+                                ["rim", "lid"][k]
+                            );
+                        }
+                    }
+                }
             }
             Surface::Nurbs(s) => {
                 seen[k][0] += 1;
@@ -1265,6 +1288,9 @@ fn a_rolling_ball_rounds_a_drafted_box_s_rims_stopping_at_corners_rounded_as_it_
     // each vertex before it stops, and only the middle one is the ball; above, where the walls
     // lean out, it stops before it reaches the vertex, and all three are.
     assert_eq!(seen, [[12, 4], [4, 12]]);
+    // Each face along is its cylinder outright: along a straight wall the ball's section is the
+    // same all along, square to the centres' path as to the chain.
+    assert_eq!(cylinders, [12, 4]);
 }
 
 /// The lines of the closed polygon `pts` each moved `d` to its left, inward for an anticlockwise
@@ -1467,6 +1493,7 @@ fn tilted_floor_rim(degrees: f64) {
             .fold(f64::INFINITY, f64::min)
     };
     let mut seen = [0, 0];
+    let mut cylinders = 0;
     for f in b.face_ids() {
         if !b.face(f).names.iter().any(|x| x.feature == "rim") {
             continue;
@@ -1484,6 +1511,24 @@ fn tilted_floor_rim(degrees: f64) {
                     "{degrees}°: {:?} lies {off} off",
                     ball.frame.origin
                 );
+            }
+            // A stretch whose section is the same all along is its cylinder outright: its edges,
+            // on the face, held to the ball as a fitted face's points are.
+            Surface::Cylinder(c) => {
+                seen[0] += 1;
+                cylinders += 1;
+                assert!((c.radius - r).abs() < 1e-12, "{}", c.radius);
+                for &lp in &b.face(f).loops {
+                    for &co in &b.lp(lp).coedges {
+                        let x = b.edge(b.coedge(co).edge);
+                        let Some(cv) = &x.curve else { continue };
+                        for i in 0..=8 {
+                            let p = cv.eval(x.range.0 + (x.range.1 - x.range.0) * i as f64 / 8.0);
+                            let d = from_rect(p);
+                            assert!((d - r).abs() < 1e-8, "{degrees}°: {p:?} lies {d} off");
+                        }
+                    }
+                }
             }
             Surface::Nurbs(n) => {
                 seen[0] += 1;
@@ -1507,6 +1552,9 @@ fn tilted_floor_rim(degrees: f64) {
     // those two, and two at the others, cut at the chain's vertex: there the ball turns on into
     // the wall's link, and stops turning a little way along it.
     assert_eq!(seen, [6, 6], "{degrees}°");
+    // Each face along is its cylinder outright: along a straight wall the ball's section is the
+    // same all along, square to the centres' path as to the chain.
+    assert_eq!(cylinders, 6, "{degrees}°");
 }
 
 #[test]

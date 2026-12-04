@@ -361,8 +361,12 @@ const CHECKS: usize = 4;
 /// The closed-form surface of `roll`'s ball from blend parameter `a` to `b`, where the sections
 /// there lie on two faces whose section is constant (see the module's notes) and the surface's
 /// sections agree with Newton's across it; `None` otherwise, where the segment is fitted.
+///
+/// A blend whose sections stand square to the centres' path rather than to its chain is held to
+/// its piece as any is: along a tube or round a ring the centres' path is the tube's axis or the
+/// ring's circle, and the planes square to it are the piece's own.
 pub(super) fn exact_of(roll: &Roll, a: f64, b: f64) -> Option<Exact> {
-    if !roll.shape.ball() || roll.spine || roll.limits || roll.exact.is_some() || b <= a {
+    if !roll.shape.ball() || roll.limits || roll.exact.is_some() || b <= a {
         return None;
     }
     // A blend that dies out at an end shrinks there: its section is not the same all along.
