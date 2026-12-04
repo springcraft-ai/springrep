@@ -34,11 +34,30 @@ fn fail<T>(id: u64, what: &str) -> Result<T> {
     Err(Error::InvalidInput(format!("STEP #{id}: {what}")))
 }
 
-/// The distance from `p` to `s`, projecting from `hint` when it is near.
+/// The distance from `p` to `s`, to its nearest point.
 fn surface_gap(s: &Surface, p: Point3) -> f64 {
     let uv = s.project(p);
     s.eval(uv.x, uv.y).dist(p)
 }
+
+/// [`surface_gap`] where it is above `small`, and otherwise a bound on it no larger than `small`,
+/// with the parameters of a point of `s` that far from `p` at most. A walk from `hint`, the foot
+/// of a point near `p`, finds a point of `s` within the gap of the nearest in a few steps where
+/// the global search takes many; a walk that stops farther than `small` shows nothing, and the
+/// global search settles it. A comparison of the result with `small` or anything above it is
+/// the comparison of the gap.
+fn gap_near(s: &Surface, p: Point3, hint: Vec2, small: f64) -> (f64, Vec2) {
+    let uv = s.project_near(p, hint);
+    let d = s.eval(uv.x, uv.y).dist(p);
+    if d <= small {
+        return (d, uv);
+    }
+    let uv = s.project(p);
+    (s.eval(uv.x, uv.y).dist(p), uv)
+}
+
+/// Why a refit gave up when its run was canceled.
+const CANCELED: &str = "the run was canceled";
 
 /// The even steps [`crate::check`] samples an edge at.
 const CHECK_SAMPLES: usize = 16;
@@ -86,8 +105,15 @@ fn edge_fits(raw: &Raw, e: usize, range: Option<(f64, f64)>) -> bool {
         ts.iter().all(|&t| {
             let p = c.eval(t);
             let uv = s.project_near(p, hint);
-            hint = uv;
-            s.eval(uv.x, uv.y).dist(p) <= tol::LINEAR
+            // A point the walk from the last finds that near shows the edge is on the face there.
+            // A walk that stops farther off shows nothing: where the surface's map drops rank,
+            // as a swept sheet's does at a swallowtail, Newton's steps cannot move along its
+            // kernel. The certain search then settles it, and the walk goes on from its point.
+            if s.eval(uv.x, uv.y).dist(p) <= tol::LINEAR {
+                hint = uv;
+                return true;
+            }
+            s.point_within(p, tol::LINEAR).map(|uv| hint = uv).is_some()
         })
     })
 }
@@ -115,17 +141,28 @@ fn solve_vertex(p0: Point3, on: &[On], reach: Option<f64>) -> Option<Point3> {
 /// The point [`solve_vertex`] finds, whether or not it is near enough: the point of its search
 /// within `reach` of `p0` nearest all of `on`, how far it lies from the farthest of them, the
 /// reach, and false where a step could not be solved for, which ends the search.
+///
+/// Each surface's foot is found by the certain search from `p0`, and from then on by a walk from
+/// the last step's foot: a step moves the point a little, and the walk follows its foot in a few
+/// Newton steps where the search subdivides the whole surface. Any foot is a point of the surface,
+/// so the distance to it is no less than to the nearest; the point is judged at the end by the
+/// certain search alone.
 fn nearest_meeting(p0: Point3, on: &[On], reach: Option<f64>) -> (Point3, f64, f64, bool) {
     let mut x = p0;
     let mut reach = reach;
     let mut best = (f64::INFINITY, p0);
     let mut solved = true;
+    let mut feet: Vec<Option<Vec2>> = vec![None; on.len()];
     for _ in 0..100 {
         let mut rows: Vec<(Vec3, f64)> = Vec::new();
-        for c in on {
+        for (c, foot) in on.iter().zip(feet.iter_mut()) {
             match c {
                 On::Surface(s) => {
-                    let uv = s.project(x);
+                    let uv = match *foot {
+                        Some(h) => s.project_near(x, h),
+                        None => s.project(x),
+                    };
+                    *foot = Some(uv);
                     let q = s.eval(uv.x, uv.y);
                     let d = x - q;
                     let n = d
@@ -332,8 +369,10 @@ fn chord_params(points: &[Point3], closed: bool) -> Vec<f64> {
 }
 
 /// Edge `e` refitted onto both its faces' surfaces through its vertices, following its file
-/// curve; why not, where the surfaces do not meet along it within tolerance.
+/// curve; why not, where the surfaces do not meet along it within tolerance. Polls `ctx` once a
+/// pass, and gives up at a cancel, which its caller's next poll reports.
 fn refit(
+    ctx: &Ctx,
     raw: &Raw,
     e: usize,
     range: Option<(f64, f64)>,
@@ -416,7 +455,13 @@ fn refit(
     let last = pts.len() - 1;
     let count = pts.len();
     let before = pts.clone();
+    // Each point refined onto both faces, and each segment checked or halved, may search a whole
+    // surface: it polls before each.
+    let canceled = || ctx.poll().is_err().then(|| CANCELED.to_string());
     for (i, p) in pts.iter_mut().enumerate() {
+        if let Some(why) = canceled() {
+            return Err(why);
+        }
         if closed || (i != 0 && i != last) {
             let t = r.0 + (r.1 - r.0) * i as f64 / (if closed { count } else { last }) as f64;
             let along = match placed {
@@ -427,6 +472,30 @@ fn refit(
                 .ok_or_else(|| format!("its {kinds} faces do not meet near it"))?;
         }
     }
+    // Each point's feet on the two surfaces, from which the points checked between it and the
+    // next are found ([`gap_near`]).
+    let foot = |p: Point3, from: Option<(Vec2, Vec2)>| match from {
+        Some((ha, hb)) => (
+            gap_near(a, p, ha, 0.25 * tol::LINEAR).1,
+            gap_near(b, p, hb, 0.25 * tol::LINEAR).1,
+        ),
+        None => (a.project(p), b.project(p)),
+    };
+    let mut feet: Vec<(Vec2, Vec2)> = Vec::with_capacity(pts.len());
+    for &p in &pts {
+        if let Some(why) = canceled() {
+            return Err(why);
+        }
+        let f = foot(p, feet.last().copied());
+        feet.push(f);
+    }
+    // The larger of the two surfaces' gaps to `m`, found from the feet `h`, as [`gap_near`] gives
+    // it for `small`.
+    let gap = |m: Point3, h: (Vec2, Vec2), small: f64| {
+        gap_near(a, m, h.0, small)
+            .0
+            .max(gap_near(b, m, h.1, small).0)
+    };
     for _ in 0..16 {
         let approx = if closed {
             BSpline::interpolate_periodic(&pts).ok()
@@ -438,30 +507,50 @@ fn refit(
         };
         let params = chord_params(&pts, closed);
         let n_seg = params.len() - 1;
-        let err: Vec<f64> = (0..n_seg)
-            .map(|i| {
+        // The feet of the point of segment `i` nearer the parameter `t` in it.
+        let near = |i: usize, t: f64| {
+            if t - params[i] <= params[i + 1] - t {
+                feet[i]
+            } else {
+                feet[(i + 1) % feet.len()]
+            }
+        };
+        // Its gaps are compared with an eighth of the tolerance and more only.
+        let small = 0.125 * tol::LINEAR;
+        let mut err = Vec::with_capacity(n_seg);
+        for i in 0..n_seg {
+            if let Some(why) = canceled() {
+                return Err(why);
+            }
+            err.push(
                 [0.25, 0.5, 0.75]
                     .iter()
                     .map(|f| {
-                        let m = approx.eval(params[i] + (params[i + 1] - params[i]) * f);
-                        surface_gap(a, m).max(surface_gap(b, m))
+                        let t = params[i] + (params[i + 1] - params[i]) * f;
+                        gap(approx.eval(t), near(i, t), small)
                     })
-                    .fold(0.0, f64::max)
-            })
-            .collect();
+                    .fold(0.0, f64::max),
+            );
+        }
         if err.iter().all(|&x| x <= 0.5 * tol::LINEAR) {
             let dom = approx.domain();
+            let half = 0.5 * tol::LINEAR;
             // A spline that stays on both faces everywhere is the edge as it is: evaluating it
             // costs nothing, where an intersection curve refines every point onto both faces.
             let on_both = (0..n_seg).all(|i| {
-                (1..8).all(|k| {
-                    let m = approx.eval(params[i] + (params[i + 1] - params[i]) * k as f64 / 8.0);
-                    surface_gap(a, m).max(surface_gap(b, m)) <= 0.5 * tol::LINEAR
-                })
+                canceled().is_none()
+                    && (1..8).all(|k| {
+                        let t = params[i] + (params[i + 1] - params[i]) * k as f64 / 8.0;
+                        gap(approx.eval(t), near(i, t), half) <= half
+                    })
             }) && (1..CHECK_SAMPLES).all(|k| {
-                let m = approx.eval(dom.0 + (dom.1 - dom.0) * k as f64 / CHECK_SAMPLES as f64);
-                surface_gap(a, m).max(surface_gap(b, m)) <= 0.5 * tol::LINEAR
+                let t = dom.0 + (dom.1 - dom.0) * k as f64 / CHECK_SAMPLES as f64;
+                let i = params.partition_point(|&x| x <= t).clamp(1, n_seg) - 1;
+                gap(approx.eval(t), near(i, t), half) <= half
             });
+            if let Some(why) = canceled() {
+                return Err(why);
+            }
             let curve = if on_both {
                 Curve::BSpline(approx)
             } else {
@@ -473,8 +562,13 @@ fn refit(
             return Ok((curve, dom));
         }
         let mut next = Vec::with_capacity(pts.len() * 2);
+        let mut next_feet = Vec::with_capacity(pts.len() * 2);
         for i in 0..n_seg {
+            if let Some(why) = canceled() {
+                return Err(why);
+            }
             next.push(pts[i]);
+            next_feet.push(feet[i]);
             if err[i] > 0.125 * tol::LINEAR {
                 let m = approx.eval(0.5 * (params[i] + params[i + 1]));
                 let along = pts[(i + 1) % pts.len()] - pts[i];
@@ -491,12 +585,15 @@ fn refit(
                     ));
                 }
                 next.push(q);
+                next_feet.push(foot(q, Some(feet[i])));
             }
         }
         if !closed {
             next.push(pts[pts.len() - 1]);
+            next_feet.push(feet[feet.len() - 1]);
         }
         pts = next;
+        feet = next_feet;
         if pts.len() > MAX_REFIT_POINTS {
             break;
         }
@@ -563,6 +660,9 @@ fn range_of(raw: &Raw, e: usize) -> Option<(f64, f64)> {
     )
 }
 
+/// Each edge's range, or every vertex and edge that would not fit.
+type Tried = std::result::Result<Vec<(f64, f64)>, Vec<Failure>>;
+
 /// Moves each vertex that misses its faces onto them, starting from `start` where given, and
 /// refits each edge that still misses. Returns each edge's range, or every vertex and edge that
 /// would not fit. `loose` refits the edges at a vertex that would not move too, from where it is.
@@ -570,14 +670,32 @@ fn range_of(raw: &Raw, e: usize) -> Option<(f64, f64)> {
 /// there may hold its edges' ends or its faces ([`touching_centre`], [`held_edge`]), and no
 /// further than healing may move geometry ([`MAX_HEAL`]); without it, as for a file that states
 /// none, nothing is held. `memo` keeps what [`held_edge`] found from one attempt to the next.
+///
+/// Polls `ctx` at each vertex and edge it works on, and in each pass of each refit; a cancel
+/// stops it at the next and returns [`Error::Canceled`], leaving `raw` part done.
 fn attempt(
+    ctx: &Ctx,
     raw: &mut Raw,
     start: &HashMap<usize, Point3>,
     samples: &HashMap<usize, Vec<Point3>>,
-    loose: bool,
-    hold: Option<f64>,
+    (loose, hold): (bool, Option<f64>),
     memo: &mut Held,
-) -> std::result::Result<Vec<(f64, f64)>, Vec<Failure>> {
+) -> Result<Tried> {
+    let tried = attempt_in(ctx, raw, start, samples, (loose, hold), memo);
+    // A canceled run stays canceled: what it gave up with is not returned.
+    ctx.poll()?;
+    Ok(tried)
+}
+
+/// [`attempt`], giving up with no failures at the first poll after a cancel.
+fn attempt_in(
+    ctx: &Ctx,
+    raw: &mut Raw,
+    start: &HashMap<usize, Point3>,
+    samples: &HashMap<usize, Vec<Point3>>,
+    (loose, hold): (bool, Option<f64>),
+    memo: &mut Held,
+) -> Tried {
     let ranges: Vec<Option<(f64, f64)>> = (0..raw.edges.len()).map(|e| range_of(raw, e)).collect();
     let fits: Vec<bool> = (0..raw.edges.len())
         .map(|e| edge_fits(raw, e, ranges[e]))
@@ -601,6 +719,9 @@ fn attempt(
         let p0 = start.get(&v).copied().unwrap_or(raw.points[v]);
         if edges.iter().all(|&e| fits[e]) && p0 == raw.points[v] {
             continue;
+        }
+        if ctx.poll().is_err() {
+            return Err(Vec::new());
         }
         let mut faces: Vec<usize> = edges
             .iter()
@@ -684,6 +805,9 @@ fn attempt(
     let mut held_edges: HashMap<usize, f64> = HashMap::default();
     let reach = hold.unwrap_or(tol::LINEAR);
     for (e, &old) in ranges.iter().enumerate() {
+        if ctx.poll().is_err() {
+            return Err(Vec::new());
+        }
         let edge = &raw.edges[e];
         if !loose && (stuck[edge.start] || stuck[edge.end]) {
             out.push((0.0, 0.0));
@@ -731,9 +855,9 @@ fn attempt(
             continue;
         }
         let rf = match samples.get(&e) {
-            Some(s) => refit(raw, e, r.or(old), Some(s), (&held, reach))
-                .or_else(|_| refit(raw, e, r.or(old), None, (&held, reach))),
-            None => refit(raw, e, r.or(old), None, (&held, reach)),
+            Some(s) => refit(ctx, raw, e, r.or(old), Some(s), (&held, reach))
+                .or_else(|_| refit(ctx, raw, e, r.or(old), None, (&held, reach))),
+            None => refit(ctx, raw, e, r.or(old), None, (&held, reach)),
         };
         let touching = match (&rf, hold) {
             (Err(_), Some(cap)) if crossing => memo.held_edge(raw, e, r.or(old), cap),
@@ -1024,7 +1148,7 @@ fn held_edge(
     if a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y)).norm() >= TOUCHING {
         return Err(None);
     }
-    let (c, dom) = midway_by(raw, e, r, Some(2.0 * cap)).ok_or(None)?;
+    let (c, dom) = midway_by(&Ctx::NONE, raw, e, r, Some(2.0 * cap)).ok_or(None)?;
     let gap = curve_gap(&c, dom, a).max(curve_gap(&c, dom, b));
     let t = if gap <= tol::LINEAR {
         tol::LINEAR
@@ -1261,7 +1385,7 @@ fn heal_holding(
     for round in 0..=ADJUST_ROUNDS {
         ctx.poll()?;
         let mut work = with_surfaces(&surfaces);
-        let tried = attempt(&mut work, &start, &samples, false, hold, memo);
+        let tried = attempt(ctx, &mut work, &start, &samples, (false, hold), memo)?;
         held |= hold.is_some() && work.holds > 0;
         let failures = match tried {
             Ok(ranges) => {
@@ -1316,7 +1440,7 @@ fn heal_holding(
         let mut shaped = with_surfaces(&surfaces);
         let mut pts = targets(&file, &chosen, &failing, &start);
         let faces: Vec<usize> = chosen.iter().copied().collect();
-        let (at, met) = adjust(&mut shaped, &faces, &mut pts);
+        let (at, met) = adjust(ctx, &mut shaped, &faces, &mut pts);
         settled = met;
         surfaces = shaped.faces.into_iter().map(|f| f.surface).collect();
         start = at;
@@ -1353,20 +1477,21 @@ fn first_failure(file: &Raw, failures: &[Failure]) -> (u64, String) {
 /// A hold that fails is left as the file has it ([`attempt`]), and as [`heal_remembering`] does, a
 /// loose heal that held something and would then move the geometry further than a hold may, the
 /// stated uncertainty or [`MAX_HEAL`], is set aside, and the loose heal runs again holding nothing.
-pub(super) fn heal_loosely(raw: &mut Raw, memo: &mut Held) -> Option<Healed> {
+pub(super) fn heal_loosely(ctx: &Ctx, raw: &mut Raw, memo: &mut Held) -> Result<Option<Healed>> {
     let file = raw.clone();
     let loosely = |raw: &mut Raw, hold: Option<f64>, memo: &mut Held| {
+        // What would not fit is left as the file has it.
         let _ = attempt(
+            ctx,
             raw,
             &HashMap::default(),
             &HashMap::default(),
-            true,
-            hold,
+            (true, hold),
             memo,
-        );
-        movement(&file, raw, &BTreeSet::new())
+        )?;
+        Ok(movement(&file, raw, &BTreeSet::new()))
     };
-    let healed = loosely(raw, raw.stated, memo);
+    let healed = loosely(raw, raw.stated, memo)?;
     match raw.stated {
         Some(cap)
             if raw.holds > 0 && healed.as_ref().is_some_and(|h| h.moved > cap.min(MAX_HEAL)) =>
@@ -1374,7 +1499,7 @@ pub(super) fn heal_loosely(raw: &mut Raw, memo: &mut Held) -> Option<Healed> {
             *raw = file.clone();
             loosely(raw, None, memo)
         }
-        _ => healed,
+        _ => Ok(healed),
     }
 }
 
@@ -1451,8 +1576,12 @@ fn curve_gap(c: &Curve, r: (f64, f64), s: &Surface) -> f64 {
 /// A curve for edge `e` over its file range `r` halfway between its two faces, through its
 /// vertices as they are: where the faces lie apart along it rather than crossing, the file's curve
 /// on one of them misses the other by the whole gap, and this one by half.
-fn midway(raw: &Raw, e: usize, r: (f64, f64)) -> Option<(Curve, (f64, f64))> {
-    midway_by(raw, e, r, None)
+///
+/// `gap` is how far the edge misses its faces: a point midway lies about that far from each, so a
+/// walk to its feet that ends within twice that has found them, as [`held_edge`] walks within
+/// twice its hold. Polls `ctx` at each point, and gives up at a cancel.
+fn midway(ctx: &Ctx, raw: &Raw, e: usize, r: (f64, f64), gap: f64) -> Option<(Curve, (f64, f64))> {
+    midway_by(ctx, raw, e, r, Some(2.0 * gap.max(tol::LINEAR)))
 }
 
 /// [`midway`], with each sample's feet found by walking where `walk` is given: from the last
@@ -1464,7 +1593,13 @@ fn midway(raw: &Raw, e: usize, r: (f64, f64)) -> Option<(Curve, (f64, f64))> {
 /// Returns the curve with its range. Where both faces are carried onto themselves along the edge,
 /// it is the file's line or circle through a point midway ([`symmetric_midway`]); else a B-spline
 /// through points midway.
-fn midway_by(raw: &Raw, e: usize, r: (f64, f64), walk: Option<f64>) -> Option<(Curve, (f64, f64))> {
+fn midway_by(
+    ctx: &Ctx,
+    raw: &Raw,
+    e: usize,
+    r: (f64, f64),
+    walk: Option<f64>,
+) -> Option<(Curve, (f64, f64))> {
     let edge = &raw.edges[e];
     let mut faces = edge.faces.clone();
     faces.sort_unstable();
@@ -1482,12 +1617,17 @@ fn midway_by(raw: &Raw, e: usize, r: (f64, f64), walk: Option<f64>) -> Option<(C
     }
     let last = ts.len() - 1;
     let mut feet: Option<(Vec2, Vec2)> = None;
+    let mut canceled = false;
     let mut pts: Vec<Point3> = ts
         .iter()
         .enumerate()
         .map(|(i, &t)| match i {
             0 => raw.points[edge.start],
             i if i == last => raw.points[edge.end],
+            _ if canceled || ctx.poll().is_err() => {
+                canceled = true;
+                raw.points[edge.start]
+            }
             _ => {
                 let mut p = edge.curve.eval(t);
                 let foot = |s: &Surface, p: Point3, hint: Option<Vec2>| match (walk, hint) {
@@ -1527,6 +1667,9 @@ fn midway_by(raw: &Raw, e: usize, r: (f64, f64), walk: Option<f64>) -> Option<(C
             }
         })
         .collect();
+    if canceled {
+        return None;
+    }
     let ends = (raw.points[edge.start], raw.points[edge.end]);
     if let Some(c) = symmetric_midway(a, b, &edge.curve, &pts)
         && let Some(r) = edge_range(&c, ends.0, ends.1, closed)
@@ -1633,7 +1776,11 @@ fn edge_length(c: &Curve, r: (f64, f64)) -> f64 {
 /// uncertainty does not bound that: exporters write gaps wider than they state. An edge that
 /// misses by more than `stated` takes a curve [`midway`] between its faces where that one misses
 /// by less. A tolerance past [`MAX_SHARE`] of an edge it holds is an error.
+///
+/// Polls `ctx` at each edge and vertex, and gives up at a cancel, which its caller's next poll
+/// reports.
 pub(super) fn tolerate(
+    ctx: &Ctx,
     raw: &mut Raw,
     stated: Option<f64>,
 ) -> std::result::Result<Tolerated, String> {
@@ -1651,6 +1798,9 @@ pub(super) fn tolerate(
         }
     };
     for e in 0..raw.edges.len() {
+        if ctx.poll().is_err() {
+            return Err(CANCELED.into());
+        }
         let Some(mut r) = file_range(raw, e) else {
             return Err(format!(
                 "edge #{} has no stretch between its vertices",
@@ -1668,7 +1818,7 @@ pub(super) fn tolerate(
         };
         let mut gap = gap_of(&raw.edges[e].curve, r);
         if gap > stated.unwrap_or(tol::LINEAR)
-            && let Some((c, rm)) = midway(raw, e, r)
+            && let Some((c, rm)) = midway(ctx, raw, e, r, gap)
         {
             let gm = gap_of(&c, rm);
             if gm < gap {
@@ -1698,6 +1848,9 @@ pub(super) fn tolerate(
         edges.push(t);
     }
     for (v, &t) in vertices.iter().enumerate() {
+        if ctx.poll().is_err() {
+            return Err(CANCELED.into());
+        }
         if t > tol::LINEAR && t > MAX_SHARE * shortest[v] {
             return Err(format!(
                 "vertex #{} lies {:.1e} mm off its edges and faces, too far for an edge {:.1e} mm \
@@ -1756,11 +1909,46 @@ pub(super) fn misfit(raw: &Raw) -> Option<String> {
 mod tests {
     use super::*;
     use crate::geom::Plane;
+    use std::f64::consts::TAU;
 
     fn plane(o: Point3, n: Vec3) -> Surface {
         Surface::Plane(Plane {
             frame: Frame::from_axis(o, n).unwrap(),
         })
+    }
+
+    // From any hint, near or across the torus, the walk's gap is the nearest point's where it is
+    // above the threshold, and where it is not, it is the gap to a point of the torus within the
+    // threshold, no less than the nearest's: comparing it with the threshold is comparing the gap.
+    #[test]
+    fn a_gap_found_from_a_hint_compares_with_its_threshold_as_the_nearest_point_s() {
+        let s = Surface::Torus(crate::geom::Torus {
+            frame: Frame::from_axis(Point3::new(0.5, -1.0, 2.0), Vec3::new(0.3, 0.4, 1.0)).unwrap(),
+            major: 6.0,
+            minor: 2.0,
+        });
+        let small = 1e-3;
+        let mut near = 0;
+        for i in 0..12 {
+            for j in 0..12 {
+                let (u, v) = (TAU * (i as f64 + 0.3) / 12.0, TAU * (j as f64 + 0.7) / 12.0);
+                let (q, su, sv) = s.d1(u, v);
+                let off = su.cross(sv).unit().unwrap() * [0.0, 2e-4, 5e-3, 1.5][(i + j) % 4];
+                let p = q + off;
+                let nearest = surface_gap(&s, p);
+                for hint in [Vec2::new(u + 0.01, v - 0.02), Vec2::new(u + 3.0, v + 3.0)] {
+                    let (d, uv) = gap_near(&s, p, hint, small);
+                    assert_eq!(s.eval(uv.x, uv.y).dist(p), d, "{u} {v} {hint:?}");
+                    if d > small {
+                        assert_eq!(d, nearest, "{u} {v} {hint:?}");
+                    } else {
+                        near += 1;
+                        assert!(nearest <= small && d >= nearest - 1e-12, "{u} {v} {hint:?}");
+                    }
+                }
+            }
+        }
+        assert!(near >= 100, "{near}");
     }
 
     #[test]

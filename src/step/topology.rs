@@ -2720,10 +2720,10 @@ fn built(
     #[cfg(test)]
     LOOSE_PROBE.with_borrow_mut(|probe| {
         if let Some(found) = probe {
-            found.push(heal::heal_loosely(
-                &mut file.clone(),
-                &mut heal::Held::default(),
-            ));
+            found.push(
+                heal::heal_loosely(&Ctx::NONE, &mut file.clone(), &mut heal::Held::default())
+                    .expect("a context no one can cancel"),
+            );
         }
     });
     if strict {
@@ -2735,14 +2735,14 @@ fn built(
         // A file that agrees with itself is left exactly as it is.
         let mut raw = file.clone();
         let (ranges, _) = heal::heal(&mut raw)?;
-        return assemble(&raw, &ranges, None).map(|b| (b, names(), None, turned));
+        return assemble(ctx, &raw, &ranges, None).map(|b| (b, names(), None, turned));
     }
     // What healing found where faces touch, for each time it is tried.
     let mut memo = heal::Held::default();
     let mut exact = || {
         let mut raw = file.clone();
         heal::heal_remembering(ctx, &mut raw, &mut memo)
-            .and_then(|(ranges, healed)| assemble(&raw, &ranges, None).map(|b| (b, healed)))
+            .and_then(|(ranges, healed)| assemble(ctx, &raw, &ranges, None).map(|b| (b, healed)))
     };
     let within = uncertainty.filter(|&u| u > tol::LINEAR);
     // This kernel states an uncertainty above its own only for geometry it kept with local
@@ -2770,10 +2770,10 @@ fn built(
     // states.
     let tolerant = |raw: &Raw| {
         let mut raw = raw.clone();
-        heal::tolerate(&mut raw, within)
+        heal::tolerate(ctx, &mut raw, within)
             .map_err(|t| format!("kept as the file has it, {t}"))
             .and_then(|t| {
-                assemble(&raw, &t.ranges, Some(&t))
+                assemble(ctx, &raw, &t.ranges, Some(&t))
                     .map(|b| (b, t.moved))
                     .map_err(|e| format!("kept as the file has it, with local tolerances: {e}"))
             })
@@ -2788,7 +2788,7 @@ fn built(
         Err(e) => {
             // Healed where it can be, and held by tolerances where it cannot.
             let mut loose = file.clone();
-            let healed = heal::heal_loosely(&mut loose, &mut memo);
+            let healed = heal::heal_loosely(ctx, &mut loose, &mut memo)?;
             let l = match (tolerant(&loose), healed.as_ref(), within) {
                 (Ok(_), Some(h), Some(within)) if h.moved > within => format!(
                     "healing would move {} {:.1e} mm, more than the file's {within:.1e} mm",
@@ -2808,19 +2808,28 @@ fn built(
 
 /// The checked arena of a solid read as `raw`, its edges over `ranges`, and its vertices and edges
 /// given the local tolerances of `tolerated` where it is given.
-fn assemble(raw: &Raw, ranges: &[(f64, f64)], tolerated: Option<&heal::Tolerated>) -> Result<Brep> {
+fn assemble(
+    ctx: &Ctx,
+    raw: &Raw,
+    ranges: &[(f64, f64)],
+    tolerated: Option<&heal::Tolerated>,
+) -> Result<Brep> {
     let mut b = build(raw, ranges, tolerated)?;
+    let refused = |issues: Vec<check::Issue>| {
+        Error::InvalidResult(issues.into_iter().map(|i| i.to_string()).collect())
+    };
     // Some systems write a void's faces facing into it and turn its shell as well, which reads
     // inside out: a shell is the way the volume it encloses says, outer positive, void negative.
-    let turned = check::turned_shells(&b);
+    let turned = check::turned_shells(ctx, &b)?;
     if !turned.is_empty() {
         b = build(&turned_round(raw, &turned), ranges, tolerated)?;
+        // The check integrates over the new arena's faces afresh: here, where a cancel stops it,
+        // and its memos then keep what the check asks for.
+        check::turned_shells(ctx, &b)?;
     }
     let issues = check::check_structure(&b);
     if !issues.is_empty() {
-        return Err(Error::InvalidResult(
-            issues.into_iter().map(|i| i.to_string()).collect(),
-        ));
+        return Err(refused(issues));
     }
     Ok(b)
 }
@@ -3234,7 +3243,7 @@ fn sew_raw(ctx: &Ctx, mut raw: Raw, tolerance: f64) -> Result<Brep> {
     }
     raw.shells = vec![(0..raw.faces.len()).collect()];
     let (ranges, _) = heal::heal_remembering(ctx, &mut raw, &mut heal::Held::default())?;
-    assemble(&raw, &ranges, None)
+    assemble(ctx, &raw, &ranges, None)
 }
 
 /// `b` with each vertex at `points[v]`, each edge on `curves[e]` and each face on `surfaces[f]`,
@@ -3311,7 +3320,7 @@ pub(crate) fn rebuilt(
         );
     }
     let (ranges, _) = heal::heal(&mut raw)?;
-    let mut out = assemble(&raw, &ranges, None)?;
+    let mut out = assemble(&Ctx::NONE, &raw, &ranges, None)?;
     for (g, &f) in out.face_ids().collect::<Vec<_>>().into_iter().zip(&faces) {
         out.set_face_names(g, b.face(f).names.clone());
     }
@@ -3400,7 +3409,7 @@ pub(crate) fn parts_of(b: &Brep) -> Result<Parts> {
 pub(crate) fn solid_of(parts: &Parts) -> Result<Brep> {
     let (mut raw, order) = raw_of(parts);
     let (ranges, _) = heal::heal(&mut raw)?;
-    let mut out = assemble(&raw, &ranges, None)?;
+    let mut out = assemble(&Ctx::NONE, &raw, &ranges, None)?;
     named(&mut out, parts, &order);
     Ok(out)
 }

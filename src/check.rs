@@ -9,6 +9,7 @@ use std::fmt;
 mod boundary;
 
 use crate::{
+    Result,
     boolean::{
         classify,
         csi::{
@@ -18,6 +19,7 @@ use crate::{
         domain::{Domain, Where},
         face_domain,
     },
+    ctx::Ctx,
     geom::{Curve, NurbsSurface, Surface, distance_to, plane_crossings, side_leaving},
     math::{Aabb, Point3, Vec2, Vec3},
     measure,
@@ -816,7 +818,8 @@ fn checked(
         }
     }
     if out.is_empty() {
-        for (s, sh, outer) in turned_shells_but(b, &outward) {
+        let turned = turned_shells_but(&Ctx::NONE, b, &outward);
+        for (s, sh, outer) in turned.expect("a context never canceled") {
             let what = if outer { "an outer sheet" } else { "a void" };
             out.push(Issue {
                 message: format!(
@@ -1329,24 +1332,28 @@ fn stray_voids(b: &Brep, domains: &Domains) -> Vec<(SolidId, ShellId)> {
 
 /// The shells, with their solids and whether each is an outer sheet, whose faces enclose volume of
 /// the wrong sign: an outer sheet's is positive, a void's negative.
-pub(crate) fn turned_shells(b: &Brep) -> Vec<(SolidId, ShellId, bool)> {
-    turned_shells_but(b, &IdSet::default())
+pub(crate) fn turned_shells(ctx: &Ctx, b: &Brep) -> Result<Vec<(SolidId, ShellId, bool)>> {
+    turned_shells_but(ctx, b, &IdSet::default())
 }
 
 /// [`turned_shells`] of every solid but those of `settled`.
-fn turned_shells_but(b: &Brep, settled: &IdSet<SolidId>) -> Vec<(SolidId, ShellId, bool)> {
+fn turned_shells_but(
+    ctx: &Ctx,
+    b: &Brep,
+    settled: &IdSet<SolidId>,
+) -> Result<Vec<(SolidId, ShellId, bool)>> {
     let mut out = Vec::new();
     for s in b.solid_ids().filter(|s| !settled.contains(s)) {
         let solid = b.solid(s);
         for (k, &sh) in solid.shells.iter().enumerate() {
             let outer = k < solid.outer;
-            let v = measure::enclosed_volume_sign(b, &b.shell(sh).faces);
+            let v = measure::enclosed_volume_sign_in(ctx, b, &b.shell(sh).faces)?;
             if (v > 0.0) != outer {
                 out.push((s, sh, outer));
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// How many edges of a sheet a ray is started from that must cross nothing, and how many of
