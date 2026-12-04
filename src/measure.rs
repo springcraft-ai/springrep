@@ -1201,6 +1201,50 @@ fn coedge_integral<const K: usize>(
                     n.dot(n) < share * su.dot(su) * sv.dot(sv)
                 };
                 let folded = |t: f64| below(t, FOLD);
+                // A curve that lies off its spline, as a fitted one does by its tolerance, has a
+                // foot that is a smooth function of its point only while the Hessian of half the
+                // squared distance, the first fundamental form plus the miss against the second
+                // derivatives, stays positive definite. Toward a fold the form's least eigenvalue
+                // falls to nothing, and where it is within twice the largest miss along the
+                // coedge times the second derivatives' size the Hessian may have lost that: the
+                // foot there can leap along the map's kernel, its rate with it, at a rounding of
+                // the point. Such an end lies on the fold for this curve, however far its rates
+                // are from running together by rounding alone.
+                let unsure = |t: f64| {
+                    let (Surface::Nurbs(n), Some(curve)) = (surface, &edge.curve) else {
+                        return false;
+                    };
+                    if !folded(t) {
+                        return false;
+                    }
+                    // The miss at the table's entries, and through the table's step at this end,
+                    // where a curve fitted through its end's vertex leaves the surface again.
+                    let step = (z - a) / TABLE as f64;
+                    let toward = if (t - a).abs() <= (t - z).abs() {
+                        step
+                    } else {
+                        -step
+                    };
+                    let near_end = (1..16).map(|k| {
+                        let at = t + toward * k as f64 / 16.0;
+                        let uv = uv_and_rate(at).0;
+                        n.eval(uv.x, uv.y).dist(curve.eval(at))
+                    });
+                    let miss = table
+                        .iter()
+                        .enumerate()
+                        .map(|(k, uv)| {
+                            let at = a + step * k as f64;
+                            n.eval(uv.x, uv.y).dist(curve.eval(at))
+                        })
+                        .chain(near_end)
+                        .fold(0.0, f64::max);
+                    let uv = uv_and_rate(t).0;
+                    let [_, su, sv, suu, suv, svv] = n.d2(uv.x, uv.y);
+                    let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+                    let least = 0.5 * (e + g) - (0.5 * (e - g)).hypot(f);
+                    least <= 2.0 * miss * (suu.norm() + 2.0 * suv.norm() + svv.norm())
+                };
                 let g = |uv: Vec2| {
                     if inner_v {
                         inner(uv.x, uv.y)
@@ -1212,7 +1256,7 @@ fn coedge_integral<const K: usize>(
                 let (mut lo, mut hi) = (t0, t1);
                 for at_start in [true, false] {
                     let (end, toward) = if at_start { (t0, hi) } else { (t1, lo) };
-                    if !projected || end == toward || !below(end, ON_FOLD) {
+                    if !projected || end == toward || !(below(end, ON_FOLD) || unsure(end)) {
                         continue;
                     }
                     // Where the stretch from the end that lies along the fold stops, by bisection.

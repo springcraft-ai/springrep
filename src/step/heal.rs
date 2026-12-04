@@ -23,6 +23,7 @@ use crate::{
     math::{Frame, Point3, Vec2, Vec3},
     numeric::solve_dense,
     tol,
+    topo::PCurve,
 };
 
 /// How far healing may move a vertex, in mm, and in multiples of how far it was from meeting its
@@ -1515,7 +1516,7 @@ pub(super) struct Tolerated {
 
 /// How much wider than the largest gap sampled along an edge its tolerance is: the gap between
 /// samples can be larger than at them.
-const GAP_MARGIN: f64 = 1.5;
+pub(super) const GAP_MARGIN: f64 = 1.5;
 
 /// The range of edge `e` between its vertices as the file places them, which may lie off its
 /// curve; `None` where they give no stretch of it.
@@ -1568,6 +1569,53 @@ fn curve_gap(c: &Curve, r: (f64, f64), s: &Surface) -> f64 {
                 d
             };
             worst = worst.max(d);
+        }
+    }
+    worst
+}
+
+/// How far the pcurves the file gives edge `e` on the spline surfaces of `faces` leave its curve
+/// over `r`, the surface at each pcurve's point against the curve's at the same parameter, as
+/// the file pairs them: the largest of those within `stated`. A pcurve the file gives further off
+/// is no account of the edge's place, and the edge is placed without it.
+///
+/// Near a fold of a spline, where its map nearly drops rank, the surface passes within a fraction
+/// of a tolerance of a point at parameters far apart along the map's kernel, and the nearest one
+/// is no function of the point: a projection there lands on either. The file's pcurve says which,
+/// to the file's own accuracy, and the edge's tolerance taken from it lets the read keep it.
+fn pcurve_gap(raw: &Raw, e: usize, faces: &[usize], r: (f64, f64), stated: f64) -> f64 {
+    let edge = &raw.edges[e];
+    let Some(given) = raw.pcurves.get(&edge.id) else {
+        return 0.0;
+    };
+    let mut ts = sample_params(&edge.curve, r, 8);
+    ts.extend((1..64).map(|k| r.0 + (r.1 - r.0) * k as f64 / 64.0));
+    let mut worst: f64 = 0.0;
+    for &f in faces {
+        let face = &raw.faces[f];
+        if !matches!(face.surface, Surface::Nurbs(_)) {
+            continue;
+        }
+        let Some(&on) = raw.surface_ids.get(&face.id) else {
+            continue;
+        };
+        for (_, pc) in given.iter().filter(|(id, _)| *id == on) {
+            let at = |t: f64| match pc {
+                PCurve::Affine { origin, dir } => Some(*origin + *dir * t),
+                PCurve::Spline { uv } => Some(crate::topo::pcurve::spline_uv(uv, t)),
+                PCurve::Projected { .. } => None,
+            };
+            let gap = ts
+                .iter()
+                .map(|&t| {
+                    at(t).map_or(f64::INFINITY, |uv| {
+                        face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(t))
+                    })
+                })
+                .fold(0.0, f64::max);
+            if gap <= stated {
+                worst = worst.max(gap);
+            }
         }
     }
     worst
@@ -1825,6 +1873,14 @@ pub(super) fn tolerate(
                 (r, gap) = (rm, gm);
                 raw.edges[e].curve = c;
             }
+        }
+        // The file's pcurves are kept where they lie within its stated uncertainty of the
+        // curve they are paired with, and the edge's tolerance holds them: not the midway curve,
+        // whose parameter they do not share.
+        if let Some(stated) = stated
+            && raw.edges[e].curve == file.edges[e].curve
+        {
+            gap = gap.max(pcurve_gap(raw, e, &faces, r, stated));
         }
         let edge = &raw.edges[e];
         let length = edge_length(&edge.curve, r);

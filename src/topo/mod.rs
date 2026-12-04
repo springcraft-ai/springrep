@@ -890,6 +890,9 @@ impl Brep {
                 let past_pole = |at: Vec2| self.past_pole(f, at);
                 let mut hint = *seed;
                 let mut out = Vec::with_capacity(ts.len());
+                // Whether the foot before lay within the linear tolerance of its point. The seed's
+                // is not weighed: a walk has a track to lose only once it has a foot on the curve.
+                let mut on_track = false;
                 for (i, &t) in ts.iter().enumerate() {
                     let beside = if i == 0 { ts.get(1) } else { ts.get(i - 1) };
                     let inside = t > edge.range.0 && t < edge.range.1;
@@ -923,6 +926,58 @@ impl Brep {
                         }
                         (Some(curve), None) => surface.project_near(curve.eval(t), hint),
                         (None, _) => surface.project_near(self.vertex(edge.start).point, hint),
+                    };
+                    // On a spline a walk can be held to a side of the domain, or settle on a ridge,
+                    // where the surface's map nearly drops rank and passes near the curve at feet
+                    // far apart along its kernel, and slide on there while the curve runs on just
+                    // inside. A foot past the linear tolerance is weighed against the nearest point
+                    // the global search certifies, and the walk goes on from that one where it is
+                    // nearer by half: a curve on the surface lies on its own track there. Only a
+                    // walk leaving the tolerance is searched, where it loses its track: a curve
+                    // that runs off its surface by more is searched once on its way off, not at
+                    // every point.
+                    //
+                    // The track it lost it had left earlier, at a point the two tracks share, as
+                    // the corner of the domain a curve starts from, and rode the other within the
+                    // tolerance since. Left so, the image leaps from one to the other in the
+                    // parameter plane, and a loop with a leap in it bounds another region. So the
+                    // curve's own track is walked back from the foot found, and its feet replace
+                    // the ones before for as long as they lie on the curve and until the two
+                    // tracks meet: the image is then one curve.
+                    let uv = match (&edge.curve, surface) {
+                        (Some(curve), Surface::Nurbs(_)) => {
+                            let p = curve.eval(t);
+                            let off = surface.eval(uv.x, uv.y).dist(p);
+                            let (uv, off, found) = if off > tol::LINEAR && on_track {
+                                let near = surface.project(p);
+                                let d = surface.eval(near.x, near.y).dist(p);
+                                if d < 0.5 * off {
+                                    (near, d, true)
+                                } else {
+                                    (uv, off, false)
+                                }
+                            } else {
+                                (uv, off, false)
+                            };
+                            if found && off <= tol::LINEAR {
+                                let mut back = uv;
+                                for k in (1..i).rev() {
+                                    let step = (ts[k + 1], ts[k]);
+                                    let foot =
+                                        pcurve::follow(surface, curve, step, back, &past_pole);
+                                    let q = curve.eval(ts[k]);
+                                    let met = foot.dist(out[k]) <= 1e-12 * (1.0 + foot.norm());
+                                    if met || surface.eval(foot.x, foot.y).dist(q) > tol::LINEAR {
+                                        break;
+                                    }
+                                    out[k] = foot;
+                                    back = foot;
+                                }
+                            }
+                            on_track = off <= tol::LINEAR;
+                            uv
+                        }
+                        _ => uv,
                     };
                     // Continuation reads a step that turns the angle about the surface's axis by
                     // over three quarters of a period, as one beside a pole can, as a short turn

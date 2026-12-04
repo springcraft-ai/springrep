@@ -1717,6 +1717,7 @@ impl Builder {
             starts.sort_by(|a, b| a.dist(hint).total_cmp(&b.dist(hint)));
         }
         let curve = self.b.edge(self.edges[uses[k].edge]).curve.as_ref();
+        let within = self.b.edge_tolerance(self.edges[uses[k].edge]);
         let (mut plain, mut slits) = (Vec::new(), Vec::new());
         // A seam's two pcurves are both on its surface: one read back over the other's
         // parameters is a slit, as a projection's would be.
@@ -1727,7 +1728,7 @@ impl Builder {
                 .iter()
                 .filter(|(id, _)| *id == on)
             {
-                if let Some(track) = file_track(s, c, pc, ts, pts, first, hint) {
+                if let Some(track) = file_track(s, c, pc, ts, pts, first, hint, within) {
                     if coincides_with_twin(uses, acc, k, &track.uvs) {
                         file_slits.push(track);
                     } else {
@@ -1892,9 +1893,11 @@ fn shift_into(s: &Surface, tracks: &mut [Track], lo: Vec2, hi: Vec2) {
 /// The samples of a use read off `pc`, a pcurve the file gives its edge on a spline surface `s`,
 /// moved by whole periods to start nearest `hint`; `None` where they do not start at `first`,
 /// where the use before ends, or where the surface over them, or between them, leaves the edge's
-/// curve `c` by more than the kernel tolerance. Such a pcurve is the curve's own place on the
-/// surface, which a projection cannot find where the surface's map nearly drops rank: there its
-/// nearest point runs off along the map's kernel.
+/// curve `c` by more than `within`, the edge's tolerance: the kernel's, or one a tolerant read
+/// gave it to hold the file's pcurves (`heal::pcurve_gap`). Such a pcurve is the curve's own
+/// place on the surface, which a projection cannot find where the surface's map nearly drops
+/// rank: there its nearest point runs off along the map's kernel.
+#[allow(clippy::too_many_arguments)]
 fn file_track(
     s: &Surface,
     c: &Curve,
@@ -1903,6 +1906,7 @@ fn file_track(
     pts: &[Point3],
     first: Option<Vec2>,
     hint: Vec2,
+    within: f64,
 ) -> Option<Track> {
     let Surface::Nurbs(n) = s else {
         return None;
@@ -1928,7 +1932,7 @@ fn file_track(
     let on = |t: f64, want: Point3| {
         let uv = at(t).map(|q| q + d)?;
         let got = s.eval(uv.x, uv.y);
-        tol::within(got.dist(want), tol::LINEAR, want).then_some(uv)
+        tol::within(got.dist(want), within, want).then_some(uv)
     };
     let mut uvs = Vec::with_capacity(ts.len());
     for (i, (&t, &p)) in ts.iter().zip(pts).enumerate() {
@@ -2789,15 +2793,11 @@ fn built(
             // Healed where it can be, and held by tolerances where it cannot.
             let mut loose = file.clone();
             let healed = heal::heal_loosely(ctx, &mut loose, &mut memo)?;
-            let l = match (tolerant(&loose), healed.as_ref(), within) {
-                (Ok(_), Some(h), Some(within)) if h.moved > within => format!(
-                    "healing would move {} {:.1e} mm, more than the file's {within:.1e} mm",
-                    h.what, h.moved
-                ),
-                (Ok((b, moved)), _, _) => {
-                    return Ok((b, names(), farther(healed, moved), turned));
-                }
-                (Err(l), _, _) => l,
+            // A move past what the file states is reported, as an exact heal's is: only
+            // [`heal::MAX_HEAL`] refuses one.
+            let l = match tolerant(&loose) {
+                Ok((b, moved)) => return Ok((b, names(), farther(healed, moved), turned)),
+                Err(l) => l,
             };
             Err(Error::InvalidInput(format!(
                 "{e}; {t}; healed where it can be and {l}"
@@ -2815,6 +2815,11 @@ fn assemble(
     tolerated: Option<&heal::Tolerated>,
 ) -> Result<Brep> {
     let mut b = build(raw, ranges, tolerated)?;
+    if tolerated.is_some()
+        && let Some(stated) = raw.stated
+    {
+        hold_images(&mut b, stated);
+    }
     let refused = |issues: Vec<check::Issue>| {
         Error::InvalidResult(issues.into_iter().map(|i| i.to_string()).collect())
     };
@@ -2839,6 +2844,29 @@ fn assemble(
         return Err(refused(issues));
     }
     Ok(b)
+}
+
+/// Gives each edge and vertex of a tolerantly read `b` the tolerance its coedges' images need
+/// ([`check::image_gaps`]), where that is within `stated`, the file's uncertainty: an edge the
+/// largest gap times [`heal::GAP_MARGIN`], a vertex half the largest step between two images of
+/// it, the check's own allowance for rounding taken off, times the same. The file is accurate to
+/// that, and the edge or vertex is kept as accurate as the file. A gap past it is left for the
+/// check to refuse.
+fn hold_images(b: &mut Brep, stated: f64) {
+    let (edges, vertices) = check::image_gaps(b);
+    for (e, gap) in edges {
+        let want = heal::GAP_MARGIN * gap;
+        if gap <= stated && want > b.edge_tolerance(e) {
+            b.set_edge_tolerance(e, want.min(stated));
+        }
+    }
+    for (v, step) in vertices {
+        let need = tol::LINEAR + 0.5 * (step - 10.0 * tol::LINEAR);
+        let want = heal::GAP_MARGIN * need;
+        if need <= stated && want > b.vertex_tolerance(v) {
+            b.set_vertex_tolerance(v, want.min(stated));
+        }
+    }
 }
 
 /// `raw` with the faces of each of `turned`'s shells facing the other way.

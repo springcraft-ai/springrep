@@ -246,6 +246,49 @@ fn uv_gap(b: &Brep, face: FaceId, p: Vec2, q: Vec2) -> f64 {
     (p.x - q.x).abs() * wu + (p.y - q.y).abs() * wv
 }
 
+/// How far the images of `b`'s coedges in their faces' parameter planes leave their edges, as
+/// the check below measures it: for each edge, the largest distance from its curve to its faces'
+/// surfaces at the image of the same point, sampled at four times the check's steps; and for each
+/// vertex, the largest step, as the surface carries it, between the images of two coedges of a
+/// loop that meet there.
+///
+/// A tolerant read gives these to the edges and vertices it keeps, where the file's own accuracy
+/// covers them: an image is a foot of the curve's point, and where a spline's map nearly drops
+/// rank, toward a fold, the surface passes within a fraction of a tolerance of the point at feet
+/// far apart, the image no nearer to it than that.
+pub(crate) fn image_gaps(b: &Brep) -> (HashMap<EdgeId, f64>, HashMap<VertexId, f64>) {
+    let (mut edges, mut vertices) = (HashMap::default(), HashMap::default());
+    for f in b.face_ids() {
+        let face = b.face(f);
+        for &lp in &face.loops {
+            let cs = &b.lp(lp).coedges;
+            let mut ends = Vec::with_capacity(cs.len());
+            for &c in cs {
+                let ts = coedge_params(b, c, 4 * SAMPLES);
+                let uvs = b.coedge_uvs(c, &ts);
+                let e = b.coedge(c).edge;
+                if let Some(curve) = &b.edge(e).curve {
+                    let gap = ts
+                        .iter()
+                        .zip(&uvs)
+                        .map(|(&t, uv)| face.surface.eval(uv.x, uv.y).dist(curve.eval(t)))
+                        .fold(0.0, f64::max);
+                    let worst = edges.entry(e).or_insert(0.0f64);
+                    *worst = worst.max(gap);
+                }
+                ends.push((uvs[0], uvs[uvs.len() - 1]));
+            }
+            for k in 0..cs.len() {
+                let (end, start) = (ends[k].1, ends[(k + 1) % cs.len()].0);
+                let step = carried(&face.surface, end, start);
+                let worst = vertices.entry(b.coedge_end(cs[k])).or_insert(0.0f64);
+                *worst = worst.max(step);
+            }
+        }
+    }
+    (edges, vertices)
+}
+
 /// Whether the two images `p` and `q` of the tolerant vertex that coedge `c` ends at are apart by
 /// no more than its diameter, as the surface carries the step between them. Each parameter's own
 /// speed overstates that step where the parameters run askew, as on a blend's spline: there the
