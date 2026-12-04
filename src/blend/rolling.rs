@@ -143,6 +143,9 @@ const KNOT_STEPS: usize = 32;
 /// out, the plane of a section square to the centres' path turns toward the plane square to the
 /// chain ([`Roll::path_way`]).
 const CLOSING: f64 = 0.5;
+
+/// How many discs clear of a face's boundary are kept for it ([`Roll::on_face`]).
+const CLEAR_DISCS: usize = 8;
 /// How near a knot line, relative to its parameter, a contact counts as on it.
 const KNOT_EPS: f64 = 1e-10;
 /// How near both contacts of another bound a knot's cut gives way to it: a face that narrow would
@@ -1470,11 +1473,7 @@ impl Roll<'_> {
     fn foot_at(&self, i: usize, k: usize, q: Point3) -> (Point3, Vec3, FaceId, Vec2) {
         let own = self.links[i].faces[k];
         let (p, nrm, uv) = self.foot_on_at(own, q);
-        let in_face = |f: FaceId, p: Point3| {
-            self.domains
-                .get(&f)
-                .is_some_and(|d| d.locate(p) != Where::Outside)
-        };
+        let in_face = |f: FaceId, p: Point3| self.on_face(f, p);
         // A foot on the own face's surface can lie in another face only where the two surfaces meet,
         // along the curve between them: far from every such curve it is the contact.
         let far_from = |e: EdgeId| {
@@ -1875,11 +1874,33 @@ impl Roll<'_> {
         })
     }
 
-    /// Whether `p` lies on face `f`, by its trimmed domain.
+    /// Whether `p` lies on face `f`, by its trimmed domain: as [`Domain::locate`] finds it not
+    /// outside, read off a disc of the face's parameters found clear of its boundary before
+    /// where `p` projects into one. The discs are kept in the face's memo
+    /// ([`crate::topo::FaceMemo::within`]), the last [`CLEAR_DISCS`] of them: a ball's contacts
+    /// are asked of step by step, a hair apart.
     fn on_face(&self, f: FaceId, p: Point3) -> bool {
-        self.domains
-            .get(&f)
-            .is_some_and(|d| d.locate(p) != Where::Outside)
+        let Some(d) = self.domains.get(&f) else {
+            return false;
+        };
+        let memo = self.body.memo(f);
+        let uv = d.surface.project(p);
+        if d.surface.eval(uv.x, uv.y).dist(p) <= tol::LINEAR
+            && let Ok(discs) = memo.within.lock()
+            && let Some(&(_, _, within)) = discs.iter().find(|(c, r, _)| c.dist(uv) < *r)
+        {
+            return within;
+        }
+        let (within, uv, radius) = d.within_clear(p);
+        if radius > 0.0
+            && let Ok(mut discs) = memo.within.lock()
+        {
+            if discs.len() >= CLEAR_DISCS {
+                discs.remove(0);
+            }
+            discs.push((uv, radius, within));
+        }
+        within
     }
 
     /// The section at `at` found from side `k`'s contact rather than from the centre, where
@@ -2391,11 +2412,7 @@ impl Roll<'_> {
         let own = self.links[i].faces[k];
         let p = on(own)?;
         let near = self.near(i, k);
-        let in_face = |f: FaceId, p: Point3| {
-            self.domains
-                .get(&f)
-                .is_some_and(|dm| dm.locate(p) != Where::Outside)
-        };
+        let in_face = |f: FaceId, p: Point3| self.on_face(f, p);
         if near.is_empty() || in_face(own, p) {
             return Ok((p, own));
         }
@@ -3314,19 +3331,28 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
     let mut guess = None;
     let mut best: Option<(f64, Segment)> = None;
     let mut last: Option<f64> = None;
+    // The sections found so far, by the bits of their parameter: each count's sections are the
+    // one before's and the sections that one was measured at between them, at the same
+    // parameters to the bit, so each is found once.
+    let mut found: HashMap<u64, Section> = HashMap::default();
+    let mut section = |t: f64, guess: Option<Guess>| -> Result<Section> {
+        if let Some(s) = found.get(&t.to_bits()) {
+            return Ok(*s);
+        }
+        let s = roll.section_at(roll.place_in(link, t), guess)?;
+        found.insert(t.to_bits(), s);
+        Ok(s)
+    };
     for (step, &n) in SAMPLES.iter().enumerate() {
         let params: Vec<f64> = (0..=n).map(|i| a + (b - a) * i as f64 / n as f64).collect();
         let mut secs = Vec::with_capacity(n + 1);
         for &t in &params {
-            let s = roll.section_at(roll.place_in(link, t), guess)?;
+            let s = section(t, guess)?;
             guess = Some(s.guess());
             secs.push(s);
         }
         guess = Some(secs[0].guess());
-        let mid = roll.section_at(
-            roll.place_in(link, 0.5 * (a + b)),
-            Some(secs[n / 2].guess()),
-        )?;
+        let mid = section(0.5 * (a + b), Some(secs[n / 2].guess()))?;
         // A ball's end section at a junction or a vertex where the faces either side meet, and
         // the chain runs on, tangent only to within the tolerance (an outline whose line and arc
         // are given to six figures) is the ball on the faces beyond, square to the link beyond:
@@ -3410,7 +3436,7 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
         let mut worst = 0.0f64;
         for (i, near) in secs[..n].iter().enumerate() {
             let t = a + (b - a) * (i as f64 + 0.5) / n as f64;
-            let s = roll.section_at(roll.place_in(link, t), Some(near.guess()))?;
+            let s = section(t, Some(near.guess()))?;
             if s.face != mid.face {
                 return unsupported("whose contact changes face inside a segment");
             }
@@ -6897,6 +6923,34 @@ mod tests {
         let out = crate::blend::fillet(&body, &[("disc.crown", "vane.side")], 2.0, "round");
         EVERY_VERTEX.set(false);
         out.unwrap()
+    }
+
+    #[test]
+    fn a_fit_s_sections_at_one_count_are_the_next_count_s_to_the_bit() {
+        // A segment's fit takes n + 1 sections evenly from a to b and measures itself at the n
+        // parameters half way between them; at 2n it takes those 2n + 1 again. The sections kept
+        // from one count are found again at the next by their parameters' bits, which holds
+        // because doubling a number is exact: (b − a)·2i and (b − a)·i·2 are one number, and so
+        // are their quotients by 2n and n.
+        for (a, b) in [
+            (0.0, 1.0),
+            (0.3, 17.123456789),
+            (-4.7e-3, 9.1e-2),
+            (1e3 + 0.1, 1e3 + 0.7),
+        ] {
+            for &n in &SAMPLES[..SAMPLES.len() - 1] {
+                for i in 0..=n {
+                    let coarse = a + (b - a) * i as f64 / n as f64;
+                    let fine = a + (b - a) * (2 * i) as f64 / (2 * n) as f64;
+                    assert_eq!(coarse.to_bits(), fine.to_bits(), "{a} {b} {n} {i}");
+                }
+                for i in 0..n {
+                    let between = a + (b - a) * (i as f64 + 0.5) / n as f64;
+                    let fine = a + (b - a) * (2 * i + 1) as f64 / (2 * n) as f64;
+                    assert_eq!(between.to_bits(), fine.to_bits(), "{a} {b} {n} {i}");
+                }
+            }
+        }
     }
 
     #[test]

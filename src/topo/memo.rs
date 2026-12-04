@@ -50,6 +50,10 @@ pub(crate) struct FaceMemo {
     /// What a boolean traced this face's surface to meet another face's in, by that face's memo
     /// (see [`crate::boolean::ssi::Meetings`]): for the builder alone, never read by the checker.
     pub meetings: Mutex<crate::boolean::ssi::Meetings>,
+    /// The last discs of the face's parameters found clear of its boundary, each its centre, its
+    /// radius and whether it lies in the face ([`crate::boolean::domain::DomainOf::within_clear`]):
+    /// every point of the surface that projects into one has that answer, with no winding summed.
+    pub within: Mutex<Vec<(Vec2, f64, bool)>>,
 }
 
 impl Default for FaceMemo {
@@ -74,6 +78,7 @@ impl Default for FaceMemo {
             clear: Mutex::new(HashSet::default()),
             beside: Mutex::new(HashSet::default()),
             meetings: Mutex::default(),
+            within: Mutex::default(),
         }
     }
 }
