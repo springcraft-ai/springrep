@@ -6420,6 +6420,57 @@ mod tests {
     }
 
     #[test]
+    fn a_rim_rounded_far_from_a_tolerant_corner_keeps_the_corner_s_tolerances() {
+        // The block with the ⌀6 hole, one of its upright corner edges 5e-6 off its corner
+        // vertices, as a boolean that grazed there may leave it: the edge and both vertices hold
+        // a tolerance of 1e-5 of their own, and the block checks only with them. The hole's top
+        // rim rounded R1, by the rolling ball and as the exact torus, and the block's top edge at
+        // the far side rounded R1 as a cylinder, are none of the corner's business, and each
+        // result must keep the corner's tolerances to check: the rolling ball rebuilds the body
+        // round its blend, and must carry them.
+        let rod = sweep::extrude(&Profile::circle(Vec2::ZERO, 6.0), &up(0.0), 12.0, "rod").unwrap();
+        let mut body = boolean::difference(&block(), &rod).unwrap();
+        let corner = body
+            .edge_ids()
+            .find(|&e| {
+                let x = body.edge(e);
+                let (a, b) = (body.vertex(x.start).point, body.vertex(x.end).point);
+                a.x < -9.0 && a.y < -9.0 && b.x < -9.0 && b.y < -9.0
+            })
+            .expect("the corner edge");
+        let x = body.edge(corner).clone();
+        let (a, b) = (body.vertex(x.start).point, body.vertex(x.end).point);
+        let off = Vec3::new(5e-6, 0.0, 0.0);
+        let (line, len) = crate::geom::Line::through(a + off, b + off).unwrap();
+        body.recurve_edge(corner, Curve::Line(line), (0.0, len));
+        body.set_edge_tolerance(corner, 1e-5);
+        body.set_vertex_tolerance(x.start, 1e-5);
+        body.set_vertex_tolerance(x.end, 1e-5);
+        assert!(check::check(&body).is_empty(), "{:?}", check::check(&body));
+        for (pair, rolled) in [
+            (("rod.side", "block.end"), true),
+            (("rod.side", "block.end"), false),
+            (("block.u_max", "block.end"), false),
+        ] {
+            force_rolling(rolled);
+            let out = fillet(&body, &[pair], 1.0, "rim");
+            force_rolling(false);
+            let out = out.unwrap();
+            assert!(
+                check::check(&out).is_empty(),
+                "{pair:?} rolled {rolled}: {:?}",
+                check::check(&out)
+            );
+            let held = out
+                .vertex_ids()
+                .filter(|&v| [a, b].iter().any(|p| out.vertex(v).point.dist(*p) < 1e-9))
+                .filter(|&v| out.vertex_tolerance(v) == 1e-5)
+                .count();
+            assert_eq!(held, 2, "{pair:?} rolled {rolled}");
+        }
+    }
+
+    #[test]
     fn the_rolling_ball_round_a_circular_rim_is_the_exact_torus() {
         // On a circle about both faces' axis the exact blend is a torus; the rolling ball's fitted
         // surface must give the same solid to well within its tenth of the tolerance.

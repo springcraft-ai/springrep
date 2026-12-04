@@ -5177,7 +5177,9 @@ fn rolled(
     let mut vmap: Vec<Option<VertexId>> = vec![None; body.vertex_ids().count()];
     for w in body.vertex_ids() {
         if !gone.contains(&w) {
-            vmap[w.index()] = Some(out.add_vertex(body.vertex(w).point));
+            let nw = out.add_vertex(body.vertex(w).point);
+            out.set_vertex_tolerance(nw, body.vertex_tolerance(w));
+            vmap[w.index()] = Some(nw);
         }
     }
 
@@ -5499,7 +5501,9 @@ fn rolled(
             let Some(w) = vmap[x.start.index()] else {
                 return unsupported("through a pole at a chain vertex");
             };
-            emap[e.index()] = Some(out.add_degenerate_edge(w, x.range));
+            let ne = out.add_degenerate_edge(w, x.range);
+            out.set_edge_tolerance(ne, body.edge_tolerance(e));
+            emap[e.index()] = Some(ne);
             continue;
         };
         let mut range = x.range;
@@ -5533,7 +5537,9 @@ fn rolled(
         let (Some(na), Some(nb)) = (na, nb) else {
             return unsupported("along an edge whose vertex another edge ends on");
         };
-        emap[e.index()] = Some(out.add_edge(c, range, na, nb));
+        let ne = out.add_edge(c, range, na, nb);
+        out.set_edge_tolerance(ne, body.edge_tolerance(e));
+        emap[e.index()] = Some(ne);
     }
 
     // The body's faces: each run of chain edges swapped for the contact pieces on that face, and
