@@ -6143,6 +6143,89 @@ fn a_spline_face_that_stands_still_along_an_end_line_is_no_pole() {
     }
 }
 
+#[test]
+fn a_face_that_stops_where_its_spline_crosses_itself_is_read() {
+    // A wedge under S(u, v) = (u v, u, v²), which passes through itself along the z axis,
+    // S(0, v) = S(0, −v), its two sheets parting from the origin, where its map drops rank;
+    // fixtures/pinch-fixtures.py writes the files and works their figures. The curved face is S
+    // over 0 ≤ u ≤ 4, −2 ≤ v ≤ 2: its loop runs down the axis on one sheet and up it on the other,
+    // one edge used twice at two images that meet only at the origin. At height z the wedge is the
+    // triangle with corners (0, 0) and (±4√z, 4), so its volume is ∫₀⁴ 16√z dz = 256/3; its lid is
+    // a triangle of area 32 and its flat side the segment of a parabola, 128/3.
+    //
+    // The axis lies inside the surface's domain, on a side of it, and inside it with v written
+    // reversed. Followed from the origin, the second use of the axis ran back over the first, and
+    // the loop did not close; with v reversed the loop's first point was taken on the wrong sheet
+    // and the read gave a solid of another volume, 85.499.
+    let cases: [(&str, &[u8]); 3] = [
+        ("inside", include_bytes!("fixtures/pinch-wedge.step")),
+        ("side", include_bytes!("fixtures/pinch-wedge-side.step")),
+        ("turned", include_bytes!("fixtures/pinch-wedge-turned.step")),
+    ];
+    let volume = 256.0 / 3.0;
+    for (name, text) in cases {
+        // The file agrees with itself exactly: a strict read, which moves nothing, keeps it, and
+        // the plain read heals nothing.
+        let strict = read_with(text, "wedge", &ReadOptions::default().strict(true)).unwrap();
+        assert!(strict.rejected.is_empty(), "{name}: {:?}", strict.rejected);
+        let imp = read(text, "wedge").unwrap();
+        assert!(imp.rejected.is_empty(), "{name}: {:?}", imp.rejected);
+        assert!(imp.healed.is_empty(), "{name}: {:?}", imp.healed);
+        assert!(imp.tolerant.is_empty(), "{name}: {:?}", imp.tolerant);
+        let b = &imp.brep;
+        assert!(check::check(b).is_empty(), "{name}: {:?}", check::check(b));
+        assert_eq!(b.face_count(), 3, "{name}");
+        let v = measure::volume(b);
+        assert!(
+            (v - volume).abs() <= 1e-9 * volume,
+            "{name}: volume {v}, not {volume}"
+        );
+        let mut planar: Vec<f64> = b
+            .face_ids()
+            .filter(|&f| matches!(b.face(f).surface, Surface::Plane(_)))
+            .map(|f| measure::face_area(b, f))
+            .collect();
+        planar.sort_by(f64::total_cmp);
+        let expected = [32.0, 128.0 / 3.0];
+        assert_eq!(planar.len(), 2, "{name}");
+        for (a, e) in planar.iter().zip(expected) {
+            assert!(
+                (a - e).abs() <= 1e-9 * e,
+                "{name}: planar areas {planar:?}, not {expected:?}"
+            );
+        }
+        // The two uses of the axis lie on the two sheets: halfway up, at z = 2, at (0, √2) and
+        // (0, −√2).
+        let curved = b
+            .face_ids()
+            .find(|&f| matches!(b.face(f).surface, Surface::Nurbs(_)))
+            .expect("the curved face");
+        let lp = b.face(curved).loops[0];
+        let mids: Vec<Vec2> = b
+            .lp(lp)
+            .coedges
+            .iter()
+            .filter(|&&c| {
+                b.edge_uses(b.coedge(c).edge)
+                    .iter()
+                    .all(|&d| b.coedge_face(d) == curved)
+            })
+            .map(|&c| {
+                let (t0, t1) = b.edge(b.coedge(c).edge).range;
+                b.coedge_uvs(c, &[0.5 * (t0 + t1)])[0]
+            })
+            .collect();
+        assert_eq!(mids.len(), 2, "{name}");
+        for uv in &mids {
+            assert!(uv.x.abs() <= 1e-9, "{name}: {mids:?}");
+        }
+        assert!(
+            (mids[0].y * mids[1].y + 2.0).abs() <= 1e-6,
+            "{name}: {mids:?}"
+        );
+    }
+}
+
 /// `text`, a file of solids written one after another, as one solid with voids: the first solid's
 /// shell is its outer shell, and the shell of each other one, turned by an `ORIENTED_CLOSED_SHELL`
 /// as a void's is, one of its voids. The file's representation then lists that solid alone. A file

@@ -1646,13 +1646,24 @@ impl Builder {
         sign: Option<f64>,
     ) -> Option<Vec<Track>> {
         let samples: Vec<(Vec<f64>, Vec<Point3>)> = uses.iter().map(|&u| self.samples(u)).collect();
-        let start = s.project(samples[0].1[0]);
+        let mut start = s.project(samples[0].1[0]);
+        // Where a spline passes through itself the loop's first point has a foot on each sheet,
+        // and the nearest is either. From the wrong one the loop comes back to the other, and
+        // the search is run once more from there.
+        let mut other: Option<Vec2> = None;
+        let mut again = open_spline(s);
         // A search over each use's choices in turn, backing up where a later use finds none, kept
         // on a stack of its own: a loop of hundreds of edges, as a gear's outline is, would
         // otherwise nest a call per edge, past the 1 MiB a WebAssembly program's stack holds.
         let mut acc: Vec<Track> = Vec::with_capacity(uses.len());
         let mut choices = vec![self.choices(s, on, uses, &samples, &acc, start).into_iter()];
-        while let Some(next) = choices.last_mut() {
+        loop {
+            let Some(next) = choices.last_mut() else {
+                let foot = other.take().filter(|_| again)?;
+                (start, again) = (foot, false);
+                choices.push(self.choices(s, on, uses, &samples, &acc, start).into_iter());
+                continue;
+            };
             let Some(track) = next.next() else {
                 // Every choice for this use failed: back up to the one before.
                 choices.pop();
@@ -1667,13 +1678,17 @@ impl Builder {
                 continue;
             }
             let (last, first) = (acc[k - 1].uvs[acc[k - 1].uvs.len() - 1], acc[0].uvs[0]);
-            let closed = closes(s, last, first) || gap_is_pole(s, last, first);
+            let pole = gap_is_pole(s, last, first);
+            let apart = open_spline(s) && !pole && apart(s, last, first);
+            if apart {
+                other = other.or(Some(last));
+            }
+            let closed = (closes(s, last, first) || pole) && !apart;
             if closed && sign.is_none_or(|w| area2(&acc) * w > 0.0) {
                 return Some(acc);
             }
             acc.pop();
         }
-        None
     }
 
     /// The samples use `acc.len()` may take, starting near `hint` where the uses before it end, in
@@ -1745,6 +1760,25 @@ impl Builder {
                 uvs.push(s.project_near(*p, prev));
             }
             let n = uvs.len();
+            // On a spline that passes through itself a use's first point has a foot on each
+            // sheet. Followed from the other sheet's, the use leaps to its own at its first step,
+            // and the surface over that step strays from the edge, farther than over the step
+            // from the foot its next point is followed back to. That is no image of the use:
+            // the uses before it are tried another way, and the loop's first use, with none
+            // before it, starts at the nearer foot.
+            if n > 1 && open_spline(s) && free == (false, false) {
+                let from = s.project_near(pts[0], uvs[1]);
+                let strays = |a: Vec2| strays(s, a, uvs[1], pts[0], pts[1]);
+                if from.dist(uvs[0]) > 1e-6
+                    && tol::within(s.eval(from.x, from.y).dist(pts[0]), within, pts[0])
+                    && strays(uvs[0]) > 2.0 * strays(from) + 2.0 * heal::MAX_HEAL
+                {
+                    if k > 0 {
+                        continue;
+                    }
+                    uvs[0] = from;
+                }
+            }
             // At a pole the free parameter is the one the edge leaves it by, found as the
             // checker and every later reader of the pcurve finds it.
             if let Some(c) = curve.filter(|_| n > 1) {
@@ -1762,9 +1796,9 @@ impl Builder {
             // Where a spline passes through itself, the curve it does so along has two images,
             // and a face that stops there uses the edge twice, once on each. Followed from the
             // end they share, the second use runs back over the first; followed from its other
-            // end, from the point of the surface nearest that, it finds its own.
+            // end, or from the shared one the other way, it finds its own.
             if slit
-                && let Some(other) = other_image(s, curve, ts, pts, st, uvs[n - 1], within)
+                && let Some(other) = other_image(s, curve, ts, pts, &uvs, within)
                 && !coincides_with_twin(uses, acc, k, &other.uvs)
             {
                 plain.push(other);
@@ -1786,11 +1820,12 @@ impl Builder {
     }
 }
 
-/// The other image of a use on the spline `s`, where following its samples `pts` at `ts` from
-/// `st` ran back over an earlier use of its edge and ended at `end`: the samples followed from the
-/// use's other end, from the point of the surface nearest that. `None` where that walk ends
-/// elsewhere than at `st`, as the surface carries the step between them, or runs back the same
-/// way.
+/// The other image of a use on the spline `s`, where following its samples `pts` at `ts` point
+/// to point gave `fwd`, which runs back over an earlier use of its edge. Two walks are tried: the
+/// samples followed from the use's other end, from the point of the surface nearest that; and
+/// followed from the start again, the first step taken from `fwd`'s first step turned about the
+/// start, as two sheets that part at a point leave it opposite ways. `None` where neither starts
+/// where `fwd` does, as the surface carries the step between them, and ends elsewhere.
 ///
 /// Both images leave the end they share, so a point followed from there may take either. This one
 /// is kept as a curve of its own through its points, with points added between them until the
@@ -1801,30 +1836,44 @@ fn other_image(
     c: Option<&Curve>,
     ts: &[f64],
     pts: &[Point3],
-    st: Vec2,
-    end: Vec2,
+    fwd: &[Vec2],
     within: f64,
 ) -> Option<Track> {
-    if !matches!(s, Surface::Nurbs(_)) {
-        return None;
-    }
     let n = pts.len();
-    let mut back = vec![s.project(pts[n - 1])];
-    for p in pts[..n - 1].iter().rev() {
-        let prev = back[back.len() - 1];
-        back.push(s.project_near(*p, prev));
-    }
-    back.reverse();
-    let same = check::carried(s, back[0], st) <= 10.0 * tol::LINEAR + 2.0 * (within - tol::LINEAR);
-    if !same || back[n - 1].dist(end) <= 1e-6 {
+    if !matches!(s, Surface::Nurbs(_)) || n < 2 {
         return None;
     }
+    let (st, end) = (fwd[0], fwd[n - 1]);
+    let from_end = || {
+        let mut back = vec![s.project(pts[n - 1])];
+        for p in pts[..n - 1].iter().rev() {
+            let prev = back[back.len() - 1];
+            back.push(s.project_near(*p, prev));
+        }
+        back.reverse();
+        back
+    };
+    let turned = || {
+        let mut uvs = vec![st, s.project_near(pts[1], st * 2.0 - fwd[1])];
+        for p in &pts[2..] {
+            let prev = uvs[uvs.len() - 1];
+            uvs.push(s.project_near(*p, prev));
+        }
+        uvs
+    };
+    let other = |uvs: &Vec<Vec2>| {
+        check::carried(s, uvs[0], st) <= 10.0 * tol::LINEAR + 2.0 * (within - tol::LINEAR)
+            && uvs[n - 1].dist(end) > 1e-6
+    };
+    let back = Some(from_end())
+        .filter(other)
+        .or_else(|| Some(turned()).filter(other))?;
     let pcurve = c.and_then(|c| {
         let mut at: Vec<(f64, Vec2)> = ts.iter().copied().zip(back.iter().copied()).collect();
         if at[0].0 > at[n - 1].0 {
             at.reverse();
         }
-        for _ in 0..4 {
+        for _ in 0..40 {
             let params: Vec<f64> = at.iter().map(|a| a.0).collect();
             let points: Vec<crate::math::Vec3> = at
                 .iter()
@@ -1844,7 +1893,7 @@ fn other_image(
                     // Where the edge's curve itself lies off this image, the curve through its
                     // feet can do no better than they do, and the edge's tolerance is the
                     // tolerant read's to give.
-                    let foot = s.project_near(want, w[0].1);
+                    let foot = s.project_near(want, (w[0].1 + w[1].1) * 0.5);
                     if off > 1.5 * s.eval(foot.x, foot.y).dist(want) {
                         more.push((m, foot));
                     }
@@ -1863,6 +1912,38 @@ fn other_image(
         uvs: back,
         pcurve,
     })
+}
+
+/// Whether `s` is a spline closed in neither parameter: one on which a point's feet a long way
+/// apart in the parameter plane are on different sheets, not a period apart.
+fn open_spline(s: &Surface) -> bool {
+    matches!(s, Surface::Nurbs(_)) && s.u_period().is_none() && s.v_period().is_none()
+}
+
+/// Whether two feet `a` and `b` of one point on `s` are on different sheets of a surface that
+/// passes through itself: the straight step between them in its parameters is carried farther
+/// from the point than healing may move anything.
+fn apart(s: &Surface, a: Vec2, b: Vec2) -> bool {
+    check::carried(s, a, b) > 2.0 * heal::MAX_HEAL
+}
+
+/// How far the surface over the straight step from `a` to `b` in `s`'s parameters strays from
+/// the chord from `p` to `q`, sampled.
+fn strays(s: &Surface, a: Vec2, b: Vec2, p: Point3, q: Point3) -> f64 {
+    const STEPS: usize = 8;
+    let d = q - p;
+    (1..STEPS)
+        .map(|k| {
+            let at = a + (b - a) * (k as f64 / STEPS as f64);
+            let x = s.eval(at.x, at.y) - p;
+            let along = if d.norm2() > 0.0 {
+                (x.dot(d) / d.norm2()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (x - d * along).norm()
+        })
+        .fold(0.0, f64::max)
 }
 
 /// Whether an earlier use of the same edge in this loop runs back over the same parameters: a slit,
