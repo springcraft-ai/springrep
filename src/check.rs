@@ -2888,7 +2888,11 @@ fn edge_meets_face(
     // projects onto the boundary, and its signed distance along the normal there reads nil
     // however far off it lies in the tangent plane.
     let reach = 10.0 * along.max(tol::LINEAR);
-    found.retain(|&p| in_box(p, bound) && !near_end(p) && gap(s, p) <= reach);
+    // A root is taken within this reach of the surface, so one as near a shared vertex is that
+    // vertex: an edge leaving it along the face, as a blend's next contact leaves the last one's
+    // end along the face both lie on, finds a root there however short it is.
+    let at_end = |p: Point3| near_end(p) || ends.iter().any(|&(_, q, _)| q.dist(p) <= reach);
+    found.retain(|&p| in_box(p, bound) && !at_end(p) && gap(s, p) <= reach);
     if found.is_empty() {
         return None;
     }
