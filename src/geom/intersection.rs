@@ -3,7 +3,7 @@
 
 use crate::hash::HashMap;
 
-use super::{BSpline, Surface, bspline::chord_params};
+use super::{BSpline, Curve, Surface, bspline::chord_params};
 use crate::{
     Error, Result,
     math::{Point3, Transform, Vec2, Vec3},
@@ -281,6 +281,30 @@ struct Node {
 /// may crease, its tangent too; a cubic C² through its points can follow either only by ringing
 /// about it. None for any other surface.
 fn creases(s: &Surface) -> [Vec<(f64, bool)>; 2] {
+    // An extrusion's lines along `v` stand at its curve's knots along `u`; a surface of
+    // revolution's circles at its meridian's knots along `v`; a ruled surface's lines at either
+    // of its curves' knots: a transom's inside swept from a cubic whose spans meet C¹ has its
+    // curvature jump along each. Planes, cylinders, cones, spheres and tori are smooth throughout.
+    match s {
+        Surface::Extrusion(e) => return [curve_creases(&e.curve), Vec::new()],
+        Surface::Revolution(r) => return [Vec::new(), curve_creases(&r.curve)],
+        // A ruled surface's lines along `v` at either curve's knots, mapped to its `u` from 0 to 1.
+        Surface::Ruled(r) => {
+            let map = |c: &Curve, (t0, t1): (f64, f64)| -> Vec<(f64, bool)> {
+                curve_creases(c)
+                    .into_iter()
+                    .map(|(t, c0)| ((t - t0) / (t1 - t0), c0))
+                    .filter(|&(u, _)| u > 0.0 && u < 1.0)
+                    .collect()
+            };
+            let mut along = map(&r.a, r.a_range);
+            along.extend(map(&r.b, r.b_range));
+            along.sort_by(|x, y| x.0.total_cmp(&y.0));
+            along.dedup_by(|x, y| x.0 == y.0);
+            return [along, Vec::new()];
+        }
+        _ => {}
+    }
     let Surface::Nurbs(n) = s else {
         return [Vec::new(), Vec::new()];
     };
@@ -306,6 +330,28 @@ fn creases(s: &Surface) -> [Vec<(f64, bool)>; 2] {
         out
     };
     [along(0), along(1)]
+}
+
+/// The parameters inside a spline curve's domain at which it is C¹ at most, as [`creases`] gives
+/// a surface's, each with whether it is only C⁰ there; none for a curve without knots.
+fn curve_creases(c: &Curve) -> Vec<(f64, bool)> {
+    let (d, kn): (usize, &[f64]) = match c {
+        Curve::BSpline(b) if !b.is_periodic() => (b.degree(), b.knots()),
+        Curve::Intersection(i) if !i.approx.is_periodic() => (i.approx.degree(), i.approx.knots()),
+        Curve::Nurbs(n) if n.period().is_none() => (n.degree(), n.knots()),
+        _ => return Vec::new(),
+    };
+    let (lo, hi) = c.domain();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < kn.len() {
+        let j = kn[i..].iter().take_while(|&&x| x == kn[i]).count();
+        if j + 1 >= d.max(2) && kn[i] > lo && kn[i] < hi {
+            out.push((kn[i], j >= d));
+        }
+        i += j;
+    }
+    out
 }
 
 /// Where the branch between nodes `n0` and `n1` crosses the line on which `off` is zero, `off`
@@ -958,7 +1004,7 @@ impl IntersectionCurve {
 mod tests {
     use super::*;
     use crate::{
-        geom::{Cylinder, Surface},
+        geom::{Cylinder, Extrusion, Plane, Surface},
         math::{Frame, Vec3},
     };
 
@@ -1090,6 +1136,51 @@ mod tests {
                 assert!(off_form(p) <= within, "{} off the form", off_form(p));
             }
         }
+    }
+
+    #[test]
+    fn a_fit_across_an_extrusions_c1_line_is_joined_there() {
+        // An extrusion along y of a cubic in the xz-plane whose first span bends and whose second,
+        // after a double knot at u = 1, runs straight on along the first's end tangent: the curve
+        // is C¹ there, its curvature jumping to nothing. The plane y = 0.3 x cuts it in
+        // (x(u), 0.3 x(u), z(u)) exactly. The fit must put a node where the intersection crosses
+        // the line u = 1 and join there only C¹, as it does across a spline surface's such line:
+        // a spline left C² across the jump bends its span beside it to make up the difference.
+        let curve = BSpline::new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0],
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 1.0),
+                Vec3::new(2.0, 0.0, 1.5),
+                Vec3::new(3.0, 0.0, 2.5),
+                Vec3::new(4.0, 0.0, 3.5),
+                Vec3::new(5.0, 0.0, 4.5),
+            ],
+        )
+        .unwrap();
+        let at = |u: f64| {
+            let c = curve.eval(u);
+            Vec3::new(c.x, 0.3 * c.x, c.z)
+        };
+        let a = Surface::Extrusion(Box::new(Extrusion {
+            curve: Curve::BSpline(curve.clone()),
+            dir: Vec3::Y,
+        }));
+        let n = Vec3::new(0.3, -1.0, 0.0).unit().unwrap();
+        let b = Surface::Plane(Plane {
+            frame: Frame::new(Vec3::ZERO, n, Vec3::Z).unwrap(),
+        });
+        let pts: Vec<Vec3> = (0..=16)
+            .map(|i| at(0.05 + 1.9 * f64::from(i) / 16.0))
+            .collect();
+        let c = IntersectionCurve::fit(&pts, a, b, false).unwrap();
+        // A knot repeated, the curve there the crossing itself.
+        let knots = c.approx.knots();
+        let joined = knots
+            .windows(2)
+            .any(|w| w[0] == w[1] && w[0] > knots[0] && c.approx.eval(w[0]).dist(at(1.0)) <= 1e-9);
+        assert!(joined, "no C¹ node at the crossing: knots {knots:?}");
     }
 
     #[test]
