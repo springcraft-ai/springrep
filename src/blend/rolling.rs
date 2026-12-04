@@ -3331,28 +3331,19 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
     let mut guess = None;
     let mut best: Option<(f64, Segment)> = None;
     let mut last: Option<f64> = None;
-    // The sections found so far, by the bits of their parameter: each count's sections are the
-    // one before's and the sections that one was measured at between them, at the same
-    // parameters to the bit, so each is found once.
-    let mut found: HashMap<u64, Section> = HashMap::default();
-    let mut section = |t: f64, guess: Option<Guess>| -> Result<Section> {
-        if let Some(s) = found.get(&t.to_bits()) {
-            return Ok(*s);
-        }
-        let s = roll.section_at(roll.place_in(link, t), guess)?;
-        found.insert(t.to_bits(), s);
-        Ok(s)
-    };
     for (step, &n) in SAMPLES.iter().enumerate() {
         let params: Vec<f64> = (0..=n).map(|i| a + (b - a) * i as f64 / n as f64).collect();
         let mut secs = Vec::with_capacity(n + 1);
         for &t in &params {
-            let s = section(t, guess)?;
+            let s = roll.section_at(roll.place_in(link, t), guess)?;
             guess = Some(s.guess());
             secs.push(s);
         }
         guess = Some(secs[0].guess());
-        let mid = section(0.5 * (a + b), Some(secs[n / 2].guess()))?;
+        let mid = roll.section_at(
+            roll.place_in(link, 0.5 * (a + b)),
+            Some(secs[n / 2].guess()),
+        )?;
         // A ball's end section at a junction or a vertex where the faces either side meet, and
         // the chain runs on, tangent only to within the tolerance (an outline whose line and arc
         // are given to six figures) is the ball on the faces beyond, square to the link beyond:
@@ -3436,7 +3427,7 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
         let mut worst = 0.0f64;
         for (i, near) in secs[..n].iter().enumerate() {
             let t = a + (b - a) * (i as f64 + 0.5) / n as f64;
-            let s = section(t, Some(near.guess()))?;
+            let s = roll.section_at(roll.place_in(link, t), Some(near.guess()))?;
             if s.face != mid.face {
                 return unsupported("whose contact changes face inside a segment");
             }
@@ -6923,34 +6914,6 @@ mod tests {
         let out = crate::blend::fillet(&body, &[("disc.crown", "vane.side")], 2.0, "round");
         EVERY_VERTEX.set(false);
         out.unwrap()
-    }
-
-    #[test]
-    fn a_fit_s_sections_at_one_count_are_the_next_count_s_to_the_bit() {
-        // A segment's fit takes n + 1 sections evenly from a to b and measures itself at the n
-        // parameters half way between them; at 2n it takes those 2n + 1 again. The sections kept
-        // from one count are found again at the next by their parameters' bits, which holds
-        // because doubling a number is exact: (b − a)·2i and (b − a)·i·2 are one number, and so
-        // are their quotients by 2n and n.
-        for (a, b) in [
-            (0.0, 1.0),
-            (0.3, 17.123456789),
-            (-4.7e-3, 9.1e-2),
-            (1e3 + 0.1, 1e3 + 0.7),
-        ] {
-            for &n in &SAMPLES[..SAMPLES.len() - 1] {
-                for i in 0..=n {
-                    let coarse = a + (b - a) * i as f64 / n as f64;
-                    let fine = a + (b - a) * (2 * i) as f64 / (2 * n) as f64;
-                    assert_eq!(coarse.to_bits(), fine.to_bits(), "{a} {b} {n} {i}");
-                }
-                for i in 0..n {
-                    let between = a + (b - a) * (i as f64 + 0.5) / n as f64;
-                    let fine = a + (b - a) * (2 * i + 1) as f64 / (2 * n) as f64;
-                    assert_eq!(between.to_bits(), fine.to_bits(), "{a} {b} {n} {i}");
-                }
-            }
-        }
     }
 
     #[test]
