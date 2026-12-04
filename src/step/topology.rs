@@ -1759,6 +1759,16 @@ impl Builder {
             // where something touched it; a seam's second use runs a period away, so that is tried
             // first.
             let slit = coincides_with_twin(uses, acc, k, &uvs);
+            // Where a spline passes through itself, the curve it does so along has two images,
+            // and a face that stops there uses the edge twice, once on each. Followed from the
+            // end they share, the second use runs back over the first; followed from its other
+            // end, from the point of the surface nearest that, it finds its own.
+            if slit
+                && let Some(other) = other_image(s, curve, ts, pts, st, uvs[n - 1], within)
+                && !coincides_with_twin(uses, acc, k, &other.uvs)
+            {
+                plain.push(other);
+            }
             let track = Track {
                 ts: ts.clone(),
                 uvs,
@@ -1774,6 +1784,85 @@ impl Builder {
         plain.extend(slits);
         plain
     }
+}
+
+/// The other image of a use on the spline `s`, where following its samples `pts` at `ts` from
+/// `st` ran back over an earlier use of its edge and ended at `end`: the samples followed from the
+/// use's other end, from the point of the surface nearest that. `None` where that walk ends
+/// elsewhere than at `st`, as the surface carries the step between them, or runs back the same
+/// way.
+///
+/// Both images leave the end they share, so a point followed from there may take either. This one
+/// is kept as a curve of its own through its points, with points added between them until the
+/// surface over that curve keeps within `within` of the edge's curve `c`, or as near it as the
+/// curve's own feet on the surface are; where it does not, the track is left to be followed.
+fn other_image(
+    s: &Surface,
+    c: Option<&Curve>,
+    ts: &[f64],
+    pts: &[Point3],
+    st: Vec2,
+    end: Vec2,
+    within: f64,
+) -> Option<Track> {
+    if !matches!(s, Surface::Nurbs(_)) {
+        return None;
+    }
+    let n = pts.len();
+    let mut back = vec![s.project(pts[n - 1])];
+    for p in pts[..n - 1].iter().rev() {
+        let prev = back[back.len() - 1];
+        back.push(s.project_near(*p, prev));
+    }
+    back.reverse();
+    let same = check::carried(s, back[0], st) <= 10.0 * tol::LINEAR + 2.0 * (within - tol::LINEAR);
+    if !same || back[n - 1].dist(end) <= 1e-6 {
+        return None;
+    }
+    let pcurve = c.and_then(|c| {
+        let mut at: Vec<(f64, Vec2)> = ts.iter().copied().zip(back.iter().copied()).collect();
+        if at[0].0 > at[n - 1].0 {
+            at.reverse();
+        }
+        for _ in 0..4 {
+            let params: Vec<f64> = at.iter().map(|a| a.0).collect();
+            let points: Vec<crate::math::Vec3> = at
+                .iter()
+                .map(|a| crate::math::Vec3::new(a.1.x, a.1.y, 0.0))
+                .collect();
+            let uv = crate::geom::BSpline::interpolate_at(&points, &params).ok()?;
+            let mut worst = 0.0f64;
+            let mut more = Vec::with_capacity(2 * at.len());
+            for w in at.windows(2) {
+                let m = 0.5 * (w[0].0 + w[1].0);
+                let q = crate::topo::pcurve::spline_uv(&uv, m);
+                let want = c.eval(m);
+                let off = s.eval(q.x, q.y).dist(want);
+                worst = worst.max(off);
+                more.push(w[0]);
+                if !tol::within(off, within, want) {
+                    // Where the edge's curve itself lies off this image, the curve through its
+                    // feet can do no better than they do, and the edge's tolerance is the
+                    // tolerant read's to give.
+                    let foot = s.project_near(want, w[0].1);
+                    if off > 1.5 * s.eval(foot.x, foot.y).dist(want) {
+                        more.push((m, foot));
+                    }
+                }
+            }
+            more.push(at[at.len() - 1]);
+            if more.len() == at.len() {
+                return Some(PCurve::Spline { uv });
+            }
+            at = more;
+        }
+        None
+    });
+    Some(Track {
+        ts: ts.to_vec(),
+        uvs: back,
+        pcurve,
+    })
 }
 
 /// Whether an earlier use of the same edge in this loop runs back over the same parameters: a slit,
@@ -2933,6 +3022,12 @@ fn build(raw: &Raw, ranges: &[(f64, f64)], tolerated: Option<&heal::Tolerated>) 
     // A solid that touches itself along an edge uses it four times; the file does not say which
     // faces pair across the material there, the faces round it do.
     b.pair_radial();
+    // The tracks above follow each edge's samples point to point, the arena its curve; where
+    // the two part, on a spline, a coedge starts where the one before it ends in the arena.
+    let loops: Vec<_> = b.face_ids().flat_map(|f| b.face(f).loops.clone()).collect();
+    for lp in loops {
+        b.rejoin_loop(lp);
+    }
     Ok(b)
 }
 

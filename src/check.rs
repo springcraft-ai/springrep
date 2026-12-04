@@ -289,16 +289,22 @@ pub(crate) fn image_gaps(b: &Brep) -> (HashMap<EdgeId, f64>, HashMap<VertexId, f
     (edges, vertices)
 }
 
-/// Whether the two images `p` and `q` of the tolerant vertex that coedge `c` ends at are apart by
-/// no more than its diameter, as the surface carries the step between them. Each parameter's own
-/// speed overstates that step where the parameters run askew, as on a blend's spline: there the
-/// two speeds partly cancel.
+/// Whether the two images `p` and `q` of the vertex that coedge `c` ends at are apart by no more
+/// than its diameter, as the surface carries the step between them. Each parameter's own speed
+/// overstates that step where the parameters run askew, as on a blend's spline or toward a fold:
+/// there the two speeds partly cancel. At a pole, where one parameter stands still, a step in it
+/// is carried nowhere and still opens the loop, so only a tolerant vertex's sphere answers there.
 fn within_vertex(b: &Brep, face: FaceId, c: CoedgeId, p: Vec2, q: Vec2) -> bool {
     let tol = b.vertex_tolerance(b.coedge_end(c));
+    let surface = &b.face(face).surface;
     if tol <= tol::LINEAR {
-        return false;
+        let (_, su, sv) = surface.d1(p.x, p.y);
+        let (a, c) = (su.norm(), sv.norm());
+        if a <= 1e-9 * c || c <= 1e-9 * a {
+            return false;
+        }
     }
-    carried(&b.face(face).surface, p, q) <= 2.0 * (tol - tol::LINEAR) + 10.0 * tol::LINEAR
+    carried(surface, p, q) <= 2.0 * (tol - tol::LINEAR).max(0.0) + 10.0 * tol::LINEAR
 }
 
 /// Whether loop `lp` of face `f` runs only along slits and back: each coedge's edge is run the
@@ -322,10 +328,19 @@ fn slit_loop(b: &Brep, f: FaceId, lp: LoopId) -> bool {
     })
 }
 
-/// The length of the step from `p` to `q` in parameters as the surface carries it at `p`.
-fn carried(s: &Surface, p: Vec2, q: Vec2) -> f64 {
-    let (_, su, sv) = s.d1(p.x, p.y);
-    (su * (q.x - p.x) + sv * (q.y - p.y)).norm()
+/// How far the surface carries the straight step from `p` to `q` in parameters away from its
+/// point at `p`: the farthest of the step's points, sampled. Across a fold of a spline, where its
+/// map nearly drops rank, the step leaves the point and comes back to it, by far less than the
+/// surface's rates at `p` say; round a period it leaves and comes back too, by the surface's width.
+pub(crate) fn carried(s: &Surface, p: Vec2, q: Vec2) -> f64 {
+    const STEPS: usize = 8;
+    let from = s.eval(p.x, p.y);
+    (1..=STEPS)
+        .map(|k| {
+            let at = p + (q - p) * (k as f64 / STEPS as f64);
+            s.eval(at.x, at.y).dist(from)
+        })
+        .fold(0.0, f64::max)
 }
 
 /// Checks every solid of `b` as one shape: solids of one result may touch, at vertices or along

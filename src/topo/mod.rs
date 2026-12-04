@@ -862,6 +862,84 @@ impl Brep {
         }
     }
 
+    /// Loop `lp` of a spline face, each projected coedge whose image leaves its curve, by more
+    /// than its edge's tolerance, started instead where the coedge before it ends, where its
+    /// image from there keeps to the curve: going round from a coedge whose own does. Where a
+    /// spline's map nearly drops rank, or the surface passes through itself, a curve's start has
+    /// feet far apart in the parameter plane, each within the tolerance, and the one a coedge
+    /// runs on from is the one the loop reaches it by. A spline closed in a parameter is left as
+    /// it is.
+    pub(crate) fn rejoin_loop(&mut self, lp: LoopId) {
+        let face = self.lp(lp).face;
+        let surface = &self.face(face).surface;
+        // On a spline closed in a parameter a seed also says which turn its coedge runs on,
+        // which [`Brep::continue_loop`] settles.
+        if !matches!(surface, Surface::Nurbs(_))
+            || surface.u_period().is_some()
+            || surface.v_period().is_some()
+        {
+            return;
+        }
+        let cs = self.lp(lp).coedges.clone();
+        let n = cs.len();
+        const STEPS: usize = 16;
+        // A coedge's image at `STEPS` steps, and how far the surface there leaves its curve
+        // beyond its edge's tolerance: nothing, for a coedge that is not projected.
+        let image = |b: &Brep, c: CoedgeId| {
+            let co = b.coedge(c);
+            let edge = b.edge(co.edge);
+            let (t0, t1) = edge.range;
+            let (a, z) = if co.reversed { (t1, t0) } else { (t0, t1) };
+            let ts: Vec<f64> = (0..=STEPS)
+                .map(|k| match k {
+                    STEPS => z,
+                    _ => a + (z - a) * k as f64 / STEPS as f64,
+                })
+                .collect();
+            let uvs = b.coedge_uvs(c, &ts);
+            let past = match (&co.pcurve, &edge.curve) {
+                (PCurve::Projected { .. }, Some(curve)) => {
+                    let held = b.edge_tolerance(co.edge).max(tol::LINEAR);
+                    let surface = &b.face(face).surface;
+                    ts.iter()
+                        .zip(&uvs)
+                        .map(|(&t, uv)| surface.eval(uv.x, uv.y).dist(curve.eval(t)) - held)
+                        .fold(0.0, f64::max)
+                }
+                _ => 0.0,
+            };
+            (uvs[STEPS], past)
+        };
+        let images: Vec<(Vec2, f64)> = cs.iter().map(|&c| image(self, c)).collect();
+        if images.iter().all(|i| i.1 <= 0.0) {
+            return;
+        }
+        let Some(first) = (0..n).find(|&k| images[k].1 <= 0.0) else {
+            return;
+        };
+        let mut end = images[first].0;
+        for j in 1..n {
+            let k = (first + j) % n;
+            let c = cs[k];
+            if images[k].1 <= 0.0 {
+                end = images[k].0;
+                continue;
+            }
+            let kept = self.coedges[c.index()].pcurve.clone();
+            self.changed();
+            self.memos.0[face.index()] = Arc::default();
+            self.coedges[c.index()].pcurve = PCurve::Projected { seed: end };
+            let (to, past) = image(self, c);
+            if past <= 0.0 {
+                end = to;
+            } else {
+                self.memos.0[face.index()] = Arc::default();
+                self.coedges[c.index()].pcurve = kept;
+                end = images[k].0;
+            }
+        }
+    }
+
     /// [`Brep::coedge_uvs`] continued from each point asked for to the next.
     fn coedge_uvs_at(&self, c: CoedgeId, ts: &[f64]) -> Vec<Vec2> {
         self.coedge_uvs_along(c, ts, true)
@@ -948,7 +1026,10 @@ impl Brep {
                         (Some(curve), Surface::Nurbs(_)) => {
                             let p = curve.eval(t);
                             let off = surface.eval(uv.x, uv.y).dist(p);
-                            let (uv, off, found) = if off > tol::LINEAR && on_track {
+                            // A foot within the edge's own tolerance is on the edge.
+                            let held = self.edge_tolerance(co.edge).max(tol::LINEAR);
+                            let walked = (uv, off);
+                            let (mut uv, mut off, found) = if off > held && on_track {
                                 let near = surface.project(p);
                                 let d = surface.eval(near.x, near.y).dist(p);
                                 if d < 0.5 * off {
@@ -960,7 +1041,8 @@ impl Brep {
                                 (uv, off, false)
                             };
                             if found && off <= tol::LINEAR {
-                                let mut back = uv;
+                                let before = out.clone();
+                                let (mut back, mut whole) = (uv, true);
                                 for k in (1..i).rev() {
                                     let step = (ts[k + 1], ts[k]);
                                     let foot =
@@ -968,13 +1050,33 @@ impl Brep {
                                     let q = curve.eval(ts[k]);
                                     let met = foot.dist(out[k]) <= 1e-12 * (1.0 + foot.norm());
                                     if met || surface.eval(foot.x, foot.y).dist(q) > tol::LINEAR {
+                                        whole = false;
                                         break;
                                     }
                                     out[k] = foot;
                                     back = foot;
                                 }
+                                // Walked back the whole way, the track must be the one the
+                                // coedge starts on: its first foot the coedge's, as the surface
+                                // carries the step between them. Where a spline passes through itself the
+                                // curve has an image on each sheet, the other's as near or
+                                // nearer, and the coedge keeps the one it started on.
+                                if whole && i > 0 {
+                                    let first = pcurve::follow(
+                                        surface,
+                                        curve,
+                                        (ts[1], ts[0]),
+                                        back,
+                                        &past_pole,
+                                    );
+                                    let apart = crate::check::carried(surface, first, out[0]);
+                                    if apart > 10.0 * tol::LINEAR + 2.0 * (held - tol::LINEAR) {
+                                        out = before;
+                                        (uv, off) = walked;
+                                    }
+                                }
                             }
-                            on_track = off <= tol::LINEAR;
+                            on_track = off <= held;
                             uv
                         }
                         _ => uv,
