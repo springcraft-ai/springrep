@@ -1297,6 +1297,7 @@ impl<'a> Work<'a> {
         let (frags, poles, intact) = self.split_faces()?;
         let mut kept = self.select(frags, &intact, op)?;
         let mut geoms = self.piece_geoms();
+        self.pin_cuts(&mut kept, &mut geoms);
         geoms.extend(poles);
         self.touch_loops(&mut kept, &mut geoms);
         self.ctx.poll()?;
@@ -2625,6 +2626,94 @@ impl<'a> Work<'a> {
             }
         }
         self.canon = (0..n).map(|i| find(&mut parent, i)).collect();
+    }
+
+    /// Each intersection curve held, where a kept piece of it runs on at a vertex into another
+    /// kept piece tangent to it, to the tangent its surfaces give there
+    /// ([`IntersectionCurve::pinned`]); its pieces' edges and the faces' trims along them moved
+    /// onto the new curve. The two then meet on that one tangent rather than on the fit's
+    /// derivative, which follows it only to within the tolerance; a crossing at an angle is left
+    /// as it is.
+    fn pin_cuts(&self, kept: &mut [OutFace], geoms: &mut [PieceGeom]) {
+        let used: BTreeSet<usize> = kept
+            .iter()
+            .flat_map(|f| f.loops.iter().flatten().map(|t| t.piece))
+            .collect();
+        // Each used piece's ends: its vertex, the parameter there, and its unit tangent away. A
+        // cut's is its surfaces' own, their normals' cross product, where they cross: its fit's
+        // derivative follows that only as well as its points lie on the curve, and where they
+        // scatter it turns further than the tangency tolerance, which would hide the run-on.
+        let mut ends: HashMap<usize, Vec<(usize, f64, Vec3)>> = HashMap::default();
+        for &pi in &used {
+            let Some(g) = geoms.get(pi) else { continue };
+            let Some(c) = g.curve.clone() else { continue };
+            for (v, t, sign) in [(g.v0, g.range.0, 1.0), (g.v1, g.range.1, -1.0)] {
+                let (p, d) = c.d1(t);
+                let d = d.unit_or_zero();
+                let exact = match &*c {
+                    Curve::Intersection(ic) => {
+                        let [a, b] = &ic.surfaces;
+                        let (ua, ub) = (a.project(p), b.project(p));
+                        let h = a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y));
+                        (h.norm() > 1e-3).then(|| {
+                            let h = h.unit_or_zero();
+                            if h.dot(d) < 0.0 { -h } else { h }
+                        })
+                    }
+                    _ => None,
+                }
+                .filter(|h| h.cross(d).norm() <= 1e-3);
+                let away = exact.unwrap_or(d) * sign;
+                ends.entry(v).or_default().push((pi, t, away));
+            }
+        }
+        // Per cut base, the parameters of its pieces' ends that run on tangent into another.
+        let mut hold: HashMap<usize, Vec<f64>> = HashMap::default();
+        for at in ends.values() {
+            for (k, &(pi, t, away)) in at.iter().enumerate() {
+                let bi = self.pieces[pi].base;
+                if !matches!(self.bases[bi].kind, BaseKind::Cut { .. }) {
+                    continue;
+                }
+                let runs_on = at.iter().enumerate().any(|(m, &(pj, _, other))| {
+                    m != k && pj != pi && (away + other).norm() <= tol::TANGENT
+                });
+                if runs_on {
+                    hold.entry(bi).or_default().push(t);
+                }
+            }
+        }
+        let mut moved: HashMap<usize, Rc<Curve>> = HashMap::default();
+        for (bi, held) in hold {
+            let Some(Curve::Intersection(c)) = self.bases[bi].curve.as_deref() else {
+                continue;
+            };
+            let pieces: Vec<usize> = (0..self.pieces.len())
+                .filter(|&pi| self.pieces[pi].base == bi)
+                .collect();
+            let at: Vec<f64> = pieces
+                .iter()
+                .flat_map(|&pi| [self.pieces[pi].range.0, self.pieces[pi].range.1])
+                .collect();
+            let Ok(Some((c, at))) = c.pinned(&at, &held) else {
+                continue;
+            };
+            let c = Rc::new(Curve::Intersection(Box::new(c)));
+            for (k, &pi) in pieces.iter().enumerate() {
+                geoms[pi].curve = Some(c.clone());
+                geoms[pi].range = (at[2 * k], at[2 * k + 1]);
+                moved.insert(pi, c.clone());
+            }
+        }
+        for tr in kept.iter_mut().flat_map(|f| f.loops.iter_mut().flatten()) {
+            if let Some(c) = moved.get(&tr.piece)
+                && matches!(tr.map, UvMap::Projected)
+            {
+                let (r0, r1) = geoms[tr.piece].range;
+                (tr.t0, tr.t1) = if tr.forward { (r0, r1) } else { (r1, r0) };
+                tr.curve = Some(c.clone());
+            }
+        }
     }
 
     fn piece_geoms(&self) -> Vec<PieceGeom> {

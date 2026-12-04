@@ -834,6 +834,172 @@ impl IntersectionCurve {
     /// spline interpolation", J. Approximation Theory 16, 1976). Every span is tried again on
     /// the curve returned, since an interpolant through new points moves everywhere; but no
     /// point is sampled twice, a span's three points being the ones it is parted at.
+    /// This curve with its tangent at each parameter of `hold` the one its surfaces' normals give
+    /// there, and the parameters `at` on the new curve; `None` where each is that already, to
+    /// rounding. A closed curve is opened at the least of `at` and runs a period on from it.
+    ///
+    /// Where an edge is cut from an intersection curve at a vertex inside it, the edges either
+    /// side of the vertex meet tangent only as well as the fit's derivative follows the curve
+    /// there: within the tolerance, but a rolling ball's sections square to them stand apart by
+    /// that angle times its reach, a step its fit cannot follow. At each cut the knot is inserted
+    /// until the curve passes through a control point there, and the control points either side,
+    /// on a line through it, are turned about it onto the surfaces' tangent, each as far from it
+    /// as it was: the curve stays C¹ with its speed, and moves only on the two spans beside the
+    /// cut, by the turn times a third of a span. Nothing else moves, so another boolean's fit of
+    /// the same curve, cut elsewhere, still matches it.
+    pub(crate) fn pinned(
+        &self,
+        at: &[f64],
+        hold: &[f64],
+    ) -> Result<Option<(IntersectionCurve, Vec<f64>)>> {
+        let [a, b] = &self.surfaces;
+        // The unit tangent the normals give at `p`, along `d`; `None` where they barely cross.
+        let exact = |p: Point3, d: Vec3| {
+            let (ua, ub) = (a.project(p), b.project(p));
+            let h = a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y));
+            (h.norm() > 1e-3).then(|| {
+                let h = h.unit_or_zero();
+                if h.dot(d) < 0.0 { -h } else { h }
+            })
+        };
+        let (mut spline, at, hold) = match self.approx.period() {
+            Some(_) => {
+                let Some(lo) = at.iter().copied().reduce(f64::min) else {
+                    return Ok(None);
+                };
+                let open = self.approx.opened_at(lo)?;
+                let shift = open.domain().0 - lo;
+                let (d0, d1) = open.domain();
+                let moved = |ts: &[f64]| {
+                    ts.iter()
+                        .map(|&t| (t + shift).clamp(d0, d1))
+                        .collect::<Vec<f64>>()
+                };
+                (open, moved(at), moved(hold))
+            }
+            None => (self.approx.clone(), at.to_vec(), hold.to_vec()),
+        };
+        let p = spline.degree();
+        if p < 2 {
+            return Ok(None);
+        }
+        let (lo, hi) = spline.domain();
+        let mut cuts: Vec<f64> = hold.iter().copied().filter(|&t| t > lo && t < hi).collect();
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        // Whether the tangent `d` is to be turned onto `u`: off it more than by rounding, but by
+        // no more than a fit within the tolerance strays where its points scatter (4e-5 on a
+        // boat's transom); a turn beyond that is a normal taken from the wrong part of a
+        // surface, not the curve's own.
+        let needs = |u: Vec3, d: Vec3| {
+            let off = u.cross(d.unit_or_zero()).norm();
+            off > 1e-12 && off <= 1e-3 && u.dot(d) > 0.0
+        };
+        // How near `t` the turn from `d` onto `u` is to be made: a control point `δ·|d|/3` from
+        // the curve's point there, turned through the angle, moves the curve by at most that
+        // far times the angle; so that is a tenth of the tolerance, and nothing moves beyond
+        // `t ± δ`.
+        let reach = |u: Vec3, d: Vec3| {
+            let off = u.cross(d.unit_or_zero()).norm().max(1e-300);
+            0.3 * tol::LINEAR / (off * d.norm().max(1e-300))
+        };
+        // `spline` with a knot `δ` from `t` on the side `side` (−1 before, 1 after), where the
+        // nearest knot that way lies farther.
+        let bound = |spline: BSpline, t: f64, side: f64, delta: f64| -> Result<BSpline> {
+            let at = t + side * delta;
+            let near = 1e-9 * (hi - lo);
+            let beyond = spline
+                .knots()
+                .iter()
+                .any(|&k| (k - t) * side > 0.0 && (k - at) * side <= near);
+            if beyond || at <= lo || at >= hi {
+                return Ok(spline);
+            }
+            spline.with_knot(at, 1)
+        };
+        let mut changed = false;
+        // A closed curve opened at a cut ends there twice, clamped: its tangent at each end runs
+        // from the end's control point to the next.
+        if self.approx.is_periodic() && hold.iter().any(|&t| t == lo || t == hi) {
+            // The ends' turns, each made within its reach of the end.
+            for (t, side) in [(lo, 1.0), (hi, -1.0)] {
+                let [q, d, _] = spline.eval_ders(t, 1);
+                if let Some(u) = exact(q, d)
+                    && needs(u, d)
+                {
+                    spline = bound(spline, t, side, reach(u, d))?;
+                }
+            }
+            let mut ctrl = spline.control_points().to_vec();
+            let last = ctrl.len() - 1;
+            for (end, next) in [(0, 1), (last, last - 1)] {
+                let q = ctrl[end];
+                let d = if end == 0 {
+                    ctrl[next] - q
+                } else {
+                    q - ctrl[next]
+                };
+                let Some(u) = exact(q, d) else { continue };
+                if !needs(u, d) {
+                    continue;
+                }
+                let along = q.dist(ctrl[next]);
+                ctrl[next] = if end == 0 {
+                    q + u * along
+                } else {
+                    q - u * along
+                };
+                changed = true;
+            }
+            spline = BSpline::new(p, spline.knots().to_vec(), ctrl)?;
+        }
+        for t in cuts {
+            // A cut on a knot to rounding is on it: one inserted beside it would make a span
+            // too short to carry a direction.
+            let near = 1e-9 * (hi - lo);
+            let t = spline
+                .knots()
+                .iter()
+                .copied()
+                .find(|k| (k - t).abs() <= near)
+                .unwrap_or(t);
+            let [q, d, _] = spline.eval_ders(t, 1);
+            let Some(u) = exact(q, d) else { continue };
+            if !needs(u, d) {
+                continue;
+            }
+            let have = spline.knots().iter().filter(|&&x| x == t).count();
+            if have >= p {
+                continue;
+            }
+            let delta = reach(u, d);
+            spline = bound(spline, t, -1.0, delta)?;
+            spline = bound(spline, t, 1.0, delta)?;
+            spline = spline.with_knot(t, p - have)?;
+            let first = spline
+                .knots()
+                .iter()
+                .position(|&x| x == t)
+                .expect("just inserted");
+            let mut ctrl = spline.control_points().to_vec();
+            let (l, m, r) = (first - 2, first - 1, first);
+            let q = ctrl[m];
+            ctrl[l] = q - u * q.dist(ctrl[l]);
+            ctrl[r] = q + u * q.dist(ctrl[r]);
+            spline = BSpline::new(p, spline.knots().to_vec(), ctrl)?;
+            changed = true;
+        }
+        Ok(changed.then(|| {
+            (
+                IntersectionCurve {
+                    approx: spline,
+                    surfaces: self.surfaces.clone(),
+                },
+                at,
+            )
+        }))
+    }
+
     pub fn fit_sampled(
         sample: &dyn Fn(f64) -> Point3,
         range: (f64, f64),
@@ -1212,6 +1378,76 @@ mod tests {
             let p = c.approx.eval(t0 + (t1 - t0) * i as f64 / 200.0);
             assert!(distance_to(&a, p) < tol::LINEAR, "{}", distance_to(&a, p));
             assert!(distance_to(&b, p) < tol::LINEAR);
+        }
+    }
+
+    #[test]
+    fn a_curve_pinned_at_cuts_takes_its_surfaces_tangent_there_and_moves_by_a_tenth_of_the_tolerance()
+     {
+        // The upper loop where the Ø6 bore along x pierces the Ø10 bore along z, fitted closed
+        // from twelve points, then cut at three parameters: its fit's derivative there follows
+        // the curve only as well as its points allow.
+        let a = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 5.0,
+        });
+        let b = Surface::Cylinder(Cylinder {
+            frame: Frame::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap(),
+            radius: 3.0,
+        });
+        let mut pts: Vec<Vec3> = (0..12)
+            .map(|i| {
+                let t = std::f64::consts::TAU * i as f64 / 12.0;
+                let (y, z) = (3.0 * t.cos(), 3.0 * t.sin());
+                Vec3::new((25.0 - y * y).sqrt(), y, z)
+            })
+            .collect();
+        pts.push(pts[0]);
+        let c = IntersectionCurve::fit(&pts, a.clone(), b.clone(), true).unwrap();
+        let (t0, t1) = c.approx.domain();
+        let period = t1 - t0;
+        let cuts = [t0 + 0.13 * period, t0 + 0.52 * period, t0 + 0.81 * period];
+        let at = [
+            cuts[0],
+            cuts[1],
+            cuts[1],
+            cuts[2],
+            cuts[2],
+            cuts[0] + period,
+        ];
+        let (pinned, mapped) = c.pinned(&at, &cuts).unwrap().expect("a tangent to turn");
+        let tangent = |p: Vec3| {
+            let (ua, ub) = (a.project(p), b.project(p));
+            a.normal(ua.x, ua.y)
+                .cross(b.normal(ub.x, ub.y))
+                .unit_or_zero()
+        };
+        assert!(!pinned.approx.is_periodic());
+        for (k, &t) in mapped.iter().enumerate() {
+            let [q, d, _] = pinned.approx.eval_ders(t, 1);
+            assert!(tangent(q).cross(d.unit_or_zero()).norm() < 1e-12, "cut {k}");
+        }
+        // C¹ across each inner cut, and nowhere moved by more than a tenth of the tolerance: the
+        // parameters are the old curve's, so the two are compared point by point.
+        let shift = mapped[0] - at[0];
+        for &t in &mapped[1..5] {
+            let before = pinned.approx.eval_ders(t - 1e-10, 1)[1];
+            let after = pinned.approx.eval_ders(t + 1e-10, 1)[1];
+            assert!(before.dist(after) < 1e-6 * after.norm(), "C1 at {t}");
+        }
+        let (n0, n1) = pinned.approx.domain();
+        let moved = (0..=4000)
+            .map(|i| {
+                let t = n0 + (n1 - n0) * i as f64 / 4000.0;
+                pinned.approx.eval(t).dist(c.approx.eval(t - shift))
+            })
+            .fold(0.0, f64::max);
+        assert!(moved <= 0.1 * tol::LINEAR + 1e-12, "moved {moved}");
+        let whole = Curve::Intersection(Box::new(pinned.clone()));
+        assert!(crate::check::fold(&whole, pinned.approx.domain()).is_none());
+        for i in 0..=400 {
+            let p = pinned.approx.eval(n0 + (n1 - n0) * i as f64 / 400.0);
+            assert!(distance_to(&a, p) < tol::LINEAR && distance_to(&b, p) < tol::LINEAR);
         }
     }
 }

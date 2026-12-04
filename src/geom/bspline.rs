@@ -818,6 +818,97 @@ impl BSpline {
         })
     }
 
+    /// This open spline with the knot `t` inserted `times` more, the curve unchanged: each
+    /// insertion replaces the `p` control points whose spans hold `t` by `p + 1` on the lines
+    /// between them (W. Boehm, "Inserting new knots into B-spline curves", Computer-Aided Design
+    /// 12(4), 1980).
+    pub(crate) fn with_knot(&self, t: f64, times: usize) -> Result<BSpline> {
+        if self.periodic {
+            return invalid("a knot is inserted into an open spline");
+        }
+        let p = self.degree;
+        let (mut knots, mut ctrl) = (self.knots.clone(), self.ctrl.clone());
+        for _ in 0..times {
+            // The span [u_k, u_{k+1}) that holds `t`.
+            let k = knots.partition_point(|&x| x <= t).saturating_sub(1);
+            if k < p || k >= ctrl.len() {
+                return invalid("a knot is inserted inside the spline's domain");
+            }
+            let mut next = Vec::with_capacity(ctrl.len() + 1);
+            for i in 0..=ctrl.len() {
+                next.push(if i + p <= k {
+                    ctrl[i]
+                } else if i > k {
+                    ctrl[i - 1]
+                } else {
+                    let a = (t - knots[i]) / (knots[i + p] - knots[i]);
+                    ctrl[i - 1] * (1.0 - a) + ctrl[i] * a
+                });
+            }
+            knots.insert(k + 1, t);
+            ctrl = next;
+        }
+        BSpline::new(p, knots, ctrl)
+    }
+
+    /// This open spline's piece from `a` to `b` inside its domain, as a spline clamped at both:
+    /// each inserted until it has `p` knots, where the curve passes through a control point, and
+    /// the control points from the one to the other kept.
+    pub(crate) fn segment(&self, a: f64, b: f64) -> Result<BSpline> {
+        let p = self.degree;
+        // An end on a knot to rounding is on it: one inserted beside it would leave a span too
+        // short to carry a direction.
+        let (lo, hi) = self.domain();
+        let near = 1e-9 * (hi - lo);
+        let snap = |t: f64| {
+            self.knots
+                .iter()
+                .copied()
+                .find(|k| (k - t).abs() <= near)
+                .unwrap_or(t)
+        };
+        let (a, b) = (snap(a), snap(b));
+        let count = |s: &BSpline, t: f64| s.knots.iter().filter(|&&x| x == t).count();
+        let s = self.with_knot(a, p.saturating_sub(count(self, a)))?;
+        let s = s.with_knot(b, p.saturating_sub(count(&s, b)))?;
+        let (Some(first_a), Some(first_b)) = (
+            s.knots.iter().position(|&x| x == a),
+            s.knots.iter().position(|&x| x == b),
+        ) else {
+            return invalid("a spline's piece lies inside its domain");
+        };
+        // The control point the curve passes through at `a` is `p` before its last knot there;
+        // the one at `b` is the one before its first knot there.
+        let (from, to) = (first_a + count(&s, a) - 1 - p, first_b - 1);
+        let mut knots = vec![a; p + 1];
+        knots.extend(s.knots.iter().copied().filter(|&x| x > a && x < b));
+        knots.extend(vec![b; p + 1]);
+        BSpline::new(p, knots, s.ctrl[from..=to].to_vec())
+    }
+
+    /// This periodic spline as an open one clamped at `lo` and a period on: its knots and
+    /// control points unrolled over two periods, and that piece of them kept.
+    pub(crate) fn opened_at(&self, lo: f64) -> Result<BSpline> {
+        let Some(period) = self.period() else {
+            return invalid("an open spline is opened at a point");
+        };
+        let p = self.degree;
+        let n = self.ctrl.len() - p;
+        let ctrl: Vec<Vec3> = (0..2 * n + p).map(|i| self.ctrl[i % n]).collect();
+        let knots: Vec<f64> = (0..=2 * n + 2 * p)
+            .map(|j| {
+                if j <= n + 2 * p {
+                    self.knots[j]
+                } else {
+                    self.knots[j - n] + period
+                }
+            })
+            .collect();
+        let (d0, _) = self.domain();
+        let lo = d0 + (lo - d0).rem_euclid(period);
+        BSpline::new(p, knots, ctrl)?.segment(lo, lo + period)
+    }
+
     /// The closed uniform spline of `degree` (1 to 3) on the control polygon `points`, taken in
     /// order and closing back on the first: one knot span to each point, `u_i = i`, so the
     /// period is the number of points. A quadratic's span from `u = i` to `i + 1` runs from the
@@ -1272,5 +1363,48 @@ mod tests {
         let s = BSpline::interpolate(&pts).unwrap();
         assert_eq!(s.degree(), 2);
         assert!(s.eval(s.domain().1).dist(pts[2]) < 1e-14);
+    }
+
+    #[test]
+    fn a_knot_inserted_a_piece_cut_out_and_a_closed_spline_opened_leave_the_curve_as_it_was() {
+        let pts: Vec<Vec3> = (0..9)
+            .map(|i| {
+                let t = i as f64 * 0.7;
+                Vec3::new(t.cos() * (2.0 + 0.3 * t), t.sin(), 0.2 * t * t)
+            })
+            .collect();
+        let s = BSpline::interpolate(&pts).unwrap();
+        let (lo, hi) = s.domain();
+        let at = |f: f64| lo + (hi - lo) * f;
+        let same = |a: &BSpline, b: &BSpline, (t0, t1): (f64, f64)| {
+            (0..=200)
+                .map(|i| {
+                    let t = t0 + (t1 - t0) * i as f64 / 200.0;
+                    a.eval(t).dist(b.eval(t))
+                })
+                .fold(0.0, f64::max)
+        };
+        // Once, three times, and at a knot already there.
+        for (t, times) in [(at(0.37), 1), (at(0.61), 3), (s.knots()[5], 2)] {
+            let k = s.with_knot(t, times).unwrap();
+            assert_eq!(k.knots().len(), s.knots().len() + times);
+            assert!(same(&s, &k, (lo, hi)) < 1e-13, "{t} x{times}");
+        }
+        let piece = s.segment(at(0.2), at(0.8)).unwrap();
+        assert_eq!(piece.domain(), (at(0.2), at(0.8)));
+        assert!(same(&s, &piece, piece.domain()) < 1e-13);
+        // A closed one opened inside a span and at one of its knots runs once round from there.
+        let ring = BSpline::interpolate_periodic(&pts).unwrap();
+        let (r0, r1) = ring.domain();
+        let period = r1 - r0;
+        for lo in [r0 + 0.3 * period, ring.knots()[6], r0] {
+            let open = ring.opened_at(lo).unwrap();
+            assert!(!open.is_periodic());
+            assert!(
+                (open.domain().0 - lo).abs() < 1e-12
+                    && (open.domain().1 - lo - period).abs() < 1e-12
+            );
+            assert!(same(&ring, &open, open.domain()) < 1e-12, "{lo}");
+        }
     }
 }

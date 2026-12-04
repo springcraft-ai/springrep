@@ -1003,3 +1003,117 @@ fn a_cut_across_a_spline_tops_c1_knot_follows_its_tangent_and_rounds() {
         assert!(mesh::report(&round, &m, s).watertight());
     }
 }
+
+/// A slanted bore through a block's side and the round corner the side runs on into, tangent:
+/// where the bore's rim crosses from the flat to the round, its two edges are cut from two fitted
+/// intersection curves, each of whose derivative follows its curve only as well as its points lie
+/// on it. Both are held at that vertex to the tangent their surfaces give, which is one there, so
+/// the edges run on into each other with no kink: a ball rolled round the rim crosses the vertex
+/// square to the one tangent.
+#[test]
+fn a_bore_through_a_side_and_its_round_corner_runs_on_without_a_kink_where_they_meet() {
+    let p = |x: f64, y: f64| Vec2::new(x, y);
+    let outline = Profile::outline(vec![
+        NamedSegment::line(p(-10.0, -10.0), p(10.0, -10.0), "s"),
+        NamedSegment::line(p(10.0, -10.0), p(10.0, 6.0), "e"),
+        NamedSegment::arc(p(6.0, 6.0), 4.0, 0.0, 0.5 * PI, "corner"),
+        NamedSegment::line(p(6.0, 10.0), p(-10.0, 10.0), "n"),
+        NamedSegment::line(p(-10.0, 10.0), p(-10.0, -10.0), "w"),
+    ]);
+    let body = extrude(&outline, &Frame::WORLD, 10.0, "block").unwrap();
+    let axis = Vec3::new(1.0, 0.35, 0.2).unit().unwrap();
+    let frame = Frame::from_axis(Vec3::new(10.0, 6.0, 5.0) - axis * 8.0, axis).unwrap();
+    let bore = springrep::primitive::cylinder(&frame, 1.7, 16.0, "bore").unwrap();
+    let out = difference(&body, &bore).unwrap();
+    assert!(check::check(&out).is_empty());
+    let named = |f, name: &str| {
+        out.face(f)
+            .names
+            .iter()
+            .any(|n| format!("{}.{}", n.feature, n.face) == name)
+    };
+    // The rim's edges, on the bore and either the side or the corner, and their vertices.
+    let rim: Vec<_> = out
+        .edge_ids()
+        .filter(|&e| {
+            let fs: Vec<_> = out
+                .edge_uses(e)
+                .iter()
+                .map(|&u| out.coedge_face(u))
+                .collect();
+            fs.iter().any(|&f| named(f, "bore.side"))
+                && fs
+                    .iter()
+                    .any(|&f| named(f, "block.e") || named(f, "block.corner"))
+        })
+        .collect();
+    // The unit tangent leaving vertex `v` along edge `e`.
+    let leaving = |e, v| {
+        let x = out.edge(e);
+        let c = x.curve.as_ref().expect("a rim edge has a curve");
+        let (t, sign) = if x.start == v {
+            (x.range.0, 1.0)
+        } else {
+            (x.range.1, -1.0)
+        };
+        c.d1(t).1.unit().unwrap() * sign
+    };
+    let mut seams = 0;
+    for &e in &rim {
+        for &f in &rim {
+            if e >= f {
+                continue;
+            }
+            let (a, b) = (out.edge(e), out.edge(f));
+            for v in [a.start, a.end] {
+                if v != b.start && v != b.end {
+                    continue;
+                }
+                // Only where the rim crosses from the side to the corner.
+                let on = |x| {
+                    out.edge_uses(x)
+                        .iter()
+                        .any(|&u| named(out.coedge_face(u), "block.corner"))
+                };
+                if on(e) == on(f) {
+                    continue;
+                }
+                seams += 1;
+                // A fitted edge's tangent at its own end is its surfaces' there; its end lies
+                // within the tolerance of the vertex, not on it (3.9e-9 here), so the two edges'
+                // tangents differ by that gap times the curve's curvature, not by its fit's.
+                for x in [e, f] {
+                    let c = out.edge(x).curve.as_ref().expect("a rim edge has a curve");
+                    if !matches!(c, Curve::Intersection(_)) {
+                        continue;
+                    }
+                    let fs: Vec<_> = out
+                        .edge_uses(x)
+                        .iter()
+                        .map(|&u| out.coedge_face(u))
+                        .collect();
+                    let (t, sign) = if out.edge(x).start == v {
+                        (out.edge(x).range.0, 1.0)
+                    } else {
+                        (out.edge(x).range.1, -1.0)
+                    };
+                    let q = c.eval(t);
+                    let normal = |f| {
+                        let s = &out.face(f).surface;
+                        let uv = s.project(q);
+                        s.normal(uv.x, uv.y)
+                    };
+                    let exact = normal(fs[0]).cross(normal(fs[1])).unit().unwrap();
+                    let off = exact.cross(leaving(x, v) * sign).norm();
+                    assert!(
+                        off < 1e-11,
+                        "edge {x:?} off its surfaces' tangent by {off:e}"
+                    );
+                }
+                let kink = (leaving(e, v) + leaving(f, v)).norm();
+                assert!(kink < 1e-9, "kink {kink:e} at {:?}", out.vertex(v).point);
+            }
+        }
+    }
+    assert_eq!(seams, 2);
+}
