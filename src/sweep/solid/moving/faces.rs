@@ -418,7 +418,8 @@ fn branch(
         };
         let (mut face, mut folds) = region::face(ctx, &plane, region, sh, at, outward, feature)?;
         // Fitted again where a parameter curve runs past the surface's domain. Each fit moves the
-        // curves by no more than the last moved the surface, so a second holds them.
+        // curves by no more than the last moved the surface, and the box is widened past the
+        // curves by as much again, so the first refit holds them.
         for _ in 0..3 {
             let Some(wider) = region::outgrown(&face) else {
                 break;

@@ -153,7 +153,9 @@ pub(super) fn sheet_holding<'a>(
 /// the edge off its face. A spline lies in the hull of its control points, so the box that holds
 /// theirs holds it. Periodic parameters are left as they are, and so is a box a curve leaves by
 /// no more than a billionth of it, as an end interpolated at its side does by rounding: a face
-/// refitted alone no longer shares the surface of the regions beside it.
+/// refitted alone no longer shares the surface of the regions beside it. The box returned reaches
+/// past each side the curves cross by as far again, so that the next fit, which moves them by less
+/// than this one moved the surface, lands inside it with room left rather than on its edge.
 pub(super) fn outgrown(face: &OutFace) -> Option<(Vec2, Vec2)> {
     let Surface::Nurbs(n) = &face.surface else {
         return None;
@@ -178,7 +180,13 @@ pub(super) fn outgrown(face: &OutFace) -> Option<(Vec2, Vec2)> {
         (lo.y, hi.y) = (v0, v1);
     }
     let (eu, ev) = (1e-9 * (u1 - u0), 1e-9 * (v1 - v0));
-    (lo.x < u0 - eu || hi.x > u1 + eu || lo.y < v0 - ev || hi.y > v1 + ev).then_some((lo, hi))
+    let grown = lo.x < u0 - eu || hi.x > u1 + eu || lo.y < v0 - ev || hi.y > v1 + ev;
+    let past = |side: f64, at: f64| side + (side - at);
+    let padded = (
+        Vec2::new(past(lo.x, u0).min(lo.x), past(lo.y, v0).min(lo.y)),
+        Vec2::new(past(hi.x, u1).max(hi.x), past(hi.y, v1).max(hi.y)),
+    );
+    grown.then_some(padded)
 }
 
 /// The plane's nodes that are vertices of the result: the surface passes through each exactly.
