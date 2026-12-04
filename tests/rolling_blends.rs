@@ -1654,3 +1654,75 @@ fn a_rolling_ball_round_a_posts_foot_turns_the_inner_corners_where_floor_and_wal
         );
     }
 }
+
+/// A floor, flat and then rising up a 30° ramp through a valley round R1, against a wall bowed in
+/// plan (a spline through points of y = 5 + x²/500, symmetric about the valley), and an end wall
+/// across the floor's flat. Rounded R1 along the wall and into the end wall, the ball is as big as
+/// the valley round: it stops in it and only turns there, touching the wall at one point, and
+/// the round's face there is a piece of the ball. Run on into the end wall, the round is made as
+/// a solid of its own, whose faces behind that point close up.
+#[test]
+fn a_rolling_ball_as_big_as_a_valley_round_run_on_into_an_end_wall_is_the_ball_in_the_valley() {
+    let (vr, a) = (1.0f64, 30f64.to_radians());
+    let (sx, cz) = (vr * a.sin(), vr - vr * a.cos());
+    let top = cz + (8.0 - sx) * a.tan();
+    // The floor's section, x along and z up, drawn on the xz plane and run along y.
+    let q = |x: f64, z: f64| Vec2::new(x, -z);
+    let floor = extrude(
+        &Profile::outline(vec![
+            NamedSegment::line(q(-10.0, -5.0), q(-10.0, 0.0), "back"),
+            NamedSegment::line(q(-10.0, 0.0), q(0.0, 0.0), "flat"),
+            NamedSegment::arc(q(0.0, vr), vr, FRAC_PI_2, -a, "valley"),
+            NamedSegment::line(q(sx, cz), q(8.0, top), "ramp"),
+            NamedSegment::line(q(8.0, top), q(8.0, -5.0), "front"),
+            NamedSegment::line(q(8.0, -5.0), q(-10.0, -5.0), "under"),
+        ]),
+        &Frame::new(Vec3::new(0.0, -10.0, 0.0), Vec3::Y, Vec3::X).unwrap(),
+        20.0,
+        "floor",
+    )
+    .unwrap();
+    let mut pts: Vec<Vec2> = (-11..=11)
+        .map(|i| Vec2::new(i as f64, 5.0 + (i * i) as f64 / 500.0))
+        .collect();
+    pts.extend([Vec2::new(11.0, 12.0), Vec2::new(-11.0, 12.0)]);
+    let outline = Profile::points(&pts, PointsInterp::Smooth { corner: 0.5 }, "face").unwrap();
+    let wall = extrude(&outline, &up(-6.0), 20.0, "wall").unwrap();
+    let end = extrude(
+        &Profile::rect(Vec2::new(-9.0, 0.0), 6.0, 20.0),
+        &up(-6.0),
+        20.0,
+        "end",
+    )
+    .unwrap();
+    let body = union(&union(&floor, &wall).unwrap(), &end).unwrap();
+    let out = fillet(
+        &body,
+        &[
+            ("wall.face", "floor.flat"),
+            ("wall.face", "floor.valley"),
+            ("wall.face", "floor.ramp"),
+            ("end.u_max", "floor.flat"),
+        ],
+        vr,
+        "round",
+    )
+    .unwrap();
+    assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+    // The ball in the valley: its centre on the valley's axis, R1 off the wall at its nearest.
+    let balls: Vec<_> = out
+        .face_ids()
+        .filter_map(|f| match &out.face(f).surface {
+            Surface::Sphere(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(balls.len(), 1);
+    let centre = balls[0].frame.origin;
+    assert!((balls[0].radius - vr).abs() < 1e-12);
+    assert!(
+        centre.dist(Vec3::new(0.0, 4.0, vr)) < 1e-6,
+        "the ball stops at {centre:?}"
+    );
+    assert!(measure::volume(&out) > measure::volume(&body));
+}

@@ -21,7 +21,7 @@ use super::{Roll, Segment, unsupported};
 use crate::{
     Result, check,
     ctx::Ctx,
-    geom::{BSpline, Curve, Line, NurbsSurface, Plane, Surface},
+    geom::{BSpline, Curve, Line, NurbsSurface, Plane, Sphere, Surface},
     math::{Frame, Point3, Vec2, Vec3},
     tol,
     topo::{Brep, CoedgeSpec, EdgeId, FaceName, PCurve, VertexId},
@@ -551,19 +551,61 @@ fn lifted(
         v: [VertexId; 5],
         centre: Point3,
     }
+    // Where the ball only turns, as where it stops in a round of its own radius, its contact on
+    // one side stays at a point over a segment: there the segment's face is a piece of the ball
+    // whose arcs meet at the point, the face behind that contact closes up, and the line from the
+    // contact to the point behind it is one line at both the segment's ends.
+    let poles: Vec<[bool; 2]> = segments
+        .iter()
+        .map(|sg| {
+            [0, 1].map(|k| {
+                let c = &sg.contact()[k];
+                let start = c.eval(sg.a);
+                (1..=super::KNOT_STEPS).all(|i| {
+                    c.eval(sg.a + (sg.b - sg.a) * i as f64 / super::KNOT_STEPS as f64)
+                        .dist(start)
+                        <= tol::LINEAR
+                })
+            })
+        })
+        .collect();
+    if poles.iter().any(|p| p[0] && p[1]) {
+        return unsupported("made as a solid whose ball stands still");
+    }
     let mut at: Vec<Bound> = Vec::with_capacity(bounds.len());
-    for &s in &bounds {
+    for (bi, &s) in bounds.iter().enumerate() {
         let sec = roll.section(s, None)?;
         let b = behind(s, Some(sec.guess()))?;
         let (c, q) = (b.contact, b.q);
         let v = [c[0], c[1], q[0], q[1], q[2]].map(|p| vertex_at(&mut out, p));
         let arc = out.add_edge(Curve::Nurbs(Box::new(sec.curve()?)), (0.0, 1.0), v[0], v[1]);
-        let lines = [
-            line(&mut out, (v[0], c[0]), (v[2], q[0]))?,
-            line(&mut out, (v[2], q[0]), (v[3], q[1]))?,
-            line(&mut out, (v[3], q[1]), (v[4], q[2]))?,
-            line(&mut out, (v[1], c[1]), (v[4], q[2]))?,
+        // A line the segment before keeps from its bound where its contact there stays put.
+        let kept = |w: usize| -> Option<EdgeId> {
+            let j = bi.checked_sub(1)?;
+            let k = match w {
+                0 => 0,
+                3 => 1,
+                _ => return None,
+            };
+            poles[j][k].then_some(at[j].lines[w])
+        };
+        let ends = [
+            (v[0], c[0], v[2], q[0]),
+            (v[2], q[0], v[3], q[1]),
+            (v[3], q[1], v[4], q[2]),
+            (v[1], c[1], v[4], q[2]),
         ];
+        let mut made = Vec::with_capacity(4);
+        for (w, &(va, pa, vb, pb)) in ends.iter().enumerate() {
+            made.push(match kept(w) {
+                Some(e) if (out.edge(e).start, out.edge(e).end) == (va, vb) => e,
+                Some(_) => {
+                    return unsupported("made as a solid whose ball moves where it only turns");
+                }
+                None => line(&mut out, (va, pa), (vb, pb))?,
+            });
+        }
+        let lines = [made[0], made[1], made[2], made[3]];
         at.push(Bound {
             arc,
             lines,
@@ -607,51 +649,96 @@ fn lifted(
         let along = |out: &mut Brep, c: &BSpline, k: usize| {
             out.add_edge(Curve::BSpline(c.clone()), (a, b), lo.v[k], hi.v[k])
         };
-        let c = [
-            along(&mut out, &sg.contact()[0], 0),
-            along(&mut out, &sg.contact()[1], 1),
-        ];
-        let e = [
-            along(&mut out, &qs[j][0], 2),
-            along(&mut out, &qs[j][1], 3),
-            along(&mut out, &qs[j][2], 4),
-        ];
+        // Where contact `k` stays put, it and the curve behind it are each the one point: no
+        // contact edge, and a pole for the face behind.
+        let pole = poles[j];
+        let moved = |k: usize| lo.v[k] != hi.v[k] || lo.v[2 + 2 * k] != hi.v[2 + 2 * k];
+        if (0..2).any(|k| pole[k] && moved(k)) {
+            return unsupported("made as a solid whose ball moves where it only turns");
+        }
+        let c = [0, 1].map(|k| (!pole[k]).then(|| along(&mut out, &sg.contact()[k], k)));
+        let mut e = Vec::with_capacity(3);
+        for (i, held) in [pole[0], false, pole[1]].into_iter().enumerate() {
+            e.push(if held {
+                out.add_degenerate_edge(lo.v[2 + i], (a, b))
+            } else {
+                along(&mut out, &qs[j][i], 2 + i)
+            });
+        }
         let inside = behind(mid, None)?;
+        let pk = roll.links[sg.link].pk;
         // The blend face, facing the ball.
         let surface = Surface::Nurbs(Box::new(sg.surface().clone()));
         let x = surface.eval(mid, 0.5);
-        let arc_col = |u: f64| {
-            Some(PCurve::Affine {
-                origin: Vec2::new(u, 0.0),
-                dir: Vec2::new(0.0, 1.0),
-            })
-        };
-        let blend = vec![
-            (c[0], false, row(0.0)),
-            (hi.arc, false, arc_col(b)),
-            (c[1], true, row(1.0)),
-            (lo.arc, true, arc_col(a)),
-        ];
-        let pk = roll.links[sg.link].pk;
-        faces.push(spline_face(
-            &mut out,
-            surface,
-            (mid, inside.centre - x),
-            blend,
-            names[pk].iter().cloned(),
-        )?);
+        if let Some(k) = (0..2).find(|&k| pole[k]) {
+            // A piece of the ball: the sphere, its poles square to the plane of the still contact,
+            // the centre and the other contact's middle, its seam half a turn from the face.
+            let other = c[1 - k].expect("one side moves");
+            let at_k = inside.contact[k] - inside.centre;
+            let round = inside.contact[1 - k] - inside.centre;
+            let (Some(z), Some(xd)) = (at_k.cross(round).unit(), (-(at_k + round)).unit()) else {
+                return unsupported("made as a solid whose ball turns through a half turn");
+            };
+            let sphere = Sphere {
+                frame: Frame::new(inside.centre, z, xd)?,
+                radius: roll.radius,
+            };
+            let uses = if k == 0 {
+                vec![
+                    (hi.arc, false, None),
+                    (other, true, None),
+                    (lo.arc, true, None),
+                ]
+            } else {
+                vec![
+                    (other, false, None),
+                    (hi.arc, false, None),
+                    (lo.arc, true, None),
+                ]
+            };
+            faces.push(ball_face(
+                &mut out,
+                sphere,
+                uses,
+                names[pk].iter().cloned(),
+            )?);
+        } else {
+            let arc_col = |u: f64| {
+                Some(PCurve::Affine {
+                    origin: Vec2::new(u, 0.0),
+                    dir: Vec2::new(0.0, 1.0),
+                })
+            };
+            let blend = vec![
+                (c[0].expect("moves"), false, row(0.0)),
+                (hi.arc, false, arc_col(b)),
+                (c[1].expect("moves"), true, row(1.0)),
+                (lo.arc, true, arc_col(a)),
+            ];
+            faces.push(spline_face(
+                &mut out,
+                surface,
+                (mid, inside.centre - x),
+                blend,
+                names[pk].iter().cloned(),
+            )?);
+        }
         // Round behind the section, each face facing away from its middle.
         let middle =
             (inside.contact[0] + inside.contact[1] + inside.q[0] + inside.q[1] + inside.q[2] + x)
                 / 6.0;
         let curves = [
             (&sg.contact()[0], c[0]),
-            (&qs[j][0], e[0]),
-            (&qs[j][1], e[1]),
-            (&qs[j][2], e[2]),
+            (&qs[j][0], Some(e[0])),
+            (&qs[j][1], Some(e[1])),
+            (&qs[j][2], Some(e[2])),
             (&sg.contact()[1], c[1]),
         ];
         for w in 0..4 {
+            // The face from a still contact to the point behind it closes up.
+            if (w == 0 && pole[0]) || (w == 3 && pole[1]) {
+                continue;
+            }
             // The last runs from contact 1 to the curve behind it, as its lines do.
             let (bottom, top) = if w == 3 {
                 (curves[4], curves[3])
@@ -660,10 +747,13 @@ fn lifted(
             };
             let surface = Surface::Nurbs(Box::new(ruled(bottom.0, top.0)?));
             let x = surface.eval(mid, 0.5);
+            let (Some(low), Some(high)) = (bottom.1, top.1) else {
+                return unsupported("made as a solid whose ball moves where it only turns");
+            };
             let loop_ = vec![
-                (bottom.1, false, row(0.0)),
+                (low, false, row(0.0)),
                 (hi.lines[w], false, column(b, &out, hi.lines[w])),
-                (top.1, true, row(1.0)),
+                (high, true, row(1.0)),
                 (lo.lines[w], true, column(a, &out, lo.lines[w])),
             ];
             faces.push(spline_face(
@@ -736,6 +826,44 @@ fn spline_face(
     let reversed = surface.normal(u, 0.5).dot(outward) < 0.0;
     let uses = if reversed { turned(uses) } else { uses };
     let f = out.add_face(surface, reversed, names);
+    let specs = specs(out, f, uses);
+    out.add_loop(f, specs);
+    Ok(f)
+}
+
+/// The face on `sphere`, a piece of the ball, facing its centre, its loop `uses` turned round where
+/// it runs clockwise about that; each coedge projected onto the sphere.
+fn ball_face(
+    out: &mut Brep,
+    sphere: Sphere,
+    uses: Vec<Use>,
+    names: impl IntoIterator<Item = FaceName>,
+) -> Result<crate::topo::FaceId> {
+    let centre = sphere.frame.origin;
+    let mut pts: Vec<Point3> = Vec::new();
+    for &(e, rev, _) in &uses {
+        let x = out.edge(e);
+        let c = x.curve.as_ref().expect("a new edge has a curve");
+        for k in 0..8 {
+            let f = k as f64 / 8.0;
+            let f = if rev { 1.0 - f } else { f };
+            pts.push(c.eval(x.range.0 + (x.range.1 - x.range.0) * f));
+        }
+    }
+    let o = pts[0];
+    let mut area = Vec3::ZERO;
+    let mut middle = Vec3::ZERO;
+    for i in 0..pts.len() {
+        area += (pts[i] - o).cross(pts[(i + 1) % pts.len()] - o);
+        middle += pts[i];
+    }
+    let middle = middle * (1.0 / pts.len() as f64);
+    let uses = if area.dot(centre - middle) < 0.0 {
+        turned(uses)
+    } else {
+        uses
+    };
+    let f = out.add_face(Surface::Sphere(sphere), true, names);
     let specs = specs(out, f, uses);
     out.add_loop(f, specs);
     Ok(f)
