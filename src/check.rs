@@ -3481,6 +3481,47 @@ mod tests {
     }
 
     #[test]
+    fn a_step_across_a_fold_is_measured_by_how_far_the_surface_carries_it() {
+        // S(u, v) = (u², v, 0) over −1 ≤ u ≤ 1 folds along u = 0: S(−a, v) = S(a, v). The straight
+        // step from (−a, v) to (a, v) leaves the point by a² at most, at u = 0, and comes back.
+        // The surface's rate at its start, 2a, says the step's 2a carries it 4a².
+        let net: Vec<Vec3> = [1.0, -1.0, 1.0]
+            .iter()
+            .flat_map(|&x| [Vec3::new(x, 0.0, 0.0), Vec3::new(x, 1.0, 0.0)])
+            .collect();
+        let s = Surface::Nurbs(Box::new(
+            crate::geom::NurbsSurface::new(
+                (2, 1),
+                (
+                    vec![-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 1.0, 1.0],
+                ),
+                (3, 2),
+                net,
+                None,
+            )
+            .unwrap(),
+        ));
+        let a = 0.25;
+        let (p, q) = (Vec2::new(-a, 0.5), Vec2::new(a, 0.5));
+        assert!(s.eval(p.x, p.y).dist(s.eval(q.x, q.y)) < 1e-15);
+        assert!((carried(&s, p, q) - a * a).abs() < 1e-15);
+        let (_, su, _) = s.d1(p.x, p.y);
+        assert!((su.norm() * (q.x - p.x) - 4.0 * a * a).abs() < 1e-12);
+        // A whole period round a cylinder comes back too, by its width: no step to close a loop.
+        let cyl = Surface::Cylinder(crate::geom::Cylinder {
+            frame: Frame::new(Point3::ZERO, Vec3::Z, Vec3::X).unwrap(),
+            radius: 2.0,
+        });
+        let round = carried(
+            &cyl,
+            Vec2::new(0.0, 0.0),
+            Vec2::new(std::f64::consts::TAU, 0.0),
+        );
+        assert!((round - 4.0).abs() < 1e-12, "{round}");
+    }
+
+    #[test]
     fn a_coedge_s_samples_end_exactly_at_its_edge_s_ends() {
         // Run backwards, `a + (z - a) * 1` falls an ulp short of `z` for this range, and a last
         // sample inside the edge is taken for an interior point: at a cone's apex its angle is

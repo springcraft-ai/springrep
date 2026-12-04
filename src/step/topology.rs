@@ -2875,6 +2875,18 @@ thread_local! {
     /// loose heal of a solid that would not reach it.
     pub(super) static LOOSE_PROBE: std::cell::RefCell<Option<Vec<Option<heal::Healed>>>> =
         const { std::cell::RefCell::new(None) };
+    /// Where set, each solid this thread reads is taken by its last resort alone, healed loosely
+    /// and held by tolerances, whatever healing it or keeping it as the file has it would give:
+    /// so tests can read that way a solid that would not come to it.
+    pub(super) static ONLY_LOOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a test has set [`ONLY_LOOSE`].
+fn only_loose() -> bool {
+    #[cfg(test)]
+    return ONLY_LOOSE.get();
+    #[cfg(not(test))]
+    false
 }
 
 /// The checked solid of the shells of `raw`, as [`solid`] reads them, with its faces' STEP ids and
@@ -2930,7 +2942,8 @@ fn built(
     } else {
         match exact() {
             Ok((b, healed))
-                if within.is_none_or(|w| healed.as_ref().is_none_or(|h| h.moved <= w)) =>
+                if !only_loose()
+                    && within.is_none_or(|w| healed.as_ref().is_none_or(|h| h.moved <= w)) =>
             {
                 return Ok((b, names(), healed, turned));
             }
@@ -2953,13 +2966,18 @@ fn built(
             })
     };
     let t = match tolerant(&file) {
-        Ok((b, moved)) => return Ok((b, names(), moved, turned)),
+        Ok((b, moved)) if !only_loose() => return Ok((b, names(), moved, turned)),
+        Ok(_) => String::from("kept as the file has it, which the test sets aside"),
         Err(t) => t,
     };
     ctx.poll()?;
     match why.unwrap_or_else(exact) {
-        Ok((b, healed)) => Ok((b, names(), healed, turned)),
-        Err(e) => {
+        Ok((b, healed)) if !only_loose() => Ok((b, names(), healed, turned)),
+        last => {
+            let e = last.err().map_or_else(
+                || String::from("healed, which the test sets aside"),
+                |e| e.to_string(),
+            );
             // Healed where it can be, and held by tolerances where it cannot.
             let mut loose = file.clone();
             let healed = heal::heal_loosely(ctx, &mut loose, &mut memo)?;

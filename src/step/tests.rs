@@ -977,6 +977,31 @@ fn a_solid_kept_with_local_tolerances_reads_back_as_it_was_written() {
 }
 
 #[test]
+fn a_solid_healed_loosely_further_than_its_file_states_is_kept_and_its_move_reported() {
+    // A vertex 0.03 mm off its corner, in a file that states 0.01, read by the last resort alone:
+    // healed where it can be, then held by tolerances. The loose heal puts the vertex back on its
+    // three planes, 0.03 mm away, further than the file states. That is reported, not refused:
+    // only a strict read refuses a solid for being moved, and only past 0.05 mm is a move too far.
+    let blk = block("b", [0.0, 0.0, 0.0], [10.0, 4.0, 3.0]);
+    let moved = with_vertex_moved(&blk, Vec3::new(0.01, -0.02, 0.02));
+    let text = with_uncertainty(&moved, 0.01);
+    super::topology::ONLY_LOOSE.set(true);
+    let imp = read(text.as_bytes(), "imp");
+    super::topology::ONLY_LOOSE.set(false);
+    let imp = imp.unwrap();
+    assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+    assert_eq!(imp.healed.len(), 1, "{:?}", imp.healed);
+    let far = imp.healed[0].moved;
+    assert!((far - 0.03).abs() <= 1e-9, "{:?}", imp.healed);
+    assert!(check::check(&imp.brep).is_empty());
+    let v = measure::volume(&imp.brep);
+    assert!((v - 120.0).abs() <= 1e-9 * 120.0, "{v}");
+    // The strict read of the same file refuses it.
+    let strict = read_with(text.as_bytes(), "imp", &ReadOptions::default().strict(true)).unwrap();
+    assert_eq!(strict.rejected.len(), 1, "{:?}", strict.rejected);
+}
+
+#[test]
 fn booleans_pass_tolerant_solids_they_do_not_reach() {
     let imp = rounds_held_apart(0.4).brep;
     let far = block("far", [20.0, 0.0, 0.0], [21.0, 1.0, 1.0]);
