@@ -159,7 +159,6 @@ fn face_sum<const K: usize>(
 ) -> [f64; K] {
     let mut total = [0.0; K];
     let tables = pcurve_tables(b, f);
-    let surface = &b.face(f).surface;
     for (&lp, tables) in b.face(f).loops.iter().zip(tables) {
         for (&co, table) in b.lp(lp).coedges.iter().zip(tables) {
             if halted() {
@@ -170,58 +169,8 @@ fn face_sum<const K: usize>(
                 total[i] += v[i];
             }
         }
-        // Two coedges meet at a vertex only to within its tolerance, so the loop's image in the
-        // parameter plane is open there by that much, and Green's theorem over an open loop is
-        // off by the gap times its distance from where the inner integral starts: a gap of half
-        // the tolerance on a cylinder a metre round is a ten-thousandth of a square millimetre.
-        // The loop is closed straight across each gap.
-        for (i, table) in tables.iter().enumerate() {
-            let next = &tables[(i + 1) % tables.len()];
-            let (Some(&from), Some(&to)) = (table.last(), next.first()) else {
-                continue;
-            };
-            let v = across_gap(surface, inner, inner_v, from, to);
-            for k in 0..K {
-                total[k] += v[k];
-            }
-        }
     }
     total
-}
-
-/// `∮ G dv` (or `−∮ H du`) along the straight line in the parameter plane from `from`, where one
-/// coedge ends, to `to`, where the next starts, by Simpson's rule: nothing where they are one
-/// point, or lie whole periods apart, or farther apart than a vertex's tolerance parts two
-/// coedges' ends, as a coedge's two ends at a pole do.
-fn across_gap<const K: usize>(
-    surface: &Surface,
-    inner: &dyn Fn(f64, f64) -> [f64; K],
-    inner_v: bool,
-    from: Vec2,
-    to: Vec2,
-) -> [f64; K] {
-    let turns = |d: f64, period: Option<f64>| match period {
-        Some(p) => d - (d / p).round() * p,
-        None => d,
-    };
-    let d = Vec2::new(
-        turns(to.x - from.x, surface.u_period()),
-        turns(to.y - from.y, surface.v_period()),
-    );
-    let near = 1e-6 * (1.0 + from.x.abs().max(from.y.abs()));
-    if d == Vec2::ZERO || d.x.abs() > near || d.y.abs() > near {
-        return [0.0; K];
-    }
-    let at = |t: f64| -> [f64; K] {
-        let uv = from + d * t;
-        if inner_v {
-            inner(uv.x, uv.y).map(|g| -g * d.x)
-        } else {
-            inner(uv.y, uv.x).map(|g| g * d.y)
-        }
-    };
-    let (a, m, z) = (at(0.0), at(0.5), at(1.0));
-    std::array::from_fn(|k| (a[k] + 4.0 * m[k] + z[k]) / 6.0)
 }
 
 /// The face's area and its contribution `⅓∬ (p − c)·n dA` to the volume of its solid.
@@ -1347,7 +1296,17 @@ fn coedge_integral<const K: usize>(
     // ends miss the vertices' feet, where the coedges beside it end, by as much: the straight
     // steps between them close the loop the face's integral runs round, through the same points
     // for every face and every solid that shares the vertex.
-    if matches!(coedge.pcurve, PCurve::Projected { .. }) && iso_line(surface, table).is_none() {
+    // An edge along a parameter line of its surface, or one whose parameter curve is given, ends
+    // as near its vertices and no nearer, and takes the same steps: a circle round a cylinder,
+    // beside a fitted curve that stops half the tolerance below it, would else leave the loop
+    // open by that, and Green's theorem over an open loop is off by the gap times its distance
+    // from where the inner integral starts, a ten-thousandth of a square millimetre on a
+    // cylinder a metre round. Such an edge's ends are read where its integral runs, with no
+    // projection, and its step is taken only where it is as short as a tolerance is: at a pole
+    // or a cusp of the parameter lines a vertex's foot is no one point.
+    let plain =
+        matches!(coedge.pcurve, PCurve::Projected { .. }) && iso_line(surface, table).is_none();
+    if edge.curve.is_some() {
         let step = |p: Vec2, q: Vec2| -> [f64; K] {
             let d = q - p;
             let mut out = [0.0; K];
@@ -1368,10 +1327,27 @@ fn coedge_integral<const K: usize>(
         // A curve that ends on its vertex has the vertex's foot there already.
         let gap = |t: f64, v: VertexId| -> Option<(Vec2, Vec2)> {
             let (p, q) = (curve.eval(t), b.vertex(v).point);
-            (p != q).then(|| {
+            if p == q {
+                return None;
+            }
+            if plain {
                 let at = uv_and_rate(t).0;
-                (at, surface.project_near(q, at))
-            })
+                return Some((at, surface.project_near(q, at)));
+            }
+            let at = match (iso_line(surface, table), &coedge.pcurve) {
+                (None, _) | (_, PCurve::Affine { .. } | PCurve::Spline { .. }) => uv_and_rate(t).0,
+                (Some(_), PCurve::Projected { .. }) => {
+                    if (t == t0) != coedge.reversed {
+                        table[0]
+                    } else {
+                        table[TABLE]
+                    }
+                }
+            };
+            let foot = surface.project_near(q, at);
+            let near = 1e-6 * (1.0 + at.x.abs().max(at.y.abs()));
+            let d = foot - at;
+            (d.x.abs() <= near && d.y.abs() <= near).then_some((at, foot))
         };
         let into = gap(t0, edge.start).map(|(at, foot)| step(foot, at));
         let out_of = gap(t1, edge.end).map(|(at, foot)| step(at, foot));
