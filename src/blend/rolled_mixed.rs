@@ -702,7 +702,12 @@ pub(super) fn blend(
                         "a rolling-ball fillet cut at a wall no solid can be made beside".into(),
                     ));
                 };
-                boolean::difference(tool, &beside(&wall, p, keep, feature)?)
+                // A run's contact on this wall is an edge of it that lies in the wall's surface,
+                // its round tangent to the surface there: the boolean is told the edge lies on
+                // the face, where it would find the two only touching.
+                let wrong = beside(&wall, p, keep, feature)?;
+                let facts = shared_edges(tool, &wrong);
+                boolean::boolean_in(ctx, tool, &wrong, boolean::Op::Difference, &facts)
             }
         }
     };
@@ -745,7 +750,7 @@ pub(super) fn blend(
         pieces.push(piece);
     }
     // What each two runs that cross at a crease share past it joins the first of them, which it
-    // meets face to face on the other's wall: the same solid three ways, as
+    // meets face to face on the other's wall: the same solid several ways, as
     // [`super::rolled_cross`] makes it, the first that comes out taken.
     let mut crossed: BTreeSet<VertexId> = BTreeSet::new();
     let mut corners: Vec<(usize, Brep)> = Vec::new();
@@ -769,50 +774,78 @@ pub(super) fn blend(
         let inter = |x: &Brep, y: &Brep| {
             boolean::boolean_in(ctx, x, y, boolean::Op::Intersection, &shared_edges(x, y))
         };
-        let ways: [&dyn Fn() -> Result<Brep>; 3] = [
+        let ways: [&dyn Fn() -> Result<Brep>; 5] = [
             &|| inter(&past_b(&tools[ra])?, &past_a(&tools[rb])?),
             &|| past_a(&inter(&past_b(&tools[ra])?, &tools[rb])?),
             &|| past_b(&inter(&tools[ra], &past_a(&tools[rb])?)?),
+            // What the two runs share, whole, and then cut at each wall: between walls that are
+            // splines' surfaces a run cut at a wall first may meet the other only along a
+            // contact, where the two whole cross cleanly.
+            &|| past_a(&past_b(&inter(&tools[ra], &tools[rb])?)?),
+            &|| past_b(&past_a(&inter(&tools[ra], &tools[rb])?)?),
         ];
-        let mut corner = Err(Error::Canceled);
-        for way in ways {
-            ctx.poll()?;
-            corner = way();
-            if corner.is_ok() {
-                break;
-            }
-        }
-        let mut corner =
-            corner.map_err(|e| refused("what the two runs share past the crease", v, e))?;
         // Past both walls, neither run's kept side lies on its wall: the corner's pieces of them
         // are named as no face of the body, so nothing joins them to one.
-        for f in corner.face_ids().collect::<Vec<FaceId>>() {
-            if corner
-                .face(f)
-                .names
-                .iter()
-                .any(|n| n.feature == rolling::tool::MARK && n.face == "keep")
-            {
-                corner.face_mut(f).names = BTreeSet::new();
+        let unnamed = |mut corner: Brep| {
+            for f in corner.face_ids().collect::<Vec<FaceId>>() {
+                if corner
+                    .face(f)
+                    .names
+                    .iter()
+                    .any(|n| n.feature == rolling::tool::MARK && n.face == "keep")
+                {
+                    corner.face_mut(f).names = BTreeSet::new();
+                }
             }
-        }
+            corner
+        };
         // The corner joins the first run's piece face to face on the other's wall, or where the
         // boolean does not close round the crease between them there, the second's on the
-        // first's wall. Where it joins neither (the walls meeting at a slight angle, and the
-        // corner a sliver along a piece's face), it is joined to the body alone, after both
+        // first's wall. The same solid comes out of each way with its faces cut differently,
+        // and one way's may join where another's does not: the first that joins is taken. Where
+        // none joins (the walls meeting at a slight angle, and the corner a sliver along a
+        // piece's face), the first that came out is joined to the body alone, after both
         // pieces, to the same effect.
         let union = |x: &Brep, y: &Brep| {
             let facts = shared_edges(x, y);
             boolean::boolean_in(ctx, x, y, boolean::Op::Union, &facts)
         };
-        match union(&pieces[ra], &corner) {
-            Ok(joined) => pieces[ra] = joined,
-            Err(Error::Canceled) => return Err(Error::Canceled),
-            Err(_) => match union(&pieces[rb], &corner) {
-                Ok(joined) => pieces[rb] = joined,
+        let mut first: Result<Brep> = Err(Error::Canceled);
+        let mut joined = false;
+        for way in ways {
+            ctx.poll()?;
+            let corner = match way() {
+                Ok(corner) => unnamed(corner),
                 Err(Error::Canceled) => return Err(Error::Canceled),
-                Err(_) => corners.push((ra, corner)),
-            },
+                Err(e) => {
+                    if first.is_err() {
+                        first = Err(e);
+                    }
+                    continue;
+                }
+            };
+            for r in [ra, rb] {
+                match union(&pieces[r], &corner) {
+                    Ok(with) => {
+                        pieces[r] = with;
+                        joined = true;
+                        break;
+                    }
+                    Err(Error::Canceled) => return Err(Error::Canceled),
+                    Err(_) => {}
+                }
+            }
+            if joined {
+                break;
+            }
+            if first.is_err() {
+                first = Ok(corner);
+            }
+        }
+        if !joined {
+            let corner =
+                first.map_err(|e| refused("what the two runs share past the crease", v, e))?;
+            corners.push((ra, corner));
         }
     }
 
