@@ -1306,7 +1306,7 @@ fn coedge_integral<const K: usize>(
     // or a cusp of the parameter lines a vertex's foot is no one point.
     let plain =
         matches!(coedge.pcurve, PCurve::Projected { .. }) && iso_line(surface, table).is_none();
-    if edge.curve.is_some() {
+    if let Some(curve) = &edge.curve {
         let step = |p: Vec2, q: Vec2| -> [f64; K] {
             let d = q - p;
             let mut out = [0.0; K];
@@ -1323,7 +1323,6 @@ fn coedge_integral<const K: usize>(
             }
             out
         };
-        let curve = edge.curve.as_ref().expect("projected pcurves have curves");
         // A curve that ends on its vertex has the vertex's foot there already.
         let gap = |t: f64, v: VertexId| -> Option<(Vec2, Vec2)> {
             let (p, q) = (curve.eval(t), b.vertex(v).point);
