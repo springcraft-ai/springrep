@@ -6161,10 +6161,47 @@ fn rolled(
                 pieces: Vec::new(),
             }),
             (None, None) if lap == 0.0 => joined_pieces(&roll, &[before, after]),
+            // Round the chain's start the first segment's parameters are a lap behind the last's.
+            (None, None) => {
+                let later = |k: &[f64]| k.iter().map(|x| x + lap).collect::<Vec<f64>>();
+                let surface = after.surface();
+                let (ku, kv) = surface.knots();
+                let moved = NurbsSurface::new(
+                    surface.degrees(),
+                    (later(ku), kv.to_vec()),
+                    surface.counts(),
+                    surface.control_points().to_vec(),
+                    surface.weights().map(<[f64]>::to_vec),
+                )
+                .ok()?;
+                let contact = after.contact();
+                let curve = |c: &BSpline| {
+                    BSpline::new(c.degree(), later(c.knots()), c.control_points().to_vec()).ok()
+                };
+                let on = Segment {
+                    a: after.a + lap,
+                    b: after.b + lap,
+                    link: after.link,
+                    face: after.face,
+                    form: Form::Fitted {
+                        surface: Box::new(moved),
+                        contact: Box::new([curve(&contact[0])?, curve(&contact[1])?]),
+                    },
+                    pieces: after
+                        .pieces
+                        .iter()
+                        .map(|&(a, b, n)| (a + lap, b + lap, n))
+                        .collect(),
+                };
+                joined_pieces(&roll, &[before, &on])
+            }
             _ => None,
         }
     };
-    for &t in &parted {
+    // A piece asked for cut at each vertex ([`tool::Spec::join`]) keeps every cut as an edge:
+    // what it is cut and kept by afterwards runs along them.
+    let whole_faces = square.is_none_or(|(spec, _)| spec.join);
+    for &t in parted.iter().filter(|_| whole_faces) {
         let count = segments.len();
         if count < 2 {
             break;
