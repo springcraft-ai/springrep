@@ -159,6 +159,7 @@ fn face_sum<const K: usize>(
 ) -> [f64; K] {
     let mut total = [0.0; K];
     let tables = pcurve_tables(b, f);
+    let surface = &b.face(f).surface;
     for (&lp, tables) in b.face(f).loops.iter().zip(tables) {
         for (&co, table) in b.lp(lp).coedges.iter().zip(tables) {
             if halted() {
@@ -169,8 +170,58 @@ fn face_sum<const K: usize>(
                 total[i] += v[i];
             }
         }
+        // Two coedges meet at a vertex only to within its tolerance, so the loop's image in the
+        // parameter plane is open there by that much, and Green's theorem over an open loop is
+        // off by the gap times its distance from where the inner integral starts: a gap of half
+        // the tolerance on a cylinder a metre round is a ten-thousandth of a square millimetre.
+        // The loop is closed straight across each gap.
+        for (i, table) in tables.iter().enumerate() {
+            let next = &tables[(i + 1) % tables.len()];
+            let (Some(&from), Some(&to)) = (table.last(), next.first()) else {
+                continue;
+            };
+            let v = across_gap(surface, inner, inner_v, from, to);
+            for k in 0..K {
+                total[k] += v[k];
+            }
+        }
     }
     total
+}
+
+/// `∮ G dv` (or `−∮ H du`) along the straight line in the parameter plane from `from`, where one
+/// coedge ends, to `to`, where the next starts, by Simpson's rule: nothing where they are one
+/// point, or lie whole periods apart, or farther apart than a vertex's tolerance parts two
+/// coedges' ends, as a coedge's two ends at a pole do.
+fn across_gap<const K: usize>(
+    surface: &Surface,
+    inner: &dyn Fn(f64, f64) -> [f64; K],
+    inner_v: bool,
+    from: Vec2,
+    to: Vec2,
+) -> [f64; K] {
+    let turns = |d: f64, period: Option<f64>| match period {
+        Some(p) => d - (d / p).round() * p,
+        None => d,
+    };
+    let d = Vec2::new(
+        turns(to.x - from.x, surface.u_period()),
+        turns(to.y - from.y, surface.v_period()),
+    );
+    let near = 1e-6 * (1.0 + from.x.abs().max(from.y.abs()));
+    if d == Vec2::ZERO || d.x.abs() > near || d.y.abs() > near {
+        return [0.0; K];
+    }
+    let at = |t: f64| -> [f64; K] {
+        let uv = from + d * t;
+        if inner_v {
+            inner(uv.x, uv.y).map(|g| -g * d.x)
+        } else {
+            inner(uv.y, uv.x).map(|g| g * d.y)
+        }
+    };
+    let (a, m, z) = (at(0.0), at(0.5), at(1.0));
+    std::array::from_fn(|k| (a[k] + 4.0 * m[k] + z[k]) / 6.0)
 }
 
 /// The face's area and its contribution `⅓∬ (p − c)·n dA` to the volume of its solid.
@@ -3105,6 +3156,54 @@ mod tests {
     // than its wavelength, 23 halvings down, so to a tolerance of 1e-14 its rules differ by about
     // as much at every depth. The integral is 1/3 + 1e-16·(1 − cos 1e7), and it is found to within
     // the ripple's own size after a few halvings, not the millions to depth 20.
+    /// A square 100 across whose side up from (100, 0) stops half the tolerance short of the
+    /// vertex it ends at, as an edge may: the next side starts at the vertex, so the boundary's
+    /// image is open by that much, a tenth of a metre from where the integral along `u` starts.
+    /// Walked edge by edge alone, the area would come out 100 times the gap short, 5e-6; closed
+    /// straight across the gap it is the square's.
+    #[test]
+    fn a_face_whose_edge_stops_short_of_its_vertex_within_the_tolerance_has_its_whole_area() {
+        use crate::{
+            geom::{Curve, Line, Plane},
+            topo::{CoedgeSpec, PCurve},
+        };
+        let gap = 0.5 * crate::tol::LINEAR;
+        let corners = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]
+            .map(|[x, y]| Point3::new(x, y, 0.0));
+        let mut b = Brep::new();
+        let vs = corners.map(|p| b.add_vertex(p));
+        let plane = Plane {
+            frame: Frame::WORLD,
+        };
+        let f = b.add_face(
+            Surface::Plane(plane),
+            false,
+            Vec::<crate::topo::FaceName>::new(),
+        );
+        let mut specs = Vec::new();
+        for i in 0..4 {
+            let (p, q) = (corners[i], corners[(i + 1) % 4]);
+            let (line, len) = Line::through(p, q).unwrap();
+            let short = if i == 1 { gap } else { 0.0 };
+            let e = b.add_edge(
+                Curve::Line(line),
+                (0.0, len - short),
+                vs[i],
+                vs[(i + 1) % 4],
+            );
+            specs.push(CoedgeSpec {
+                edge: e,
+                reversed: false,
+                pcurve: PCurve::Projected {
+                    seed: Vec2::new(p.x, p.y),
+                },
+            });
+        }
+        b.add_loop(f, specs);
+        let area = face_area(&b, f);
+        assert!((area - 1e4).abs() < 1e-9, "{area}");
+    }
+
     #[test]
     fn an_integrand_noisier_than_its_tolerance_is_integrated_to_its_noise_in_few_steps() {
         let calls = std::cell::Cell::new(0usize);
