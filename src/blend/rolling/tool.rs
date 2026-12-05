@@ -17,11 +17,11 @@
 
 use std::collections::BTreeSet;
 
-use super::{Roll, Section, Segment, piece::Piece, unsupported};
+use super::{Ring, Roll, Section, Segment, piece::Piece, unsupported};
 use crate::{
     Result, check,
     ctx::Ctx,
-    geom::{BSpline, Curve, Line, NurbsSurface, Plane, Sphere, Surface},
+    geom::{BSpline, Cone, Curve, Cylinder, Line, NurbsSurface, Plane, Sphere, Surface},
     math::{Frame, Point3, Vec2, Vec3},
     tol,
     topo::{Brep, CoedgeSpec, EdgeId, FaceName, PCurve, VertexId},
@@ -51,9 +51,11 @@ pub(in crate::blend) struct Spec {
 }
 
 /// Whether a segment that is `piece` outright is built so in a solid: a cylinder is, its contacts
-/// lines and the faces behind them planes.
+/// lines and the faces behind them planes, and a torus, its contacts circles about its axis and
+/// the faces behind them turned about it too, each a cone, a cylinder or a plane. A pipe about an
+/// ellipse, whose own surface is fitted along it, is fitted with the rest.
 pub(super) fn exact(piece: &Piece) -> bool {
-    matches!(piece, Piece::Tube(_))
+    matches!(piece, Piece::Tube(_) | Piece::Ring(_))
 }
 
 /// One coedge of a loop being built: the edge, whether against its parameter, and its parameter
@@ -285,7 +287,18 @@ pub(super) fn solid(
             let cl = own(&mut out, kl, lo[1], hi[1]);
             let between = |out: &mut Brep, k: usize| -> Result<EdgeId> {
                 let (pa, pb) = (out.vertex(lo[k]).point, out.vertex(hi[k]).point);
-                line(out, (lo[k], pa), (hi[k], pb))
+                let Piece::Ring(r) = &ex.piece else {
+                    return line(out, (lo[k], pa), (hi[k], pb));
+                };
+                // Round a ring every section lies in its half plane through the axis, the
+                // points behind its contacts with it: each runs on a circle about the axis.
+                let d = pa - r.frame.origin;
+                let h = d.dot(r.frame.z);
+                let c = r.about(Vec2::new((d - r.frame.z * h).norm(), h));
+                if c.eval(ta).dist(pa) > tol::LINEAR || c.eval(tb).dist(pb) > tol::LINEAR {
+                    return unsupported("made as a solid whose ring's sections leave its axis");
+                }
+                Ok(out.add_edge(c, (ta, tb), lo[k], hi[k]))
             };
             let e1 = between(&mut out, 2)?;
             let e2 = between(&mut out, 3)?;
@@ -394,6 +407,24 @@ pub(super) fn solid(
                     point(&out, hi.v[ks[1]]),
                     point(&out, lo.v[ks[1]]),
                 ];
+                let mut loop_ = forward(&bottom, None);
+                loop_.extend([
+                    (side_hi, false, None),
+                    (top, true, None),
+                    (side_lo, true, None),
+                ]);
+                if let Piece::Ring(r) = piece {
+                    faces.push(about_axis(
+                        &mut out,
+                        r,
+                        (ta, tb),
+                        [pts[0], pts[3]],
+                        middle,
+                        loop_,
+                        [FaceName::new(MARK, "behind")],
+                    )?);
+                    continue;
+                }
                 let normal = (pts[1] - pts[0]).cross(pts[3] - pts[0]);
                 let Some(normal) = normal.unit() else {
                     return unsupported("made as a solid whose section closes up");
@@ -402,12 +433,6 @@ pub(super) fn solid(
                     frame: Frame::new(pts[0], normal, pts[1] - pts[0])?,
                 };
                 let centre = (pts[0] + pts[1] + pts[2] + pts[3]) / 4.0;
-                let mut loop_ = forward(&bottom, None);
-                loop_.extend([
-                    (side_hi, false, None),
-                    (top, true, None),
-                    (side_lo, true, None),
-                ]);
                 faces.push(plane_face(
                     &mut out,
                     plane,
@@ -1027,6 +1052,88 @@ fn plane_face(
     Ok(f)
 }
 
+/// The face behind a ring's contact: the straight line between `ends`, two points of the section at
+/// the ring's place `places.0`, turned about the ring's axis to `places.1`, which sweeps a plane
+/// square to the axis, a cylinder about it or a cone. It faces away from `middle`, a point inside
+/// the piece halfway round. Its loop `uses` is the first point's circle forward, the line at the
+/// far place, the second point's circle back and the line at the near place back.
+fn about_axis(
+    out: &mut Brep,
+    ring: &Ring,
+    places: (f64, f64),
+    ends: [Point3; 2],
+    middle: Point3,
+    uses: Vec<Use>,
+    names: impl IntoIterator<Item = FaceName>,
+) -> Result<crate::topo::FaceId> {
+    let f = &ring.frame;
+    // Each point's distance from the axis and height along it.
+    let polar = |p: Point3| {
+        let d = p - f.origin;
+        let h = d.dot(f.z);
+        ((d - f.z * h).norm(), h)
+    };
+    let ((r0, h0), (r1, h1)) = (polar(ends[0]), polar(ends[1]));
+    let half = 0.5 * (places.0 + places.1);
+    let within = ring.point(Vec2::new(0.5 * (r0 + r1), 0.5 * (h0 + h1)), half);
+    let outward = within - middle;
+    if (h1 - h0).abs() <= tol::LINEAR {
+        let plane = Plane {
+            frame: Frame {
+                origin: f.origin + f.z * h0,
+                ..*f
+            },
+        };
+        return plane_face(out, plane, outward, uses, names);
+    }
+    let surface = if (r1 - r0).abs() <= tol::LINEAR {
+        Surface::Cylinder(Cylinder {
+            frame: *f,
+            radius: r0,
+        })
+    } else {
+        // From the lower point up, so the half angle lies within a quarter turn.
+        let ((rb, hb), (rt, ht)) = if h1 > h0 {
+            ((r0, h0), (r1, h1))
+        } else {
+            ((r1, h1), (r0, h0))
+        };
+        Surface::Cone(Cone {
+            frame: Frame {
+                origin: f.origin + f.z * hb,
+                ..*f
+            },
+            radius: rb,
+            half_angle: (rt - rb).atan2(ht - hb),
+        })
+    };
+    // The angle round the axis is the ring's place; along a generator, the surface's own.
+    let along = |p: Point3| surface.project(p).y;
+    let reversed = surface.normal(half, along(within)).dot(outward) < 0.0;
+    let anticlockwise = along(ends[1]) > along(ends[0]);
+    let starts = [places.0, places.1, places.1, places.0];
+    let uses: Vec<Use> = uses
+        .into_iter()
+        .zip(starts)
+        .map(|((e, rev, _), u)| {
+            let x = out.edge(e);
+            let t = if rev { x.range.1 } else { x.range.0 };
+            let p = x.curve.as_ref().expect("a new edge has a curve").eval(t);
+            let seed = Vec2::new(u, along(p));
+            (e, rev, Some(PCurve::Projected { seed }))
+        })
+        .collect();
+    let uses = if anticlockwise == reversed {
+        turned(uses)
+    } else {
+        uses
+    };
+    let face = out.add_face(surface, reversed, names);
+    let specs = specs(out, face, uses);
+    out.add_loop(face, specs);
+    Ok(face)
+}
+
 /// A loop run the other way round.
 fn turned(uses: Vec<Use>) -> Vec<Use> {
     uses.into_iter()
@@ -1058,6 +1165,50 @@ fn specs(out: &Brep, f: crate::topo::FaceId, uses: Vec<Use>) -> Vec<CoedgeSpec> 
         .collect()
 }
 
+/// Points of a round's face `f` to measure it at: a spline surface's at even steps of its
+/// parameters, as its tests have always taken them; a closed form's, a cylinder or a torus, along
+/// its edges and, for each point of them, halfway to the point half the boundary on, brought onto
+/// the surface.
+#[cfg(test)]
+pub(in crate::blend) fn points_on(b: &Brep, f: crate::topo::FaceId) -> Vec<Point3> {
+    let surface = &b.face(f).surface;
+    if let Surface::Nurbs(s) = surface {
+        let ((u0, u1), (v0, v1)) = s.domain();
+        return (0..=32)
+            .flat_map(|i| (0..=8).map(move |j| (i, j)))
+            .map(|(i, j)| {
+                s.eval(
+                    u0 + (u1 - u0) * i as f64 / 32.0,
+                    v0 + (v1 - v0) * j as f64 / 8.0,
+                )
+            })
+            .collect();
+    }
+    assert!(
+        matches!(surface, Surface::Cylinder(_) | Surface::Torus(_)),
+        "a rolled round is a spline surface, a cylinder or a torus: {surface:?}"
+    );
+    let mut rim = Vec::new();
+    for &lp in &b.face(f).loops {
+        for &c in &b.lp(lp).coedges {
+            let x = b.edge(b.coedge(c).edge);
+            if let Some(curve) = &x.curve {
+                rim.extend(
+                    (0..8)
+                        .map(|k| curve.eval(x.range.0 + (x.range.1 - x.range.0) * k as f64 / 8.0)),
+                );
+            }
+        }
+    }
+    let n = rim.len();
+    let mut out = rim.clone();
+    for i in 0..n {
+        let uv = surface.project((rim[i] + rim[(i + n / 2) % n]) * 0.5);
+        out.push(surface.eval(uv.x, uv.y));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -1071,6 +1222,7 @@ mod tests {
         math::{Frame, Point3, Vec2, Vec3},
         profile::{NamedSegment, Profile},
         sweep::extrude,
+        topo::Brep,
     };
 
     #[test]
@@ -1131,5 +1283,129 @@ mod tests {
                 .face_ids()
                 .any(|f| piece.face(f).names.iter().any(|n| n.feature == MARK))
         );
+    }
+
+    /// The piece rolled as a solid along the one edge between faces `a` and `b` of `body`, run on
+    /// `run` past both its ends, its side on whichever of the two is a plane.
+    fn piece_along(body: &crate::topo::Brep, a: &str, b: &str, ball: f64, run: f64) -> Brep {
+        let pair = EdgeName { a, b, exact: false };
+        let chain = pick(body, &[pair], &[], true).unwrap();
+        assert_eq!(chain.len(), 1);
+        let keep = (0..2)
+            .find(|&k| matches!(body.face(chain[0].faces[k]).surface, Surface::Plane(_)))
+            .unwrap();
+        let spec = Spec {
+            run,
+            keep: Some(keep),
+            lift: 0.1 * ball,
+            join: true,
+            own_past: false,
+        };
+        let names = vec![BTreeSet::new()];
+        rolling::solid(&Ctx::NONE, body, &chain, ball, &names, &[], &spec).unwrap()
+    }
+
+    /// How many of `piece`'s faces lie on each kind of surface: planes, cylinders, cones, tori,
+    /// and every other kind.
+    fn kinds(piece: &Brep) -> [usize; 5] {
+        let mut out = [0; 5];
+        for f in piece.face_ids() {
+            out[match piece.face(f).surface {
+                Surface::Plane(_) => 0,
+                Surface::Cylinder(_) => 1,
+                Surface::Cone(_) => 2,
+                Surface::Torus(_) => 3,
+                _ => 4,
+            }] += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn a_piece_along_a_straight_edge_between_planes_is_its_cylinder() {
+        // A block's top edge, 6 long, rolled as a solid run on 1 past both ends: the ball's
+        // section is the same all along, so the piece is the cylinder of the ball's radius, its
+        // contacts lines, and every other face a plane. Its section is the rectangle from the
+        // top's contact to the lift past the wall, the ball's radius deep, less the ball's
+        // quarter disk, and its volume that section's area times its length.
+        let (ball, run, len): (f64, f64, f64) = (0.5, 1.0, 6.0);
+        let at = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+        let body = crate::primitive::block(&at, Vec3::new(len, 4.0, 3.0), "b").unwrap();
+        let piece = piece_along(&body, "b.end", "b.v_max", ball, run);
+        assert_eq!(kinds(&piece), [5, 1, 0, 0, 0]);
+        let lift = 0.1 * ball;
+        let section = (ball + lift) * ball - std::f64::consts::FRAC_PI_4 * ball * ball;
+        let volume = crate::measure::volume(&piece);
+        let expected = section * (len + 2.0 * run);
+        assert!(
+            (volume - expected).abs() < 1e-12 * expected,
+            "{volume} {expected}"
+        );
+    }
+
+    #[test]
+    fn a_piece_round_an_arc_between_a_plane_and_its_cylinder_is_its_torus() {
+        // The half disc's top rim again: every half plane through the arc's axis meets the top
+        // and the wall alike, so the piece is the torus of the ball's centres' circle, its
+        // contacts circles, and behind them the plane ring from the wall's contact out by the
+        // lift and the cylinder up from there to the top. The section is as a straight edge's,
+        // and the volume it sweeps round the axis is, by Pappus's centroid theorem, the angle
+        // times each part's area times its centroid's distance from the axis: the rectangle's
+        // halfway between its sides, the quarter disk's 4/(3π) of the ball's radius out from the
+        // ball's centre.
+        let (r, h, ball, run): (f64, f64, f64, f64) = (10.0, 5.0, 1.0, 1.0);
+        let outline = Profile::outline(vec![
+            NamedSegment::arc(Vec2::ZERO, r, -FRAC_PI_2, 2.0 * FRAC_PI_2, "arc"),
+            NamedSegment::line(Vec2::new(0.0, r), Vec2::new(0.0, -r), "cut"),
+        ]);
+        let at = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+        let body = extrude(&outline, &at, h, "p").unwrap();
+        let piece = piece_along(&body, "p.end", "p.arc", ball, run);
+        assert_eq!(kinds(&piece), [4, 1, 0, 1, 0]);
+        let lift = 0.1 * ball;
+        let angle = 2.0 * FRAC_PI_2 + 2.0 * run / r;
+        let rectangle = (ball + lift) * ball * (r + 0.5 * (lift - ball));
+        let quarter = std::f64::consts::FRAC_PI_4
+            * ball
+            * ball
+            * (r - ball + 4.0 * ball / (3.0 * std::f64::consts::PI));
+        let expected = angle * (rectangle - quarter);
+        let volume = crate::measure::volume(&piece);
+        assert!(
+            (volume - expected).abs() < 1e-10 * expected,
+            "{volume} {expected}"
+        );
+    }
+
+    #[test]
+    fn a_piece_round_a_cone_s_rim_closes_behind_its_contact_on_a_cone() {
+        // A frustum's top rim, its wall leaning in by a fifth of a radian: the wall's contact is
+        // carried off the wall along the wall's normal, which is no line square to the axis or
+        // along it, so the face behind it is a cone about the axis, and the piece is the torus,
+        // the top's plane, the two end planes, that cone and one more face across to the top,
+        // each turned about the axis.
+        let (r, h, lean, ball, run): (f64, f64, f64, f64, f64) = (10.0, 5.0, 0.2, 1.0, 1.0);
+        let top = r - h * lean.tan();
+        let section = Profile::outline(vec![
+            NamedSegment::line(Vec2::new(0.0, 0.0), Vec2::new(r, 0.0), "bottom"),
+            NamedSegment::line(Vec2::new(r, 0.0), Vec2::new(top, h), "wall"),
+            NamedSegment::line(Vec2::new(top, h), Vec2::new(0.0, h), "top"),
+            NamedSegment::line(Vec2::new(0.0, h), Vec2::new(0.0, 0.0), "axis"),
+        ]);
+        let plane = Frame::new(Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::X).unwrap();
+        let body = crate::sweep::revolve(
+            &section,
+            &plane,
+            Vec3::ZERO,
+            Vec3::Z,
+            std::f64::consts::PI,
+            "f",
+        )
+        .unwrap();
+        let piece = piece_along(&body, "f.top", "f.wall", ball, run);
+        let found = kinds(&piece);
+        assert_eq!(found[3], 1, "{found:?}");
+        assert_eq!(found[4], 0, "{found:?}");
+        assert!(found[2] >= 1, "{found:?}");
     }
 }
