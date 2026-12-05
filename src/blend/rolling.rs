@@ -3684,18 +3684,24 @@ fn joined_surface(surfaces: &[&NurbsSurface], near: f64) -> Option<NurbsSurface>
             // The row where they meet: the one before's last, which this one's first must match,
             // and the joined surface's is midway between the two.
             let n = ctrl.len();
+            let width = pts[0].dist(pts[across - 1]).max(near);
             for k in 0..across {
                 if ctrl[n - across + k].dist(pts[k]) > near {
                     return None;
                 }
+                // A weight moves its row's points by no more than its change times the row's
+                // width: the two rows' weights agree as nearly as their points do.
                 if let Some(w) = w
-                    && (weights[n - across + k] - w[k]).abs() > 1e-9
+                    && (weights[n - across + k] - w[k]).abs() * width > near
                 {
                     return None;
                 }
             }
             for k in 0..across {
                 ctrl[n - across + k] = (ctrl[n - across + k] + pts[k]) * 0.5;
+                if let Some(w) = w {
+                    weights[n - across + k] = 0.5 * (weights[n - across + k] + w[k]);
+                }
             }
         }
         ctrl.extend_from_slice(&pts[skip..]);
@@ -6777,6 +6783,28 @@ mod tests {
         NurbsSurface::new((3, 3), (knots, bezier), (4, 4), ctrl, None).unwrap()
     }
 
+    /// [`patch`] flat, its first row's weights `first`, its last row's `last` and the two
+    /// between 0.8.
+    fn weighted(x0: f64, first: f64, last: f64) -> NurbsSurface {
+        let flat = patch(x0, 0.0);
+        let (knots, across) = flat.knots();
+        let weights = (0..16)
+            .map(|i| match i / 4 {
+                0 => first,
+                3 => last,
+                _ => 0.8,
+            })
+            .collect();
+        NurbsSurface::new(
+            (3, 3),
+            (knots.to_vec(), across.to_vec()),
+            (4, 4),
+            flat.control_points().to_vec(),
+            Some(weights),
+        )
+        .unwrap()
+    }
+
     /// The patch's edge along x at y = 0, as a curve.
     fn edge_of(s: &NurbsSurface) -> BSpline {
         let c = s.iso_curve(false, 0.0);
@@ -6803,6 +6831,13 @@ mod tests {
         // Twice the bound apart, the pieces stay two faces.
         let far = patch(1.0, 2.0 * near);
         assert!(joined_surface(&[&first, &far], near).is_none());
+        // Rational pieces' weights at the row agree as nearly as their points: a weight moves
+        // its row by its change times the row's width, here 1. The joined row's are midway.
+        let one = weighted(0.0, 0.9, 1.0);
+        let whole = joined_surface(&[&one, &weighted(1.0, 1.0 + gap, 0.9)], near).expect("joined");
+        let w = whole.weights().expect("rational")[3 * 4];
+        assert!((w - (1.0 + 0.5 * gap)).abs() <= 1e-16, "{w}");
+        assert!(joined_surface(&[&one, &weighted(1.0, 1.0 + 2.0 * near, 0.9)], near).is_none());
         // Their edge curves join the same way.
         let joined = joined_curve(&[&edge_of(&first), &edge_of(&second)], near).expect("joined");
         assert!((joined.control_points()[3].z - 0.5 * gap).abs() <= 1e-22);
