@@ -250,8 +250,15 @@ fn polynomial_ends(
 /// The solid beside the spline surface `wall` away from `keep`, a unit vector at the wall's
 /// point `p`: the surface, a face ruled against `keep` from each of its four edges, and the flat
 /// face they bound, square to `keep`, past the surface's furthest pole that way. What a piece
-/// cut at the wall loses is what it has in this solid.
-fn beside(wall: &NurbsSurface, p: Point3, keep: Vec3, feature: &str) -> Result<Brep> {
+/// cut at the wall loses is what it has in this solid. Where `wall` is a patch of the surface
+/// `own`, written as a spline, the solid's face there is given `own` for its surface.
+fn beside(
+    wall: &NurbsSurface,
+    own: Option<Surface>,
+    p: Point3,
+    keep: Vec3,
+    feature: &str,
+) -> Result<Brep> {
     let t = -keep;
     let depth = wall
         .control_points()
@@ -260,7 +267,8 @@ fn beside(wall: &NurbsSurface, p: Point3, keep: Vec3, feature: &str) -> Result<B
     let ((u0, u1), (v0, v1)) = wall.domain();
     let size = wall.hull_box();
     let base = p + t * (depth + 0.1 * (size.max - size.min).norm());
-    let mut pieces = vec![Piece::whole(wall.clone(), "wall")?];
+    let mut pieces = Vec::new();
+    let mut rim = Vec::new();
     let mut floor = Vec::new();
     // Round the surface's edges as [`Piece::whole`] goes round them.
     for (along_v, at, from, to) in [
@@ -270,6 +278,7 @@ fn beside(wall: &NurbsSurface, p: Point3, keep: Vec3, feature: &str) -> Result<B
         (true, u0, v1, v0),
     ] {
         let edge = wall.iso_curve(along_v, at);
+        rim.push(Span::new(Curve::Nurbs(Box::new(edge.clone())), from, to));
         let poles = edge.control_points();
         let down: Vec<Point3> = poles.iter().map(|&q| q + t * (base - q).dot(t)).collect();
         let n = poles.len();
@@ -290,6 +299,12 @@ fn beside(wall: &NurbsSurface, p: Point3, keep: Vec3, feature: &str) -> Result<B
         pieces.push(Piece::whole(side, "side")?);
     }
     pieces.push(Piece::planar(vec![floor], "floor")?);
+    // The wall's face: the spline surface whole, or the same patch of the surface `own` it was
+    // taken from.
+    pieces.push(match own {
+        Some(surface) => Piece::bounded(surface, vec![rim], "wall"),
+        None => Piece::whole(wall.clone(), "wall")?,
+    });
     sew(&pieces, 0.0, feature)
 }
 
@@ -675,6 +690,32 @@ pub(super) fn blend(
     let clip = |tool: &Brep, origin: Point3, keep: Vec3| {
         clipped(tool, &Clip::Plane { origin, keep }, origin, reach, feature)
     };
+    // The solid beside wall `f`, a spline's surface, through `p`, away from the side its outward
+    // normal there, times `sign`, points to: what a piece cut at the wall loses.
+    let beside_wall = |f: FaceId, p: Point3, sign: f64| -> Result<Brep> {
+        let keep = outward(body, f, p) * sign;
+        let Some(wall) = spline_of(body, f, Some((p, past))) else {
+            return Err(Error::Unsupported(
+                "a rolling-ball fillet cut at a wall no solid can be made beside".into(),
+            ));
+        };
+        // An extrusion whose curve was not carried on is the same surface however far along its
+        // line the spline of it runs: the solid's face is given the wall's own surface, so the
+        // two are known for one where a piece's cut face lies on the wall's.
+        let own = match (&body.face(f).surface, spline_of(body, f, None)) {
+            (s @ Surface::Extrusion(_), Some(plain)) if plain.domain().0 == wall.domain().0 => {
+                Some(s.clone())
+            }
+            _ => None,
+        };
+        beside(&wall, own, p, keep, feature)
+    };
+    // `x` less `y`, the boolean told which edges of each lie on the other's faces: a run's
+    // contact on a wall is an edge of it that lies in the wall's surface, its round tangent to
+    // the surface there, where the boolean would find the two only touching.
+    let less = |x: &Brep, y: &Brep| {
+        boolean::boolean_in(ctx, x, y, boolean::Op::Difference, &shared_edges(x, y))
+    };
     // Cut at wall `f` through `p`, keeping the side its outward normal there, times `sign`,
     // points to: by its plane, or by the cylinder it lies on, its inside or its outside.
     let clip_at_wall = |tool: &Brep, f: FaceId, p: Point3, sign: f64| -> Result<Brep> {
@@ -696,19 +737,7 @@ pub(super) fn blend(
             // By the wall's own surface: less the solid beside it, away from the kept side. A
             // run reaches no further past its corner than its own length there, which the box
             // about every run bounds.
-            _ => {
-                let Some(wall) = spline_of(body, f, Some((p, past))) else {
-                    return Err(Error::Unsupported(
-                        "a rolling-ball fillet cut at a wall no solid can be made beside".into(),
-                    ));
-                };
-                // A run's contact on this wall is an edge of it that lies in the wall's surface,
-                // its round tangent to the surface there: the boolean is told the edge lies on
-                // the face, where it would find the two only touching.
-                let wrong = beside(&wall, p, keep, feature)?;
-                let facts = shared_edges(tool, &wrong);
-                boolean::boolean_in(ctx, tool, &wrong, boolean::Op::Difference, &facts)
-            }
+            _ => less(tool, &beside_wall(f, p, sign)?),
         }
     };
     let refused = |what: &str, v: VertexId, e: Error| -> Error {
@@ -728,6 +757,8 @@ pub(super) fn blend(
     // Taking material away is the same turned inside out: the walls' outward sides swap.
     let side = if concave { 1.0 } else { -1.0 };
     let mut pieces: Vec<Brep> = Vec::with_capacity(runs.len());
+    // The creases whose first run's piece holds what the two runs share past them.
+    let mut whole: BTreeSet<VertexId> = BTreeSet::new();
     for (r, members) in runs.iter().enumerate() {
         let mut piece = tools[r].clone();
         for (i, v, end) in ends_of(members) {
@@ -742,8 +773,48 @@ pub(super) fn blend(
                 }
                 End::Cross(j) => {
                     let f = wall(j, i).expect("checked above");
-                    piece = clip_at_wall(&piece, f, p, -side)
-                        .map_err(|e| refused("its piece", v, e))?;
+                    // Taking material away between walls that are splines' surfaces, the first
+                    // run at the crease is cut at the other's wall with the other's round taken
+                    // out of it: the wall's solid less the other run's. The piece then holds
+                    // what the two share past the crease, and every face of it meets its
+                    // neighbours across an edge or as a round meets its wall. That part cut out
+                    // alone has an edge where a round and its own wall close on each other at no
+                    // angle, which no boolean cuts cleanly between surfaces known only by
+                    // their splines.
+                    let spline = |f: FaceId| {
+                        !matches!(
+                            body.face(f).surface,
+                            Surface::Plane(_) | Surface::Cylinder(_)
+                        )
+                    };
+                    // Of the two runs, the one cut at the plainer wall holds it: its round
+                    // then passes through that wall's surface, and the boolean with the body
+                    // has that surface to cross, not the other's.
+                    let rank = |f: FaceId| match body.face(f).surface {
+                        Surface::Plane(_) => 0,
+                        Surface::Cylinder(_) => 1,
+                        Surface::Nurbs(_) => 3,
+                        _ => 2,
+                    };
+                    let own = wall(i, j).expect("checked above");
+                    let holds = match rank(f).cmp(&rank(own)) {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Greater => false,
+                        std::cmp::Ordering::Equal => at_v[&v].first() == Some(&i),
+                    };
+                    let both = (!concave && holds && (spline(f) || spline(own))).then(|| {
+                        let wrong = beside_wall(f, p, -side)?;
+                        less(&piece, &less(&wrong, &tools[run_index(j)])?)
+                    });
+                    piece = match both {
+                        Some(Ok(piece)) => {
+                            whole.insert(v);
+                            piece
+                        }
+                        Some(Err(Error::Canceled)) => return Err(Error::Canceled),
+                        _ => clip_at_wall(&piece, f, p, -side)
+                            .map_err(|e| refused("its piece", v, e))?,
+                    };
                 }
             }
         }
@@ -756,7 +827,7 @@ pub(super) fn blend(
     let mut corners: Vec<(usize, Brep)> = Vec::new();
     for &v in &stops {
         let [a, b] = at_v[&v][..] else { continue };
-        if ends.get(&(a, v)) != Some(&End::Cross(b)) || !crossed.insert(v) {
+        if ends.get(&(a, v)) != Some(&End::Cross(b)) || !crossed.insert(v) || whole.contains(&v) {
             continue;
         }
         ctx.poll()?;
