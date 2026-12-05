@@ -14,6 +14,13 @@
 //! nothing. The faces along the chain are the fitted segments' own blend surfaces and contact
 //! curves, each closing face a ruled surface on the same knots, and the two ends are the sections
 //! there, which lie in planes.
+//!
+//! A segment whose section is the same all along, moved along a line or turned about an axis, is
+//! built outright where the piece has a side on a plane ([`exact`]): its blend face the cylinder
+//! or torus ([`super::piece`]), its contacts lines or circles, and the faces behind them what a
+//! straight line sweeps so, planes along a line, and about an axis a plane, a cylinder or a cone
+//! ([`about_axis`]). Nothing of it is fitted, so it touches its faces exactly, as the round a
+//! section sweeps there does. A piece closed off both its faces ([`lifted`]) is fitted throughout.
 
 use std::collections::BTreeSet;
 

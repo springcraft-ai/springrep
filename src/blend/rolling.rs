@@ -6002,7 +6002,9 @@ fn rolled(
             bounds[0] + total
         };
         // A segment whose section is the same all along, moved or turned, is its cylinder or
-        // torus outright ([`piece`]). A piece made as a solid of its own is fitted throughout.
+        // torus outright ([`piece`]): in a piece made as a solid of its own too, where one side
+        // lies on a plane ([`tool::exact`]). A piece closed off both its faces is fitted
+        // throughout, as is a pipe about an ellipse.
         let whole = |p: &piece::Exact| {
             square.is_none_or(|(spec, _)| spec.keep.is_some() && tool::exact(&p.piece))
         };
