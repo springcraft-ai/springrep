@@ -3053,22 +3053,58 @@ impl Roll<'_> {
             out
         };
         let (back, fwd) = (reach(false), reach(true));
-        let g = |t: f64, guess: Option<Guess>| -> Result<(f64, Guess)> {
+        let g = |t: f64, guess: Option<Guess>| -> Result<(f64, Guess, [FaceId; 2])> {
             let sec = self.raw_section(t, guess)?;
+            Ok((self.across(j, k, &sec)?, sec.guess(), sec.face))
+        };
+        // The offset of the ball on the surfaces of `faces`, whatever faces its feet lie in.
+        let on = |t: f64, guess: Guess, faces: [FaceId; 2]| -> Result<(f64, Guess)> {
+            let sec = self.settled_on(Place::Raw(t), guess, Some(faces))?;
             Ok((self.across(j, k, &sec)?, sec.guess()))
         };
+        // A contact that has come to the junction: past the edge of a face whose surface ends
+        // there its foot stays on that edge, and the offset is nothing from there on.
+        let reached = |d: f64| d.abs() <= 1e-12;
         let steps = 32;
         let mut guess = None;
-        let mut prev: Option<(f64, f64)> = None;
+        let mut prev: Option<(f64, f64, [FaceId; 2])> = None;
         for m in 0..=steps {
             let t = at - back + (back + fwd) * m as f64 / steps as f64;
             let before = guess;
-            let (d, c) = g(t, guess)?;
-            guess = Some(c);
-            if d.abs() <= 1e-12 {
+            let (mut d, mut c, mut faces) = g(t, guess)?;
+            if reached(d) && prev.is_none() {
                 return Ok(Some((t, c.centre)));
             }
-            if let Some((tp, dp)) = prev {
+            if let Some((tp, dp, fp)) = prev {
+                // Near a junction two balls may stand at one place along the chain: the one on
+                // the face before it, and one whose foot is held on the edge of the face after,
+                // where that face's surface ends, which reads as a contact at the junction though
+                // the first has not reached it. A section that reads so is asked of the first:
+                // the ball on the surfaces of the faces touched at the step before, where the
+                // contact there was on the junction's own face. Short of the junction still, it is
+                // the section there.
+                let held = (self.shape.ball() && !j.seam && fp[k] == j.before).then_some(fp);
+                let seek = |t: f64, from: Option<Guess>| -> Result<(f64, Guess)> {
+                    let (d, c, _) = g(t, from)?;
+                    if reached(d)
+                        && let (Some(f), Some(near)) = (held, from)
+                    {
+                        match on(t, near, f) {
+                            Ok((own, c)) if !reached(own) && own.signum() == dp.signum() => {
+                                return Ok((own, c));
+                            }
+                            Err(Error::Canceled) => return Err(Error::Canceled),
+                            _ => {}
+                        }
+                    }
+                    Ok((d, c))
+                };
+                if reached(d) {
+                    let (own, near) = seek(t, before)?;
+                    if !reached(own) {
+                        (d, c, faces) = (own, near, fp);
+                    }
+                }
                 let wraps = j.seam && (d - dp).abs() > 1.0;
                 // By halving, not [`bracketed_root`]: between two steps the offset need not
                 // cross zero once. Where the ball stops at a corner rounded as it is, it jumps
@@ -3081,25 +3117,26 @@ impl Roll<'_> {
                 // little way before the crossing a second ball stands at the same place along
                 // the chain, already on the round and cutting into the wall: sought from the far
                 // step's section, the halving would follow that one back to where it begins.
-                if dp.signum() != d.signum() && !wraps {
+                //
+                // A contact come to the junction stays there, past the edge of a face whose
+                // surface ends at it: the crossing is where that begins.
+                if (reached(d) || dp.signum() != d.signum()) && !wraps {
                     let (mut lo, mut hi, mut from) = (tp, t, before);
                     for _ in 0..80 {
                         let mid = 0.5 * (lo + hi);
-                        let (gm, c) = g(mid, from)?;
-                        if gm == 0.0 {
-                            return Ok(Some((mid, c.centre)));
-                        }
-                        if gm.signum() == dp.signum() {
+                        let (gm, c) = seek(mid, from)?;
+                        if !reached(gm) && gm.signum() == dp.signum() {
                             (lo, from) = (mid, Some(c));
                         } else {
                             hi = mid;
                         }
                     }
                     let root = 0.5 * (lo + hi);
-                    return Ok(Some((root, g(root, from)?.1.centre)));
+                    return Ok(Some((root, seek(root, from)?.1.centre)));
                 }
             }
-            prev = Some((t, d));
+            guess = Some(c);
+            prev = Some((t, d, faces));
         }
         unsupported("whose contact never crosses onto the next face")
     }
@@ -3724,14 +3761,16 @@ fn fit(roll: &Roll, a: f64, b: f64) -> Result<Segment> {
 /// last fall, at most 16, carried on to the last count, must reach the fit.
 fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segment>> {
     let link = roll.link_at(0.5 * (a + b));
-    let dies_out = roll.shape.ball()
-        && [a, b].into_iter().any(|t| {
+    let dies_at = [a, b].map(|t| {
+        roll.shape.ball() && {
             let raw = roll.raw_of(roll.place_in(link, t));
             roll.vanish
                 .iter()
                 .flatten()
                 .any(|end| (raw - end.s).abs() <= 1e-12 * (1.0 + roll.total))
-        });
+        }
+    });
+    let dies_out = dies_at != [false; 2];
     let mut guess = None;
     let mut best: Option<(f64, Segment)> = None;
     let mut last: Option<f64> = None;
@@ -3796,10 +3835,37 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
         if across == 2 {
             rows.pop();
         }
-        let splines: Vec<BSpline> = rows
+        let free: Vec<BSpline> = rows
             .iter()
             .map(|r| BSpline::interpolate_at(r, &params))
             .collect::<Result<_>>()?;
+        // A ball's rows' derivatives at either end: the interpolant's own, moved the least that
+        // leaves the face tangent there to the ball it ends on ([`tangent_rows`]), and held in
+        // place of the section next to the end, which the fit is then measured at as well.
+        let mut slopes: [Option<Vec<Vec3>>; 2] = [None, None];
+        if roll.shape.ball() && across == 3 {
+            for (k, i) in [0, n].into_iter().enumerate() {
+                let own: Vec<Vec3> = free.iter().map(|c| c.eval_ders(params[i], 1)[1]).collect();
+                if !dies_at[k] {
+                    slopes[k] = tangent_rows(&secs[i], &own).map(|d| d.to_vec());
+                }
+            }
+        }
+        let held = slopes != [None, None];
+        let splines: Vec<BSpline> = if held {
+            rows.iter()
+                .enumerate()
+                .map(|(j, r)| {
+                    BSpline::interpolate_ends_held(
+                        r,
+                        &params,
+                        [0, 1].map(|k| slopes[k].as_ref().map(|d| d[j])),
+                    )
+                })
+                .collect::<Result<_>>()?
+        } else {
+            free
+        };
         let knots = splines[0].knots().to_vec();
         let count = splines[0].control_points().len();
         let mut ctrl = Vec::with_capacity(across * count);
@@ -3833,6 +3899,13 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
             (across == 3).then_some(weights),
         )?;
         let mut worst = 0.0f64;
+        for (k, i) in [(0, 1), (1, n - 1)] {
+            if slopes[k].is_some() {
+                for v in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    worst = worst.max(surface.eval(params[i], v).dist(secs[i].at(v)?));
+                }
+            }
+        }
         for (i, near) in secs[..n].iter().enumerate() {
             let t = a + (b - a) * (i as f64 + 0.5) / n as f64;
             let s = roll.section_at(roll.place_in(link, t), Some(near.guess()))?;
@@ -3963,6 +4036,80 @@ fn joined_pieces(roll: &Roll, pieces: &[Segment]) -> Option<Segment> {
     })
 }
 
+/// The derivatives of a ball's section's rows along the blend nearest `slopes`, an interpolant's
+/// at the section, that leave the blend's face tangent to the ball there all the way across.
+///
+/// The rows are the arc's homogeneous control points `a₀ = P₀`, `a₁ = w·M`, `a₂ = P₁` and its
+/// middle weight `w`, and with `C` the ball's centre and `r` its radius every point of the arc
+/// `A(v)/W(v)` lies on the ball: `|A − C·W|² = r²·W²`. The ball touches its faces, or rides a
+/// rim's edge, so its centre moves square to each contact's line to it and so to the arc's plane,
+/// and the face is tangent to the ball along the arc: along the blend that identity holds to first
+/// order with `C` held, `(A − C·W)·(A′ − C·W′) = r²·W·W′`. Both sides are polynomials of degree 4
+/// in `v`, so their five Bernstein coefficients agree: five linear conditions on the rows'
+/// derivatives, which the true ones meet. The interpolant's meet them only as nearly as it fits,
+/// and where one piece of a face ends and the next begins each misses in its own way: the face's
+/// normal turns there, by little, but a ball rolled over the face later steps by its radius times
+/// that turn. The derivatives returned are the least-squares nearest that meet the conditions.
+/// None where the conditions do not determine one.
+fn tangent_rows(s: &Section, slopes: &[Vec3]) -> Option<[Vec3; 4]> {
+    let r = s.radius?;
+    let &[d0, d1, d2, dw] = slopes else {
+        return None;
+    };
+    let (m, w) = s.arc(r).ok()?;
+    let c = s.centre;
+    let e = [s.contact[0] - c, (m - c) * w, s.contact[1] - c];
+    // The unknowns: the three points' derivatives about the centre, and `r·w′`.
+    let at = ([d0, d1 - c * dw.x, d2], r * dw.x);
+    let z = Vec3::ZERO;
+    let rows: [([Vec3; 3], f64); 5] = [
+        ([e[0], z, z], 0.0),
+        ([e[1], e[0], z], -r),
+        ([e[2], e[1] * 4.0, e[0]], -4.0 * w * r),
+        ([z, e[2], e[1]], -r),
+        ([z, z, e[2]], 0.0),
+    ];
+    let dot = |a: &([Vec3; 3], f64), b: &([Vec3; 3], f64)| {
+        a.0[0].dot(b.0[0]) + a.0[1].dot(b.0[1]) + a.0[2].dot(b.0[2]) + a.1 * b.1
+    };
+    let mut gram = Vec::with_capacity(25);
+    let mut miss = Vec::with_capacity(5);
+    for a in &rows {
+        gram.extend(rows.iter().map(|b| dot(a, b)));
+        miss.push(dot(a, &at));
+    }
+    let l = crate::numeric::solve_dense(gram, miss, 5, 1).ok()?;
+    let (mut y, mut rho) = at;
+    for (a, &l) in rows.iter().zip(&l) {
+        for (yk, ak) in y.iter_mut().zip(a.0) {
+            *yk -= ak * l;
+        }
+        rho -= a.1 * l;
+    }
+    let left = rows
+        .iter()
+        .map(|a| dot(a, &(y, rho)).abs())
+        .fold(0.0, f64::max);
+    let size = rows.iter().map(|a| dot(a, &at).abs()).fold(0.0, f64::max);
+    if !left.is_finite() || left > 1e-6 * size && left > 1e-12 * r * r {
+        return None;
+    }
+    // An interpolant through sections of one smooth blend misses the conditions by little. One
+    // that misses them by much runs through sections that are no such family, as where a contact
+    // changes face between two of them, which the fit finds for itself and refuses: a slope that
+    // would move by more than a thousandth of itself is left as the interpolant has it.
+    let moved = (0..3)
+        .map(|k| (y[k] - at.0[k]).dot(y[k] - at.0[k]))
+        .sum::<f64>()
+        + (rho - at.1) * (rho - at.1);
+    let whole = at.0.iter().map(|d| d.dot(*d)).sum::<f64>() + at.1 * at.1;
+    if moved > 1e-6 * whole {
+        return None;
+    }
+    let dw = rho / r;
+    Some([y[0], y[1] + c * dw, y[2], Vec3::new(dw, 0.0, 0.0)])
+}
+
 /// The curve through `points` at `params`, piece by piece as a segment's [`Segment::even_steps`]
 /// are, each piece interpolated at its own and the pieces joined ([`joined_curve`]): a curve with
 /// the knots of the segment's own contact curves.
@@ -4005,7 +4152,7 @@ fn joined_knots(knots: &[&[f64]], p: usize) -> Option<Vec<f64>> {
 }
 
 /// Cubic curves, each ending where the next starts to within `near`, as one ([`joined_knots`]),
-/// through the point midway between the two ends where they meet.
+/// through the point midway between the two ends where they meet, each keeping its slope there.
 fn joined_curve(curves: &[&BSpline], near: f64) -> Option<BSpline> {
     let p = curves[0].degree();
     if curves.iter().any(|c| c.degree() != p || c.is_periodic()) {
@@ -4016,12 +4163,22 @@ fn joined_curve(curves: &[&BSpline], near: f64) -> Option<BSpline> {
     let mut ctrl: Vec<Vec3> = curves[0].control_points().to_vec();
     for c in &curves[1..] {
         let pts = c.control_points();
-        let last = ctrl.last_mut()?;
+        let n = ctrl.len();
+        let last = ctrl[n - 1];
         if last.dist(pts[0]) > near {
             return None;
         }
-        *last = (*last + pts[0]) * 0.5;
+        // The point next to the one where they meet goes with it, as a surface's row does
+        // ([`joined_surface`]), so the curve stays the joined surface's own edge.
+        let mid = (last + pts[0]) * 0.5;
+        if n >= 2 {
+            ctrl[n - 2] += mid - last;
+        }
+        ctrl[n - 1] = mid;
         ctrl.extend_from_slice(&pts[1..]);
+        if pts.len() > 2 {
+            ctrl[n] += mid - pts[0];
+        }
     }
     BSpline::new(p, knots, ctrl).ok()
 }
@@ -4067,12 +4224,36 @@ fn joined_surface(surfaces: &[&NurbsSurface], near: f64) -> Option<NurbsSurface>
                     return None;
                 }
             }
+            // Each piece's row next to the one where they meet goes with it, so the piece keeps
+            // its slope there, tangent to the ball it ends on ([`tangent_rows`]).
+            let from = ctrl.len();
+            ctrl.extend_from_slice(&pts[across..]);
+            if let Some(w) = w {
+                weights.extend_from_slice(&w[across..]);
+            }
+            let rows = pts.len() / across;
             for k in 0..across {
-                ctrl[n - across + k] = (ctrl[n - across + k] + pts[k]) * 0.5;
+                let (i, before, after) = (n - across + k, n - 2 * across + k, from + k);
+                let (was, mid) = (ctrl[i], (ctrl[i] + pts[k]) * 0.5);
+                if n >= 2 * across {
+                    ctrl[before] += mid - was;
+                }
+                if rows > 2 {
+                    ctrl[after] += mid - pts[k];
+                }
+                ctrl[i] = mid;
                 if let Some(w) = w {
-                    weights[n - across + k] = 0.5 * (weights[n - across + k] + w[k]);
+                    let mid = 0.5 * (weights[i] + w[k]);
+                    if n >= 2 * across {
+                        weights[before] += mid - weights[i];
+                    }
+                    if rows > 2 {
+                        weights[after] += mid - w[k];
+                    }
+                    weights[i] = mid;
                 }
             }
+            continue;
         }
         ctrl.extend_from_slice(&pts[skip..]);
         if let Some(w) = w {
@@ -4809,12 +4990,13 @@ fn swept_past(
     let rimmed = std::cell::Cell::new(false);
     let chordable = std::cell::Cell::new(false);
     let mut attempt = |ride: bool, chord: bool| {
-        let roll = |spine: bool, join: bool, joined: &mut bool| {
+        let roll_by = |spine: bool, join: bool, chord: bool, joined: &mut bool| {
             rolled(
                 ctx, body, picked, shape, from, names, spine, join, joined, spines, past, square,
                 false, ride, &rimmed, chord, &chordable,
             )
         };
+        let roll = |spine: bool, join: bool, joined: &mut bool| roll_by(spine, join, chord, joined);
         let limited = |join: bool, joined: &mut bool| {
             rolled(
                 ctx, body, picked, shape, from, names, false, join, joined, spines, past, square,
@@ -4822,6 +5004,19 @@ fn swept_past(
             )
         };
         roll(false, join, &mut joined)
+            // Where the ball has run on ahead of the chain to an end it dies out at, the chain's
+            // own sections there fold however they are taken: a chord's are tried at once.
+            .or_else(|e| {
+                if e == Error::Canceled || chord || !chordable.get() {
+                    return Err(e);
+                }
+                let mut with_chord = false;
+                let made = roll_by(false, join, true, &mut with_chord);
+                if made.is_ok() {
+                    joined = with_chord;
+                }
+                made.map_err(|_| e)
+            })
             .or_else(|e| {
                 if joined {
                     #[cfg(test)]
@@ -7427,6 +7622,94 @@ mod tests {
     fn edge_of(s: &NurbsSurface) -> BSpline {
         let c = s.iso_curve(false, 0.0);
         BSpline::new(3, c.knots().to_vec(), c.control_points().to_vec()).unwrap()
+    }
+
+    #[test]
+    fn slopes_held_tangent_keep_true_ones_and_bring_others_into_the_ball_s_tangent_planes() {
+        // A ball of radius 1 in the corner of the floor z = 0 and the wall of radius 5 round the
+        // z axis: its centre goes round the axis at radius 4, and every point of its section
+        // with it, so the rows' true derivatives are the points turned a quarter about z.
+        let r = 1.0;
+        let radial = Vec3::new(0.3f64.cos(), 0.3f64.sin(), 0.0);
+        let centre = radial * 4.0 + Vec3::Z * r;
+        // Any two faces: the slopes are found from the section's points alone.
+        let any = crate::primitive::block(&Frame::WORLD, Vec3::new(1.0, 1.0, 1.0), "b").unwrap();
+        let faces: Vec<FaceId> = any.face_ids().take(2).collect();
+        let sec = Section {
+            centre,
+            contact: [centre - Vec3::Z * r, centre + radial * r],
+            face: [faces[0], faces[1]],
+            radius: Some(r),
+            feet: None,
+        };
+        let (m, w) = sec.arc(r).unwrap();
+        let turned = |p: Point3| Vec3::Z.cross(p);
+        let truth = [
+            turned(sec.contact[0]),
+            turned(m) * w,
+            turned(sec.contact[1]),
+            Vec3::ZERO,
+        ];
+        // How far the face's slope along the blend leans out of the ball's tangent plane, at
+        // most, across the arc: the derivative of the arc's point `A/W` against the unit normal.
+        let lean = |d: &[Vec3; 4]| {
+            let a = [sec.contact[0], m * w, sec.contact[1]];
+            (0..=8)
+                .map(|i| {
+                    let v = i as f64 / 8.0;
+                    let b = [(1.0 - v) * (1.0 - v), 2.0 * v * (1.0 - v), v * v];
+                    let weight = b[0] + b[1] * w + b[2];
+                    let at = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / weight;
+                    let slope =
+                        (d[0] * b[0] + d[1] * b[1] + d[2] * b[2] - at * (b[1] * d[3].x)) / weight;
+                    (slope.dot(at - centre) / r).abs()
+                })
+                .fold(0.0, f64::max)
+        };
+        assert!(lean(&truth) <= 1e-14);
+        let kept = tangent_rows(&sec, &truth).expect("slopes");
+        for (k, t) in kept.iter().zip(&truth) {
+            assert!((*k - *t).norm() <= 1e-13);
+        }
+        // Slopes leaning out of those planes, as an interpolant's do by what it misses the
+        // blend by: brought into them, each moved by no more than it leaned.
+        let out = 1e-5;
+        let off = [
+            truth[0] + (sec.contact[0] - centre) * out,
+            truth[1] + (m - centre) * (out * w),
+            truth[2] - (sec.contact[1] - centre) * out,
+            Vec3::new(0.3 * out, 0.0, 0.0),
+        ];
+        assert!(lean(&off) > 0.1 * out);
+        let held = tangent_rows(&sec, &off).expect("slopes");
+        assert!(lean(&held) <= 1e-14, "{:e}", lean(&held));
+        for (h, o) in held.iter().zip(&off) {
+            assert!((*h - *o).norm() <= 4.0 * out);
+        }
+        // Slopes of no blend through the section, far out of the planes, are left alone.
+        let wild = [truth[0] + Vec3::Z * 0.5, truth[1], truth[2], truth[3]];
+        assert!(tangent_rows(&sec, &wild).is_none());
+    }
+
+    #[test]
+    fn joined_pieces_keep_their_slopes_where_they_meet() {
+        // Two pieces whose rows where they meet lie a fifth of the bound apart: the row next to
+        // it on either side goes with it to the row midway, so neither piece's slope there
+        // changes, and the joined curve stays the joined surface's edge.
+        let near = JOIN * FIT * tol::LINEAR;
+        let gap = 0.2 * near;
+        let (first, second) = (patch(0.0, 0.0), patch(1.0, gap));
+        let whole = joined_surface(&[&first, &second], near).expect("joined");
+        let slope = |s: &NurbsSurface, u: f64, v: f64| s.d1(u, v).1;
+        for v in [0.0, 0.3, 1.0] {
+            assert!((slope(&whole, 1.0 - 1e-12, v) - slope(&first, 1.0, v)).norm() <= 1e-10);
+            assert!((slope(&whole, 1.0 + 1e-12, v) - slope(&second, 1.0, v)).norm() <= 1e-10);
+        }
+        let edge = joined_curve(&[&edge_of(&first), &edge_of(&second)], near).expect("joined");
+        for i in 0..=20 {
+            let u = 0.1 * i as f64;
+            assert!(edge.eval(u).dist(whole.eval(u, 0.0)) <= 1e-15);
+        }
     }
 
     #[test]
