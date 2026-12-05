@@ -17,7 +17,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{Roll, Segment, unsupported};
+use super::{Roll, Section, Segment, piece::Piece, unsupported};
 use crate::{
     Result, check,
     ctx::Ctx,
@@ -48,6 +48,12 @@ pub(in crate::blend) struct Spec {
     /// continued, whatever faces of the body lie there, as where the piece runs on past a corner
     /// into the air ([`super::super::rolled_mixed`]).
     pub own_past: bool,
+}
+
+/// Whether a segment that is `piece` outright is built so in a solid: a cylinder is, its contacts
+/// lines and the faces behind them planes.
+pub(super) fn exact(piece: &Piece) -> bool {
+    matches!(piece, Piece::Tube(_))
 }
 
 /// One coedge of a loop being built: the edge, whether against its parameter, and its parameter
@@ -93,13 +99,12 @@ pub(super) fn solid(
     // chain takes out of that plane: `q2` where the arc's plane meets the kept plane, past the
     // chain's line there.
     let n_keep = keep_plane.frame.z;
-    let behind = |t: f64, guess: Option<super::Guess>| -> Result<Behind> {
-        let sec = roll.section(t, guess)?;
+    let behind_of = |sec: &Section, t: f64| -> Result<Behind> {
         let (p, d, _) = roll.frame(roll.place(t))?;
         let (ck, cl) = (sec.contact[kk], sec.contact[kl]);
         let arc_normal = (sec.contact[0] - sec.centre).cross(sec.contact[1] - sec.centre);
         let (Some(off), Some(on)) = (
-            roll.behind_way(kl, &sec, lift),
+            roll.behind_way(kl, sec, lift),
             arc_normal.cross(n_keep).unit(),
         ) else {
             return unsupported("made as a solid whose section closes up");
@@ -120,13 +125,22 @@ pub(super) fn solid(
             guess: sec.guess(),
         })
     };
+    let behind = |t: f64, guess: Option<super::Guess>| -> Result<Behind> {
+        behind_of(&roll.section(t, guess)?, t)
+    };
 
     // Each segment's two curves behind its contacts, interpolated at its own parameters, so they
     // share its knots and each closing face is the ruled surface between two of them.
-    let mut q1s: Vec<BSpline> = Vec::with_capacity(segments.len());
-    let mut q2s: Vec<BSpline> = Vec::with_capacity(segments.len());
+    // A segment that is a closed-form piece has lines there, drawn between its ends.
+    let mut q1s: Vec<Option<BSpline>> = Vec::with_capacity(segments.len());
+    let mut q2s: Vec<Option<BSpline>> = Vec::with_capacity(segments.len());
     for sg in segments {
         ctx.poll()?;
+        if sg.exact().is_some() {
+            q1s.push(None);
+            q2s.push(None);
+            continue;
+        }
         let steps = sg.even_steps();
         if steps.iter().any(|p| p.len() < 4) {
             return unsupported("made as a solid of too few sections");
@@ -169,8 +183,8 @@ pub(super) fn solid(
         if !same(&q1) || !same(&q2) {
             return unsupported("made as a solid of a segment not fitted on even steps");
         }
-        q1s.push(q1);
-        q2s.push(q2);
+        q1s.push(Some(q1));
+        q2s.push(Some(q2));
     }
 
     let mut out = Brep::new();
@@ -208,8 +222,18 @@ pub(super) fn solid(
     }
     let mut at: Vec<Bound> = Vec::with_capacity(bounds.len());
     for (bi, &s) in bounds.iter().enumerate() {
-        let sec = roll.section(s, None)?;
-        let b = behind(s, Some(sec.guess()))?;
+        // Where a segment either side is a closed-form piece, the section is the piece's own, so
+        // the piece's lines end on it exactly.
+        let owner = [bi.checked_sub(1), (bi < segments.len()).then_some(bi)]
+            .into_iter()
+            .flatten()
+            .find_map(|j| segments[j].exact())
+            .map(|ex| ex.piece.section(ex.end(s), roll.radius));
+        let sec = match owner {
+            Some(sec) => sec,
+            None => roll.section(s, None)?,
+        };
+        let b = behind_of(&sec, s)?;
         let vk = vertex_at(&mut out, b.keep);
         let vl = vertex_at(&mut out, b.lifted);
         let v1 = vertex_at(&mut out, b.q1);
@@ -245,10 +269,34 @@ pub(super) fn solid(
         let contact = |out: &mut Brep, c: &BSpline, from: VertexId, to: VertexId| {
             vec![out.add_edge(Curve::BSpline(c.clone()), (sg.a, sg.b), from, to)]
         };
+        let (Some(q1), Some(q2), None) = (&q1s[j], &q2s[j], sg.exact()) else {
+            // A closed-form piece: its contacts its own lines, in their own parameter, its place
+            // along the piece; the curves behind them the lines between the ends' points.
+            let ex = sg.exact().expect("a piece has no fitted curves");
+            let (ta, tb) = (ex.end(sg.a), ex.end(sg.b));
+            if tb <= ta {
+                return unsupported("made as a solid of a piece that runs against its chain");
+            }
+            let own = |out: &mut Brep, k: usize, from: VertexId, to: VertexId| {
+                let (c, shift) = ex.piece.contact(k, roll.radius);
+                vec![out.add_edge(c, (ta - shift, tb - shift), from, to)]
+            };
+            let ck = own(&mut out, kk, lo[0], hi[0]);
+            let cl = own(&mut out, kl, lo[1], hi[1]);
+            let between = |out: &mut Brep, k: usize| -> Result<EdgeId> {
+                let (pa, pb) = (out.vertex(lo[k]).point, out.vertex(hi[k]).point);
+                line(out, (lo[k], pa), (hi[k], pb))
+            };
+            let e1 = between(&mut out, 2)?;
+            let e2 = between(&mut out, 3)?;
+            contacts.push([ck, cl]);
+            pieces.push([e1, e2]);
+            continue;
+        };
         let ck = contact(&mut out, &sg.contact()[kk], lo[0], hi[0]);
         let cl = contact(&mut out, &sg.contact()[kl], lo[1], hi[1]);
-        let e1 = out.add_edge(Curve::BSpline(q1s[j].clone()), (sg.a, sg.b), lo[2], hi[2]);
-        let e2 = out.add_edge(Curve::BSpline(q2s[j].clone()), (sg.a, sg.b), lo[3], hi[3]);
+        let e1 = out.add_edge(Curve::BSpline(q1.clone()), (sg.a, sg.b), lo[2], hi[2]);
+        let e2 = out.add_edge(Curve::BSpline(q2.clone()), (sg.a, sg.b), lo[3], hi[3]);
         contacts.push([ck, cl]);
         pieces.push([e1, e2]);
     }
@@ -288,6 +336,88 @@ pub(super) fn solid(
                 dir: Vec2::new(0.0, 1.0),
             })
         };
+        let (Some(q1), Some(q2), None) = (&q1s[j], &q2s[j], sg.exact()) else {
+            let ex = sg.exact().expect("a piece has no fitted curves");
+            let piece = &ex.piece;
+            let (ta, tb) = (ex.end(a), ex.end(b));
+            // The blend face on the piece's own surface, whose natural normal points away from
+            // the ball's centres: each contact along its parameter line, each end's arc, the
+            // section's own, found on it by projection from where it starts.
+            let surface = piece.surface(roll.radius);
+            let point = |out: &Brep, v: VertexId| out.vertex(v).point;
+            let seeded = |out: &Brep, e: EdgeId, rev: bool, t: f64| {
+                let x = out.edge(e);
+                let at = if rev { x.range.1 } else { x.range.0 };
+                let p = x.curve.as_ref().expect("an arc has a curve").eval(at);
+                Some(PCurve::Projected {
+                    seed: piece.uv(p, t),
+                })
+            };
+            let own = |k: usize| Some(piece.row(k, &|| Vec2::ZERO));
+            let mut blend = forward(c0, own(0));
+            blend.push((hi.arc, false, seeded(&out, hi.arc, false, tb)));
+            blend.extend(back(c1, own(1)));
+            blend.push((lo.arc, true, seeded(&out, lo.arc, true, ta)));
+            // The loop as given runs from contact 0 at the start round by the end: anticlockwise
+            // in the surface's parameters or not as the piece lays them out. The face is turned
+            // to face the ball, so its loop runs clockwise in them.
+            let (i0, i1) = if kk == 0 { (0, 1) } else { (1, 0) };
+            let corners = [
+                piece.uv(point(&out, lo.v[i0]), ta),
+                piece.uv(point(&out, hi.v[i0]), tb),
+                piece.uv(point(&out, hi.v[i1]), tb),
+                piece.uv(point(&out, lo.v[i1]), ta),
+            ];
+            let area: f64 = (0..4)
+                .map(|i| {
+                    let (p, q) = (corners[i], corners[(i + 1) % 4]);
+                    p.x * q.y - q.x * p.y
+                })
+                .sum();
+            let blend = if area > 0.0 { turned(blend) } else { blend };
+            let f = out.add_face(surface.clone(), true, roll.names_over(sg, names));
+            let specs = specs(&out, f, blend);
+            out.add_loop(f, specs);
+            faces.push(f);
+            let half = piece.middle(0.5 * (ta + tb), roll.radius);
+            let x = surface.eval(half.x, half.y);
+            let middle = (inside.keep + inside.lifted + inside.q1 + inside.q2 + x) / 5.0;
+            // Behind the lifted contact, and across to the kept side: planes, each between two
+            // parallel lines.
+            for (bottom, top, side_lo, side_hi, ks) in [
+                (cl.clone(), e1, lo.lifted, hi.lifted, [1, 2]),
+                (vec![e1], e2, lo.across, hi.across, [2, 3]),
+            ] {
+                let pts = [
+                    point(&out, lo.v[ks[0]]),
+                    point(&out, hi.v[ks[0]]),
+                    point(&out, hi.v[ks[1]]),
+                    point(&out, lo.v[ks[1]]),
+                ];
+                let normal = (pts[1] - pts[0]).cross(pts[3] - pts[0]);
+                let Some(normal) = normal.unit() else {
+                    return unsupported("made as a solid whose section closes up");
+                };
+                let plane = Plane {
+                    frame: Frame::new(pts[0], normal, pts[1] - pts[0])?,
+                };
+                let centre = (pts[0] + pts[1] + pts[2] + pts[3]) / 4.0;
+                let mut loop_ = forward(&bottom, None);
+                loop_.extend([
+                    (side_hi, false, None),
+                    (top, true, None),
+                    (side_lo, true, None),
+                ]);
+                faces.push(plane_face(
+                    &mut out,
+                    plane,
+                    centre - middle,
+                    loop_,
+                    [FaceName::new(MARK, "behind")],
+                )?);
+            }
+            continue;
+        };
         // The blend face, facing the ball.
         let surface = Surface::Nurbs(Box::new(sg.surface().clone()));
         let x = surface.eval(mid, 0.5);
@@ -320,15 +450,8 @@ pub(super) fn solid(
             )
         };
         for (s0, s1, bottom, top, side_lo, side_hi) in [
-            (
-                &sg.contact()[kl],
-                &q1s[j],
-                cl.clone(),
-                e1,
-                lo.lifted,
-                hi.lifted,
-            ),
-            (&q1s[j], &q2s[j], vec![e1], e2, lo.across, hi.across),
+            (&sg.contact()[kl], q1, cl.clone(), e1, lo.lifted, hi.lifted),
+            (q1, q2, vec![e1], e2, lo.across, hi.across),
         ] {
             let surface = Surface::Nurbs(Box::new(ruled(s0, s1)?));
             let x = surface.eval(mid, 0.5);

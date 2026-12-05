@@ -6003,9 +6003,10 @@ fn rolled(
         };
         // A segment whose section is the same all along, moved or turned, is its cylinder or
         // torus outright ([`piece`]). A piece made as a solid of its own is fitted throughout.
-        if square.is_none()
-            && let Some(p) = piece::exact_of(&roll, a, b)
-        {
+        let whole = |p: &piece::Exact| {
+            square.is_none_or(|(spec, _)| spec.keep.is_some() && tool::exact(&p.piece))
+        };
+        if let Some(p) = piece::exact_of(&roll, a, b).filter(whole) {
             segments.push(Segment {
                 a,
                 b,
