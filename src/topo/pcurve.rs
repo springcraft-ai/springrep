@@ -125,12 +125,7 @@ pub(crate) fn fit_spline(
             continue;
         }
         let p = curve.eval(t);
-        let q = if s.eval(q.x, q.y).dist(p) <= SPLINE_FIT {
-            Some(*q)
-        } else {
-            settle(s, p, *q, held)
-        };
-        if let Some(q) = q {
+        if let Some(q) = settle(s, p, *q, held) {
             ts.push(t);
             uvs.push(q);
         }
@@ -198,14 +193,15 @@ fn nearest_param(curve: &Curve, p: Point3, guess: f64, (lo, hi): (f64, f64)) -> 
     }
 }
 
-/// Parameters near `uv` where `s` reaches `p` to within a tenth of [`SPLINE_FIT`], by damped
-/// Gauss–Newton steps, each the least change that meets the linearised map; with `held`, `u`
-/// (`Some(true)`) or `v` stays as it is.
+/// Parameters near `uv` where `s` reaches `p` to within [`SPLINE_FIT`], settled to its foot on `s`
+/// by damped Gauss–Newton steps (Nocedal and Wright 2006, ch. 10), each the least change that meets
+/// the linearized map; with `held`, `u` (`Some(true)`) or `v` stays as it is.
 fn settle(s: &Surface, p: Point3, mut uv: Vec2, held: Option<bool>) -> Option<Vec2> {
+    let eps = 1e-14 * (1.0 + p.norm());
     for _ in 0..64 {
         let (at, su, sv) = s.d1(uv.x, uv.y);
         let r = p - at;
-        if r.norm() <= 0.1 * SPLINE_FIT {
+        if r.norm() <= eps {
             return Some(uv);
         }
         let (a, b, d) = (su.dot(su), su.dot(sv), sv.dot(sv));
@@ -219,6 +215,9 @@ fn settle(s: &Surface, p: Point3, mut uv: Vec2, held: Option<bool>) -> Option<Ve
             return None;
         }
         uv = Vec2::new(uv.x + x, uv.y + y);
+        if (su * x + sv * y).norm() <= eps {
+            break;
+        }
     }
     let at = s.eval(uv.x, uv.y);
     (at.dist(p) <= SPLINE_FIT).then_some(uv)
@@ -1073,6 +1072,44 @@ mod tests {
             assert!(uv.dist(Vec2::new(t, t)) <= 1e-9, "{t}: {uv:?}");
             let off = sheet.eval(uv.x, uv.y).dist(curve.eval(t));
             assert!(off <= SPLINE_FIT, "{t}: {off:e}");
+        }
+    }
+
+    // A short final span whose penultimate point lies slightly off the curve tangentially (still
+    // within SPLINE_FIT) produces a large slope error that causes cubic interpolation to overshoot
+    // on the neighboring span unless every interior point is settled to its foot on the surface.
+    #[test]
+    fn a_spline_pcurve_settles_points_beside_a_short_end_span() {
+        use crate::geom::{Line, Plane};
+        let plane = Surface::Plane(Plane {
+            frame: Frame::new(Point3::ZERO, Vec3::Z, Vec3::X).unwrap(),
+        });
+        for z_off in [0.0, 0.4 * SPLINE_FIT] {
+            let curve = Curve::Line(Line {
+                origin: Point3::new(0.0, 0.0, z_off),
+                dir: Vec3::new(1.0, 1.0, 0.0),
+            });
+            let mut pts: Vec<Vec2> = (0..32)
+                .map(|i| {
+                    let t = i as f64 / 32.0;
+                    Vec2::new(t, t)
+                })
+                .collect();
+            // Penultimate point 1e-8 before t = 1, perturbed tangentially by 2e-9 (< 0.1*SPLINE_FIT).
+            pts.push(Vec2::new(1.0 - 1e-8 + 2e-9, 1.0 - 1e-8 - 2e-9));
+            pts.push(Vec2::new(1.0, 1.0));
+            let spline = fit_spline(&plane, &curve, (0.0, 1.0), &pts)
+                .expect("short end span must settle and fit");
+            for i in 0..=200 {
+                let t = i as f64 / 200.0;
+                let uv = spline_uv(&spline, t);
+                let off = plane.eval(uv.x, uv.y).dist(curve.eval(t));
+                assert!(off <= SPLINE_FIT, "z_off={z_off:e} t={t}: off={off:e}");
+            }
+            let near = 1.0 - 5e-7;
+            let uv = spline_uv(&spline, near);
+            let off = plane.eval(uv.x, uv.y).dist(curve.eval(near));
+            assert!(off <= SPLINE_FIT, "z_off={z_off:e} near end: off={off:e}");
         }
     }
 
