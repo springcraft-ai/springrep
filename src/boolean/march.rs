@@ -39,9 +39,11 @@ fn onto_domain_edge(
     b: &Surface,
     p: Point3,
     uv: UvPair,
+    heading: Option<Vec3>,
     reach: f64,
+    min_sep: f64,
 ) -> Option<(Point3, UvPair)> {
-    for (s, other, at) in [(a, b, uv.0), (b, a, uv.1)] {
+    for (s, other, at, other_at) in [(a, b, uv.0, uv.1), (b, a, uv.1, uv.0)] {
         let Surface::Nurbs(n) = s else { continue };
         let ((u0, u1), (v0, v1)) = n.domain();
         let (_, su, sv) = s.d1(at.x, at.y);
@@ -62,7 +64,11 @@ fn onto_domain_edge(
                 }
             };
             let (lo, hi) = if along_u { (v0, v1) } else { (u0, u1) };
-            let gap = |t: f64| super::csi::signed_distance(other, iso(t));
+            let gap = |t: f64| {
+                let q = iso(t);
+                let uo = other.project_near(q, other_at);
+                (q - other.eval(uo.x, uo.y)).dot(other.normal(uo.x, uo.y))
+            };
             let mut t = if along_u { at.y } else { at.x };
             let h = 1e-7 * (hi - lo);
             for _ in 0..50 {
@@ -77,8 +83,19 @@ fn onto_domain_edge(
                 t = (t - f / df).clamp(lo, hi);
             }
             let q = iso(t);
-            if gap(t).abs() <= 1e-2 * tol::LINEAR && q.dist(p) <= reach {
-                return Some((q, params(a, b, q)));
+            let (ua, ub) = (a.project_near(q, uv.0), b.project_near(q, uv.1));
+            if min_sep > 0.0 && uv_sep(a, ua, ub) <= min_sep {
+                continue;
+            }
+            let on_a = a.eval(ua.x, ua.y).dist(q) <= 1e-2 * tol::LINEAR;
+            let on_b = b.eval(ub.x, ub.y).dist(q) <= 1e-2 * tol::LINEAR;
+            if on_a
+                && on_b
+                && q.dist(p) <= reach
+                && heading.is_none_or(|dir| (q - p).dot(dir) >= -tol::LINEAR)
+                && (q.dist(p) <= 10.0 * tol::LINEAR || joined(a, b, p, q, Some(uv)))
+            {
+                return Some((q, (ua, ub)));
             }
         }
     }
@@ -253,10 +270,39 @@ fn crossing_directions(a: &Surface, b: &Surface, c: Point3) -> Vec<Vec3> {
         .collect()
 }
 
+/// A walked branch of `a ∩ b` prior to curve fitting.
+pub(crate) struct WalkedBranch {
+    pub points: Vec<Point3>,
+    pub uvs: Vec<UvPair>,
+    pub closed: bool,
+}
+
+/// Separation between two parameter pairs on `s`, wrapping periodic parameters.
+fn uv_sep(s: &Surface, a: Vec2, b: Vec2) -> f64 {
+    let diff = |x: f64, y: f64, per: Option<f64>| {
+        let d = x - y;
+        per.map_or(d, |p| d - (d / p).round() * p)
+    };
+    Vec2::new(diff(a.x, b.x, s.u_period()), diff(a.y, b.y, s.v_period())).norm()
+}
+
+/// Minimum UV separation kept between the two sheets of a same-surface walk so it cannot collapse
+/// onto the diagonal `ua == ub`.
+fn sheet_min_sep(s: &Surface) -> f64 {
+    match s {
+        Surface::Nurbs(n) => {
+            let ((u0, u1), (v0, v1)) = n.domain();
+            1e-5 * (u1 - u0).hypot(v1 - v0).max(1.0)
+        }
+        _ => 1e-5,
+    }
+}
+
 /// One direction of a branch from `p0`, whose parameters on the two surfaces are `uv0`, with
 /// every point's parameters, and whether it closed back to `p0`. A walk that stops short of the
 /// region's edge because the surfaces become tangent ends on the point where they touch, when
 /// there is one: two branches cross there.
+#[allow(clippy::too_many_arguments)]
 fn walk(
     a: &Surface,
     b: &Surface,
@@ -265,8 +311,10 @@ fn walk(
     sign: f64,
     h_max: f64,
     known: &[Point3],
+    same_surface: bool,
 ) -> (Vec<(Point3, UvPair)>, bool, Option<Point3>) {
     let h_min = h_max * 1e-7;
+    let min_sep = if same_surface { sheet_min_sep(a) } else { 0.0 };
     let mut pts = vec![(p0, uv0)];
     let (mut p, mut uv) = (p0, uv0);
     let mut h = h_max;
@@ -281,7 +329,11 @@ fn walk(
         let t = t * sign;
         heading = Some(t);
         let t0 = *start.get_or_insert(t);
-        let from = hint(a, b, uv);
+        let from = if same_surface {
+            Some(uv)
+        } else {
+            hint(a, b, uv)
+        };
         // Where the surfaces nearly coincide the step follows the gap's zero contour on `a`
         // instead, so it never settles across a thin lens.
         let next = |h: f64| match from {
@@ -296,6 +348,10 @@ fn walk(
         let mut accepted = None;
         while h >= h_min {
             if let Some((r, ruv)) = next(h) {
+                if same_surface && uv_sep(a, ruv.0, ruv.1) <= min_sep {
+                    h *= 0.5;
+                    continue;
+                }
                 let step = r.dist(p);
                 let turn_ok =
                     tangent(a, b, ruv).is_some_and(|tr| (tr * sign).dot(t) > MAX_TURN.cos());
@@ -323,7 +379,12 @@ fn walk(
             // The first step shows how tightly the curve turns at `p0`: closing across a gap much
             // wider than it can skip a fold there, so the walk closes in on `p0` in steps first.
             let first = pts.get(1).map_or(f64::INFINITY, |q| q.0.dist(p0));
-            if gap <= 2.0 * first && joined(a, b, r, p0, hint(a, b, ruv)) {
+            let close_hint = if same_surface {
+                Some(ruv)
+            } else {
+                hint(a, b, ruv)
+            };
+            if gap <= 2.0 * first && joined(a, b, r, p0, close_hint) {
                 if gap > tol::LINEAR {
                     pts.push((r, ruv));
                 }
@@ -341,8 +402,13 @@ fn walk(
     // A walk the edge of a bounded surface's parameters stops ends on that edge exactly, where the
     // vertex its face's boundary meets the other surface at lies: its last point, as close as the
     // shortest step got, can miss that vertex by more than the tolerance.
+    let edge_reach = if stalled {
+        (0.05 * h_max).max(10.0 * tol::LINEAR)
+    } else {
+        (10.0 * h_min).max(10.0 * tol::LINEAR)
+    };
     if pts.len() > 1
-        && let Some(q) = onto_domain_edge(a, b, p, uv, (10.0 * h_min).max(10.0 * tol::LINEAR))
+        && let Some(q) = onto_domain_edge(a, b, p, uv, heading, edge_reach, min_sep)
     {
         without_approach(&mut pts, q.0);
         if pts.len() > 1 && pts[pts.len() - 1].0.dist(q.0) <= tol::LINEAR {
@@ -351,11 +417,14 @@ fn walk(
         pts.push(q);
         return (pts, false, None);
     }
+    if same_surface {
+        return (pts, false, None);
+    }
     let end = touching_point(a, b, p)
         .filter(|&q| q.dist(p) <= h_max && heading.is_none_or(|t| (q - p).dot(t) >= -tol::LINEAR));
     // A known point of both surfaces in the band where they were found to touch is that
     // touching, exactly: the search finds a touching of high order only to a few millionths.
-    let onto = heading.and_then(|t| stalled_onto(a, b, p, t, h_max, known));
+    let onto = heading.and_then(|t| stalled_onto(a, b, p, uv, t, h_max, known));
     let end = match (end, onto) {
         (Some(q), Some(k)) if same_crossing(a, b, q, k, h_max) => Some(k),
         (end, _) => end,
@@ -374,9 +443,9 @@ fn walk(
         if q.dist(p) <= tol::LINEAR && pts.len() > 1 {
             pts.pop();
         }
-        pts.push((q, params(a, b, q)));
+        pts.push((q, (a.project_near(q, uv.0), b.project_near(q, uv.1))));
     } else if let Some(q) = onto {
-        pts.push((q, params(a, b, q)));
+        pts.push((q, (a.project_near(q, uv.0), b.project_near(q, uv.1))));
     }
     (pts, false, end)
 }
@@ -409,11 +478,15 @@ fn stalled_onto(
     a: &Surface,
     b: &Surface,
     p: Point3,
+    uv: UvPair,
     t: Vec3,
     h_max: f64,
     known: &[Point3],
 ) -> Option<Point3> {
-    let on_both = |x: Point3| distance_to(a, x).max(distance_to(b, x));
+    let on_both = |x: Point3| {
+        let (ua, ub) = (a.project_near(x, uv.0), b.project_near(x, uv.1));
+        a.eval(ua.x, ua.y).dist(x).max(b.eval(ub.x, ub.y).dist(x))
+    };
     known
         .iter()
         .copied()
@@ -422,8 +495,10 @@ fn stalled_onto(
             along > tol::LINEAR && q.dist(p) <= h_max && on_both(q) <= tol::LINEAR
         })
         .filter(|&q| {
-            let (ua, ub) = params(a, b, q);
+            let (ua, ub) = (a.project_near(q, uv.0), b.project_near(q, uv.1));
             a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y)).norm() <= tol::TANGENT
+                || super::arrange::folded(a, ua)
+                || super::arrange::folded(b, ub)
         })
         .filter(|&q| (1..4).all(|k| on_both(p.lerp(q, k as f64 / 4.0)) <= 0.5 * tol::LINEAR))
         .max_by(|x, y| (*x - p).dot(t).total_cmp(&(*y - p).dot(t)))
@@ -441,6 +516,7 @@ fn sharp(s: &Surface, uv: Vec2) -> bool {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn branch(
     a: &Surface,
     b: &Surface,
@@ -449,11 +525,12 @@ fn branch(
     h_max: f64,
     known: &[Point3],
     crossings: &mut Vec<Point3>,
+    same_surface: bool,
 ) -> Branch {
     // A loop back to a seed where a surface comes to a sharp point has a corner there, which a
     // closed fit would round off: the branch starts and ends at the seed instead.
     let tip = sharp(a, p0.1.0) || sharp(b, p0.1.1);
-    let (mut fwd, closed, end) = walk(a, b, region, p0, 1.0, h_max, known);
+    let (mut fwd, closed, end) = walk(a, b, region, p0, 1.0, h_max, known, same_surface);
     crossings.extend(end);
     if closed {
         if tip {
@@ -461,7 +538,8 @@ fn branch(
         }
         return Branch::new(fwd, closed && !tip, Vec::new());
     }
-    let (mut back, back_closed, back_end) = walk(a, b, region, p0, -1.0, h_max, known);
+    let (mut back, back_closed, back_end) =
+        walk(a, b, region, p0, -1.0, h_max, known, same_surface);
     crossings.extend(back_end);
     if back_closed && tip {
         back.push(p0);
@@ -473,8 +551,11 @@ fn branch(
 }
 
 /// `p` with its parameters on both surfaces, where it lies within the tolerance of both.
-fn on_both(a: &Surface, b: &Surface, p: Point3) -> Option<(Point3, UvPair)> {
-    let uv = params(a, b, p);
+fn on_both(a: &Surface, b: &Surface, p: Point3, hint: Option<UvPair>) -> Option<(Point3, UvPair)> {
+    let uv = match hint {
+        Some((ha, hb)) => (a.project_near(p, ha), b.project_near(p, hb)),
+        None => params(a, b, p),
+    };
     let near = |s: &Surface, w: Vec2| s.eval(w.x, w.y).dist(p) <= tol::LINEAR;
     (near(a, uv.0) && near(b, uv.1)).then_some((p, uv))
 }
@@ -490,29 +571,145 @@ pub(crate) fn trace(
     region: &Aabb,
     seeds: &[Point3],
 ) -> Result<(Vec<SsiCurve>, Vec<Point3>)> {
+    let seeded: Vec<(Point3, Option<UvPair>)> = seeds.iter().map(|&p| (p, None)).collect();
+    let (mut branches, mut crossings) = walk_branches(ctx, a, b, region, &seeded, seeds, false)?;
+    // A crossing found where the walk stalls in a band the surfaces share within the tolerance can
+    // lie off the curve the walk was on, so no curve fits through both; the branch then ends where
+    // the walk stopped, as it would have without the crossing.
+    loop {
+        ctx.poll()?;
+        match fit_branches(a, b, &branches) {
+            Ok(out) => return Ok((out, crossings)),
+            Err((i, e)) => {
+                let bad = std::mem::take(&mut branches[i].ends);
+                // A walk that leaves a known point of both surfaces and comes back to it within
+                // the tolerance found no curve: where a curve leaves a bounded surface at its
+                // corner, the points beside the corner are on both only to the tolerance.
+                let br = &branches[i];
+                let (first, last) = (br.points[0], br.points[br.points.len() - 1]);
+                let known = seeds.iter().any(|s| s.dist(first) <= tol::LINEAR);
+                let short = matches!(&e, Error::Numerical(m) if m == crate::geom::SHORT_BRANCH);
+                let back = !br.closed && br.from.is_none() && first.dist(last) <= tol::LINEAR;
+                if bad.is_empty() && short && known && back {
+                    branches.remove(i);
+                    continue;
+                }
+                if bad.is_empty() {
+                    return Err(e);
+                }
+                let is_bad = |p: Point3| bad.iter().any(|q| q.dist(p) <= tol::LINEAR);
+                crossings.retain(|&c| !is_bad(c));
+                branches.retain(|br| br.from.is_none_or(|c| !is_bad(c)));
+                for br in &mut branches {
+                    br.ends.retain(|&c| !is_bad(c));
+                    for end in [br.points.len() - 1, 0] {
+                        if br.points.len() > 2 && is_bad(br.points[end]) {
+                            br.points.remove(end);
+                            br.uvs.remove(end);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Walks every branch of `a ∩ b` through `seeds` within `region`, returning raw walked polylines
+/// and `(ua, ub)` pairs before curve fitting.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk_seeded(
+    ctx: &Ctx,
+    a: &Surface,
+    b: &Surface,
+    region: &Aabb,
+    seeds: &[(Point3, Option<UvPair>)],
+    known: &[Point3],
+    same_surface: bool,
+) -> Result<(Vec<WalkedBranch>, Vec<Point3>)> {
+    let (branches, crossings) = walk_branches(ctx, a, b, region, seeds, known, same_surface)?;
+    let out = branches
+        .into_iter()
+        .map(|br| WalkedBranch {
+            points: br.points,
+            uvs: br.uvs,
+            closed: br.closed,
+        })
+        .collect();
+    Ok((out, crossings))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_branches(
+    ctx: &Ctx,
+    a: &Surface,
+    b: &Surface,
+    region: &Aabb,
+    seeds: &[(Point3, Option<UvPair>)],
+    known: &[Point3],
+    same_surface: bool,
+) -> Result<(Vec<Branch>, Vec<Point3>)> {
     let h_max = (region.diagonal() / 40.0).max(1e-6);
+    let mut seed_pts: Vec<Point3> = seeds.iter().map(|s| s.0).collect();
+    seed_pts.extend_from_slice(known);
+    let min_sep = if same_surface { sheet_min_sep(a) } else { 0.0 };
     let mut branches: Vec<Branch> = Vec::new();
     let mut crossings = Vec::new();
-    for &s in seeds {
+    for &(s, uv_hint) in seeds {
         ctx.poll()?;
         // A seed already on both to the tolerance, as an edge's meeting with the other face is,
         // starts a branch where Newton's steps cannot settle it closer: beside a bounded surface's
         // edge, where its nearest point stalls on the boundary, or where the surfaces cross at so
         // shallow an angle that the steps wander along the band they share.
-        let Some((p, uv)) = refine_onto_both_near(a, b, s, None).or_else(|| on_both(a, b, s))
+        let Some((p, uv)) =
+            refine_onto_both_near(a, b, s, uv_hint).or_else(|| on_both(a, b, s, uv_hint))
         else {
             continue;
         };
+        if same_surface && uv_sep(a, uv.0, uv.1) <= min_sep {
+            continue;
+        }
         if !inside(region, p) || tangent(a, b, uv).is_none() {
             continue;
         }
-        if branches
-            .iter()
-            .any(|br| on_branch(a, b, p, uv, &br.points, 0.25 * h_max))
-        {
+        let seen = branches.iter().any(|br| {
+            if same_surface {
+                br.points.windows(2).enumerate().any(|(i, w)| {
+                    let d = w[1] - w[0];
+                    let l2 = d.norm2();
+                    let t = if l2 > 0.0 {
+                        ((p - w[0]).dot(d) / l2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    if p.dist(w[0] + d * t) > 0.25 * h_max {
+                        return false;
+                    }
+                    let (ua0, ub0) = br.uvs[i];
+                    let (ua1, ub1) = br.uvs[i + 1];
+                    let ua = ua0.lerp(ua1, t);
+                    let ub = ub0.lerp(ub1, t);
+                    let tol_a = 2.0 * uv_sep(a, ua0, ua1) + min_sep;
+                    let tol_b = 2.0 * uv_sep(a, ub0, ub1) + min_sep;
+                    (uv_sep(a, uv.0, ua) <= tol_a && uv_sep(a, uv.1, ub) <= tol_b)
+                        || (uv_sep(a, uv.0, ub) <= tol_b && uv_sep(a, uv.1, ua) <= tol_a)
+                })
+            } else {
+                on_branch(a, b, p, uv, &br.points, 0.25 * h_max)
+            }
+        });
+        if seen {
             continue;
         }
-        let br = branch(a, b, region, (p, uv), h_max, seeds, &mut crossings);
+        let br = branch(
+            a,
+            b,
+            region,
+            (p, uv),
+            h_max,
+            &seed_pts,
+            &mut crossings,
+            same_surface,
+        );
         // A seed on a crossing can walk straight into it both ways: that is a point, not a
         // branch, and the branches through the crossing are traced from it below.
         if br.points.iter().any(|q| q.dist(br.points[0]) > tol::LINEAR) {
@@ -521,7 +718,7 @@ pub(crate) fn trace(
     }
     // Every branch through a crossing is traced from it, since seeds may reach only one of them.
     let mut k = 0;
-    while k < crossings.len() {
+    while !same_surface && k < crossings.len() {
         ctx.poll()?;
         let c = crossings[k];
         k += 1;
@@ -541,7 +738,7 @@ pub(crate) fn trace(
                 continue;
             };
             let sign = if t.dot(d) >= 0.0 { 1.0 } else { -1.0 };
-            let (pts, _, end) = walk(a, b, region, (q, quv), sign, h_max, seeds);
+            let (pts, _, end) = walk(a, b, region, (q, quv), sign, h_max, &seed_pts, false);
             // A branch already traced through `c` passes near where this one is half a step out.
             let probe = pts
                 .iter()
@@ -586,47 +783,12 @@ pub(crate) fn trace(
     // A loop inside which the surfaces never part by more than the tolerance is where they touch:
     // it bounds no region of either.
     branches.retain(|br| !br.closed || lens_deeper(a, b, br, tol::LINEAR));
-    let crossings = merge_crossings(a, b, crossings, &mut branches, h_max);
-    // A crossing found where the walk stalls in a band the surfaces share within the tolerance can
-    // lie off the curve the walk was on, so no curve fits through both; the branch then ends where
-    // the walk stopped, as it would have without the crossing.
-    let mut crossings = crossings;
-    loop {
-        ctx.poll()?;
-        match fit_branches(a, b, &branches) {
-            Ok(out) => return Ok((out, crossings)),
-            Err((i, e)) => {
-                let bad = std::mem::take(&mut branches[i].ends);
-                // A walk that leaves a known point of both surfaces and comes back to it within
-                // the tolerance found no curve: where a curve leaves a bounded surface at its
-                // corner, the points beside the corner are on both only to the tolerance.
-                let br = &branches[i];
-                let (first, last) = (br.points[0], br.points[br.points.len() - 1]);
-                let known = seeds.iter().any(|s| s.dist(first) <= tol::LINEAR);
-                let short = matches!(&e, Error::Numerical(m) if m == crate::geom::SHORT_BRANCH);
-                let back = !br.closed && br.from.is_none() && first.dist(last) <= tol::LINEAR;
-                if bad.is_empty() && short && known && back {
-                    branches.remove(i);
-                    continue;
-                }
-                if bad.is_empty() {
-                    return Err(e);
-                }
-                let is_bad = |p: Point3| bad.iter().any(|q| q.dist(p) <= tol::LINEAR);
-                crossings.retain(|&c| !is_bad(c));
-                branches.retain(|br| br.from.is_none_or(|c| !is_bad(c)));
-                for br in &mut branches {
-                    br.ends.retain(|&c| !is_bad(c));
-                    for end in [br.points.len() - 1, 0] {
-                        if br.points.len() > 2 && is_bad(br.points[end]) {
-                            br.points.remove(end);
-                            br.uvs.remove(end);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let crossings = if same_surface {
+        Vec::new()
+    } else {
+        merge_crossings(a, b, crossings, &mut branches, h_max)
+    };
+    Ok((branches, crossings))
 }
 
 /// Whether the surfaces part by more than `depth` somewhere inside a closed branch: the gap from
@@ -780,11 +942,50 @@ mod tests {
     use super::*;
     use crate::{
         boolean::csi::signed_distance,
-        geom::{Cylinder, Plane, Torus},
+        geom::{BSpline, Cylinder, Extrusion, Plane, Torus},
         loft::{Section, loft},
         math::{Frame, Vec2},
         profile::{PointsInterp, Profile},
     };
+
+    #[test]
+    fn walk_seeded_follows_same_surface_self_intersection_on_distinct_sheets() {
+        let ts: Vec<f64> = (-6..=6).map(|k| k as f64 * 0.25).collect();
+        let pts: Vec<Point3> = ts
+            .iter()
+            .map(|&t| Point3::new(t * t - 1.0, t * (t * t - 1.0), 0.0))
+            .collect();
+        let profile = BSpline::interpolate_at(&pts, &ts).unwrap();
+        let surf = Surface::Extrusion(Box::new(Extrusion {
+            curve: Curve::BSpline(profile),
+            dir: Vec3::Z,
+        }));
+        let region = Aabb {
+            min: Point3::new(-2.0, -2.0, 0.0),
+            max: Point3::new(2.0, 2.0, 1.0),
+        };
+        let seeds = [(
+            Point3::new(0.0, 0.0, 0.5),
+            Some((Vec2::new(-1.0, 0.5), Vec2::new(1.0, 0.5))),
+        )];
+        let (branches, _) =
+            walk_seeded(&Ctx::default(), &surf, &surf, &region, &seeds, &[], true).unwrap();
+        assert_eq!(branches.len(), 1);
+        let br = &branches[0];
+        assert!(!br.closed);
+        assert!(br.points.len() >= 3);
+        let zmin = br.points.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+        let zmax = br
+            .points
+            .iter()
+            .map(|p| p.z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(zmin <= 0.0 + tol::LINEAR && zmax >= 1.0 - tol::LINEAR);
+        for (&p, &(ua, ub)) in br.points.iter().zip(&br.uvs) {
+            assert!(p.x.abs() <= tol::LINEAR && p.y.abs() <= tol::LINEAR);
+            assert!((ua.x - (-1.0)).abs() <= 1e-6 && (ub.x - 1.0).abs() <= 1e-6);
+        }
+    }
 
     /// A gear's tooth space: two flanks from r 21.5 down to a round root at r 17.
     fn tooth_space() -> Vec<Vec2> {

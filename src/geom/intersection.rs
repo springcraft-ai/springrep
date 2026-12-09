@@ -517,19 +517,23 @@ impl IntersectionCurve {
         };
         // Where the surfaces touch, refinement has no unique step; a point there already within
         // half the tolerance of both is as near as the fit needs.
-        let on_both = |p: Point3| {
-            distance_to(&a, p) <= 0.5 * tol::LINEAR && distance_to(&b, p) <= 0.5 * tol::LINEAR
+        let on_both = |p: Point3, hint: Option<UvPair>| {
+            let n = node(p, hint);
+            a.eval(n.uv.0.x, n.uv.0.y).dist(p) <= 0.5 * tol::LINEAR
+                && b.eval(n.uv.1.x, n.uv.1.y).dist(p) <= 0.5 * tol::LINEAR
         };
         // Where the surfaces lie within the tolerance of each other across a strip, the
         // intersection is anywhere in it; the point halfway between `x`'s feet on the two, settled
         // a few times, is on both when the strip reaches it.
         let between = |x: Point3, hint: Option<UvPair>| {
             let mut q = x;
+            let mut h = hint;
             for _ in 0..4 {
-                let (ua, ub) = node(q, hint).uv;
+                let (ua, ub) = node(q, h).uv;
+                h = Some((ua, ub));
                 q = a.eval(ua.x, ua.y).lerp(b.eval(ub.x, ub.y), 0.5);
             }
-            on_both(q).then(|| node(q, hint))
+            on_both(q, h).then(|| node(q, h))
         };
         // An open curve's ends are where it is cut off, at vertices it must reach: refinement slides
         // a point along the curve onto both surfaces, so an end already on both stays put.
@@ -540,15 +544,16 @@ impl IntersectionCurve {
             .map(|(i, &p)| {
                 let hint = uvs.map(|u| u[i]);
                 let exact = |p: Point3| {
-                    distance_to(&a, p) <= 1e-2 * tol::LINEAR
-                        && distance_to(&b, p) <= 1e-2 * tol::LINEAR
+                    let n = node(p, hint);
+                    a.eval(n.uv.0.x, n.uv.0.y).dist(p) <= 1e-2 * tol::LINEAR
+                        && b.eval(n.uv.1.x, n.uv.1.y).dist(p) <= 1e-2 * tol::LINEAR
                 };
                 if !closed && (i == 0 || i == last) && exact(p) {
                     return Ok(node(p, hint));
                 }
                 refine_near(&a, &b, p, hint, None)
                     .map(|(p, uv)| Node { p, uv })
-                    .or_else(|| on_both(p).then(|| node(p, hint)))
+                    .or_else(|| on_both(p, hint).then(|| node(p, hint)))
                     .or_else(|| between(p, hint))
                     .ok_or_else(failed)
             })
@@ -804,7 +809,7 @@ impl IntersectionCurve {
                         cross_roots(&a, &b, m, d.unit_or_zero(), n0.uv, n0.p.dist(n1.p))
                             .into_iter()
                             .map(|(p, uv)| Node { p, uv })
-                            .filter(|n| on_both(n.p))
+                            .filter(|n| on_both(n.p, Some(n.uv)))
                             .find(along)
                     })
                     .or_else(|| between(m, Some(n0.uv)))
@@ -1449,5 +1454,60 @@ mod tests {
             let p = pinned.approx.eval(n0 + (n1 - n0) * i as f64 / 400.0);
             assert!(distance_to(&a, p) < tol::LINEAR && distance_to(&b, p) < tol::LINEAR);
         }
+    }
+
+    #[test]
+    fn fit_near_uses_uv_hints_to_keep_self_crossing_sheets_apart() {
+        // Nodal cubic (t² - 1, t(t² - 1), 0) extruded along z as a NURBS surface self-intersects
+        // along (0, 0, z) at u = -1 and u = +1. A perturbed endpoint on sheet u ≈ -1 must be
+        // refined onto both sheets rather than accepted as exact via unhinted projection.
+        let ts: Vec<f64> = (-6..=6).map(|k| k as f64 * 0.25).collect();
+        let pts: Vec<Point3> = ts
+            .iter()
+            .map(|&t| Point3::new(t * t - 1.0, t * (t * t - 1.0), 0.0))
+            .collect();
+        let profile = BSpline::interpolate_at(&pts, &ts).unwrap();
+        let cp = profile.control_points();
+        let mut ctrl = Vec::with_capacity(cp.len() * 2);
+        for &p in cp {
+            ctrl.push(p);
+            ctrl.push(p + Vec3::Z);
+        }
+        let nurbs = crate::geom::NurbsSurface::new(
+            (profile.degree(), 1),
+            (profile.knots().to_vec(), vec![0.0, 0.0, 1.0, 1.0]),
+            (cp.len(), 2),
+            ctrl,
+            None,
+        )
+        .unwrap();
+        let surf = Surface::Nurbs(Box::new(nurbs));
+        let off_end = surf.eval(-1.002, 0.0);
+        let seed_pts = vec![
+            off_end,
+            Point3::new(0.0, 0.0, 0.5),
+            Point3::new(0.0, 0.0, 1.0),
+        ];
+        let seed_uvs = vec![
+            (Vec2::new(-1.002, 0.0), Vec2::new(1.0, 0.0)),
+            (Vec2::new(-1.0, 0.5), Vec2::new(1.0, 0.5)),
+            (Vec2::new(-1.0, 1.0), Vec2::new(1.0, 1.0)),
+        ];
+        let fitted = IntersectionCurve::fit_near(
+            &seed_pts,
+            Some(&seed_uvs),
+            surf.clone(),
+            surf.clone(),
+            false,
+        )
+        .unwrap();
+        let (t0, t1) = fitted.approx.domain();
+        let p0 = fitted.approx.eval(t0);
+        assert!(
+            p0.dist(Point3::ZERO) <= tol::LINEAR,
+            "start should settle to (0,0,0), got {p0:?}"
+        );
+        let p1 = fitted.approx.eval(t1);
+        assert!(p1.dist(Point3::new(0.0, 0.0, 1.0)) <= tol::LINEAR);
     }
 }

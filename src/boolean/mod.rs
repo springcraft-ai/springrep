@@ -21,7 +21,7 @@ pub(crate) mod csi;
 pub(crate) mod domain;
 mod fold;
 mod hulls;
-mod march;
+pub(crate) mod march;
 mod near;
 mod plane;
 mod same;
