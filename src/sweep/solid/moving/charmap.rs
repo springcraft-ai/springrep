@@ -234,6 +234,10 @@ impl<'c, 'a> CharMap<'c, 'a> {
         self.surface()
     }
 
+    pub(super) fn face_index(&self) -> usize {
+        self.face
+    }
+
     /// The rate the face moves outward at `uv` at `tau`.
     fn rate(&self, tau: f64, uv: Vec2) -> f64 {
         let s = self.surface();

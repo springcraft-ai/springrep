@@ -5,6 +5,7 @@
 use crate::{Error, Result, math::Vec2};
 
 /// A polyline from node `a` to node `b`, its first and last points theirs.
+#[derive(Clone)]
 pub(in crate::sweep::solid) struct Link {
     pub a: usize,
     pub b: usize,

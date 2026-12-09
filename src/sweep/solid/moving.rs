@@ -7,6 +7,7 @@
 //! where the plane's points are carried.
 
 mod charmap;
+mod cusp;
 mod edges;
 mod faces;
 mod fins;

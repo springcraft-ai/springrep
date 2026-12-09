@@ -251,34 +251,9 @@ pub(super) fn face(
     };
     let here = normal(at);
     let flip = here.dot(outward) < 0.0;
-    // Whether the map turns over inside the face, which then folds back on itself: the envelope
-    // has a cusp there, past which it lies inside the solid. Neighbouring samples are compared,
-    // as the normal of a face winding round may itself turn right round.
-    let (xlo, xhi) = (ctx.span.0, ctx.span.1);
-    let n = 64;
-    let sample = |i: usize, j: usize| {
-        let q = Vec2::new(
-            xlo + (xhi - xlo) * i as f64 / n as f64,
-            lo + (hi - lo) * j as f64 / n as f64,
-        );
-        graph::holds(&plane.links, region, q).then(|| normal(q))
-    };
-    let grid: Vec<Vec<Option<Vec3>>> = (1..n)
-        .map(|i| (1..n).map(|j| sample(i, j)).collect())
-        .collect();
-    let mut folds = false;
-    for i in 0..grid.len() {
-        for j in 0..grid[i].len() {
-            let Some(a) = grid[i][j] else { continue };
-            let next = [
-                grid.get(i + 1).and_then(|r| r[j]),
-                grid[i].get(j + 1).copied().flatten(),
-            ];
-            if next.iter().flatten().any(|b| a.dot(*b) < 0.0) {
-                folds = true;
-            }
-        }
-    }
+    // Whether the map turns over strictly inside the face, certified without a parameter grid via
+    // conservative Bézier patch tangent cones (Sederberg and Meyers 1988, §4).
+    let folds = super::cusp::surface_folds_in(&surface, plane, region, map, ctx.span);
     // A region far thinner than it is long, as where a cylinder's grazing curve runs nearly along
     // its rulings and spans almost no `u`, is a sliver of the plane on a surface stretched across
     // it; such a face is refused.
