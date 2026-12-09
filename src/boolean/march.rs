@@ -124,6 +124,9 @@ fn segment_distance(p: Point3, a: Point3, b: Point3) -> f64 {
     p.dist(a + d * t)
 }
 
+/// How much longer each step of a walk is than the last, while the curve allows it.
+const STEP_GROWTH: f64 = 1.5;
+
 fn near_polyline(p: Point3, line: &[Point3], within: f64) -> bool {
     line.windows(2)
         .any(|w| segment_distance(p, w[0], w[1]) <= within)
@@ -144,12 +147,18 @@ fn on_branch(
         let d = w[1] - w[0];
         let l2 = d.norm2();
         let t = if l2 > 0.0 {
-            ((p - w[0]).dot(d) / l2).clamp(0.0, 1.0)
+            (p - w[0]).dot(d) / l2
         } else {
             0.0
         };
-        let foot = w[0] + d * t;
-        if p.dist(foot) > within {
+        let foot = w[0] + d * t.clamp(0.0, 1.0);
+        // Past a chord's end the walk saw only as far as its next step from there could reach.
+        let seen = if l2 > 0.0 && (0.0..=1.0).contains(&t) {
+            within
+        } else {
+            within.min(STEP_GROWTH * l2.sqrt() + 10.0 * tol::LINEAR)
+        };
+        if p.dist(foot) > seen {
             return false;
         }
         if l2 <= 0.0 {
@@ -397,7 +406,7 @@ fn walk(
         if !inside(region, r) {
             return (pts, false, None);
         }
-        h = (h * 1.5).min(reach);
+        h = (h * STEP_GROWTH).min(reach);
     }
     // A walk the edge of a bounded surface's parameters stops ends on that edge exactly, where the
     // vertex its face's boundary meets the other surface at lies: its last point, as close as the
