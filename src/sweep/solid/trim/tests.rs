@@ -419,3 +419,228 @@ fn a_swept_sheet_cut_to_a_rectangle_keeps_its_curve_and_motion() {
         }
     }
 }
+
+fn near_orthogonal_tumble(from_deg: f64, to_deg: f64) -> Motion {
+    let (lean, tilt) = (1f64.to_radians(), 89f64.to_radians());
+    let (from, to) = (from_deg.to_radians(), to_deg.to_radians());
+    Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::new(2.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: 1.01 * from,
+            to: 1.01 * to,
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::new(tilt.cos(), tilt.sin() * lean.cos(), tilt.sin() * lean.sin()),
+            from: -from,
+            to: -to,
+        }),
+    )
+}
+
+fn bevel_pinion_tooth() -> (crate::topo::Brep, Motion) {
+    use crate::{
+        loft::{Section, loft},
+        profile::Profile,
+    };
+    let outer = 15.0 * 5f64.sqrt();
+    let r5 = 5f64.sqrt();
+    let (g, d) = (
+        Vec3::new(2.0 / r5, 0.0, 1.0 / r5),
+        Vec3::new(-1.0 / r5, 0.0, 2.0 / r5),
+    );
+    let half = |u: f64| std::f64::consts::PI / 2.0 - u * 20f64.to_radians().tan();
+    let section = |s: f64| {
+        let k = s / outer;
+        let pts = [
+            crate::math::Vec2::new(-2.5 * k, -half(-2.5) * k),
+            crate::math::Vec2::new(2.5 * k, -half(2.5) * k),
+            crate::math::Vec2::new(2.5 * k, half(2.5) * k),
+            crate::math::Vec2::new(-2.5 * k, half(-2.5) * k),
+        ];
+        let prof = Profile::polygon(&pts, &["f0", "f1", "f2", "f3"]);
+        let plane = Frame::new(g * s, g, d).unwrap();
+        Section::new(prof, plane)
+    };
+    let tooth = loft(
+        &[section(outer - 12.0), section(outer + 2.0)],
+        true,
+        "tooth",
+    )
+    .unwrap();
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::X,
+            from: -60f64.to_radians(),
+            to: 60f64.to_radians(),
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            from: -30f64.to_radians(),
+            to: 30f64.to_radians(),
+        }),
+    );
+    (tooth, motion)
+}
+
+fn hypoid_pinion_tooth() -> (crate::topo::Brep, Motion) {
+    let (mut tooth, _) = bevel_pinion_tooth();
+    let r5 = 5f64.sqrt();
+    let phi = (24.0 / (75.0 - 5.0 * r5)).asin();
+    tooth.transform(&crate::math::Transform::rotation(
+        Point3::ZERO,
+        Vec3::Z,
+        phi,
+    ));
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::new(0.0, 12.0, 0.0),
+            axis: Vec3::X,
+            from: -70f64.to_radians(),
+            to: 70f64.to_radians(),
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            from: -70f64.to_radians() * 7.0 / 15.0,
+            to: 70f64.to_radians() * 7.0 / 15.0,
+        }),
+    );
+    (tooth, motion)
+}
+
+#[test]
+fn trimmed_tumbling_cube() {
+    let (lo, side) = (Vec3::new(2.4, -0.6, 1.4), 1.2);
+    let cube = block(
+        &Frame::WORLD.translated(lo),
+        Vec3::new(side, side, side),
+        "cube",
+    )
+    .unwrap();
+    let (from, to) = (-75f64.to_radians(), 75f64.to_radians());
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Vec3::new(2.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: 0.25 * from,
+            to: 0.25 * to,
+        }),
+        Box::new(Motion::Turn {
+            origin: Vec3::new(0.0, 0.5, 0.5),
+            axis: Vec3::X,
+            from: -from,
+            to: -to,
+        }),
+    );
+    let swept = super::super::moving::sweep_trimmed(&cube, &motion, "sw").unwrap();
+    let issues = check::check(&swept);
+    assert!(issues.is_empty(), "{issues:?}");
+    let v = measure::volume(&swept);
+    let want = 11.0993193904;
+    let rel = (v - want).abs() / want;
+    assert!(rel <= 1e-6, "volume {v:.10} vs {want:.10} (rel {rel:.3e})");
+}
+
+#[test]
+fn trimmed_thin_near_orthogonal_tumbling_torus() {
+    let ring = torus(
+        &Frame::WORLD.translated(Vec3::new(2.02, 0.0, 1.0)),
+        1.0,
+        0.08,
+        "ring",
+    )
+    .unwrap();
+    let motion = near_orthogonal_tumble(-180.0, 0.0);
+    let ref_b = solid(&ring, &motion, "ref").unwrap();
+    let swept = super::super::moving::sweep_trimmed(&ring, &motion, "trim").unwrap();
+    let issues = check::check(&swept);
+    assert!(issues.is_empty(), "{issues:?}");
+    let (v, want) = (measure::volume(&swept), measure::volume(&ref_b));
+    let rel = (v - want).abs() / want;
+    assert!(rel <= 1e-6, "volume {v:.10} vs {want:.10} (rel {rel:.3e})");
+}
+
+#[test]
+fn trimmed_thick_near_orthogonal_tumbling_torus() {
+    let ring = torus(
+        &Frame::WORLD.translated(Vec3::new(2.02, 0.0, 1.0)),
+        1.0,
+        0.35,
+        "ring",
+    )
+    .unwrap();
+    let motion = near_orthogonal_tumble(-180.0, 0.0);
+    let ref_b = solid(&ring, &motion, "ref").unwrap();
+    let swept = super::super::moving::sweep_trimmed(&ring, &motion, "trim").unwrap();
+    let issues = check::check(&swept);
+    assert!(issues.is_empty(), "{issues:?}");
+    let (v, want) = (measure::volume(&swept), measure::volume(&ref_b));
+    let rel = (v - want).abs() / want;
+    assert!(rel <= 1e-6, "volume {v:.10} vs {want:.10} (rel {rel:.3e})");
+}
+
+#[test]
+fn trimmed_full_turn_tumbling_torus() {
+    let ring = torus(
+        &Frame::WORLD.translated(Vec3::new(2.02, 0.0, 1.0)),
+        1.0,
+        0.08,
+        "ring",
+    )
+    .unwrap();
+    let a = solid(&ring, &near_orthogonal_tumble(-180.0, 0.0), "a").unwrap();
+    let b = solid(&ring, &near_orthogonal_tumble(0.0, 180.0), "b").unwrap();
+    let ref_u = crate::boolean::union(&a, &b).unwrap();
+    let swept =
+        super::super::moving::sweep_trimmed(&ring, &near_orthogonal_tumble(-180.0, 180.0), "trim")
+            .unwrap();
+    let issues = check::check(&swept);
+    assert!(issues.is_empty(), "{issues:?}");
+    let (v, want) = (measure::volume(&swept), measure::volume(&ref_u));
+    let rel = (v - want).abs() / want;
+    assert!(rel <= 1e-6, "volume {v:.10} vs {want:.10} (rel {rel:.3e})");
+}
+
+/// Asserts the trim alone builds `body` swept along `motion` valid, with the volume the unions of
+/// its parts give.
+fn assert_trim_matches_unions(body: &crate::topo::Brep, motion: &Motion) {
+    let want = measure::volume(&solid(body, motion, "ref").unwrap());
+    let swept = super::super::moving::sweep_trimmed(body, motion, "trim").unwrap();
+    let issues = check::check(&swept);
+    assert!(issues.is_empty(), "{issues:?}");
+    let v = measure::volume(&swept);
+    let rel = (v - want).abs() / want;
+    assert!(rel <= 1e-6, "volume {v:.10} vs {want:.10} (rel {rel:.3e})");
+}
+
+// The unions of the parts refuse this motion, so the volume is bounded below by the tooth at three
+// instants, which the swept solid holds.
+#[test]
+fn trimmed_bevel_pinion_tooth() {
+    let (tooth, motion) = bevel_pinion_tooth();
+    let swept = super::super::moving::sweep_trimmed(&tooth, &motion, "trim").unwrap();
+    let issues = check::check(&swept);
+    assert!(issues.is_empty(), "{issues:?}");
+    let at = |tau: f64| {
+        let mut placed = tooth.clone();
+        placed.transform(&motion.rate(tau).0);
+        placed
+    };
+    let ends = crate::boolean::union(&at(0.0), &at(1.0)).unwrap();
+    let held = measure::volume(&crate::boolean::union(&ends, &at(0.5)).unwrap());
+    let v = measure::volume(&swept);
+    assert!(
+        v > held,
+        "volume {v:.6} vs the tooth at three instants {held:.6}"
+    );
+}
+
+#[test]
+fn trimmed_hypoid_pinion_tooth() {
+    let (tooth, motion) = hypoid_pinion_tooth();
+    assert_trim_matches_unions(&tooth, &motion);
+}

@@ -70,6 +70,35 @@ pub(super) fn sweep(run: &Run, body: &Brep, motion: &Motion, feature: &str) -> R
     out.ok_or_else(|| Error::Numerical("a sweep over no motion".into()))
 }
 
+#[cfg(test)]
+pub(super) fn sweep_trimmed(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
+    let run = &Run::NONE;
+    let mut stops = vec![0.0];
+    stops.extend(stills(body, motion));
+    stops.push(1.0);
+    let mut out: Option<Brep> = None;
+    let last = stops.len() - 2;
+    let held_at = |tau: f64| body.face_ids().any(|f| held(body, motion, f, tau));
+    let ends = (held_at(0.0), held_at(1.0));
+    for (i, w) in stops.windows(2).enumerate() {
+        let span = Span {
+            at: (w[0], w[1]),
+            held: (i > 0 || ends.0, i < last || ends.1),
+        };
+        let mut ctx = Ctx::new(body, motion, span)?;
+        ctx.laterals(feature)?;
+        let mut reach = trim::Reach::new(body, motion, span.at)
+            .ok_or_else(|| Error::Unsupported("no closed-form depth".into()))?;
+        reach.hair = reach.hair.max(tol::LINEAR);
+        let part = ctx.trimmed(&reach)?;
+        out = Some(match out {
+            None => part,
+            Some(o) => union(run, &o, &part)?,
+        });
+    }
+    out.ok_or_else(|| Error::Numerical("a sweep over no motion".into()))
+}
+
 fn union(run: &Run, a: &Brep, b: &Brep) -> Result<Brep> {
     let facts = crate::blend::shared_edges(a, b);
     boolean::boolean_in(run, a, b, boolean::Op::Union, &facts)
