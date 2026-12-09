@@ -216,7 +216,7 @@ struct BuiltPlane {
     plane: Plane,
     regions: Vec<Region>,
     removed: Vec<bool>,
-    ends: Vec<(usize, usize)>,
+    ends: Vec<usize>,
     reach: f64,
     period: Option<f64>,
 }
@@ -230,7 +230,7 @@ fn build_plane(
 ) -> Result<Option<BuiltPlane>> {
     let period = map.period();
     let mut cuts: HashSet<usize> = HashSet::default();
-    let mut ends: Vec<(usize, usize)> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
     let np0 = ctx.cut0.pieces.len();
     let range = map.range();
     let mut plane = Plane::new(Vec2::new(ctx.span.1 - ctx.span.0, range.1 - range.0));
@@ -296,7 +296,7 @@ fn build_plane(
                     vec![Vec2::new(tau, xs[i]), Vec2::new(tau, xs[i + 1])],
                     Along::Piece(q, true),
                 );
-                ends.push((plane.links.len() - 1, q));
+                ends.push(q);
             }
             any = true;
         }
@@ -449,7 +449,7 @@ fn make_sides(
         ..
     } = built;
     let reach = *reach;
-    let mut used: HashSet<usize> = HashSet::default();
+    let mut used_pieces: HashSet<usize> = HashSet::default();
     let place = |q: Vec2| -> Point3 {
         let p = map.point(q.x, q.y).unwrap_or(Point3::ZERO);
         ctx.pose(q.x).point(p)
@@ -480,7 +480,15 @@ fn make_sides(
         if removed[r] {
             continue;
         }
-        used.extend(region.loops.iter().flatten().map(|&(k, _)| k));
+        used_pieces.extend(
+            region
+                .loops
+                .iter()
+                .flatten()
+                .map(|&(k, _)| match plane.along[k] {
+                    Along::Piece(q, _) | Along::Line { piece: q, .. } => q,
+                }),
+        );
         let at = plane
             .inside(region, reach)
             .ok_or_else(|| Error::Numerical("a region of a face's sweep has no inside".into()))?;
@@ -533,8 +541,8 @@ fn make_sides(
     }
     let dropped = if had_fins {
         ends.iter()
-            .filter(|(k, _)| !used.contains(k))
-            .map(|&(_, q)| q)
+            .flat_map(|&q| fins::leaves(ctx, q))
+            .filter(|q| !used_pieces.contains(q))
             .collect()
     } else {
         Vec::new()
