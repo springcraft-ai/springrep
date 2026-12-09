@@ -178,10 +178,66 @@ pub(in crate::sweep::solid) fn holds(links: &[Link], region: &Region, p: Vec2) -
     contains(&polys[0], p) && !polys[1..].iter().any(|h| contains(h, p))
 }
 
-/// A point inside `region`, a hair to the left of one of its links.
+/// A point deep inside `region`: the midpoint of the widest interior horizontal or vertical
+/// scanline chord, falling back to a small inward offset from a boundary segment.
 pub(in crate::sweep::solid) fn inside(links: &[Link], region: &Region, reach: f64) -> Option<Vec2> {
     let polys: Vec<Vec<Vec2>> = region.loops.iter().map(|l| points(links, l)).collect();
     let within = |p: Vec2| contains(&polys[0], p) && !polys[1..].iter().any(|h| contains(h, p));
+    let (mut lo, mut hi) = (
+        Vec2::new(f64::INFINITY, f64::INFINITY),
+        Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    for &p in &polys[0] {
+        lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+        hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+    }
+    let dx = hi.x - lo.x;
+    let dy = hi.y - lo.y;
+    let mut best: Option<(f64, Vec2)> = None;
+    if dx > 0.0 && dy > 0.0 {
+        let mut xs = Vec::new();
+        for frac in [0.5, 0.25, 0.75] {
+            let y = lo.y + dy * frac;
+            xs.clear();
+            for poly in &polys {
+                for i in 0..poly.len() {
+                    let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                    if (a.y > y) != (b.y > y) {
+                        xs.push(a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y));
+                    }
+                }
+            }
+            xs.sort_by(f64::total_cmp);
+            for w in xs.as_chunks::<2>().0 {
+                let p = Vec2::new(0.5 * (w[0] + w[1]), y);
+                let score = (w[1] - w[0]) / dx;
+                if score > 0.0 && within(p) && best.is_none_or(|b| score > b.0) {
+                    best = Some((score, p));
+                }
+            }
+            let x = lo.x + dx * frac;
+            xs.clear();
+            for poly in &polys {
+                for i in 0..poly.len() {
+                    let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                    if (a.x > x) != (b.x > x) {
+                        xs.push(a.y + (x - a.x) * (b.y - a.y) / (b.x - a.x));
+                    }
+                }
+            }
+            xs.sort_by(f64::total_cmp);
+            for w in xs.as_chunks::<2>().0 {
+                let p = Vec2::new(x, 0.5 * (w[0] + w[1]));
+                let score = (w[1] - w[0]) / dy;
+                if score > 0.0 && within(p) && best.is_none_or(|b| score > b.0) {
+                    best = Some((score, p));
+                }
+            }
+        }
+    }
+    if let Some((_, p)) = best {
+        return Some(p);
+    }
     for lp in &region.loops {
         for &(k, fwd) in lp {
             let pts = &links[k].pts;

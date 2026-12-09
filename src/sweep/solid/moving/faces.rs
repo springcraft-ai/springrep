@@ -476,6 +476,36 @@ fn make_sides(
     // each region.
     let mut sheet: Option<Option<region::Sheet>> = None;
     let mut made = Vec::new();
+    // Sub-regions of one cusp-split plane share its 2D graph edges, so they must share one 2D loop
+    // orientation; across a cusp `P_τ × P_x` flips sign as the folded sheet turns over.
+    let base_flip = if cusp_split {
+        regions
+            .iter()
+            .enumerate()
+            .filter(|&(r, _)| !removed[r])
+            .filter_map(|(_, reg)| {
+                let at = plane.inside(reg, reach)?;
+                let uv = map.uv(at.x, at.y)?;
+                let p = ctx.faces[f].surface.eval(uv.x, uv.y);
+                matches!(ctx.faces[f].dom.locate(p), Where::Inside(_)).then(|| {
+                    let ring = graph::outline(&plane.links, reg);
+                    let area: f64 = (0..ring.len())
+                        .map(|i| ring[i].cross(ring[(i + 1) % ring.len()]))
+                        .sum::<f64>()
+                        .abs();
+                    let side = if map.rise(at.x, uv) >= 0.0 { 1.0 } else { -1.0 };
+                    let outward = ctx.pose(at.x).vector(map.normal(uv) * side);
+                    let h = plane.scale() * 1e-6;
+                    let dx = place(at + Vec2::new(h.x, 0.0)) - place(at - Vec2::new(h.x, 0.0));
+                    let dy = place(at + Vec2::new(0.0, h.y)) - place(at - Vec2::new(0.0, h.y));
+                    (area, dx.cross(dy).dot(outward) < 0.0)
+                })
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|x| x.1)
+    } else {
+        None
+    };
     for (r, region) in regions.iter().enumerate() {
         if removed[r] {
             continue;
@@ -503,7 +533,15 @@ fn make_sides(
         // side the face moves outward on, it folds back over that side and faces the other way:
         // on the outer side of a turn the curve bounds what that side sweeps from within.
         let side = if map.rise(at.x, uv) >= 0.0 { 1.0 } else { -1.0 };
-        let outward = ctx.pose(at.x).vector(map.normal(uv) * side);
+        let mut outward = ctx.pose(at.x).vector(map.normal(uv) * side);
+        if let Some(want_flip) = base_flip {
+            let h = plane.scale() * 1e-6;
+            let dx = place(at + Vec2::new(h.x, 0.0)) - place(at - Vec2::new(h.x, 0.0));
+            let dy = place(at + Vec2::new(0.0, h.y)) - place(at - Vec2::new(0.0, h.y));
+            if (dx.cross(dy).dot(outward) < 0.0) != want_flip {
+                outward = -outward;
+            }
+        }
         if sheet.is_none() && !had_fins && !cusp_split {
             sheet = Some(region::sheet(ctx, plane, &place, &care).ok());
         }
