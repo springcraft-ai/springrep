@@ -586,8 +586,13 @@ pub(super) fn merge_same_domain(
 /// Whether two faces on one surface use a piece at different parameters of it: where the surface
 /// passes through itself, its two sheets meet along the piece, and the faces are not one.
 fn two_sheets(faces: &[OutFace], x: Use, y: Use) -> bool {
-    let (tx, ty) = (&faces[x.0].loops[x.1][x.2], &faces[y.0].loops[y.1][y.2]);
     let s = &faces[x.0].surface;
+    // Only a spline surface, one and the same on both, passes through itself here; others share
+    // no parameters to compare.
+    if !matches!(s, Surface::Nurbs(_)) || *s != faces[y.0].surface {
+        return false;
+    }
+    let (tx, ty) = (&faces[x.0].loops[x.1][x.2], &faces[y.0].loops[y.1][y.2]);
     let t = 0.5 * (tx.t0 + tx.t1);
     let a = tx.uv(s, t, (tx.uv0 + tx.uv1) * 0.5);
     let b = ty.uv(&faces[y.0].surface, t, (ty.uv0 + ty.uv1) * 0.5);
