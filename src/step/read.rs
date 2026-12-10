@@ -69,6 +69,13 @@ pub struct Import {
     /// solid is kept as the file has it: an imported mesh stitched with folds microns deep is still
     /// the part, and other systems keep it too.
     pub crossed: Vec<Crossed>,
+    /// Always empty. A solid whose void shell lies outside its outer shell bounds no solid, and
+    /// every read now refuses it in `rejected`; it is no longer read as several solids.
+    #[deprecated(
+        since = "2.3.0",
+        note = "always empty: a void outside its outer shell is refused"
+    )]
+    pub separated: Vec<Separated>,
     /// One entry per face of a placed solid whose bounds the read takes in the sense the faces
     /// across their edges agree with rather than the sense the file's flags give them, in
     /// placement order. A strict read turns them too: turning a bound moves no geometry.
@@ -125,6 +132,20 @@ pub struct Crossed {
     /// How far one passes through the other, in mm: zero where they only touch. Zero too for one
     /// face given twice, where how deep it passes through itself isn't measured.
     pub depth: f64,
+}
+
+/// A placed solid whose file lists, among its voids, shells that lie outside its outer shell.
+/// Such shells bound no solid, and every read refuses the solid, so no read gives one of these:
+/// it is kept only as the type of the deprecated `Import::separated`.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Separated {
+    /// The position among `Import::brep`'s solids of the solid the outer shell bounds.
+    pub index: usize,
+    /// The solid's STEP instance.
+    pub step_id: u64,
+    /// The shells outside the outer shell, by the instances the solid lists them as.
+    pub shells: Vec<u64>,
 }
 
 /// A face whose bounds the read turned against the file's flags. On a surface closed in both
@@ -1001,6 +1022,7 @@ pub(super) fn read_in(
             }
         }
     }
+    #[allow(deprecated)]
     Ok(Import {
         brep: out,
         rejected,
@@ -1008,6 +1030,7 @@ pub(super) fn read_in(
         healed,
         tolerant,
         crossed,
+        separated: Vec::new(),
         turned_bounds,
         bodies,
         face_colours,
