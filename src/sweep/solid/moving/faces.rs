@@ -575,6 +575,7 @@ fn make_sides(
             owner: f,
             whole: true,
             folds,
+            edge: None,
         });
     }
     let dropped = if had_fins {

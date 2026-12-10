@@ -18,7 +18,7 @@ use crate::hash::HashMap;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-pub(super) use crossed::crossed;
+pub(super) use crossed::{Images, crossed};
 pub(crate) use reach::Reach;
 
 /// Why a sweep's faces are trimmed.

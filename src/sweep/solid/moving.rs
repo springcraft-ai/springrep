@@ -236,6 +236,8 @@ struct Ctx<'a> {
     /// The vertices where an edge's two grazing curves cross: there the edge moves along itself,
     /// and its sheet pinches to a point from which a curve where it passes through itself starts.
     pinches: Vec<usize>,
+    /// Each grazing piece's edge and its curve in that edge's plane.
+    images: HashMap<usize, (usize, Rc<Curve>, (f64, f64))>,
     /// Pieces cut where the curves of a fold cross them: each one's stretches, in order along it.
     subs: HashMap<usize, Vec<usize>>,
     /// Stretches of the faces' grazing curves at the span's ends that no kept swept face runs
@@ -254,6 +256,8 @@ struct Side {
     whole: bool,
     /// Whether it folds back on itself, past a cusp of the envelope.
     folds: bool,
+    /// The edge whose plane of (τ, edge parameter) its surface is fitted at, for an edge's face.
+    edge: Option<usize>,
 }
 
 /// A stretch of the motion's parameter, and whether a face moves within its own surface at each
@@ -508,6 +512,7 @@ impl<'a> Ctx<'a> {
             grazes: Vec::new(),
             sides: Vec::new(),
             pinches: Vec::new(),
+            images: HashMap::default(),
             subs: HashMap::default(),
             dropped: Default::default(),
             chords: Vec::new(),
@@ -618,11 +623,23 @@ impl<'a> Ctx<'a> {
         // The body's faces at the span's ends are marked as caps, 0 at its start and 1 at its
         // end: the trim finds a crossing on one by the body's own depth there.
         let faces = self.faces_of(None, true)?;
+        let mut planes: Vec<Option<usize>> = self
+            .sides
+            .iter()
+            .filter(|s| s.whole)
+            .map(|s| s.edge)
+            .collect();
+        planes.resize(faces.len(), None);
+        let images = trim::Images {
+            planes,
+            curves: self.images.clone(),
+        };
         trim::crossed(
             faces,
             self.pool.clone(),
             self.pieces.clone(),
             &self.pinches,
+            &images,
             reach,
         )
     }

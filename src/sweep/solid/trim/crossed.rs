@@ -25,6 +25,7 @@ use crate::{
     geom::{Bezier, Curve, Surface, refine_across, refine_onto_both_near},
     hash::HashMap,
     math::{Aabb, Point3, Vec2, Vec3},
+    sweep::solid::grazing::FIT,
     tol,
     topo::pcurve::fit_spline,
 };
@@ -49,6 +50,7 @@ pub(in crate::sweep::solid) fn crossed(
     mut pool: Vec<Point3>,
     mut pieces: Vec<PieceGeom>,
     pinches: &[usize],
+    images: &Images,
     reach: &Reach,
 ) -> Result<Brep> {
     let doms: Vec<Domain> = faces
@@ -179,12 +181,14 @@ pub(in crate::sweep::solid) fn crossed(
                 }
                 let dom = &doms[j];
                 let reach_box = crate::boolean::curve_bbox(&curve, pg.range);
+                let image = images.of(i, tr);
                 let on_edge = fold::Part {
                     patch: &|b: &Bezier| {
                         let bb = b.bbox();
                         overlap(&bb, &reach_box)
                             && csi::curve_distance(&curve, pg.range, bb.center()).0
                                 <= 0.5 * bb.diagonal() + tol::LINEAR
+                            && image.as_ref().is_none_or(|im| im.meets(b.lo, b.hi))
                     },
                     at: &|uv: Vec2| {
                         csi::curve_distance(&curve, pg.range, dom.surface.eval(uv.x, uv.y)).0
@@ -220,16 +224,24 @@ pub(in crate::sweep::solid) fn crossed(
                         padded(&p.bbox(), tol::LINEAR),
                         padded(&q.bbox(), tol::LINEAR),
                     );
-                    traced.iter().any(|&(_, w, k)| {
-                        [p, q].iter().any(|c| {
-                            let sep = 2.0 * ((c.lo + c.hi) * 0.5 - w).dot(k);
-                            let guess = (w + k * (0.5 * sep), w - k * (0.5 * sep));
-                            double_point(sheet, k, guess.0, guess.1, sep).is_some_and(|(ua, _)| {
-                                let x = sheet.eval(ua.x, ua.y);
-                                holds(&bp, x) && holds(&bq, x)
+                    // Both within the tolerance of the pinch, where the sheets meet at no angle:
+                    // their meeting there is the pinch, which is a vertex.
+                    let at_pinch = traced
+                        .iter()
+                        .any(|&(v, _, _)| holds(&bp, pool[v]) && holds(&bq, pool[v]));
+                    at_pinch
+                        || traced.iter().any(|&(_, w, k)| {
+                            [p, q].iter().any(|c| {
+                                let sep = 2.0 * ((c.lo + c.hi) * 0.5 - w).dot(k);
+                                let guess = (w + k * (0.5 * sep), w - k * (0.5 * sep));
+                                double_point(sheet, k, guess.0, guess.1, sep).is_some_and(
+                                    |(ua, _)| {
+                                        let x = sheet.eval(ua.x, ua.y);
+                                        holds(&bp, x) && holds(&bq, x)
+                                    },
+                                )
                             })
                         })
-                    })
                 };
                 let found = fold::crossings(n, &on_edge, &in_face, true, &known).map_err(|u| {
                     Error::Unsupported(format!(
@@ -994,4 +1006,74 @@ fn solve4(mut m: [[f64; 5]; 4]) -> Option<[f64; 4]> {
 
 fn holds(b: &Aabb, p: Point3) -> bool {
     (0..3).all(|k| b.min[k] <= p[k] && p[k] <= b.max[k])
+}
+
+/// The faces fitted at an edge's plane of (τ, edge parameter), and the grazing pieces' curves in
+/// those planes: on such a face a piece's parameters are known exactly, not by projection.
+pub(in crate::sweep::solid) struct Images {
+    /// For each face, the edge whose plane its surface is fitted at.
+    pub planes: Vec<Option<usize>>,
+    /// Each grazing piece's edge, and its curve in that edge's plane.
+    pub curves: HashMap<usize, (usize, Rc<Curve>, (f64, f64))>,
+}
+
+/// A piece's curve in its face's parameters, to [`FIT`] (lines exactly).
+enum Image {
+    Line(Vec2, Vec2),
+    Curve(Rc<Curve>, (f64, f64)),
+}
+
+impl Images {
+    fn of(&self, face: usize, tr: &Trim) -> Option<Image> {
+        let e = self.planes.get(face).copied().flatten()?;
+        if let UvMap::Affine { origin, dir } = tr.map {
+            return Some(Image::Line(origin + dir * tr.t0, origin + dir * tr.t1));
+        }
+        let (edge, curve, range) = self.curves.get(&tr.piece)?;
+        (*edge == e).then(|| Image::Curve(curve.clone(), *range))
+    }
+}
+
+impl Image {
+    /// Whether the curve passes within [`FIT`] of the box `(lo, hi)`: its stretches' boxes, split
+    /// until one meeting the box is no bigger than it.
+    fn meets(&self, lo: Vec2, hi: Vec2) -> bool {
+        let pad = FIT;
+        let target = Aabb {
+            min: Point3::new(lo.x - pad, lo.y - pad, 0.0),
+            max: Point3::new(hi.x + pad, hi.y + pad, 0.0),
+        };
+        let size = (hi - lo).norm();
+        let flat = |q: Vec2| Point3::new(q.x, q.y, 0.0);
+        let bbox = |t0: f64, t1: f64| match self {
+            Image::Line(a, b) => {
+                let (p, q) = (flat(a.lerp(*b, t0)), flat(a.lerp(*b, t1)));
+                Aabb {
+                    min: Point3::new(p.x.min(q.x), p.y.min(q.y), 0.0),
+                    max: Point3::new(p.x.max(q.x), p.y.max(q.y), 0.0),
+                }
+            }
+            Image::Curve(c, (r0, r1)) => {
+                let at = |f: f64| r0 + (r1 - r0) * f;
+                let mut b = c.bbox(at(t0), at(t1));
+                b.min.z = 0.0;
+                b.max.z = 0.0;
+                b
+            }
+        };
+        let mut stack = vec![(0.0, 1.0)];
+        while let Some((t0, t1)) = stack.pop() {
+            let b = bbox(t0, t1);
+            if !overlap(&b, &target) {
+                continue;
+            }
+            let mid = 0.5 * (t0 + t1);
+            if b.diagonal() <= size || mid <= t0 || mid >= t1 {
+                return true;
+            }
+            stack.push((t0, mid));
+            stack.push((mid, t1));
+        }
+        false
+    }
 }

@@ -302,6 +302,23 @@ fn piece(ctx: &mut Ctx, e: usize, side: usize, pts: Vec<Vec2>, ends: (usize, usi
         (ctx.pool[ends.0], ctx.pool[ends.1]),
         ctx.size,
     )?;
+    // The same curve in the plane, which the edge's surface is fitted at: where the edge moves
+    // along itself the surface pinches, and there a point's parameters are not its projection's.
+    let flat = |q: Vec2| Point3::new(q.x, q.y, 0.0);
+    let in_plane = |s: f64| -> Point3 {
+        let x = s * total;
+        let i = lens.partition_point(|&l| l <= x).clamp(1, pts.len() - 1);
+        let f = ((x - lens[i - 1]) / (lens[i] - lens[i - 1]).max(1e-300)).clamp(0.0, 1.0);
+        let rate_of = |q: Vec2| rate(ctx, e, side, q.x, q.y);
+        flat(zeros::settle(&rate_of, pts[i - 1].lerp(pts[i], f), h))
+    };
+    let last = *pts.last().expect("a piece has points");
+    let image = super::super::grazing::fit_exact(
+        &in_plane,
+        (0.0, 1.0),
+        (flat(pts[0]), flat(last)),
+        scale.norm(),
+    )?;
     ctx.pieces.push(PieceGeom {
         curve: Some(Rc::new(curve)),
         range,
@@ -310,6 +327,7 @@ fn piece(ctx: &mut Ctx, e: usize, side: usize, pts: Vec<Vec2>, ends: (usize, usi
         tol: tol::LINEAR,
     });
     let piece = ctx.pieces.len() - 1;
+    ctx.images.insert(piece, (e, Rc::new(image.0), image.1));
     let mut faces = vec![ctx.edges[e].sides[side].1];
     // Where the faces meet smoothly the one curve is where both graze.
     let sides = &ctx.edges[e].sides;
@@ -380,6 +398,7 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
                     owner: f,
                     whole: fronts.len() == 1,
                     folds,
+                    edge: Some(e),
                 });
             }
         }
