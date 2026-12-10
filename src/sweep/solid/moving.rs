@@ -233,6 +233,9 @@ struct Ctx<'a> {
     paths: HashMap<(usize, usize), usize>,
     grazes: Vec<Graze>,
     sides: Vec<Side>,
+    /// The vertices where an edge's two grazing curves cross: there the edge moves along itself,
+    /// and its sheet pinches to a point from which a curve where it passes through itself starts.
+    pinches: Vec<usize>,
     /// Pieces cut where the curves of a fold cross them: each one's stretches, in order along it.
     subs: HashMap<usize, Vec<usize>>,
     /// Stretches of the faces' grazing curves at the span's ends that no kept swept face runs
@@ -504,6 +507,7 @@ impl<'a> Ctx<'a> {
             paths: HashMap::default(),
             grazes: Vec::new(),
             sides: Vec::new(),
+            pinches: Vec::new(),
             subs: HashMap::default(),
             dropped: Default::default(),
             chords: Vec::new(),
@@ -614,7 +618,13 @@ impl<'a> Ctx<'a> {
         // The body's faces at the span's ends are marked as caps, 0 at its start and 1 at its
         // end: the trim finds a crossing on one by the body's own depth there.
         let faces = self.faces_of(None, true)?;
-        trim::crossed(faces, self.pool.clone(), self.pieces.clone(), reach)
+        trim::crossed(
+            faces,
+            self.pool.clone(),
+            self.pieces.clone(),
+            &self.pinches,
+            reach,
+        )
     }
 
     /// The faces [`Ctx::assemble`] sews: the swept faces first, then the body's at the span's

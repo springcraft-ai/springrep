@@ -64,7 +64,7 @@ pub(crate) fn crossing(
     first: &Part,
     second: &Part,
 ) -> Result<Option<Crossing>, Undecided> {
-    crossings(s, first, second, false).map(|out| out.into_iter().next())
+    crossings(s, first, second, false, &|_, _| false).map(|out| out.into_iter().next())
 }
 
 /// Every point where `s` crosses itself, one sheet at parameters of `first` and the other at
@@ -76,6 +76,7 @@ pub(crate) fn crossings(
     first: &Part,
     second: &Part,
     all: bool,
+    known: &dyn Fn(&Bezier, &Bezier) -> bool,
 ) -> Result<Vec<Crossing>, Undecided> {
     let pair = |p: &Node, q: &Node| {
         overlap(&p.bbox, &q.bbox)
@@ -127,6 +128,10 @@ pub(crate) fn crossings(
             continue;
         }
         if near && depth >= NEAR_DEPTH {
+            // A pair the caller has traced the crossing of holds no other it could tell apart.
+            if known(&p.bez, &q.bez) {
+                continue;
+            }
             open.get_or_insert(Undecided {
                 at: p.bbox.center(),
             });
@@ -167,6 +172,9 @@ pub(crate) fn crossings(
                     continue;
                 }
                 Settled::Unsettled if depth >= MAX_DEPTH => {
+                    if known(&p.bez, &q.bez) {
+                        continue;
+                    }
                     open.get_or_insert(Undecided {
                         at: p.bbox.center(),
                     });
@@ -507,7 +515,10 @@ mod tests {
             at: &|_: Vec2| true,
             curve: None,
         };
-        crossings(n, &all, &all, false).unwrap().into_iter().next()
+        crossings(n, &all, &all, false, &|_, _| false)
+            .unwrap()
+            .into_iter()
+            .next()
     }
 
     #[test]

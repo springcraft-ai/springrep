@@ -48,6 +48,7 @@ pub(in crate::sweep::solid) fn crossed(
     faces: Vec<OutFace>,
     mut pool: Vec<Point3>,
     mut pieces: Vec<PieceGeom>,
+    pinches: &[usize],
     reach: &Reach,
 ) -> Result<Brep> {
     let doms: Vec<Domain> = faces
@@ -158,6 +159,8 @@ pub(in crate::sweep::solid) fn crossed(
     // Where an edge of one face passes through another face on the same surface, on another sheet
     // of it: a point of the surface's crossing with itself (`fold::crossings`).
     let mut sheet_seeds: HashMap<(usize, usize), Vec<(usize, Vec2, Vec2)>> = HashMap::default();
+    // Each pair's pinches: the vertex, its parameter, and the line its two sheets leave along.
+    let mut pinch_of: HashMap<(usize, usize), Vec<(usize, Vec2, Vec2)>> = HashMap::default();
     for &k in &used {
         let pg = pieces[k].clone();
         let Some(curve) = pg.curve.clone() else {
@@ -199,7 +202,36 @@ pub(in crate::sweep::solid) fn crossed(
                     at: &|uv: Vec2| dom.winding(uv) != 0,
                     curve: None,
                 };
-                let found = fold::crossings(n, &on_edge, &in_face, true).map_err(|u| {
+                let key = (i.min(j), i.max(j));
+                for &v in pinches.iter().filter(|&&v| {
+                    let corner = |f: usize| faces[f].loops.iter().flatten().any(|t| t.v0 == v);
+                    corner(i) && corner(j)
+                }) {
+                    let w = doms[i].own_uv(pool[v]);
+                    let list = pinch_of.entry(key).or_default();
+                    if !list.iter().any(|h| h.0 == v) {
+                        list.push((v, w, kernel(&faces[i].surface, w)));
+                    }
+                }
+                let traced = pinch_of.get(&key).cloned().unwrap_or_default();
+                let sheet = &faces[i].surface;
+                let known = |p: &Bezier, q: &Bezier| {
+                    let (bp, bq) = (
+                        padded(&p.bbox(), tol::LINEAR),
+                        padded(&q.bbox(), tol::LINEAR),
+                    );
+                    traced.iter().any(|&(_, w, k)| {
+                        [p, q].iter().any(|c| {
+                            let sep = 2.0 * ((c.lo + c.hi) * 0.5 - w).dot(k);
+                            let guess = (w + k * (0.5 * sep), w - k * (0.5 * sep));
+                            double_point(sheet, k, guess.0, guess.1, sep).is_some_and(|(ua, _)| {
+                                let x = sheet.eval(ua.x, ua.y);
+                                holds(&bp, x) && holds(&bq, x)
+                            })
+                        })
+                    })
+                };
+                let found = fold::crossings(n, &on_edge, &in_face, true, &known).map_err(|u| {
                     Error::Unsupported(format!(
                         "could not decide where a swept sheet passes through itself near \
                          ({:.6}, {:.6}, {:.6})",
@@ -241,8 +273,10 @@ pub(in crate::sweep::solid) fn crossed(
         let vs = &seeds[&(a, b)];
         stretches.extend(trace_pair(&faces, &doms, &boxes, &pool, (a, b), vs)?);
     }
-    let mut sheet_pairs: Vec<(usize, usize)> = sheet_seeds.keys().copied().collect();
+    let mut sheet_pairs: Vec<(usize, usize)> =
+        sheet_seeds.keys().chain(pinch_of.keys()).copied().collect();
     sheet_pairs.sort_unstable();
+    sheet_pairs.dedup();
     for (a, b) in sheet_pairs {
         stretches.extend(trace_sheet(
             &faces,
@@ -250,7 +284,8 @@ pub(in crate::sweep::solid) fn crossed(
             &boxes,
             &pool,
             (a, b),
-            &sheet_seeds[&(a, b)],
+            sheet_seeds.get(&(a, b)).map_or(&[], |v| v.as_slice()),
+            pinch_of.get(&(a, b)).map_or(&[], |v| v.as_slice()),
         )?);
     }
     // Step 3: where a crossing curve passes through a third face.
@@ -733,17 +768,77 @@ fn trace_sheet(
     pool: &[Point3],
     (a, b): (usize, usize),
     vs: &[(usize, Vec2, Vec2)],
+    pinched: &[(usize, Vec2, Vec2)],
 ) -> Result<Vec<Stretch>> {
     let s = &faces[a].surface;
+    let mut out: Vec<Stretch> = Vec::new();
+    // From a pinch the curve runs, parameterized by how far apart its two parameters lie along
+    // the line they leave on, to the first vertex of both faces on it.
+    for &(v, w, k) in pinched {
+        let on = |sep: f64| {
+            if sep == 0.0 {
+                return Some((w, w));
+            }
+            double_point(s, k, w + k * (0.5 * sep), w - k * (0.5 * sep), sep)
+        };
+        let end = vs
+            .iter()
+            .filter_map(|&(x, ua, ub)| {
+                let sep = (ua - ub).dot(k);
+                let at = on(sep)?;
+                (sep != 0.0 && s.eval(at.0.x, at.0.y).dist(pool[x]) <= tol::LINEAR)
+                    .then_some((x, sep))
+            })
+            .min_by(|x, y| x.1.abs().total_cmp(&y.1.abs()));
+        let Some((x, sep)) = end else {
+            return Err(Error::Numerical(format!(
+                "the curve where a swept sheet passes through itself from its pinch at \
+                 ({:.6}, {:.6}, {:.6}) reaches no vertex",
+                pool[v].x, pool[v].y, pool[v].z
+            )));
+        };
+        let failed = std::cell::Cell::new(false);
+        let at_f = |f: f64| match on(sep * f) {
+            Some((ua, _)) => s.eval(ua.x, ua.y),
+            None => {
+                failed.set(true);
+                pool[v]
+            }
+        };
+        let size = pool[v].dist(pool[x]).max(tol::LINEAR);
+        let (curve, range) =
+            super::super::grazing::fit_exact(&at_f, (0.0, 1.0), (pool[v], pool[x]), size)?;
+        if failed.get() {
+            return Err(Error::Numerical(
+                "a swept sheet's crossing with itself from its pinch could not be solved".into(),
+            ));
+        }
+        let n = curve.breakpoints(range.0, range.1).len() + 2;
+        let samples: Vec<(Point3, Vec2, Vec2)> = (0..=n)
+            .filter_map(|i| {
+                let (ua, ub) = on(sep * i as f64 / n as f64)?;
+                let (ua, ub) = if sep > 0.0 { (ua, ub) } else { (ub, ua) };
+                Some((s.eval(ua.x, ua.y), ua, ub))
+            })
+            .collect();
+        out.push(Stretch {
+            faces: (a, b),
+            curve: Rc::new(curve),
+            range,
+            ends: (v, x),
+            sheets: Some(Rc::new(samples)),
+        });
+    }
     let region = padded(&meet(&boxes[a], &boxes[b]), tol::LINEAR);
+    // A pinch is a point of the curve with one parameter on both sheets: no walk starts there.
     let seed_pts: Vec<(Point3, Option<(Vec2, Vec2)>)> = vs
         .iter()
+        .filter(|h| h.1 != h.2)
         .map(|&(v, ua, ub)| (pool[v], Some((ua, ub))))
         .collect();
     let known: Vec<Point3> = vs.iter().map(|h| pool[h.0]).collect();
     let (branches, _) = march::walk_seeded(&Ctx::NONE, s, s, &region, &seed_pts, &known, true)?;
     let held = |f: usize, uv: Vec2| doms[f].inside_image(uv).is_some();
-    let mut out: Vec<Stretch> = Vec::new();
     for br in branches {
         let pts = &br.points;
         if pts.len() < 2 {
@@ -831,4 +926,72 @@ fn seg_dist(p: Point3, a: Point3, b: Point3) -> f64 {
         0.0
     };
     p.dist(a + d * t)
+}
+
+/// The direction of `s`'s parameters at `w` along which it does not move to first order: the
+/// lesser singular vector of its derivative, at a pinch the line along which its two sheets leave.
+fn kernel(s: &Surface, w: Vec2) -> Vec2 {
+    let (_, su, sv) = s.d1(w.x, w.y);
+    let (a, b, c) = (su.dot(su), su.dot(sv), sv.dot(sv));
+    let least = 0.5 * (a + c) - (0.25 * (a - c) * (a - c) + b * b).sqrt();
+    let k = if (a - least).abs() >= (c - least).abs() {
+        Vec2::new(-b, a - least)
+    } else {
+        Vec2::new(c - least, -b)
+    };
+    k * (1.0 / k.norm())
+}
+
+/// Two parameters of `s` with one point, `sep` apart along `k` (Newton on `S(a) = S(b)`).
+fn double_point(s: &Surface, k: Vec2, a: Vec2, b: Vec2, sep: f64) -> Option<(Vec2, Vec2)> {
+    let (mut a, mut b) = (a, b);
+    for _ in 0..50 {
+        let (pa, ua, va) = s.d1(a.x, a.y);
+        let (pb, ub, vb) = s.d1(b.x, b.y);
+        let r = pa - pb;
+        let rows = [
+            [ua.x, va.x, -ub.x, -vb.x, -r.x],
+            [ua.y, va.y, -ub.y, -vb.y, -r.y],
+            [ua.z, va.z, -ub.z, -vb.z, -r.z],
+            [k.x, k.y, -k.x, -k.y, -((a - b).dot(k) - sep)],
+        ];
+        let d = solve4(rows)?;
+        a = a + Vec2::new(d[0], d[1]);
+        b = b + Vec2::new(d[2], d[3]);
+        if d.iter().all(|x| x.abs() <= 1e-15)
+            || r.norm() <= 1e-2 * tol::LINEAR && d.iter().all(|x| x.abs() <= 1e-12)
+        {
+            return Some((a, b));
+        }
+    }
+    let r = s.eval(a.x, a.y).dist(s.eval(b.x, b.y));
+    (r <= 1e-2 * tol::LINEAR).then_some((a, b))
+}
+
+fn solve4(mut m: [[f64; 5]; 4]) -> Option<[f64; 4]> {
+    for c in 0..4 {
+        let piv = (c..4).max_by(|&i, &j| m[i][c].abs().total_cmp(&m[j][c].abs()))?;
+        if m[piv][c].abs() <= f64::MIN_POSITIVE {
+            return None;
+        }
+        m.swap(c, piv);
+        for r in 0..4 {
+            if r != c {
+                let f = m[r][c] / m[c][c];
+                for k in c..5 {
+                    m[r][k] -= f * m[c][k];
+                }
+            }
+        }
+    }
+    Some([
+        m[0][4] / m[0][0],
+        m[1][4] / m[1][1],
+        m[2][4] / m[2][2],
+        m[3][4] / m[3][3],
+    ])
+}
+
+fn holds(b: &Aabb, p: Point3) -> bool {
+    (0..3).all(|k| b.min[k] <= p[k] && p[k] <= b.max[k])
 }

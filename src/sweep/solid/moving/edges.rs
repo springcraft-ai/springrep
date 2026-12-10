@@ -217,6 +217,9 @@ pub(super) fn grazes(ctx: &mut Ctx) -> Result<()> {
                     let fb = |q: Vec2| rate(ctx, e, sb, q.x, q.y);
                     let q = both(&fa, &fb, p, h);
                     let v = end(ctx, e, q, &mut inner)?;
+                    if !ctx.pinches.contains(&v) {
+                        ctx.pinches.push(v);
+                    }
                     cuts[a].push((i, q, v));
                     cuts[b].push((j, q, v));
                 }

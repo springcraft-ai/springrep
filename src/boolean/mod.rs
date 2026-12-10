@@ -2190,7 +2190,7 @@ impl<'a> Work<'a> {
                 at: &|uv: Vec2| dom.winding(uv) != 0,
                 curve: None,
             };
-            let crossings = fold::crossings(n, &on_edge, &in_face, true)
+            let crossings = fold::crossings(n, &on_edge, &in_face, true, &|_, _| false)
                 .map_err(|u| undecided("an edge lying on a face's spline surface", u))?;
             for x in crossings {
                 let (_, t) = csi::curve_distance(curve, base.range, x.p);
