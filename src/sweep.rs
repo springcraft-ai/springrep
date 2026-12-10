@@ -34,7 +34,7 @@ use crate::{
         region::{Op, Region},
     },
     tol,
-    topo::{Brep, CoedgeSpec, EdgeId, FaceId, FaceName, PCurve, VertexId},
+    topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, PCurve, VertexId},
 };
 
 /// One leg of a sweep's path, from where the last ended, heading along the carried frame's z.
@@ -775,7 +775,7 @@ pub(crate) fn extrude_unchecked(
     if distance.abs() <= tol::LINEAR {
         return invalid("extrusion distance must be nonzero");
     }
-    let profile = profile.normalized()?;
+    let touching = profile.touching()?;
     let n = frame.z;
     let (base, h, swap) = if distance > 0.0 {
         (*frame, distance, false)
@@ -790,48 +790,68 @@ pub(crate) fn extrude_unchecked(
     } else {
         (FaceName::START, FaceName::END)
     };
+    let caps = cap_faces(&touching);
 
     let mut b = Brep::new();
-    let lo = b.add_face(
-        Surface::Plane(Plane { frame: base }),
-        true,
-        [FaceName::new(feature, lo_name)],
-    );
-    let hi = b.add_face(
-        Surface::Plane(Plane { frame: top }),
-        false,
-        [FaceName::new(feature, hi_name)],
-    );
-    let mut faces = vec![lo, hi];
-    let mut lo_loops = Vec::new();
-    let mut hi_loops = Vec::new();
+    let mut faces = Vec::new();
+    for _ in &caps {
+        faces.push(b.add_face(
+            Surface::Plane(Plane { frame: base }),
+            true,
+            [FaceName::new(feature, lo_name)],
+        ));
+        faces.push(b.add_face(
+            Surface::Plane(Plane { frame: top }),
+            false,
+            [FaceName::new(feature, hi_name)],
+        ));
+    }
+    let placed = place(&touching.profile, &base);
+    let points = touching.touch.len();
+    let mut bottom_v: Vec<Option<VertexId>> = vec![None; points];
+    let mut top_v: Vec<Option<VertexId>> = vec![None; points];
+    let mut vertical_e: Vec<Option<EdgeId>> = vec![None; points];
+    let mut bottom_e: Vec<Vec<EdgeId>> = Vec::with_capacity(placed.len());
+    let mut top_e: Vec<Vec<EdgeId>> = Vec::with_capacity(placed.len());
+    // Each side face, and its coedges on the vertical edges at its start and its end.
+    let mut side: Vec<Vec<(FaceId, CoedgeId, CoedgeId)>> = Vec::with_capacity(placed.len());
 
-    for lp in place(&profile, &base) {
+    for (l, lp) in placed.iter().enumerate() {
         let k = lp.segs.len();
+        let ids = &touching.starts[l];
         let start_pts: Vec<Point3> = lp
             .segs
             .iter()
             .map(|(s, _)| s.curve.eval(traversal(s).0))
             .collect();
-        let bottom_v: Vec<VertexId> = start_pts.iter().map(|&p| b.add_vertex(p)).collect();
-        let top_v: Vec<VertexId> = start_pts.iter().map(|&p| b.add_vertex(p + up)).collect();
-        let mut bottom_e = Vec::with_capacity(k);
-        let mut top_e = Vec::with_capacity(k);
+        for (i, &p) in start_pts.iter().enumerate() {
+            if bottom_v[ids[i]].is_none() {
+                bottom_v[ids[i]] = Some(b.add_vertex(p));
+            }
+        }
+        for (i, &p) in start_pts.iter().enumerate() {
+            if top_v[ids[i]].is_none() {
+                top_v[ids[i]] = Some(b.add_vertex(p + up));
+            }
+        }
+        let bv = |i: usize| bottom_v[ids[i]].expect("each vertex is made");
+        let tv = |i: usize| top_v[ids[i]].expect("each vertex is made");
+        let mut lo_edges = Vec::with_capacity(k);
+        let mut hi_edges = Vec::with_capacity(k);
         for (i, (s, _)) in lp.segs.iter().enumerate() {
             let (va, vb) = (i, (i + 1) % k);
             let (s0, s1) = if s.forward { (va, vb) } else { (vb, va) };
-            bottom_e.push(b.add_edge(s.curve.clone(), s.range, bottom_v[s0], bottom_v[s1]));
-            top_e.push(b.add_edge(s.curve.transformed(&lift), s.range, top_v[s0], top_v[s1]));
+            lo_edges.push(b.add_edge(s.curve.clone(), s.range, bv(s0), bv(s1)));
+            hi_edges.push(b.add_edge(s.curve.transformed(&lift), s.range, tv(s0), tv(s1)));
         }
-        let vertical_e: Vec<EdgeId> = (0..k)
-            .map(|i| {
-                let line = Line {
-                    origin: start_pts[i],
-                    dir: n,
-                };
-                b.add_edge(Curve::Line(line), (0.0, h), bottom_v[i], top_v[i])
-            })
-            .collect();
+        for (i, &p) in start_pts.iter().enumerate() {
+            if vertical_e[ids[i]].is_none() {
+                let line = Line { origin: p, dir: n };
+                vertical_e[ids[i]] = Some(b.add_edge(Curve::Line(line), (0.0, h), bv(i), tv(i)));
+            }
+        }
+        let ve = |i: usize| vertical_e[ids[i % k]].expect("each vertical edge is made");
+        let mut sides = Vec::with_capacity(k);
         for (i, (s, name)) in lp.segs.iter().enumerate() {
             let surface = match &s.curve {
                 Curve::Line(l) => Surface::Plane(Plane {
@@ -853,61 +873,164 @@ pub(crate) fn extrude_unchecked(
             };
             let face = b.add_face(surface, !s.forward, FaceName::all(feature, name));
             let (ta, tb) = traversal(s);
-            b.add_loop(
+            let lp_id = b.add_loop(
                 face,
                 vec![
                     coedge(
-                        bottom_e[i],
+                        lo_edges[i],
                         !s.forward,
                         affine(Vec2::ZERO, Vec2::new(1.0, 0.0)),
                     ),
                     coedge(
-                        vertical_e[(i + 1) % k],
+                        ve(i + 1),
                         false,
                         affine(Vec2::new(tb, 0.0), Vec2::new(0.0, 1.0)),
                     ),
                     coedge(
-                        top_e[i],
+                        hi_edges[i],
                         s.forward,
                         affine(Vec2::new(0.0, h), Vec2::new(1.0, 0.0)),
                     ),
-                    coedge(
-                        vertical_e[i],
-                        true,
-                        affine(Vec2::new(ta, 0.0), Vec2::new(0.0, 1.0)),
-                    ),
+                    coedge(ve(i), true, affine(Vec2::new(ta, 0.0), Vec2::new(0.0, 1.0))),
                 ],
             );
+            let cs = &b.lp(lp_id).coedges;
+            sides.push((face, cs[3], cs[1]));
             faces.push(face);
         }
-        let lo_loop: Vec<CoedgeSpec> = (0..k)
+        bottom_e.push(lo_edges);
+        top_e.push(hi_edges);
+        side.push(sides);
+    }
+    let lo_loop = |cycle: &[(usize, usize)]| -> Vec<CoedgeSpec> {
+        cycle
+            .iter()
             .rev()
-            .map(|i| {
-                let s = &lp.segs[i].0;
+            .map(|&(l, i)| {
+                let s = &placed[l].segs[i].0;
                 let at = s.curve.eval(traversal(s).1);
-                coedge(bottom_e[i], s.forward, plane_pcurve(&base, &s.curve, at))
+                coedge(bottom_e[l][i], s.forward, plane_pcurve(&base, &s.curve, at))
             })
-            .collect();
-        let hi_loop: Vec<CoedgeSpec> = (0..k)
-            .map(|i| {
-                let s = &lp.segs[i].0;
+            .collect()
+    };
+    let hi_loop = |cycle: &[(usize, usize)]| -> Vec<CoedgeSpec> {
+        cycle
+            .iter()
+            .map(|&(l, i)| {
+                let s = &placed[l].segs[i].0;
                 let c = s.curve.transformed(&lift);
                 let at = c.eval(traversal(s).0);
-                coedge(top_e[i], !s.forward, plane_pcurve(&top, &c, at))
+                coedge(top_e[l][i], !s.forward, plane_pcurve(&top, &c, at))
             })
-            .collect();
-        lo_loops.push(lo_loop);
-        hi_loops.push(hi_loop);
+            .collect()
+    };
+    for (f, cap) in caps.iter().enumerate() {
+        for cycle in cap {
+            b.add_loop(faces[2 * f], lo_loop(cycle));
+        }
     }
-    for l in lo_loops {
-        b.add_loop(lo, l);
+    for (f, cap) in caps.iter().enumerate() {
+        for cycle in cap {
+            b.add_loop(faces[2 * f + 1], hi_loop(cycle));
+        }
     }
-    for l in hi_loops {
-        b.add_loop(hi, l);
+    // Where loops touch, the vertical edge there has four faces or more: each side face ending
+    // there pairs with the one its boundary runs on to, across the material between them, and
+    // lies beside the one counter-clockwise of it, across the empty wedge.
+    for (l, sides) in side.iter().enumerate() {
+        for (i, &(_, _, end)) in sides.iter().enumerate() {
+            let k = sides.len();
+            if touching.touch[touching.starts[l][(i + 1) % k]] {
+                let (nl, ni) = touching.next[l][i];
+                b.pair(end, side[nl][ni].1);
+            }
+        }
     }
-    let shell = b.add_shell(faces);
-    b.add_solid(vec![shell]);
+    for &((l, i), (ol, oi)) in &touching.beside {
+        b.set_beside(side[l][i].2, side[ol][oi].1);
+    }
+    let shells = sheets(&b, &faces);
+    let outer = shells.len();
+    let shells: Vec<_> = shells.into_iter().map(|f| b.add_shell(f)).collect();
+    b.add_solid_of(shells, outer);
     Ok(b)
+}
+
+/// The cap faces of an extrusion of `touching`: the closed chains round the boundary of the
+/// profile's region that run counter-clockwise, each with the clockwise chains it holds. Where no
+/// loops touch, the outline with every hole.
+fn cap_faces(touching: &crate::profile::Touching) -> Vec<Vec<Vec<(usize, usize)>>> {
+    let cycles = touching.cycles();
+    let loops: Vec<crate::profile::ProfileLoop> =
+        cycles.iter().map(|c| touching.as_loop(c)).collect();
+    let areas: Vec<f64> = loops.iter().map(|l| l.signed_area2()).collect();
+    let outers: Vec<usize> = (0..cycles.len()).filter(|&c| areas[c] > 0.0).collect();
+    let mut caps: Vec<Vec<Vec<(usize, usize)>>> =
+        outers.iter().map(|&o| vec![cycles[o].clone()]).collect();
+    for (c, cycle) in cycles.iter().enumerate() {
+        if areas[c] > 0.0 {
+            continue;
+        }
+        // A point of the hole off its vertices, inside the smallest outline round it.
+        let inside = touching.segment(cycle[0]).segment.at(0.5);
+        let host = (0..outers.len())
+            .filter(|&k| winding(&loops[outers[k]].polygon(), inside) != 0)
+            .min_by(|&j, &k| areas[outers[j]].total_cmp(&areas[outers[k]]))
+            .unwrap_or(0);
+        if let Some(cap) = caps.get_mut(host) {
+            cap.push(cycle.clone());
+        }
+    }
+    caps
+}
+
+/// How many times the closed polygon `ring` winds counter-clockwise round `p`.
+fn winding(ring: &[Vec2], p: Vec2) -> i32 {
+    let mut w = 0;
+    for k in 0..ring.len() {
+        let (a, c) = (ring[k], ring[(k + 1) % ring.len()]);
+        let side = (c - a).cross(p - a);
+        if a.y <= p.y && c.y > p.y && side > 0.0 {
+            w += 1;
+        } else if a.y > p.y && c.y <= p.y && side < 0.0 {
+            w -= 1;
+        }
+    }
+    w
+}
+
+/// `faces` grouped into sheets: faces joined through an edge two of them use, or through coedges
+/// paired across the material where more use it; each sheet in the order of `faces`.
+fn sheets(b: &Brep, faces: &[FaceId]) -> Vec<Vec<FaceId>> {
+    let at: std::collections::BTreeMap<FaceId, usize> =
+        faces.iter().enumerate().map(|(k, &f)| (f, k)).collect();
+    let mut root: Vec<usize> = (0..faces.len()).collect();
+    fn find(root: &mut [usize], mut k: usize) -> usize {
+        while root[k] != k {
+            root[k] = root[root[k]];
+            k = root[k];
+        }
+        k
+    }
+    for c in b.coedge_ids() {
+        let Some(p) = b.partner(c) else { continue };
+        let (x, y) = (at[&b.coedge_face(c)], at[&b.coedge_face(p)]);
+        let (x, y) = (find(&mut root, x), find(&mut root, y));
+        root[x.max(y)] = x.min(y);
+    }
+    let mut out: Vec<Vec<FaceId>> = Vec::new();
+    let mut sheet_of: Vec<Option<usize>> = vec![None; faces.len()];
+    for (k, &f) in faces.iter().enumerate() {
+        let r = find(&mut root, k);
+        match sheet_of[r] {
+            Some(s) => out[s].push(f),
+            None => {
+                sheet_of[r] = Some(out.len());
+                out.push(vec![f]);
+            }
+        }
+    }
+    out
 }
 
 /// How a swept face's surface parameterises the profile curve at angle 0: `v = v0 + dv·t`. A
@@ -1070,7 +1193,7 @@ pub(crate) fn revolve_unchecked(
     if full {
         angle = TAU;
     }
-    let mut profile = profile.normalized()?;
+    let mut profile = profile.normalized_apart()?;
 
     let mut e_rho = frame.z.cross(a);
     // The signed distance from the axis line, in sketch coordinates: n·p + c.

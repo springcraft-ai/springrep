@@ -3,6 +3,9 @@
 
 mod crossing;
 pub mod region;
+mod touch;
+
+pub(crate) use touch::Touching;
 
 use std::collections::BTreeSet;
 use std::f64::consts::TAU;
@@ -633,9 +636,38 @@ impl Profile {
         self
     }
 
-    /// Checks every loop is closed and that no two segments meet but at a vertex they share, and
-    /// orients the outer loop counter-clockwise and each hole clockwise.
+    /// Checks every loop is closed and that no loop crosses another or itself, and orients the
+    /// outer loop counter-clockwise and each hole clockwise. Loops may touch at isolated points
+    /// without crossing, as a hole that touches the outline does, or an outline that passes
+    /// through one point twice; segments that run along each other are refused.
     pub fn normalized(&self) -> Result<Profile> {
+        let out = self.oriented()?;
+        crossing::refuse_crossings(self, &out)?;
+        Ok(out)
+    }
+
+    /// [`Profile::normalized`], refused where its loops touch: for a sweep that builds only a
+    /// solid that does not touch itself.
+    pub(crate) fn normalized_apart(&self) -> Result<Profile> {
+        let out = self.oriented()?;
+        if let Some(p) = crossing::refuse_crossings(self, &out)?.first() {
+            return Err(crate::Error::Unsupported(format!(
+                "this sweep of a profile whose loops touch, as they do at ({:.6}, {:.6})",
+                p.x, p.y
+            )));
+        }
+        Ok(out)
+    }
+
+    /// [`Profile::normalized`], cut where its loops touch, with how they touch there.
+    pub(crate) fn touching(&self) -> Result<Touching> {
+        let out = self.oriented()?;
+        let touches = crossing::refuse_crossings(self, &out)?;
+        touch::cut(out, &touches)
+    }
+
+    /// Checks every loop is closed and orients them, as [`Profile::normalized`].
+    fn oriented(&self) -> Result<Profile> {
         if self.loops.is_empty() {
             return invalid("a profile needs a loop");
         }
@@ -679,7 +711,6 @@ impl Profile {
                 lp.reverse();
             }
         }
-        crossing::refuse_crossings(self)?;
         Ok(out)
     }
 }

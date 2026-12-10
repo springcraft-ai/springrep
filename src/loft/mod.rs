@@ -389,7 +389,7 @@ fn prepare(sections: &[Section], apex: Option<Point3>) -> Result<(Vec<Profile>, 
     }
     let profiles: Vec<Profile> = sections
         .iter()
-        .map(|s| s.profile.normalized())
+        .map(|s| s.profile.normalized_apart())
         .collect::<Result<_>>()?;
     let loops = profiles[0].loops.len();
     if profiles.iter().any(|p| p.loops.len() != loops) {
