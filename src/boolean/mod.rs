@@ -19,7 +19,7 @@ pub(crate) mod classify;
 mod contact;
 pub(crate) mod csi;
 pub(crate) mod domain;
-mod fold;
+pub(crate) mod fold;
 mod hulls;
 pub(crate) mod march;
 mod near;

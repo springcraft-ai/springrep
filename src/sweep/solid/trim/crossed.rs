@@ -18,14 +18,15 @@ use crate::{
     boolean::{
         arrange, csi,
         domain::{Domain, Trim, UvMap, Where},
-        march,
+        fold, march,
         sew::{self, OutFace, PieceGeom},
     },
     ctx::Ctx,
-    geom::{Curve, Surface, refine_across},
+    geom::{Bezier, Curve, Surface, refine_across, refine_onto_both_near},
     hash::HashMap,
-    math::{Aabb, Point3, Vec3},
+    math::{Aabb, Point3, Vec2, Vec3},
     tol,
+    topo::pcurve::fit_spline,
 };
 
 /// A stretch of the curve where two faces cross, between two vertices.
@@ -34,6 +35,10 @@ struct Stretch {
     curve: Rc<Curve>,
     range: (f64, f64),
     ends: (usize, usize),
+    /// Where both faces lie on one surface that crosses itself, the curve's points with their
+    /// parameters on each face's sheet: a point of space has two there, and only these say which
+    /// is whose.
+    sheets: Option<Rc<Vec<(Point3, Vec2, Vec2)>>>,
 }
 
 /// The solid `faces` bound once each is cut where the others pass through it and keeps what
@@ -129,6 +134,104 @@ pub(in crate::sweep::solid) fn crossed(
             }
         }
     }
+    // A face's own vertex lying on another face is where the two meet, whatever its pieces' roots
+    // at their ends read.
+    for (i, face) in faces.iter().enumerate() {
+        let corners: BTreeSet<usize> = face.loops.iter().flatten().map(|t| t.v0).collect();
+        for j in 0..faces.len() {
+            if j == i || face.surface == faces[j].surface || !overlap(&boxes[i], &boxes[j]) {
+                continue;
+            }
+            for &v in &corners {
+                let p = pool[v];
+                if csi::signed_distance(&faces[j].surface, p).abs() <= tol::LINEAR
+                    && !matches!(doms[j].locate(p), Where::Outside)
+                {
+                    let list = seeds.entry((i.min(j), i.max(j))).or_default();
+                    if !list.contains(&v) {
+                        list.push(v);
+                    }
+                }
+            }
+        }
+    }
+    // Where an edge of one face passes through another face on the same surface, on another sheet
+    // of it: a point of the surface's crossing with itself (`fold::crossings`).
+    let mut sheet_seeds: HashMap<(usize, usize), Vec<(usize, Vec2, Vec2)>> = HashMap::default();
+    for &k in &used {
+        let pg = pieces[k].clone();
+        let Some(curve) = pg.curve.clone() else {
+            continue;
+        };
+        for &i in &owners[&k] {
+            let Surface::Nurbs(n) = &faces[i].surface else {
+                continue;
+            };
+            let Some(tr) = faces[i].loops.iter().flatten().find(|t| t.piece == k) else {
+                continue;
+            };
+            for j in 0..faces.len() {
+                if j == i || owners[&k].contains(&j) || faces[j].surface != faces[i].surface {
+                    continue;
+                }
+                let dom = &doms[j];
+                let reach_box = crate::boolean::curve_bbox(&curve, pg.range);
+                let on_edge = fold::Part {
+                    patch: &|b: &Bezier| {
+                        let bb = b.bbox();
+                        overlap(&bb, &reach_box)
+                            && csi::curve_distance(&curve, pg.range, bb.center()).0
+                                <= 0.5 * bb.diagonal() + tol::LINEAR
+                    },
+                    at: &|uv: Vec2| {
+                        csi::curve_distance(&curve, pg.range, dom.surface.eval(uv.x, uv.y)).0
+                            <= tol::LINEAR
+                    },
+                    curve: Some((&curve, pg.range)),
+                };
+                let in_face = fold::Part {
+                    patch: &|b: &Bezier| {
+                        b.lo.x <= dom.hi.x
+                            && dom.lo.x <= b.hi.x
+                            && b.lo.y <= dom.hi.y
+                            && dom.lo.y <= b.hi.y
+                    },
+                    at: &|uv: Vec2| dom.winding(uv) != 0,
+                    curve: None,
+                };
+                let found = fold::crossings(n, &on_edge, &in_face, true).map_err(|u| {
+                    Error::Unsupported(format!(
+                        "could not decide where a swept sheet passes through itself near \
+                         ({:.6}, {:.6}, {:.6})",
+                        u.at.x, u.at.y, u.at.z
+                    ))
+                })?;
+                for x in found {
+                    let t = csi::curve_distance(&curve, pg.range, x.p).1;
+                    let own = tr.uv(&faces[i].surface, t, tr.uv0);
+                    let v = match [pg.v0, pg.v1]
+                        .into_iter()
+                        .find(|&v| pool[v].dist(x.p) <= tol::LINEAR)
+                    {
+                        Some(v) => v,
+                        None => {
+                            cuts.entry(k).or_default().push(t);
+                            vertex(&mut pool, x.p)
+                        }
+                    };
+                    let (key, hint) = if i < j {
+                        ((i, j), (v, own, x.second))
+                    } else {
+                        ((j, i), (v, x.second, own))
+                    };
+                    let list = sheet_seeds.entry(key).or_default();
+                    if !list.iter().any(|h| h.0 == v) {
+                        list.push(hint);
+                    }
+                }
+            }
+        }
+    }
     let subs = split_pieces(&mut pool, &mut pieces, &used, &mut cuts);
     // Step 2: the curves where faces cross, traced from the points solved on both.
     let mut stretches: Vec<Stretch> = Vec::new();
@@ -137,6 +240,18 @@ pub(in crate::sweep::solid) fn crossed(
     for (a, b) in pairs {
         let vs = &seeds[&(a, b)];
         stretches.extend(trace_pair(&faces, &doms, &boxes, &pool, (a, b), vs)?);
+    }
+    let mut sheet_pairs: Vec<(usize, usize)> = sheet_seeds.keys().copied().collect();
+    sheet_pairs.sort_unstable();
+    for (a, b) in sheet_pairs {
+        stretches.extend(trace_sheet(
+            &faces,
+            &doms,
+            &boxes,
+            &pool,
+            (a, b),
+            &sheet_seeds[&(a, b)],
+        )?);
     }
     // Step 3: where a crossing curve passes through a third face.
     let stretches = split_at_thirds(&faces, &doms, &boxes, &mut pool, stretches)?;
@@ -151,8 +266,35 @@ pub(in crate::sweep::solid) fn crossed(
             tol: tol::LINEAR,
         });
         let piece = pieces.len() - 1;
-        for f in [st.faces.0, st.faces.1] {
+        for (side, f) in [st.faces.0, st.faces.1].into_iter().enumerate() {
             let (p0, p1) = (pool[st.ends.0], pool[st.ends.1]);
+            let (map, uv0, uv1) = match &st.sheets {
+                None => (UvMap::Projected, doms[f].own_uv(p0), doms[f].own_uv(p1)),
+                Some(h) => {
+                    let s = &faces[f].surface;
+                    let uv_at = |t: f64| {
+                        let p = st.curve.eval(t);
+                        let near = h
+                            .iter()
+                            .min_by(|x, y| x.0.dist(p).total_cmp(&y.0.dist(p)))
+                            .map(|x| if side == 0 { x.1 } else { x.2 })
+                            .unwrap_or_default();
+                        s.project_near(p, near)
+                    };
+                    let count = h.len().max(2);
+                    let uvs: Vec<Vec2> = (0..=count)
+                        .map(|k| {
+                            uv_at(st.range.0 + (st.range.1 - st.range.0) * k as f64 / count as f64)
+                        })
+                        .collect();
+                    let spline = fit_spline(s, &st.curve, st.range, &uvs).ok_or_else(|| {
+                        Error::Numerical(
+                            "a swept sheet's crossing with itself has no image on it".into(),
+                        )
+                    })?;
+                    (UvMap::Spline(Rc::new(spline)), uvs[0], uvs[count])
+                }
+            };
             cuts_of[f].push(Trim {
                 piece,
                 forward: true,
@@ -160,9 +302,9 @@ pub(in crate::sweep::solid) fn crossed(
                 pole: p0,
                 t0: st.range.0,
                 t1: st.range.1,
-                map: UvMap::Projected,
-                uv0: doms[f].own_uv(p0),
-                uv1: doms[f].own_uv(p1),
+                map,
+                uv0,
+                uv1,
                 v0: st.ends.0,
                 v1: st.ends.1,
             });
@@ -364,6 +506,7 @@ fn trace_pair(
                 curve: Rc::new(curve),
                 range,
                 ends: (v0, v1),
+                sheets: None,
             });
         }
         // A branch that goes on into both faces past its last vertex there crosses a face's
@@ -419,7 +562,12 @@ fn split_at_thirds(
                     &faces[st.faces.1].surface,
                     &faces[c].surface,
                 ];
-                let q = csi::on_three(surfs, p).ok_or_else(|| {
+                let q = if st.sheets.is_some() {
+                    Some(p)
+                } else {
+                    csi::on_three(surfs, p)
+                };
+                let q = q.ok_or_else(|| {
                     Error::Numerical(
                         "three swept faces cross at a point not solved on all three".into(),
                     )
@@ -442,6 +590,7 @@ fn split_at_thirds(
                 curve: st.curve.clone(),
                 range: (from.0, t),
                 ends: (from.1, v),
+                sheets: st.sheets.clone(),
             });
             from = (t, v);
         }
@@ -572,4 +721,114 @@ fn in_surface(curve: &Curve, range: (f64, f64), dom: &Domain) -> (bool, Vec<f64>
             )
     });
     (inside, at)
+}
+
+/// The stretches of the curve where faces `a` and `b`, on one surface, meet where it passes
+/// through itself, each between two of the seeds `vs` (a vertex and its parameters on each face's
+/// sheet). Each point is told to a face by its parameters there, not by where it projects.
+fn trace_sheet(
+    faces: &[OutFace],
+    doms: &[Domain],
+    boxes: &[Aabb],
+    pool: &[Point3],
+    (a, b): (usize, usize),
+    vs: &[(usize, Vec2, Vec2)],
+) -> Result<Vec<Stretch>> {
+    let s = &faces[a].surface;
+    let region = padded(&meet(&boxes[a], &boxes[b]), tol::LINEAR);
+    let seed_pts: Vec<(Point3, Option<(Vec2, Vec2)>)> = vs
+        .iter()
+        .map(|&(v, ua, ub)| (pool[v], Some((ua, ub))))
+        .collect();
+    let known: Vec<Point3> = vs.iter().map(|h| pool[h.0]).collect();
+    let (branches, _) = march::walk_seeded(&Ctx::NONE, s, s, &region, &seed_pts, &known, true)?;
+    let held = |f: usize, uv: Vec2| doms[f].inside_image(uv).is_some();
+    let mut out: Vec<Stretch> = Vec::new();
+    for br in branches {
+        let pts = &br.points;
+        if pts.len() < 2 {
+            continue;
+        }
+        let lens: Vec<f64> = std::iter::once(0.0)
+            .chain(pts.windows(2).scan(0.0, |acc, w| {
+                *acc += w[0].dist(w[1]);
+                Some(*acc)
+            }))
+            .collect();
+        // The point at arc length `x`, refined onto both sheets from the branch's parameters.
+        let exact = |x: f64| -> (Point3, Vec2, Vec2) {
+            let k = lens.partition_point(|&l| l < x).clamp(1, pts.len() - 1);
+            let span = lens[k] - lens[k - 1];
+            let f = if span > 0.0 {
+                ((x - lens[k - 1]) / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let p = pts[k - 1].lerp(pts[k], f);
+            let hint = (
+                br.uvs[k - 1].0.lerp(br.uvs[k].0, f),
+                br.uvs[k - 1].1.lerp(br.uvs[k].1, f),
+            );
+            match refine_onto_both_near(s, s, p, Some(hint)) {
+                Some((q, uv)) => (q, uv.0, uv.1),
+                None => (p, hint.0, hint.1),
+            }
+        };
+        let mut at: Vec<(f64, usize)> = Vec::new();
+        for &(v, _, _) in vs {
+            let p = pool[v];
+            let k = (0..pts.len() - 1)
+                .min_by(|&i, &j| {
+                    seg_dist(p, pts[i], pts[i + 1]).total_cmp(&seg_dist(p, pts[j], pts[j + 1]))
+                })
+                .unwrap_or(0);
+            let d = pts[k + 1] - pts[k];
+            let l2 = d.norm2();
+            let f = if l2 > 0.0 {
+                ((p - pts[k]).dot(d) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let x = lens[k] + f * (lens[k + 1] - lens[k]);
+            if exact(x).0.dist(p) <= tol::LINEAR {
+                at.push((x, v));
+            }
+        }
+        at.sort_by(|x, y| x.0.total_cmp(&y.0));
+        at.dedup_by(|x, y| x.1 == y.1);
+        for w in at.windows(2) {
+            let ((x0, v0), (x1, v1)) = (w[0], w[1]);
+            let (_, ma, mb) = exact(0.5 * (x0 + x1));
+            if v0 == v1 || !(held(a, ma) && held(b, mb)) {
+                continue;
+            }
+            let n = pts.len().max(2);
+            let samples: Vec<(Point3, Vec2, Vec2)> = (0..=n)
+                .map(|k| exact(x0 + (x1 - x0) * k as f64 / n as f64))
+                .collect();
+            let at_f = |f: f64| exact(x0 + (x1 - x0) * f).0;
+            let size = pool[v0].dist(pool[v1]).max(tol::LINEAR);
+            let (curve, range) =
+                super::super::grazing::fit_exact(&at_f, (0.0, 1.0), (pool[v0], pool[v1]), size)?;
+            out.push(Stretch {
+                faces: (a, b),
+                curve: Rc::new(curve),
+                range,
+                ends: (v0, v1),
+                sheets: Some(Rc::new(samples)),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn seg_dist(p: Point3, a: Point3, b: Point3) -> f64 {
+    let d = b - a;
+    let l2 = d.norm2();
+    let t = if l2 > 0.0 {
+        ((p - a).dot(d) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    p.dist(a + d * t)
 }
