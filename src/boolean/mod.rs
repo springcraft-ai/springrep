@@ -685,7 +685,7 @@ fn padded(b: &Aabb, pad: f64) -> Aabb {
     }
 }
 
-fn curve_bbox(c: &Curve, range: (f64, f64)) -> Aabb {
+pub(crate) fn curve_bbox(c: &Curve, range: (f64, f64)) -> Aabb {
     c.bbox(range.0, range.1)
 }
 

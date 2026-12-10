@@ -7,6 +7,7 @@
 
 mod brent;
 mod contour;
+mod crossed;
 mod reach;
 mod restrict;
 mod section;
@@ -17,6 +18,7 @@ use crate::hash::HashMap;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+pub(super) use crossed::crossed;
 pub(crate) use reach::Reach;
 
 /// Why a sweep's faces are trimmed.

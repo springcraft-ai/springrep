@@ -614,15 +614,7 @@ impl<'a> Ctx<'a> {
         // The body's faces at the span's ends are marked as caps, 0 at its start and 1 at its
         // end: the trim finds a crossing on one by the body's own depth there.
         let faces = self.faces_of(None, true)?;
-        trim::assemble(
-            faces,
-            self.pool.clone(),
-            self.pieces.clone(),
-            reach,
-            None,
-            trim::Trimming::Crossings,
-            &HashMap::default(),
-        )
+        trim::crossed(faces, self.pool.clone(), self.pieces.clone(), reach)
     }
 
     /// The faces [`Ctx::assemble`] sews: the swept faces first, then the body's at the span's
