@@ -2182,6 +2182,7 @@ impl<'a> Work<'a> {
                         <= base.tol
                 },
                 curve: Some((curve, base.range)),
+                plane: None,
             };
             let in_face = Part {
                 patch: &|b: &fold::Bezier| {
@@ -2189,6 +2190,7 @@ impl<'a> Work<'a> {
                 },
                 at: &|uv: Vec2| dom.winding(uv) != 0,
                 curve: None,
+                plane: None,
             };
             let crossings = fold::crossings(n, &on_edge, &in_face, true, &|_, _| fold::Known::Open)
                 .map_err(|u| undecided("an edge lying on a face's spline surface", u))?;
@@ -2229,11 +2231,13 @@ impl<'a> Work<'a> {
             patch: &|b: &fold::Bezier| meets(da, b),
             at: &|uv: Vec2| da.winding(uv) != 0,
             curve: None,
+            plane: None,
         };
         let second = Part {
             patch: &|b: &fold::Bezier| meets(db, b),
             at: &|uv: Vec2| db.winding(uv) != 0,
             curve: None,
+            plane: None,
         };
         match fold::crossing(n, &first, &second) {
             Ok(None) => Ok(()),

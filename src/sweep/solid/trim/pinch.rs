@@ -20,7 +20,10 @@
 //! bounded over a region by the patches' difference nets.
 
 use crate::{
-    geom::{Bezier, NurbsSurface},
+    geom::{
+        NurbsSurface,
+        nets::{at, cut, elevate, partial},
+    },
     math::{Point3, Vec2, Vec3},
     tol,
 };
@@ -35,67 +38,151 @@ pub(super) struct Edge {
     pub clear: f64,
 }
 
-/// The pinch of `n` nearest `guess`, solved, and the radius about it in the parameters within
-/// which `edge` meets no other sheet of `n`: a pair of places there, one on the edge, with one
-/// point, is the pinch, within the tolerance of `vertex`. `None` where that is not proved.
-pub(super) fn reach(
-    n: &NurbsSurface,
-    guess: Vec2,
-    vertex: Point3,
-    edge: &Edge,
-) -> Option<(Vec2, f64, f64)> {
+/// The disc about a pinch within which an edge through it meets no other sheet, in coordinates
+/// `z` with `uv = w + A·z`: `A`'s first column runs along the derivative's kernel, so the cusp the
+/// pairs keep to is measured without the stretch a sheet moving much faster along one parameter
+/// puts on it.
+pub(super) struct Disc {
+    pub(super) w: Vec2,
+    /// The edge's place within `near` of the pinch and the other within `far`: a meeting is the
+    /// pinch.
+    pub(super) near: f64,
+    pub(super) far: f64,
+    a: [Vec2; 2],
+    inv: [Vec2; 2],
+    kernel: Vec2,
+}
+
+impl Disc {
+    fn z(&self, x: Vec2) -> Vec2 {
+        let d = x - self.w;
+        Vec2::new(self.inv[0].dot(d), self.inv[1].dot(d))
+    }
+
+    /// Whether `x` lies within `r` of the pinch.
+    pub(super) fn holds(&self, x: Vec2, r: f64) -> bool {
+        self.z(x).norm() <= r
+    }
+
+    /// Whether the box from `lo` to `hi` lies within `r` of the pinch: its corners do.
+    pub(super) fn holds_box(&self, lo: Vec2, hi: Vec2, r: f64) -> bool {
+        [lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)]
+            .into_iter()
+            .all(|x| self.holds(x, r))
+    }
+
+    /// Whether any of the box from `lo` to `hi` lies within `r` of the pinch: the distance from
+    /// the pinch to the parallelogram its corners make in `z`.
+    pub(super) fn meets_box(&self, lo: Vec2, hi: Vec2, r: f64) -> bool {
+        let c = [lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)].map(|x| self.z(x));
+        let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
+        let sides: [f64; 4] = std::array::from_fn(|i| cross(c[(i + 1) % 4] - c[i], -c[i]));
+        if sides.iter().all(|&x| x >= 0.0) || sides.iter().all(|&x| x <= 0.0) {
+            return true;
+        }
+        (0..4).any(|i| {
+            let (a, b) = (c[i], c[(i + 1) % 4]);
+            let d = b - a;
+            let t = if d.dot(d) > 0.0 {
+                (-a.dot(d) / d.dot(d)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (a + d * t).norm() <= r
+        })
+    }
+
+    /// The step in the parameters along the kernel line that is one unit of `z`.
+    pub(super) fn along(&self) -> Vec2 {
+        self.a[0] * self.kernel.x + self.a[1] * self.kernel.y
+    }
+}
+
+/// The pinch of `n` nearest `guess`, solved, and the disc about it within which `edge` meets no
+/// other sheet of `n`: a pair of places there, one on the edge, with one point, is the pinch,
+/// within the tolerance of `vertex`. `None` where that is not proved.
+pub(super) fn reach(n: &NurbsSurface, guess: Vec2, vertex: Point3, edge: &Edge) -> Option<Disc> {
     if n.weights().is_some() {
         return None;
     }
     let w = solve(n, guess)?;
     let (at, su, sv) = n.d1(w.x, w.y);
     let [suu, suv, svv] = second(n, w)?;
-    let k = kernel(su, sv)?;
-    let nn = Vec2::new(-k.y, k.x);
-    let d1 = |x: Vec2| su * x.x + sv * x.y;
-    let d2 =
+    // `A = [k̂/√|S''[k̂, k̂]|, m̂/σ₁]` for `k̂` the kernel, `m̂` the direction across it and `σ₁`
+    // how fast the sheet moves along that: the columns equilibrated, so the sheet moves at unit
+    // speed across the kernel and bends at unit rate along it.
+    let kh = kernel(su, sv)?;
+    let mh = Vec2::new(-kh.y, kh.x);
+    let sigma = (su * mh.x + sv * mh.y).norm();
+    let bend_k = (suu * (kh.x * kh.x) + suv * (2.0 * kh.x * kh.y) + svv * (kh.y * kh.y)).norm();
+    if !(sigma > 0.0 && bend_k > 0.0) {
+        return None;
+    }
+    let a = [kh * (1.0 / bend_k.sqrt()), mh * (1.0 / sigma)];
+    let det = a[0].x * a[1].y - a[1].x * a[0].y;
+    let inv = [
+        Vec2::new(a[1].y, -a[1].x) * (1.0 / det),
+        Vec2::new(-a[0].y, a[0].x) * (1.0 / det),
+    ];
+    let norm_a = a[0].norm().hypot(a[1].norm());
+    let norm_inv = inv[0].norm().hypot(inv[1].norm());
+    let to_z = |x: Vec2| Vec2::new(inv[0].dot(x), inv[1].dot(x));
+    let uv1 = |x: Vec2| su * x.x + sv * x.y;
+    let uv2 =
         |x: Vec2, y: Vec2| suu * (x.x * y.x) + suv * (x.x * y.y + x.y * y.x) + svv * (x.y * y.y);
+    let (tu, tv) = (uv1(a[0]), uv1(a[1]));
+    let (tuu, tuv, tvv) = (uv2(a[0], a[0]), uv2(a[0], a[1]), uv2(a[1], a[1]));
+    let k = kernel(tu, tv)?;
+    let nn = Vec2::new(-k.y, k.x);
+    let d1 = |x: Vec2| tu * x.x + tv * x.y;
+    let d2 =
+        |x: Vec2, y: Vec2| tuu * (x.x * y.x) + tuv * (x.x * y.y + x.y * y.x) + tvv * (x.y * y.y);
     let (e, eps) = (d1(nn), d1(k).norm());
     let (b, c) = (d2(nn, k), d2(k, k));
-    let k2 = (suu.norm2() + 2.0 * suv.norm2() + svv.norm2()).sqrt();
+    let k2 = (tuu.norm2() + 2.0 * tuv.norm2() + tvv.norm2()).sqrt();
     let k2n = (d2(nn, nn).norm2() + d2(nn, k).norm2()).sqrt();
     let lam = least_singular([b, c, e]);
     if !(lam > 0.0) {
         return None;
     }
     let ((u0, u1), (v0, v1)) = n.domain();
-    let span = (u1 - u0).hypot(v1 - v0);
+    let span = (u1 - u0).hypot(v1 - v0) * norm_inv;
     let off = at.dist(vertex);
-    let w_end = edge.end.dist(w);
-    let clear = edge.clear - w_end;
-    let tau = edge.tangent.norm();
+    // The edge in `z`: its end and direction mapped, its bend by at most `|A⁻¹|`, its clearance
+    // by at least `1/|A|`.
+    let end = to_z(edge.end - w);
+    let tangent = to_z(edge.tangent);
+    let w_end = end.norm();
+    let clear = edge.clear / norm_a - w_end;
+    let tau = tangent.norm();
     if off >= tol::LINEAR || !(tau > 0.0) || !(clear > 0.0) {
         return None;
     }
-    let sin = edge.tangent.dot(nn).abs() / tau;
-    let bend = 4.0 * edge.bend / (tau * tau);
+    let sin = tangent.dot(nn).abs() / tau;
+    let bend = 4.0 * edge.bend * norm_inv / (tau * tau);
     // The edge's distance from the kernel line at |a − w| = x, from below: a place on it `t` from
     // its end, `x − |end − w| ≤ t ≤ x + |end − w|`, lies `t·sin` across from the end, which lies
     // `|(end − w)·n|` across from the line.
-    let across = (edge.end - w).dot(nn).abs();
+    let across = end.dot(nn).abs();
     let side = |x: f64| sin * (x - w_end) - across - bend * (x + w_end) * (x + w_end);
     let x0 =
         |rho: f64, k3: f64| (tol::LINEAR - off) / (e.norm() + eps + 0.5 * (k2 + k3 * rho) * rho);
     // The pairs are taken within `far` of the pinch, and the edge's place within `near` of it;
     // the far radius trades room for the pairs against the cusp's width, so each of a few is
     // proved and the one leaving the edge the most room kept.
+    let third = |r: f64| third(n, w, r, a);
     let mut best: Option<(f64, f64)> = None;
     let widest = (lam / k2n.max(f64::MIN_POSITIVE)).min(span);
-    let top = lam / (0.5 * third(n, w, widest) + k2n);
+    let top = lam / (0.5 * third(widest) + k2n);
     for j in 1..=6 {
         let far = (1.0 - 0.5_f64.powi(j)) * top.min(widest);
-        let k3 = third(n, w, far);
+        let k3 = third(far);
         let Some(cusp) = Cusp::new(lam, eps, k2n, k3, far) else {
             continue;
         };
         let lo = x0(far, k3).min(far);
-        // An edge place within `reach` of the pinch: inside, the far place of a pair is solved
-        // from the near one, and either may be the edge's, `2|μ|` farther.
+        // An edge place within `reach` of the pinch; its partner lies within `far`, below the
+        // greater root of `2·bq·r² − r + y = 0` at `y = reach + 2·aq`, so within `cusp.far(x)`.
         let reach = [
             0.125 / cusp.bq - 2.0 * cusp.aq,
             sin / (2.0 * (bend + 4.0 * (cusp.bq + far * cusp.bs))),
@@ -104,14 +191,22 @@ pub(super) fn reach(
         ]
         .into_iter()
         .fold(f64::INFINITY, f64::min);
-        let near = reach - 2.0 * (cusp.aq + cusp.bq * far * far);
+        let y = reach + 2.0 * cusp.aq;
+        let greater = (1.0 + (1.0 - 8.0 * cusp.bq * y).max(0.0).sqrt()) / (4.0 * cusp.bq);
         let f = |x: f64| side(x) - cusp.at(cusp.far(x));
-        let ok = near > 0.0 && lo < reach && f(lo) > 0.0 && f(reach) > 0.0;
-        if ok && best.is_none_or(|(n0, _)| near > n0) {
-            best = Some((near, far));
+        let ok = far < greater && lo < reach && f(lo) > 0.0 && f(reach) > 0.0;
+        if ok && best.is_none_or(|(n0, _)| reach > n0) {
+            best = Some((reach, far));
         }
     }
-    best.map(|(near, far)| (w, near, far))
+    best.map(|(near, far)| Disc {
+        w,
+        near,
+        far,
+        a,
+        inv,
+        kernel: k,
+    })
 }
 
 /// Where the two places of a pair within `rho` of the pinch with one point can lie: their middle
@@ -276,130 +371,76 @@ fn second(n: &NurbsSurface, w: Vec2) -> Option<[Vec3; 3]> {
     }))
 }
 
-/// A bound on `|D³S[x, x, x]|` over unit `x`, over the square of half-side `r` about `w`: by
-/// Cauchy–Schwarz against the binomial weights of `(x² + y²)³ = 1`, the root of the weighted
-/// squares of the third partials' bounds, each the largest point of its net cut to the square.
-fn third(n: &NurbsSurface, w: Vec2, r: f64) -> f64 {
-    n.beziers()
-        .iter()
-        .filter(|b| {
-            b.lo.x <= w.x + r && w.x - r <= b.hi.x && b.lo.y <= w.y + r && w.y - r <= b.hi.y
-        })
-        .map(|b| {
-            let local = |x: f64, lo: f64, hi: f64| ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
-            let s = (
-                local(w.x - r, b.lo.x, b.hi.x),
-                local(w.x + r, b.lo.x, b.hi.x),
-            );
-            let t = (
-                local(w.y - r, b.lo.y, b.hi.y),
-                local(w.y + r, b.lo.y, b.hi.y),
-            );
-            let m = [(3, 0), (2, 1), (1, 2), (0, 3)].map(|(i, j)| {
-                let (rows, cols, net) = partial(b, i, j);
-                cut(rows, cols, &net, s, t)
-                    .iter()
-                    .map(|p| p.norm())
-                    .fold(0.0, f64::max)
-            });
-            (m[0] * m[0] + 3.0 * m[1] * m[1] + 3.0 * m[2] * m[2] + m[3] * m[3]).sqrt()
-        })
-        .fold(0.0, f64::max)
-}
-
-/// A tensor Bézier net cut to `[s.0, s.1] × [t.0, t.1]` of its unit square (de Casteljau).
-pub(super) fn cut(
-    rows: usize,
-    cols: usize,
-    net: &[Vec3],
-    s: (f64, f64),
-    t: (f64, f64),
-) -> Vec<Vec3> {
-    if rows == 0 || cols == 0 {
-        return Vec::new();
-    }
-    let split = |line: &[Vec3], x: f64| -> (Vec<Vec3>, Vec<Vec3>) {
-        let mut level = line.to_vec();
-        let (mut left, mut right) = (Vec::new(), Vec::new());
-        while !level.is_empty() {
-            left.push(level[0]);
-            right.push(level[level.len() - 1]);
-            level = level
-                .windows(2)
-                .map(|p| p[0] * (1.0 - x) + p[1] * x)
-                .collect();
-        }
-        right.reverse();
-        (left, right)
+/// A bound on `|D³T[x, x, x]|` over unit `x`, for `T(z) = S(w + A·z)`, over the square of
+/// half-side `r` about 0: by Cauchy–Schwarz against the binomial weights of `(x² + y²)³ = 1`, the
+/// root of the weighted squares of `T`'s third partials' bounds. Each partial is a signed sum of
+/// `S`'s through `A`'s columns, so its net over the box holding the square is that sum of theirs,
+/// each cut to the box and raised to one degree (Farin, "Curves and Surfaces for CAGD", §5.9),
+/// and its largest point bounds it with what cancels cancelled.
+fn third(n: &NurbsSurface, w: Vec2, r: f64, a: [Vec2; 2]) -> f64 {
+    let h = Vec2::new(
+        r * (a[0].x.abs() + a[1].x.abs()),
+        r * (a[0].y.abs() + a[1].y.abs()),
+    );
+    let choose = |n: usize, k: usize| -> f64 {
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0, 0.0],
+            [1.0, 2.0, 1.0, 0.0],
+            [1.0, 3.0, 3.0, 1.0],
+        ][n][k]
     };
-    let span = |line: &[Vec3], (a, b): (f64, f64)| -> Vec<Vec3> {
-        let left = split(line, b).0;
-        if b > 0.0 { split(&left, a / b).1 } else { left }
-    };
-    let rows_cut: Vec<Vec<Vec3>> = (0..rows)
-        .map(|r| span(&net[r * cols..(r + 1) * cols], t))
-        .collect();
-    let mut out = vec![Vec3::ZERO; rows * cols];
-    for c in 0..cols {
-        let column: Vec<Vec3> = rows_cut.iter().map(|row| row[c]).collect();
-        for (r, p) in span(&column, s).into_iter().enumerate() {
-            out[r * cols + c] = p;
-        }
-    }
-    out
-}
-
-/// The net of `∂ᵢ_u ∂ⱼ_v` of a polynomial patch, per unit of the surface's parameters: its steps
-/// scaled by the degree over the patch's side, `i` times across u and `j` times across v.
-pub(super) fn partial(b: &Bezier, i: usize, j: usize) -> (usize, usize, Vec<Vec3>) {
-    let (mut rows, mut cols) = b.shape();
-    let mut net: Vec<Vec3> = b
-        .points()
-        .iter()
-        .map(|q| Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3]))
-        .collect();
-    let (lu, lv) = (b.hi.x - b.lo.x, b.hi.y - b.lo.y);
-    for _ in 0..i {
-        if rows < 2 {
-            return (0, 0, Vec::new());
-        }
-        let f = (rows - 1) as f64 / lu;
-        net = (0..rows - 1)
-            .flat_map(|r| (0..cols).map(move |c| (r, c)))
-            .map(|(r, c)| (net[(r + 1) * cols + c] - net[r * cols + c]) * f)
+    // `big[p]`: a bound on `∂ₚ_s ∂₃₋ₚ_t T` over the box.
+    let mut big = [0.0_f64; 4];
+    for b in n.beziers().iter().filter(|b| {
+        b.lo.x <= w.x + h.x && w.x - h.x <= b.hi.x && b.lo.y <= w.y + h.y && w.y - h.y <= b.hi.y
+    }) {
+        let local = |x: f64, lo: f64, hi: f64| ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let s = (
+            local(w.x - h.x, b.lo.x, b.hi.x),
+            local(w.x + h.x, b.lo.x, b.hi.x),
+        );
+        let t = (
+            local(w.y - h.y, b.lo.y, b.hi.y),
+            local(w.y + h.y, b.lo.y, b.hi.y),
+        );
+        // `S`'s third partials `∂ᵢ_u ∂₃₋ᵢ_v` cut to the box, raised to one shape.
+        let nets: Vec<(usize, usize, Vec<Vec3>)> = (0..4)
+            .map(|i| {
+                let (rows, cols, net) = partial(b, i, 3 - i);
+                (rows, cols, cut(rows, cols, &net, s, t))
+            })
             .collect();
-        rows -= 1;
-    }
-    for _ in 0..j {
-        if cols < 2 {
-            return (0, 0, Vec::new());
+        let rows = nets.iter().map(|x| x.0).max().unwrap_or(0);
+        let cols = nets.iter().map(|x| x.1).max().unwrap_or(0);
+        if rows == 0 || cols == 0 {
+            continue;
         }
-        let f = (cols - 1) as f64 / lv;
-        net = (0..rows)
-            .flat_map(|r| (0..cols - 1).map(move |c| (r, c)))
-            .map(|(r, c)| (net[r * cols + c + 1] - net[r * cols + c]) * f)
+        let raised: Vec<Option<Vec<Vec3>>> = nets
+            .iter()
+            .map(|(r0, c0, net)| (*r0 > 0 && *c0 > 0).then(|| elevate(*r0, *c0, net, rows, cols)))
             .collect();
-        cols -= 1;
-    }
-    (rows, cols, net)
-}
-
-/// A tensor Bézier net at `(s, t)` of its unit square (de Casteljau).
-pub(super) fn at(rows: usize, cols: usize, net: &[Vec3], s: f64, t: f64) -> Vec3 {
-    if rows == 0 || cols == 0 {
-        return Vec3::ZERO;
-    }
-    let reduce = |mut level: Vec<Vec3>, x: f64| {
-        while level.len() > 1 {
-            level = level
-                .windows(2)
-                .map(|p| p[0] * (1.0 - x) + p[1] * x)
-                .collect();
+        for (p, slot) in big.iter_mut().enumerate() {
+            let q = 3 - p;
+            let mut sum = vec![Vec3::ZERO; rows * cols];
+            for al in 0..=p {
+                for be in 0..=q {
+                    let Some(net) = &raised[al + be] else {
+                        continue;
+                    };
+                    let f = choose(p, al)
+                        * choose(q, be)
+                        * a[0].x.powi(al as i32)
+                        * a[0].y.powi((p - al) as i32)
+                        * a[1].x.powi(be as i32)
+                        * a[1].y.powi((q - be) as i32);
+                    for (o, x) in sum.iter_mut().zip(net) {
+                        *o = *o + *x * f;
+                    }
+                }
+            }
+            *slot = slot.max(sum.iter().map(|x| x.norm()).fold(0.0, f64::max));
         }
-        level[0]
-    };
-    let along: Vec<Vec3> = (0..rows)
-        .map(|r| reduce(net[r * cols..(r + 1) * cols].to_vec(), t))
-        .collect();
-    reduce(along, s)
+    }
+    (big[3] * big[3] + 3.0 * big[2] * big[2] + 3.0 * big[1] * big[1] + big[0] * big[0]).sqrt()
 }

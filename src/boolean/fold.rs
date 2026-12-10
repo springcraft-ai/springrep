@@ -15,7 +15,10 @@ use std::rc::Rc;
 
 pub(crate) use crate::geom::Bezier;
 use crate::{
-    geom::{Curve, NurbsSurface},
+    geom::{
+        Curve, NurbsSurface,
+        nets::{cut as net_cut, partial},
+    },
     math::{Aabb, Point3, Vec2, Vec3},
     tol,
 };
@@ -43,11 +46,13 @@ pub(crate) struct Undecided {
 
 /// A part of a surface's parameters: whether a patch may hold any of it, and whether it holds a
 /// parameter; or, for an edge lying on the surface, the edge's curve and range, on which a
-/// meeting is then settled.
+/// meeting is then settled, and where known its curve in the surface's parameters (a curve of
+/// points `(u, v, 0)`), on which a pair meeting nowhere is proved so.
 pub(crate) struct Part<'a> {
     pub patch: &'a dyn Fn(&Bezier) -> bool,
     pub at: &'a dyn Fn(Vec2) -> bool,
     pub curve: Option<(&'a Curve, (f64, f64))>,
+    pub plane: Option<(&'a Curve, (f64, f64))>,
 }
 
 /// What the caller knows of a pair of patches the search cannot settle.
@@ -126,6 +131,15 @@ pub(crate) fn crossings(
             break;
         }
         if !same && separated(&p.bez, &q.bez) {
+            continue;
+        }
+        // An edge's patch holds more than the edge: its arc there, clipped from its curve, may
+        // keep clear of the other patch where the whole patch does not.
+        if !same
+            && depth >= DEPTH
+            && let Some((c, range)) = first.curve
+            && (arc_clear(c, range, &p, &q, first, second) || rootless(s, &p, &q, first, second))
+        {
             continue;
         }
         let near = same || close(&p.bez, &q.bez, periods) || pole.meets(&p.bez, &q.bez);
@@ -367,6 +381,408 @@ fn separated(p: &Bezier, q: &Bezier) -> bool {
     })
 }
 
+/// Whether, in each order the pair is an edge's patch and the other part's, the edge's arc inside
+/// its patch's box keeps apart from the other patch along that patch's normal.
+fn arc_clear(
+    c: &Curve,
+    range: (f64, f64),
+    p: &Node,
+    q: &Node,
+    first: &Part,
+    second: &Part,
+) -> bool {
+    let mut any = false;
+    for (e, o) in [(p, q), (q, p)] {
+        if !((first.patch)(&e.bez) && (second.patch)(&o.bez)) {
+            continue;
+        }
+        any = true;
+        match arc_in(c, range, &e.bbox) {
+            Some(arc) if off_patch(&arc, &o.bez) => {}
+            _ => return false,
+        }
+    }
+    any
+}
+
+/// Control points whose hulls hold every point of `c` over `range` within the tolerance of the
+/// box `b`: each polynomial span cut to the parameters where its hull meets the box (Sederberg and
+/// Nishita, "Curve intersection using Bézier clipping", CAD 22, 1990). `None` for a curve not
+/// polynomial and open.
+fn arc_in(c: &Curve, (t0, t1): (f64, f64), b: &Aabb) -> Option<Vec<Vec3>> {
+    let pad = Vec3::new(tol::LINEAR, tol::LINEAR, tol::LINEAR);
+    let (lo, hi) = (b.min - pad, b.max + pad);
+    let (a, z) = (t0.min(t1), t0.max(t1));
+    let spans: Vec<Vec<Vec3>> = match c {
+        Curve::Line(_) => vec![vec![c.eval(a), c.eval(z)]],
+        Curve::BSpline(s) if !s.is_periodic() => {
+            let mut ks = vec![a];
+            ks.extend(s.breakpoints(a, z));
+            ks.push(z);
+            ks.windows(2)
+                .map(|w| {
+                    s.segment(w[0], w[1])
+                        .ok()
+                        .map(|x| x.control_points().to_vec())
+                })
+                .collect::<Option<_>>()?
+        }
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    for pts in spans {
+        if let Some((c0, c1)) = clip(&pts, lo, hi) {
+            out.extend(cut(&pts, c0, c1));
+        }
+    }
+    Some(out)
+}
+
+/// The parameters of a Bézier curve with control points `pts` over which the hull of its graph
+/// against each coordinate meets the slab from `lo` to `hi` in it: the extent of that hull's part
+/// in all three slabs, from the hull's corners in it and its sides' crossings of the slabs' faces.
+fn clip(pts: &[Vec3], lo: Vec3, hi: Vec3) -> Option<(f64, f64)> {
+    let d = (pts.len() - 1).max(1) as f64;
+    let mut range = (0.0_f64, 1.0_f64);
+    for axis in 0..3 {
+        let x = |k: usize| [pts[k].x, pts[k].y, pts[k].z][axis];
+        let (l, h) = ([lo.x, lo.y, lo.z][axis], [hi.x, hi.y, hi.z][axis]);
+        let mut span = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut take = |t: f64| span = (span.0.min(t), span.1.max(t));
+        for i in 0..pts.len() {
+            if (l..=h).contains(&x(i)) {
+                take(i as f64 / d);
+            }
+            for j in i + 1..pts.len() {
+                for face in [l, h] {
+                    if (x(i) - face) * (x(j) - face) < 0.0 {
+                        let f = (face - x(i)) / (x(j) - x(i));
+                        take((i as f64 + f * (j - i) as f64) / d);
+                    }
+                }
+            }
+        }
+        range = (range.0.max(span.0), range.1.min(span.1));
+        if range.0 > range.1 {
+            return None;
+        }
+    }
+    Some(range)
+}
+
+/// A Bézier curve's control points cut to `[a, b]` of its parameter (de Casteljau).
+fn cut(pts: &[Vec3], a: f64, b: f64) -> Vec<Vec3> {
+    let split = |line: &[Vec3], x: f64| -> (Vec<Vec3>, Vec<Vec3>) {
+        let mut level = line.to_vec();
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        while !level.is_empty() {
+            left.push(level[0]);
+            right.push(level[level.len() - 1]);
+            level = level
+                .windows(2)
+                .map(|p| p[0] * (1.0 - x) + p[1] * x)
+                .collect();
+        }
+        right.reverse();
+        (left, right)
+    };
+    let left = split(pts, b).0;
+    if b > 0.0 { split(&left, a / b).1 } else { left }
+}
+
+/// Whether the points `arc` lie apart from the patch `o`, by more than the tolerance, along its
+/// normal at its corners.
+fn off_patch(arc: &[Vec3], o: &Bezier) -> bool {
+    let pts: Vec<Vec3> = o
+        .points()
+        .iter()
+        .map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]))
+        .collect();
+    let (rows, cols) = o.shape();
+    let (c00, c10, c01) = (pts[0], pts[(rows - 1) * cols], pts[cols - 1]);
+    let Some(d) = (c10 - c00).cross(c01 - c00).unit() else {
+        return false;
+    };
+    let span = |x: &[Vec3]| {
+        x.iter()
+            .map(|v| v.dot(d))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| {
+                (lo.min(t), hi.max(t))
+            })
+    };
+    let ((lo1, hi1), (lo2, hi2)) = (span(arc), span(&pts));
+    arc.is_empty() || lo1 > hi2 + tol::LINEAR || lo2 > hi1 + tol::LINEAR
+}
+
+/// Whether, in each order the pair is an edge's patch and the other part's, the edge meets the
+/// other patch nowhere: for each stretch of its curve in the parameters inside its patch,
+/// Krawczyk's operator for `F(t, u, v) = S(γ(t)) − S(u, v)` over that stretch and the other patch
+/// leaves the box (Krawczyk, "Newton-Algorithmen zur Bestimmung von Nullstellen mit
+/// Fehlerschranken", Computing 4, 1969; Moore, "A test for existence of solutions to nonlinear
+/// systems", SIAM J. Numer. Anal. 14, 1977): every root in a box lies in its image, so a box its
+/// image misses holds none, however near the two come.
+fn rootless(s: &NurbsSurface, p: &Node, q: &Node, first: &Part, second: &Part) -> bool {
+    let Some((c, range)) = first.plane else {
+        return false;
+    };
+    if s.weights().is_some() {
+        return false;
+    }
+    let mut any = false;
+    for (e, o) in [(p, q), (q, p)] {
+        if !((first.patch)(&e.bez) && (second.patch)(&o.bez)) {
+            continue;
+        }
+        any = true;
+        let lo = Vec3::new(e.bez.lo.x, e.bez.lo.y, -1.0);
+        let hi = Vec3::new(e.bez.hi.x, e.bez.hi.y, 1.0);
+        let Some(stretches) = stretches_in(c, range, lo, hi) else {
+            return false;
+        };
+        if !stretches
+            .iter()
+            .all(|(pts, ts)| missed(s, pts, *ts, &o.bez))
+        {
+            return false;
+        }
+    }
+    any
+}
+
+/// The polynomial stretches of `c` over `range` whose hulls meet the box from `lo` to `hi`, each
+/// cut to where its hull does: its control points and its parameters. `None` for a curve not
+/// polynomial and open.
+fn stretches_in(
+    c: &Curve,
+    (t0, t1): (f64, f64),
+    lo: Vec3,
+    hi: Vec3,
+) -> Option<Vec<(Vec<Vec3>, (f64, f64))>> {
+    let (a, z) = (t0.min(t1), t0.max(t1));
+    let spans: Vec<(Vec<Vec3>, (f64, f64))> = match c {
+        Curve::Line(_) => vec![(vec![c.eval(a), c.eval(z)], (a, z))],
+        Curve::BSpline(sp) if !sp.is_periodic() => {
+            let mut ks = vec![a];
+            ks.extend(sp.breakpoints(a, z));
+            ks.push(z);
+            ks.windows(2)
+                .map(|w| {
+                    sp.segment(w[0], w[1])
+                        .ok()
+                        .map(|x| (x.control_points().to_vec(), (w[0], w[1])))
+                })
+                .collect::<Option<_>>()?
+        }
+        _ => return None,
+    };
+    Some(
+        spans
+            .into_iter()
+            .filter_map(|(pts, (ta, tb))| {
+                let (c0, c1) = clip(&pts, lo, hi)?;
+                Some((
+                    cut(&pts, c0, c1),
+                    (ta + c0 * (tb - ta), ta + c1 * (tb - ta)),
+                ))
+            })
+            .collect(),
+    )
+}
+
+/// An interval of reals.
+#[derive(Clone, Copy)]
+struct Iv(f64, f64);
+
+impl Iv {
+    fn hull(xs: impl Iterator<Item = f64>) -> Iv {
+        xs.fold(Iv(f64::INFINITY, f64::NEG_INFINITY), |a, x| {
+            Iv(a.0.min(x), a.1.max(x))
+        })
+    }
+    fn mul(self, o: Iv) -> Iv {
+        Iv::hull([self.0 * o.0, self.0 * o.1, self.1 * o.0, self.1 * o.1].into_iter())
+    }
+    fn add(self, o: Iv) -> Iv {
+        Iv(self.0 + o.0, self.1 + o.1)
+    }
+    fn mid(self) -> f64 {
+        0.5 * (self.0 + self.1)
+    }
+    fn rad(self) -> f64 {
+        0.5 * (self.1 - self.0)
+    }
+}
+
+/// Each coordinate's interval over the points of nets.
+fn boxed<'a>(nets: impl Iterator<Item = &'a [Vec3]> + Clone) -> [Iv; 3] {
+    let of = |f: fn(&Vec3) -> f64| Iv::hull(nets.clone().flat_map(|n| n.iter().map(f)));
+    [of(|v| v.x), of(|v| v.y), of(|v| v.z)]
+}
+
+/// Whether the stretch of the parameter curve with control points `pts` over `(ta, tb)` meets the
+/// patch `o` of `s` nowhere: Krawczyk's operator `x₀ − Y·F(x₀) + (I − Y·J(X))·(X − x₀)`, `Y` the
+/// inverse of `F`'s derivative at the box's middle and `J(X)` its derivative's bounds over the box
+/// from the nets, misses the box in some coordinate.
+fn missed(s: &NurbsSurface, pts: &[Vec3], (ta, tb): (f64, f64), o: &Bezier) -> bool {
+    let deg = pts.len() - 1;
+    if deg == 0 || tb <= ta {
+        return point_missed(s, pts[0], o);
+    }
+    // The stretch's derivative along `t`, its bounds from its hodograph, and its parameter box.
+    let steps: Vec<Vec3> = pts
+        .windows(2)
+        .map(|w| (w[1] - w[0]) * (deg as f64 / (tb - ta)))
+        .collect();
+    let dg = boxed(std::iter::once(steps.as_slice()));
+    let gb = boxed(std::iter::once(pts));
+    let (glo, ghi) = (Vec2::new(gb[0].0, gb[1].0), Vec2::new(gb[0].1, gb[1].1));
+    // `S_u` and `S_v` over the curve's box, from every patch of `s` it meets.
+    let mut su_nets = Vec::new();
+    let mut sv_nets = Vec::new();
+    for b in s
+        .beziers()
+        .iter()
+        .filter(|b| b.lo.x <= ghi.x && glo.x <= b.hi.x && b.lo.y <= ghi.y && glo.y <= b.hi.y)
+    {
+        let local = |x: f64, lo: f64, hi: f64| ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let su = (local(glo.x, b.lo.x, b.hi.x), local(ghi.x, b.lo.x, b.hi.x));
+        let sv = (local(glo.y, b.lo.y, b.hi.y), local(ghi.y, b.lo.y, b.hi.y));
+        for (i, j, out) in [(1, 0, &mut su_nets), (0, 1, &mut sv_nets)] {
+            let (rows, cols, net) = partial(b, i, j);
+            out.push(net_cut(rows, cols, &net, su, sv));
+        }
+    }
+    if su_nets.is_empty() {
+        return false;
+    }
+    let gu = boxed(su_nets.iter().map(|n| n.as_slice()));
+    let gv = boxed(sv_nets.iter().map(|n| n.as_slice()));
+    let (r1, c1, ou) = partial(o, 1, 0);
+    let (r2, c2, ov) = partial(o, 0, 1);
+    if r1 * c1 == 0 || r2 * c2 == 0 {
+        return false;
+    }
+    let (qu, qv) = (
+        boxed(std::iter::once(ou.as_slice())),
+        boxed(std::iter::once(ov.as_slice())),
+    );
+    // J(X), column by column: d/dt S(γ(t)), then −S_u and −S_v over the patch.
+    let neg = |x: Iv| Iv(-x.1, -x.0);
+    let jx: [[Iv; 3]; 3] = std::array::from_fn(|r| {
+        [
+            gu[r].mul(dg[0]).add(gv[r].mul(dg[1])),
+            neg(qu[r]),
+            neg(qv[r]),
+        ]
+    });
+    // The box's middle, its half-widths, F there and F's derivative there.
+    let x0 = [
+        0.5 * (ta + tb),
+        0.5 * (o.lo.x + o.hi.x),
+        0.5 * (o.lo.y + o.hi.y),
+    ];
+    let rad = [
+        0.5 * (tb - ta),
+        0.5 * (o.hi.x - o.lo.x),
+        0.5 * (o.hi.y - o.lo.y),
+    ];
+    let mid = cut(pts, 0.5, 0.5)[0];
+    let tangent = steps_at(&steps, 0.5);
+    let (ga, gau, gav) = s.d1(mid.x, mid.y);
+    let (pb, pbu, pbv) = s.d1(x0[1], x0[2]);
+    let f0 = ga - pb;
+    let col0 = gau * tangent.x + gav * tangent.y;
+    let j0 = [
+        [col0.x, -pbu.x, -pbv.x],
+        [col0.y, -pbu.y, -pbv.y],
+        [col0.z, -pbu.z, -pbv.z],
+    ];
+    let Some(y) = inverse(j0) else {
+        return false;
+    };
+    let f = [f0.x, f0.y, f0.z];
+    (0..3).any(|i| {
+        let shift: f64 = (0..3).map(|k| y[i][k] * f[k]).sum();
+        let spread: f64 = (0..3)
+            .map(|j| {
+                let m: f64 = (0..3).map(|k| y[i][k] * jx[k][j].mid()).sum();
+                let r: f64 = (0..3).map(|k| y[i][k].abs() * jx[k][j].rad()).sum();
+                let delta = if i == j { 1.0 } else { 0.0 };
+                ((delta - m).abs() + r) * rad[j]
+            })
+            .sum();
+        shift.abs() > spread + rad[i]
+    })
+}
+
+/// Whether the point of the parameters `at` is one of the patch `o` of `s` at no parameter of it:
+/// Krawczyk's operator for `Y·F`, `F(u, v) = S(at) − S(u, v)` and `Y` the least-squares inverse
+/// of its derivative at the patch's middle, every root of `F` one of `Y·F`.
+fn point_missed(s: &NurbsSurface, at: Vec3, o: &Bezier) -> bool {
+    let (r1, c1, ou) = partial(o, 1, 0);
+    let (r2, c2, ov) = partial(o, 0, 1);
+    if r1 * c1 == 0 || r2 * c2 == 0 {
+        return false;
+    }
+    let (qu, qv) = (
+        boxed(std::iter::once(ou.as_slice())),
+        boxed(std::iter::once(ov.as_slice())),
+    );
+    let x0 = [0.5 * (o.lo.x + o.hi.x), 0.5 * (o.lo.y + o.hi.y)];
+    let rad = [0.5 * (o.hi.x - o.lo.x), 0.5 * (o.hi.y - o.lo.y)];
+    let (pb, pu, pv) = s.d1(x0[0], x0[1]);
+    let f0 = s.eval(at.x, at.y) - pb;
+    // Y = (JᵀJ)⁻¹Jᵀ for J = [−S_u −S_v].
+    let (a, b, c) = (pu.dot(pu), pu.dot(pv), pv.dot(pv));
+    let det = a * c - b * b;
+    if !(det > 0.0) {
+        return false;
+    }
+    let y = [
+        (pu * c - pv * b) * (-1.0 / det),
+        (pv * a - pu * b) * (-1.0 / det),
+    ];
+    let f = [f0.x, f0.y, f0.z];
+    let jx = |k: usize, j: usize| {
+        let x = if j == 0 { qu[k] } else { qv[k] };
+        Iv(-x.1, -x.0)
+    };
+    let yk = |i: usize, k: usize| [y[i].x, y[i].y, y[i].z][k];
+    (0..2).any(|i| {
+        let shift: f64 = (0..3).map(|k| yk(i, k) * f[k]).sum();
+        let spread: f64 = (0..2)
+            .map(|j| {
+                let m: f64 = (0..3).map(|k| yk(i, k) * jx(k, j).mid()).sum();
+                let r: f64 = (0..3).map(|k| yk(i, k).abs() * jx(k, j).rad()).sum();
+                let delta = if i == j { 1.0 } else { 0.0 };
+                ((delta - m).abs() + r) * rad[j]
+            })
+            .sum();
+        shift.abs() > spread + rad[i]
+    })
+}
+
+/// A Bézier curve's hodograph points `steps` at `x` of its parameter (de Casteljau).
+fn steps_at(steps: &[Vec3], x: f64) -> Vec3 {
+    cut(steps, x, x)[0]
+}
+
+/// The inverse of a 3 × 3 matrix by cofactors; `None` where it is singular.
+fn inverse(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let c = |r: usize, k: usize| {
+        let (r1, r2) = ((r + 1) % 3, (r + 2) % 3);
+        let (k1, k2) = ((k + 1) % 3, (k + 2) % 3);
+        m[r1][k1] * m[r2][k2] - m[r1][k2] * m[r2][k1]
+    };
+    let det = m[0][0] * c(0, 0) + m[0][1] * c(0, 1) + m[0][2] * c(0, 2);
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    Some(std::array::from_fn(|i| {
+        std::array::from_fn(|j| c(j, i) / det)
+    }))
+}
+
 /// What Newton's method makes of a pair of patches at the deepest split.
 enum Settled {
     /// The two places, and the point, where the surface over one meets itself over the other.
@@ -527,6 +943,7 @@ mod tests {
             patch: &|_: &Bezier| true,
             at: &|_: Vec2| true,
             curve: None,
+            plane: None,
         };
         crossings(n, &all, &all, false, &|_, _| Known::Open)
             .unwrap()

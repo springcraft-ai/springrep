@@ -20,9 +20,11 @@
 //! lie within a band along the edge as wide as the leftover derivative makes it. Where that band
 //! stays within the tolerance of the edge, any meeting there is the edge itself.
 
-use super::pinch::{at, cut, partial};
 use crate::{
-    geom::{Bezier, NurbsSurface},
+    geom::{
+        Bezier, NurbsSurface,
+        nets::{at, cut, partial},
+    },
     math::{Vec2, Vec3},
     tol,
 };

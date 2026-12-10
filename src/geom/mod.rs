@@ -4,6 +4,7 @@ pub(crate) mod bernstein;
 mod bspline;
 mod curve;
 mod intersection;
+pub(crate) mod nets;
 mod nurbs;
 mod plane_cut;
 pub(crate) mod spline_crossing;

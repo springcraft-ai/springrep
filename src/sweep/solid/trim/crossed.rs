@@ -162,7 +162,7 @@ pub(in crate::sweep::solid) fn crossed(
     // of it: a point of the surface's crossing with itself (`fold::crossings`).
     let mut sheet_seeds: HashMap<(usize, usize), Vec<(usize, Vec2, Vec2)>> = HashMap::default();
     // Each pair's pinches: the vertex, its parameter, and the line its two sheets leave along.
-    let mut pinch_of: HashMap<(usize, usize), Vec<(usize, Vec2, Vec2, f64)>> = HashMap::default();
+    let mut pinch_of: HashMap<(usize, usize), Vec<Pinched>> = HashMap::default();
     for &k in &used {
         let pg = pieces[k].clone();
         let Some(curve) = pg.curve.clone() else {
@@ -182,6 +182,7 @@ pub(in crate::sweep::solid) fn crossed(
                 let dom = &doms[j];
                 let reach_box = crate::boolean::curve_bbox(&curve, pg.range);
                 let image = images.of(i, tr);
+                let plane = image.as_ref().and_then(Image::curve);
                 let on_edge = fold::Part {
                     patch: &|b: &Bezier| {
                         let bb = b.bbox();
@@ -195,6 +196,7 @@ pub(in crate::sweep::solid) fn crossed(
                             <= tol::LINEAR
                     },
                     curve: Some((&curve, pg.range)),
+                    plane: plane.as_ref().map(|(c, r)| (c, *r)),
                 };
                 let in_face = fold::Part {
                     patch: &|b: &Bezier| {
@@ -205,11 +207,12 @@ pub(in crate::sweep::solid) fn crossed(
                     },
                     at: &|uv: Vec2| dom.winding(uv) != 0,
                     curve: None,
+                    plane: None,
                 };
                 let key = (i.min(j), i.max(j));
                 // Both within a disc about a pinch the edge passes through, where the sheets meet
                 // only at the pinch (`pinch::reach`).
-                let certified: Vec<(usize, (Vec2, f64, f64))> = pinches
+                let certified: Vec<(usize, pinch::Disc)> = pinches
                     .iter()
                     .filter(|&&v| pg.v0 == v || pg.v1 == v)
                     .filter_map(|&v| {
@@ -217,17 +220,24 @@ pub(in crate::sweep::solid) fn crossed(
                         Some((v, pinch::reach(n, edge.end, pool[v], &edge)?))
                     })
                     .collect();
-                let discs: Vec<(Vec2, f64, f64)> = certified.iter().map(|c| c.1).collect();
+                let discs: Vec<&pinch::Disc> = certified.iter().map(|c| &c.1).collect();
                 for &v in pinches.iter().filter(|&&v| {
                     let corner = |f: usize| faces[f].loops.iter().flatten().any(|t| t.v0 == v);
                     corner(i) && corner(j)
                 }) {
                     let list = pinch_of.entry(key).or_default();
-                    let at = match list.iter().position(|h| h.0 == v) {
+                    let at = match list.iter().position(|h| h.v == v) {
                         Some(at) => at,
                         None => {
                             let w = doms[i].own_uv(pool[v]);
-                            list.push((v, w, kernel(&faces[i].surface, w), f64::INFINITY));
+                            let k = kernel(&faces[i].surface, w);
+                            list.push(Pinched {
+                                v,
+                                w,
+                                k,
+                                near: f64::INFINITY,
+                                step: k,
+                            });
                             list.len() - 1
                         }
                     };
@@ -235,28 +245,28 @@ pub(in crate::sweep::solid) fn crossed(
                     if pg.v0 != v && pg.v1 != v {
                         continue;
                     }
-                    let room = certified.iter().find(|c| c.0 == v).map_or(0.0, |c| c.1.1);
-                    if let Some(&(_, (w, _, _))) = certified.iter().find(|c| c.0 == v) {
-                        list[at].1 = w;
-                        list[at].2 = kernel(&faces[i].surface, w);
+                    let room = certified
+                        .iter()
+                        .find(|c| c.0 == v)
+                        .map_or(0.0, |c| c.1.near);
+                    if let Some((_, d)) = certified.iter().find(|c| c.0 == v) {
+                        list[at].w = d.w;
+                        list[at].k = kernel(&faces[i].surface, d.w);
+                        list[at].step = d.along();
                     }
-                    list[at].3 = list[at].3.min(room);
+                    list[at].near = list[at].near.min(room);
                 }
-                let inside = |b: &Bezier, (w, r): (Vec2, f64)| {
-                    let far = Vec2::new(
-                        (b.lo.x - w.x).abs().max((b.hi.x - w.x).abs()),
-                        (b.lo.y - w.y).abs().max((b.hi.y - w.y).abs()),
-                    );
-                    far.norm() <= r
-                };
+                let inside = |b: &Bezier, d: &pinch::Disc, r: f64| d.holds_box(b.lo, b.hi, r);
                 let known = |p: &Bezier, q: &Bezier| {
-                    let traced = discs.iter().any(|&(w, near, far)| {
-                        (inside(p, (w, near)) && inside(q, (w, far)))
-                            || (inside(q, (w, near)) && inside(p, (w, far)))
+                    let traced = discs.iter().any(|d| {
+                        (inside(p, d, d.near) && inside(q, d, d.far))
+                            || (inside(q, d, d.near) && inside(p, d, d.far))
                     });
+                    // A patch reaching into a disc is split on, so its parts fall inside the disc
+                    // or apart from the pinch, where the search settles them.
                     let about = discs
                         .iter()
-                        .any(|&(w, _, far)| inside(p, (w, far)) || inside(q, (w, far)));
+                        .any(|d| d.meets_box(p.lo, p.hi, d.far) || d.meets_box(q.lo, q.hi, d.far));
                     // Along an edge of the domain where the derivative drops to rank one, the
                     // sheet folds over onto itself only within the tolerance of that edge.
                     let traced = traced || still::clear(n, p, q);
@@ -278,9 +288,10 @@ pub(in crate::sweep::solid) fn crossed(
                     let own = tr.uv(&faces[i].surface, t, tr.uv0);
                     // Within a pinch's disc the sheets meet only at the pinch: a meeting found
                     // there, within the tolerance, is the pinch.
-                    if discs.iter().any(|&(w, near, far)| {
-                        (own - w).norm() <= near && (x.second - w).norm() <= far
-                    }) {
+                    if discs
+                        .iter()
+                        .any(|d| d.holds(own, d.near) && d.holds(x.second, d.far))
+                    {
                         continue;
                     }
                     let v = match [pg.v0, pg.v1]
@@ -853,16 +864,23 @@ fn trace_sheet(
     pool: &[Point3],
     (a, b): (usize, usize),
     vs: &[(usize, Vec2, Vec2)],
-    pinched: &[(usize, Vec2, Vec2, f64)],
+    pinched: &[Pinched],
 ) -> Result<Vec<Stretch>> {
     let s = &faces[a].surface;
     let mut out: Vec<Stretch> = Vec::new();
     // From a pinch the curve runs, parameterized by how far apart its two parameters lie along
     // the line they leave on, to the first vertex of both faces on it.
-    for &(v, w, k, near) in pinched {
+    for &Pinched {
+        v,
+        w,
+        k,
+        near,
+        step,
+    } in pinched
+    {
         // Within `near` both of the curve's parameters keep to a cusp about the kernel line that
         // no edge through the pinch enters (`pinch::reach`): the faces there are the curve's.
-        let (p, q) = (w + k * (0.5 * near), w - k * (0.5 * near));
+        let (p, q) = (w + step * (0.5 * near), w - step * (0.5 * near));
         let has = |f: usize, x: Vec2| doms[f].winding(x) != 0;
         if near > 0.0 && near.is_finite() && !((has(a, p) && has(b, q)) || (has(a, q) && has(b, p)))
         {
@@ -1132,6 +1150,18 @@ pub(in crate::sweep::solid) struct Images {
     pub curves: HashMap<usize, (usize, Rc<Curve>, (f64, f64), f64)>,
 }
 
+/// A pinch two faces share: its vertex, its parameter, the unit kernel there, the least room any
+/// edge through it leaves (in [`pinch::Disc`]'s units), and the step along the kernel that is one
+/// of those units.
+#[derive(Clone, Copy)]
+struct Pinched {
+    v: usize,
+    w: Vec2,
+    k: Vec2,
+    near: f64,
+    step: Vec2,
+}
+
 /// A piece's curve in its face's parameters: a line exactly, or a curve within its tolerance.
 enum Image {
     Line(Vec2, Vec2),
@@ -1150,6 +1180,20 @@ impl Images {
 }
 
 impl Image {
+    /// The curve as one of points `(u, v, 0)`, and its range.
+    fn curve(&self) -> Option<(Curve, (f64, f64))> {
+        match self {
+            Image::Line(a, b) => {
+                let (line, len) = crate::geom::Line::through(
+                    Point3::new(a.x, a.y, 0.0),
+                    Point3::new(b.x, b.y, 0.0),
+                )?;
+                Some((Curve::Line(line), (0.0, len)))
+            }
+            Image::Curve(c, range, _) => Some(((**c).clone(), *range)),
+        }
+    }
+
     /// The curve as an edge leaving its end nearer `near`, for [`pinch::reach`].
     fn edge(&self, near: Vec2) -> Option<pinch::Edge> {
         match self {
