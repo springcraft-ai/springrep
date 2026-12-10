@@ -191,6 +191,55 @@ impl Touching {
         &self.profile.loops[l].segments[i]
     }
 
+    /// The profile with each loop run the other way, and how its loops touch then: a segment
+    /// that ran on to another round its region's boundary now follows it.
+    pub(crate) fn reversed(&self) -> Touching {
+        let mut profile = self.profile.clone();
+        for lp in &mut profile.loops {
+            lp.reverse();
+        }
+        let len: Vec<usize> = self.next.iter().map(Vec::len).collect();
+        let flip = |(l, i): At| (l, len[l] - 1 - i);
+        let starts = self
+            .starts
+            .iter()
+            .map(|ids| {
+                (0..ids.len())
+                    .rev()
+                    .map(|i| ids[(i + 1) % ids.len()])
+                    .collect()
+            })
+            .collect();
+        let mut next: Vec<Vec<At>> = len.iter().map(|&k| vec![(0, 0); k]).collect();
+        for (l, lp) in self.next.iter().enumerate() {
+            for (i, &n) in lp.iter().enumerate() {
+                let (nl, ni) = flip(n);
+                next[nl][ni] = flip((l, i));
+            }
+        }
+        let beside = self
+            .beside
+            .iter()
+            .map(|&(a, b)| (flip(b), flip(a)))
+            .collect();
+        Touching {
+            profile,
+            starts,
+            touch: self.touch.clone(),
+            next,
+            beside,
+        }
+    }
+
+    /// `cycle` of this profile as it runs in [`Touching::reversed`].
+    pub(crate) fn reversed_cycle(&self, cycle: &[At]) -> Vec<At> {
+        cycle
+            .iter()
+            .rev()
+            .map(|&(l, i)| (l, self.next[l].len() - 1 - i))
+            .collect()
+    }
+
     /// The segments of `cycle` as a loop.
     pub(crate) fn as_loop(&self, cycle: &[At]) -> ProfileLoop {
         ProfileLoop {
@@ -423,6 +472,9 @@ fn pieces(segment: &Segment, cuts: &[f64]) -> Option<Vec<Segment>> {
     Some(out)
 }
 
+/// A rational Bézier's control points and weights.
+type Bezier = (Vec<Vec2>, Vec<f64>);
+
 /// The rational Bézier on `ctrl` and `weights` cut at `s` into its two halves, by de Casteljau's
 /// construction on the homogeneous points.
 #[allow(clippy::type_complexity)]
@@ -449,8 +501,7 @@ fn halves(
         right.push(h[k - 1]);
     }
     right.reverse();
-    let unmade = |v: Vec<(Vec2, f64)>| -> (Vec<Vec2>, Vec<f64>) {
-        v.into_iter().map(|(p, w)| (p * (1.0 / w), w)).unzip()
-    };
+    let unmade =
+        |v: Vec<(Vec2, f64)>| -> Bezier { v.into_iter().map(|(p, w)| (p * (1.0 / w), w)).unzip() };
     (unmade(left), unmade(right))
 }

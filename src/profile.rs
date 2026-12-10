@@ -661,9 +661,21 @@ impl Profile {
 
     /// [`Profile::normalized`], cut where its loops touch, with how they touch there.
     pub(crate) fn touching(&self) -> Result<Touching> {
+        let (out, touches) = self.normalized_touches()?;
+        out.cut_at(&touches)
+    }
+
+    /// [`Profile::normalized`], and the points where its loops touch.
+    pub(crate) fn normalized_touches(&self) -> Result<(Profile, Vec<Vec2>)> {
         let out = self.oriented()?;
         let touches = crossing::refuse_crossings(self, &out)?;
-        touch::cut(out, &touches)
+        Ok((out, touches))
+    }
+
+    /// This normalized profile cut at the points `touches` where [`Profile::normalized_touches`]
+    /// found its loops touch, with how they touch there.
+    pub(crate) fn cut_at(self, touches: &[Vec2]) -> Result<Touching> {
+        touch::cut(self, touches)
     }
 
     /// Checks every loop is closed and orients them, as [`Profile::normalized`].

@@ -169,7 +169,9 @@ leaving arm clockwise of it: the material lies between the two. Those chains bou
 one cap for each that runs counter-clockwise, with the clockwise chains inside it, and the upright
 edge, used by four faces or more, pairs each side face with the one its chain runs on to. Faces
 joined through edges or paired coedges are one sheet, so two cubes sharing an edge are one solid of
-two sheets. The other sweeps refuse a profile whose loops touch, as unsupported.
+two sheets. A revolve (`sweep::revolve`) does the same with the rings the touching points turn
+into, and a whole turn's sheets with no face from a chain round the outside are voids; it refuses
+loops that touch on the axis. The other sweeps refuse a profile whose loops touch, as unsupported.
 
 A periodic B-spline of any degree up to 3 is made from its knots and control points
 (`BSpline::periodic`, the first `p` points repeated after the rest and the knots a period apart at

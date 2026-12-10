@@ -1,7 +1,7 @@
 //! Profiles whose loops touch at isolated points without crossing: an outline that passes through
-//! one corner twice, and holes that touch the outline from inside. The solid swept from such a
-//! profile touches itself where the loops do, along an edge four faces use, and is one solid of a
-//! sheet for each piece. Each is checked valid and measured against closed forms; crossings and
+//! one corner twice, and holes that touch the outline from inside. The solid extruded or turned from
+//! such a profile touches itself where the loops do, along an edge four faces use, and is one solid
+//! of a sheet for each piece. Each is checked valid and measured against closed forms; crossings and
 //! loops that run along each other are still refused.
 
 use std::f64::consts::PI;
@@ -15,7 +15,7 @@ use springrep::{
     measure,
     mesh::{self, MeshOptions},
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
-    sweep::extrude,
+    sweep::{extrude, revolve},
     topo::{Brep, EdgeId},
 };
 
@@ -386,4 +386,127 @@ fn a_hole_along_the_outline_or_crossing_it_at_a_touch_is_refused() {
     };
     let r = extrude(&outline.with_holes([across]), &Frame::WORLD, 1.0, "p");
     assert!(matches!(r, Err(Error::InvalidInput(_))), "{r:?}");
+}
+
+/// `profile` drawn on the xz plane, x the distance from the z axis, turned `angle` about z.
+fn turned(profile: &Profile, angle: f64) -> springrep::Result<Brep> {
+    let frame = Frame::new(Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::X).unwrap();
+    revolve(profile, &frame, Vec3::ZERO, Vec3::Z, angle, "r")
+}
+
+#[test]
+fn squares_meeting_at_a_corner_turn_to_rings_touching_round_a_circle() {
+    // Squares of side s from radius R and R + s, the second a side higher: each turns into a
+    // ring of square section, the two touching round the circle of radius R + s at height s.
+    let (r0, s) = (5.0f64, 3.0f64);
+    let p = |x: f64, y: f64| Vec2::new(r0 + x * s, y * s);
+    let profile = Profile::polygon(
+        &[
+            p(0.0, 0.0),
+            p(1.0, 0.0),
+            p(1.0, 1.0),
+            p(2.0, 1.0),
+            p(2.0, 2.0),
+            p(1.0, 2.0),
+            p(1.0, 1.0),
+            p(0.0, 1.0),
+        ],
+        &["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"],
+    );
+    // A ring of square section from radius a: its volume by Pappus, and its area.
+    let ring = |a: f64, turn: f64| {
+        let volume = turn * s * s * (a + s / 2.0);
+        let sides = turn * (a + (a + s)) * s + turn * ((a + s).powi(2) - a * a);
+        (volume, sides)
+    };
+    for (angle, caps) in [(2.0 * PI, 0.0), (PI / 2.0, 4.0 * s * s), (PI, 4.0 * s * s)] {
+        let (v1, a1) = ring(r0, angle);
+        let (v2, a2) = ring(r0 + s, angle);
+        // Turned against the axis too, which runs the loops the other way round it.
+        for turn in [angle, -angle] {
+            let b = turned(&profile, turn).unwrap();
+            let betti = if caps == 0.0 { [1, 1, 0] } else { [1, 0, 0] };
+            assert_touching(&b, v1 + v2, a1 + a2 + caps, betti, 1);
+            assert_eq!(b.solid(b.solid_ids().next().unwrap()).shells.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn a_square_with_a_hole_touching_its_side_turns_to_a_ring_touching_itself() {
+    // The square from radius 4 to 10 and height 0 to 6, less a circle of radius 2 about (8, 3),
+    // touching its outer side x = 10.
+    let (r, c) = (2.0f64, Vec2::new(8.0, 3.0));
+    let hole = ProfileLoop {
+        segments: vec![NamedSegment::new(
+            Segment::Circle {
+                center: c,
+                radius: r,
+                ccw: true,
+            },
+            "hole",
+        )],
+    };
+    let profile = Profile::rect(Vec2::new(7.0, 3.0), 6.0, 6.0).with_holes([hole]);
+    for angle in [2.0 * PI, PI / 2.0, -PI / 2.0] {
+        let b = turned(&profile, angle).unwrap();
+        assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+        assert_eq!(b.solid_ids().count(), 1);
+        // Pappus: the square's moment about the axis less the circle's.
+        let want = angle.abs() * (36.0 * 7.0 - PI * r * r * c.x);
+        let v = measure::volume(&b);
+        assert!((v - want).abs() <= 1e-9 * want, "volume {v} vs {want}");
+        assert_eq!(four_face_edges(&b).len(), 1);
+    }
+}
+
+#[test]
+fn a_circle_touching_the_axis_still_turns_to_a_horn_torus() {
+    let circle = Profile::circle(Vec2::new(2.0, 0.0), 4.0);
+    let b = turned(&circle, 2.0 * PI).unwrap();
+    assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+    // Pappus: the disc of radius 2 about radius 2.
+    let want = 2.0 * PI * 2.0 * PI * 4.0;
+    let v = measure::volume(&b);
+    assert!((v - want).abs() <= 1e-9 * want, "volume {v} vs {want}");
+}
+
+#[test]
+fn a_hole_touching_a_curved_side_inside_it_cuts_the_curve_there() {
+    // The bottom is the parabola y = x²/8 - 2 from x = -4 to 4, as a quadratic Bézier and as a
+    // quadratic spline on the same points; a triangle's apex touches it from inside at (0, -2).
+    // The outline holds 32 over the chord and 2/3 of 8 by 2 under it; the triangle 3.
+    let p = Vec2::new;
+    let ctrl = [p(-4.0, 0.0), p(0.0, -4.0), p(4.0, 0.0)];
+    let bezier = Segment::Bezier {
+        ctrl: ctrl.to_vec(),
+        weights: vec![1.0; 3],
+    };
+    let curve = springrep::geom::BSpline::new(
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ctrl.iter().map(|q| Vec3::new(q.x, q.y, 0.0)).collect(),
+    )
+    .unwrap();
+    let spline = Segment::Spline {
+        curve,
+        reversed: false,
+    };
+    let triangle = Profile::polygon(&[p(0.0, -2.0), p(1.0, 1.0), p(-1.0, 1.0)], &["h"; 3]);
+    for bottom in [bezier, spline] {
+        let outline = Profile::outline(vec![
+            NamedSegment::new(bottom, "bottom"),
+            NamedSegment::line(p(4.0, 0.0), p(4.0, 4.0), "r"),
+            NamedSegment::line(p(4.0, 4.0), p(-4.0, 4.0), "t"),
+            NamedSegment::line(p(-4.0, 4.0), p(-4.0, 0.0), "l"),
+        ]);
+        let profile = outline.with_holes(triangle.loops.clone());
+        let b = extrude(&profile, &Frame::WORLD, 2.0, "p").unwrap();
+        assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+        let want = 2.0 * (32.0 + 32.0 / 3.0 - 3.0);
+        let v = measure::volume(&b);
+        assert!((v - want).abs() <= 1e-9 * want, "volume {v} vs {want}");
+        assert_eq!(four_face_edges(&b).len(), 1);
+        assert_eq!(measure::betti(&b), [1, 1, 0]);
+    }
 }
