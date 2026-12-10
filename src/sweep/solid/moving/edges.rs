@@ -122,7 +122,7 @@ fn both(f: &dyn Fn(Vec2) -> f64, g: &dyn Fn(Vec2) -> f64, p: Vec2, h: Vec2) -> V
 /// The vertex of the result where a grazing curve on edge `e` ends at `q`: on the start or the end
 /// of the span, a place where the edge was cut there; at an end of the edge, a place along that
 /// vertex's path; else a new vertex, one for each place of the plane `inner` holds.
-fn end(ctx: &mut Ctx, e: usize, q: Vec2, inner: &mut Vec<(Vec2, usize)>) -> Result<usize> {
+fn end(ctx: &mut Ctx, e: usize, q: Vec2, inner: &mut Vec<(Vec2, usize)>) -> Result<(usize, Vec2)> {
     let (span, range) = (ctx.span, ctx.edges[e].range);
     let near_tau = 1e-9 * (span.1 - span.0);
     let near_t = 1e-9 * (range.1 - range.0);
@@ -136,37 +136,38 @@ fn end(ctx: &mut Ctx, e: usize, q: Vec2, inner: &mut Vec<(Vec2, usize)>) -> Resu
             (&ctx.cut1, ctx.cut0.pool.len())
         };
         let list = &cut.edges[&ctx.edges[e].id];
-        let mut best: Option<(f64, usize)> = None;
+        let mut best: Option<(f64, usize, f64)> = None;
         for &pid in list {
             let pg = &cut.pieces[pid];
             for (t, v) in [(pg.range.0, pg.v0), (pg.range.1, pg.v1)] {
                 if best.is_none_or(|b| (t - q.y).abs() < b.0) {
-                    best = Some(((t - q.y).abs(), v));
+                    best = Some(((t - q.y).abs(), v, t));
                 }
             }
         }
-        let (_, v) = best.ok_or_else(|| Error::Numerical("an edge with no pieces".into()))?;
+        let (_, v, t) = best.ok_or_else(|| Error::Numerical("an edge with no pieces".into()))?;
         let p = cut.pool[v];
         if p.dist(ctx.edges[e].curve.eval(q.y)) > 1e-6 * ctx.size.max(1.0) {
             return Err(Error::Numerical(
                 "a grazing curve meets the start or end of a sweep where no root was found".into(),
             ));
         }
-        return Ok(v + shift);
+        // The vertex where the cut there solved it, at its own place on the edge.
+        return Ok((v + shift, Vec2::new(at, t)));
     }
     if (q.y - range.0).abs() <= near_t {
-        return Ok(ctx.event(ctx.edges[e].v0, q.x));
+        return Ok((ctx.event(ctx.edges[e].v0, q.x), Vec2::new(q.x, range.0)));
     }
     if (q.y - range.1).abs() <= near_t {
-        return Ok(ctx.event(ctx.edges[e].v1, q.x));
+        return Ok((ctx.event(ctx.edges[e].v1, q.x), Vec2::new(q.x, range.1)));
     }
-    if let Some(&(_, v)) = inner.iter().find(|x| x.0.dist(q) <= 1e-9) {
-        return Ok(v);
+    if let Some(&(at, v)) = inner.iter().find(|x| x.0.dist(q) <= 1e-9) {
+        return Ok((v, at));
     }
     let p = ctx.pose(q.x).point(ctx.edges[e].curve.eval(q.y));
     let v = ctx.vertex(p);
     inner.push((q, v));
-    Ok(v)
+    Ok((v, q))
 }
 
 /// Whether face `side` of edge `e` grazes the motion all along the edge over the whole span, as a
@@ -216,7 +217,7 @@ pub(super) fn grazes(ctx: &mut Ctx) -> Result<()> {
                     let fa = |q: Vec2| rate(ctx, e, sa, q.x, q.y);
                     let fb = |q: Vec2| rate(ctx, e, sb, q.x, q.y);
                     let q = both(&fa, &fb, p, h);
-                    let v = end(ctx, e, q, &mut inner)?;
+                    let (v, q) = end(ctx, e, q, &mut inner)?;
                     if !ctx.pinches.contains(&v) {
                         ctx.pinches.push(v);
                     }
@@ -233,17 +234,18 @@ pub(super) fn grazes(ctx: &mut Ctx) -> Result<()> {
                 // it starts.
                 pts.pop();
                 let half = pts.len() / 2;
-                let v0 = end(ctx, e, pts[0], &mut inner)?;
-                let v1 = end(ctx, e, pts[half], &mut inner)?;
+                let (v0, q0) = end(ctx, e, pts[0], &mut inner)?;
+                let (v1, q1) = end(ctx, e, pts[half], &mut inner)?;
                 pts.push(pts[0]);
-                marks.push((0, pts[0], v0));
-                marks.push((half, pts[half], v1));
-                marks.push((pts.len() - 1, pts[0], v0));
+                marks.push((0, q0, v0));
+                marks.push((half, q1, v1));
+                marks.push((pts.len() - 1, q0, v0));
             } else {
-                let v0 = end(ctx, e, pts[0], &mut inner)?;
-                let v1 = end(ctx, e, *pts.last().expect("a chain has points"), &mut inner)?;
-                marks.push((0, pts[0], v0));
-                marks.push((pts.len() - 1, *pts.last().expect("a chain has points"), v1));
+                let (v0, q0) = end(ctx, e, pts[0], &mut inner)?;
+                let (v1, q1) = end(ctx, e, *pts.last().expect("a chain has points"), &mut inner)?;
+                // Each end where its vertex was solved, which the chain's own end only nears.
+                marks.push((0, q0, v0));
+                marks.push((pts.len() - 1, q1, v1));
             }
             // Order the cuts along the chain: by segment, then by distance from its start.
             marks.sort_by(|x, y| {
@@ -313,11 +315,13 @@ fn piece(ctx: &mut Ctx, e: usize, side: usize, pts: Vec<Vec2>, ends: (usize, usi
         flat(zeros::settle(&rate_of, pts[i - 1].lerp(pts[i], f), h))
     };
     let last = *pts.last().expect("a piece has points");
-    let image = super::super::grazing::fit_exact(
+    let lift = |q: Point3| ctx.pose(q.x).point(ctx.edges[e].curve.eval(q.y));
+    let image = super::super::grazing::fit_exact_lifted(
         &in_plane,
         (0.0, 1.0),
         (flat(pts[0]), flat(last)),
         scale.norm(),
+        &lift,
     )?;
     ctx.pieces.push(PieceGeom {
         curve: Some(Rc::new(curve)),
@@ -327,7 +331,8 @@ fn piece(ctx: &mut Ctx, e: usize, side: usize, pts: Vec<Vec2>, ends: (usize, usi
         tol: tol::LINEAR,
     });
     let piece = ctx.pieces.len() - 1;
-    ctx.images.insert(piece, (e, Rc::new(image.0), image.1));
+    ctx.images
+        .insert(piece, (e, Rc::new(image.0), image.1, image.2));
     let mut faces = vec![ctx.edges[e].sides[side].1];
     // Where the faces meet smoothly the one curve is where both graze.
     let sides = &ctx.edges[e].sides;

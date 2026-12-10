@@ -237,7 +237,7 @@ struct Ctx<'a> {
     /// and its sheet pinches to a point from which a curve where it passes through itself starts.
     pinches: Vec<usize>,
     /// Each grazing piece's edge and its curve in that edge's plane.
-    images: HashMap<usize, (usize, Rc<Curve>, (f64, f64))>,
+    images: HashMap<usize, (usize, Rc<Curve>, (f64, f64), f64)>,
     /// Pieces cut where the curves of a fold cross them: each one's stretches, in order along it.
     subs: HashMap<usize, Vec<usize>>,
     /// Stretches of the faces' grazing curves at the span's ends that no kept swept face runs

@@ -1124,14 +1124,15 @@ fn bend(s: &crate::geom::BSpline) -> f64 {
 pub(in crate::sweep::solid) struct Images {
     /// For each face, the edge whose plane its surface is fitted at.
     pub planes: Vec<Option<usize>>,
-    /// Each grazing piece's edge, and its curve in that edge's plane.
-    pub curves: HashMap<usize, (usize, Rc<Curve>, (f64, f64))>,
+    /// Each grazing piece's edge, its curve in that edge's plane, and how far the piece's own
+    /// parameters there may lie from that curve.
+    pub curves: HashMap<usize, (usize, Rc<Curve>, (f64, f64), f64)>,
 }
 
-/// A piece's curve in its face's parameters, to [`FIT`] (lines exactly).
+/// A piece's curve in its face's parameters: a line exactly, or a curve within its tolerance.
 enum Image {
     Line(Vec2, Vec2),
-    Curve(Rc<Curve>, (f64, f64)),
+    Curve(Rc<Curve>, (f64, f64), f64),
 }
 
 impl Images {
@@ -1140,8 +1141,8 @@ impl Images {
         if let UvMap::Affine { origin, dir } = tr.map {
             return Some(Image::Line(origin + dir * tr.t0, origin + dir * tr.t1));
         }
-        let (edge, curve, range) = self.curves.get(&tr.piece)?;
-        (*edge == e).then(|| Image::Curve(curve.clone(), *range))
+        let (edge, curve, range, pad) = self.curves.get(&tr.piece)?;
+        (*edge == e).then(|| Image::Curve(curve.clone(), *range, *pad))
     }
 }
 
@@ -1162,7 +1163,7 @@ impl Image {
                     clear: f64::INFINITY,
                 })
             }
-            Image::Curve(c, (r0, r1)) => {
+            Image::Curve(c, (r0, r1), _) => {
                 let flat = |p: Point3| Vec2::new(p.x, p.y);
                 let (t, toward) =
                     if (flat(c.eval(*r0)) - near).norm() <= (flat(c.eval(*r1)) - near).norm() {
@@ -1200,10 +1201,13 @@ impl Image {
         }
     }
 
-    /// Whether the curve passes within [`FIT`] of the box `(lo, hi)`: its stretches' boxes, split
-    /// until one meeting the box is no bigger than it.
+    /// Whether the curve passes within its tolerance of the box `(lo, hi)`: its stretches' boxes,
+    /// split until one meeting the box is no bigger than it.
     fn meets(&self, lo: Vec2, hi: Vec2) -> bool {
-        let pad = FIT;
+        let pad = match self {
+            Image::Line(..) => FIT,
+            Image::Curve(.., pad) => *pad,
+        };
         let target = Aabb {
             min: Point3::new(lo.x - pad, lo.y - pad, 0.0),
             max: Point3::new(hi.x + pad, hi.y + pad, 0.0),
@@ -1218,7 +1222,7 @@ impl Image {
                     max: Point3::new(p.x.max(q.x), p.y.max(q.y), 0.0),
                 }
             }
-            Image::Curve(c, (r0, r1)) => {
+            Image::Curve(c, (r0, r1), _) => {
                 let at = |f: f64| r0 + (r1 - r0) * f;
                 let mut b = c.bbox(at(t0), at(t1));
                 b.min.z = 0.0;
