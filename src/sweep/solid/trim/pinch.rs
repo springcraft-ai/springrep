@@ -74,8 +74,11 @@ pub(super) fn reach(
     }
     let sin = edge.tangent.dot(nn).abs() / tau;
     let bend = 4.0 * edge.bend / (tau * tau);
-    // The edge's distance from the kernel line at |a − w| = x, from below.
-    let side = |x: f64| sin * x - 2.0 * w_end - bend * (x + w_end) * (x + w_end);
+    // The edge's distance from the kernel line at |a − w| = x, from below: a place on it `t` from
+    // its end, `x − |end − w| ≤ t ≤ x + |end − w|`, lies `t·sin` across from the end, which lies
+    // `|(end − w)·n|` across from the line.
+    let across = (edge.end - w).dot(nn).abs();
+    let side = |x: f64| sin * (x - w_end) - across - bend * (x + w_end) * (x + w_end);
     let x0 =
         |rho: f64, k3: f64| (tol::LINEAR - off) / (e.norm() + eps + 0.5 * (k2 + k3 * rho) * rho);
     // The pairs are taken within `far` of the pinch, and the edge's place within `near` of it;
@@ -305,7 +308,13 @@ fn third(n: &NurbsSurface, w: Vec2, r: f64) -> f64 {
 }
 
 /// A tensor Bézier net cut to `[s.0, s.1] × [t.0, t.1]` of its unit square (de Casteljau).
-fn cut(rows: usize, cols: usize, net: &[Vec3], s: (f64, f64), t: (f64, f64)) -> Vec<Vec3> {
+pub(super) fn cut(
+    rows: usize,
+    cols: usize,
+    net: &[Vec3],
+    s: (f64, f64),
+    t: (f64, f64),
+) -> Vec<Vec3> {
     if rows == 0 || cols == 0 {
         return Vec::new();
     }
@@ -342,7 +351,7 @@ fn cut(rows: usize, cols: usize, net: &[Vec3], s: (f64, f64), t: (f64, f64)) -> 
 
 /// The net of `∂ᵢ_u ∂ⱼ_v` of a polynomial patch, per unit of the surface's parameters: its steps
 /// scaled by the degree over the patch's side, `i` times across u and `j` times across v.
-fn partial(b: &Bezier, i: usize, j: usize) -> (usize, usize, Vec<Vec3>) {
+pub(super) fn partial(b: &Bezier, i: usize, j: usize) -> (usize, usize, Vec<Vec3>) {
     let (mut rows, mut cols) = b.shape();
     let mut net: Vec<Vec3> = b
         .points()
@@ -376,7 +385,7 @@ fn partial(b: &Bezier, i: usize, j: usize) -> (usize, usize, Vec<Vec3>) {
 }
 
 /// A tensor Bézier net at `(s, t)` of its unit square (de Casteljau).
-fn at(rows: usize, cols: usize, net: &[Vec3], s: f64, t: f64) -> Vec3 {
+pub(super) fn at(rows: usize, cols: usize, net: &[Vec3], s: f64, t: f64) -> Vec3 {
     if rows == 0 || cols == 0 {
         return Vec3::ZERO;
     }

@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use super::{Reach, Sub, cut_trim, pinch};
+use super::{Reach, Sub, cut_trim, pinch, still};
 use crate::{
     Error, Result,
     boolean::{
@@ -257,6 +257,9 @@ pub(in crate::sweep::solid) fn crossed(
                     let about = discs
                         .iter()
                         .any(|&(w, _, far)| inside(p, (w, far)) || inside(q, (w, far)));
+                    // Along an edge of the domain where the derivative drops to rank one, the
+                    // sheet folds over onto itself only within the tolerance of that edge.
+                    let traced = traced || still::clear(n, p, q);
                     match (traced, about) {
                         (true, _) => fold::Known::Traced,
                         (_, true) => fold::Known::Deeper,

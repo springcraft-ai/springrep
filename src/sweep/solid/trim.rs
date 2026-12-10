@@ -12,6 +12,7 @@ mod pinch;
 mod reach;
 mod restrict;
 mod section;
+mod still;
 #[cfg(test)]
 mod tests;
 
