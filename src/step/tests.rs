@@ -81,7 +81,10 @@ fn read_back(b: &Brep, text: &str) -> Brep {
     let c = back.brep;
     assert!(check::check(&c).is_empty(), "{:?}", check::check(&c));
     assert_eq!(c.solid_ids().count(), b.solid_ids().count());
-    assert_eq!(c.face_count(), b.face_count());
+    // A face over more than a turn of its surface is written as pieces ([`super::turns`]).
+    let pieces = super::turns::within_turns(b).map(|(pieces, _)| pieces);
+    let written = pieces.as_ref().unwrap_or(b);
+    assert_eq!(c.face_count(), written.face_count());
     for (got, want, what) in [
         (measure::volume(&c), measure::volume(b), "volume"),
         (measure::area(&c), measure::area(b), "area"),
@@ -90,7 +93,7 @@ fn read_back(b: &Brep, text: &str) -> Brep {
     }
     let (bb, cb) = (measure::bbox(b), measure::bbox(&c));
     assert!((bb.min - cb.min).max_abs().max((bb.max - cb.max).max_abs()) < 1e-9);
-    assert_eq!(c.name_counts(), b.name_counts());
+    assert_eq!(c.name_counts(), written.name_counts());
     c
 }
 
@@ -195,6 +198,55 @@ fn spline_extrusions_and_revolutions_round_trip() {
     let open: Vec<Vec2> = open.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
     let prof = Profile::points(&open, PointsInterp::Smooth { corner: 0.5 }, "s").unwrap();
     round_trip(&revolve(&prof, &xz(), Vec3::ZERO, Vec3::Z, TAU, "vase").unwrap());
+}
+
+#[test]
+fn a_dome_turned_from_an_ellipse_that_ends_on_its_axis_round_trips() {
+    // The quarter ellipse x²/9 + z²/4 = 1 from the plane z = 1 to the pole, closed down the axis
+    // and across, turned about z: the cap of the spheroid above z = 1, of volume
+    // π·9·∫(1 − z²/4) dz over [1, 2] = 15π/4. It is written as the whole half ellipse from pole to
+    // pole, its ends a rounding off the axis, and a point of the rim lies on the curve's run on
+    // past its end too, turned half a turn: the rim is read where the curve is, not there.
+    let x = 1.5 * 3.0_f64.sqrt();
+    let w = 3.0_f64.sqrt() / 2.0;
+    let segments = [
+        Segment::Line {
+            a: Vec2::new(0.0, 1.0),
+            b: Vec2::new(x, 1.0),
+        },
+        Segment::conic(
+            Vec2::new(x, 1.0),
+            Vec2::new(3.0_f64.sqrt(), 2.0),
+            Vec2::new(0.0, 2.0),
+            w,
+        )
+        .unwrap(),
+        Segment::Line {
+            a: Vec2::new(0.0, 2.0),
+            b: Vec2::new(0.0, 1.0),
+        },
+    ];
+    let p = Profile {
+        loops: vec![ProfileLoop {
+            segments: segments
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| NamedSegment::new(s, format!("s{i}")))
+                .collect(),
+        }],
+    };
+    let meridian = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let dome = revolve(&p, &meridian, Point3::ZERO, Vec3::Z, TAU, "dome").unwrap();
+    let want = 15.0 * PI / 4.0;
+    assert!((measure::volume(&dome) - want).abs() < 1e-9 * want);
+    for pcurves in [true, false] {
+        let text = write_with(&dome, "dome", &WriteOptions::default().pcurves(pcurves)).unwrap();
+        let back = read(text.as_bytes(), "back").unwrap();
+        assert!(back.rejected.is_empty(), "{:?}", back.rejected);
+        assert!(check::check(&back.brep).is_empty());
+        let v = measure::volume(&back.brep);
+        assert!((v - want).abs() < 1e-9 * want, "pcurves {pcurves}: {v}");
+    }
 }
 
 #[test]
@@ -4126,6 +4178,185 @@ fn a_parabola_edge_is_read_as_its_exact_arc() {
     assert_reads_as(&text, volume, area, "parabola");
 }
 
+/// A prism `h` high standing on the region between the conic `conic`, placed at `(3, −2, 1)` with
+/// its axis along x, and the chord across it at local `x = xe` from `y = −ye` to `ye`. Its curved
+/// side is the conic, unbounded as the file names it, swept up z.
+fn conic_prism(conic: &str, xe: f64, ye: f64, h: f64) -> String {
+    let p = |x: f64, y: f64, z: f64| format!("({:?},{:?},{:?})", 3.0 + x, -2.0 + y, 1.0 + z);
+    step_file(&format!(
+        "#1=DIRECTION('',(0.,0.,1.));
+#2=DIRECTION('',(1.,0.,0.));
+#3=DIRECTION('',(0.,0.,-1.));
+#4=DIRECTION('',(0.,1.,0.));
+#5=DIRECTION('',(0.,-1.,0.));
+#10=CARTESIAN_POINT('',{p1});
+#11=CARTESIAN_POINT('',{p2});
+#12=CARTESIAN_POINT('',{p3});
+#13=CARTESIAN_POINT('',{p4});
+#14=VERTEX_POINT('',#10);
+#15=VERTEX_POINT('',#11);
+#16=VERTEX_POINT('',#12);
+#17=VERTEX_POINT('',#13);
+#20=CARTESIAN_POINT('',{o0});
+#21=AXIS2_PLACEMENT_3D('',#20,#1,#2);
+#22={conic}('',#21,{conic_args});
+#23=CARTESIAN_POINT('',{oh});
+#24=AXIS2_PLACEMENT_3D('',#23,#1,#2);
+#25={conic}('',#24,{conic_args});
+#30=VECTOR('',#5,{len:?});
+#31=LINE('',#11,#30);
+#32=LINE('',#13,#30);
+#33=VECTOR('',#1,{h:?});
+#34=LINE('',#10,#33);
+#35=LINE('',#11,#33);
+#40=EDGE_CURVE('',#14,#15,#22,.T.);
+#41=EDGE_CURVE('',#16,#17,#25,.T.);
+#42=EDGE_CURVE('',#15,#14,#31,.T.);
+#43=EDGE_CURVE('',#17,#16,#32,.T.);
+#44=EDGE_CURVE('',#14,#16,#34,.T.);
+#45=EDGE_CURVE('',#15,#17,#35,.T.);
+#50=ORIENTED_EDGE('',*,*,#40,.T.);
+#51=ORIENTED_EDGE('',*,*,#42,.T.);
+#52=EDGE_LOOP('',(#50,#51));
+#53=FACE_OUTER_BOUND('',#52,.T.);
+#54=AXIS2_PLACEMENT_3D('',#20,#3,#2);
+#55=PLANE('',#54);
+#56=ADVANCED_FACE('',(#53),#55,.T.);
+#60=ORIENTED_EDGE('',*,*,#41,.F.);
+#61=ORIENTED_EDGE('',*,*,#43,.F.);
+#62=EDGE_LOOP('',(#60,#61));
+#63=FACE_OUTER_BOUND('',#62,.T.);
+#64=PLANE('',#24);
+#65=ADVANCED_FACE('',(#63),#64,.T.);
+#70=ORIENTED_EDGE('',*,*,#40,.F.);
+#71=ORIENTED_EDGE('',*,*,#44,.T.);
+#72=ORIENTED_EDGE('',*,*,#41,.T.);
+#73=ORIENTED_EDGE('',*,*,#45,.F.);
+#74=EDGE_LOOP('',(#70,#71,#72,#73));
+#75=FACE_OUTER_BOUND('',#74,.T.);
+#76=VECTOR('',#1,1.);
+#77=SURFACE_OF_LINEAR_EXTRUSION('',#22,#76);
+#78=ADVANCED_FACE('',(#75),#77,.F.);
+#80=ORIENTED_EDGE('',*,*,#42,.F.);
+#81=ORIENTED_EDGE('',*,*,#45,.T.);
+#82=ORIENTED_EDGE('',*,*,#43,.T.);
+#83=ORIENTED_EDGE('',*,*,#44,.F.);
+#84=EDGE_LOOP('',(#80,#81,#82,#83));
+#85=FACE_OUTER_BOUND('',#84,.T.);
+#86=AXIS2_PLACEMENT_3D('',#10,#2,#4);
+#87=PLANE('',#86);
+#88=ADVANCED_FACE('',(#85),#87,.T.);
+#90=CLOSED_SHELL('',(#56,#65,#78,#88));
+#91=MANIFOLD_SOLID_BREP('',#90);",
+        p1 = p(xe, -ye, 0.0),
+        p2 = p(xe, ye, 0.0),
+        p3 = p(xe, -ye, h),
+        p4 = p(xe, ye, h),
+        o0 = p(0.0, 0.0, 0.0),
+        oh = p(0.0, 0.0, h),
+        conic_args = match conic {
+            "PARABOLA" => "2.".to_owned(),
+            _ => "1.,1.".to_owned(),
+        },
+        len = 2.0 * ye,
+    ))
+}
+
+#[test]
+fn a_surface_swept_from_a_bare_parabola_or_hyperbola_is_read_exactly() {
+    // A conic no edge bounds is the curve a surface sweeps. The parabola of focal distance 2,
+    // x = y²/8, cut by x = 2 at y = ±4, bounds a region of area 16 − 128/24 = 32/3; 3 high, the
+    // prism holds 32. Its faces: the two ends, the flat side 8 × 3, and the curved side 3 times
+    // the arc, ∫√(1 + y²/16) dy over ±4 = 4(√2 + asinh 1).
+    let text = conic_prism("PARABOLA", 2.0, 4.0, 3.0);
+    let r2 = 2.0_f64.sqrt();
+    let area = 64.0 / 3.0 + 24.0 + 12.0 * (r2 + 1.0_f64.asinh());
+    assert_reads_as(&text, 32.0, area, "parabola");
+    // The hyperbola x = cosh u, y = sinh u, cut by x = 2 at y = ±√3, bounds a region of area
+    // 4√3 − ∫√(1 + y²) dy = 2√3 − ln(2 + √3); 2 high, the prism holds twice that. The curved side
+    // is 2 times the arc ∫√(cosh 2u) du over ±acosh 2, taken here by Gauss–Legendre on 64 panels.
+    let r3 = 3.0_f64.sqrt();
+    let volume = 2.0 * (2.0 * r3 - (2.0 + r3).ln());
+    let u = 2.0_f64.acosh();
+    let (panels, mut arc) = (64, 0.0);
+    let gl = [
+        (-0.861_136_311_594_052_6, 0.347_854_845_137_453_9),
+        (-0.339_981_043_584_856_3, 0.652_145_154_862_546_1),
+        (0.339_981_043_584_856_3, 0.652_145_154_862_546_1),
+        (0.861_136_311_594_052_6, 0.347_854_845_137_453_9),
+    ];
+    for k in 0..panels {
+        let (a, b) = (
+            -u + 2.0 * u * k as f64 / panels as f64,
+            -u + 2.0 * u * (k + 1) as f64 / panels as f64,
+        );
+        for (x, w) in gl {
+            let t = 0.5 * (a + b) + 0.5 * (b - a) * x;
+            arc += 0.5 * (b - a) * w * (2.0 * t).cosh().sqrt();
+        }
+    }
+    let area = 2.0 * (2.0 * r3 - (2.0 + r3).ln()) + 2.0 * 2.0 * r3 + 2.0 * arc;
+    let text = conic_prism("HYPERBOLA", 2.0, r3, 2.0);
+    assert_reads_as(&text, volume, area, "hyperbola");
+}
+
+#[test]
+fn splines_named_after_the_b_spline_they_are_read_as_their_plain_kind() {
+    // UNIFORM_B_SPLINE_SURFACE and its like name the same spline as UNIFORM_SURFACE and its like.
+    let points: String = (0..9)
+        .map(|i| {
+            let (x, y) = (i % 3, i / 3);
+            let z = if i == 4 { 2.0 } else { 0.0 };
+            format!("#{}=CARTESIAN_POINT('',({x}.,{y}.,{z:?}));", i + 1)
+        })
+        .collect();
+    let net = "((#1,#2,#3),(#4,#5,#6),(#7,#8,#9))";
+    let row = "(#1,#5,#9,#6)";
+    let pairs = [
+        ("UNIFORM_SURFACE", "UNIFORM_B_SPLINE_SURFACE", net, true),
+        (
+            "QUASI_UNIFORM_SURFACE",
+            "QUASI_UNIFORM_B_SPLINE_SURFACE",
+            net,
+            true,
+        ),
+        ("BEZIER_SURFACE", "BEZIER_B_SPLINE_SURFACE", net, true),
+        ("UNIFORM_CURVE", "UNIFORM_B_SPLINE_CURVE", row, false),
+        (
+            "QUASI_UNIFORM_CURVE",
+            "QUASI_UNIFORM_B_SPLINE_CURVE",
+            row,
+            false,
+        ),
+        ("BEZIER_CURVE", "BEZIER_B_SPLINE_CURVE", "(#1,#5,#9)", false),
+    ];
+    for (plain, long, ctrl, surface) in pairs {
+        let tail = if surface {
+            format!("2,2,{ctrl},.UNSPECIFIED.,.F.,.F.,.F.")
+        } else {
+            format!("2,{ctrl},.UNSPECIFIED.,.F.,.F.")
+        };
+        let text = format!(
+            "ISO-10303-21;\nDATA;\n{points}#20={plain}('',{tail});#21={long}('',{tail});\
+             ENDSEC;\nEND-ISO-10303-21;\n"
+        );
+        let file = super::part21::parse(text.as_bytes()).unwrap();
+        let mut g = super::geometry::Geometry::new(&file);
+        if surface {
+            let (a, b) = (g.surface(20).unwrap(), g.surface(21).unwrap());
+            for (u, v) in [(0.0, 0.0), (0.3, 0.7), (1.0, 1.0)] {
+                assert_eq!(a.eval(u, v), b.eval(u, v), "{long}");
+            }
+        } else {
+            let (a, b) = (g.curve(20).unwrap(), g.curve(21).unwrap());
+            assert_eq!(a.domain(), b.domain(), "{long}");
+            for t in [0.0, 0.4, 1.0] {
+                assert_eq!(a.eval(t), b.eval(t), "{long}");
+            }
+        }
+    }
+}
+
 #[test]
 fn an_open_conic_that_closes_on_itself_is_refused() {
     let text = step_file(
@@ -5558,6 +5789,66 @@ fn quadratic_splines_whose_kind_implies_their_knots_pass_through_their_closed_fo
     let quasi = g.surface(15).unwrap();
     assert!(quasi.eval(0.0, 0.0).dist(Vec3::new(0.0, 0.0, 0.0)) < 1e-14);
     assert!(quasi.eval(0.5, 0.5).dist(Vec3::new(1.0, 1.0, 1.0)) < 1e-14);
+}
+
+#[test]
+fn a_face_round_more_than_a_turn_of_its_surface_is_written_as_two_within_one_each() {
+    // A torus tumbled about two lines at once: turned a quarter as far as it rolls about the
+    // upright line through (2, 0, 0), and rolled back about the line through (0, ½, ½) along x,
+    // over ±75°. The side of the swept tube is one face round the tube, cut open along an aslant
+    // seam where an end cap meets it, and spans more than a turn of the tube's closed direction:
+    // no one turn of the surface, as STEP writes it, holds it. It is written as two pieces cut
+    // along a parameter line where each lies within a turn, and reads back as the same solid with
+    // and without pcurves.
+    use crate::sweep::{Motion, solid};
+    let roll = 75f64.to_radians();
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Vec3::new(2.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: -0.25 * roll,
+            to: 0.25 * roll,
+        }),
+        Box::new(Motion::Turn {
+            origin: Vec3::new(0.0, 0.5, 0.5),
+            axis: Vec3::X,
+            from: roll,
+            to: -roll,
+        }),
+    );
+    let ring = crate::primitive::torus(
+        &Frame::WORLD.translated(Vec3::new(3.0, 0.0, 2.0)),
+        1.0,
+        0.5,
+        "ring",
+    )
+    .unwrap();
+    let b = solid(&ring, &motion, "tumble").unwrap();
+    assert!(check::check(&b).is_empty());
+    let (pieces, of) = super::turns::within_turns(&b).expect("a face cut");
+    assert!(pieces.face_count() > b.face_count());
+    assert_eq!(of.len(), pieces.face_count());
+    for g in pieces.face_ids() {
+        // Each piece named as the face it is cut from, and within one turn of its surface.
+        assert_eq!(pieces.face(g).names, b.face(of[g.index()]).names);
+        assert!(!super::write::face_form(&pieces, g).kept);
+    }
+    assert_within_step_domains(&pieces);
+    for (got, want) in [
+        (measure::volume(&pieces), measure::volume(&b)),
+        (measure::area(&pieces), measure::area(&b)),
+    ] {
+        assert!((got - want).abs() <= 1e-12 * want, "{got} vs {want}");
+    }
+    let bare = write_with(&b, "part", &WriteOptions::default().pcurves(false)).unwrap();
+    assert_eq!(instances(&bare, "ADVANCED_FACE"), pieces.face_count());
+    // The faces written, each piece as the face it is cut from.
+    let (_, mut faces) = super::write_faces(&b, "part").unwrap();
+    let mut want = of.clone();
+    faces.sort();
+    want.sort();
+    assert_eq!(faces, want);
+    round_trip(&b);
 }
 
 /// `text`, written without pcurves, with each edge's line and each face's plane given in a form
