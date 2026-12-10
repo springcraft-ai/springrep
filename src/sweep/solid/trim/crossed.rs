@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use super::{Reach, Sub, cut_trim};
+use super::{Reach, Sub, cut_trim, pinch};
 use crate::{
     Error, Result,
     boolean::{
@@ -162,7 +162,7 @@ pub(in crate::sweep::solid) fn crossed(
     // of it: a point of the surface's crossing with itself (`fold::crossings`).
     let mut sheet_seeds: HashMap<(usize, usize), Vec<(usize, Vec2, Vec2)>> = HashMap::default();
     // Each pair's pinches: the vertex, its parameter, and the line its two sheets leave along.
-    let mut pinch_of: HashMap<(usize, usize), Vec<(usize, Vec2, Vec2)>> = HashMap::default();
+    let mut pinch_of: HashMap<(usize, usize), Vec<(usize, Vec2, Vec2, f64)>> = HashMap::default();
     for &k in &used {
         let pg = pieces[k].clone();
         let Some(curve) = pg.curve.clone() else {
@@ -207,41 +207,61 @@ pub(in crate::sweep::solid) fn crossed(
                     curve: None,
                 };
                 let key = (i.min(j), i.max(j));
+                // Both within a disc about a pinch the edge passes through, where the sheets meet
+                // only at the pinch (`pinch::reach`).
+                let certified: Vec<(usize, (Vec2, f64, f64))> = pinches
+                    .iter()
+                    .filter(|&&v| pg.v0 == v || pg.v1 == v)
+                    .filter_map(|&v| {
+                        let edge = image.as_ref()?.edge(doms[i].own_uv(pool[v]))?;
+                        Some((v, pinch::reach(n, edge.end, pool[v], &edge)?))
+                    })
+                    .collect();
+                let discs: Vec<(Vec2, f64, f64)> = certified.iter().map(|c| c.1).collect();
                 for &v in pinches.iter().filter(|&&v| {
                     let corner = |f: usize| faces[f].loops.iter().flatten().any(|t| t.v0 == v);
                     corner(i) && corner(j)
                 }) {
-                    let w = doms[i].own_uv(pool[v]);
                     let list = pinch_of.entry(key).or_default();
-                    if !list.iter().any(|h| h.0 == v) {
-                        list.push((v, w, kernel(&faces[i].surface, w)));
+                    let at = match list.iter().position(|h| h.0 == v) {
+                        Some(at) => at,
+                        None => {
+                            let w = doms[i].own_uv(pool[v]);
+                            list.push((v, w, kernel(&faces[i].surface, w), f64::INFINITY));
+                            list.len() - 1
+                        }
+                    };
+                    // The least room any edge through the pinch leaves about it.
+                    if pg.v0 != v && pg.v1 != v {
+                        continue;
                     }
+                    let room = certified.iter().find(|c| c.0 == v).map_or(0.0, |c| c.1.1);
+                    if let Some(&(_, (w, _, _))) = certified.iter().find(|c| c.0 == v) {
+                        list[at].1 = w;
+                        list[at].2 = kernel(&faces[i].surface, w);
+                    }
+                    list[at].3 = list[at].3.min(room);
                 }
-                let traced = pinch_of.get(&key).cloned().unwrap_or_default();
-                let sheet = &faces[i].surface;
-                let known = |p: &Bezier, q: &Bezier| {
-                    let (bp, bq) = (
-                        padded(&p.bbox(), tol::LINEAR),
-                        padded(&q.bbox(), tol::LINEAR),
+                let inside = |b: &Bezier, (w, r): (Vec2, f64)| {
+                    let far = Vec2::new(
+                        (b.lo.x - w.x).abs().max((b.hi.x - w.x).abs()),
+                        (b.lo.y - w.y).abs().max((b.hi.y - w.y).abs()),
                     );
-                    // Both within the tolerance of the pinch, where the sheets meet at no angle:
-                    // their meeting there is the pinch, which is a vertex.
-                    let at_pinch = traced
+                    far.norm() <= r
+                };
+                let known = |p: &Bezier, q: &Bezier| {
+                    let traced = discs.iter().any(|&(w, near, far)| {
+                        (inside(p, (w, near)) && inside(q, (w, far)))
+                            || (inside(q, (w, near)) && inside(p, (w, far)))
+                    });
+                    let about = discs
                         .iter()
-                        .any(|&(v, _, _)| holds(&bp, pool[v]) && holds(&bq, pool[v]));
-                    at_pinch
-                        || traced.iter().any(|&(_, w, k)| {
-                            [p, q].iter().any(|c| {
-                                let sep = 2.0 * ((c.lo + c.hi) * 0.5 - w).dot(k);
-                                let guess = (w + k * (0.5 * sep), w - k * (0.5 * sep));
-                                double_point(sheet, k, guess.0, guess.1, sep).is_some_and(
-                                    |(ua, _)| {
-                                        let x = sheet.eval(ua.x, ua.y);
-                                        holds(&bp, x) && holds(&bq, x)
-                                    },
-                                )
-                            })
-                        })
+                        .any(|&(w, _, far)| inside(p, (w, far)) || inside(q, (w, far)));
+                    match (traced, about) {
+                        (true, _) => fold::Known::Traced,
+                        (_, true) => fold::Known::Deeper,
+                        _ => fold::Known::Open,
+                    }
                 };
                 let found = fold::crossings(n, &on_edge, &in_face, true, &known).map_err(|u| {
                     Error::Unsupported(format!(
@@ -253,6 +273,13 @@ pub(in crate::sweep::solid) fn crossed(
                 for x in found {
                     let t = csi::curve_distance(&curve, pg.range, x.p).1;
                     let own = tr.uv(&faces[i].surface, t, tr.uv0);
+                    // Within a pinch's disc the sheets meet only at the pinch: a meeting found
+                    // there, within the tolerance, is the pinch.
+                    if discs.iter().any(|&(w, near, far)| {
+                        (own - w).norm() <= near && (x.second - w).norm() <= far
+                    }) {
+                        continue;
+                    }
                     let v = match [pg.v0, pg.v1]
                         .into_iter()
                         .find(|&v| pool[v].dist(x.p) <= tol::LINEAR)
@@ -271,6 +298,15 @@ pub(in crate::sweep::solid) fn crossed(
                     let list = sheet_seeds.entry(key).or_default();
                     if !list.iter().any(|h| h.0 == v) {
                         list.push(hint);
+                    }
+                    // The piece's other faces, off this sheet, cross `j` there too.
+                    for &o in owners[&k].iter().filter(|&&o| o != i) {
+                        if faces[o].surface != faces[j].surface {
+                            let list = seeds.entry((j.min(o), j.max(o))).or_default();
+                            if !list.contains(&v) {
+                                list.push(v);
+                            }
+                        }
                     }
                 }
             }
@@ -319,27 +355,17 @@ pub(in crate::sweep::solid) fn crossed(
                 None => (UvMap::Projected, doms[f].own_uv(p0), doms[f].own_uv(p1)),
                 Some(h) => {
                     let s = &faces[f].surface;
-                    let uv_at = |t: f64| {
-                        let p = st.curve.eval(t);
-                        let near = h
-                            .iter()
-                            .min_by(|x, y| x.0.dist(p).total_cmp(&y.0.dist(p)))
-                            .map(|x| if side == 0 { x.1 } else { x.2 })
-                            .unwrap_or_default();
-                        s.project_near(p, near)
-                    };
-                    let count = h.len().max(2);
-                    let uvs: Vec<Vec2> = (0..=count)
-                        .map(|k| {
-                            uv_at(st.range.0 + (st.range.1 - st.range.0) * k as f64 / count as f64)
-                        })
+                    // The samples' own parameters, solved on the sheet, in order along the curve.
+                    let uvs: Vec<Vec2> = h
+                        .iter()
+                        .map(|x| if side == 0 { x.1 } else { x.2 })
                         .collect();
                     let spline = fit_spline(s, &st.curve, st.range, &uvs).ok_or_else(|| {
                         Error::Numerical(
                             "a swept sheet's crossing with itself has no image on it".into(),
                         )
                     })?;
-                    (UvMap::Spline(Rc::new(spline)), uvs[0], uvs[count])
+                    (UvMap::Spline(Rc::new(spline)), uvs[0], uvs[uvs.len() - 1])
                 }
             };
             cuts_of[f].push(Trim {
@@ -389,7 +415,8 @@ pub(in crate::sweep::solid) fn crossed(
             let uv = dom.interior_point().ok_or_else(|| {
                 Error::Numerical("a piece of a swept face cut where faces cross is empty".into())
             })?;
-            if reach.holds(s.eval(uv.x, uv.y)) {
+            let held = reach.holds(s.eval(uv.x, uv.y));
+            if held {
                 continue;
             }
             let mut kept = face.clone();
@@ -513,6 +540,22 @@ fn trace_pair(
     let known: Vec<Point3> = vs.iter().map(|&v| pool[v]).collect();
     let (branches, _) = march::walk_seeded(&Ctx::NONE, sa, sb, &region, &seed_pts, &known, false)?;
     let inside = |f: usize, p: Point3| !matches!(doms[f].locate(p), Where::Outside);
+    let of = |f: usize| {
+        faces[f]
+            .loops
+            .iter()
+            .flatten()
+            .map(|t| t.piece)
+            .collect::<BTreeSet<_>>()
+    };
+    let (pa, pb) = (of(a), of(b));
+    let shared: Vec<(&Curve, (f64, f64))> = faces[a]
+        .loops
+        .iter()
+        .flatten()
+        .filter(|t| pb.contains(&t.piece) && pa.contains(&t.piece))
+        .filter_map(|t| Some((t.curve.as_deref()?, (t.t0.min(t.t1), t.t0.max(t.t1)))))
+        .collect();
     let mut out: Vec<Stretch> = Vec::new();
     for br in branches {
         let pts = &br.points;
@@ -536,6 +579,13 @@ fn trace_pair(
             }
             let mid = exact_at(sa, sb, pts, 0.5 * (s0 + s1));
             if !(inside(a, mid) && inside(b, mid)) {
+                continue;
+            }
+            // Along an edge the two faces share they meet by construction: not a crossing.
+            if shared
+                .iter()
+                .any(|&(c, r)| csi::curve_distance(c, r, mid).0 <= tol::LINEAR)
+            {
                 continue;
             }
             if out
@@ -602,6 +652,26 @@ fn split_at_thirds(
             for t in hits.ts {
                 let p = st.curve.eval(t);
                 if !matches!(doms[c].locate(p), Where::Inside(_)) {
+                    continue;
+                }
+                // A meeting at a small angle is settled only to the band where the curve lies
+                // within the tolerance of the surface, `LINEAR / sine` long: an end of the
+                // stretch on the surface within it is the meeting.
+                let sc = &faces[c].surface;
+                let uv = sc.project(p);
+                let sine = st
+                    .curve
+                    .d1(t)
+                    .1
+                    .unit_or_zero()
+                    .dot(sc.normal(uv.x, uv.y))
+                    .abs();
+                let on_c = |v: usize| csi::signed_distance(sc, pool[v]).abs() <= tol::LINEAR;
+                if [st.ends.0, st.ends.1].into_iter().any(|v| {
+                    let d = pool[v].dist(p);
+                    d <= tol::LINEAR
+                        || ((sine <= tol::TANGENT || d * sine <= tol::LINEAR) && on_c(v))
+                }) {
                     continue;
                 }
                 let surfs = [
@@ -780,13 +850,21 @@ fn trace_sheet(
     pool: &[Point3],
     (a, b): (usize, usize),
     vs: &[(usize, Vec2, Vec2)],
-    pinched: &[(usize, Vec2, Vec2)],
+    pinched: &[(usize, Vec2, Vec2, f64)],
 ) -> Result<Vec<Stretch>> {
     let s = &faces[a].surface;
     let mut out: Vec<Stretch> = Vec::new();
     // From a pinch the curve runs, parameterized by how far apart its two parameters lie along
     // the line they leave on, to the first vertex of both faces on it.
-    for &(v, w, k) in pinched {
+    for &(v, w, k, near) in pinched {
+        // Within `near` both of the curve's parameters keep to a cusp about the kernel line that
+        // no edge through the pinch enters (`pinch::reach`): the faces there are the curve's.
+        let (p, q) = (w + k * (0.5 * near), w - k * (0.5 * near));
+        let has = |f: usize, x: Vec2| doms[f].winding(x) != 0;
+        if near > 0.0 && near.is_finite() && !((has(a, p) && has(b, q)) || (has(a, q) && has(b, p)))
+        {
+            continue;
+        }
         let on = |sep: f64| {
             if sep == 0.0 {
                 return Some((w, w));
@@ -826,10 +904,22 @@ fn trace_sheet(
             ));
         }
         let n = curve.breakpoints(range.0, range.1).len() + 2;
-        let samples: Vec<(Point3, Vec2, Vec2)> = (0..=n)
-            .filter_map(|i| {
-                let (ua, ub) = on(sep * i as f64 / n as f64)?;
-                let (ua, ub) = if sep > 0.0 { (ua, ub) } else { (ub, ua) };
+        // Along the curve its parameters move as the root of the distance from the pinch: the
+        // samples halve toward it until the curve lies within the image's fit of the pinch.
+        let mut fs: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
+        let mut f = 1.0 / n as f64;
+        while let Some((ua, _)) = on(sep * f * 0.5) {
+            f *= 0.5;
+            fs.push(f);
+            if s.eval(ua.x, ua.y).dist(pool[v]) <= crate::topo::pcurve::SPLINE_FIT || f == 0.0 {
+                break;
+            }
+        }
+        fs.sort_by(f64::total_cmp);
+        let samples: Vec<(Point3, Vec2, Vec2)> = fs
+            .into_iter()
+            .filter_map(|f| {
+                let (ua, ub) = on(sep * f)?;
                 Some((s.eval(ua.x, ua.y), ua, ub))
             })
             .collect();
@@ -1004,8 +1094,29 @@ fn solve4(mut m: [[f64; 5]; 4]) -> Option<[f64; 4]> {
     ])
 }
 
-fn holds(b: &Aabb, p: Point3) -> bool {
-    (0..3).all(|k| b.min[k] <= p[k] && p[k] <= b.max[k])
+/// A bound on a polynomial spline's second derivative in the plane: its second derivative's
+/// B-spline control points, the steps of the first's over their knot spans (de Boor), hold it.
+fn bend(s: &crate::geom::BSpline) -> f64 {
+    let (p, t, c) = (s.degree(), s.knots(), s.control_points());
+    if p < 2 || c.len() < 3 {
+        return 0.0;
+    }
+    let step = |a: Vec2, b: Vec2, k: f64, den: f64| {
+        if den > 0.0 {
+            (b - a) * (k / den)
+        } else {
+            Vec2::new(0.0, 0.0)
+        }
+    };
+    let q: Vec<Vec2> = (0..c.len() - 1)
+        .map(|i| {
+            let (a, b) = (Vec2::new(c[i].x, c[i].y), Vec2::new(c[i + 1].x, c[i + 1].y));
+            step(a, b, p as f64, t[i + p + 1] - t[i + 1])
+        })
+        .collect();
+    (0..q.len() - 1)
+        .map(|i| step(q[i], q[i + 1], (p - 1) as f64, t[i + p + 1] - t[i + 2]).norm())
+        .fold(0.0, f64::max)
 }
 
 /// The faces fitted at an edge's plane of (τ, edge parameter), and the grazing pieces' curves in
@@ -1035,6 +1146,60 @@ impl Images {
 }
 
 impl Image {
+    /// The curve as an edge leaving its end nearer `near`, for [`pinch::reach`].
+    fn edge(&self, near: Vec2) -> Option<pinch::Edge> {
+        match self {
+            Image::Line(a, b) => {
+                let (end, other) = if (*a - near).norm() <= (*b - near).norm() {
+                    (*a, *b)
+                } else {
+                    (*b, *a)
+                };
+                Some(pinch::Edge {
+                    end,
+                    tangent: other - end,
+                    bend: 0.0,
+                    clear: f64::INFINITY,
+                })
+            }
+            Image::Curve(c, (r0, r1)) => {
+                let flat = |p: Point3| Vec2::new(p.x, p.y);
+                let (t, toward) =
+                    if (flat(c.eval(*r0)) - near).norm() <= (flat(c.eval(*r1)) - near).norm() {
+                        (*r0, *r1)
+                    } else {
+                        (*r1, *r0)
+                    };
+                let end = flat(c.eval(t));
+                let d = c.d1(t).1;
+                let tangent = Vec2::new(d.x, d.y);
+                let bend = match &**c {
+                    Curve::Line(_) => 0.0,
+                    Curve::BSpline(s) if !s.is_periodic() => bend(s),
+                    _ => return None,
+                };
+                // Past `reach` along its parameter the curve may turn back toward its end: it is
+                // kept out by its control box there.
+                let reach = tangent.norm() / bend;
+                let clear = if reach >= (toward - t).abs() {
+                    f64::INFINITY
+                } else {
+                    let from = t + reach * (toward - t).signum();
+                    let bb = c.bbox(from.min(toward), from.max(toward));
+                    let dx = (bb.min.x - end.x).max(end.x - bb.max.x).max(0.0);
+                    let dy = (bb.min.y - end.y).max(end.y - bb.max.y).max(0.0);
+                    dx.hypot(dy)
+                };
+                Some(pinch::Edge {
+                    end,
+                    tangent,
+                    bend,
+                    clear,
+                })
+            }
+        }
+    }
+
     /// Whether the curve passes within [`FIT`] of the box `(lo, hi)`: its stretches' boxes, split
     /// until one meeting the box is no bigger than it.
     fn meets(&self, lo: Vec2, hi: Vec2) -> bool {

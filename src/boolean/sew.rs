@@ -544,6 +544,9 @@ pub(super) fn merge_same_domain(
         if outward_mid(&faces, x).dot(outward_mid(&faces, y)) <= 0.0 {
             continue;
         }
+        if two_sheets(&faces, x, y) {
+            continue;
+        }
         let (rf, rg) = (find(&mut parent, f), find(&mut parent, g));
         if rf == rg {
             continue;
@@ -578,6 +581,29 @@ pub(super) fn merge_same_domain(
         }
     }
     out
+}
+
+/// Whether two faces on one surface use a piece at different parameters of it: where the surface
+/// passes through itself, its two sheets meet along the piece, and the faces are not one.
+fn two_sheets(faces: &[OutFace], x: Use, y: Use) -> bool {
+    let (tx, ty) = (&faces[x.0].loops[x.1][x.2], &faces[y.0].loops[y.1][y.2]);
+    let s = &faces[x.0].surface;
+    let t = 0.5 * (tx.t0 + tx.t1);
+    let a = tx.uv(s, t, (tx.uv0 + tx.uv1) * 0.5);
+    let b = ty.uv(&faces[y.0].surface, t, (ty.uv0 + ty.uv1) * 0.5);
+    let apart = |d: f64, per: Option<f64>| {
+        per.map_or(d.abs(), |p| {
+            let r = d.rem_euclid(p);
+            r.min(p - r)
+        })
+    };
+    let (du, dv) = (
+        apart(a.x - b.x, s.u_period()),
+        apart(a.y - b.y, s.v_period()),
+    );
+    let (_, su, sv) = s.d1(a.x, a.y);
+    // The parameters' gap moves the point by at most this to first order, apart from cancelling.
+    du * su.norm() + dv * sv.norm() > tol::LINEAR
 }
 
 /// Every edge must be used by two coedges running opposite ways, or by pairs of them where pieces

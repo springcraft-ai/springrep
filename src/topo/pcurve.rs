@@ -71,7 +71,7 @@ pub(crate) fn spline_rate(s: &BSpline, t: f64) -> Vec2 {
 }
 
 /// How far a spline pcurve's point may lie from its curve's.
-const SPLINE_FIT: f64 = tol::LINEAR / 4.0;
+pub(crate) const SPLINE_FIT: f64 = tol::LINEAR / 4.0;
 
 /// The cubic B-spline in `t` through `pts`, parameter-plane points of `s` along `curve` from
 /// `range.0` to `range.1`, each at the parameter of `curve` its point is nearest, so that `s` at

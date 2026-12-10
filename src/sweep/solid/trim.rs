@@ -8,6 +8,7 @@
 mod brent;
 mod contour;
 mod crossed;
+mod pinch;
 mod reach;
 mod restrict;
 mod section;

@@ -50,6 +50,18 @@ pub(crate) struct Part<'a> {
     pub curve: Option<(&'a Curve, (f64, f64))>,
 }
 
+/// What the caller knows of a pair of patches the search cannot settle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Known {
+    /// Any meeting of the two is one the caller has traced: the pair holds no other.
+    Traced,
+    /// The two lie about a point where the surface's derivative drops rank, where its sheets
+    /// keep near each other over a neighborhood: split on, to [`NEAR_DEPTH`], before leaving it.
+    Deeper,
+    /// Nothing.
+    Open,
+}
+
 /// A point where a surface meets itself, and its parameter there on the second part's sheet.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Crossing {
@@ -64,7 +76,7 @@ pub(crate) fn crossing(
     first: &Part,
     second: &Part,
 ) -> Result<Option<Crossing>, Undecided> {
-    crossings(s, first, second, false, &|_, _| false).map(|out| out.into_iter().next())
+    crossings(s, first, second, false, &|_, _| Known::Open).map(|out| out.into_iter().next())
 }
 
 /// Every point where `s` crosses itself, one sheet at parameters of `first` and the other at
@@ -76,7 +88,7 @@ pub(crate) fn crossings(
     first: &Part,
     second: &Part,
     all: bool,
-    known: &dyn Fn(&Bezier, &Bezier) -> bool,
+    known: &dyn Fn(&Bezier, &Bezier) -> Known,
 ) -> Result<Vec<Crossing>, Undecided> {
     let pair = |p: &Node, q: &Node| {
         overlap(&p.bbox, &q.bbox)
@@ -129,7 +141,7 @@ pub(crate) fn crossings(
         }
         if near && depth >= NEAR_DEPTH {
             // A pair the caller has traced the crossing of holds no other it could tell apart.
-            if known(&p.bez, &q.bez) {
+            if known(&p.bez, &q.bez) == Known::Traced {
                 continue;
             }
             open.get_or_insert(Undecided {
@@ -171,15 +183,16 @@ pub(crate) fn crossings(
                     }
                     continue;
                 }
-                Settled::Unsettled if depth >= MAX_DEPTH => {
-                    if known(&p.bez, &q.bez) {
+                Settled::Unsettled if depth >= MAX_DEPTH => match known(&p.bez, &q.bez) {
+                    Known::Traced => continue,
+                    Known::Deeper if depth < NEAR_DEPTH => {}
+                    _ => {
+                        open.get_or_insert(Undecided {
+                            at: p.bbox.center(),
+                        });
                         continue;
                     }
-                    open.get_or_insert(Undecided {
-                        at: p.bbox.center(),
-                    });
-                    continue;
-                }
+                },
                 Settled::Unsettled => {}
             }
         }
@@ -515,7 +528,7 @@ mod tests {
             at: &|_: Vec2| true,
             curve: None,
         };
-        crossings(n, &all, &all, false, &|_, _| false)
+        crossings(n, &all, &all, false, &|_, _| Known::Open)
             .unwrap()
             .into_iter()
             .next()
