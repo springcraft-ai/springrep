@@ -417,6 +417,7 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
 fn plane_of(ctx: &mut Ctx, e: usize) -> Result<Plane> {
     let range = ctx.edges[e].range;
     let mut plane = Plane::new(Vec2::new(ctx.span.1 - ctx.span.0, range.1 - range.0));
+    plane.pinched = true;
     let (span, id) = (ctx.span, ctx.edges[e].id);
     let (n0, np0) = (ctx.cut0.pool.len(), ctx.cut0.pieces.len());
     for (at, first) in [(span.0, true), (span.1, false)] {

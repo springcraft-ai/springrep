@@ -134,13 +134,19 @@ pub(crate) fn crossings(
             continue;
         }
         // An edge's patch holds more than the edge: its arc there, clipped from its curve, may
-        // keep clear of the other patch where the whole patch does not.
-        if !same
-            && depth >= DEPTH
-            && let Some((c, range)) = first.curve
-            && (arc_clear(c, range, &p, &q, first, second) || rootless(s, &p, &q, first, second))
-        {
-            continue;
+        // keep clear of the other patch where the whole patch does not; where the edge's image in
+        // the plane is not excluded, its test names the way to split.
+        let mut hint = None;
+        if !same && first.curve.is_some() && depth >= DEPTH {
+            if let Some((c, range)) = first.curve
+                && arc_clear(c, range, &p, &q, first, second)
+            {
+                continue;
+            }
+            match rootless(s, &p, &q, first, second) {
+                Ok(()) => continue,
+                Err(h) => hint = h,
+            }
         }
         let near = same || close(&p.bez, &q.bez, periods) || pole.meets(&p.bez, &q.bez);
         if near && flat(&[&p.bez, &q.bez]) {
@@ -200,6 +206,7 @@ pub(crate) fn crossings(
                 Settled::Unsettled if depth >= MAX_DEPTH => match known(&p.bez, &q.bez) {
                     Known::Traced => continue,
                     Known::Deeper if depth < NEAR_DEPTH => {}
+                    _ if near && depth < NEAR_DEPTH => {}
                     _ => {
                         open.get_or_insert(Undecided {
                             at: p.bbox.center(),
@@ -219,12 +226,26 @@ pub(crate) fn crossings(
             }
             continue;
         }
-        let (big, small) = if p.bbox.diagonal() >= q.bbox.diagonal() {
-            (p, q)
-        } else {
-            (q, p)
+        // Krawczyk's test on the edge's image names the way whose split shrinks its spread most.
+        let (big, small, in_u) = match hint {
+            Some(Split { first: true, in_u }) => {
+                let w = in_u.unwrap_or_else(|| p.bez.longer_in_u());
+                (p, q, w)
+            }
+            Some(Split { first: false, in_u }) => {
+                let w = in_u.unwrap_or_else(|| q.bez.longer_in_u());
+                (q, p, w)
+            }
+            None if p.bbox.diagonal() >= q.bbox.diagonal() => {
+                let w = p.bez.longer_in_u();
+                (p, q, w)
+            }
+            None => {
+                let w = q.bez.longer_in_u();
+                (q, p, w)
+            }
         };
-        for half in big.bez.halves(big.bez.longer_in_u()).map(Node::new) {
+        for half in big.bez.halves(in_u).map(Node::new) {
             if pair(&half, &small) {
                 stack.push((half, small.clone(), false, depth + 1));
             }
@@ -521,15 +542,21 @@ fn off_patch(arc: &[Vec3], o: &Bezier) -> bool {
 /// Fehlerschranken", Computing 4, 1969; Moore, "A test for existence of solutions to nonlinear
 /// systems", SIAM J. Numer. Anal. 14, 1977): every root in a box lies in its image, so a box its
 /// image misses holds none, however near the two come.
-fn rootless(s: &NurbsSurface, p: &Node, q: &Node, first: &Part, second: &Part) -> bool {
+fn rootless(
+    s: &NurbsSurface,
+    p: &Node,
+    q: &Node,
+    first: &Part,
+    second: &Part,
+) -> std::result::Result<(), Option<Split>> {
     let Some((c, range)) = first.plane else {
-        return false;
+        return Err(None);
     };
     if s.weights().is_some() {
-        return false;
+        return Err(None);
     }
     let mut any = false;
-    for (e, o) in [(p, q), (q, p)] {
+    for (e, o, e_first) in [(p, q, true), (q, p, false)] {
         if !((first.patch)(&e.bez) && (second.patch)(&o.bez)) {
             continue;
         }
@@ -537,16 +564,36 @@ fn rootless(s: &NurbsSurface, p: &Node, q: &Node, first: &Part, second: &Part) -
         let lo = Vec3::new(e.bez.lo.x, e.bez.lo.y, -1.0);
         let hi = Vec3::new(e.bez.hi.x, e.bez.hi.y, 1.0);
         let Some(stretches) = stretches_in(c, range, lo, hi) else {
-            return false;
+            return Err(None);
         };
-        if !stretches
-            .iter()
-            .all(|(pts, ts)| missed(s, pts, *ts, &o.bez))
-        {
-            return false;
+        for (pts, ts) in &stretches {
+            match krawczyk(s, pts, *ts, &o.bez) {
+                Krawczyk::Missed => {}
+                Krawczyk::Split(None) => return Err(None),
+                // Along the edge, its own patch is split; across the other, that patch that way.
+                Krawczyk::Split(Some(0)) => {
+                    return Err(Some(Split {
+                        first: e_first,
+                        in_u: None,
+                    }));
+                }
+                Krawczyk::Split(Some(axis)) => {
+                    return Err(Some(Split {
+                        first: !e_first,
+                        in_u: Some(axis == 1),
+                    }));
+                }
+            }
         }
     }
-    any
+    if any { Ok(()) } else { Err(None) }
+}
+
+/// Which of a pair to split, the first or the second, and which way; `None` leaves the way to
+/// the patch's length.
+struct Split {
+    first: bool,
+    in_u: Option<bool>,
 }
 
 /// The polynomial stretches of `c` over `range` whose hulls meet the box from `lo` to `hi`, each
@@ -622,11 +669,15 @@ fn boxed<'a>(nets: impl Iterator<Item = &'a [Vec3]> + Clone) -> [Iv; 3] {
 /// Whether the stretch of the parameter curve with control points `pts` over `(ta, tb)` meets the
 /// patch `o` of `s` nowhere: Krawczyk's operator `x₀ − Y·F(x₀) + (I − Y·J(X))·(X − x₀)`, `Y` the
 /// inverse of `F`'s derivative at the box's middle and `J(X)` its derivative's bounds over the box
-/// from the nets, misses the box in some coordinate.
-fn missed(s: &NurbsSurface, pts: &[Vec3], (ta, tb): (f64, f64), o: &Bezier) -> bool {
+/// from the nets, misses the box in some coordinate; else which way to split.
+fn krawczyk(s: &NurbsSurface, pts: &[Vec3], (ta, tb): (f64, f64), o: &Bezier) -> Krawczyk {
     let deg = pts.len() - 1;
     if deg == 0 || tb <= ta {
-        return point_missed(s, pts[0], o);
+        return if point_missed(s, pts[0], o) {
+            Krawczyk::Missed
+        } else {
+            Krawczyk::Split(None)
+        };
     }
     // The stretch's derivative along `t`, its bounds from its hodograph, and its parameter box.
     let steps: Vec<Vec3> = pts
@@ -653,14 +704,14 @@ fn missed(s: &NurbsSurface, pts: &[Vec3], (ta, tb): (f64, f64), o: &Bezier) -> b
         }
     }
     if su_nets.is_empty() {
-        return false;
+        return Krawczyk::Split(None);
     }
     let gu = boxed(su_nets.iter().map(|n| n.as_slice()));
     let gv = boxed(sv_nets.iter().map(|n| n.as_slice()));
     let (r1, c1, ou) = partial(o, 1, 0);
     let (r2, c2, ov) = partial(o, 0, 1);
     if r1 * c1 == 0 || r2 * c2 == 0 {
-        return false;
+        return Krawczyk::Split(None);
     }
     let (qu, qv) = (
         boxed(std::iter::once(ou.as_slice())),
@@ -698,21 +749,46 @@ fn missed(s: &NurbsSurface, pts: &[Vec3], (ta, tb): (f64, f64), o: &Bezier) -> b
         [col0.z, -pbu.z, -pbv.z],
     ];
     let Some(y) = inverse(j0) else {
-        return false;
+        return Krawczyk::Split(None);
     };
     let f = [f0.x, f0.y, f0.z];
-    (0..3).any(|i| {
+    // Each way's share of the spread, its most in any row: the way to split to shrink it most
+    // (R. B. Kearfott, "Rigorous Global Search", 1996, chapter 5). A way already within the
+    // tolerance in space is not split, so the halving ends.
+    let mut smear = [0.0f64; 3];
+    let mut inside = true;
+    for i in 0..3 {
         let shift: f64 = (0..3).map(|k| y[i][k] * f[k]).sum();
-        let spread: f64 = (0..3)
-            .map(|j| {
-                let m: f64 = (0..3).map(|k| y[i][k] * jx[k][j].mid()).sum();
-                let r: f64 = (0..3).map(|k| y[i][k].abs() * jx[k][j].rad()).sum();
-                let delta = if i == j { 1.0 } else { 0.0 };
-                ((delta - m).abs() + r) * rad[j]
-            })
-            .sum();
-        shift.abs() > spread + rad[i]
-    })
+        let mut spread = 0.0;
+        for j in 0..3 {
+            let m: f64 = (0..3).map(|k| y[i][k] * jx[k][j].mid()).sum();
+            let r: f64 = (0..3).map(|k| y[i][k].abs() * jx[k][j].rad()).sum();
+            let delta = if i == j { 1.0 } else { 0.0 };
+            let part = ((delta - m).abs() + r) * rad[j];
+            smear[j] = smear[j].max(part);
+            spread += part;
+        }
+        if shift.abs() > spread + rad[i] {
+            return Krawczyk::Missed;
+        }
+        inside &= shift.abs() + spread < rad[i];
+    }
+    // The operator inside the box: the box holds a root (R. E. Moore, 1977), and no split
+    // excludes it.
+    if inside {
+        return Krawczyk::Split(None);
+    }
+    let extent = |j: usize| {
+        let most = (0..3)
+            .map(|r| jx[r][j].0.abs().max(jx[r][j].1.abs()).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        2.0 * rad[j] * most
+    };
+    let axis = (0..3)
+        .filter(|&j| extent(j) > tol::LINEAR)
+        .max_by(|&a, &b| smear[a].total_cmp(&smear[b]));
+    Krawczyk::Split(axis)
 }
 
 /// Whether the point of the parameters `at` is one of the patch `o` of `s` at no parameter of it:
@@ -760,6 +836,15 @@ fn point_missed(s: &NurbsSurface, at: Vec3, o: &Bezier) -> bool {
             .sum();
         shift.abs() > spread + rad[i]
     })
+}
+
+/// What Krawczyk's test makes of a stretch of an edge against a patch.
+enum Krawczyk {
+    /// The operator misses the box: no root there.
+    Missed,
+    /// Not missed: the way to split, the stretch's parameter (0) or the patch's u (1) or v (2),
+    /// `None` where none is worth splitting or the test does not apply.
+    Split(Option<usize>),
 }
 
 /// A Bézier curve's hodograph points `steps` at `x` of its parameter (de Casteljau).

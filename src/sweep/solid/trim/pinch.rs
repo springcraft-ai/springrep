@@ -106,7 +106,7 @@ pub(super) fn reach(n: &NurbsSurface, guess: Vec2, vertex: Point3, edge: &Edge) 
         return None;
     }
     let w = solve(n, guess)?;
-    let (at, su, sv) = n.d1(w.x, w.y);
+    let (_, su, sv) = n.d1(w.x, w.y);
     let [suu, suv, svv] = second(n, w)?;
     // `A = [k̂/√|S''[k̂, k̂]|, m̂/σ₁]` for `k̂` the kernel, `m̂` the direction across it and `σ₁`
     // how fast the sheet moves along that: the columns equilibrated, so the sheet moves at unit
@@ -147,7 +147,9 @@ pub(super) fn reach(n: &NurbsSurface, guess: Vec2, vertex: Point3, edge: &Edge) 
     }
     let ((u0, u1), (v0, v1)) = n.domain();
     let span = (u1 - u0).hypot(v1 - v0) * norm_inv;
-    let off = at.dist(vertex);
+    // How far the sheet at the edge's own end, the vertex's parameters, lies from the vertex: the
+    // fit may move the pinch it solves off that end, but not the end off the vertex.
+    let off = n.eval(edge.end.x, edge.end.y).dist(vertex);
     // The edge in `z`: its end and direction mapped, its bend by at most `|A⁻¹|`, its clearance
     // by at least `1/|A|`.
     let end = to_z(edge.end - w);
@@ -160,13 +162,16 @@ pub(super) fn reach(n: &NurbsSurface, guess: Vec2, vertex: Point3, edge: &Edge) 
     }
     let sin = tangent.dot(nn).abs() / tau;
     let bend = 4.0 * edge.bend * norm_inv / (tau * tau);
-    // The edge's distance from the kernel line at |a − w| = x, from below: a place on it `t` from
-    // its end, `x − |end − w| ≤ t ≤ x + |end − w|`, lies `t·sin` across from the end, which lies
-    // `|(end − w)·n|` across from the line.
-    let across = end.dot(nn).abs();
-    let side = |x: f64| sin * (x - w_end) - across - bend * (x + w_end) * (x + w_end);
-    let x0 =
-        |rho: f64, k3: f64| (tol::LINEAR - off) / (e.norm() + eps + 0.5 * (k2 + k3 * rho) * rho);
+    // The edge's signed distance from the kernel line, toward the side it leaves for, at a place
+    // `t` from its end, from below: the end's, `t·sin`, less the bend. That place lies within
+    // `t + |end − w|` of the pinch.
+    let across = tangent.dot(nn).signum() * end.dot(nn);
+    let side = |t: f64| across + sin * t - bend * t * t;
+    // Within `lo` of its end along it the edge stays within the tolerance of the vertex, so a
+    // meeting there is the vertex: the sheet's speed within `rho` of the pinch is at most
+    // `|e| + ε + (K₂ + K₃ρ/2)ρ`.
+    let lo =
+        |rho: f64, k3: f64| (tol::LINEAR - off) / (e.norm() + eps + (k2 + 0.5 * k3 * rho) * rho);
     // The pairs are taken within `far` of the pinch, and the edge's place within `near` of it;
     // the far radius trades room for the pairs against the cusp's width, so each of a few is
     // proved and the one leaving the edge the most room kept.
@@ -180,21 +185,22 @@ pub(super) fn reach(n: &NurbsSurface, guess: Vec2, vertex: Point3, edge: &Edge) 
         let Some(cusp) = Cusp::new(lam, eps, k2n, k3, far) else {
             continue;
         };
-        let lo = x0(far, k3).min(far);
         // An edge place within `reach` of the pinch; its partner lies within `far`, below the
         // greater root of `2·bq·r² − r + y = 0` at `y = reach + 2·aq`, so within `cusp.far(x)`.
         let reach = [
-            0.125 / cusp.bq - 2.0 * cusp.aq,
+            0.125 / cusp.bq - 2.0 * cusp.aq - w_end,
             sin / (2.0 * (bend + 4.0 * (cusp.bq + far * cusp.bs))),
             clear * (1.0 - f64::EPSILON),
-            far,
+            far - w_end,
         ]
         .into_iter()
         .fold(f64::INFINITY, f64::min);
         let y = reach + 2.0 * cusp.aq;
         let greater = (1.0 + (1.0 - 8.0 * cusp.bq * y).max(0.0).sqrt()) / (4.0 * cusp.bq);
-        let f = |x: f64| side(x) - cusp.at(cusp.far(x));
-        let ok = far < greater && lo < reach && f(lo) > 0.0 && f(reach) > 0.0;
+        // Each edge place within `reach` of the pinch is within `hi` of the end along it.
+        let (lo, hi) = (lo(far, k3).min(far - w_end), reach + w_end);
+        let f = |t: f64| side(t) - cusp.at(cusp.far(t + w_end));
+        let ok = reach > 0.0 && far < greater && (lo >= hi || (f(lo) > 0.0 && f(hi) > 0.0));
         if ok && best.is_none_or(|(n0, _)| reach > n0) {
             best = Some((reach, far));
         }
@@ -315,7 +321,7 @@ fn least_singular(m: [Vec3; 3]) -> f64 {
 
 /// The parameter where `n`'s derivative drops rank near `w`: where `S_u × S_v` vanishes, by
 /// Newton's method on its two components across the direction the sheet moves along there.
-fn solve(n: &NurbsSurface, mut w: Vec2) -> Option<Vec2> {
+pub(in crate::sweep::solid) fn solve(n: &NurbsSurface, mut w: Vec2) -> Option<Vec2> {
     let (_, su, sv) = n.d1(w.x, w.y);
     let e = (if su.norm2() >= sv.norm2() { su } else { sv }).unit()?;
     let p1 = e

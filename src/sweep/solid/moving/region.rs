@@ -41,6 +41,8 @@ pub(super) struct Plane {
     pub along: Vec<Along>,
     scale: Vec2,
     by_id: HashMap<usize, Vec<usize>>,
+    /// Whether the plane is an edge's, whose sweep is a cross-cap at each pinch on it.
+    pub pinched: bool,
 }
 
 impl Plane {
@@ -56,6 +58,7 @@ impl Plane {
             along: Vec::new(),
             scale,
             by_id: HashMap::default(),
+            pinched: false,
         }
     }
 
@@ -139,8 +142,15 @@ pub(super) fn sheet_holding<'a>(
     (lo, hi): (Vec2, Vec2),
 ) -> Result<Sheet<'a>> {
     let sites = sites(plane);
+    let drops: Vec<Vec2> = plane
+        .nodes
+        .iter()
+        .zip(&plane.ids)
+        .filter(|(_, id)| plane.pinched && id.is_some_and(|v| ctx.pinches.contains(&v)))
+        .map(|(q, _)| *q)
+        .collect();
     Ok(Sheet {
-        surface: fit::surface(map, lo, hi, ctx.size, care, &sites)?,
+        surface: fit::surface(map, lo, hi, ctx.size, care, &sites, &drops)?,
         map,
     })
 }
