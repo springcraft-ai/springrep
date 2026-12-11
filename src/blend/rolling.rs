@@ -176,10 +176,20 @@ fn gap(a: f64, b: f64, total: f64, closed: bool) -> f64 {
     }
 }
 
-/// The refusal of a blend whose fixed sections reach past the chain's centre of curvature
-/// ([`Roll::folds`]): swept there the section turns back through itself, so no blend of that size
-/// is a solid's face, and the input is past its limit.
-fn folds_back<T>() -> Result<T> {
+/// The refusal of a blend whose sections reach past the chain's center of curvature
+/// ([`Roll::folds`]). Swept there a fixed section, a bevel's or a circle's, turns back through
+/// itself, so no blend of that size is a solid's face, and the input is past its limit. A ball's
+/// round is the envelope of the balls along its centers' path, whichever planes it is cut by:
+/// where its sections square to the chain fold, the chain turns more tightly there than the faces
+/// it lies between let a ball touching both reach, as an edge's curve drawn in to its vertex
+/// within a few tolerances of an end does. That is a limit of the sections, not of the round:
+/// they are taken another way, or the round is not built.
+fn folds_back<T>(ball: bool) -> Result<T> {
+    if ball {
+        return unsupported(
+            "whose sections square to its chain fold back past the chain's center of curvature",
+        );
+    }
     Err(Error::InvalidInput(
         "a rolling-ball fillet whose sections fold back past the chain's centre of curvature"
             .into(),
@@ -4075,7 +4085,7 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
                 worst = worst.max(roll.foot_on(s.face[k], p).0.dist(p));
             }
             if roll.folds(roll.place_in(link, t), &s)? {
-                return folds_back();
+                return folds_back(roll.shape.ball());
             }
         }
         from = Some(secs[0].guess());
@@ -4083,7 +4093,7 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
         before = (!moved).then_some((found, halfway));
         for (&t, s) in params.iter().zip(&secs) {
             if roll.folds(roll.place_in(link, t), s)? {
-                return folds_back();
+                return folds_back(roll.shape.ball());
             }
         }
         let segment = |splines: Vec<BSpline>, surface: NurbsSurface| {
