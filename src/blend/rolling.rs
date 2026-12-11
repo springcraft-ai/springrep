@@ -1922,6 +1922,50 @@ impl Roll<'_> {
         Ok(out)
     }
 
+    /// Where between `lo` and `hi` side `k`'s contact, riding a [`Rim`] of the own face `own`,
+    /// passes the point `p` of the rim: a vertex of the rim's edge, which the faces either side
+    /// of the rim keep and the contact must run through. The contact's distance from `p` falls
+    /// to nothing there; each least distance the scan brackets is found by golden section and
+    /// kept where it is within the tolerance and the contact rides.
+    fn passes(&self, k: usize, own: FaceId, p: Point3, lo: f64, hi: f64) -> Result<Vec<f64>> {
+        let steps = (((hi - lo) / (0.25 * self.radius)).ceil() as usize).clamp(8, 1024);
+        let step = (hi - lo) / steps as f64;
+        let away = |t: f64| -> Result<(f64, Section)> {
+            let sec = self.raw_section(t, None)?;
+            Ok((sec.contact[k].dist(p), sec))
+        };
+        let ds: Vec<f64> = (0..=steps)
+            .map(|m| away(lo + step * m as f64).map(|x| x.0))
+            .collect::<Result<_>>()?;
+        let g = 0.5 * (5f64.sqrt() - 1.0);
+        let mut out = Vec::new();
+        for m in 0..=steps {
+            let lower = |i: usize| ds[i] >= ds[m];
+            if (m > 0 && !lower(m - 1)) || (m < steps && !lower(m + 1)) {
+                continue;
+            }
+            let t0 = lo + step * m as f64;
+            let (mut a, mut b) = ((t0 - step).max(lo), (t0 + step).min(hi));
+            for _ in 0..80 {
+                let (x, y) = (b - g * (b - a), a + g * (b - a));
+                if away(x)?.0 < away(y)?.0 {
+                    b = y;
+                } else {
+                    a = x;
+                }
+            }
+            let t = 0.5 * (a + b);
+            let (d, sec) = away(t)?;
+            if d <= tol::LINEAR
+                && self.rides(k, own, &sec)
+                && !out.iter().any(|&u: &f64| (u - t).abs() <= step)
+            {
+                out.push(t);
+            }
+        }
+        Ok(out)
+    }
+
     /// What side `k`'s contact does between `lo` and `hi` about the slides of the own face
     /// `own`: where it crosses each one's edge, between the own face and the far one; where it
     /// passes from one slide's far face straight onto another's ([`Hop`]); and which slides' far
@@ -5985,7 +6029,14 @@ fn rolled(
             continue;
         }
         let margin = 1e-9 * total.max(1.0);
-        for t in roll.rode(rim.k, rim.own, from, to)? {
+        // The contact comes onto the rim and leaves it there, and where it rides past a vertex
+        // of the rim's edge it runs through that vertex, which the faces either side keep.
+        let x = body.edge(rim.edge);
+        let mut ts = roll.rode(rim.k, rim.own, from, to)?;
+        for v in BTreeSet::from([x.start, x.end]) {
+            ts.extend(roll.passes(rim.k, rim.own, body.vertex(v).point, from, to)?);
+        }
+        for t in ts {
             if (closed || (t > lo + margin && t < hi - margin))
                 && !rode
                     .iter()
@@ -6585,11 +6636,16 @@ fn rolled(
 
     // Vertices on each segment's corners and on the trims, shared by position.
     // A vertex where the blend dies out, or where a trim ends on an end face's corner, stays, and
-    // its contacts end on it.
+    // its contacts end on it; so does a rim's, which a riding contact runs through.
     let mut pool: Vec<VertexId> = trim_corners
         .values()
         .copied()
         .chain(roll.vanish.iter().flatten().map(|end| end.vertex))
+        .chain(
+            roll.rims
+                .iter()
+                .flat_map(|r| [body.edge(r.edge).start, body.edge(r.edge).end]),
+        )
         .filter_map(|w| vmap[w.index()])
         .collect();
     let mut vertex_at = |out: &mut Brep, p: Point3| -> VertexId {
@@ -6857,6 +6913,101 @@ fn rolled(
         }
         split.insert(sl.edge, kept);
     }
+    // Each contact piece that rides a rim, and the rim's index: its contact lies on the rim's
+    // edge, between the own face and the face across, and that face takes it in place of the
+    // stretch of the edge it rides.
+    let mut ridden: Vec<[Option<usize>; 2]> = vec![[None, None]; m];
+    for j in 0..m {
+        for k in 0..2 {
+            if pieces[j][k].is_none() {
+                continue;
+            }
+            let own = segments[j].face[k];
+            if !roll.rims.iter().any(|r| r.k == k && r.own == own) {
+                continue;
+            }
+            let mid = roll.section(0.5 * (segments[j].a + segments[j].b), None)?;
+            if !roll.rides(k, own, &mid) {
+                continue;
+            }
+            let q = mid.contact[k];
+            ridden[j][k] = roll.rims.iter().position(|r| {
+                let x = body.edge(r.edge);
+                r.k == k
+                    && r.own == own
+                    && x.curve.as_ref().is_some_and(|c| {
+                        nearest_param(c, q, x.range).is_ok_and(|t| {
+                            c.eval(t.clamp(x.range.0, x.range.1)).dist(q) <= tol::LINEAR
+                        })
+                    })
+            });
+            if ridden[j][k].is_none() {
+                return unsupported("whose contact rides off every rim of its face");
+            }
+        }
+    }
+    // Each rim a contact rides, split where the riding starts and stops and where it passes the
+    // rim's own vertices: the pieces ridden go, the pieces between stay.
+    let mut rims_split: Vec<usize> = Vec::new();
+    for (ri, rim) in roll.rims.iter().enumerate() {
+        let riders: Vec<EdgeId> = (0..m)
+            .filter(|&j| ridden[j][rim.k] == Some(ri))
+            .filter_map(|j| pieces[j][rim.k])
+            .collect();
+        if riders.is_empty() {
+            continue;
+        }
+        let x = body.edge(rim.edge);
+        let c = x.curve.as_ref().expect("a rim has a curve");
+        let mut ts: Vec<f64> = vec![x.range.0, x.range.1];
+        for &e in &riders {
+            for v in [out.edge(e).start, out.edge(e).end] {
+                let p = out.vertex(v).point;
+                let t = nearest_param(c, p, x.range)?.clamp(x.range.0, x.range.1);
+                if c.eval(t).dist(p) > tol::LINEAR {
+                    return unsupported("whose contact leaves a rim off its edge");
+                }
+                ts.push(t);
+            }
+        }
+        ts.sort_by(f64::total_cmp);
+        ts.dedup_by(|b, a| c.eval(*a).dist(c.eval(*b)) <= tol::LINEAR);
+        // A piece is ridden where a riding contact runs along it, at its middle.
+        let rides_at = |out: &Brep, q: Point3| {
+            riders.iter().any(|&e| {
+                let ex = out.edge(e);
+                let cv = ex.curve.as_ref().expect("a contact has a curve");
+                nearest_param(cv, q, ex.range).is_ok_and(|t| {
+                    cv.eval(t.clamp(ex.range.0, ex.range.1)).dist(q) <= 10.0 * tol::LINEAR
+                })
+            })
+        };
+        let mut kept = Vec::new();
+        for w in ts.windows(2) {
+            let (ta, tb) = (w[0], w[1]);
+            if c.eval(ta).dist(c.eval(tb)) <= tol::LINEAR || rides_at(&out, c.eval(0.5 * (ta + tb)))
+            {
+                continue;
+            }
+            // The edge's own ends keep its vertices; the cuts take the contact's there.
+            let va = if ta == x.range.0 {
+                vmap[x.start.index()]
+            } else {
+                Some(vertex_at(&mut out, c.eval(ta)))
+            };
+            let vb = if tb == x.range.1 {
+                vmap[x.end.index()]
+            } else {
+                Some(vertex_at(&mut out, c.eval(tb)))
+            };
+            let (Some(va), Some(vb)) = (va, vb) else {
+                return unsupported("whose contact rides a rim that ends on the chain");
+            };
+            kept.push(out.add_edge(c.clone(), (ta, tb), va, vb));
+        }
+        split.insert(rim.edge, kept);
+        rims_split.push(ri);
+    }
     // Each cap's edge, from where the slide's edge meets the end face's surface to the contact's
     // end, along the curve the end face's surface cuts the slide's far face in; and whether it
     // runs that way along the curve's parameter.
@@ -6894,6 +7045,11 @@ fn rolled(
         .iter()
         .filter(|sl| split.contains_key(&sl.edge))
         .flat_map(|sl| [sl.own, sl.onto])
+        .chain(
+            rims_split
+                .iter()
+                .flat_map(|&ri| [roll.rims[ri].own, roll.rims[ri].other]),
+        )
         .collect();
     let mut emap: Vec<Option<EdgeId>> = vec![None; body.edge_ids().count()];
     for e in body.edge_ids() {
@@ -7029,10 +7185,11 @@ fn rolled(
             *hint = Some(face.surface.project_near(out.vertex(to).point, end_uv));
         };
         if stitched.contains(&f) {
-            // A face a slide's edge is split on: its loops are walked afresh from every edge it
-            // keeps or gains, each with the body's coedge it copies, by the vertices they share.
-            // The own face's strip reaches its boundary there, joining the chain's loop to the
-            // slide's; the far face gains the contact on it and each cap's edge.
+            // A face a slide's edge or a ridden rim is split on: its loops are walked afresh from
+            // every edge it keeps or gains, each with the body's coedge it copies, by the
+            // vertices they share. The own face's strip reaches its boundary there, joining the
+            // chain's loop to the slide's or the rim's; the far face gains the contact on it and
+            // each cap's edge, and the face across a rim the contact that rides it.
             if !end_here.is_empty() {
                 return unsupported("whose contact slides onto an end's face");
             }
@@ -7054,8 +7211,12 @@ fn rolled(
             }
             for (j, pair) in pieces.iter().enumerate() {
                 for (k, piece) in pair.iter().enumerate() {
+                    let on = match ridden[j][k] {
+                        Some(ri) => roll.rims[ri].other,
+                        None => segments[j].face[k],
+                    };
                     if let Some(e) = *piece
-                        && segments[j].face[k] == f
+                        && on == f
                     {
                         parts.push((e, k == 1, None));
                     }
@@ -7079,14 +7240,39 @@ fn rolled(
                 let e = out.edge(x.0);
                 if x.1 { e.start } else { e.end }
             };
-            let mut leaving: HashMap<VertexId, usize> = HashMap::default();
+            let mut leaving: HashMap<VertexId, Vec<usize>> = HashMap::default();
             for (i, x) in parts.iter().enumerate() {
-                if leaving.insert(from(x), i).is_some() {
-                    return unsupported(
-                        "whose contact slides over an edge of a face that meets itself",
-                    );
-                }
+                leaving.entry(from(x)).or_default().push(i);
             }
+            // The coedge after `c` in its loop of the body.
+            let after = |c: CoedgeId| {
+                let cs = &body.lp(body.coedge(c).lp).coedges;
+                let i = cs
+                    .iter()
+                    .position(|&x| x == c)
+                    .expect("a coedge of its loop");
+                cs[(i + 1) % cs.len()]
+            };
+            // Where more than one edge leaves a vertex, as a seam does beside a closed edge
+            // through it, the loop goes on as the body's did: to what is kept of the coedge after
+            // the one it came along; else it closes; else it takes an edge the blend made, the
+            // contact that took the place of what it rode or crossed; else any.
+            let pick = |at: usize, first: usize, walked: &[bool]| -> Option<usize> {
+                let free: Vec<usize> = leaving
+                    .get(&to(&parts[at]))
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&i| i == first || !walked[i])
+                    .collect();
+                let kept = parts[at].2.map(after);
+                free.iter()
+                    .copied()
+                    .find(|&i| kept.is_some() && parts[i].2 == kept)
+                    .or_else(|| free.contains(&first).then_some(first))
+                    .or_else(|| free.iter().copied().find(|&i| parts[i].2.is_none()))
+                    .or_else(|| free.first().copied())
+            };
             let mut walked = vec![false; parts.len()];
             let mut loops: Vec<Vec<usize>> = Vec::new();
             for first in 0..parts.len() {
@@ -7098,10 +7284,10 @@ fn rolled(
                 loop {
                     walked[at] = true;
                     lp.push(at);
-                    match leaving.get(&to(&parts[at])) {
-                        Some(&next) if next == first => break,
-                        Some(&next) if !walked[next] => at = next,
-                        _ => {
+                    match pick(at, first, &walked) {
+                        Some(next) if next == first => break,
+                        Some(next) => at = next,
+                        None => {
                             return unsupported(
                                 "whose contact slides over an edge and leaves its faces open",
                             );

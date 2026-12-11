@@ -506,24 +506,33 @@ fn a_fillet_runs_on_round_a_rim_that_bows_out_behind_its_edge_within_the_chain_a
     assert_eq!(one.face_count(), all.face_count());
 }
 
+/// The section a fillet of 3 fills at the foot of a wall standing on a ledge 2 wide, whose ball,
+/// outside the solid, rides the ledge's rim: its centre 3 from the wall and 3 from the rim, `h` =
+/// √8 above the ledge. With `w` out from the wall the section runs up to h − √(9 − (3 − w)²) for
+/// w up to 2, so it holds S = 2h + √2 + 4.5·asin(1/3) − 9π/4 and its moment about the wall is
+/// ∫₀² w·(h − √(9 − (3 − w)²)) dw = 3S − 4h + 16√2/3. Also h.
+fn ridden_ledge() -> (f64, f64, f64) {
+    let h = 8f64.sqrt();
+    let s = 2.0 * h + 2f64.sqrt() + 4.5 * (1.0f64 / 3.0).asin() - 9.0 * PI / 4.0;
+    (s, 3.0 * s - 4.0 * h + 16.0 * 2f64.sqrt() / 3.0, h)
+}
+
 #[test]
-fn a_boss_fillet_wider_than_its_ledge_ends_on_the_ledge_side() {
+fn a_boss_fillet_wider_than_its_ledge_rides_the_ledge_s_rim() {
     // A disc of radius 10 and height 4 with a boss of radius 8 and height 6 on it: the ledge is 2
-    // wide and a fillet of 3 at the boss's foot runs over its rim, ending on the disc's side.
+    // wide and the ball of a fillet of 3 at the boss's foot, outside the solid, leans over until
+    // it touches the ledge's rim, which it rides all round. The ledge goes.
     let body = union(&disc("base", 0.0, 20.0, 4.0), &disc("boss", 4.0, 16.0, 6.0)).unwrap();
     let b = fillet(&body, &[("base.end", "boss.side")], 3.0, "f").unwrap();
-    // In the section, s out from the boss and h up from the ledge, the arc's centre is (3, 3):
-    // h = 3 − √(9 − w²), w = 3 − s, kept for s ≤ 2 (w ≥ 1). With J = ∫₁³ √(9 − w²) dw
-    // = 9π/4 − √2 − 4.5·asin(1/3), the spandrel kept is 6 − J and its moment about the boss's
-    // side ∫₁³ (3 − w)(3 − √(9 − w²)) dw = 6 − 3J + 16√2/3. The arc meets the disc's side at
-    // h = 3 − √8 after turning acos(1/3), its moment about the boss 9·acos(1/3) − 6√2.
-    let j = 9.0 * PI / 4.0 - 2f64.sqrt() - 4.5 * (1.0f64 / 3.0).asin();
-    let (kept, moment) = (6.0 - j, 6.0 - 3.0 * j + 16.0 * 2f64.sqrt() / 3.0);
+    // By Pappus about the axis, the section's moment taken from the boss's side at 8. The arc
+    // turns acos(1/3) from the boss down to the rim about its centre 11 out, its moment about
+    // the axis 3·(11·acos(1/3) − √8).
+    let (kept, moment, h) = ridden_ledge();
     let turn = (1.0f64 / 3.0).acos();
     let volume = 784.0 * PI + 2.0 * PI * (8.0 * kept + moment);
-    let area = (376.0 - 36.0 - 48.0) * PI
-        + 20.0 * PI * (3.0 - 8f64.sqrt())
-        + 2.0 * PI * (33.0 * turn - 6.0 * 2f64.sqrt());
+    let area = (100.0 + 80.0 + 64.0) * PI
+        + 16.0 * PI * (6.0 - h)
+        + 2.0 * PI * 3.0 * (11.0 * turn - 8f64.sqrt());
     assert_solid(&b, volume, area);
     assert_eq!(b.face_count(), 5);
     assert_eq!(kinds(&b, "torus"), 1);

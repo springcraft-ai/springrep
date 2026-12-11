@@ -3738,13 +3738,16 @@ struct Spill {
 /// edge's own ends are left to how that end is finished. A concave blend's strip may run over a
 /// convex edge onto a plane, cylinder or cone, which then trims what the blend adds. A strip that
 /// would cross an edge its face meets the next face tangentially along is [`Fit::Slides`], with
-/// the refusal a blend of one fixed section answers it with.
+/// the refusal a blend of one fixed section answers it with. Where `ride`, a strip that would
+/// cross an edge bending the other way from the picked edge is [`Fit::Rides`]: past it the space
+/// the ball rolls in opens out, and the ball leans over onto the edge itself.
 fn check_width(
     body: &Brep,
     pk: &Picked,
     s: &Section,
     o: &Outline,
     past: &[(Point3, Vec3)],
+    ride: bool,
 ) -> Result<Fit> {
     const SAMPLES: usize = 16;
     let picked = body.edge(pk.edge);
@@ -3841,6 +3844,29 @@ fn check_width(
                 if crossing.is_empty() {
                     continue;
                 }
+                // An edge bending the other way that the strip crosses, the ball rides; but one
+                // past an end is the end's, which the faces across it trim. The ball leans over
+                // onto the edge only as far as the edge lies off its sphere: where it lies on it
+                // within the tolerance, the ridden round is the plain one, whose strip ends on the
+                // edge.
+                let leans = || {
+                    let sign = if s.convex { -1.0 } else { 1.0 };
+                    fillet_centre(s, o.radius, sign).is_ok_and(|centre| {
+                        crossing.iter().any(|&q| {
+                            ((in_section(s, q).0 - centre).norm() - o.radius).abs() > tol::LINEAR
+                        })
+                    })
+                };
+                if ride
+                    && !answered.contains(&id)
+                    && run::convex(body, c) == Some(!s.convex)
+                    && leans()
+                {
+                    return Ok(Fit::Rides(Error::Unsupported(format!(
+                        "a fillet whose ball rides the rim of face {} where its strip runs past it",
+                        face_label(body, f)
+                    ))));
+                }
                 let spilled = if runs_over {
                     run::across(body, c).and_then(|g| spill(body, g, &crossing, width, o))
                 } else {
@@ -3923,8 +3949,10 @@ fn fitted(body: &Brep, pk: &Picked, kind: Kind, past: &[(Point3, Vec3)]) -> Resu
     let mut s = section(body, pk)?;
     loop {
         let o = outline(&s, kind)?;
-        match check_width(body, pk, &s, &o, past)? {
+        let ride = matches!(kind, Kind::Fillet { .. });
+        match check_width(body, pk, &s, &o, past, ride)? {
             Fit::Spills(spills) => return Ok(Ok((s, o, spills))),
+            Fit::Rides(why) => return Ok(Err(why)),
             Fit::Slides(refusal, k, c) => {
                 let on = match kind {
                     Kind::Fillet { .. } => run_onto(body, pk, &s, k, c),
@@ -3946,6 +3974,10 @@ enum Fit {
     /// Over a tangent edge of a face onto the next, with what refuses a blend that cannot follow
     /// it there, the side and that face's coedge on the edge.
     Slides(Error, usize, CoedgeId),
+    /// Past an edge of a face that bends the other way from the picked edge, the rim of an
+    /// opening whose edge the ball rides ([`rolling`]), with what answers should it not: the
+    /// input is a fair one, and no fixed section builds it.
+    Rides(Error),
 }
 
 /// The trim of a concave piece by the face `g` its strip runs onto at the points `crossing` of
