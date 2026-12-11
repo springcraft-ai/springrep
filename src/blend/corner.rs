@@ -41,7 +41,8 @@ pub(super) const MARK: &str = "#corner";
 /// A corner the fillet's ball cannot round: the round's arc it leaves out, how each piece beside
 /// it ends, and the tool that cuts the corner.
 pub(super) struct Swallowed {
-    /// The picked arc, by index; none at a sharp concave corner, which has no round.
+    /// The picked arc, by index; none at a sharp corner the ball swings round, which has no
+    /// round.
     pub arc: Option<usize>,
     /// Each piece's edge, its vertex at the corner, and the plane it ends on there.
     pub ends: [(EdgeId, VertexId, Clip); 2],
@@ -290,20 +291,79 @@ pub(super) fn sharp(body: &Brep, picked: &[Picked], radius: f64) -> Result<Vec<S
     Ok(out)
 }
 
-/// Whether the plate `plate` holds the contacts of a ball of radius `r` swinging round the sharp
-/// edge through `p`: the points `r` from `p` along each direction from `m1` round to `m2`, as many
-/// as tell a plate's outline from a round's within the swing.
+/// Whether the plate `plate`, a plane, holds the contacts of a ball of radius `r` swinging round
+/// the sharp edge through `p`: the arc of radius `r` about `p` from `m1` round to `m2`. It does
+/// where both ends of the arc lie on the plate and no edge of the plate's loops crosses the arc
+/// between them, worked exactly for lines and circles in the plate; with an edge of any other
+/// curve, which this cannot tell, the ball is not taken to swing.
 fn swings_on(body: &Brep, plate: FaceId, p: Point3, (m1, m2): (Vec3, Vec3), r: f64) -> bool {
-    const STEPS: usize = 8;
     let Some(axis) = m1.cross(m2).unit() else {
         return false;
     };
+    let side = axis.cross(m1);
     let turn = m1.dot(m2).clamp(-1.0, 1.0).acos();
+    // A point of the arc's circle strictly within the turn, past the ends' rounding.
+    let within = |q: Point3| {
+        let a = (q - p).dot(side).atan2((q - p).dot(m1));
+        a > tol::ANGULAR && a < turn - tol::ANGULAR
+    };
     let domain = crate::boolean::face_domain(body, plate);
-    (0..=STEPS).all(|k| {
-        let a = turn * k as f64 / STEPS as f64;
-        let dir = m1 * a.cos() + axis.cross(m1) * a.sin();
-        domain.locate(p + dir * r) != Where::Outside
+    if [m1, m2]
+        .iter()
+        .any(|&m| domain.locate(p + m * r) == Where::Outside)
+    {
+        return false;
+    }
+    let face = body.face(plate);
+    face.loops.iter().all(|&lp| {
+        body.lp(lp).coedges.iter().all(|&c| {
+            let e = body.edge(body.coedge(c).edge);
+            let (lo, hi) = e.range;
+            let span = (hi - lo).abs() * 1e-12;
+            match &e.curve {
+                None => true,
+                // |f + t·d|² = r², f from `p` to the line's origin, `d` its unit direction.
+                Some(Curve::Line(l)) => {
+                    let f = l.origin - p;
+                    let b = f.dot(l.dir);
+                    let disc = b * b - (f.dot(f) - r * r);
+                    disc < 0.0
+                        || [-b - disc.sqrt(), -b + disc.sqrt()].iter().all(|&t| {
+                            t < lo - span || t > hi + span || !within(l.origin + l.dir * t)
+                        })
+                }
+                // Two circles in the plate: the points `a` along from `p` toward the edge's
+                // centre and `h` aside, both `r` from `p` and the edge's radius from its centre.
+                Some(Curve::Circle(ci)) if ci.frame.z.cross(axis).norm() <= tol::ANGULAR => {
+                    let to = ci.frame.origin - p;
+                    let d = to.norm();
+                    let big = ci.radius;
+                    if d <= tol::LINEAR {
+                        // About the same point: the arc itself where the radii are one.
+                        return (big - r).abs() > tol::LINEAR;
+                    }
+                    if d > r + big || d < (r - big).abs() {
+                        return true;
+                    }
+                    let u = to * (1.0 / d);
+                    let a = (r * r - big * big + d * d) / (2.0 * d);
+                    let h = (r * r - a * a).max(0.0).sqrt();
+                    let aside = axis.cross(u);
+                    [p + u * a + aside * h, p + u * a - aside * h]
+                        .iter()
+                        .all(|&q| {
+                            let l = ci.frame.to_local(q);
+                            let t = l.y.atan2(l.x);
+                            let mid = 0.5 * (lo + hi);
+                            let t = t
+                                + ((mid - t) / std::f64::consts::TAU).round()
+                                    * std::f64::consts::TAU;
+                            t < lo - span || t > hi + span || !within(q)
+                        })
+                }
+                Some(_) => false,
+            }
+        })
     })
 }
 

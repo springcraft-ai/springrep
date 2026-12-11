@@ -870,10 +870,15 @@ fn assert_house_eaves(tilt: f64, x: (f64, f64), y: (f64, f64), slid: [bool; 4]) 
 }
 
 /// The volume the four eaves of [`house_under_roof`] add: each section's area along its wall,
-/// and each corner's volume. Made one after another, each eave ends on the planes of the walls
-/// either side and the next crosses it past the corner. Made `together`, two eaves on the flat
-/// at a corner square to it swing round the house's upright edge there instead
-/// ([`swung_corner`]); where either rolls onto the rim's round, they cross.
+/// and each corner's volume. Made `together`, two eaves on the flat at a corner square to it
+/// swing round the house's upright edge there ([`swung_corner`]), as the rolling ball does.
+///
+/// At every other corner the kernel lets the two eaves cross past it and add what both add
+/// ([`corner_volume`]): where they are made one after another, where the corner leans under a
+/// tilted roof, and where either eave rolls onto the rim's round. That is a stand-in, not the
+/// rolling ball's answer: the ball swings round the corner there too, and the crossing adds the
+/// air the swinging ball reaches. These figures hold the kernel to its present corners, to be
+/// replaced by the swing's as each is built.
 fn eaves_volume(tilt: f64, x: (f64, f64), y: (f64, f64), together: bool) -> f64 {
     let sides = eaves_of(tilt, x, y);
     (0..4)
@@ -889,8 +894,9 @@ fn eaves_volume(tilt: f64, x: (f64, f64), y: (f64, f64), together: bool) -> f64 
         .sum()
 }
 
-/// Whether the eaves `a` and `b`, made together, swing round the corner between them: on a level
-/// roof, whose house's corners are square to its flat, both on the flat.
+/// Whether the kernel swings the eaves `a` and `b`, made together, round the corner between them:
+/// on a level roof, whose house's corners are square to its flat, both on the flat. Elsewhere it
+/// crosses them, a stand-in ([`eaves_volume`]).
 fn swings(tilt: f64, a: &Eave, b: &Eave) -> bool {
     tilt == 0.0 && a.ball().0.x >= 0.0 && b.ball().0.x >= 0.0
 }
@@ -952,7 +958,8 @@ fn eaves_round_a_house_under_a_tilted_roof_meet_at_its_corners() {
 fn eaves_made_one_after_another_cross_at_the_corners_whatever_the_order() {
     // Each eave made alone ends on the planes of the walls either side. The next one's edge
     // runs out to that end, and crosses the earlier round past the corner: whatever the order,
-    // the house's eaves come out the same.
+    // the house's eaves come out the same. The crossing is the kernel's stand-in for the swing a
+    // rolling ball makes round each corner ([`eaves_volume`]).
     let houses = [
         (0.0, (-3.0, 3.0), (-3.0, 3.0)),
         (0.0, (-4.2, 3.0), (-3.0, 3.0)),
