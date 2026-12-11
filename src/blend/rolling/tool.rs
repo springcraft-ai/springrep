@@ -59,7 +59,17 @@ pub(in crate::blend) struct Spec {
     /// continued, whatever faces of the body lie there, as where the piece runs on past a corner
     /// into the air ([`super::super::rolled_mixed`]).
     pub own_past: bool,
+    /// Where set, the curve along which a blend sewn into the body would end on the one other face
+    /// at each end of the chain, found from the roll's own sections as such a blend's is, is put
+    /// here with the end's vertex: the piece runs on square past its ends, and a caller that cuts
+    /// it back to such a face takes the cut from these, not from a trace across the fitted
+    /// surface. Left empty where an end cannot be made so.
+    pub ends: Option<EndCuts>,
 }
+
+/// The curves found for [`Spec::ends`].
+pub(in crate::blend) type EndCuts =
+    std::rc::Rc<std::cell::RefCell<Vec<(crate::topo::VertexId, crate::geom::BSpline)>>>;
 
 /// Whether a segment that is `piece` outright is built so in a solid: a cylinder is, its contacts
 /// lines and the faces behind them planes, and a torus, its contacts circles about its axis and
@@ -1397,6 +1407,7 @@ mod tests {
             lift: 0.1 * ball,
             join: true,
             own_past: false,
+            ends: None,
         };
         let names = vec![BTreeSet::new()];
         let piece = rolling::solid(&Ctx::NONE, &body, &chain, ball, &names, &[], &spec).unwrap();
@@ -1441,6 +1452,7 @@ mod tests {
             lift: 0.1 * ball,
             join: true,
             own_past: false,
+            ends: None,
         };
         let names = vec![BTreeSet::new()];
         rolling::solid(&Ctx::NONE, body, &chain, ball, &names, &[], &spec).unwrap()
@@ -1552,6 +1564,7 @@ mod tests {
             lift: 0.1 * ball,
             join: true,
             own_past: false,
+            ends: None,
         };
         let names = vec![BTreeSet::new()];
         let piece =

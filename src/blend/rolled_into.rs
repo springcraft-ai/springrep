@@ -218,6 +218,7 @@ pub(super) fn blend(
             lift,
             join: true,
             own_past: false,
+            ends: None,
         };
         pieces.push(rolling::solid(
             ctx,

@@ -4508,11 +4508,12 @@ const GLANCING: f64 = 0.05;
 /// side the plane sends it on past where the surface comes back, the run then cutting material
 /// beyond the face's far end. The run is the middle of the first stretch past the end over which
 /// every point of the end section lies on the side `clip` takes away, and with it how far back
-/// along the piece any point lies on that side. Where no such stretch exists but the end section
-/// already lies on that side or on the surface at the vertex, as where the edge runs on
-/// tangentially into a rounded edge and the surface touches the section along one of its faces,
-/// the run is nil: the piece stops at the vertex and the surface, carried on past its face, cuts
-/// it back. None where the end is not of that kind, or neither holds.
+/// along the piece the surface reaches where it comes nearest the end, past which the piece is
+/// kept. Where no such stretch exists but the end section already lies on that side or on the
+/// surface at the vertex, as where the edge runs on tangentially into a rounded edge and the
+/// surface touches the section along one of its faces, the run is nil: the piece stops at the
+/// vertex and the surface, carried on past its face, cuts it back. None where the end is not of
+/// that kind, or neither holds.
 fn surface_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64, f64)> {
     let Path::Prism { frame, .. } = s.path else {
         return None;
@@ -4561,9 +4562,9 @@ fn surface_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64, 
             if inside { c > -slack } else { c < slack }
         },
     );
-    let mut roots: Vec<f64> = quadratics
+    let crossings: Vec<Vec<f64>> = quadratics
         .iter()
-        .flat_map(|&[a, b, c, _]| {
+        .map(|&[a, b, c, _]| {
             let disc = b * b - a * c;
             if a.abs() <= f64::EPSILON || disc < 0.0 {
                 return Vec::new();
@@ -4572,7 +4573,14 @@ fn surface_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64, 
             vec![(-b - sq) / a, (-b + sq) / a]
         })
         .collect();
-    let back = roots.iter().fold(0.0f64, |m, &t| m.max(-t));
+    // How far back a point's line meets the surface nearest the end: past that crossing it lies
+    // on the side kept. A further crossing is the surface's far side, the far wall of a cylinder
+    // the piece runs within, and bounds nothing this end takes off.
+    let back = crossings
+        .iter()
+        .filter_map(|ts| ts.iter().copied().filter(|&t| t <= 0.0).reduce(f64::max))
+        .fold(0.0f64, |m, t| m.max(-t));
+    let mut roots: Vec<f64> = crossings.into_iter().flatten().collect();
     roots.retain(|&t| t > 0.0);
     roots.push(0.0);
     roots.sort_by(f64::total_cmp);

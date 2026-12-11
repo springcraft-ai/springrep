@@ -173,9 +173,11 @@ fn piece(
         // lie off the faces they touch by more than the booleans take as on them.
         join: false,
         own_past: false,
+        ends: Some(Default::default()),
     };
     ctx.poll()?;
     let tool = rolling::solid(ctx, body, &chain, radius, &names, &[], &spec)?;
+    let end_cuts = spec.ends.as_ref().map(|c| c.take()).unwrap_or_default();
     let mut bb = Aabb::EMPTY;
     for f in tool.face_ids() {
         let fb = crate::measure::face_box(&tool, f);
@@ -206,13 +208,17 @@ fn piece(
         let n = outward(body, f, at);
         let back = leaving(body, picked[i].edge, v).expect("checked above");
         let keep = if back.dot(n) > 0.0 { n } else { -n };
-        piece = clipped(
-            &piece,
-            &Clip::Plane { origin: at, keep },
-            at,
-            reach,
-            feature,
-        )?;
+        let cut = end_cuts.iter().find(|(w, _)| *w == v).map(|(_, c)| c);
+        piece = match cut {
+            Some(cut) => cut_back(ctx, &piece, (at, keep), reach, cut, feature)?,
+            None => clipped(
+                &piece,
+                &Clip::Plane { origin: at, keep },
+                at,
+                reach,
+                feature,
+            )?,
+        };
     }
 
     // The piece's part inside the cylinder the rounds lie against cut away: so the piece has a face
@@ -249,6 +255,59 @@ fn piece(
         return unsupported("whose piece is cut away whole");
     }
     Ok(Some(piece))
+}
+
+/// `piece` less what lies past the plane through `at` with normal `keep`, within `reach` of `at`,
+/// where the piece's rolled face meets that plane along `cut`, found from the roll's own sections
+/// ([`rolling::tool::Spec::ends`]). The plane's trim of the rolled face runs on tangent to the
+/// contacts' faces at its ends, as at the corner where a hub, the crown's round and the flat cut
+/// across the crown meet: a trace across the fitted face can wander across the hub's circle there
+/// a few microns from the corner, and which way is the rounding's. The cut is handed to the
+/// boolean whole instead, for each face of the piece it lies on.
+fn cut_back(
+    ctx: &Ctx,
+    piece: &Brep,
+    (at, keep): (Point3, crate::math::Vec3),
+    reach: f64,
+    cut: &crate::geom::BSpline,
+    feature: &str,
+) -> Result<Brep> {
+    let square = Profile::rect(Vec2::ZERO, 2.0 * reach, 2.0 * reach);
+    let wrong = sweep::extrude(&square, &Frame::from_axis(at, -keep)?, reach, feature)?;
+    // The box's face on the plane.
+    let Some(lid) = wrong.face_ids().find(|&f| match &wrong.face(f).surface {
+        Surface::Plane(pl) => {
+            super::parallel(pl.frame.z, keep)
+                && (pl.frame.origin - at).dot(keep).abs() <= tol::LINEAR
+        }
+        _ => false,
+    }) else {
+        return unsupported("whose end box has no face on its end's plane");
+    };
+    let curve = crate::geom::Curve::BSpline(cut.clone());
+    let range = curve.domain();
+    let samples: Vec<Point3> = (0..=16)
+        .map(|k| curve.eval(range.0 + (range.1 - range.0) * k as f64 / 16.0))
+        .collect();
+    let cuts: Vec<boolean::FaceCut> = piece
+        .face_ids()
+        .filter(|&f| {
+            let s = &piece.face(f).surface;
+            samples
+                .iter()
+                .all(|&q| boolean::csi::signed_distance(s, q).abs() <= tol::LINEAR)
+        })
+        .map(|f| boolean::FaceCut {
+            faces: [f, lid],
+            curves: vec![(curve.clone(), range)],
+            points: Vec::new(),
+        })
+        .collect();
+    let known = boolean::Known {
+        facts: Default::default(),
+        cuts,
+    };
+    boolean::boolean_known(ctx, piece, &wrong, boolean::Op::Difference, &known)
 }
 
 /// The refusal where `what` does not come out: the boolean's reason after it.

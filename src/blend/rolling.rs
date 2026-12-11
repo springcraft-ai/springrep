@@ -5521,8 +5521,9 @@ fn rolled(
         }
         None => None,
     };
-    let mut ends: Vec<End> = Vec::new();
-    if !closed && square.is_none() {
+    // An open chain's ends, each on the one other face there, as a blend sewn into the body ends.
+    let end_list = || -> Result<Vec<End>> {
+        let mut ends: Vec<End> = Vec::new();
         for (at_start, li) in [(true, 0), (false, n - 1)] {
             // Where the faces become tangent, the blend dies out on the chain's end, untrimmed.
             if roll.vanish[usize::from(!at_start)].is_some() {
@@ -5599,8 +5600,32 @@ fn rolled(
                 onward: if at_start { -1.0 } else { 1.0 },
             });
         }
+        Ok(ends)
+    };
+    let mut ends: Vec<End> = Vec::new();
+    if !closed && square.is_none() {
+        ends = end_list()?;
     }
     let mut trims = trims_of(ctx, &roll, &mut ends)?;
+    // A piece made as a solid of its own runs on square past its ends; where asked, the curves a
+    // sewn blend would end along there are found all the same, from the roll's own sections.
+    if let Some((spec, _)) = square
+        && let Some(out) = &spec.ends
+        && !closed
+    {
+        let found = end_list().and_then(|mut es| {
+            let ts = trims_of(ctx, &roll, &mut es)?;
+            Ok(es
+                .iter()
+                .zip(ts)
+                .map(|(e, t)| (e.vertex, t.curve))
+                .collect())
+        });
+        *out.borrow_mut() = match found {
+            Err(Error::Canceled) => return Err(Error::Canceled),
+            found => found.unwrap_or_default(),
+        };
+    }
 
     // Where each side's contact crosses its junction at each inner vertex.
     let mut crossing: Vec<[Option<f64>; 2]> = Vec::with_capacity(inner);
