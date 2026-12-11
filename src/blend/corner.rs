@@ -26,6 +26,7 @@
 use std::collections::BTreeSet;
 
 use super::{Clip, Picked, outward, run};
+use crate::boolean::domain::Where;
 use crate::{
     Error, Result, check,
     geom::{Curve, Line, NurbsCurve, NurbsSurface, Surface},
@@ -170,14 +171,17 @@ struct BaseArc {
     face: FaceId,
 }
 
-/// The corners where two picked edges of one flat face, the plate, meet over a sharp concave edge
-/// square to it, as along the top of an L where its arms meet. The ball does not stop where the two
-/// pieces would mitre: it swings round the concave edge, touching it, its centre on the arc of
-/// radius r about the edge, r beneath the plate. Each piece ends on the plane through the concave
-/// edge square to its own edge, and the corner tool is what the swing takes: the region within
-/// `δ(s) = r − √(r² − s²)` of the concave edge at height `s` above the centres' plane, between those
-/// planes. Its faces there are the pieces' end sections exactly, and its patch is the horn torus of
-/// radii r and r about the edge, tangent to both pieces along them.
+/// The corners where two picked edges of one flat face, the plate, meet over a sharp edge square to
+/// it that bends the other way: convex rounds over a concave edge, as along the top of an L where
+/// its arms meet, or concave fills over a convex edge, as at a boss's foot round its corner. The
+/// ball does not stop where the two pieces would mitre: it swings round the sharp edge, touching
+/// it, its centre on the arc of radius r about the edge, r off the plate on the ball's side. Each
+/// piece ends on the plane through the sharp edge square to its own edge, and the corner tool is
+/// what the swing leaves of the material or the air the ball stands in: the region within
+/// `δ(s) = r − √(r² − s²)` of the sharp edge at `s` from the centres' plane, between those planes.
+/// Its faces there are the pieces' end sections exactly, and its patch is the horn torus of radii
+/// r and r about the edge, tangent to both pieces along them. A round takes the tool away, a fill
+/// adds it, as the pieces are.
 pub(super) fn sharp(body: &Brep, picked: &[Picked], radius: f64) -> Result<Vec<Swallowed>> {
     let r = radius;
     let mut out = Vec::new();
@@ -239,14 +243,29 @@ pub(super) fn sharp(body: &Brep, picked: &[Picked], radius: f64) -> Result<Vec<S
         let Some(cc) = body.coedge_ids().find(|&k| body.coedge(k).edge == c) else {
             continue;
         };
-        if run::convex(body, cc) != Some(false)
-            || run::convex(body, picked[i].coedges[0]) != Some(true)
-            || run::convex(body, picked[j].coedges[0]) != Some(true)
+        // Rounds of convex edges about a concave one take what the ball swinging in the solid
+        // leaves; fills of concave edges about a convex one, as at a boss's foot, add what the
+        // ball swinging in the air leaves: the same, the plate's normal and the walls' turned over.
+        let rounds = run::convex(body, picked[i].coedges[0]);
+        if rounds.is_none()
+            || run::convex(body, picked[j].coedges[0]) != rounds
+            || run::convex(body, cc) != rounds.map(|r| !r)
         {
             continue;
         }
-        let (m1, m2) = (-o1, -o2);
-        // Each piece ends on the plane through the concave edge square to its own edge, keeping
+        let (n, m1, m2) = if rounds == Some(true) {
+            (n, -o1, -o2)
+        } else {
+            (-n, o1, o2)
+        };
+        // The ball swings on the plate: its contacts there run round the quarter circle of radius
+        // r about the corner, from the one wall's side to the other's. Where the plate gives way
+        // short of them, as to a round beside it the pieces' contacts slide onto, the ball does
+        // not swing on it, and the pieces are left to meet as they do elsewhere.
+        if !swings_on(body, plate, p, (m1, m2), r) {
+            continue;
+        }
+        // Each piece ends on the plane through the sharp edge square to its own edge, keeping
         // the side its edge runs to.
         let clip = |k: usize| {
             let x = body.edge(picked[k].edge);
@@ -271,9 +290,27 @@ pub(super) fn sharp(body: &Brep, picked: &[Picked], radius: f64) -> Result<Vec<S
     Ok(out)
 }
 
-/// The region the ball swinging round a concave edge through `p` takes, the plate's outward
-/// normal `n`, the walls facing into the material along `m1` and `m2`: the meridian between the
-/// edge, the plate and the arc of radius r about the centres' circle, turned from `m1` to `m2`.
+/// Whether the plate `plate` holds the contacts of a ball of radius `r` swinging round the sharp
+/// edge through `p`: the points `r` from `p` along each direction from `m1` round to `m2`, as many
+/// as tell a plate's outline from a round's within the swing.
+fn swings_on(body: &Brep, plate: FaceId, p: Point3, (m1, m2): (Vec3, Vec3), r: f64) -> bool {
+    const STEPS: usize = 8;
+    let Some(axis) = m1.cross(m2).unit() else {
+        return false;
+    };
+    let turn = m1.dot(m2).clamp(-1.0, 1.0).acos();
+    let domain = crate::boolean::face_domain(body, plate);
+    (0..=STEPS).all(|k| {
+        let a = turn * k as f64 / STEPS as f64;
+        let dir = m1 * a.cos() + axis.cross(m1) * a.sin();
+        domain.locate(p + dir * r) != Where::Outside
+    })
+}
+
+/// The region the ball swinging round a sharp edge through `p` leaves, `n` the plate's normal
+/// away from the ball's side, the walls facing into the ball's side along `m1` and `m2`: the
+/// meridian between the edge, the plate and the arc of radius r about the centres' circle, turned
+/// from `m1` to `m2`.
 fn swing_tool(p: Point3, n: Vec3, m1: Vec3, m2: Vec3, r: f64) -> Result<Brep> {
     use crate::profile::{NamedSegment, Profile, ProfileLoop, Segment};
     let o = p - n * r;

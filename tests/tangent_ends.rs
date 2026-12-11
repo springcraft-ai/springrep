@@ -282,7 +282,8 @@ fn half_lugged() -> Brep {
 fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
     // The lug's roots, R 2: along its side y = 10 from x = −30 to 0, and along its inner side
     // x = 0 from y = 10 to 15, where the plate's underside narrows to nothing between the root
-    // and the waist. The two meet round the lug's corner in a mitre on the plane x + y = 10. The
+    // and the waist. The two meet round the lug's corner, the ball swinging round its upright
+    // edge in the air, each root ending on the plane through the edge square to it. The
     // inner root lies wholly past the plane of the back, which the waist is tangent to, so the
     // waist is a round of the corner between the back and the lug's inner side; no root runs out
     // to its end there, and the inner root is cut off by the waist as the whole lug's is.
@@ -293,13 +294,15 @@ fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
         .map(|&(a, b)| EdgeName { a, b, exact: true })
         .collect();
     // In the section square to a root, `x` from the wall: its spandrel is w(x) = R − √(x(2R − x))
-    // deep. The side's root is 30 long and its section (1 − π/4)·R². Each root runs on past the
-    // lug's corner to the mitre, the point `x` from its wall a further `x`: ∫ x·w dx over [0, R],
-    // with x = R(1 − cos ψ), is R³(5/6 − π/4), and its round there R²(π/2 − 1). The inner root
-    // keeps L(x) = WAIST − √(x(2·WAIST − x)) of its length, as in `expected`, and adds its patch
-    // to the waist.
+    // deep. The side's root is 30 long and its section (1 − π/4)·R². The swing turns that section
+    // a quarter turn about the lug's upright edge: by Pappus, π/2 times its first moment about the
+    // edge, ∫ x·w dx over [0, R] with x = R(1 − cos ψ), R³(5/6 − π/4). Its patch is the quarter
+    // arc of the section's round, πR/2 long with its centroid R − 2R/π from the edge, turned the
+    // same: R²(π²/4 − π/2); under it the underside loses the quarter disc of radius R its contacts
+    // sweep. The inner root keeps L(x) = WAIST − √(x(2·WAIST − x)) of its length, as in
+    // `expected`, and adds its patch to the waist.
     let section = (1.0 - PI / 4.0) * R * R;
-    let past = R.powi(3) * (5.0 / 6.0 - PI / 4.0);
+    let moment = R.powi(3) * (5.0 / 6.0 - PI / 4.0);
     let on_arc = |psi: f64| {
         let x = R * (1.0 - psi.cos());
         let sqrt_x = (2.0 * R).sqrt() * (psi / 2.0).sin();
@@ -327,11 +330,12 @@ fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
     );
     let round = R * simpson(|psi| on_arc(psi).0, 0.0, FRAC_PI_2, n);
     let (_, _, patch) = expected();
-    let volume = 30.0 * section + inner + 2.0 * past;
+    let volume = 30.0 * section + inner + FRAC_PI_2 * moment;
     // The side's round, its strips on the lug and the underside, and its end on the plate's side
-    // x = −30; the corner's rounds and the square of underside under them; the inner root's
+    // x = −30; the corner's patch and the quarter disc of underside under it; the inner root's
     // round and strips; and the waist's patch.
-    let area = 30.0 * (FRAC_PI_2 * R - 2.0 * R) + section + 2.0 * R * R * (FRAC_PI_2 - 1.0) - R * R
+    let area = 30.0 * (FRAC_PI_2 * R - 2.0 * R) + section + R * R * (PI * PI / 4.0 - FRAC_PI_2)
+        - FRAC_PI_4 * R * R
         + round
         - R * WAIST
         - face
@@ -350,7 +354,8 @@ fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
         area,
         1e-8,
     );
-    assert_eq!(b.name_counts().get("root.round_1").copied(), Some(1));
+    // The inner root's round, and the corner's patch, which carries both roots' names.
+    assert_eq!(b.name_counts().get("root.round_1").copied(), Some(2));
     near("waist's foot", waist_floor(&b), -R, 1e-6);
 }
 
