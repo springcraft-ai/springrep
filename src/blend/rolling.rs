@@ -321,6 +321,11 @@ struct Rim {
     /// nearest of which a nearest point's search starts; and the box about them.
     points: Vec<(f64, Point3)>,
     bounds: Aabb,
+    /// Whether the rim runs on past its edge's start and end: where that vertex shares a face
+    /// other than the rim's two with an end of an open chain, the end face the blend is trimmed
+    /// by, and the blend's run past that end rides the rim run on, as it rolls on its faces'
+    /// surfaces run on. Only a line or a circle runs on, along itself.
+    runs_on: [bool; 2],
 }
 
 /// A stretch of the chain's raw parameter, between a contact's last crossing and the end where
@@ -1712,7 +1717,15 @@ impl Roll<'_> {
             }
             let x = self.body.edge(rim.edge);
             let c = x.curve.as_ref()?;
-            let t = rim_nearest(c, &rim.points, q, x.range);
+            let mut t = rim_nearest(c, &rim.points, q, x.range);
+            // Past an end the rim runs on from, its nearest point on the curve run on.
+            if rim.runs_on != [false; 2]
+                && matches!(c, Curve::Line(_) | Curve::Circle(_))
+                && let Ok(u) = nearest_param(c, q, x.range)
+                && ((u < x.range.0 && rim.runs_on[0]) || (u > x.range.1 && rim.runs_on[1]))
+            {
+                t = u;
+            }
             let (on_curve, along) = c.d1(t);
             if on_curve.dist(near) > r {
                 continue;
@@ -5633,6 +5646,22 @@ fn rolled(
         let ends_of = |e: EdgeId| [body.edge(e).start, body.edge(e).end];
         let chain_vertices: BTreeSet<VertexId> =
             links.iter().flat_map(|l| ends_of(l.edge)).collect();
+        // An open chain's two ends: the vertices only one of its edges reaches.
+        let chain_ends: Vec<VertexId> = if closed {
+            Vec::new()
+        } else {
+            chain_vertices
+                .iter()
+                .copied()
+                .filter(|&v| {
+                    links
+                        .iter()
+                        .filter(|l| ends_of(l.edge).contains(&v))
+                        .count()
+                        == 1
+                })
+                .collect()
+        };
         let sides: BTreeSet<FaceId> = links.iter().flat_map(|l| l.faces).collect();
         for l in &links {
             let e = body.edge(l.edge);
@@ -5706,6 +5735,19 @@ fn rolled(
                                     for &(_, p) in &points {
                                         bounds.add(p);
                                     }
+                                    let shares_end = |v: VertexId| {
+                                        let round = faces_round(body, v);
+                                        chain_ends.iter().any(|&w| {
+                                            faces_round(body, w).iter().any(|g| {
+                                                *g != own && *g != onto && round.contains(g)
+                                            })
+                                        })
+                                    };
+                                    let runs_on = if x.start == x.end {
+                                        [false; 2]
+                                    } else {
+                                        [shares_end(x.start), shares_end(x.end)]
+                                    };
                                     rims.push(Rim {
                                         edge: co.edge,
                                         k,
@@ -5714,6 +5756,7 @@ fn rolled(
                                         span: (lo, hi),
                                         points,
                                         bounds,
+                                        runs_on,
                                     })
                                 }
                             }
@@ -8138,6 +8181,14 @@ fn met_through(
 /// a turn of `range`), any other's by sampling `range` and refining with Newton steps.
 /// The parameter in `range` of the point of `c` nearest `p`, sought by Newton from the nearest
 /// of `points`, the curve's own at their parameters.
+/// The faces that meet at vertex `v`.
+fn faces_round(body: &Brep, v: VertexId) -> BTreeSet<FaceId> {
+    body.coedge_ids()
+        .filter(|&c| body.coedge_start(c) == v || body.coedge_end(c) == v)
+        .map(|c| body.coedge_face(c))
+        .collect()
+}
+
 fn rim_nearest(c: &Curve, points: &[(f64, Point3)], p: Point3, range: (f64, f64)) -> f64 {
     let mut t = points
         .iter()

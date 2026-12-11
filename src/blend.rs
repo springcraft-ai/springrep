@@ -3693,6 +3693,23 @@ fn closing_face(s: &Section, t: [Vec2; 2]) -> Option<usize> {
     (0..2).find(|&k| s.convex && t[k].x.abs() <= tol::LINEAR)
 }
 
+/// How far along the path, from 0 at the edge's start to 1 at its end, the point `q` lies; `None`
+/// round a whole circle, which has no ends.
+fn along_path(s: &Section, q: Point3) -> Option<f64> {
+    match s.path {
+        Path::Prism { frame, length } => Some(frame.to_local(q).z / length),
+        Path::Ring {
+            circle,
+            t0,
+            span,
+            full,
+        } => (!full).then(|| {
+            let l = circle.to_local(q);
+            (l.y.atan2(l.x) - t0).rem_euclid(TAU) / span
+        }),
+    }
+}
+
 /// Where the point `q` lies in the section's plane, and whether it lies strictly between the
 /// edge's ends along the path.
 fn in_section(s: &Section, q: Point3) -> (Vec2, bool) {
@@ -3783,7 +3800,7 @@ fn check_width(
                     || seam
                     || ends.contains(&edge.start)
                     || ends.contains(&edge.end)
-                    || (answered.contains(&id) && !runs_over)
+                    || (answered.contains(&id) && !runs_over && (!ride || s.onto[k].is_some()))
                 {
                     continue;
                 }
@@ -3845,7 +3862,8 @@ fn check_width(
                     continue;
                 }
                 // An edge bending the other way that the strip crosses, the ball rides; but one
-                // past an end is the end's, which the faces across it trim. The ball leans over
+                // past an end is the end's, which the faces across it trim, unless the strip
+                // crosses it at the chain's middle too, beside it all along. The ball leans over
                 // onto the edge only as far as the edge lies off its sphere: where it lies on it
                 // within the tolerance, the ridden round is the plain one, whose strip ends on the
                 // edge.
@@ -3857,8 +3875,13 @@ fn check_width(
                         })
                     })
                 };
+                let beside = || {
+                    let at: Vec<f64> = crossing.iter().filter_map(|&q| along_path(s, q)).collect();
+                    at.len() < crossing.len()
+                        || (at.iter().any(|&a| a <= 0.5) && at.iter().any(|&a| a >= 0.5))
+                };
                 if ride
-                    && !answered.contains(&id)
+                    && (!answered.contains(&id) || beside())
                     && run::convex(body, c) == Some(!s.convex)
                     && leans()
                 {
@@ -3866,6 +3889,10 @@ fn check_width(
                         "a fillet whose ball rides the rim of face {} where its strip runs past it",
                         face_label(body, f)
                     ))));
+                }
+                // Else an edge past an end is left to the end.
+                if answered.contains(&id) && !runs_over {
+                    continue;
                 }
                 let spilled = if runs_over {
                     run::across(body, c).and_then(|g| spill(body, g, &crossing, width, o))
