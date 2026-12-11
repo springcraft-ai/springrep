@@ -59,17 +59,29 @@ pub(in crate::blend) struct Spec {
     /// continued, whatever faces of the body lie there, as where the piece runs on past a corner
     /// into the air ([`super::super::rolled_mixed`]).
     pub own_past: bool,
-    /// Where set, the curve along which a blend sewn into the body would end on the one other face
-    /// at each end of the chain, found from the roll's own sections as such a blend's is, is put
-    /// here with the end's vertex: the piece runs on square past its ends, and a caller that cuts
-    /// it back to such a face takes the cut from these, not from a trace across the fitted
-    /// surface. Left empty where an end cannot be made so.
-    pub ends: Option<EndCuts>,
+    /// Cylinders the caller will cut the piece by, whose meetings with the rolled surface are
+    /// found into [`Spec::found`].
+    pub against: Vec<crate::geom::Cylinder>,
+    /// Where set, what a caller that cuts the piece back takes from the roll's own sections
+    /// rather than from a trace across the fitted surface ([`Rolled`]).
+    pub found: Option<Found>,
 }
 
-/// The curves found for [`Spec::ends`].
-pub(in crate::blend) type EndCuts =
-    std::rc::Rc<std::cell::RefCell<Vec<(crate::topo::VertexId, crate::geom::BSpline)>>>;
+/// Where [`Spec::found`] puts what it finds.
+pub(in crate::blend) type Found = std::rc::Rc<std::cell::RefCell<Rolled>>;
+
+/// Curves found from a piece's roll, each to [`super::FIT`] of the linear tolerance, for a caller
+/// that cuts the piece back by the faces they lie on.
+#[derive(Clone, Debug, Default)]
+pub(in crate::blend) struct Rolled {
+    /// At each end of the chain, its vertex and the curve along which a blend sewn into the body
+    /// would end on the one other face there, found as such a blend's is: the piece runs on square
+    /// past its ends. None for an end that cannot be made so.
+    pub ends: Vec<(crate::topo::VertexId, crate::geom::BSpline)>,
+    /// For each of [`Spec::against`], the branches along which the rolled surface meets it; none
+    /// where they cannot be found so.
+    pub meets: Vec<Vec<crate::geom::BSpline>>,
+}
 
 /// Whether a segment that is `piece` outright is built so in a solid: a cylinder is, its contacts
 /// lines and the faces behind them planes, and a torus, its contacts circles about its axis and
@@ -1407,7 +1419,8 @@ mod tests {
             lift: 0.1 * ball,
             join: true,
             own_past: false,
-            ends: None,
+            against: Vec::new(),
+            found: None,
         };
         let names = vec![BTreeSet::new()];
         let piece = rolling::solid(&Ctx::NONE, &body, &chain, ball, &names, &[], &spec).unwrap();
@@ -1452,7 +1465,8 @@ mod tests {
             lift: 0.1 * ball,
             join: true,
             own_past: false,
-            ends: None,
+            against: Vec::new(),
+            found: None,
         };
         let names = vec![BTreeSet::new()];
         rolling::solid(&Ctx::NONE, body, &chain, ball, &names, &[], &spec).unwrap()
@@ -1564,7 +1578,8 @@ mod tests {
             lift: 0.1 * ball,
             join: true,
             own_past: false,
-            ends: None,
+            against: Vec::new(),
+            found: None,
         };
         let names = vec![BTreeSet::new()];
         let piece =

@@ -218,7 +218,8 @@ pub(super) fn blend(
             lift,
             join: true,
             own_past: false,
-            ends: None,
+            against: Vec::new(),
+            found: None,
         };
         pieces.push(rolling::solid(
             ctx,
