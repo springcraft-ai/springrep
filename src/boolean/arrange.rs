@@ -497,6 +497,10 @@ pub(crate) fn split_sampled(
                 if h == h0 {
                     break;
                 }
+                eprintln!("DBG NOCLOSE nodes={} hs={} h0={h0} h={h}", nodes.len(), hs.len());
+                for &c in cyc.iter().chain([&h]) { let c: usize = c;
+                    eprintln!("DBG NOCLOSE   h={c} piece={} fwd={} {}->{} at={:?} outs_at_end={:?}", hs[c].piece, hs[c].forward, start[c], end[c], nodes[end[c]].1, out_of[end[c]].iter().map(|&o| (o, hs[o].piece, end[o])).collect::<Vec<_>>());
+                }
                 return Err(Error::Numerical(
                     "face split: a region's boundary does not close".into(),
                 ));

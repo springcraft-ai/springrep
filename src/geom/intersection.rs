@@ -50,6 +50,33 @@ pub(crate) fn refine_across(a: &Surface, b: &Surface, p: Point3, across: Vec3) -
     refine(a, b, p, None, Some(across)).map(|r| r.0)
 }
 
+/// [`refine_across`] from `hints`, the parameters of a point near `p` on each surface, with no
+/// fallback to a start from no parameters, which can settle on another branch.
+pub(crate) fn refine_across_near(
+    a: &Surface,
+    b: &Surface,
+    p: Point3,
+    across: Vec3,
+    hints: UvPair,
+) -> Option<Point3> {
+    refine(a, b, p, Some(hints), Some(across)).map(|r| r.0)
+}
+
+/// [`cross_roots`] from `x`'s own parameters on each surface: every point of both surfaces on the
+/// line through `x` across the curve `dir`, out to `reach` either way.
+pub(crate) fn roots_across(
+    a: &Surface,
+    b: &Surface,
+    x: Point3,
+    dir: Vec3,
+    reach: f64,
+) -> Vec<Point3> {
+    cross_roots(a, b, x, dir, (a.project(x), b.project(x)), reach)
+        .into_iter()
+        .map(|r| r.0)
+        .collect()
+}
+
 /// The points on both surfaces along the line through `x` across the curve: square to `dir` in
 /// `a`'s tangent plane, out to `reach` either way, nearest first. Where the surfaces cross at a
 /// tiny angle a Newton step's error is the gap's over that angle, and the steps wander; the gap
@@ -238,7 +265,10 @@ fn refine(
         let (ua, qa, na) = at(a, hints.map(|h| h.0));
         let (ub, qb, nb) = at(b, hints.map(|h| h.1));
         hints = Some((ua, ub));
-        if qa.dist(x) <= 1e-3 * tol::LINEAR && qb.dist(x) <= 1e-3 * tol::LINEAR {
+        // Where the surfaces meet at an angle `φ`, a residual `r` off each leaves the curve
+        // within `r / sin φ`: near a tangency the residual is held to that much less.
+        let close = (1e-3 * tol::LINEAR * na.cross(nb).norm()).max(1e-14 * (1.0 + x.norm()));
+        if qa.dist(x) <= close && qb.dist(x) <= close {
             return Some((x, (ua, ub)));
         }
         let (ra, rb) = (na.dot(qa - x), nb.dot(qb - x));

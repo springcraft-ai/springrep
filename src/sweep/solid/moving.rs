@@ -139,6 +139,7 @@ fn within(
             reach.hair = reach.hair.max(tol::LINEAR);
             run.poll()?;
             ctx.trimmed(&reach)
+                .inspect_err(|t| eprintln!("DBG TRIMERR {t:?}"))
                 .map_err(crate::error::unless_canceled(e))
         }
         other => other,

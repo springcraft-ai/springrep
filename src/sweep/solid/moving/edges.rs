@@ -119,6 +119,66 @@ fn both(f: &dyn Fn(Vec2) -> f64, g: &dyn Fn(Vec2) -> f64, p: Vec2, h: Vec2) -> V
     x
 }
 
+/// The vertex at `q`, the end of side `side`'s grazing curve of edge `e` on the start or end of
+/// the span, where another side's rate vanishes within the tolerance in space of it along the
+/// curve: a first-order step from `q`, each rate's derivative a difference into the span, there
+/// being none beyond it.
+fn boundary_pinch(
+    ctx: &mut Ctx,
+    e: usize,
+    sides: &[usize],
+    side: usize,
+    q: Vec2,
+    h: Vec2,
+) -> Result<Option<usize>> {
+    let span = ctx.span;
+    let near_tau = 1e-9 * (span.1 - span.0);
+    let inward = if (q.x - span.0).abs() <= near_tau {
+        1.0
+    } else if (q.x - span.1).abs() <= near_tau {
+        -1.0
+    } else {
+        return Ok(None);
+    };
+    let range = ctx.edges[e].range;
+    let ty = if q.y + h.y <= range.1.max(range.0) {
+        h.y
+    } else {
+        -h.y
+    };
+    let grad = |k: &dyn Fn(Vec2) -> f64| {
+        let f0 = k(q);
+        Vec2::new(
+            (k(q + Vec2::new(inward * h.x, 0.0)) - f0) / (inward * h.x),
+            (k(q + Vec2::new(0.0, ty)) - f0) / ty,
+        )
+    };
+    let map = |x: Vec2| ctx.pose(x.x).point(ctx.edges[e].curve.eval(x.y));
+    let fa = |x: Vec2| rate(ctx, e, side, x.x, x.y);
+    let ga = grad(&fa);
+    if !(ga.norm() > 0.0) {
+        return Ok(None);
+    }
+    let along = Vec2::new(-ga.y, ga.x) * (1.0 / ga.norm());
+    let ds = (map(q + Vec2::new(inward * h.x, 0.0)) - map(q)) * (along.x / (inward * h.x))
+        + (map(q + Vec2::new(0.0, ty)) - map(q)) * (along.y / ty);
+    let mut found = false;
+    for &o in sides.iter().filter(|&&o| o != side) {
+        let fb = |x: Vec2| rate(ctx, e, o, x.x, x.y);
+        let slope = grad(&fb).dot(along);
+        if slope != 0.0 && (fb(q) / slope).abs() * ds.norm() <= tol::LINEAR {
+            found = true;
+        }
+    }
+    if !found {
+        return Ok(None);
+    }
+    let mut inner = Vec::new();
+    let v = end(ctx, e, q, &mut inner)?.0;
+    eprintln!("DBG boundary pinch e={e} q={q:?} v={v}");
+    Ok(Some(v))
+}
+
 /// The vertex of the result where a grazing curve on edge `e` ends at `q`: on the start or the end
 /// of the span, a place where the edge was cut there; at an end of the edge, a place along that
 /// vertex's path; else a new vertex, one for each place of the plane `inner` holds.
@@ -223,6 +283,17 @@ pub(super) fn grazes(ctx: &mut Ctx) -> Result<()> {
                     }
                     cuts[a].push((i, q, v));
                     cuts[b].push((j, q, v));
+                }
+            }
+        }
+        // A curve that ends on the start or end of the span where the other side's grazes too
+        // ends at a pinch, though no curve of that side crosses it inside the span.
+        for (side, chain) in &chains {
+            for q in [chain.pts[0], chain.pts[chain.pts.len() - 1]] {
+                if let Some(v) = boundary_pinch(ctx, e, &sides, *side, q, h)? {
+                    if !ctx.pinches.contains(&v) {
+                        ctx.pinches.push(v);
+                    }
                 }
             }
         }

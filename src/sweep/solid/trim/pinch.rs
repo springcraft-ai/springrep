@@ -54,7 +54,7 @@ pub(super) struct Disc {
 }
 
 impl Disc {
-    fn z(&self, x: Vec2) -> Vec2 {
+    pub(super) fn z(&self, x: Vec2) -> Vec2 {
         let d = x - self.w;
         Vec2::new(self.inv[0].dot(d), self.inv[1].dot(d))
     }
@@ -105,9 +105,18 @@ pub(super) fn reach(n: &NurbsSurface, guess: Vec2, vertex: Point3, edge: &Edge) 
     if n.weights().is_some() {
         return None;
     }
-    let w = solve(n, guess)?;
+    let dbg = (guess.x - 0.5).abs() < 1e-9;
+    let w = solve(n, guess);
+    if dbg {
+        eprintln!("DBG R solve={w:?} dom={:?}", n.domain());
+    }
+    let w = w?;
     let (_, su, sv) = n.d1(w.x, w.y);
-    let [suu, suv, svv] = second(n, w)?;
+    let sec = second(n, w);
+    if dbg {
+        eprintln!("DBG R second={}", sec.is_some());
+    }
+    let [suu, suv, svv] = sec?;
     // `A = [k̂/√|S''[k̂, k̂]|, m̂/σ₁]` for `k̂` the kernel, `m̂` the direction across it and `σ₁`
     // how fast the sheet moves along that: the columns equilibrated, so the sheet moves at unit
     // speed across the kernel and bends at unit rate along it.
@@ -145,6 +154,16 @@ pub(super) fn reach(n: &NurbsSurface, guess: Vec2, vertex: Point3, edge: &Edge) 
     if !(lam > 0.0) {
         return None;
     }
+    // The cusp's offset from the kernel line where `S'k` drives it, `z₀ = −[B C e]⁻¹·S'k` (Cramer),
+    // in place of its bound `ε/λ`: `|z| ≤ (λ|z₀| + |E|)/(λ − K₂ₙ|μ|)`, so `λ|z₀|` stands for `ε`.
+    let det = b.dot(c.cross(e));
+    let rhs = d1(k) * -1.0;
+    let z0 = Vec3::new(
+        rhs.dot(c.cross(e)),
+        b.dot(rhs.cross(e)),
+        b.dot(c.cross(rhs)),
+    ) * (1.0 / det);
+    let drive = (lam * z0.norm()).min(eps);
     let ((u0, u1), (v0, v1)) = n.domain();
     let span = (u1 - u0).hypot(v1 - v0) * norm_inv;
     // How far the sheet at the edge's own end, the vertex's parameters, lies from the vertex: the
@@ -157,6 +176,11 @@ pub(super) fn reach(n: &NurbsSurface, guess: Vec2, vertex: Point3, edge: &Edge) 
     let w_end = end.norm();
     let clear = edge.clear / norm_a - w_end;
     let tau = tangent.norm();
+    if dbg {
+        eprintln!(
+            "DBG R off={off:.3e} tau={tau:.3e} clear={clear:.3e} lam={lam:.3e} eps={eps:.3e} w_end={w_end:.3e}"
+        );
+    }
     if off >= tol::LINEAR || !(tau > 0.0) || !(clear > 0.0) {
         return None;
     }
@@ -168,10 +192,28 @@ pub(super) fn reach(n: &NurbsSurface, guess: Vec2, vertex: Point3, edge: &Edge) 
     let across = tangent.dot(nn).signum() * end.dot(nn);
     let side = |t: f64| across + sin * t - bend * t * t;
     // Within `lo` of its end along it the edge stays within the tolerance of the vertex, so a
-    // meeting there is the vertex: the sheet's speed within `rho` of the pinch is at most
-    // `|e| + ε + (K₂ + K₃ρ/2)ρ`.
-    let lo =
-        |rho: f64, k3: f64| (tol::LINEAR - off) / (e.norm() + eps + (k2 + 0.5 * k3 * rho) * rho);
+    // meeting there is the vertex. At `t` along it the edge runs within `2·bend·t` of its end's
+    // direction, so across the kernel at most `sin + 2·bend·t`, and lies within `w_end + t` of
+    // the pinch; the sheet's speed along it is then at most `(sin + 2·bend·t)·|e| + ε` and
+    // `K₂ρ + K₃ρ²/2` more at `ρ`. Its mean over `[0, x]` bounds the run to `x`, and each `x`
+    // whose bound is past the tolerance bounds `lo` from above.
+    let lo = |rho: f64, k3: f64| {
+        let slow = |x: f64| {
+            let r = w_end + x;
+            sin * e.norm() + eps + bend * x * e.norm() + k2 * r + 0.5 * k3 * r * r
+        };
+        let room = tol::LINEAR - off;
+        let mut x = rho;
+        let mut best = room / slow(rho);
+        for _ in 0..60 {
+            let next = room / slow(x);
+            if next <= x {
+                best = best.max(next);
+            }
+            x *= 0.5;
+        }
+        best
+    };
     // The pairs are taken within `far` of the pinch, and the edge's place within `near` of it;
     // the far radius trades room for the pairs against the cusp's width, so each of a few is
     // proved and the one leaving the edge the most room kept.
@@ -182,7 +224,7 @@ pub(super) fn reach(n: &NurbsSurface, guess: Vec2, vertex: Point3, edge: &Edge) 
     for j in 1..=6 {
         let far = (1.0 - 0.5_f64.powi(j)) * top.min(widest);
         let k3 = third(far);
-        let Some(cusp) = Cusp::new(lam, eps, k2n, k3, far) else {
+        let Some(cusp) = Cusp::new(lam, drive, k2n, k3, far) else {
             continue;
         };
         // An edge place within `reach` of the pinch; its partner lies within `far`, below the
@@ -201,6 +243,18 @@ pub(super) fn reach(n: &NurbsSurface, guess: Vec2, vertex: Point3, edge: &Edge) 
         let (lo, hi) = (lo(far, k3).min(far - w_end), reach + w_end);
         let f = |t: f64| side(t) - cusp.at(cusp.far(t + w_end));
         let ok = reach > 0.0 && far < greater && (lo >= hi || (f(lo) > 0.0 && f(hi) > 0.0));
+        if dbg {
+            eprintln!("DBG R drive={drive:.3e} eps={eps:.3e}");
+        }
+        if dbg {
+            eprintln!(
+                "DBG R j={j} far={far:.3e} reach={reach:.3e} sin={sin:.3} across={across:.3e} lo={lo:.3e} hi={hi:.3e} f(lo)={:.3e} f(hi)={:.3e} greater={greater:.3e} aq={:.3e} bq={:.3e}",
+                f(lo),
+                f(hi),
+                cusp.aq,
+                cusp.bq
+            );
+        }
         if ok && best.is_none_or(|(n0, _)| reach > n0) {
             best = Some((reach, far));
         }

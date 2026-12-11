@@ -125,6 +125,10 @@ pub(crate) fn crossings(
     while let Some((p, q, same, depth)) = stack.pop() {
         count += 1;
         if count > BUDGET {
+            eprintln!(
+                "DBG budget depth={depth} p=({:?},{:?}) q=({:?},{:?})",
+                p.bez.lo, p.bez.hi, q.bez.lo, q.bez.hi
+            );
             open.get_or_insert(Undecided {
                 at: p.bbox.center(),
             });
@@ -143,7 +147,21 @@ pub(crate) fn crossings(
             {
                 continue;
             }
-            match rootless(s, &p, &q, first, second) {
+            let r = rootless(s, &p, &q, first, second, periods);
+            if (p.bez.hi.x - p.bez.lo.x).min(q.bez.hi.x - q.bez.lo.x) < 1e-4 {
+                let pe = ((first.patch)(&p.bez), (second.patch)(&p.bez));
+                let qe = ((first.patch)(&q.bez), (second.patch)(&q.bez));
+                eprintln!(
+                    "DBG RL depth={depth} r={:?} p=({:?},{:?}) pe={pe:?} q=({:?},{:?}) qe={qe:?}",
+                    r.as_ref()
+                        .map_err(|h| h.as_ref().map(|h| (h.first, h.in_u))),
+                    p.bez.lo,
+                    p.bez.hi,
+                    q.bez.lo,
+                    q.bez.hi
+                );
+            }
+            match r {
                 Ok(()) => continue,
                 Err(h) => hint = h,
             }
@@ -151,6 +169,18 @@ pub(crate) fn crossings(
         let near = same || close(&p.bez, &q.bez, periods) || pole.meets(&p.bez, &q.bez);
         if near && flat(&[&p.bez, &q.bez]) {
             continue;
+        }
+        // Where the sheet is one-to-one over both, two places on it meet only where they are one.
+        // Where it is not, the way it fails is the way to split.
+        let mut way = None;
+        // Across a seam the pair's box in the parameters is not the one between them.
+        if near && close(&p.bez, &q.bez, (None, None)) {
+            let lo = Vec2::new(p.bez.lo.x.min(q.bez.lo.x), p.bez.lo.y.min(q.bez.lo.y));
+            let hi = Vec2::new(p.bez.hi.x.max(q.bez.hi.x), p.bez.hi.y.max(q.bez.hi.y));
+            match injective(s, lo, hi) {
+                Ok(()) => continue,
+                Err(w) => way = w,
+            }
         }
         // Both within the tolerance of one point: a crossing there is that point, which the
         // places the two sheets meet beyond it, a split away, stand for.
@@ -163,6 +193,12 @@ pub(crate) fn crossings(
             // A pair the caller has traced the crossing of holds no other it could tell apart.
             if known(&p.bez, &q.bez) == Known::Traced {
                 continue;
+            }
+            if open.is_none() {
+                eprintln!(
+                    "DBG neardepth p=({:?},{:?}) q=({:?},{:?})",
+                    p.bez.lo, p.bez.hi, q.bez.lo, q.bez.hi
+                );
             }
             open.get_or_insert(Undecided {
                 at: p.bbox.center(),
@@ -206,8 +242,15 @@ pub(crate) fn crossings(
                 Settled::Unsettled if depth >= MAX_DEPTH => match known(&p.bez, &q.bez) {
                     Known::Traced => continue,
                     Known::Deeper if depth < NEAR_DEPTH => {}
-                    _ if near && depth < NEAR_DEPTH => {}
+                    // Near, or where Krawczyk's test names a way to split, the pair is split on.
+                    _ if (near || hint.is_some()) && depth < NEAR_DEPTH => {}
                     _ => {
+                        if open.is_none() {
+                            eprintln!(
+                                "DBG max near={near} p=({:?},{:?}) q=({:?},{:?})",
+                                p.bez.lo, p.bez.hi, q.bez.lo, q.bez.hi
+                            );
+                        }
                         open.get_or_insert(Undecided {
                             at: p.bbox.center(),
                         });
@@ -218,7 +261,7 @@ pub(crate) fn crossings(
             }
         }
         if same {
-            let [a, b] = p.bez.halves(p.bez.longer_in_u()).map(Node::new);
+            let [a, b] = p.bez.halves(steer(s, &p.bez, way)).map(Node::new);
             for (x, y, one) in [(&a, &a, true), (&b, &b, true), (&a, &b, false)] {
                 if pair(x, y) {
                     stack.push((x.clone(), y.clone(), one, depth + 1));
@@ -229,19 +272,19 @@ pub(crate) fn crossings(
         // Krawczyk's test on the edge's image names the way whose split shrinks its spread most.
         let (big, small, in_u) = match hint {
             Some(Split { first: true, in_u }) => {
-                let w = in_u.unwrap_or_else(|| p.bez.longer_in_u());
+                let w = steer(s, &p.bez, in_u);
                 (p, q, w)
             }
             Some(Split { first: false, in_u }) => {
-                let w = in_u.unwrap_or_else(|| q.bez.longer_in_u());
+                let w = steer(s, &q.bez, in_u);
                 (q, p, w)
             }
             None if p.bbox.diagonal() >= q.bbox.diagonal() => {
-                let w = p.bez.longer_in_u();
+                let w = steer(s, &p.bez, way);
                 (p, q, w)
             }
             None => {
-                let w = q.bez.longer_in_u();
+                let w = steer(s, &q.bez, way);
                 (q, p, w)
             }
         };
@@ -548,6 +591,7 @@ fn rootless(
     q: &Node,
     first: &Part,
     second: &Part,
+    periods: (Option<f64>, Option<f64>),
 ) -> std::result::Result<(), Option<Split>> {
     let Some((c, range)) = first.plane else {
         return Err(None);
@@ -567,14 +611,48 @@ fn rootless(
             return Err(None);
         };
         for (pts, ts) in &stretches {
-            match krawczyk(s, pts, *ts, &o.bez) {
+            // The edge lies on its own sheet, so a patch reaching it holds the edge's own points
+            // as roots; where the sheet is one-to-one over both, those are all it holds.
+            let gb = boxed(std::iter::once(pts.as_slice()));
+            let lo = Vec2::new(gb[0].0.min(o.bez.lo.x), gb[1].0.min(o.bez.lo.y));
+            let hi = Vec2::new(gb[0].1.max(o.bez.hi.x), gb[1].1.max(o.bez.hi.y));
+            // Only a patch near the edge's can hold the edge's own points.
+            let way = if close(&e.bez, &o.bez, periods) && close(&e.bez, &o.bez, (None, None)) {
+                match injective(s, lo, hi) {
+                    Ok(()) => continue,
+                    Err(way) => way,
+                }
+            } else {
+                None
+            };
+            let k = krawczyk(s, pts, *ts, &o.bez);
+            // Not one-to-one over both: the edge's patch, the larger, is split first, so the
+            // pair's box comes clear of where the sheet folds rather than the other is shaved.
+            let size = |b: &Bezier| (b.hi.x - b.lo.x).hypot(b.hi.y - b.lo.y);
+            if !matches!(k, Krawczyk::Missed) && size(&e.bez) > size(&o.bez) {
+                return Err(Some(Split {
+                    first: e_first,
+                    in_u: way,
+                }));
+            }
+            match k {
                 Krawczyk::Missed => {}
                 Krawczyk::Split(None) => return Err(None),
-                // Along the edge, its own patch is split; across the other, that patch that way.
+                // Along the edge, its own patch is split the way the stretch runs; across the
+                // other, that patch that way.
                 Krawczyk::Split(Some(0)) => {
+                    let (lo, hi) = pts.iter().fold(
+                        (Vec2::new(f64::MAX, f64::MAX), Vec2::new(f64::MIN, f64::MIN)),
+                        |(lo, hi), x| {
+                            (
+                                Vec2::new(lo.x.min(x.x), lo.y.min(x.y)),
+                                Vec2::new(hi.x.max(x.x), hi.y.max(x.y)),
+                            )
+                        },
+                    );
                     return Err(Some(Split {
                         first: e_first,
-                        in_u: None,
+                        in_u: Some(hi.x - lo.x >= hi.y - lo.y),
                     }));
                 }
                 Krawczyk::Split(Some(axis)) => {
@@ -666,6 +744,101 @@ fn boxed<'a>(nets: impl Iterator<Item = &'a [Vec3]> + Clone) -> [Iv; 3] {
     [of(|v| v.x), of(|v| v.y), of(|v| v.z)]
 }
 
+/// The nets of `S_u` and `S_v` over the parameter box from `lo` to `hi`, from every patch of `s`
+/// it meets cut to it; `None` where it meets none.
+fn derivative_nets(s: &NurbsSurface, lo: Vec2, hi: Vec2) -> Option<[Vec<Vec<Vec3>>; 2]> {
+    let mut nets = [Vec::new(), Vec::new()];
+    for b in s
+        .beziers()
+        .iter()
+        .filter(|b| b.lo.x <= hi.x && lo.x <= b.hi.x && b.lo.y <= hi.y && lo.y <= b.hi.y)
+    {
+        let local = |x: f64, a: f64, z: f64| ((x - a) / (z - a)).clamp(0.0, 1.0);
+        let su = (local(lo.x, b.lo.x, b.hi.x), local(hi.x, b.lo.x, b.hi.x));
+        let sv = (local(lo.y, b.lo.y, b.hi.y), local(hi.y, b.lo.y, b.hi.y));
+        for (w, (i, j)) in [(1, 0), (0, 1)].into_iter().enumerate() {
+            let (rows, cols, net) = partial(b, i, j);
+            nets[w].push(net_cut(rows, cols, &net, su, sv));
+        }
+    }
+    (!nets[0].is_empty()).then_some(nets)
+}
+
+/// Bounds on `S_u` and `S_v` over the parameter box from `lo` to `hi`, coordinate by coordinate.
+fn derivatives(s: &NurbsSurface, lo: Vec2, hi: Vec2) -> Option<([Iv; 3], [Iv; 3])> {
+    let [nu, nv] = derivative_nets(s, lo, hi)?;
+    Some((
+        boxed(nu.iter().map(|n| n.as_slice())),
+        boxed(nv.iter().map(|n| n.as_slice())),
+    ))
+}
+
+/// Whether `s` is one-to-one on the parameter box from `lo` to `hi`: for `a`, `b` in it,
+/// `S(a) − S(b) = M·(a − b)` with `M` the mean of `DS` between them, in the hull of its nets
+/// over the box. `Y` the least-squares inverse of `DS` at the middle, each entry of `Y·DS` is
+/// bounded by `Y`'s row against each control point, so near-parallel partials keep their
+/// cancellation; where those bounds `R` on `|I − Y·M|` have spectral radius below one, every
+/// such `M` has rank two, so `S(a) = S(b)` only at `a = b` (A. Neumaier, "Interval Methods for
+/// Systems of Equations", 1990, sections 3.2 and 4.1).
+/// `Err` names the way to split where it is not: `u` (`true`) where `u`'s diagonal entry is the
+/// worse.
+fn injective(s: &NurbsSurface, lo: Vec2, hi: Vec2) -> std::result::Result<(), Option<bool>> {
+    if s.weights().is_some() {
+        return Err(None);
+    }
+    let Some(nets) = derivative_nets(s, lo, hi) else {
+        return Err(None);
+    };
+    let (_, pu, pv) = s.d1(0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y));
+    let (a, b, c) = (pu.dot(pu), pu.dot(pv), pv.dot(pv));
+    let det = a * c - b * b;
+    if !(det > 0.0) {
+        return Err(None);
+    }
+    let y = [
+        (pu * c - pv * b) * (1.0 / det),
+        (pv * a - pu * b) * (1.0 / det),
+    ];
+    let r: [[f64; 2]; 2] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            let range = Iv::hull(nets[j].iter().flatten().map(|x| y[i].dot(*x)));
+            let delta = if i == j { 1.0 } else { 0.0 };
+            (delta - range.0).abs().max((delta - range.1).abs())
+        })
+    });
+    if (lo.y - 2.9087).abs() < 3e-3 && (lo.x - 0.4488).abs() < 1e-3 {
+        eprintln!(
+            "DBG INJ r={:.3e} {:.3e} {:.3e} {:.3e} sin={:.3e} |su|={:.3e} |sv|={:.3e} lo=({:.9},{:.9}) hi=({:.9},{:.9})",
+            r[0][0],
+            r[0][1],
+            r[1][0],
+            r[1][1],
+            pu.cross(pv).norm() / (pu.norm() * pv.norm()),
+            pu.norm(),
+            pv.norm(),
+            lo.x,
+            lo.y,
+            hi.x,
+            hi.y
+        );
+    }
+    if r[0][0] < 1.0 && r[1][1] < 1.0 && (1.0 - r[0][0]) * (1.0 - r[1][1]) > r[0][1] * r[1][0] {
+        return Ok(());
+    }
+    Err(Some(r[0][0] >= r[1][1]))
+}
+
+/// The way to halve the patch `b` of `s`: `way` where the patch is not already the narrower that
+/// way in its share of the domain, else its longer way, so no split shaves it to a sliver.
+fn steer(s: &NurbsSurface, b: &Bezier, way: Option<bool>) -> bool {
+    let ((u0, u1), (v0, v1)) = s.domain();
+    let wider_u = (b.hi.x - b.lo.x) / (u1 - u0) >= (b.hi.y - b.lo.y) / (v1 - v0);
+    match way {
+        Some(w) if w == wider_u => w,
+        _ => b.longer_in_u(),
+    }
+}
+
 /// Whether the stretch of the parameter curve with control points `pts` over `(ta, tb)` meets the
 /// patch `o` of `s` nowhere: Krawczyk's operator `x₀ − Y·F(x₀) + (I − Y·J(X))·(X − x₀)`, `Y` the
 /// inverse of `F`'s derivative at the box's middle and `J(X)` its derivative's bounds over the box
@@ -687,27 +860,9 @@ fn krawczyk(s: &NurbsSurface, pts: &[Vec3], (ta, tb): (f64, f64), o: &Bezier) ->
     let dg = boxed(std::iter::once(steps.as_slice()));
     let gb = boxed(std::iter::once(pts));
     let (glo, ghi) = (Vec2::new(gb[0].0, gb[1].0), Vec2::new(gb[0].1, gb[1].1));
-    // `S_u` and `S_v` over the curve's box, from every patch of `s` it meets.
-    let mut su_nets = Vec::new();
-    let mut sv_nets = Vec::new();
-    for b in s
-        .beziers()
-        .iter()
-        .filter(|b| b.lo.x <= ghi.x && glo.x <= b.hi.x && b.lo.y <= ghi.y && glo.y <= b.hi.y)
-    {
-        let local = |x: f64, lo: f64, hi: f64| ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
-        let su = (local(glo.x, b.lo.x, b.hi.x), local(ghi.x, b.lo.x, b.hi.x));
-        let sv = (local(glo.y, b.lo.y, b.hi.y), local(ghi.y, b.lo.y, b.hi.y));
-        for (i, j, out) in [(1, 0, &mut su_nets), (0, 1, &mut sv_nets)] {
-            let (rows, cols, net) = partial(b, i, j);
-            out.push(net_cut(rows, cols, &net, su, sv));
-        }
-    }
-    if su_nets.is_empty() {
+    let Some((gu, gv)) = derivatives(s, glo, ghi) else {
         return Krawczyk::Split(None);
-    }
-    let gu = boxed(su_nets.iter().map(|n| n.as_slice()));
-    let gv = boxed(sv_nets.iter().map(|n| n.as_slice()));
+    };
     let (r1, c1, ou) = partial(o, 1, 0);
     let (r2, c2, ov) = partial(o, 0, 1);
     if r1 * c1 == 0 || r2 * c2 == 0 {
@@ -752,26 +907,32 @@ fn krawczyk(s: &NurbsSurface, pts: &[Vec3], (ta, tb): (f64, f64), o: &Bezier) ->
         return Krawczyk::Split(None);
     };
     let f = [f0.x, f0.y, f0.z];
-    // Each way's share of the spread, its most in any row: the way to split to shrink it most
-    // (R. B. Kearfott, "Rigorous Global Search", 1996, chapter 5). A way already within the
-    // tolerance in space is not split, so the halving ends.
-    let mut smear = [0.0f64; 3];
+    // Each way's share of the row nearest excluding, its own width counted in: the way to split
+    // to bring that row to exclude soonest (R. B. Kearfott, "Rigorous Global Search", 1996,
+    // chapter 5). A way already within the tolerance in space is not split, so the halving ends.
+    let mut share = [0.0f64; 3];
+    let mut nearest = f64::INFINITY;
     let mut inside = true;
     for i in 0..3 {
         let shift: f64 = (0..3).map(|k| y[i][k] * f[k]).sum();
-        let mut spread = 0.0;
+        let mut parts = [0.0f64; 3];
         for j in 0..3 {
             let m: f64 = (0..3).map(|k| y[i][k] * jx[k][j].mid()).sum();
             let r: f64 = (0..3).map(|k| y[i][k].abs() * jx[k][j].rad()).sum();
             let delta = if i == j { 1.0 } else { 0.0 };
-            let part = ((delta - m).abs() + r) * rad[j];
-            smear[j] = smear[j].max(part);
-            spread += part;
+            parts[j] = ((delta - m).abs() + r) * rad[j];
         }
+        let spread: f64 = parts.iter().sum();
         if shift.abs() > spread + rad[i] {
             return Krawczyk::Missed;
         }
         inside &= shift.abs() + spread < rad[i];
+        let ratio = (spread + rad[i]) / shift.abs();
+        if ratio < nearest {
+            nearest = ratio;
+            parts[i] += rad[i];
+            share = parts;
+        }
     }
     // The operator inside the box: the box holds a root (R. E. Moore, 1977), and no split
     // excludes it.
@@ -787,7 +948,7 @@ fn krawczyk(s: &NurbsSurface, pts: &[Vec3], (ta, tb): (f64, f64), o: &Bezier) ->
     };
     let axis = (0..3)
         .filter(|&j| extent(j) > tol::LINEAR)
-        .max_by(|&a, &b| smear[a].total_cmp(&smear[b]));
+        .max_by(|&a, &b| share[a].total_cmp(&share[b]));
     Krawczyk::Split(axis)
 }
 

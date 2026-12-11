@@ -701,7 +701,7 @@ pub(super) fn apply(ctx: &mut Ctx, plane: &mut Plane, plan: CuspPlan, period: Op
     let CuspPlan { chains, curves } = plan;
 
     let mut end_verts: Vec<(Option<usize>, Option<usize>)> = vec![(None, None); chains.len()];
-    let mut piece_splits: BTreeMap<usize, Vec<(f64, usize)>> = BTreeMap::new();
+    let mut piece_splits: BTreeMap<usize, Vec<(f64, usize, Vec2)>> = BTreeMap::new();
     let mut link_splits: BTreeMap<usize, Vec<(usize, f64, usize, Vec2)>> = BTreeMap::new();
     let mut new_verts: Vec<(Point3, usize)> = Vec::new();
 
@@ -753,7 +753,7 @@ pub(super) fn apply(ctx: &mut Ctx, plane: &mut Plane, plan: CuspPlan, period: Op
                     } else {
                         let v = ctx.vertex(p_on);
                         new_verts.push((p_on, v));
-                        piece_splits.entry(leaf).or_default().push((t, v));
+                        piece_splits.entry(leaf).or_default().push((t, v, br.q));
                         v
                     };
                     link_splits
@@ -782,9 +782,25 @@ pub(super) fn apply(ctx: &mut Ctx, plane: &mut Plane, plan: CuspPlan, period: Op
             }
         });
         list.dedup_by(|a, b| a.1 == b.1);
+        // Each part keeps the piece's curve in the plane, cut where the split lies on it there.
+        let image = ctx.images.get(&q).cloned();
+        let on_image = |at: Option<Vec2>| {
+            let (_, c, r, _) = image.as_ref()?;
+            Some(match at {
+                Some(at) => {
+                    crate::boolean::csi::curve_distance(c, *r, Point3::new(at.x, at.y, 0.0)).1
+                }
+                None => r.1,
+            })
+        };
         let mut subs = Vec::new();
-        let mut from = (pg.range.0, pg.v0);
-        for (t, v) in list.into_iter().chain(std::iter::once((pg.range.1, pg.v1))) {
+        let mut from = (pg.range.0, pg.v0, image.as_ref().map(|i| i.2.0));
+        let last = (pg.range.1, pg.v1, None);
+        for (t, v, at) in list
+            .into_iter()
+            .map(|(t, v, q)| (t, v, Some(q)))
+            .chain(std::iter::once(last))
+        {
             ctx.pieces.push(PieceGeom {
                 curve: pg.curve.clone(),
                 range: (from.0, t),
@@ -792,8 +808,13 @@ pub(super) fn apply(ctx: &mut Ctx, plane: &mut Plane, plan: CuspPlan, period: Op
                 v1: v,
                 tol: pg.tol,
             });
-            subs.push(ctx.pieces.len() - 1);
-            from = (t, v);
+            let sub = ctx.pieces.len() - 1;
+            subs.push(sub);
+            let s = on_image(at);
+            if let (Some((e, c, _, pad)), Some(s0), Some(s1)) = (&image, from.2, s) {
+                ctx.images.insert(sub, (*e, c.clone(), (s0, s1), *pad));
+            }
+            from = (t, v, s);
         }
         ctx.subs.insert(q, subs);
     }

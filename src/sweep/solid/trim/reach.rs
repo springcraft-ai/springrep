@@ -210,7 +210,7 @@ impl<'a> Reach<'a> {
     /// could be the highest or a peak to search: between two samples `j` apart the depth is at
     /// most the mean of the two and of `j` steps' change, and a sample two steps under the highest
     /// is no such peak, nor is one a step under `above`.
-    fn deepest_past(&self, p: Point3, above: Option<f64>) -> (f64, f64) {
+    pub(crate) fn deepest_past(&self, p: Point3, above: Option<f64>) -> (f64, f64) {
         let n = self.backs.len() - 1;
         let step = self.step(p);
         let past = above.unwrap_or(f64::NEG_INFINITY);

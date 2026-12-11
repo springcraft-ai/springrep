@@ -355,7 +355,35 @@ fn walk(
                 .is_some_and(|m| m.0.dist(p.lerp(r, 0.5)) < 0.1 * p.dist(r)),
         };
         let mut accepted = None;
-        while h >= h_min {
+        // A known point of both surfaces just ahead is not stepped past: where the surfaces touch
+        // the curve there is settled only to a few millionths, and a step over it misses it by
+        // more. The step stops at it, and lands on it where it is joined to `p`.
+        let on_both = |k: Point3| {
+            let kuv = (a.project_near(k, uv.0), b.project_near(k, uv.1));
+            let off = a
+                .eval(kuv.0.x, kuv.0.y)
+                .dist(k)
+                .max(b.eval(kuv.1.x, kuv.1.y).dist(k));
+            (off <= tol::LINEAR).then_some(kuv)
+        };
+        let ahead_known = known
+            .iter()
+            .copied()
+            .filter(|&k| {
+                let along = (k - p).dot(t);
+                along > tol::LINEAR && along < h && ((k - p) - t * along).norm() < 0.25 * along
+            })
+            .min_by(|x, y| (*x - p).dot(t).total_cmp(&(*y - p).dot(t)));
+        if let Some(k) = ahead_known {
+            h = h.min((k - p).dot(t));
+            if let Some(kuv) = on_both(k)
+                && tangent(a, b, kuv).is_none_or(|tr| (tr * sign).dot(t) > MAX_TURN.cos())
+                && linked(k)
+            {
+                accepted = Some((k, kuv));
+            }
+        }
+        while accepted.is_none() && h >= h_min {
             if let Some((r, ruv)) = next(h) {
                 if same_surface && uv_sep(a, ruv.0, ruv.1) <= min_sep {
                     h *= 0.5;

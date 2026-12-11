@@ -456,6 +456,14 @@ fn fit_lifted(
             let worst = errs.iter().map(|e| e.2).fold(0.0, f64::max);
             return Ok((Curve::BSpline(spline), (params[0], params[last]), worst));
         }
+        if round >= 12 {
+            eprintln!("DBG FITSLOW round={round} n={} ends={:?} lifted={}", ss.len(), ends, lift.is_some());
+        }
+        if next.len() > most || round == 19 {
+            let mut bad: Vec<(f64, f64, f64)> = (0..last).filter(|&i| errs[i].1 > FIT).map(|i| (ss[i], ss[i + 1], errs[i].1)).collect();
+            bad.sort_by(|x, y| y.2.total_cmp(&x.2));
+            eprintln!("DBG FITROUND round={round} n={} most={most} nbad={} worst={:?}", ss.len(), bad.len(), &bad[..bad.len().min(4)]);
+        }
         if next.len() > most {
             break;
         }
