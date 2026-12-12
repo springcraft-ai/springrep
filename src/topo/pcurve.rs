@@ -106,10 +106,12 @@ pub(crate) fn fit_spline(
         along.push(along[along.len() - 1] + w[0].dist(w[1]));
     }
     let total = along[along.len() - 1].max(1e-300);
-    // Points all on one parameter line keep to it: there the pcurve is that line exactly.
-    let held = if pts.iter().all(|q| q.x == pts[0].x) {
+    // Points all on one parameter line keep to it: there the pcurve is that line exactly. A
+    // point worked out by another sum than the first may differ from it by the rounding of one.
+    let same = |a: f64, b: f64| (a - b).abs() <= 2.0 * f64::EPSILON * a.abs().max(b.abs());
+    let held = if pts.iter().all(|q| same(q.x, pts[0].x)) {
         Some(true)
-    } else if pts.iter().all(|q| q.y == pts[0].y) {
+    } else if pts.iter().all(|q| same(q.y, pts[0].y)) {
         Some(false)
     } else {
         None
@@ -125,12 +127,7 @@ pub(crate) fn fit_spline(
             continue;
         }
         let p = curve.eval(t);
-        let q = if s.eval(q.x, q.y).dist(p) <= SPLINE_FIT {
-            Some(*q)
-        } else {
-            settle(s, p, *q, held)
-        };
-        if let Some(q) = q {
+        if let Some(q) = settle(s, p, *q, held) {
             ts.push(t);
             uvs.push(q);
         }
@@ -198,14 +195,15 @@ fn nearest_param(curve: &Curve, p: Point3, guess: f64, (lo, hi): (f64, f64)) -> 
     }
 }
 
-/// Parameters near `uv` where `s` reaches `p` to within a tenth of [`SPLINE_FIT`], by damped
-/// Gauss–Newton steps, each the least change that meets the linearised map; with `held`, `u`
-/// (`Some(true)`) or `v` stays as it is.
+/// Parameters near `uv` where `s` reaches `p` to within [`SPLINE_FIT`], settled to its foot on `s`
+/// by damped Gauss–Newton steps (Nocedal and Wright 2006, ch. 10), each the least change that meets
+/// the linearized map; with `held`, `u` (`Some(true)`) or `v` stays as it is.
 fn settle(s: &Surface, p: Point3, mut uv: Vec2, held: Option<bool>) -> Option<Vec2> {
+    let eps = 1e-14 * (1.0 + p.norm());
     for _ in 0..64 {
         let (at, su, sv) = s.d1(uv.x, uv.y);
         let r = p - at;
-        if r.norm() <= 0.1 * SPLINE_FIT {
+        if r.norm() <= eps {
             return Some(uv);
         }
         let (a, b, d) = (su.dot(su), su.dot(sv), sv.dot(sv));
@@ -219,6 +217,9 @@ fn settle(s: &Surface, p: Point3, mut uv: Vec2, held: Option<bool>) -> Option<Ve
             return None;
         }
         uv = Vec2::new(uv.x + x, uv.y + y);
+        if (su * x + sv * y).norm() <= eps {
+            break;
+        }
     }
     let at = s.eval(uv.x, uv.y);
     (at.dist(p) <= SPLINE_FIT).then_some(uv)
@@ -1095,6 +1096,180 @@ mod tests {
             let t = -1.0 + 0.01 * i as f64;
             let uv = spline_uv(&spline, t);
             assert!(uv.dist(Vec2::new(t, t)) <= 1e-9, "{t}: {uv:?}");
+            let off = sheet.eval(uv.x, uv.y).dist(curve.eval(t));
+            assert!(off <= SPLINE_FIT, "{t}: {off:e}");
+        }
+    }
+
+    // A short final span whose penultimate point lies slightly off the curve tangentially (still
+    // within SPLINE_FIT) produces a large slope error that causes cubic interpolation to overshoot
+    // on the neighboring span unless every interior point is settled to its foot on the surface.
+    #[test]
+    fn a_spline_pcurve_settles_points_beside_a_short_end_span() {
+        use crate::geom::{Line, Plane};
+        let plane = Surface::Plane(Plane {
+            frame: Frame::new(Point3::ZERO, Vec3::Z, Vec3::X).unwrap(),
+        });
+        for z_off in [0.0, 0.4 * SPLINE_FIT] {
+            let curve = Curve::Line(Line {
+                origin: Point3::new(0.0, 0.0, z_off),
+                dir: Vec3::new(1.0, 1.0, 0.0),
+            });
+            let mut pts: Vec<Vec2> = (0..32)
+                .map(|i| {
+                    let t = i as f64 / 32.0;
+                    Vec2::new(t, t)
+                })
+                .collect();
+            // Penultimate point 1e-8 before t = 1, perturbed tangentially by 2e-9 (< 0.1*SPLINE_FIT).
+            pts.push(Vec2::new(1.0 - 1e-8 + 2e-9, 1.0 - 1e-8 - 2e-9));
+            pts.push(Vec2::new(1.0, 1.0));
+            let spline = fit_spline(&plane, &curve, (0.0, 1.0), &pts)
+                .expect("short end span must settle and fit");
+            for i in 0..=200 {
+                let t = i as f64 / 200.0;
+                let uv = spline_uv(&spline, t);
+                let off = plane.eval(uv.x, uv.y).dist(curve.eval(t));
+                assert!(off <= SPLINE_FIT, "z_off={z_off:e} t={t}: off={off:e}");
+            }
+            let near = 1.0 - 5e-7;
+            let uv = spline_uv(&spline, near);
+            let off = plane.eval(uv.x, uv.y).dist(curve.eval(near));
+            assert!(off <= SPLINE_FIT, "z_off={z_off:e} near end: off={off:e}");
+        }
+    }
+
+    // A sheet's last span along `u`, a few thousand-millionths of the parameter wide, as the end
+    // of a swept sheet at a line where its derivative drops rank leaves it, and a curve along a
+    // parameter line inside that span. Its points lie on the line to the rounding of a sum, one
+    // of them the next number up, as two ways of working one parameter out leave them. They
+    // keep to the line: settled free of it their feet slide thousands of times the span's width
+    // along the sheet, the spline through them runs out past the sheet's end, and nothing
+    // settles from there. The span and the curve are as the kernel's own sweep of a gear tooth
+    // left them.
+    #[test]
+    fn a_spline_pcurve_on_a_parameter_line_to_rounding_keeps_to_the_line() {
+        let (lo, hi) = (0.5581989367369833, 0.5581989390865961);
+        let (v0, v1) = (-7.0239080360010915, 7.006775116829645);
+        let net: [[f64; 3]; 12] = [
+            [31.455950681934308, -1.4022234412121448, 16.567640407135233],
+            [19.051520311721376, -0.8492666027470495, 10.034309276658071],
+            [31.455950681838807, -1.4022234412078856, 16.567640407084944],
+            [19.051520311625875, -0.8492666027427924, 10.034309276607773],
+            [31.455950681743296, -1.402223441203624, 16.567640407034663],
+            [19.051520311530375, -0.8492666027385354, 10.034309276557476],
+            [31.455950681647792, -1.4022234411993637, 16.56764040698438],
+            [19.051520311434878, -0.8492666027342781, 10.034309276507178],
+            [31.45595068155232, -1.4022234411951182, 16.567640406934032],
+            [19.05152031133937, -0.8492666027300211, 10.034309276456877],
+            [31.45595068145683, -1.4022234411908625, 16.567640406883733],
+            [19.051520311243888, -0.8492666027257637, 10.034309276406585],
+        ];
+        let knots: Vec<f64> = vec![
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.8759573830848089,
+            1.3139360746267315,
+            1.7519147661686476,
+            2.1898934577105713,
+            2.627872149252491,
+            3.065850840794411,
+            3.503829532336333,
+            3.9418082238782466,
+            4.37978691542017,
+            4.817765606962095,
+            5.255744298504007,
+            5.693722990045934,
+            6.131701681587849,
+            6.5696803731297715,
+            7.007659064671695,
+            7.445637756213606,
+            7.883616447755529,
+            8.321595139297452,
+            8.759573830839363,
+            9.19755252238129,
+            9.635531213923214,
+            10.073509905465125,
+            10.511488597007048,
+            10.949467288548972,
+            11.387445980090886,
+            11.825424671632803,
+            12.263403363174724,
+            12.701382054716644,
+            13.139360746258564,
+            14.015318129340052,
+            14.015318129340052,
+            14.015318129340052,
+            14.015318129340052,
+        ];
+        let poles: Vec<[f64; 3]> = vec![
+            [19.06510442326392, -0.8498721468463408, 10.041463936991654],
+            [19.32324705311433, -0.8613794652268648, 10.17742594781299],
+            [19.710460998845743, -0.8786404432505053, 10.381368962191603],
+            [20.226746259594975, -0.9016550805083485, 10.65329298180097],
+            [20.613960205186952, -0.9189160584660564, 10.857235996449194],
+            [21.00117415077082, -0.9361770364199238, 11.061179011113158],
+            [21.388388096356852, -0.95343801437482, 11.2651220257729],
+            [21.775602041942314, -0.9706989923294417, 11.46906504043378],
+            [22.162815987527924, -0.9879599702841363, 11.673008055094346],
+            [22.5500299331135, -1.005220948238811, 11.876951069754998],
+            [22.93724387869908, -1.022481926193491, 12.080894084415633],
+            [23.32445782428466, -1.0397429041481698, 12.284837099076261],
+            [23.71167176987024, -1.057003882102849, 12.488780113736905],
+            [24.098885715455815, -1.0742648600575277, 12.69272312839753],
+            [24.4860996610414, -1.091525838012207, 12.896666143058175],
+            [24.87331360662698, -1.1087868159668866, 13.100609157718804],
+            [25.260527552212558, -1.126047793921565, 13.304552172379442],
+            [25.647741497798133, -1.1433087718762447, 13.508495187040074],
+            [26.034955443383712, -1.1605697498309229, 13.712438201700712],
+            [26.4221693889693, -1.1778307277856028, 13.916381216361346],
+            [26.809383334554866, -1.1950917057402812, 14.120324231021975],
+            [27.196597280140463, -1.2123526836949612, 14.32426724568262],
+            [27.583811225726038, -1.2296136616496396, 14.528210260343243],
+            [27.971025171311602, -1.2468746396043173, 14.732153275003892],
+            [28.35823911689721, -1.2641356175590026, 14.93609628966449],
+            [28.745453062482724, -1.2813965955136555, 15.140039304325242],
+            [29.132667008068523, -1.298657573468435, 15.34398231898546],
+            [29.51988095365331, -1.3159185514227405, 15.547925333647635],
+            [29.907094899241834, -1.3331795293788133, 15.751868348302555],
+            [30.294308844816427, -1.3504405073282895, 15.95581136298449],
+            [30.810594105651166, -1.3734551446270515, 16.227735382425678],
+            [31.1978080509861, -1.390716122463303, 16.431678397570515],
+            [31.45595068230357, -1.4022234415392207, 16.567640405545212],
+        ];
+        let u0: f64 = 0.5581989384714465;
+        let ctrl: Vec<Point3> = net.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
+        let sheet = Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (5, 1),
+                ([[lo; 6], [hi; 6]].concat(), vec![v0, v0, v1, v1]),
+                (6, 2),
+                ctrl,
+                None,
+            )
+            .unwrap(),
+        ));
+        let range = (knots[0], knots[knots.len() - 1]);
+        let poles: Vec<Vec3> = poles.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
+        let curve = Curve::BSpline(BSpline::new(3, knots, poles).unwrap());
+        let next = f64::from_bits(u0.to_bits() + 1);
+        let pts = [
+            Vec2::new(u0, 6.991410093340341),
+            Vec2::new(next, 2.2915604140145476),
+            Vec2::new(u0, -2.4082892653112395),
+            Vec2::new(u0, -7.0239080360010915),
+        ];
+        let spline = fit_spline(&sheet, &curve, range, &pts).expect("fits along the line");
+        for i in 0..=400 {
+            let t = range.0 + (range.1 - range.0) * i as f64 / 400.0;
+            let uv = spline_uv(&spline, t);
+            assert!(
+                (uv.x - u0).abs() <= 4.0 * f64::EPSILON,
+                "{t}: {:e}",
+                uv.x - u0
+            );
             let off = sheet.eval(uv.x, uv.y).dist(curve.eval(t));
             assert!(off <= SPLINE_FIT, "{t}: {off:e}");
         }
