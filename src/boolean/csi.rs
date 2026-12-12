@@ -403,7 +403,13 @@ fn numeric_hits(c: &Curve, range: (f64, f64), s: &Surface, boxes: &mut CurveBoxe
     cuts.push(range.1);
     let n = if cuts.len() > 2 { 12 } else { 96 };
     let mut track = Tracker::new(s);
-    let mut f = |t: f64| track.at(c.eval(t));
+    // Every distance read, by the parameter it was read at.
+    let mut read: HashMap<u64, f64> = HashMap::default();
+    let mut f = |t: f64| {
+        let d = track.at(c.eval(t));
+        read.insert(t.to_bits(), d);
+        d
+    };
     let Surface::Nurbs(ns) = s else {
         let (ts, on) = sampled_roots(&mut f, &cuts, n);
         return Hits { ts, on_surface: on };
@@ -452,6 +458,38 @@ fn numeric_hits(c: &Curve, range: (f64, f64), s: &Surface, boxes: &mut CurveBoxe
             on_surface: true,
         };
     }
+    // The samples' changes of sign miss two crossings between neighbours, as where the curve
+    // goes in through one wall of a trough and out through the other. The search by halving
+    // misses none, each root proved alone in its box: its finds that the samples did not give
+    // are meetings too. It is not run over a stretch between two samples that both lie within
+    // the tolerance of the surface, where the curve runs along the surface and the halving would
+    // not end: the samples' answer stands there.
+    let within = |t: &f64| {
+        read.get(&t.to_bits())
+            .is_some_and(|d| d.abs() <= tol::LINEAR)
+    };
+    let mut clear: Vec<(f64, f64)> = Vec::new();
+    for w in samples.windows(2) {
+        if w.iter().all(within) {
+            continue;
+        }
+        match clear.last_mut() {
+            Some(last) if last.1 == w[0] => last.1 = w[1],
+            _ => clear.push((w[0], w[1])),
+        }
+    }
+    for stretch in clear {
+        let Some(found) = super::pierce::roots(c, stretch, ns) else {
+            continue;
+        };
+        for x in found {
+            let p = c.eval(x.t);
+            if !ts.iter().any(|&t| c.eval(t).dist(p) <= tol::LINEAR) {
+                ts.push(x.t);
+            }
+        }
+    }
+    ts.sort_by(f64::total_cmp);
     Hits {
         ts,
         on_surface: false,
@@ -2855,6 +2893,40 @@ mod tests {
                     s.kind()
                 );
             }
+        }
+    }
+    // The circle of radius 30 about the z axis passes through a trough 0.57 wide: the sheet
+    // x = 29.9 + u², y = 1 + u, in through one wall and out through the other. The two crossings
+    // lie within one part in 96 of the circle, 1.96 along it.
+    #[test]
+    fn a_circle_meets_both_walls_of_a_trough_narrower_than_a_ninety_sixth_of_it() {
+        use crate::geom::NurbsSurface;
+        let ctrl = [(30.9, 0.0), (28.9, 1.0), (30.9, 2.0)]
+            .iter()
+            .flat_map(|&(x, y)| [Vec3::new(x, y, -1.0), Vec3::new(x, y, 3.0)])
+            .collect();
+        let knots = (
+            vec![-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 4.0, 4.0],
+        );
+        let trough = Surface::Nurbs(Box::new(
+            NurbsSurface::new((2, 1), knots, (3, 2), ctrl, None).unwrap(),
+        ));
+        let circle = Curve::Circle(Circle {
+            frame: Frame::WORLD,
+            radius: 30.0,
+        });
+        let hits = curve_surface(&circle, (0.0, std::f64::consts::TAU), &trough);
+        assert!(!hits.on_surface);
+        // Where the circle is at y = 1 + u, it is on the sheet where x² + y² = 900.
+        let off = |u: f64| (29.9 + u * u).powi(2) + (1.0 + u).powi(2) - 900.0;
+        let mut us: Vec<f64> = (hits.ts.iter()).map(|&t| 30.0 * t.sin() - 1.0).collect();
+        us.sort_by(f64::total_cmp);
+        assert_eq!(us.len(), 2, "{us:?}");
+        assert!(us[0] < 0.0 && us[1] > 0.0, "{us:?}");
+        for u in us {
+            // The sheet's x changes by 2u for one of u, and 60 times its error is that of x².
+            assert!(off(u).abs() <= 60.0 * tol::LINEAR, "{u}: {}", off(u));
         }
     }
 }

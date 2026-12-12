@@ -2707,3 +2707,98 @@ fn closed_form_faces_but_planes_are_on_one_surface_where_their_surfaces_say() {
     }
     assert!(asked > 100 && one > 10);
 }
+
+// A notch 0.57 wide in the rim of a disc of radius 30: the solid between the trough
+// x = 29.9 + (y − 1)² and the plane x = 30.9. Each of the disc's two circular edges goes in
+// through one wall of the trough and out through the other within one part in 96 of its length.
+#[test]
+fn a_notch_narrower_than_a_ninety_sixth_of_a_rim_is_cut_from_it() {
+    use crate::geom::{NurbsCurve, NurbsSurface};
+    use crate::step::{PartFace, Parts, solid_of};
+    let section = [(30.9, 0.0), (28.9, 1.0), (30.9, 2.0)];
+    let trough = Surface::Nurbs(Box::new(
+        NurbsSurface::new(
+            (2, 1),
+            (
+                vec![-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 4.0, 4.0],
+            ),
+            (3, 2),
+            (section.iter())
+                .flat_map(|&(x, y)| [Vec3::new(x, y, -1.0), Vec3::new(x, y, 3.0)])
+                .collect(),
+            None,
+        )
+        .unwrap(),
+    ));
+    let arc = |z: f64| {
+        let ctrl = section.iter().map(|&(x, y)| Vec3::new(x, y, z)).collect();
+        let knots = vec![-1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+        Curve::Nurbs(Box::new(NurbsCurve::new(2, knots, ctrl, None).unwrap()))
+    };
+    let points = vec![
+        Vec3::new(30.9, 0.0, -1.0),
+        Vec3::new(30.9, 0.0, 3.0),
+        Vec3::new(30.9, 2.0, -1.0),
+        Vec3::new(30.9, 2.0, 3.0),
+    ];
+    let line = |a: usize, b: usize| {
+        let (l, _) = Line::through(points[a], points[b]).unwrap();
+        (Curve::Line(l), a, b)
+    };
+    let edges = vec![
+        line(0, 1),
+        line(2, 3),
+        (arc(-1.0), 0, 2),
+        (arc(3.0), 1, 3),
+        line(0, 2),
+        line(1, 3),
+    ];
+    let flat = |o: usize, n: Vec3, x: Vec3| {
+        Surface::Plane(Plane {
+            frame: Frame::new(points[o], n, x).unwrap(),
+        })
+    };
+    let face = |surface: Surface, reversed: bool, lp: &[(usize, bool)]| PartFace {
+        surface,
+        reversed,
+        loops: vec![lp.to_vec()],
+        names: Default::default(),
+        shell: 0,
+    };
+    let (f, r) = (false, true);
+    let notch = solid_of(&Parts {
+        points: points.clone(),
+        edges,
+        faces: vec![
+            face(trough, true, &[(0, f), (3, f), (1, r), (2, r)]),
+            face(
+                flat(0, Vec3::X, Vec3::Y),
+                false,
+                &[(4, f), (1, f), (5, r), (0, r)],
+            ),
+            face(flat(0, -Vec3::Z, Vec3::X), false, &[(2, f), (4, r)]),
+            face(flat(1, Vec3::Z, Vec3::X), false, &[(5, f), (3, r)]),
+        ],
+    })
+    .unwrap();
+    assert!(crate::check::check(&notch).is_empty());
+    // The notch's section is the parabola's segment, two thirds of the 2 by 1 box about it.
+    assert!((measure::volume(&notch) - 4.0 * 4.0 / 3.0).abs() <= tol::LINEAR);
+    let disc = crate::primitive::cylinder(&Frame::WORLD, 30.0, 2.0, "disc").unwrap();
+    let left = difference(&disc, &notch).unwrap();
+    let taken = intersection(&disc, &notch).unwrap();
+    for b in [&left, &taken] {
+        let issues = crate::check::check(b);
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+    let (whole, cut) = (measure::volume(&disc), measure::volume(&taken));
+    // What is taken lies between the parabola and the circle, over the chord between where
+    // they meet, 0.57 long, and is under 0.09 deep: more than a hundredth, less than a tenth.
+    assert!(cut > 0.01 && cut < 0.1, "{cut}");
+    assert!(
+        (measure::volume(&left) + cut - whole).abs() <= 1e-6,
+        "the disc {whole:.9}, what is left {:.9}, what is taken {cut:.9}",
+        measure::volume(&left)
+    );
+}

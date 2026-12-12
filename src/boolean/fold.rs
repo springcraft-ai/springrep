@@ -479,6 +479,66 @@ fn solve3(m: [[f64; 3]; 3], r: [f64; 3]) -> Option<[f64; 3]> {
     }))
 }
 
+/// A Bézier curve's control points cut to `[a, b]` of its parameter (de Casteljau).
+pub(super) fn cut(pts: &[Vec3], a: f64, b: f64) -> Vec<Vec3> {
+    let split = |line: &[Vec3], x: f64| -> (Vec<Vec3>, Vec<Vec3>) {
+        let mut level = line.to_vec();
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        while !level.is_empty() {
+            left.push(level[0]);
+            right.push(level[level.len() - 1]);
+            level = level
+                .windows(2)
+                .map(|p| p[0] * (1.0 - x) + p[1] * x)
+                .collect();
+        }
+        right.reverse();
+        (left, right)
+    };
+    let left = split(pts, b).0;
+    if b > 0.0 { split(&left, a / b).1 } else { left }
+}
+
+/// An interval of reals.
+#[derive(Clone, Copy)]
+pub(super) struct Iv(pub f64, pub f64);
+
+impl Iv {
+    fn hull(xs: impl Iterator<Item = f64>) -> Iv {
+        xs.fold(Iv(f64::INFINITY, f64::NEG_INFINITY), |a, x| {
+            Iv(a.0.min(x), a.1.max(x))
+        })
+    }
+    pub(super) fn mid(self) -> f64 {
+        0.5 * (self.0 + self.1)
+    }
+    pub(super) fn rad(self) -> f64 {
+        0.5 * (self.1 - self.0)
+    }
+}
+
+/// Each coordinate's interval over the points of nets.
+pub(super) fn boxed<'a>(nets: impl Iterator<Item = &'a [Vec3]> + Clone) -> [Iv; 3] {
+    let of = |f: fn(&Vec3) -> f64| Iv::hull(nets.clone().flat_map(|n| n.iter().map(f)));
+    [of(|v| v.x), of(|v| v.y), of(|v| v.z)]
+}
+
+/// The inverse of a 3 × 3 matrix by cofactors; `None` where it is singular.
+pub(super) fn inverse(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let c = |r: usize, k: usize| {
+        let (r1, r2) = ((r + 1) % 3, (r + 2) % 3);
+        let (k1, k2) = ((k + 1) % 3, (k + 2) % 3);
+        m[r1][k1] * m[r2][k2] - m[r1][k2] * m[r2][k1]
+    };
+    let det = m[0][0] * c(0, 0) + m[0][1] * c(0, 1) + m[0][2] * c(0, 2);
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    Some(std::array::from_fn(|i| {
+        std::array::from_fn(|j| c(j, i) / det)
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -23,6 +23,7 @@ mod fold;
 mod hulls;
 mod march;
 mod near;
+mod pierce;
 mod plane;
 mod same;
 pub(crate) mod sew;

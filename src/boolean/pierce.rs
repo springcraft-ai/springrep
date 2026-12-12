@@ -1,0 +1,586 @@
+//! Where a curve passes through a polynomial spline surface, on every sheet of it: the roots of
+//! `F(t, u, v) = C(t) − S(u, v)`, each stretch of the curve against each Bézier patch its box
+//! meets, the pair halved until Krawczyk's operator over it either misses the box, which then
+//! holds no root, or falls inside it, which then holds exactly one, found by Newton's method from
+//! its middle (Krawczyk, "Newton-Algorithmen zur Bestimmung von Nullstellen mit
+//! Fehlerschranken", Computing 4, 1969; Moore, "A test for existence of solutions to nonlinear
+//! systems", SIAM J. Numer. Anal. 14, 1977). A pair halved to within the tolerance of one point
+//! with neither settled is a place the curve touches the surface, or runs along it.
+//!
+//! A search that follows the surface's nearest point along the curve reads one sheet: where the
+//! surface passes near itself, a root on the other sheet beside a touch of the first is missed.
+
+use super::fold::{Iv, boxed, cut as curve_cut, inverse};
+use crate::{
+    geom::{Bezier, Curve, NurbsSurface, nets::partial},
+    math::{Aabb, Vec2, Vec3},
+    tol,
+};
+
+/// How many pairs are tested at most: past it the search gives up.
+const BUDGET: usize = 400_000;
+
+/// A point of the curve on the surface: the curve's parameter, the surface's, and whether the
+/// curve passes through the surface there (a root proved alone in its box) or was only found
+/// within the tolerance of it (a touch, or a root on a patch's side).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pierce {
+    pub t: f64,
+    pub uv: Vec2,
+    pub through: bool,
+}
+
+/// A stretch of a curve: a polynomial piece by its Bézier points, or a stretch of a circle or an
+/// ellipse.
+#[derive(Clone)]
+enum Arc<'a> {
+    Poly(Vec<Vec3>, (f64, f64)),
+    Conic(&'a Curve, (f64, f64)),
+}
+
+impl Arc<'_> {
+    fn range(&self) -> (f64, f64) {
+        match self {
+            Arc::Poly(_, r) | Arc::Conic(_, r) => *r,
+        }
+    }
+
+    /// A box that holds the stretch.
+    fn bbox(&self) -> Aabb {
+        match self {
+            Arc::Poly(pts, _) => {
+                let mut bb = Aabb::EMPTY;
+                for &p in pts {
+                    bb.add(p);
+                }
+                bb
+            }
+            Arc::Conic(c, (a, b)) => c.bbox(*a, *b),
+        }
+    }
+
+    /// Bounds on the stretch's derivative: a polynomial's from its hodograph's points; a conic's
+    /// derivative is the conic about the origin a quarter turn on.
+    fn slopes(&self) -> [Iv; 3] {
+        match self {
+            Arc::Poly(pts, (a, b)) => {
+                let k = (pts.len() - 1) as f64 / (b - a);
+                let steps: Vec<Vec3> = pts.windows(2).map(|w| (w[1] - w[0]) * k).collect();
+                boxed(std::iter::once(steps.as_slice()))
+            }
+            Arc::Conic(c, (a, b)) => {
+                let q = std::f64::consts::FRAC_PI_2;
+                let about = match c {
+                    Curve::Circle(ci) => {
+                        let mut ci = ci.clone();
+                        ci.frame.origin = Vec3::ZERO;
+                        Curve::Circle(ci)
+                    }
+                    Curve::Ellipse(e) => {
+                        let mut e = e.clone();
+                        e.frame.origin = Vec3::ZERO;
+                        Curve::Ellipse(e)
+                    }
+                    _ => unreachable!("a conic stretch is a circle's or an ellipse's"),
+                };
+                let bb = about.bbox(a + q, b + q);
+                [
+                    Iv(bb.min.x, bb.max.x),
+                    Iv(bb.min.y, bb.max.y),
+                    Iv(bb.min.z, bb.max.z),
+                ]
+            }
+        }
+    }
+
+    fn halves(&self) -> [Self; 2] {
+        match self {
+            Arc::Poly(pts, (a, b)) => {
+                let m = 0.5 * (a + b);
+                [
+                    Arc::Poly(curve_cut(pts, 0.0, 0.5), (*a, m)),
+                    Arc::Poly(curve_cut(pts, 0.5, 1.0), (m, *b)),
+                ]
+            }
+            Arc::Conic(c, (a, b)) => {
+                let m = 0.5 * (a + b);
+                [Arc::Conic(c, (*a, m)), Arc::Conic(c, (m, *b))]
+            }
+        }
+    }
+}
+
+/// The stretches of `c` over `range`; `None` for a curve neither polynomial nor a conic.
+fn arcs(c: &Curve, (t0, t1): (f64, f64)) -> Option<Vec<Arc<'_>>> {
+    let (a, z) = (t0.min(t1), t0.max(t1));
+    if z.is_nan() || a.is_nan() || z <= a {
+        return Some(Vec::new());
+    }
+    match c {
+        Curve::Line(_) => Some(vec![Arc::Poly(vec![c.eval(a), c.eval(z)], (a, z))]),
+        Curve::Circle(_) | Curve::Ellipse(_) => {
+            // No stretch over more than an eighth of a turn, so its derivative's box is tight.
+            let n = ((z - a) / std::f64::consts::FRAC_PI_4).ceil().max(1.0) as usize;
+            Some(
+                (0..n)
+                    .map(|k| {
+                        let at = |k: usize| a + (z - a) * k as f64 / n as f64;
+                        Arc::Conic(c, (at(k), at(k + 1)))
+                    })
+                    .collect(),
+            )
+        }
+        Curve::BSpline(s) if !s.is_periodic() => {
+            let mut ks = vec![a];
+            ks.extend(s.breakpoints(a, z));
+            ks.push(z);
+            ks.windows(2)
+                .filter(|w| w[1] > w[0])
+                .map(|w| {
+                    s.segment(w[0], w[1])
+                        .ok()
+                        .map(|x| Arc::Poly(x.control_points().to_vec(), (w[0], w[1])))
+                })
+                .collect()
+        }
+        _ => None,
+    }
+}
+
+fn meets(a: &Aabb, b: &Aabb) -> bool {
+    (0..3).all(|k| a.min[k] <= b.max[k] + tol::LINEAR && b.min[k] <= a.max[k] + tol::LINEAR)
+}
+
+/// What Krawczyk's operator makes of a stretch against a patch.
+enum Verdict {
+    /// It misses the box: no root there.
+    Missed,
+    /// It falls inside the box: exactly one root there.
+    One,
+    /// Neither.
+    Open,
+}
+
+/// Every point where `c` over `range` meets `s` over its patches that `keep` holds, in order
+/// along the curve; `None` where the curve or the surface is not one the search reads (a
+/// rational surface, a curve neither polynomial nor a conic) or it runs past its budget, as
+/// where the curve lies along the surface.
+#[cfg(test)]
+pub(crate) fn pierce(
+    c: &Curve,
+    range: (f64, f64),
+    s: &NurbsSurface,
+    keep: &dyn Fn(&Bezier) -> bool,
+) -> Option<Vec<Pierce>> {
+    search(c, range, s, keep, true)
+}
+
+/// The points of [`pierce`] over the whole of `s` that are roots, where `c` is on `s`: not the
+/// places where it only comes within the tolerance of `s`, which a box that holds no root is
+/// ruled out without. Where the curve leaves the surface at a shallow angle, or runs beside it,
+/// that is settled in boxes far wider than the tolerance, which the search for touches must
+/// come down to all along such a stretch.
+pub(crate) fn roots(c: &Curve, range: (f64, f64), s: &NurbsSurface) -> Option<Vec<Pierce>> {
+    search(c, range, s, &|_| true, false)
+}
+
+fn search(
+    c: &Curve,
+    range: (f64, f64),
+    s: &NurbsSurface,
+    keep: &dyn Fn(&Bezier) -> bool,
+    touches: bool,
+) -> Option<Vec<Pierce>> {
+    if s.weights().is_some() {
+        return None;
+    }
+    let beziers = s.beziers();
+    let tree = s.patch_tree();
+    let mut stack: Vec<(Arc, Bezier)> = Vec::new();
+    for arc in arcs(c, range)? {
+        let bb = arc.bbox();
+        let pad = Vec3::new(tol::LINEAR, tol::LINEAR, tol::LINEAR);
+        let mut near = Vec::new();
+        tree.query(
+            &Aabb {
+                min: bb.min - pad,
+                max: bb.max + pad,
+            },
+            &mut near,
+        );
+        for k in near {
+            if keep(&beziers[k]) {
+                stack.push((arc.clone(), beziers[k].clone()));
+            }
+        }
+    }
+    let mut out: Vec<Pierce> = Vec::new();
+    let mut count = 0;
+    while let Some((arc, patch)) = stack.pop() {
+        count += 1;
+        if count > BUDGET {
+            return None;
+        }
+        let (ab, pb) = (arc.bbox(), patch.bbox());
+        if !meets(&ab, &pb) {
+            continue;
+        }
+        let (ta, tb) = arc.range();
+        let dc = arc.slopes();
+        let (r1, c1, ou) = partial(&patch, 1, 0);
+        let (r2, c2, ov) = partial(&patch, 0, 1);
+        if r1 * c1 == 0 || r2 * c2 == 0 {
+            return None;
+        }
+        let (qu, qv) = (
+            boxed(std::iter::once(ou.as_slice())),
+            boxed(std::iter::once(ov.as_slice())),
+        );
+        let x0 = [
+            0.5 * (ta + tb),
+            0.5 * (patch.lo.x + patch.hi.x),
+            0.5 * (patch.lo.y + patch.hi.y),
+        ];
+        let rad = [
+            0.5 * (tb - ta),
+            0.5 * (patch.hi.x - patch.lo.x),
+            0.5 * (patch.hi.y - patch.lo.y),
+        ];
+        // How far the pair reaches in space each way.
+        let most = |b: &[Iv; 3]| {
+            b.iter()
+                .map(|x| x.0.abs().max(x.1.abs()).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        };
+        let extent = [
+            2.0 * rad[0] * most(&dc),
+            2.0 * rad[1] * most(&qu),
+            2.0 * rad[2] * most(&qv),
+        ];
+        let (pc, ct) = c.d1(x0[0]);
+        let (ps, su, sv) = s.d1(x0[1], x0[2]);
+        let f0 = pc - ps;
+        // Within the tolerance of one point: where the two meet there, they touch, or the root
+        // lies on a side of the patch, its neighbour's too.
+        if extent.iter().all(|&e| e <= 0.25 * tol::LINEAR) {
+            if f0.norm() <= tol::LINEAR {
+                // A root on a side of the box is in neither half alone, and comes down to here
+                // from both: where the derivative has its full rank there, Newton's method
+                // reaches the root from within the tolerance of it.
+                let near: [f64; 3] = std::array::from_fn(|i| {
+                    let rate = [ct, su, sv][i].norm();
+                    rad[i] + 4.0 * tol::LINEAR / rate.max(f64::MIN_POSITIVE)
+                });
+                let found = match newton(c, s, x0, near) {
+                    Some((t, uv)) => Pierce {
+                        t: t.clamp(ta, tb),
+                        uv,
+                        through: true,
+                    },
+                    None if !touches => continue,
+                    None => Pierce {
+                        t: x0[0],
+                        uv: Vec2::new(x0[1], x0[2]),
+                        through: false,
+                    },
+                };
+                out.push(found);
+            }
+            continue;
+        }
+        // The two points' difference is known to the rounding of each.
+        let noise = 64.0 * f64::EPSILON * (pc.norm() + ps.norm());
+        // Along a direction `n` the difference changes over the box by no more than its
+        // derivative's bounds along `n` times the box's half-widths, by the mean value theorem:
+        // where it is further from zero than that at the middle, it vanishes nowhere in the
+        // box. Along the surface's normal that rules out a curve that leaves the surface at a
+        // shallow angle, or runs beside it, from boxes far wider than its distance, which
+        // Krawczyk's test, with the derivative near to losing its rank there, leaves open down
+        // to boxes of that distance. It holds no root, though the two may be within the
+        // tolerance of each other there.
+        let apart = |n: Vec3| {
+            let reach: f64 = [dc, neg(qu), neg(qv)]
+                .iter()
+                .zip(rad)
+                .map(|(j, r)| {
+                    let (mid, half) = (0..3).fold((0.0, 0.0), |(m, h), k| {
+                        (m + n[k] * j[k].mid(), h + n[k].abs() * j[k].rad())
+                    });
+                    (f64::abs(mid) + half) * r
+                })
+                .sum();
+            n.dot(f0).abs() - 2.0 * noise > reach * (1.0 + 8.0 * f64::EPSILON)
+        };
+        if !touches
+            && [su.cross(sv), f0]
+                .iter()
+                .any(|n| n.unit().is_some_and(apart))
+        {
+            continue;
+        }
+        let verdict = krawczyk(f0, noise, [ct, -su, -sv], [dc, neg(qu), neg(qv)], rad);
+        match verdict {
+            Verdict::Missed => continue,
+            Verdict::One => {
+                if let Some((t, uv)) = newton(c, s, x0, rad) {
+                    out.push(Pierce {
+                        t,
+                        uv,
+                        through: true,
+                    });
+                    continue;
+                }
+            }
+            Verdict::Open => {}
+        }
+        let way = (0..3)
+            .max_by(|&a, &b| extent[a].total_cmp(&extent[b]))
+            .unwrap_or(0);
+        match way {
+            0 => {
+                for half in arc.halves() {
+                    stack.push((half, patch.clone()));
+                }
+            }
+            w => {
+                for half in patch.halves(w == 1) {
+                    stack.push((arc.clone(), half));
+                }
+            }
+        }
+    }
+    // A root is found from each patch it lies on a side of, and a touch from every pair along
+    // the band where the curve keeps within the tolerance of the surface: along the curve, the
+    // finds that follow one another on one sheet within the tolerance are one meeting, a proved
+    // root where it holds one, else the place the two come nearest.
+    out.sort_by(|a, b| a.t.total_cmp(&b.t));
+    let gap = |x: &Pierce| c.eval(x.t).dist(s.eval(x.uv.x, x.uv.y));
+    let mut groups: Vec<Vec<Pierce>> = Vec::new();
+    for x in out {
+        let p = c.eval(x.t);
+        let joins = |g: &Vec<Pierce>| {
+            g.iter()
+                .rev()
+                .take(8)
+                .any(|k| c.eval(k.t).dist(p) <= 4.0 * tol::LINEAR && same_sheet(s, k.uv, x.uv))
+        };
+        match groups.iter_mut().rev().find(|g| joins(g)) {
+            Some(g) => g.push(x),
+            None => groups.push(vec![x]),
+        }
+    }
+    let mut kept: Vec<Pierce> = Vec::new();
+    for g in groups {
+        let roots: Vec<Pierce> = g.iter().copied().filter(|x| x.through).collect();
+        if roots.is_empty() {
+            kept.extend(g.into_iter().min_by(|a, b| gap(a).total_cmp(&gap(b))));
+            continue;
+        }
+        for x in roots {
+            let p = c.eval(x.t);
+            if !kept.iter().any(|k| {
+                k.through && c.eval(k.t).dist(p) <= tol::LINEAR && same_sheet(s, k.uv, x.uv)
+            }) {
+                kept.push(x);
+            }
+        }
+    }
+    kept.sort_by(|a, b| a.t.total_cmp(&b.t));
+    Some(kept)
+}
+
+/// Whether two parameters of `s` a hair apart in space lie a hair apart on it too: the way from
+/// one to the other in the parameters is no longer on the surface than a few times the tolerance.
+fn same_sheet(s: &NurbsSurface, a: Vec2, b: Vec2) -> bool {
+    let (_, su, sv) = s.d1(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+    let d = b - a;
+    (su * d.x + sv * d.y).norm() <= 16.0 * tol::LINEAR
+}
+
+fn neg(b: [Iv; 3]) -> [Iv; 3] {
+    b.map(|x| Iv(-x.1, -x.0))
+}
+
+/// Krawczyk's operator `x₀ − Y·F(x₀) + (I − Y·J(X))·(X − x₀)` for the box of half-widths `rad`
+/// about `x₀`, with `F(x₀) = f0`, `F`'s derivative at `x₀` the columns `j0`, `Y` its inverse and
+/// `J(X)` the columns' bounds `jx` over the box. `f0` is known to within `noise` in each
+/// coordinate, and the verdict holds whatever it is within that: a root on a side of the box,
+/// which the operator's image reaches exactly, is not ruled out by rounding from that box and
+/// from its neighbour both.
+fn krawczyk(f0: Vec3, noise: f64, j0: [Vec3; 3], jx: [[Iv; 3]; 3], rad: [f64; 3]) -> Verdict {
+    let m: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|k| j0[k][r]));
+    let Some(y) = inverse(m) else {
+        return Verdict::Open;
+    };
+    let f = [f0.x, f0.y, f0.z];
+    let mut inside = true;
+    for i in 0..3 {
+        let shift: f64 = (0..3).map(|k| y[i][k] * f[k]).sum();
+        // How far the shift may be out, and the sum of its terms' own rounding.
+        let slack = (0..3).map(|k| y[i][k].abs()).sum::<f64>() * noise
+            + 4.0 * f64::EPSILON * (0..3).map(|k| (y[i][k] * f[k]).abs()).sum::<f64>();
+        let mut spread = 0.0;
+        for j in 0..3 {
+            let mid: f64 = (0..3).map(|k| y[i][k] * jx[j][k].mid()).sum();
+            let r: f64 = (0..3).map(|k| y[i][k].abs() * jx[j][k].rad()).sum();
+            let delta = if i == j { 1.0 } else { 0.0 };
+            spread += ((delta - mid).abs() + r) * rad[j];
+        }
+        if !shift.is_finite() || !spread.is_finite() {
+            return Verdict::Open;
+        }
+        if shift.abs() - slack > (spread + rad[i]) * (1.0 + 4.0 * f64::EPSILON) {
+            return Verdict::Missed;
+        }
+        inside &= shift.abs() + slack + spread < rad[i];
+    }
+    if inside { Verdict::One } else { Verdict::Open }
+}
+
+/// The root of `C(t) = S(u, v)` in the box of half-widths `rad` about `x0`, which holds exactly
+/// one, by Newton's method from `x0`.
+fn newton(c: &Curve, s: &NurbsSurface, x0: [f64; 3], rad: [f64; 3]) -> Option<(f64, Vec2)> {
+    let mut x = x0;
+    for _ in 0..40 {
+        let (pc, ct) = c.d1(x[0]);
+        let (ps, su, sv) = s.d1(x[1], x[2]);
+        let f = pc - ps;
+        let m: [[f64; 3]; 3] = std::array::from_fn(|r| [ct[r], -su[r], -sv[r]]);
+        let y = inverse(m)?;
+        let step: [f64; 3] =
+            std::array::from_fn(|i| -(y[i][0] * f.x + y[i][1] * f.y + y[i][2] * f.z));
+        for i in 0..3 {
+            x[i] += step[i];
+        }
+        if (0..3).any(|i| (x[i] - x0[i]).abs() > rad[i] * (1.0 + 1e-9) + 1e-15) {
+            return None;
+        }
+        if (0..3).all(|i| step[i].abs() <= 1e-15 * (1.0 + x[i].abs())) || f.norm() == 0.0 {
+            break;
+        }
+    }
+    let gap = c.eval(x[0]).dist(s.eval(x[1], x[2]));
+    (gap <= 1e-3 * tol::LINEAR).then_some((x[0], Vec2::new(x[1], x[2])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{geom::Line, math::Point3};
+
+    /// Two sheets of one surface a thousandth apart: the strip `y ∈ [0, 1]` of the plane `z = 0`
+    /// folded over at `x = 1` and brought back above itself, leaning down to meet it at `x = 0`.
+    fn folded() -> NurbsSurface {
+        let h = 1e-3;
+        // Across u: out along x, round the fold, and back, the upper sheet a thousandth above.
+        let rows = [
+            (0.0, 0.0),
+            (0.5, 0.0),
+            (1.0, 0.0),
+            (1.2, 0.5 * h),
+            (1.0, h),
+            (0.5, h),
+            (0.0, h),
+        ];
+        let mut ctrl = Vec::new();
+        for (x, z) in rows {
+            for y in [0.0, 1.0] {
+                ctrl.push(Point3::new(x, y, z));
+            }
+        }
+        let knots = (
+            vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        );
+        NurbsSurface::new((3, 1), knots, (7, 2), ctrl, None).unwrap()
+    }
+
+    #[test]
+    fn a_line_through_two_sheets_a_hair_apart_meets_both() {
+        let s = folded();
+        let (line, len) =
+            Line::through(Point3::new(0.4, 0.5, -0.01), Point3::new(0.6, 0.5, 0.01)).unwrap();
+        let c = Curve::Line(line);
+        let hits = pierce(&c, (0.0, len), &s, &|_| true).expect("a search");
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits.iter().all(|h| h.through), "{hits:?}");
+        for h in &hits {
+            let gap = c.eval(h.t).dist(s.eval(h.uv.x, h.uv.y));
+            assert!(gap <= 1e-3 * tol::LINEAR, "{gap:e}");
+        }
+        // One on each sheet: the lower before the fold in u, the upper past it.
+        assert!(hits[0].uv.x < 0.5 && hits[1].uv.x > 0.5, "{hits:?}");
+    }
+
+    #[test]
+    fn a_line_between_two_sheets_a_hair_apart_meets_neither() {
+        let s = folded();
+        let (line, len) =
+            Line::through(Point3::new(0.3, 0.5, 5e-4), Point3::new(0.7, 0.5, 5e-4)).unwrap();
+        let c = Curve::Line(line);
+        let hits = pierce(&c, (0.0, len), &s, &|_| true).expect("a search");
+        assert!(hits.is_empty(), "{hits:?}");
+    }
+
+    #[test]
+    fn a_root_on_a_line_a_patch_is_halved_at_is_found() {
+        use crate::{geom::Circle, math::Frame};
+        let ctrl = [(30.9, 0.0), (28.9, 1.0), (30.9, 2.0)]
+            .iter()
+            .flat_map(|&(x, y)| [Vec3::new(x, y, -1.0), Vec3::new(x, y, 3.0)])
+            .collect();
+        let knots = (
+            vec![-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 4.0, 4.0],
+        );
+        let trough = NurbsSurface::new((2, 1), knots, (3, 2), ctrl, None).unwrap();
+        // Where the circle is at y = 1 + u, it is on the sheet where x² + y² = 900.
+        let off = |u: f64| (29.9 + u * u).powi(2) + (1.0 + u).powi(2) - 900.0;
+        for z in [-0.5, 0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 2.5] {
+            let circle = Curve::Circle(Circle {
+                frame: Frame::new(Vec3::new(0.0, 0.0, z), Vec3::Z, Vec3::X).unwrap(),
+                radius: 30.0,
+            });
+            let found = pierce(&circle, (0.0, std::f64::consts::TAU), &trough, &|_| true).unwrap();
+            assert_eq!(found.len(), 2, "at z = {z}: {found:?}");
+            assert!(found[0].uv.x < 0.0 && found[1].uv.x > 0.0, "{found:?}");
+            for x in &found {
+                assert!((x.uv.y - (z + 1.0)).abs() <= tol::LINEAR, "{x:?}");
+                // The sheet's x changes by 2u for one of u, and 60 times its error is that of x².
+                assert!(off(x.uv.x).abs() <= 60.0 * tol::LINEAR, "{x:?}");
+            }
+        }
+    }
+    // A dome, one patch of degree 2 each way, and the curve along its middle swung up off it
+    // about its start, to a ten thousandth above at its end: a curve that is on the surface where
+    // it starts and leaves it at a shallow angle. The search for roots finds that one, and rules
+    // the rest of the curve out along the surface's normal without coming down to boxes the
+    // size of the tolerance all along the stretch where the two are that near.
+    #[test]
+    fn a_curve_that_leaves_the_surface_at_a_shallow_angle_has_its_one_root_found() {
+        use crate::geom::BSpline;
+        let heights = [[0.0, 0.5, 0.1], [0.4, 1.2, 0.6], [0.1, 0.7, 0.0]];
+        let at = |i: usize, j: usize| Vec3::new(i as f64 + 0.2 * j as f64, j as f64, heights[i][j]);
+        let ctrl = (0..3).flat_map(|i| (0..3).map(move |j| at(i, j))).collect();
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let dome =
+            NurbsSurface::new((2, 2), (knots.clone(), knots.clone()), (3, 3), ctrl, None).unwrap();
+        // The dome's curve at v = 1/2: each of its points is a quarter, a half and a quarter of
+        // a row's three.
+        let swung = (0..3)
+            .map(|i| {
+                let lift = Vec3::new(0.0, 0.0, 5e-5 * i as f64);
+                at(i, 0) * 0.25 + at(i, 1) * 0.5 + at(i, 2) * 0.25 + lift
+            })
+            .collect();
+        let c = Curve::BSpline(BSpline::new(2, knots, swung).unwrap());
+        let found = roots(&c, (0.0, 1.0), &dome).expect("a search that ends");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].t.abs() <= 1e-9, "{found:?}");
+        assert!(
+            (found[0].uv - Vec2::new(0.0, 0.5)).norm() <= 1e-9,
+            "{found:?}"
+        );
+    }
+}
