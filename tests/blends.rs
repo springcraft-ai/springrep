@@ -3389,3 +3389,84 @@ fn rounds_across_a_slight_kink_toward_their_material_cross_on_a_crease() {
         assert_eq!(rounds.count(), 2, "{kink}");
     }
 }
+
+#[test]
+fn rounds_across_a_slight_kink_away_from_their_material_meet_halfway_round() {
+    // The plate of the test above with its rim kinked away from the plate instead: the upright
+    // edge at the vertex is concave, and the ball, rolling from one rim's round to the other's,
+    // swings round it through the kink. So slight a swing parts from the two rounds, each run on
+    // to the plane halfway round, by about r·kink²/8, far within the tolerance, so the two meet
+    // on that plane, with no patch between them. Their own end sections part by about `kink·r`,
+    // more than the tolerance, so they do meet at a corner. At a kink of 0.01 the swing parts
+    // from them by about 1.6e-5, far past the tolerance, and is a patch of its own.
+    let (r1, r2, h, r) = (30.0, 6.0, 10.0, 1.25);
+    let (from, at, sweep) = (-0.3_f64, 0.375_f64, 1.0_f64);
+    for (kink, patch) in [(-1e-6, false), (-1e-7, false), (-0.01, true)] {
+        let v = Vec2::new(r1 * at.cos(), r1 * at.sin());
+        let polar = |c: Vec2, rad: f64, a: f64| c + Vec2::new(a.cos(), a.sin()) * rad;
+        let center = v - Vec2::new((at + kink).cos(), (at + kink).sin()) * r2;
+        let end = polar(center, r2, at + kink + sweep);
+        let start = polar(Vec2::ZERO, r1, from);
+        let profile = Profile::outline(vec![
+            NamedSegment::line(Vec2::ZERO, start, "s0"),
+            NamedSegment::arc(Vec2::ZERO, r1, from, at - from, "rim1"),
+            NamedSegment::arc(center, r2, at + kink, sweep, "rim2"),
+            NamedSegment::line(end, center, "s3"),
+            NamedSegment::line(center, Vec2::ZERO, "s4"),
+        ]);
+        let body = extrude(&profile, &at_z(0.0), h, "b").unwrap();
+        let out = fillet(&body, &[("b.rim1", "b.end"), ("b.rim2", "b.end")], r, "f").unwrap();
+        assert!(
+            check::check(&out).is_empty(),
+            "{kink}: {:?}",
+            check::check(&out)
+        );
+        // The plan by Green's theorem, and each round's spandrel swept round its rim (Pappus),
+        // as above; the swing adds no more than the wedge about the upright edge it turns
+        // through, within 2r of the edge.
+        let line = |a: Vec2, b: Vec2| 0.5 * (a.x * b.y - b.x * a.y);
+        let arc = |c: Vec2, rad: f64, a0: f64, a1: f64| {
+            0.5 * (rad * rad * (a1 - a0) + rad * c.x * (a1.sin() - a0.sin())
+                - rad * c.y * (a1.cos() - a0.cos()))
+        };
+        let plan = line(Vec2::ZERO, start)
+            + arc(Vec2::ZERO, r1, from, at)
+            + arc(center, r2, at + kink, at + kink + sweep)
+            + line(end, center)
+            + line(center, Vec2::ZERO);
+        let spandrel = r * r * (1.0 - PI / 4.0);
+        let inset = (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI)) * r;
+        let taken = spandrel * ((r1 - inset) * (at - from) + (r2 - inset) * sweep);
+        let volume = plan * h - taken;
+        let corner = 2.0 * r * r * r * kink.abs();
+        let got = measure::volume(&out);
+        assert!(
+            (got - volume).abs() <= corner,
+            "{kink}: volume {got} vs {volume} within {corner}"
+        );
+        // The two meet on the plane through the upright edge halfway round the kink: their
+        // section there runs from the edge, r below the top, to r in from the vertex on the top.
+        let rounds = out
+            .face_ids()
+            .filter(|&f| out.face(f).names.iter().any(|n| n.feature == "f"));
+        assert_eq!(rounds.count(), if patch { 3 } else { 2 }, "{kink}");
+        if patch {
+            continue;
+        }
+        let mid = Vec2::new((at + 0.5 * kink).cos(), (at + 0.5 * kink).sin());
+        let far = v - mid * r;
+        for (what, p) in [
+            ("near", Vec3::new(v.x, v.y, h - r)),
+            ("far", Vec3::new(far.x, far.y, h)),
+        ] {
+            let nearest = out
+                .vertex_ids()
+                .map(|w| out.vertex(w).point.dist(p))
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                nearest <= tol::LINEAR,
+                "{kink}: the section's {what} end is {nearest} off"
+            );
+        }
+    }
+}

@@ -3028,8 +3028,14 @@ pub(super) mod tests {
     /// toward the plate by `kink` at the vertex between them, along an arc of radius 6: each arc
     /// ends on a line through its own center, so a round on it ends square on its section there.
     pub(crate) fn kinked_plate(kink: f64) -> Brep {
-        let (r1, r2) = (30.0, 6.0);
-        let (from, at) = (-0.3_f64, 0.375_f64);
+        kinked_plate_from(kink, -0.3)
+    }
+
+    /// [`kinked_plate`] with its first rim starting at angle `from` about the origin.
+    pub(crate) fn kinked_plate_from(kink: f64, from: f64) -> Brep {
+        let r1 = 30.0;
+        let r2 = 6.0;
+        let at = 0.375_f64;
         let v = Vec2::new(r1 * at.cos(), r1 * at.sin());
         let center = v - Vec2::new((at + kink).cos(), (at + kink).sin()) * r2;
         let sweep = 1.0;
@@ -3061,6 +3067,49 @@ pub(super) mod tests {
                     "f",
                 )
             };
+            let sewn = with(Method::Sewn, &make).unwrap();
+            let tools = with(Method::Tools, &make).unwrap();
+            assert!(
+                check::check(&sewn).is_empty(),
+                "{kink}: {:?}",
+                check::check(&sewn)
+            );
+            let (sa, sv) = measure::area_and_volume(&sewn);
+            let (ta, tv) = measure::area_and_volume(&tools);
+            assert!(
+                (sv - tv).abs() <= 1e-9 * tv,
+                "{kink}: volume {sv} vs the tools' {tv}"
+            );
+            assert!(
+                (sa - ta).abs() <= 1e-9 * ta,
+                "{kink}: area {sa} vs the tools' {ta}"
+            );
+            assert_eq!(sewn.name_counts(), tools.name_counts(), "{kink}");
+        }
+    }
+
+    #[test]
+    fn rounds_across_a_slight_kink_away_from_their_material_are_sewn_halfway_round() {
+        // Kinked away from the plate, the upright edge is concave and the ball swings round it,
+        // so little at these kinks that the two rounds, run on to the plane halfway round, stay
+        // within the tolerance of the swing and meet there: sewn on that plane, each is the
+        // tools' result, which cuts the two pieces in turn, each ended on that plane. Picked
+        // either way round, and with the first rim running round more than half a turn, so its
+        // far end lies behind the plane.
+        let cases = [
+            (-5e-4, -0.3, false),
+            (-1e-6, -0.3, false),
+            (-1e-7, -0.3, false),
+            (-1e-6, -0.3, true),
+            (-1e-6, -3.125, false),
+        ];
+        for (kink, from, reversed) in cases {
+            let body = kinked_plate_from(kink, from);
+            let mut edges = [("b.rim1", "b.end"), ("b.rim2", "b.end")];
+            if reversed {
+                edges.reverse();
+            }
+            let make = || fillet(&body, &edges, 1.25, "f");
             let sewn = with(Method::Sewn, &make).unwrap();
             let tools = with(Method::Tools, &make).unwrap();
             assert!(

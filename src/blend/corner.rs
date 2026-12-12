@@ -186,79 +186,25 @@ struct BaseArc {
 pub(super) fn sharp(body: &Brep, picked: &[Picked], radius: f64) -> Result<Vec<Swallowed>> {
     let r = radius;
     let mut out = Vec::new();
-    let flat_normal = |f: FaceId, p: Point3| match &body.face(f).surface {
-        Surface::Plane(_) => Some(outward(body, f, p)),
-        _ => None,
-    };
     for v in body.vertex_ids() {
-        let at: Vec<EdgeId> = body
-            .edge_ids()
-            .filter(|&e| {
-                let x = body.edge(e);
-                !x.is_degenerate() && (x.start == v || x.end == v)
-            })
-            .collect();
-        if at.len() != 3 {
+        let Some(corner) = sharp_at(body, picked, v, r) else {
+            continue;
+        };
+        // A swing too slight to part from the pieces run on to the plane between them is no
+        // patch of its own: the pieces meet on that plane ([`slight_swing`]).
+        if halfway(body, &corner, r).is_some() {
             continue;
         }
-        let here: Vec<usize> = (0..picked.len())
-            .filter(|&i| at.contains(&picked[i].edge))
-            .collect();
-        let [i, j] = here[..] else { continue };
-        let Some(&c) = at
-            .iter()
-            .find(|&&e| e != picked[i].edge && e != picked[j].edge)
-        else {
-            continue;
-        };
-        let Some(&plate) = picked[i].faces.iter().find(|f| picked[j].faces.contains(f)) else {
-            continue;
-        };
-        let wall = |k: usize| picked[k].faces.iter().copied().find(|&f| f != plate);
-        let (Some(w1), Some(w2)) = (wall(i), wall(j)) else {
-            continue;
-        };
-        let p = body.vertex(v).point;
-        let Some(n) = flat_normal(plate, p) else {
-            continue;
-        };
-        // A wall is a plane, or a cylinder about an axis square to the plate, as an arc of the
-        // plate's outline makes: either way its section through the concave edge is that edge, so
-        // the pieces' sections there, and the swing between them, are the same as between planes.
-        let wall_normal = |f: FaceId| match &body.face(f).surface {
-            Surface::Plane(_) => Some(outward(body, f, p)),
-            Surface::Cylinder(c) if c.frame.z.cross(n).norm() <= tol::ANGULAR => {
-                Some(outward(body, f, p))
-            }
-            _ => None,
-        };
-        let (Some(o1), Some(o2)) = (wall_normal(w1), wall_normal(w2)) else {
-            continue;
-        };
-        let Some(Curve::Line(line)) = &body.edge(c).curve else {
-            continue;
-        };
-        if line.dir.cross(n).norm() > tol::ANGULAR {
-            continue;
-        }
-        let Some(cc) = body.coedge_ids().find(|&k| body.coedge(k).edge == c) else {
-            continue;
-        };
-        // Rounds of convex edges about a concave one take what the ball swinging in the solid
-        // leaves; fills of concave edges about a convex one, as at a boss's foot, add what the
-        // ball swinging in the air leaves: the same, the plate's normal and the walls' turned over.
-        let rounds = run::convex(body, picked[i].coedges[0]);
-        if rounds.is_none()
-            || run::convex(body, picked[j].coedges[0]) != rounds
-            || run::convex(body, cc) != rounds.map(|r| !r)
-        {
-            continue;
-        }
-        let (n, m1, m2) = if rounds == Some(true) {
-            (n, -o1, -o2)
-        } else {
-            (-n, o1, o2)
-        };
+        let Sharp {
+            i,
+            j,
+            plate,
+            p,
+            n,
+            m1,
+            m2,
+            ..
+        } = corner;
         // The ball swings on the plate: its contacts there run round the quarter circle of radius
         // r about the corner, from the one wall's side to the other's. Where the plate gives way
         // short of them, as to a round beside it the pieces' contacts slide onto, the ball does
@@ -267,19 +213,15 @@ pub(super) fn sharp(body: &Brep, picked: &[Picked], radius: f64) -> Result<Vec<S
             continue;
         }
         // Each piece ends on the plane through the sharp edge square to its own edge, keeping
-        // the side its edge runs to.
-        let clip = |k: usize| {
-            let x = body.edge(picked[k].edge);
-            let far = body
-                .vertex(if x.start == v { x.end } else { x.start })
-                .point;
-            let along = n.cross(if k == i { m1 } else { m2 });
-            let keep = if (far - p).dot(along) >= 0.0 {
-                along
-            } else {
-                -along
-            };
-            Clip::Plane { origin: p, keep }
+        // the side its edge leaves the corner to.
+        let clip = |k: usize| Clip::Plane {
+            origin: p,
+            keep: keeping(
+                body,
+                picked[k].edge,
+                v,
+                n.cross(if k == i { m1 } else { m2 }),
+            ),
         };
         out.push(Swallowed {
             arc: None,
@@ -289,6 +231,178 @@ pub(super) fn sharp(body: &Brep, picked: &[Picked], radius: f64) -> Result<Vec<S
         });
     }
     Ok(out)
+}
+
+/// A corner [`sharp`] reads: pieces `i` and `j` meeting at `p` on the plate `plate` over the
+/// sharp edge square to it, `n` the plate's normal away from the ball's side and `m1`, `m2` the
+/// walls' normals into it, `walls` the two walls.
+struct Sharp {
+    i: usize,
+    j: usize,
+    plate: FaceId,
+    walls: [FaceId; 2],
+    p: Point3,
+    n: Vec3,
+    m1: Vec3,
+    m2: Vec3,
+}
+
+/// The corner at `v` where a ball of radius `r` swings round a sharp edge between two pieces bent
+/// the other way, as [`sharp`] describes; none where `v` is no such corner. The edge is read as
+/// sharp at the ball's size ([`run::bend`]).
+fn sharp_at(body: &Brep, picked: &[Picked], v: VertexId, r: f64) -> Option<Sharp> {
+    let flat_normal = |f: FaceId, p: Point3| match &body.face(f).surface {
+        Surface::Plane(_) => Some(outward(body, f, p)),
+        _ => None,
+    };
+    let at: Vec<EdgeId> = body
+        .edge_ids()
+        .filter(|&e| {
+            let x = body.edge(e);
+            !x.is_degenerate() && (x.start == v || x.end == v)
+        })
+        .collect();
+    if at.len() != 3 {
+        return None;
+    }
+    let here: Vec<usize> = (0..picked.len())
+        .filter(|&i| at.contains(&picked[i].edge))
+        .collect();
+    let [i, j] = here[..] else { return None };
+    let &c = at
+        .iter()
+        .find(|&&e| e != picked[i].edge && e != picked[j].edge)?;
+    let &plate = picked[i]
+        .faces
+        .iter()
+        .find(|f| picked[j].faces.contains(f))?;
+    let wall = |k: usize| picked[k].faces.iter().copied().find(|&f| f != plate);
+    let (Some(w1), Some(w2)) = (wall(i), wall(j)) else {
+        return None;
+    };
+    let p = body.vertex(v).point;
+    let n = flat_normal(plate, p)?;
+    // A wall is a plane, or a cylinder about an axis square to the plate, as an arc of the
+    // plate's outline makes: either way its section through the concave edge is that edge, so
+    // the pieces' sections there, and the swing between them, are the same as between planes.
+    let wall_normal = |f: FaceId| match &body.face(f).surface {
+        Surface::Plane(_) => Some(outward(body, f, p)),
+        Surface::Cylinder(c) if c.frame.z.cross(n).norm() <= tol::ANGULAR => {
+            Some(outward(body, f, p))
+        }
+        _ => None,
+    };
+    let (Some(o1), Some(o2)) = (wall_normal(w1), wall_normal(w2)) else {
+        return None;
+    };
+    let Some(Curve::Line(line)) = &body.edge(c).curve else {
+        return None;
+    };
+    if line.dir.cross(n).norm() > tol::ANGULAR {
+        return None;
+    }
+    let cc = body.coedge_ids().find(|&k| body.coedge(k).edge == c)?;
+    // Rounds of convex edges about a concave one take what the ball swinging in the solid
+    // leaves; fills of concave edges about a convex one, as at a boss's foot, add what the
+    // ball swinging in the air leaves: the same, the plate's normal and the walls' turned over.
+    let rounds = run::convex(body, picked[i].coedges[0]);
+    if rounds.is_none()
+        || run::convex(body, picked[j].coedges[0]) != rounds
+        || run::bend(body, cc, Some(r)) != rounds.map(|c| !c)
+    {
+        return None;
+    }
+    let (n, m1, m2) = if rounds == Some(true) {
+        (n, -o1, -o2)
+    } else {
+        (-n, o1, o2)
+    };
+    Some(Sharp {
+        i,
+        j,
+        plate,
+        walls: [w1, w2],
+        p,
+        n,
+        m1,
+        m2,
+    })
+}
+
+/// Where the ball of radius `r` swinging round the sharp edge at `v` ([`sharp`]) turns through so
+/// little that it stays within the tolerance of the two pieces each run on to the plane halfway
+/// round the swing: that plane, through the corner and square to the plate, as a point of it and
+/// its normal. There the two pieces meet on that plane, and no patch lies between them.
+///
+/// Piece `k`'s ball centers run on past its end along its wall, a line for a flat wall and a
+/// circle for a cylinder, tangent there to the circle of radius `r` about the edge that the
+/// swing's centers keep to, and part from it the more the farther they run: they cross the plane
+/// `r(1/cos(θ/2) − 1)` farther from the edge than the swing's for a flat wall, `θ` the turn, and
+/// the cylinder's circle is crossed outright. The balls being of one radius, the farther
+/// crossing bounds how far either piece run on lies from the swing. Both cross on the same side
+/// of the swing's circle, so the two pieces' sections on the plane lie within that bound of each
+/// other as well. Where corners are asked to mitre rather than swing, the two pieces run on
+/// cross within the same bound of that plane, so it serves there too.
+pub(super) fn slight_swing(
+    body: &Brep,
+    picked: &[Picked],
+    v: VertexId,
+    r: f64,
+) -> Option<(Point3, Vec3)> {
+    let corner = sharp_at(body, picked, v, r)?;
+    Some((corner.p, halfway(body, &corner, r)?))
+}
+
+/// The normal of the plane halfway round the swing at `corner`, where the swing is slight enough
+/// for [`slight_swing`]; none where it is not.
+fn halfway(body: &Brep, corner: &Sharp, r: f64) -> Option<Vec3> {
+    let &Sharp {
+        walls,
+        p,
+        n,
+        m1,
+        m2,
+        ..
+    } = corner;
+    let o = p - n * r;
+    let w = (m1 + m2).unit()?;
+    let past = |wall: FaceId, m: Vec3| -> Option<f64> {
+        let center = o + m * r;
+        let along = match &body.face(wall).surface {
+            Surface::Plane(_) => r / m.dot(w),
+            Surface::Cylinder(c) => {
+                // |o + s·w − a|² = ρ², `a` the axis' point level with `o`.
+                let a = c.frame.origin + c.frame.z * (o - c.frame.origin).dot(c.frame.z);
+                let rho2 = (center - a).dot(center - a);
+                let f = o - a;
+                let b = w.dot(f);
+                let disc = b * b - (f.dot(f) - rho2);
+                if disc < 0.0 {
+                    return None;
+                }
+                let root = disc.sqrt();
+                [-b - root, -b + root]
+                    .into_iter()
+                    .min_by(|x, y| (x - r).abs().total_cmp(&(y - r).abs()))?
+            }
+            _ => return None,
+        };
+        Some((along - r).abs())
+    };
+    let off = past(walls[0], m1)?.max(past(walls[1], m2)?);
+    if off > tol::LINEAR {
+        return None;
+    }
+    n.cross(w).unit()
+}
+
+/// `normal`, or its reverse, toward the side edge `e` leaves its vertex `v` to: the side of a
+/// plane through `v` a piece of the edge keeps.
+pub(super) fn keeping(body: &Brep, e: EdgeId, v: VertexId, normal: Vec3) -> Vec3 {
+    match super::leaving(body, e, v) {
+        Some(d) if d.dot(normal) < 0.0 => -normal,
+        _ => normal,
+    }
 }
 
 /// Whether the plate `plate`, a plane, holds the contacts of a ball of radius `r` swinging round

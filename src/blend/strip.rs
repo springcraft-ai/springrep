@@ -64,6 +64,15 @@ pub(super) enum Close {
         end: usize,
         upright: EdgeId,
     },
+    /// At a corner with end `end` of piece `other`, on the plane through `origin` square to
+    /// `normal`, where the two strips' sections are one within the tolerance: both pieces run on
+    /// to it, as round a sharp edge the ball swings too little to part from them.
+    Mitre {
+        other: usize,
+        end: usize,
+        origin: Point3,
+        normal: Vec3,
+    },
 }
 
 /// A piece's blend face alone in an arena, and what each of its edges is to the sewing.
@@ -167,7 +176,8 @@ impl Lane {
                 if span + turn[0] + turn[1] >= TAU - 1e-3 {
                     for k in 0..2 {
                         let plane = match closes[k] {
-                            Close::Plane { origin, normal } => Some((origin, normal, 0.0)),
+                            Close::Plane { origin, normal }
+                            | Close::Mitre { origin, normal, .. } => Some((origin, normal, 0.0)),
                             Close::Cross { .. } => walls[k],
                             Close::Square | Close::Kink { .. } => None,
                         };
@@ -933,6 +943,38 @@ fn kink_corner(
     Ok([trim(wi), trim(wj)])
 }
 
+/// The two strips' ends at a corner where both run on to the plane `cut` ([`Close::Mitre`]): each
+/// contact of strip `i` crosses it where the other strip's does, within the tolerance, and the
+/// crease is strip `i`'s section on it, which lies within the tolerance of strip `j` too.
+fn mitre_corner(
+    picked: &[Picked],
+    lanes: &[&Lane],
+    (i, j): (usize, usize),
+    cut: Surface,
+    at: Point3,
+) -> Result<[Trim; 2], String> {
+    let shared = |a: usize, b: usize| {
+        (0..2)
+            .find(|&k| picked[b].faces.contains(&picked[a].faces[k]))
+            .ok_or("blends at a corner that share no face")
+    };
+    let (ci, cj) = (shared(i, j)?, shared(j, i)?);
+    let (wi, wj) = (1 - ci, 1 - cj);
+    let missed = "a blend whose contact does not reach the plane it ends on";
+    let on = |k: usize, side: usize| lanes[k].contact_on(side, &cut, at).ok_or(missed);
+    let (far, edge) = (on(i, ci)?, on(i, wi)?);
+    if on(j, cj)?.dist(far) > tol::LINEAR || on(j, wj)?.dist(edge) > tol::LINEAR {
+        return Err("blends whose sections part on the plane they meet on".into());
+    }
+    let crease = crossing(lanes[i], &cut, edge, far, false)?;
+    let trim = |w: usize| Trim {
+        stops: if w == 0 { [edge, far] } else { [far, edge] },
+        first: w,
+        runs: vec![crease.clone()],
+    };
+    Ok([trim(wi), trim(wj)])
+}
+
 /// Where circles `a` and `b`, in one plane, cross on the side of the line through their centers
 /// that `side` lies on: the crossing of two contacts across a slight kink, which grows out of the
 /// crossing of the rims there as the ball's radius grows from nothing. Solved outright, as two
@@ -1020,7 +1062,7 @@ fn reaches(
     for k in 0..2 {
         reach[k] = match closes[i][k] {
             Close::Square => 0.0,
-            Close::Plane { origin, normal } => {
+            Close::Plane { origin, normal } | Close::Mitre { origin, normal, .. } => {
                 let clip = super::Clip::Plane {
                     origin,
                     keep: normal,
@@ -1277,6 +1319,17 @@ pub(super) fn strips(
                 } => {
                     let [mine, yours] =
                         kink_corner(body, picked, &by_piece, (i, other), upright, at)?;
+                    trims[i][k] = Some(mine);
+                    trims[other][end] = Some(yours);
+                }
+                Close::Mitre {
+                    other,
+                    end,
+                    origin,
+                    normal,
+                } => {
+                    let [mine, yours] =
+                        mitre_corner(picked, &by_piece, (i, other), plane(origin, normal)?, at)?;
                     trims[i][k] = Some(mine);
                     trims[other][end] = Some(yours);
                 }

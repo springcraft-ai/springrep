@@ -1642,6 +1642,24 @@ fn blend_settled(
                     }
                     continue;
                 }
+                // A ball swinging round a sharp edge bent the other way from the pieces, so little
+                // that it stays within the tolerance of them, leaves no patch between them: the
+                // two run on to the plane halfway round, where their sections are one.
+                if let Kind::Fillet { radius } = kind
+                    && let Some((origin, normal)) = corner::slight_swing(body, &picked, v, radius)
+                {
+                    for (k, end, other, theirs) in [(*i, ei, *j, ej), (*j, ej, *i, ei)] {
+                        let keep = corner::keeping(body, picked[k].edge, v, normal);
+                        ends[k][end] = End::Trim(Clip::Plane { origin, keep });
+                        closes[k][end] = Some(strip::Close::Mitre {
+                            other,
+                            end: theirs,
+                            origin,
+                            normal: keep,
+                        });
+                    }
+                    continue;
+                }
                 // Across a sharp edge between two plane walls, no plane mirroring one piece onto
                 // the other, the two blend surfaces cross on a curve of their own.
                 if crosses_past(body, &picked, &sections, (*i, *j), v) {
