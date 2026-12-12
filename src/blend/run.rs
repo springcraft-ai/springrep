@@ -166,6 +166,14 @@ pub(super) fn across(body: &Brep, c: CoedgeId) -> Option<FaceId> {
 
 /// Whether the edge of coedge `c` is convex: its faces' material meets at less than a half turn.
 pub(super) fn convex(body: &Brep, c: CoedgeId) -> Option<bool> {
+    bend(body, c, None)
+}
+
+/// Whether the edge of coedge `c` is convex, as [`convex`] reads it; given a blend's `size`, also
+/// wherever its faces turn apart by more than the tolerance across a ball of that size: so the
+/// rounds on its two faces, tangent to them, part by more than the tolerance there, and a corner
+/// lies between them, where [`convex`] still takes the edge as smooth.
+pub(super) fn bend(body: &Brep, c: CoedgeId, size: Option<f64>) -> Option<bool> {
     let o = partner(body, c)?;
     let edge = body.edge(body.coedge(c).edge);
     let curve = edge.curve.as_ref()?;
@@ -175,7 +183,9 @@ pub(super) fn convex(body: &Brep, c: CoedgeId) -> Option<bool> {
     let (fa, fb) = (body.coedge_face(c), body.coedge_face(o));
     let m = outward(body, fa, p).cross(along);
     let bend = m.dot(outward(body, fb, p));
-    (bend.abs() > tol::TANGENT * m.norm()).then_some(bend < 0.0)
+    let turned = bend.abs() > tol::TANGENT * m.norm()
+        || size.is_some_and(|r| bend.abs() * r > tol::LINEAR * m.norm());
+    turned.then_some(bend < 0.0)
 }
 
 /// Whether the face `onto`, across the smooth edge `edge` from a face a blend's contact lies

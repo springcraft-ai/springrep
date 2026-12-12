@@ -3024,6 +3024,64 @@ pub(super) mod tests {
         }
     }
 
+    /// A plate 10 tall whose rim runs along an arc of radius 30 about the origin and then, kinked
+    /// toward the plate by `kink` at the vertex between them, along an arc of radius 6: each arc
+    /// ends on a line through its own center, so a round on it ends square on its section there.
+    pub(crate) fn kinked_plate(kink: f64) -> Brep {
+        let (r1, r2) = (30.0, 6.0);
+        let (from, at) = (-0.3_f64, 0.375_f64);
+        let v = Vec2::new(r1 * at.cos(), r1 * at.sin());
+        let center = v - Vec2::new((at + kink).cos(), (at + kink).sin()) * r2;
+        let sweep = 1.0;
+        let end = center + Vec2::new((at + kink + sweep).cos(), (at + kink + sweep).sin()) * r2;
+        let start = Vec2::new(r1 * from.cos(), r1 * from.sin());
+        let profile = Profile::outline(vec![
+            NamedSegment::line(Vec2::ZERO, start, "s0"),
+            NamedSegment::arc(Vec2::ZERO, r1, from, at - from, "rim1"),
+            NamedSegment::arc(center, r2, at + kink, sweep, "rim2"),
+            NamedSegment::line(end, center, "s3"),
+            NamedSegment::line(center, Vec2::ZERO, "s4"),
+        ]);
+        prism(&profile, 10.0, "b")
+    }
+
+    #[test]
+    fn rounds_across_a_slight_kink_toward_their_material_are_sewn_on_their_crease() {
+        // At these kinks the two rounds' end sections part by more than the tolerance, and they
+        // meet at a corner: sewn on their crease, each is the tools' result, which cuts the two
+        // pieces in turn, each ended on its own section. At a kink of 0.02 the two walls still
+        // meet below the glancing angle at which a piece runs on through the other's wall.
+        for kink in [0.02, 1e-5, 1e-6] {
+            let body = kinked_plate(kink);
+            let make = || {
+                fillet(
+                    &body,
+                    &[("b.rim1", "b.end"), ("b.rim2", "b.end")],
+                    1.25,
+                    "f",
+                )
+            };
+            let sewn = with(Method::Sewn, &make).unwrap();
+            let tools = with(Method::Tools, &make).unwrap();
+            assert!(
+                check::check(&sewn).is_empty(),
+                "{kink}: {:?}",
+                check::check(&sewn)
+            );
+            let (sa, sv) = measure::area_and_volume(&sewn);
+            let (ta, tv) = measure::area_and_volume(&tools);
+            assert!(
+                (sv - tv).abs() <= 1e-9 * tv,
+                "{kink}: volume {sv} vs the tools' {tv}"
+            );
+            assert!(
+                (sa - ta).abs() <= 1e-9 * ta,
+                "{kink}: area {sa} vs the tools' {ta}"
+            );
+            assert_eq!(sewn.name_counts(), tools.name_counts(), "{kink}");
+        }
+    }
+
     /// Asserts every straight parameter curve of `b` is exact: at nine points along each such
     /// coedge, its face's surface at the parameters is the edge's point, to far within the
     /// tolerance.
