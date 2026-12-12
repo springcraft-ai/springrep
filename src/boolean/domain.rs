@@ -1043,6 +1043,27 @@ pub(crate) const SAMPLES: usize = 8;
 
 /// What [`DomainOf::locate`] and the winding read, the same for a domain of either kind.
 impl<T: Run, C: Cells> DomainOf<T, C> {
+    /// `uv` moved by whole periods to lie in the domain's parameter window, or nearest its middle.
+    pub(crate) fn shift_into(&self, uv: Vec2) -> Vec2 {
+        let fit = |x: f64, lo: f64, hi: f64, period: Option<f64>| -> f64 {
+            let Some(p) = period else { return x };
+            let mid = 0.5 * (lo + hi);
+            let base = x + ((mid - x) / p).round() * p;
+            let eps = 1e-9 * p;
+            for k in [0.0, -1.0, 1.0] {
+                let c = base + k * p;
+                if c >= lo - eps && c <= hi + eps {
+                    return c;
+                }
+            }
+            base
+        };
+        Vec2::new(
+            fit(uv.x, self.lo.x, self.hi.x, self.surface.u_period()),
+            fit(uv.y, self.lo.y, self.hi.y, self.surface.v_period()),
+        )
+    }
+
     /// The widest tolerance of any trim.
     pub(crate) fn widest(&self) -> f64 {
         self.tols
@@ -1336,27 +1357,6 @@ impl Domain {
             .flatten()
             .any(|&t| t > tol::LINEAR)
             .then_some(tols);
-    }
-
-    /// `uv` moved by whole periods to lie in the domain's parameter window, or nearest its middle.
-    pub(crate) fn shift_into(&self, uv: Vec2) -> Vec2 {
-        let fit = |x: f64, lo: f64, hi: f64, period: Option<f64>| -> f64 {
-            let Some(p) = period else { return x };
-            let mid = 0.5 * (lo + hi);
-            let base = x + ((mid - x) / p).round() * p;
-            let eps = 1e-9 * p;
-            for k in [0.0, -1.0, 1.0] {
-                let c = base + k * p;
-                if c >= lo - eps && c <= hi + eps {
-                    return c;
-                }
-            }
-            base
-        };
-        Vec2::new(
-            fit(uv.x, self.lo.x, self.hi.x, self.surface.u_period()),
-            fit(uv.y, self.lo.y, self.hi.y, self.surface.v_period()),
-        )
     }
 
     /// [`Domain::shift_into`] for `p`, a point of the surface that projects to `uv`, taking on a

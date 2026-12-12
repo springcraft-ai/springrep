@@ -13,7 +13,7 @@
 use super::fold::{Iv, boxed, cut as curve_cut, inverse};
 use crate::{
     geom::{Bezier, Curve, NurbsSurface, nets::partial},
-    math::{Aabb, Vec2, Vec3},
+    math::{Aabb, Point3, Vec2, Vec3},
     tol,
 };
 
@@ -165,7 +165,6 @@ enum Verdict {
 /// along the curve; `None` where the curve or the surface is not one the search reads (a
 /// rational surface, a curve neither polynomial nor a conic) or it runs past its budget, as
 /// where the curve lies along the surface.
-#[cfg(test)]
 pub(crate) fn pierce(
     c: &Curve,
     range: (f64, f64),
@@ -390,6 +389,93 @@ fn search(
     Some(kept)
 }
 
+/// Where two curves pass within the tolerance of each other.
+#[derive(Debug)]
+pub(crate) enum Meet {
+    /// At these places, one for each stretch along which they keep that near.
+    At(Vec<Met>),
+    /// Along a stretch too long to search to its end, as where one lies along the other.
+    Along,
+    /// One of the curves is not one the search reads (neither polynomial nor a conic).
+    Unread,
+}
+
+/// A stretch of a curve within the tolerance of another: where the two come nearest, and the
+/// stretch's two ends, each to within the tolerance.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Met {
+    pub at: Point3,
+    pub ends: (Point3, Point3),
+}
+
+/// Where `c1` over `r1` and `c2` over `r2` pass within the tolerance of each other: the stretches
+/// of the two are halved, the longer first, while their boxes are within the tolerance of each
+/// other, down to a quarter of the tolerance, where the two meet if their middles are within the
+/// tolerance. The finds that follow one another along `c1` within the tolerance are one meeting,
+/// at the place the curves come nearest.
+pub(crate) fn meetings(c1: &Curve, r1: (f64, f64), c2: &Curve, r2: (f64, f64)) -> Meet {
+    let (Some(a), Some(b)) = (arcs(c1, r1), arcs(c2, r2)) else {
+        return Meet::Unread;
+    };
+    let mut stack: Vec<(Arc, Arc)> = Vec::new();
+    for x in &a {
+        for y in &b {
+            stack.push((x.clone(), y.clone()));
+        }
+    }
+    // Each find: the parameter on `c1`, its point, and the gap to `c2` there.
+    let mut found: Vec<(f64, Point3, f64)> = Vec::new();
+    let mut count = 0;
+    while let Some((x, y)) = stack.pop() {
+        count += 1;
+        if count > BUDGET {
+            return Meet::Along;
+        }
+        let (bx, by) = (x.bbox(), y.bbox());
+        if !meets(&bx, &by) {
+            continue;
+        }
+        let (dx, dy) = (bx.diagonal(), by.diagonal());
+        if dx.max(dy) <= 0.25 * tol::LINEAR {
+            let (tx, ty) = (x.range(), y.range());
+            let (p, q) = (c1.eval(0.5 * (tx.0 + tx.1)), c2.eval(0.5 * (ty.0 + ty.1)));
+            if p.dist(q) <= tol::LINEAR {
+                found.push((0.5 * (tx.0 + tx.1), p, p.dist(q)));
+            }
+            continue;
+        }
+        if dx >= dy {
+            for half in x.halves() {
+                stack.push((half, y.clone()));
+            }
+        } else {
+            for half in y.halves() {
+                stack.push((x.clone(), half));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<(Met, f64)> = Vec::new();
+    for (_, p, gap) in found {
+        match out.last_mut() {
+            Some((met, best)) if met.ends.1.dist(p) <= 4.0 * tol::LINEAR => {
+                met.ends.1 = p;
+                if gap < *best {
+                    (met.at, *best) = (p, gap);
+                }
+            }
+            _ => out.push((
+                Met {
+                    at: p,
+                    ends: (p, p),
+                },
+                gap,
+            )),
+        }
+    }
+    Meet::At(out.into_iter().map(|x| x.0).collect())
+}
+
 /// Whether two parameters of `s` a hair apart in space lie a hair apart on it too: the way from
 /// one to the other in the parameters is no longer on the surface than a few times the tolerance.
 fn same_sheet(s: &NurbsSurface, a: Vec2, b: Vec2) -> bool {
@@ -467,7 +553,7 @@ fn newton(c: &Curve, s: &NurbsSurface, x0: [f64; 3], rad: [f64; 3]) -> Option<(f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{geom::Line, math::Point3};
+    use crate::geom::Line;
 
     /// Two sheets of one surface a thousandth apart: the strip `y ∈ [0, 1]` of the plane `z = 0`
     /// folded over at `x = 1` and brought back above itself, leaning down to meet it at `x = 0`.
@@ -523,6 +609,79 @@ mod tests {
         assert!(hits.is_empty(), "{hits:?}");
     }
 
+    #[test]
+    fn two_lines_that_cross_meet_at_the_one_point() {
+        let (a, la) =
+            Line::through(Point3::new(-1.0, 0.0, 0.0), Point3::new(2.0, 0.0, 0.0)).unwrap();
+        let (b, lb) =
+            Line::through(Point3::new(0.5, -1.0, 0.0), Point3::new(0.5, 3.0, 0.0)).unwrap();
+        let Meet::At(found) = meetings(&Curve::Line(a), (0.0, la), &Curve::Line(b), (0.0, lb))
+        else {
+            panic!("a search")
+        };
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].at.dist(Point3::new(0.5, 0.0, 0.0)) <= tol::LINEAR,
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_line_past_a_line_a_hair_off_meets_it_and_one_farther_off_does_not() {
+        let (a, la) =
+            Line::through(Point3::new(-1.0, 0.0, 0.0), Point3::new(2.0, 0.0, 0.0)).unwrap();
+        let over = |z: f64| {
+            let (b, lb) =
+                Line::through(Point3::new(0.5, -1.0, z), Point3::new(0.5, 3.0, z)).unwrap();
+            match meetings(
+                &Curve::Line(a.clone()),
+                (0.0, la),
+                &Curve::Line(b),
+                (0.0, lb),
+            ) {
+                Meet::At(found) => found,
+                other => panic!("{other:?}"),
+            }
+        };
+        // Half the tolerance above: the two pass within it of each other, about (0.5, 0, 0).
+        let near = over(0.5 * tol::LINEAR);
+        assert_eq!(near.len(), 1, "{near:?}");
+        assert!(
+            near[0].at.dist(Point3::new(0.5, 0.0, 0.0)) <= tol::LINEAR,
+            "{near:?}"
+        );
+        assert!(over(3.0 * tol::LINEAR).is_empty());
+    }
+
+    #[test]
+    fn a_line_along_a_line_is_not_searched_to_the_end() {
+        let (a, la) =
+            Line::through(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)).unwrap();
+        let (b, lb) =
+            Line::through(Point3::new(0.25, 0.0, 0.0), Point3::new(2.0, 0.0, 0.0)).unwrap();
+        let met = meetings(&Curve::Line(a), (0.0, la), &Curve::Line(b), (0.0, lb));
+        assert!(matches!(met, Meet::Along), "{met:?}");
+    }
+
+    #[test]
+    fn lines_that_part_at_a_small_angle_meet_along_the_stretch_from_where_they_part() {
+        // From the origin, one along x and one a part in a hundred off it: they keep within
+        // the tolerance of each other out to x = 1e-5.
+        let (a, la) = Line::through(Point3::ZERO, Point3::new(1.0, 0.0, 0.0)).unwrap();
+        let (b, lb) = Line::through(Point3::ZERO, Point3::new(1.0, 1e-2, 0.0)).unwrap();
+        let Meet::At(found) = meetings(&Curve::Line(a), (0.0, la), &Curve::Line(b), (0.0, lb))
+        else {
+            panic!("a search")
+        };
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (from, to) = found[0].ends;
+        assert!(from.dist(Point3::ZERO) <= tol::LINEAR, "{found:?}");
+        assert!((to.x - 1e-5).abs() <= 2.0 * tol::LINEAR, "{found:?}");
+    }
+    // The trough x = 29.9 + u², y = 1 + u, v from 0 to 4 up from z = −1, is one patch, halved
+    // at v = 2 and then at v = 1 and v = 3. A circle of radius 30 about the z axis passes through
+    // both its walls at any height, on a halving line as anywhere else: there the root lies on
+    // the side of both halves, and neither may rule it out by rounding.
     #[test]
     fn a_root_on_a_line_a_patch_is_halved_at_is_found() {
         use crate::{geom::Circle, math::Frame};

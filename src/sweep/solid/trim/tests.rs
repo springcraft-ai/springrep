@@ -419,3 +419,122 @@ fn a_swept_sheet_cut_to_a_rectangle_keeps_its_curve_and_motion() {
         }
     }
 }
+
+fn near_orthogonal_tumble(from_deg: f64, to_deg: f64) -> Motion {
+    let (lean, tilt) = (1f64.to_radians(), 89f64.to_radians());
+    let (from, to) = (from_deg.to_radians(), to_deg.to_radians());
+    Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::new(2.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: 1.01 * from,
+            to: 1.01 * to,
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::new(tilt.cos(), tilt.sin() * lean.cos(), tilt.sin() * lean.sin()),
+            from: -from,
+            to: -to,
+        }),
+    )
+}
+
+#[test]
+fn trimmed_tumbling_cube() {
+    let (lo, side) = (Vec3::new(2.4, -0.6, 1.4), 1.2);
+    let cube = block(
+        &Frame::WORLD.translated(lo),
+        Vec3::new(side, side, side),
+        "cube",
+    )
+    .unwrap();
+    let (from, to) = (-75f64.to_radians(), 75f64.to_radians());
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Vec3::new(2.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: 0.25 * from,
+            to: 0.25 * to,
+        }),
+        Box::new(Motion::Turn {
+            origin: Vec3::new(0.0, 0.5, 0.5),
+            axis: Vec3::X,
+            from: -from,
+            to: -to,
+        }),
+    );
+    let swept = super::super::moving::sweep_trimmed(&cube, &motion, "sw").unwrap();
+    let issues = check::check(&swept);
+    assert!(issues.is_empty(), "{issues:?}");
+    // The swept solid holds the cube wherever the motion has it: what the two have in common
+    // is the whole cube, whose volume is its side cubed.
+    for tau in [0.0, 0.3, 0.5, 1.0] {
+        let mut placed = cube.clone();
+        placed.transform(&motion.rate(tau).0);
+        let common = crate::boolean::intersection(&swept, &placed).unwrap();
+        let (v, want) = (measure::volume(&common), side * side * side);
+        assert!(
+            (v - want).abs() <= 1e-6 * want,
+            "at {tau}: the common part {v:.10}, the cube {want:.10}"
+        );
+    }
+}
+
+#[test]
+fn trimmed_thin_near_orthogonal_tumbling_torus() {
+    let ring = torus(
+        &Frame::WORLD.translated(Vec3::new(2.02, 0.0, 1.0)),
+        1.0,
+        0.08,
+        "ring",
+    )
+    .unwrap();
+    let motion = near_orthogonal_tumble(-180.0, 0.0);
+    let ref_b = super::super::moving::sweep_by_spans(&ring, &motion, "ref").unwrap();
+    let swept = super::super::moving::sweep_trimmed(&ring, &motion, "trim").unwrap();
+    let issues = check::check(&swept);
+    assert!(issues.is_empty(), "{issues:?}");
+    let (v, want) = (measure::volume(&swept), measure::volume(&ref_b));
+    let rel = (v - want).abs() / want;
+    assert!(rel <= 1e-6, "volume {v:.10} vs {want:.10} (rel {rel:.3e})");
+}
+
+#[test]
+fn trimmed_thick_near_orthogonal_tumbling_torus() {
+    let ring = torus(
+        &Frame::WORLD.translated(Vec3::new(2.02, 0.0, 1.0)),
+        1.0,
+        0.35,
+        "ring",
+    )
+    .unwrap();
+    let motion = near_orthogonal_tumble(-180.0, 0.0);
+    let ref_b = super::super::moving::sweep_by_spans(&ring, &motion, "ref").unwrap();
+    let swept = super::super::moving::sweep_trimmed(&ring, &motion, "trim").unwrap();
+    let issues = check::check(&swept);
+    assert!(issues.is_empty(), "{issues:?}");
+    let (v, want) = (measure::volume(&swept), measure::volume(&ref_b));
+    let rel = (v - want).abs() / want;
+    assert!(rel <= 1e-6, "volume {v:.10} vs {want:.10} (rel {rel:.3e})");
+}
+
+// A block two wide slid four along x passes through the box from 0 to 6: a line along its middle
+// is a unit deep in it but for a unit at each end, where its depth is the distance from the end.
+#[test]
+fn a_line_through_a_swept_block_is_open_only_where_it_comes_out() {
+    use crate::geom::{Curve, Line};
+    let b = block(&Frame::WORLD, Vec3::new(2.0, 2.0, 2.0), "box").unwrap();
+    let motion = Motion::Slide(Vec3::new(4.0, 0.0, 0.0));
+    let reach = Reach::new(&b, &motion, (0.0, 1.0)).unwrap();
+    let (line, len) =
+        Line::through(Point3::new(-2.0, 1.0, 1.0), Point3::new(8.0, 1.0, 1.0)).unwrap();
+    let open = super::crossed::open_ranges(&Curve::Line(line), (0.0, len), &reach);
+    // The line's parameter is its x plus 2. All of it outside the box is open. A stretch is
+    // proved buried once its middle is deeper than it is long, so once it starts deeper than
+    // half its length: of the ten halvings, the stretches of the sixth on, under a twentieth
+    // long, leave less than that open inside the box.
+    assert_eq!(open.len(), 2, "{open:?}");
+    let (a, b) = (open[0], open[1]);
+    assert!(a.0 == 0.0 && a.1 >= 2.0 && a.1 <= 2.05, "{open:?}");
+    assert!(b.1 == len && b.0 <= 8.0 && b.0 >= 7.95, "{open:?}");
+}

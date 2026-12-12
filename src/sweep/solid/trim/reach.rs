@@ -301,6 +301,11 @@ impl<'a> Reach<'a> {
         self.span
     }
 
+    /// Whether the body reaches deeper than `d` at `p`, at some instant.
+    pub(crate) fn deeper_than(&self, p: Point3, d: f64) -> bool {
+        self.deepest_past(p, Some(d)).0 > d
+    }
+
     /// Whether the body reaches into `p`: whether `p` lies inside the swept solid.
     pub(crate) fn holds(&self, p: Point3) -> bool {
         self.deepest_past(p, Some(self.hair)).0 > self.hair

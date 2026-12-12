@@ -19,11 +19,11 @@ pub(crate) mod classify;
 mod contact;
 pub(crate) mod csi;
 pub(crate) mod domain;
-mod fold;
+pub(crate) mod fold;
 mod hulls;
-mod march;
+pub(crate) mod march;
 mod near;
-mod pierce;
+pub(crate) mod pierce;
 mod plane;
 mod same;
 pub(crate) mod sew;
@@ -773,7 +773,7 @@ fn padded(b: &Aabb, pad: f64) -> Aabb {
     }
 }
 
-fn curve_bbox(c: &Curve, range: (f64, f64)) -> Aabb {
+pub(crate) fn curve_bbox(c: &Curve, range: (f64, f64)) -> Aabb {
     c.bbox(range.0, range.1)
 }
 
@@ -2324,6 +2324,7 @@ impl<'a> Work<'a> {
                         <= base.tol
                 },
                 curve: Some((curve, base.range)),
+                plane: None,
             };
             let in_face = Part {
                 patch: &|b: &fold::Bezier| {
@@ -2331,8 +2332,9 @@ impl<'a> Work<'a> {
                 },
                 at: &|uv: Vec2| dom.winding(uv) != 0,
                 curve: None,
+                plane: None,
             };
-            let crossings = fold::crossings(n, &on_edge, &in_face, true)
+            let crossings = fold::crossings(n, &on_edge, &in_face, true, &|_, _| fold::Known::Open)
                 .map_err(|u| undecided("an edge lying on a face's spline surface", u))?;
             for x in crossings {
                 let (_, t) = csi::curve_distance(curve, base.range, x.p);
@@ -2371,11 +2373,13 @@ impl<'a> Work<'a> {
             patch: &|b: &fold::Bezier| meets(da, b),
             at: &|uv: Vec2| da.winding(uv) != 0,
             curve: None,
+            plane: None,
         };
         let second = Part {
             patch: &|b: &fold::Bezier| meets(db, b),
             at: &|uv: Vec2| db.winding(uv) != 0,
             curve: None,
+            plane: None,
         };
         match fold::crossing(n, &first, &second) {
             Ok(None) => Ok(()),

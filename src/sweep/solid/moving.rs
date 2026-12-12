@@ -7,6 +7,7 @@
 //! where the plane's points are carried.
 
 mod charmap;
+mod cusp;
 mod edges;
 mod faces;
 mod fins;
@@ -44,6 +45,32 @@ const DEPTH: usize = 2;
 /// The solid `body` passes through as `motion` carries it, its booleans run under `run`. The
 /// sweep's own context, [`Ctx`], is what it builds the faces with.
 pub(super) fn sweep(run: &Run, body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
+    // Where a face moves within its own surface for an instant the motion has spans either side,
+    // and their faces are trimmed together; where that fails, the spans' sweeps are united.
+    if !stills(body, motion).is_empty() {
+        run.poll()?;
+        if let Ok(swept) = trimmed(body, motion, feature) {
+            return Ok(swept);
+        }
+        run.poll()?;
+    }
+    by_spans(run, body, motion, feature)
+}
+
+/// [`trimmed`], whatever the union of the spans' sweeps would give.
+#[cfg(test)]
+pub(super) fn sweep_trimmed(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
+    trimmed(body, motion, feature)
+}
+
+/// [`by_spans`], whatever the trim of the whole motion would give.
+#[cfg(test)]
+pub(super) fn sweep_by_spans(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
+    by_spans(&Run::NONE, body, motion, feature)
+}
+
+/// The sweep as the union of the sweeps over the motion's spans.
+fn by_spans(run: &Run, body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
     // Where a face moves within its own surface for an instant, the side of it the motion carries
     // outward changes over at once; the sweep is the union of the sweeps either side.
     let mut stops = vec![0.0];
@@ -69,6 +96,210 @@ pub(super) fn sweep(run: &Run, body: &Brep, motion: &Motion, feature: &str) -> R
     out.ok_or_else(|| Error::Numerical("a sweep over no motion".into()))
 }
 
+/// The sweep bounded by the faces every span of the motion is built from, trimmed together to
+/// what the moving body never reaches into over the whole motion. Each span after the first
+/// starts on the cut of the body the one before ends on, so the faces either side of a place
+/// where a face moves within its own surface share their edges there. Of the body's own faces at
+/// such a place only those the motion holds bound the sweep, where it carried them outward until
+/// then: a point inside any other is passed through by the body, since the motion carries the
+/// face across it.
+fn trimmed(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
+    let mut stops = vec![0.0];
+    stops.extend(stills(body, motion));
+    stops.push(1.0);
+    let last = stops.len() - 2;
+    let held_at = |tau: f64| body.face_ids().any(|f| held(body, motion, f, tau));
+    let ends = (held_at(0.0), held_at(1.0));
+    let mut spans: Vec<Ctx> = Vec::new();
+    for (i, w) in stops.windows(2).enumerate() {
+        let span = Span {
+            at: (w[0], w[1]),
+            held: (i > 0 || ends.0, i < last || ends.1),
+        };
+        let start = spans.last().map(|c| c.cut1.clone());
+        let mut ctx = Ctx::new(body, motion, span, start.as_ref())?;
+        ctx.laterals(feature)?;
+        spans.push(ctx);
+    }
+    // Each span's own names for what the span before already holds.
+    let mut same: Vec<Shared> = vec![Shared::default()];
+    for i in 1..spans.len() {
+        let (before, after) = spans.split_at_mut(i);
+        same.push(share_cuts(&mut before[i - 1], &mut after[0])?);
+    }
+    let mut faces: Vec<OutFace> = Vec::new();
+    let mut pool: Vec<Point3> = Vec::new();
+    let mut pieces: Vec<PieceGeom> = Vec::new();
+    let mut pinches: Vec<usize> = Vec::new();
+    let mut images = trim::Images {
+        planes: Vec::new(),
+        curves: HashMap::default(),
+    };
+    // Where the span before's vertices and pieces lie among the whole's.
+    let mut before: Option<(Vec<usize>, Vec<usize>)> = None;
+    for (i, ctx) in spans.iter().enumerate() {
+        let (n0, np0) = (ctx.cut0.pool.len(), ctx.cut0.pieces.len());
+        let prev = i.checked_sub(1).map(|k| {
+            let c = &spans[k];
+            (c.cut0.pool.len(), c.cut0.pieces.len())
+        });
+        // A vertex or piece of this span's start cut is the end cut's of the span before, and
+        // so is a stretch of one the two spans cut alike; the rest are the span's own.
+        let mut vmap = Vec::with_capacity(ctx.pool.len());
+        for (v, &q) in ctx.pool.iter().enumerate() {
+            vmap.push(match (&before, prev) {
+                (Some(b), Some(_)) if same[i].verts.contains_key(&v) => b.0[same[i].verts[&v]],
+                (Some(b), Some(m)) if v < n0 => b.0[m.0 + v],
+                _ => {
+                    pool.push(q);
+                    pool.len() - 1
+                }
+            });
+        }
+        let mut pmap = Vec::with_capacity(ctx.pieces.len());
+        for (p, pg) in ctx.pieces.iter().enumerate() {
+            pmap.push(match (&before, prev) {
+                (Some(b), Some(_)) if same[i].pieces.contains_key(&p) => b.1[same[i].pieces[&p]],
+                (Some(b), Some(m)) if p < np0 => b.1[m.1 + p],
+                _ => {
+                    pieces.push(PieceGeom {
+                        v0: vmap[pg.v0],
+                        v1: vmap[pg.v1],
+                        ..pg.clone()
+                    });
+                    pieces.len() - 1
+                }
+            });
+        }
+        let caps = [
+            if i == 0 { Cap::All } else { Cap::None },
+            if i == last { Cap::All } else { Cap::Held },
+        ];
+        let mut own = ctx.faces_of(None, true, caps)?;
+        for face in &mut own {
+            for t in face.loops.iter_mut().flatten() {
+                t.piece = pmap[t.piece];
+                t.v0 = vmap[t.v0];
+                t.v1 = vmap[t.v1];
+            }
+        }
+        images.planes.resize(faces.len(), None);
+        images
+            .planes
+            .extend(ctx.sides.iter().filter(|s| s.whole).map(|s| s.edge));
+        faces.extend(own);
+        for (&p, im) in &ctx.images {
+            let list = images.curves.entry(pmap[p]).or_default();
+            if list.iter().all(|x| x.0 != im.0) {
+                list.push(im.clone());
+            }
+        }
+        pinches.extend(ctx.pinches.iter().map(|&v| vmap[v]));
+        before = Some((vmap, pmap));
+    }
+    images.planes.resize(faces.len(), None);
+    let mut reach = trim::Reach::new(body, motion, (0.0, 1.0))
+        .ok_or_else(|| Error::Unsupported("no closed-form depth".into()))?;
+    reach.hair = reach.hair.max(tol::LINEAR);
+    trim::crossed(faces, pool, pieces, &pinches, &images, &reach)
+}
+
+/// A span's vertices and pieces that are the span before's, each by its place in that span.
+#[derive(Clone, Default)]
+struct Shared {
+    verts: HashMap<usize, usize>,
+    pieces: HashMap<usize, usize>,
+}
+
+/// The pieces of the cut two spans meet on, cut alike in both: each span cuts a piece where its
+/// own faces' folds cross it, and the faces of both run along it, so either's cuts are the
+/// other's too. Returns `after`'s stretches and their vertices as `before`'s.
+fn share_cuts<'a>(before: &mut Ctx<'a>, after: &mut Ctx<'a>) -> Result<Shared> {
+    let mut out = Shared::default();
+    let np = after.cut0.pieces.len();
+    let shift = before.cut0.pieces.len();
+    for p in 0..np {
+        let (mut a, mut b) = (fins::leaves(before, shift + p), fins::leaves(after, p));
+        if a.len() == 1 && b.len() == 1 {
+            continue;
+        }
+        // Each span's cuts the other has not, made in the other.
+        for (from, whole) in [(false, p), (true, shift + p)] {
+            let (src, dst) = if from {
+                (&*after, &mut *before)
+            } else {
+                (&*before, &mut *after)
+            };
+            let theirs = if from { &b } else { &a };
+            let breaks: Vec<(f64, Point3)> = theirs[..theirs.len() - 1]
+                .iter()
+                .map(|&q| (src.pieces[q].range.1, src.pool[src.pieces[q].v1]))
+                .collect();
+            for (t, x) in breaks {
+                let mine = fins::leaves(dst, whole);
+                if mine.iter().any(|&q| {
+                    let pg = &dst.pieces[q];
+                    dst.pool[pg.v0].dist(x) <= tol::LINEAR || dst.pool[pg.v1].dist(x) <= tol::LINEAR
+                }) {
+                    continue;
+                }
+                let Some(&leaf) = mine.iter().find(|&&q| {
+                    let r = dst.pieces[q].range;
+                    (t - r.0) * (t - r.1) < 0.0
+                }) else {
+                    return Err(Error::Numerical(
+                        "a cut of one span's piece falls off it in the next span".into(),
+                    ));
+                };
+                if dst.images.contains_key(&leaf) {
+                    return Err(Error::Unsupported(
+                        "two spans of a motion cut a grazing curve they share at different \
+                         places"
+                            .into(),
+                    ));
+                }
+                let pg = dst.pieces[leaf].clone();
+                let v = dst.vertex(x);
+                let mut halves = Vec::new();
+                for (range, v0, v1) in [((pg.range.0, t), pg.v0, v), ((t, pg.range.1), v, pg.v1)] {
+                    dst.pieces.push(PieceGeom {
+                        curve: pg.curve.clone(),
+                        range,
+                        v0,
+                        v1,
+                        tol: pg.tol,
+                    });
+                    halves.push(dst.pieces.len() - 1);
+                }
+                dst.subs.insert(leaf, halves);
+            }
+        }
+        (a, b) = (fins::leaves(before, shift + p), fins::leaves(after, p));
+        if a.len() != b.len() {
+            return Err(Error::Numerical(
+                "two spans of a motion cut a piece they share unlike".into(),
+            ));
+        }
+        for (k, (&qa, &qb)) in a.iter().zip(&b).enumerate() {
+            out.pieces.insert(qb, qa);
+            if k + 1 < a.len() {
+                out.verts.insert(after.pieces[qb].v1, before.pieces[qa].v1);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Which of the body's faces at an end of a span are among the span's faces.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cap {
+    /// Those the sweep over the span alone is closed by.
+    All,
+    /// Of those, the ones on a face the motion holds in its own surface there.
+    Held,
+    None,
+}
+
 fn union(run: &Run, a: &Brep, b: &Brep) -> Result<Brep> {
     let facts = crate::blend::shared_edges(a, b);
     boolean::boolean_in(run, a, b, boolean::Op::Union, &facts)
@@ -88,7 +319,7 @@ fn within(
     whole: Span,
     depth: usize,
 ) -> Result<Brep> {
-    let mut ctx = Ctx::new(body, motion, whole)?;
+    let mut ctx = Ctx::new(body, motion, whole, None)?;
     ctx.laterals(feature)?;
     // A face that folds back on itself cannot bound the whole: what the faces moving outward
     // sweep is united instead.
@@ -203,6 +434,11 @@ struct Ctx<'a> {
     paths: HashMap<(usize, usize), usize>,
     grazes: Vec<Graze>,
     sides: Vec<Side>,
+    /// The vertices where an edge's two grazing curves cross: there the edge moves along itself,
+    /// and its sheet pinches to a point from which a curve where it passes through itself starts.
+    pinches: Vec<usize>,
+    /// Each grazing piece's edge and its curve in that edge's plane.
+    images: HashMap<usize, trim::ImageCurve>,
     /// Pieces cut where the curves of a fold cross them: each one's stretches, in order along it.
     subs: HashMap<usize, Vec<usize>>,
     /// Stretches of the faces' grazing curves at the span's ends that no kept swept face runs
@@ -221,6 +457,8 @@ struct Side {
     whole: bool,
     /// Whether it folds back on itself, past a cusp of the envelope.
     folds: bool,
+    /// The edge whose plane of (τ, edge parameter) its surface is fitted at, for an edge's face.
+    edge: Option<usize>,
 }
 
 /// A stretch of the motion's parameter, and whether a face moves within its own surface at each
@@ -373,7 +611,15 @@ fn end_cut(
 }
 
 impl<'a> Ctx<'a> {
-    fn new(body: &'a Brep, motion: &'a Motion, whole: Span) -> Result<Ctx<'a>> {
+    /// With `start`, the cut of the body the span before ends on, which this one starts on: the
+    /// two are cut along the same curves, and a face the motion holds there is carried outward
+    /// after it just where it was not before.
+    fn new(
+        body: &'a Brep,
+        motion: &'a Motion,
+        whole: Span,
+        start: Option<&Cut>,
+    ) -> Result<Ctx<'a>> {
         let span = whole.at;
         let size = measure::bbox(body).diagonal();
         let mut faces = Vec::new();
@@ -438,7 +684,21 @@ impl<'a> Ctx<'a> {
                 sides: sides.remove(&e).unwrap_or_default(),
             });
         }
-        let cut0 = end_cut(body, motion, span, &faces, true)?;
+        let cut0 = match start {
+            None => end_cut(body, motion, span, &faces, true)?,
+            Some(cut) => {
+                let mut cut = cut.clone();
+                for part in &mut cut.parts {
+                    let f = &faces[part.face];
+                    if f.still {
+                        part.front = false;
+                    } else if held(body, motion, f.id, span.0) {
+                        part.front = !part.front;
+                    }
+                }
+                cut
+            }
+        };
         let cut1 = end_cut(body, motion, span, &faces, false)?;
         let (pose0, pose1) = (motion.rate(span.0).0, motion.rate(span.1).0);
         let n0 = cut0.pool.len();
@@ -474,6 +734,8 @@ impl<'a> Ctx<'a> {
             paths: HashMap::default(),
             grazes: Vec::new(),
             sides: Vec::new(),
+            pinches: Vec::new(),
+            images: HashMap::default(),
             subs: HashMap::default(),
             dropped: Default::default(),
             chords: Vec::new(),
@@ -566,7 +828,7 @@ impl<'a> Ctx<'a> {
     /// where the motion carries it outward: its swept faces, closed by the parts of it carried
     /// outward at the start, turned inside out, and at the end.
     fn assemble(&self, only: Option<usize>) -> Result<Brep> {
-        let out = self.faces_of(only, false)?;
+        let out = self.faces_of(only, false, [Cap::All; 2])?;
         let vtol = vec![tol::LINEAR; self.pool.len()];
         if only.is_none() {
             // Where the whole is refused the sweep is built face by face, whatever the refusal
@@ -583,22 +845,36 @@ impl<'a> Ctx<'a> {
     fn trimmed(&self, reach: &trim::Reach) -> Result<Brep> {
         // The body's faces at the span's ends are marked as caps, 0 at its start and 1 at its
         // end: the trim finds a crossing on one by the body's own depth there.
-        let faces = self.faces_of(None, true)?;
-        trim::assemble(
+        let faces = self.faces_of(None, true, [Cap::All; 2])?;
+        let mut planes: Vec<Option<usize>> = self
+            .sides
+            .iter()
+            .filter(|s| s.whole)
+            .map(|s| s.edge)
+            .collect();
+        planes.resize(faces.len(), None);
+        let images = trim::Images {
+            planes,
+            curves: self
+                .images
+                .iter()
+                .map(|(&p, im)| (p, vec![im.clone()]))
+                .collect(),
+        };
+        trim::crossed(
             faces,
             self.pool.clone(),
             self.pieces.clone(),
+            &self.pinches,
+            &images,
             reach,
-            None,
-            trim::Trimming::Crossings,
-            &HashMap::default(),
         )
     }
 
     /// The faces [`Ctx::assemble`] sews: the swept faces first, then the body's at the span's
     /// start, then at its end; with `marked`, each of the body's marked as a cap, 0 at the start
     /// and 1 at the end.
-    fn faces_of(&self, only: Option<usize>, marked: bool) -> Result<Vec<OutFace>> {
+    fn faces_of(&self, only: Option<usize>, marked: bool, caps: [Cap; 2]) -> Result<Vec<OutFace>> {
         let mut out: Vec<OutFace> = self
             .sides
             .iter()
@@ -611,14 +887,37 @@ impl<'a> Ctx<'a> {
         let n0 = self.cut0.pool.len();
         let np0 = self.cut0.pieces.len();
         let curves: Vec<Option<Rc<Curve>>> = self.pieces.iter().map(|p| p.curve.clone()).collect();
-        for (cut, t, start, shift, pshift) in [
-            (&self.cut0, self.pose(self.span.0), true, 0, 0),
-            (&self.cut1, self.pose(self.span.1), false, n0, np0),
+        for (cut, t, start, shift, pshift, cap, tau) in [
+            (
+                &self.cut0,
+                self.pose(self.span.0),
+                true,
+                0,
+                0,
+                caps[0],
+                self.span.0,
+            ),
+            (
+                &self.cut1,
+                self.pose(self.span.1),
+                false,
+                n0,
+                np0,
+                caps[1],
+                self.span.1,
+            ),
         ] {
             for part in &cut.parts {
                 let keep = match only {
                     None => part.front != start,
                     Some(f) => part.face == f && part.front,
+                } && match cap {
+                    Cap::All => true,
+                    Cap::Held => {
+                        let f = &self.faces[part.face];
+                        !f.still && held(self.body, self.motion, f.id, tau)
+                    }
+                    Cap::None => false,
                 };
                 if !keep {
                     continue;
@@ -648,7 +947,7 @@ impl<'a> Ctx<'a> {
                     names: part.names.clone(),
                     loops,
                     memo: None,
-                    side: marked.then_some(usize::from(!start)),
+                    side: (marked && cap == Cap::All).then_some(usize::from(!start)),
                 };
                 if start && only.is_some() {
                     face.flip();

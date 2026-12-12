@@ -71,7 +71,7 @@ pub(crate) fn spline_rate(s: &BSpline, t: f64) -> Vec2 {
 }
 
 /// How far a spline pcurve's point may lie from its curve's.
-const SPLINE_FIT: f64 = tol::LINEAR / 4.0;
+pub(crate) const SPLINE_FIT: f64 = tol::LINEAR / 4.0;
 
 /// The cubic B-spline in `t` through `pts`, parameter-plane points of `s` along `curve` from
 /// `range.0` to `range.1`, each at the parameter of `curve` its point is nearest, so that `s` at
@@ -134,7 +134,10 @@ pub(crate) fn fit_spline(
     }
     ts.push(hi);
     uvs.push(pts[pts.len() - 1]);
-    for _ in 0..12 {
+    // Each round halves the spans that miss, none below `spacing`, a thousand-millionth of the
+    // range: thirty halvings reach it. A curve leaving a line where the surface folds has an
+    // image that leaves it as a square root, which the spans close on by halving toward it.
+    for _ in 0..=30 {
         let at: Vec<Vec3> = uvs.iter().map(|q| Vec3::new(q.x, q.y, 0.0)).collect();
         let spline = BSpline::interpolate_at(&at, &ts).ok()?;
         let mut next_t = vec![ts[0]];

@@ -4,6 +4,7 @@
 //! the span starts and ends.
 
 use super::charmap::CharMap;
+use super::cusp;
 use super::fins::{self, Applied};
 use super::graph::{self, Region};
 use super::region::{self, Along, Plane};
@@ -25,8 +26,7 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
         let n = CharMap::of(ctx, f)?.len();
         for k in 0..n {
             // Where the sheet folds past a cusp edge, the cuts that trim its fins off; where they
-            // cannot be found, the sheet is left whole, and the fold is caught where its faces
-            // are made.
+            // cannot be found, the sheet is split directly along its solved cusp curves below.
             let plan = {
                 let maps = CharMap::of(ctx, f)?;
                 fins::plan(ctx, &maps[k], f)
@@ -36,8 +36,50 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
                 Ok(None) | Err(Error::Unsupported(_) | Error::Numerical(_)) => None,
                 Err(e) => return Err(e),
             };
+            let built = {
+                let maps = CharMap::of(ctx, f)?;
+                build_plane(ctx, &maps[k], f, applied.as_ref())?
+            };
+            let Some(mut built) = built else {
+                continue;
+            };
+            let cusp_plan = {
+                let maps = CharMap::of(ctx, f)?;
+                cusp::plan(ctx, &maps[k], &built.plane, &built.regions, &built.removed)?
+            };
+            let mut cusp_split = false;
+            if let Some(cp) = cusp_plan {
+                let old_links = built.plane.links.clone();
+                if cusp::apply(ctx, &mut built.plane, cp, built.period) {
+                    let old_regions = std::mem::take(&mut built.regions);
+                    let old_removed = std::mem::take(&mut built.removed);
+                    let new_regions = built.plane.regions(built.reach)?;
+                    let new_removed = new_regions
+                        .iter()
+                        .map(|reg| {
+                            built.plane.inside(reg, built.reach).is_some_and(|at| {
+                                old_regions
+                                    .iter()
+                                    .zip(&old_removed)
+                                    .any(|(or, &rem)| rem && graph::holds(&old_links, or, at))
+                            })
+                        })
+                        .collect();
+                    built.regions = new_regions;
+                    built.removed = new_removed;
+                    cusp_split = true;
+                }
+            }
             let maps = CharMap::of(ctx, f)?;
-            let (sides, dropped) = branch(ctx, &maps[k], f, feature, applied.as_ref())?;
+            let (sides, dropped) = make_sides(
+                ctx,
+                &maps[k],
+                f,
+                feature,
+                &built,
+                applied.is_some(),
+                cusp_split,
+            )?;
             made.extend(sides);
             ctx.dropped.extend(dropped);
         }
@@ -169,18 +211,26 @@ fn coord_of(
     map.coord(tau, uv)
 }
 
-/// The faces the grazing curve of face `f` sweeps, and the stretches of its grazing curves at the
-/// span's ends that none of them runs along, where its fins are cut off by `applied`.
-fn branch(
+/// A face's grazing plane together with its initial regions and removed-fin mask.
+struct BuiltPlane {
+    plane: Plane,
+    regions: Vec<Region>,
+    removed: Vec<bool>,
+    ends: Vec<usize>,
+    reach: f64,
+    period: Option<f64>,
+}
+
+/// Builds the grazing plane and initial regions of face `f`'s branch.
+fn build_plane(
     ctx: &Ctx,
     map: &CharMap,
     f: usize,
-    feature: &str,
     applied: Option<&Applied>,
-) -> Result<(Vec<Side>, Vec<usize>)> {
+) -> Result<Option<BuiltPlane>> {
     let period = map.period();
     let mut cuts: HashSet<usize> = HashSet::default();
-    let mut ends: Vec<(usize, usize)> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
     let np0 = ctx.cut0.pieces.len();
     let range = map.range();
     let mut plane = Plane::new(Vec2::new(ctx.span.1 - ctx.span.0, range.1 - range.0));
@@ -246,7 +296,7 @@ fn branch(
                     vec![Vec2::new(tau, xs[i]), Vec2::new(tau, xs[i + 1])],
                     Along::Piece(q, true),
                 );
-                ends.push((plane.links.len() - 1, q));
+                ends.push(q);
             }
             any = true;
         }
@@ -286,12 +336,24 @@ fn branch(
             let mut at = Vec::new();
             for &q in &subs[..subs.len() - 1] {
                 let v = ctx.pieces[q].v1;
-                let Some(p) = applied.and_then(|a| a.at.get(&v)) else {
-                    return Err(Error::Numerical(
-                        "a grazing curve is cut at no known place".into(),
-                    ));
-                };
-                at.push(*p);
+                if let Some(p) = applied.and_then(|a| a.at.get(&v)) {
+                    at.push(*p);
+                } else {
+                    let pv = ctx.pool[v];
+                    let best = pts
+                        .iter()
+                        .copied()
+                        .min_by(|a, b| {
+                            let pa = map.point(a.x, a.y).map(|p| ctx.pose(a.x).point(p));
+                            let pb = map.point(b.x, b.y).map(|p| ctx.pose(b.x).point(p));
+                            pa.map_or(f64::INFINITY, |p| p.dist(pv))
+                                .total_cmp(&pb.map_or(f64::INFINITY, |p| p.dist(pv)))
+                        })
+                        .ok_or_else(|| {
+                            Error::Numerical("a grazing curve is cut at no known place".into())
+                        })?;
+                    at.push(best);
+                }
             }
             let parts = split_polyline(&pts, &at, period, plane.scale())?;
             for (&q, part) in subs.iter().zip(parts) {
@@ -304,7 +366,7 @@ fn branch(
         }
     }
     if !any {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(None);
     }
     // The fins' cuts.
     if let Some(app) = applied {
@@ -358,7 +420,36 @@ fn branch(
         None => Vec::new(),
     };
     let removed = inside(&plane, &regions, &cuts, &folds)?;
-    let mut used: HashSet<usize> = HashSet::default();
+    Ok(Some(BuiltPlane {
+        plane,
+        regions,
+        removed,
+        ends,
+        reach,
+        period,
+    }))
+}
+
+/// Builds the swept `Side`s from a (possibly cusp-split) [`BuiltPlane`].
+fn make_sides(
+    ctx: &Ctx,
+    map: &CharMap,
+    f: usize,
+    feature: &str,
+    built: &BuiltPlane,
+    had_fins: bool,
+    cusp_split: bool,
+) -> Result<(Vec<Side>, Vec<usize>)> {
+    let BuiltPlane {
+        plane,
+        regions,
+        removed,
+        ends,
+        reach,
+        ..
+    } = built;
+    let reach = *reach;
+    let mut used_pieces: HashSet<usize> = HashSet::default();
     let place = |q: Vec2| -> Point3 {
         let p = map.point(q.x, q.y).unwrap_or(Point3::ZERO);
         ctx.pose(q.x).point(p)
@@ -385,11 +476,49 @@ fn branch(
     // each region.
     let mut sheet: Option<Option<region::Sheet>> = None;
     let mut made = Vec::new();
+    // Sub-regions of one cusp-split plane share its 2D graph edges, so they must share one 2D loop
+    // orientation; across a cusp `P_τ × P_x` flips sign as the folded sheet turns over.
+    let base_flip = if cusp_split {
+        regions
+            .iter()
+            .enumerate()
+            .filter(|&(r, _)| !removed[r])
+            .filter_map(|(_, reg)| {
+                let at = plane.inside(reg, reach)?;
+                let uv = map.uv(at.x, at.y)?;
+                let p = ctx.faces[f].surface.eval(uv.x, uv.y);
+                matches!(ctx.faces[f].dom.locate(p), Where::Inside(_)).then(|| {
+                    let ring = graph::outline(&plane.links, reg);
+                    let area: f64 = (0..ring.len())
+                        .map(|i| ring[i].cross(ring[(i + 1) % ring.len()]))
+                        .sum::<f64>()
+                        .abs();
+                    let side = if map.rise(at.x, uv) >= 0.0 { 1.0 } else { -1.0 };
+                    let outward = ctx.pose(at.x).vector(map.normal(uv) * side);
+                    let h = plane.scale() * 1e-6;
+                    let dx = place(at + Vec2::new(h.x, 0.0)) - place(at - Vec2::new(h.x, 0.0));
+                    let dy = place(at + Vec2::new(0.0, h.y)) - place(at - Vec2::new(0.0, h.y));
+                    (area, dx.cross(dy).dot(outward) < 0.0)
+                })
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|x| x.1)
+    } else {
+        None
+    };
     for (r, region) in regions.iter().enumerate() {
         if removed[r] {
             continue;
         }
-        used.extend(region.loops.iter().flatten().map(|&(k, _)| k));
+        used_pieces.extend(
+            region
+                .loops
+                .iter()
+                .flatten()
+                .map(|&(k, _)| match plane.along[k] {
+                    Along::Piece(q, _) | Along::Line { piece: q, .. } => q,
+                }),
+        );
         let at = plane
             .inside(region, reach)
             .ok_or_else(|| Error::Numerical("a region of a face's sweep has no inside".into()))?;
@@ -404,19 +533,27 @@ fn branch(
         // side the face moves outward on, it folds back over that side and faces the other way:
         // on the outer side of a turn the curve bounds what that side sweeps from within.
         let side = if map.rise(at.x, uv) >= 0.0 { 1.0 } else { -1.0 };
-        let outward = ctx.pose(at.x).vector(map.normal(uv) * side);
-        if sheet.is_none() && applied.is_none() {
-            sheet = Some(region::sheet(ctx, &plane, &place, &care).ok());
+        let mut outward = ctx.pose(at.x).vector(map.normal(uv) * side);
+        if let Some(want_flip) = base_flip {
+            let h = plane.scale() * 1e-6;
+            let dx = place(at + Vec2::new(h.x, 0.0)) - place(at - Vec2::new(h.x, 0.0));
+            let dy = place(at + Vec2::new(0.0, h.y)) - place(at - Vec2::new(0.0, h.y));
+            if (dx.cross(dy).dot(outward) < 0.0) != want_flip {
+                outward = -outward;
+            }
+        }
+        if sheet.is_none() && !had_fins && !cusp_split {
+            sheet = Some(region::sheet(ctx, plane, &place, &care).ok());
         }
         let own;
         let sh = match &sheet {
             Some(Some(s)) => s,
             _ => {
-                own = region::sheet_of(ctx, &plane, region, &place, &care)?;
+                own = region::sheet_of(ctx, plane, region, &place, &care)?;
                 &own
             }
         };
-        let (mut face, mut folds) = region::face(ctx, &plane, region, sh, at, outward, feature)?;
+        let (mut face, mut folds) = region::face(ctx, plane, region, sh, at, outward, feature)?;
         // Fitted again where a parameter curve runs past the surface's domain. Each fit moves the
         // curves by no more than the last moved the surface, and the box is widened past the
         // curves by as much again, so the first refit holds them.
@@ -424,8 +561,8 @@ fn branch(
             let Some(wider) = region::outgrown(&face) else {
                 break;
             };
-            let held = region::sheet_holding(ctx, &plane, &place, &care, wider)?;
-            (face, folds) = region::face(ctx, &plane, region, &held, at, outward, feature)?;
+            let held = region::sheet_holding(ctx, plane, &place, &care, wider)?;
+            (face, folds) = region::face(ctx, plane, region, &held, at, outward, feature)?;
         }
         if region::outgrown(&face).is_some() {
             return Err(Error::Numerical(
@@ -438,12 +575,13 @@ fn branch(
             owner: f,
             whole: true,
             folds,
+            edge: None,
         });
     }
-    let dropped = if applied.is_some() {
+    let dropped = if had_fins {
         ends.iter()
-            .filter(|(k, _)| !used.contains(k))
-            .map(|&(_, q)| q)
+            .flat_map(|&q| fins::leaves(ctx, q))
+            .filter(|q| !used_pieces.contains(q))
             .collect()
     } else {
         Vec::new()

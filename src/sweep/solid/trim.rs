@@ -7,9 +7,13 @@
 
 mod brent;
 mod contour;
+mod crossed;
+mod pinch;
+pub(super) use pinch::solve as rank_drop;
 mod reach;
 mod restrict;
 mod section;
+mod still;
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +21,7 @@ use crate::hash::HashMap;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+pub(super) use crossed::{ImageCurve, Images, crossed};
 pub(crate) use reach::Reach;
 
 /// Why a sweep's faces are trimmed.

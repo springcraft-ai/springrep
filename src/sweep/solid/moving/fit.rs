@@ -16,7 +16,7 @@ const SHEET_FIT: f64 = FIT / 10.0;
 
 /// The surface through `map` over the rectangle from `lo` to `hi`, whose points are `size` across,
 /// held to the map where `care` says it matters, and a spline one through it exactly at each of
-/// `sites`.
+/// `sites`, its own drop in rank within its fit of each of `drops`, where the map's drops.
 pub(super) fn surface(
     map: &dyn Fn(Vec2) -> Point3,
     lo: Vec2,
@@ -24,6 +24,7 @@ pub(super) fn surface(
     size: f64,
     care: &dyn Fn(Vec2) -> bool,
     sites: &[Vec2],
+    drops: &[Vec2],
 ) -> Result<Surface> {
     let at = |i: usize, j: usize, n: usize| {
         map(Vec2::new(
@@ -100,6 +101,43 @@ pub(super) fn surface(
                 } else {
                     *by = by.max(e);
                 }
+            }
+        }
+        // At a site the map drops rank; the sheet's own drop, where its derivative's error there
+        // over the cusp's least singular value moves it, must map within the fit of the site's
+        // point, or a proof about the cusp there starts off the vertex. The spans beside the site
+        // are halved until it does.
+        for q in drops {
+            let Some(w) = super::super::trim::rank_drop(&s, *q) else {
+                continue;
+            };
+            // The spans beside the site each way: a drop the solve reaches outside them is
+            // another's, the site no drop of the map's.
+            let spans = |lines: &[f64], x: f64| {
+                let i = lines.partition_point(|&l| l < x);
+                let a = lines[i.saturating_sub(1)];
+                let b = lines[(i + 1).min(lines.len() - 1)];
+                (a, b)
+            };
+            let ((xa, xb), (ya, yb)) = (spans(&xs, q.x), spans(&ys, q.y));
+            if w.x < xa || w.x > xb || w.y < ya || w.y > yb {
+                continue;
+            }
+            let off = s.eval(w.x, w.y).dist(map(*q));
+            if off <= SHEET_FIT {
+                continue;
+            }
+            let beside = |lines: &[f64], x: f64, bad: &mut [f64]| {
+                let i = lines.partition_point(|&l| l < x);
+                for k in [i.wrapping_sub(1), i] {
+                    if let Some(b) = bad.get_mut(k) {
+                        *b = b.max(off);
+                    }
+                }
+            };
+            beside(&xs, q.x, &mut bad_x);
+            if !ruled {
+                beside(&ys, q.y, &mut bad_y);
             }
         }
         let worst = bad_x.iter().chain(&bad_y).fold(0.0f64, |a, &b| a.max(b));
@@ -362,7 +400,7 @@ mod tests {
     fn a_sheet_with_a_steep_band_is_refined_in_the_band() {
         let map = |q: Vec2| Point3::new(q.x, q.y, ((q.y - 0.5) / 0.01).tanh() + q.x * q.x);
         let (lo, hi) = (Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0));
-        let Surface::Nurbs(s) = surface(&map, lo, hi, 2.0, &|_| true, &[]).unwrap() else {
+        let Surface::Nurbs(s) = surface(&map, lo, hi, 2.0, &|_| true, &[], &[]).unwrap() else {
             panic!("not a spline");
         };
         let n = 97;

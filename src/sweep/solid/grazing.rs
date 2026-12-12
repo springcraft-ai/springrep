@@ -361,6 +361,30 @@ pub(super) fn fit_exact_within(
     size: f64,
     most: usize,
 ) -> Result<(Curve, (f64, f64))> {
+    fit_lifted(at, range, ends, size, most, None).map(|(c, r, _)| (c, r))
+}
+
+/// [`fit_exact`] of points in a plane of parameters that `lift` maps into space, its error measured
+/// there: a straying the map hardly moves the point by costs nothing. Also the farthest any point
+/// checked lies from the curve in the plane, the curve's own tolerance there.
+pub(super) fn fit_exact_lifted(
+    at: &dyn Fn(f64) -> Point3,
+    range: (f64, f64),
+    ends: (Point3, Point3),
+    size: f64,
+    lift: &dyn Fn(Point3) -> Point3,
+) -> Result<(Curve, (f64, f64), f64)> {
+    fit_lifted(at, range, ends, size, usize::MAX, Some(lift))
+}
+
+fn fit_lifted(
+    at: &dyn Fn(f64) -> Point3,
+    range: (f64, f64),
+    ends: (Point3, Point3),
+    size: f64,
+    most: usize,
+    lift: Option<&dyn Fn(Point3) -> Point3>,
+) -> Result<(Curve, (f64, f64), f64)> {
     // Each round's middles are the next round's points: each point is found once.
     let seen: std::cell::RefCell<crate::hash::HashMap<u64, Point3>> = Default::default();
     let at = |s: f64| -> Point3 {
@@ -394,10 +418,10 @@ pub(super) fn fit_exact_within(
                     .iter()
                     .all(|&p| (p - ends.0).cross(line.dir).norm() <= exact)
             {
-                return Ok((Curve::Line(line), (0.0, len)));
+                return Ok((Curve::Line(line), (0.0, len), exact));
             }
-            if let Some(arc) = on_circle(&pts, exact) {
-                return Ok(arc);
+            if let Some((arc, r)) = on_circle(&pts, exact) {
+                return Ok((arc, r, exact));
             }
         }
         let params = chords(&pts);
@@ -408,13 +432,16 @@ pub(super) fn fit_exact_within(
         };
         // Each new point moves the whole interpolant a little, so spans near the limit are split
         // too, or the refinement creeps on one span a round.
-        let errs: Vec<(f64, f64)> = (0..last)
+        // Each span's middle: its distance from the spline, in space, and in the plane.
+        let errs: Vec<(f64, f64, f64)> = (0..last)
             .map(|i| {
                 let mid = 0.5 * (ss[i] + ss[i + 1]);
-                (
-                    mid,
-                    span_distance(&spline, at(mid), (params[i], params[i + 1])),
-                )
+                let p = at(mid);
+                let t = span_foot(&spline, p, (params[i], params[i + 1]));
+                let q = spline.eval(t);
+                let flat = q.dist(p);
+                let far = lift.map_or(flat, |f| f(q).dist(f(p)));
+                (mid, far, flat)
             })
             .collect();
         let added = errs.iter().any(|e| e.1 > FIT);
@@ -426,7 +453,8 @@ pub(super) fn fit_exact_within(
             next.push(ss[i + 1]);
         }
         if !added {
-            return Ok((Curve::BSpline(spline), (params[0], params[last])));
+            let worst = errs.iter().map(|e| e.2).fold(0.0, f64::max);
+            return Ok((Curve::BSpline(spline), (params[0], params[last]), worst));
         }
         if next.len() > most {
             break;
@@ -438,8 +466,8 @@ pub(super) fn fit_exact_within(
     ))
 }
 
-/// The distance from `p` to the span `[lo, hi]` of `c`, by Newton steps from its middle.
-fn span_distance(c: &BSpline, p: Point3, (lo, hi): (f64, f64)) -> f64 {
+/// The parameter on the span `[lo, hi]` of `c` nearest `p`, by Newton steps from its middle.
+fn span_foot(c: &BSpline, p: Point3, (lo, hi): (f64, f64)) -> f64 {
     let mut t = 0.5 * (lo + hi);
     for _ in 0..12 {
         let [q, d1, d2] = c.eval_ders(t, 2);
@@ -450,7 +478,7 @@ fn span_distance(c: &BSpline, p: Point3, (lo, hi): (f64, f64)) -> f64 {
         }
         t = (t - r.dot(d1) / df).clamp(lo, hi);
     }
-    c.eval(t).dist(p)
+    t
 }
 
 /// Chord-length parameters.

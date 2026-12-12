@@ -24,6 +24,7 @@ use crate::{
 };
 
 /// A piece of one of the body's faces, on one side of its characteristic curves.
+#[derive(Clone)]
 pub(super) struct Part {
     pub surface: Surface,
     pub reversed: bool,
@@ -37,6 +38,7 @@ pub(super) struct Part {
 
 /// The body cut along its characteristic curves: its vertices (the body's own first), its edge
 /// pieces, and its face pieces, whose trims name the pieces.
+#[derive(Clone)]
 pub(super) struct Cut {
     pub pool: Vec<Point3>,
     pub pieces: Vec<PieceGeom>,
