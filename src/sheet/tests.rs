@@ -1118,22 +1118,37 @@ fn steiner(points: &[Vec3], faces: &[Vec<usize>], inner: &[usize], t: f64) -> f6
 }
 
 #[test]
-fn a_rounded_thicken_across_creases_that_turn_by_less_than_the_tangent_tolerance_answers() {
+fn a_rounded_thicken_mitres_near_flat_creases() {
     // An open box whose walls bulge out by `bulge` at half height: each wall is two trapezoids
     // meeting at a crease that turns by about 2e-7 rad. The round there is a fraction of a micron
-    // wide, and the union of the pieces lost its arc edge, whose ends came to one vertex, and
-    // panicked. It answers now: a result where it builds, right by Steiner's formula, or an error.
-    for bulge in [1e-6, 7e-7, 8e-7, 1.5e-6, 2e-6, 1e-5] {
+    // wide. The offset walls meet at a mitre and the upright rounds meet across the same plane.
+    for (bulge, t, mitred) in [
+        (1e-6, 1.0, true),
+        (2e-7, 1.0, true),
+        (7e-7, 1.0, true),
+        (8e-7, 1.0, true),
+        (1.5e-6, 1.0, true),
+        (2e-6, 1.0, true),
+        (1e-5, 1.0, true),
+        // With this bulge the mitre exceeds the round by about 1.25e-7 mm per mm of thickness.
+        (0.005, 0.5, true),
+        (0.05, 1.0, false),
+    ] {
         let sections = [(10.0, 0.0), (10.0 + bulge, 5.0), (10.0, 10.0)]
             .map(|(w, z)| Section::new(Profile::rect(Vec2::ZERO, w, w), at(0.0, 0.0, z)));
         let b = loft(&sections, true, "box").unwrap();
         let bottom = faces_named(&b, "box.start");
         let faces: Vec<_> = b.face_ids().filter(|f| !bottom.contains(f)).collect();
         let open = from_faces(&b, &faces).unwrap();
-        let Ok(out) = thicken(&open, 1.0, 0.0, Corners::Rounded, "t") else {
-            continue;
-        };
+        let out = thicken(&open, t, 0.0, Corners::Rounded, "t")
+            .unwrap_or_else(|e| panic!("bulge {bulge:e}, thickness {t}: {e}"));
         assert!(check::check(&out).is_empty());
+        let middle_round = out.face_ids().any(|f| {
+            matches!(&out.face(f).surface, Surface::Cylinder(c)
+                if (c.frame.origin.z - 5.0).abs() < crate::tol::LINEAR
+                    && c.frame.z.z.abs() < crate::tol::ANGULAR)
+        });
+        assert_eq!(middle_round, !mitred, "bulge {bulge:e}, thickness {t}");
         // Corners counterclockwise from (+, +): the top's, the bulge's and the bottom's.
         let h = 5.0 + 0.5 * bulge;
         let ring =
@@ -1146,6 +1161,6 @@ fn a_rounded_thicken_across_creases_that_turn_by_less_than_the_tangent_tolerance
             sheet.push(vec![8 + k, 8 + n, 4 + n, 4 + k]);
         }
         let inner: Vec<usize> = (0..8).collect();
-        close(measure::volume(&out), steiner(&points, &sheet, &inner, 1.0));
+        close(measure::volume(&out), steiner(&points, &sheet, &inner, t));
     }
 }
