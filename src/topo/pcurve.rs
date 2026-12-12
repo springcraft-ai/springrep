@@ -313,19 +313,14 @@ pub(crate) fn project_past(s: &Surface, p: Point3, hint: Vec2) -> Vec2 {
     let (uv, sv) = match s {
         Surface::Plane(x) => (s.project_near(p, hint), x.frame.y),
         Surface::Cylinder(x) => (s.project_near(p, hint), x.frame.z),
+        // A step whose foot lands on the far flank of a ridge is caught by [`follow`], which
+        // halves a step whose end misses its point by more than its start did, and where the walk
+        // leaves the tolerance [`Brep::coedge_uvs`] searches once for the curve's own track: no
+        // step searches the surface on its own, which costs most where it finds nothing, beside
+        // an edge that misses its face by a little more than the tolerance.
         _ => {
             let (uv, _, sv) = s.project_near_with_d1(p, hint);
-            match s {
-                // A foot on the far flank of a ridge, the edge's point on the near one.
-                Surface::Nurbs(n) => match n.onto(p, uv, s.eval(uv.x, uv.y)) {
-                    Some(on) => {
-                        let (uv, _, sv) = s.project_near_with_d1(p, on);
-                        (uv, sv)
-                    }
-                    None => (uv, sv),
-                },
-                _ => (uv, sv),
-            }
+            (uv, sv)
         }
     };
     if sv.norm() <= tol::LINEAR && s.line_is_point(uv, true) {
