@@ -2,18 +2,19 @@
 
 use super::{Piece, Span, sew_in};
 use crate::{
-    boolean,
+    Result, boolean,
     ctx::Ctx,
     geom::{Curve, Surface},
-    measure, tol,
+    tol,
     topo::{Brep, FaceId},
 };
 use std::collections::BTreeSet;
 
 /// Sew only cells linked by matching caps. Return the groups separately: partial contacts and
-/// overlaps between them still need a Boolean. Refuse a group if it fails the solid checks or
-/// if dropping the caps changes its volume by more than a linear tolerance over its boundary.
-pub(crate) fn join_caps(cells: &[Brep]) -> Option<Vec<Brep>> {
+/// overlaps between them still need a Boolean. Within a group, sewing's self-intersection check
+/// rejects cells that cross elsewhere. The signed volume cannot detect that overlap: the two
+/// opposite caps cancel in the face integral whether or not the cells cross.
+pub(crate) fn join_caps(cells: &[Brep]) -> Result<Option<Vec<Brep>>> {
     let mut removed = BTreeSet::new();
     let mut group: Vec<_> = (0..cells.len()).collect();
     for (i, a) in cells.iter().enumerate() {
@@ -40,7 +41,7 @@ pub(crate) fn join_caps(cells: &[Brep]) -> Option<Vec<Brep>> {
         }
     }
     if removed.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut groups = vec![Vec::new(); cells.len()];
     for (i, id) in group.into_iter().enumerate() {
@@ -54,10 +55,8 @@ pub(crate) fn join_caps(cells: &[Brep]) -> Option<Vec<Brep>> {
         }
         let mut pieces = Vec::new();
         let mut names = Vec::new();
-        let mut expected = 0.0;
         for i in ids {
             let cell = &cells[i];
-            expected += measure::volume(cell);
             for f in cell.face_ids().filter(|&f| !removed.contains(&(i, f))) {
                 let face = cell.face(f);
                 let loops = face
@@ -86,15 +85,11 @@ pub(crate) fn join_caps(cells: &[Brep]) -> Option<Vec<Brep>> {
                 names.push(&face.names);
             }
         }
-        let solid = sew_in(&Ctx::NONE, &pieces, tol::LINEAR, |i| names[i].clone()).ok()?;
-        let (area, volume) = measure::area_and_volume(&solid);
-        let error = (volume - expected).abs();
-        if !error.is_finite() || !area.is_finite() || error > tol::LINEAR * area {
-            return None;
-        }
-        out.push(solid);
+        out.push(sew_in(&Ctx::NONE, &pieces, tol::LINEAR, |i| {
+            names[i].clone()
+        })?);
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 /// The same plane facing opposite ways and the same ring traversed in reverse, up to its start.

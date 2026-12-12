@@ -51,14 +51,22 @@ fn a_matching_cap_does_not_excuse_an_overlap_elsewhere() {
         .unwrap()
     };
     let clear = hook(1.25);
-    let groups = join_caps(&[cube.clone(), clear.clone()]).unwrap();
+    let groups = join_caps(&[cube.clone(), clear.clone()]).unwrap().unwrap();
     assert_eq!(groups.len(), 1);
     close(
         measure::volume(&groups[0]),
         1.0 + measure::volume(&clear),
         1e-10,
     );
-    assert!(join_caps(&[cube, hook(0.5)]).is_none());
+    let Err(Error::InvalidResult(issues)) = join_caps(&[cube, hook(0.5)]) else {
+        panic!("sewing the overlapping hook should report a self-intersection");
+    };
+    assert!(
+        issues
+            .iter()
+            .any(|s| s.contains("the solid passes through itself")),
+        "{issues:?}"
+    );
 }
 
 /// The biquadratic 9 × 5 rational sphere of radius `r`, its rows `j = 0` and `4` its poles.

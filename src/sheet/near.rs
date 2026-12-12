@@ -131,7 +131,10 @@ fn assembled(
         )?);
     }
     let union = |cells: &[Brep]| boolean::union_all(&cells.iter().collect::<Vec<_>>());
-    let joined = || join_caps(&parts).and_then(|groups| union(&groups).ok());
+    let joined = || match join_caps(&parts) {
+        Ok(Some(groups)) => union(&groups).ok(),
+        _ => None,
+    };
     if !cuts.edges.is_empty() {
         return joined().map_or_else(|| union(&parts), Ok);
     }
