@@ -236,10 +236,19 @@ pub(crate) fn fold(c: &Curve, range: (f64, f64)) -> Option<crate::math::Point3> 
 }
 
 fn uv_gap(b: &Brep, face: FaceId, p: Vec2, q: Vec2) -> f64 {
-    let (_, su, sv) = b.face(face).surface.d1(p.x, p.y);
-    // Each parameter at its own speed, so a gap is measured alike at any scale; where one stands
-    // still beside the other, at a pole, a gap in it still opens the loop in the parameter plane
-    // and is measured at the other's.
+    parameter_gap(&b.face(face).surface, p, q)
+}
+
+/// How far apart, as [`parameter_gap`] measures them, two coedges' images of the vertex between
+/// them may lie in the parameter plane of a face, the vertex no tolerant one, before its loop is
+/// open there.
+pub(crate) const LOOP_GAP: f64 = 10.0 * tol::LINEAR;
+
+/// The gap between `p` and `q` in the parameter plane of `s`, each parameter at its own speed at
+/// `p`, so a gap is measured alike at any scale; where one stands still beside the other, at a
+/// pole, a gap in it still opens a loop in the parameter plane and is measured at the other's.
+pub(crate) fn parameter_gap(s: &Surface, p: Vec2, q: Vec2) -> f64 {
+    let (_, su, sv) = s.d1(p.x, p.y);
     let (a, c) = (su.norm(), sv.norm());
     let wu = if a <= 1e-9 * c { c } else { a };
     let wv = if c <= 1e-9 * a { a } else { c };
@@ -404,6 +413,10 @@ pub fn self_crossings(b: &Brep) -> Vec<SelfCrossing> {
         });
     faces.chain(boundaries).collect()
 }
+
+/// How many times its tolerance an edge may come from a face that shares neither it nor its end
+/// before the two meet: features of a solid nearer than that share a vertex or an edge.
+pub(crate) const REACH: f64 = 10.0;
 
 /// Two faces of one solid that share no edge but meet at `at`, and how deep one passes through
 /// the other in mm: zero where they only touch. Where `a` and `b` are one face, its own edges meet
@@ -783,7 +796,7 @@ fn checked(
                     let slowest = su.norm().min(sv.norm()).clamp(1e-12, 1.0);
                     spread *= std::f64::consts::SQRT_2 / slowest;
                 }
-                if uv_gap(b, f, end, start) > 10.0 * tol::LINEAR + spread
+                if uv_gap(b, f, end, start) > LOOP_GAP + spread
                     && !within_vertex(b, f, cs[k], end, start)
                 {
                     issue(format!(
@@ -2947,6 +2960,7 @@ fn edge_meets_face(
     };
     let near_end = |p: Point3| ends.iter().any(|&(_, q, within)| q.dist(p) <= within);
     let mut found: Vec<Point3> = Vec::new();
+    let mut hugging: Vec<Point3> = Vec::new();
     let boxes = cache.curve_boxes.entry(e).or_default();
     // Where a closed form gives every meeting of the whole edge, finding the stretches that come
     // near the surface costs more than the meetings; those outside the box are dropped below.
@@ -2988,27 +3002,46 @@ fn edge_meets_face(
             );
             continue;
         }
-        found.extend((1..4).map(|k| curve.eval(range.0 + (range.1 - range.0) * k as f64 / 4.0)));
+        // A stretch in the surface that reaches a shared vertex without leaving it leaves that
+        // vertex along the face's boundary, as an edge tangent to the face's own edge there
+        // runs beside it for as long as the two are nearer than the tolerance, however short:
+        // it meets the face only where it lies inside it, off the boundary.
+        for k in 1..4 {
+            let t = range.0 + (range.1 - range.0) * k as f64 / 4.0;
+            let p = curve.eval(t);
+            if at_shared(t, p) {
+                hugging.push(p);
+            } else {
+                found.push(p);
+            }
+        }
     }
     // A root is checked against the surface itself: beside a spline face's boundary a point
     // projects onto the boundary, and its signed distance along the normal there reads nil
     // however far off it lies in the tangent plane.
-    let reach = 10.0 * along.max(tol::LINEAR);
+    let reach = REACH * along.max(tol::LINEAR);
     // A root is taken within this reach of the surface, so one as near a shared vertex is that
     // vertex: an edge leaving it along the face, as a blend's next contact leaves the last one's
     // end along the face both lie on, finds a root there however short it is.
     let at_end = |p: Point3| near_end(p) || ends.iter().any(|&(_, q, _)| q.dist(p) <= reach);
     found.retain(|&p| in_box(p, bound) && !at_end(p) && gap(s, p) <= reach);
-    if found.is_empty() {
+    hugging.retain(|&p| in_box(p, bound) && !at_end(p) && gap(s, p) <= reach);
+    if found.is_empty() && hugging.is_empty() {
         return None;
     }
     let dom = cache
         .domains
         .entry(y)
         .or_insert_with(|| std::rc::Rc::new(face_domain(b, y)));
-    found
+    if let Some(p) = found
         .into_iter()
         .find(|&p| dom.on_boundary(p) || dom.exact_side(p).is_some())
+    {
+        return Some(p);
+    }
+    hugging
+        .into_iter()
+        .find(|&p| !dom.on_boundary(p) && dom.exact_side(p).is_some())
 }
 
 /// Where two faces that share a vertex but no edge cross each other along a curve out of it: their
@@ -3979,6 +4012,45 @@ mod tests {
             issues.iter().any(|m| m.starts_with("solid 0 has volume -")),
             "{issues:?}"
         );
+    }
+
+    #[test]
+    fn an_edge_out_of_a_shared_vertex_meets_a_face_it_lies_across_and_not_one_it_runs_beside() {
+        // A square in z = 0, and a triangle standing on its corner at the origin. Along the
+        // square's diagonal the triangle's foot lies in the square's surface inside it; along the
+        // square's side it lies on the square's boundary, which it leaves no inside to meet.
+        let square: &[[f64; 3]] = &[
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        for (foot, meets) in [([1.0, 1.0, 0.0], true), ([1.0, 0.0, 0.0], false)] {
+            let triangle: &[[f64; 3]] = &[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], foot];
+            let b = flat_sheet(&[square, triangle]);
+            let faces: Vec<FaceId> = b.face_ids().collect();
+            let (fa, fb) = (faces[0], faces[1]);
+            let own: Vec<VertexId> = face_edges(&b, fa)
+                .into_iter()
+                .flat_map(|(_, e)| [b.edge(e).start, b.edge(e).end])
+                .collect();
+            let mut cache = PairCache::default();
+            let bound = cache.face_box(&b, fa);
+            let foot = Vec3::from_array(foot);
+            let along = face_edges(&b, fb)
+                .into_iter()
+                .map(|(_, e)| e)
+                .find(|&e| {
+                    let x = b.edge(e);
+                    [x.start, x.end].map(|v| b.vertex(v).point).contains(&foot)
+                        && [x.start, x.end]
+                            .map(|v| b.vertex(v).point)
+                            .contains(&Vec3::ZERO)
+                })
+                .unwrap();
+            let hit = edge_meets_face(&b, along, fa, &bound, &own, &mut cache);
+            assert_eq!(hit.is_some(), meets, "foot {foot:?}: {hit:?}");
+        }
     }
 
     /// One solid of one shell of flat faces, each given by its corners in order, counter-clockwise

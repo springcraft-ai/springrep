@@ -101,56 +101,20 @@ impl Pipe {
                 .filter(|&k| k > t0 + 1e-12 && k < t1 - 1e-12),
         );
         cuts.push(t1);
-        let cuts: Vec<f64> = cuts
-            .windows(2)
-            .flat_map(|w| (0..4).map(move |k| w[0] + (w[1] - w[0]) * k as f64 / 4.0))
-            .chain([t1])
-            .collect();
-        // Each span's error is read at its middle, where the cubic through its ends' values and
-        // slopes is `(f₀ + f₁)/2 + h·(f₀′ − f₁′)/8`; a span not within the fit is halved.
-        let mut nodes: Vec<(f64, (Point3, Vec3, Vec3, Vec3))> =
-            cuts.iter().map(|&u| (u, self.frame(u))).collect();
-        loop {
-            let mut next = vec![nodes[0]];
-            let mut split = false;
-            for w in nodes.windows(2) {
-                let ((a, fa), (b, fb)) = (w[0], w[1]);
-                let (h, u) = (b - a, 0.5 * (a + b));
-                let f = self.frame(u);
-                let c = (fa.0 + fb.0) * 0.5 + (fa.1 - fb.1) * (h / 8.0);
-                let m = (fa.2 + fb.2) * 0.5 + (fa.3 - fb.3) * (h / 8.0);
-                if (c - f.0).norm() + self.radius * (m - f.2).norm() > PIPE_FIT {
-                    next.push((u, f));
-                    split = true;
-                }
-                next.push(w[1]);
-            }
-            nodes = next;
-            if !split {
-                break;
-            }
-            if nodes.len() > MOST_SPANS {
-                return None;
-            }
-        }
-        // The cubics as one B-spline with every inner node a double knot: the two control points
-        // beside a node carry its value, which lies between them in the ratio of the spans.
-        let mut cs = vec![nodes[0].1.0];
-        let mut ms = vec![nodes[0].1.2];
-        let mut knots = vec![t0; 4];
-        for (j, w) in nodes.windows(2).enumerate() {
-            let ((a, fa), (b, fb)) = (w[0], w[1]);
-            let h = b - a;
-            cs.extend([fa.0 + fa.1 * (h / 3.0), fb.0 - fb.1 * (h / 3.0)]);
-            ms.extend([fa.2 + fa.3 * (h / 3.0), fb.2 - fb.3 * (h / 3.0)]);
-            if j + 2 < nodes.len() {
-                knots.extend([b, b]);
-            }
-        }
-        let last = nodes[nodes.len() - 1].1;
-        cs.push(last.0);
-        ms.push(last.2);
-        knots.extend([t1; 4]);
+        let column = |u: f64| {
+            let (c, d, m, dm) = self.frame(u);
+            (
+                vec![c.x, c.y, c.z, m.x, m.y, m.z],
+                vec![d.x, d.y, d.z, dm.x, dm.y, dm.z],
+            )
+        };
+        let strays = |fit: &[f64], exact: &[f64]| {
+            let (c, m) = (gap(fit, exact, 0), gap(fit, exact, 3));
+            c + self.radius * m
+        };
+        let (knots, columns) = hermite(&cuts, column, strays)?;
+        let cs: Vec<Vec3> = columns.iter().map(|k| point(k, 0)).collect();
+        let ms: Vec<Vec3> = columns.iter().map(|k| point(k, 3)).collect();
         self.net(&knots, &cs, &ms, start).ok()
     }
 
@@ -226,4 +190,192 @@ fn plane_normal(c: &Curve, (t0, t1): (f64, f64)) -> Option<Vec3> {
         Curve::Nurbs(s) => coplanar(s.control_points()),
     }
     .filter(|_| t1 > t0)
+}
+
+/// The point of `k`'s three coordinates from `at`.
+fn point(k: &[f64], at: usize) -> Point3 {
+    Point3::new(k[at], k[at + 1], k[at + 2])
+}
+
+/// How far apart the points of `a`'s and `b`'s three coordinates from `at` lie.
+fn gap(a: &[f64], b: &[f64], at: usize) -> f64 {
+    point(a, at).dist(point(b, at))
+}
+
+/// Values along a spine, as flat coordinates, and their derivatives.
+type Column = (Vec<f64>, Vec<f64>);
+
+/// The C¹ cubics through the values and exact derivatives `column(u)` gives at nodes over
+/// `cuts`, as one B-spline: its knots, and its control values, each as long as a column. The
+/// nodes are the cuts, four even steps between each, and the middles of the spans halved until
+/// they fit: each span's fit is read at its middle, where the cubic through its ends' values and
+/// slopes is `(f₀ + f₁)/2 + h·(f₀′ − f₁′)/8` and its error, `f⁗(ξ)·(u − a)²(u − b)²/24`, peaks, as
+/// `strays(fitted, exact)`, and a span is halved until that is within [`PIPE_FIT`]. Every inner
+/// node is a double knot, the two control values beside it carrying its value, which lies between
+/// them in the ratio of the spans. `None` where that takes more than [`MOST_SPANS`] spans.
+fn hermite(
+    cuts: &[f64],
+    column: impl Fn(f64) -> Column,
+    strays: impl Fn(&[f64], &[f64]) -> f64,
+) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
+    let (t0, t1) = (*cuts.first()?, *cuts.last()?);
+    let steps: Vec<f64> = cuts
+        .windows(2)
+        .flat_map(|w| (0..4).map(move |k| w[0] + (w[1] - w[0]) * k as f64 / 4.0))
+        .chain([t1])
+        .collect();
+    let mut nodes: Vec<(f64, Column)> = steps.iter().map(|&u| (u, column(u))).collect();
+    loop {
+        let mut next = vec![nodes[0].clone()];
+        let mut split = false;
+        for w in nodes.windows(2) {
+            let ((a, fa), (b, fb)) = (&w[0], &w[1]);
+            let (h, u) = (b - a, 0.5 * (a + b));
+            let f = column(u);
+            let fit: Vec<f64> = (0..fa.0.len())
+                .map(|k| 0.5 * (fa.0[k] + fb.0[k]) + (fa.1[k] - fb.1[k]) * (h / 8.0))
+                .collect();
+            if strays(&fit, &f.0) > PIPE_FIT {
+                next.push((u, f));
+                split = true;
+            }
+            next.push(w[1].clone());
+        }
+        nodes = next;
+        if !split {
+            break;
+        }
+        if nodes.len() > MOST_SPANS {
+            return None;
+        }
+    }
+    let along = |f: &Column, d: f64| -> Vec<f64> {
+        f.0.iter().zip(&f.1).map(|(v, dv)| v + dv * d).collect()
+    };
+    let mut columns = vec![nodes[0].1.0.clone()];
+    let mut knots = vec![t0; 4];
+    for (j, w) in nodes.windows(2).enumerate() {
+        let ((a, fa), (b, fb)) = (&w[0], &w[1]);
+        let h = b - a;
+        columns.extend([along(fa, h / 3.0), along(fb, -h / 3.0)]);
+        if j + 2 < nodes.len() {
+            knots.extend([*b, *b]);
+        }
+    }
+    columns.push(nodes[nodes.len() - 1].1.0.clone());
+    knots.extend([t1; 4]);
+    Some((knots, columns))
+}
+
+/// One section of the strip a ball leaves between two contacts as its center runs along a spine:
+/// the center `c`, and the unit directions `d1` and `d2` from it to the two contacts, each with
+/// its derivative along the spine. Both directions are square to the spine's tangent, so the arc
+/// between their contacts lies on the ball's characteristic circle, where the ball touches the
+/// surface it sweeps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BallSection {
+    pub c: Point3,
+    pub dc: Vec3,
+    pub d1: Vec3,
+    pub dd1: Vec3,
+    pub d2: Vec3,
+    pub dd2: Vec3,
+}
+
+/// The B-spline surface of the strip a ball of `radius` leaves between two contacts as its
+/// center runs along a spine over `range`, `section(u)` the ball there ([`BallSection`]): `v` runs
+/// from the first contact, at `v = 0`, to the second, at `v = 1`, along the shorter arc of the
+/// great circle through them, which must be less than a half turn.
+///
+/// Each section is that arc exactly, the rational quadratic with control points `p0 = c + r·d1`,
+/// `p1 = c + r·(d1 + d2)/(1 + d1·d2)` and `p2 = c + r·d2` and weights 1, `w = cos(ψ/2) = √((1 +
+/// d1·d2)/2)` and 1, `ψ` the arc's angle (Piegl and Tiller, *The NURBS Book*, 2nd ed., §7.3). The
+/// sections need no frame turning about the spine: the arc's own ends fix it. Along the spine
+/// each homogeneous control point, `p0`, `w·p1` with `w`, and `p2`, is the C¹ cubic through its
+/// values and exact derivatives at the nodes of [`hermite`], so the end sections are exact and
+/// the side at `v = 0` is a cubic through the first contacts. A section of the fit is the
+/// rational quadratic of the fitted control points, which lie `δ` from the true ones at most,
+/// and of the fitted middle weight `w̃`. Its points are those of the true arc's weights moved by
+/// `δ`, then moved by changing the weight, which shifts at most `|w̃ − w|/(4·min(w, w̃)²)` of the
+/// whole weight onto `p1`, `r/w` from the center, from the ends, `r` from it: by no more than
+/// `δ + (r/w)·|w̃ − w|/(2·min(w, w̃)²)`. That is what the fit holds within [`PIPE_FIT`] at each
+/// span's middle. `None` for a radius not above the tolerance, an arc of a half turn or more, or a
+/// fit of more than [`MOST_SPANS`] spans.
+pub(crate) fn ball_strip(
+    radius: f64,
+    range: (f64, f64),
+    section: impl Fn(f64) -> BallSection,
+) -> Option<NurbsSurface> {
+    let r = radius;
+    if !(r > tol::LINEAR && r.is_finite())
+        || range.0.is_nan()
+        || range.1.is_nan()
+        || range.1 <= range.0
+    {
+        return None;
+    }
+    // The homogeneous control points and their derivatives: `p0`, `w·p1` and `w`, `p2`.
+    let column = |u: f64| -> Column {
+        let BallSection {
+            c,
+            dc,
+            d1,
+            dd1,
+            d2,
+            dd2,
+        } = section(u);
+        let k = 1.0 + d1.dot(d2);
+        let dk = dd1.dot(d2) + d1.dot(dd2);
+        let w = (0.5 * k).max(0.0).sqrt();
+        let dw = if w > 0.0 { dk / (4.0 * w) } else { 0.0 };
+        let (s, ds) = (d1 + d2, dd1 + dd2);
+        let p0 = c + d1 * r;
+        let p2 = c + d2 * r;
+        let p1 = c + s * (r / k);
+        let dp1 = dc + (ds * (1.0 / k) - s * (dk / (k * k))) * r;
+        let h = p1 * w;
+        let dh = dp1 * w + p1 * dw;
+        let (dp0, dp2) = (dc + dd1 * r, dc + dd2 * r);
+        (
+            vec![p0.x, p0.y, p0.z, h.x, h.y, h.z, w, p2.x, p2.y, p2.z],
+            vec![
+                dp0.x, dp0.y, dp0.z, dh.x, dh.y, dh.z, dw, dp2.x, dp2.y, dp2.z,
+            ],
+        )
+    };
+    let middle = |k: &[f64]| point(k, 3) * (1.0 / k[6]);
+    // Less than a half turn at both ends, the weight stays clear of nought along a fit that holds.
+    for u in [range.0, range.1] {
+        if column(u).0[6] <= f64::EPSILON.sqrt() {
+            return None;
+        }
+    }
+    let strays = |fit: &[f64], exact: &[f64]| {
+        let (w, wf) = (exact[6], fit[6]);
+        if wf <= 0.0 || w <= 0.0 {
+            return f64::INFINITY;
+        }
+        let moved = gap(fit, exact, 0)
+            .max(middle(fit).dist(middle(exact)))
+            .max(gap(fit, exact, 7));
+        moved + (r / w) * (wf - w).abs() / (2.0 * w.min(wf).powi(2))
+    };
+    let (knots, columns) = hermite(&[range.0, range.1], column, strays)?;
+    let mut ctrl = Vec::with_capacity(columns.len() * 3);
+    let mut weights = Vec::with_capacity(columns.len() * 3);
+    for k in &columns {
+        if k[6] <= 0.0 {
+            return None;
+        }
+        ctrl.extend([point(k, 0), middle(k), point(k, 7)]);
+        weights.extend([1.0, k[6], 1.0]);
+    }
+    NurbsSurface::new(
+        (3, 2),
+        (knots, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+        (columns.len(), 3),
+        ctrl,
+        Some(weights),
+    )
+    .ok()
 }

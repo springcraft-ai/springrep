@@ -26,7 +26,9 @@ use crate::{
     topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, PCurve, VertexId},
 };
 
-/// Why a blend cannot be sewn where one of its vertices lands on one of the body's.
+/// Why a blend cannot be sewn where one of its vertices lands on one of the body's: sewn there
+/// only where the blend takes an edge of the body whole up to that vertex, as a round's contact
+/// through a ball's pole takes the seam, and elsewhere the face would pinch at it.
 pub(super) const ON_BODY_VERTEX: &str = "a blend that ends on a vertex of the body";
 
 /// What a face of a piece's tool is.
@@ -302,7 +304,20 @@ fn sewn_parts(
     // first end found there, read with its few ulps to spare, as two strips' contacts exactly the
     // tolerance apart are. The vertex stands in the middle of the box of its ends, so that each
     // edge ending there ends within the tolerance of it as computed, however the gap rounds.
+    // A swing's patch whose two pieces' contacts on the edge come nearer than the checker's reach
+    // has one vertex for both, halfway, its tolerance reaching both: their ends gather there.
     let mut found: Vec<(Point3, Point3, Point3)> = Vec::new();
+    let mut reach: Vec<f64> = Vec::new();
+    for sw in swings {
+        for v in sw.tool.vertex_ids() {
+            let t = sw.tool.vertex_tolerance(v);
+            if t > tol::LINEAR {
+                let p = sw.tool.vertex(v).point;
+                found.push((p, p, p));
+                reach.push(t);
+            }
+        }
+    }
     let mut tvfound: Vec<HashMap<VertexId, usize>> = vec![HashMap::default(); tools.len()];
     for (i, tool) in tools.iter().enumerate() {
         let Some(tool) = tool else { continue };
@@ -313,9 +328,9 @@ fn sewn_parts(
                     continue;
                 }
                 let p = tool.vertex(v).point;
-                let k = match found
-                    .iter()
-                    .position(|f| tol::within(f.0.dist(p), tol::LINEAR, p))
+                let within = |k: usize| reach.get(k).copied().unwrap_or(tol::LINEAR);
+                let k = match (0..found.len())
+                    .find(|&k| tol::within(found[k].0.dist(p), within(k), p))
                 {
                     Some(k) => {
                         let (_, lo, hi) = &mut found[k];
@@ -332,9 +347,39 @@ fn sewn_parts(
             }
         }
     }
+    // A blend's vertex on one of the body's is that vertex, where the blend takes an edge whole
+    // from its end to it, as checked below.
+    let mut landed: BTreeSet<VertexId> = BTreeSet::new();
     let pool: Vec<VertexId> = found
         .iter()
-        .map(|&(_, lo, hi)| out.add_vertex(lo + (hi - lo) * 0.5))
+        .enumerate()
+        .map(|(k, &(_, lo, hi))| {
+            let p = lo + (hi - lo) * 0.5;
+            // The farthest the box of the gathered ends reaches from `q`: every end lies within it.
+            let spread = |q: Point3| {
+                let far = |a: f64, b: f64, x: f64| (x - a).abs().max((x - b).abs());
+                Vec3::new(
+                    far(lo.x, hi.x, q.x),
+                    far(lo.y, hi.y, q.y),
+                    far(lo.z, hi.z, q.z),
+                )
+                .norm()
+            };
+            if let Some(v) = vmap
+                .iter()
+                .flatten()
+                .copied()
+                .find(|&v| spread(out.vertex(v).point) <= tol::LINEAR)
+            {
+                landed.insert(v);
+                return v;
+            }
+            let v = out.add_vertex(p);
+            if let Some(&t) = reach.get(k) {
+                out.set_vertex_tolerance(v, t);
+            }
+            v
+        })
         .collect();
     let tvmap: Vec<HashMap<VertexId, VertexId>> = tvfound
         .into_iter()
@@ -344,19 +389,19 @@ fn sewn_parts(
         .iter()
         .map(|&h| tvmap[h].values().copied().collect())
         .collect();
-    for &w in &pool {
-        let p = out.vertex(w).point;
-        if vmap
-            .iter()
-            .flatten()
-            .any(|&v| out.vertex(v).point.dist(p) <= tol::LINEAR)
-        {
-            return Err(ON_BODY_VERTEX.into());
-        }
-    }
 
     // Every other edge at a blend's end is cut back to where a contact curve meets it, or runs on
     // to it past the end where the blend opens the face beyond.
+    // Where a blend's vertex lands on one of the body's, any edge that cannot be cut back
+    // beside it is that landing's to refuse: the tools take such a blend.
+    let refused = |why: String| {
+        if landed.is_empty() {
+            why
+        } else {
+            ON_BODY_VERTEX.to_string()
+        }
+    };
+    let mut taken: BTreeSet<VertexId> = BTreeSet::new();
     let mut ranges: Vec<(f64, f64)> = body.edge_ids().map(|e| body.edge(e).range).collect();
     let mut ends: Vec<[Option<VertexId>; 2]> = body
         .edge_ids()
@@ -375,10 +420,10 @@ fn sewn_parts(
             continue;
         }
         let Some(curve) = &edge.curve else {
-            return Err("a degenerate edge at a blend's end".into());
+            return Err(refused("a degenerate edge at a blend's end".into()));
         };
         if edge.start == edge.end {
-            return Err("a closed edge through a blend's end".into());
+            return Err(refused("a closed edge through a blend's end".into()));
         }
         for (k, &cut) in at.iter().enumerate() {
             if !cut {
@@ -419,21 +464,29 @@ fn sewn_parts(
                 hits = on(past);
             }
             let Some(&(w, t)) = hits.first() else {
-                return Err(format!(
+                return Err(refused(format!(
                     "{} edge at a blend's end at ({:.3}, {:.3}, {:.3}) that no contact curve \
                      meets",
                     curve.a_kind(),
                     corner.x,
                     corner.y,
                     corner.z
-                ));
+                )));
             };
             // Strips that cross past a corner at nearly one height bring two of their corners
             // to this edge within the tolerance: it ends at the farther, where the higher strip's
             // contact does, and the strip's own end runs on from there to the nearer.
+            // So do the two pieces a ball swings between on a sphere, its contact climbing the
+            // edge between theirs: the edge ends at the farther, the patch running on beside the
+            // other wall from there to the nearer.
+            let swung = swings
+                .iter()
+                .any(|sw| sw.pieces.iter().all(|k| near[&v].contains(k)));
             let (w, t) = if hits.iter().any(|h| h.0 != w) {
-                if !alone {
-                    return Err("an edge at a blend's end that two contact curves meet".into());
+                if !alone && !swung {
+                    return Err(refused(
+                        "an edge at a blend's end that two contact curves meet".into(),
+                    ));
                 }
                 let far = |h: &&(VertexId, f64)| out.vertex(h.0).point.dist(corner);
                 *hits
@@ -458,9 +511,26 @@ fn sewn_parts(
             dropped.insert(e);
             continue;
         }
-        if (t1 - t0) * speed <= tol::LINEAR {
-            return Err("an edge a blend cuts back past its other end".into());
+        // Cut back to its other end, a vertex of the body the blend's own lies on, it is gone,
+        // and that vertex is where the blend leaves the faces beside it.
+        if a == b
+            && a.is_some_and(|w| landed.contains(&w))
+            && (t1 - t0).abs() * speed <= tol::LINEAR
+        {
+            dropped.insert(e);
+            taken.insert(a.expect("checked above"));
+            continue;
         }
+        if (t1 - t0) * speed <= tol::LINEAR {
+            return Err(refused(
+                "an edge a blend cuts back past its other end".into(),
+            ));
+        }
+    }
+    // A blend's vertex on one of the body's that no edge was cut back to touches the face it
+    // lies on at a point of its boundary, which no loop here says.
+    if landed != taken {
+        return Err(ON_BODY_VERTEX.into());
     }
     let mut emap: Vec<Option<EdgeId>> = vec![None; body.edge_ids().count()];
     for e in body.edge_ids() {
@@ -561,32 +631,60 @@ fn sewn_parts(
     }
     // Each swing's patch: its sides are the two pieces' end sections, edges already, and its arc
     // on the plate, an edge of its own, closes the plate's corner as an end section does. Its
-    // point on the concave edge is where both pieces' contacts on the walls end.
-    let mut swing_maps: Vec<(FaceId, HashMap<EdgeId, Mapped>)> = Vec::with_capacity(swings.len());
+    // side on the sharp edge is where both pieces' contacts on the walls end, a point on a flat
+    // plate; on a sphere the stretch of the edge between them, along which a fold's two faces
+    // meet, the vertices between them the patch's own.
+    let mut swing_maps: Vec<(Vec<FaceId>, HashMap<EdgeId, Mapped>)> =
+        Vec::with_capacity(swings.len());
     for sw in swings {
         let tool = &sw.tool;
-        let patch = tool
+        let patches: Vec<FaceId> = tool
             .face_ids()
-            .find(|&f| {
+            .filter(|&f| {
                 tool.face(f)
                     .names
                     .iter()
                     .any(|n| n.feature == super::corner::MARK && n.face == "patch")
             })
-            .ok_or("a swing round a concave edge without its patch")?;
+            .collect();
+        if patches.is_empty() {
+            return Err("a swing round a concave edge without its patch".into());
+        }
         let mut map: HashMap<EdgeId, Mapped> = HashMap::default();
-        for &lp in &tool.face(patch).loops {
+        let mut own: HashMap<VertexId, VertexId> = HashMap::default();
+        // The patch's own vertices are those of the arc its faces share at a fold's dip; every
+        // other is where a piece's section ends.
+        let inner: BTreeSet<VertexId> = tool
+            .edge_ids()
+            .filter(|&e| {
+                tool.edge_uses(e)
+                    .iter()
+                    .filter(|&&u| patches.contains(&tool.coedge_face(u)))
+                    .count()
+                    > 1
+                    && tool.edge(e).curve.is_some()
+            })
+            .flat_map(|e| [tool.edge(e).start, tool.edge(e).end])
+            .collect();
+        for &lp in patches.iter().flat_map(|&f| &tool.face(f).loops) {
             for &c in &tool.lp(lp).coedges {
                 let e = tool.coedge(c).edge;
                 if map.contains_key(&e) {
                     continue;
                 }
                 let edge = tool.edge(e);
-                let at = |v: VertexId| {
+                let mut at = |v: VertexId| -> Option<VertexId> {
                     let p = tool.vertex(v).point;
-                    pool.iter()
+                    if let Some(w) = pool
+                        .iter()
                         .copied()
                         .find(|&w| out.vertex(w).point.dist(p) <= tol::LINEAR)
+                    {
+                        return Some(w);
+                    }
+                    inner
+                        .contains(&v)
+                        .then(|| *own.entry(v).or_insert_with(|| out.add_vertex(p)))
                 };
                 let (Some(s), Some(t)) = (at(edge.start), at(edge.end)) else {
                     return Err("a swing round a concave edge whose pieces end elsewhere".into());
@@ -636,7 +734,7 @@ fn sewn_parts(
                 map.insert(e, m);
             }
         }
-        swing_maps.push((patch, map));
+        swing_maps.push((patches, map));
     }
     let cross_edges: Vec<EdgeId> = crosses.iter().map(|c| c.0).collect();
 
@@ -690,6 +788,9 @@ fn sewn_parts(
             let lp = out.add_loop(nf, specs);
             if touched {
                 out.continue_loop(lp);
+                if trim_poles(&mut out, lp)? {
+                    out.continue_loop(lp);
+                }
             }
         }
         // A face the blend leaves as it was is the body's face exactly: its loops' coedges in
@@ -739,12 +840,14 @@ fn sewn_parts(
     }
 
     // A swing's patch faces out of the body, as the convex pieces beside it do.
-    for (sw, (patch, map)) in swings.iter().zip(&swing_maps) {
+    for (sw, (patches, map)) in swings.iter().zip(&swing_maps) {
         let [i, j] = sw.pieces;
-        let named = names[i].union(&names[j]).cloned();
-        let f = tool_face(&mut out, &sw.tool, *patch, map, true, true, named);
-        sides.push(None);
-        blend_faces.push((i, f));
+        for &patch in patches {
+            let named = names[i].union(&names[j]).cloned();
+            let f = tool_face(&mut out, &sw.tool, patch, map, true, true, named);
+            sides.push(None);
+            blend_faces.push((i, f));
+        }
     }
 
     if !seamed.is_empty() {
@@ -782,12 +885,108 @@ fn sewn_parts(
     let issues = check::check(&out);
     if !issues.is_empty() {
         let first: Vec<String> = issues.iter().take(3).map(|i| i.to_string()).collect();
+        if std::env::var("TMPD").is_ok() {
+            for f in out.face_ids() {
+                eprintln!(
+                    "TMPD face {f:?} {} {:?}",
+                    out.face(f).surface.kind(),
+                    out.face(f)
+                        .names
+                        .iter()
+                        .map(|n| format!("{}.{}", n.feature, n.face))
+                        .collect::<Vec<_>>()
+                );
+                for &lp in &out.face(f).loops {
+                    for &c in &out.lp(lp).coedges {
+                        let e = out.coedge(c).edge;
+                        let x = out.edge(e);
+                        eprintln!(
+                            "TMPD    e{:?} {:?}->{:?} {:?} -> {:?} deg={}",
+                            e,
+                            x.start,
+                            x.end,
+                            out.vertex(x.start).point,
+                            out.vertex(x.end).point,
+                            x.curve.is_none()
+                        );
+                    }
+                }
+            }
+        }
         return Err(format!("the sewn solid is invalid: {}", first.join("; ")));
     }
     if mergeable(&out, &sides) {
-        return unify(&out).map_err(|e| format!("merging the sewn faces: {e}"));
+        // Two pieces of one run, each its own tool's face, merge into one face, and the vertex
+        // between their contacts then divides nothing: their edges become one, as a strip's are.
+        return unify(&out)
+            .map(crate::boolean::simplify::merge_edges)
+            .map_err(|e| format!("merging the sewn faces: {e}"));
     }
     Ok(out)
+}
+
+/// Loop `lp`'s poles each cut to the stretch of its line between where the coedge before it
+/// comes to it and where the coedge after leaves it, where those are no longer its own ends: a
+/// contact that comes to a pole along an edge the blend took leaves the face only the longitudes
+/// on its own side. Whether any was cut; `Err` where the stretch is not one of the pole's own, or
+/// the pole is no line of `u` on a surface periodic in it, which this does not trim.
+fn trim_poles(out: &mut Brep, lp: crate::topo::LoopId) -> Result<bool, String> {
+    let cs = out.lp(lp).coedges.clone();
+    let n = cs.len();
+    if n < 3 {
+        return Ok(false);
+    }
+    let surface = out.face(out.lp(lp).face).surface.clone();
+    let mut trimmed = false;
+    for k in 0..n {
+        let c = cs[k];
+        let co = out.coedge(c).clone();
+        let edge = out.edge(co.edge).clone();
+        if edge.curve.is_some() {
+            continue;
+        }
+        let (Some(a), Some(b)) = (
+            out.pole_longitude(cs[(k + n - 1) % n], true),
+            out.pole_longitude(cs[(k + 1) % n], false),
+        ) else {
+            continue;
+        };
+        let (r0, r1) = edge.range;
+        let (from, to) = if co.reversed { (r1, r0) } else { (r0, r1) };
+        let own = out.coedge_uvs(c, &[from, to]);
+        let period = surface.u_period();
+        let same = |x: f64, y: f64| {
+            let d = x - y;
+            let d = period.map_or(d, |p| d - (d / p).round() * p);
+            d.abs() <= tol::ANGULAR
+        };
+        if same(a, own[0].x) && same(b, own[1].x) {
+            continue;
+        }
+        let (PCurve::Affine { origin, dir }, Some(period)) = (co.pcurve, period) else {
+            return Err("a pole a blend's contacts come to that is no line of a periodic u".into());
+        };
+        if dir.x == 0.0 || dir.y != 0.0 {
+            return Err("a pole a blend's contacts come to that is no line of a periodic u".into());
+        }
+        // Each end's parameter on the pole's line, on the turn that lies within its range.
+        let step = period / dir.x.abs();
+        let within = |x: f64| -> Option<f64> {
+            let t = (x - origin.x) / dir.x;
+            let t = t + ((0.5 * (r0 + r1) - t) / step).round() * step;
+            (t >= r0 - tol::ANGULAR && t <= r1 + tol::ANGULAR).then_some(t.clamp(r0, r1))
+        };
+        let (Some(ta), Some(tb)) = (within(a), within(b)) else {
+            return Err("a pole whose face a blend leaves longitudes it never had".into());
+        };
+        let range = if co.reversed { (tb, ta) } else { (ta, tb) };
+        if range.1 - range.0 <= tol::ANGULAR {
+            return Err("a pole a blend leaves no longitudes of".into());
+        }
+        out.retrim_pole(co.edge, range);
+        trimmed = true;
+    }
+    Ok(trimmed)
 }
 
 #[cfg(test)]

@@ -27,9 +27,10 @@ use std::collections::BTreeSet;
 
 use super::{Clip, Picked, outward, run};
 use crate::boolean::domain::Where;
+use crate::geom::bernstein::{binomial, halves};
 use crate::{
     Error, Result, check,
-    geom::{Curve, Line, NurbsCurve, NurbsSurface, Surface},
+    geom::{BallSection, Curve, Line, NurbsCurve, NurbsSurface, Surface, ball_strip},
     math::{Point3, Vec2, Vec3},
     tol,
     topo::{Brep, CoedgeSpec, EdgeId, FaceId, FaceName, PCurve, VertexId},
@@ -183,9 +184,19 @@ struct BaseArc {
 /// Its faces there are the pieces' end sections exactly, and its patch is the horn torus of radii
 /// r and r about the edge, tangent to both pieces along them. A round takes the tool away, a fill
 /// adds it, as the pieces are.
-pub(super) fn sharp(body: &Brep, picked: &[Picked], radius: f64) -> Result<Vec<Swallowed>> {
+pub(super) fn sharp(
+    body: &Brep,
+    picked: &[Picked],
+    radius: f64,
+    balls_too: bool,
+) -> Result<Vec<Swallowed>> {
     let r = radius;
     let mut out = Vec::new();
+    // The swings on spheres, and whether one such corner was refused: its patch alone, sewing
+    // cannot close it beside corners the pieces cut past each other, and cuts cannot place it, so
+    // the swings on spheres are taken only where every such corner is one.
+    let mut balls = Vec::new();
+    let mut refused = false;
     for v in body.vertex_ids() {
         let Some(corner) = sharp_at(body, picked, v, r) else {
             continue;
@@ -193,6 +204,17 @@ pub(super) fn sharp(body: &Brep, picked: &[Picked], radius: f64) -> Result<Vec<S
         // A swing too slight to part from the pieces run on to the plane between them is no
         // patch of its own: the pieces meet on that plane ([`slight_swing`]).
         if halfway(body, &corner, r).is_some() {
+            continue;
+        }
+        if corner.ball.is_some() {
+            if !balls_too {
+                refused = true;
+                continue;
+            }
+            match ball_swing(body, picked, v, &corner, r)? {
+                Some(sw) => balls.push(sw),
+                None => refused = true,
+            }
             continue;
         }
         let Sharp {
@@ -230,12 +252,16 @@ pub(super) fn sharp(body: &Brep, picked: &[Picked], radius: f64) -> Result<Vec<S
             tool: swing_tool(p, n, m1, m2, r)?,
         });
     }
+    if !refused {
+        out.extend(balls);
+    }
     Ok(out)
 }
 
 /// A corner [`sharp`] reads: pieces `i` and `j` meeting at `p` on the plate `plate` over the
-/// sharp edge square to it, `n` the plate's normal away from the ball's side and `m1`, `m2` the
-/// walls' normals into it, `walls` the two walls.
+/// sharp edge along `along`, `n` the plate's normal away from the ball's side and `m1`, `m2` the
+/// walls' normals into it, `walls` the two walls. A flat plate stands square to the edge; a
+/// `ball` plate is a sphere, its center and radius.
 struct Sharp {
     i: usize,
     j: usize,
@@ -245,16 +271,14 @@ struct Sharp {
     n: Vec3,
     m1: Vec3,
     m2: Vec3,
+    along: Vec3,
+    ball: Option<(Point3, f64)>,
 }
 
 /// The corner at `v` where a ball of radius `r` swings round a sharp edge between two pieces bent
 /// the other way, as [`sharp`] describes; none where `v` is no such corner. The edge is read as
 /// sharp at the ball's size ([`run::bend`]).
 fn sharp_at(body: &Brep, picked: &[Picked], v: VertexId, r: f64) -> Option<Sharp> {
-    let flat_normal = |f: FaceId, p: Point3| match &body.face(f).surface {
-        Surface::Plane(_) => Some(outward(body, f, p)),
-        _ => None,
-    };
     let at: Vec<EdgeId> = body
         .edge_ids()
         .filter(|&e| {
@@ -281,13 +305,18 @@ fn sharp_at(body: &Brep, picked: &[Picked], v: VertexId, r: f64) -> Option<Sharp
         return None;
     };
     let p = body.vertex(v).point;
-    let n = flat_normal(plate, p)?;
-    // A wall is a plane, or a cylinder about an axis square to the plate, as an arc of the
-    // plate's outline makes: either way its section through the concave edge is that edge, so
+    let ball = match &body.face(plate).surface {
+        Surface::Plane(_) => None,
+        Surface::Sphere(s) => Some((s.frame.origin, s.radius)),
+        _ => return None,
+    };
+    let n = outward(body, plate, p);
+    // A wall is a plane, or on a flat plate a cylinder about an axis square to it, as an arc of
+    // the plate's outline makes: either way its section through the concave edge is that edge, so
     // the pieces' sections there, and the swing between them, are the same as between planes.
     let wall_normal = |f: FaceId| match &body.face(f).surface {
         Surface::Plane(_) => Some(outward(body, f, p)),
-        Surface::Cylinder(c) if c.frame.z.cross(n).norm() <= tol::ANGULAR => {
+        Surface::Cylinder(c) if ball.is_none() && c.frame.z.cross(n).norm() <= tol::ANGULAR => {
             Some(outward(body, f, p))
         }
         _ => None,
@@ -298,7 +327,8 @@ fn sharp_at(body: &Brep, picked: &[Picked], v: VertexId, r: f64) -> Option<Sharp
     let Some(Curve::Line(line)) = &body.edge(c).curve else {
         return None;
     };
-    if line.dir.cross(n).norm() > tol::ANGULAR {
+    // On a flat plate the edge stands square to it; on a sphere it may lean.
+    if ball.is_none() && line.dir.cross(n).norm() > tol::ANGULAR {
         return None;
     }
     let cc = body.coedge_ids().find(|&k| body.coedge(k).edge == c)?;
@@ -326,6 +356,8 @@ fn sharp_at(body: &Brep, picked: &[Picked], v: VertexId, r: f64) -> Option<Sharp
         n,
         m1,
         m2,
+        along: line.dir,
+        ball,
     })
 }
 
@@ -362,8 +394,13 @@ fn halfway(body: &Brep, corner: &Sharp, r: f64) -> Option<Vec3> {
         n,
         m1,
         m2,
+        ball,
         ..
     } = corner;
+    // On a sphere the swing's centers climb the edge, and the bound below does not hold.
+    if ball.is_some() {
+        return None;
+    }
     let o = p - n * r;
     let w = (m1 + m2).unit()?;
     let past = |wall: FaceId, m: Vec3| -> Option<f64> {
@@ -403,6 +440,692 @@ pub(super) fn keeping(body: &Brep, e: EdgeId, v: VertexId, normal: Vec3) -> Vec3
         Some(d) if d.dot(normal) < 0.0 => -normal,
         _ => normal,
     }
+}
+
+/// The ball of radius `r` swinging round a sharp edge on a sphere.
+///
+/// The ball touches the edge, the line `p + t·a`, so its center lies `r` from it, `c = p + t·a +
+/// r·m(φ)` with `m(φ) = cos φ·m₁ + sin φ·b` square to `a`, `φ` its turn from the first wall's
+/// side; and it touches the sphere of center `o` and radius `R`, so `|c − o| = ρ`, `R + r` where
+/// the ball stands outside it and `R − r` inside. With `A = a·(p − o)`, `e` the offset of `p − o`
+/// square to `a`, of length `d₀` and at the turn `φ₀`, and `K = ρ² − d₀² − r²`, that is `(t + A)² =
+/// D(φ) = K − 2r·d₀·cos(φ − φ₀)`, `a` taken the way that makes the contact nearer the corner
+/// `t = −A + √D`. The contact is lowest, at `t*`, where the center lies farthest from that line,
+/// at `φ₀`, and climbs either side of it, so the turn is a poor parameter there: the turns either
+/// side give one contact, and where `φ₀` lies within the turn the strip folds over the edge. The
+/// ball is placed instead by `u`,
+/// with `t = t* + u²`, negative before `φ₀`: `sin((φ − φ₀)/2) = u·√((√D + √D*)/(4r·d₀))`, from
+/// `(t + A)² − (t* + A)² = 4r·d₀·sin²((φ − φ₀)/2)`, which runs smoothly through the dip. Its
+/// contact on the edge is then `p + (t* + u²)·a` exactly, and the strip's two sheets meet there
+/// at the same `|u|`.
+struct BallTurn {
+    a: Vec3,
+    m1: Vec3,
+    b: Vec3,
+    p: Point3,
+    o: Point3,
+    rho: f64,
+    sign: f64,
+    r: f64,
+    /// `A`, `K`, `d₀` and `φ₀` above.
+    lift: f64,
+    k: f64,
+    d0: f64,
+    phi0: f64,
+}
+
+impl BallTurn {
+    /// `√D` at the turn `φ`.
+    fn root(&self, phi: f64) -> Option<f64> {
+        let d = self.k - 2.0 * self.r * self.d0 * (phi - self.phi0).cos();
+        (d >= 0.0).then(|| d.sqrt())
+    }
+
+    /// The parameter `u` of the turn `φ`.
+    fn u_of(&self, phi: f64) -> Option<f64> {
+        let (root, low) = (self.root(phi)?, self.root(self.phi0)?);
+        Some(2.0 * (0.5 * (phi - self.phi0)).sin() * (self.r * self.d0 / (root + low)).sqrt())
+    }
+
+    /// The ball at the turn `φ`, its derivatives in `φ`, and its contact's parameter `t`.
+    fn at(&self, phi: f64) -> Option<(BallSection, f64)> {
+        let (sn, cs) = phi.sin_cos();
+        let m = self.m1 * cs + self.b * sn;
+        let dm = self.b * cs - self.m1 * sn;
+        let t = -self.lift + self.root(phi)?;
+        let c = self.p + self.a * t + m * self.r;
+        let off = c - self.o;
+        let lean = off.dot(self.a);
+        if lean.abs() <= f64::EPSILON * off.norm() {
+            return None;
+        }
+        // From `(c − o)·c′ = 0`.
+        let dt = -self.r * off.dot(dm) / lean;
+        let dc = self.a * dt + dm * self.r;
+        // Toward the sphere's contact: in toward its center from outside, out from inside.
+        let d2 = off * (-self.sign / self.rho);
+        let dd2 = dc * (-self.sign / self.rho);
+        Some((
+            BallSection {
+                c,
+                dc,
+                d1: -m,
+                dd1: -dm,
+                d2,
+                dd2,
+            },
+            t,
+        ))
+    }
+
+    /// The ball at the parameter `u`, its derivatives in `u`.
+    fn at_u(&self, u: f64) -> Option<BallSection> {
+        let low = self.root(self.phi0)?;
+        let (r, d0) = (self.r, self.d0);
+        // Through `√D`, which `φ` sets: iterate the half-angle from the dip's own until it holds.
+        // Each step moves `√D` by about `r·d₀/(4·D)` of the last, far below one, as the sphere
+        // the centers keep to is farther from its center than the ball is wide.
+        let mut root = low;
+        let mut half = f64::NAN;
+        for _ in 0..64 {
+            let sine = u * ((root + low) / (4.0 * r * d0)).sqrt();
+            if sine.abs() > 1.0 {
+                return None;
+            }
+            let next = sine.asin();
+            let done = next == half;
+            half = next;
+            root = self.root(self.phi0 + 2.0 * half)?;
+            if done {
+                break;
+            }
+        }
+        // Not settled to the bit: settled within the tolerance's share of the turn, or no ball.
+        let sine = u * ((root + low) / (4.0 * r * d0)).sqrt();
+        if !(sine.abs() <= 1.0 && 2.0 * r * (sine.asin() - half).abs() <= tol::LINEAR) {
+            return None;
+        }
+        let phi = self.phi0 + 2.0 * half;
+        let (sec, _) = self.at(phi)?;
+        // `u = 2·sin(δ/2)·g`, `g = √(r·d₀/(√D + √D*))`, `δ = φ − φ₀`.
+        let g = (r * d0 / (root + low)).sqrt();
+        let droot = r * d0 * (2.0 * half).sin() / root;
+        let dg = -0.5 * g * droot / (root + low);
+        let du = half.cos() * g + 2.0 * half.sin() * dg;
+        if du.abs() <= f64::EPSILON {
+            return None;
+        }
+        let k = 1.0 / du;
+        Some(BallSection {
+            dc: sec.dc * k,
+            dd1: sec.dd1 * k,
+            dd2: sec.dd2 * k,
+            ..sec
+        })
+    }
+}
+
+/// The swing round the sharp edge at `corner` on a sphere, the plate ([`sharp`]): none where the
+/// ball cannot swing there as this builds it.
+///
+/// The ball keeps touching the edge and the sphere ([`BallTurn`]), its contact on the edge
+/// dipping toward the sphere and climbing again as it turns from the one wall's side to the
+/// other's. The strip of the ball's characteristic circles from the edge to the sphere
+/// ([`ball_strip`]) is all of the boundary the swing leaves where those circles keep clear of
+/// each other ([`regular`]); where they do not, near a contact that climbs to a peak inside the
+/// turn, the swing is not built here. Where the line through the sphere's center along the edge
+/// passes the corner on the ball's side of both walls, the dip lies within the turn: the strip's
+/// two sheets, either side of it, meet on the edge in a crease, from the dip up to the lower of
+/// the two ends, and the sheet of the higher end runs on along the edge from there to it, beside
+/// the lower end's wall, which the ball leaves bare. Elsewhere the contact climbs from one end to
+/// the other, and the strip is one sheet. Each piece
+/// ends on the ball's own section where its wall contact comes to the edge: the plane through the
+/// ball's center square to the center's path, which passes through the sphere's center and holds
+/// the wall's normal, so it is a section of the piece's torus too, and the swing leaves the piece
+/// there tangent to it.
+fn ball_swing(
+    body: &Brep,
+    picked: &[Picked],
+    v: VertexId,
+    corner: &Sharp,
+    r: f64,
+) -> Result<Option<Swallowed>> {
+    let &Sharp {
+        i,
+        j,
+        plate,
+        p,
+        n,
+        m1,
+        m2,
+        along,
+        ball,
+        ..
+    } = corner;
+    let Some((o, big)) = ball else {
+        return Ok(None);
+    };
+    let Some(a) = along.unit() else {
+        return Ok(None);
+    };
+    let flat = |m: Vec3| (m - a * m.dot(a)).unit();
+    let (Some(m1), Some(m2)) = (flat(m1), flat(m2)) else {
+        return Ok(None);
+    };
+    let Some(b) = flat(m2 - m1 * m1.dot(m2)) else {
+        return Ok(None);
+    };
+    let turn = m1.cross(m2).norm().atan2(m1.dot(m2));
+    // The ball's side is against `n`: outside the sphere where that leads away from its center.
+    let sign = if (p - o).dot(n) < 0.0 { 1.0 } else { -1.0 };
+    let rho = big + sign * r;
+    let off = (p - o) - a * (p - o).dot(a);
+    let d0 = off.norm();
+    if d0 <= tol::LINEAR {
+        return Ok(None);
+    }
+    let phi0 = off.dot(b).atan2(off.dot(m1));
+    // `a` the way the contact nearer the corner is `t = −A + √D`: where it is the other root,
+    // turned over.
+    let k = rho * rho - d0 * d0 - r * r;
+    let first = k - 2.0 * r * d0 * phi0.cos();
+    if first < 0.0 {
+        return Ok(None);
+    }
+    let lift = a.dot(p - o);
+    let a = if (-lift + first.sqrt()).abs() <= (-lift - first.sqrt()).abs() {
+        a
+    } else {
+        -a
+    };
+    let swing = BallTurn {
+        a,
+        m1,
+        b,
+        p,
+        o,
+        rho,
+        sign,
+        r,
+        lift: a.dot(p - o),
+        k,
+        d0,
+        phi0,
+    };
+    // The strip is the boundary only where the ball's circles do not cross their neighbours'
+    // ([`regular`]); where they do, near a turn whose contact climbs to a peak, the balls hide
+    // part of it.
+    let Some((mid, _)) = swing.at(0.5 * turn) else {
+        return Ok(None);
+    };
+    if !regular(r, r * d0, k, a.dot(mid.d2).signum(), -phi0, turn - phi0) {
+        return Ok(None);
+    }
+    // The dip within the turn folds the strip; outside it the contact climbs from one end to the
+    // other, and `u` keeps one sign. A dip whose contact is within the tolerance of an end's
+    // still folds: the ball turns through it by more than the tolerance, though its contact on
+    // the edge stands still, and the crease is then one point ([`ball_patch`]).
+    let (Some((s0, _)), Some((s1, _)), Some((_, t_star))) =
+        (swing.at(0.0), swing.at(turn), swing.at(phi0))
+    else {
+        return Ok(None);
+    };
+    let (Some(u0), Some(u1)) = (swing.u_of(0.0), swing.u_of(turn)) else {
+        return Ok(None);
+    };
+    let fold = u0 < 0.0 && u1 > 0.0;
+    let cuts = if fold {
+        vec![u0, 0.0, u1]
+    } else {
+        vec![u0, u1]
+    };
+    let mut strips = Vec::with_capacity(cuts.len() - 1);
+    for w in cuts.windows(2) {
+        let Some(first) = swing.at_u(w[0]) else {
+            return Ok(None);
+        };
+        // A ball the turn cannot place at some `u` of the fit leaves no strip to build.
+        let lost = std::cell::Cell::new(false);
+        let section = |u: f64| {
+            swing.at_u(u).unwrap_or_else(|| {
+                lost.set(true);
+                first
+            })
+        };
+        let Some(surface) = ball_strip(r, (w[0], w[1]), section) else {
+            return Ok(None);
+        };
+        let middle = section(0.5 * (w[0] + w[1])).c;
+        if lost.get() {
+            return Ok(None);
+        }
+        strips.push((surface, middle));
+    }
+    let contacts: Vec<Point3> = [s0, s1].iter().map(|s| s.c + s.d2 * r).collect();
+    let along: Vec<(Curve, (f64, f64))> = strips
+        .iter()
+        .zip(cuts.windows(2))
+        .map(|((surface, _), w)| {
+            (
+                Curve::Nurbs(Box::new(surface.iso_curve(false, 1.0))),
+                (w[0], w[1]),
+            )
+        })
+        .collect();
+    if !swings_onto(body, plate, &contacts, &along) {
+        return Ok(None);
+    }
+    let Some((s_star, _)) = swing.at(phi0) else {
+        return Ok(None);
+    };
+    let tool = ball_patch(&cuts, &strips, (s0, s_star, s1), p + a * t_star, a, r)?;
+    // Each piece keeps the side of its end plane away from the swing: the first behind the
+    // center's path where the turn starts, the second ahead of it where it ends.
+    let clip = |s: &BallSection, ahead: bool, k: usize| -> Result<Clip> {
+        let Some(d) = s.dc.unit() else {
+            return unsupported("a swing whose center stops");
+        };
+        Ok(Clip::Plane {
+            origin: s.c,
+            keep: keeping(body, picked[k].edge, v, if ahead { d } else { -d }),
+        })
+    };
+    Ok(Some(Swallowed {
+        arc: None,
+        ends: [
+            (picked[i].edge, v, clip(&s0, false, i)?),
+            (picked[j].edge, v, clip(&s1, true, j)?),
+        ],
+        plate,
+        tool,
+    }))
+}
+
+/// Whether the ball's circles along the swing of [`BallTurn`] keep clear of their neighbours'
+/// over the turns `δ = φ − φ₀` from `from` to `to`, with `rd = r·d₀`, `k = K` and `bend` the sign
+/// of `a·e₂` below: so that each point of the strip lies on the boundary of the balls next to it.
+///
+/// The circle at `φ` is where the ball meets the next, `d·c′ = 0` for the directions
+/// `d = cos α·d₁ + sin α·e₂` from its center `c`, `e₂` the unit square to `d₁` toward the sphere.
+/// A point `c + r·d` leaves the balls either side outside while `r·(d·c″) < |c′|²` (the envelope
+/// of a family of spheres; G. Monge, *Application de l'analyse à la géométrie*, 1807, on canal
+/// surfaces), where with `c = p + t·a − r·d₁`, `|c′|² = r² + t′²` and `d·c″ = r·cos α + B·sin α`,
+/// `B = t″·(a·e₂)`. With `e₂` in the plane of `a` and `d₁′`, square to `c′ = t′·a + r·d₁′`,
+/// `|a·e₂| = r/√(r² + t′²)`, and its sign holds along the turn: it changes only where the contact
+/// on the sphere meets the one on the edge's line, or lies opposite it.
+///
+/// Where `B ≤ 0` the left side is greatest at `α = 0`, `r²`, short of `|c′|²` but at the dip,
+/// where it is the fold at the edge. Where `B > 0` it is at most `r·√(r² + B²)`, so the circles
+/// are clear where `r⁴·t″² < t′²·(2r² + t′²)·(r² + t′²)`: exact where the turning point
+/// `α = atan(B/r)` lies on the strip's arc, as it does but where `B` is far larger than `r`. From
+/// `(t + A)² = D = K − 2rd·cos δ`, `t′ = rd·sin δ/√D` and `t″ = rd·Q/D^{3/2}`, `Q = K·x − rd·(1 +
+/// x²)`, `x = cos δ`, `s² = 1 − x²`: `B` has the sign of `bend·Q`, positive for `x` above the
+/// lesser root `x₋` of `Q` with `bend > 0`, below it with `bend < 0`, and there the circles are
+/// clear where `P(x) = s²·(2r²·D + rd²·s²)·(r²·D + rd²·s²) − r⁴·Q² > 0`. Over the stretch of
+/// `x` the turn reaches on that side, that is certified in Bernstein form ([`positive`]). Where
+/// the turn reaches `δ = π` with `bend < 0`, the peak, `P(−1) < 0` and it fails; where it reaches
+/// the dip with `bend > 0`, `P(1) < 0` and it fails.
+fn regular(r: f64, rd: f64, k: f64, bend: f64, from: f64, to: f64) -> bool {
+    let disc = k * k - 4.0 * rd * rd;
+    if k <= 0.0 || disc < 0.0 || bend == 0.0 {
+        return false;
+    }
+    let low_root = 2.0 * rd / (k + disc.sqrt());
+    // The stretch of `cos δ` over the turn: its ends', or out to `±1` where it passes `0` or `π`.
+    let tau = std::f64::consts::TAU;
+    let pi = std::f64::consts::PI;
+    let passes = |at: f64| at + tau * ((from - at) / tau).ceil() <= to;
+    let (mut lo, mut hi) = (from.cos().min(to.cos()), from.cos().max(to.cos()));
+    if passes(pi) {
+        lo = -1.0;
+    }
+    if passes(0.0) {
+        hi = 1.0;
+    }
+    let (lo, hi) = if bend > 0.0 {
+        (lo.max(low_root), hi)
+    } else {
+        (lo, hi.min(low_root))
+    };
+    if lo >= hi {
+        return true;
+    }
+    let (r2, rd2) = (r * r, rd * rd);
+    let s2 = [1.0, 0.0, -1.0];
+    let d = [k, -2.0 * rd];
+    let q = [-rd, k, -rd];
+    let first = add(&scale(&d, 2.0 * r2), &scale(&s2, rd2));
+    let second = add(&scale(&d, r2), &scale(&s2, rd2));
+    let p = add(
+        &times(&times(&s2, &first), &second),
+        &scale(&times(&q, &q), -r2 * r2),
+    );
+    positive(&bernstein_over(&p, lo, hi), 52)
+}
+
+/// The sum of the polynomials with coefficients `a` and `b`, lowest first.
+fn add(a: &[f64], b: &[f64]) -> Vec<f64> {
+    (0..a.len().max(b.len()))
+        .map(|i| a.get(i).unwrap_or(&0.0) + b.get(i).unwrap_or(&0.0))
+        .collect()
+}
+
+/// The polynomial with coefficients `a` times `k`.
+fn scale(a: &[f64], k: f64) -> Vec<f64> {
+    a.iter().map(|x| x * k).collect()
+}
+
+/// The product of the polynomials with coefficients `a` and `b`.
+fn times(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; a.len() + b.len() - 1];
+    for (i, x) in a.iter().enumerate() {
+        for (j, y) in b.iter().enumerate() {
+            out[i + j] += x * y;
+        }
+    }
+    out
+}
+
+/// The Bernstein coefficients over `[lo, hi]` of the polynomial with coefficients `a`, lowest
+/// first: those of `a(lo + (hi − lo)·τ)` in `τ`, `cⱼ`, give `bⱼ = Σᵢ₌₀ʲ C(j, i)/C(n, i)·cᵢ` (R. T.
+/// Farouki and V. T. Rajan, "Algorithms for polynomials in Bernstein form", CAGD 5, 1988).
+fn bernstein_over(a: &[f64], lo: f64, hi: f64) -> Vec<f64> {
+    let n = a.len() - 1;
+    // Horner's scheme in polynomials: `a(lo + w·τ)`.
+    let mut c = vec![0.0; a.len()];
+    for &x in a.iter().rev() {
+        c = add(&times(&c, &[lo, hi - lo]), &[x]);
+        c.truncate(a.len());
+    }
+    (0..=n)
+        .map(|j| {
+            (0..=j)
+                .map(|i| binomial(j, i) / binomial(n, i) * c[i])
+                .sum()
+        })
+        .collect()
+}
+
+/// Whether the polynomial with Bernstein coefficients `b` is positive over its interval: it lies
+/// within its coefficients' hull, so it is where they all are, and not where an end is not;
+/// otherwise each half is weighed, down to `depth` halvings, past which a polynomial that comes
+/// that near zero without crossing is not taken as clear.
+fn positive(b: &[f64], depth: u32) -> bool {
+    if b.iter().all(|&x| x > 0.0) {
+        return true;
+    }
+    if b[0] <= 0.0 || b[b.len() - 1] <= 0.0 || depth == 0 {
+        return false;
+    }
+    let [left, right] = halves(b, 0.5);
+    positive(&left, depth - 1) && positive(&right, depth - 1)
+}
+
+/// Whether the sphere `plate` holds the swing's contacts on it: both `ends` on the face, and no
+/// edge of its loops crossing the contact curves `along` between them. An edge on a circle, as
+/// a plane cuts the sphere in, crosses a curve where the curve meets the circle's plane on its
+/// arc ([`crate::boolean::csi::curve_surface`]); the seam bounds nothing. An edge of any other curve near the contacts, which this cannot
+/// tell, is not taken to let the ball swing.
+fn swings_onto(body: &Brep, plate: FaceId, ends: &[Point3], along: &[(Curve, (f64, f64))]) -> bool {
+    let domain = crate::boolean::face_domain(body, plate);
+    if ends.iter().any(|&q| domain.locate(q) == Where::Outside) {
+        return false;
+    }
+    let apart = |a: &crate::math::Aabb, b: &crate::math::Aabb| {
+        (0..3).any(|k| a.min[k] > b.max[k] + tol::LINEAR || b.min[k] > a.max[k] + tol::LINEAR)
+    };
+    let at_end = |q: Point3| ends.iter().any(|&e| e.dist(q) <= tol::LINEAR);
+    body.face(plate).loops.iter().all(|&lp| {
+        body.lp(lp).coedges.iter().all(|&c| {
+            let id = body.coedge(c).edge;
+            let e = body.edge(id);
+            // A seam, which the face meets on both sides, bounds nothing.
+            let seam = body
+                .edge_uses(id)
+                .iter()
+                .all(|&u| body.coedge_face(u) == plate);
+            let Some(curve) = e.curve.as_ref().filter(|_| !seam) else {
+                return true;
+            };
+            let (lo, hi) = e.range;
+            let edge_box = curve.bbox(lo, hi);
+            along.iter().all(|(contact, range)| {
+                if apart(&edge_box, &contact.bbox(range.0, range.1)) {
+                    return true;
+                }
+                let Curve::Circle(ci) = curve else {
+                    return false;
+                };
+                let plane = Surface::Plane(crate::geom::Plane { frame: ci.frame });
+                let hits = crate::boolean::csi::curve_surface(contact, *range, &plane);
+                !hits.on_surface
+                    && hits.ts.iter().all(|&t| {
+                        let q = contact.eval(t);
+                        let local = ci.frame.to_local(q);
+                        let off = (local.x.hypot(local.y) - ci.radius).abs();
+                        let a = local.y.atan2(local.x);
+                        let a = lo + (a - lo).rem_euclid(std::f64::consts::TAU);
+                        at_end(q) || off > tol::LINEAR || a > hi + tol::ANGULAR
+                    })
+            })
+        })
+    })
+}
+
+/// The swing's patch alone as a sheet, its faces marked [`MARK`] `patch` and facing away from the
+/// ball, as a corner tool's do ([`ball_swing`]): one face for each of `strips`, the strip between
+/// consecutive `cuts` of the parameter `u` and the ball's center halfway along it. `ends` are the
+/// balls at the first cut, at the dip and at the last; `low` the contact at the dip, on the edge
+/// along `a`, where the contact at `u` is `low + u²·a`. Each face is bounded by its end arcs, its
+/// side on the sphere and its side on the edge. With a fold, the two faces meet on the arc at
+/// the dip and, on the edge, along the crease from the dip up to the lower end's contact, at
+/// `u` and `−u`; the face of the higher end runs on along the edge from there to it, beside the
+/// lower end's wall. Every side but the two end arcs, which the pieces' sections take, is an
+/// iso-line of its faces' parameters, and carries them exactly.
+fn ball_patch(
+    cuts: &[f64],
+    strips: &[(NurbsSurface, Point3)],
+    ends: (BallSection, BallSection, BallSection),
+    low: Point3,
+    a: Vec3,
+    r: f64,
+) -> Result<Brep> {
+    let fold = cuts.len() == 3;
+    let (u0, u1) = (cuts[0], cuts[cuts.len() - 1]);
+    let on_edge = |u: f64| low + a * (u * u);
+    let mut b = Brep::new();
+    // The two ends' contacts on the edge are one vertex where they lie within the tolerance, and
+    // where they lie nearer than the reach at which the checker takes faces apart to meet
+    // ([`check::REACH`]): the pieces' faces there would meet across the stretch between them.
+    // That vertex stands halfway, its tolerance reaching both.
+    let gap = on_edge(u0).dist(on_edge(u1));
+    let (first_e, last_e) = if gap <= tol::LINEAR {
+        let v = b.add_vertex(on_edge(u0));
+        (v, v)
+    } else if gap <= check::REACH * tol::LINEAR {
+        let v = b.add_vertex(on_edge(u0) + (on_edge(u1) - on_edge(u0)) * 0.5);
+        b.set_vertex_tolerance(v, 0.5 * gap + tol::LINEAR);
+        (v, v)
+    } else {
+        (b.add_vertex(on_edge(u0)), b.add_vertex(on_edge(u1)))
+    };
+    let first_f = b.add_vertex(ends.0.c + ends.0.d2 * r);
+    let last_f = b.add_vertex(ends.2.c + ends.2.d2 * r);
+    let circle = |s: &BallSection| -> Result<(Curve, f64)> {
+        let frame = crate::math::Frame::new(s.c, s.d1.cross(s.d2), s.d1)?;
+        let psi = s.d1.cross(s.d2).norm().atan2(s.d1.dot(s.d2));
+        Ok((Curve::Circle(crate::geom::Circle { frame, radius: r }), psi))
+    };
+    let (c0, psi0) = circle(&ends.0)?;
+    let (c1, psi1) = circle(&ends.2)?;
+    let first_arc = b.add_edge(c0, (0.0, psi0), first_e, first_f);
+    let last_arc = b.add_edge(c1, (0.0, psi1), last_e, last_f);
+    // The stretch of the edge from `τ₀` to `τ₁` of `|u|`, or of `u` itself without a fold: the
+    // contact `low + τ²·a`, a quadratic, its control points at the ends and where their tangents
+    // meet.
+    let stretch =
+        |b: &mut Brep, (t0, v0): (f64, VertexId), (t1, v1): (f64, VertexId)| -> Result<EdgeId> {
+            if v0 == v1 {
+                return Ok(b.add_degenerate_edge(v0, (t0, t1)));
+            }
+            let ctrl = vec![on_edge(t0), on_edge(t0) + a * (t0 * (t1 - t0)), on_edge(t1)];
+            let knots = vec![t0, t0, t0, t1, t1, t1];
+            let curve = crate::geom::BSpline::new(2, knots, ctrl)?;
+            Ok(b.add_edge(Curve::BSpline(curve), (t0, t1), v0, v1))
+        };
+    let along_u = |sign: f64| PCurve::Affine {
+        origin: Vec2::new(0.0, 0.0),
+        dir: Vec2::new(sign, 0.0),
+    };
+    // Each face's side on the edge, as it runs with `u` rising: its edges, each with whether it
+    // runs that way and its parameter curve.
+    let mut sides: Vec<Vec<(EdgeId, bool, PCurve)>> = Vec::new();
+    let mut inner_arc = None;
+    if fold {
+        let (ta, tb) = (-u0, u1);
+        let lower_first = ta <= tb;
+        let (lower_v, tl) = if lower_first {
+            (first_e, ta)
+        } else {
+            (last_e, tb)
+        };
+        // The crease is one point where the lower end's contact lies within the tolerance of the
+        // dip's: the two faces then meet there only, on the arc at the dip.
+        let dip = if on_edge(tl).dist(low) <= tol::LINEAR {
+            lower_v
+        } else {
+            b.add_vertex(low)
+        };
+        // A crease of one point is no edge the two faces share: each has its own degenerate
+        // edge there, as a face has at a pole, its side on the edge running to the dip.
+        let crease = stretch(&mut b, (0.0, dip), (tl, lower_v))?;
+        let other_crease = if dip == lower_v {
+            stretch(&mut b, (0.0, dip), (tl, lower_v))?
+        } else {
+            crease
+        };
+        let (higher_v, th) = if lower_first {
+            (last_e, tb)
+        } else {
+            (first_e, ta)
+        };
+        // Where the two ends' contacts are one, the crease reaches both, and nothing runs on.
+        let upper = if higher_v == lower_v {
+            None
+        } else {
+            Some(stretch(&mut b, (tl, lower_v), (th, higher_v))?)
+        };
+        // The first face runs from `u₀` to nought, `u = −τ`, against `τ`; the second with it.
+        let mut first = Vec::new();
+        if let (false, Some(upper)) = (lower_first, upper) {
+            first.push((upper, false, along_u(-1.0)));
+        }
+        first.push((crease, false, along_u(-1.0)));
+        let mut second = vec![(other_crease, true, along_u(1.0))];
+        if let (true, Some(upper)) = (lower_first, upper) {
+            second.push((upper, true, along_u(1.0)));
+        }
+        sides.push(first);
+        sides.push(second);
+        // The arc at the dip, the faces' shared iso-line, exact at the node they share.
+        let f_star = b.add_vertex(ends.1.c + ends.1.d2 * r);
+        let arc = strips[1].0.iso_curve(true, 0.0);
+        inner_arc = Some(b.add_edge(Curve::Nurbs(Box::new(arc)), (0.0, 1.0), dip, f_star));
+    } else {
+        let side = stretch(&mut b, (u0, first_e), (u1, last_e))?;
+        sides.push(vec![(side, true, along_u(1.0))]);
+    }
+    for (k, (surface, middle)) in strips.iter().enumerate() {
+        let (ua, ub) = (cuts[k], cuts[k + 1]);
+        // Facing away from the ball where the surface's own normal does, read off the edge.
+        let (q, su, sv) = surface.d1(0.5 * (ua + ub), 0.5);
+        let away = su.cross(sv).dot(q - *middle) > 0.0;
+        let face = b.add_face(
+            Surface::Nurbs(Box::new(surface.clone())),
+            !away,
+            [FaceName::new(MARK, "patch")],
+        );
+        let (fa, fb) = match (fold, k) {
+            (true, 0) => (first_f, b.edge(inner_arc.expect("a fold's arc")).end),
+            (true, _) => (b.edge(inner_arc.expect("a fold's arc")).end, last_f),
+            _ => (first_f, last_f),
+        };
+        let sphere_side = b.add_edge(
+            Curve::Nurbs(Box::new(surface.iso_curve(false, 1.0))),
+            (ua, ub),
+            fa,
+            fb,
+        );
+        let projected = |u: f64, v: f64| PCurve::Projected {
+            seed: Vec2::new(u, v),
+        };
+        let at_dip = |u: f64| PCurve::Affine {
+            origin: Vec2::new(u, 0.0),
+            dir: Vec2::new(0.0, 1.0),
+        };
+        // Round the parameters counter-clockwise: along the edge, up the far arc, back along
+        // the sphere, down the near arc. Each coedge with whether it runs with its edge, its
+        // parameter curve, and where it starts and ends in the parameters.
+        let mut round: Vec<(EdgeId, bool, PCurve, Vec2, Vec2)> = Vec::new();
+        for (e, with, pc) in &sides[k] {
+            let x = b.edge(*e);
+            let (lo, hi) = x.range;
+            let ends_u = |t: f64| match pc {
+                PCurve::Affine { dir, .. } => dir.x * t,
+                _ => t,
+            };
+            let (from, to) = if *with { (lo, hi) } else { (hi, lo) };
+            round.push((
+                *e,
+                *with,
+                pc.clone(),
+                Vec2::new(ends_u(from), 0.0),
+                Vec2::new(ends_u(to), 0.0),
+            ));
+        }
+        let (far, far_pc) = match (fold, k) {
+            (true, 0) => (inner_arc.expect("a fold's arc"), at_dip(0.0)),
+            _ => (last_arc, projected(ub, 0.0)),
+        };
+        round.push((far, true, far_pc, Vec2::new(ub, 0.0), Vec2::new(ub, 1.0)));
+        round.push((
+            sphere_side,
+            false,
+            PCurve::Affine {
+                origin: Vec2::new(0.0, 1.0),
+                dir: Vec2::new(1.0, 0.0),
+            },
+            Vec2::new(ub, 1.0),
+            Vec2::new(ua, 1.0),
+        ));
+        let (near, near_pc) = match (fold, k) {
+            (true, 1) => (inner_arc.expect("a fold's arc"), at_dip(0.0)),
+            _ => (first_arc, projected(ua, 1.0)),
+        };
+        round.push((near, false, near_pc, Vec2::new(ua, 1.0), Vec2::new(ua, 0.0)));
+        // Reversed, the loop runs clockwise, each coedge from its other end.
+        let mut coedges: Vec<CoedgeSpec> = round
+            .into_iter()
+            .map(|(edge, with, pc, from, to)| {
+                let pcurve = match pc {
+                    PCurve::Projected { .. } => PCurve::Projected {
+                        seed: if away { from } else { to },
+                    },
+                    other => other,
+                };
+                CoedgeSpec {
+                    edge,
+                    reversed: if away { !with } else { with },
+                    pcurve,
+                }
+            })
+            .collect();
+        if !away {
+            coedges.reverse();
+        }
+        b.add_loop(face, coedges);
+    }
+    Ok(b)
 }
 
 /// Whether the plate `plate`, a plane, holds the contacts of a ball of radius `r` swinging round

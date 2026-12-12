@@ -1398,19 +1398,23 @@ fn gauss(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
 /// Where a foot blend stops along its wall, as the coordinate `y` along the wall of its end at
 /// the distance `x` from the ball's centre square to the wall: on the plane of the wall beside
 /// it, with a flat end there; on that plane under the blend of that wall, which it crosses past
-/// the corner, with no end of its own; or on the plane through the ball's centre between the two
-/// walls, `y = ±x`.
+/// the corner, with no end of its own; on the plane through the ball's centre between the two
+/// walls, `y = ±x`; or, for a round whose ball swings round the post's edge at `y` to the next
+/// wall's ([`Swing`]), on the plane through the line from the ball's centre square to the wall
+/// and the rolling ball's centre where it reaches the edge, which turns about that line by
+/// `asin(y/ρc)`, `ρc` the round's spine.
 #[derive(Clone, Copy)]
 enum Stop {
     Wall(f64),
     Under(f64),
     Mitre(f64),
+    Swing(f64),
 }
 
 impl Stop {
     fn at(self, x: f64) -> f64 {
         match self {
-            Stop::Wall(y) | Stop::Under(y) => y,
+            Stop::Wall(y) | Stop::Under(y) | Stop::Swing(y) => y,
             Stop::Mitre(sign) => sign * x,
         }
     }
@@ -1512,8 +1516,18 @@ impl Foot {
         }
     }
 
+    /// The angle about the line from the ball's centre square to the wall at which the blend
+    /// stops at `stop`, at the point `(ρ, x)`.
+    fn angle(&self, stop: Stop, rho: f64, x: f64) -> f64 {
+        match (stop, self.size) {
+            (Stop::Swing(y), Size::Round(r)) => (y / self.spine(r)).asin(),
+            (Stop::Swing(_), _) => panic!("only a round's ball swings"),
+            _ => (stop.at(x) / rho).asin(),
+        }
+    }
+
     fn turn(&self, rho: f64, x: f64) -> f64 {
-        (self.stops[1].at(x) / rho).asin() - (self.stops[0].at(x) / rho).asin()
+        self.angle(self.stops[1], rho, x) - self.angle(self.stops[0], rho, x)
     }
 
     /// The integral of `f(ρ, x)` over the spandrel, by lines square to the wall: at the height
@@ -1553,7 +1567,7 @@ impl Foot {
             .iter()
             .map(|stop| match *stop {
                 Stop::Wall(y) => self.over_spandrel(|rho, _| rho / (rho * rho - y * y).sqrt()),
-                Stop::Under(_) | Stop::Mitre(_) => 0.0,
+                Stop::Under(_) | Stop::Mitre(_) | Stop::Swing(_) => 0.0,
             })
             .sum();
         face - on_wall - on_ball + ends
@@ -1820,9 +1834,11 @@ fn assert_rolls(b: &Brep, name: &str, n: Vec3, foot: &Foot, crossed: &[(Vec3, Fo
     let Size::Round(r) = foot.size else {
         panic!("a fillet's face");
     };
+    // A swing's patch is named as both rounds it joins; the round itself is the torus.
     let faces: Vec<_> = b
         .face_ids()
         .filter(|&f| b.face(f).names.iter().any(|x| x.to_string() == name))
+        .filter(|&f| b.face(f).surface.kind() == "torus")
         .collect();
     assert_eq!(faces.len(), 1, "{name}");
     let face = b.face(faces[0]);
@@ -1861,7 +1877,14 @@ fn assert_rolls(b: &Brep, name: &str, n: Vec3, foot: &Foot, crossed: &[(Vec3, Fo
             // An end on the plane of the wall beside it may lie along the post's edge, on its own
             // wall's plane too: it is an end first.
             let stops = |stop: Stop| {
-                let on = |q: &Vec3| near(q.dot(along) - stop.at(q.dot(n)));
+                let on = |q: &Vec3| match stop {
+                    Stop::Swing(y) => {
+                        let rho = foot.spine(r);
+                        let height = (rho * rho - y * y).sqrt();
+                        near((q.dot(along) * height - q.z * y) / rho)
+                    }
+                    _ => near(q.dot(along) - stop.at(q.dot(n))),
+                };
                 points.iter().all(on)
             };
             if stops(foot.stops[0]) || stops(foot.stops[1]) {
@@ -1937,6 +1960,248 @@ fn assert_crease(b: &Brep, (i, far): (usize, Vec3), (j, near): (usize, Vec3), ha
     }
 }
 
+/// A fillet's ball swinging round the post's edge between two walls of outward normals `ni` and
+/// `nj`, worked by hand. The edge is the vertical line through `h`; the ball touches it and the
+/// ball of radius `R`, so its centre is `c(ψ) = h + r·m(ψ) + z(ψ)·ẑ`, `m = cos ψ·nᵢ + sin ψ·nⱼ`
+/// over the quarter turn from the one wall's side to the other's, with `|c| = R + r`: `z² = (R +
+/// r)² − |h + r·m|²`. The rounds along the walls end on the planes through the ball's centre at
+/// either end and the lines from the ball's centre square to their walls ([`Stop::Swing`]), and
+/// between them the solid takes the corner `W`: bounded by the strip of the ball's circles from
+/// the edge to the ball (a canal surface; G. Monge, *Application de l'analyse à la géométrie*,
+/// 1807), the ball, the two walls and those two planes, through the ball's centre.
+struct Swing {
+    h: Vec3,
+    ni: Vec3,
+    nj: Vec3,
+    r: f64,
+}
+
+impl Swing {
+    fn new((centre, size): (Vec2, Vec2), wi: usize, wj: usize, r: f64) -> Swing {
+        let (ni, nj) = (WALLS[wi].1, WALLS[wj].1);
+        let half = |v: Vec3| 0.5 * (v.x.abs() * size.x + v.y.abs() * size.y);
+        let h = Vec3::new(centre.x, centre.y, 0.0) + ni * half(ni) + nj * half(nj);
+        Swing { h, ni, nj, r }
+    }
+
+    fn reach(&self) -> f64 {
+        BALL + self.r
+    }
+
+    /// The ball's centre at the turn `ψ` and its first two derivatives: `z′ = −r·(h·m′)/z` from
+    /// `z·z′ = −r·(h·m′)`, and `z″ = (r·(h·m) − z′²)/z` from its derivative.
+    fn centre(&self, psi: f64) -> [Vec3; 3] {
+        let (sn, cs) = psi.sin_cos();
+        let m = self.ni * cs + self.nj * sn;
+        let dm = self.nj * cs - self.ni * sn;
+        let flat = self.h + m * self.r;
+        let z = (self.reach().powi(2) - flat.dot(flat)).sqrt();
+        let dz = -self.r * self.h.dot(dm) / z;
+        let ddz = (self.r * self.h.dot(m) - dz * dz) / z;
+        [
+            flat + Vec3::Z * z,
+            dm * self.r + Vec3::Z * dz,
+            -m * self.r + Vec3::Z * ddz,
+        ]
+    }
+
+    /// The integral of `f(q, d)` over the strip, `q = c + r·d` its point and `d` the direction
+    /// from the ball's centre, turned by `α` from `−m`, toward the edge, to `−c/|c|`, toward the
+    /// ball. Every `d` is square to `c′`, and the strip's area element is `r·|c′|·(1 −
+    /// r·(d·c″)/|c′|²) dψ dα`.
+    fn over_strip(&self, f: impl Fn(Vec3, Vec3) -> f64) -> f64 {
+        gauss(0.0, FRAC_PI_2, |psi| {
+            let [c, dc, ddc] = self.centre(psi);
+            let (sn, cs) = psi.sin_cos();
+            let d1 = -(self.ni * cs + self.nj * sn);
+            let d2 = c * (-1.0 / self.reach());
+            let k = d1.dot(d2);
+            let across = (1.0 - k * k).sqrt();
+            let e2 = (d2 - d1 * k) * (1.0 / across);
+            let speed = dc.dot(dc);
+            gauss(0.0, across.atan2(k), |alpha| {
+                let d = d1 * alpha.cos() + e2 * alpha.sin();
+                let fac = 1.0 - self.r * d.dot(ddc) / speed;
+                f(c + d * self.r, d) * self.r * speed.sqrt() * fac
+            })
+        })
+    }
+
+    /// Where the edge comes down to the ball.
+    fn foot(&self) -> Vec3 {
+        self.h + Vec3::Z * (BALL * BALL - self.h.dot(self.h)).sqrt()
+    }
+
+    /// The wall of normal `n` that the ball leaves at the end `psi`, the other wall's normal
+    /// `other`: the piece of it `W` takes, its area, and the end's line across it meeting the
+    /// ball. That line runs from the ball's contact on the edge, `e = c − r·n`, toward the point
+    /// `a·n` of the wall nearest the ball's centre, and meets the circle of radius `√(R² − a²)`
+    /// about that point at `k`; the piece between it, the edge and the circle is the triangle of
+    /// `a·n`, `e` and the edge's foot less the sector of that circle between `k` and the foot.
+    /// Where `k` lies past the edge, off the wall, toward `other`, the round turned up to its end
+    /// covers that piece of the wall's plane beyond the edge, and `W` gives it back: its area
+    /// counts against `W`.
+    fn wall(&self, n: Vec3, other: Vec3, psi: f64) -> (f64, Vec3) {
+        let a = self.h.dot(n);
+        let middle = n * a;
+        let e = self.centre(psi)[0] - n * self.r;
+        let circle = (BALL * BALL - a * a).sqrt();
+        let to = e - middle;
+        let k = middle + to * (circle / to.norm());
+        let foot = self.foot() - middle;
+        let sector = (k - middle)
+            .cross(foot)
+            .norm()
+            .atan2((k - middle).dot(foot));
+        let area = 0.5 * to.cross(foot).norm() - 0.5 * circle * circle * sector;
+        let side = if (k - self.foot()).dot(other) > 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        (side * area, k)
+    }
+
+    /// The area of the ball `W` covers, by Gauss and Bonnet on the unit sphere: round its
+    /// boundary, from the contact at the start along the end's great circle to the first wall's
+    /// foot, along the two walls' feet, small circles, through the edge's foot, along the other
+    /// end's great circle to the contact there, and back along the contact `c/|c|`.
+    fn on_ball(&self, ki: Vec3, kj: Vec3) -> f64 {
+        let dir = |v: Vec3| v * (1.0 / v.norm());
+        let rho = self.reach();
+        let (start, end) = (self.centre(0.0), self.centre(FRAC_PI_2));
+        let (fi, fj) = (dir(start[0]), dir(end[0]));
+        let (ki, kj, e) = (dir(ki), dir(kj), dir(self.foot()));
+        // Along a great circle from `x` to `y`: the tangent leaving `x` and arriving at `y`.
+        let great = |x: Vec3, y: Vec3| (dir(y - x * x.dot(y)), dir(y * x.dot(y) - x));
+        // Along the small circle about `n` from `x` to `y`: the tangents there, and the turn
+        // its geodesic curvature adds, `cos β` over the angle it sweeps.
+        let small = |n: Vec3, x: Vec3, y: Vec3| {
+            let (px, py) = (x - n * n.dot(x), y - n * n.dot(y));
+            let sweep = n.dot(px.cross(py)).atan2(px.dot(py));
+            let way = sweep.signum();
+            (
+                dir(n.cross(x)) * way,
+                dir(n.cross(y)) * way,
+                n.dot(x) * sweep,
+            )
+        };
+        let (fi_out, ki_in) = great(fi, ki);
+        let (ki_out, ei_in, turn_i) = small(self.ni, ki, e);
+        let (ej_out, kj_in, turn_j) = small(self.nj, e, kj);
+        let (kj_out, fj_in) = great(kj, fj);
+        // Back along the contact, `ψ` falling: `κ_g ds = −det(c, c′, c″)/(ρ·|c′|²) dψ`.
+        let turn_contact = -gauss(0.0, FRAC_PI_2, |psi| {
+            let [c, dc, ddc] = self.centre(psi);
+            c.dot(dc.cross(ddc)) / (rho * dc.dot(dc))
+        });
+        let (fj_out, fi_in) = (dir(-end[1]), dir(-start[1]));
+        let corner = |p: Vec3, tin: Vec3, tout: Vec3| p.dot(tin.cross(tout)).atan2(tin.dot(tout));
+        let corners = corner(fi, fi_in, fi_out)
+            + corner(ki, ki_in, ki_out)
+            + corner(e, ei_in, ej_out)
+            + corner(kj, kj_in, kj_out)
+            + corner(fj, fj_in, fj_out);
+        let left = 2.0 * PI - corners - turn_i - turn_j - turn_contact;
+        // Run the other way round, the sum is the rest of the sphere's.
+        let area = if left > 2.0 * PI {
+            4.0 * PI - left
+        } else {
+            left
+        };
+        BALL * BALL * area
+    }
+
+    /// The volume and area `W` adds: by the divergence theorem about the ball's centre, the end
+    /// planes through it adding nothing, the strip `−(q·d)` over its area (`W`'s outward normal
+    /// there is `−d`), the ball `−R` over the area it gives up and each wall `−a` over its piece;
+    /// and the strip less the ball and the walls it covers.
+    fn measures(&self) -> (f64, f64) {
+        let (wall_i, ki) = self.wall(self.ni, self.nj, 0.0);
+        let (wall_j, kj) = self.wall(self.nj, self.ni, FRAC_PI_2);
+        let ball = self.on_ball(ki, kj);
+        let strip = self.over_strip(|_, _| 1.0);
+        let flux = self.over_strip(|q, d| -q.dot(d));
+        let (ai, aj) = (self.h.dot(self.ni), self.h.dot(self.nj));
+        let volume = (flux - BALL * ball - ai * wall_i - aj * wall_j) / 3.0;
+        (volume, strip - ball - wall_i - wall_j)
+    }
+
+    /// The distance from `q` to the path of the ball's centre.
+    fn off_path(&self, q: Vec3) -> f64 {
+        let d = |psi: f64| self.centre(psi)[0].dist(q);
+        let n = 400;
+        let step = FRAC_PI_2 / n as f64;
+        let best = (0..=n).min_by(|&a, &b| d(a as f64 * step).total_cmp(&d(b as f64 * step)));
+        let mid = best.unwrap() as f64 * step;
+        let (mut lo, mut hi) = ((mid - step).max(0.0), (mid + step).min(FRAC_PI_2));
+        for _ in 0..100 {
+            let (a, b) = (lo + (hi - lo) * 0.382, lo + (hi - lo) * 0.618);
+            if d(a) < d(b) {
+                hi = b;
+            } else {
+                lo = a;
+            }
+        }
+        d(0.5 * (lo + hi))
+    }
+
+    /// Whether the ball's circles along the strip keep clear of their neighbours', so that the
+    /// strip bounds the balls: its area element's factor `1 − r·(d·c″)/|c′|²` positive over it
+    /// ([`Swing::over_strip`]), sampled. Where the contact climbs to a peak inside the turn, the
+    /// balls either side hide the strip beside the edge there.
+    fn clear(&self) -> bool {
+        let n = 256;
+        (0..=n).all(|i| {
+            let psi = FRAC_PI_2 * i as f64 / n as f64;
+            let [c, dc, ddc] = self.centre(psi);
+            let (sn, cs) = psi.sin_cos();
+            let d1 = -(self.ni * cs + self.nj * sn);
+            let d2 = c * (-1.0 / self.reach());
+            let across = (d2 - d1 * d1.dot(d2)).unit().expect("contacts apart");
+            let arc = d1.dot(d2).clamp(-1.0, 1.0).acos();
+            (1..=64).all(|k| {
+                let (sa, ca) = (arc * k as f64 / 64.0).sin_cos();
+                let d = d1 * ca + across * sa;
+                dc.dot(dc) - self.r * d.dot(ddc) > 0.0
+            })
+        })
+    }
+
+    /// Whether the edge's contact dips strictly within the turn, so that the strip folds over
+    /// the edge in two faces: where `m` points along `h`, `h·nᵢ` and `h·nⱼ` both positive. A dip
+    /// as near an end as the tolerance still folds: the ball turns through it by more.
+    fn folds(&self) -> bool {
+        self.h.dot(self.ni) > 0.0 && self.h.dot(self.nj) > 0.0
+    }
+}
+
+/// Every face of `b` that is no wall, ball or round lies on the strip of one of `swings`: each
+/// point of it at the ball's radius from that swing's path of centres.
+fn assert_swings(b: &Brep, swings: &[Swing]) {
+    for f in b.face_ids() {
+        let Surface::Nurbs(n) = &b.face(f).surface else {
+            continue;
+        };
+        let ((u0, u1), (v0, v1)) = n.domain();
+        let points: Vec<Vec3> = (0..=6)
+            .flat_map(|i| (0..=6).map(move |j| (i, j)))
+            .map(|(i, j)| {
+                let (u, v) = (i as f64 / 6.0, j as f64 / 6.0);
+                b.face(f)
+                    .surface
+                    .eval(u0 + (u1 - u0) * u, v0 + (v1 - v0) * v)
+            })
+            .collect();
+        let on = |sw: &Swing| {
+            points
+                .iter()
+                .all(|&q| (sw.off_path(q) - sw.r).abs() <= tol::LINEAR)
+        };
+        assert!(swings.iter().any(on), "face {f:?} on no swing's strip");
+    }
+}
+
 /// The post of `size` on the ball at `centre` with the foot of each wall of `walls` blended at
 /// `blend`, each blend stopping as `stops` gives for it, and each two of `crossing`, by their
 /// places in `walls`, crossing past the corner between them: every fillet face held to the
@@ -1956,6 +2221,44 @@ fn assert_foot(
         Size::Bevel(d) => chamfer(&body, &pairs, d, "foot"),
     }
     .unwrap();
+    // A round's ball swings round every corner between two walls both blended, where its
+    // circles keep clear along the swing ([`Swing::clear`]): its stops there are the swing's,
+    // whatever crossing or mitre a chamfer takes, and the corner is the swing's. Where one
+    // corner's do not, the rounds cross past at every corner, as a chamfer's do.
+    let swings: Vec<(usize, usize)> = match blend {
+        Size::Round(_) => (0..walls.len())
+            .flat_map(|k| (0..walls.len()).map(move |l| (k, l)))
+            .filter(|&(k, l)| (walls[k] + 1) % 4 == walls[l])
+            .collect(),
+        _ => Vec::new(),
+    };
+    let clear = |&(i, j): &(usize, usize)| match blend {
+        Size::Round(r) => Swing::new((centre, size), walls[i], walls[j], r).clear(),
+        _ => false,
+    };
+    let swings = if swings.iter().all(clear) {
+        swings
+    } else {
+        Vec::new()
+    };
+    let crossing: &[[usize; 2]] = if swings.is_empty() { crossing } else { &[] };
+    let stops: Vec<[Stop; 2]> = (0..walls.len())
+        .map(|k| {
+            let mut own = stops[k];
+            for &(i, j) in &swings {
+                if k != i && k != j {
+                    continue;
+                }
+                let Size::Round(r) = blend else { continue };
+                let sw = Swing::new((centre, size), walls[i], walls[j], r);
+                let n = WALLS[walls[k]].1;
+                let y = sw.h.dot(Vec3::Z.cross(n));
+                let middle = wall_place(centre, size, walls[k]).1;
+                own[usize::from(y > middle)] = Stop::Swing(y);
+            }
+            own
+        })
+        .collect();
     let foot = |k: usize| {
         let a = wall_place(centre, size, walls[k]).0;
         let stops = stops[k];
@@ -2001,8 +2304,26 @@ fn assert_foot(
         area += hand.area();
         assert_crease(&b, (i, ni), (j, nj), &hand);
     }
+    let swung: Vec<Swing> = swings
+        .iter()
+        .map(|&(i, j)| {
+            let Size::Round(r) = blend else {
+                unreachable!("only rounds swing")
+            };
+            Swing::new((centre, size), walls[i], walls[j], r)
+        })
+        .collect();
+    let mut patches = 0;
+    for sw in &swung {
+        let (v, a) = sw.measures();
+        volume += v;
+        area += a;
+        patches += if sw.folds() { 2 } else { 1 };
+    }
+    assert_swings(&b, &swung);
     assert_solid(&b, volume, area);
-    assert_eq!(b.face_count(), 6 + walls.len());
+    assert_eq!(b.face_count(), 6 + walls.len() + patches);
+    assert_eq!(kinds(&b, "nurbs"), patches);
     let surface = match blend {
         Size::Round(_) | Size::Rim(_) => "torus",
         Size::Bevel(_) => "cone",
@@ -2030,13 +2351,20 @@ fn under(centre: Vec2, size: Vec2, w: usize) -> [Stop; 2] {
 }
 
 #[test]
-fn a_square_post_on_a_ball_takes_fillets_mitred_at_its_corners() {
-    // Each corner's two walls are mirror images in a plane through the ball's centre, so the two
-    // tori cross on that plane and nothing else closes the corner.
+fn a_square_post_on_a_ball_takes_fillets_swung_round_its_corners() {
+    // Each corner's two walls are mirror images in a plane through the ball's centre, and the
+    // ball swings round the post's edge between them: its contact there dips to that plane and
+    // climbs back, so each corner's patch folds into two faces, and each torus ends on the plane
+    // through the ball's centre where its contact on the wall comes to the edge.
     let b = assert_foot(SQUARE, FILLET, &[0, 1, 2, 3], &[MITRED; 4], &[]);
     assert_eq!(kinds(&b, "plane"), 5);
     for k in 0..4 {
-        assert_eq!(names(&b, &format!("foot.round_{k}")), 1);
+        let name = format!("foot.round_{k}");
+        let tori = b.face_ids().filter(|&f| {
+            b.face(f).surface.kind() == "torus"
+                && b.face(f).names.iter().any(|x| x.to_string() == name)
+        });
+        assert_eq!(tori.count(), 1);
     }
 }
 
@@ -2052,10 +2380,11 @@ fn a_foot_round_the_seam_of_the_ball_parts_is_built_as_one_face() {
         let round = b
             .face_ids()
             .find(|&f| {
-                b.face(f)
-                    .names
-                    .iter()
-                    .any(|x| x.to_string() == "foot.round_1")
+                b.face(f).surface.kind() == "torus"
+                    && b.face(f)
+                        .names
+                        .iter()
+                        .any(|x| x.to_string() == "foot.round_1")
             })
             .unwrap();
         let wall = wall_place(c, s, 1).0;
@@ -2844,19 +3173,49 @@ fn rim_rounds_whose_crease_sampling_follows_another_curve_trace_the_crease_from_
     }
 }
 #[test]
-fn rounds_crossing_past_a_corner_whose_contact_meets_their_pieces_at_the_pole_are_cut_as_tools() {
+fn rounds_whose_contact_meets_their_pieces_at_the_pole_are_sewn_onto_it() {
     // The post 8 by 30 at (16, 0): the ball's seam parts the foot of its wall `u_min`, at x = 12,
     // and a round of 12 there touches the ball on the plane x = 0, through the pole, where the
-    // section between its two pieces meets it. Sewing cannot put that vertex on the ball's pole,
-    // so beside the corner it crosses past with `v_min`, the pieces and the corner are cut as
-    // tools.
+    // section between its two pieces meets it. That vertex is the ball's pole: the seam from the
+    // foot to it goes under the round, and the pole keeps only the longitudes on the ball's side
+    // of the contact. The ball swings round the corner with `v_min`.
     let (c, s) = (Vec2::new(16.0, 0.0), Vec2::new(8.0, 30.0));
     assert!(wall_place(c, s, 3).0 + 12.0 == 0.0);
     let two = [
         [under(c, s, 0)[0], free(c, s, 0)[1]],
         [free(c, s, 3)[0], under(c, s, 3)[1]],
     ];
-    assert_foot((c, s), Size::Round(12.0), &[0, 3], &two, &[[0, 1]]);
+    let b = assert_foot((c, s), Size::Round(12.0), &[0, 3], &two, &[[0, 1]]);
+    // The top pole keeps the half turn of longitudes on the side x < 0, away from the post.
+    let ball = b
+        .face_ids()
+        .find(|&f| b.face(f).surface.kind() == "sphere")
+        .unwrap();
+    let poles: Vec<_> = b
+        .face(ball)
+        .loops
+        .iter()
+        .flat_map(|&lp| b.lp(lp).coedges.clone())
+        .filter(|&co| {
+            let e = b.edge(b.coedge(co).edge);
+            e.curve.is_none() && b.vertex(e.start).point.z > 0.0
+        })
+        .collect();
+    assert_eq!(poles.len(), 1);
+    let pole = b.edge(b.coedge(poles[0]).edge);
+    assert!(
+        (pole.range.1 - pole.range.0 - PI).abs() <= 1e-9,
+        "{:?}",
+        pole.range
+    );
+    let middle = b.coedge_uvs(poles[0], &[0.5 * (pole.range.0 + pole.range.1)])[0];
+    let toward = b.face(ball).surface.eval(middle.x, middle.y - 0.01);
+    assert!(toward.x < 0.0, "{toward:?}");
+    // A chamfer at that wall's foot whose contact on the ball runs through the pole, `d` along
+    // the ball's chord from the edge at elevation `asin(a/R)` up to elevation nought.
+    let a = wall_place(c, s, 3).0;
+    let d = 2.0 * BALL * ((a / BALL).asin().abs() / 2.0).sin();
+    assert_foot((c, s), Size::Bevel(d), &[3], &[free(c, s, 3)], &[]);
 }
 
 #[test]
@@ -2882,12 +3241,11 @@ fn a_foot_round_whose_contact_never_reaches_the_wall_it_ends_on_is_refused_by_na
     }
 }
 #[test]
-fn rounds_crossing_past_corners_beside_the_pole_between_their_pieces_are_cut_as_tools_all_round() {
+fn rounds_all_round_posts_whose_round_meets_the_pole_between_its_pieces_are_sewn_onto_it() {
     // The posts 8 by 30 at (16, y) rounded at 12 all round: each wall `u_min`'s round touches
-    // the ball through its pole, where the section between its two pieces meets it, and both its
-    // corners are cut as tools. Each corner's crease ends where both rounds are tangent to the
-    // ball, fitted to end exactly on the vertex where their contacts meet (#155). Given in either
-    // order, the two walls of one corner give the same solid.
+    // the ball through its pole, where the section between its two pieces meets it, and is sewn
+    // onto the pole there. The ball swings round every corner. Given in either order, the two
+    // walls of one corner give the same solid.
     let round = [[0, 1], [1, 2], [2, 3], [3, 0]];
     for y in [-6.0, -2.0, 0.0, 3.0, 6.0] {
         let (c, s) = (Vec2::new(16.0, y), Vec2::new(8.0, 30.0));
@@ -3468,5 +3826,28 @@ fn rounds_across_a_slight_kink_away_from_their_material_meet_halfway_round() {
                 "{kink}: the section's {what} end is {nearest} off"
             );
         }
+    }
+}
+
+#[test]
+fn a_ball_swung_round_a_corner_whose_contact_dips_as_near_an_end_as_the_tolerance_still_folds() {
+    // The post 10 square with its corner `u_max`–`v_max` at (10, off), rounded at 2: the line
+    // through the ball's center along that edge passes it on the ball's side of both walls by
+    // `off`, so the contact on the edge dips within the turn, by an angle of about `off` from
+    // its end on `v_max`. However near that end the dip lies, the ball turns through it, so the
+    // strip folds in two faces, and a crease shorter than the tolerance is one point of both.
+    let s = Vec2::new(10.0, 10.0);
+    for off in [1e-5, 3e-4, 3e-3, 0.03, 0.1, 0.2] {
+        let c = Vec2::new(5.0, off - 5.0);
+        let two = [
+            [free(c, s, 1)[0], under(c, s, 1)[1]],
+            [under(c, s, 2)[0], free(c, s, 2)[1]],
+        ];
+        let b = assert_foot((c, s), Size::Round(2.0), &[1, 2], &two, &[[0, 1]]);
+        let patches = b
+            .face_ids()
+            .filter(|&f| b.face(f).surface.kind() == "nurbs")
+            .count();
+        assert_eq!(patches, 2, "off {off}");
     }
 }

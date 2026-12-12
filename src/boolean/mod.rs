@@ -27,7 +27,7 @@ mod pierce;
 mod plane;
 mod same;
 pub(crate) mod sew;
-mod simplify;
+pub(crate) mod simplify;
 mod snap;
 pub(crate) mod ssi;
 pub(crate) mod twins;

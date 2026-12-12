@@ -1014,7 +1014,7 @@ fn blend_picked(
 ) -> Result<Brep> {
     let kink = kinked_corner(body, &picked);
     blend_settled(
-        ctx, body, pairs, skip, picked, kind, feature, swing, false, spines,
+        ctx, body, pairs, skip, picked, kind, feature, swing, false, spines, true,
     )
     .map_err(|e| {
         // Where two rounds kinked toward their material by little more than the tangency
@@ -1066,7 +1066,8 @@ fn kinked_corner(body: &Brep, picked: &[Picked]) -> Option<Point3> {
 }
 
 /// [`blend_picked`]; `settled` once a fillet's radius has been moved, within the tolerance, to the
-/// one at which its corner balls take an edge whole ([`whole_edge`]).
+/// one at which its corner balls take an edge whole ([`whole_edge`]); `balls` while a swing round
+/// a sharp edge on a sphere may be built as its patch ([`corner::sharp`]).
 #[allow(clippy::too_many_arguments)]
 fn blend_settled(
     ctx: &Ctx,
@@ -1079,6 +1080,7 @@ fn blend_settled(
     swing: bool,
     settled: bool,
     spines: &[Spine],
+    balls: bool,
 ) -> Result<Brep> {
     // A fillet's edge that runs out to the end of an earlier fillet's round, across the sharp
     // edge between their walls, crosses that round past the corner as it would had the two
@@ -1394,7 +1396,7 @@ fn blend_settled(
         Kind::Fillet { radius } => {
             let mut sw = corner::swallowed(body, &picked, radius)?;
             if swing {
-                sw.extend(corner::sharp(body, &picked, radius)?);
+                sw.extend(corner::sharp(body, &picked, radius, balls)?);
             }
             sw
         }
@@ -1773,7 +1775,7 @@ fn blend_settled(
             radius: full * radius,
         };
         return blend_settled(
-            ctx, body, pairs, skip, asked, kind, feature, swing, true, spines,
+            ctx, body, pairs, skip, asked, kind, feature, swing, true, spines, balls,
         );
     }
 
@@ -1826,9 +1828,9 @@ fn blend_settled(
     if let Some(corner) = &crossed {
         match outright {
             Some(Ok(out)) => return Ok(out),
-            // Sewing cannot put a blend's vertex on one of the body's, as where a round's contact
-            // through a ball's pole meets the section between two pieces of its edge there; the
-            // tools can.
+            // Sewing puts a blend's vertex on one of the body's only where the blend takes an
+            // edge whole up to it, as a round's contact through a ball's pole takes the seam;
+            // elsewhere the tools can.
             Some(Err(why)) if why != sew::ON_BODY_VERTEX => {
                 return Err(at_corner(corner, &why));
             }
@@ -2069,7 +2071,27 @@ fn blend_settled(
         }
         None => {}
     }
+    // A swing on a sphere has its patch alone, which sewing takes and no cut can: where sewing
+    // fails, those corners are built again as the rounds' pieces cut past each other.
+    let patch_only = corner_tools
+        .iter()
+        .any(|(_, _, tool, _)| tool.solid_ids().next().is_none());
     let tooled = |tools| {
+        if patch_only {
+            return blend_settled(
+                ctx,
+                body,
+                pairs,
+                skip,
+                asked.clone(),
+                kind,
+                feature,
+                swing,
+                settled,
+                spines,
+                false,
+            );
+        }
         let out = crossed_tools.clone().and_then(|crossed_tools| {
             saddled(by_tools(
                 ctx,
@@ -2094,7 +2116,9 @@ fn blend_settled(
         }
     };
     match sewn {
-        Ok(out) if !verify => Ok(out),
+        // Cuts build a swing on a sphere as a mitre, another solid, so there is nothing to
+        // compare.
+        Ok(out) if !verify || patch_only => Ok(out),
         Ok(out) => {
             let cutting = std::time::Instant::now();
             let tooled = tooled(tools);

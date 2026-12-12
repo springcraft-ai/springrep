@@ -221,10 +221,30 @@ fn bend(x: Departure) -> f64 {
     signed_angle(x.chord - x.tangent).abs()
 }
 
-/// Which of two departures is met first turning clockwise, their turns from the arrival being
-/// `ka` and `kb`. Two whose turns are closer than they bend over their chords are ordered by the
-/// chords of `ab`, both taken at one reach.
-fn turn_order(ka: f64, kb: f64, ab: impl Fn() -> (Departure, Departure)) -> std::cmp::Ordering {
+/// The clockwise turn from the arrival's chord to `x`'s, both of one reach, in (0, 2π]. The ends
+/// of all the trims' chords at one reach lie on one curve round the node, which trims that do
+/// not cross meet in the order they leave it: so the chords order trims whose tangents, good only
+/// to their fit, do not, as beside a point where the surface's map drops rank, where a fitted
+/// cut's tangent is carried far off its chord.
+fn chord_turn(back: Departure, x: Departure) -> f64 {
+    let d = signed_angle(back.chord - x.chord);
+    if d.abs() <= 1e-13 {
+        // `x` a hair counter-clockwise of the arrival is the last turn, a hair clockwise the first.
+        let cross = back.far.x * x.far.y - back.far.y * x.far.x;
+        return if cross > 0.0 { TAU } else { f64::MIN_POSITIVE };
+    }
+    if d > 0.0 { d } else { TAU + d }
+}
+
+/// Which of two departures is met first turning clockwise from the arrival `back`, their turns
+/// from it being `ka` and `kb`. Two whose turns are closer than they bend over their chords are
+/// ordered by the chords of `ab`, all three taken at one reach.
+fn turn_order(
+    back: Departure,
+    ka: f64,
+    kb: f64,
+    ab: impl Fn() -> (Departure, Departure),
+) -> std::cmp::Ordering {
     let (a, b) = ab();
     if (ka - kb).abs() > 1e-6_f64.max(bend(a) + bend(b)) {
         return ka.total_cmp(&kb);
@@ -236,11 +256,8 @@ fn turn_order(ka: f64, kb: f64, ab: impl Fn() -> (Departure, Departure)) -> std:
         let cross = a.far.x * b.far.y - a.far.y * b.far.x;
         return cross.total_cmp(&0.0);
     }
-    let eps = bend(a) + bend(b);
-    let clear = |k: f64| k > eps && k < TAU - eps;
-    if (ka - kb).abs() <= eps && clear(ka) && clear(kb) {
-        let by_chord = |k: f64, x: Departure| k + signed_angle(x.tangent - x.chord);
-        return by_chord(ka, a).total_cmp(&by_chord(kb, b));
+    if (ka - kb).abs() <= bend(a) + bend(b) {
+        return chord_turn(back, a).total_cmp(&chord_turn(back, b));
     }
     ka.total_cmp(&kb)
 }
@@ -476,6 +493,7 @@ pub(crate) fn split_sampled(
                 let back_h = dep(&back_of_h, r);
                 let (la, lb) = (dep(&hs[a], r), dep(&hs[b], r));
                 turn_order(
+                    back_h,
                     clockwise_turn(back_h, la),
                     clockwise_turn(back_h, lb),
                     || (la, lb),
@@ -701,7 +719,12 @@ mod tests {
     }
 
     fn order(back: Departure, a: Departure, b: Departure) -> Ordering {
-        turn_order(clockwise_turn(back, a), clockwise_turn(back, b), || (a, b))
+        turn_order(
+            back,
+            clockwise_turn(back, a),
+            clockwise_turn(back, b),
+            || (a, b),
+        )
     }
 
     fn dep(tangent: f64, chord: f64) -> Departure {
@@ -739,6 +762,19 @@ mod tests {
         let back = dep(PI, PI);
         let edge = dep(0.5 * PI, 0.5 * PI);
         let cut = dep(0.5 * PI - 1.6e-6, 0.5 * PI + 9e-3);
+        assert_eq!(order(back, cut, edge), Ordering::Less);
+        assert_eq!(order(back, edge, cut), Ordering::Greater);
+    }
+
+    #[test]
+    fn a_cut_whose_tangent_is_carried_past_the_arrival_is_ordered_by_its_chord() {
+        // Beside a corner where the surface's map nearly drops rank, a fitted cut's tangent is
+        // carried round to a hair clockwise of the boundary edge, while its chord leaves well
+        // counter-clockwise of that edge, between it and the arrival: it is met first. The tie
+        // reaches round past the edge, so the chords are measured from the arrival's own.
+        let back = dep(PI, PI);
+        let edge = dep(0.5 * PI, 0.5 * PI);
+        let cut = dep(0.0662, 2.5354);
         assert_eq!(order(back, cut, edge), Ordering::Less);
         assert_eq!(order(back, edge, cut), Ordering::Greater);
     }

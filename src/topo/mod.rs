@@ -226,6 +226,33 @@ impl Brep {
         }
     }
 
+    /// Degenerate edge `e`, a pole, given `range` in place of its own: the stretch of the pole's
+    /// line its face still takes where a blend's contacts come to the pole on either side.
+    pub(crate) fn retrim_pole(&mut self, e: EdgeId, range: (f64, f64)) {
+        debug_assert!(self.edges[e.index()].curve.is_none());
+        let uses = self.edge_uses(e).to_vec();
+        self.changed();
+        self.edges[e.index()].range = range;
+        for c in uses {
+            let f = self.coedge_face(c);
+            self.memos.0[f.index()] = Arc::default();
+        }
+    }
+
+    /// The `u` at which coedge `c` reaches the pole at its end (`at_end`) or leaves the one at its
+    /// start: the limit of its image's `u` there, which a pole's point does not fix
+    /// ([`pcurve::project_on`]). `None` for a coedge without a curve.
+    pub(crate) fn pole_longitude(&self, c: CoedgeId, at_end: bool) -> Option<f64> {
+        let co = self.coedge(c);
+        let curve = self.edge(co.edge).curve.as_ref()?;
+        let (t0, t1) = self.edge(co.edge).range;
+        let (s, e) = if co.reversed { (t1, t0) } else { (t0, t1) };
+        let (t, other) = if at_end { (e, s) } else { (s, e) };
+        let hint = self.coedge_uvs(c, &[t])[0];
+        let surface = &self.face(self.coedge_face(c)).surface;
+        Some(pcurve::project_on(surface, curve, t, other, hint).x)
+    }
+
     pub(crate) fn add_degenerate_edge(&mut self, vertex: VertexId, range: (f64, f64)) -> EdgeId {
         self.changed();
         self.edges.push(Edge {
@@ -1001,7 +1028,28 @@ impl Brep {
                             };
                             let uv = pcurve::project_on(surface, curve, t, b, hint);
                             let p = curve.eval(t);
-                            self.exact_beside(c, i == 0, p, uv).unwrap_or(uv)
+                            // Where the coedge beside has no exact image of the vertex, the seed
+                            // is the one the coedge was given there, at its start, where the
+                            // coedge before ends too. Beside a point where the surface's map
+                            // drops rank, as at the corner where a swing's contact turns back
+                            // along its edge, a point a fraction of a tolerance off has its foot
+                            // as far as the root of that away, and the two images would leave the
+                            // loop open in the parameter plane: the seed is kept there, where it
+                            // lies on the point. Elsewhere the foot is nearer, and is taken; so
+                            // is a foot on a pole, where one parameter stands still along the
+                            // line and the foot's is the limit the curve comes to it by.
+                            let on_pole = || {
+                                let (_, su, sv) = surface.d1(uv.x, uv.y);
+                                let (a, b) = (su.norm(), sv.norm());
+                                a <= 1e-9 * b || b <= 1e-9 * a
+                            };
+                            let seeded = (i == 0
+                                && surface.eval(seed.x, seed.y).dist(p) <= tol::LINEAR
+                                && crate::check::parameter_gap(surface, *seed, uv)
+                                    > crate::check::LOOP_GAP
+                                && !on_pole())
+                            .then_some(*seed);
+                            self.exact_beside(c, i == 0, p, uv).or(seeded).unwrap_or(uv)
                         }
                         (Some(curve), None) => surface.project_near(curve.eval(t), hint),
                         (None, _) => surface.project_near(self.vertex(edge.start).point, hint),
@@ -1442,6 +1490,75 @@ mod tests {
 
     /// Entries looked up by their keys' hashes are those a search of every entry in order finds,
     /// for random keys of a few bytes, many alike, and keys never kept.
+    #[test]
+    fn a_projected_start_beside_a_line_where_the_map_drops_rank_keeps_its_seed() {
+        use crate::geom::{Line, NurbsSurface};
+        // The sheet x = u², y = v: along u = 0 its map drops rank, and a point x off it has its
+        // foot √x along u. The loop's corner is the origin, at (0, 0), where the side along
+        // u = 0 comes to it; the side along v = 0 leaves it on a line that starts 4e-8 off it,
+        // within the tolerance, as an intersection's curve may start beside the vertex it was
+        // traced from. That side keeps the seed it was given at the vertex, rather than the foot
+        // of its curve's start, 2e-4 along u, which would leave the loop open.
+        let ctrl: Vec<Vec3> = [0.0, 0.0, 1.0]
+            .into_iter()
+            .flat_map(|x| [0.0, 1.0].map(|y| Vec3::new(x, y, 0.0)))
+            .collect();
+        let sheet = NurbsSurface::new(
+            (2, 1),
+            (vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]),
+            (3, 2),
+            ctrl,
+            None,
+        )
+        .unwrap();
+        let surface = Surface::Nurbs(Box::new(sheet));
+        assert!(surface.eval(0.5, 0.25).dist(Vec3::new(0.25, 0.25, 0.0)) < 1e-15);
+        let mut b = Brep::new();
+        let f = b.add_face(surface, false, std::iter::empty());
+        let corners = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        // Where each side's line starts: the first a hair off its vertex.
+        let starts = [
+            Vec3::new(4e-8, 0.0, 0.0),
+            corners[1],
+            corners[2],
+            corners[3],
+        ];
+        let seeds = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        let vs: Vec<VertexId> = corners.iter().map(|&p| b.add_vertex(p)).collect();
+        let specs: Vec<CoedgeSpec> = (0..4)
+            .map(|i| {
+                let (p, q) = (starts[i], corners[(i + 1) % 4]);
+                let line = Line {
+                    origin: p,
+                    dir: (q - p).unit().unwrap(),
+                };
+                let edge = b.add_edge(Curve::Line(line), (0.0, p.dist(q)), vs[i], vs[(i + 1) % 4]);
+                CoedgeSpec {
+                    edge,
+                    reversed: false,
+                    pcurve: PCurve::Projected { seed: seeds[i] },
+                }
+            })
+            .collect();
+        let lp = b.add_loop(f, specs);
+        let cs = b.lp(lp).coedges.clone();
+        let range = |c: CoedgeId| b.edge(b.coedge(c).edge).range;
+        let arrive = b.coedge_uvs(cs[3], &[range(cs[3]).0, range(cs[3]).1])[1];
+        let leave = b.coedge_uvs(cs[0], &[range(cs[0]).0, range(cs[0]).1])[0];
+        assert!(arrive.dist(leave) <= 1e-9, "{arrive:?} to {leave:?}");
+        assert!(leave.dist(seeds[0]) <= 1e-9, "{leave:?}");
+    }
+
     #[test]
     fn kept_coedges_are_found_by_key_as_a_search_of_all_finds_them() {
         let mut seed = 0x0dd5_ca1e_0000_0005u64;
