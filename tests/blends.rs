@@ -3299,3 +3299,93 @@ fn a_fillet_rounds_a_knife_edge_where_a_wall_meets_a_groove_at_zero_degrees() {
         );
     }
 }
+
+#[test]
+fn rounds_across_a_slight_kink_toward_their_material_cross_on_a_crease() {
+    // A plate 10 tall whose rim runs along an arc of radius 30 about the origin and then, kinked
+    // toward the plate by `kink` at the vertex between them, along an arc of radius 6; each arc
+    // ends on a line through its own center. Both rims are rounded in one call. Their end
+    // sections part by about `kink·r`, more than the tolerance, so they meet at a corner, where
+    // they are sewn on the crease they cross on.
+    let (r1, r2, h, r) = (30.0, 6.0, 10.0, 1.25);
+    let (from, at, sweep) = (-0.3_f64, 0.375_f64, 1.0_f64);
+    for kink in [1e-5, 1e-7] {
+        let v = Vec2::new(r1 * at.cos(), r1 * at.sin());
+        let polar = |c: Vec2, rad: f64, a: f64| c + Vec2::new(a.cos(), a.sin()) * rad;
+        let center = v - Vec2::new((at + kink).cos(), (at + kink).sin()) * r2;
+        let end = polar(center, r2, at + kink + sweep);
+        let start = polar(Vec2::ZERO, r1, from);
+        let profile = Profile::outline(vec![
+            NamedSegment::line(Vec2::ZERO, start, "s0"),
+            NamedSegment::arc(Vec2::ZERO, r1, from, at - from, "rim1"),
+            NamedSegment::arc(center, r2, at + kink, sweep, "rim2"),
+            NamedSegment::line(end, center, "s3"),
+            NamedSegment::line(center, Vec2::ZERO, "s4"),
+        ]);
+        let body = extrude(&profile, &at_z(0.0), h, "b").unwrap();
+        let out = fillet(&body, &[("b.rim1", "b.end"), ("b.rim2", "b.end")], r, "f").unwrap();
+        assert!(
+            check::check(&out).is_empty(),
+            "{kink}: {:?}",
+            check::check(&out)
+        );
+        // The plan by Green's theorem: half the integral of x dy - y dx round it.
+        let line = |a: Vec2, b: Vec2| 0.5 * (a.x * b.y - b.x * a.y);
+        let arc = |c: Vec2, rad: f64, a0: f64, a1: f64| {
+            0.5 * (rad * rad * (a1 - a0) + rad * c.x * (a1.sin() - a0.sin())
+                - rad * c.y * (a1.cos() - a0.cos()))
+        };
+        let plan = line(Vec2::ZERO, start)
+            + arc(Vec2::ZERO, r1, from, at)
+            + arc(center, r2, at + kink, at + kink + sweep)
+            + line(end, center)
+            + line(center, Vec2::ZERO);
+        // Each round takes the spandrel between its rim and its arc, of area r²(1 - π/4) and
+        // centroid (10 - 3π)/(3(4 - π))·r in from the rim, swept round its rim's center
+        // through its arc (Pappus). Both run to their own sections at the vertex, and what the
+        // corner between them adds or takes lies in the wedge about the upright edge between
+        // those two sections, which the kink turns apart, within 2r of the edge: no more than
+        // ½(2r)²·kink·r of material. (Where the cutting tools build the corner too, the sewn one
+        // is theirs: see the sewing's own tests.)
+        let spandrel = r * r * (1.0 - PI / 4.0);
+        let inset = (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI)) * r;
+        let taken = spandrel * ((r1 - inset) * (at - from) + (r2 - inset) * sweep);
+        let volume = plan * h - taken;
+        let corner = 2.0 * r * r * r * kink;
+        let got = measure::volume(&out);
+        assert!(
+            (got - volume).abs() <= corner,
+            "{kink}: volume {got} vs {volume} within {corner}"
+        );
+        // The crease the two rounds cross on runs from where both wall contacts come to the
+        // upright edge, r below the top, to where both contacts on the top meet: where the circles
+        // of radii r1 - r and r2 - r about the two centers cross, the crossing on the vertex's
+        // side of the line of centers, which grows out of the rims' crossing there as r does.
+        let (a1, a2) = (r1 - r, r2 - r);
+        let d = center.norm();
+        let along = (d * d + a1 * a1 - a2 * a2) / (2.0 * d);
+        let off = (a1 * a1 - along * along).max(0.0).sqrt();
+        let (e, n) = (
+            center * (1.0 / d),
+            Vec2::new(-center.y, center.x) * (1.0 / d),
+        );
+        let far = e * along + n * (off * v.dot(n).signum());
+        for (what, p) in [
+            ("near", Vec3::new(v.x, v.y, h - r)),
+            ("far", Vec3::new(far.x, far.y, h)),
+        ] {
+            let nearest = out
+                .vertex_ids()
+                .map(|w| out.vertex(w).point.dist(p))
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                nearest <= tol::LINEAR,
+                "{kink}: the crease's {what} end is {nearest} off"
+            );
+        }
+        let rounds = out
+            .face_ids()
+            .filter(|&f| out.face(f).names.iter().any(|n| n.feature == "f"));
+        assert_eq!(rounds.count(), 2, "{kink}");
+    }
+}

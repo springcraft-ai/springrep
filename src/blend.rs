@@ -1018,9 +1018,9 @@ fn blend_picked(
     )
     .map_err(|e| {
         // Where two rounds kinked toward their material by little more than the tangency
-        // tolerance cross, their surfaces all but coincide and the curve they cross on is all
-        // but undetermined: a failure to find it says what is not yet built, not that the input
-        // is wrong.
+        // tolerance cross and cannot be sewn, their surfaces all but coincide and the curve
+        // they cross on is all but undetermined: a failure to find it says what is not yet built,
+        // not that the input is wrong.
         let why = match (&e, kink) {
             (Error::Numerical(why), Some(_)) => why.clone(),
             (Error::InvalidResult(issues), Some(_)) => issues.join("; "),
@@ -1036,7 +1036,8 @@ fn blend_picked(
 }
 
 /// A vertex where two of the `picked` convex edges meet at a kink toward their material, between
-/// walls that are not tangent there, the rounds sharing one face: as [`kinked_into_air`] finds.
+/// walls that are not tangent there by the tangency tolerance, the rounds sharing one face: as
+/// [`kinked_into_air`] finds, short of the kinks it reads at a blend's size.
 fn kinked_corner(body: &Brep, picked: &[Picked]) -> Option<Point3> {
     for i in 0..picked.len() {
         for j in i + 1..picked.len() {
@@ -1621,9 +1622,24 @@ fn blend_settled(
                 // and the pieces cut one after the other take the deeper of the two there, which
                 // is the two trimmed against each other; what either would take past its own end
                 // lies in the air beyond the other's wall.
-                if kinked_into_air(body, &picked, &sections, (*i, *j), v) {
+                let size = outlines[*i].radius.max(outlines[*j].radius);
+                if let Some(upright) = kinked_into_air(body, &picked, &sections, (*i, *j), v, size)
+                {
                     ends[*i][ei] = End::Trim(own_end(body, &picked[*i], v)?);
                     ends[*j][ej] = End::Trim(own_end(body, &picked[*j], v)?);
+                    // Below a glancing angle the two rounds' crease can be built outright too.
+                    if glancing(body, &picked, (*i, *j), v) {
+                        closes[*i][ei] = Some(strip::Close::Kink {
+                            other: *j,
+                            end: ej,
+                            upright,
+                        });
+                        closes[*j][ej] = Some(strip::Close::Kink {
+                            other: *i,
+                            end: ei,
+                            upright,
+                        });
+                    }
                     continue;
                 }
                 // Across a sharp edge between two plane walls, no plane mirroring one piece onto
@@ -4712,6 +4728,18 @@ fn bend_between(
     (i, j): (usize, usize),
     v: VertexId,
 ) -> Option<bool> {
+    kink_between(body, picked, (i, j), v, None).map(|(convex, _)| convex)
+}
+
+/// [`bend_between`], and the edge between the walls; given the blends' `size`, read as
+/// [`run::bend`] reads it at that size.
+fn kink_between(
+    body: &Brep,
+    picked: &[Picked],
+    (i, j): (usize, usize),
+    v: VertexId,
+    size: Option<f64>,
+) -> Option<(bool, EdgeId)> {
     let (a, b) = (&picked[i], &picked[j]);
     let wall =
         |pk: &Picked, other: &Picked| pk.faces.into_iter().find(|f| !other.faces.contains(f));
@@ -4722,7 +4750,7 @@ fn bend_between(
             body.coedge_start(c) == v
                 && (faces == [Some(wa), Some(wb)] || faces == [Some(wb), Some(wa)])
         })
-        .find_map(|c| run::convex(body, c))
+        .find_map(|c| run::bend(body, c, size).map(|convex| (convex, body.coedge(c).edge)))
 }
 
 /// An end that runs on through the one other face at `v` into the air past it and stops square to
@@ -4773,23 +4801,48 @@ fn leaves_into_air(
 /// Whether convex blends `i` and `j`, sharing one face at a vertex of exactly three faces, meet
 /// over a convex edge between their walls, so that each, run on past `v`, would leave the solid
 /// through the other's wall: the corner a convex chain makes where it kinks toward its material.
+///
+/// The bend is read at the blends' `size`: two pieces that do not continue as one round, their
+/// end sections apart by more than the tolerance, meet at a corner however slight their walls'
+/// kink. Gives the edge between the walls.
 fn kinked_into_air(
     body: &Brep,
     picked: &[Picked],
     sections: &[Section],
     (i, j): (usize, usize),
     v: VertexId,
-) -> bool {
-    sections[i].convex
-        && sections[j].convex
-        && faces_at(body, v).len() == 3
-        && picked[i]
-            .faces
-            .iter()
-            .filter(|f| picked[j].faces.contains(f))
-            .count()
-            == 1
-        && bend_between(body, picked, (i, j), v) == Some(true)
+    size: f64,
+) -> Option<EdgeId> {
+    let one_shared = picked[i]
+        .faces
+        .iter()
+        .filter(|f| picked[j].faces.contains(f))
+        .count()
+        == 1;
+    if !(sections[i].convex && sections[j].convex && faces_at(body, v).len() == 3 && one_shared) {
+        return None;
+    }
+    match kink_between(body, picked, (i, j), v, Some(size)) {
+        Some((true, upright)) => Some(upright),
+        _ => None,
+    }
+}
+
+/// Whether each of pieces `i` and `j` runs on past `v` into the other's wall at less than the
+/// glancing angle: the kink between their walls turns by less than that.
+fn glancing(body: &Brep, picked: &[Picked], (i, j): (usize, usize), v: VertexId) -> bool {
+    let at = body.vertex(v).point;
+    let wall =
+        |pk: &Picked, other: &Picked| pk.faces.into_iter().find(|f| !other.faces.contains(f));
+    [(i, j), (j, i)].iter().all(|&(a, b)| {
+        let (Some(onward), Some(w)) = (
+            leaving(body, picked[a].edge, v),
+            wall(&picked[b], &picked[a]),
+        ) else {
+            return false;
+        };
+        onward.dot(outward(body, w, at)).abs() < GLANCING
+    })
 }
 
 /// The end of `pk` at its edge's end `v`: the plane through `v` square to the edge there, keeping

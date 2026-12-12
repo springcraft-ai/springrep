@@ -54,6 +54,16 @@ pub(super) enum Close {
         mirror: Option<(Point3, Vec3)>,
         past: bool,
     },
+    /// At a corner with end `end` of piece `other`, across the edge `upright` between their two
+    /// walls, which meet there at a kink too slight for either strip to run on through the other's
+    /// wall at any angle a plane of it gives: toward the material, so the two rounds cross on a
+    /// crease from where both wall contacts come to `upright` to where their contacts on the face
+    /// they share meet.
+    Kink {
+        other: usize,
+        end: usize,
+        upright: EdgeId,
+    },
 }
 
 /// A piece's blend face alone in an arena, and what each of its edges is to the sewing.
@@ -159,7 +169,7 @@ impl Lane {
                         let plane = match closes[k] {
                             Close::Plane { origin, normal } => Some((origin, normal, 0.0)),
                             Close::Cross { .. } => walls[k],
-                            Close::Square => None,
+                            Close::Square | Close::Kink { .. } => None,
                         };
                         let Some((origin, normal, past)) = plane else {
                             continue;
@@ -329,6 +339,54 @@ impl Lane {
             .min_by(|a, b| a.dist(near).total_cmp(&b.dist(near)))
     }
 
+    /// The surface a contact curve on a face square to `up` sweeps along `up`: the cylinder over a
+    /// circle in that face, or the plane through a line.
+    fn contact_wall(&self, k: usize, up: Vec3) -> Result<Surface, String> {
+        match self.contact(k).0 {
+            Curve::Circle(c) if c.frame.z.cross(up).norm() <= tol::ANGULAR => {
+                Ok(Surface::Cylinder(crate::geom::Cylinder {
+                    frame: c.frame,
+                    radius: c.radius,
+                }))
+            }
+            Curve::Line(l) => plane(l.origin, l.dir.cross(up)),
+            other => Err(format!("a blend whose contact is {}", other.a_kind())),
+        }
+    }
+
+    /// Where the contact with face `k`, on a wall, comes to the edge `upright` of that wall: on
+    /// the plane through the edge's tangent and the wall's normal, the plane taken again at the
+    /// point of the edge nearest each crossing until the crossing lies on the edge. A straight
+    /// edge lies in its plane, and the first crossing is the point.
+    fn contact_at_edge(
+        &self,
+        k: usize,
+        body: &Brep,
+        wall: FaceId,
+        upright: EdgeId,
+        near: Point3,
+    ) -> Option<Point3> {
+        let edge = body.edge(upright);
+        let (curve, range) = (edge.curve.as_ref()?, edge.range);
+        let mut at = near;
+        for _ in 0..32 {
+            let (_, t) = curve_distance(curve, range, at);
+            let (q, d) = curve.d1(t);
+            let n = super::outward(body, wall, q);
+            let cut = plane(q, d.cross(n).unit()?).ok()?;
+            let hit = self.contact_on(k, &cut, q)?;
+            let (gap, _) = curve_distance(curve, range, hit);
+            if gap <= 1e-3 * tol::LINEAR {
+                return Some(hit);
+            }
+            if hit.dist(at) <= 1e-3 * tol::LINEAR {
+                return (gap <= tol::LINEAR).then_some(hit);
+            }
+            at = hit;
+        }
+        None
+    }
+
     /// The plane a contact curve lies in: a circle's own, or a line's with the direction `up`.
     fn contact_plane(&self, k: usize, up: Vec3) -> Result<Surface, String> {
         match self.contact(k).0 {
@@ -363,6 +421,27 @@ fn nearest_root(h: impl Fn(f64) -> f64, u: f64, (lo, hi): (f64, f64), size: f64)
         step *= 2.0;
     }
     None
+}
+
+/// Where `h`, falling to its least within `(lo, hi)` and rising either side of it, is least:
+/// golden-section search (J. Kiefer, "Sequential minimax search for a maximum", Proceedings of
+/// the American Mathematical Society 4, 1953).
+fn nearest_touch(h: impl Fn(f64) -> f64, (mut lo, mut hi): (f64, f64)) -> f64 {
+    let g = 0.5 * (5f64.sqrt() - 1.0);
+    let (mut x1, mut x2) = (hi - g * (hi - lo), lo + g * (hi - lo));
+    let (mut h1, mut h2) = (h(x1), h(x2));
+    while hi - lo > 4.0 * f64::EPSILON * (1.0 + lo.abs().max(hi.abs())) {
+        if h1 <= h2 {
+            (hi, x2, h2) = (x2, x1, h1);
+            x1 = hi - g * (hi - lo);
+            h1 = h(x1);
+        } else {
+            (lo, x1, h1) = (x1, x2, h2);
+            x2 = lo + g * (hi - lo);
+            h2 = h(x2);
+        }
+    }
+    if h1 <= h2 { x1 } else { x2 }
 }
 
 fn root(h: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> Option<f64> {
@@ -404,7 +483,18 @@ fn root(h: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> Option<f64> {
 /// The curve where the lane's strip crosses `other`, from `a` to `b`, both on the two surfaces.
 /// A conic where the pair has one; otherwise the curve held on both surfaces, through points
 /// each solved on a line across the strip.
-fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, String> {
+///
+/// Where the two surfaces all but coincide, as two rounds across a slight kink do, `touching`:
+/// near the end where both are tangent to the face they share, the distance to `other` along a
+/// line across the strip sinks to rounding and changes sign nowhere that can be told, and a point
+/// within the tolerance of both is taken there instead.
+fn crossing(
+    lane: &Lane,
+    other: &Surface,
+    a: Point3,
+    b: Point3,
+    touching: bool,
+) -> Result<Run, String> {
     // The strip laid flat, each point by its length across the section and along the edge. The
     // curve is met once by each line square to the chord from `a` to `b`, between them.
     let (across, along) = lane.lengths();
@@ -498,6 +588,21 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
                 pad *= 2.0;
                 u
             })
+        });
+        // Where the surfaces all but coincide, the seed where it lies within the tolerance of
+        // both; otherwise the point nearest the other surface in the first window the roots were
+        // looked for in.
+        let found = found.or_else(|| {
+            if !touching {
+                return None;
+            }
+            let u0 = near.map_or(0.0, |q| (flat(q) - base).dot(square));
+            if gap(u0).abs() <= tol::LINEAR {
+                return Some(u0);
+            }
+            let pad = 0.125 * length;
+            let u = nearest_touch(|u| gap(u).abs(), (u0 - pad, u0 + pad));
+            (gap(u).abs() <= tol::LINEAR).then_some(u)
         });
         let p = found.map(at).unwrap_or_else(|| {
             lost.set(true);
@@ -709,7 +814,7 @@ fn corner(
             None if on_both => (lanes[j].surface().clone(), between),
             None => (lanes[j].surface().clone(), edge_i),
         };
-        let crease = crossing(lanes[i], &other, edge_i, far)?;
+        let crease = crossing(lanes[i], &other, edge_i, far, false)?;
         let trim = |w: usize| Trim {
             stops: if w == 0 { [edge_i, far] } else { [far, edge_i] },
             first: w,
@@ -751,8 +856,8 @@ fn corner(
         })
         .min_by(|a, b| a.dist(edge_low).total_cmp(&b.dist(edge_low)))
         .ok_or("a blend whose contact runs past a corner without meeting the other blend")?;
-    let crease = crossing(lanes[low], lanes[high].surface(), near, far)?;
-    let step = crossing(lanes[high], plane_low, edge_high, near)?;
+    let crease = crossing(lanes[low], lanes[high].surface(), near, far, false)?;
+    let step = crossing(lanes[high], plane_low, edge_high, near, false)?;
     let stops = |w: usize, wall: Point3| if w == 0 { [wall, far] } else { [far, wall] };
     let lower = Trim {
         stops: stops(w_low, near),
@@ -769,6 +874,100 @@ fn corner(
     } else {
         [higher, lower]
     })
+}
+
+/// The two strips' ends at a corner across a slight kink toward their material between their
+/// walls ([`Close::Kink`]): both wall contacts come to the edge `upright` between the walls at one
+/// point, and the crease runs from there to where the contacts on the face both share meet. The
+/// two blend surfaces part there by no more than the kink turns them through, so where they cross
+/// is held to both by each point solved on a line across the one strip, never by a step along
+/// the two.
+fn kink_corner(
+    body: &Brep,
+    picked: &[Picked],
+    lanes: &[&Lane],
+    (i, j): (usize, usize),
+    upright: EdgeId,
+    at: Point3,
+) -> Result<[Trim; 2], String> {
+    let shared = |a: usize, b: usize| {
+        (0..2)
+            .find(|&k| picked[b].faces.contains(&picked[a].faces[k]))
+            .ok_or("blends at a corner that share no face")
+    };
+    let (ci, cj) = (shared(i, j)?, shared(j, i)?);
+    let (wi, wj) = (1 - ci, 1 - cj);
+    let common = picked[i].faces[ci];
+    let up = super::outward(body, common, at);
+    let wide = "blends so wide that their contacts on the face they share pass without meeting";
+    let far = match (lanes[i].contact(ci).0, lanes[j].contact(cj).0) {
+        (Curve::Circle(a), Curve::Circle(b)) => circles_crossing(a, b, at),
+        _ => None,
+    };
+    let far = match far {
+        Some(p) => p,
+        None => lanes[i]
+            .contact_on(ci, &lanes[j].contact_wall(cj, up)?, at)
+            .ok_or(wide)?,
+    };
+    let (other, range) = lanes[j].contact(cj);
+    if curve_distance(other, range, far).0 > tol::LINEAR {
+        return Err(wide.into());
+    }
+    let missed = "a blend whose contact does not reach the edge between the walls";
+    let edge_i = lanes[i]
+        .contact_at_edge(wi, body, picked[i].faces[wi], upright, at)
+        .ok_or(missed)?;
+    let edge_j = lanes[j]
+        .contact_at_edge(wj, body, picked[j].faces[wj], upright, at)
+        .ok_or(missed)?;
+    if edge_i.dist(edge_j) > tol::LINEAR {
+        return Err("blends of different sizes across a slight kink".into());
+    }
+    let crease = crossing(lanes[i], lanes[j].surface(), edge_i, far, true)?;
+    let trim = |w: usize| Trim {
+        stops: if w == 0 { [edge_i, far] } else { [far, edge_i] },
+        first: w,
+        runs: vec![crease.clone()],
+    };
+    Ok([trim(wi), trim(wj)])
+}
+
+/// Where circles `a` and `b`, in one plane, cross on the side of the line through their centers
+/// that `side` lies on: the crossing of two contacts across a slight kink, which grows out of the
+/// crossing of the rims there as the ball's radius grows from nothing. Solved outright, as two
+/// contacts that all but touch over a stretch cannot be told apart by their distance there.
+/// None where the circles are not in one plane, are concentric or do not cross.
+fn circles_crossing(
+    a: &crate::geom::Circle,
+    b: &crate::geom::Circle,
+    side: Point3,
+) -> Option<Point3> {
+    let z = a.frame.z;
+    let flat = z.cross(b.frame.z).norm() <= tol::ANGULAR
+        && (b.frame.origin - a.frame.origin).dot(z).abs() <= tol::LINEAR;
+    if !flat {
+        return None;
+    }
+    let apart = b.frame.origin - a.frame.origin;
+    let d = apart.norm();
+    if d <= tol::LINEAR {
+        return None;
+    }
+    let e = apart * (1.0 / d);
+    let n = z.cross(e);
+    // From `a`'s center along the line of centers, and square to it.
+    let along = (d * d + a.radius * a.radius - b.radius * b.radius) / (2.0 * d);
+    let off2 = a.radius * a.radius - along * along;
+    if off2 < 0.0 {
+        return None;
+    }
+    let sign = if (side - a.frame.origin).dot(n) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    Some(a.frame.origin + e * along + n * (sign * off2.sqrt()))
 }
 
 /// The direction piece `i`'s edge runs on in past its end `k`.
@@ -830,6 +1029,9 @@ fn reaches(
                     .map_err(|e| e.to_string())?
                     .1
             }
+            // The crease runs past the end section by no more than the larger ball's radius times
+            // the tangent of half the kink, which is set only below a glancing angle.
+            Close::Kink { other, .. } => outlines[i].radius.max(outlines[other].radius),
             Close::Cross { other, end, .. } => {
                 // Past the other piece's wall by all of both sections, at the angle the edge
                 // meets that wall.
@@ -1042,7 +1244,7 @@ pub(super) fn strips(
                     trims[i][k] = Some(Trim {
                         stops: [a, b],
                         first: 0,
-                        runs: vec![crossing(by_piece[i], &cut, a, b)?],
+                        runs: vec![crossing(by_piece[i], &cut, a, b, false)?],
                     });
                 }
                 Close::Cross {
@@ -1065,6 +1267,16 @@ pub(super) fn strips(
                         past,
                         at,
                     )?;
+                    trims[i][k] = Some(mine);
+                    trims[other][end] = Some(yours);
+                }
+                Close::Kink {
+                    other,
+                    end,
+                    upright,
+                } => {
+                    let [mine, yours] =
+                        kink_corner(body, picked, &by_piece, (i, other), upright, at)?;
                     trims[i][k] = Some(mine);
                     trims[other][end] = Some(yours);
                 }
