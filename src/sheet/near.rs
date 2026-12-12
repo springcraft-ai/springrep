@@ -13,7 +13,7 @@ use std::f64::consts::{PI, TAU};
 
 use super::slab::{coedge_normal, offset_curve, offset_wall, sewn_slab};
 use crate::{
-    boolean, check,
+    boolean,
     ctx::Ctx,
     edit::{
         near::{ball, group_slab_of, slab_groups, slab_of},
@@ -25,8 +25,7 @@ use crate::{
     math::{Frame, Point3, Vec2, Vec3},
     pick::{concave_edges, convex_edges},
     profile::{NamedSegment, Profile},
-    sew::{Piece, Span, sew, simplest},
-    step::{Parts, parts_of, sewn},
+    sew::{Piece, Span, join_caps, sew, simplest},
     sweep::{extrude, revolve},
     tol,
     topo::{Brep, CoedgeId, EdgeId, FaceId, FaceName, VertexId},
@@ -131,11 +130,15 @@ fn assembled(
             cuts,
         )?);
     }
-    let refs: Vec<&Brep> = parts.iter().collect();
+    let union = |cells: &[Brep]| boolean::union_all(&cells.iter().collect::<Vec<_>>());
+    let joined = || join_caps(&parts).and_then(|groups| union(&groups).ok());
     if !cuts.edges.is_empty() {
-        return joined(&parts).map_or_else(|| boolean::union_all(&refs), Ok);
+        return joined().map_or_else(|| union(&parts), Ok);
     }
-    boolean::union_all(&refs).or_else(|e| joined(&parts).ok_or(e))
+    match union(&parts) {
+        Err(e) if cuts.near_round => joined().ok_or(e),
+        result => result,
+    }
 }
 
 /// The plane of each mitre and the rays where its two offset faces meet. At a vertex, the
@@ -144,6 +147,7 @@ fn assembled(
 struct Mitres {
     edges: HashMap<EdgeId, Vec3>,
     rays: HashMap<(VertexId, FaceId), Vec3>,
+    near_round: bool,
 }
 
 impl Mitres {
@@ -181,9 +185,14 @@ impl Mitres {
                 l.dir
             };
             let cos = (a + b).norm() * 0.5;
-            if a.cross(b).dot(along) <= tol::ANGULAR
-                || d * (a - b).norm2() * 0.25 > tol::LINEAR * cos * (1.0 + cos)
-            {
+            if a.cross(b).dot(along) <= tol::ANGULAR {
+                continue;
+            }
+            let excess = d * (a - b).norm2() * 0.25 / (cos * (1.0 + cos));
+            if excess > tol::LINEAR {
+                // Keep the exact round. Limit the cap-joining retry to the band where a point
+                // can still be within LINEAR of both the round and the tip of the mitre.
+                cuts.near_round |= excess <= 2.0 * tol::LINEAR;
                 continue;
             }
             let Some(n) = along.cross(a + b).unit() else {
@@ -288,123 +297,6 @@ impl Mitres {
         } else {
             planes_or_faces(&slab, &moved)
         }
-    }
-}
-
-/// When two cells meet along a complete planar cap, the union drops both copies of it. This
-/// avoids re-intersecting the almost tangent surfaces bounding the cap. Partial contacts and
-/// overlapping cells still need the ordinary Boolean.
-fn joined(cells: &[Brep]) -> Option<Brep> {
-    let mut parts = Parts::default();
-    let mut removed = BTreeSet::new();
-    let mut owner = Vec::new();
-    let mut group: Vec<_> = (0..cells.len()).collect();
-    for (at, cell) in cells.iter().enumerate() {
-        let mut next = parts_of(cell).ok()?;
-        let start = parts.faces.len();
-        let edge_base = parts.edges.len();
-        let vertex_base = parts.points.len();
-        for (_, a, b) in &mut next.edges {
-            *a += vertex_base;
-            *b += vertex_base;
-        }
-        parts.points.extend(next.points);
-        parts.edges.extend(next.edges);
-        for mut face in next.faces {
-            for (e, _) in face.loops.iter_mut().flatten() {
-                *e += edge_base;
-            }
-            if let Surface::Plane(a) = &face.surface
-                && face.loops.len() == 1
-            {
-                for (i, other) in parts.faces[..start].iter().enumerate() {
-                    let Surface::Plane(b) = &other.surface else {
-                        continue;
-                    };
-                    if removed.contains(&i)
-                        || other.loops.len() != 1
-                        || (a.frame.z.dot(b.frame.z) > 0.0) == (face.reversed == other.reversed)
-                        || !boolean::same_domain(&face.surface, &other.surface)
-                    {
-                        continue;
-                    }
-                    let (u, v) = (&face.loops[0], &other.loops[0]);
-                    if u.len() == v.len()
-                        && (0..v.len()).any(|k| {
-                            u.iter()
-                                .zip(v.iter().rev().cycle().skip(k))
-                                .all(|(&x, &y)| matching(&parts, x, y))
-                        })
-                    {
-                        removed.extend([i, parts.faces.len()]);
-                        let old = group[at];
-                        let new = group[owner[i]];
-                        for id in &mut group {
-                            if *id == old {
-                                *id = new;
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-            parts.faces.push(face);
-            owner.push(at);
-        }
-    }
-    if removed.is_empty() {
-        return None;
-    }
-    // Only sew cells linked by complete interfaces. A concave fold, for example, still needs
-    // its overlap removed by the union, and separate sheets need not even touch.
-    let mut faces = vec![Vec::new(); cells.len()];
-    for (i, face) in std::mem::take(&mut parts.faces).into_iter().enumerate() {
-        if !removed.contains(&i) {
-            faces[group[owner[i]]].push(face);
-        }
-    }
-    let mut joined = Vec::new();
-    let mut refs = Vec::new();
-    for (i, fs) in faces.into_iter().enumerate() {
-        if i != group[i] {
-            continue;
-        }
-        if group.iter().filter(|&&g| g == i).count() == 1 {
-            refs.push(&cells[i]);
-            continue;
-        }
-        parts.faces = fs;
-        let out = sewn(&Ctx::NONE, &parts, tol::LINEAR).ok()?;
-        if !check::check(&out).is_empty() {
-            return None;
-        }
-        joined.push(out);
-    }
-    refs.extend(&joined);
-    boolean::union_all(&refs).ok()
-}
-
-/// Two opposite uses of the same line or conic arc, including the choice of arc between its ends.
-fn matching(parts: &Parts, (i, rev): (usize, bool), (j, back): (usize, bool)) -> bool {
-    let (a, p, q) = &parts.edges[i];
-    let (b, r, s) = &parts.edges[j];
-    let (r, s) = if rev == back { (*s, *r) } else { (*r, *s) };
-    let (p, q) = (parts.points[*p], parts.points[*q]);
-    if p.dist(parts.points[r]) > tol::LINEAR || q.dist(parts.points[s]) > tol::LINEAR {
-        return false;
-    }
-    match (a, b) {
-        (Curve::Line(_), Curve::Line(_)) => true,
-        (Curve::Circle(_) | Curve::Ellipse(_), Curve::Circle(_) | Curve::Ellipse(_)) => {
-            let mid = |curve: &Curve, reverse: bool| {
-                let t = curve.project(p, 0.0, TAU);
-                let u = curve.project(q, 0.0, TAU);
-                let sign = if reverse { -1.0 } else { 1.0 };
-                curve.eval(t + sign * 0.5 * ((u - t) * sign).rem_euclid(TAU))
-            };
-            mid(a, false).dist(mid(b, rev == back)) <= tol::LINEAR
-        }
-        _ => false,
     }
 }
 
@@ -934,8 +826,10 @@ fn fitted_sector(
 }
 
 /// The vertices of `sheet` where two or more creases in `convex` meet other than running on into
-/// each other tangentially: the corners whose ball pieces the sectors leave uncovered. An error
-/// where such a vertex is on the sheet's boundary or on a crease turned the other way.
+/// each other tangentially: the corners whose ball pieces the sectors leave uncovered. When a
+/// mitre leaves only two sectors, their end rays span the same cap from opposite sides; there
+/// is no solid angle left between them for a ball piece. A corner needing a ball is refused
+/// on the sheet's boundary or beside a crease turned the other way.
 fn corners(sheet: &Brep, convex: &[EdgeId], cuts: &Mitres) -> Result<Vec<VertexId>> {
     let mut leaving: HashMap<VertexId, Vec<Vec3>> = HashMap::default();
     for &e in convex {
