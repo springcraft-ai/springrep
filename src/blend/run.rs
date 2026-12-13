@@ -191,7 +191,10 @@ pub(super) fn bend(body: &Brep, c: CoedgeId, size: Option<f64>) -> Option<bool> 
 /// Where along the edge `e` its two faces come flush and its convexity flips: the parameters
 /// inside its range at which the bend across it, the one [`bend`] reads, changes sign, each
 /// between two samples where it is clear of the tangent tolerance on both sides, found by
-/// halving. An edge between faces tangent all along, or flush only at an end, has none.
+/// halving. The samples run evenly from end to end, the ends included, so a flip is found
+/// wherever along the edge it lies; two flips between neighbouring samples are not, which bounds
+/// how short a stretch of the other convexity it sees, a sixty-fourth of the edge. An edge between
+/// faces tangent all along, or flush only at an end, has none.
 pub(super) fn flips(body: &Brep, e: EdgeId) -> Vec<f64> {
     let &[c, o] = body.edge_uses(e) else {
         return Vec::new();
@@ -214,7 +217,7 @@ pub(super) fn flips(body: &Brep, e: EdgeId) -> Vec<f64> {
     let at = |i: usize| t0 + (t1 - t0) * i as f64 / steps as f64;
     let mut out = Vec::new();
     let mut last: Option<(f64, f64)> = None;
-    for i in 1..steps {
+    for i in 0..=steps {
         let t = at(i);
         let b = bend(t);
         if b.abs() <= tol::TANGENT {

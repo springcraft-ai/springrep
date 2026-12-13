@@ -25,6 +25,11 @@ use springrep::{
 const K: f64 = 0.02;
 
 fn base() -> Brep {
+    base_flush_at(0.0)
+}
+
+/// The base with the saddle `z = 10 + K·x·(y − f)`, its edge with the box's top flush at `y = f`.
+fn base_flush_at(f: f64) -> Brep {
     let bx = block(
         &Frame::new(Vec3::new(-10.0, -10.0, 0.0), Vec3::Z, Vec3::X).unwrap(),
         Vec3::new(10.0, 20.0, 10.0),
@@ -38,7 +43,7 @@ fn base() -> Brep {
             (0..4)
                 .map(|j| {
                     let (x, y) = (10.0 * i as f64 / 3.0, 20.0 * j as f64 / 3.0 - 10.0);
-                    10.0 + K * x * y
+                    10.0 + K * x * (y - f)
                 })
                 .collect()
         })
@@ -57,7 +62,11 @@ fn base() -> Brep {
 
 /// The round of the edge between the tops, named by a point on its half at `y`.
 fn rounded(y: f64) -> Brep {
-    let body = base();
+    rounded_on(&base(), y)
+}
+
+fn rounded_on(body: &Brep, y: f64) -> Brep {
+    let body = body.clone();
     let (e, d) = measure::edge_at(&body, Point3::new(0.0, y, 10.0)).unwrap();
     assert!(d <= 1e-9, "{d}");
     let out = fillet_edges(&body, &[e], 1.0, "round").unwrap();
@@ -103,4 +112,44 @@ fn a_round_whose_edge_flips_convexity_dies_out_where_its_faces_come_flush() {
         });
         assert!(touches, "round face {} misses the flush point", f.index());
     }
+}
+
+/// Each round face is swept by a ball of radius 1 standing on the box's top: a point of it, less
+/// its outward normal on the convex round, where the ball lies inside the solid, or plus it on
+/// the concave one, is the ball's center, 1 from the box's top and from the solid all round.
+fn balls_stand_tangent(out: &Brep, flush: f64) {
+    for f in out.face_ids() {
+        if !out.face(f).names.iter().any(|n| n.feature == "round") {
+            continue;
+        }
+        let surface = &out.face(f).surface;
+        let uv = surface.project(measure::face_centroid(out, f));
+        let p = surface.eval(uv.x, uv.y);
+        let n = measure::normal_at(out, p, 1e-7).expect("a normal on the round");
+        let convex = p.y < flush;
+        let center = if convex { p - n } else { p + n };
+        let side = if convex { -1.0 } else { 1.0 };
+        assert!((center.z - 10.0 - side).abs() <= 1e-6, "{center:?}");
+        let (_, d) = measure::face_at(out, center).unwrap();
+        assert!((d - 1.0).abs() <= 1e-6, "face {}: {d}", f.index());
+    }
+}
+
+#[test]
+fn a_round_whose_edge_flips_convexity_is_a_unit_balls_on_either_side() {
+    balls_stand_tangent(&rounded(-5.0), 0.0);
+}
+
+#[test]
+fn a_round_whose_edge_flips_convexity_near_its_end_is_cut_there() {
+    // Flush a hundredth of the edge from its end: nearer it than the first sample in from the end.
+    let flush = 9.8;
+    let out = rounded_on(&base_flush_at(flush), 0.0);
+    assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+    let at = Point3::new(0.0, flush, 10.0);
+    assert!(
+        out.vertex_ids()
+            .any(|v| out.vertex(v).point.dist(at) <= 1e-9)
+    );
+    balls_stand_tangent(&out, flush);
 }
