@@ -10,11 +10,10 @@ use crate::{
     ctx::Ctx,
     edit,
     error::{Error, Result, invalid},
-    geom::{Curve, Surface},
-    math::Vec3,
-    pick::{concave_edges, convex_edges},
+    geom::Surface,
+    pick::convex_edges,
     tol,
-    topo::{Brep, EdgeId, FaceId},
+    topo::{Brep, FaceId},
 };
 
 /// How a thickened sheet closes the gap its moved faces leave where they part, at a crease its
@@ -104,43 +103,6 @@ fn thicken_in(
         return invalid("a thickened sheet needs one side thicker than the tolerance");
     }
     valid_sheet(sheet)?;
-    let (mut front, mut back) = (front, back);
-    for f in sheet.face_ids() {
-        let face = sheet.face(f);
-        let radius = match &face.surface {
-            Surface::Cylinder(c) => c.radius,
-            Surface::Torus(t) => t.minor,
-            _ => continue,
-        };
-        let (inward, outward) = if face.reversed {
-            (front, &mut back)
-        } else {
-            (back, &mut front)
-        };
-        if inward <= radius + tol::LINEAR {
-            continue;
-        }
-        // Past its centre, a tube cut along a parallel or by the axis also sweeps the sector
-        // opposite its arc.
-        if let Surface::Torus(t) = &face.surface
-            && (t.minor > t.major || sheet.edge_ids().any(|e| parallel(sheet, f, e, t.frame.z)))
-        {
-            return Err(Error::Unsupported(
-                "thickening past its tube centre a torus whose tube is cut across".into(),
-            ));
-        }
-        // A whole turn sweeps past the opposite wall as far as an outward thicken by the excess
-        // over the diameter. The slab of any other cylinder face is refused past its axis.
-        let excess = inward - 2.0 * radius;
-        if excess > *outward + tol::LINEAR {
-            if sheet.face_count() > 1 {
-                return Err(Error::Unsupported(
-                    "thickening one of several faces past its tube's opposite wall".into(),
-                ));
-            }
-            *outward = excess;
-        }
-    }
     // A gap the sheet's tolerances close stays open in the pieces built from its edges.
     let side = |s: &Brep, d| {
         one_side(ctx, s, d, corners, feature).map_err(|e| match e {
@@ -247,50 +209,61 @@ fn offset_in(ctx: &Ctx, sheet: &Brep, distance: f64, feature: &str) -> Result<Br
 /// `sheet` thickened `d` to its front. Rounded, the points within `d` of it on that side. Sharp,
 /// the sheet's faces moved `d` out of the solid of the points within `d` of it on its back, whose
 /// faces beside the sheet's boundary lie along the sheet's normals there: that solid with them
-/// moved, less it.
+/// moved, less it. The two differ only at a crease the front turns convex at, so with none the
+/// sharp side is built as the rounded one, and by moving the faces where the rounded one is not
+/// built, as at a concave crease closing to an acute wedge along a curve.
 fn one_side(ctx: &Ctx, sheet: &Brep, d: f64, corners: Corners, feature: &str) -> Result<Brep> {
     match corners {
         Corners::Rounded => Ok(front(ctx, sheet, d, feature)?.0),
-        Corners::Sharp if concave_edges(sheet)?.is_empty() && convex_edges(sheet)?.is_empty() => {
-            Ok(front(ctx, sheet, d, feature)?.0)
-        }
-        Corners::Sharp => {
-            let (behind, sources) = front(ctx, &flipped(sheet)?, d, feature)?;
-            let faces: Vec<FaceId> = behind
-                .face_ids()
-                .filter(|&g| matches!(sources[g.index()], Source::OnSheet))
-                .collect();
-            if faces.is_empty() {
-                return Err(Error::Unsupported(
-                    "a sheet whose faces the solid behind it lost".into(),
-                ));
-            }
-            // A surface with no exact offset is moved onto one fitted over its face's parameters
-            // with a margin; where the sharp corner carries the moved face further than that, or
-            // past the end of a B-spline surface's domain, the move fails. That is the limit of
-            // the fit, not a fault in the sheet, and is refused as unsupported.
-            edit::thicken_in(ctx, &behind, &faces, d).map_err(|e| match e {
-                Error::InvalidInput(_) | Error::InvalidResult(_) if fitted(sheet) => {
-                    Error::Unsupported(format!(
-                        "sharp corners of a sheet with a face whose offset is fitted, where its \
-                         moved face is not built: {e}"
-                    ))
-                }
-                e => e,
-            })
-        }
+        Corners::Sharp if convex_edges(sheet)?.is_empty() => match front(ctx, sheet, d, feature) {
+            Err(Error::Unsupported(_)) => moved(ctx, sheet, d, feature),
+            built => Ok(built?.0),
+        },
+        Corners::Sharp => moved(ctx, sheet, d, feature),
     }
 }
 
-/// Whether edge `e` bounds face `f` of `sheet` once, along a circle about `axis`.
-fn parallel(sheet: &Brep, f: FaceId, e: EdgeId, axis: Vec3) -> bool {
-    let uses = sheet
-        .edge_uses(e)
-        .iter()
-        .filter(|&&c| sheet.coedge_face(c) == f);
-    uses.count() == 1
-        && matches!(&sheet.edge(e).curve,
-            Some(Curve::Circle(c)) if c.frame.z.cross(axis).norm() <= tol::ANGULAR)
+/// `sheet` thickened `d` to its front with sharp corners: its faces moved `d` out of the solid of
+/// the points within `d` of it on its back.
+fn moved(ctx: &Ctx, sheet: &Brep, d: f64, feature: &str) -> Result<Brep> {
+    // A face moved past its tube's center turns inside out: moved, it no longer bounds what the
+    // sweep past the center fills.
+    for f in sheet.face_ids() {
+        let face = sheet.face(f);
+        let radius = match &face.surface {
+            Surface::Cylinder(c) => c.radius,
+            Surface::Torus(t) => t.minor,
+            _ => continue,
+        };
+        if face.reversed && d > radius + tol::LINEAR {
+            return Err(Error::Unsupported(
+                "sharp corners of a sheet with a face thickened past its tube's center".into(),
+            ));
+        }
+    }
+    let (behind, sources) = front(ctx, &flipped(sheet)?, d, feature)?;
+    let faces: Vec<FaceId> = behind
+        .face_ids()
+        .filter(|&g| matches!(sources[g.index()], Source::OnSheet))
+        .collect();
+    if faces.is_empty() {
+        return Err(Error::Unsupported(
+            "a sheet whose faces the solid behind it lost".into(),
+        ));
+    }
+    // A surface with no exact offset is moved onto one fitted over its face's parameters
+    // with a margin; where the sharp corner carries the moved face further than that, or
+    // past the end of a B-spline surface's domain, the move fails. That is the limit of
+    // the fit, not a fault in the sheet, and is refused as unsupported.
+    edit::thicken_in(ctx, &behind, &faces, d).map_err(|e| match e {
+        Error::InvalidInput(_) | Error::InvalidResult(_) if fitted(sheet) => {
+            Error::Unsupported(format!(
+                "sharp corners of a sheet with a face whose offset is fitted, where its \
+                 moved face is not built: {e}"
+            ))
+        }
+        e => e,
+    })
 }
 
 /// Whether a face of `sheet` lies on a surface with no exact offset of its own kind, whose offset

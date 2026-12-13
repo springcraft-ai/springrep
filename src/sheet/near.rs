@@ -19,7 +19,7 @@ use crate::{
     },
     ctx::Ctx,
     edit::{
-        near::{ball, clipped, group_slab_of, slab_groups, slab_of},
+        near::{ball, group_slab_of, slab_groups, slab_of},
         tweak::planes_or_faces,
     },
     error::{Error, Result},
@@ -27,10 +27,7 @@ use crate::{
     loft::rail::{Hom, hom, interpolation_pieces, point},
     math::{Frame, Point3, Vec2, Vec3},
     pick::{concave_edges, convex_edges},
-    profile::{
-        NamedSegment, Profile,
-        region::{Op, Region},
-    },
+    profile::{NamedSegment, Profile},
     sew::{Piece, Span, join_caps, sew, simplest},
     sweep::{extrude, revolve},
     tol,
@@ -359,57 +356,8 @@ fn face_slab(
     feature: &str,
     sources: &mut Vec<(Domain, Source)>,
 ) -> Result<Brep> {
-    let face = sheet.face(f);
-    let surface = &face.surface;
-    let coedges = || face.loops.iter().flat_map(|&lp| &sheet.lp(lp).coedges);
-    let closed = coedges().all(|&c| faces_of(sheet, sheet.coedge(c).edge) == Some((f, f)));
-    if let Surface::Torus(t) = surface
-        && !face.reversed
-        && !closed
-        && t.minor < t.major
-    {
-        // Part of a torus misses the far side's sweep past the axis, so it is refused there. A
-        // point at ρ moves out to R + (ρ − R)(r + d)/r, nearest at the inner equator or else at a
-        // bounding parallel.
-        let inner = surface.eval(0.0, PI);
-        let nearest = if matches!(
-            boolean::face_domain(sheet, f).locate(inner),
-            boolean::domain::Where::Outside
-        ) {
-            coedges()
-                .filter_map(|&c| match &sheet.edge(sheet.coedge(c).edge).curve {
-                    Some(Curve::Circle(c)) if c.frame.z.cross(t.frame.z).norm() <= tol::ANGULAR => {
-                        Some(c.radius)
-                    }
-                    _ => None,
-                })
-                .fold(f64::INFINITY, f64::min)
-        } else {
-            t.major - t.minor
-        };
-        if t.major + (nearest - t.major) * (t.minor + d) / t.minor < -tol::LINEAR {
-            return unsupported("the slab of part of a torus carried past its axis");
-        }
-    }
-    let folded = closed
-        && matches!(surface, Surface::Torus(t)
-        if !face.reversed && t.minor < t.major && d > 2.0 * (t.major - t.minor) + tol::LINEAR);
+    let surface = &sheet.face(f).surface;
     let mut out = match surface {
-        Surface::Torus(t) if folded => {
-            // Past the bore's diameter the reflected sweep reaches inside the original tube.
-            // Its inner disc lies wholly across the axis, so only its outer disc adds material.
-            let c = Vec2::new(t.major, 0.0);
-            let r = t.minor + d;
-            let disc = |p, radius| Region::of(&Profile::circle(p, 2.0 * radius));
-            let ring = disc(c, r)?.combine(&disc(c, t.minor)?, Op::Cut)?;
-            let profiles = clipped(&ring.combine(&disc(-c, r)?, Op::Add)?)?;
-            let [profile] = profiles.as_slice() else {
-                return unsupported("a folded torus slab with more than one profile");
-            };
-            let frame = t.frame;
-            let plane = Frame::new(frame.origin, -frame.y, frame.x)?;
-            revolve(profile, &plane, frame.origin, frame.z, TAU, feature)?
-        }
         Surface::Revolution(_) | Surface::Ruled(_) | Surface::Nurbs(_) => {
             sewn_slab(sheet, f, d, feature)?
         }
@@ -423,10 +371,11 @@ fn face_slab(
             sources.push((domain, Source::OnSheet));
             sheet.face(f).names.clone()
         } else if far_side(&out, g, sheet, f, d) {
-            sources.push((domain, Source::Moved(f)));
-            sheet.face(f).names.clone()
-        } else if folded {
-            // The reflected sweep ends inside the tube, nearer the sheet than `d`: no offset of it.
+            // Past an axis or a center the far side can lie nearer the sheet than `d`: named after
+            // the face, it is no offset of it.
+            if nearest_at(&out, g, sheet, f, d) {
+                sources.push((domain, Source::Moved(f)));
+            }
             sheet.face(f).names.clone()
         } else {
             side.clone()
@@ -503,11 +452,34 @@ fn far_side(slab: &Brep, g: FaceId, sheet: &Brep, f: FaceId, d: f64) -> bool {
     let surface = &slab.face(g).surface;
     let p = surface.eval(uv.x, uv.y);
     let on = &sheet.face(f).surface;
+    let n = surface.normal(uv.x, uv.y);
+    // The point `d` back along the normal lies on the sheet's surface, square to it there: not
+    // always the nearest point of the surface, as where the sweep has passed an axis or a center.
+    [d, -d].into_iter().any(|s| {
+        let q = p - n * s;
+        let st = on.project(q);
+        on.eval(st.x, st.y).dist(q) <= tol::LINEAR.max(1e-9 * d)
+            && n.cross(on.normal(st.x, st.y)).norm() <= tol::TANGENT
+    })
+}
+
+/// Whether face `g` of a slab lies `d` from the nearest point of sheet face `f`'s surface and
+/// parallel to it there: the offset of the face.
+fn nearest_at(slab: &Brep, g: FaceId, sheet: &Brep, f: FaceId, d: f64) -> bool {
+    let Some(uv) = boolean::face_domain(slab, g).interior_point() else {
+        return false;
+    };
+    let surface = &slab.face(g).surface;
+    let p = surface.eval(uv.x, uv.y);
+    let on = &sheet.face(f).surface;
     let st = on.project(p);
     let q = on.eval(st.x, st.y);
-    let n = surface.normal(uv.x, uv.y);
     (p.dist(q) - d).abs() <= tol::LINEAR.max(1e-9 * d)
-        && n.cross(on.normal(st.x, st.y)).norm() <= tol::TANGENT
+        && surface
+            .normal(uv.x, uv.y)
+            .cross(on.normal(st.x, st.y))
+            .norm()
+            <= tol::TANGENT
 }
 
 /// Slab `slab` of sheet face `f` less what it sweeps past the plane bisecting each crease of

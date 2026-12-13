@@ -489,6 +489,11 @@ fn an_angle_thickened_outside_inside_and_rounded() {
     close(measure::volume(&out), 168.0);
     let inside = thicken(&s, 0.0, 1.0, Corners::Sharp, "t").unwrap();
     close(measure::volume(&inside), 152.0);
+    // Past the far end of the other arm, each arm's slab 10 × 12 × 8 runs on: they overlap in the
+    // 10 × 10 × 8 between the arms.
+    let deep = thicken(&s, 0.0, 12.0, Corners::Sharp, "t").unwrap();
+    assert!(check::check(&deep).is_empty());
+    close(measure::volume(&deep), 2.0 * 960.0 - 800.0);
     let round = thicken(&s, 1.0, 0.0, Corners::Rounded, "t").unwrap();
     close(measure::volume(&round), 160.0 + 8.0 * PI / 4.0);
 }
@@ -880,6 +885,86 @@ fn a_rounded_cup_thickened_inward_past_its_rim_radius() {
         + TAU * w * (h - t)
         + PI * (big * big - w * w);
     close(measure::area(&solid), area);
+}
+
+// A flange running out from the cup's mouth makes a crease the inside turns convex at, so sharp
+// corners move the faces; past the rim's tube center its moved face turns inside out, and that is
+// refused rather than built wrong.
+#[test]
+fn a_flanged_cup_thickened_sharp_past_its_rim_center_is_refused() {
+    let (c, r, h) = (4.0, 2.0, 10.0);
+    let big = c + r;
+    let cup = Profile::outline(vec![
+        NamedSegment::line(Vec2::ZERO, Vec2::new(c, 0.0), "floor"),
+        NamedSegment::arc(Vec2::new(c, r), r, -PI / 2.0, PI / 2.0, "rim"),
+        NamedSegment::line(Vec2::new(big, r), Vec2::new(big, h), "wall"),
+        NamedSegment::line(Vec2::new(big, h), Vec2::new(big + 2.0, h), "flange"),
+        NamedSegment::line(
+            Vec2::new(big + 2.0, h),
+            Vec2::new(big + 2.0, h + 1.0),
+            "lip",
+        ),
+        NamedSegment::line(
+            Vec2::new(big + 2.0, h + 1.0),
+            Vec2::new(0.0, h + 1.0),
+            "mouth",
+        ),
+        NamedSegment::line(Vec2::new(0.0, h + 1.0), Vec2::ZERO, "axis"),
+    ]);
+    let b = revolve(&cup, &Frame::WORLD, Vec3::ZERO, Vec3::Y, TAU, "cup").unwrap();
+    let faces = named(&b, &["cup.floor", "cup.rim", "cup.wall", "cup.flange"]);
+    let sheet = from_faces(&b, &faces).unwrap();
+    let sharp = thicken(&sheet, 0.0, 3.0, Corners::Sharp, "t");
+    assert!(
+        matches!(&sharp, Err(Error::Unsupported(why)) if why.contains("center")),
+        "{sharp:?}"
+    );
+    let shallow = thicken(&sheet, 0.0, 1.0, Corners::Sharp, "t").unwrap();
+    assert!(check::check(&shallow).is_empty());
+}
+
+// The side and bottom of a frustum of radii 6 and 2 and height 8, thickened 0.5 inward with sharp
+// corners. They meet at a concave crease the rounded construction refuses where the wedge closes
+// acute along a circle, so the faces are moved: in a half-section, the outline less the floor
+// raised 0.5 and the side moved 0.5 along its normal, its top cut along the side's normal at the
+// rim, turned about the axis.
+#[test]
+fn a_frustum_side_and_bottom_thicken_sharp_inward() {
+    let b = crate::primitive::cone(&Frame::WORLD, 6.0, 2.0, 8.0, "c").unwrap();
+    let sheet = from_faces(&b, &named(&b, &["c.side", "c.bottom"])).unwrap();
+    let solid = thicken(&sheet, 0.0, 0.5, Corners::Sharp, "t").unwrap();
+    assert!(check::check(&solid).is_empty());
+    let s5 = 5f64.sqrt();
+    let section = [
+        (0.0, 0.0),
+        (6.0, 0.0),
+        (2.0, 8.0),
+        (2.0 - 1.0 / s5, 8.0 - 0.5 / s5),
+        (5.75 - 0.25 * s5, 0.5),
+        (0.0, 0.5),
+    ];
+    // Pappus: 2π times the section's first moment about the axis.
+    let moment: f64 = (0..section.len())
+        .map(|i| {
+            let ((x0, y0), (x1, y1)) = (section[i], section[(i + 1) % section.len()]);
+            (x0 + x1) * (x0 * y1 - x1 * y0)
+        })
+        .sum::<f64>()
+        / 6.0;
+    close(measure::volume(&solid), TAU * moment);
+}
+
+// The inward normal of a ball of radius 2 runs through the center and, after 5, ends 3 past it:
+// together they fill the ball of radius 3.
+#[test]
+fn a_sphere_thickened_inward_past_its_center_fills_the_larger_ball() {
+    let b = sphere(&Frame::WORLD, 2.0, "ball").unwrap();
+    let sheet = from_faces(&b, &[b.face_ids().next().unwrap()]).unwrap();
+    for corners in [Corners::Sharp, Corners::Rounded] {
+        let solid = thicken(&sheet, 0.0, 5.0, corners, "t").unwrap();
+        assert!(check::check(&solid).is_empty());
+        close(measure::volume(&solid), 4.0 / 3.0 * PI * 27.0);
+    }
 }
 
 // The natural cubic through four points at chord lengths. By symmetry its two inner second
