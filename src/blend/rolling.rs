@@ -5474,8 +5474,16 @@ fn swept_past(
                 if e == Error::Canceled || !shape.ball() {
                     return Err(e);
                 }
+                // Made again without running through tangent vertices only where it ran through
+                // one: otherwise the second is the first again, step for step, and refuses alike.
                 limited(join, &mut joined)
-                    .or_else(|_| limited(false, &mut joined))
+                    .or_else(|err| {
+                        if err != Error::Canceled && joined {
+                            limited(false, &mut joined)
+                        } else {
+                            Err(err)
+                        }
+                    })
                     .map_err(|_| e)
             })
     };
@@ -5579,8 +5587,8 @@ fn tolerant_near(
 
 /// [`swept`], a ball's sections square to the centres' path where `spine`, else to the chain, and
 /// the chain run on past an open chain's ends as `past` says. Where `join`, the blend runs on
-/// through each tangent chain vertex it may ([`Stretch`]), and `joined` is set where it does at
-/// any.
+/// through each tangent chain vertex it may ([`Stretch`]), and `joined` is set where `join` shaped
+/// the cuts at any: made again without it, the blend would differ only there.
 #[allow(clippy::too_many_arguments)]
 fn rolled(
     ctx: &Ctx,
@@ -6213,6 +6221,11 @@ fn rolled(
             && roll.exact.is_none()
             && (tangent(l, false) + tangent(m, true)).norm() <= tol::TANGENT
     };
+    // Where the blend may run on through any vertex, `join` shapes the cuts, as anchors or as
+    // vertices run through; elsewhere the blend is made as it would be without it.
+    if (0..inner).any(runs_on) {
+        *joined = true;
+    }
     // Where both contacts have crossed onto the faces of an end the blend dies out at while
     // chain vertices still lie between, the sections from the last crossing to the end are taken
     // along the chord between the ball's centres there ([`Chord`]), where the caller asks.
