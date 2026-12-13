@@ -813,6 +813,13 @@ struct Vanish {
     /// normal is the chain's tangent less this lean, in full at the end and none at the link's
     /// other end ([`Roll::frame`]).
     lean: Vec3,
+    /// How far the end's plane, so turned, stands off the end's center, along its normal. The
+    /// edge's curve ends at the vertex only to its tolerance, and the faces touch off the
+    /// vertex's own point where it carries one ([`Roll::dying`]): through the curve's end, the
+    /// plane would hold no ball the faces touch at its one point, and the sections would close
+    /// on none. So along the end link the plane's point is moved this far along its normal, in
+    /// full at the end and none at the link's other end, as the lean is taken.
+    shift: Vec3,
     span: f64,
 }
 
@@ -1455,7 +1462,7 @@ impl Roll<'_> {
                     let Some(along) = (along - end.lean * near).unit() else {
                         return unsupported("on an edge with no tangent");
                     };
-                    return Ok((p, along, i));
+                    return Ok((p + end.shift * near, along, i));
                 }
             }
         }
@@ -5896,7 +5903,7 @@ fn rolled(
         let li = if w == 0 { 0 } else { n - 1 };
         let link = &roll.links[li];
         let nrm = outward(body, link.faces[0], point);
-        let (_, along) = roll.on_link(li, if w == 0 { 0.0 } else { link.len })?;
+        let (end, along) = roll.on_link(li, if w == 0 { 0.0 } else { link.len })?;
         // At a vertex that carries a tolerance the faces touch a little way off the vertex's
         // own point: the blend dies out where the ball's two contacts close on each other.
         let reach = body.vertex_tolerance(vertex);
@@ -5906,12 +5913,17 @@ fn rolled(
             }
             _ => (point, nrm, point + nrm * (roll.side * roll.radius)),
         };
+        let lean = nrm * along.dot(nrm);
+        let Some(square) = (along - lean).unit() else {
+            return unsupported("on an edge with no tangent");
+        };
         roll.vanish[w] = Some(Vanish {
             s: if w == 0 { 0.0 } else { total },
             vertex,
             point,
             centre,
-            lean: nrm * along.dot(nrm),
+            lean,
+            shift: square * (centre - end).dot(square),
             span: link.len,
         });
     }
@@ -9132,5 +9144,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_round_dying_out_where_its_edge_stops_short_of_the_point_closes_on_the_point() {
+        // A block that keeps, past x = 0, only what lies outside two cylinders of radius 5
+        // standing on that plane, about x = 5 along z and along y, the two tangent to each other
+        // and to the plane at the origin. Their edge, a quarter ellipse, ends there, and a round
+        // along it dies out there. The edge's curve is then made to stop 2e-6 short of the
+        // origin, as a boolean leaves a curve at a vertex it carries a tolerance on, and the
+        // vertex given that tolerance: the faces still touch at the origin, where the ball's
+        // contacts close, and the round closes there, taking what it took before. Through the
+        // curve's end the sections' planes would hold no ball touching the faces at one point,
+        // and no fit would close on the end.
+        use crate::{
+            boolean::difference,
+            math::Vec2,
+            profile::{NamedSegment, Profile},
+            sweep::extrude,
+        };
+        let a = 5.0;
+        let line = |p: (f64, f64), q: (f64, f64), name: &str| {
+            NamedSegment::line(Vec2::new(p.0, p.1), Vec2::new(q.0, q.1), name)
+        };
+        let frame = |o: Vec3, z: Vec3| Frame::new(o, z, Vec3::X).unwrap();
+        let block = extrude(
+            &Profile::outline(vec![
+                line((-6.0, -12.0), (a, -12.0), "side"),
+                line((a, -12.0), (a, 6.0), "end"),
+                line((a, 6.0), (-6.0, 6.0), "side"),
+                line((-6.0, 6.0), (-6.0, -12.0), "side"),
+            ]),
+            &frame(Vec3::new(0.0, 0.0, -6.0), Vec3::Z),
+            18.0,
+            "block",
+        )
+        .unwrap();
+        let w = extrude(
+            &Profile::outline(vec![
+                NamedSegment::arc(Vec2::new(a, 0.0), a, PI, PI, "w"),
+                line((2.0 * a, 0.0), (2.0 * a, 8.0), "cut"),
+                line((2.0 * a, 8.0), (0.0, 8.0), "cut"),
+                line((0.0, 8.0), (0.0, 0.0), "cut"),
+            ]),
+            &frame(Vec3::new(0.0, 0.0, -8.0), Vec3::Z),
+            22.0,
+            "w",
+        )
+        .unwrap();
+        let t = extrude(
+            &Profile::outline(vec![
+                NamedSegment::arc(Vec2::new(a, 0.0), a, PI, -PI, "t"),
+                line((2.0 * a, 0.0), (2.0 * a, -8.0), "cut"),
+                line((2.0 * a, -8.0), (0.0, -8.0), "cut"),
+                line((0.0, -8.0), (0.0, 0.0), "cut"),
+            ]),
+            &frame(Vec3::new(0.0, 8.0, 0.0), -Vec3::Y),
+            22.0,
+            "t",
+        )
+        .unwrap();
+        let body = difference(&difference(&block, &w).unwrap(), &t).unwrap();
+        let (s, c) = (1.25 * PI).sin_cos();
+        let (edge, d) = measure::edge_at(&body, Point3::new(a + a * c, a * s, -a * s)).unwrap();
+        assert!(d < 1e-9);
+        let r = 2.0;
+        let whole = crate::blend::fillet_edges(&body, &[edge], r, "round").unwrap();
+
+        let mut short = body.clone();
+        let x = short.edge(edge).clone();
+        let curve = x.curve.clone().unwrap();
+        let (lo, hi) = x.range;
+        let at_lo = curve.eval(lo).norm() < 1e-9;
+        let v = if at_lo { x.start } else { x.end };
+        assert!(short.vertex(v).point.norm() < 1e-9);
+        let end = if at_lo { lo } else { hi };
+        let step = 2e-6 / curve.d1(end).1.norm();
+        let range = if at_lo {
+            (lo + step, hi)
+        } else {
+            (lo, hi - step)
+        };
+        short.recurve_edge(edge, curve, range);
+        short.set_vertex_tolerance(v, 1e-5);
+        let shorted = crate::blend::fillet_edges(&short, &[edge], r, "round").unwrap();
+        let taken = |b: &Brep| measure::volume(&body) - measure::volume(b);
+        let (want, got) = (taken(&whole), taken(&shorted));
+        assert!((got - want).abs() <= 1e-9 * want, "{got} against {want}");
     }
 }

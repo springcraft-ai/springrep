@@ -1297,12 +1297,12 @@ fn a_corner_round_up_between_eaves_rolled_onto_the_rim_is_refused() {
     // meets the walls' edge at a vertex a few microns loose, and no ball is rolled along a
     // chain on a body with local tolerances near it. The round is refused there. A crossing
     // lies only a little over the tolerance, by an amount the platform's maths library moves.
-    // Where the one at a back corner closes within it, the crease's curve is drawn in to its
-    // vertex there, turning sharply over its last few microns, and the ball's sections square
-    // to it fold there: a limit of those sections, not of the round, so the refusal is that
-    // the round is not built, not that it is past a limit. Either way the round is refused,
-    // naming the back corner it dies out at. A rim a hair wider (1e-8) closes that crossing on
-    // every platform.
+    // Where the one at a back corner closes within it, the ball dies out there where its two
+    // contacts close on each other, microns off the crease's end, and the sections are fitted
+    // up to it; the contact then changes face inside a segment, which is not followed, so the
+    // refusal is that the round is not built, not that it is past a limit. Either way the round
+    // is refused, naming the back corner it dies out at. A rim a hair wider (1e-8) closes that
+    // crossing on every platform.
     for rim in [RIM, RIM + 1e-8] {
         let body = on_deck_rimmed(Some(rim));
         let eaves = fillet_edges(&body, &eave_edges(&body), R, "eave").unwrap();
