@@ -244,7 +244,6 @@ impl<'c, 'a> CharMap<'c, 'a> {
             Kind::Linear | Kind::Harmonic { .. } => self.surface().u_period(),
             Kind::Across { .. } => self.surface().v_period(),
             Kind::Solved { along: 1, .. } => self.surface().u_period(),
-            Kind::Solved { along: 2, .. } => None,
             Kind::Solved { .. } => self.surface().v_period(),
         }?;
         ((hi - lo - p).abs() <= 1e-9 * p).then_some(p)
@@ -324,115 +323,8 @@ impl<'c, 'a> CharMap<'c, 'a> {
                 let u = self.across(tau, x)?;
                 Some(Vec2::new(if minus { u.1 } else { u.0 }, x))
             }
-            Kind::Solved { along: 2, .. } => None,
             Kind::Solved { along, rising } => self.solved(tau, x, along, rising),
         }
-    }
-
-    /// Whether the map's plane is the face's own parameters, the instant a function of them: a
-    /// face graphed along τ ([`Kind::Solved`] with `along` 2). Any other map's plane is of `(τ, x)`.
-    pub(super) fn lifted(&self) -> bool {
-        matches!(self.kind, Kind::Solved { along: 2, .. })
-    }
-
-    /// The extent of the map's plane each way.
-    pub(super) fn extent(&self) -> Vec2 {
-        if self.lifted() {
-            let dom = &self.ctx.faces[self.face].dom;
-            dom.hi - dom.lo
-        } else {
-            let r = self.range();
-            Vec2::new(self.ctx.span.1 - self.ctx.span.0, r.1 - r.0)
-        }
-    }
-
-    /// The instant and the face's point at the place `q` of the map's plane.
-    pub(super) fn lift(&self, q: Vec2) -> Option<(f64, Vec2)> {
-        if self.lifted() {
-            Some((self.instant(q, false)?, q))
-        } else {
-            Some((q.x, self.uv(q.x, q.y)?))
-        }
-    }
-
-    /// As [`CharMap::lift`], and past the face's funnel too for a lifted map, where the instant is
-    /// carried on by Newton's steps from the nearest place it was found: the map a fitted surface
-    /// follows off the face, where it need not be the funnel's.
-    pub(super) fn lift_on(&self, q: Vec2) -> Option<(f64, Vec2)> {
-        if self.lifted() {
-            Some((self.instant(q, true)?, q))
-        } else {
-            self.lift(q)
-        }
-    }
-
-    /// The place in the map's plane of the face's point `uv` on the curve at `tau`.
-    pub(super) fn plane_point(&self, tau: f64, uv: Vec2) -> Option<Vec2> {
-        if self.lifted() {
-            Some(uv)
-        } else {
-            Some(Vec2::new(tau, self.coord(tau, uv)?))
-        }
-    }
-
-    /// The instant the face grazes at its point `uv`, for a lifted map: the one zero of the rate
-    /// along τ in a sheet that holds `uv` and changes sign across it. Where `on`, past the sheets
-    /// too: Newton's steps from the span's middle.
-    fn instant(&self, uv: Vec2, on: bool) -> Option<f64> {
-        let g = self.ctx.faces[self.face].graph.as_ref()?;
-        let s = self.surface();
-        let (p, n) = (s.eval(uv.x, uv.y), s.normal(uv.x, uv.y));
-        let rate = |tau: f64| n.dot(self.ctx.motion.body_twist(tau).at(p));
-        let mut found: Option<f64> = None;
-        for sh in &g.funnel.sheets {
-            if sh.along != 2
-                || uv.x < sh.lo[0]
-                || uv.x > sh.hi[0]
-                || uv.y < sh.lo[1]
-                || uv.y > sh.hi[1]
-            {
-                continue;
-            }
-            let (a, b) = (sh.lo[2], sh.hi[2]);
-            let (fa, fb) = (rate(a), rate(b));
-            if fa * fb > 0.0 {
-                continue;
-            }
-            let t = if fa == 0.0 {
-                a
-            } else if fb == 0.0 {
-                b
-            } else {
-                crate::sweep::solid::trim::brent::root(&mut |t| rate(t), (a, fa), (b, fb), 0.0)
-            };
-            match found {
-                None => found = Some(t),
-                Some(f) if (f - t).abs() <= 16.0 * f64::EPSILON * (b - a + f.abs()) => {}
-                Some(_) => return None,
-            }
-        }
-        if found.is_some() || !on {
-            return found;
-        }
-        let span = self.ctx.span;
-        let len = span.1 - span.0;
-        let mut t = 0.5 * (span.0 + span.1);
-        for _ in 0..60 {
-            let h = 1e-6 * len;
-            let d = (rate(t + h) - rate(t - h)) / (2.0 * h);
-            if d == 0.0 || !d.is_finite() {
-                return None;
-            }
-            let step = rate(t) / d;
-            t -= step;
-            if t < span.0 - 8.0 * len || t > span.1 + 8.0 * len {
-                return None;
-            }
-            if step.abs() <= 1e-15 * (1.0 + t.abs()) {
-                break;
-            }
-        }
-        rate(t).is_finite().then_some(t)
     }
 
     /// The sign of the rate's slope along `along` at the face's point `uv` at `tau`, as a sheet
@@ -612,7 +504,6 @@ impl<'c, 'a> CharMap<'c, 'a> {
                 let (mine, other) = if minus { (m, p) } else { (p, m) };
                 gap(uv.x, mine) <= gap(uv.x, other)
             }),
-            Kind::Solved { along: 2, .. } => true,
             Kind::Solved { along, rising } => self
                 .slope(tau, uv, along)
                 .is_some_and(|d| (d > 0.0) == rising),

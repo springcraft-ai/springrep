@@ -83,33 +83,14 @@ impl Brep {
         (curve, range): (Curve, (f64, f64)),
         (kept, taken): (PCurve, PCurve),
     ) -> Option<FaceId> {
-        let face = &self.faces[f.index()];
-        let [lp] = face.loops[..] else { return None };
-        let coedges = &self.loops[lp.index()].coedges;
-        let from = |v: VertexId| coedges.iter().copied().find(|&c| self.coedge_start(c) == v);
-        let (ca, cb) = (from(a)?, from(b)?);
-        self.split_face_at(f, (ca, cb), (curve, range), (kept, taken))
-    }
-
-    /// As [`Brep::split_face`], the new edge running from the start of coedge `ca` to the start
-    /// of coedge `cb`, both of the face's one loop: so a face may be cut between two places of
-    /// one vertex, as a closed surface is across its seam.
-    pub(crate) fn split_face_at(
-        &mut self,
-        f: FaceId,
-        (ca, cb): (CoedgeId, CoedgeId),
-        (curve, range): (Curve, (f64, f64)),
-        (kept, taken): (PCurve, PCurve),
-    ) -> Option<FaceId> {
         let face = self.faces[f.index()].clone();
         let [lp] = face.loops[..] else { return None };
         let coedges = self.loops[lp.index()].coedges.clone();
-        let i = coedges.iter().position(|&c| c == ca)?;
-        let j = coedges.iter().position(|&c| c == cb)?;
+        let from = |v: VertexId| coedges.iter().position(|&c| self.coedge_start(c) == v);
+        let (i, j) = (from(a)?, from(b)?);
         if i == j {
             return None;
         }
-        let (a, b) = (self.coedge_start(ca), self.coedge_start(cb));
         let n = coedges.len();
         let path = |s: usize, e: usize| -> Vec<CoedgeId> {
             (0..(e + n - s) % n).map(|k| coedges[(s + k) % n]).collect()

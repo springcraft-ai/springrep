@@ -137,6 +137,12 @@ pub(crate) fn solve_along(
     search(run, surface, uv, motion, span, Some(along))
 }
 
+/// Whether the motion's velocity over `span` has the bounds a search needs: not where it runs
+/// along a path.
+pub(crate) fn bounded(motion: &Motion, span: (f64, f64)) -> bool {
+    twist(motion, D::var(span.0, span.1)).is_some()
+}
+
 /// The surface as a rational B-spline surface with its own parameters over `uv`, where it is an
 /// extrusion of a spline curve: the curve's net along `u`, and along `v` the line of degree one
 /// from `v₀` to `v₁`.

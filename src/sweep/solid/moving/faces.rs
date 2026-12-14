@@ -29,11 +29,7 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
             // cannot be found, the sheet is split directly along its solved cusp curves below.
             let plan = {
                 let maps = CharMap::of(ctx, f)?;
-                if maps[k].lifted() {
-                    Ok(None)
-                } else {
-                    fins::plan(ctx, &maps[k], f)
-                }
+                fins::plan(ctx, &maps[k], f)
             };
             let applied = match plan {
                 Ok(Some(plan)) => Some(fins::apply(ctx, f, plan)?),
@@ -49,11 +45,7 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
             };
             let cusp_plan = {
                 let maps = CharMap::of(ctx, f)?;
-                if maps[k].lifted() {
-                    None
-                } else {
-                    cusp::plan(ctx, &maps[k], &built.plane, &built.regions, &built.removed)?
-                }
+                cusp::plan(ctx, &maps[k], &built.plane, &built.regions, &built.removed)?
             };
             let mut cusp_split = false;
             if let Some(cp) = cusp_plan {
@@ -219,44 +211,6 @@ fn coord_of(
     map.coord(tau, uv)
 }
 
-/// Where the place `q` of `map`'s plane is carried, on face `f`.
-fn placed(ctx: &Ctx, map: &CharMap, f: usize, q: Vec2) -> Option<Point3> {
-    let (tau, uv) = map.lift(q)?;
-    Some(ctx.pose(tau).point(ctx.faces[f].surface.eval(uv.x, uv.y)))
-}
-
-/// The parameters on face `f` along piece `q` of the result, a grazing curve where the span starts
-/// or ends at `tau`: its points carried back onto the body and projected, each taken by whole
-/// periods into the face's domain.
-fn on_face(ctx: &Ctx, f: usize, tau: f64, q: usize) -> Result<Vec<Vec2>> {
-    let face = &ctx.faces[f];
-    let pg = &ctx.pieces[q];
-    let curve = pg
-        .curve
-        .as_ref()
-        .ok_or_else(|| Error::Numerical("a grazing curve with no curve".into()))?;
-    let back = ctx.pose(tau).inverse();
-    let (lo, hi) = (face.dom.lo, face.dom.hi);
-    let into = |x: f64, lo: f64, hi: f64, period: Option<f64>| match period {
-        Some(p) => {
-            let gap = 0.5 * (p - (hi - lo)).max(0.0);
-            lo - gap + (x - (lo - gap)).rem_euclid(p)
-        }
-        None => x,
-    };
-    let n = 64;
-    Ok((0..=n)
-        .map(|i| {
-            let t = pg.range.0 + (pg.range.1 - pg.range.0) * i as f64 / n as f64;
-            let uv = face.surface.project(back.point(curve.eval(t)));
-            Vec2::new(
-                into(uv.x, lo.x, hi.x, face.surface.u_period()),
-                into(uv.y, lo.y, hi.y, face.surface.v_period()),
-            )
-        })
-        .collect())
-}
-
 /// A face's grazing plane together with its initial regions and removed-fin mask.
 struct BuiltPlane {
     plane: Plane,
@@ -278,8 +232,8 @@ fn build_plane(
     let mut cuts: HashSet<usize> = HashSet::default();
     let mut ends: Vec<usize> = Vec::new();
     let np0 = ctx.cut0.pieces.len();
-    let extent = map.extent();
-    let mut plane = Plane::new(extent);
+    let range = map.range();
+    let mut plane = Plane::new(Vec2::new(ctx.span.1 - ctx.span.0, range.1 - range.0));
     let mut any = false;
     for (tau, first) in [(ctx.span.0, true), (ctx.span.1, false)] {
         let (cut, pshift) = if first {
@@ -295,19 +249,6 @@ fn build_plane(
                 .ok_or_else(|| Error::Numerical("a grazing curve with no curve".into()))?;
             let mid = curve.eval(0.5 * (pg.range.0 + pg.range.1));
             if !map.holds(tau, ctx.faces[f].surface.project(mid)) {
-                continue;
-            }
-            // In a plane of the face's own parameters, the piece runs as it does on the face.
-            if map.lifted() {
-                for &q in &fins::leaves(ctx, pid + pshift) {
-                    let pts = on_face(ctx, f, tau, q)?;
-                    let pq = &ctx.pieces[q];
-                    let a = plane.node(pts[0], Some(pq.v0));
-                    let b = plane.node(pts[pts.len() - 1], Some(pq.v1));
-                    plane.link(a, b, pts, Along::Piece(q, true));
-                    ends.push(q);
-                }
-                any = true;
                 continue;
             }
             // Each end read on the side of a seam its piece reaches it from.
@@ -378,7 +319,7 @@ fn build_plane(
                 .pts
                 .iter()
                 .zip(&uvs)
-                .map(|(q, &uv)| map.plane_point(q.x, uv))
+                .map(|(q, &uv)| map.coord(q.x, uv).map(|x| Vec2::new(q.x, x)))
                 .collect::<Option<Vec<Vec2>>>()
                 .ok_or_else(|| Error::Numerical("a grazing curve runs off its face".into()))?;
             // A seam whose two sides differ only in the parameter the plane does not hold (a
@@ -403,8 +344,8 @@ fn build_plane(
                         .iter()
                         .copied()
                         .min_by(|a, b| {
-                            let pa = placed(ctx, map, f, *a);
-                            let pb = placed(ctx, map, f, *b);
+                            let pa = map.point(a.x, a.y).map(|p| ctx.pose(a.x).point(p));
+                            let pb = map.point(b.x, b.y).map(|p| ctx.pose(b.x).point(p));
                             pa.map_or(f64::INFINITY, |p| p.dist(pv))
                                 .total_cmp(&pb.map_or(f64::INFINITY, |p| p.dist(pv)))
                         })
@@ -447,7 +388,7 @@ fn build_plane(
             }
         }
     }
-    let reach = 1e-3 * extent.x.min(extent.y);
+    let reach = 1e-3 * (ctx.span.1 - ctx.span.0).min(range.1 - range.0);
     let regions = plane.regions(reach)?;
     // The places on cusp edges away from the cuts' ends, where a cusp edge meets them.
     let folds: Vec<Vec2> = match applied {
@@ -510,10 +451,8 @@ fn make_sides(
     let reach = *reach;
     let mut used_pieces: HashSet<usize> = HashSet::default();
     let place = |q: Vec2| -> Point3 {
-        match map.lift_on(q) {
-            Some((tau, uv)) => ctx.pose(tau).point(ctx.faces[f].surface.eval(uv.x, uv.y)),
-            None => Point3::ZERO,
-        }
+        let p = map.point(q.x, q.y).unwrap_or(Point3::ZERO);
+        ctx.pose(q.x).point(p)
     };
     // The surface need follow the map only where the curve's point is on or near the face: beside
     // it the point may run off far, as where a cylinder's curve leaves past its end.
@@ -528,7 +467,7 @@ fn make_sides(
         None => x >= lo - m && x <= hi + m,
     };
     let care = |q: Vec2| {
-        map.lift(q).is_some_and(|(_, uv)| {
+        map.uv(q.x, q.y).is_some_and(|uv| {
             within(uv.x, dlo.x, dhi.x, margin.x, periods.0)
                 && within(uv.y, dlo.y, dhi.y, margin.y, periods.1)
         })
@@ -546,7 +485,7 @@ fn make_sides(
             .filter(|&(r, _)| !removed[r])
             .filter_map(|(_, reg)| {
                 let at = plane.inside(reg, reach)?;
-                let (tau, uv) = map.lift(at)?;
+                let uv = map.uv(at.x, at.y)?;
                 let p = ctx.faces[f].surface.eval(uv.x, uv.y);
                 matches!(ctx.faces[f].dom.locate(p), Where::Inside(_)).then(|| {
                     let ring = graph::outline(&plane.links, reg);
@@ -554,8 +493,8 @@ fn make_sides(
                         .map(|i| ring[i].cross(ring[(i + 1) % ring.len()]))
                         .sum::<f64>()
                         .abs();
-                    let side = if map.rise(tau, uv) >= 0.0 { 1.0 } else { -1.0 };
-                    let outward = ctx.pose(tau).vector(map.normal(uv) * side);
+                    let side = if map.rise(at.x, uv) >= 0.0 { 1.0 } else { -1.0 };
+                    let outward = ctx.pose(at.x).vector(map.normal(uv) * side);
                     let h = plane.scale() * 1e-6;
                     let dx = place(at + Vec2::new(h.x, 0.0)) - place(at - Vec2::new(h.x, 0.0));
                     let dy = place(at + Vec2::new(0.0, h.y)) - place(at - Vec2::new(0.0, h.y));
@@ -583,7 +522,7 @@ fn make_sides(
         let at = plane
             .inside(region, reach)
             .ok_or_else(|| Error::Numerical("a region of a face's sweep has no inside".into()))?;
-        let Some((tau, uv)) = map.lift(at) else {
+        let Some(uv) = map.uv(at.x, at.y) else {
             continue;
         };
         let p = ctx.faces[f].surface.eval(uv.x, uv.y);
@@ -593,8 +532,8 @@ fn make_sides(
         // The face reaches back from the grazing curve against the velocity. Where that is the
         // side the face moves outward on, it folds back over that side and faces the other way:
         // on the outer side of a turn the curve bounds what that side sweeps from within.
-        let side = if map.rise(tau, uv) >= 0.0 { 1.0 } else { -1.0 };
-        let mut outward = ctx.pose(tau).vector(map.normal(uv) * side);
+        let side = if map.rise(at.x, uv) >= 0.0 { 1.0 } else { -1.0 };
+        let mut outward = ctx.pose(at.x).vector(map.normal(uv) * side);
         if let Some(want_flip) = base_flip {
             let h = plane.scale() * 1e-6;
             let dx = place(at + Vec2::new(h.x, 0.0)) - place(at - Vec2::new(h.x, 0.0));

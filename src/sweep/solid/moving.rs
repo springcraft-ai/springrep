@@ -417,6 +417,11 @@ fn graph_of(
     motion: &Motion,
     span: (f64, f64),
 ) -> Result<Option<Graph>> {
+    // A motion whose velocity the funnel cannot bound, as one along a path, keeps the closed
+    // forms alone.
+    if !funnel::bounded(motion, span) {
+        return Ok(None);
+    }
     let first = match surface {
         Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) | Surface::Torus(_) => {
             return Ok(None);
@@ -443,6 +448,8 @@ fn graph_of(
     };
     match funnel::solve_along(run, surface, uv, motion, span, 0) {
         Ok(funnel) => Ok(Some(Graph { along: 0, funnel })),
+        // An extrusion whose curves turn back both ways is left to its closed form.
+        Err(Error::Unsupported(_)) if matches!(surface, Surface::Extrusion(_)) => Ok(None),
         Err(Error::Unsupported(_)) => Err(Error::Unsupported(format!(
             "a sweep along a motion whose velocity changes on the body, of a {} face whose \
              grazing curves turn back along both its parameters: {first}",

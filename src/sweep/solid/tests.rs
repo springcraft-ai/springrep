@@ -699,16 +699,13 @@ fn a_torus_grazing_along_a_whole_meridian_is_refused() {
     ));
 }
 
-// A ring turned about two skew lines at once grazes along a whole meridian at one instant, where
-// its grazing curves cross over from one side of the meridian to the other: the motion's spans
-// meet there. The sweep is a valid solid holding the ring whole where the motion starts, at that
-// instant and where it ends: what it shares with the ring placed there is the ring, 2π²r²R.
+// A ring turned about two skew lines at once grazes along a whole meridian at one instant, which
+// the search proves is the one such place; at that instant the grazing curve has no closed form,
+// so the sweep is refused rather than built.
 #[test]
-#[ignore = "needs envelope faces built from the funnel's cells (stage 2b)"]
-fn a_ring_grazing_along_a_whole_meridian_for_an_instant_sweeps_a_solid_holding_it() {
-    let (minor, major) = (0.22, 1.0);
+fn a_ring_grazing_along_a_whole_meridian_for_an_instant_is_proved_and_refused() {
     let frame = Frame::new(Point3::new(3.0, 0.0, 2.0), Vec3::Z, Vec3::X).unwrap();
-    let ring = crate::primitive::torus(&frame, major, minor, "ring").unwrap();
+    let ring = crate::primitive::torus(&frame, 1.0, 0.22, "ring").unwrap();
     let (h, a, b) = (
         std::f64::consts::FRAC_1_SQRT_2,
         45f64.to_radians(),
@@ -741,18 +738,10 @@ fn a_ring_grazing_along_a_whole_meridian_for_an_instant_sweeps_a_solid_holding_i
     )
     .unwrap();
     assert_eq!(found.len(), 1);
-    let b = solid(&ring, &motion, "sw").unwrap();
-    let issues = check::check(&b);
-    assert!(issues.is_empty(), "{issues:?}");
-    let want = 2.0 * PI * PI * minor * minor * major;
-    for tau in [0.0, found[0][1], 1.0] {
-        let mut placed = ring.clone();
-        placed.transform(&motion.rate(tau).0);
-        let common =
-            crate::boolean::boolean(&b, &placed, crate::boolean::Op::Intersection).unwrap();
-        let got = measure::volume(&common);
-        assert!(rel(got, want) < 1e-6, "{tau}: {got} against {want}");
-    }
+    assert!(matches!(
+        solid(&ring, &motion, "sw"),
+        Err(crate::Error::Unsupported(_))
+    ));
 }
 
 // A torus turned a quarter as fast about a vertical line as the frame it is seen from turns about
