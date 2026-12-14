@@ -48,7 +48,7 @@ use super::motion::Motion;
 use crate::{
     Error, Result,
     ctx::Ctx as Run,
-    geom::{Surface, bernstein::Net},
+    geom::{Curve, NurbsSurface, Surface, bernstein::Net},
     math::{Frame, Point3, Vec2, Vec3},
     tol,
 };
@@ -120,11 +120,88 @@ pub(crate) fn solve(
     motion: &Motion,
     span: (f64, f64),
 ) -> Result<Funnel> {
+    search(run, surface, uv, motion, span, None)
+}
+
+/// As [`solve`], with every sheet monotone along `along`, 0 for `u` and 1 for `v`: the funnel
+/// is then the graph of that parameter over the other and τ. Where it is not, where the grazing
+/// curve turns back along the other parameter, the search refuses.
+pub(crate) fn solve_along(
+    run: &Run,
+    surface: &Surface,
+    uv: (Vec2, Vec2),
+    motion: &Motion,
+    span: (f64, f64),
+    along: usize,
+) -> Result<Funnel> {
+    search(run, surface, uv, motion, span, Some(along))
+}
+
+/// The surface as a rational B-spline surface with its own parameters over `uv`, where it is an
+/// extrusion of a spline curve: the curve's net along `u`, and along `v` the line of degree one
+/// from `v₀` to `v₁`.
+pub(crate) fn spline_form(surface: &Surface, uv: (Vec2, Vec2)) -> Option<NurbsSurface> {
+    let Surface::Extrusion(e) = surface else {
+        return None;
+    };
+    let (degree, knots, ctrl, weights): (usize, Vec<f64>, Vec<Point3>, Option<Vec<f64>>) =
+        match &e.curve {
+            Curve::Nurbs(n) => (
+                n.degree(),
+                n.knots().to_vec(),
+                n.control_points().to_vec(),
+                n.weights().map(<[f64]>::to_vec),
+            ),
+            Curve::BSpline(b) if !b.is_periodic() => (
+                b.degree(),
+                b.knots().to_vec(),
+                b.control_points().to_vec(),
+                None,
+            ),
+            _ => return None,
+        };
+    let (v0, v1) = (uv.0.y, uv.1.y);
+    if v0 >= v1 {
+        return None;
+    }
+    let n = ctrl.len();
+    // Row-major along `u`, the `v` index running fastest.
+    let net: Vec<Point3> = ctrl
+        .iter()
+        .flat_map(|&p| [p + e.dir * v0, p + e.dir * v1])
+        .collect();
+    let weights = weights.map(|w| w.iter().flat_map(|&x| [x, x]).collect());
+    NurbsSurface::new(
+        (degree, 1),
+        (knots, vec![v0, v0, v1, v1]),
+        (n, 2),
+        net,
+        weights,
+    )
+    .ok()
+}
+
+fn search(
+    run: &Run,
+    surface: &Surface,
+    uv: (Vec2, Vec2),
+    motion: &Motion,
+    span: (f64, f64),
+    prefer: Option<usize>,
+) -> Result<Funnel> {
     if twist(motion, D::var(span.0, span.1)).is_none() {
         return Err(Error::Unsupported(
             "a funnel of a motion along a path, whose velocity has no bound here".into(),
         ));
     }
+    let spline;
+    let surface = match spline_form(surface, uv) {
+        Some(s) => {
+            spline = Surface::Nurbs(Box::new(s));
+            &spline
+        }
+        None => surface,
+    };
     let mut stack: Vec<Cell> = match surface {
         Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) | Surface::Torus(_) => {
             vec![Cell {
@@ -180,7 +257,7 @@ pub(crate) fn solve(
         }
         let width = cell.width();
         let best = (0..3)
-            .filter(|&k| !b.grad[k].holds_zero())
+            .filter(|&k| prefer.is_none_or(|p| p == k) && !b.grad[k].holds_zero())
             .max_by(|&i, &j| (b.grad[i].mig() * width[i]).total_cmp(&(b.grad[j].mig() * width[j])));
         if let Some(along) = best {
             out.sheets.push(Sheet {

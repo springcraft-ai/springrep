@@ -1859,3 +1859,84 @@ fn a_drum_end_screwed_on_unites_with_its_start_where_its_sheet_crosses_the_rim()
     }
     panic!("no end disc's piece");
 }
+
+/// A half turn about z while sliding 25 along x: a point 5 from the axis on the x axis runs along
+/// the trochoid `c(t) = (5 cos πt + 25t, 5 sin πt)`, whose radius of curvature is at least 1.75.
+fn turned_while_slid() -> Motion {
+    Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            from: 0.0,
+            to: PI,
+        }),
+        Box::new(Motion::Slide(Vec3::new(25.0, 0.0, 0.0))),
+    )
+}
+
+/// The length of the trochoid of [`turned_while_slid`], `∫₀¹ |c′(t)| dt` with
+/// `|c′|² = 625 − 250π sin πt + 25π²`, by Simpson's rule on 2,000 steps.
+fn trochoid_length() -> f64 {
+    let speed = |t: f64| (625.0 - 250.0 * PI * (PI * t).sin() + 25.0 * PI * PI).sqrt();
+    let n = 2000;
+    let h = 1.0 / n as f64;
+    (0..=n)
+        .map(|k| {
+            let w = if k == 0 || k == n {
+                1.0
+            } else if k % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            w * speed(k as f64 * h)
+        })
+        .sum::<f64>()
+        * h
+        / 3.0
+}
+
+// A drum of radius 1 and height 2 standing on the trochoid's start: its disc turns about its own
+// center as that runs along the trochoid, so each level sweeps the strip of half-width 1 about it
+// with half a disc at each end, of area 2L + π, and the solid is that times the height. The drum
+// whose side is an extrusion of the rational spline circle grazes along its rulings, which no
+// closed form of the extrusion's reads: its curves are solved in its funnel's sheets.
+#[test]
+fn a_drum_turned_while_slid_sweeps_the_strip_about_its_axis_s_path() {
+    use crate::geom::NurbsCurve;
+    use crate::profile::{NamedSegment, Profile, Segment};
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let pts = [
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.0, 1.0),
+        (-1.0, 1.0),
+        (-1.0, 0.0),
+        (-1.0, -1.0),
+        (0.0, -1.0),
+        (1.0, -1.0),
+        (1.0, 0.0),
+    ];
+    let w = vec![1.0, h, 1.0, h, 1.0, h, 1.0, h, 1.0];
+    let knots = vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0];
+    let ctrl = pts.iter().map(|&(x, y)| Point3::new(x, y, 0.0)).collect();
+    let curve = NurbsCurve::new(2, knots, ctrl, Some(w)).unwrap();
+    let rim = Profile::outline(vec![NamedSegment::new(
+        Segment::Nurbs {
+            curve,
+            reversed: false,
+        },
+        "rim",
+    )]);
+    let at = Frame::WORLD.translated(Vec3::new(5.0, 0.0, 0.0));
+    let spline = crate::sweep::extrude(&rim, &at, 2.0, "d").unwrap();
+    let round = cylinder(&at, 1.0, 2.0, "d").unwrap();
+    let want = 2.0 * (2.0 * trochoid_length() + PI);
+    for drum in [spline, round] {
+        let swept = solid(&drum, &turned_while_slid(), "sw").unwrap();
+        let issues = check::check(&swept);
+        assert!(issues.is_empty(), "{issues:?}");
+        let got = measure::volume(&swept);
+        assert!(rel(got, want) <= 1e-6, "{got} against {want}");
+    }
+}
