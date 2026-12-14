@@ -1929,10 +1929,24 @@ fn a_drum_turned_while_slid_sweeps_the_strip_about_its_axis_s_path() {
         "rim",
     )]);
     let at = Frame::WORLD.translated(Vec3::new(5.0, 0.0, 0.0));
-    let spline = crate::sweep::extrude(&rim, &at, 2.0, "d").unwrap();
+    let extruded = crate::sweep::extrude(&rim, &at, 2.0, "d").unwrap();
+    // The same drum with its side the spline surface the extrusion is, over a wider span of its
+    // rulings than the side holds.
+    let mut spline = extruded.clone();
+    let mut swapped = 0;
+    for f in extruded.face_ids() {
+        let s = &extruded.face(f).surface;
+        let wide = (crate::math::Vec2::new(0.0, -1.0), crate::math::Vec2::new(1.0, 3.0));
+        if let Some(n) = funnel::spline_form(s, wide) {
+            spline.face_mut(f).surface = crate::geom::Surface::Nurbs(Box::new(n));
+            swapped += 1;
+        }
+    }
+    assert_eq!(swapped, 1);
     let round = cylinder(&at, 1.0, 2.0, "d").unwrap();
     let want = 2.0 * (2.0 * trochoid_length() + PI);
-    for drum in [spline, round] {
+    for drum in [extruded, spline, round] {
+        assert!(check::check(&drum).is_empty());
         let swept = solid(&drum, &turned_while_slid(), "sw").unwrap();
         let issues = check::check(&swept);
         assert!(issues.is_empty(), "{issues:?}");
