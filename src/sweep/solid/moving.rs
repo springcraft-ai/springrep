@@ -417,16 +417,16 @@ fn graph_of(
     motion: &Motion,
     span: (f64, f64),
 ) -> Result<Option<Graph>> {
-    // A motion whose velocity the funnel cannot bound, as one along a path, keeps the closed
-    // forms alone.
-    if !funnel::bounded(motion, span) {
-        return Ok(None);
-    }
+    let bounded = funnel::bounded(motion, span);
     let first = match surface {
         Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) | Surface::Torus(_) => {
             return Ok(None);
         }
-        Surface::Extrusion(_) if funnel::spline_form(surface, uv).is_none() => return Ok(None),
+        // Under a motion whose velocity the funnel cannot bound, as one along a path, an
+        // extrusion keeps its closed form; a spline face, which has none, is refused below.
+        Surface::Extrusion(_) if !bounded || funnel::spline_form(surface, uv).is_none() => {
+            return Ok(None);
+        }
         // An extrusion's rate is affine along its rulings, so where the curves are graphs over
         // its curve's parameter their closed form reads them.
         Surface::Extrusion(_) => match funnel::solve_along(run, surface, uv, motion, span, 1) {

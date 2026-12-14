@@ -683,6 +683,66 @@ fn a_drum_carried_round_a_circle_is_a_drum_turned() {
     assert!(rel(got, PI + 6.0 * angle) < 1e-7, "{got}");
 }
 
+// A drum whose side is the spline surface of an extruded rational circle, carried round a circle
+// as the drum above is: a path's motion has no bounds for the funnel, and the side has no closed
+// form for its grazing curves, so the sweep is refused rather than built without them.
+#[test]
+fn a_spline_sided_drum_carried_along_a_path_is_refused() {
+    use crate::geom::NurbsCurve;
+    use crate::profile::{NamedSegment, Profile, Segment};
+    let angle = 0.8;
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let pts = [
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.0, 1.0),
+        (-1.0, 1.0),
+        (-1.0, 0.0),
+        (-1.0, -1.0),
+        (0.0, -1.0),
+        (1.0, -1.0),
+        (1.0, 0.0),
+    ];
+    let w = vec![1.0, h, 1.0, h, 1.0, h, 1.0, h, 1.0];
+    let knots = vec![
+        0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+    ];
+    let ctrl = pts.iter().map(|&(x, y)| Point3::new(x, y, 0.0)).collect();
+    let curve = NurbsCurve::new(2, knots, ctrl, Some(w)).unwrap();
+    let rim = Profile::outline(vec![NamedSegment::new(
+        Segment::Nurbs {
+            curve,
+            reversed: false,
+        },
+        "rim",
+    )]);
+    let at = Frame::new(Vec3::new(3.0, 0.0, 0.0), Vec3::Z, Vec3::Y).unwrap();
+    let extruded = crate::sweep::extrude(&rim, &at, 2.0, "d").unwrap();
+    let mut spline = extruded.clone();
+    for f in extruded.face_ids() {
+        let s = &extruded.face(f).surface;
+        let wide = (
+            crate::math::Vec2::new(0.0, -1.0),
+            crate::math::Vec2::new(1.0, 3.0),
+        );
+        if let Some(n) = funnel::spline_form(s, wide) {
+            spline.face_mut(f).surface = crate::geom::Surface::Nurbs(Box::new(n));
+        }
+    }
+    let motion = Motion::Along {
+        path: crate::geom::Curve::Circle(crate::geom::Circle {
+            frame: Frame::WORLD,
+            radius: 3.0,
+        }),
+        range: (0.0, angle),
+        up: Vec3::Z,
+    };
+    assert!(matches!(
+        solid(&spline, &motion, "sw"),
+        Err(crate::Error::Unsupported(_))
+    ));
+}
+
 // Slid along x in its own plane, a torus about z grazes along its whole meridians at u = ±90°,
 // where the rate `cos u cos v` vanishes for every v. Under a motion whose velocity may change that
 // is refused, not built wrong.
