@@ -2,7 +2,9 @@
 //! does: inside cylinders, spheres or tori's tubes of smaller radii. No ball that large touches
 //! either face from that side anywhere, so the input is past its limit and refused as such,
 //! however the ball comes to roll there. A ball that fits is not refused so, nor is one that may
-//! pivot round the edge touching its other face.
+//! pivot round the edge touching its other face. Two rounds that cross past a corner whose ball
+//! cannot pivot round the edge between their walls, touching the face both share, are past their
+//! limit too.
 
 use std::f64::consts::FRAC_PI_3;
 
@@ -12,7 +14,7 @@ use springrep::{
     boolean::difference,
     math::{Frame, Vec2, Vec3},
     measure::edge_at,
-    primitive::{block, cylinder},
+    primitive::{block, cylinder, sphere},
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
     sweep::extrude,
     topo::Brep,
@@ -136,4 +138,42 @@ fn a_round_of_a_rod_s_end_wider_than_the_rod_is_past_its_limit() {
         assert!(why.is_some(), "{r}");
     }
     assert_eq!(refused_as_past(&rod, [R, 0.0, 10.0], 0.9 * R), None);
+}
+
+#[test]
+fn rounds_of_a_square_hole_s_rims_in_a_ball_past_where_a_ball_can_turn_its_corner_are_past_their_limit()
+ {
+    // A ball of radius B less a square hole cut from its middle plane up, the hole's walls
+    // x = 6.256 and y = −4.046 meeting at an upright edge ρ = √(6.256² + 4.046²) from the z axis.
+    // Rounding both walls' rims in one call, the ball must pivot round that edge between them
+    // touching the sphere from inside: its centre r from the edge and B − r from the ball's
+    // centre, which the turn square to the edge pointing away from the axis allows only where
+    // ρ + r ≤ B − r. Past that no ball turns the corner.
+    const B: f64 = 10.0;
+    let (lo, hi) = ([-0.656, -4.046], [6.256, 2.866]);
+    let ball = sphere(&Frame::WORLD, B, "ball").unwrap();
+    let cut = block(
+        &at([lo[0], lo[1], 0.0]),
+        Vec3::new(hi[0] - lo[0], hi[1] - lo[1], B + 2.0),
+        "hole",
+    )
+    .unwrap();
+    let body = difference(&ball, &cut).unwrap();
+    let rim = |x: f64, y: f64| Vec3::new(x, y, (B * B - x * x - y * y).sqrt());
+    let ym = 0.5 * (lo[1] + hi[1]);
+    let xm = 0.5 * (lo[0] + hi[0]);
+    let edges: Vec<_> = [rim(hi[0], ym), rim(xm, lo[1])]
+        .iter()
+        .map(|&p| edge_at(&body, p).unwrap().0)
+        .collect();
+    let rho = hi[0].hypot(lo[1]);
+    let limit = 0.5 * (B - rho);
+    for r in [limit * (1.0 + 1e-6), limit * 1.02, limit * 1.15] {
+        match fillet_edges(&body, &edges, r, "rims") {
+            Err(Error::InvalidInput(why)) => assert!(why.contains("pivot"), "{r}: {why}"),
+            other => panic!("{r}: {:?}", other.map(|b| b.face_count())),
+        }
+    }
+    let under = fillet_edges(&body, &edges, 0.9 * limit, "rims");
+    assert!(!matches!(under, Err(Error::InvalidInput(_))), "{under:?}");
 }

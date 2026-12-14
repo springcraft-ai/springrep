@@ -3197,17 +3197,22 @@ fn rim_rounds_whose_contacts_pass_without_meeting_are_refused_so_however_far_one
     // corner the round of `u_max` runs on most of a half turn round its circle, and its far end
     // came round to the side of its near one. Each end is read off the turn swept, and the corner
     // is refused for what it is: the contacts lie on the planes x = 37.6 and y = −25.9, which
-    // meet outside the ball.
+    // meet outside the ball. Nor does any ball turn that corner: pivoting round the upright edge
+    // between the walls, ρ = √(26.25² + 16.25²) from the axis, it needs ρ + r ≤ B − r, which
+    // 36.79 against 35.31 is not, so the input is past its limit.
     let (c, r) = (Vec2::new(12.0, -2.0), 5.92);
     let plane = |w: usize| (wall_place(c, POST, w).0 + r) * BALL / (BALL - r);
     assert!(plane(0).hypot(plane(1)) > BALL);
+    let edge = wall_place(c, POST, 0).0.hypot(wall_place(c, POST, 1).0);
+    assert!(edge + r > BALL - r);
     let ball = sphere(&at_z(0.0), BALL, "ball").unwrap();
     let post = extrude(&Profile::rect(c, POST.x, POST.y), &at_z(0.0), TOP, "post").unwrap();
     let body = difference(&ball, &post).unwrap();
     let pairs = [(WALLS[0].0, "ball.skin"), (WALLS[1].0, "ball.skin")];
-    let Err(Error::Unsupported(why)) = fillet(&body, &pairs, r, "rim") else {
+    let Err(Error::InvalidInput(why)) = fillet(&body, &pairs, r, "rim") else {
         panic!("rims whose contacts pass");
     };
+    assert!(why.contains("cannot pivot"), "{why}");
     assert!(why.ends_with("pass without meeting"), "{why}");
 }
 #[test]

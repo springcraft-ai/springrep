@@ -2079,6 +2079,17 @@ fn blend_settled(
     // A corner two pieces cross past is built outright where every end beside it can be. Beside
     // an end or a corner that is cut, each piece is cut as a tool, and so is the corner: what the
     // two pieces, run on past each other's wall, share there.
+    // A corner refused for want of a way to build it is past its limit where no ball can pivot
+    // round it ([`pivot_past_limit`]).
+    let pivot_past = |e: Error| match (e, kind) {
+        (Error::Unsupported(why), Kind::Fillet { radius }) => {
+            match pivot_past_limit(body, &picked, &sections, &crossings, radius) {
+                Some(past) => Error::InvalidInput(format!("{past}: {why}")),
+                None => Error::Unsupported(why),
+            }
+        }
+        (e, _) => e,
+    };
     if let Some(corner) = &crossed {
         match outright {
             Some(Ok(out)) => return Ok(out),
@@ -2086,12 +2097,12 @@ fn blend_settled(
             // edge whole up to it, as a round's contact through a ball's pole takes the seam;
             // elsewhere the tools can.
             Some(Err(why)) if why != sew::ON_BODY_VERTEX => {
-                return Err(at_corner(corner, &why));
+                return Err(pivot_past(at_corner(corner, &why)));
             }
             Some(Err(_)) | None => {
                 // An end that cannot be built at all says why.
                 if let Some(why) = beyonds.iter().flatten().find_map(|b| b.as_ref().err()) {
-                    return Err(at_corner(corner, why));
+                    return Err(pivot_past(at_corner(corner, why)));
                 }
                 // A corner of two blends that take material away is not cut as a tool: what the
                 // two runs share there is not yet shown to be what the higher of them bounds
@@ -3499,6 +3510,132 @@ fn edge_too_tight(body: &Brep, edge: EdgeId, radius: f64) -> Option<String> {
         face_label(body, fa),
         face_label(body, fb)
     ))
+}
+
+/// Where two fillets that cross past a corner ask for what no ball can do: between their walls
+/// the ball must pivot round the corner's upright edge, touching the face both share, and some way
+/// it would face has no place for it. Pivoting, the ball's centre stays its radius from the edge,
+/// turning from where it touches one wall to where it touches the other, and stays its radius
+/// from the shared face, on the ball's side of it; it may sit anywhere along the edge. Proved
+/// only where that has a closed form: plane walls, a straight upright edge, and a shared face that
+/// is a plane, a sphere the ball stands inside, or a cylinder along the edge the ball stands
+/// inside. None anywhere else, and wherever some place holds the ball at every turn.
+fn pivot_past_limit(
+    body: &Brep,
+    picked: &[Picked],
+    sections: &[Section],
+    crossings: &[[(usize, usize); 2]],
+    radius: f64,
+) -> Option<String> {
+    crossings.iter().find_map(|&[(i, ei), (j, _)]| {
+        let e = body.edge(picked[i].edge);
+        let v = if ei == 0 { e.start } else { e.end };
+        let at = body.vertex(v).point;
+        let shared = (0..2).find(|&k| picked[j].faces.contains(&picked[i].faces[k]))?;
+        let common = picked[i].faces[shared];
+        let walls = [
+            picked[i].faces[1 - shared],
+            *picked[j].faces.iter().find(|&&f| f != common)?,
+        ];
+        // The upright edge: the one at the corner between the two walls.
+        let upright = body
+            .coedge_ids()
+            .filter(|&c| body.coedge_start(c) == v || body.coedge_end(c) == v)
+            .map(|c| body.coedge(c).edge)
+            .find(|&u| {
+                let mut faces: Vec<FaceId> =
+                    body.edge_uses(u).iter().map(|&c| body.coedge_face(c)).collect();
+                faces.sort();
+                let mut want = walls.to_vec();
+                want.sort();
+                faces == want
+            })?;
+        let ue = body.edge(upright);
+        let Some(Curve::Line(_)) = ue.curve else {
+            return None;
+        };
+        let far = body.vertex(if ue.start == v { ue.end } else { ue.start }).point;
+        let length = at.dist(far);
+        let t = (far - at).unit()?;
+        // The ball's side of a face: inside the solid at a convex edge, outside at a concave one.
+        let convex = sections[i].convex;
+        let side = |f: FaceId| {
+            let n = outward(body, f, at);
+            if convex { -n } else { n }
+        };
+        for w in walls {
+            if !matches!(body.face(w).surface, Surface::Plane(_)) {
+                return None;
+            }
+        }
+        // The two ways the centre lies from the edge where the ball touches each wall, square to
+        // the edge, and the most a direction `b` square to the edge leans onto any way between.
+        let ends = walls.map(side);
+        if ends.iter().any(|n| n.dot(t).abs() > tol::ANGULAR) {
+            return None;
+        }
+        let most = |b: Vec3| -> f64 {
+            let flat = b - t * b.dot(t);
+            // `flat` lies between the two ends where it is a sum of both with no negative share.
+            let (e0, e1) = (ends[0], ends[1]);
+            let c = e0.dot(e1);
+            let det = 1.0 - c * c;
+            let inside = det > 1e-12 && {
+                let (x, y) = (flat.dot(e0), flat.dot(e1));
+                let a = (x - c * y) / det;
+                let bb = (y - c * x) / det;
+                a >= 0.0 && bb >= 0.0
+            };
+            if inside {
+                flat.norm()
+            } else {
+                b.dot(e0).max(b.dot(e1))
+            }
+        };
+        // The least, over the turn, of the most the centre can stand off the shared face along
+        // the edge, against the radius it needs.
+        let worst = match &body.face(common).surface {
+            Surface::Plane(_) => {
+                let m = side(common);
+                // Off the plane by r·u·m + s·t·m, s along the edge from the corner, on it.
+                radius * -most(-m) + (length * t.dot(m)).max(0.0)
+            }
+            Surface::Sphere(sp) => {
+                let o = sp.frame.origin;
+                if (o - at).dot(side(common)) <= 0.0 {
+                    return None;
+                }
+                // Inside the sphere by R − |c − O|; along the edge |c − O| is least at the same
+                // place for every turn, as the turn is square to the edge.
+                let w = at - o;
+                let s = (-w.dot(t)).clamp(0.0, length);
+                let b = w + t * s;
+                let farthest = (b.dot(b) + radius * radius + 2.0 * radius * most(b)).sqrt();
+                sp.radius - farthest
+            }
+            Surface::Cylinder(cy) => {
+                if cy.frame.z.cross(t).norm() > tol::ANGULAR
+                    || (cy.frame.origin - at).dot(side(common)) <= 0.0
+                {
+                    return None;
+                }
+                let w = at - cy.frame.origin;
+                let b = w - cy.frame.z * w.dot(cy.frame.z);
+                let farthest = (b.dot(b) + radius * radius + 2.0 * radius * most(b)).sqrt();
+                cy.radius - farthest
+            }
+            _ => return None,
+        };
+        (worst < radius - tol::LINEAR).then(|| {
+            format!(
+                "a fillet of radius {radius} whose ball cannot pivot round the edge between faces \
+                 {} and {} touching face {}: it stands off that face by at most {worst} at some turn",
+                face_label(body, walls[0]),
+                face_label(body, walls[1]),
+                face_label(body, common)
+            )
+        })
+    })
 }
 
 /// A face's outward normal at a point on it.
