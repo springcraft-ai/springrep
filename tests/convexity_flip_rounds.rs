@@ -103,6 +103,11 @@ fn a_round_whose_edge_flips_convexity_dies_out_where_its_faces_come_flush() {
         .filter(|&f| out.face(f).names.iter().any(|n| n.feature == "round"))
         .collect();
     assert_eq!(rounds.len(), 2, "{rounds:?}");
+    // Cut in two, the edge is still the one picked: both rounds are named for it.
+    for &f in &rounds {
+        let names = &out.face(f).names;
+        assert!(names.iter().any(|n| n.face == "round_0"), "{names:?}");
+    }
     for f in rounds {
         let touches = out.face(f).loops.iter().any(|&lp| {
             out.lp(lp)
