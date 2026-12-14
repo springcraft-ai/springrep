@@ -1,0 +1,764 @@
+//! The funnel of a face under a motion: the points `(u, v, τ)` of the face's surface where it
+//! grazes the boundary of the swept solid. In the body's own frame a point `p(u, v)` with normal
+//! `n(u, v)` moves at `ω(τ) × p + v(τ)`, so the funnel is the zero set of
+//!
+//! `f(u, v, τ) = ⟨n(u, v), v(τ)⟩ + ⟨p(u, v) × n(u, v), ω(τ)⟩`,
+//!
+//! six products of a function of the surface's parameters and one of the motion's (B. Adsul,
+//! J. Machchhar and M. Sohoni, "Local and global analysis of parametric solid sweeps", CAGD
+//! 31(6), 2014, sec. 3). It is a surface in the prism `D × [τ₀, τ₁]` wherever the gradient of
+//! `f` stands clear of zero, whatever shape the grazing curve takes at one instant: a torus
+//! grazing along a whole meridian at one instant gives an ordinary piece of it. For a generic
+//! motion the gradient never vanishes on the funnel: an instant where the grazing curve changes
+//! its topology is a point where the funnel's tangent plane holds the parameters' plane, not a
+//! singular one.
+//!
+//! A parametrization's own singular points are not the funnel's, though. At a pole of a sphere's
+//! latitude and longitude every `u` is the one point, so where that point grazes for a while,
+//! as it does whenever the motion keeps the sphere's center moving square to its axis, the whole
+//! pole line of the prism is in the zero set and crosses the true funnel. A sphere is therefore
+//! searched in two stereographic charts, one from each pole, rational and regular everywhere
+//! ([`Chart::Stereo`]), where `f` is `⟨ñ, W(τ)⟩` exactly, `ñ = (2x, 2y, ±(1 − x² − y²))` a
+//! multiple of the normal and `W` the velocity of the center.
+//!
+//! [`solve`] covers the prism by boxes, as the subdivision solvers of G. Elber's group do
+//! (J. Machchhar, D. Plakhotnik and G. Elber, "Precise algebraic-based swept volumes for
+//! arbitrary free-form shaped tools towards multi-axis CNC machining verification", CAD 90, 2017;
+//! Mizrahi and Elber, "Topologically guaranteed bivariate solutions of under-constrained
+//! multivariate piecewise polynomial systems", CAD 58, 2015). A box is set aside where a bound
+//! of `f` over it clears zero. It is kept as a [`Sheet`] where a bound of one partial derivative
+//! clears zero: `f` is then monotone along that parameter in the box, so the funnel there is the
+//! graph of a function of the other two, over the part of their rectangle where `f` changes sign
+//! between the box's two faces. Any other box is halved. One smaller than the tolerance in space
+//! is a place where the gradient may vanish, which no bound here decides, and the search refuses
+//! there: a singular curve would take more boxes of that size than its length over the tolerance.
+//!
+//! The bounds are proved: interval arithmetic with outward rounding ([`iv`]) for the motion and
+//! for analytic surfaces, whose normals are closed forms, and Bernstein forms for a rational
+//! B-spline patch, `W·N'` and `X × N'` with `X/W` the patch and
+//! `N' = W·X_u × X_v − W_u·X × X_v − W_v·X_u × X = W³·S_u × S_v`, whose control values bound them
+//! (R. T. Farouki and V. T. Rajan, "Algorithms for polynomials in Bernstein form", CAGD 5, 1988).
+
+pub(crate) mod iv;
+#[cfg(test)]
+mod tests;
+
+use self::iv::{D, D3, Iv, Iv3};
+use super::motion::Motion;
+use crate::{
+    Error, Result,
+    ctx::Ctx as Run,
+    geom::{Surface, bernstein::Net},
+    math::{Frame, Point3, Vec2, Vec3},
+    tol,
+};
+
+/// The coordinates a box of the prism is in, besides `τ`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Chart {
+    /// The surface's own `(u, v)`.
+    Own,
+    /// A sphere's stereographic chart about one pole: the point at `(x, y)` is the center plus
+    /// the radius times `(2x, 2y, ±(1 − x² − y²)) / (1 + x² + y²)` in the sphere's frame, `−`
+    /// for the chart about the pole at `−z`, `below`. Its origin is that pole, and the disc of
+    /// radius 1 its hemisphere.
+    Stereo { below: bool },
+}
+
+impl Chart {
+    /// The surface's own parameters at the chart's `(x, y)`.
+    pub(crate) fn uv(self, x: f64, y: f64) -> Vec2 {
+        match self {
+            Chart::Own => Vec2::new(x, y),
+            Chart::Stereo { below } => {
+                let s = 1.0 + x * x + y * y;
+                let z = (1.0 - x * x - y * y) / s;
+                let z = if below { -z } else { z };
+                let u = if x == 0.0 && y == 0.0 {
+                    0.0
+                } else {
+                    y.atan2(x).rem_euclid(std::f64::consts::TAU)
+                };
+                Vec2::new(u, z.clamp(-1.0, 1.0).asin())
+            }
+        }
+    }
+}
+
+/// A box of the prism, in its chart, where the funnel is the graph of a function of two of the
+/// coordinates: `f` is monotone along the third, `along` (0 for the first, 1 for the second, 2
+/// for τ), rising with it where `rising`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Sheet {
+    pub chart: Chart,
+    pub lo: [f64; 3],
+    pub hi: [f64; 3],
+    pub along: usize,
+    pub rising: bool,
+}
+
+/// The funnel of a face over a span of the motion, as boxes of the prism: every zero of `f` in
+/// the prism lies in a [`Sheet`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Funnel {
+    pub sheets: Vec<Sheet>,
+}
+
+/// The grazing rate `f` at one point: the normal's part of the velocity there, on the scale of
+/// the surface's own normal.
+pub(crate) fn rate(surface: &Surface, motion: &Motion, u: f64, v: f64, tau: f64) -> f64 {
+    let tw = motion.body_twist(tau);
+    surface.normal(u, v).dot(tw.at(surface.eval(u, v)))
+}
+
+/// The funnel of `surface` over the parameter box `uv` while `motion` runs over `span`, with
+/// `run` polled between boxes.
+pub(crate) fn solve(
+    run: &Run,
+    surface: &Surface,
+    uv: (Vec2, Vec2),
+    motion: &Motion,
+    span: (f64, f64),
+) -> Result<Funnel> {
+    if twist(motion, D::var(span.0, span.1)).is_none() {
+        return Err(Error::Unsupported(
+            "a funnel of a motion along a path, whose velocity has no bound here".into(),
+        ));
+    }
+    let mut stack: Vec<Cell> = match surface {
+        Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) | Surface::Torus(_) => {
+            vec![Cell {
+                chart: Chart::Own,
+                lo: [uv.0.x, uv.0.y, span.0],
+                hi: [uv.1.x, uv.1.y, span.1],
+                nets: None,
+            }]
+        }
+        // Each chart's square holds its hemisphere, the disc of radius 1, and some of the other.
+        Surface::Sphere(_) => [false, true]
+            .map(|below| Cell {
+                chart: Chart::Stereo { below },
+                lo: [-1.0, -1.0, span.0],
+                hi: [1.0, 1.0, span.1],
+                nets: None,
+            })
+            .into(),
+        Surface::Nurbs(ns) => {
+            let mut cells = Vec::new();
+            for bz in ns.beziers() {
+                if bz.hi.x <= uv.0.x || bz.lo.x >= uv.1.x || bz.hi.y <= uv.0.y || bz.lo.y >= uv.1.y
+                {
+                    continue;
+                }
+                let Some(nets) = Nets::of(bz) else {
+                    return Err(Error::Unsupported(
+                        "a funnel of a spline face whose weights are not all positive".into(),
+                    ));
+                };
+                cells.push(Cell {
+                    chart: Chart::Own,
+                    lo: [bz.lo.x, bz.lo.y, span.0],
+                    hi: [bz.hi.x, bz.hi.y, span.1],
+                    nets: Some(Box::new(nets)),
+                });
+            }
+            cells
+        }
+        _ => {
+            return Err(Error::Unsupported(format!(
+                "a funnel of a {} face",
+                surface.kind()
+            )));
+        }
+    };
+    let mut out = Funnel::default();
+    while let Some(cell) = stack.pop() {
+        run.poll()?;
+        let b = cell.bounds(surface, motion);
+        if !b.g.holds_zero() {
+            continue;
+        }
+        let width = cell.width();
+        let best = (0..3)
+            .filter(|&k| !b.grad[k].holds_zero())
+            .max_by(|&i, &j| (b.grad[i].mig() * width[i]).total_cmp(&(b.grad[j].mig() * width[j])));
+        if let Some(along) = best {
+            out.sheets.push(Sheet {
+                chart: cell.chart,
+                lo: cell.lo,
+                hi: cell.hi,
+                along,
+                rising: b.grad[along].lo > 0.0,
+            });
+            continue;
+        }
+        let k = (0..3)
+            .max_by(|&i, &j| b.size[i].total_cmp(&b.size[j]))
+            .unwrap_or(2);
+        if b.size[k] < tol::LINEAR {
+            let m = cell.mid();
+            let at = cell.chart.uv(m[0], m[1]);
+            return Err(Error::Unsupported(format!(
+                "a funnel that may be singular at ({:.6}, {:.6}) at {:.6} of the motion",
+                at.x, at.y, m[2]
+            )));
+        }
+        for half in cell.halves(k) {
+            let own = half.chart == Chart::Own;
+            if own && k < 2 && (half.hi[k] <= uv_lo(uv, k) || half.lo[k] >= uv_hi(uv, k)) {
+                continue;
+            }
+            stack.push(half);
+        }
+    }
+    Ok(out)
+}
+
+fn uv_lo(uv: (Vec2, Vec2), k: usize) -> f64 {
+    if k == 0 { uv.0.x } else { uv.0.y }
+}
+
+fn uv_hi(uv: (Vec2, Vec2), k: usize) -> f64 {
+    if k == 0 { uv.1.x } else { uv.1.y }
+}
+
+/// A box of the prism being searched, with the Bernstein forms over it of a spline patch.
+struct Cell {
+    chart: Chart,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    nets: Option<Box<Nets>>,
+}
+
+/// Bounds over a box: of `f`, of its partial derivatives along u, v and τ, and the box's rough
+/// extent in space along each, which chooses where to halve it and when to stop.
+struct Bounds {
+    g: Iv,
+    grad: [Iv; 3],
+    size: [f64; 3],
+}
+
+impl Cell {
+    fn width(&self) -> [f64; 3] {
+        std::array::from_fn(|k| self.hi[k] - self.lo[k])
+    }
+
+    fn mid(&self) -> [f64; 3] {
+        std::array::from_fn(|k| 0.5 * (self.lo[k] + self.hi[k]))
+    }
+
+    fn halves(self, k: usize) -> [Cell; 2] {
+        let m = 0.5 * (self.lo[k] + self.hi[k]);
+        let (mut hi0, mut lo1) = (self.hi, self.lo);
+        hi0[k] = m;
+        lo1[k] = m;
+        let (n0, n1) = match (&self.nets, k) {
+            (Some(n), 0 | 1) => {
+                let [a, b] = n.halves(k == 0);
+                (Some(Box::new(a)), Some(Box::new(b)))
+            }
+            (n, _) => (n.clone(), n.clone()),
+        };
+        [
+            Cell {
+                chart: self.chart,
+                lo: self.lo,
+                hi: hi0,
+                nets: n0,
+            },
+            Cell {
+                chart: self.chart,
+                lo: lo1,
+                hi: self.hi,
+                nets: n1,
+            },
+        ]
+    }
+
+    fn bounds(&self, surface: &Surface, motion: &Motion) -> Bounds {
+        let w = self.width();
+        let tw = twist(motion, D::var(self.lo[2], self.hi[2])).expect("checked in solve");
+        match (&self.nets, self.chart, surface) {
+            (Some(nets), _, _) => nets.bounds(surface, motion, self, &tw),
+            (None, Chart::Stereo { below }, Surface::Sphere(s)) => stereo(
+                s,
+                below,
+                self,
+                &tw,
+                &twist(motion, D::var(self.mid()[2], self.mid()[2])).expect("checked in solve"),
+            ),
+            _ => {
+                let m = self.mid();
+                let center = surface.eval(m[0], m[1]);
+                let whole = Patch::of(
+                    surface,
+                    Iv::new(self.lo[0], self.hi[0]),
+                    Iv::new(self.lo[1], self.hi[1]),
+                );
+                let at_mid = Patch::of(surface, Iv::point(m[0]), Iv::point(m[1]));
+                let tw_mid = twist(motion, D::var(m[2], m[2])).expect("checked in solve");
+                let (g, grad, speed) = whole.rates(center, &tw);
+                let (g0, _, _) = at_mid.rates(center, &tw_mid);
+                // The centered form: the value at the middle and the gradient over the box.
+                let centered = (0..3).fold(g0, |s, k| {
+                    s.add(grad[k].scale(0.5 * w[k]).mul(Iv::new(-1.0, 1.0)))
+                });
+                let g = g.meet(centered).unwrap_or(centered);
+                Bounds {
+                    g,
+                    grad,
+                    size: [whole.pu.mag() * w[0], whole.pv.mag() * w[1], speed * w[2]],
+                }
+            }
+        }
+    }
+}
+
+/// Bounds over a box of a sphere's stereographic chart. About the center the moment of the
+/// normal vanishes, `(p − c) × ñ = 0`, so `f = 2x·Wₓ + 2y·W_y ± (1 − x² − y²)·W_z` with `W` the
+/// center's velocity in the sphere's frame; `tw` is the twist over the box's span and `tw_mid`
+/// at its middle instant.
+fn stereo(
+    s: &crate::geom::Sphere,
+    below: bool,
+    cell: &Cell,
+    tw: &(D3, D3),
+    tw_mid: &(D3, D3),
+) -> Bounds {
+    let f = &s.frame;
+    let w = cell.width();
+    let sign = if below { -1.0 } else { 1.0 };
+    let along = |(omega, vel): &(D3, D3)| -> [D; 3] {
+        let wv = vel.add(omega.cross(D3::constant(f.origin)));
+        [f.x, f.y, f.z].map(|e| {
+            wv.0[0]
+                .scale(e.x)
+                .add(wv.0[1].scale(e.y))
+                .add(wv.0[2].scale(e.z))
+        })
+    };
+    let value = |x: Iv, y: Iv, c: &[Iv; 3]| -> Iv {
+        let zz = Iv::point(1.0).sub(x.sqr()).sub(y.sqr()).scale(sign);
+        x.scale(2.0)
+            .mul(c[0])
+            .add(y.scale(2.0).mul(c[1]))
+            .add(zz.mul(c[2]))
+    };
+    let (x, y) = (
+        Iv::new(cell.lo[0], cell.hi[0]),
+        Iv::new(cell.lo[1], cell.hi[1]),
+    );
+    let c = along(tw);
+    let (cv, cd) = (c.map(|d| d.v), c.map(|d| d.d));
+    let gx = cv[0].scale(2.0).sub(x.scale(2.0 * sign).mul(cv[2]));
+    let gy = cv[1].scale(2.0).sub(y.scale(2.0 * sign).mul(cv[2]));
+    let gt = value(x, y, &cd);
+    let grad = [gx, gy, gt];
+    let m = cell.mid();
+    let g0 = value(
+        Iv::point(m[0]),
+        Iv::point(m[1]),
+        &along(tw_mid).map(|d| d.v),
+    );
+    let centered = (0..3).fold(g0, |s, k| {
+        s.add(grad[k].mul(Iv::new(-0.5 * w[k], 0.5 * w[k])))
+    });
+    let g = value(x, y, &cv).meet(centered).unwrap_or(centered);
+    // A point of the chart moves by at most twice the radius per unit of `x` or `y`.
+    let speed = Iv3(cv).mag() + tw.0.value().mag() * s.radius;
+    Bounds {
+        g,
+        grad,
+        size: [2.0 * s.radius * w[0], 2.0 * s.radius * w[1], speed * w[2]],
+    }
+}
+
+/// An analytic surface over a box of its parameters: the point, the unit normal, and their
+/// derivatives along u and v, each bounded.
+struct Patch {
+    p: Iv3,
+    pu: Iv3,
+    pv: Iv3,
+    n: Iv3,
+    nu: Iv3,
+    nv: Iv3,
+}
+
+fn radial(f: &Frame, cu: Iv, su: Iv) -> Iv3 {
+    Iv3::along(f.x, cu).add(Iv3::along(f.y, su))
+}
+
+impl Patch {
+    fn of(surface: &Surface, u: Iv, v: Iv) -> Patch {
+        let one = Iv::point(1.0);
+        let (cu, su) = (u.cos(), u.sin());
+        match surface {
+            Surface::Plane(s) => {
+                let f = &s.frame;
+                Patch {
+                    p: Iv3::point(f.origin)
+                        .add(Iv3::along(f.x, u))
+                        .add(Iv3::along(f.y, v)),
+                    pu: Iv3::along(f.x, one),
+                    pv: Iv3::along(f.y, one),
+                    n: Iv3::along(f.z, one),
+                    nu: Iv3::ZERO,
+                    nv: Iv3::ZERO,
+                }
+            }
+            Surface::Cylinder(s) => {
+                let f = &s.frame;
+                let (rad, drad) = (radial(f, cu, su), radial(f, su.neg(), cu));
+                Patch {
+                    p: Iv3::point(f.origin)
+                        .add(rad.scale(Iv::point(s.radius)))
+                        .add(Iv3::along(f.z, v)),
+                    pu: drad.scale(Iv::point(s.radius)),
+                    pv: Iv3::along(f.z, one),
+                    n: rad,
+                    nu: drad,
+                    nv: Iv3::ZERO,
+                }
+            }
+            Surface::Cone(s) => {
+                let f = &s.frame;
+                let (sa, ca) = s.half_angle.sin_cos();
+                let (rad, drad) = (radial(f, cu, su), radial(f, su.neg(), cu));
+                let r = Iv::point(s.radius).add(v.scale(sa));
+                Patch {
+                    p: Iv3::point(f.origin)
+                        .add(rad.scale(r))
+                        .add(Iv3::along(f.z, v.scale(ca))),
+                    pu: drad.scale(r),
+                    pv: rad.scale(Iv::point(sa)).add(Iv3::along(f.z, Iv::point(ca))),
+                    n: rad.scale(Iv::point(ca)).sub(Iv3::along(f.z, Iv::point(sa))),
+                    nu: drad.scale(Iv::point(ca)),
+                    nv: Iv3::ZERO,
+                }
+            }
+            Surface::Torus(s) => {
+                let f = &s.frame;
+                let (cv, sv) = (v.cos(), v.sin());
+                let (rad, drad) = (radial(f, cu, su), radial(f, su.neg(), cu));
+                let n = rad.scale(cv).add(Iv3::along(f.z, sv));
+                let nu = drad.scale(cv);
+                let nv = rad.scale(sv.neg()).add(Iv3::along(f.z, cv));
+                let ring = Iv::point(s.major).add(cv.scale(s.minor));
+                Patch {
+                    p: Iv3::point(f.origin)
+                        .add(rad.scale(ring))
+                        .add(Iv3::along(f.z, sv.scale(s.minor))),
+                    pu: drad.scale(ring),
+                    pv: nv.scale(Iv::point(s.minor)),
+                    n,
+                    nu,
+                    nv,
+                }
+            }
+            _ => unreachable!("solve takes only these kinds"),
+        }
+    }
+
+    /// Bounds of `f` and its gradient over the patch and the twist's span, about `center`, and
+    /// of the speed of the patch's points.
+    fn rates(&self, center: Point3, tw: &(D3, D3)) -> (Iv, [Iv; 3], f64) {
+        let (omega, vel) = tw;
+        // The velocity field about the center: `ω × (p − c) + (v + ω × c)`.
+        let vc = vel.add(omega.cross(D3::constant(center)));
+        let q = self.p.sub(Iv3::point(center));
+        let b = q.cross(self.n);
+        let bu = self.pu.cross(self.n).add(q.cross(self.nu));
+        let bv = self.pv.cross(self.n).add(q.cross(self.nv));
+        let (o, ov) = (omega.value(), vc.value());
+        let (od, ovd) = (omega.rate(), vc.rate());
+        let g = self.n.dot(ov).add(b.dot(o));
+        let gu = self.nu.dot(ov).add(bu.dot(o));
+        let gv = self.nv.dot(ov).add(bv.dot(o));
+        let gt = self.n.dot(ovd).add(b.dot(od));
+        let speed = o.mag() * q.mag() + ov.mag();
+        (g, [gu, gv, gt], speed)
+    }
+}
+
+/// A rational Bézier patch's six polynomials, `W·N'` and `X × N'` with `X` about `center`, in
+/// Bernstein form over the box they are cut to.
+#[derive(Clone)]
+struct Nets {
+    a: [Net; 3],
+    b: [Net; 3],
+    center: Point3,
+}
+
+fn times3(s: &Net, v: &[Net; 3]) -> [Net; 3] {
+    v.each_ref().map(|n| s.times(n))
+}
+
+fn cross_nets(a: &[Net; 3], b: &[Net; 3]) -> [Net; 3] {
+    [
+        a[1].times(&b[2]).minus(&a[2].times(&b[1])),
+        a[2].times(&b[0]).minus(&a[0].times(&b[2])),
+        a[0].times(&b[1]).minus(&a[1].times(&b[0])),
+    ]
+}
+
+fn minus3(a: &[Net; 3], b: &[Net; 3]) -> [Net; 3] {
+    std::array::from_fn(|k| a[k].minus(&b[k]))
+}
+
+/// The greatest magnitude of a polynomial's control values.
+fn mag(n: &Net) -> f64 {
+    let (lo, hi) = n.range();
+    lo.abs().max(hi.abs())
+}
+
+/// The greatest magnitude of a polynomial's derivative's control values, on its own unit square.
+fn mag_d(n: &Net, across_u: bool) -> f64 {
+    let (lo, hi) = n.derivative_range(across_u);
+    lo.abs().max(hi.abs())
+}
+
+impl Nets {
+    fn of(bz: &crate::geom::Bezier) -> Option<Nets> {
+        let (rows, cols) = bz.shape();
+        let pts = bz.points();
+        let net = |f: &dyn Fn(&[f64; 4]) -> f64| Net {
+            rows,
+            cols,
+            c: pts.iter().map(f).collect(),
+        };
+        let w = net(&|h| h[3]);
+        if w.range().0 <= 0.0 {
+            return None;
+        }
+        let bb = bz.bbox();
+        let center = (bb.min + bb.max) * 0.5;
+        let x: [Net; 3] = std::array::from_fn(|k| net(&|h| h[k] - center[k] * h[3]));
+        let xu = x.each_ref().map(|n| n.derivative(true));
+        let xv = x.each_ref().map(|n| n.derivative(false));
+        let (wu, wv) = (w.derivative(true), w.derivative(false));
+        let n = minus3(
+            &minus3(
+                &times3(&w, &cross_nets(&xu, &xv)),
+                &times3(&wu, &cross_nets(&x, &xv)),
+            ),
+            &times3(&wv, &cross_nets(&xu, &x)),
+        );
+        Some(Nets {
+            a: times3(&w, &n),
+            b: cross_nets(&x, &n),
+            center,
+        })
+    }
+
+    fn halves(&self, across_u: bool) -> [Nets; 2] {
+        let a = self.a.each_ref().map(|n| n.halves(across_u));
+        let b = self.b.each_ref().map(|n| n.halves(across_u));
+        std::array::from_fn(|h| Nets {
+            a: std::array::from_fn(|k| a[k][h].clone()),
+            b: std::array::from_fn(|k| b[k][h].clone()),
+            center: self.center,
+        })
+    }
+
+    /// Bounds over the cell: `Σ aₖ·Vₖ + bₖ·Ωₖ` is the polynomial with the twist's middles for
+    /// `Vₖ` and `Ωₖ`, whose control values bound it, give or take each `aₖ` or `bₖ` times its
+    /// twist's half width.
+    fn bounds(&self, surface: &Surface, motion: &Motion, cell: &Cell, tw: &(D3, D3)) -> Bounds {
+        let w = cell.width();
+        let (omega, vel) = tw;
+        let vc = vel.add(omega.cross(D3::constant(self.center)));
+        let twv: [Iv; 6] = [
+            vc.0[0].v,
+            vc.0[1].v,
+            vc.0[2].v,
+            omega.0[0].v,
+            omega.0[1].v,
+            omega.0[2].v,
+        ];
+        let twd: [Iv; 6] = [
+            vc.0[0].d,
+            vc.0[1].d,
+            vc.0[2].d,
+            omega.0[0].d,
+            omega.0[1].d,
+            omega.0[2].d,
+        ];
+        let nets: [&Net; 6] = [
+            &self.a[0], &self.a[1], &self.a[2], &self.b[0], &self.b[1], &self.b[2],
+        ];
+        let sum = |k: &[Iv; 6]| -> Net {
+            let mut s = nets[0].scaled(k[0].mid());
+            for i in 1..6 {
+                s = s.plus(&nets[i].scaled(k[i].mid()));
+            }
+            s
+        };
+        // What rounding in building the polynomials and in these sums can move a value by: each
+        // control value is a sum of products of the patch's, as many as there are control values.
+        let terms = nets[0].c.len() as f64;
+        let noise = |k: &[Iv; 6], m: &dyn Fn(&Net) -> f64| -> f64 {
+            (0..6).map(|i| m(nets[i]) * k[i].mag()).sum::<f64>() * 8.0 * terms * f64::EPSILON
+        };
+        let spread = |k: &[Iv; 6], m: &dyn Fn(&Net) -> f64| -> f64 {
+            (0..6).map(|i| m(nets[i]) * k[i].rad()).sum::<f64>()
+        };
+        let range = |(lo, hi): (f64, f64), scale: f64| Iv::new(lo * scale, hi * scale);
+        let gm = sum(&twv);
+        let g = range(gm.range(), 1.0).spread(spread(&twv, &mag) + noise(&twv, &mag));
+        let gu = range(gm.derivative_range(true), 1.0 / w[0])
+            .spread((spread(&twv, &|n| mag_d(n, true)) + noise(&twv, &|n| mag_d(n, true))) / w[0]);
+        let gv = range(gm.derivative_range(false), 1.0 / w[1]).spread(
+            (spread(&twv, &|n| mag_d(n, false)) + noise(&twv, &|n| mag_d(n, false))) / w[1],
+        );
+        let gd = sum(&twd);
+        let gt = range(gd.range(), 1.0).spread(spread(&twd, &mag) + noise(&twd, &mag));
+        // The extents, read at the middle: they steer the search and stop it, not decide.
+        let m = cell.mid();
+        let (p, su, sv) = surface.d1(m[0], m[1]);
+        let tw_mid = motion.body_twist(m[2]);
+        Bounds {
+            g,
+            grad: [gu, gv, gt],
+            size: [
+                su.norm() * w[0],
+                sv.norm() * w[1],
+                tw_mid.at(p).norm() * w[2],
+            ],
+        }
+    }
+}
+
+/// A rigid move with entries bounded with their derivatives: `x ↦ r·x + t`.
+struct Pose {
+    r: [[D; 3]; 3],
+    t: D3,
+}
+
+impl Pose {
+    fn translation(t: D3) -> Pose {
+        let (zero, one) = (D::constant(0.0), D::constant(1.0));
+        Pose {
+            r: [[one, zero, zero], [zero, one, zero], [zero, zero, one]],
+            t,
+        }
+    }
+
+    /// As [`super::motion`]'s jet of the same rotation, entry for entry.
+    fn rotation(origin: Point3, k: Vec3, angle: D) -> Pose {
+        let (s, c) = (angle.sin(), angle.cos());
+        let v = D::constant(1.0).sub(c);
+        let r = [
+            [
+                c.add(v.scale(k.x * k.x)),
+                v.scale(k.x * k.y).sub(s.scale(k.z)),
+                v.scale(k.x * k.z).add(s.scale(k.y)),
+            ],
+            [
+                v.scale(k.y * k.x).add(s.scale(k.z)),
+                c.add(v.scale(k.y * k.y)),
+                v.scale(k.y * k.z).sub(s.scale(k.x)),
+            ],
+            [
+                v.scale(k.z * k.x).sub(s.scale(k.y)),
+                v.scale(k.z * k.y).add(s.scale(k.x)),
+                c.add(v.scale(k.z * k.z)),
+            ],
+        ];
+        let o = D3::constant(origin);
+        let turned = Pose {
+            r,
+            t: D3::constant(Vec3::ZERO),
+        };
+        Pose {
+            r,
+            t: o.sub(turned.vector(o)),
+        }
+    }
+
+    fn vector(&self, v: D3) -> D3 {
+        let r = &self.r;
+        D3(std::array::from_fn(|i| {
+            r[i][0]
+                .mul(v.0[0])
+                .add(r[i][1].mul(v.0[1]))
+                .add(r[i][2].mul(v.0[2]))
+        }))
+    }
+
+    fn back_vector(&self, v: D3) -> D3 {
+        let r = &self.r;
+        D3(std::array::from_fn(|i| {
+            r[0][i]
+                .mul(v.0[0])
+                .add(r[1][i].mul(v.0[1]))
+                .add(r[2][i].mul(v.0[2]))
+        }))
+    }
+
+    fn then(&self, next: &Pose) -> Pose {
+        let r = std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                next.r[i][0]
+                    .mul(self.r[0][j])
+                    .add(next.r[i][1].mul(self.r[1][j]))
+                    .add(next.r[i][2].mul(self.r[2][j]))
+            })
+        });
+        Pose {
+            r,
+            t: next.vector(self.t).add(next.t),
+        }
+    }
+}
+
+fn pose(m: &Motion, tau: D) -> Option<Pose> {
+    Some(match m {
+        Motion::Slide(d) => Pose::translation(D3::along(*d, tau)),
+        Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } => Pose::rotation(
+            *origin,
+            axis.unit_or_zero(),
+            tau.scale(to - from).plus(*from),
+        ),
+        Motion::Screw { screw, from, to } => {
+            let k = screw.axis.unit_or_zero();
+            let turn = tau.scale(to - from).plus(*from);
+            Pose::rotation(screw.origin, k, turn.scale(screw.sign))
+                .then(&Pose::translation(D3::along(k * screw.rise, turn)))
+        }
+        Motion::Along { .. } => return None,
+        Motion::Then(a, b) => pose(a, tau)?.then(&pose(b, tau)?),
+    })
+}
+
+/// The body twist `(ω, v)` over the span `tau` runs over, with its derivatives: `None` for a
+/// frame along a path. As [`Motion::body_twist_jet`], which it bounds.
+fn twist(m: &Motion, tau: D) -> Option<(D3, D3)> {
+    match m {
+        Motion::Slide(_) | Motion::Turn { .. } | Motion::Screw { .. } => {
+            // The same at every instant; widened past the rounding of its computation.
+            let tw = m.body_twist(0.0);
+            let wide = |v: Vec3| {
+                let e = 16.0 * f64::EPSILON * v.norm();
+                D3(std::array::from_fn(|k| D {
+                    v: Iv::point(v[k]).spread(e),
+                    d: Iv::ZERO,
+                }))
+            };
+            Some((wide(tw.omega), wide(tw.v)))
+        }
+        Motion::Along { .. } => None,
+        Motion::Then(a, b) => {
+            let pa = pose(a, tau)?;
+            let (oa, va) = twist(a, tau)?;
+            let (ob, vb) = twist(b, tau)?;
+            let omega = pa.back_vector(ob).add(oa);
+            let v = pa.back_vector(vb.sub(pa.t.cross(ob))).add(va);
+            Some((omega, v))
+        }
+    }
+}
