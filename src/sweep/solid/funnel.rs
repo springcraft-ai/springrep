@@ -839,3 +839,162 @@ fn twist(m: &Motion, tau: D) -> Option<(D3, D3)> {
         }
     }
 }
+
+/// The places `(u, τ)` where a torus over `u` in `us` grazes along its whole meridian at `u` while
+/// `motion` runs over `span`: its rate is `a cos v + b sin v` on the meridian at `u`, with
+/// `a = ⟨e(u), V⟩` and `b = ⟨z, V⟩ − R⟨t(u), ω⟩`, `V` the velocity of the frame's origin, `e` and
+/// `t` the meridian's radial and tangent directions and `R` the core radius, so it grazes along
+/// the whole meridian where `a` and `b` vanish together. Each is proved the one zero of `(a, b)`
+/// in a box by Krawczyk's test (R. Krawczyk, "Newton-Algorithmen zur Bestimmung von Nullstellen
+/// mit Fehlerschranken", Computing 4, 1969; Moore, Kearfott and Cloud, sec. 8.4), the rest of
+/// the prism shown free of zeros by bounds of `a` and `b`. Where neither decides a box, as where
+/// the two vanish together along a curve, the search refuses.
+pub(crate) fn meridians(
+    run: &Run,
+    torus: &crate::geom::Torus,
+    us: (f64, f64),
+    motion: &Motion,
+    span: (f64, f64),
+) -> Result<Vec<[f64; 2]>> {
+    if twist(motion, D::var(span.0, span.1)).is_none() {
+        return Err(Error::Unsupported(
+            "a funnel of a motion along a path, whose velocity has no bound here".into(),
+        ));
+    }
+    let whole = (us.1 - us.0 - std::f64::consts::TAU).abs() <= 1e-12;
+    // A zero on the box's side is in no box's inside: the box reaches a little past the face and
+    // the span, and what lies past them is dropped after.
+    let (du, dt) = if whole {
+        (0.0, 1e-3 * (span.1 - span.0))
+    } else {
+        (1e-3 * (us.1 - us.0), 1e-3 * (span.1 - span.0))
+    };
+    let start = [
+        Iv::new(us.0 - du, us.1 + du),
+        Iv::new(span.0 - dt, span.1 + dt),
+    ];
+    let full = [start[0].hi - start[0].lo, start[1].hi - start[1].lo];
+    let mut stack = vec![start];
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    while let Some(x) = stack.pop() {
+        run.poll()?;
+        let (f, jac) = coefficients(torus, motion, x[0], x[1]);
+        if !f[0].holds_zero() || !f[1].holds_zero() {
+            continue;
+        }
+        let m = [x[0].mid(), x[1].mid()];
+        let (fm, jm) = coefficients(torus, motion, Iv::point(m[0]), Iv::point(m[1]));
+        let jm = jm.map(|row| row.map(Iv::mid));
+        let det = jm[0][0] * jm[1][1] - jm[0][1] * jm[1][0];
+        let split = |x: [Iv; 2], stack: &mut Vec<[Iv; 2]>| -> Result<()> {
+            let w = [x[0].hi - x[0].lo, x[1].hi - x[1].lo];
+            if w[0] <= 1e-12 * full[0] && w[1] <= 1e-12 * full[1] {
+                return Err(Error::Unsupported(
+                    "a sweep along a motion whose velocity changes on the body, of a torus that \
+                     may graze along a whole meridian over a stretch of the motion"
+                        .into(),
+                ));
+            }
+            let k = usize::from(w[1] / full[1] > w[0] / full[0]);
+            let mid = x[k].mid();
+            let (mut a, mut b) = (x, x);
+            a[k] = Iv::new(x[k].lo, mid);
+            b[k] = Iv::new(mid, x[k].hi);
+            stack.push(a);
+            stack.push(b);
+            Ok(())
+        };
+        if det == 0.0 || !det.is_finite() {
+            split(x, &mut stack)?;
+            continue;
+        }
+        let y = [
+            [jm[1][1] / det, -jm[0][1] / det],
+            [-jm[1][0] / det, jm[0][0] / det],
+        ];
+        // K(X) = m − Y F(m) + (I − Y J(X)) (X − m).
+        let k: [Iv; 2] = std::array::from_fn(|i| {
+            let step = fm[0].scale(y[i][0]).add(fm[1].scale(y[i][1]));
+            let mut s = Iv::point(m[i]).sub(step);
+            for c in 0..2 {
+                let yj = jac[0][c].scale(y[i][0]).add(jac[1][c].scale(y[i][1]));
+                let e = Iv::point(if i == c { 1.0 } else { 0.0 }).sub(yj);
+                s = s.add(e.mul(x[c].sub(Iv::point(m[c]))));
+            }
+            s
+        });
+        if (0..2).any(|i| k[i].meet(x[i]).is_none()) {
+            continue;
+        }
+        if (0..2).all(|i| k[i].lo > x[i].lo && k[i].hi < x[i].hi) {
+            // The one zero, in `K`: Newton's steps from its middle stay in it.
+            let mut p = [k[0].mid(), k[1].mid()];
+            for _ in 0..8 {
+                let (fp, jp) = coefficients(torus, motion, Iv::point(p[0]), Iv::point(p[1]));
+                let (fp, jp) = (fp.map(Iv::mid), jp.map(|r| r.map(Iv::mid)));
+                let d = jp[0][0] * jp[1][1] - jp[0][1] * jp[1][0];
+                let s = [
+                    (jp[1][1] * fp[0] - jp[0][1] * fp[1]) / d,
+                    (jp[0][0] * fp[1] - jp[1][0] * fp[0]) / d,
+                ];
+                let next = [p[0] - s[0], p[1] - s[1]];
+                if !(0..2).all(|i| k[i].lo <= next[i] && next[i] <= k[i].hi) {
+                    break;
+                }
+                p = next;
+            }
+            let u = if whole {
+                us.0 + (p[0] - us.0).rem_euclid(std::f64::consts::TAU)
+            } else {
+                p[0]
+            };
+            let inside = (us.0..=us.1).contains(&u) && (span.0..=span.1).contains(&p[1]);
+            let again = out.iter().any(|q| {
+                (q[1] - p[1]).abs() <= 1e-12 * full[1] && (q[0] - u).abs() <= 1e-12 * full[0]
+            });
+            if inside && !again {
+                out.push([u, p[1]]);
+            }
+            continue;
+        }
+        // Narrowed to what `K` leaves of it, else halved.
+        let meet = [
+            k[0].meet(x[0]).expect("met above"),
+            k[1].meet(x[1]).expect("met above"),
+        ];
+        let shrunk = (0..2).all(|i| meet[i].hi - meet[i].lo <= 0.5 * (x[i].hi - x[i].lo));
+        if shrunk {
+            stack.push(meet);
+        } else {
+            split(x, &mut stack)?;
+        }
+    }
+    out.sort_by(|p, q| p[1].total_cmp(&q[1]));
+    Ok(out)
+}
+
+/// Bounds over `u` in `u` and `τ` in `tau` of a torus's two rate coefficients `(a, b)` and of
+/// their Jacobian `[[a_u, a_τ], [b_u, b_τ]]`.
+fn coefficients(
+    torus: &crate::geom::Torus,
+    motion: &Motion,
+    u: Iv,
+    tau: Iv,
+) -> ([Iv; 2], [[Iv; 2]; 2]) {
+    let fr = &torus.frame;
+    let (om, v) = twist(motion, D::var(tau.lo, tau.hi)).expect("checked in meridians");
+    // The velocity of the frame's origin.
+    let vo = v.add(om.cross(D3::constant(fr.origin)));
+    let (c, s) = (u.cos(), u.sin());
+    let e = Iv3::along(fr.x, c).add(Iv3::along(fr.y, s));
+    let t = Iv3::along(fr.x, s.neg()).add(Iv3::along(fr.y, c));
+    let z = Iv3::point(fr.z);
+    let r = torus.major;
+    let a = e.dot(vo.value());
+    let a_t = e.dot(vo.rate());
+    let a_u = t.dot(vo.value());
+    let b = z.dot(vo.value()).sub(t.dot(om.value()).scale(r));
+    let b_t = z.dot(vo.rate()).sub(t.dot(om.rate()).scale(r));
+    let b_u = e.dot(om.value()).scale(r);
+    ([a, b], [[a_u, a_t], [b_u, b_t]])
+}

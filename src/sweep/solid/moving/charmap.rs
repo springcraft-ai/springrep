@@ -8,6 +8,7 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use super::Ctx;
+use crate::sweep::solid::funnel;
 use crate::sweep::solid::motion::Twist;
 use crate::{
     Error, Result,
@@ -177,7 +178,7 @@ impl<'c, 'a> CharMap<'c, 'a> {
             .collect();
         if let Some(m) = maps.first()
             && matches!(m.kind, Kind::Harmonic { .. })
-            && m.meridian()
+            && m.meridian()?
         {
             return Err(Error::Unsupported(
                 "a sweep along a motion whose velocity changes on the body, of a torus that grazes \
@@ -212,38 +213,22 @@ impl<'c, 'a> CharMap<'c, 'a> {
         )
     }
 
-    /// Whether the coefficients wind round zero in some cell of a grid over the span and the face's
-    /// `u`: the place where they vanish together.
-    fn meridian(&self) -> bool {
-        let (n, m) = (128, 64);
-        let dom = &self.ctx.faces[self.face].dom;
-        let (lo, hi) = (dom.lo.x, dom.hi.x);
+    /// Whether the face grazes along a whole meridian over the span, at an end of it too, proved
+    /// as [`funnel::meridians`] does.
+    fn meridian(&self) -> Result<bool> {
+        let face = &self.ctx.faces[self.face];
+        let Surface::Torus(t) = &face.surface else {
+            return Ok(false);
+        };
         let span = self.ctx.span;
-        let angle = |i: usize, j: usize| {
-            let tau = span.0 + (span.1 - span.0) * i as f64 / n as f64;
-            let u = lo + (hi - lo) * j as f64 / m as f64;
-            let c = self.coefficients(tau, u);
-            c.y.atan2(c.x)
-        };
-        let turn = |a: f64, b: f64| {
-            let d = (b - a).rem_euclid(TAU);
-            if d > PI { d - TAU } else { d }
-        };
-        let grid: Vec<Vec<f64>> = (0..=n)
-            .map(|i| (0..=m).map(|j| angle(i, j)).collect())
-            .collect();
-        (0..n).any(|i| {
-            (0..m).any(|j| {
-                let ring = [
-                    grid[i][j],
-                    grid[i + 1][j],
-                    grid[i + 1][j + 1],
-                    grid[i][j + 1],
-                ];
-                let total: f64 = (0..4).map(|k| turn(ring[k], ring[(k + 1) % 4])).sum();
-                total.abs() > PI
-            })
-        })
+        let found = funnel::meridians(
+            &crate::ctx::Ctx::NONE,
+            t,
+            (face.dom.lo.x, face.dom.hi.x),
+            self.ctx.motion,
+            span,
+        )?;
+        Ok(!found.is_empty())
     }
 
     fn surface(&self) -> &Surface {
@@ -347,11 +332,10 @@ impl<'c, 'a> CharMap<'c, 'a> {
     fn slope(&self, tau: f64, uv: Vec2, along: usize) -> Option<f64> {
         let g = self.ctx.faces[self.face].graph.as_ref()?;
         let p = [uv.x, uv.y, tau];
-        if let Some(sh) = g
-            .funnel
-            .sheets
-            .iter()
-            .find(|sh| sh.along == along && (0..3).all(|k| sh.lo[k] <= p[k] && p[k] <= sh.hi[k]))
+        if let Some(sh) =
+            g.funnel.sheets.iter().find(|sh| {
+                sh.along == along && (0..3).all(|k| sh.lo[k] <= p[k] && p[k] <= sh.hi[k])
+            })
         {
             return Some(if sh.rising { 1.0 } else { -1.0 });
         }
@@ -520,7 +504,9 @@ impl<'c, 'a> CharMap<'c, 'a> {
                 let (mine, other) = if minus { (m, p) } else { (p, m) };
                 gap(uv.x, mine) <= gap(uv.x, other)
             }),
-            Kind::Solved { along, rising } => self.slope(tau, uv, along).is_some_and(|d| (d > 0.0) == rising),
+            Kind::Solved { along, rising } => self
+                .slope(tau, uv, along)
+                .is_some_and(|d| (d > 0.0) == rising),
             _ => true,
         }
     }

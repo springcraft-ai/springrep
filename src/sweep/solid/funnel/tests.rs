@@ -556,3 +556,35 @@ fn the_twist_bounds_hold_the_motion() {
         }
     }
 }
+
+// The instant and core point where the ring above grazes along a whole meridian are proved the one
+// zero of the rate's two coefficients, which read the velocity of the core point along its radial
+// and along the axis; a ring slid in its own plane grazes along two whole meridians all the while,
+// which is refused.
+#[test]
+fn a_ring_s_whole_meridian_instants_are_proved() {
+    let Surface::Torus(t) = ring(0.22) else {
+        unreachable!()
+    };
+    let m = meridian_tumble();
+    let found = meridians(&Run::NONE, &t, (0.0, TAU), &m, (0.0, 1.0)).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let [u, tau] = found[0];
+    let w = m.body_twist(tau).at(t.frame.origin + t.frame.radial(u));
+    let (a, b) = (w.dot(t.frame.radial(u)), w.dot(t.frame.z));
+    assert!(a.hypot(b) < 1e-12 * w.norm(), "{u} {tau}: {a} {b}");
+
+    let ring = crate::geom::Torus {
+        frame: Frame::WORLD,
+        major: 2.0,
+        minor: 0.5,
+    };
+    let slid = then(
+        Motion::Slide(Vec3::new(1.0, 0.0, 0.0)),
+        Motion::Slide(Vec3::new(2.0, 0.0, 0.0)),
+    );
+    assert!(matches!(
+        meridians(&Run::NONE, &ring, (0.0, TAU), &slid, (0.0, 1.0)),
+        Err(Error::Unsupported(_))
+    ));
+}

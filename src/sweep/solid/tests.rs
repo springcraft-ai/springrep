@@ -1918,7 +1918,9 @@ fn a_drum_turned_while_slid_sweeps_the_strip_about_its_axis_s_path() {
         (1.0, 0.0),
     ];
     let w = vec![1.0, h, 1.0, h, 1.0, h, 1.0, h, 1.0];
-    let knots = vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0];
+    let knots = vec![
+        0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+    ];
     let ctrl = pts.iter().map(|&(x, y)| Point3::new(x, y, 0.0)).collect();
     let curve = NurbsCurve::new(2, knots, ctrl, Some(w)).unwrap();
     let rim = Profile::outline(vec![NamedSegment::new(
@@ -1936,7 +1938,10 @@ fn a_drum_turned_while_slid_sweeps_the_strip_about_its_axis_s_path() {
     let mut swapped = 0;
     for f in extruded.face_ids() {
         let s = &extruded.face(f).surface;
-        let wide = (crate::math::Vec2::new(0.0, -1.0), crate::math::Vec2::new(1.0, 3.0));
+        let wide = (
+            crate::math::Vec2::new(0.0, -1.0),
+            crate::math::Vec2::new(1.0, 3.0),
+        );
         if let Some(n) = funnel::spline_form(s, wide) {
             spline.face_mut(f).surface = crate::geom::Surface::Nurbs(Box::new(n));
             swapped += 1;

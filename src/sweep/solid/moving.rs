@@ -23,8 +23,8 @@ use crate::hash::HashMap;
 use std::rc::Rc;
 
 use super::cut::{self, Cut};
-use super::motion::{Motion, Twist};
 use super::funnel::{self, Funnel};
+use super::motion::{Motion, Twist};
 use super::trim;
 use crate::{
     Error, Result, boolean,
