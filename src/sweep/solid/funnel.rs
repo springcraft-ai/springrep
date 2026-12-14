@@ -876,101 +876,141 @@ pub(crate) fn meridians(
     let full = [start[0].hi - start[0].lo, start[1].hi - start[1].lo];
     let mut stack = vec![start];
     let mut out: Vec<[f64; 2]> = Vec::new();
+    // The boxes each found zero is proved the one zero of: a zero in one is that zero.
+    let mut proofs: Vec<[Iv; 2]> = Vec::new();
+    let split = |x: [Iv; 2], stack: &mut Vec<[Iv; 2]>| -> Result<()> {
+        let w = [x[0].hi - x[0].lo, x[1].hi - x[1].lo];
+        if w[0] <= 1e-12 * full[0] && w[1] <= 1e-12 * full[1] {
+            return Err(Error::Unsupported(
+                "a sweep along a motion whose velocity changes on the body, of a torus that \
+                 may graze along a whole meridian over a stretch of the motion"
+                    .into(),
+            ));
+        }
+        let k = usize::from(w[1] / full[1] > w[0] / full[0]);
+        let mid = x[k].mid();
+        let (mut a, mut b) = (x, x);
+        a[k] = Iv::new(x[k].lo, mid);
+        b[k] = Iv::new(mid, x[k].hi);
+        stack.push(a);
+        stack.push(b);
+        Ok(())
+    };
     while let Some(x) = stack.pop() {
         run.poll()?;
-        let (f, jac) = coefficients(torus, motion, x[0], x[1]);
-        if !f[0].holds_zero() || !f[1].holds_zero() {
-            continue;
-        }
-        let m = [x[0].mid(), x[1].mid()];
-        let (fm, jm) = coefficients(torus, motion, Iv::point(m[0]), Iv::point(m[1]));
-        let jm = jm.map(|row| row.map(Iv::mid));
-        let det = jm[0][0] * jm[1][1] - jm[0][1] * jm[1][0];
-        let split = |x: [Iv; 2], stack: &mut Vec<[Iv; 2]>| -> Result<()> {
-            let w = [x[0].hi - x[0].lo, x[1].hi - x[1].lo];
-            if w[0] <= 1e-12 * full[0] && w[1] <= 1e-12 * full[1] {
-                return Err(Error::Unsupported(
-                    "a sweep along a motion whose velocity changes on the body, of a torus that \
-                     may graze along a whole meridian over a stretch of the motion"
-                        .into(),
-                ));
-            }
-            let k = usize::from(w[1] / full[1] > w[0] / full[0]);
-            let mid = x[k].mid();
-            let (mut a, mut b) = (x, x);
-            a[k] = Iv::new(x[k].lo, mid);
-            b[k] = Iv::new(mid, x[k].hi);
-            stack.push(a);
-            stack.push(b);
-            Ok(())
-        };
-        if det == 0.0 || !det.is_finite() {
-            split(x, &mut stack)?;
-            continue;
-        }
-        let y = [
-            [jm[1][1] / det, -jm[0][1] / det],
-            [-jm[1][0] / det, jm[0][0] / det],
-        ];
-        // K(X) = m − Y F(m) + (I − Y J(X)) (X − m).
-        let k: [Iv; 2] = std::array::from_fn(|i| {
-            let step = fm[0].scale(y[i][0]).add(fm[1].scale(y[i][1]));
-            let mut s = Iv::point(m[i]).sub(step);
-            for c in 0..2 {
-                let yj = jac[0][c].scale(y[i][0]).add(jac[1][c].scale(y[i][1]));
-                let e = Iv::point(if i == c { 1.0 } else { 0.0 }).sub(yj);
-                s = s.add(e.mul(x[c].sub(Iv::point(m[c]))));
-            }
-            s
-        });
-        if (0..2).any(|i| k[i].meet(x[i]).is_none()) {
-            continue;
-        }
-        if (0..2).all(|i| k[i].lo > x[i].lo && k[i].hi < x[i].hi) {
-            // The one zero, in `K`: Newton's steps from its middle stay in it.
-            let mut p = [k[0].mid(), k[1].mid()];
-            for _ in 0..8 {
-                let (fp, jp) = coefficients(torus, motion, Iv::point(p[0]), Iv::point(p[1]));
-                let (fp, jp) = (fp.map(Iv::mid), jp.map(|r| r.map(Iv::mid)));
-                let d = jp[0][0] * jp[1][1] - jp[0][1] * jp[1][0];
-                let s = [
-                    (jp[1][1] * fp[0] - jp[0][1] * fp[1]) / d,
-                    (jp[0][0] * fp[1] - jp[1][0] * fp[0]) / d,
-                ];
-                let next = [p[0] - s[0], p[1] - s[1]];
-                if !(0..2).all(|i| k[i].lo <= next[i] && next[i] <= k[i].hi) {
-                    break;
+        let verdict = match krawczyk(torus, motion, x) {
+            Krawczyk::Unknown(meet) => {
+                // A zero on the box's side is in no box's inside, however far it is halved: the
+                // box widened by a tenth each way may hold it inside.
+                let wide: [Iv; 2] = std::array::from_fn(|i| {
+                    let r = 0.55 * (x[i].hi - x[i].lo);
+                    Iv::new(x[i].mid() - r, x[i].mid() + r)
+                });
+                match krawczyk(torus, motion, wide) {
+                    Krawczyk::One(k) => Some((k, wide)),
+                    _ => {
+                        let shrunk =
+                            (0..2).all(|i| meet[i].hi - meet[i].lo <= 0.5 * (x[i].hi - x[i].lo));
+                        if shrunk {
+                            stack.push(meet);
+                        } else {
+                            split(x, &mut stack)?;
+                        }
+                        None
+                    }
                 }
-                p = next;
             }
-            let u = if whole {
-                us.0 + (p[0] - us.0).rem_euclid(std::f64::consts::TAU)
-            } else {
-                p[0]
-            };
-            let inside = (us.0..=us.1).contains(&u) && (span.0..=span.1).contains(&p[1]);
-            let again = out.iter().any(|q| {
-                (q[1] - p[1]).abs() <= 1e-12 * full[1] && (q[0] - u).abs() <= 1e-12 * full[0]
-            });
-            if inside && !again {
-                out.push([u, p[1]]);
+            Krawczyk::One(k) => Some((k, x)),
+            Krawczyk::None => None,
+        };
+        let Some((k, proof)) = verdict else {
+            continue;
+        };
+        // The one zero, in `K`: Newton's steps from its middle stay in it.
+        let mut p = [k[0].mid(), k[1].mid()];
+        for _ in 0..8 {
+            let (fp, jp) = coefficients(torus, motion, Iv::point(p[0]), Iv::point(p[1]));
+            let (fp, jp) = (fp.map(Iv::mid), jp.map(|r| r.map(Iv::mid)));
+            let d = jp[0][0] * jp[1][1] - jp[0][1] * jp[1][0];
+            let s = [
+                (jp[1][1] * fp[0] - jp[0][1] * fp[1]) / d,
+                (jp[0][0] * fp[1] - jp[1][0] * fp[0]) / d,
+            ];
+            let next = [p[0] - s[0], p[1] - s[1]];
+            if !(0..2).all(|i| k[i].lo <= next[i] && next[i] <= k[i].hi) {
+                break;
             }
+            p = next;
+        }
+        let held = |b: &[Iv; 2]| (0..2).all(|i| b[i].lo <= p[i] && p[i] <= b[i].hi);
+        if proofs.iter().any(held) {
             continue;
         }
-        // Narrowed to what `K` leaves of it, else halved.
-        let meet = [
-            k[0].meet(x[0]).expect("met above"),
-            k[1].meet(x[1]).expect("met above"),
-        ];
-        let shrunk = (0..2).all(|i| meet[i].hi - meet[i].lo <= 0.5 * (x[i].hi - x[i].lo));
-        if shrunk {
-            stack.push(meet);
+        proofs.push(proof);
+        let u = if whole {
+            us.0 + (p[0] - us.0).rem_euclid(std::f64::consts::TAU)
         } else {
-            split(x, &mut stack)?;
+            p[0]
+        };
+        let inside = (us.0..=us.1).contains(&u) && (span.0..=span.1).contains(&p[1]);
+        let again = out
+            .iter()
+            .any(|q| (q[1] - p[1]).abs() <= 1e-12 * full[1] && (q[0] - u).abs() <= 1e-12 * full[0]);
+        if inside && !again {
+            out.push([u, p[1]]);
         }
     }
     out.sort_by(|p, q| p[1].total_cmp(&q[1]));
     Ok(out)
+}
+
+/// What Krawczyk's test tells of a box `X` of `(u, τ)` for a torus's two rate coefficients.
+enum Krawczyk {
+    /// No zero in it.
+    None,
+    /// One zero in it, in `K(X)`, which lies inside it.
+    One([Iv; 2]),
+    /// Undecided: any zero lies in what `K(X)` leaves of it.
+    Unknown([Iv; 2]),
+}
+
+/// Krawczyk's test on the box `x`: `K(X) = m − Y F(m) + (I − Y J(X)) (X − m)`, `Y` the inverse of
+/// the Jacobian at the middle `m`.
+fn krawczyk(torus: &crate::geom::Torus, motion: &Motion, x: [Iv; 2]) -> Krawczyk {
+    let (f, jac) = coefficients(torus, motion, x[0], x[1]);
+    if !f[0].holds_zero() || !f[1].holds_zero() {
+        return Krawczyk::None;
+    }
+    let m = [x[0].mid(), x[1].mid()];
+    let (fm, jm) = coefficients(torus, motion, Iv::point(m[0]), Iv::point(m[1]));
+    let jm = jm.map(|row| row.map(Iv::mid));
+    let det = jm[0][0] * jm[1][1] - jm[0][1] * jm[1][0];
+    if det == 0.0 || !det.is_finite() {
+        return Krawczyk::Unknown(x);
+    }
+    let y = [
+        [jm[1][1] / det, -jm[0][1] / det],
+        [-jm[1][0] / det, jm[0][0] / det],
+    ];
+    let k: [Iv; 2] = std::array::from_fn(|i| {
+        let step = fm[0].scale(y[i][0]).add(fm[1].scale(y[i][1]));
+        let mut s = Iv::point(m[i]).sub(step);
+        for c in 0..2 {
+            let yj = jac[0][c].scale(y[i][0]).add(jac[1][c].scale(y[i][1]));
+            let e = Iv::point(if i == c { 1.0 } else { 0.0 }).sub(yj);
+            s = s.add(e.mul(x[c].sub(Iv::point(m[c]))));
+        }
+        s
+    });
+    let meet: [Option<Iv>; 2] = std::array::from_fn(|i| k[i].meet(x[i]));
+    let [Some(m0), Some(m1)] = meet else {
+        return Krawczyk::None;
+    };
+    if (0..2).all(|i| k[i].lo > x[i].lo && k[i].hi < x[i].hi) {
+        Krawczyk::One(k)
+    } else {
+        Krawczyk::Unknown([m0, m1])
+    }
 }
 
 /// Bounds over `u` in `u` and `τ` in `tau` of a torus's two rate coefficients `(a, b)` and of

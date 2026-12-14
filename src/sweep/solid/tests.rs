@@ -699,6 +699,62 @@ fn a_torus_grazing_along_a_whole_meridian_is_refused() {
     ));
 }
 
+// A ring turned about two skew lines at once grazes along a whole meridian at one instant, where
+// its grazing curves cross over from one side of the meridian to the other: the motion's spans
+// meet there. The sweep is a valid solid holding the ring whole where the motion starts, at that
+// instant and where it ends: what it shares with the ring placed there is the ring, 2π²r²R.
+#[test]
+#[ignore = "needs envelope faces built from the funnel's cells (stage 2b)"]
+fn a_ring_grazing_along_a_whole_meridian_for_an_instant_sweeps_a_solid_holding_it() {
+    let (minor, major) = (0.22, 1.0);
+    let frame = Frame::new(Point3::new(3.0, 0.0, 2.0), Vec3::Z, Vec3::X).unwrap();
+    let ring = crate::primitive::torus(&frame, major, minor, "ring").unwrap();
+    let (h, a, b) = (
+        std::f64::consts::FRAC_1_SQRT_2,
+        45f64.to_radians(),
+        20f64.to_radians(),
+    );
+    let (from, to) = (-100f64.to_radians(), 100f64.to_radians());
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::new(2.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: 0.7 * from,
+            to: 0.7 * to,
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::new(0.0, h * a.cos(), h * a.sin()),
+            axis: Vec3::new(b.cos(), b.sin() * a.cos(), b.sin() * a.sin()),
+            from,
+            to,
+        }),
+    );
+    let crate::geom::Surface::Torus(t) = &ring.face(ring.face_ids().next().unwrap()).surface else {
+        unreachable!()
+    };
+    let found = funnel::meridians(
+        &crate::ctx::Ctx::NONE,
+        t,
+        (0.0, 2.0 * PI),
+        &motion,
+        (0.0, 1.0),
+    )
+    .unwrap();
+    assert_eq!(found.len(), 1);
+    let b = solid(&ring, &motion, "sw").unwrap();
+    let issues = check::check(&b);
+    assert!(issues.is_empty(), "{issues:?}");
+    let want = 2.0 * PI * PI * minor * minor * major;
+    for tau in [0.0, found[0][1], 1.0] {
+        let mut placed = ring.clone();
+        placed.transform(&motion.rate(tau).0);
+        let common =
+            crate::boolean::boolean(&b, &placed, crate::boolean::Op::Intersection).unwrap();
+        let got = measure::volume(&common);
+        assert!(rel(got, want) < 1e-6, "{tau}: {got} against {want}");
+    }
+}
+
 // A torus turned a quarter as fast about a vertical line as the frame it is seen from turns about
 // a level one. The grazing curve where the span starts runs round the tube across a sheet whose map
 // nearly drops rank, where projecting its points lands up to 2e-2 mm off the sheet; its pcurve is
