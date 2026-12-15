@@ -39,6 +39,9 @@ pub(super) struct Plane {
     pub ids: Vec<Option<usize>>,
     pub links: Vec<Link>,
     pub along: Vec<Along>,
+    /// Whether each link's points are its side exactly, a straight segment of the plane between
+    /// each two: a span end's line of one instant. Every other side is a curve the points sample.
+    pub exact: Vec<bool>,
     scale: Vec2,
     by_id: HashMap<usize, Vec<usize>>,
     /// Whether the plane is an edge's, whose sweep is a cross-cap at each pinch on it.
@@ -56,6 +59,7 @@ impl Plane {
             ids: Vec::new(),
             links: Vec::new(),
             along: Vec::new(),
+            exact: Vec::new(),
             scale,
             by_id: HashMap::default(),
             pinched: false,
@@ -85,11 +89,24 @@ impl Plane {
     }
 
     pub(super) fn link(&mut self, a: usize, b: usize, pts: Vec<Vec2>, along: Along) {
+        self.link_as(a, b, pts, along, false);
+    }
+
+    /// [`Plane::link`], `exact` where the points are the side exactly ([`Plane::exact`]).
+    pub(super) fn link_as(
+        &mut self,
+        a: usize,
+        b: usize,
+        pts: Vec<Vec2>,
+        along: Along,
+        exact: bool,
+    ) {
         if a == b && pts.len() <= 2 {
             return;
         }
         self.links.push(Link { a, b, pts });
         self.along.push(along);
+        self.exact.push(exact);
     }
 
     pub(super) fn regions(&self, reach: f64) -> Result<Vec<Region>> {

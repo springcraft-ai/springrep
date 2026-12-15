@@ -290,11 +290,13 @@ fn build_plane(
                 let pq = &ctx.pieces[q];
                 let a = plane.node(Vec2::new(tau, xs[i]), Some(pq.v0));
                 let b = plane.node(Vec2::new(tau, xs[i + 1]), Some(pq.v1));
-                plane.link(
+                // The line of the instant `tau`, exactly.
+                plane.link_as(
                     a,
                     b,
                     vec![Vec2::new(tau, xs[i]), Vec2::new(tau, xs[i + 1])],
                     Along::Piece(q, true),
+                    true,
                 );
                 ends.push(q);
             }
