@@ -583,4 +583,54 @@ impl<'c, 'a> CharMap<'c, 'a> {
     pub(super) fn normal(&self, uv: Vec2) -> Vec3 {
         self.surface().normal(uv.x, uv.y) * self.ctx.faces[self.face].out
     }
+
+    // The map's plane read through its points alone: callers never take a coordinate of the plane
+    // for the instant, so a map whose plane has other coordinates serves them as well.
+
+    /// The instant at the plane's point `q`.
+    pub(super) fn tau(&self, q: Vec2) -> f64 {
+        q.x
+    }
+
+    /// The plane's corners: the span by the coordinate's range.
+    pub(super) fn bounds(&self) -> (Vec2, Vec2) {
+        let (span, range) = (self.ctx.span, self.range());
+        (Vec2::new(span.0, range.0), Vec2::new(span.1, range.1))
+    }
+
+    /// Whether each of the plane's two ends along its first coordinate lies at an end of the span
+    /// where the face moves within its own surface, where the curve is read a hair inside.
+    pub(super) fn held(&self) -> (bool, bool) {
+        self.ctx.bounds.held
+    }
+
+    /// The face's point at the plane's point `q`, in its parameters.
+    pub(super) fn uv_at(&self, q: Vec2) -> Option<Vec2> {
+        self.uv(q.x, q.y)
+    }
+
+    /// The face's point at the plane's point `q`, on the body.
+    pub(super) fn point_at(&self, q: Vec2) -> Option<Point3> {
+        self.point(q.x, q.y)
+    }
+
+    /// The sheet's point at the plane's point `q`, carried to where the body is then.
+    pub(super) fn place(&self, q: Vec2) -> Option<Point3> {
+        Some(self.ctx.pose(self.tau(q)).point(self.point_at(q)?))
+    }
+
+    /// The plane's point where the curve at `tau` passes the face's point `uv`.
+    pub(super) fn plane_of(&self, tau: f64, uv: Vec2) -> Option<Vec2> {
+        Some(Vec2::new(tau, self.coord(tau, uv)?))
+    }
+
+    /// The sheet's point and the face's outward normal at the plane's point `q`, carried to where
+    /// the body is then, as jets in the plane's two coordinates (variables 0 and 1). `None` where
+    /// [`CharMap::uv_jet`] or the motion's pose has none.
+    pub(super) fn sheet_jet(&self, q: Vec2) -> Option<(Jet3, Jet3)> {
+        let uv = self.uv_jet(q.x, q.y)?;
+        let (p, n) = self.point_jet(uv)?;
+        let pose = self.ctx.motion.pose_jet(Jet::var(0, q.x))?;
+        Some((pose.point(p), pose.vector(n)))
+    }
 }

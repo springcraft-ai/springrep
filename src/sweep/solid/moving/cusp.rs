@@ -36,7 +36,6 @@ pub(super) fn surface_folds_in(
     plane: &Plane,
     region: &Region,
     map: &dyn Fn(Vec2) -> Point3,
-    span: (f64, f64),
 ) -> bool {
     let Surface::Nurbs(ns) = surface else {
         return false;
@@ -53,7 +52,7 @@ pub(super) fn surface_folds_in(
     }
     let scale = plane.scale();
     let h = Vec2::new(
-        1e-6 * (span.1 - span.0).max(1e-300),
+        1e-6 * plane.scale().x.max(1e-300),
         1e-6 * (hi.y - lo.y).max(1e-300),
     );
     let normal = |q: Vec2| {
@@ -220,19 +219,19 @@ pub(super) fn plan(
     regions: &[Region],
     removed: &[bool],
 ) -> Result<Option<CuspPlan>> {
-    let sheet = Sheet::new(ctx, map);
-    let (span, len) = (ctx.span, sheet.len);
-    let mid_tau = 0.5 * (span.0 + span.1);
+    let sheet = Sheet::new(map);
+    let ((blo, bhi), len) = (map.bounds(), sheet.len);
     if sheet
-        .d1(Vec2::new(mid_tau, sheet.lo.y + 0.5 * len.y))
+        .d1(Vec2::new(0.5 * (blo.x + bhi.x), sheet.lo.y + 0.5 * len.y))
         .is_none()
     {
         return Ok(None);
     }
-    // Clamp τ a hair inside a held span end where `uv_jet` is degenerate (L'Hôpital limit).
-    let tau_eps = 1e-7 * (span.1 - span.0);
-    let tau_lo = span.0 + if ctx.bounds.held.0 { tau_eps } else { 0.0 };
-    let tau_hi = span.1 - if ctx.bounds.held.1 { tau_eps } else { 0.0 };
+    // Clamp the plane's first coordinate a hair inside an end on a held span end, where `uv_jet`
+    // is degenerate (L'Hôpital limit).
+    let (held, eps) = (map.held(), 1e-7 * (bhi.x - blo.x));
+    let tau_lo = blo.x + if held.0 { eps } else { 0.0 };
+    let tau_hi = bhi.x - if held.1 { eps } else { 0.0 };
     let clamp_q = |q: Vec2| Vec2::new(q.x.clamp(tau_lo, tau_hi), q.y);
     let cusp_at = |q: Vec2| sheet.cusp(clamp_q(q));
 
@@ -623,8 +622,8 @@ pub(super) fn plan(
     }
 
     let place = |q: Vec2| -> Point3 {
-        let p = map.point(q.x, q.y).unwrap_or(Point3::ZERO);
-        ctx.pose(q.x).point(p)
+        let p = map.point_at(q).unwrap_or(Point3::ZERO);
+        ctx.pose(map.tau(q)).point(p)
     };
     let snap_end = |br: &BoundRoot| -> Point3 {
         let link = &plane.links[br.link];

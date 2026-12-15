@@ -250,10 +250,7 @@ pub(super) fn face(
             hi = hi.max(p.y);
         }
     }
-    let h = Vec2::new(
-        1e-6 * (ctx.span.1 - ctx.span.0),
-        1e-6 * (hi - lo).max(1e-300),
-    );
+    let h = Vec2::new(1e-6 * plane.scale().x, 1e-6 * (hi - lo).max(1e-300));
     let normal = |q: Vec2| {
         let dx = map(q + Vec2::new(h.x, 0.0)) - map(q - Vec2::new(h.x, 0.0));
         let dy = map(q + Vec2::new(0.0, h.y)) - map(q - Vec2::new(0.0, h.y));
@@ -263,7 +260,7 @@ pub(super) fn face(
     let flip = here.dot(outward) < 0.0;
     // Whether the map turns over strictly inside the face, certified without a parameter grid via
     // conservative Bézier patch tangent cones (Sederberg and Meyers 1988, §4).
-    let folds = super::cusp::surface_folds_in(&surface, plane, region, map, ctx.span);
+    let folds = super::cusp::surface_folds_in(&surface, plane, region, map);
     // A region far thinner than it is long, as where a cylinder's grazing curve runs nearly along
     // its rulings and spans almost no `u`, is a sliver of the plane on a surface stretched across
     // it; such a face is refused.
