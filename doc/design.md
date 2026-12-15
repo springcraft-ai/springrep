@@ -1674,11 +1674,23 @@ default's, bit for bit.
 
 - **`keep`** names faces by points: a pocket or a boss the rounds would pass over. Each feature,
   the kept faces that share edges, is taken out with `delete_faces`, one after another; the rounds
-  are made on that solid, whatever their sizes and section; and the result is those rounds less
-  what closing the gaps filled, with what it took away. A kept hole is so drilled through its
-  round, a kept boss stands on through it, and a pocket under a round that fills is left as it
-  was, the fill run on over its mouth. An edge picked by id is the edge of the bare solid it lies
-  along, so the two halves of an edge a kept notch parts are one edge with one size.
+  are made on that solid, whatever their sizes and section; and the feature is made again as its
+  own tool. Where the round cuts a pocket's material or fills round a boss, that is the rounds
+  less what closing the gaps filled, with what it took away: a kept hole is drilled through its
+  round, a kept boss stands on through it. Where the round works against the feature, filling
+  over a pocket's mouth or cutting under a boss's foot, the feature's walls run on: at each face
+  it opened into or stood on, the space on the feature's side of each wall that meets that face,
+  past the face and short of the feature's other such faces, within a box that clears the round.
+  It is cut from the fill outside the bare solid, so a hole stays open through a fill, or the
+  bare solid's part of it is put back, so a boss stands on the round. The walls run on are planes,
+  cylinders and cones, built as a round's own trims are (`cube`, `bounded`); a feature to run on
+  along any other wall is `Error::Unsupported`, naming `keep`, and so is one whose walls run on
+  meet each other or the body before they clear the round: a way out of a pocket still closed, a
+  way into the body from a boss still open, or a void the solid did not have. A sealed void, or a
+  boss over a gap, is never a result. The space is the walls' sides met, so it is a pocket's own
+  outline only where that is convex; another outline fails those checks and is refused. An edge
+  picked by id is the edge of the bare solid it lies along, so the two halves of an edge a kept
+  notch parts are one edge with one size.
 - **`fallback: refuse`** refuses, as `Error::InvalidInput`, a round whose ball has a rim to ride
   and is made run straight on and cut instead: wherever the kernel would make that round by
   default, as where the rim turns more tightly than the ball. It is told from a round no way

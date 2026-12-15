@@ -5,7 +5,7 @@ use crate::{
     Error, Result,
     ctx::Ctx,
     error::invalid,
-    math::{Point3, Vec2},
+    math::{Point3, Vec2, Vec3},
     tol,
     topo::{Brep, EdgeId, FaceId},
 };
@@ -454,10 +454,13 @@ fn check_keep(body: &Brep, picked: &[Picked], keep: &[Point3]) -> Result<()> {
     Ok(())
 }
 
-/// [`fillet_in`] with the features of `options.keep` put back after the rounds are made: with
+/// [`fillet_in`] with the features of `options.keep` made again after the rounds are: with
 /// `bare` the body less the kept faces, its gaps closed by their neighbours run on, the rounds
-/// of `bare`, less what closing the gaps filled, with what it took away. Each edge picked by id
-/// is the edge of `bare` it lies along, two that closing a gap joins being one.
+/// of `bare`, less what closing the gaps filled, with what it took away. Where a round fills
+/// over a pocket's mouth, the pocket is cut on through the fill by its walls run on, and where
+/// one cuts under a boss, the boss is run on down to the round ([`Kept::run_on`]); a feature
+/// that cannot be is refused, never left a closed void or standing over a gap. Each edge picked
+/// by id is the edge of `bare` it lies along, two that closing a gap joins being one.
 fn fillet_keeping(
     ctx: &Ctx,
     body: &Brep,
@@ -466,10 +469,11 @@ fn fillet_keeping(
     options: &FilletOptions,
     feature: &str,
 ) -> Result<Brep> {
-    use crate::boolean::twins::{difference, union};
+    use crate::boolean::twins::{difference, intersection, union};
     let unbuilt = |why: &str| Error::Unsupported(format!("blend setting keep: {why}"));
     // Each feature is taken out on its own: the kept faces that share edges, one after another.
     let mut bare = body.clone();
+    let mut features: Vec<Kept> = Vec::new();
     let mut left: Vec<Point3> = options.keep.clone();
     while let Some(&first) = left.first() {
         let at = |p: Point3| {
@@ -500,10 +504,15 @@ fn fillet_keeping(
             next += 1;
         }
         left.retain(|&p| !at(p).is_some_and(|f| feature.contains(&f)));
-        bare = crate::edit::twins::delete_faces(ctx, &bare, &feature).map_err(|e| match e {
-            Error::Unsupported(why) => unbuilt(&why),
-            e => e,
-        })?;
+        let closed =
+            crate::edit::twins::delete_faces(ctx, &bare, &feature).map_err(|e| match e {
+                Error::Unsupported(why) => unbuilt(&why),
+                e => e,
+            })?;
+        features.push(Kept {
+            faces: feature,
+            before: std::mem::replace(&mut bare, closed),
+        });
     }
     // The sizes given one to an edge, by the edges of `bare`.
     let sizes: Option<&[f64]> = match radius {
@@ -550,6 +559,12 @@ fn fillet_keeping(
         },
         other => other,
     };
+    let size = match radius {
+        Radius::Constant(r) => r,
+        Radius::Variable { r_from, r_to, .. } => r_from.max(r_to),
+        Radius::PerEdge(radii) => radii.iter().copied().fold(0.0, f64::max),
+        Radius::Setback { radius, setbacks } => setbacks.iter().copied().fold(radius, f64::max),
+    };
     let rounded = fillet_in(
         ctx,
         &bare,
@@ -561,14 +576,205 @@ fn fillet_keeping(
     let whole = |b: &Brep| b.solid_ids().next().is_some();
     let filled = difference(ctx, &bare, body)?;
     let taken = difference(ctx, body, &bare)?;
-    let mut out = rounded;
+    let mut out = rounded.clone();
     if whole(&filled) {
         out = difference(ctx, &out, &filled)?;
     }
     if whole(&taken) {
         out = union(ctx, &out, &taken)?;
     }
+    // A pocket a round fills over is cut on through the fill, and a boss a round cuts under is
+    // run on down to the round: each by its own walls, from the face they stood in.
+    let rays = crate::rays::Rays::new(&rounded)?;
+    let step = 1e-3 * size;
+    let mut open: Vec<Point3> = Vec::new();
+    let mut stood: Vec<Point3> = Vec::new();
+    let mut after = features.iter().skip(1).map(|k| &k.before).chain([&bare]);
+    for kept in &features {
+        let closed = after.next().expect("one solid after each feature");
+        for (pocket, part) in [
+            (true, difference(ctx, closed, &kept.before)?),
+            (false, difference(ctx, &kept.before, closed)?),
+        ] {
+            if !whole(&part) {
+                continue;
+            }
+            for (mouth, lid) in kept.mouths(&part) {
+                let past: Vec<Point3> = lid.iter().map(|&(p, n)| p + n * step).collect();
+                // Under a fill the way out of a pocket is in the rounded solid; over a cut the
+                // way into the body from a boss is out of it.
+                let worked_against = past.iter().any(|&p| {
+                    rays.side(p)
+                        == if pocket {
+                            crate::rays::Side::Inside
+                        } else {
+                            crate::rays::Side::Outside
+                        }
+                });
+                if !worked_against {
+                    continue;
+                }
+                ctx.poll()?;
+                let run_on = kept.run_on(mouth, &lid, pocket, 4.0 * size, feature)?;
+                if pocket {
+                    out = difference(ctx, &out, &difference(ctx, &run_on, &bare)?)?;
+                    open.extend(past);
+                } else {
+                    out = union(ctx, &out, &intersection(ctx, &run_on, &bare)?)?;
+                    stood.extend(past);
+                }
+            }
+        }
+    }
+    if open.is_empty() && stood.is_empty() {
+        return Ok(out);
+    }
+    // Run on, a wall may meet another or the body before it clears the round: the pocket is
+    // then not open through the fill, or the boss not down on the round.
+    let made = crate::rays::Rays::new(&out)?;
+    let voids = |b: &Brep| -> usize {
+        b.solid_ids()
+            .map(|s| b.solid(s).shells.len() - b.solid(s).outer)
+            .sum()
+    };
+    if open
+        .iter()
+        .any(|&p| made.side(p) == crate::rays::Side::Inside)
+        || stood
+            .iter()
+            .any(|&p| made.side(p) == crate::rays::Side::Outside)
+        || voids(&out) > voids(body)
+    {
+        return Err(unbuilt(
+            "a kept feature whose walls, run on through the round, meet each other or the body \
+             before they clear it",
+        ));
+    }
     Ok(out)
+}
+
+/// A feature [`FilletOptions::keep`] names: its faces in the solid it was taken out of.
+struct Kept {
+    faces: Vec<FaceId>,
+    before: Brep,
+}
+
+impl Kept {
+    /// Each face of `before` the feature opens into or stands on, with points of the feature's
+    /// own face there and the way out of it: of `part`, what taking the feature out filled or
+    /// took away, the faces on that face's surface.
+    fn mouths(&self, part: &Brep) -> Vec<(FaceId, Vec<(Point3, Vec3)>)> {
+        let b = &self.before;
+        let mut mouths: Vec<FaceId> = Vec::new();
+        for &f in &self.faces {
+            for &lp in &b.face(f).loops {
+                for &c in &b.lp(lp).coedges {
+                    for &u in b.edge_uses(b.coedge(c).edge) {
+                        let g = b.coedge_face(u);
+                        if !self.faces.contains(&g) && !mouths.contains(&g) {
+                            mouths.push(g);
+                        }
+                    }
+                }
+            }
+        }
+        mouths
+            .into_iter()
+            .map(|m| {
+                let lid: Vec<(Point3, Vec3)> = part
+                    .face_ids()
+                    .filter(|&f| {
+                        crate::boolean::same_domain(&part.face(f).surface, &b.face(m).surface)
+                    })
+                    .flat_map(|f| crate::measure::face_samples(part, f, 8))
+                    .collect();
+                (m, lid)
+            })
+            .filter(|(_, lid)| !lid.is_empty())
+            .collect()
+    }
+
+    /// The feature's walls at `mouth` run on past it within `reach` of its `lid` there: out of
+    /// the solid from a `pocket`, into it from a boss. The space on the feature's side of each
+    /// wall that meets the mouth, past the mouth's face, and short of every other face the
+    /// feature opens into or stands on.
+    fn run_on(
+        &self,
+        mouth: FaceId,
+        lid: &[(Point3, Vec3)],
+        pocket: bool,
+        reach: f64,
+        feature: &str,
+    ) -> Result<Brep> {
+        let b = &self.before;
+        let unbuilt = |why: &str| Error::Unsupported(format!("blend setting keep: {why}"));
+        let (mut lo, mut hi) = (lid[0].0, lid[0].0);
+        for &(p, _) in lid {
+            lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+        let at = lo + (hi - lo) * 0.5;
+        let reach = lo.dist(hi) + reach;
+        let step = 1e-3 * reach;
+        let meets = |f: FaceId, g: FaceId| {
+            b.face(f).loops.iter().any(|&lp| {
+                b.lp(lp).coedges.iter().any(|&c| {
+                    b.edge_uses(b.coedge(c).edge)
+                        .iter()
+                        .any(|&u| b.coedge_face(u) == g)
+                })
+            })
+        };
+        // A point of a face of the solid and the way out of the solid there.
+        let on = |f: FaceId| crate::measure::face_samples(b, f, 6).into_iter().next();
+        let mut space = super::cube(at, reach, feature)?;
+        let mut cut = |bound: super::Bound| -> Result<()> {
+            space = super::bounded(&space, &bound, at, 2.0 * reach, feature)?;
+            Ok(())
+        };
+        // Past the mouth: out of the solid from a pocket, into it from a boss.
+        let (p, n) = lid[0];
+        if let Some(face) = super::bound(b, mouth, p + n * step, true) {
+            cut(face)?;
+        }
+        for &w in self.faces.iter().filter(|&&w| meets(w, mouth)) {
+            let Some((p, n)) = on(w) else {
+                return Err(unbuilt("a kept wall with no point to run it on from"));
+            };
+            // A pocket lies out of the solid from its wall, and a boss in from it.
+            let side = p + n * if pocket { step } else { -step };
+            let Some(wall) = super::bound(b, w, side, false) else {
+                return Err(unbuilt(&format!(
+                    "a kept feature to run on through its round along {}",
+                    b.face(w).surface.a_kind()
+                )));
+            };
+            cut(wall)?;
+        }
+        // Short of the feature's other mouths: the solid's side of each.
+        let others = self.faces.iter().flat_map(|&f| {
+            b.face(f).loops.iter().flat_map(move |&lp| {
+                b.lp(lp)
+                    .coedges
+                    .iter()
+                    .flat_map(move |&c| b.edge_uses(b.coedge(c).edge).iter().copied())
+            })
+        });
+        let mut seen = vec![mouth];
+        for u in others {
+            let g = b.coedge_face(u);
+            if self.faces.contains(&g) || seen.contains(&g) {
+                continue;
+            }
+            seen.push(g);
+            if let Some((p, n)) = on(g)
+                && let Some(face) = super::bound(b, g, p - n * step, true)
+            {
+                cut(face)?;
+            }
+        }
+        Ok(space)
+    }
 }
 
 pub(super) fn fillet_in(
