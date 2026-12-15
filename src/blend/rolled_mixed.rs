@@ -316,6 +316,33 @@ fn beside(
     sew(&pieces, 0.0, feature)
 }
 
+/// The solid beside wall `f` through `p`, away from its outward normal times `sign`.
+pub(super) fn beside_wall(
+    body: &Brep,
+    f: FaceId,
+    p: Point3,
+    sign: f64,
+    past: f64,
+    feature: &str,
+) -> Result<Brep> {
+    let keep = outward(body, f, p) * sign;
+    let Some(wall) = spline_of(body, f, Some((p, past))) else {
+        return Err(Error::Unsupported(
+            "a blend cut at a wall no solid can be made beside".into(),
+        ));
+    };
+    // An extrusion whose curve was not carried on is the same surface however far along its
+    // line the spline of it runs: the solid's face is given the wall's own surface, so the
+    // two are known for one where a piece's cut face lies on the wall's.
+    let own = match (&body.face(f).surface, spline_of(body, f, None)) {
+        (s @ Surface::Extrusion(_), Some(plain)) if plain.domain().0 == wall.domain().0 => {
+            Some(s.clone())
+        }
+        _ => None,
+    };
+    beside(&wall, own, p, keep, feature)
+}
+
 /// The point `p` written to three places, for a refusal.
 fn at(p: Point3) -> String {
     format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)
@@ -757,24 +784,7 @@ pub(super) fn blend(
     };
     // The solid beside wall `f`, a spline's surface, through `p`, away from the side its outward
     // normal there, times `sign`, points to: what a piece cut at the wall loses.
-    let beside_wall = |f: FaceId, p: Point3, sign: f64| -> Result<Brep> {
-        let keep = outward(body, f, p) * sign;
-        let Some(wall) = spline_of(body, f, Some((p, past))) else {
-            return Err(Error::Unsupported(
-                "a rolling-ball fillet cut at a wall no solid can be made beside".into(),
-            ));
-        };
-        // An extrusion whose curve was not carried on is the same surface however far along its
-        // line the spline of it runs: the solid's face is given the wall's own surface, so the
-        // two are known for one where a piece's cut face lies on the wall's.
-        let own = match (&body.face(f).surface, spline_of(body, f, None)) {
-            (s @ Surface::Extrusion(_), Some(plain)) if plain.domain().0 == wall.domain().0 => {
-                Some(s.clone())
-            }
-            _ => None,
-        };
-        beside(&wall, own, p, keep, feature)
-    };
+    let beside_wall = |f, p, sign| beside_wall(body, f, p, sign, past, feature);
     // `x` less `y`, the boolean told which edges of each lie on the other's faces: a run's
     // contact on a wall is an edge of it that lies in the wall's surface, its round tangent to
     // the surface there, where the boolean would find the two only touching.
