@@ -615,7 +615,7 @@ fn fillet_keeping(
                     continue;
                 }
                 ctx.poll()?;
-                let run_on = kept.run_on(mouth, &lid, pocket, 4.0 * size, feature)?;
+                let run_on = kept.run_on(ctx, &part, mouth, &lid, pocket, 4.0 * size, feature)?;
                 if pocket {
                     out = difference(ctx, &out, &difference(ctx, &run_on, &bare)?)?;
                     open.extend(past);
@@ -697,9 +697,15 @@ impl Kept {
     /// The feature's walls at `mouth` run on past it within `reach` of its `lid` there: out of
     /// the solid from a `pocket`, into it from a boss. The space on the feature's side of each
     /// wall that meets the mouth, past the mouth's face, and short of every other face the
-    /// feature opens into or stands on.
+    /// feature opens into or stands on. Before the mouth cuts it, that space must hold all of
+    /// `part`, the feature, within its reach: where the walls' sides meet in less, as a slot's
+    /// two half cylinders do, part of the feature would be left as it was, a pocket sealed under
+    /// its fill, and the feature is refused.
+    #[allow(clippy::too_many_arguments)]
     fn run_on(
         &self,
+        ctx: &Ctx,
+        part: &Brep,
         mouth: FaceId,
         lid: &[(Point3, Vec3)],
         pocket: bool,
@@ -732,11 +738,6 @@ impl Kept {
             space = super::bounded(&space, &bound, at, 2.0 * reach, feature)?;
             Ok(())
         };
-        // Past the mouth: out of the solid from a pocket, into it from a boss.
-        let (p, n) = lid[0];
-        if let Some(face) = super::bound(b, mouth, p + n * step, true) {
-            cut(face)?;
-        }
         for &w in self.faces.iter().filter(|&&w| meets(w, mouth)) {
             let Some((p, n)) = on(w) else {
                 return Err(unbuilt("a kept wall with no point to run it on from"));
@@ -772,6 +773,21 @@ impl Kept {
             {
                 cut(face)?;
             }
+        }
+        // The walls' sides must meet in all of the feature that lies within their reach.
+        use crate::boolean::twins::{difference, intersection};
+        let near = intersection(ctx, part, &super::cube(at, reach, feature)?)?;
+        let left = difference(ctx, &near, &space)?;
+        if crate::measure::volume(&left) > 1e-9 * crate::measure::volume(&near) {
+            return Err(unbuilt(
+                "a kept feature whose outline is not the meet of its walls' sides, to run on \
+                 through its round",
+            ));
+        }
+        // Past the mouth: out of the solid from a pocket, into it from a boss.
+        let (p, n) = lid[0];
+        if let Some(face) = super::bound(b, mouth, p + n * step, true) {
+            space = super::bounded(&space, &face, at, 2.0 * reach, feature)?;
         }
         Ok(space)
     }

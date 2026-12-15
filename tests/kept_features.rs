@@ -427,6 +427,76 @@ fn a_dimple_under_a_fill_has_no_wall_to_run_on() {
     );
 }
 
+/// The L with `pocket` sunk in its floor, its foot rounded 2 keeping the faces at `faces`.
+fn filled_over(pocket: &Brep, faces: &[Point3], radius: f64) -> springrep::Result<Brep> {
+    let (ell, foot) = ell();
+    let body = difference(&ell, pocket).unwrap();
+    for &p in faces {
+        assert!(measure::face_at(&body, p).unwrap().1 <= 1e-9, "{p:?}");
+    }
+    let e = edge(&body, foot);
+    fillet_with(
+        &body,
+        Edges::Ids(&[e]),
+        Radius::Constant(radius),
+        &keeping(faces),
+        "f",
+    )
+}
+
+fn not_its_walls_meet(got: springrep::Result<Brep>) {
+    assert!(
+        matches!(&got, Err(Error::Unsupported(why))
+            if why.contains("keep") && why.contains("not the meet of its walls' sides")),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn a_slot_under_a_fill_is_not_the_meet_of_its_walls_sides() {
+    // A slot 1 deep in the floor, 1 long between ends of radius 0.3, its middle 1 out from the
+    // wall: the insides of its two end cylinders share nothing, so its walls' sides hold none
+    // of it, and run on they would leave it sealed under the fill.
+    let end = |x: f64| {
+        let down = Frame::from_axis(Point3::new(x, 3.0, 1.0), Vec3::Z).unwrap();
+        cylinder(&down, 0.3, 1.0, "end").unwrap()
+    };
+    let middle = boxed([9.5, 2.7, 1.0], [10.5, 3.3, 2.0], "middle");
+    let slot = union(&union(&middle, &end(9.5)).unwrap(), &end(10.5)).unwrap();
+    let faces = [
+        Point3::new(10.0, 2.7, 1.5),
+        Point3::new(10.0, 3.3, 1.5),
+        Point3::new(9.2, 3.0, 1.5),
+        Point3::new(10.8, 3.0, 1.5),
+        Point3::new(10.0, 3.0, 1.0),
+    ];
+    not_its_walls_meet(filled_over(&slot, &faces, 2.0));
+    // A round that stops short of the slot leaves it as it was.
+    let short = filled_over(&slot, &faces, 0.5).unwrap();
+    sound(&short);
+}
+
+#[test]
+fn an_l_shaped_pocket_under_a_fill_is_not_the_meet_of_its_walls_sides() {
+    // Two legs 0.5 wide, one 2 long along the wall and one 1.3 long out from it: the sides of
+    // the two walls in the pocket's inner corner each cut a leg off.
+    let pocket = union(
+        &boxed([4.0, 2.5, 1.0], [6.0, 3.0, 2.0], "along"),
+        &boxed([4.0, 2.5, 1.0], [4.5, 3.8, 2.0], "out"),
+    )
+    .unwrap();
+    let faces = [
+        Point3::new(5.0, 2.5, 1.5),
+        Point3::new(6.0, 2.75, 1.5),
+        Point3::new(5.25, 3.0, 1.5),
+        Point3::new(4.5, 3.4, 1.5),
+        Point3::new(4.25, 3.8, 1.5),
+        Point3::new(4.0, 3.0, 1.5),
+        Point3::new(4.25, 2.75, 1.0),
+    ];
+    not_its_walls_meet(filled_over(&pocket, &faces, 2.0));
+}
+
 #[test]
 fn faces_that_touch_are_kept_as_one_feature() {
     // A counterbored hole 1.2 in from the edge rounded 2: its bore, its counterbore and the

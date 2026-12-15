@@ -1687,8 +1687,12 @@ default's, bit for bit.
   along any other wall is `Error::Unsupported`, naming `keep`, and so is one whose walls run on
   meet each other or the body before they clear the round: a way out of a pocket still closed, a
   way into the body from a boss still open, or a void the solid did not have. A sealed void, or a
-  boss over a gap, is never a result. The space is the walls' sides met, so it is a pocket's own
-  outline only where that is convex; another outline fails those checks and is refused. An edge
+  boss over a gap, is never a result. A kept feature is cut again only where its outline is the
+  meet of its walls' sides: before the mouth's face cuts it, the space must hold all of the
+  feature within its reach, and one it does not (a slot, whose two half cylinders' insides share
+  nothing, or an L-shaped pocket, whose inner corner's walls each cut a leg off) is refused as
+  such, since the part left out would be sealed under the fill in a solid that still checks.
+  Slots and other outlines that are not convex are refused until the mouth's outline is swept. An edge
   picked by id is the edge of the bare solid it lies along, so the two halves of an edge a kept
   notch parts are one edge with one size.
 - **`fallback: refuse`** refuses, as `Error::InvalidInput`, a round whose ball has a rim to ride
