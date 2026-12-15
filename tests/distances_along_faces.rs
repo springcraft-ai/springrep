@@ -12,7 +12,7 @@ use springrep::{
     check,
     math::{Frame, Point3, Vec3},
     measure,
-    primitive::{block, cylinder, sphere},
+    primitive::{block, cylinder, sphere, torus},
     topo::{Brep, EdgeId, FaceId},
 };
 
@@ -192,13 +192,12 @@ fn a_conic_round_s_setback_runs_over_the_ball() {
     }
 }
 
-#[test]
-fn a_chamfer_swept_round_a_rod_through_a_slope_runs_its_distance_round_the_rod() {
-    // A rod of radius 3 through the plane z = 8 − x/4, a block's sloped top: the hole's rim is an
-    // ellipse, along which the bevel is swept in the planes square to it. In each, the contact
-    // on the slope lies ¾ straight from the rim, and the contact on the hole ¾ along the curve
-    // the plane cuts the hole's wall in.
-    let d = 0.75;
+/// A block whose top is the plane z = 8 − x/4 with a hole of radius 3 down through it, its rim
+/// chamfered `on_slope` on the slope and `on_wall` on the hole's wall, along each face: the rim
+/// is an ellipse, along which the bevel is swept in the planes square to it. In each, the
+/// contact on the slope must lie `on_slope` straight from the rim, and the contact on the wall
+/// `on_wall` along the curve the plane cuts the wall in.
+fn swept_round_a_hole(on_slope: f64, on_wall: f64) {
     let lean = Vec3::new(0.25, 0.0, 1.0).unit().unwrap();
     let block = boxed([-10.0, -10.0, 0.0], [10.0, 10.0, 12.0], "b");
     let above = springrep::boolean::half_space(&block, Point3::new(0.0, 0.0, 8.0), lean).unwrap();
@@ -211,8 +210,17 @@ fn a_chamfer_swept_round_a_rod_through_a_slope_runs_its_distance_round_the_rod()
             .unwrap()
     };
     let e = edge(&body, rim(1.0));
-    let size = ChamferSize::Distance(d);
-    let out = chamfer_with(&body, Edges::Ids(&[e]), size, &along_face(), "c").unwrap();
+    let slope = measure::face_at(&body, Point3::new(6.0, 6.0, 6.5))
+        .unwrap()
+        .0;
+    let out = if on_slope == on_wall {
+        let size = ChamferSize::Distance(on_slope);
+        chamfer_with(&body, Edges::Ids(&[e]), size, &along_face(), "c")
+    } else {
+        let size = ChamferSize::Two(on_slope, on_wall);
+        chamfer_with(&body, Edges::OnFace(&[e], slope), size, &along_face(), "c")
+    }
+    .unwrap();
     sound(&out);
     // The rim's point whose square plane holds `p`: where `(p − rim)·along` changes sign, near
     // the point of the rim under or beside `p`.
@@ -229,7 +237,7 @@ fn a_chamfer_swept_round_a_rod_through_a_slope_runs_its_distance_round_the_rod()
         }
         0.5 * (lo + hi)
     };
-    let (mut on_slope, mut on_wall) = (0, 0);
+    let (mut slope_points, mut wall_points) = (0, 0);
     for p in contacts(&out, "c") {
         let a = abreast(p);
         let (from, t) = (rim(a), along(a));
@@ -250,14 +258,56 @@ fn a_chamfer_swept_round_a_rod_through_a_slope_runs_its_distance_round_the_rod()
             let n = 2000;
             let step = |i: usize| onto(from + (p - from) * (i as f64 / n as f64));
             let length: f64 = (0..n).map(|i| step(i).dist(step(i + 1))).sum();
-            assert!((length - d).abs() <= 1e-5, "{p:?}: {length}");
-            on_wall += 1;
+            assert!((length - on_wall).abs() <= 1e-5, "{p:?}: {length}");
+            wall_points += 1;
         } else {
-            assert!((p.dist(from) - d).abs() <= 1e-5, "{p:?}: {}", p.dist(from));
-            on_slope += 1;
+            let off = p.dist(from);
+            assert!((off - on_slope).abs() <= 1e-5, "{p:?}: {off}");
+            slope_points += 1;
         }
     }
-    assert!(on_slope >= 31 && on_wall >= 31, "{on_slope} and {on_wall}");
+    assert!(
+        slope_points >= 31 && wall_points >= 31,
+        "{slope_points} and {wall_points}"
+    );
+}
+
+#[test]
+fn a_chamfer_swept_round_a_rod_through_a_slope_runs_its_distance_round_the_rod() {
+    swept_round_a_hole(0.75, 0.75);
+}
+
+#[test]
+fn a_swept_chamfer_of_two_distances_runs_each_along_its_own_face() {
+    swept_round_a_hole(0.5, 0.9);
+}
+
+#[test]
+fn a_chamfer_runs_its_distance_round_a_torus_s_tube() {
+    // A drum of radius 6 through a torus of that radius and tube 2: where the drum's wall comes
+    // out of the tube's top, a circle about the axis, the tube's section is its own circle. The
+    // chamfer of ½ leaves the tube ½ round it, a quarter radian, and the drum ½ up it.
+    let ring = torus(&Frame::WORLD, 6.0, 2.0, "ring").unwrap();
+    let low = Frame::from_axis(Point3::new(0.0, 0.0, -5.0), Vec3::Z).unwrap();
+    let body = union(&ring, &cylinder(&low, 6.0, 10.0, "drum").unwrap()).unwrap();
+    let e = edge(&body, Point3::new(6.0, 0.0, 2.0));
+    let size = ChamferSize::Distance(0.5);
+    let out = chamfer_with(&body, Edges::Ids(&[e]), size, &along_face(), "c").unwrap();
+    sound(&out);
+    let (mut on_tube, mut on_drum) = (0, 0);
+    for p in contacts(&out, "c") {
+        let out_from_drum = p.x.hypot(p.y) - 6.0;
+        if out_from_drum > 1e-6 {
+            assert!((out_from_drum.hypot(p.z) - 2.0).abs() <= 1e-7, "{p:?}");
+            let round = 2.0 * out_from_drum.atan2(p.z);
+            assert!((round - 0.5).abs() <= 1e-7, "{p:?}: {round}");
+            on_tube += 1;
+        } else {
+            assert!((p.z - 2.5).abs() <= 1e-7, "{p:?}");
+            on_drum += 1;
+        }
+    }
+    assert!(on_tube >= 31 && on_drum >= 31, "{on_tube} and {on_drum}");
 }
 
 #[test]

@@ -11,9 +11,11 @@ use springrep::{
     },
     boolean::{difference, union},
     check,
-    math::{Frame, Point3, Vec3},
+    math::{Frame, Point3, Vec2, Vec3},
     measure,
     primitive::{block, cylinder},
+    profile::{NamedSegment, Profile, Segment},
+    sweep::extrude,
     topo::Brep,
 };
 
@@ -261,4 +263,106 @@ fn a_filling_round_keeps_a_pocket_and_a_boss() {
     let bare = fillet_edges(&ell, &[edge(&ell, foot)], 2.0, "f").unwrap();
     let want = union(&difference(&bare, &pocket).unwrap(), &peg).unwrap();
     close(measure::volume(&got), measure::volume(&want));
+}
+
+#[test]
+fn faces_that_touch_are_kept_as_one_feature() {
+    // A counterbored hole 1.2 in from the edge rounded 2: its bore, its counterbore and the
+    // shoulder between them share edges, and go and come back together.
+    let down = |z: f64| Frame::from_axis(Point3::new(10.0, 1.2, z), Vec3::Z).unwrap();
+    let hole = union(
+        &cylinder(&down(-1.0), 0.4, 6.0, "bore").unwrap(),
+        &cylinder(&down(3.0), 0.8, 2.0, "counterbore").unwrap(),
+    )
+    .unwrap();
+    let body = difference(&plate(), &hole).unwrap();
+    let faces = [
+        Point3::new(10.4, 1.2, 1.0),
+        Point3::new(10.8, 1.2, 3.5),
+        Point3::new(10.6, 1.2, 3.0),
+    ];
+    let e = edge(&body, RIM);
+    let got = fillet_with(
+        &body,
+        Edges::Ids(&[e]),
+        Radius::Constant(2.0),
+        &keeping(&faces),
+        "f",
+    )
+    .unwrap();
+    sound(&got);
+    let bare = fillet_edges(&plate(), &[edge(&plate(), RIM)], 2.0, "f").unwrap();
+    close(
+        measure::volume(&got),
+        measure::volume(&difference(&bare, &hole).unwrap()),
+    );
+}
+
+/// A plate 20 × 20 × 4 with an elliptic boss 8 × 6 standing 6 on its middle, and the point of
+/// the boss's foot furthest along y.
+fn bossed() -> (Brep, Point3) {
+    let ellipse = Profile::outline(vec![NamedSegment::new(
+        Segment::Ellipse {
+            center: Vec2::new(10.0, 10.0),
+            rotation: 0.0,
+            major: 4.0,
+            minor: 3.0,
+            start: 0.0,
+            sweep: std::f64::consts::TAU,
+        },
+        "side",
+    )]);
+    let on_top = Frame::new(Point3::new(0.0, 0.0, 4.0), Vec3::Z, Vec3::X).unwrap();
+    let boss = extrude(&ellipse, &on_top, 6.0, "boss").unwrap();
+    let body = union(&boxed([0.0; 3], [20.0, 20.0, 4.0], "plate"), &boss).unwrap();
+    (body, Point3::new(10.0, 13.0, 4.0))
+}
+
+#[test]
+fn a_rolled_round_keeps_a_hole_beside_its_edge() {
+    // The boss's foot is a closed chain the ball rolls round, filling 1.2. A hole of radius 0.4
+    // down through the plate 0.8 out from the foot lies under the fill: kept, it is the hole it
+    // was, through the plate, and the fill runs on over its mouth.
+    let (bare, foot) = bossed();
+    let through = Frame::from_axis(Point3::new(14.8, 10.0, 0.0), Vec3::Z).unwrap();
+    let hole = cylinder(&through, 0.4, 4.0, "hole").unwrap();
+    let body = difference(&bare, &hole).unwrap();
+    let options = keeping(&[Point3::new(15.2, 10.0, 2.0)]);
+    let e = edge(&body, foot);
+    let got = fillet_with(
+        &body,
+        Edges::Ids(&[e]),
+        Radius::Constant(1.2),
+        &options,
+        "f",
+    )
+    .unwrap();
+    sound(&got);
+    let round = fillet_edges(&bare, &[edge(&bare, foot)], 1.2, "f").unwrap();
+    close(
+        measure::volume(&got),
+        measure::volume(&difference(&round, &hole).unwrap()),
+    );
+}
+
+#[test]
+fn a_feature_no_neighbour_closes_over_is_refused_by_the_setting_s_name() {
+    // A hole down through the boss's foot itself, half in the boss and half out: taken out, the
+    // boss's wall and the plate's top would each have to run on across the other.
+    let (bare, foot) = bossed();
+    let through = Frame::from_axis(Point3::new(14.0, 10.0, -1.0), Vec3::Z).unwrap();
+    let body = difference(&bare, &cylinder(&through, 0.5, 12.0, "hole").unwrap()).unwrap();
+    let options = keeping(&[Point3::new(13.5, 10.0, 7.0)]);
+    let e = edge(&body, foot);
+    let got = fillet_with(
+        &body,
+        Edges::Ids(&[e]),
+        Radius::Constant(1.2),
+        &options,
+        "f",
+    );
+    assert!(
+        matches!(&got, Err(Error::Unsupported(why)) if why.contains("keep")),
+        "{got:?}"
+    );
 }

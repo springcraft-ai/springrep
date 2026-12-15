@@ -4,7 +4,9 @@
 
 use springrep::{
     Error, Result,
-    blend::{Edges, Fallback, FilletOptions, FilletSection, Measure, Radius, fillet_with},
+    blend::{
+        Edges, Fallback, FilletOptions, FilletSection, Measure, Radius, RimOther, fillet_with,
+    },
     boolean::union,
     check, codec,
     math::{Frame, Point3, Vec3},
@@ -109,4 +111,56 @@ fn a_section_that_no_ball_makes_takes_no_fallback() {
         matches!(&got, Err(Error::Unsupported(why)) if why.contains("fallback")),
         "{got:?}"
     );
+}
+
+#[test]
+fn a_face_run_on_past_its_rim_has_no_ball_to_refuse() {
+    // With the side run on under the rod, no ball rides its foot or fails to: the round is the
+    // one made without the fallback, whether the foot is tighter than the ball or not.
+    for (rod, high) in [(0.5, 1.0), (2.0, 2.5)] {
+        let (body, e) = rodded(rod, high);
+        let run_on = |fallback| {
+            let options = FilletOptions::default()
+                .rim_other(RimOther::Extend)
+                .fallback(fallback);
+            fillet_with(
+                &body,
+                Edges::Ids(&[e]),
+                Radius::Constant(1.0),
+                &options,
+                "f",
+            )
+        };
+        assert!(bytes(run_on(Fallback::Refuse)) == bytes(run_on(Fallback::Cut)));
+    }
+}
+
+#[test]
+fn a_set_back_corner_answers_alike_under_either_fallback() {
+    // A cube's corner rounded 1 and set back 2: with no rim in reach, the default's. With a rod
+    // under one of its edges its rounds are not built at all, cut or refused, and say so alike.
+    let corner = |body: &Brep, fallback| {
+        let ids: Vec<EdgeId> = [
+            Point3::new(10.0, 2.0, 10.0),
+            Point3::new(2.0, 10.0, 10.0),
+            Point3::new(10.0, 10.0, 2.0),
+        ]
+        .iter()
+        .map(|&p| measure::edge_at(body, p).unwrap().0)
+        .collect();
+        let size = Radius::Setback {
+            radius: 1.0,
+            setbacks: &[2.0, 2.0, 2.0],
+        };
+        let options = FilletOptions::default().fallback(fallback);
+        fillet_with(body, Edges::Ids(&ids), size, &options, "f")
+    };
+    let cube = block(&Frame::WORLD, Vec3::new(10.0, 10.0, 10.0), "b").unwrap();
+    assert!(bytes(corner(&cube, Fallback::Refuse)) == bytes(corner(&cube, Fallback::Cut)));
+    let under = Frame::new(Point3::new(8.0, 4.0, 9.0), Vec3::X, Vec3::Y).unwrap();
+    let rodded = union(&cube, &cylinder(&under, 0.5, 4.0, "rod").unwrap()).unwrap();
+    for fallback in [Fallback::Cut, Fallback::Refuse] {
+        let got = corner(&rodded, fallback);
+        assert!(matches!(got, Err(Error::Unsupported(_))), "{got:?}");
+    }
 }
