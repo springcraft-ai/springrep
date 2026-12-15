@@ -265,6 +265,7 @@ fn beside(
     own: Option<Surface>,
     p: Point3,
     keep: Vec3,
+    past: f64,
     feature: &str,
 ) -> Result<Brep> {
     let t = -keep;
@@ -274,7 +275,8 @@ fn beside(
         .fold(0.0f64, |d, &q| d.max((q - p).dot(t)));
     let ((u0, u1), (v0, v1)) = wall.domain();
     let size = wall.hull_box();
-    let base = p + t * (depth + 0.1 * (size.max - size.min).norm());
+    // The far cap must clear the whole overrun, even on a shallow wall.
+    let base = p + t * (depth + 0.1 * (size.max - size.min).norm()).max(past);
     let mut pieces = Vec::new();
     let mut rim = Vec::new();
     let mut floor = Vec::new();
@@ -340,7 +342,7 @@ pub(super) fn beside_wall(
         }
         _ => None,
     };
-    beside(&wall, own, p, keep, feature)
+    beside(&wall, own, p, keep, past, feature)
 }
 
 /// The point `p` written to three places, for a refusal.

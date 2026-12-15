@@ -160,6 +160,31 @@ fn a_blend_can_end_on_a_spline_wall_that_bends_away() {
 }
 
 #[test]
+fn a_pocket_round_reaches_the_spline_without_leaving_a_cap_beyond_it() {
+    let knots = [0., 0., 0., 0., 1., 1., 1., 1.];
+    let heights: Vec<_> = (0..4)
+        .map(|i| (0..4).map(|j| 5. + f64::from(2 * i + j) / 3.).collect())
+        .collect();
+    let slab = springrep::primitive::slab(
+        &Frame::WORLD,
+        [20., 20.],
+        (&knots, &knots),
+        &heights,
+        "slab",
+    )
+    .unwrap();
+    let frame = Frame::WORLD.translated(Vec3::new(8., 8., 2.));
+    let cutter = block(&frame, Vec3::new(4., 4., 18.), "pit").unwrap();
+    let pocket = difference(&slab, &cutter).unwrap();
+    let edge = measure::edge_at(&pocket, Vec3::new(8., 12., 3.)).unwrap().0;
+    let rounded = springrep::blend::fillet_edges(&pocket, &[edge], 1.8, "round").unwrap();
+    let edge = measure::edge_at(&cutter, Vec3::new(8., 12., 3.)).unwrap().0;
+    let cut = springrep::blend::fillet_edges(&cutter, &[edge], 1.8, "round").unwrap();
+    let expected = difference(&slab, &cut).unwrap();
+    assert_volume(&rounded, measure::volume(&expected), 1e-6, "pit");
+}
+
+#[test]
 fn straight_rounds_stop_on_a_wall_that_bows_past_its_tangent_plane() {
     // An L whose uprights end at z = 6 + (x - 3)² / 20. The inside round
     // adds material up to the wall, the outside round takes it away.
