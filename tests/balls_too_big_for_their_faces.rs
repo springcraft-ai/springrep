@@ -107,7 +107,25 @@ fn assert_redone(body: &Brep, p: [f64; 3], r: f64, room: bool) {
 }
 
 /// Radii past `R` at which the earlier rounds are made again round the new one.
-const REDONE: [f64; 4] = [R * (1.0 + 1e-6), 2.2, 2.5, 2.8];
+const REDONE: [f64; 5] = [R, R * (1.0 + 1e-6), 2.2, 2.5, 2.8];
+
+#[test]
+fn a_smaller_ball_runs_between_both_rounds_until_they_meet_flush() {
+    let b = block(&Frame::WORLD, Vec3::new(20., 20., 10.), "box").unwrap();
+    let b = rounded(&b, &[[8., 0., 10.], [0., 8., 10.]]);
+    let edge = edge_at(&b, Vec3::new(0., 0., 4.)).unwrap().0;
+    // The centre travels on the ellipse of the two offset cylinders. Volume
+    // and area from integrating its sections (brep-conformance, crease_run).
+    for (r, v, a) in [
+        (1., 3964.435582487386, 1559.032678358382),
+        (R * (1. - 1e-6), 3958.41888304924, 1553.938050961976),
+    ] {
+        let out = fillet_edges(&b, &[edge], r, "second").unwrap();
+        assert!(check(&out).is_empty());
+        assert!((volume(&out) - v).abs() < 1e-6);
+        assert!((area(&out) - a).abs() < 1e-6);
+    }
+}
 
 #[test]
 fn a_round_up_a_box_s_upright_larger_than_the_two_rounds_whose_crease_it_runs_on_runs_them_on_round_it()
