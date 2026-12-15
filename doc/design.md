@@ -1661,7 +1661,13 @@ the ball's own face lies on another surface, the ball rolls on that surface run 
 before it rode rims, and its run is made as a solid, cut by the face beyond and joined to the
 body ([`blend/rolled_into.rs`](../src/blend/rolled_into.rs)), which takes an open chain whose
 ends close round it. A face beyond the edge on another surface is `Error::Unsupported`, naming
-`rim_other`, and so is a chain neither way builds. With no such edge in reach the round is the
+`rim_other`, and so is a chain neither way builds. So is another round of the same call that
+would be made past the face beyond a rim, within the rim's box, where the body is put back as it
+was: an edge that lies there, or one on no face the rim bounds whose section reaches there. Which
+edges a strip passes is read from the blend's section where one sweeps it; along any other chain
+the strip's width is measured at each point from the angle the faces meet at, with half as much
+again for faces that curve across it, and where the faces meet too nearly flush to measure it so,
+the setting is refused there. With no such edge in reach the round is the
 default's, bit for bit.
 
 A pair that picks nothing, a size that is not positive, and an edge between tangent faces are

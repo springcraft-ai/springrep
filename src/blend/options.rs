@@ -535,7 +535,15 @@ pub(super) fn fillet_in(
         Setback { radius, .. } => Kind::Fillet { radius },
     };
     let sized: Vec<(&Picked, Kind)> = chain.iter().map(|pk| (pk, size(pk))).collect();
-    let (rims, _) = super::rims_passed(body, &sized);
+    let (rims, left) = super::rims_passed(body, &sized);
+    // These builders roll no ball on a face's own surface run on, as the plain round's do.
+    if left {
+        return Err(Error::Unsupported(
+            "blend setting rim_other: extend past a rim that no pad runs its face on past, with \
+             a size or section of its own"
+                .into(),
+        ));
+    }
     if rims.is_empty() {
         return build(body, &ids);
     }
@@ -543,7 +551,7 @@ pub(super) fn fillet_in(
         Kind::Fillet { radius } => most.max(radius),
         Kind::Chamfer { setback } => most.max(setback[0]),
     });
-    super::blend_extended(body, &rims, reach, feature, |padded| {
+    super::blend_extended(ctx, body, &rims, &sized, reach, feature, |padded| {
         let carried: Option<Vec<EdgeId>> = ids
             .iter()
             .map(|&e| super::carried(body, e, padded))

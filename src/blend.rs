@@ -1115,7 +1115,7 @@ fn blend_with(
                 spines,
             )
         } else {
-            blend_extended(body, &rims, radius, feature, round)
+            blend_extended(ctx, body, &rims, &sized, radius, feature, round)
         };
         return match made {
             // A rim no pad runs its face on past is left to the ball rolled on that face's own
@@ -1135,8 +1135,10 @@ fn blend_with(
 /// The rims the strips of blends pass, each edge with its blend's kind, as [`Spill`]s with a
 /// [`Rim`], one for each rim; and whether a strip passes a rim that cannot be made one, its own
 /// face or the face beyond on no surface that bounds a pad. Where one section sweeps an edge's
-/// blend the strip is its section's; along any other edge it is taken to reach twice the blend's
-/// size from the edge, as a ball's does between faces that meet at over 53°.
+/// blend the strip is its section's; along any other edge it is measured at each point of the
+/// edge from the angle its faces meet at there ([`strip_width`]), with half as much again for
+/// what faces that curve across the strip add. An edge whose strip cannot be measured so leaves
+/// every rim of its faces unmade.
 fn rims_passed(body: &Brep, picked: &[(&Picked, Kind)]) -> (Vec<Spill>, bool) {
     const SAMPLES: usize = 32;
     let mut found: Vec<Spill> = Vec::new();
@@ -1164,6 +1166,15 @@ fn rims_passed(body: &Brep, picked: &[(&Picked, Kind)]) -> (Vec<Spill>, bool) {
                         .collect()
                 };
                 let spine = along(chain, body.edge(pk.edge).range);
+                let step = spine
+                    .windows(2)
+                    .map(|w| w[0].dist(w[1]))
+                    .fold(0.0f64, f64::max);
+                // How far from each point of the edge its strip may reach.
+                let reach: Option<Vec<f64>> = spine
+                    .iter()
+                    .map(|&p| Some(1.5 * strip_width(body, pk, kind, p)? + 0.5 * step))
+                    .collect();
                 let ends = [body.edge(pk.edge).start, body.edge(pk.edge).end];
                 for &f in &pk.faces {
                     for &lp in &body.face(f).loops {
@@ -1178,9 +1189,13 @@ fn rims_passed(body: &Brep, picked: &[(&Picked, Kind)]) -> (Vec<Spill>, bool) {
                             {
                                 continue;
                             }
+                            let Some(reach) = &reach else {
+                                left = true;
+                                continue;
+                            };
                             let crossing: Vec<Point3> = along(curve, edge.range)
                                 .into_iter()
-                                .filter(|q| spine.iter().any(|p| p.dist(*q) <= 2.0 * size))
+                                .filter(|q| spine.iter().zip(reach).any(|(p, r)| p.dist(*q) <= *r))
                                 .collect();
                             if crossing.is_empty() {
                                 continue;
@@ -1217,38 +1232,149 @@ fn rims_passed(body: &Brep, picked: &[(&Picked, Kind)]) -> (Vec<Spill>, bool) {
     (rims, left)
 }
 
+/// How wide the strip of `pk`'s blend is on each of its faces at the point `p` of its edge: a
+/// section's setback, or for a ball what one takes between planes meeting at the angle the faces
+/// meet at there. None where the faces meet so nearly flush that the strip is over four radii
+/// wide, and the planes say nothing of it.
+fn strip_width(body: &Brep, pk: &Picked, kind: Kind, p: Point3) -> Option<f64> {
+    let radius = match kind {
+        Kind::Chamfer { setback } => return Some(setback[0].max(setback[1])),
+        Kind::Fillet { radius } => radius,
+    };
+    let [n0, n1] = pk.faces.map(|f| outward(body, f, p));
+    let spread = (0.5 * n0.dot(n1).clamp(-1.0, 1.0).acos()).tan();
+    (spread <= 4.0).then_some(radius * spread)
+}
+
+/// How far `p` lies on the side of `b` it keeps, negative on the other: a distance from a plane,
+/// a cylinder, a sphere or a torus, and of the same sign from a cone.
+fn kept_by(b: &Bound, p: Point3) -> f64 {
+    let (off, inside) = match *b {
+        Bound::Clip(Clip::Plane { origin, keep }) => return (p - origin).dot(keep),
+        Bound::Clip(Clip::About {
+            origin,
+            axis,
+            r0,
+            slope,
+            inside,
+        }) => {
+            let rel = p - origin;
+            let h = rel.dot(axis);
+            ((rel - axis * h).norm() - (r0 + slope * h), inside)
+        }
+        Bound::Ball {
+            frame,
+            radius,
+            inside,
+        } => (p.dist(frame.origin) - radius, inside),
+        Bound::Ring {
+            frame,
+            major,
+            minor,
+            inside,
+        } => {
+            let l = frame.to_local(p);
+            ((l.x.hypot(l.y) - major).hypot(l.z) - minor, inside)
+        }
+    };
+    if inside { -off } else { off }
+}
+
+/// Whether a round of `picked` other than those run on past the rim of `sp` would be made past
+/// the face beyond that rim, within `reach` of it, where [`blend_extended`] puts the body back:
+/// an edge that lies there itself, or one on no face the rim bounds whose section reaches there,
+/// taken at each point of the edge as the edge and its strips' far sides between planes
+/// ([`strip_width`]), a quarter wider. A section that cannot be measured so is taken to reach.
+fn rounds_past(body: &Brep, sp: &Spill, reach: f64, picked: &[(&Picked, Kind)]) -> bool {
+    const SAMPLES: usize = 32;
+    let Some(rim) = sp.rim else { return false };
+    let own: Vec<FaceId> = body
+        .edge_uses(rim.edge)
+        .iter()
+        .map(|&c| body.coedge_face(c))
+        .filter(|&f| f != sp.face)
+        .collect();
+    let past = |q: Point3| {
+        let d = q - sp.at;
+        d.x.abs().max(d.y.abs()).max(d.z.abs()) <= reach && kept_by(&sp.clip, q) < -tol::LINEAR
+    };
+    picked.iter().any(|&(pk, kind)| {
+        let edge = body.edge(pk.edge);
+        let (Some(curve), Some(convex)) = (&edge.curve, run::convex(body, pk.coedges[0])) else {
+            return false;
+        };
+        let runs_on = pk.faces.iter().any(|f| own.contains(f));
+        (0..=SAMPLES).any(|m| {
+            let t = edge.range.0 + (edge.range.1 - edge.range.0) * m as f64 / SAMPLES as f64;
+            let (p, along) = curve.d1(t);
+            if past(p) {
+                return true;
+            }
+            if runs_on {
+                return false;
+            }
+            let Some(width) = strip_width(body, pk, kind, p) else {
+                return true;
+            };
+            let n = pk.faces.map(|f| outward(body, f, p));
+            // Along each face away from the edge: into the other face's material where the
+            // edge is convex, out of it where concave.
+            [0, 1].iter().any(|&k| {
+                let Some(m) = n[k].cross(along).unit() else {
+                    return false;
+                };
+                let into = m.dot(n[1 - k]) < 0.0;
+                let m = if into == convex { m } else { -m };
+                past(p + m * (1.25 * width))
+            })
+        })
+    })
+}
+
 /// `body` rounded by `round` as if each face a strip leaves over one of `rims` ran on, the round
 /// limited to its side of the face beyond the rim ([`RimOther::Extend`]). Within a box about
 /// each rim, the space past the face beyond it is filled under the face run on, where the rounds
 /// fill, or emptied over it, where they cut; `round` rounds the body so padded, which has no rim
-/// there to ride; and past the face beyond each rim the result is `body` again.
+/// there to ride; and past the face beyond each rim the result is `body` again. So no other
+/// round of `picked` may be made there, which is refused ([`rounds_past`]).
 fn blend_extended(
+    ctx: &Ctx,
     body: &Brep,
     rims: &[Spill],
+    picked: &[(&Picked, Kind)],
     radius: f64,
     feature: &str,
     round: impl Fn(&Brep) -> Result<Brep>,
 ) -> Result<Brep> {
+    use boolean::twins::{difference, intersection, union};
     let mut padded = body.clone();
     let mut past: Vec<Brep> = Vec::with_capacity(rims.len());
     for sp in rims {
         let Some(rim) = sp.rim else { continue };
+        ctx.poll()?;
         // Far enough for the padded face to end out of the rounds' reach.
         let reach = sp.reach + 4.0 * radius;
+        if rounds_past(body, sp, reach, picked) {
+            return Err(Error::Unsupported(
+                "blend setting rim_other: extend past a rim where another round is made past \
+                 the face beyond it"
+                    .into(),
+            ));
+        }
         let near = cube(sp.at, reach, feature)?;
         let beyond = bounded(&near, &flipped(sp.clip), sp.at, 2.0 * reach, feature)?;
         let pad = bounded(&beyond, &rim.own, sp.at, 2.0 * reach, feature)?;
         padded = if rim.fills {
-            boolean::union(&padded, &pad)?
+            union(ctx, &padded, &pad)?
         } else {
-            boolean::difference(&padded, &pad)?
+            difference(ctx, &padded, &pad)?
         };
         past.push(beyond);
     }
     let mut out = round(&padded)?;
     for beyond in &past {
-        let kept = boolean::intersection(body, beyond)?;
-        out = boolean::union(&boolean::difference(&out, beyond)?, &kept)?;
+        let kept = intersection(ctx, body, beyond)?;
+        out = union(ctx, &difference(ctx, &out, beyond)?, &kept)?;
     }
     Ok(out)
 }

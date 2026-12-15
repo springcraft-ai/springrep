@@ -476,6 +476,89 @@ fn a_closed_rolled_round_stops_at_the_rim() {
 }
 
 #[test]
+fn another_round_past_the_face_beyond_a_rim_is_refused() {
+    // The walled ledge on a base that runs on 6 past its front: the wall's foot, whose round is
+    // cut off at the front, with the foot of the front itself, whose round lies past it, where
+    // the body is put back as it was.
+    let body = union(
+        &walled_ledge(0.0),
+        &boxed([-6.0, 0.0, -2.0], [14.0, 30.0, 0.0], "base"),
+    )
+    .unwrap();
+    let ids: Vec<_> = [Point3::new(2.0, 15.0, 4.0), Point3::new(0.0, 15.0, 0.0)]
+        .iter()
+        .map(|&p| {
+            let (e, off) = measure::edge_at(&body, p).unwrap();
+            assert!(off <= 1e-9);
+            e
+        })
+        .collect();
+    let both = fillet_with(
+        &body,
+        Edges::Ids(&ids),
+        Radius::Constant(3.0),
+        &extend(),
+        "f",
+    );
+    assert!(
+        matches!(&both, Err(Error::Unsupported(why))
+            if why.contains("rim_other") && why.contains("another round")),
+        "{both:?}"
+    );
+    // One after the other, each is built: the wall's foot as on the ledge alone.
+    let first = fillet_with(
+        &body,
+        Edges::Ids(&ids[..1]),
+        Radius::Constant(3.0),
+        &extend(),
+        "f",
+    )
+    .unwrap();
+    close(
+        measure::volume(&first) - measure::volume(&body),
+        20.0 * cut_section(3.0, 2.0),
+    );
+    let (e, off) = measure::edge_at(&first, Point3::new(0.0, 15.0, 0.0)).unwrap();
+    assert!(off <= 1e-9);
+    let second = fillet_edges(&first, &[e], 3.0, "g").unwrap();
+    assert!(check::check(&second).is_empty());
+}
+
+#[test]
+fn a_set_back_corner_s_rounds_keep_off_a_rod_past_the_rim() {
+    // A block's corner rounded 1 and set back 2, with a rod of radius 1 standing out of the
+    // side x = 10 half the radius under its top edge: the bare block's corner with the rod put
+    // back.
+    let block = boxed([0.0; 3], [10.0; 3], "b");
+    let along_x = Frame::new(Point3::new(8.0, 4.0, 8.5), Vec3::X, Vec3::Y).unwrap();
+    let rod = cylinder(&along_x, 1.0, 4.0, "rod").unwrap();
+    let body = union(&block, &rod).unwrap();
+    let corner = |b: &Brep, options: &FilletOptions| {
+        let ids: Vec<_> = [
+            Point3::new(10.0, 2.0, 10.0),
+            Point3::new(2.0, 10.0, 10.0),
+            Point3::new(10.0, 10.0, 2.0),
+        ]
+        .iter()
+        .map(|&p| {
+            let (e, off) = measure::edge_at(b, p).unwrap();
+            assert!(off <= 1e-9);
+            e
+        })
+        .collect();
+        let size = Radius::Setback {
+            radius: 1.0,
+            setbacks: &[2.0, 2.0, 2.0],
+        };
+        fillet_with(b, Edges::Ids(&ids), size, options, "f").unwrap()
+    };
+    let want = union(&corner(&block, &FilletOptions::default()), &rod).unwrap();
+    let got = corner(&body, &extend());
+    assert!(check::check(&got).is_empty());
+    close(measure::volume(&got), measure::volume(&want));
+}
+
+#[test]
 fn a_rim_onto_a_spline_face_is_refused_by_the_setting_s_name() {
     // A spline prism standing out of a block's side, its foot within the round's reach: only a
     // plane, cylinder, cone, sphere or torus past the rim trims the round.
