@@ -1,12 +1,12 @@
 use super::*;
 use crate::{
-    blend::{EdgeName, FilletOptions, Radius, fillet_with},
-    boolean::difference,
+    blend::{EdgeName, FilletOptions, FilletSection, Law, Radius, fillet_with},
+    boolean::{difference, union},
     check::check,
     math::{Frame, Vec2, Vec3},
     measure, mesh,
     pick::{edges_named, faces_named},
-    primitive::block,
+    primitive::{block, cylinder},
     profile::{NamedSegment, Profile},
     step,
     sweep::extrude,
@@ -14,9 +14,12 @@ use crate::{
 };
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
-fn pocket() -> Brep {
+fn stock(height: f64) -> Brep {
     let at = |x, y, z| Frame::WORLD.translated(Vec3::new(x, y, z));
-    let stock = block(&at(-40., -40., 0.), Vec3::new(80., 80., 16.), "b").unwrap();
+    block(&at(-40., -40., 0.), Vec3::new(80., 80., height), "b").unwrap()
+}
+
+fn rounded_prism() -> Brep {
     let mut rim = Vec::new();
     for (j, d) in [
         Vec2::new(1., 0.),
@@ -41,8 +44,16 @@ fn pocket() -> Brep {
             "arc",
         ));
     }
-    let cut = extrude(&Profile::outline(rim), &at(0., 0., 6.), 11., "p").unwrap();
-    difference(&stock, &cut).unwrap()
+    extrude(
+        &Profile::outline(rim),
+        &Frame::WORLD.translated(Vec3::Z * 6.),
+        11.,
+        "p",
+    )
+    .unwrap()
+}
+fn pocket() -> Brep {
+    difference(&stock(16.), &rounded_prism()).unwrap()
 }
 
 fn rim(b: &Brep, side: &str) -> Vec<EdgeId> {
@@ -88,6 +99,60 @@ fn valid(b: &Brep, want: f64) {
     assert!(issues.is_empty(), "{issues:?}");
     let got = measure::volume(b);
     assert!((got - want).abs() < 1e-7, "{got} vs {want}");
+}
+
+#[test]
+fn a_boss_foot_rounds_outward_but_its_top_rounds_inward() {
+    let b = union(&stock(6.), &rounded_prism()).unwrap();
+    let pick = |a| {
+        edges_named(
+            &b,
+            &EdgeName {
+                a,
+                b: "p.arc",
+                exact: true,
+            },
+        )
+        .unwrap()[0]
+    };
+    let base = pick("b.end");
+    let top = pick("p.end");
+    let original = 6400. * 6. + 11. * (2500. - 16. * (4. - PI));
+    // The swept area is a square less a quadrant. Its first moment
+    // about the wall adds to the radius-4 term outside, subtracts inside.
+    let change = |r: f64, sign: f64| {
+        let straight = 168. * (r * r + r * (r + 2.) + (r + 2.).powi(2)) / 3.;
+        let moment = r.powi(3) * (5. / 6. - PI / 4.);
+        (straight + 2. * PI * 4. * r * r) * (1. - PI / 4.) + sign * 2. * PI * moment
+    };
+    valid(
+        &round(&b, base, &stations(5.)).unwrap(),
+        original + change(5., 1.),
+    );
+    let raised = |r| {
+        stations(r)
+            .into_iter()
+            .map(|(p, r)| (p + Vec3::Z * 11., r))
+            .collect::<Vec<_>>()
+    };
+    valid(
+        &round(&b, top, &raised(3.)).unwrap(),
+        original - change(3., -1.),
+    );
+    assert!(matches!(
+        round(&b, top, &raised(5.)),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn a_round_pocket_has_one_constant_law_around_its_seam() {
+    let cut = cylinder(&Frame::WORLD.translated(Vec3::Z * 6.), 10., 11., "p").unwrap();
+    let b = difference(&stock(16.), &cut).unwrap();
+    let points = [Vec3::X, Vec3::Y].map(|d| (d * 10. + Vec3::Z * 6., 3.));
+    let out = round(&b, rim(&b, "p.side")[0], &points).unwrap();
+    let added = 2. * PI * (10. * 9. * (1. - PI / 4.) - 27. * (5. / 6. - PI / 4.));
+    valid(&out, 6400. * 16. - 1000. * PI + added);
 }
 
 #[test]
@@ -216,6 +281,20 @@ fn unequal_peaks_follow_the_points_across_the_seam() {
         };
         let out = round(&b, seed, &points).unwrap();
         valid(&out, 81673. - 12563. * PI / 12.);
+        // The off-center south peak rises 0.5 in 14 and falls 0.5 in 28.
+        let peak = Vec3::new(-7., -25., 6.) + (Vec3::Y + Vec3::Z) * (4.5 * (1. - 1. / SQRT_2));
+        let normals: Vec<_> = faces_named(&out, "f.round")
+            .into_iter()
+            .filter_map(|f| {
+                let s = &out.face(f).surface;
+                let uv = s.project(peak);
+                (s.eval(uv.x, uv.y).dist(peak) < tol::LINEAR).then(|| s.normal(uv.x, uv.y))
+            })
+            .collect();
+        assert_eq!(normals.len(), 2);
+        let tilt = |length: f64| ((SQRT_2 - 1.) * 0.5 / length).atan();
+        let jump = normals[0].cross(normals[1]).norm().asin();
+        assert!((jump - tilt(14.) - tilt(28.)).abs() < 1e-7);
         for &p in &probes {
             assert!(
                 faces_named(&out, "f.round").into_iter().any(|f| {
@@ -293,7 +372,11 @@ fn corner_limit_precedes_the_refusal_of_variation_on_arcs() {
     points.push((points[0].0 + Vec3::X * (tol::LINEAR / 2.), 4.));
     round(&b, e, &points).unwrap();
     for (options, setting) in [
-        (FilletOptions::default().law(blend::Law::Cubic), "law"),
+        (FilletOptions::default().law(Law::Cubic), "law"),
+        (
+            FilletOptions::default().section(FilletSection::CurvatureContinuous { center: 0.5 }),
+            "section",
+        ),
         (FilletOptions::default().keep(vec![mid]), "keep"),
     ] {
         let result = fillet_with(
@@ -305,4 +388,42 @@ fn corner_limit_precedes_the_refusal_of_variation_on_arcs() {
         );
         assert!(matches!(result,Err(Error::Unsupported(s)) if s.contains(setting)));
     }
+}
+
+#[test]
+fn a_peak_above_the_wall_is_invalid() {
+    let b = pocket();
+    let mut points = stations(4.);
+    points[1].1 = 11.;
+    assert!(matches!(
+        round(&b, rim(&b, "p.side")[0], &points),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn distinct_locations_cannot_share_a_station() {
+    let gap = tol::LINEAR / 4.;
+    assert!(matches!(
+        StationLaw::ordered(vec![(gap, 1.), (10. - gap, 2.)], 10., true),
+        Err(Error::InvalidInput(_))
+    ));
+    // Two projected locations at the same point, as at a self-contact.
+    let b = pocket();
+    let e = rim(&b, "p.side")[0];
+    let picked = Edges::Ids(&[e]).selected(&b).unwrap();
+    let (mut links, _) = chain(&b, &picked).unwrap();
+    let x = b.edge(e);
+    let mid = x
+        .curve
+        .as_ref()
+        .unwrap()
+        .eval((x.range.0 + x.range.1) * 0.5);
+    links.push(Link {
+        s0: links[0].len,
+        ..links[0]
+    });
+    assert!(
+        matches!(StationLaw::new(&Ctx::NONE,&b,&links,true,&[(mid,2.),(b.vertex(x.start).point,1.)]),Err(Error::InvalidInput(s)) if s.contains("ambiguous"))
+    );
 }

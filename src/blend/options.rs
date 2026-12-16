@@ -41,9 +41,11 @@ pub enum Radius<'a> {
     /// Circular sections square to one tangent chain. Each pair gives a point on
     /// the chain and a positive radius. Interpolate linearly by arc length in
     /// chain order, including across the seam of a closed chain. An open edge
-    /// needs stations at both ends and square end planes. On a planar pocket
-    /// rim with upright walls, keep the radius constant around each corner arc
-    /// and at most the corner radius. Slope changes leave creases.
+    /// needs stations at both ends and square end planes. On a closed planar
+    /// rim with upright walls, keep the radius constant on each circular arc.
+    /// Where the round lies inside the arc (a pocket floor or convex top),
+    /// its radius cannot exceed the arc's. A boss base rounds outward and
+    /// has no such limit. Slope changes leave creases.
     /// Select one seed edge. The faces are named `<feature>.round`.
     Piecewise { stations: &'a [(Point3, f64)] },
     /// One radius per edge, as in [`super::fillet_radii`]. Each name must pick one edge.

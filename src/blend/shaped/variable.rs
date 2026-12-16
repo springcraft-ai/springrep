@@ -519,6 +519,19 @@ pub(in crate::blend) fn tapered(
         let [a, b] = ed.m.map(|m| p + m * (r[j] / half.tan()));
         ([a, p, b], [1., half.sin(), 1.])
     });
+    // Check the actual contacts, not the maximum radius along the whole
+    // edge: a high station may still fit beneath a sloping rim.
+    for (k, face) in ed.faces.into_iter().enumerate() {
+        let domain = boolean::face_domain(s, face);
+        if arcs
+            .iter()
+            .any(|(p, _)| domain.locate(p[2 * k]) == boolean::domain::Where::Outside)
+        {
+            return Err(Error::InvalidInput(
+                "a fillet station whose contact leaves its face".into(),
+            ));
+        }
+    }
     let mut sides = crate::blend::SIDES;
     if pk.faces != ed.faces {
         sides.reverse();

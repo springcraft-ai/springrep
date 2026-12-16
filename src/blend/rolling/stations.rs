@@ -20,11 +20,11 @@ fn unsupported(why: &str) -> Error {
     Error::Unsupported(format!("a piecewise fillet {why}"))
 }
 
-struct Law {
+struct StationLaw {
     points: Vec<(f64, f64)>,
 }
 
-impl Law {
+impl StationLaw {
     fn new(
         ctx: &Ctx,
         body: &Brep,
@@ -70,6 +70,10 @@ impl Law {
             };
             points.push((s, r));
         }
+        Self::ordered(points, total, closed)
+    }
+
+    fn ordered(mut points: Vec<(f64, f64)>, total: f64, closed: bool) -> Result<Self> {
         points.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
         let mut unique: Vec<(f64, f64)> = Vec::new();
         for (s, r) in points {
@@ -163,7 +167,7 @@ pub(in crate::blend) fn piecewise(
         }
         length += l.len;
     }
-    let law = Law::new(ctx, body, &links, closed, stations)?;
+    let law = StationLaw::new(ctx, body, &links, closed, stations)?;
     let mut work = body.clone();
     let mut ids = Vec::new();
     let mut sizes = Vec::new();
@@ -175,7 +179,12 @@ pub(in crate::blend) fn piecewise(
             let mut radii = [start, end]
                 .into_iter()
                 .chain(law.inside(l).map(|(_, r)| r));
-            if radii.clone().any(|r| r > c.radius + tol::LINEAR) {
+            // Section x is distance from the arc axis. The planar contact
+            // moves toward it on a pocket floor or a convex top rim, but
+            // away from it at a boss's foot. Convexity alone cannot tell.
+            let section = blend::section(body, &picked[l.pk])?;
+            let plane = usize::from(!matches!(body.face(l.faces[0]).surface, Surface::Plane(_)));
+            if section.m[plane].x < 0. && radii.clone().any(|r| r > c.radius + tol::LINEAR) {
                 return invalid("a fillet station exceeds the corner radius");
             }
             if radii.any(|r| (r - start).abs() > tol::LINEAR) {
