@@ -5,7 +5,10 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use springrep::{
     Error,
-    blend::{chamfer, fillet, fillet_edges, fillet_variable},
+    blend::{
+        CornerOther, EdgeName, Edges, FilletOptions, Radius, chamfer, fillet, fillet_edges,
+        fillet_variable, fillet_with,
+    },
     boolean::{difference, union},
     check,
     geom::Surface,
@@ -2206,27 +2209,54 @@ fn assert_swings(b: &Brep, swings: &[Swing]) {
 /// `blend`, each blend stopping as `stops` gives for it, and each two of `crossing`, by their
 /// places in `walls`, crossing past the corner between them: every fillet face held to the
 /// hand-worked torus, every crease to its hand-worked ends, and the solid to the hand-worked
-/// volume and area. A crossing corner's volume is worked two ways, which must agree.
+/// volume and area. A crossing corner's volume is worked two ways, which must agree. A round is
+/// made both ways round the post's corners: mitered, as by default, which `stops` and `crossing`
+/// give as for a chamfer, and swept ([`CornerOther::Sweep`]), whose solid is returned.
 fn assert_foot(
-    (centre, size): (Vec2, Vec2),
+    at: (Vec2, Vec2),
     blend: Size,
     walls: &[usize],
     stops: &[[Stop; 2]],
     crossing: &[[usize; 2]],
 ) -> Brep {
+    let mitered = assert_foot_as(at, blend, walls, stops, crossing, false);
+    match blend {
+        Size::Round(_) => assert_foot_as(at, blend, walls, stops, crossing, true),
+        _ => mitered,
+    }
+}
+
+/// [`assert_foot`], a round's ball swept round the post's corners where `sweep`.
+fn assert_foot_as(
+    (centre, size): (Vec2, Vec2),
+    blend: Size,
+    walls: &[usize],
+    stops: &[[Stop; 2]],
+    crossing: &[[usize; 2]],
+    sweep: bool,
+) -> Brep {
     let body = post_on_ball(centre, size);
     let pairs: Vec<(&str, &str)> = walls.iter().map(|&w| (WALLS[w].0, "ball.skin")).collect();
     let b = match blend {
+        Size::Round(r) if sweep => {
+            let names: Vec<EdgeName> = pairs
+                .iter()
+                .map(|&(a, b)| EdgeName { a, b, exact: false })
+                .collect();
+            let options = FilletOptions::default().corner_other(CornerOther::Sweep);
+            fillet_with(&body, Edges::Names(&names), Radius::Constant(r), &options, "foot")
+        }
         Size::Round(r) | Size::Rim(r) => fillet(&body, &pairs, r, "foot"),
         Size::Bevel(d) => chamfer(&body, &pairs, d, "foot"),
     }
     .unwrap();
-    // A round's ball swings round every corner between two walls both blended, where its
+    // Swept, a round's ball swings round every corner between two walls both blended, where its
     // circles keep clear along the swing ([`Swing::clear`]): its stops there are the swing's,
     // whatever crossing or mitre a chamfer takes, and the corner is the swing's. Where one
-    // corner's do not, the rounds cross past at every corner, as a chamfer's do.
+    // corner's do not, the rounds cross past at every corner, as a chamfer's do, and as mitered
+    // rounds do.
     let swings: Vec<(usize, usize)> = match blend {
-        Size::Round(_) => (0..walls.len())
+        Size::Round(_) if sweep => (0..walls.len())
             .flat_map(|k| (0..walls.len()).map(move |l| (k, l)))
             .filter(|&(k, l)| (walls[k] + 1) % 4 == walls[l])
             .collect(),

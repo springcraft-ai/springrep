@@ -3,7 +3,7 @@
 
 use std::f64::consts::PI;
 
-use super::super::{FORCE, Method, fillet_edges};
+use super::super::{CornerOther, Edges, FORCE, FilletOptions, Method, Radius, fillet_with};
 use crate::{
     Result, boolean, check,
     math::{Frame, Point3, Vec2, Vec3},
@@ -82,6 +82,12 @@ impl L {
     }
 }
 
+/// `edges` of `body` rounded by `r`, the ball swept round the sharp edges two rounds meet across.
+fn swept(body: &Brep, edges: &[EdgeId], r: f64) -> Result<Brep> {
+    let options = FilletOptions::default().corner_other(CornerOther::Sweep);
+    fillet_with(body, Edges::Ids(edges), Radius::Constant(r), &options, "f")
+}
+
 fn with(method: Option<Method>, make: &dyn Fn() -> Result<Brep>) -> Result<Brep> {
     FORCE.set(method);
     let out = make();
@@ -110,7 +116,7 @@ fn an_l_rounded_on_every_convex_edge_sews_the_swing_round_its_inner_edge() {
         let frame = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
         let body = l.body(&frame, union);
         let edges = l.convex_edges(&body, &frame);
-        let make = || fillet_edges(&body, &edges, r, "f");
+        let make = || swept(&body, &edges, r);
         let sewn = with(Some(Method::Sewn), &make).unwrap();
         let tools = with(Some(Method::Tools), &make).unwrap();
         assert!(check::check(&sewn).is_empty(), "{:?}", check::check(&sewn));
@@ -187,7 +193,7 @@ fn random_ls_sew_the_swing_as_the_tools_cut_it() {
         let frame = Frame::new(origin, z, hint).unwrap();
         let body = l.body(&frame, case % 2 == 1);
         let edges = l.convex_edges(&body, &frame);
-        let make = || fillet_edges(&body, &edges, r, "f");
+        let make = || swept(&body, &edges, r);
         // Sewing may fall back to the tools on some placement; the blend is then the tools'.
         let Ok(sewn) = with(Some(Method::Sewn), &make) else {
             unsewn += 1;

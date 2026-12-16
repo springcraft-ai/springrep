@@ -5,15 +5,17 @@
 //! lone round's end does.
 //!
 //! On a plate each foot's round is a cylinder adding `r²(1 − π/4)` per length, ending flush with
-//! the walls beside it. Where two rounded feet meet, the ball swings round the post's upright
-//! edge: a quarter turn of the round's section about the edge, adding by Pappus `(π/2)·m`, `m`
-//! the section's first moment about the edge, `r³(5/6 − π/4)`: the square `r` wide, `r³/2`, less
-//! the quarter disc, `(πr²/4)(r − 4r/3π)`.
+//! the walls beside it. Where two rounded feet meet, by default the two run on past the post's
+//! upright edge and miter, adding a square of side `w(s) = r − √(r² − (r − s)²)` at each height
+//! `s`, `∫w² = 2r³(5/6 − π/4)`. Swept, the ball swings round that edge instead: a quarter turn
+//! of the round's section about the edge, adding by Pappus `(π/2)·m`, `m` the section's first
+//! moment about the edge, `r³(5/6 − π/4)`: the square `r` wide, `r³/2`, less the quarter disc,
+//! `(πr²/4)(r − 4r/3π)`.
 
 use std::f64::consts::PI;
 
 use springrep::{
-    blend::fillet_radii,
+    blend::{CornerOther, Edges, FilletOptions, Radius, fillet_radii, fillet_with},
     boolean::union,
     check,
     math::{Frame, Point3, Vec3},
@@ -47,6 +49,10 @@ fn swing(r: f64) -> f64 {
     PI / 2.0 * r.powi(3) * (5.0 / 6.0 - PI / 4.0)
 }
 
+fn miter(r: f64) -> f64 {
+    2.0 * r.powi(3) * (5.0 / 6.0 - PI / 4.0)
+}
+
 fn close(got: f64, want: f64) {
     assert!(
         (got - want).abs() <= 1e-9 * want.abs().max(1.0),
@@ -67,7 +73,7 @@ fn rounds_of_two_radii_on_a_post_s_opposite_feet_both_add_their_fills() {
 }
 
 #[test]
-fn rounds_of_two_radii_on_all_a_post_s_feet_swing_round_its_corners_at_the_smaller() {
+fn rounds_of_two_radii_on_all_a_post_s_feet_miter_or_swing_round_its_corners_at_the_smaller() {
     let (body, feet) = post();
     let out = fillet_radii(
         &body,
@@ -76,10 +82,13 @@ fn rounds_of_two_radii_on_all_a_post_s_feet_swing_round_its_corners_at_the_small
     )
     .unwrap();
     assert!(check::check(&out).is_empty());
-    close(
-        measure::volume(&out),
-        measure::volume(&body) + 2.0 * (fill(RA) + fill(RB)) + 4.0 * swing(RA),
-    );
+    let fills = measure::volume(&body) + 2.0 * (fill(RA) + fill(RB));
+    close(measure::volume(&out), fills + 4.0 * miter(RA));
+    let sweep = FilletOptions::default().corner_other(CornerOther::Sweep);
+    let radii = Radius::PerEdge(&[RB, RA, RB, RA]);
+    let out = fillet_with(&body, Edges::Ids(&feet), radii, &sweep, "f").unwrap();
+    assert!(check::check(&out).is_empty());
+    close(measure::volume(&out), fills + 4.0 * swing(RA));
 }
 
 #[test]

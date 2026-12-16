@@ -257,7 +257,7 @@ pub fn fillet_radii(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)], feature: &str)
         &inner,
         s,
         edges,
-        super::Fallback::Cut,
+        Rims::RIDE,
         feature,
     ))
 }
@@ -294,7 +294,7 @@ pub fn fillet_setback(
         s,
         edges,
         radius,
-        (setback, super::Fallback::Cut),
+        (setback, Rims::RIDE),
         feature,
     ))
 }

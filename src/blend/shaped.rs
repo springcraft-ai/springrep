@@ -6,7 +6,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use super::{Fallback, Law, Measure};
+use super::{Fallback, Law, Measure, Rims};
 
 use crate::{
     boolean,
@@ -1199,7 +1199,11 @@ pub(in crate::blend) fn fillet_variable_in(
                  from {r_from} to {r_to} between"
             )));
         }
-        return crate::blend::fillet_edges_falling(ctx, s, &[e], r_from, fallback, feature);
+        let rims = crate::blend::Rims {
+            fallback,
+            ..crate::blend::Rims::RIDE
+        };
+        return crate::blend::fillet_edges_falling(ctx, s, &[e], r_from, rims, feature);
     }
     // On a straight convex edge between two planes that runs on into no other, the balls'
     // envelope is a cone where their radius runs evenly, made exactly. Elsewhere the ball rolls, standing abreast of the point of
@@ -1457,11 +1461,11 @@ pub(in crate::blend) fn fillet_radii_in(
     ctx: &Ctx,
     s: &Brep,
     edges: &[(EdgeId, f64)],
-    fallback: Fallback,
+    rims: Rims,
     feature: &str,
 ) -> Result<Brep> {
     Ok(named_made(
-        fillet_radii_falling(ctx, s, edges, fallback)?,
+        fillet_radii_falling(ctx, s, edges, rims)?,
         feature,
     ))
 }
@@ -1491,14 +1495,14 @@ pub(super) fn check_radii(s: &Brep, edges: &[(EdgeId, f64)]) -> Result<()> {
 
 #[cfg(test)]
 fn fillet_radii_raw(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep> {
-    fillet_radii_falling(ctx, s, edges, Fallback::Cut)
+    fillet_radii_falling(ctx, s, edges, Rims::RIDE)
 }
 
 fn fillet_radii_falling(
     ctx: &Ctx,
     s: &Brep,
     edges: &[(EdgeId, f64)],
-    fallback: Fallback,
+    rims: Rims,
 ) -> Result<Brep> {
     check_radii(s, edges)?;
     if let Ok(Some(smooth)) = uneven::rounded(s, edges) {
@@ -1515,7 +1519,7 @@ fn fillet_radii_falling(
     };
     let (outer, inner): (Vec<_>, Vec<_>) = edges.iter().copied().partition(|e| convex(e.0));
     // The concave rounds first, as one call blends them: the convex ones then run on round them.
-    let filled = concave_radii(ctx, s, &inner, fallback)?;
+    let filled = concave_radii(ctx, s, &inner, rims)?;
     if outer.is_empty() {
         return Ok(filled);
     }
@@ -1550,7 +1554,7 @@ fn fillet_radii_falling(
     for r in radii {
         ctx.poll()?;
         let these: Vec<EdgeId> = outer.iter().filter(|e| e.1 == r).map(|e| e.0).collect();
-        let round = super::fillet_edges_falling(ctx, &filled, &these, r, fallback, "\u{1}fil")?;
+        let round = super::fillet_edges_falling(ctx, &filled, &these, r, rims, "\u{1}fil")?;
         out = Some(match out {
             None => round,
             Some(o) => boolean::twins::intersection_in(ctx, &o, &round)?,
@@ -1565,7 +1569,7 @@ fn fillet_radii_falling(
 /// `r` or more rounded at `r`. Along an edge alone that is its own round; where edges of radii
 /// `ra < rb` meet, it is their corner rounded at `ra` and the edge of `rb` running on at `rb`
 /// to where its round ends as an edge's alone does.
-fn concave_radii(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)], fallback: Fallback) -> Result<Brep> {
+fn concave_radii(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)], rims: Rims) -> Result<Brep> {
     let mut radii: Vec<f64> = edges.iter().map(|e| e.1).collect();
     radii.sort_by(|a, b| a.total_cmp(b));
     radii.dedup();
@@ -1573,7 +1577,7 @@ fn concave_radii(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)], fallback: Fallbac
     for r in radii {
         ctx.poll()?;
         let these: Vec<EdgeId> = edges.iter().filter(|e| e.1 >= r).map(|e| e.0).collect();
-        let round = super::fillet_edges_falling(ctx, s, &these, r, fallback, "\u{1}fil")?;
+        let round = super::fillet_edges_falling(ctx, s, &these, r, rims, "\u{1}fil")?;
         out = Some(match out {
             None => round,
             Some(o) => boolean::twins::union_in(ctx, &o, &round)?,
@@ -1649,11 +1653,11 @@ pub(in crate::blend) fn fillet_setback_in(
     s: &Brep,
     edges: &[EdgeId],
     radius: f64,
-    (setback, fallback): (f64, Fallback),
+    (setback, rims): (f64, Rims),
     feature: &str,
 ) -> Result<Brep> {
     Ok(named_made(
-        fillet_setback_falling(ctx, s, edges, radius, setback, fallback)?,
+        fillet_setback_falling(ctx, s, edges, radius, setback, rims)?,
         feature,
     ))
 }
@@ -1666,7 +1670,7 @@ fn fillet_setback_raw(
     radius: f64,
     setback: f64,
 ) -> Result<Brep> {
-    fillet_setback_falling(ctx, s, edges, radius, setback, Fallback::Cut)
+    fillet_setback_falling(ctx, s, edges, radius, setback, Rims::RIDE)
 }
 
 fn fillet_setback_falling(
@@ -1675,7 +1679,7 @@ fn fillet_setback_falling(
     edges: &[EdgeId],
     radius: f64,
     setback: f64,
-    fallback: Fallback,
+    ride: Rims,
 ) -> Result<Brep> {
     let (r, d) = (radius, setback);
     let (at, a) = square_corner(s, edges, r, d)?;
@@ -1725,7 +1729,7 @@ fn fillet_setback_falling(
         .filter(|&e| !wedge.edge(e).is_degenerate() && faces_of(e) == 2)
         .collect();
     let patch = super::fillet_edges_in(ctx, &wedge, &rims, r, "set")?;
-    let rounds = super::fillet_edges_falling(ctx, s, edges, r, fallback, "\u{1}fil")?;
+    let rounds = super::fillet_edges_falling(ctx, s, edges, r, ride, "\u{1}fil")?;
     let k = cube(d)?;
     boolean::twins::union_in(
         ctx,

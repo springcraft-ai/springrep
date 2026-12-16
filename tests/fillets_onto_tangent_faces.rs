@@ -7,7 +7,7 @@
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use springrep::{
-    blend::fillet,
+    blend::{CornerOther, EdgeName, Edges, FilletOptions, Radius, fillet, fillet_with},
     boolean::union,
     check,
     geom::Surface,
@@ -788,18 +788,34 @@ fn eaves_of(tilt: f64, x: (f64, f64), y: (f64, f64)) -> [(Eave, f64); 4] {
 /// to each wall, each an exact cylinder of radius `R` whose axis lies `R` from its wall and `R`
 /// under the flat or `RIM + R` from the axis of the rim's round beside it, tangent to the wall
 /// and the roof all along; and the volume added is each section's area along its wall, with
-/// each corner's.
+/// each corner's: mitered, as by default, and with the ball swept round the corners where it can
+/// be ([`CornerOther::Sweep`]).
 fn assert_house_eaves(tilt: f64, x: (f64, f64), y: (f64, f64), slid: [bool; 4]) {
+    for sweep in [false, true] {
+        assert_house_eaves_as(tilt, x, y, slid, sweep);
+    }
+}
+
+fn assert_house_eaves_as(tilt: f64, x: (f64, f64), y: (f64, f64), slid: [bool; 4], sweep: bool) {
     let plain = house_under_roof(tilt, x, y);
-    let pairs = WALLS.map(|w| format!("house.{w}"));
-    let pairs = pairs.each_ref().map(|w| (w.as_str(), "roof.start"));
-    let b = fillet(&plain, &pairs, R, "eave").unwrap();
+    let walls = WALLS.map(|w| format!("house.{w}"));
+    let pairs = walls.each_ref().map(|w| EdgeName {
+        a: w.as_str(),
+        b: "roof.start",
+        exact: false,
+    });
+    let mut options = FilletOptions::default();
+    if sweep {
+        options = options.corner_other(CornerOther::Sweep);
+    }
+    let b = fillet_with(&plain, Edges::Names(&pairs), Radius::Constant(R), &options, "eave")
+        .unwrap();
     assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
     assert!(watertight(&b));
     // One round to each wall, and the patch of each corner the ball swings round.
     let sides = eaves_of(tilt, x, y);
     let swung = (0..4)
-        .filter(|&i| swings(tilt, &sides[i].0, &sides[(i + 1) % 4].0))
+        .filter(|&i| sweep && swings(tilt, &sides[i].0, &sides[(i + 1) % 4].0))
         .count();
     assert_eq!(rounds(&b).len(), 4 + swung);
 
@@ -865,26 +881,26 @@ fn assert_house_eaves(tilt: f64, x: (f64, f64), y: (f64, f64), slid: [bool; 4]) 
         assert_eq!(eave.ball().0.x < 0.0, slid[i], "wall {i}");
     }
     let added = measure::volume(&b) - measure::volume(&plain);
-    let expected = eaves_volume(tilt, x, y, true);
+    let expected = eaves_volume(tilt, x, y, sweep);
     assert!((added - expected).abs() < 1e-7, "{added} {expected}");
 }
 
 /// The volume the four eaves of [`house_under_roof`] add: each section's area along its wall,
-/// and each corner's volume. Made `together`, two eaves on the flat at a corner square to it
-/// swing round the house's upright edge there ([`swung_corner`]), as the rolling ball does.
+/// and each corner's volume. Made together and `swept`, two eaves on the flat at a corner square
+/// to it swing round the house's upright edge there ([`swung_corner`]), as the rolling ball does.
 ///
 /// At every other corner the kernel lets the two eaves cross past it and add what both add
-/// ([`corner_volume`]): where they are made one after another, where the corner leans under a
-/// tilted roof, and where either eave rolls onto the rim's round. That is a stand-in, not the
-/// rolling ball's answer: the ball swings round the corner there too, and the crossing adds the
-/// air the swinging ball reaches. These figures hold the kernel to its present corners, to be
-/// replaced by the swing's as each is built.
-fn eaves_volume(tilt: f64, x: (f64, f64), y: (f64, f64), together: bool) -> f64 {
+/// ([`corner_volume`]), their miter: by default, where they are made one after another, where
+/// the corner leans under a tilted roof, and where either eave rolls onto the rim's round. Swept,
+/// that is a stand-in, not the rolling ball's answer: the ball swings round the corner there too,
+/// and the crossing adds the air the swinging ball reaches. These figures hold the kernel to its
+/// present corners, to be replaced by the swing's as each is built.
+fn eaves_volume(tilt: f64, x: (f64, f64), y: (f64, f64), swept: bool) -> f64 {
     let sides = eaves_of(tilt, x, y);
     (0..4)
         .map(|i| {
             let ((eave, length), (next, _)) = (&sides[i], &sides[(i + 1) % 4]);
-            let corner = if together && swings(tilt, eave, next) {
+            let corner = if swept && swings(tilt, eave, next) {
                 swung_corner()
             } else {
                 corner_volume(eave, next)

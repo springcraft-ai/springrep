@@ -242,8 +242,20 @@ fn variable() -> Radius<'static> {
     }
 }
 
+fn close(got: f64, want: f64) {
+    assert!((got - want).abs() < 1e-9, "{got} against {want}");
+}
+
+/// Between planes at right angles, a round of radius 1 is `w(s) = 1 − √(1 − (1 − s)²)` wide at
+/// `s` from the plane it stands on, and its section is `1 − π/4`. Where two meet across a sharp
+/// edge bent the other way, measured each to the corner, the miter adds a square of side `w` at
+/// each `s`, and the ball swept round the edge a quarter disc of radius `w`: the integral of `w²`
+/// from 0 to 1, which is `5/3 − π/2`, or `π/4` of it.
+const SECTION: f64 = 1. - FRAC_PI_4;
+const SQUARE: f64 = 5. / 3. - PI / 2.;
+
 #[test]
-fn a_posts_foot_can_meet_in_mitres_instead_of_swinging_around_the_uprights() {
+fn a_posts_foot_miters_by_default_and_sweeps_round_the_uprights_where_asked() {
     let post = primitive::block(
         &Frame::WORLD.translated(Vec3::new(3., 3., 9.)),
         Vec3::new(4., 4., 6.),
@@ -259,28 +271,78 @@ fn a_posts_foot_can_meet_in_mitres_instead_of_swinging_around_the_uprights() {
     });
     let ids = [(3., 5.), (7., 5.), (5., 3.), (5., 7.)]
         .map(|(x, y)| measure::edge_at(&b, Vec3::new(x, y, 10.)).unwrap().0);
-    // At height z above the plate the fill is w = 1 - √(1 - (1 - z)²) wide.
-    // Four strips of length 4 and four squares of side w, or four quarter discs
-    // where the ball swings. The integrals of w and w² from 0 to 1 are below.
-    let strips = 16. * (1. - FRAC_PI_4);
-    let square = 5. / 3. - PI / 2.;
-    let base = 1000. + 4. * 4. * 5.;
+    // Four fills of length 4, and at the post's four corners four squares, or four quarter discs
+    // where the ball sweeps.
+    let base = 1000. + 4. * 4. * 5. + 16. * SECTION;
+    let mitered = base + 4. * SQUARE;
+    let swept = base + PI * SQUARE;
+    // Each cylindrical patch has length 4 + 2w along its quarter arc. Remove the covered strips on
+    // the post and the plate's square frame.
+    let area = 600. + 16. * 5. - 16. - (36. - 16.) + 4. * (6. * PI / 2. - 2.);
     for edges in [Edges::Names(&pairs), Edges::Ids(&ids)] {
         for rim in [RimOther::Ride, RimOther::Extend] {
             let opts = FilletOptions::default().rim_other(rim);
             let round = |opts: &FilletOptions| {
                 fillet_with(&b, edges, Radius::Constant(1.), opts, "root").unwrap()
             };
-            let swung = round(&opts);
-            assert!((measure::volume(&swung) - (base + strips + PI * square)).abs() < 1e-9);
-            let mitred = round(&opts.corner(FilletCorner::Mitre));
-            assert!((measure::volume(&mitred) - (base + strips + 4. * square)).abs() < 1e-9);
-            // Each cylindrical patch has length 4 + 2w along its quarter arc.
-            // Remove the covered strips on the post and the plate's square frame.
-            let area = 600. + 16. * 5. - 16. - (36. - 16.) + 4. * (6. * PI / 2. - 2.);
-            assert!((measure::area(&mitred) - area).abs() < 1e-9);
+            let made = round(&opts);
+            close(measure::volume(&made), mitered);
+            close(measure::area(&made), area);
+            let made = round(&opts.clone().corner_other(CornerOther::Miter));
+            close(measure::volume(&made), mitered);
+            let made = round(&opts.corner_other(CornerOther::Sweep));
+            close(measure::volume(&made), swept);
+        }
+        // A radius to each edge, all one, meets the same way.
+        let each = |opts: &FilletOptions| {
+            fillet_with(&b, edges, Radius::PerEdge(&[1.; 4]), opts, "root").unwrap()
+        };
+        let f = FilletOptions::default;
+        close(measure::volume(&each(&f())), mitered);
+        let sweep = f().corner_other(CornerOther::Sweep);
+        close(measure::volume(&each(&sweep)), swept);
+    }
+    // The forms without settings miter too.
+    let by_surface = names.each_ref().map(|a| (a.as_str(), "b.end"));
+    close(measure::volume(&fillet(&b, &by_surface, 1., "root").unwrap()), mitered);
+    close(measure::volume(&fillet_named(&b, &pairs, 1., "root").unwrap()), mitered);
+    close(measure::volume(&fillet_edges(&b, &ids, 1., "root").unwrap()), mitered);
+    let radii = ids.map(|e| (e, 1.));
+    close(measure::volume(&fillet_radii(&b, &radii, "root").unwrap()), mitered);
+}
+
+#[test]
+fn an_ls_top_rounds_miter_over_its_concave_upright_by_default() {
+    // An L, 4 tall, of arms 10 × 4: its concave upright stands at (4, 4), and the convex edges
+    // along the top of its inner walls, each 6 long, meet over that upright's top.
+    let arm = |x, y, name| primitive::block(&Frame::WORLD, Vec3::new(x, y, 4.), name).unwrap();
+    let b = union(&arm(10., 4., "a"), &arm(4., 10., "c")).unwrap();
+    let pairs = [("a.end", "a.v_max"), ("c.end", "c.u_max")];
+    let names = pairs.map(|(a, b)| EdgeName { a, b, exact: false });
+    let ids = [(7., 4.), (4., 7.)].map(|(x, y)| measure::edge_at(&b, Vec3::new(x, y, 4.)).unwrap().0);
+    let base = 256. - 12. * SECTION;
+    let mitered = base - SQUARE;
+    let swept = base - FRAC_PI_4 * SQUARE;
+    let f = FilletOptions::default;
+    let sweep = f().corner_other(CornerOther::Sweep);
+    for edges in [Edges::Names(&names), Edges::Ids(&ids)] {
+        let round = |radius, opts: &FilletOptions| fillet_with(&b, edges, radius, opts, "top").unwrap();
+        for radius in [Radius::Constant(1.), Radius::PerEdge(&[1.; 2])] {
+            close(measure::volume(&round(radius, &f())), mitered);
+            close(measure::volume(&round(radius, &sweep)), swept);
         }
     }
+    close(measure::volume(&fillet(&b, &pairs, 1., "top").unwrap()), mitered);
+    close(measure::volume(&fillet_edges(&b, &ids, 1., "top").unwrap()), mitered);
+    // The bevels miter, their corner the integral of (1 − s)², and are not swept.
+    let bevel = |opts: &ChamferOptions| {
+        chamfer_with(&b, Edges::Ids(&ids), ChamferSize::Distance(1.), opts, "top")
+    };
+    let c = ChamferOptions::default;
+    close(measure::volume(&bevel(&c()).unwrap()), 256. - 6. - 1. / 3.);
+    same(bevel(&c().corner_other(CornerOther::Miter)), bevel(&c()));
+    same(bevel(&c().corner_same(CornerSame::Miter)), bevel(&c()));
+    unsupported(bevel(&c().corner_other(CornerOther::Sweep)), "corner_other");
 }
 
 fn unsupported(got: Result<Brep>, setting: &str) {
@@ -311,14 +373,21 @@ fn unbuilt_settings_are_named() {
     let ids = Edges::Ids(&[e]);
     let conic = |measure| f().section(FilletSection::Conic { rho: 0.5, measure });
     let section = conic(Measure::Straight);
-    unsupported(
-        ask(ids, variable(), &f().corner(FilletCorner::Mitre)),
-        "corner",
-    );
-    unsupported(
-        ask(ids, r, &section.clone().corner(FilletCorner::Mitre)),
-        "corner",
-    );
+    // Only a ball sweeps round a sharp edge, and only a ball of one radius to an edge is built so.
+    let sweep = || f().corner_other(CornerOther::Sweep);
+    unsupported(ask(ids, variable(), &sweep()), "corner_other");
+    unsupported(ask(ids, r, &conic(Measure::Straight).corner_other(CornerOther::Sweep)), "corner_other");
+    // The defaults, asked for by name, are the defaults.
+    for options in [
+        f().corner_other(CornerOther::Miter),
+        f().corner_same(CornerSame::Miter),
+    ] {
+        for radius in [r, variable(), Radius::PerEdge(&[1.])] {
+            same(ask(ids, radius, &options), ask(ids, radius, &f()));
+        }
+        let conic = options.section(section.section.clone());
+        same(ask(ids, r, &conic), ask(ids, r, &section));
+    }
     unsupported(ask(ids, variable(), &section), "section");
     unsupported(ask(ids, r, &section.clone().chain_angle(0.)), "chain_angle");
     unsupported(ask(ids, r, &section.clone().end(FilletEnd::Blend)), "end");

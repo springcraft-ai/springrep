@@ -192,6 +192,7 @@ fn chamfer_two_named_in(
 
 /// Fillets every edge where a face named `pairs[i].0` meets one named `pairs[i].1`, in one
 /// operation; the round faces are `<feature>.round_<i>` and a vertex blend `<feature>.corner`.
+/// Two rounds meeting across a sharp edge bent the other way miter ([`CornerOther::Miter`]).
 pub fn fillet(body: &Brep, pairs: &[(&str, &str)], radius: f64, feature: &str) -> Result<Brep> {
     twins::fillet(&Ctx::NONE, body, pairs, radius, feature)
 }
@@ -221,19 +222,16 @@ fn fillet_edges_in(
     )
 }
 
-/// [`fillet_edges_in`], refusing where its ball cannot ride a rim if `fallback` says so.
+/// [`fillet_edges_in`], refusing where its ball cannot ride a rim if `rims.fallback` says so, and
+/// meeting across a sharp edge bent the other way as `rims.corner` says.
 fn fillet_edges_falling(
     ctx: &Ctx,
     body: &Brep,
     edges: &[EdgeId],
     radius: f64,
-    fallback: Fallback,
+    rims: Rims,
     feature: &str,
 ) -> Result<Brep> {
-    let rims = Rims {
-        fallback,
-        ..Rims::RIDE
-    };
     let kind = Kind::Fillet { radius };
     blend_edges(
         ctx,
@@ -625,9 +623,9 @@ fn bevel_reach(s: &Section, distance: f64, angle: f64) -> Result<f64> {
     }
 }
 
-/// [`fillet_edges`] whose rounds meet over a concave edge in the crease where they cross, the
-/// ball kept from swinging round it: the solid `body` grown by `radius` rounds this way, whose
-/// faces moved out meet over the concave edge where the growth leaves it sharp.
+/// [`fillet_edges`], whose rounds meet over a concave edge in the crease where they cross
+/// ([`CornerOther::Miter`]) whatever the default: the solid `body` grown by `radius` rounds this
+/// way, whose faces moved out meet over the concave edge where the growth leaves it sharp.
 pub(crate) fn fillet_edges_mitred(
     ctx: &Ctx,
     body: &Brep,
@@ -655,7 +653,7 @@ pub(crate) fn fillet_edges_mitred_about(
         .map(|(a, b)| EdgeName { a, b, exact: true })
         .collect();
     let rims = Rims {
-        corner: FilletCorner::Mitre,
+        corner: CornerOther::Miter,
         ..Rims::RIDE
     };
     let out = blend_with(
@@ -954,15 +952,16 @@ struct Pairs<'a>(&'a [EdgeName<'a>], f64, Rims, Corner);
 struct Rims {
     other: RimOther,
     fallback: Fallback,
-    corner: FilletCorner,
+    corner: CornerOther,
 }
 
 impl Rims {
-    /// The ball rides the edge, and where it cannot the blend runs on and is cut.
+    /// The ball rides the edge, and where it cannot the blend runs on and is cut; two rounds
+    /// across a sharp edge bent the other way miter.
     const RIDE: Rims = Rims {
         other: RimOther::Ride,
         fallback: Fallback::Cut,
-        corner: FilletCorner::Swing,
+        corner: CornerOther::Miter,
     };
 }
 
@@ -1540,7 +1539,8 @@ fn blend_selected(
         if matches!(e, Error::Unsupported(_))
             && matches!(kind, Kind::Fillet { .. })
             && spines.is_empty()
-            && pairs.2 == Rims::RIDE
+            && pairs.2.other == RimOther::Ride
+            && pairs.2.fallback == Fallback::Cut
             && convex.iter().all(|&c| c == Some(false))
         {
             match past_round::blend(ctx, body, &picked, kind, feature) {
@@ -2000,7 +2000,7 @@ fn blend_settled(
     let swallowed = match kind {
         Kind::Fillet { radius } => {
             let mut sw = corner::swallowed(body, &picked, radius)?;
-            if pairs.2.corner == FilletCorner::Swing {
+            if pairs.2.corner == CornerOther::Sweep {
                 sw.extend(corner::sharp(body, &picked, radius, balls)?);
             }
             sw

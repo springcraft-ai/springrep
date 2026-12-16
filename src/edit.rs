@@ -882,9 +882,9 @@ mod tests {
     }
 
     #[test]
-    fn an_l_s_rounded_edges_swing_round_its_concave_edge() {
-        // An L of arms 8 × 3, 5 tall, every convex edge rounded 1: the union of the balls of
-        // radius 1 inside it. The two arm boxes rounded, less their overlap (the corner column
+    fn an_l_s_rounded_edges_miter_or_swing_round_its_concave_edge() {
+        // An L of arms 8 × 3, 5 tall, every convex edge rounded 1, the ball swept round the
+        // concave edge: the union of the balls of radius 1 inside it. The two arm boxes rounded, less their overlap (the corner column
         // rounded, with (1 − π/4)·r² short of a square along the concave edge, and 4r³/3 of that
         // at its ends), and at each end of the concave edge what the ball keeps swinging round
         // it, (1 − π/4)·r³·(5/3 − π/2). A box rounded r all over: the inner box, its faces moved
@@ -892,7 +892,10 @@ mod tests {
         // Its area likewise, the swing's torus, (π/2)·r²(π/2 − 1), standing for two cylinder
         // pieces of r²(π/2 − 1), and the flat face keeping the corner's r × r square less its
         // quarter disk. The arms' widths, depths, heights and radii include draws of the
-        // conformance suite's L-prisms the swing once failed on.
+        // conformance suite's L-prisms the swing once failed on. By default the rounds miter
+        // over each end of the concave edge instead, the square of side w(s) = r − √(r² − s²)
+        // where the swing keeps its quarter disc, and the solid is the swing's short by
+        // (1 − π/4)·r³·(5/3 − π/2) at each end.
         let cases = [
             (8.0, 3.0, 8.0, 5.0, 1.0),
             (
@@ -947,7 +950,11 @@ mod tests {
         ];
         for (w, t, d, h, r) in cases {
             let b = prism(&[[0.0, 0.0], [w, 0.0], [w, t], [t, t], [t, d], [0.0, d]], h);
-            let out = blend::fillet_edges(&b, &convex_edges(&b).unwrap(), r, "fil").unwrap();
+            let edges = convex_edges(&b).unwrap();
+            let sweep = blend::FilletOptions::default().corner_other(blend::CornerOther::Sweep);
+            let radius = blend::Radius::Constant(r);
+            let out =
+                blend::fillet_with(&b, blend::Edges::Ids(&edges), radius, &sweep, "fil").unwrap();
             assert!(
                 crate::check::check(&out).is_empty(),
                 "{:?}",
@@ -981,6 +988,12 @@ mod tests {
             let back = crate::step::read(text.as_bytes(), "l").unwrap();
             assert!(back.rejected.is_empty(), "{:?}", back.rejected);
             close(measure::volume(&back.brep), volume);
+            let mitered = blend::fillet_edges(&b, &edges, r, "fil").unwrap();
+            assert!(crate::check::check(&mitered).is_empty());
+            close(
+                measure::volume(&mitered),
+                volume - 2.0 * k * (5.0 / 3.0 - PI / 2.0) * r.powi(3),
+            );
         }
     }
 

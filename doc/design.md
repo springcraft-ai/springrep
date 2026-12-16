@@ -1178,8 +1178,8 @@ tangent chain, and every edge it runs on into at a kink of at most the chain ang
 0 for tangent edges only) over a face the two share, both convex or both concave; such an edge's
 blend face carries the names of the pair that reached it. At a kink the two pieces meet as at any
 corner of two named edges: kinked away
-from their material over a concave upright, the ball swings round the upright, whether the walls
-are planes or cylinders square to the shared face; kinked toward it, each piece ends on its own
+from their material over a concave upright, the two miter (or with `corner_other: sweep`, the ball
+swings round the upright), whether the walls are planes or cylinders square to the shared face; kinked toward it, each piece ends on its own
 section at the vertex and the two cut one after the other, so the solid loses the larger cut where
 they overlap. An edge two
 pairs pick is blended once, its face named for both. An exact pair takes only the edges where faces
@@ -1659,12 +1659,24 @@ What the region form cannot reach comes back as `Error::Unsupported`, never as a
 - a chamfer swept along a curved chain whose bevel reaches past the chain's centre of curvature,
   where it would fold over itself.
 
-For a constant circular fillet, `FilletOptions::corner` chooses how two rounds meet across a
-sharp edge bent the other way. At the foot of a square post, `FilletCorner::Swing` (the default)
-carries the ball round the upright, leaving a quarter circle in each horizontal section.
-`FilletCorner::Mitre` instead continues the two cylinders to their common crease, leaving a
-square corner in that section. This is the construction used for mitred rounds by offsets.
-It is independent of the treatment of a rim beside the round.
+Where two blends of one convexity meet at a vertex across an unnamed sharp edge of the other, as
+the concave rounds round the foot of a square post whose uprights stay sharp, or the convex rounds
+along the top of an L across its concave upright, `corner_other` chooses the corner. By default,
+`CornerOther::Miter`, each blend runs on to its edge's end and the two are trimmed against each
+other along their crease, leaving a square corner in each section square to the sharp edge; this
+is also how an offset's rounds meet. With `CornerOther::Sweep` a fillet's ball rolls round the
+sharp edge instead, touching it throughout the turn, and leaves a quarter circle in that section:
+part of a horn torus between the planes through the edge square to the two rounds
+([`corner::sharp`](../src/blend/corner.rs)). Between planes at right angles and at radius r, the
+miter adds `(5/3 − π/2)·r³` past the two rounds measured to the corner, and the sweep `π/4` of
+that. A ball of one radius, of one to each edge, or at a set-back corner takes either; a radius
+that varies along its chain and the sections other than the circle sweep nothing round the edge
+and take only the default, naming `corner_other` where asked to sweep, as do chamfers, whose
+sweep (the cut's section turned about the sharp edge, a cone between the planes) is not built. Where
+the sharp third edge has the same convexity as the blends, as two rounds along a block's top
+edges over its sharp upright, `corner_same` has the one value `CornerSame::Miter`, which names
+what is built. Neither depends on how a round meets a rim beside it. Up to 2.3.1, `fillet` swept
+the ball round such an edge by default.
 
 `fillet_with` takes how a round meets a sharp edge bent the other way where a face its ball
 touches ends within the ball's reach. By default the ball rides that edge. With

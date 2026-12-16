@@ -11,7 +11,10 @@
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use springrep::{
-    blend::{EdgeName, fillet, fillet_edges, fillet_named},
+    blend::{
+        CornerOther, EdgeName, Edges, FilletOptions, Radius, fillet, fillet_edges, fillet_named,
+        fillet_with,
+    },
     boolean::{difference, union},
     check,
     geom::Surface,
@@ -166,6 +169,16 @@ fn expected() -> (f64, f64, f64) {
     (volume, round - R * 2.0 * HALF - face, patch)
 }
 
+/// The edges `named` of `body` filleted at `R`, the ball swept round the sharp edges two rounds
+/// meet across where `sweep`, as by default otherwise: mitered.
+fn rounded_roots(body: &Brep, named: &[EdgeName], sweep: bool, feature: &str) -> Brep {
+    let mut options = FilletOptions::default();
+    if sweep {
+        options = options.corner_other(CornerOther::Sweep);
+    }
+    fillet_with(body, Edges::Names(named), Radius::Constant(R), &options, feature).unwrap()
+}
+
 /// Whether the result is valid and closed.
 fn sound(b: &Brep) {
     let issues = check::check(b);
@@ -283,7 +296,8 @@ fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
     // The lug's roots, R 2: along its side y = 10 from x = −30 to 0, and along its inner side
     // x = 0 from y = 10 to 15, where the plate's underside narrows to nothing between the root
     // and the waist. The two meet round the lug's corner, the ball swinging round its upright
-    // edge in the air, each root ending on the plane through the edge square to it. The
+    // edge in the air, each root ending on the plane through the edge square to it, where the
+    // ball is swept round it; by default the two run on past the edge and miter. The
     // inner root lies wholly past the plane of the back, which the waist is tangent to, so the
     // waist is a round of the corner between the back and the lug's inner side; no root runs out
     // to its end there, and the inner root is cut off by the waist as the whole lug's is.
@@ -300,7 +314,9 @@ fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
     // arc of the section's round, πR/2 long with its centroid R − 2R/π from the edge, turned the
     // same: R²(π²/4 − π/2); under it the underside loses the quarter disc of radius R its contacts
     // sweep. The inner root keeps L(x) = WAIST − √(x(2·WAIST − x)) of its length, as in
-    // `expected`, and adds its patch to the waist.
+    // `expected`, and adds its patch to the waist. Mitered, the roots add at the corner the
+    // square of side w(x) at each x in place of the swing's quarter disc: ∫ w² dx, which is
+    // R³(5/3 − π/2), twice the moment.
     let section = (1.0 - PI / 4.0) * R * R;
     let moment = R.powi(3) * (5.0 / 6.0 - PI / 4.0);
     let on_arc = |psi: f64| {
@@ -340,7 +356,16 @@ fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
         - R * WAIST
         - face
         + patch;
-    let b = fillet_named(&body, &named, R, "root").unwrap();
+    let mitered = fillet_named(&body, &named, R, "root").unwrap();
+    sound(&mitered);
+    near(
+        "mitered volume added",
+        measure::volume(&mitered) - measure::volume(&body),
+        volume - FRAC_PI_2 * moment + 2.0 * moment,
+        1e-8,
+    );
+    near("mitered waist's foot", waist_floor(&mitered), -R, 1e-6);
+    let b = rounded_roots(&body, &named, true, "root");
     sound(&b);
     near(
         "volume added",
@@ -783,14 +808,15 @@ fn a_round_whose_faces_become_tangent_where_its_chain_ends_dies_out_there() {
     // inner side. The roots are filleted first. The back's round then runs on round the waist and
     // down the curve where the waist meets the inner root, to the root's contact on the lug at
     // (0, 15, −2), where the waist, the root and the lug's side all touch: there it dies out.
-    // The front's runs round the other waist and along the front, apart from it.
+    // The front's runs round the other waist and along the front, apart from it. The roots'
+    // ball is swept round the lug's corner, as the back's round is worked for.
     let body = half_lugged();
-    let roots = [("lug.cut", "plate.start"), ("lug.inner", "plate.start")];
-    let named: Vec<EdgeName> = roots
+    let pairs = [("lug.cut", "plate.start"), ("lug.inner", "plate.start")];
+    let named: Vec<EdgeName> = pairs
         .iter()
         .map(|&(a, b)| EdgeName { a, b, exact: true })
         .collect();
-    let rooted = fillet_named(&body, &named, R, "root").unwrap();
+    let rooted = rounded_roots(&body, &named, true, "root");
     let edge = |p: Point3| {
         let (e, d) = measure::edge_at(&rooted, p).unwrap();
         assert!(d < 1e-9);
@@ -803,8 +829,12 @@ fn a_round_whose_faces_become_tangent_where_its_chain_ends_dies_out_there() {
     near("back's volume taken", taken(&back), lug_back_round(), 1e-8);
     let front = fillet_edges(&rooted, &[edge(Point3::new(20.0, -10.0, 0.0))], R, "rim").unwrap();
     sound(&front);
-    // Plain `fillet` makes both, apart, after the roots.
-    let plain = fillet(&body, &roots, R, "root").unwrap();
+    // One call makes both, apart, after the roots.
+    let by_surface: Vec<EdgeName> = pairs
+        .iter()
+        .map(|&(a, b)| EdgeName { a, b, exact: false })
+        .collect();
+    let plain = rounded_roots(&body, &by_surface, true, "root");
     sound(&plain);
     near(
         "volume taken",

@@ -175,8 +175,9 @@ struct BaseArc {
 
 /// The corners where two picked edges of one flat face, the plate, meet over a sharp edge square to
 /// it that bends the other way: convex rounds over a concave edge, as along the top of an L where
-/// its arms meet, or concave fills over a convex edge, as at a boss's foot round its corner. The
-/// ball does not stop where the two pieces would mitre: it swings round the sharp edge, touching
+/// its arms meet, or concave fills over a convex edge, as at a boss's foot round its corner, where
+/// [`super::CornerOther::Sweep`] asks for it. The ball does not stop where the two pieces would
+/// miter, as they do by default: it swings round the sharp edge, touching
 /// it, its centre on the arc of radius r about the edge, r off the plate on the ball's side. Each
 /// piece ends on the plane through the sharp edge square to its own edge, and the corner tool is
 /// what the swing leaves of the material or the air the ball stands in: the region within

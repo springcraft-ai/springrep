@@ -6,7 +6,7 @@
 use std::f64::consts::{PI, TAU};
 
 use springrep::{
-    blend::fillet,
+    blend::{CornerOther, EdgeName, Edges, FilletOptions, Radius, fillet, fillet_with},
     boolean::{difference, unify, union},
     check,
     geom::Surface,
@@ -274,26 +274,47 @@ fn l_block() -> Brep {
     extrude(&l, &up(0.0), 10.0, "l").unwrap()
 }
 
+/// `pairs` of `body` filleted at `r` with the ball swept round the sharp edges two meet across.
+fn swept(body: &Brep, pairs: &[(&str, &str)], r: f64, feature: &str) -> Brep {
+    let names: Vec<EdgeName> = pairs
+        .iter()
+        .map(|&(a, b)| EdgeName { a, b, exact: false })
+        .collect();
+    let options = FilletOptions::default().corner_other(CornerOther::Sweep);
+    fillet_with(body, Edges::Names(&names), Radius::Constant(r), &options, feature).unwrap()
+}
+
 #[test]
-fn convex_fillets_meeting_at_an_inner_corner_swing_round_it() {
+fn convex_fillets_meeting_at_an_inner_corner_miter_or_swing_round_it() {
     // The L's top edges along its inner walls meet at the inner corner, whose vertical edge stays
-    // sharp. Each fillet runs its edge's full 10; were they to run on past the corner into each
-    // other's wall, at distances s₁, s₂ from the two walls the depth removed would be
+    // sharp. Each fillet runs its edge's full 10, and by default runs on past the corner into
+    // each other's wall: at distances s₁, s₂ from the two walls the depth removed is
     // h(max(s₁, s₂)), h(s) = r − √(r² − (r − s)²), which over the r × r square holds
-    // 2∫ h(s)·s ds = r³(5/3 − π/2). The ball instead swings round the vertical edge, touching it:
-    // in each slice s above its centres' plane it takes only the quarter disc of radius
-    // r − √(r² − s²) about the edge, not the square, and keeps (1 − π/4)·r³(5/3 − π/2) of that.
+    // 2∫ h(s)·s ds = r³(5/3 − π/2). Swept, the ball instead swings round the vertical edge,
+    // touching it: in each slice s above its centres' plane it takes only the quarter disc of
+    // radius r − √(r² − s²) about the edge, not the square, and keeps (1 − π/4)·r³(5/3 − π/2) of
+    // that.
     let r = 1.5;
-    let b = fillet(&l_block(), &[("l.end", "l.e2"), ("l.end", "l.e3")], r, "f").unwrap();
-    let b = unify(&b).unwrap();
-    assert!(check::check(&b).is_empty());
-    assert!(watertight(&b));
+    let pairs = [("l.end", "l.e2"), ("l.end", "l.e3")];
     let (area, _) = fillet_section(r);
-    let want = 3000.0 - 2.0 * 10.0 * area - (PI / 4.0) * r.powi(3) * (5.0 / 3.0 - PI / 2.0);
-    let got = measure::volume(&b);
-    assert!((got - want).abs() < 1e-9 * want, "volume {got} for {want}");
-    assert_eq!(faces_of(&b, "cylinder"), 2);
-    assert_eq!(faces_of(&b, "torus"), 1);
+    let corner = r.powi(3) * (5.0 / 3.0 - PI / 2.0);
+    let mitered = fillet(&l_block(), &pairs, r, "f").unwrap();
+    for (b, want, tori) in [
+        (mitered, 3000.0 - 2.0 * 10.0 * area - corner, 0),
+        (
+            swept(&l_block(), &pairs, r, "f"),
+            3000.0 - 2.0 * 10.0 * area - (PI / 4.0) * corner,
+            1,
+        ),
+    ] {
+        let b = unify(&b).unwrap();
+        assert!(check::check(&b).is_empty());
+        assert!(watertight(&b));
+        let got = measure::volume(&b);
+        assert!((got - want).abs() < 1e-9 * want, "volume {got} for {want}");
+        assert_eq!(faces_of(&b, "cylinder"), 2);
+        assert_eq!(faces_of(&b, "torus"), tori);
+    }
 }
 
 #[test]
@@ -320,30 +341,34 @@ fn a_mixed_corner_fillets_its_concave_edge_first_and_rolls_the_rim_round_it() {
 }
 
 #[test]
-fn concave_fillets_meeting_at_a_boss_s_sharp_corner_swing_round_it() {
+fn concave_fillets_meeting_at_a_boss_s_sharp_corner_miter_or_swing_round_it() {
     // Base fillets on two sides of a sharp 10 × 10 × 4 boss meet at its convex vertical edge,
-    // which stays sharp. Each run is 10 long. Were they to run on past the corner into each
-    // other's wall, the material would go where both add it, r³(5/3 − π/2) as at an inner corner.
-    // The ball instead swings round the vertical edge in the air, touching it, as it does round
-    // the L's inner corner in the solid, and adds the quarter turn of the fillet's section about
-    // the edge: (π/4)·r³(5/3 − π/2).
+    // which stays sharp. Each run is 10 long. By default they run on past the corner into each
+    // other's wall, and the material goes where both add it, r³(5/3 − π/2) as at an inner
+    // corner. Swept, the ball instead swings round the vertical edge in the air, touching it, as
+    // it does round the L's inner corner in the solid, and adds the quarter turn of the fillet's
+    // section about the edge: (π/4)·r³(5/3 − π/2).
     let r = 1.5;
     let boss = on_block(&Profile::rect(Vec2::ZERO, 10.0, 10.0), false, "boss");
-    let b = fillet(
-        &boss,
-        &[("block.end", "boss.u_max"), ("block.end", "boss.v_max")],
-        r,
-        "base",
-    )
-    .unwrap();
-    let b = unify(&b).unwrap();
-    assert!(check::check(&b).is_empty());
-    assert!(watertight(&b));
+    let pairs = [("block.end", "boss.u_max"), ("block.end", "boss.v_max")];
     let (area, _) = fillet_section(r);
-    let want = 4400.0 + 2.0 * 10.0 * area + (PI / 4.0) * r.powi(3) * (5.0 / 3.0 - PI / 2.0);
-    let got = measure::volume(&b);
-    assert!((got - want).abs() < 1e-9 * want, "volume {got} for {want}");
-    assert_eq!(faces_of(&b, "torus"), 1);
+    let corner = r.powi(3) * (5.0 / 3.0 - PI / 2.0);
+    let mitered = fillet(&boss, &pairs, r, "base").unwrap();
+    for (b, want, tori) in [
+        (mitered, 4400.0 + 2.0 * 10.0 * area + corner, 0),
+        (
+            swept(&boss, &pairs, r, "base"),
+            4400.0 + 2.0 * 10.0 * area + (PI / 4.0) * corner,
+            1,
+        ),
+    ] {
+        let b = unify(&b).unwrap();
+        assert!(check::check(&b).is_empty());
+        assert!(watertight(&b));
+        let got = measure::volume(&b);
+        assert!((got - want).abs() < 1e-9 * want, "volume {got} for {want}");
+        assert_eq!(faces_of(&b, "torus"), tori);
+    }
 }
 
 #[test]
