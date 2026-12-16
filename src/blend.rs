@@ -6179,8 +6179,9 @@ fn crosses_past(
 
 /// The edge between the walls of convex blends `i` and `j`, which share one face at a vertex of
 /// exactly three faces, where that edge is concave and so bends the other way from them: a
-/// block's side against a cylinder's wall, under chamfers of the face on top of both. Their
-/// surfaces cross at the corner ([`strip`]), whatever surfaces the walls lie on.
+/// block's side against a cylinder's wall, under chamfers of the face on top of both, or a
+/// tapered block's against a cone's, under rounds. Their surfaces cross at the corner
+/// ([`strip`]), whatever surfaces the walls lie on.
 fn meets_over_hollow(
     body: &Brep,
     picked: &[Picked],
