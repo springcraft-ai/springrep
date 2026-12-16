@@ -60,7 +60,10 @@ fn grazing_curves_run_on_to_a_span_end_where_faces_stand_still() {
 }
 
 // No candidate face produced by `Ctx::laterals` for the bevel tooth or tumbling torus/cube may
-// hold a fold (normal turnover / cusp curve) inside its domain.
+// hold a fold (normal turnover / cusp curve) inside its domain, but those whose sheet's fin plan
+// was refused: those are taken to fold, so the sweep is united and trimmed rather than assembled
+// from them, and each is listed below by body, span, face and reason. The list may only shrink: a
+// face that joins it fails the test, and a fix that clears one must take it off.
 #[test]
 fn no_moving_candidate_face_holds_a_fold_inside_it() {
     use crate::math::Point3;
@@ -177,6 +180,8 @@ fn no_moving_candidate_face_holds_a_fold_inside_it() {
     );
 
     let mut all_folded = Vec::new();
+    let mut doubted: std::collections::BTreeMap<(&str, usize, usize, String), usize> =
+        Default::default();
     for (label, body, motion) in [
         ("bevel_tooth", &tooth, &bevel_motion),
         ("hypoid_tooth", &hypoid_tooth, &hypoid_motion),
@@ -197,6 +202,19 @@ fn no_moving_candidate_face_holds_a_fold_inside_it() {
             let mut ctx = Ctx::new(&crate::ctx::Ctx::NONE, body, motion, span, None).unwrap();
             ctx.laterals("test").unwrap();
             for (si, side) in ctx.sides.iter().enumerate() {
+                if let Some(why) = &side.doubt {
+                    assert!(
+                        side.folds,
+                        "{label} {i} {si}: a doubted side not taken to fold"
+                    );
+                    let why = why.trim_start_matches(
+                        "a sweep along a motion whose velocity changes on the body, whose swept face folds ",
+                    );
+                    *doubted
+                        .entry((label, i, side.owner, why.to_string()))
+                        .or_default() += 1;
+                    continue;
+                }
                 if side.whole && side.folds {
                     let dom = crate::boolean::domain::Domain::new(
                         side.face.surface.clone(),
@@ -220,6 +238,180 @@ fn no_moving_candidate_face_holds_a_fold_inside_it() {
         all_folded.is_empty(),
         "{} candidate whole faces still hold a fold: {all_folded:#?}",
         all_folded.len()
+    );
+    // Body, span, the body's face and the reason, and how many faces.
+    type Listed = ((&'static str, usize, usize, &'static str), usize);
+    let listed: Vec<Listed> = vec![
+        (
+            (
+                "bevel_tooth",
+                0,
+                0,
+                "along a cusp edge whose rate along its kernel cannot be told from its rounding",
+            ),
+            2,
+        ),
+        (
+            (
+                "bevel_tooth",
+                0,
+                1,
+                "along a cusp edge whose rate along its kernel cannot be told from its rounding",
+            ),
+            1,
+        ),
+        (
+            (
+                "bevel_tooth",
+                0,
+                2,
+                "along a cusp edge whose rate along its kernel cannot be told from its rounding",
+            ),
+            1,
+        ),
+        (
+            (
+                "bevel_tooth",
+                0,
+                3,
+                "along a cusp edge whose rate along its kernel vanishes along it",
+            ),
+            1,
+        ),
+        (
+            (
+                "bevel_tooth",
+                0,
+                4,
+                "along a cusp edge that cannot be followed across the span",
+            ),
+            2,
+        ),
+        (
+            (
+                "bevel_tooth",
+                0,
+                5,
+                "along a cusp edge that cannot be followed across the span",
+            ),
+            2,
+        ),
+        (
+            (
+                "bevel_tooth",
+                1,
+                0,
+                "at a swallowtail point that cannot be found",
+            ),
+            1,
+        ),
+        (
+            (
+                "bevel_tooth",
+                1,
+                1,
+                "at a swallowtail point that cannot be found",
+            ),
+            1,
+        ),
+        (
+            (
+                "bevel_tooth",
+                1,
+                2,
+                "at a swallowtail point that cannot be found",
+            ),
+            2,
+        ),
+        (
+            (
+                "bevel_tooth",
+                1,
+                3,
+                "at a swallowtail point that cannot be found",
+            ),
+            1,
+        ),
+        (
+            (
+                "bevel_tooth",
+                1,
+                4,
+                "along a cusp edge that cannot be followed across the span",
+            ),
+            2,
+        ),
+        (
+            (
+                "bevel_tooth",
+                1,
+                5,
+                "along a cusp edge that cannot be followed across the span",
+            ),
+            2,
+        ),
+        (
+            (
+                "hypoid_tooth",
+                0,
+                0,
+                "along a cusp edge that cannot be followed across the span",
+            ),
+            3,
+        ),
+        (
+            (
+                "hypoid_tooth",
+                0,
+                1,
+                "along a cusp edge that cannot be followed across the span",
+            ),
+            1,
+        ),
+        (
+            (
+                "hypoid_tooth",
+                0,
+                2,
+                "along a cusp edge that cannot be followed across the span",
+            ),
+            2,
+        ),
+        (
+            (
+                "hypoid_tooth",
+                0,
+                3,
+                "along a cusp edge that cannot be followed across the span",
+            ),
+            1,
+        ),
+        (
+            (
+                "tumbling_cube",
+                0,
+                0,
+                "where its crossing with the body cannot be followed",
+            ),
+            1,
+        ),
+        (
+            (
+                "tumbling_cube",
+                0,
+                1,
+                "where its crossing with the body cannot be followed",
+            ),
+            1,
+        ),
+    ];
+    let listed: std::collections::BTreeMap<_, _> = listed
+        .into_iter()
+        .map(|((b, i, f, why), n)| ((b, i, f, why.to_string()), n))
+        .collect();
+    assert_eq!(
+        doubted, listed,
+        "the faces taken to fold where a fin plan was refused"
     );
 }
 fn crossed(turn: f64) -> (crate::topo::Brep, Motion) {
