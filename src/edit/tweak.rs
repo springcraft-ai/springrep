@@ -96,6 +96,8 @@ fn clear_of_contacts<'a>(b: &Brep, faces: impl IntoIterator<Item = &'a FaceId>) 
 
 /// `b` with each of `faces` tilted by `angle` about the line where it meets the `neutral` plane, its
 /// outward normal turned towards the plane's normal: positive angles narrow the part along it.
+/// A complete elliptic extrusion with square ends can be drafted along its axis. Its wall
+/// becomes two ruled spline faces carrying the wall's names, split at the major axis.
 pub fn draft(b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<Brep> {
     let hinged = faces.iter().map(|&f| (f, neutral));
     drafted(b, hinged, neutral.z, angle, Some(neutral))
@@ -105,7 +107,8 @@ pub fn draft(b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<
 /// turns about its line on its neutral plane until its outward unit normal has component
 /// `sin(angle)` along the pull. A cylinder along the pull becomes a cone through its circle on the
 /// neutral plane. Drafting a cylinder about a plane not square to the pull returns
-/// [`Error::Unsupported`].
+/// [`Error::Unsupported`]. A complete elliptic extrusion has the same square-plane
+/// requirement as a cylinder and must be drafted alone.
 pub fn draft_faces(b: &Brep, hinged: &[(FaceId, Frame)], pull: Vec3, angle: f64) -> Result<Brep> {
     let Some((_, first)) = hinged.first() else {
         return invalid("a draft needs a face");
@@ -125,16 +128,26 @@ pub fn draft_faces(b: &Brep, hinged: &[(FaceId, Frame)], pull: Vec3, angle: f64)
 
 fn drafted<'a>(
     b: &Brep,
-    hinged: impl Iterator<Item = (FaceId, &'a Frame)>,
+    hinged: impl ExactSizeIterator<Item = (FaceId, &'a Frame)>,
     k: Vec3,
     angle: f64,
     common: Option<&Frame>,
 ) -> Result<Brep> {
+    let single = hinged.len() == 1;
     let mut moved = HashMap::default();
     let mut cones = HashMap::default();
     for (g, neutral) in hinged {
         let square = neutral.z.cross(k).norm() <= tol::ANGULAR;
         let face = b.face(g);
+        if single
+            && square
+            && let Surface::Extrusion(ex) = &face.surface
+            && let Curve::Ellipse(ellipse) = &ex.curve
+            && ex.dir.cross(k).norm() <= tol::ANGULAR
+            && ellipse.frame.z.cross(k).norm() <= tol::ANGULAR
+        {
+            return elliptic::draft(b, g, ellipse, neutral.origin, k, angle);
+        }
         // A cylinder along the pull becomes the cone through its circle on the neutral plane:
         // narrowing along the pull where the material lies inside it, widening a bore.
         if let Surface::Cylinder(c) = &face.surface
@@ -319,7 +332,7 @@ pub(crate) fn offset_faces_traced(
             // A face moved through another or past the face it meets is refused as it is: the
             // other ways of building the move would give a solid the move does not describe.
             let refused = |r: Error| match r {
-                Error::InvalidInput(_) => r,
+                Error::Canceled | Error::InvalidInput(_) => r,
                 _ => e.clone(),
             };
             // A face moved past its radius of curvature, or whose offset runs through itself
@@ -678,10 +691,10 @@ fn derivative(f: &dyn Fn(f64) -> Point3, t: f64, h: f64, (t0, t1): (f64, f64)) -
         / (12.0 * s)
 }
 
-/// The C¹ cubic through `true_at` with its derivative at every node: the nodes are `breaks` (where
+/// The cubic through `true_at` with its derivative at every node: the nodes are `breaks` (where
 /// the curve itself may lose smoothness, so the offset may too) with each piece between them cut
 /// evenly, and the pieces doubled until the cubic lies within [`OFFSET_FIT`] of `true_at` at every
-/// piece's middle. Each node's knot is double, so the cubic keeps the offset's own continuity there.
+/// piece's middle. An open curve may need distinct derivatives at a break.
 pub(crate) fn fit_offset_curve(
     true_at: &dyn Fn(f64) -> Point3,
     (t0, t1): (f64, f64),
@@ -758,19 +771,34 @@ pub(crate) fn fit_offset_curve(
             let knots: Vec<f64> = (-3..=(n as isize + 3)).map(s).collect();
             crate::geom::BSpline::periodic_cubic(knots, ctrl)?
         } else {
-            // Bézier pieces joined at double knots: an inner node is no control point, the two
-            // either side of it carry it.
+            // A C¹ face can have a jump in curvature. Its offset is then
+            // only C⁰ in the edge parameter. Keep the two one-sided
+            // derivatives and the node itself at a triple knot where
+            // using one tangent would move a control point too far.
             let mut full = vec![pts[0]];
+            let mut knots = vec![t0; 4];
             for j in 0..m {
+                let t = nodes[j + 1];
+                let mut incoming = dirs[j + 1];
+                let mut split = false;
+                if (j + 1) % per == 0 && j + 1 < m {
+                    let left = derivative(true_at, t, h, (t0, t));
+                    if left.dist(incoming) * step(j) / 3. > OFFSET_FIT {
+                        incoming = left;
+                        split = true;
+                    }
+                }
                 full.push(pts[j] + dirs[j] * (step(j) / 3.0));
-                full.push(pts[j + 1] - dirs[j + 1] * (step(j) / 3.0));
+                full.push(pts[j + 1] - incoming * (step(j) / 3.0));
+                if j + 1 < m {
+                    knots.extend([t, t]);
+                    if split {
+                        full.push(pts[j + 1]);
+                        knots.push(t);
+                    }
+                }
             }
             full.push(pts[m]);
-            let mut knots = vec![t0; 4];
-            for &t in &nodes[1..m] {
-                knots.push(t);
-                knots.push(t);
-            }
             knots.extend([t1; 4]);
             crate::geom::BSpline::new(3, knots, full)?
         };
@@ -2096,6 +2124,7 @@ fn keep_memos() -> bool {
     }
 }
 
+mod elliptic;
 mod meeting;
 #[cfg(test)]
 mod tests;

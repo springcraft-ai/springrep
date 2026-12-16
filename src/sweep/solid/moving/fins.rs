@@ -11,6 +11,7 @@
 use super::Ctx;
 use super::charmap::CharMap;
 use super::tails::{self, Sheet, Step, System};
+use crate::boolean::domain::Where;
 use crate::{
     Error, Result,
     geom::{Curve, Surface},
@@ -104,6 +105,10 @@ pub(super) struct Plan {
     pub splits: Vec<Split>,
     /// Places of the plane on its cusp edges: a region holding one lies inside the sweep.
     pub folds: Vec<Vec2>,
+    /// The crossings with the body's face at an end that run across the span to the other end:
+    /// their far ends (points of the plan), their places there on the face, and the ends they
+    /// start at ([`close_ends`]).
+    pub pasts: Vec<(usize, Vec2, usize)>,
 }
 
 fn unsupported<T>(what: &str) -> Result<T> {
@@ -222,6 +227,47 @@ fn crossings<const N: usize>(
         prev = next;
     }
     Ok(())
+}
+
+/// The places a traced curve crosses the face's seam along the parameter the plane does not hold
+/// (see [`CharMap::seam`]), `h` its place in the plane: where the face meets itself, and so where
+/// the grazing curve along that seam is cut.
+fn seam_crossings<const N: usize>(
+    tr: &Traced<N>,
+    h: &dyn Fn(&[f64; N]) -> Vec2,
+    map: &CharMap,
+    out: &mut Cuts<N>,
+) -> Result<()> {
+    let Some((i, lo, period)) = map.seam() else {
+        return Ok(());
+    };
+    let failed = std::cell::Cell::new(false);
+    let at = |y: &[f64; N]| {
+        let q = h(y);
+        match map.uv(q.x, q.y) {
+            Some(uv) => [uv.x, uv.y][i],
+            None => {
+                failed.set(true);
+                lo
+            }
+        }
+    };
+    crossings(tr, &at, lo, period, Host::Graze, out)?;
+    if failed.get() {
+        return unsupported("along a curve that leaves the face's map");
+    }
+    Ok(())
+}
+
+/// Whether `q` of the plane lies on the face's seam along the parameter the plane does not hold.
+fn on_seam(map: &CharMap, q: Vec2) -> bool {
+    let Some((i, lo, period)) = map.seam() else {
+        return false;
+    };
+    map.uv(q.x, q.y).is_some_and(|uv| {
+        let r = ([uv.x, uv.y][i] - lo).rem_euclid(period);
+        r.min(period - r) <= 1e-9 * period
+    })
 }
 
 /// The places a traced curve crosses the dividing lines, `h` its place in the plane; not its own
@@ -351,12 +397,15 @@ enum Leg {
     Direct(usize),
     /// To the place the face's grazing curve there meets the sheet again.
     Meets,
+    /// Across the other end line, where the grazing curve there passes through the body's face
+    /// at this end.
+    Past,
 }
 
 /// The plan of the cuts of the sheet `map` sweeps, the grazing curve of face `f`; `None` where it
 /// does not fold, or where its jets do not hold.
 pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
-    let sheet = Sheet::new(ctx, map);
+    let sheet = Sheet::new(map);
     let (span, lo, len) = (ctx.span, sheet.lo, sheet.len);
     if sheet.d1(lo + len * 0.5).is_none() {
         return Ok(None);
@@ -437,6 +486,7 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
         stretches: Vec::new(),
         splits: Vec::new(),
         folds,
+        pasts: Vec::new(),
     };
     let mut lines = Lines {
         tails: tails_at.clone(),
@@ -487,37 +537,107 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
         let inward = |z: &[f64; 2]| if r.end == 0 { z[0] } else { 1.0 - z[0] };
         let z0 = sheet.scaled(Vec2::new(tau, r.x));
         let into = if r.end == 0 { [1.0, 0.0] } else { [-1.0, 0.0] };
-        let mut sign: Option<f64> = None;
-        let mut met = false;
-        let pts = tails::follow(&cross, z0, into, h, limit, &mut |z| {
-            if inward(z) < 0.0 {
-                return Step::Stop;
-            }
-            let Some(g) = cap_rate(z) else {
-                return Step::Stop;
-            };
-            match sign {
-                None if inward(z) > 1e-3 => {
-                    sign = Some(g.signum());
-                    Step::On
+        // The crossing followed from `z0` along `into`, the face's rate keeping the sign `sign`
+        // once it is set: its points, that sign, and whether it stopped where the rate changes
+        // sign (meeting the grazing curve) or past the span's other end.
+        let run = |z0: [f64; 2], into: [f64; 2], mut sign: Option<f64>| {
+            let (mut met, mut past) = (false, false);
+            let mut n = 0usize;
+            let pts = tails::follow(&cross, z0, into, h, limit, &mut |z| {
+                n += 1;
+                if inward(z) < 0.0 {
+                    return Step::Stop;
                 }
-                Some(s) if g.signum() != s => {
-                    met = true;
-                    Step::Stop
+                // Past the span's other end, where the grazing curve there lies on the face, the
+                // sheet is no part of the sweep.
+                if inward(z) > 1.0 {
+                    let q = sheet.at(*z);
+                    let on_face = map.uv(q.x, q.y).is_some_and(|uv| {
+                        !matches!(dom.locate(surface.eval(uv.x, uv.y)), Where::Outside)
+                    });
+                    if on_face {
+                        past = true;
+                        return Step::Stop;
+                    }
                 }
-                _ => Step::On,
-            }
-        });
-        let (Some(mut pts), Some(sign)) = (pts, sign) else {
+                let Some(g) = cap_rate(z) else {
+                    return Step::Stop;
+                };
+                match sign {
+                    None if inward(z) > 1e-3 => {
+                        sign = Some(g.signum());
+                        Step::On
+                    }
+                    Some(s) if n > 2 && g.signum() != s => {
+                        met = true;
+                        Step::Stop
+                    }
+                    _ => Step::On,
+                }
+            });
+            (pts, sign, met, past)
+        };
+        let (pts, sign, mut met, mut past) = run(z0, into, None);
+        let (Some(mut pts), Some(mut sign)) = (pts, sign) else {
             return unsupported("where its crossing with the body cannot be followed");
         };
         // The part of the body's face the sweep keeps: carried outward where the span ends,
-        // inward where it starts.
-        let keep = (sign > 0.0) == (r.end == 1);
-        if !keep {
-            continue;
+        // inward where it starts. A crossing that starts on the other part and meets the grazing
+        // curve goes on over the part kept from there, where the sheet passes through that
+        // curve: it is kept from that place, which starts a double curve as one that ends there
+        // does.
+        let mut start: Option<(Traced<2>, usize)> = None;
+        if (sign > 0.0) != (r.end == 1) {
+            if !met {
+                continue;
+            }
+            let first = Traced {
+                f: &cross,
+                pts,
+                straight: false,
+            };
+            let n = first.pts.len();
+            let g = |z: &[f64; 2]| cap_rate(z).unwrap_or(0.0) * sign;
+            let Some(q) = first.root(n - 2, &g, 0.0) else {
+                return unsupported("where its crossing meets the grazing curve at no place found");
+            };
+            let mut back_pts = first.pts;
+            back_pts[n - 1] = q;
+            let first = Traced {
+                f: &cross,
+                pts: back_pts,
+                straight: false,
+            };
+            let Some((p, _, _)) = sheet.d1(sheet.at(q)) else {
+                return unsupported("where a crossing has no point");
+            };
+            plan.points.push(p);
+            let q_id = plan.points.len() - 1;
+            let prev = first.pts[n - 2];
+            let d = [q[0] - prev[0], q[1] - prev[1]];
+            let l = d[0].hypot(d[1]);
+            if l <= 0.0 {
+                return unsupported("where its crossing meets the grazing curve at no place found");
+            }
+            sign = -sign;
+            let again;
+            (again, _, met, past) = run(q, [d[0] / l, d[1] / l], Some(sign));
+            let Some(again) = again else {
+                return unsupported("where its crossing with the body cannot be followed");
+            };
+            // Back to an end line or the grazing curve it runs as another crossing does, from
+            // the far side: that one is followed from its own start.
+            if !past {
+                plan.points.pop();
+                continue;
+            }
+            pts = again;
+            pts[0] = q;
+            start = Some((first, q_id));
         }
-        let leg = if met {
+        let leg = if past {
+            Leg::Past
+        } else if met {
             Leg::Meets
         } else {
             // Back on the end line, at another cusp edge's end.
@@ -566,10 +686,26 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
                 pts,
                 straight: false,
             }
+        } else if let Leg::Past = leg {
+            // Its last place, refined onto the other end line.
+            let n = traced.pts.len();
+            let Some(x) = traced.root(n - 2, &inward, 1.0) else {
+                return unsupported("where its crossing leaves the span at no place found");
+            };
+            let mut pts = traced.pts;
+            pts[n - 1] = x;
+            Traced {
+                f: &cross,
+                pts,
+                straight: false,
+            }
         } else {
             traced
         };
-        let a_id = point_of(&mut plan, k)?;
+        let a_id = match &start {
+            Some((_, q_id)) => *q_id,
+            None => point_of(&mut plan, k)?,
+        };
         let b_id = match leg {
             Leg::Direct(j) => {
                 let pair = (k.min(j), k.max(j));
@@ -578,6 +714,24 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
                 }
                 done.push(pair);
                 point_of(&mut plan, j)?
+            }
+            Leg::Past => {
+                let last = sheet.at(*traced.pts.last().expect("a crossing has points"));
+                let Some((p, _, _)) = sheet.d1(last) else {
+                    return unsupported("where a crossing has no point");
+                };
+                let Some(uv) = map.uv(last.x, last.y) else {
+                    return unsupported("where a crossing leaves the span at no place on the face");
+                };
+                plan.points.push(p);
+                let id = plan.points.len() - 1;
+                plan.splits.push(Split {
+                    host: Host::EndCurve(1 - r.end),
+                    point: id,
+                    at: Some(Vec2::new(last.x, wrap(last.y))),
+                });
+                plan.pasts.push((id, uv, r.end));
+                id
             }
             Leg::Meets => {
                 let last = sheet.at(*traced.pts.last().expect("a crossing has points"));
@@ -608,6 +762,7 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
             crossings(&traced, &hx, lo.y, p, Host::Graze, &mut cuts)?;
         }
         let hq = |z: &[f64; 2]| sheet.at(*z);
+        seam_crossings(&traced, &hq, map, &mut cuts)?;
         divide_crossings(&traced, &hq, &lines, period, &mut cuts)?;
         // The body's face's seams, where its domain closes round.
         let full = |a: f64, b: f64, p: f64| (b - a - p).abs() <= 1e-9 * p;
@@ -671,6 +826,19 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
             });
             from = to;
         }
+        if let Some((first, q_id)) = &start {
+            double_from(
+                ctx,
+                &sheet,
+                map,
+                &mut plan,
+                first,
+                (*q_id, r.end, tau),
+                &tails_at,
+                &mut lines,
+                period,
+            )?;
+        }
         if let Leg::Meets = leg {
             double_from(
                 ctx,
@@ -687,6 +855,170 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
     }
     divide(ctx, &sheet, map, &mut plan, &mut lines, &chains, period)?;
     Ok(Some(plan))
+}
+
+/// The cuts across the body's face `f` at the span's ends that join its crossings run across the
+/// span (`pasts`, from every plane of the face: each one's far end, its place there on the face,
+/// and the end it starts at). Where one runs across, the grazing curve at the far end passes
+/// through the body's face at the near end, and the two faces cross from there: two places `a`,
+/// `b` of the face with one point, `pose_near·S(a) = pose_far·S(b)`. That curve runs within the
+/// parts of both faces the sweep keeps until it leaves one across its grazing curve, where
+/// another crossing that runs across ends: from the near end where it leaves the far face, from
+/// the far end where it leaves the near face. Each curve cuts both faces. Where any crossing is
+/// left unjoined no cut is made, and the crossings bound the sweep's faces alone, which do not
+/// close.
+pub(super) fn close_ends(ctx: &mut Ctx, f: usize, pasts: &[(usize, Vec2, usize)]) -> Result<()> {
+    let cuts = ends_cross(ctx, f, pasts)?;
+    for (curve, range, ends, caps) in cuts {
+        ctx.pieces.push(super::sew::PieceGeom {
+            curve: Some(std::rc::Rc::new(curve)),
+            range,
+            v0: ends.0,
+            v1: ends.1,
+            tol: crate::tol::LINEAR,
+        });
+        let piece = ctx.pieces.len() - 1;
+        for (end, uvs) in caps {
+            ctx.chords.push(Chord {
+                end,
+                face: f,
+                piece,
+                uvs,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A cut across the body's faces at both ends: its curve, range, ends' vertices, and its places
+/// on the face at each end.
+type EndsCut = (Curve, (f64, f64), (usize, usize), Vec<(usize, Vec<Vec2>)>);
+
+/// The cuts [`close_ends`] makes, found before any is made.
+fn ends_cross(ctx: &Ctx, f: usize, pasts: &[(usize, Vec2, usize)]) -> Result<Vec<EndsCut>> {
+    let surface = &ctx.faces[f].surface;
+    let dom = &ctx.faces[f].dom;
+    let out = ctx.faces[f].out;
+    let ext = (dom.hi - dom.lo).norm();
+    let mut paired = vec![false; pasts.len()];
+    let mut cuts = Vec::new();
+    for i in 0..pasts.len() {
+        if paired[i] {
+            continue;
+        }
+        let (id, b, near) = pasts[i];
+        let far = 1 - near;
+        let tau = |e: usize| if e == 0 { ctx.span.0 } else { ctx.span.1 };
+        let (pn, pf) = (ctx.pose(tau(near)), ctx.pose(tau(far)));
+        let (tn, tf) = (ctx.twist(tau(near)), ctx.twist(tau(far)));
+        // The rate the motion carries the face outward at, signed so the part kept is positive.
+        let rate = |uv: Vec2, e: usize| {
+            let tw = if e == near { &tn } else { &tf };
+            let keep = if e == 1 { 1.0 } else { -1.0 };
+            surface
+                .normal(uv.x, uv.y)
+                .dot(tw.at(surface.eval(uv.x, uv.y)))
+                * out
+                * keep
+        };
+        let both = |y: &[f64; 4]| -> tails::Values<4> {
+            let (p, du, dv) = surface.d1(y[0], y[1]);
+            let (q, eu, ev) = surface.d1(y[2], y[3]);
+            let r = pn.point(p) - pf.point(q);
+            let (du, dv) = (pn.vector(du), pn.vector(dv));
+            let (eu, ev) = (pf.vector(eu), pf.vector(ev));
+            let row = |k: usize| {
+                let g = |v: crate::math::Vec3| [v.x, v.y, v.z][k];
+                [g(du), g(dv), -g(eu), -g(ev)]
+            };
+            Some((vec![r.x, r.y, r.z], vec![row(0), row(1), row(2)]))
+        };
+        let x = ctx.pool[id];
+        let a = surface.project(pn.inverse().point(x));
+        let y0 = [a.x, a.y, b.x, b.y];
+        let (r, _) = both(&y0).expect("the faces' equations hold");
+        if r[0].hypot(r[1]).hypot(r[2]) > 1e-9 * ctx.size {
+            return unsupported("where the body's faces at the span's ends do not meet");
+        }
+        let Some(t) = tails::tangent(&both, &y0, &[0.0, 0.0, 1.0, 0.0])
+            .or_else(|| tails::tangent(&both, &y0, &[0.0, 0.0, 0.0, 1.0]))
+        else {
+            return unsupported("where the body's faces at the span's ends meet tangent");
+        };
+        let fa = |y: &[f64; 4]| rate(Vec2::new(y[0], y[1]), near);
+        let fb = |y: &[f64; 4]| rate(Vec2::new(y[2], y[3]), far);
+        // Into the far face's kept part: it starts on that face's grazing curve.
+        let e = 1e-6;
+        let step = |s: f64| std::array::from_fn::<f64, 4, _>(|k| y0[k] + s * e * t[k]);
+        let dir = if fb(&step(1.0)) >= fb(&step(-1.0)) {
+            t
+        } else {
+            t.map(|v| -v)
+        };
+        let mut left_near = false;
+        let mut n = 0usize;
+        let pts = tails::follow(&both, y0, dir, 2e-3 * ext, 50_000, &mut |y| {
+            n += 1;
+            if n > 4 && fa(y) < 0.0 {
+                left_near = true;
+                return Step::Stop;
+            }
+            if n > 4 && fb(y) < 0.0 {
+                return Step::Stop;
+            }
+            Step::On
+        });
+        let Some(pts) = pts else {
+            return unsupported("along the crossing of the body's faces at the span's ends");
+        };
+        let tr = Traced {
+            f: &both,
+            pts,
+            straight: false,
+        };
+        let m = tr.pts.len();
+        let across: &dyn Fn(&[f64; 4]) -> f64 = if left_near { &fa } else { &fb };
+        if m < 2 || across(&tr.pts[m - 1]) >= 0.0 {
+            return unsupported(
+                "along a crossing of the body's faces at the span's ends that does not close",
+            );
+        }
+        let Some(last) = tr.root(m - 2, across, 0.0) else {
+            return unsupported(
+                "where the body's faces at the span's ends cross at no place found",
+            );
+        };
+        let mut pts = tr.pts;
+        pts[m - 1] = last;
+        let world = |y: &[f64; 4]| Some(pn.point(surface.eval(y[0], y[1])));
+        let xe = world(&last).expect("a point of the face");
+        let from = if left_near { far } else { near };
+        let Some(j) = (0..pasts.len()).find(|&j| {
+            j != i
+                && !paired[j]
+                && pasts[j].2 == from
+                && ctx.pool[pasts[j].0].dist(xe) <= 1e-6 * ctx.size
+        }) else {
+            return unsupported(
+                "where the body's faces at the span's ends cross to no crossing's end",
+            );
+        };
+        paired[i] = true;
+        paired[j] = true;
+        let (curve, range) = fit_stretch(&both, &pts, &world, ctx.size, false)?;
+        let ua: Vec<Vec2> = pts.iter().map(|y| Vec2::new(y[0], y[1])).collect();
+        let ub: Vec<Vec2> = pts.iter().map(|y| Vec2::new(y[2], y[3])).collect();
+        cuts.push((
+            curve,
+            range,
+            (id, pasts[j].0),
+            vec![
+                (near, shift_uvs(&ua, dom.lo, surface)),
+                (far, shift_uvs(&ub, dom.lo, surface)),
+            ],
+        ));
+    }
+    Ok(cuts)
 }
 
 /// The points `pts` of a plane image moved by whole periods so its middle lies in the range.
@@ -837,6 +1169,8 @@ fn double_from(
     }
     let qa = |y: &[f64; 4]| tails::ends_of(sheet, y).0;
     let qb = |y: &[f64; 4]| tails::ends_of(sheet, y).1;
+    seam_crossings(&traced, &qa, map, &mut cuts)?;
+    seam_crossings(&traced, &qb, map, &mut cuts)?;
     divide_crossings(&traced, &qa, lines, period, &mut cuts)?;
     divide_crossings(&traced, &qb, lines, period, &mut cuts)?;
     let parts = stretches(&traced, &mut cuts);
@@ -869,10 +1203,12 @@ fn double_from(
             let (a, b) = tails::ends_of(sheet, &y);
             let on = |q: Vec2| match hosts[i].0 {
                 Host::Divide(k) => lines.holds(k, q, period, len),
-                _ => period.is_some_and(|p| {
-                    let r = (q.y - lo.y).rem_euclid(p);
-                    r.min(p - r) <= 1e-9 * p
-                }),
+                _ => {
+                    period.is_some_and(|p| {
+                        let r = (q.y - lo.y).rem_euclid(p);
+                        r.min(p - r) <= 1e-9 * p
+                    }) || on_seam(map, q)
+                }
             };
             let q = if on(a) { a } else { b };
             match hosts[i].0 {
@@ -979,6 +1315,59 @@ fn divide(
                 };
                 at.push((lo.y, a));
                 at.push((lo.y + len.y, b));
+            }
+            // Where the line crosses the face's seam along the parameter the plane does not hold.
+            if let Some((i, slo, sp)) = map.seam() {
+                let (s0, s1) = (at[at.len() - 2].0, at[at.len() - 1].0);
+                let place = |s: f64| {
+                    if by_x {
+                        Vec2::new(s, c)
+                    } else {
+                        Vec2::new(c, s)
+                    }
+                };
+                let value = |s: f64| {
+                    let q = place(s);
+                    map.uv(q.x, q.y).map(|uv| [uv.x, uv.y][i])
+                };
+                let m = 64;
+                let Some(mut prev) = value(s0) else {
+                    return unsupported("along a dividing line that leaves the face's map");
+                };
+                for j in 1..=m {
+                    let (sa, sb) = (
+                        s0 + (s1 - s0) * (j - 1) as f64 / m as f64,
+                        s0 + (s1 - s0) * j as f64 / m as f64,
+                    );
+                    let Some(next) = value(sb).map(|v| near_turn(v, prev, sp)) else {
+                        return unsupported("along a dividing line that leaves the face's map");
+                    };
+                    if (next - prev).abs() > 0.25 * sp {
+                        return unsupported(
+                            "along a dividing line on which the face's seam turns too fast",
+                        );
+                    }
+                    let (ja, jb) = (((prev - slo) / sp).floor(), ((next - slo) / sp).floor());
+                    if ja != jb {
+                        let target = slo + ja.max(jb) * sp;
+                        let start = prev;
+                        let below = prev < target;
+                        let (mut a, mut b) = (sa, sb);
+                        for _ in 0..60 {
+                            let mid = 0.5 * (a + b);
+                            let v = value(mid).map_or(start, |v| near_turn(v, start, sp));
+                            if (v < target) == below {
+                                a = mid;
+                            } else {
+                                b = mid;
+                            }
+                        }
+                        let s = 0.5 * (a + b);
+                        let id = bound(plan, Host::Graze, place(s))?;
+                        at.push((s, id));
+                    }
+                    prev = next;
+                }
             }
             at.sort_by(|a, b| a.0.total_cmp(&b.0));
             // Where the cusp edges cross the line, along it.
@@ -1133,6 +1522,8 @@ pub(super) struct Applied {
     pub stretches: Vec<Made>,
     pub at: crate::hash::HashMap<usize, Vec2>,
     pub folds: Vec<Vec2>,
+    /// The plan's [`Plan::pasts`], their points made vertices.
+    pub pasts: Vec<(usize, Vec2, usize)>,
 }
 
 /// The stretches piece `p` is cut into, in order along it, or `p` itself.
@@ -1280,6 +1671,11 @@ pub(super) fn apply(ctx: &mut Ctx, f: usize, plan: Plan) -> Result<Applied> {
         stretches,
         at,
         folds: plan.folds,
+        pasts: plan
+            .pasts
+            .iter()
+            .map(|&(p, uv, e)| (ids[p], uv, e))
+            .collect(),
     })
 }
 

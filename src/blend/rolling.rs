@@ -116,7 +116,10 @@ use crate::{
     },
     check,
     ctx::Ctx,
-    geom::{BSpline, Circle, Curve, NurbsCurve, NurbsSurface, Pipe, Sphere, Surface, Torus},
+    geom::{
+        BSpline, Circle, Curve, NurbsCurve, NurbsSurface, Pipe, Sphere, Surface, Torus,
+        extrusion_near,
+    },
     math::{Aabb, Frame, Point3, Vec2, Vec3},
     tol,
     topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, PCurve, VertexId},
@@ -1524,8 +1527,9 @@ impl Roll<'_> {
     }
 
     /// The nearest point to `q` on face `f`'s surface, and the outward normal there. A spline
-    /// surface runs on past the edge of its parameters as its end spans' polynomials, so a ball
-    /// rolling on past the chain's end keeps a smooth contact instead of one held at that edge.
+    /// surface, and an extrusion of a curve that is not closed, runs on past the edge of its
+    /// parameters as its end spans' polynomials, so a ball rolling on past the chain's end keeps
+    /// a smooth contact instead of one held at that edge.
     fn foot_on(&self, f: FaceId, q: Point3) -> (Point3, Vec3) {
         let (p, nrm, _) = self.foot_on_at(f, q);
         (p, nrm)
@@ -1561,8 +1565,43 @@ impl Roll<'_> {
             let uv = extended_foot(n, q, uv).unwrap_or(uv);
             return self.foot_there(f, n, q, uv);
         }
+        if let Some(foot) = self.foot_on_extrusion(f, q, uv) {
+            return foot;
+        }
         let p = s.eval(uv.x, uv.y);
         (p, outward(self.body, f, p), uv)
+    }
+
+    /// The foot of `q` on face `f`'s surface, an extrusion of a curve that is not closed, by
+    /// Newton on the curve's parameter from `uv`, and the outward normal there. A projection's
+    /// steps leave out the curve's bend, so they overshoot and stop short where the ball's radius
+    /// nears the curve's own, and it seeks only within the curve's parameters; these steps follow
+    /// the bend and run on past the curve's ends as its end spans' polynomials, as a spline
+    /// surface's foot does ([`extended_foot`]). None where they do not settle on a point that is
+    /// no farther from `q`, or where the curve runs there at under half its speed at `uv`, as its
+    /// run on does nearing a cusp, where its normal turns at once.
+    fn foot_on_extrusion(&self, f: FaceId, q: Point3, uv: Vec2) -> Option<(Point3, Vec3, Vec2)> {
+        let s = self.surface(f);
+        let Surface::Extrusion(e) = s else {
+            return None;
+        };
+        if e.curve.period().is_some() {
+            return None;
+        }
+        let foot = extrusion_near(e, q, uv.x)?;
+        let p = s.eval(foot.x, foot.y);
+        let speed = |u: f64| e.curve.d1(u).1.cross(e.dir).norm();
+        if p.dist(q) > s.eval(uv.x, uv.y).dist(q) + tol::LINEAR || speed(foot.x) < 0.5 * speed(uv.x)
+        {
+            return None;
+        }
+        let nrm = s.normal(foot.x, foot.y);
+        let nrm = if self.body.face(f).reversed {
+            -nrm
+        } else {
+            nrm
+        };
+        Some((p, nrm, foot))
     }
 
     /// The foot of `q` on face `f`'s spline surface `n` found at `uv`, polished by Newton to the
@@ -1608,6 +1647,9 @@ impl Roll<'_> {
                 start
             };
             return self.foot_there(f, ns, q, uv);
+        }
+        if let Some(foot) = self.foot_on_extrusion(f, q, hint) {
+            return foot;
         }
         let (uv, p, n) = s.project_onward_at(q, hint);
         (p, if reversed { -n } else { n }, uv)
@@ -1992,11 +2034,15 @@ impl Roll<'_> {
             .is_some_and(|r| r.0.dist(sec.contact[k]) <= tol::LINEAR)
     }
 
+    fn rim_steps(&self, lo: f64, hi: f64) -> usize {
+        (((hi - lo) / (0.25 * self.radius)).ceil() as usize).clamp(8, 1024)
+    }
+
     /// Where between `lo` and `hi` side `k`'s contact comes onto a [`Rim`] of the own face `own`
     /// or leaves one: there the contact's path turns from the face's surface onto the edge, and
     /// the sections lose their smoothness. Each is found by halving.
     fn rode(&self, k: usize, own: FaceId, lo: f64, hi: f64) -> Result<Vec<f64>> {
-        let steps = (((hi - lo) / (0.25 * self.radius)).ceil() as usize).clamp(8, 1024);
+        let steps = self.rim_steps(lo, hi);
         let guess = std::cell::Cell::new(None);
         let on = |t: f64| -> Result<bool> {
             let sec = self.raw_section(t, guess.get())?;
@@ -2030,17 +2076,24 @@ impl Roll<'_> {
     /// passes the point `p` of the rim: a vertex of the rim's edge, which the faces either side
     /// of the rim keep and the contact must run through. The contact's distance from `p` falls
     /// to nothing there; each least distance the scan brackets is found by golden section and
-    /// kept where it is within the tolerance and the contact rides.
-    fn passes(&self, k: usize, own: FaceId, p: Point3, lo: f64, hi: f64) -> Result<Vec<f64>> {
-        let steps = (((hi - lo) / (0.25 * self.radius)).ceil() as usize).clamp(8, 1024);
+    /// kept where it is within the tolerance and the contact rides. `contacts` holds the two
+    /// contacts at even steps over this stretch, including both ends.
+    fn passes(
+        &self,
+        k: usize,
+        own: FaceId,
+        p: Point3,
+        lo: f64,
+        hi: f64,
+        contacts: &[[Point3; 2]],
+    ) -> Result<Vec<f64>> {
+        let steps = contacts.len() - 1;
         let step = (hi - lo) / steps as f64;
         let away = |t: f64| -> Result<(f64, Section)> {
             let sec = self.raw_section(t, None)?;
             Ok((sec.contact[k].dist(p), sec))
         };
-        let ds: Vec<f64> = (0..=steps)
-            .map(|m| away(lo + step * m as f64).map(|x| x.0))
-            .collect::<Result<_>>()?;
+        let ds: Vec<f64> = contacts.iter().map(|c| c[k].dist(p)).collect();
         let g = 0.5 * (5f64.sqrt() - 1.0);
         let mut out = Vec::new();
         for m in 0..=steps {
@@ -4815,6 +4868,9 @@ fn meets_cylinder(
         .chain([roll.total])
         .collect();
     let mut out = Vec::new();
+    // Refining the search for contacts need not change the stretch that
+    // failed. Its fit already tried every resolution, independently of n.
+    let mut failed = None;
     for &n in &SAMPLES {
         ctx.poll()?;
         // The branches over `n` steps: each the steps whose sections cross, and how it ends.
@@ -4882,9 +4938,15 @@ fn meets_cylinder(
             cuts.push(b);
             let mut crease = Vec::with_capacity(cuts.len() - 1);
             for w in cuts.windows(2) {
+                let stretch = (w[0].to_bits(), w[1].to_bits());
+                if failed == Some(stretch) {
+                    fits = false;
+                    break 'branches;
+                }
                 match fit_round_the_cylinder(ctx, w[0], w[1], &point, &angle)? {
                     Some(curve) => crease.push(curve),
                     None => {
+                        failed = Some(stretch);
                         fits = false;
                         break 'branches;
                     }
@@ -6455,6 +6517,10 @@ fn rolled(
     }
     // Where each side's contact comes onto a rim of its own face or leaves one.
     let mut rode: Vec<f64> = Vec::new();
+    let mut sampled = None;
+    let mut contacts = Vec::new();
+    let mut scanned = BTreeSet::new();
+    let mut rim_vertices = BTreeSet::new();
     for rim in &roll.rims {
         let v = rim.k as f64;
         let seam = 0.5 * roll.links[n - 1].len;
@@ -6479,9 +6545,32 @@ fn rolled(
         // The contact comes onto the rim and leaves it there, and where it rides past a vertex
         // of the rim's edge it runs through that vertex, which the faces either side keep.
         let x = body.edge(rim.edge);
-        let mut ts = roll.rode(rim.k, rim.own, from, to)?;
+        // On a closed chain every rim scans the same stretch. A scan for riding
+        // considers all rims of the face, and each vertex need only be tried once
+        // on that side of that face over the same stretch.
+        let span = (from.to_bits(), to.to_bits());
+        let side = (span, rim.k, rim.own);
+        let mut ts = if scanned.insert(side) {
+            roll.rode(rim.k, rim.own, from, to)?
+        } else {
+            Vec::new()
+        };
         for v in BTreeSet::from([x.start, x.end]) {
-            ts.extend(roll.passes(rim.k, rim.own, body.vertex(v).point, from, to)?);
+            if !rim_vertices.insert((side, v)) {
+                continue;
+            }
+            if sampled != Some(span) {
+                // The grid for vertex searches depends only on the stretch. Keep it
+                // apart from `rode`, which starts Newton from the preceding section.
+                let steps = roll.rim_steps(from, to);
+                let step = (to - from) / steps as f64;
+                contacts.clear();
+                for m in 0..=steps {
+                    contacts.push(roll.raw_section(from + step * m as f64, None)?.contact);
+                }
+                sampled = Some(span);
+            }
+            ts.extend(roll.passes(rim.k, rim.own, body.vertex(v).point, from, to, &contacts)?);
         }
         for t in ts {
             if (closed || (t > lo + margin && t < hi - margin))
@@ -6842,24 +6931,52 @@ fn rolled(
     // trims, one face across each end. Running on straight, they are: the sections' turning kinks
     // there, which no one cubic follows.
     let mut cuts = anchors.clone();
-    let margin = 0.25 * roll.radius;
+    // The margin past the trim at `s` on end link `link`, `way` outward. A curve run on past its
+    // end may bend tighter within it than the sections reach, as a Bézier's polynomial curls
+    // where its parameter runs much slower than length: where the section at its end folds back
+    // or does not settle, the margin is taken as that length along the curve, at the chain's
+    // speed there, where that is shorter, and halved until the section at its end settles
+    // without folding.
+    let margin = |s: f64, link: usize, way: f64| {
+        let settles = |m: f64| {
+            let at = roll.place_in(link, s + way * m);
+            let folds = roll
+                .section_at(at, None)
+                .and_then(|sec| roll.folds(at, &sec));
+            matches!(folds, Ok(false))
+        };
+        let mut m = 0.25 * roll.radius;
+        if roll.past == Past::Straight || settles(m) {
+            return m;
+        }
+        let speed = roll.chain_d2(roll.on(link, s)).1.norm();
+        m = if speed > 1.0 { m / speed } else { 0.5 * m };
+        for _ in 0..8 {
+            if settles(m) {
+                break;
+            }
+            m *= 0.5;
+        }
+        m
+    };
     let (lo, hi) = match square {
         _ if closed => (0.0, total),
         Some((_, span)) => span,
-        None => (
-            end_lo(&roll, &ends, true)
-                - if roll.vanish[0].is_some() {
+        None => {
+            let (s0, s1) = (end_lo(&roll, &ends, true), end_lo(&roll, &ends, false));
+            (
+                s0 - if roll.vanish[0].is_some() {
                     0.0
                 } else {
-                    margin
+                    margin(s0, 0, -1.0)
                 },
-            end_lo(&roll, &ends, false)
-                + if roll.vanish[1].is_some() {
+                s1 + if roll.vanish[1].is_some() {
                     0.0
                 } else {
-                    margin
+                    margin(s1, n - 1, 1.0)
                 },
-        ),
+            )
+        }
     };
     if !closed {
         cuts.retain(|&t| t > lo && t < hi);
@@ -8485,8 +8602,8 @@ pub(in crate::blend) fn round_variable_along(
         &names,
         &[],
         Rims {
-            other: RimOther::Ride,
             fallback,
+            ..Rims::RIDE
         },
     )
 }

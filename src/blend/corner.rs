@@ -5,7 +5,7 @@
 //! for a convex rim and outside it for a concave one. The corner axis is the line through `c`
 //! square to the plate, and `T` the point where it meets the plate.
 //!
-//! The corner is a family of quarter ellipses, one in each half plane through the axis, each from a
+//! With upright walls the corner is a family of quarter ellipses about the axis, each from a
 //! point `b` of a base curve r below the plate (on the walls, square to the plate) up to `T`: a
 //! rational biquadratic whose rows are the base curve, the base curve lifted by r and `T` three
 //! times, weighted by the base curve's weights times the quarter ellipse's (1, √½, 1). It leaves the
@@ -19,6 +19,13 @@
 //! share their tangent plane all along it. There the torus ends, and the corner's base runs on from
 //! the round along the cylinder to that half plane. The base is the round's arc between its walls'
 //! tangents with an arc of each cylindrical wall, all circles: the corner is exact.
+//!
+//! For a cone between tangent planes the base is the cone's arc at wall contact. The middle
+//! row follows the cone's generators to the plate. In a section normal to either straight edge
+//! the three poles at that end project to the two contacts and the intersection of their tangents.
+//! With middle weight cos((π/2 − draft)/2) this is exactly the straight fillet's circular section.
+//! The end of the patch therefore lies on the straight fillet; its transverse derivative runs
+//! along the edge, so the join is tangent. The patch replaces a self-intersecting torus.
 //!
 //! The material between the corner, the walls and the plate is a solid, the corner tool, cut (or,
 //! for a concave rim, added) with the piece before it as one tool.
@@ -176,7 +183,7 @@ struct BaseArc {
 /// The corners where two picked edges of one flat face, the plate, meet over a sharp edge square to
 /// it that bends the other way: convex rounds over a concave edge, as along the top of an L where
 /// its arms meet, or concave fills over a convex edge, as at a boss's foot round its corner. The
-/// ball does not stop where the two pieces would mitre: it swings round the sharp edge, touching
+/// ball does not stop where the two pieces would miter: it swings round the sharp edge, touching
 /// it, its centre on the arc of radius r about the edge, r off the plate on the ball's side. Each
 /// piece ends on the plane through the sharp edge square to its own edge, and the corner tool is
 /// what the swing leaves of the material or the air the ball stands in: the region within
@@ -263,6 +270,7 @@ pub(super) fn sharp(
 /// walls' normals into it, `walls` the two walls. A flat plate stands square to the edge; a
 /// `ball` plate is a sphere, its center and radius.
 struct Sharp {
+    upright: EdgeId,
     i: usize,
     j: usize,
     plate: FaceId,
@@ -348,6 +356,7 @@ fn sharp_at(body: &Brep, picked: &[Picked], v: VertexId, r: f64) -> Option<Sharp
         (-n, o1, o2)
     };
     Some(Sharp {
+        upright: c,
         i,
         j,
         plate,
@@ -359,6 +368,22 @@ fn sharp_at(body: &Brep, picked: &[Picked], v: VertexId, r: f64) -> Option<Sharp
         along: line.dir,
         ball,
     })
+}
+
+/// A straight upright between two walls square to the shared plane, at least one
+/// cylindrical. Both rounds reach the upright one radius from the plane.
+pub(super) fn curved_upright(
+    body: &Brep,
+    picked: &[Picked],
+    v: VertexId,
+    r: f64,
+) -> Option<EdgeId> {
+    let corner = sharp_at(body, picked, v, r)?;
+    corner
+        .walls
+        .iter()
+        .any(|&w| matches!(body.face(w).surface, Surface::Cylinder(_)))
+        .then_some(corner.upright)
 }
 
 /// Where the ball of radius `r` swinging round the sharp edge at `v` ([`sharp`]) turns through so
@@ -373,7 +398,7 @@ fn sharp_at(body: &Brep, picked: &[Picked], v: VertexId, r: f64) -> Option<Sharp
 /// the cylinder's circle is crossed outright. The balls being of one radius, the farther
 /// crossing bounds how far either piece run on lies from the swing. Both cross on the same side
 /// of the swing's circle, so the two pieces' sections on the plane lie within that bound of each
-/// other as well. Where corners are asked to mitre rather than swing, the two pieces run on
+/// other as well. With the default miter, the two pieces run on and
 /// cross within the same bound of that plane, so it serves there too.
 pub(super) fn slight_swing(
     body: &Brep,
@@ -1257,10 +1282,10 @@ pub(super) fn swallowed(body: &Brep, picked: &[Picked], radius: f64) -> Result<V
         let Some(Curve::Circle(circle)) = &e.curve else {
             continue;
         };
-        if circle.radius >= radius - tol::LINEAR || e.start == e.end {
+        if e.start == e.end {
             continue;
         }
-        // One face a plane square to the circle's axis, the other a cylinder about it: the round of
+        // One face a plane square to the circle's axis, the other a cylinder or cone: the round of
         // a plate's corner.
         let axis = circle.frame.z;
         let (mut plate, mut round) = (None, None);
@@ -1275,6 +1300,7 @@ pub(super) fn swallowed(body: &Brep, picked: &[Picked], radius: f64) -> Result<V
                 {
                     round = Some(f)
                 }
+                Surface::Cone(c) if c.frame.z.cross(axis).norm() <= tol::ANGULAR => round = Some(f),
                 _ => {}
             }
         }
@@ -1294,6 +1320,27 @@ pub(super) fn swallowed(body: &Brep, picked: &[Picked], radius: f64) -> Result<V
         }
         let side = if convex { 1.0 } else { -1.0 };
         let n_plate = outward(body, plate, at);
+        // With draft α the ball touches the wall r(1−sin α) below the plate.
+        // Its centre projects onto the plate r cos α/(1+sin α) in from the rim.
+        // Only when that setback exceeds the rim radius is the corner swallowed.
+        let conical = matches!(body.face(round).surface, Surface::Cone(_));
+        let sin = if conical {
+            outward(body, round, at).dot(n_plate)
+        } else {
+            0.0
+        };
+        let cos = (1.0 - sin * sin).max(0.0).sqrt();
+        if cos <= tol::ANGULAR {
+            continue;
+        }
+        let setback = radius * cos / (1.0 + sin);
+        if circle.radius >= setback - tol::LINEAR {
+            continue;
+        }
+        let contact = circle.radius + setback * sin;
+        if contact <= tol::LINEAR {
+            return unsupported("a fillet reaching the apex of a drafted corner");
+        }
         // The plate's plane, in which the walls are lines and circles.
         let frame = crate::math::Frame::from_axis(at, n_plate)?;
         let flat = |p: Point3| {
@@ -1332,10 +1379,10 @@ pub(super) fn swallowed(body: &Brep, picked: &[Picked], radius: f64) -> Result<V
             let shape = match (&body.edge(next.edge).curve, &body.face(wall).surface) {
                 (Some(Curve::Line(_)), Surface::Plane(_)) => Wall::Line {
                     p: flat(p),
-                    n: flat_dir(n),
+                    n: flat_dir(n) * (1.0 / cos),
                 },
                 (Some(Curve::Circle(_)), Surface::Cylinder(c))
-                    if c.frame.z.cross(n_plate).norm() <= tol::ANGULAR =>
+                    if !conical && c.frame.z.cross(n_plate).norm() <= tol::ANGULAR =>
                 {
                     let centre = flat(c.frame.origin);
                     let radial = flat(p) - centre;
@@ -1357,10 +1404,7 @@ pub(super) fn swallowed(body: &Brep, picked: &[Picked], radius: f64) -> Result<V
                 }
             };
             // The wall is tangent to the round where they meet.
-            let radial = radial_at(p) * side;
-            if n.cross(radial).norm() > tol::ANGULAR * radial.norm().max(1.0)
-                || n.dot(radial) <= 0.0
-            {
+            if (n - outward(body, round, p)).norm() > tol::ANGULAR {
                 return unsupported(
                     "a fillet runs round a round smaller than itself whose walls are not tangent to \
                      it",
@@ -1369,30 +1413,26 @@ pub(super) fn swallowed(body: &Brep, picked: &[Picked], radius: f64) -> Result<V
             ends.push((next.edge, v, wall));
             walls.push(shape);
         }
-        // From the corner centre to the plate.
-        let lift = n_plate * (side * radius);
+        // From the wall contact plane to the plate.
+        let lift = n_plate * (side * radius * (1.0 - sin));
         let round_centre = flat(circle.frame.origin);
         let Some(c2) = crossing(
-            walls[0].offset(side * radius),
-            walls[1].offset(side * radius),
+            walls[0].offset(side * setback),
+            walls[1].offset(side * setback),
             round_centre,
         ) else {
             return unsupported("a fillet's corner whose walls never come within its radius");
         };
-        let c = frame.to_world(Vec3::new(c2.x, c2.y, 0.0)) - lift;
-        let t = c + lift;
+        let t = frame.to_world(Vec3::new(c2.x, c2.y, 0.0));
+        let c = t - lift;
         // The base: round the round between its walls' tangents, and along each cylindrical wall
         // to where it is nearest the corner centre.
-        let low = |p: Point3| p - lift;
+        let low = |p: Point3| p - lift + radial_at(p) * (setback * sin / circle.radius);
         let (a1, a2) = (
             low(body.vertex(e.start).point),
             low(body.vertex(e.end).point),
         );
         let on_axis = |o: Point3, d: Vec3, p: Point3| o + d * (p - o).dot(d);
-        let round_cyl = match &body.face(round).surface {
-            Surface::Cylinder(cyl) => cyl.clone(),
-            _ => unreachable!("checked above"),
-        };
         let mut arcs = Vec::new();
         let mut base_ends = [a1, a2];
         for k in 0..2 {
@@ -1429,7 +1469,7 @@ pub(super) fn swallowed(body: &Brep, picked: &[Picked], radius: f64) -> Result<V
             base.push(arcs.remove(pos).1);
         }
         base.push(BaseArc {
-            centre: on_axis(round_cyl.frame.origin, round_cyl.frame.z, a1),
+            centre: circle.frame.origin - lift,
             from: a1,
             to: a2,
             face: round,
@@ -1437,9 +1477,15 @@ pub(super) fn swallowed(body: &Brep, picked: &[Picked], radius: f64) -> Result<V
         if let Some(pos) = arcs.iter().position(|(k, _)| *k == 1) {
             base.push(arcs.remove(pos).1);
         }
+        // Carry the contact arc up the generators to the plate. This affine
+        // map also carries the rational arc's middle control point.
+        let top = |p: Point3| p + lift - radial_at(p) * (setback * sin / contact);
         let mut clips = Vec::with_capacity(2);
         for (k, (edge, v, _)) in ends.iter().enumerate() {
-            let Some(m) = n_plate.cross(base_ends[k] - c).unit() else {
+            let Some(m) = (top(base_ends[k]) - base_ends[k])
+                .cross(base_ends[k] - t)
+                .unit()
+            else {
                 return unsupported("a fillet's corner whose base touches its axis");
             };
             let x = body.edge(*edge);
@@ -1452,10 +1498,10 @@ pub(super) fn swallowed(body: &Brep, picked: &[Picked], radius: f64) -> Result<V
                 body.vertex(if x.start == *v { x.end } else { x.start })
                     .point
             };
-            let keep = if (far - c).dot(m) >= 0.0 { m } else { -m };
-            clips.push(Clip::Plane { origin: c, keep });
+            let keep = if (far - t).dot(m) >= 0.0 { m } else { -m };
+            clips.push(Clip::Plane { origin: t, keep });
         }
-        let tool = corner_tool(body, plate, &base, c, t, lift, side)?;
+        let tool = corner_tool(body, plate, &base, t, top, ((1.0 + sin) * 0.5).sqrt(), side)?;
         out.push(Swallowed {
             arc: Some(ai),
             ends: [
@@ -1489,9 +1535,9 @@ fn corner_tool(
     body: &Brep,
     plate: FaceId,
     base: &[BaseArc],
-    c: Point3,
     t: Point3,
-    lift: Vec3,
+    top: impl Fn(Point3) -> Point3,
+    s: f64,
     side: f64,
 ) -> Result<Brep> {
     let n_plate = outward(body, plate, t);
@@ -1511,11 +1557,10 @@ fn corner_tool(
     }
     knots_u.extend([n as f64; 3]);
     let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-    let s = std::f64::consts::FRAC_1_SQRT_2;
     let mut ctrl = Vec::with_capacity(3 * row.len());
     let mut weights = Vec::with_capacity(3 * row.len());
     for &(q, wu) in &row {
-        for (j, p) in [q, q + lift, t].into_iter().enumerate() {
+        for (j, p) in [q, top(q), t].into_iter().enumerate() {
             ctrl.push(p);
             weights.push(wu * if j == 1 { s } else { 1.0 });
         }
@@ -1537,10 +1582,7 @@ fn corner_tool(
         .chain(base.iter().map(|a| a.to))
         .collect();
     let vb: Vec<VertexId> = base_pts.iter().map(|&p| tool.add_vertex(p)).collect();
-    let vtop: Vec<VertexId> = base_pts
-        .iter()
-        .map(|&p| tool.add_vertex(p + lift))
-        .collect();
+    let vtop: Vec<VertexId> = base_pts.iter().map(|&p| tool.add_vertex(top(p))).collect();
     let vt = tool.add_vertex(t);
     let mut lows = Vec::with_capacity(n);
     let mut tops = Vec::with_capacity(n);
@@ -1553,15 +1595,15 @@ fn corner_tool(
             vb[k + 1],
         ));
         tops.push(tool.add_edge(
-            quad([arc.from + lift, mid + lift, arc.to + lift], w)?,
+            quad([top(arc.from), top(mid), top(arc.to)], w)?,
             (0.0, 1.0),
             vtop[k],
             vtop[k + 1],
         ));
     }
     let (b0, bn) = (base_pts[0], base_pts[n]);
-    let side1 = tool.add_edge(quad([b0, b0 + lift, t], s)?, (0.0, 1.0), vb[0], vt);
-    let side2 = tool.add_edge(quad([bn, bn + lift, t], s)?, (0.0, 1.0), vb[n], vt);
+    let side1 = tool.add_edge(quad([b0, top(b0), t], s)?, (0.0, 1.0), vb[0], vt);
+    let side2 = tool.add_edge(quad([bn, top(bn), t], s)?, (0.0, 1.0), vb[n], vt);
     let pole = tool.add_degenerate_edge(vt, (0.0, 1.0));
     let line =
         |tool: &mut Brep, p: Point3, q: Point3, vp: VertexId, vq: VertexId| -> Result<EdgeId> {
@@ -1575,13 +1617,13 @@ fn corner_tool(
         ups.push(line(
             &mut tool,
             base_pts[k],
-            base_pts[k] + lift,
+            top(base_pts[k]),
             vb[k],
             vtop[k],
         )?);
     }
-    let flat1 = line(&mut tool, t, b0 + lift, vt, vtop[0])?;
-    let flat2 = line(&mut tool, t, bn + lift, vt, vtop[n])?;
+    let flat1 = line(&mut tool, t, top(b0), vt, vtop[0])?;
+    let flat2 = line(&mut tool, t, top(bn), vt, vtop[n])?;
 
     let affine = |o: (f64, f64), d: (f64, f64)| {
         Some(PCurve::Affine {
@@ -1595,14 +1637,15 @@ fn corner_tool(
     };
     let ends = [b0, bn];
     let trim_out = |k: usize| -> Result<Vec3> {
-        let m = n_plate.cross(ends[k] - c).unit_or_zero();
+        let m = (top(ends[k]) - ends[k]).cross(ends[k] - t).unit_or_zero();
         // Out of the tool is towards the piece beside it, away from the other end.
-        Ok(if (ends[1 - k] - c).dot(m) <= 0.0 {
+        Ok(if (ends[1 - k] - t).dot(m) <= 0.0 {
             m
         } else {
             -m
         })
     };
+    let c = t - n_plate * (top(b0) - b0).dot(n_plate);
     let toward_c = |p: Point3| (c - p).unit_or_zero();
     let mid_patch = patch.eval(0.5 * n as f64, 0.5);
     let index = |f: FaceId| {
@@ -1631,7 +1674,7 @@ fn corner_tool(
         faces.push(ToolFace {
             surface: body.face(arc.face).surface.clone(),
             out: outward(body, arc.face, mid_arc) * side,
-            at: mid_arc + lift * 0.5,
+            at: (mid_arc + top(mid_arc)) * 0.5,
             names: mark(&format!("face_{}", index(arc.face))),
             walk: vec![
                 (lows[k], true, None),
@@ -1647,7 +1690,7 @@ fn corner_tool(
     top_walk.push((flat1, true, None));
     let centroid = base_pts
         .iter()
-        .fold(t, |acc, &p| acc + (p + lift - t) / (n as f64 + 2.0));
+        .fold(t, |acc, &p| acc + (top(p) - t) / (n as f64 + 2.0));
     faces.push(ToolFace {
         surface: body.face(plate).surface.clone(),
         out: n_plate * side,
@@ -1656,9 +1699,9 @@ fn corner_tool(
         walk: top_walk,
     });
     faces.push(ToolFace {
-        surface: plane_through(c, trim_out(0)?)?,
+        surface: plane_through(t, trim_out(0)?)?,
         out: trim_out(0)?,
-        at: (b0 + (b0 + lift) + t) / 3.0,
+        at: (b0 + top(b0) + t) / 3.0,
         names: BTreeSet::new(),
         walk: vec![
             (side1, false, None),
@@ -1667,9 +1710,9 @@ fn corner_tool(
         ],
     });
     faces.push(ToolFace {
-        surface: plane_through(c, trim_out(1)?)?,
+        surface: plane_through(t, trim_out(1)?)?,
         out: trim_out(1)?,
-        at: (bn + (bn + lift) + t) / 3.0,
+        at: (bn + top(bn) + t) / 3.0,
         names: BTreeSet::new(),
         walk: vec![
             (side2, true, None),
