@@ -1,0 +1,260 @@
+//! Constant rounds meeting at a sharp upright. Integrate horizontal slices, independently
+//! of the construction of the blend surfaces and the curve where they meet.
+
+use springrep::{
+    blend::{
+        EdgeName, Edges, FilletOptions, Radius, fillet, fillet_edges, fillet_radii, fillet_with,
+    },
+    boolean::union,
+    check, edit,
+    math::{Frame, Vec2, Vec3},
+    measure, pick,
+    profile::{NamedSegment, Profile},
+    sweep::extrude,
+    topo::Brep,
+};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+fn verify(b: &Brep, volume: f64, area: f64) {
+    let issues = check::check(b);
+    assert!(issues.is_empty(), "{issues:?}");
+    for (got, want) in [(measure::volume(b), volume), (measure::area(b), area)] {
+        assert!((got - want).abs() < 1e-9 * want, "{got} against {want}");
+    }
+}
+
+fn defaults(b: &Brep, pairs: &[(&str, &str)], points: &[Vec3], volume: f64, area: f64) {
+    let ids: Vec<_> = points
+        .iter()
+        .map(|&p| {
+            let (e, d) = measure::edge_at(b, p).unwrap();
+            assert!(d < 1e-9);
+            e
+        })
+        .collect();
+    let names: Vec<_> = pairs
+        .iter()
+        .map(|&(a, b)| EdgeName { a, b, exact: true })
+        .collect();
+    verify(&fillet(b, pairs, 1., "f").unwrap(), volume, area);
+    verify(&fillet_edges(b, &ids, 1., "f").unwrap(), volume, area);
+    for edges in [Edges::Names(&names), Edges::Ids(&ids)] {
+        let out = fillet_with(
+            b,
+            edges,
+            Radius::Constant(1.),
+            &FilletOptions::default(),
+            "f",
+        )
+        .unwrap();
+        verify(&out, volume, area);
+    }
+}
+
+// At distance z from the horizontal face a unit round reaches w = 1 - √(2z - z²).
+// Integrals of w and w² for z in [0,1], and of w along the quarter arc.
+const STRIP: f64 = 1. - FRAC_PI_4;
+const SQUARE: f64 = 5. / 3. - FRAC_PI_2;
+const ARC: f64 = FRAC_PI_2 - 1.;
+
+#[test]
+fn the_two_inner_walls_of_an_l_keep_a_square_corner() {
+    let p = [
+        (-10., -10.),
+        (10., -10.),
+        (10., 0.),
+        (2., 0.),
+        (2., 10.),
+        (-10., 10.),
+    ]
+    .map(|(x, y)| Vec2::new(x, y));
+    let l = Profile::polygon(&p, &["a", "b", "c", "d", "e", "f"]);
+    let b = extrude(&l, &Frame::WORLD, 10., "l").unwrap();
+    // Remove two strips and their square, two end sections, the top footprint and two
+    // wall strips. The two cylinders together run 18 + 2w along the arc.
+    let volume = 3200. - 18. * STRIP - SQUARE;
+    let area = 1440. - 2. * STRIP - 19. - 18. + 18. * FRAC_PI_2 + 2. * ARC;
+    let points = [Vec3::new(6., 0., 10.), Vec3::new(2., 5., 10.)];
+    defaults(
+        &b,
+        &[("l.end", "l.c"), ("l.end", "l.d")],
+        &points,
+        volume,
+        area,
+    );
+    // Radii a < b: the smaller miter takes the square. The step between the
+    // end sections adds (b²-a²) STRIP, leaving a net loss of 2a² STRIP.
+    let (a, big) = (0.5_f64, 0.8);
+    let volume = 3200. - (8. * a * a + 10. * big * big) * STRIP - a.powi(3) * SQUARE;
+    let area =
+        1440. + (8. * a + 10. * big) * (FRAC_PI_2 - 2.) + a * a * (2. * ARC - 1. - 2. * STRIP);
+    let [i, j] = points.map(|p| measure::edge_at(&b, p).unwrap().0);
+    let names = ["l.c", "l.d"].map(|a| EdgeName {
+        a,
+        b: "l.end",
+        exact: true,
+    });
+    let named = fillet_with(
+        &b,
+        Edges::Names(&names),
+        Radius::PerEdge(&[a, big]),
+        &FilletOptions::default(),
+        "f",
+    )
+    .unwrap();
+    verify(&named, volume, area);
+    verify(
+        &fillet_radii(&b, &[(j, big), (i, a)], "f").unwrap(),
+        volume,
+        area,
+    );
+}
+
+fn on_plate(post: &Brep) -> Brep {
+    let plate = extrude(
+        &Profile::rect(Vec2::ZERO, 30., 30.),
+        &Frame::WORLD,
+        -3.,
+        "plate",
+    )
+    .unwrap();
+    union(&plate, post).unwrap()
+}
+
+#[test]
+fn a_short_foot_still_extends_outward_to_the_miter() {
+    // The short edge is only half the radius but the miter lies beyond it, not on it.
+    let post = extrude(
+        &Profile::rect(Vec2::ZERO, 5., 0.5),
+        &Frame::WORLD,
+        5.,
+        "post",
+    )
+    .unwrap();
+    let b = on_plate(&post);
+    let volume = 2700. + 5. * 0.5 * 5. + 5.5 * STRIP + SQUARE;
+    // Two exposed end sections, two cylinders extended by w, minus the covered
+    // plate footprint and the strips on the walls.
+    let area = 2160. + 11. * 5. + 2. * STRIP + 5.5 * FRAC_PI_2 + 2. * ARC - 6.5 - 5.5;
+    defaults(
+        &b,
+        &[("post.u_max", "plate.start"), ("post.v_max", "plate.start")],
+        &[Vec3::new(2.5, 0., 0.), Vec3::new(0., 0.25, 0.)],
+        volume,
+        area,
+    );
+}
+
+#[test]
+fn unequal_sides_of_a_triangle_meet_at_three_different_angles() {
+    let p = [(0., 0.), (8., 0.), (0., 6.)].map(|(x, y)| Vec2::new(x, y));
+    let tri = Profile::polygon(&p, &["a", "b", "c"]);
+    let b = on_plate(&extrude(&tri, &Frame::WORLD, 5., "post").unwrap());
+    // A parallel triangle w out has inradius 2 + w, hence area 6(2 + w)² and
+    // perimeter 12(2 + w). The three new patches have that perimeter along the arc.
+    let volume = 2700. + 24. * 5. + 24. * STRIP + 6. * SQUARE;
+    let area = 2160. + 24. * 5. - 30. - 24. + 24. * FRAC_PI_2 + 12. * ARC;
+    defaults(
+        &b,
+        &[
+            ("post.a", "plate.start"),
+            ("post.b", "plate.start"),
+            ("post.c", "plate.start"),
+        ],
+        &[
+            Vec3::new(4., 0., 0.),
+            Vec3::new(4., 3., 0.),
+            Vec3::new(0., 3., 0.),
+        ],
+        volume,
+        area,
+    );
+}
+
+#[test]
+fn a_drafted_post_meets_the_plate_in_four_mitered_rounds() {
+    let post = extrude(
+        &Profile::rect(Vec2::ZERO, 8., 8.),
+        &Frame::WORLD,
+        5.,
+        "post",
+    )
+    .unwrap();
+    let walls = ["post.u_min", "post.u_max", "post.v_min", "post.v_max"];
+    let faces: Vec<_> = walls
+        .iter()
+        .flat_map(|name| pick::faces_named(&post, name))
+        .collect();
+    let slope: f64 = 0.2;
+    let post = edit::draft(&post, &faces, &Frame::WORLD, slope.atan()).unwrap();
+    let b = on_plate(&post);
+    // At z the square's side is 8 - 2 slope z. Up to tangency at h replace it
+    // by 8 + 2(c - √(2z - z²)), c the center's distance past the bottom edge.
+    let scale = slope.hypot(1.);
+    let c = scale - slope;
+    let theta = FRAC_PI_2 - slope.atan();
+    let h = 1. - theta.cos();
+    let side = 8. + 2. * c;
+    // ∫√(2z - z²) dz from 0 to h is the circular segment below.
+    let segment = (theta - theta.sin() * theta.cos()) / 2.;
+    let rounded = side * side * h - 4. * side * segment + 4. * (h * h - h.powi(3) / 3.);
+    let top = 8. - 2. * slope * h;
+    let frustum = |a: f64, b: f64, z: f64| z * (a * a + a * b + b * b) / 3.;
+    let volume = 2700. + rounded + frustum(top, 6., 5. - h);
+    // Exposed plate, top, remaining sloped walls and the perimeter along the arc.
+    let area = 2160. - side * side
+        + 36.
+        + 2. * (top + 6.) * (5. - h) * scale
+        + 4. * (side * theta - 2. * h);
+    defaults(
+        &b,
+        &walls.map(|s| (s, "plate.start")),
+        &[
+            Vec3::new(-4., 0., 0.),
+            Vec3::new(4., 0., 0.),
+            Vec3::new(0., -4., 0.),
+            Vec3::new(0., 4., 0.),
+        ],
+        volume,
+        area,
+    );
+}
+
+#[test]
+fn a_half_round_post_has_a_cylindrical_wall_and_a_flat_back() {
+    let profile = Profile::outline(vec![
+        NamedSegment::arc(Vec2::ZERO, 4., 0., PI, "arc"),
+        NamedSegment::line(Vec2::new(-4., 0.), Vec2::new(4., 0.), "back"),
+    ]);
+    let b = on_plate(&extrude(&profile, &Frame::WORLD, 5., "post").unwrap());
+    let pairs = [("post.arc", "plate.start"), ("post.back", "plate.start")];
+    // At z = 1 - cos t the disk of radius 4 + w is clipped at y = -w,
+    // w = 1 - sin t. Integrate its area in z and perimeter along the arc.
+    let section = |w: f64| {
+        let r = 4. + w;
+        let half = FRAC_PI_2 + (w / r).asin();
+        let x = (r * r - w * w).sqrt();
+        (r * r * half + w * x, 2. * (r * half + x))
+    };
+    let integral = |f: &dyn Fn(f64) -> f64| {
+        let dt = FRAC_PI_2 / 512.;
+        (0..512)
+            .map(|i| {
+                let t = i as f64 * dt;
+                dt * (f(t) + 4. * f(t + dt / 2.) + f(t + dt)) / 6.
+            })
+            .sum::<f64>()
+    };
+    let volume = 2700. + 4. * section(0.).0 + integral(&|t| section(1. - t.sin()).0 * t.sin());
+    let area = 2160. - section(1.).0
+        + section(0.).0
+        + 4. * section(0.).1
+        + integral(&|t| section(1. - t.sin()).1);
+    defaults(
+        &b,
+        &pairs,
+        &[Vec3::new(0., 4., 0.), Vec3::ZERO],
+        volume,
+        area,
+    );
+}

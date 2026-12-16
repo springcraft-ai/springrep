@@ -4,6 +4,7 @@
 //! tangent edge. Each result is held to the curve the ball's centre runs on and to a volume
 //! worked by hand from the body's sections.
 
+mod common;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use springrep::{
@@ -793,7 +794,7 @@ fn assert_house_eaves(tilt: f64, x: (f64, f64), y: (f64, f64), slid: [bool; 4]) 
     let plain = house_under_roof(tilt, x, y);
     let pairs = WALLS.map(|w| format!("house.{w}"));
     let pairs = pairs.each_ref().map(|w| (w.as_str(), "roof.start"));
-    let b = fillet(&plain, &pairs, R, "eave").unwrap();
+    let b = common::swept(&plain, &pairs, R, "eave").unwrap();
     assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
     assert!(watertight(&b));
     // One round to each wall, and the patch of each corner the ball swings round.

@@ -55,8 +55,7 @@ pub(super) enum Close {
         past: bool,
     },
     /// At a corner with end `end` of piece `other`, across the edge `upright` between their two
-    /// walls, which meet there at a kink too slight for either strip to run on through the other's
-    /// wall at any angle a plane of it gives: toward the material, so the two rounds cross on a
+    /// walls. At a slight kink or a cylindrical wall the two rounds cross on a
     /// crease from where both wall contacts come to `upright` to where their contacts on the face
     /// they share meet.
     Kink {
@@ -67,7 +66,7 @@ pub(super) enum Close {
     /// At a corner with end `end` of piece `other`, on the plane through `origin` square to
     /// `normal`, where the two strips' sections are one within the tolerance: both pieces run on
     /// to it, as round a sharp edge the ball swings too little to part from them.
-    Mitre {
+    Miter {
         other: usize,
         end: usize,
         origin: Point3,
@@ -178,7 +177,7 @@ impl Lane {
                 for k in 0..2 {
                     let plane = match closes[k] {
                         Close::Plane { origin, normal } => Some((origin, normal, 0.0)),
-                        Close::Mitre { origin, normal, .. } if wide => Some((origin, normal, 0.0)),
+                        Close::Miter { origin, normal, .. } if wide => Some((origin, normal, 0.0)),
                         Close::Cross { .. } if wide => walls[k],
                         _ => None,
                     };
@@ -882,7 +881,7 @@ fn corner(
     })
 }
 
-/// The two strips' ends at a corner across a slight kink toward their material between their
+/// The two strips' ends at a corner across a kink between their
 /// walls ([`Close::Kink`]): both wall contacts come to the edge `upright` between the walls at one
 /// point, and the crease runs from there to where the contacts on the face both share meet. The
 /// two blend surfaces part there by no more than the kink turns them through, so where they cross
@@ -928,7 +927,7 @@ fn kink_corner(
         .contact_at_edge(wj, body, picked[j].faces[wj], upright, at)
         .ok_or(missed)?;
     if edge_i.dist(edge_j) > tol::LINEAR {
-        return Err("blends of different sizes across a slight kink".into());
+        return Err("blends of different sizes across a kink".into());
     }
     let crease = crossing(lanes[i], lanes[j].surface(), edge_i, far, true)?;
     let trim = |w: usize| Trim {
@@ -939,10 +938,10 @@ fn kink_corner(
     Ok([trim(wi), trim(wj)])
 }
 
-/// The two strips' ends at a corner where both run on to the plane `cut` ([`Close::Mitre`]): each
+/// The two strips' ends at a corner where both run on to the plane `cut` ([`Close::Miter`]): each
 /// contact of strip `i` crosses it where the other strip's does, within the tolerance, and the
 /// crease is strip `i`'s section on it, which lies within the tolerance of strip `j` too.
-fn mitre_corner(
+fn miter_corner(
     picked: &[Picked],
     lanes: &[&Lane],
     (i, j): (usize, usize),
@@ -1058,7 +1057,7 @@ fn reaches(
     for k in 0..2 {
         reach[k] = match closes[i][k] {
             Close::Square => 0.0,
-            Close::Plane { origin, normal } | Close::Mitre { origin, normal, .. } => {
+            Close::Plane { origin, normal } | Close::Miter { origin, normal, .. } => {
                 let clip = super::Clip::Plane {
                     origin,
                     keep: normal,
@@ -1067,8 +1066,8 @@ fn reaches(
                     .map_err(|e| e.to_string())?
                     .1
             }
-            // The crease runs past the end section by no more than the larger ball's radius times
-            // the tangent of half the kink, which is set only below a glancing angle.
+            // Allow a radius past the end section for the crease. Where the contacts
+            // do not meet in that range, kink_corner refuses the join.
             Close::Kink { other, .. } => outlines[i].radius.max(outlines[other].radius),
             Close::Cross { other, end, .. } => {
                 // Past the other piece's wall by all of both sections, at the angle the edge
@@ -1318,14 +1317,14 @@ pub(super) fn strips(
                     trims[i][k] = Some(mine);
                     trims[other][end] = Some(yours);
                 }
-                Close::Mitre {
+                Close::Miter {
                     other,
                     end,
                     origin,
                     normal,
                 } => {
                     let [mine, yours] =
-                        mitre_corner(picked, &by_piece, (i, other), plane(origin, normal)?, at)?;
+                        miter_corner(picked, &by_piece, (i, other), plane(origin, normal)?, at)?;
                     trims[i][k] = Some(mine);
                     trims[other][end] = Some(yours);
                 }

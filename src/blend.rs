@@ -192,6 +192,8 @@ fn chamfer_two_named_in(
 
 /// Fillets every edge where a face named `pairs[i].0` meets one named `pairs[i].1`, in one
 /// operation; the round faces are `<feature>.round_<i>` and a vertex blend `<feature>.corner`.
+/// Two rounds meeting across a sharp edge form a miter. For a swept corner across an edge
+/// of opposite convexity use [`fillet_with`] and [`CornerOther::Sweep`].
 pub fn fillet(body: &Brep, pairs: &[(&str, &str)], radius: f64, feature: &str) -> Result<Brep> {
     twins::fillet(&Ctx::NONE, body, pairs, radius, feature)
 }
@@ -202,7 +204,7 @@ pub fn fillet_edges(body: &Brep, edges: &[EdgeId], radius: f64, feature: &str) -
     twins::fillet_edges(&Ctx::NONE, body, edges, radius, feature)
 }
 
-fn fillet_edges_in(
+pub(crate) fn fillet_edges_in(
     ctx: &Ctx,
     body: &Brep,
     edges: &[EdgeId],
@@ -625,23 +627,10 @@ fn bevel_reach(s: &Section, distance: f64, angle: f64) -> Result<f64> {
     }
 }
 
-/// [`fillet_edges`] whose rounds meet over a concave edge in the crease where they cross, the
-/// ball kept from swinging round it: the solid `body` grown by `radius` rounds this way, whose
-/// faces moved out meet over the concave edge where the growth leaves it sharp.
-pub(crate) fn fillet_edges_mitred(
-    ctx: &Ctx,
-    body: &Brep,
-    edges: &[EdgeId],
-    radius: f64,
-    feature: &str,
-) -> Result<Brep> {
-    fillet_edges_mitred_about(ctx, body, edges, radius, &[], feature)
-}
-
-/// [`fillet_edges_mitred`], told of `spines`: curves the ball's centres run along beside some of
+/// [`fillet_edges`], told of `spines`: curves the ball's centres run along beside some of
 /// the edges, as an offset knows them, so the rolling ball's surface there is the pipe about
 /// them, fitted from its exact form ([`Spine`]).
-pub(crate) fn fillet_edges_mitred_about(
+pub(crate) fn fillet_edges_about(
     ctx: &Ctx,
     body: &Brep,
     edges: &[EdgeId],
@@ -654,14 +643,10 @@ pub(crate) fn fillet_edges_mitred_about(
         .iter()
         .map(|(a, b)| EdgeName { a, b, exact: true })
         .collect();
-    let rims = Rims {
-        corner: FilletCorner::Mitre,
-        ..Rims::RIDE
-    };
     let out = blend_with(
         ctx,
         &apart,
-        Pairs(&pairs, CHAIN_ANGLE, rims, Corner::Either),
+        Pairs(&pairs, CHAIN_ANGLE, Rims::RIDE, Corner::Either),
         &skip,
         Kind::Fillet { radius },
         feature,
@@ -954,15 +939,15 @@ struct Pairs<'a>(&'a [EdgeName<'a>], f64, Rims, Corner);
 struct Rims {
     other: RimOther,
     fallback: Fallback,
-    corner: FilletCorner,
+    corner_other: CornerOther,
 }
 
 impl Rims {
-    /// The ball rides the edge, and where it cannot the blend runs on and is cut.
+    /// Ride a rim beside a round, cut if that fails, and miter between two rounds.
     const RIDE: Rims = Rims {
         other: RimOther::Ride,
         fallback: Fallback::Cut,
-        corner: FilletCorner::Swing,
+        corner_other: CornerOther::Miter,
     };
 }
 
@@ -2000,7 +1985,7 @@ fn blend_settled(
     let swallowed = match kind {
         Kind::Fillet { radius } => {
             let mut sw = corner::swallowed(body, &picked, radius)?;
-            if pairs.2.corner == FilletCorner::Swing {
+            if pairs.2.corner_other == CornerOther::Sweep {
                 sw.extend(corner::sharp(body, &picked, radius, balls)?);
             }
             sw
@@ -2088,6 +2073,7 @@ fn blend_settled(
     // the corner two pieces cross past, which can be built no other way.
     let mut closes: Vec<[Option<strip::Close>; 2]> = vec![[None; 2]; picked.len()];
     let mut crossed: Option<String> = None;
+    let mut curved_miter = false;
     // The ends of each two pieces that cross past a corner.
     let mut crossings: Vec<[(usize, usize); 2]> = Vec::new();
     // The ends that cross an earlier fillet's round past a corner, each with that round.
@@ -2235,26 +2221,25 @@ fn blend_settled(
                 let run_on = [*i, *j]
                     .iter()
                     .any(|&k| sections[k].onto.iter().any(Option::is_some));
-                let mitred = if run_on {
+                let mitered = if run_on {
                     None
                 } else {
-                    mitre(body, &picked, (*i, *j), v)?
+                    miter(body, &picked, (*i, *j), v)?
                 };
-                // The diagonal is the two pieces trimmed against each other only while each one's
-                // blend is whole as far along its edge as the other's strip reaches past the
-                // plane. Beside a stub shorter than that, ending free, each piece runs to its own
-                // edge's end, and the second cut joins the first's blend: their union where they
-                // fill, the deeper of the two where they take.
-                if mitred.is_some() && !outlast(body, &picked, &outlines, (*i, *j), v) {
+                // A diagonal that cuts back along a short stub can run off its free end.
+                // Then trim the two cuts against each other. Across an upright of opposite
+                // convexity the diagonal extends beyond both ends instead: stopping square
+                // at the vertex would miss the whole corner, however short the stub.
+                if mitered.is_some() && !past && !outlast(body, &picked, &outlines, (*i, *j), v) {
                     ends[*i][ei] = End::Trim(own_end(body, &picked[*i], v)?);
                     ends[*j][ej] = End::Trim(own_end(body, &picked[*j], v)?);
                     continue;
                 }
-                if let Some([ci, cj]) = mitred {
+                if let Some([ci, cj]) = mitered {
                     ends[*i][ei] = End::Trim(ci);
                     ends[*j][ej] = End::Trim(cj);
                     let Clip::Plane { origin, keep } = ci else {
-                        unreachable!("a mitre is cut on a plane");
+                        unreachable!("a miter is cut on a plane");
                     };
                     closes[*i][ei] = cross(0, Some((origin, keep)));
                     closes[*j][ej] = cross(1, Some((origin, keep)));
@@ -2313,13 +2298,32 @@ fn blend_settled(
                     for (k, end, other, theirs) in [(*i, ei, *j, ej), (*j, ej, *i, ei)] {
                         let keep = corner::keeping(body, picked[k].edge, v, normal);
                         ends[k][end] = End::Trim(Clip::Plane { origin, keep });
-                        closes[k][end] = Some(strip::Close::Mitre {
+                        closes[k][end] = Some(strip::Close::Miter {
                             other,
                             end: theirs,
                             origin,
                             normal: keep,
                         });
                     }
+                    continue;
+                }
+                // On a flat face bounded by lines and circular arcs the wall contacts
+                // come to the same point on the upright. Solve for the crease from there
+                // to the intersection of the two offset lines or circles. Square-ended
+                // tools would miss the material beyond the upright.
+                if let Kind::Fillet { radius } = kind
+                    && pairs.2.corner_other == CornerOther::Miter
+                    && walls.contains(&None)
+                    && let Some(upright) = corner::curved_upright(body, &picked, v, radius)
+                {
+                    for (k, end, other, theirs) in [(*i, ei, *j, ej), (*j, ej, *i, ei)] {
+                        closes[k][end] = Some(strip::Close::Kink {
+                            other,
+                            end: theirs,
+                            upright,
+                        });
+                    }
+                    curved_miter = true;
                     continue;
                 }
                 // Across a sharp edge between two plane walls, no plane mirroring one piece onto
@@ -2375,7 +2379,7 @@ fn blend_settled(
                     saddles.push(s);
                     continue;
                 }
-                // Chamfers mitre at the corner, then the plane of their contact points closes it.
+                // Chamfers miter at the corner, then the plane of their contact points closes it.
                 let Kind::Fillet { radius } = kind else {
                     let point = pairs.3 == Corner::Point;
                     let flat =
@@ -2482,6 +2486,17 @@ fn blend_settled(
             sew::sewn_strips(body, &picked, strips, &hosts, &convex, &names, feature)
         })
     });
+    if curved_miter {
+        return outright
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "a miter across a cylindrical wall beside an end that cannot be sewn".into(),
+                )
+            })?
+            .map_err(|why| {
+                Error::Unsupported(format!("a miter across a cylindrical wall: {why}"))
+            });
+    }
     // A corner two pieces cross past is built outright where every end beside it can be. Beside
     // an end or a corner that is cut, each piece is cut as a tool, and so is the corner: what the
     // two pieces, run on past each other's wall, share there.
@@ -2774,7 +2789,7 @@ fn blend_settled(
         }
     };
     match sewn {
-        // Cuts build a swing on a sphere as a mitre, another solid, so there is nothing to
+        // Cuts build a swept corner on a sphere as a miter, another solid, so there is nothing to
         // compare.
         Ok(out) if !verify || patch_only => Ok(out),
         Ok(out) => {
@@ -5857,7 +5872,7 @@ fn mirrors_itself(s: &Surface, at: Point3, n: Vec3) -> bool {
 /// Two pieces that meet at a corner `v` of a face both their edges bound, each the mirror image
 /// of the other: the mirror in the plane between their other faces, both planes, takes the shared
 /// face's surface to itself. Their blend surfaces then cross on that plane, where both end.
-fn mitre(
+fn miter(
     body: &Brep,
     picked: &[Picked],
     (i, j): (usize, usize),
@@ -7106,9 +7121,9 @@ fn clipped_past(
 /// The pieces joined into one tool per run of pieces that meet face to face at `joints`, so each
 /// run is one boolean with the body. Pieces whose end sections are one are glued along them, since
 /// a boolean would have to intersect blend surfaces that touch there tangentially. A piece that
-/// does not glue on, as the last piece of a run that closes on itself at a mitre does (its far
+/// does not glue on, as the last piece of a run that closes on itself at a miter does (its far
 /// end's cap would lie on the first piece's), starts a tool of its own, cut after the run as a
-/// mitred piece is.
+/// mitered piece is.
 fn joined(joints: &[(usize, usize)], pieces: Vec<(usize, Brep)>) -> Result<Vec<Brep>> {
     let mut left: HashMap<usize, Brep> = pieces.into_iter().collect();
     let mut order: Vec<usize> = left.keys().copied().collect();
