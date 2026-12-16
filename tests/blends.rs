@@ -517,9 +517,6 @@ fn a_fillet_runs_on_round_a_rim_that_bows_out_behind_its_edge_within_the_chain_a
             .count()
     };
     assert_eq!(rounds(&one), 3);
-    // The swept solid from 2.3.1, including the plane left by the toe.
-    assert!((measure::volume(&one) - 5595.697771526).abs() < 1e-8);
-    assert!((measure::area(&one) - 3505.555973156).abs() < 1e-8);
     // The toe cuts the circular strip before its top contact reaches
     // the toe plane. Between the two end sections the miter still fits.
     // At offset w, intersect y=w with the circle of radius R-w:

@@ -380,6 +380,84 @@ fn a_hole_can_clear_the_sweep_and_the_tip_but_cut_the_miter() {
     );
 }
 
+#[test]
+fn the_circular_contact_bounds_the_miter_on_a_plate() {
+    let profile = Profile::outline(vec![
+        NamedSegment::arc(Vec2::ZERO, 4., 0., PI, "arc"),
+        NamedSegment::line(Vec2::new(-4., 0.), Vec2::new(4., 0.), "back"),
+    ]);
+    let b = on_plate(&extrude(&profile, &Frame::WORLD, 5., "post").unwrap());
+    // At the right upright the contacts are x²+y²=25 and y=-1.
+    // The first bore is enclosed, the second crosses the circle and
+    // the third clears it even though its center has x < 5.
+    check_bores(
+        &b,
+        [("post.arc", "plate.start"), ("post.back", "plate.start")],
+        [Vec3::new(0., 4., 0.), Vec3::ZERO],
+        1.,
+        0.05,
+        [4.82, 4.97, 4.99].map(|x| Vec3::new(x, -0.83, -4.)),
+    );
+}
+
+#[test]
+fn the_contact_circles_bound_the_miter_on_a_ball() {
+    let radius = 41.23_f64;
+    let ball = springrep::primitive::sphere(&Frame::WORLD, radius, "ball").unwrap();
+    let post = extrude(
+        &Profile::rect(Vec2::ZERO, 28.5, 28.5),
+        &Frame::WORLD,
+        60.,
+        "post",
+    )
+    .unwrap();
+    let b = union(&ball, &post).unwrap();
+    // The rolling center lies at x or y = 14.25+r on the sphere
+    // of radius R+r. Project it radially to get the contact planes.
+    let r = 5.92;
+    let tip = (14.25 + r) * radius / (radius + r);
+    let z = (radius * radius - 14.25_f64.powi(2) - 1.).sqrt();
+    check_bores(
+        &b,
+        [("post.u_max", "ball.skin"), ("post.v_max", "ball.skin")],
+        [Vec3::new(14.25, 1., z), Vec3::new(1., 14.25, z)],
+        r,
+        0.13,
+        [tip - 0.3, tip, tip + 0.3].map(|x| Vec3::new(x, tip - 0.3, 25.)),
+    );
+}
+
+fn check_bores(
+    body: &Brep,
+    names: [(&str, &str); 2],
+    points: [Vec3; 2],
+    r: f64,
+    bore: f64,
+    starts: [Vec3; 3],
+) {
+    let options = FilletOptions::default().corner_other(springrep::blend::CornerOther::Sweep);
+    for (i, start) in starts.into_iter().enumerate() {
+        let tool =
+            springrep::primitive::cylinder(&Frame::WORLD.translated(start), bore, 30., "hole")
+                .unwrap();
+        let b = springrep::boolean::difference(body, &tool).unwrap();
+        let ids = points.map(|p| measure::edge_at(&b, p).unwrap().0);
+        for out in [fillet(&b, &names, r, "f"), fillet_edges(&b, &ids, r, "f")] {
+            if i < 2 {
+                assert!(
+                    matches!(out,Err(springrep::Error::Unsupported(ref why)) if why.contains("rim")),
+                    "{start:?}: {:?}",
+                    out.err()
+                );
+            } else {
+                assert!(check::check(&out.unwrap()).is_empty());
+            }
+        }
+        let swept = fillet_with(&b, Edges::Ids(&ids), Radius::Constant(r), &options, "f").unwrap();
+        assert!(check::check(&swept).is_empty());
+    }
+}
+
 fn assert_only_sweep_fits(b: &Brep) {
     let names = [("post.u_max", "plate.start"), ("post.v_max", "plate.start")];
     let ids =

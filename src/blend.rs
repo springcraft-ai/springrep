@@ -2227,6 +2227,16 @@ fn blend_settled(
                 } else {
                     miter(body, &picked, (*i, *j), v)?
                 };
+                if past
+                    && !run_on
+                    && spills[*i].is_empty()
+                    && spills[*j].is_empty()
+                    && (mitered.is_some()
+                        || matches!(sections[*i].path, Path::Ring { .. })
+                        || matches!(sections[*j].path, Path::Ring { .. }))
+                {
+                    check_miter_footprint(body, &picked, &sections, &outlines, [*i, *j], v)?;
+                }
                 // A diagonal that cuts back along a short stub can run off its free end.
                 // Then trim the two cuts against each other. Across an upright of opposite
                 // convexity the diagonal extends beyond both ends instead: stopping square
@@ -2242,23 +2252,6 @@ fn blend_settled(
                     let Clip::Plane { origin, keep } = ci else {
                         unreachable!("a miter is cut on a plane");
                     };
-                    if past && spills[*i].is_empty() && spills[*j].is_empty() {
-                        for (a, b) in [(*i, *j), (*j, *i)] {
-                            if miter_spills(
-                                body,
-                                &picked[a],
-                                &picked[b],
-                                &sections[a],
-                                &outlines[a],
-                                origin,
-                                keep,
-                            ) {
-                                return Err(Error::Unsupported(
-                                    "a miter extending past the rim of the shared face or over a hole".into(),
-                                ));
-                            }
-                        }
-                    }
                     closes[*i][ei] = cross(0, Some((origin, keep)));
                     closes[*j][ej] = cross(1, Some((origin, keep)));
                     continue;
@@ -5969,78 +5962,97 @@ fn miter(
     Ok(Some([keep(a), keep(b)]))
 }
 
-/// The strip may fit along its whole edge yet run over a hole or a notch
-/// in the triangle between its end section and the miter plane.
-fn miter_spills(
+/// The extra footprint beyond both end sections is bounded by those
+/// sections and the two contacts. Test the boundary of the shared face
+/// against all four limits, including loops entirely inside the footprint.
+fn check_miter_footprint(
     body: &Brep,
-    a: &Picked,
-    b: &Picked,
-    section: &Section,
-    outline: &Outline,
-    origin: Point3,
-    normal: Vec3,
-) -> bool {
-    let Path::Prism { frame, .. } = section.path else {
-        return false;
+    picked: &[Picked],
+    sections: &[Section],
+    outlines: &[Outline],
+    pair: [usize; 2],
+    v: VertexId,
+) -> Result<()> {
+    use crate::boolean::csi::{curve_surface, signed_distance};
+    use crate::geom::{Cylinder, Plane};
+    let [a, b] = pair.map(|i| &picked[i]);
+    let Some(&common) = a.faces.iter().find(|f| b.faces.contains(f)) else {
+        return Ok(());
     };
-    let Some(k) = a.faces.iter().position(|f| b.faces.contains(f)) else {
-        return false;
-    };
-    let common = a.faces[k];
-    if !matches!(body.face(common).surface, Surface::Plane(_)) {
-        return false;
+    let shared = &body.face(common).surface;
+    if !matches!(shared, Surface::Plane(_) | Surface::Sphere(_)) {
+        return Ok(());
     }
-    let (dir, width) = outline.reach[k];
-    let across = frame.x * dir.x + frame.y * dir.y;
-    let run = -width * across.dot(normal) / frame.z.dot(normal);
-    let end = origin + across * width;
-    let tip = end + frame.z * run;
-    let domain = boolean::face_domain(body, common);
-    if domain.locate(tip) == boolean::domain::Where::Outside {
-        return true;
-    }
-    if run.abs() <= tol::LINEAR {
-        return false;
-    }
-    // A boundary loop either lies entirely inside (including a one-edge
-    // circle), or enters through one of the three sides. Ignore the two
-    // picked edges and their common vertex.
-    let along = frame.z * run.signum();
-    let inside = |p: Point3| {
-        let x = (p - origin).dot(across);
-        let y = (p - origin).dot(along);
-        x >= 0. && x <= width && y >= 0. && y * width <= x * run.abs()
-    };
-    let sides = [(origin, end), (end, tip), (tip, origin)].map(|(p, q)| {
-        let d = q - p;
-        (
-            Curve::Line(crate::geom::Line {
-                origin: p,
-                dir: d / d.norm(),
+    let origin = body.vertex(v).point;
+    let plane = |p, n| Frame::from_axis(p, n).map(|frame| Surface::Plane(Plane { frame }));
+    let mut limits = Vec::new();
+    for i in pair {
+        let pk = &picked[i];
+        let k = usize::from(pk.faces[0] != common);
+        let Some(along) = leaving(body, pk.edge, v) else {
+            return Ok(());
+        };
+        limits.push((plane(origin, along)?, -1.));
+        let s = &sections[i];
+        let (dir, width) = outlines[i].reach[k];
+        let q = s.p + dir * width;
+        let contact = s.path.place(q, body.edge(pk.edge).end == v);
+        // A circular contact on a flat face bounds a disk. On a sphere
+        // it bounds a cap cut by the plane through the contact circle.
+        let limit = match s.path {
+            Path::Prism { frame, .. } => plane(contact, frame.x * dir.x + frame.y * dir.y)?,
+            Path::Ring { circle, .. } if matches!(shared, Surface::Sphere(_)) => {
+                plane(contact, circle.z)?
+            }
+            Path::Ring { circle, .. } => Surface::Cylinder(Cylinder {
+                frame: circle,
+                radius: q.x,
             }),
-            (0., d.norm()),
-        )
-    });
+        };
+        let side = signed_distance(&limit, origin).signum();
+        limits.push((limit, side));
+    }
+    // On a sphere the two contact planes may also meet on the
+    // opposite side. Keep the crossing on this upright's hemisphere.
+    if let Surface::Sphere(ball) = shared {
+        let [i, j] = pair;
+        if let (Path::Ring { circle: x, .. }, Path::Ring { circle: y, .. }) =
+            (sections[i].path, sections[j].path)
+            && let Some(axis) = x.z.cross(y.z).unit()
+        {
+            let side = (origin - ball.frame.origin).dot(axis).signum();
+            limits.push((plane(ball.frame.origin, axis)?, side));
+        }
+    }
+    let inside = |p: Point3| {
+        p.dist(origin) > tol::LINEAR
+            && limits
+                .iter()
+                .all(|(surface, side)| signed_distance(surface, p) * side >= -tol::LINEAR)
+    };
     for &lp in &body.face(common).loops {
         for &c in &body.lp(lp).coedges {
             let id = body.coedge(c).edge;
-            if id == a.edge || id == b.edge {
+            if id == a.edge || id == b.edge || run::across(body, c) == Some(common) {
                 continue;
             }
             let edge = body.edge(id);
             let Some(curve) = &edge.curve else { continue };
             if inside(curve.eval((edge.range.0 + edge.range.1) / 2.))
-                || sides.iter().any(|(side, range)| {
-                    boolean::csi::curve_curve(side, *range, curve, edge.range)
-                        .iter()
-                        .any(|p| p.dist(origin) > tol::LINEAR)
+                || limits.iter().any(|(surface, _)| {
+                    curve_surface(curve, edge.range, surface)
+                        .ts
+                        .into_iter()
+                        .any(|t| inside(curve.eval(t)))
                 })
             {
-                return true;
+                return Err(Error::Unsupported(
+                    "a miter extending past the rim of the shared face or over a hole".into(),
+                ));
             }
         }
     }
-    false
+    Ok(())
 }
 
 /// Whether pieces `i` and `j`, meeting at corner `v` of the face they share, each cover what the
