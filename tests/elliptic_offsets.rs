@@ -128,6 +128,58 @@ fn an_elliptic_draft_moves_each_section_along_the_normal() {
 }
 
 #[test]
+fn a_narrow_elliptic_draft_resolves_the_tips_without_refining_the_whole_wall() {
+    let (a, b) = (100., 2.);
+    let profile = Profile::outline(vec![NamedSegment::new(
+        Segment::Ellipse {
+            center: Vec2::ZERO,
+            rotation: 0.,
+            major: a,
+            minor: b,
+            start: 0.,
+            sweep: 2. * PI,
+        },
+        "wall",
+    )]);
+    let angle = 1_f64.to_radians();
+    for h in [1., 10.] {
+        let drum = extrude(&profile, &Frame::WORLD, h, "drum").unwrap();
+        let wall = *springrep::pick::faces_named(&drum, "drum.wall")
+            .first()
+            .unwrap();
+        let out = edit::draft(&drum, &[wall], &Frame::WORLD, -angle).unwrap();
+        assert!(check::check(&out).is_empty());
+        let sides = springrep::pick::faces_named(&out, "drum.wall");
+        assert_eq!(sides.len(), 2);
+        for &id in &sides {
+            let Surface::Nurbs(surface) = &out.face(id).surface else {
+                panic!("expected ruled spline")
+            };
+            // Leave room for different knots but rule out a uniformly fine wall.
+            assert!(surface.control_points().len() < 1000);
+        }
+        // Sample by normal direction, independently of the spline parameter.
+        // The support point of an ellipse is the gradient of hypot(a nx, b ny).
+        let d = h * angle.tan();
+        for i in 0..127 {
+            let (s, c) = (2. * PI * i as f64 / 127.).sin_cos();
+            let p = Vec3::new(a * a * c, b * b * s, 0.) / (a * c).hypot(b * s)
+                + Vec3::new(d * c, d * s, h);
+            assert!(
+                sides.iter().any(|&id| {
+                    let surface = &out.face(id).surface;
+                    let uv = surface.project(p);
+                    surface.eval(uv.x, uv.y).dist(p) < springrep::tol::LINEAR
+                }),
+                "missing support point {p:?}"
+            );
+        }
+        let want = h * (PI * a * b + perimeter(a, b) * d / 2. + PI * d * d / 3.);
+        assert!((measure::volume(&out) - want).abs() < 1e-8 * want);
+    }
+}
+
+#[test]
 fn a_flat_elliptic_cylinder_grown_past_its_ellipses_bend_has_pipe_rims() {
     // The ellipse x²/100 + y²/4 ≤ 1, drawn as two halves, extruded from z = 0 to 10 and unified, so
     // its side and each rim are one face and one edge; its least radius of curvature is b²/a = 0.4.
