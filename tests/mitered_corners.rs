@@ -340,17 +340,58 @@ fn a_diagonal_rim_can_clear_the_sweep_but_cut_the_miter() {
     )
     .unwrap();
     let b = union(&plate, &post).unwrap();
-    let names = [("post.u_max", "plate.start"), ("post.v_max", "plate.start")];
-    assert!(
-        matches!(fillet(&b,&names,1.,"f"),Err(springrep::Error::Unsupported(why)) if why.contains("rim"))
+    assert_only_sweep_fits(&b);
+}
+
+#[test]
+fn a_hole_can_clear_the_sweep_and_the_tip_but_cut_the_miter() {
+    let post = extrude(
+        &Profile::rect(Vec2::ZERO, 4., 4.),
+        &Frame::WORLD,
+        5.,
+        "post",
+    )
+    .unwrap();
+    let plate = on_plate(&post);
+    // Relative to (2,2), the entire bore lies outside the unit disk.
+    // The first two bores lie inside opposite halves of the unit square,
+    // the third crosses its side. None contains the tip (3,3).
+    let drill = |x, y| {
+        let hole = springrep::primitive::cylinder(
+            &Frame::WORLD.translated(Vec3::new(x, y, -4.)),
+            0.06,
+            5.,
+            "hole",
+        )
+        .unwrap();
+        springrep::boolean::difference(&plate, &hole).unwrap()
+    };
+    for (x, y) in [(2.92, 2.64), (2.64, 2.92), (2.98, 2.9)] {
+        assert_only_sweep_fits(&drill(x, y));
+    }
+    // A bore just beyond the square leaves the entire miter intact.
+    let b = drill(3.1, 2.85);
+    defaults(
+        &b,
+        &[("post.u_max", "plate.start"), ("post.v_max", "plate.start")],
+        &[Vec3::new(2., 0., 0.), Vec3::new(0., 2., 0.)],
+        measure::volume(&b) + 8. * STRIP + SQUARE,
+        measure::area(&b) + 2. * STRIP + 8. * FRAC_PI_2 + 2. * ARC - 17.,
     );
+}
+
+fn assert_only_sweep_fits(b: &Brep) {
+    let names = [("post.u_max", "plate.start"), ("post.v_max", "plate.start")];
     let ids =
-        [Vec3::new(2., 0., 0.), Vec3::new(0., 2., 0.)].map(|p| measure::edge_at(&b, p).unwrap().0);
+        [Vec3::new(2., 0., 0.), Vec3::new(0., 2., 0.)].map(|p| measure::edge_at(b, p).unwrap().0);
+    for result in [fillet(b, &names, 1., "f"), fillet_edges(b, &ids, 1., "f")] {
+        assert!(matches!(result,Err(springrep::Error::Unsupported(why)) if why.contains("rim")));
+    }
     let options = FilletOptions::default().corner_other(springrep::blend::CornerOther::Sweep);
-    let sweep = fillet_with(&b, Edges::Ids(&ids), Radius::Constant(1.), &options, "f").unwrap();
+    let sweep = fillet_with(b, Edges::Ids(&ids), Radius::Constant(1.), &options, "f").unwrap();
     assert!(check::check(&sweep).is_empty());
     assert!(
-        (measure::volume(&sweep) - measure::volume(&b) - 8. * STRIP - FRAC_PI_4 * SQUARE).abs()
+        (measure::volume(&sweep) - measure::volume(b) - 8. * STRIP - FRAC_PI_4 * SQUARE).abs()
             < 1e-9
     );
 }

@@ -2237,37 +2237,28 @@ fn blend_settled(
                     continue;
                 }
                 if let Some([ci, cj]) = mitered {
-                    // The strips can each fit but their intersection can lie beyond
-                    // a diagonal rim. On a plane the tip lies on both offset lines.
-                    if past
-                        && spills[*i].is_empty()
-                        && spills[*j].is_empty()
-                        && let Some(k) = picked[*i]
-                            .faces
-                            .iter()
-                            .position(|f| picked[*j].faces.contains(f))
-                        && let common = picked[*i].faces[k]
-                        && matches!(body.face(common).surface, Surface::Plane(_))
-                        && let Clip::Plane { origin, keep } = ci
-                        && let Path::Prism { frame, .. } = sections[*i].path
-                    {
-                        let (dir, width) = outlines[*i].reach[k];
-                        let along = frame.z;
-                        let offset = (frame.x * dir.x + frame.y * dir.y) * width;
-                        let tip = origin + offset - along * (offset.dot(keep) / along.dot(keep));
-                        if boolean::face_domain(body, common).locate(tip)
-                            == boolean::domain::Where::Outside
-                        {
-                            return Err(Error::Unsupported(
-                                "a miter extending past the rim of the shared face".into(),
-                            ));
-                        }
-                    }
                     ends[*i][ei] = End::Trim(ci);
                     ends[*j][ej] = End::Trim(cj);
                     let Clip::Plane { origin, keep } = ci else {
                         unreachable!("a miter is cut on a plane");
                     };
+                    if past && spills[*i].is_empty() && spills[*j].is_empty() {
+                        for (a, b) in [(*i, *j), (*j, *i)] {
+                            if miter_spills(
+                                body,
+                                &picked[a],
+                                &picked[b],
+                                &sections[a],
+                                &outlines[a],
+                                origin,
+                                keep,
+                            ) {
+                                return Err(Error::Unsupported(
+                                    "a miter extending past the rim of the shared face or over a hole".into(),
+                                ));
+                            }
+                        }
+                    }
                     closes[*i][ei] = cross(0, Some((origin, keep)));
                     closes[*j][ej] = cross(1, Some((origin, keep)));
                     continue;
@@ -5957,6 +5948,80 @@ fn miter(
         Clip::Plane { origin: at, keep }
     };
     Ok(Some([keep(a), keep(b)]))
+}
+
+/// The strip may fit along its whole edge yet run over a hole or a notch
+/// in the triangle between its end section and the miter plane.
+fn miter_spills(
+    body: &Brep,
+    a: &Picked,
+    b: &Picked,
+    section: &Section,
+    outline: &Outline,
+    origin: Point3,
+    normal: Vec3,
+) -> bool {
+    let Path::Prism { frame, .. } = section.path else {
+        return false;
+    };
+    let Some(k) = a.faces.iter().position(|f| b.faces.contains(f)) else {
+        return false;
+    };
+    let common = a.faces[k];
+    if !matches!(body.face(common).surface, Surface::Plane(_)) {
+        return false;
+    }
+    let (dir, width) = outline.reach[k];
+    let across = frame.x * dir.x + frame.y * dir.y;
+    let run = -width * across.dot(normal) / frame.z.dot(normal);
+    let end = origin + across * width;
+    let tip = end + frame.z * run;
+    let domain = boolean::face_domain(body, common);
+    if domain.locate(tip) == boolean::domain::Where::Outside {
+        return true;
+    }
+    if run.abs() <= tol::LINEAR {
+        return false;
+    }
+    // A boundary loop either lies entirely inside (including a one-edge
+    // circle), or enters through one of the three sides. Ignore the two
+    // picked edges and their common vertex.
+    let along = frame.z * run.signum();
+    let inside = |p: Point3| {
+        let x = (p - origin).dot(across);
+        let y = (p - origin).dot(along);
+        x >= 0. && x <= width && y >= 0. && y * width <= x * run.abs()
+    };
+    let sides = [(origin, end), (end, tip), (tip, origin)].map(|(p, q)| {
+        let d = q - p;
+        (
+            Curve::Line(crate::geom::Line {
+                origin: p,
+                dir: d / d.norm(),
+            }),
+            (0., d.norm()),
+        )
+    });
+    for &lp in &body.face(common).loops {
+        for &c in &body.lp(lp).coedges {
+            let id = body.coedge(c).edge;
+            if id == a.edge || id == b.edge {
+                continue;
+            }
+            let edge = body.edge(id);
+            let Some(curve) = &edge.curve else { continue };
+            if inside(curve.eval((edge.range.0 + edge.range.1) / 2.))
+                || sides.iter().any(|(side, range)| {
+                    boolean::csi::curve_curve(side, *range, curve, edge.range)
+                        .iter()
+                        .any(|p| p.dist(origin) > tol::LINEAR)
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether pieces `i` and `j`, meeting at corner `v` of the face they share, each cover what the
