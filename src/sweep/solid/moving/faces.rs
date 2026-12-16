@@ -341,19 +341,17 @@ fn build_plane(
                 if let Some(p) = applied.and_then(|a| a.at.get(&v)) {
                     at.push(*p);
                 } else {
-                    let pv = ctx.pool[v];
-                    let best = pts
-                        .iter()
-                        .copied()
-                        .min_by(|a, b| {
-                            let (pa, pb) = (map.place(*a), map.place(*b));
-                            pa.map_or(f64::INFINITY, |p| p.dist(pv))
-                                .total_cmp(&pb.map_or(f64::INFINITY, |p| p.dist(pv)))
-                        })
-                        .ok_or_else(|| {
-                            Error::Numerical("a grazing curve is cut at no known place".into())
-                        })?;
-                    at.push(best);
+                    // Where the piece's image in the edge's plane `(τ, t)` ends: the same place
+                    // on the curve in every plane it is read in. The plane's own map would carry
+                    // the cut's point to the place of either branch's curve.
+                    let (_, image, range, _) = ctx.images.get(&q).ok_or_else(|| {
+                        Error::Numerical("a grazing curve is cut at no known place".into())
+                    })?;
+                    let p = image.eval(range.1);
+                    let uv = ctx.body.coedge_uvs(c, &[p.y])[0];
+                    at.push(map.plane_of(p.x, uv).ok_or_else(|| {
+                        Error::Numerical("a grazing curve is cut off its face".into())
+                    })?);
                 }
             }
             let parts = split_polyline(&pts, &at, period, plane.scale())?;

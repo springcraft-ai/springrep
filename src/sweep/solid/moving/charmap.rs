@@ -619,11 +619,6 @@ impl<'c, 'a> CharMap<'c, 'a> {
         self.point(q.x, q.y)
     }
 
-    /// The sheet's point at the plane's point `q`, carried to where the body is then.
-    pub(super) fn place(&self, q: Vec2) -> Option<Point3> {
-        Some(self.ctx.pose(self.tau(q)).point(self.point_at(q)?))
-    }
-
     /// The plane's point where the curve at `tau` passes the face's point `uv`.
     pub(super) fn plane_of(&self, tau: f64, uv: Vec2) -> Option<Vec2> {
         Some(Vec2::new(tau, self.coord(tau, uv)?))
