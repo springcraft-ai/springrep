@@ -231,8 +231,8 @@ fn fillet_edges_falling(
     feature: &str,
 ) -> Result<Brep> {
     let rims = Rims {
-        other: RimOther::Ride,
         fallback,
+        ..Rims::RIDE
     };
     let kind = Kind::Fillet { radius };
     blend_edges(
@@ -289,7 +289,7 @@ fn blend_edges(
         .map(|(a, b)| EdgeName { a, b, exact: true })
         .collect();
     let pairs = Pairs(&names, chain_angle, rim, corner);
-    let out = blend_with(ctx, &apart, pairs, &skip, kind, feature, true, &[])
+    let out = blend_with(ctx, &apart, pairs, &skip, kind, feature, &[])
         .map_err(|e| own_error(body, e))?;
     Ok(own_names(body, out))
 }
@@ -411,7 +411,7 @@ fn chamfer_apart(
                 setback: [a, b],
                 measure,
             };
-            blend_with(ctx, &apart, pairs, &skip, kind, feature, true, &[])
+            blend_with(ctx, &apart, pairs, &skip, kind, feature, &[])
         }
         ChamferSize::Distance(_) => return invalid("a symmetric chamfer takes no first face"),
     };
@@ -551,7 +551,7 @@ fn angled(
     for g in 0..others.len() {
         let of = picked.iter().zip(&group).filter(|&(_, &h)| h == g);
         let of = of.map(|(pk, _)| pk.clone()).collect();
-        let part = blend_selected(ctx, body, pairs, skip, of, kind(g), feature, true, &[])?;
+        let part = blend_selected(ctx, body, pairs, skip, of, kind(g), feature, &[])?;
         out = Some(match out {
             None => part,
             Some(previous) => boolean::twins::intersection_in(ctx, &previous, &part)?,
@@ -654,14 +654,17 @@ pub(crate) fn fillet_edges_mitred_about(
         .iter()
         .map(|(a, b)| EdgeName { a, b, exact: true })
         .collect();
+    let rims = Rims {
+        corner: FilletCorner::Mitre,
+        ..Rims::RIDE
+    };
     let out = blend_with(
         ctx,
         &apart,
-        Pairs(&pairs, CHAIN_ANGLE, Rims::RIDE, Corner::Either),
+        Pairs(&pairs, CHAIN_ANGLE, rims, Corner::Either),
         &skip,
         Kind::Fillet { radius },
         feature,
-        false,
         spines,
     )
     .map_err(|e| own_error(body, e))?;
@@ -946,12 +949,12 @@ fn fillet_named_in(
 #[derive(Clone, Copy)]
 struct Pairs<'a>(&'a [EdgeName<'a>], f64, Rims, Corner);
 
-/// How a fillet's ball meets a sharp edge of the other convexity that a face it touches ends
-/// at, and what is made where it cannot ride one.
+/// How the ball meets a sharp edge of the other convexity, beside a round or between two.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Rims {
     other: RimOther,
     fallback: Fallback,
+    corner: FilletCorner,
 }
 
 impl Rims {
@@ -959,6 +962,7 @@ impl Rims {
     const RIDE: Rims = Rims {
         other: RimOther::Ride,
         fallback: Fallback::Cut,
+        corner: FilletCorner::Swing,
     };
 }
 
@@ -1121,12 +1125,10 @@ enum Clip {
 }
 
 fn blend(ctx: &Ctx, body: &Brep, pairs: Pairs, kind: Kind, feature: &str) -> Result<Brep> {
-    blend_with(ctx, body, pairs, &Skip::default(), kind, feature, true, &[])
+    blend_with(ctx, body, pairs, &Skip::default(), kind, feature, &[])
 }
 
-/// [`blend`], the ball's swing round concave edges between its rounds put back where `swing`, and
-/// edges picked by id distinguished even when picked again.
-#[allow(clippy::too_many_arguments)]
+/// [`blend`], with optional spines and edges picked by id distinguished even when picked again.
 fn blend_with(
     ctx: &Ctx,
     body: &Brep,
@@ -1134,7 +1136,6 @@ fn blend_with(
     skip: &Skip,
     kind: Kind,
     feature: &str,
-    swing: bool,
     spines: &[Spine],
 ) -> Result<Brep> {
     let size = match kind {
@@ -1157,9 +1158,7 @@ fn blend_with(
         };
         let round = |padded: &Brep| {
             let edges = pick(padded, pairs, again, false)?;
-            blend_selected(
-                ctx, padded, pairs, again, edges, kind, feature, swing, spines,
-            )
+            blend_selected(ctx, padded, pairs, again, edges, kind, feature, spines)
         };
         let made = if rims.is_empty() {
             blend_selected(
@@ -1170,7 +1169,6 @@ fn blend_with(
                 picked.clone(),
                 kind,
                 feature,
-                swing,
                 spines,
             )
         } else {
@@ -1188,7 +1186,7 @@ fn blend_with(
             made => made,
         };
     }
-    blend_selected(ctx, body, pairs, skip, picked, kind, feature, swing, spines)
+    blend_selected(ctx, body, pairs, skip, picked, kind, feature, spines)
 }
 
 /// The rims the strips of blends pass, each edge with its blend's kind, as [`Spill`]s with a
@@ -1447,7 +1445,6 @@ fn blend_selected(
     picked: Vec<Picked>,
     kind: Kind,
     feature: &str,
-    swing: bool,
     spines: &[Spine],
 ) -> Result<Brep> {
     let skip = &Skip {
@@ -1476,7 +1473,7 @@ fn blend_selected(
                 cut.split_edge(e, t);
             }
         }
-        return blend_with(ctx, &cut, pairs, skip, kind, feature, swing, spines);
+        return blend_with(ctx, &cut, pairs, skip, kind, feature, spines);
     }
     // Concave and convex edges meeting at a vertex: the concave ones are blended first, and the
     // convex ones then run on round the rounds those leave, as a tangent chain picked again.
@@ -1503,9 +1500,8 @@ fn blend_selected(
             }
         }
     }
-    let make = |body: &Brep, edges| {
-        blend_picked(ctx, body, pairs, skip, edges, kind, feature, swing, spines)
-    };
+    let make =
+        |body: &Brep, edges| blend_picked(ctx, body, pairs, skip, edges, kind, feature, spines);
     // Where the chain runs on down the crease of earlier rounds no larger than the ball, the earlier
     // rounds are made again after it, run on round it ([`to_redo`]).
     if let Kind::Fillet { radius } = kind
@@ -1578,8 +1574,7 @@ fn too_big(body: &Brep, picked: &[Picked], kind: Kind, e: Error) -> Error {
     }
 }
 
-/// [`blend`] of the edges `picked` from `pairs`; where `swing`, a fillet's ball swings round each
-/// sharp edge two of its pieces meet over, bent the other way to them ([`corner::sharp`]).
+/// [`blend`] of the edges `picked` from `pairs`.
 #[allow(clippy::too_many_arguments)]
 fn blend_picked(
     ctx: &Ctx,
@@ -1589,12 +1584,11 @@ fn blend_picked(
     picked: Vec<Picked>,
     kind: Kind,
     feature: &str,
-    swing: bool,
     spines: &[Spine],
 ) -> Result<Brep> {
     let kink = kinked_corner(body, &picked);
     blend_settled(
-        ctx, body, pairs, skip, picked, kind, feature, swing, false, spines, true,
+        ctx, body, pairs, skip, picked, kind, feature, false, spines, true,
     )
     .map_err(|e| {
         // Where two rounds kinked toward their material by little more than the tangency
@@ -1676,7 +1670,6 @@ fn blend_settled(
     picked: Vec<Picked>,
     kind: Kind,
     feature: &str,
-    swing: bool,
     settled: bool,
     spines: &[Spine],
     balls: bool,
@@ -1828,14 +1821,12 @@ fn blend_settled(
                 })
             {
                 let corners: Vec<Picked> = first.iter().map(|&i| picked[i].clone()).collect();
-                let out = blend_picked(
-                    ctx, body, pairs, skip, corners, kind, feature, swing, spines,
-                )?;
+                let out = blend_picked(ctx, body, pairs, skip, corners, kind, feature, spines)?;
                 let rest = pick(&out, pairs, skip, false)?;
                 return if rest.is_empty() {
                     Ok(out)
                 } else {
-                    blend_picked(ctx, &out, pairs, skip, rest, kind, feature, swing, spines)
+                    blend_picked(ctx, &out, pairs, skip, rest, kind, feature, spines)
                 };
             }
             let refusal = if !rolling_forced() && group.iter().all(|&i| swept(&picked[i])) {
@@ -1959,19 +1950,18 @@ fn blend_settled(
                     if first.is_empty() || group.iter().all(|&i| alone(i)) {
                         Err(e)
                     } else {
-                        let parts = blend_picked(
-                            ctx, body, pairs, skip, first, kind, feature, swing, spines,
-                        )
-                        .and_then(|part| {
-                            let rest = pick(&part, pairs, skip, false)?;
-                            if rest.is_empty() {
-                                Ok(part)
-                            } else {
-                                blend_picked(
-                                    ctx, &part, pairs, skip, rest, kind, feature, swing, spines,
-                                )
-                            }
-                        });
+                        let parts =
+                            blend_picked(ctx, body, pairs, skip, first, kind, feature, spines)
+                                .and_then(|part| {
+                                    let rest = pick(&part, pairs, skip, false)?;
+                                    if rest.is_empty() {
+                                        Ok(part)
+                                    } else {
+                                        blend_picked(
+                                            ctx, &part, pairs, skip, rest, kind, feature, spines,
+                                        )
+                                    }
+                                });
                         match parts {
                             // An edge only the chain reached has no name to pick it again by once
                             // the first pass has taken the edge it runs on from.
@@ -2001,7 +1991,7 @@ fn blend_settled(
             return if rest.is_empty() {
                 Ok(out)
             } else {
-                blend_picked(ctx, &out, pairs, skip, rest, kind, feature, swing, spines)
+                blend_picked(ctx, &out, pairs, skip, rest, kind, feature, spines)
             };
         }
     }
@@ -2010,7 +2000,7 @@ fn blend_settled(
     let swallowed = match kind {
         Kind::Fillet { radius } => {
             let mut sw = corner::swallowed(body, &picked, radius)?;
-            if swing {
+            if pairs.2.corner == FilletCorner::Swing {
                 sw.extend(corner::sharp(body, &picked, radius, balls)?);
             }
             sw
@@ -2083,7 +2073,7 @@ fn blend_settled(
         return if rest.is_empty() {
             Ok(out)
         } else {
-            blend_picked(ctx, &out, pairs, skip, rest, kind, feature, swing, spines)
+            blend_picked(ctx, &out, pairs, skip, rest, kind, feature, spines)
         };
     }
     check_apart(body, &picked, &sections, &outlines)?;
@@ -2445,7 +2435,7 @@ fn blend_settled(
             radius: full * radius,
         };
         return blend_settled(
-            ctx, body, pairs, skip, asked, kind, feature, swing, true, spines, balls,
+            ctx, body, pairs, skip, asked, kind, feature, true, spines, balls,
         );
     }
 
@@ -2755,7 +2745,6 @@ fn blend_settled(
                 asked.clone(),
                 kind,
                 feature,
-                swing,
                 settled,
                 spines,
                 false,

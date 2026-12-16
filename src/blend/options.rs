@@ -82,6 +82,17 @@ setting! {
 }
 
 setting! {
+    /// How two rounds meet across a sharp edge of opposite convexity, as at a post's foot.
+    FilletCorner {
+        /// The ball swings around the sharp edge, touching it throughout the turn.
+        #[default]
+        Swing,
+        /// Run the two rounds on to their common crease instead.
+        Mitre,
+    }
+}
+
+setting! {
     /// How a round meets an unnamed sharp edge of the same convexity.
     RimSame {
         /// Run on at full radius and cut the round by the faces it meets.
@@ -241,6 +252,8 @@ pub struct FilletOptions {
     /// Maximum turn along a chain, in radians, from 0 to π/18.
     pub chain_angle: f64,
     pub section: FilletSection,
+    /// The joint between two constant circular rounds, independent of `rim_other`.
+    pub corner: FilletCorner,
     /// Contact reaching a sharp edge of opposite convexity.
     pub rim_other: RimOther,
     /// Contact reaching a sharp edge of matching convexity.
@@ -266,6 +279,7 @@ impl Default for FilletOptions {
         Self {
             chain_angle: CHAIN_ANGLE,
             section: FilletSection::Circular,
+            corner: FilletCorner::Swing,
             rim_other: RimOther::Ride,
             rim_same: RimSame::Cut,
             fallback: Fallback::Cut,
@@ -330,7 +344,7 @@ impl FilletOptions {
     builders! {
         chain_angle: f64, rim_other: RimOther, rim_same: RimSame, fallback: Fallback,
         onto_other: OntoOther, onto_same: OntoSame, order: Order, end: FilletEnd,
-        keep: Vec<Point3>, law: Law, section: FilletSection,
+        keep: Vec<Point3>, law: Law, section: FilletSection, corner: FilletCorner,
     }
 }
 
@@ -814,7 +828,10 @@ pub(super) fn fillet_in(
     let mut unbuilt = options.clone();
     let rim = options.rim_other;
     match (radius, &options.section) {
-        (Constant(_), Circular) => unbuilt.chain_angle = CHAIN_ANGLE,
+        (Constant(_), Circular) => {
+            unbuilt.chain_angle = CHAIN_ANGLE;
+            unbuilt.corner = FilletCorner::Swing;
+        }
         (Constant(_), _) => unbuilt.section = Circular,
         _ => {}
     }
@@ -829,6 +846,7 @@ pub(super) fn fillet_in(
     let rims = Rims {
         other: rim,
         fallback: options.fallback,
+        corner: options.corner,
     };
     // Only a radius that varies along its chain has a law to follow.
     unbuilt.law = Law::Linear;

@@ -242,6 +242,47 @@ fn variable() -> Radius<'static> {
     }
 }
 
+#[test]
+fn a_posts_foot_can_meet_in_mitres_instead_of_swinging_around_the_uprights() {
+    let post = primitive::block(
+        &Frame::WORLD.translated(Vec3::new(3., 3., 9.)),
+        Vec3::new(4., 4., 6.),
+        "post",
+    )
+    .unwrap();
+    let b = union(&block(), &post).unwrap();
+    let names = ["u_min", "u_max", "v_min", "v_max"].map(|s| format!("post.{s}"));
+    let pairs = names.each_ref().map(|a| EdgeName {
+        a,
+        b: "b.end",
+        exact: true,
+    });
+    let ids = [(3., 5.), (7., 5.), (5., 3.), (5., 7.)]
+        .map(|(x, y)| measure::edge_at(&b, Vec3::new(x, y, 10.)).unwrap().0);
+    // At height z above the plate the fill is w = 1 - √(1 - (1 - z)²) wide.
+    // Four strips of length 4 and four squares of side w, or four quarter discs
+    // where the ball swings. The integrals of w and w² from 0 to 1 are below.
+    let strips = 16. * (1. - FRAC_PI_4);
+    let square = 5. / 3. - PI / 2.;
+    let base = 1000. + 4. * 4. * 5.;
+    for edges in [Edges::Names(&pairs), Edges::Ids(&ids)] {
+        for rim in [RimOther::Ride, RimOther::Extend] {
+            let opts = FilletOptions::default().rim_other(rim);
+            let round = |opts: &FilletOptions| {
+                fillet_with(&b, edges, Radius::Constant(1.), opts, "root").unwrap()
+            };
+            let swung = round(&opts);
+            assert!((measure::volume(&swung) - (base + strips + PI * square)).abs() < 1e-9);
+            let mitred = round(&opts.corner(FilletCorner::Mitre));
+            assert!((measure::volume(&mitred) - (base + strips + 4. * square)).abs() < 1e-9);
+            // Each cylindrical patch has length 4 + 2w along its quarter arc.
+            // Remove the covered strips on the post and the plate's square frame.
+            let area = 600. + 16. * 5. - 16. - (36. - 16.) + 4. * (6. * PI / 2. - 2.);
+            assert!((measure::area(&mitred) - area).abs() < 1e-9);
+        }
+    }
+}
+
 fn unsupported(got: Result<Brep>, setting: &str) {
     assert!(
         matches!(&got, Err(Error::Unsupported(s)) if s.contains(setting)),
@@ -270,6 +311,14 @@ fn unbuilt_settings_are_named() {
     let ids = Edges::Ids(&[e]);
     let conic = |measure| f().section(FilletSection::Conic { rho: 0.5, measure });
     let section = conic(Measure::Straight);
+    unsupported(
+        ask(ids, variable(), &f().corner(FilletCorner::Mitre)),
+        "corner",
+    );
+    unsupported(
+        ask(ids, r, &section.clone().corner(FilletCorner::Mitre)),
+        "corner",
+    );
     unsupported(ask(ids, variable(), &section), "section");
     unsupported(ask(ids, r, &section.clone().chain_angle(0.)), "chain_angle");
     unsupported(ask(ids, r, &section.clone().end(FilletEnd::Blend)), "end");

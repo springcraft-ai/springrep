@@ -1659,6 +1659,13 @@ What the region form cannot reach comes back as `Error::Unsupported`, never as a
 - a chamfer swept along a curved chain whose bevel reaches past the chain's centre of curvature,
   where it would fold over itself.
 
+For a constant circular fillet, `FilletOptions::corner` chooses how two rounds meet across a
+sharp edge bent the other way. At the foot of a square post, `FilletCorner::Swing` (the default)
+carries the ball round the upright, leaving a quarter circle in each horizontal section.
+`FilletCorner::Mitre` instead continues the two cylinders to their common crease, leaving a
+square corner in that section. This is the construction used for mitred rounds by offsets.
+It is independent of the treatment of a rim beside the round.
+
 `fillet_with` takes how a round meets a sharp edge bent the other way where a face its ball
 touches ends within the ball's reach. By default the ball rides that edge. With
 `RimOther::Extend` the round is the plain one, made as if the face ran on, and limited to the side
