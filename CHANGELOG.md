@@ -12,8 +12,12 @@ Fillets and chamfers have `corner_other` and `corner_same` settings, both defaul
 to `Miter`. A swept chamfer corner returns `Error::Unsupported`.
 
 At a short free edge a chamfer now extends to the miter instead of stopping square
-at the upright. A miter that runs off the shared face or over a hole can return
-`Error::Unsupported`. A miter at a cylindrical wall can also refuse if another end
+at the upright. Fillets and chamfers can now return `Error::Unsupported` where
+the miter runs off the shared face or over a hole. The extra corner region is
+checked on planes and spheres, including circular edges and unequal wall drafts,
+when both strips stay on their faces. This check does not cover a shared cylinder,
+cone or torus, or strips running onto another face.
+A miter at a cylindrical wall can also refuse if another end
 in the same connected group cannot be sewn. Separate groups can still use cutting tools.
 
 `corner_other` also applies at a kink at or below the chain angle, whether one edge

@@ -3,7 +3,8 @@
 
 use springrep::{
     blend::{
-        EdgeName, Edges, FilletOptions, Radius, fillet, fillet_edges, fillet_radii, fillet_with,
+        EdgeName, Edges, FilletOptions, Radius, chamfer, chamfer_edges, fillet, fillet_edges,
+        fillet_radii, fillet_with,
     },
     boolean::union,
     check, edit,
@@ -371,6 +372,14 @@ fn a_hole_can_clear_the_sweep_and_the_tip_but_cut_the_miter() {
     }
     // A bore just beyond the square leaves the entire miter intact.
     let b = drill(3.1, 2.85);
+    // The bevel covers the same unit square at the plate. At height z
+    // the extra square has side 1-z; its two sloping faces gain √2 in area.
+    let pairs = [("post.u_max", "plate.start"), ("post.v_max", "plate.start")];
+    verify(
+        &chamfer(&b, &pairs, 1., "c").unwrap(),
+        measure::volume(&b) + 4. + 1. / 3.,
+        measure::area(&b) + 1. + 9. * 2_f64.sqrt() - 17.,
+    );
     defaults(
         &b,
         &[("post.u_max", "plate.start"), ("post.v_max", "plate.start")],
@@ -378,6 +387,36 @@ fn a_hole_can_clear_the_sweep_and_the_tip_but_cut_the_miter() {
         measure::volume(&b) + 8. * STRIP + SQUARE,
         measure::area(&b) + 2. * STRIP + 8. * FRAC_PI_2 + 2. * ARC - 17.,
     );
+}
+
+#[test]
+fn a_bore_under_the_crossing_of_differently_drafted_walls_is_detected() {
+    let post = extrude(
+        &Profile::rect(Vec2::ZERO, 4., 4.),
+        &Frame::WORLD,
+        5.,
+        "post",
+    )
+    .unwrap();
+    let face = [*pick::faces_named(&post, "post.u_max").first().unwrap()];
+    let slope = 0.2_f64;
+    let post = edit::draft(&post, &face, &Frame::WORLD, slope.atan()).unwrap();
+    // Only one wall leans. The plate contacts extend to x = 2 + √1.04 - 0.2
+    // and y = 3. The bore is wholly inside, clear of both end sections.
+    let drill = springrep::primitive::cylinder(
+        &Frame::WORLD.translated(Vec3::new(2.7, 2.9, -4.)),
+        0.05,
+        5.,
+        "hole",
+    )
+    .unwrap();
+    let b = springrep::boolean::difference(&on_plate(&post), &drill).unwrap();
+    let names = [("post.u_max", "plate.start"), ("post.v_max", "plate.start")];
+    let ids =
+        [Vec3::new(2., 0., 0.), Vec3::new(0., 2., 0.)].map(|p| measure::edge_at(&b, p).unwrap().0);
+    for result in [fillet(&b, &names, 1., "f"), fillet_edges(&b, &ids, 1., "f")] {
+        assert!(matches!(result,Err(springrep::Error::Unsupported(why)) if why.contains("rim")));
+    }
 }
 
 #[test]
@@ -462,7 +501,12 @@ fn assert_only_sweep_fits(b: &Brep) {
     let names = [("post.u_max", "plate.start"), ("post.v_max", "plate.start")];
     let ids =
         [Vec3::new(2., 0., 0.), Vec3::new(0., 2., 0.)].map(|p| measure::edge_at(b, p).unwrap().0);
-    for result in [fillet(b, &names, 1., "f"), fillet_edges(b, &ids, 1., "f")] {
+    for result in [
+        fillet(b, &names, 1., "f"),
+        fillet_edges(b, &ids, 1., "f"),
+        chamfer(b, &names, 1., "c"),
+        chamfer_edges(b, &ids, 1., "c"),
+    ] {
         assert!(matches!(result,Err(springrep::Error::Unsupported(why)) if why.contains("rim")));
     }
     let options = FilletOptions::default().corner_other(springrep::blend::CornerOther::Sweep);

@@ -1529,7 +1529,7 @@ fn blend_selected(
             && pairs.2.fallback == Fallback::Cut
             && convex.iter().all(|&c| c == Some(false))
         {
-            match past_round::blend(ctx, body, &picked, kind, feature) {
+            match past_round::blend(ctx, body, &picked, kind, pairs.2, feature) {
                 Ok(Some(out)) if check::check(&out).is_empty() => return Ok(out),
                 Err(Error::Canceled) => return Err(Error::Canceled),
                 _ => {}
@@ -2227,14 +2227,7 @@ fn blend_settled(
                 } else {
                     miter(body, &picked, (*i, *j), v)?
                 };
-                if past
-                    && !run_on
-                    && spills[*i].is_empty()
-                    && spills[*j].is_empty()
-                    && (mitered.is_some()
-                        || matches!(sections[*i].path, Path::Ring { .. })
-                        || matches!(sections[*j].path, Path::Ring { .. }))
-                {
+                if past && !run_on && spills[*i].is_empty() && spills[*j].is_empty() {
                     check_miter_footprint(body, &picked, &sections, &outlines, [*i, *j], v)?;
                 }
                 // A diagonal that cuts back along a short stub can run off its free end.
