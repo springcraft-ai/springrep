@@ -2227,8 +2227,13 @@ fn blend_settled(
                 } else {
                     miter(body, &picked, (*i, *j), v)?
                 };
-                if past && !run_on && spills[*i].is_empty() && spills[*j].is_empty() {
-                    check_miter_footprint(body, &picked, &sections, &outlines, [*i, *j], v)?;
+                let check_room = past && !run_on && spills[*i].is_empty() && spills[*j].is_empty();
+                let straight_crossing = mitered.is_none()
+                    && [*i, *j]
+                        .iter()
+                        .all(|&k| matches!(sections[k].path, Path::Prism { .. }));
+                if check_room && !straight_crossing {
+                    check_miter_footprint(body, &picked, &sections, &outlines, [*i, *j], v, &[])?;
                 }
                 // A diagonal that cuts back along a short stub can run off its free end.
                 // Then trim the two cuts against each other. Across an upright of opposite
@@ -2333,6 +2338,18 @@ fn blend_settled(
                 // Across a sharp edge between two plane walls, no plane mirroring one piece onto
                 // the other, the two blend surfaces cross on a curve of their own.
                 if crosses_past(body, &picked, &sections, (*i, *j), v) {
+                    if check_room && straight_crossing {
+                        let trims = corner_spills(body, &picked, &sections, &outlines, [*i, *j]);
+                        check_miter_footprint(
+                            body,
+                            &picked,
+                            &sections,
+                            &outlines,
+                            [*i, *j],
+                            v,
+                            &trims,
+                        )?;
+                    }
                     ends[*i][ei] = free_end(body, &picked[*i], &outlines[*i], v)?;
                     ends[*j][ej] = free_end(body, &picked[*j], &outlines[*j], v)?;
                     closes[*i][ei] = cross(0, None);
@@ -5965,6 +5982,7 @@ fn check_miter_footprint(
     outlines: &[Outline],
     pair: [usize; 2],
     v: VertexId,
+    trims: &[Spill],
 ) -> Result<()> {
     use crate::boolean::csi::{curve_surface, signed_distance};
     use crate::geom::{Cylinder, Plane};
@@ -6039,6 +6057,16 @@ fn check_miter_footprint(
                         .any(|t| inside(curve.eval(t)))
                 })
             {
+                // The crossing tool clips the corner against the faces past
+                // the outer rim (as under an overhanging roof). A hole is
+                // never such a trim, even where its wall meets both strips.
+                if lp == body.face(common).loops[0]
+                    && trims
+                        .iter()
+                        .any(|trim| run::across(body, c) == Some(trim.face))
+                {
+                    continue;
+                }
                 return Err(Error::Unsupported(
                     "a miter extending past the rim of the shared face or over a hole".into(),
                 ));
