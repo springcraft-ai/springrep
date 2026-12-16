@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+`offset_faces` can move a planar end inward across a hole in a perpendicular
+wall, opening the hole into a notch. Both pieces of a split end keep its names.
+
 `fillet_with` accepts `Radius::Piecewise` for circular sections square
 to an edge, with the radius varying linearly between points on it. The
 points may lie along a straight edge with square ends or around a closed
