@@ -189,6 +189,7 @@ pub(super) fn sharp(
     picked: &[Picked],
     radius: f64,
     balls_too: bool,
+    pairs: super::Pairs,
 ) -> Result<Vec<Swallowed>> {
     let r = radius;
     let mut out = Vec::new();
@@ -197,7 +198,18 @@ pub(super) fn sharp(
     // the swings on spheres are taken only where every such corner is one.
     let mut balls = Vec::new();
     let mut refused = false;
+    let at = super::picked_at_vertices(body, picked);
     for v in body.vertex_ids() {
+        let Some([i, j]) = at.get(&v).map(Vec::as_slice) else {
+            continue;
+        };
+        // A turn within one chain follows the ball even if both edges
+        // were picked. Only a turn between blends consults corner_other.
+        if !super::one_chain(body, &picked[*i], &picked[*j], v, pairs.1)
+            && pairs.2.corner_other != super::CornerOther::Sweep
+        {
+            continue;
+        }
         let Some(corner) = sharp_at(body, picked, v, r) else {
             continue;
         };

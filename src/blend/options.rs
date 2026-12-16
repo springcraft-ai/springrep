@@ -83,6 +83,8 @@ setting! {
 
 setting! {
     /// How two blends meet across a sharp edge of opposite convexity, as at a post's foot.
+    /// A kink at or below the chain angle is part of one blend, even if both edges
+    /// are picked. A circular fillet follows the ball around that kink in either setting.
     CornerOther {
         /// Run the blends on to their common crease.
         #[default]
@@ -262,6 +264,8 @@ pub struct FilletOptions {
     pub chain_angle: f64,
     pub section: FilletSection,
     /// Two rounds across a sharp edge of opposite convexity. Defaults to a miter.
+    /// Applies only between chains. At or below `chain_angle` the ball follows
+    /// the chain around the kink whether one edge or both were picked.
     pub corner_other: CornerOther,
     /// Two rounds across a sharp edge of the same convexity. Always a miter.
     pub corner_same: CornerSame,

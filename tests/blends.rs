@@ -501,22 +501,36 @@ fn a_fillet_runs_on_round_a_rim_that_bows_out_behind_its_edge_within_the_chain_a
     let half = 0.5 * (at(end) + at(corners[0]));
     let mid = c + Vec2::new(half.cos(), half.sin()) * radius;
     let chain = [side, at_top(mid.x, mid.y)];
-    // The contact on the arc runs out of room at the toe. A miter must not
-    // quietly substitute the swept corner, which can be cut as a tool here.
-    for ids in [&chain[..1], &chain[..]] {
-        assert!(matches!(fillet_edges(&body, ids, 2., "f"),
-            Err(Error::Unsupported(why)) if why.contains("miter") && why.contains("contact")));
-    }
-    let options = FilletOptions::default().corner_other(CornerOther::Sweep);
-    let make =
-        |ids| fillet_with(&body, Edges::Ids(ids), Radius::Constant(2.), &options, "f").unwrap();
-    let one = make(&chain[..1]);
-    let all = make(&chain);
+    let one = fillet_edges(&body, &[side], 2.0, "f").unwrap();
+    let all = fillet_edges(&body, &chain, 2.0, "f").unwrap();
     let issues = check::check(&one);
     assert!(issues.is_empty(), "{issues:?}");
     assert_eq!(measure::volume(&one), measure::volume(&all));
     assert_eq!(measure::area(&one), measure::area(&all));
     assert_eq!(one.face_count(), all.face_count());
+    let make = |ids, options: &FilletOptions| {
+        fillet_with(&body, Edges::Ids(ids), Radius::Constant(2.), options, "f")
+    };
+    let same = |b: Brep| {
+        assert!(check::check(&b).is_empty());
+        assert_eq!(measure::volume(&b), measure::volume(&one));
+        assert_eq!(measure::area(&b), measure::area(&one));
+        assert_eq!(b.face_count(), one.face_count());
+    };
+    let angle = (1_f64 / 50.).atan();
+    for corner in [CornerOther::Miter, CornerOther::Sweep] {
+        let opts = FilletOptions::default()
+            .chain_angle(angle)
+            .corner_other(corner);
+        same(make(&chain[..1], &opts).unwrap());
+        same(make(&chain, &opts).unwrap());
+    }
+    // Just above the configured limit these are two blends. Their miter
+    // cannot be sewn at the toe; do not substitute a sweep on failure.
+    let split = FilletOptions::default().chain_angle(angle - 1e-6);
+    assert!(matches!(make(&chain,&split),
+        Err(Error::Unsupported(why)) if why.contains("miter") && why.contains("contact")));
+    same(make(&chain, &split.corner_other(CornerOther::Sweep)).unwrap());
 }
 
 /// The section a fillet of 3 fills at the foot of a wall standing on a ledge 2 wide, whose ball,
@@ -3960,16 +3974,32 @@ fn rounds_across_a_slight_kink_away_from_their_material_meet_halfway_round() {
         ]);
         let body = extrude(&profile, &at_z(0.0), h, "b").unwrap();
         let pairs = [("b.rim1", "b.end"), ("b.rim2", "b.end")];
-        let out = common::swept(&body, &pairs, r, "f").unwrap();
-        let mitered = fillet(&body, &pairs, r, "f").unwrap();
-        assert!(check::check(&mitered).is_empty());
-        assert_eq!(
-            mitered
-                .face_ids()
-                .filter(|&f| mitered.face(f).names.iter().any(|n| n.feature == "f"))
-                .count(),
-            2
-        );
+        let out = fillet(&body, &pairs, r, "f").unwrap();
+        if patch {
+            use springrep::blend::{EdgeName, Edges, FilletOptions, Radius, fillet_with};
+            // Both shapes are buildable here. Only the chain angle decides
+            // whether the default carries the ball around the kink.
+            let one = fillet(&body, &pairs[..1], r, "f").unwrap();
+            let swept = common::swept(&body, &pairs, r, "f").unwrap();
+            for b in [one, swept] {
+                assert!(check::check(&b).is_empty());
+                assert_eq!(b.face_count(), out.face_count());
+                assert_eq!(measure::volume(&b), measure::volume(&out));
+                assert_eq!(measure::area(&b), measure::area(&out));
+            }
+            let names = pairs.map(|(a, b)| EdgeName { a, b, exact: true });
+            let opts = FilletOptions::default().chain_angle(0.);
+            let mitered =
+                fillet_with(&body, Edges::Names(&names), Radius::Constant(r), &opts, "f").unwrap();
+            assert!(check::check(&mitered).is_empty());
+            assert_eq!(
+                mitered
+                    .face_ids()
+                    .filter(|&f| mitered.face(f).names.iter().any(|n| n.feature == "f"))
+                    .count(),
+                2
+            );
+        }
         assert!(
             check::check(&out).is_empty(),
             "{kink}: {:?}",

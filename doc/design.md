@@ -1176,10 +1176,11 @@ one of them: an edge is defined by the surfaces its faces lie on. Each picked ed
 edge that continues it tangentially between faces that continue its own, so a fillet takes the whole
 tangent chain, and every edge it runs on into at a kink of at most the chain angle (5° by default,
 0 for tangent edges only) over a face the two share, both convex or both concave; such an edge's
-blend face carries the names of the pair that reached it. At a kink the two pieces meet as at any
-corner of two named edges: the pieces meet in a miter by default. Kinked away from their
-material over a concave upright, two rounds run past it to their common crease; with
-`corner_other: Sweep` the ball turns around the upright instead. Kinked toward their material,
+blend face carries the names of the pair that reached it. A kink at or below the chain angle
+belongs to one blend, whether one edge or both were picked. Kinked away from their material
+over a concave upright, the ball follows the chain around the upright in either setting.
+Above the chain angle two picked edges are separate blends: they meet in a miter by default,
+or the ball turns around the upright with `corner_other: Sweep`. Kinked toward their material,
 each piece ends on its own section at the vertex and the two cut one after the other, so the
 solid loses the larger cut where they overlap. An edge two
 pairs pick is blended once, its face named for both. An exact pair takes only the edges where faces
@@ -1668,7 +1669,7 @@ What the region form cannot reach comes back as `Error::Unsupported`, never as a
 blends. Both default to a miter, the corner users more commonly expect: blending the edges
 in one call then gives the same solid as blending them one after the other.
 
-- `corner_other` applies where the edge bends the other way. At a square post's foot,
+- `corner_other` applies between chains where the edge bends the other way. At a square post's foot,
   `CornerOther::Miter` continues the two cylinders to their common crease, leaving a square
   corner in each horizontal section. `CornerOther::Sweep` carries the ball around the upright,
   leaving a quarter circle instead. Only constant circular fillets take `Sweep`. A chamfer

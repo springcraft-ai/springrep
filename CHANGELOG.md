@@ -16,6 +16,6 @@ at the upright. A miter that runs off the shared face or over a hole can return
 `Error::Unsupported`. A miter at a cylindrical wall also refuses if another end
 in the same connected group cannot be sewn. Separate groups can still use cutting tools.
 
-Even a single selected edge can continue onto a bowed rim within the chain angle.
-Where its contact misses the end face, the default now refuses that miter;
-`CornerOther::Sweep` retains the swept corner available in 2.3.1.
+A kink at or below the chain angle belongs to one blend, even when both edges
+are selected. The ball follows the chain around the kink as in 2.3.1, including
+on a bowed rim. `corner_other` applies only between separate blends.
