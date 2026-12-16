@@ -501,36 +501,72 @@ fn a_fillet_runs_on_round_a_rim_that_bows_out_behind_its_edge_within_the_chain_a
     let half = 0.5 * (at(end) + at(corners[0]));
     let mid = c + Vec2::new(half.cos(), half.sin()) * radius;
     let chain = [side, at_top(mid.x, mid.y)];
-    let one = fillet_edges(&body, &[side], 2.0, "f").unwrap();
-    let all = fillet_edges(&body, &chain, 2.0, "f").unwrap();
+    let options = FilletOptions::default().corner_other(CornerOther::Sweep);
+    let make =
+        |ids| fillet_with(&body, Edges::Ids(ids), Radius::Constant(2.), &options, "f").unwrap();
+    let one = make(&chain[..1]);
+    let all = make(&chain);
     let issues = check::check(&one);
     assert!(issues.is_empty(), "{issues:?}");
     assert_eq!(measure::volume(&one), measure::volume(&all));
     assert_eq!(measure::area(&one), measure::area(&all));
     assert_eq!(one.face_count(), all.face_count());
-    let make = |ids, options: &FilletOptions| {
-        fillet_with(&body, Edges::Ids(ids), Radius::Constant(2.), options, "f")
+    let rounds = |b: &Brep| {
+        b.face_ids()
+            .filter(|&f| b.face(f).names.iter().any(|n| n.feature == "f"))
+            .count()
     };
-    let same = |b: Brep| {
+    assert_eq!(rounds(&one), 3);
+    // The swept solid from 2.3.1, including the plane left by the toe.
+    assert!((measure::volume(&one) - 5595.697771526).abs() < 1e-8);
+    assert!((measure::area(&one) - 3505.555973156).abs() < 1e-8);
+    // The toe cuts the circular strip before its top contact reaches
+    // the toe plane. Between the two end sections the miter still fits.
+    // At offset w, intersect y=w with the circle of radius R-w:
+    // (x+1)²=1-2w(R-50). The straight strip gains -x and the arc
+    // gains its change of angle times R-w. Subtract the sweep's w·phi.
+    let phi = (1_f64 / 50.).atan();
+    let extra = gauss(0., PI / 2., |t| {
+        let w = 2. * (1. - t.cos());
+        let u = (1. - 2. * w * (radius - 50.)).sqrt();
+        let turn = u.atan2(50. - w) - phi;
+        (1. - u + (radius - w) * turn - w * phi) * 2. * (1. - t.sin()) * 2. * t.sin()
+    });
+    let tip = Vec3::new((1. - 4. * (radius - 50.)).sqrt() - 1., 2., 4.);
+    let seed = fillet_edges(&body, &[side], 2., "f").unwrap();
+    let both = fillet_with(
+        &body,
+        Edges::Ids(&chain),
+        Radius::Constant(2.),
+        &FilletOptions::default(),
+        "f",
+    )
+    .unwrap();
+    assert_eq!(measure::volume(&seed), measure::volume(&both));
+    assert_eq!(measure::area(&seed), measure::area(&both));
+    for b in [
+        seed,
+        both,
+        fillet_edges(&body, &[chain[1], chain[0]], 2., "f").unwrap(),
+    ] {
         assert!(check::check(&b).is_empty());
-        assert_eq!(measure::volume(&b), measure::volume(&one));
-        assert_eq!(measure::area(&b), measure::area(&one));
-        assert_eq!(b.face_count(), one.face_count());
-    };
-    let angle = (1_f64 / 50.).atan();
-    for corner in [CornerOther::Miter, CornerOther::Sweep] {
-        let opts = FilletOptions::default()
-            .chain_angle(angle)
-            .corner_other(corner);
-        same(make(&chain[..1], &opts).unwrap());
-        same(make(&chain, &opts).unwrap());
+        assert_eq!(rounds(&b), 2);
+        assert!(b.edge_ids().any(|e| {
+            let uses = b.edge_uses(e);
+            uses.len() == 2
+                && uses.iter().all(|&c| {
+                    b.face(b.coedge_face(c))
+                        .names
+                        .iter()
+                        .any(|n| n.feature == "f")
+                })
+        }));
+        assert!(
+            b.vertex_ids()
+                .any(|v| b.vertex(v).point.dist(tip) < tol::LINEAR)
+        );
+        assert!((measure::volume(&one) - measure::volume(&b) - extra).abs() < 1e-8);
     }
-    // Just above the configured limit these are two blends. Their miter
-    // cannot be sewn at the toe; do not substitute a sweep on failure.
-    let split = FilletOptions::default().chain_angle(angle - 1e-6);
-    assert!(matches!(make(&chain,&split),
-        Err(Error::Unsupported(why)) if why.contains("miter") && why.contains("contact")));
-    same(make(&chain, &split.corner_other(CornerOther::Sweep)).unwrap());
 }
 
 /// The section a fillet of 3 fills at the foot of a wall standing on a ledge 2 wide, whose ball,
@@ -3949,6 +3985,70 @@ fn rounds_across_a_slight_kink_toward_their_material_cross_on_a_crease() {
 }
 
 #[test]
+fn a_kink_within_the_chain_angle_miters_even_from_one_seed() {
+    // Two straight rims of length L, with square ends, turn away from
+    // the plate by phi. The unrounded plan is two trapezoids.
+    let (l, h, depth, r, phi) = (12., 5., 8., 2_f64, 4_f64.to_radians());
+    let d = Vec2::new(phi.cos(), -phi.sin());
+    let n = Vec2::new(phi.sin(), phi.cos());
+    let points = [
+        Vec2::new(-l, 0.),
+        Vec2::ZERO,
+        d * l,
+        d * l + n * depth,
+        Vec2::new(depth * (phi / 2.).tan(), depth),
+        Vec2::new(-l, depth),
+    ];
+    let profile = Profile::polygon(
+        &points,
+        &["left", "right", "cap1", "back1", "back2", "cap2"],
+    );
+    let body = extrude(&profile, &Frame::WORLD, h, "p").unwrap();
+    let pairs = [("p.left", "p.end"), ("p.right", "p.end")];
+    // At distance x from a wall the cut is r-√(2rx-x²) deep.
+    // ∫ x(r-√(2rx-x²)) dx from 0 to r = r³/2 - (πr³/4-r³/3)
+    // by shifting the quarter disk by r. Each offset line extends
+    // x tan(phi/2) to the bisector; the sweep adds arc length x phi.
+    // The difference is only m phi³/12 to leading order, so count
+    // the faces as well: a sweep leaves a third patch at small angles.
+    let m = r.powi(3) * (5. / 6. - PI / 4.);
+    let base =
+        h * (2. * l * depth + depth * depth * (phi / 2.).tan()) - 2. * l * r * r * (1. - PI / 4.);
+    let ids = [Vec3::new(-6., 0., h), Vec3::new(6. * d.x, 6. * d.y, h)]
+        .map(|p| measure::edge_at(&body, p).unwrap().0);
+    for count in [1, 2] {
+        let named = &pairs[..count];
+        for (out, extra, faces) in [
+            (
+                fillet(&body, named, r, "f").unwrap(),
+                2. * (phi / 2.).tan(),
+                2,
+            ),
+            (
+                fillet_edges(&body, &ids[..count], r, "f").unwrap(),
+                2. * (phi / 2.).tan(),
+                2,
+            ),
+            (common::swept(&body, named, r, "f").unwrap(), phi, 3),
+        ] {
+            assert!(check::check(&out).is_empty());
+            assert_eq!(
+                out.face_ids()
+                    .filter(|&f| out.face(f).names.iter().any(|name| name.feature == "f"))
+                    .count(),
+                faces
+            );
+            let got = measure::volume(&out);
+            assert!(
+                (got - (base - extra * m)).abs() < 1e-8,
+                "{got} vs {}",
+                base - extra * m
+            );
+        }
+    }
+}
+
+#[test]
 fn rounds_across_a_slight_kink_away_from_their_material_meet_halfway_round() {
     // The plate of the test above with its rim kinked away from the plate instead: the upright
     // edge at the vertex is concave, and the ball, rolling from one rim's round to the other's,
@@ -3974,32 +4074,16 @@ fn rounds_across_a_slight_kink_away_from_their_material_meet_halfway_round() {
         ]);
         let body = extrude(&profile, &at_z(0.0), h, "b").unwrap();
         let pairs = [("b.rim1", "b.end"), ("b.rim2", "b.end")];
-        let out = fillet(&body, &pairs, r, "f").unwrap();
-        if patch {
-            use springrep::blend::{EdgeName, Edges, FilletOptions, Radius, fillet_with};
-            // Both shapes are buildable here. Only the chain angle decides
-            // whether the default carries the ball around the kink.
-            let one = fillet(&body, &pairs[..1], r, "f").unwrap();
-            let swept = common::swept(&body, &pairs, r, "f").unwrap();
-            for b in [one, swept] {
-                assert!(check::check(&b).is_empty());
-                assert_eq!(b.face_count(), out.face_count());
-                assert_eq!(measure::volume(&b), measure::volume(&out));
-                assert_eq!(measure::area(&b), measure::area(&out));
-            }
-            let names = pairs.map(|(a, b)| EdgeName { a, b, exact: true });
-            let opts = FilletOptions::default().chain_angle(0.);
-            let mitered =
-                fillet_with(&body, Edges::Names(&names), Radius::Constant(r), &opts, "f").unwrap();
-            assert!(check::check(&mitered).is_empty());
-            assert_eq!(
-                mitered
-                    .face_ids()
-                    .filter(|&f| mitered.face(f).names.iter().any(|n| n.feature == "f"))
-                    .count(),
-                2
-            );
-        }
+        let out = common::swept(&body, &pairs, r, "f").unwrap();
+        let mitered = fillet(&body, &pairs, r, "f").unwrap();
+        assert!(check::check(&mitered).is_empty());
+        assert_eq!(
+            mitered
+                .face_ids()
+                .filter(|&f| mitered.face(f).names.iter().any(|n| n.feature == "f"))
+                .count(),
+            2
+        );
         assert!(
             check::check(&out).is_empty(),
             "{kink}: {:?}",
@@ -4022,6 +4106,27 @@ fn rounds_across_a_slight_kink_away_from_their_material_meet_halfway_round() {
         let inset = (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI)) * r;
         let taken = spandrel * ((r1 - inset) * (at - from) + (r2 - inset) * sweep);
         let volume = plan * h - taken;
+        // Offset both circles inward by x. Their centers stay fixed, so
+        // a b sin²(psi/2) = r1 r2 sin²(phi/2) by the cosine rule. The
+        // two extra arcs turn through psi-phi in total. The first turn
+        // is the change in angle between the first radius and the line
+        // of centers. Integrate the extra length times the cut depth.
+        let phi = kink.abs();
+        let alpha = |a: f64, b: f64, p: f64| (b * p.sin()).atan2(a - b * p.cos());
+        let extra = gauss(0., PI / 2., |t| {
+            let x = r * (1. - t.cos());
+            let (a, b) = (r1 - x, r2 - x);
+            let psi = 2. * ((r1 * r2 / (a * b)).sqrt() * (phi / 2.).sin()).asin();
+            let first = alpha(r1, r2, phi) - alpha(a, b, psi);
+            let length = a * first + b * (psi - phi - first);
+            length * r * (1. - t.sin()) * r * t.sin()
+        });
+        let got = measure::volume(&mitered);
+        assert!(
+            (got - (volume - extra)).abs() < 4e-7,
+            "{kink}: {got} vs {}",
+            volume - extra
+        );
         let corner = 2.0 * r * r * r * kink.abs();
         let got = measure::volume(&out);
         assert!(

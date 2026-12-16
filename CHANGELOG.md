@@ -13,9 +13,9 @@ to `Miter`. A swept chamfer corner returns `Error::Unsupported`.
 
 At a short free edge a chamfer now extends to the miter instead of stopping square
 at the upright. A miter that runs off the shared face or over a hole can return
-`Error::Unsupported`. A miter at a cylindrical wall also refuses if another end
+`Error::Unsupported`. A miter at a cylindrical wall can also refuse if another end
 in the same connected group cannot be sewn. Separate groups can still use cutting tools.
 
-A kink at or below the chain angle belongs to one blend, even when both edges
-are selected. The ball follows the chain around the kink as in 2.3.1, including
-on a bowed rim. `corner_other` applies only between separate blends.
+`corner_other` also applies at a kink at or below the chain angle, whether one edge
+or both were picked. On a short bowed rim the miter can be cut separately from the
+round that ends on the toe.

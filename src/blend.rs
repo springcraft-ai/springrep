@@ -192,8 +192,7 @@ fn chamfer_two_named_in(
 
 /// Fillets every edge where a face named `pairs[i].0` meets one named `pairs[i].1`, in one
 /// operation; the round faces are `<feature>.round_<i>` and a vertex blend `<feature>.corner`.
-/// A kink within the chain angle belongs to one round. Two separate rounds meeting
-/// across a sharp edge form a miter. For a swept corner across an edge
+/// Two rounds meeting across a sharp edge form a miter. For a swept corner across an edge
 /// of opposite convexity use [`fillet_with`] and [`CornerOther::Sweep`].
 pub fn fillet(body: &Brep, pairs: &[(&str, &str)], radius: f64, feature: &str) -> Result<Brep> {
     twins::fillet(&Ctx::NONE, body, pairs, radius, feature)
@@ -1987,7 +1986,9 @@ fn blend_settled(
     let swallowed = match kind {
         Kind::Fillet { radius } => {
             let mut sw = corner::swallowed(body, &picked, radius)?;
-            sw.extend(corner::sharp(body, &picked, radius, balls, pairs)?);
+            if pairs.2.corner_other == CornerOther::Sweep {
+                sw.extend(corner::sharp(body, &picked, radius, balls)?);
+            }
             sw
         }
         Kind::Chamfer { .. } => Vec::new(),
@@ -2329,9 +2330,8 @@ fn blend_settled(
                 // to the intersection of the two offset lines or circles. Square-ended
                 // tools would miss the material beyond the upright.
                 if let Kind::Fillet { radius } = kind
-                    && walls.contains(&None)
-                    && !one_chain(body, &picked[*i], &picked[*j], v, pairs.1)
                     && pairs.2.corner_other == CornerOther::Miter
+                    && walls.contains(&None)
                     && let Some(upright) = corner::curved_upright(body, &picked, v, radius)
                 {
                     for (k, end, other, theirs) in [(*i, ei, *j, ej), (*j, ej, *i, ei)] {
@@ -2486,6 +2486,7 @@ fn blend_settled(
     });
     #[cfg(test)]
     let outright = outright.filter(|_| !matches!(FORCE.get(), Some(Method::Tools)));
+    let mut miter_tool = None;
     let outright = outright.map(|closes| {
         let names: Vec<BTreeSet<FaceName>> = picked
             .iter()
@@ -2497,14 +2498,29 @@ fn blend_settled(
             })
             .collect();
         let convex: Vec<bool> = sections.iter().map(|s| s.convex).collect();
-        strip::strips(
+        let made = strip::strips(
             body, &picked, &sections, &outlines, &closes, &joints, feature,
         )
         .and_then(|(strips, hosts)| {
             sew::sewn_strips(body, &picked, strips, &hosts, &convex, &names, feature)
-        })
+        });
+        // A plane can clip a short arc before its contact reaches the
+        // plane. Cut the two pieces and the region between their end
+        // sections separately, keeping the same crease as the sewn join.
+        if curved_miter.is_some()
+            && picked.len() == 2
+            && convex.iter().all(|&c| c)
+            && matches!(&made,Err(why) if why == strip::MISSED_END)
+        {
+            miter_tool = Some(strip::kink_tool(
+                body, &picked, &sections, &outlines, &closes, &names, feature,
+            )?);
+        }
+        made
     });
-    if let Some(edge) = curved_miter {
+    if let Some(edge) = curved_miter
+        && miter_tool.is_none()
+    {
         // A square-ended tool cannot make this crease. Sew just its connected
         // group first if a separate group needs tools, then pick the rest again.
         if !matches!(outright, Some(Ok(_)))
@@ -2681,6 +2697,9 @@ fn blend_settled(
     })();
     // Each corner tool, the pieces it lies between, and whether it joins the first of them.
     let mut corner_tools: Vec<(usize, usize, Brep, bool)> = Vec::new();
+    if let Some(tool) = miter_tool {
+        corner_tools.push((0, 1, tool, false));
+    }
     // The swings round sharp edges, which sewing closes with their patches.
     let mut swings: Vec<sew::Swing> = Vec::new();
     for sw in swallowed {
@@ -3809,14 +3828,16 @@ fn run_from(
                 let Some(d2) = leaving(body, e, v) else {
                     continue;
                 };
-                let Some(turn) = chain_turn(d, d2, chain_angle) else {
+                let turn = d.dot(-d2).clamp(-1.0, 1.0).acos();
+                if turn > chain_angle && !tangent(d, -d2) {
                     continue;
-                };
+                }
                 // The face it shares keeps its place. Where it runs straight on, the other must
                 // meet the picked edge's other face tangentially, so the two sections are one;
                 // at a kink, where those faces meet along a crease, it must be of the same
-                // convexity. An edge between the same two faces that `skip` kept from
-                // the names' pick runs on here all the same.
+                // convexity, and the corner there is the one the two edges make named. An edge
+                // between the same two faces that `skip` kept from the names' pick runs on here
+                // all the same.
                 let Some((s, o)) = (0..2)
                     .flat_map(|s| (0..2).map(move |o| (s, o)))
                     .find(|&(s, o)| fs[o] == pk.faces[s])
@@ -3857,22 +3878,9 @@ fn run_from(
 
 /// The most an edge may turn from the way the last edge of a blend's chain arrives and still run
 /// on in the chain unless the options say otherwise, 5° (π/36). An edge that turns by more ends the
-/// chain there. A kink at or below the limit is part of one blend.
+/// chain there; one that turns by less but not at all meets the last at a kink, where the corner is
+/// the one the two make named.
 pub(crate) const CHAIN_ANGLE: f64 = std::f64::consts::PI / 36.0;
-
-/// Both directions point away from the vertex. Use the same inclusive
-/// turn test for chain discovery and for two edges selected explicitly.
-fn chain_turn(a: Vec3, b: Vec3, limit: f64) -> Option<f64> {
-    let turn = a.cross(b).norm().atan2(-a.dot(b));
-    (turn <= limit + 8. * f64::EPSILON || tangent(a, -b)).then_some(turn)
-}
-
-/// At a sharp upright the edges already share a face and have the same convexity.
-fn one_chain(body: &Brep, a: &Picked, b: &Picked, v: VertexId, limit: f64) -> bool {
-    leaving(body, a.edge, v)
-        .zip(leaving(body, b.edge, v))
-        .is_some_and(|(d, e)| chain_turn(d, e, limit).is_some())
-}
 
 /// Whether two unit directions agree within the tangency tolerance.
 fn tangent(a: Vec3, b: Vec3) -> bool {
