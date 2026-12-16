@@ -180,8 +180,17 @@ fn no_moving_candidate_face_holds_a_fold_inside_it() {
     );
 
     let mut all_folded = Vec::new();
-    let mut doubted: std::collections::BTreeMap<(&str, usize, usize, String), usize> =
-        Default::default();
+    let mut doubted: std::collections::BTreeMap<(&str, usize, usize), usize> = Default::default();
+    // Which of a face's plans is refused first, and so the reason given, can turn on rounding in
+    // the platform's own functions: the faces are pinned, and each reason is one of these.
+    let reasons = [
+        "along a cusp edge whose rate along its kernel cannot be told from its rounding",
+        "along a cusp edge whose rate along its kernel vanishes along it",
+        "along a cusp edge that cannot be followed across the span",
+        "along a double curve that cannot be followed",
+        "at a swallowtail point that cannot be found",
+        "where its crossing with the body cannot be followed",
+    ];
     for (label, body, motion) in [
         ("bevel_tooth", &tooth, &bevel_motion),
         ("hypoid_tooth", &hypoid_tooth, &hypoid_motion),
@@ -210,9 +219,11 @@ fn no_moving_candidate_face_holds_a_fold_inside_it() {
                     let why = why.trim_start_matches(
                         "a sweep along a motion whose velocity changes on the body, whose swept face folds ",
                     );
-                    *doubted
-                        .entry((label, i, side.owner, why.to_string()))
-                        .or_default() += 1;
+                    assert!(
+                        reasons.contains(&why),
+                        "{label} {i} {si}: taken to fold for a reason not listed: {why}"
+                    );
+                    *doubted.entry((label, i, side.owner)).or_default() += 1;
                     continue;
                 }
                 if side.whole && side.folds {
@@ -239,176 +250,29 @@ fn no_moving_candidate_face_holds_a_fold_inside_it() {
         "{} candidate whole faces still hold a fold: {all_folded:#?}",
         all_folded.len()
     );
-    // Body, span, the body's face and the reason, and how many faces.
-    type Listed = ((&'static str, usize, usize, &'static str), usize);
-    let listed: Vec<Listed> = vec![
-        (
-            (
-                "bevel_tooth",
-                0,
-                0,
-                "along a cusp edge whose rate along its kernel cannot be told from its rounding",
-            ),
-            2,
-        ),
-        (
-            (
-                "bevel_tooth",
-                0,
-                1,
-                "along a cusp edge whose rate along its kernel cannot be told from its rounding",
-            ),
-            1,
-        ),
-        (
-            (
-                "bevel_tooth",
-                0,
-                2,
-                "along a cusp edge whose rate along its kernel cannot be told from its rounding",
-            ),
-            1,
-        ),
-        (
-            (
-                "bevel_tooth",
-                0,
-                3,
-                "along a cusp edge whose rate along its kernel vanishes along it",
-            ),
-            1,
-        ),
-        (
-            (
-                "bevel_tooth",
-                0,
-                4,
-                "along a cusp edge that cannot be followed across the span",
-            ),
-            2,
-        ),
-        (
-            (
-                "bevel_tooth",
-                0,
-                5,
-                "along a cusp edge that cannot be followed across the span",
-            ),
-            2,
-        ),
-        (
-            (
-                "bevel_tooth",
-                1,
-                0,
-                "at a swallowtail point that cannot be found",
-            ),
-            1,
-        ),
-        (
-            (
-                "bevel_tooth",
-                1,
-                1,
-                "at a swallowtail point that cannot be found",
-            ),
-            1,
-        ),
-        (
-            (
-                "bevel_tooth",
-                1,
-                2,
-                "at a swallowtail point that cannot be found",
-            ),
-            2,
-        ),
-        (
-            (
-                "bevel_tooth",
-                1,
-                3,
-                "at a swallowtail point that cannot be found",
-            ),
-            1,
-        ),
-        (
-            (
-                "bevel_tooth",
-                1,
-                4,
-                "along a cusp edge that cannot be followed across the span",
-            ),
-            2,
-        ),
-        (
-            (
-                "bevel_tooth",
-                1,
-                5,
-                "along a cusp edge that cannot be followed across the span",
-            ),
-            2,
-        ),
-        (
-            (
-                "hypoid_tooth",
-                0,
-                0,
-                "along a cusp edge that cannot be followed across the span",
-            ),
-            3,
-        ),
-        (
-            (
-                "hypoid_tooth",
-                0,
-                1,
-                "along a cusp edge that cannot be followed across the span",
-            ),
-            1,
-        ),
-        (
-            (
-                "hypoid_tooth",
-                0,
-                2,
-                "along a cusp edge that cannot be followed across the span",
-            ),
-            2,
-        ),
-        (
-            (
-                "hypoid_tooth",
-                0,
-                3,
-                "along a cusp edge that cannot be followed across the span",
-            ),
-            1,
-        ),
-        (
-            (
-                "tumbling_cube",
-                0,
-                0,
-                "where its crossing with the body cannot be followed",
-            ),
-            1,
-        ),
-        (
-            (
-                "tumbling_cube",
-                0,
-                1,
-                "where its crossing with the body cannot be followed",
-            ),
-            1,
-        ),
-    ];
-    let listed: std::collections::BTreeMap<_, _> = listed
-        .into_iter()
-        .map(|((b, i, f, why), n)| ((b, i, f, why.to_string()), n))
-        .collect();
+    // Body, span and the body's face, and how many of its swept faces.
+    let listed: std::collections::BTreeMap<(&str, usize, usize), usize> = [
+        (("bevel_tooth", 0, 0), 2),
+        (("bevel_tooth", 0, 1), 1),
+        (("bevel_tooth", 0, 2), 1),
+        (("bevel_tooth", 0, 3), 1),
+        (("bevel_tooth", 0, 4), 2),
+        (("bevel_tooth", 0, 5), 2),
+        (("bevel_tooth", 1, 0), 1),
+        (("bevel_tooth", 1, 1), 1),
+        (("bevel_tooth", 1, 2), 2),
+        (("bevel_tooth", 1, 3), 1),
+        (("bevel_tooth", 1, 4), 2),
+        (("bevel_tooth", 1, 5), 2),
+        (("hypoid_tooth", 0, 0), 3),
+        (("hypoid_tooth", 0, 1), 1),
+        (("hypoid_tooth", 0, 2), 2),
+        (("hypoid_tooth", 0, 3), 1),
+        (("tumbling_cube", 0, 0), 1),
+        (("tumbling_cube", 0, 1), 1),
+    ]
+    .into_iter()
+    .collect();
     assert_eq!(
         doubted, listed,
         "the faces taken to fold where a fin plan was refused"
