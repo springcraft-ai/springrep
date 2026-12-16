@@ -543,6 +543,9 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
         let run = |z0: [f64; 2], into: [f64; 2], mut sign: Option<f64>| {
             let (mut met, mut past) = (false, false);
             let mut n = 0usize;
+            // The rate where the crossing runs deepest into the span, for one that comes back to
+            // the end line before it is read.
+            let mut deepest = (0.0, None);
             let pts = tails::follow(&cross, z0, into, h, limit, &mut |z| {
                 n += 1;
                 if inward(z) < 0.0 {
@@ -563,6 +566,9 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
                 let Some(g) = cap_rate(z) else {
                     return Step::Stop;
                 };
+                if inward(z) > deepest.0 {
+                    deepest = (inward(z), Some(g));
+                }
                 match sign {
                     None if inward(z) > 1e-3 => {
                         sign = Some(g.signum());
@@ -575,6 +581,11 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
                     _ => Step::On,
                 }
             });
+            // Back on the end line within a thousandth of the span: its side, read where it runs
+            // deepest, the rate there clear of the grazing curve it starts on.
+            if sign.is_none() && pts.is_some() && !past {
+                sign = deepest.1.filter(|g: &f64| *g != 0.0).map(f64::signum);
+            }
             (pts, sign, met, past)
         };
         let (pts, sign, mut met, mut past) = run(z0, into, None);
