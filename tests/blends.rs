@@ -2221,26 +2221,42 @@ fn assert_swings(b: &Brep, swings: &[Swing]) {
 /// hand-worked torus, every crease to its hand-worked ends, and the solid to the hand-worked
 /// volume and area. A crossing corner's volume is worked two ways, which must agree.
 fn assert_foot(
-    (centre, size): (Vec2, Vec2),
+    post: (Vec2, Vec2),
     blend: Size,
     walls: &[usize],
     stops: &[[Stop; 2]],
     crossing: &[[usize; 2]],
 ) -> Brep {
+    let miter = assert_foot_with(post, blend, walls, stops, crossing, false);
+    if matches!(blend, Size::Round(_)) && walls.len() > 1 {
+        assert_foot_with(post, blend, walls, stops, crossing, true)
+    } else {
+        miter
+    }
+}
+
+fn assert_foot_with(
+    (centre, size): (Vec2, Vec2),
+    blend: Size,
+    walls: &[usize],
+    stops: &[[Stop; 2]],
+    crossing: &[[usize; 2]],
+    sweep: bool,
+) -> Brep {
     let body = post_on_ball(centre, size);
     let pairs: Vec<(&str, &str)> = walls.iter().map(|&w| (WALLS[w].0, "ball.skin")).collect();
     let b = match blend {
-        Size::Round(r) => common::swept(&body, &pairs, r, "foot"),
-        Size::Rim(r) => fillet(&body, &pairs, r, "foot"),
+        Size::Round(r) if sweep => common::swept(&body, &pairs, r, "foot"),
+        Size::Round(r) | Size::Rim(r) => fillet(&body, &pairs, r, "foot"),
         Size::Bevel(d) => chamfer(&body, &pairs, d, "foot"),
     }
     .unwrap();
-    // A round's ball swings round every corner between two walls both blended, where its
+    // With Sweep the ball swings round every corner between two walls both blended, where its
     // circles keep clear along the swing ([`Swing::clear`]): its stops there are the swing's,
     // whatever crossing or miter a chamfer takes, and the corner is the swing's. Where one
     // corner's do not, the rounds cross past at every corner, as a chamfer's do.
     let swings: Vec<(usize, usize)> = match blend {
-        Size::Round(_) => (0..walls.len())
+        Size::Round(_) if sweep => (0..walls.len())
             .flat_map(|k| (0..walls.len()).map(move |l| (k, l)))
             .filter(|&(k, l)| (walls[k] + 1) % 4 == walls[l])
             .collect(),
