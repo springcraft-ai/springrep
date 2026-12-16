@@ -10,3 +10,9 @@ same solid as rounding them one after the other. For the swept corner use
 
 Fillets and chamfers have `corner_other` and `corner_same` settings, both defaulting
 to `Miter`. A swept chamfer corner returns `Error::Unsupported`.
+
+At a short free edge a chamfer now extends to the miter instead of stopping square
+at the upright. A miter that runs off the shared face can return `Error::Unsupported`.
+Even a single selected edge can continue onto a bowed rim within the chain angle.
+Where its contact misses the end face, the default now refuses that miter;
+`CornerOther::Sweep` retains the swept corner available in 2.3.1.

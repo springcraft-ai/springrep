@@ -110,6 +110,39 @@ fn the_two_inner_walls_of_an_l_keep_a_square_corner() {
     );
 }
 
+#[test]
+fn the_larger_round_continues_around_a_distant_tangent_arc() {
+    // The far corner can be swallowed by both radii, just the larger one,
+    // or neither. The only change from two independent cuts is at the L.
+    for r in [0.25, 0.6, 0.8, 2.] {
+        let line = |[x, y]: [f64; 2], [u, v]: [f64; 2], name| {
+            NamedSegment::line(Vec2::new(x, y), Vec2::new(u, v), name)
+        };
+        let p = Profile::outline(vec![
+            line([-10., -10.], [10., -10.], "a"),
+            line([10., -10.], [10., 0.], "b"),
+            line([10., 0.], [2., 0.], "c"),
+            line([2., 0.], [2., 10. - r], "d"),
+            NamedSegment::arc(Vec2::new(2. - r, 10. - r), r, 0., FRAC_PI_2, "arc"),
+            line([2. - r, 10.], [-10., 10.], "e"),
+            line([-10., 10.], [-10., -10.], "f"),
+        ]);
+        let b = extrude(&p, &Frame::WORLD, 10., "l").unwrap();
+        let [i, j] = [Vec3::new(6., 0., 10.), Vec3::new(2., 2., 10.)]
+            .map(|p| measure::edge_at(&b, p).unwrap().0);
+        let small = fillet_edges(&b, &[i], 0.5, "s").unwrap();
+        let big = fillet_edges(&b, &[j], 0.8, "b").unwrap();
+        let both = fillet_radii(&b, &[(i, 0.5), (j, 0.8)], "f").unwrap();
+        // Replace the two exposed end sections with the step between
+        // them, extend both cylinders, and remove the square on the top.
+        let volume =
+            measure::volume(&small) + measure::volume(&big) - measure::volume(&b) - 0.125 * SQUARE;
+        let area = measure::area(&small) + measure::area(&big) - measure::area(&b)
+            + 0.25 * (2. * ARC - 1. - 2. * STRIP);
+        verify(&both, volume, area);
+    }
+}
+
 fn on_plate(post: &Brep) -> Brep {
     let plate = extrude(
         &Profile::rect(Vec2::ZERO, 30., 30.),
@@ -136,6 +169,20 @@ fn a_short_foot_still_extends_outward_to_the_miter() {
     // Two exposed end sections, two cylinders extended by w, minus the covered
     // plate footprint and the strips on the walls.
     let area = 2160. + 11. * 5. + 2. * STRIP + 5.5 * FRAC_PI_2 + 2. * ARC - 6.5 - 5.5;
+    // The bevel adds two triangular ends and a diagonal of length √2
+    // along the two edges extended by 1-z. Its corner volume is ∫(1-z)² dz.
+    let bevel = springrep::blend::chamfer(
+        &b,
+        &[("post.u_max", "plate.start"), ("post.v_max", "plate.start")],
+        1.,
+        "c",
+    )
+    .unwrap();
+    verify(
+        &bevel,
+        2712.5 + 5.5 / 2. + 1. / 3.,
+        2215. + 1. + 6.5 * 2f64.sqrt() - 6.5 - 5.5,
+    );
     defaults(
         &b,
         &[("post.u_max", "plate.start"), ("post.v_max", "plate.start")],
@@ -221,17 +268,25 @@ fn a_drafted_post_meets_the_plate_in_four_mitered_rounds() {
 }
 
 #[test]
-fn a_half_round_post_has_a_cylindrical_wall_and_a_flat_back() {
+fn a_cylindrical_wall_meets_a_flat_back_at_right_and_acute_angles() {
+    for angle in [0., PI / 6., PI / 4.] {
+        circular_segment(angle);
+    }
+}
+
+fn circular_segment(angle: f64) {
+    let (x, h) = (4. * angle.cos(), 4. * angle.sin());
     let profile = Profile::outline(vec![
-        NamedSegment::arc(Vec2::ZERO, 4., 0., PI, "arc"),
-        NamedSegment::line(Vec2::new(-4., 0.), Vec2::new(4., 0.), "back"),
+        NamedSegment::arc(Vec2::ZERO, 4., angle, PI - 2. * angle, "arc"),
+        NamedSegment::line(Vec2::new(-x, h), Vec2::new(x, h), "back"),
     ]);
     let b = on_plate(&extrude(&profile, &Frame::WORLD, 5., "post").unwrap());
     let pairs = [("post.arc", "plate.start"), ("post.back", "plate.start")];
-    // At z = 1 - cos t the disk of radius 4 + w is clipped at y = -w,
+    // At z = 1 - cos t the disk of radius 4 + w is clipped at y = h-w,
     // w = 1 - sin t. Integrate its area in z and perimeter along the arc.
     let section = |w: f64| {
         let r = 4. + w;
+        let w = w - h;
         let half = FRAC_PI_2 + (w / r).asin();
         let x = (r * r - w * w).sqrt();
         (r * r * half + w * x, 2. * (r * half + x))
@@ -253,8 +308,49 @@ fn a_half_round_post_has_a_cylindrical_wall_and_a_flat_back() {
     defaults(
         &b,
         &pairs,
-        &[Vec3::new(0., 4., 0.), Vec3::ZERO],
+        &[Vec3::new(0., 4., 0.), Vec3::new(0., h, 0.)],
         volume,
         area,
+    );
+}
+
+#[test]
+fn a_diagonal_rim_can_clear_the_sweep_but_cut_the_miter() {
+    // From (2,2) to x+y=5.6 is 1.6/√2, between 1 and √2.
+    let p = [
+        (-10., -10.),
+        (10., -10.),
+        (10., -4.4),
+        (-4.4, 10.),
+        (-10., 10.),
+    ]
+    .map(|(x, y)| Vec2::new(x, y));
+    let plate = extrude(
+        &Profile::polygon(&p, &["a", "b", "c", "d", "e"]),
+        &Frame::WORLD,
+        -3.,
+        "plate",
+    )
+    .unwrap();
+    let post = extrude(
+        &Profile::rect(Vec2::ZERO, 4., 4.),
+        &Frame::WORLD,
+        5.,
+        "post",
+    )
+    .unwrap();
+    let b = union(&plate, &post).unwrap();
+    let names = [("post.u_max", "plate.start"), ("post.v_max", "plate.start")];
+    assert!(
+        matches!(fillet(&b,&names,1.,"f"),Err(springrep::Error::Unsupported(why)) if why.contains("rim"))
+    );
+    let ids =
+        [Vec3::new(2., 0., 0.), Vec3::new(0., 2., 0.)].map(|p| measure::edge_at(&b, p).unwrap().0);
+    let options = FilletOptions::default().corner_other(springrep::blend::CornerOther::Sweep);
+    let sweep = fillet_with(&b, Edges::Ids(&ids), Radius::Constant(1.), &options, "f").unwrap();
+    assert!(check::check(&sweep).is_empty());
+    assert!(
+        (measure::volume(&sweep) - measure::volume(&b) - 8. * STRIP - FRAC_PI_4 * SQUARE).abs()
+            < 1e-9
     );
 }

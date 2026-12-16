@@ -1525,7 +1525,8 @@ fn blend_selected(
         if matches!(e, Error::Unsupported(_))
             && matches!(kind, Kind::Fillet { .. })
             && spines.is_empty()
-            && pairs.2 == Rims::RIDE
+            && pairs.2.other == RimOther::Ride
+            && pairs.2.fallback == Fallback::Cut
             && convex.iter().all(|&c| c == Some(false))
         {
             match past_round::blend(ctx, body, &picked, kind, feature) {
@@ -1753,8 +1754,8 @@ fn blend_settled(
     // both faces' axis) takes the rolling ball's surface all along, or a chamfer's bevel swept
     // the same way, square to the chain. Each such chain is blended in turn and the rest picked
     // again from the result, where that chain's edges are gone.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
     {
-        let mut groups: Vec<Vec<usize>> = Vec::new();
         for (i, pk) in picked.iter().enumerate() {
             let e = body.edge(pk.edge);
             let touching: Vec<usize> = (0..groups.len())
@@ -2073,7 +2074,7 @@ fn blend_settled(
     // the corner two pieces cross past, which can be built no other way.
     let mut closes: Vec<[Option<strip::Close>; 2]> = vec![[None; 2]; picked.len()];
     let mut crossed: Option<String> = None;
-    let mut curved_miter = false;
+    let mut curved_miter = None;
     // The ends of each two pieces that cross past a corner.
     let mut crossings: Vec<[(usize, usize); 2]> = Vec::new();
     // The ends that cross an earlier fillet's round past a corner, each with that round.
@@ -2236,6 +2237,32 @@ fn blend_settled(
                     continue;
                 }
                 if let Some([ci, cj]) = mitered {
+                    // The strips can each fit but their intersection can lie beyond
+                    // a diagonal rim. On a plane the tip lies on both offset lines.
+                    if past
+                        && spills[*i].is_empty()
+                        && spills[*j].is_empty()
+                        && let Some(k) = picked[*i]
+                            .faces
+                            .iter()
+                            .position(|f| picked[*j].faces.contains(f))
+                        && let common = picked[*i].faces[k]
+                        && matches!(body.face(common).surface, Surface::Plane(_))
+                        && let Clip::Plane { origin, keep } = ci
+                        && let Path::Prism { frame, .. } = sections[*i].path
+                    {
+                        let (dir, width) = outlines[*i].reach[k];
+                        let along = frame.z;
+                        let offset = (frame.x * dir.x + frame.y * dir.y) * width;
+                        let tip = origin + offset - along * (offset.dot(keep) / along.dot(keep));
+                        if boolean::face_domain(body, common).locate(tip)
+                            == boolean::domain::Where::Outside
+                        {
+                            return Err(Error::Unsupported(
+                                "a miter extending past the rim of the shared face".into(),
+                            ));
+                        }
+                    }
                     ends[*i][ei] = End::Trim(ci);
                     ends[*j][ej] = End::Trim(cj);
                     let Clip::Plane { origin, keep } = ci else {
@@ -2323,7 +2350,7 @@ fn blend_settled(
                             upright,
                         });
                     }
-                    curved_miter = true;
+                    curved_miter = Some(picked[*i].edge);
                     continue;
                 }
                 // Across a sharp edge between two plane walls, no plane mirroring one piece onto
@@ -2486,7 +2513,24 @@ fn blend_settled(
             sew::sewn_strips(body, &picked, strips, &hosts, &convex, &names, feature)
         })
     });
-    if curved_miter {
+    if let Some(edge) = curved_miter {
+        // A square-ended tool cannot make this crease. Sew just its connected
+        // group first if a separate group needs tools, then pick the rest again.
+        if !matches!(outright, Some(Ok(_)))
+            && groups.len() > 1
+            && let Some(group) = groups
+                .iter()
+                .find(|g| g.iter().any(|&i| asked[i].edge == edge))
+        {
+            let first = group.iter().map(|&i| asked[i].clone()).collect();
+            let out = blend_picked(ctx, body, pairs, skip, first, kind, feature, spines)?;
+            let rest = pick(&out, pairs, skip, false)?;
+            return if rest.is_empty() {
+                Ok(out)
+            } else {
+                blend_picked(ctx, &out, pairs, skip, rest, kind, feature, spines)
+            };
+        }
         return outright
             .ok_or_else(|| {
                 Error::Unsupported(

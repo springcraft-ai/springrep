@@ -919,6 +919,11 @@ fn kink_corner(
     if curve_distance(other, range, far).0 > tol::LINEAR {
         return Err(wide.into());
     }
+    if crate::boolean::face_domain(body, common).locate(far)
+        == crate::boolean::domain::Where::Outside
+    {
+        return Err("a miter extending past the rim of the shared face".into());
+    }
     let missed = "a blend whose contact does not reach the edge between the walls";
     let edge_i = lanes[i]
         .contact_at_edge(wi, body, picked[i].faces[wi], upright, at)
@@ -1066,9 +1071,14 @@ fn reaches(
                     .map_err(|e| e.to_string())?
                     .1
             }
-            // Allow a radius past the end section for the crease. Where the contacts
-            // do not meet in that range, kink_corner refuses the join.
-            Close::Kink { other, .. } => outlines[i].radius.max(outlines[other].radius),
+            // At an acute angle a, even straight contacts meet r cot(a/2)
+            // past the vertex. Allow for the turn of the circular contact too.
+            Close::Kink { other, end, .. } => {
+                let a = onward(body, picked, i, k)?;
+                let b = onward(body, picked, other, end)?;
+                let r = outlines[i].radius.max(outlines[other].radius);
+                r * ((1. + a.dot(b)) / a.cross(b).norm().max(super::GLANCING)).max(1.)
+            }
             Close::Cross { other, end, .. } => {
                 // Past the other piece's wall by all of both sections, at the angle the edge
                 // meets that wall.
