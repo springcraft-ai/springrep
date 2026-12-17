@@ -2366,7 +2366,7 @@ fn double_point(s: &Surface, k: Vec2, a: Vec2, b: Vec2, sep: f64) -> Option<(Vec
     (r <= 1e-2 * tol::LINEAR).then_some((a, b))
 }
 
-fn solve4(mut m: [[f64; 5]; 4]) -> Option<[f64; 4]> {
+pub(super) fn solve4(mut m: [[f64; 5]; 4]) -> Option<[f64; 4]> {
     for c in 0..4 {
         let piv = (c..4).max_by(|&i, &j| m[i][c].abs().total_cmp(&m[j][c].abs()))?;
         if m[piv][c].abs() <= f64::MIN_POSITIVE {

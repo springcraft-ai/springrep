@@ -9,6 +9,7 @@ pub(super) mod brent;
 mod contour;
 mod crossed;
 mod pinch;
+mod polish;
 pub(super) use pinch::solve as rank_drop;
 mod reach;
 mod restrict;
