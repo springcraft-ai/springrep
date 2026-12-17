@@ -1104,6 +1104,24 @@ fn a_tumbled_cone_is_bounded_where_it_never_holds_a_point() {
     });
 }
 
+// The cone above as drawn, its seam along the line the tumble starts grazing along, which is
+// turned off it: the crossing of its lower rim's sweep with its lower end is walked from where a
+// piece passes through a face, and is found from the pinch too. It is cut along once.
+#[test]
+fn a_tumbled_cone_drawn_along_its_seam_is_bounded_where_it_never_holds_a_point() {
+    let (base, r0, r1, h) = (Point3::new(3.0, 0.0, 0.75), 0.6, 0.2, 1.5);
+    let frame = Frame::new(base, Vec3::Z, Vec3::X).unwrap();
+    let body = crate::primitive::cone(&frame, r0, r1, h, "cone").unwrap();
+    let motion = tumble_beside();
+    let b = solid(&body, &motion, "sw").unwrap();
+    let slope = (r0 - r1) / h;
+    bounded_where_never_held(&b, &motion, &|p: Point3| {
+        let q = p - base;
+        let side = (r0 - slope * q.z - q.x.hypot(q.y)) / slope.hypot(1.0);
+        side.min(q.z).min(h - q.z)
+    });
+}
+
 /// A thin ring turned about two skew lines at once, as the ring grazing along a whole meridian
 /// (above) is, over that motion's last stretch from `from` (in degrees) on, after the graze. A
 /// point is in the swept solid where, at some instant, it lies within the tube's radius of the

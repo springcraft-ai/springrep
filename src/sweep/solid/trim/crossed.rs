@@ -816,7 +816,7 @@ pub(in crate::sweep::solid) fn crossed(
         );
         stretches.extend(traced?);
     }
-    stretches.extend(pinch_crossings(&faces, &doms, &pool, pinches)?);
+    stretches.extend(pinch_crossings(&faces, &doms, &pool, pinches, &stretches)?);
     // Step 3: where a crossing curve passes through a third face. The point is on the curves of
     // all three pairs of the faces: a pair with no curve through it, none of its own vertices
     // being clear of the body, is walked from there.
@@ -2610,6 +2610,7 @@ fn pinch_crossings(
     doms: &[Domain],
     pool: &[Point3],
     pinches: &[usize],
+    found: &[Stretch],
 ) -> Result<Vec<Stretch>> {
     let mut out: Vec<Stretch> = Vec::new();
     let corner = |f: usize, v: usize| faces[f].loops.iter().flatten().any(|t| t.v0 == v);
@@ -2635,11 +2636,11 @@ fn pinch_crossings(
                 if j == i || faces[j].surface == faces[i].surface || !corner(j, v) {
                     continue;
                 }
-                // A curve already found from the vertex at its other end.
-                if out
-                    .iter()
-                    .any(|st| st.ends.1 == v && (st.faces == (i, j) || st.faces == (j, i)))
-                {
+                // A curve already found through the vertex: by the steps before, or from the
+                // vertex at its other end.
+                if found.iter().chain(&out).any(|st| {
+                    (st.ends.0 == v || st.ends.1 == v) && (st.faces == (i, j) || st.faces == (j, i))
+                }) {
                     continue;
                 }
                 let sj = &faces[j].surface;
