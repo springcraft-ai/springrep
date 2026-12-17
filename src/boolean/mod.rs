@@ -1783,7 +1783,7 @@ impl<'a> Work<'a> {
                     let at = |k: usize| r.0 + (r.1 - r.0) * k as f64 / STEPS as f64;
                     if let Some(p) = (0..=STEPS)
                         .map(|k| curve.eval(at(k)))
-                        .find(|&p| !(off(p) <= tol::LINEAR))
+                        .find(|&p| off(p).is_nan() || off(p) > tol::LINEAR)
                     {
                         return Err(refused(format!(
                             "its curve passes {:.1e} off one at ({:.6}, {:.6}, {:.6})",
@@ -1802,20 +1802,22 @@ impl<'a> Work<'a> {
                     let (ua, ub) = (sa.project(p), sb.project(p));
                     let na = sa.normal(ua.x, ua.y);
                     let at = format!("at ({:.6}, {:.6}, {:.6})", p.x, p.y, p.z);
-                    if !(off(p) <= tol::LINEAR) {
+                    if off(p).is_nan() || off(p) > tol::LINEAR {
                         return Err(refused(format!(
                             "its point lies {:.1e} off one {at}",
                             off(p)
                         )));
                     }
                     let sine = na.cross(sb.normal(ub.x, ub.y)).norm();
-                    if !(sine <= tol::TANGENT) {
+                    if sine.is_nan() || sine > tol::TANGENT {
                         return Err(refused(format!(
                             "their normals part by a sine of {sine:.1e} {at}"
                         )));
                     }
-                    let (_, du, _) = sa.d1(ua.x, ua.y);
-                    let e0 = du.unit_or_zero();
+                    // The bearings are taken from the normal alone: at a pole of the surface's
+                    // parameters, as on a cone's apex turned, the rate along one of them is
+                    // rounding, and its direction whatever the platform's arithmetic makes it.
+                    let e0 = na.any_perpendicular();
                     let e1 = na.cross(e0);
                     let reach = (0..4)
                         .map(|k| {
