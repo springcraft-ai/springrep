@@ -252,24 +252,14 @@ fn no_moving_candidate_face_holds_a_fold_inside_it() {
     );
     // Body, span and the body's face, and how many of its swept faces.
     let listed: std::collections::BTreeMap<(&str, usize, usize), usize> = [
-        (("bevel_tooth", 0, 0), 2),
-        (("bevel_tooth", 0, 1), 1),
-        (("bevel_tooth", 0, 2), 1),
-        (("bevel_tooth", 0, 3), 1),
         (("bevel_tooth", 0, 4), 2),
         (("bevel_tooth", 0, 5), 2),
-        (("bevel_tooth", 1, 0), 1),
-        (("bevel_tooth", 1, 1), 1),
-        (("bevel_tooth", 1, 2), 2),
-        (("bevel_tooth", 1, 3), 1),
         (("bevel_tooth", 1, 4), 2),
         (("bevel_tooth", 1, 5), 2),
         (("hypoid_tooth", 0, 0), 3),
         (("hypoid_tooth", 0, 1), 1),
         (("hypoid_tooth", 0, 2), 2),
         (("hypoid_tooth", 0, 3), 1),
-        (("tumbling_cube", 0, 0), 1),
-        (("tumbling_cube", 0, 1), 1),
     ]
     .into_iter()
     .collect();
