@@ -193,6 +193,9 @@ pub(crate) enum Touched {
     At(Point3),
 }
 
+/// A curve over a range, along which a face pair touches.
+type Along = (Rc<Curve>, (f64, f64));
+
 /// What an operation knows by construction about how the two inputs meet: [`Facts`], the face
 /// pairs whose meeting it gives whole ([`FaceCut`]), and curves along which face pairs touch
 /// ([`Touching`]).
@@ -705,7 +708,7 @@ struct Work<'a> {
     /// The meeting of each face pair the caller gave whole ([`FaceCut`]), by the pair's faces.
     cuts: HashMap<(usize, usize), (Vec<ssi::SsiCurve>, Vec<Point3>)>,
     /// The curves the caller gave along which face pairs touch ([`Touching`]), by the pair's faces.
-    contacts: HashMap<(usize, usize), Vec<(Rc<Curve>, (f64, f64))>>,
+    contacts: HashMap<(usize, usize), Vec<Along>>,
     /// The points the caller gave where face pairs touch, each with how far the two stay within
     /// the tolerance of each other about it, by the pair's faces.
     touched: HashMap<(usize, usize), Vec<contact::Touch>>,
@@ -1799,7 +1802,7 @@ impl<'a> Work<'a> {
                             contact::band(sa, sb, p, e0 * c + e1 * s)
                         })
                         .fold(f64::INFINITY, f64::min);
-                    if !(reach > 0.0) {
+                    if reach.is_nan() || reach <= 0.0 {
                         return Err(refused());
                     }
                     self.touched
