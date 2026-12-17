@@ -710,7 +710,10 @@ fn a_crossing_with_the_face_at_a_span_end_reads_smoothly_from_its_end_line() {
 
 /// The links of a unit-high strip two wide, counter-clockwise from (0, 0) through its corners 0 to
 /// 3, then `chords`, each as its ends and points.
-fn strip_with(chords: &[(usize, usize, &[(f64, f64)])]) -> Vec<super::graph::Link> {
+/// A chord's ends and points.
+type StripChord<'a> = (usize, usize, &'a [(f64, f64)]);
+
+fn strip_with(chords: &[StripChord]) -> Vec<super::graph::Link> {
     use crate::math::Vec2;
     let corners = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0)];
     let mut links: Vec<super::graph::Link> = (0..4)

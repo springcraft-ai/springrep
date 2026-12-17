@@ -1820,7 +1820,9 @@ pub(super) fn split_by_ends(
             .collect()
     };
     let mut used = vec![false; links.len()];
-    let mut runs: Vec<(usize, usize, Vec<(usize, bool)>)> = Vec::new();
+    // A run's ends and its links in order, each with whether it runs from `a` to `b`.
+    type Run = (usize, usize, Vec<(usize, bool)>);
+    let mut runs: Vec<Run> = Vec::new();
     for &c0 in &chords {
         if used[c0] {
             continue;
