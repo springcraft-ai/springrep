@@ -845,6 +845,8 @@ struct Vanish {
     vertex: VertexId,
     point: Point3,
     centre: Point3,
+    /// Signed distance residuals of the end ball on the two fitted supports.
+    residual: [f64; 2],
     /// How far the end link's tangent at the end leans off the faces' tangent plane there, along
     /// their normal, and the link's length in `s`. The edge's curve holds the faces' crossing
     /// only to the tolerance, and where the faces touch its tangent is least sure: tilted so,
@@ -2749,6 +2751,26 @@ impl Roll<'_> {
         }
     }
 
+    /// At a tolerant tip the two fitted surfaces can miss each other by
+    /// much less than SETTLED. Solving for zero there instead of the end
+    /// ball's residual moves its feet apart by the miss divided by the
+    /// sine of the angle between the faces, unbounded as they close.
+    /// Anchor Newton's steps to that ball, fading the correction to zero
+    /// along its link. The final checks still use the uncorrected distances.
+    fn end_residual(&self, at: Place) -> [f64; 2] {
+        let mut residual = [0.0; 2];
+        for end in self.vanish.iter().flatten() {
+            let d = (self.raw_of(at) - end.s).abs() / end.span;
+            if d < 1.0 {
+                let weight = (1.0 - d).powi(2) * (1.0 + 2.0 * d);
+                for (r, delta) in residual.iter_mut().zip(end.residual) {
+                    *r += weight * delta;
+                }
+            }
+        }
+        residual
+    }
+
     /// [`Roll::settled_on`] with its feet carried on from step to step, or None where it does not
     /// settle so, or settles where a search finds other feet.
     fn settled_carried(
@@ -2758,6 +2780,7 @@ impl Roll<'_> {
         faces: Option<[FaceId; 2]>,
     ) -> Result<Option<Section>> {
         let (e, along, i) = self.frame(at)?;
+        let residual = self.end_residual(at);
         let r = self.radius_at(at)?;
         let mut c = guess.centre;
         let search = |k: usize, q: Point3| match faces {
@@ -2833,8 +2856,8 @@ impl Roll<'_> {
                 along
             };
             let f = [
-                (c - pa).dot(na) - self.side * r,
-                (c - pb).dot(nb) - self.side * r,
+                (c - pa).dot(na) - self.side * r - residual[0],
+                (c - pb).dot(nb) - self.side * r - residual[1],
                 third(c, face, uv, carried),
             ];
             let Some(step) = solve3([na, nb, row], f) else {
@@ -2886,6 +2909,7 @@ impl Roll<'_> {
         faces: Option<[FaceId; 2]>,
     ) -> Result<Section> {
         let (e, along, i) = self.frame(at)?;
+        let residual = self.end_residual(at);
         let r = self.radius_at(at)?;
         let found = |k: usize, q: Point3| match faces {
             Some(f) => {
@@ -2932,7 +2956,9 @@ impl Roll<'_> {
             } else {
                 along
             };
-            let f = misses(c, na, pa, nb, pb);
+            let mut f = misses(c, na, pa, nb, pb);
+            f[0] -= residual[0];
+            f[1] -= residual[1];
             let step = solve3([na, nb, row], f).ok_or_else(|| {
                 Error::Unsupported("a rolling-ball fillet whose faces are parallel".into())
             })?;
@@ -6359,8 +6385,13 @@ fn rolled(
         // own point: the blend dies out where the ball's two contacts close on each other.
         let reach = body.vertex_tolerance(vertex);
         let r = roll.radius_at(Place::Raw(if w == 0 { 0.0 } else { total }))?;
+        let mut residual = [0.0; 2];
         let (point, nrm, centre) = match roll.dying(link.faces, point, nrm, r) {
             Some(found) if reach > tol::LINEAR && found.0.dist(point) <= reach + tol::LINEAR => {
+                residual = link.faces.map(|f| {
+                    let (p, n) = roll.foot_on(f, found.2);
+                    (found.2 - p).dot(n) - roll.side * r
+                });
                 found
             }
             _ => (point, nrm, point + nrm * (roll.side * r)),
@@ -6374,6 +6405,7 @@ fn rolled(
             vertex,
             point,
             centre,
+            residual,
             lean,
             shift: square * (centre - end).dot(square),
             span: link.len,
