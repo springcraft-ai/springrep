@@ -971,12 +971,22 @@ pub(in crate::sweep::solid) fn crossed(
                         } else {
                             (other, guess)
                         };
-                        // Where the solve refuses, as on a stretch's last part joined to a
-                        // vertex, the stretch's own samples there say where the image runs.
-                        onto_maps(exact, (fa, fb), uv).map_or_else(
-                            |_| beside(h, st.curve.eval(t), side == 1),
-                            |(_, q)| if side == 0 { q.0 } else { q.1 },
-                        )
+                        // The solve holds a coordinate, not the curve's parameter: where the
+                        // crossing runs nearly along that coordinate's line, as it does joining a
+                        // vertex at a fold, it settles far along the curve from the point wanted.
+                        // There, and where it refuses, the stretch's own samples say where the
+                        // image runs.
+                        let p = st.curve.eval(t);
+                        match onto_maps(exact, (fa, fb), uv) {
+                            Ok((x, q)) if x.dist(p) <= tol::LINEAR => {
+                                if side == 0 {
+                                    q.0
+                                } else {
+                                    q.1
+                                }
+                            }
+                            _ => beside(h, p, side == 1),
+                        }
                     };
                     let spline = fit_spline_guided(s, &st.curve, st.range, &uvs, &guide)
                         .ok_or_else(|| {
@@ -1651,18 +1661,62 @@ fn trace_pair(
             // - and where they moved further, the fitted crossing is known to be off, and a
             //   stretch that cannot be placed whole is refused.
             let grid = pts.len().clamp(2, 64);
-            let scan: Vec<(f64, Option<(Point3, UvPair)>, f64)> = if muv.is_some() {
-                (0..=grid)
-                    .map(|k| -> Result<_> {
-                        let s = s0 + (s1 - s0) * k as f64 / grid as f64;
-                        let (x, uv) = placed(s, true)?;
-                        let moved = x.dist(exact_at(sa, sb, (pts, uvs), shared, s));
-                        Ok((s, uv.map(|uv| (x, uv)), moved))
+            let read = |s: f64| -> Result<Scanned> {
+                let (x, uv) = placed(s, true)?;
+                // The maps' solve holds a coordinate, not the arc length, so a placed
+                // point may lie along the curve from the fitted one at `s`: what it moved
+                // is its distance from the fitted crossing in the plane through it square
+                // to the chord, as the fitted points are solved.
+                let s = uv.map_or(s, |_| {
+                    (0..2).fold(s, |s, _| {
+                        let (p, d) = along(pts, s);
+                        (s + (x - p).dot(d)).clamp(s0, s1)
                     })
-                    .collect::<Result<_>>()?
+                });
+                let moved = x.dist(exact_at(sa, sb, (pts, uvs), shared, s));
+                Ok((s, uv.map(|uv| (x, uv)), moved))
+            };
+            let at_k = |k: usize| s0 + (s1 - s0) * k as f64 / grid as f64;
+            let mut scan: Vec<Scanned> = if muv.is_some() {
+                (0..=grid).map(|k| read(at_k(k))).collect::<Result<_>>()?
             } else {
                 Vec::new()
             };
+            // Where the points not placed are one run up to an end, the placed part is carried on
+            // toward it by halving the way left until the solve no longer places a point: the
+            // stretch is placed up to where its solve stops being of one point, not to the grid's
+            // last point, and only the rest is left to a join.
+            let first_gap = scan.iter().position(|x| x.1.is_none());
+            let last_gap = scan.iter().rposition(|x| x.1.is_none());
+            if let (Some(f), Some(l)) = (first_gap, last_gap) {
+                let n = scan.len();
+                let run = scan[f..=l].iter().all(|x| x.1.is_none());
+                let ends = if run && l == n - 1 && f > 0 {
+                    Some((f - 1, f, true))
+                } else if run && f == 0 && l + 1 < n {
+                    Some((l + 1, l, false))
+                } else {
+                    None
+                };
+                if let Some((mut i, j, up)) = ends {
+                    let (mut si, sj) = (at_k(i), at_k(j));
+                    loop {
+                        let s = 0.5 * (si + sj);
+                        if s == si || s == sj {
+                            break;
+                        }
+                        let r = read(s)?;
+                        if r.1.is_none() {
+                            break;
+                        }
+                        if up {
+                            i += 1;
+                        }
+                        scan.insert(i, r);
+                        si = s;
+                    }
+                }
+            }
             let moved = scan
                 .iter()
                 .filter(|x| x.1.is_some())
@@ -1701,10 +1755,10 @@ fn trace_pair(
                     How::Placed => placed(s, true),
                     How::Joined(join) if join.covers(s) => {
                         let (x, qa, qb) = join.at((sa, sb), s);
-                        // Verified as a given contact is: on both fitted surfaces within the
-                        // tolerance, at its parameters on each, and in both faces there.
-                        if sa.eval(qa.x, qa.y).dist(x) > tol::LINEAR
-                            || sb.eval(qb.x, qb.y).dist(x) > tol::LINEAR
+                        // Verified as a given contact is: the two fitted surfaces at its
+                        // parameters on each within the tolerance of each other, as a placed
+                        // point's are, and the point in both faces there.
+                        if sa.eval(qa.x, qa.y).dist(sb.eval(qb.x, qb.y)) > tol::LINEAR
                             || locate_at(&doms[a], x, qa) == Where::Outside
                             || locate_at(&doms[b], x, qb) == Where::Outside
                         {
@@ -1761,6 +1815,20 @@ fn trace_pair(
                     None => fitted,
                 };
                 (fitted, fell.get())
+            };
+            // A join that does not hold on its own grid is a stretch not placed whole: where its
+            // end meets the fold line across it rather than along it, say.
+            let holds = match &how {
+                How::Joined(join) => {
+                    let (lo, hi) = join.span;
+                    (1..grid).all(|k| point(&how, lo + (hi - lo) * k as f64 / grid as f64).is_ok())
+                }
+                _ => true,
+            };
+            let how = match how {
+                _ if holds => how,
+                _ if moved > tol::LINEAR => return Err(partly()),
+                _ => How::Fitted,
             };
             let how = match fit(&how) {
                 (_, true) if moved > tol::LINEAR => return Err(partly()),
@@ -2619,6 +2687,10 @@ fn onto_maps(
     polish::crossing(&|q| exact(a, q), &|q| exact(b, q), uv)
 }
 
+/// A stretch's point read on a grid: its arc length, its place and parameters on the two faces
+/// where it is placed on their maps, and how far that moved it from the fitted crossing.
+type Scanned = (f64, Option<(Point3, UvPair)>, f64);
+
 /// How a stretch's points are found.
 enum How {
     /// On the fitted surfaces.
@@ -2652,7 +2724,7 @@ impl Join {
     /// The join of a stretch from `start` to `end`, each an arc length and a vertex, whose points
     /// on a grid from end to end are `scan`, where those not placed are a run up to one end.
     fn of(
-        scan: &[(f64, Option<(Point3, UvPair)>, f64)],
+        scan: &[Scanned],
         start: (f64, usize),
         end: (f64, usize),
         points: &Points,
@@ -2784,12 +2856,17 @@ impl Join {
             + p1 * (-2.0 * t3 + 3.0 * t2)
             + m1 * (h * (t3 - t2));
         let guess = self.other[0] + (self.other[1] - self.other[0]) * t;
+        // The point is halfway between the two surfaces, as a placed point is: the Hermite way
+        // keeps to the crossing only to the order of its own error, and an image is drawn through
+        // each surface within a quarter of the tolerance.
         if self.first {
             let x = sa.eval(q.x, q.y);
-            (x, q, sb.project_near(x, guess))
+            let f = sb.project_near(x, guess);
+            (x.lerp(sb.eval(f.x, f.y), 0.5), q, f)
         } else {
             let x = sb.eval(q.x, q.y);
-            (x, sa.project_near(x, guess), q)
+            let f = sa.project_near(x, guess);
+            (x.lerp(sa.eval(f.x, f.y), 0.5), f, q)
         }
     }
 }

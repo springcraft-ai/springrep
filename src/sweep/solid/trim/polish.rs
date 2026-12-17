@@ -82,6 +82,10 @@ fn pin(j: &[[f64; 4]; 3]) -> usize {
         .expect("four coordinates")
 }
 
+/// Four equations' values at a point of the four coordinates, their Jacobian there, and the point
+/// in space they stand for.
+type Equations = ([f64; 4], [[f64; 4]; 4], Point3);
+
 /// Newton's method on `equations`, four in the four coordinates from `start`, in full steps, until
 /// `settled` says the residual is found and the root is [`isolated`]. Beside a line where a sheet
 /// folds the residual hardly changes along the direction it nearly drops, and a step cut short
@@ -93,7 +97,7 @@ fn pin(j: &[[f64; 4]; 3]) -> usize {
 /// a map, or the steps do not settle.
 fn newton(
     start: [f64; 4],
-    equations: &dyn Fn([f64; 4]) -> Option<([f64; 4], [[f64; 4]; 4], Point3)>,
+    equations: &dyn Fn([f64; 4]) -> Option<Equations>,
     settled: &dyn Fn(&[f64; 4]) -> bool,
 ) -> Result<(Point3, [f64; 4]), Refused> {
     let mut c = start;
