@@ -1765,13 +1765,15 @@ impl<'a> Work<'a> {
                 ));
             };
             let (sa, sb) = (&self.faces[fa].dom.surface, &self.faces[fb].dom.surface);
-            let on = |p: Point3| {
-                csi::signed_distance(sa, p).abs() <= tol::LINEAR
-                    && csi::signed_distance(sb, p).abs() <= tol::LINEAR
+            // How far `p` lies off the farther of the two surfaces.
+            let off = |p: Point3| {
+                csi::signed_distance(sa, p)
+                    .abs()
+                    .max(csi::signed_distance(sb, p).abs())
             };
-            let refused = || {
+            let refused = |why: String| {
                 Error::InvalidInput(format!(
-                    "the contact given for faces {} and {} does not lie on both",
+                    "the contact given for faces {} and {} does not lie on both: {why}",
                     c.faces[0].index(),
                     c.faces[1].index()
                 ))
@@ -1779,8 +1781,17 @@ impl<'a> Work<'a> {
             match &c.at {
                 Touched::Along(curve, r) => {
                     let at = |k: usize| r.0 + (r.1 - r.0) * k as f64 / STEPS as f64;
-                    if !(0..=STEPS).all(|k| on(curve.eval(at(k)))) {
-                        return Err(refused());
+                    if let Some(p) = (0..=STEPS)
+                        .map(|k| curve.eval(at(k)))
+                        .find(|&p| !(off(p) <= tol::LINEAR))
+                    {
+                        return Err(refused(format!(
+                            "its curve passes {:.1e} off one at ({:.6}, {:.6}, {:.6})",
+                            off(p),
+                            p.x,
+                            p.y,
+                            p.z
+                        )));
                     }
                     self.contacts
                         .entry((fa, fb))
@@ -1790,8 +1801,18 @@ impl<'a> Work<'a> {
                 &Touched::At(p) => {
                     let (ua, ub) = (sa.project(p), sb.project(p));
                     let na = sa.normal(ua.x, ua.y);
-                    if !on(p) || na.cross(sb.normal(ub.x, ub.y)).norm() > tol::TANGENT {
-                        return Err(refused());
+                    let at = format!("at ({:.6}, {:.6}, {:.6})", p.x, p.y, p.z);
+                    if !(off(p) <= tol::LINEAR) {
+                        return Err(refused(format!(
+                            "its point lies {:.1e} off one {at}",
+                            off(p)
+                        )));
+                    }
+                    let sine = na.cross(sb.normal(ub.x, ub.y)).norm();
+                    if !(sine <= tol::TANGENT) {
+                        return Err(refused(format!(
+                            "their normals part by a sine of {sine:.1e} {at}"
+                        )));
                     }
                     let (_, du, _) = sa.d1(ua.x, ua.y);
                     let e0 = du.unit_or_zero();
@@ -1803,7 +1824,9 @@ impl<'a> Work<'a> {
                         })
                         .fold(f64::INFINITY, f64::min);
                     if reach.is_nan() || reach <= 0.0 {
-                        return Err(refused());
+                        return Err(refused(format!(
+                            "they stay within the tolerance of each other nowhere about it {at}"
+                        )));
                     }
                     self.touched
                         .entry((fa, fb))
