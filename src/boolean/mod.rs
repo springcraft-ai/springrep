@@ -2659,8 +2659,7 @@ impl<'a> Work<'a> {
                         self.bases[*bi].curve.as_ref().is_some_and(|c| {
                             let (t0, t1) = (ts[k], ts[k + 1]);
                             let a = c.eval(t0);
-                            a.dist(c.eval(t1)) <= reach
-                                && a.dist(c.eval(0.5 * (t0 + t1))) <= reach
+                            a.dist(c.eval(t1)) <= reach && a.dist(c.eval(0.5 * (t0 + t1))) <= reach
                         })
                     })
                     .collect()
