@@ -782,6 +782,9 @@ enum Place {
 /// The chain and the ball.
 struct Roll<'a> {
     body: &'a Brep,
+    /// Two sections in one span found by fitting to touch different faces,
+    /// in the raw parameter used to scan for crossings before fitting.
+    missed: &'a std::cell::Cell<Option<[f64; 2]>>,
     links: Vec<Link>,
     closed: bool,
     total: f64,
@@ -1787,7 +1790,12 @@ impl Roll<'_> {
         }
         let mut faces = self.about(i, k);
         for sl in slides() {
-            if !faces.contains(&sl.onto) && self.beyond(sl, p).is_some_and(|d| d > 0.0) {
+            // A projection clamped to the limit of a fitted surface need not
+            // lie beyond its edge, even when the ball already touches the
+            // next face. Only a normal foot can rule that face out.
+            if !faces.contains(&sl.onto)
+                && (!square(p, nrm) || self.beyond(sl, p).is_some_and(|d| d > 0.0))
+            {
                 faces.push(sl.onto);
             }
         }
@@ -2135,7 +2143,7 @@ impl Roll<'_> {
     /// as a corner's patch is between a root's round and the underside; each own face's scan
     /// finds the crossing over its own edge. A change between own faces is a junction's
     /// ([`Roll::crossing`]).
-    fn slid(&self, k: usize, own: FaceId, lo: f64, hi: f64) -> Result<Slid> {
+    fn slid(&self, k: usize, own: FaceId, lo: f64, hi: f64, extra: &[f64]) -> Result<Slid> {
         /// Where side `k`'s contact lies: on the own face, on a slide's far face, or on neither.
         #[derive(Clone, Copy, PartialEq)]
         enum At {
@@ -2179,8 +2187,29 @@ impl Roll<'_> {
         };
         let step = (hi - lo) / steps as f64;
         let mut before = on(lo)?;
-        for m in 1..=steps {
-            let t = lo + step * m as f64;
+        // Keep the scan's original brackets except where a fit found another
+        // contact. A closed chain's scan starts before its first vertex.
+        let mut samples: Vec<_> = (1..=steps).map(|m| lo + step * m as f64).collect();
+        if !extra.is_empty() {
+            samples.extend(
+                extra
+                    .iter()
+                    .map(|&s| {
+                        if self.closed {
+                            lo + self.wrap(s - lo)
+                        } else {
+                            s
+                        }
+                    })
+                    .filter(|&t| t > lo && t < hi),
+            );
+            samples.sort_by(f64::total_cmp);
+            samples.dedup();
+        }
+        let mut last = lo;
+        for t in samples {
+            let step = if extra.is_empty() { step } else { t - last };
+            last = t;
             let here = on(t)?;
             for si in [before, here].into_iter().filter_map(far) {
                 out.far[si] = true;
@@ -4387,6 +4416,16 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
             let s = roll.section_at(roll.place_in(link, t), Some(near.guess()))?;
             halfway.push(s);
             if s.face != mid.face {
+                if roll.shape.ball()
+                    && roll.slides.iter().any(|sl| {
+                        let k = sl.k;
+                        [s.face[k], mid.face[k]] == [sl.onto, sl.own]
+                            || [s.face[k], mid.face[k]] == [sl.own, sl.onto]
+                    })
+                {
+                    roll.missed
+                        .set(Some([t, 0.5 * (a + b)].map(|u| roll.raw_of(roll.place(u)))));
+                }
                 return unsupported("whose contact changes face inside a segment");
             }
             for v in [0.0, 0.25, 0.5, 0.75, 1.0] {
@@ -5754,19 +5793,37 @@ fn swept_past(
     let rimmed = std::cell::Cell::new(false);
     let chordable = std::cell::Cell::new(false);
     let mut attempt = |ride: bool, chord: bool| {
-        let roll_by = |spine: bool, join: bool, chord: bool, joined: &mut bool| {
-            rolled(
-                ctx, body, picked, shape, from, names, spine, join, joined, spines, past, square,
-                false, ride, &rimmed, chord, &chordable,
-            )
+        let run = |spine: bool, join: bool, chord: bool, joined: &mut bool, limits: bool| {
+            // A short excursion onto a tangent face can fall between scan
+            // points. Feed both witnesses back through the crossing search:
+            // it must still bracket the shared edge, and the cuts must be
+            // known before parameterizing, fitting and trimming the strip.
+            // Stop if the scan cannot reproduce the switch, and bound the
+            // number of refinements as for changes within a scan step.
+            let mut extra = Vec::new();
+            loop {
+                let missed = std::cell::Cell::new(None);
+                let result = rolled(
+                    ctx, body, picked, shape, from, names, spine, join, joined, spines, past,
+                    square, limits, ride, &rimmed, chord, &chordable, &extra, &missed,
+                );
+                let Some(pair) = missed.get() else {
+                    return result;
+                };
+                if result.is_ok()
+                    || matches!(result, Err(Error::Canceled))
+                    || extra.len() >= 16
+                    || pair.iter().all(|t| extra.contains(t))
+                {
+                    return result;
+                }
+                extra.extend(pair);
+            }
         };
+        let roll_by =
+            |spine, join, chord, joined: &mut bool| run(spine, join, chord, joined, false);
         let roll = |spine: bool, join: bool, joined: &mut bool| roll_by(spine, join, chord, joined);
-        let limited = |join: bool, joined: &mut bool| {
-            rolled(
-                ctx, body, picked, shape, from, names, false, join, joined, spines, past, square,
-                true, ride, &rimmed, chord, &chordable,
-            )
-        };
+        let limited = |join: bool, joined: &mut bool| run(false, join, chord, joined, true);
         roll(false, join, &mut joined)
             // Where the ball has run on ahead of the chain to an end it dies out at, the chain's
             // own sections there fold however they are taken: a chord's are tried at once.
@@ -5952,6 +6009,8 @@ fn rolled(
     rimmed: &std::cell::Cell<bool>,
     chord: bool,
     chordable: &std::cell::Cell<bool>,
+    extra: &[f64],
+    missed: &std::cell::Cell<Option<[f64; 2]>>,
 ) -> Result<Brep> {
     *joined = false;
     if picked.iter().any(|pk| body.edge(pk.edge).curve.is_none()) {
@@ -6224,6 +6283,7 @@ fn rolled(
     }
     let mut roll = Roll {
         body,
+        missed,
         links,
         closed,
         total,
@@ -6473,7 +6533,7 @@ fn rolled(
                 end_s(&roll, &ends, &trims, false, v),
             ),
         };
-        let found = roll.slid(k, own, lo, hi)?;
+        let found = roll.slid(k, own, lo, hi, extra)?;
         let margin = 1e-9 * total.max(1.0);
         let inside = |t: f64| closed || (t > lo + margin && t < hi - margin);
         for (si, t) in found.crossings {
