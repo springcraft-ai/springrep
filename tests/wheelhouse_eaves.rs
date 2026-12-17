@@ -22,7 +22,7 @@ use springrep::{
     primitive::block,
     profile::{NamedSegment, Profile},
     sweep::extrude,
-    topo::{Brep, EdgeId, FaceId},
+    topo::{Brep, EdgeId, FaceId, PCurve},
 };
 
 /// A corner of an outline, and the centre of the short arc on to the next corner where there is
@@ -1328,8 +1328,46 @@ fn assert_corner_round_up(eaves: &Brep, rim: f64) {
             continue;
         };
         let ((a, z), (lo, hi)) = s.domain();
+        // The two contact edges run along u at the limits of v. Take the
+        // support across each edge, not just any surface near the contact.
+        let supports = [lo, hi].map(|v| {
+            let c = face
+                .loops
+                .iter()
+                .flat_map(|&lp| &b.lp(lp).coedges)
+                .copied()
+                .find(|&c| {
+                    matches!(b.coedge(c).pcurve, PCurve::Affine { origin, dir }
+                        if origin.y == v && dir.y == 0.0)
+                })
+                .expect("a contact edge along the strip");
+            let e = b.coedge(c).edge;
+            let other = b
+                .edge_uses(e)
+                .iter()
+                .copied()
+                .find(|&o| o != c)
+                .expect("a support across the contact edge");
+            (b.edge(e), b.face(b.coedge_face(other)))
+        });
         for i in 1..16 {
             let u = a + (z - a) * i as f64 / 16.0;
+            for (v, (edge, support)) in [lo, hi].into_iter().zip(supports) {
+                let q = s.eval(u, v);
+                assert!((edge.range.0..=edge.range.1).contains(&u));
+                assert!(edge.curve.as_ref().unwrap().eval(u).dist(q) < 1e-6);
+                let uv = support.surface.project(q);
+                let gap = support.surface.eval(uv.x, uv.y).dist(q);
+                assert!(gap < 1e-6, "{rim}: {q:?} is {gap} from its support");
+                let n = face.surface.normal(u, v) * if face.reversed { -1.0 } else { 1.0 };
+                let m =
+                    support.surface.normal(uv.x, uv.y) * if support.reversed { -1.0 } else { 1.0 };
+                let crease = n.cross(m).norm();
+                assert!(
+                    crease < 1e-6 && n.dot(m) > 0.0,
+                    "{rim}: crease of {crease} at {q:?}"
+                );
+            }
             let p = s.eval(u, lo);
             corners.insert((p.x > 0.0, p.y > 0.0));
             let n = face.surface.normal(u, lo);

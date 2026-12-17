@@ -4454,6 +4454,29 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
                 return folds_back(roll.shape.ball());
             }
         }
+        // Where the ball slides between fitted faces, a small error in a
+        // short contact curve can still leave a crease. Its normal must
+        // follow the ball's radius at the samples and between them. Express
+        // the angular miss as a gap over the resolved length.
+        if worst <= FIT * tol::LINEAR
+            && roll.shape.steady_ball()
+            && !roll.slides.is_empty()
+            && mid
+                .face
+                .iter()
+                .any(|&f| matches!(roll.surface(f), Surface::Nurbs(_)))
+        {
+            let samples = params.iter().copied().zip(&secs).skip(1).take(n - 1);
+            let between = params.windows(2).map(|w| 0.5 * (w[0] + w[1])).zip(&halfway);
+            for (t, sec) in samples.chain(between) {
+                for (k, v) in [(0, 0.0), (1, 1.0)] {
+                    let (_, du, dv) = surface.d1(t, v);
+                    let radial = (sec.contact[k] - sec.centre).unit_or_zero();
+                    let crease = du.cross(dv).unit_or_zero().cross(radial).norm();
+                    worst = worst.max(FIT * tol::RESOLVED * crease);
+                }
+            }
+        }
         from = Some(secs[0].guess());
         let moved = secs[0].centre != found[0].centre || secs[0].face != found[0].face;
         before = (!moved).then_some((found, halfway));
