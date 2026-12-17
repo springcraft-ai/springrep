@@ -989,12 +989,43 @@ pub(crate) fn meridians(
         } else {
             p[0]
         };
-        let inside = (us.0..=us.1).contains(&u) && (span.0..=span.1).contains(&p[1]);
+        // Whether the zero lies on the face and in the span is read from a box that holds it, not
+        // from where Newton's last step put it: a zero at an end of the span, as where a motion
+        // starts with both its axes in a meridian's plane, lands either side of the end as
+        // rounding has it. `K` of a box that holds one zero holds that zero and is narrower, so
+        // taken again until it stops narrowing it is the zero to rounding; a box that reaches the
+        // face and the span may hold a zero of theirs, and is kept.
+        let mut tight = k;
+        for _ in 0..8 {
+            let Krawczyk::One(next) = krawczyk(torus, motion, tight) else {
+                break;
+            };
+            let narrower = (0..2).any(|i| next[i].hi - next[i].lo < tight[i].hi - tight[i].lo);
+            tight = next;
+            if !narrower {
+                break;
+            }
+        }
+        let reaches = |x: Iv, (lo, hi): (f64, f64)| x.lo <= hi && x.hi >= lo;
+        let inside = (whole || reaches(tight[0], us)) && reaches(tight[1], span);
+        let (u, tau) = (
+            if whole { u } else { u.clamp(us.0, us.1) },
+            p[1].clamp(span.0, span.1),
+        );
+        // Round a whole turn `u` and `u + 2π` are one meridian.
+        let apart = |a: f64, b: f64| {
+            let d = (a - b).abs();
+            if whole {
+                d.min(std::f64::consts::TAU - d)
+            } else {
+                d
+            }
+        };
         let again = out
             .iter()
-            .any(|q| (q[1] - p[1]).abs() <= 1e-12 * full[1] && (q[0] - u).abs() <= 1e-12 * full[0]);
+            .any(|q| (q[1] - tau).abs() <= 1e-12 * full[1] && apart(q[0], u) <= 1e-12 * full[0]);
         if inside && !again {
-            out.push([u, p[1]]);
+            out.push([u, tau]);
         }
     }
     out.sort_by(|p, q| p[1].total_cmp(&q[1]));
