@@ -20,11 +20,24 @@ pub(super) type Sheet<'e> = &'e dyn Fn(Vec2) -> Option<(Point3, Vec3, Vec3)>;
 
 /// A function of a sheet's plane coordinates that is zero on a line where the sheet folds and
 /// changes sign across it, with its gradient.
+// The trim refuses a crossing that runs across a fold between its ends; splitting it there, at
+// [`on_fold`], is to come.
+#[allow(dead_code)]
 pub(super) type Fold<'e> = &'e dyn Fn(Vec2) -> Option<(f64, Vec2)>;
 
 /// A point where two sheets cross: the point, halfway between the two maps' points, and its plane
 /// coordinates on each.
 pub(super) type Placed = (Point3, (Vec2, Vec2));
+
+/// Why a solve found no point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refused {
+    /// It settled where the equations are near singular: what it settled on is not one point.
+    NotOne,
+    /// It did not settle: a step was singular or left a map, the steps went on, or it reached
+    /// another root than the one its start was near.
+    Unsettled,
+}
 
 fn four((qa, qb): (Vec2, Vec2)) -> [f64; 4] {
     [qa.x, qa.y, qb.x, qb.y]
@@ -69,51 +82,55 @@ fn pin(j: &[[f64; 4]; 3]) -> usize {
         .expect("four coordinates")
 }
 
-/// Newton's method on `equations`, four in the four coordinates from `start`, each step halved
-/// until it lowers `merit` (Nocedal and Wright 2006, ch. 11), until `settled` says the residual
-/// is found and the root is [`isolated`]. `None` where a step can no longer lower it, or the
-/// answer is not isolated.
+/// Newton's method on `equations`, four in the four coordinates from `start`, in full steps, until
+/// `settled` says the residual is found and the root is [`isolated`]. Beside a line where a sheet
+/// folds the residual hardly changes along the direction it nearly drops, and a step cut short
+/// until the residual falls crawls there; Newton's full steps do not.
+///
+/// A root Newton's method reaches from `start` lies within twice its first step of it where
+/// Kantorovich's condition holds (Ortega and Rheinboldt 1970, 12.6.2): one further away is
+/// another root than the one the start was near, and is refused. Refused too where a step leaves
+/// a map, or the steps do not settle.
 fn newton(
     start: [f64; 4],
     equations: &dyn Fn([f64; 4]) -> Option<([f64; 4], [[f64; 4]; 4], Point3)>,
-    merit: &dyn Fn(&[f64; 4]) -> f64,
     settled: &dyn Fn(&[f64; 4]) -> bool,
-) -> Option<(Point3, [f64; 4])> {
+) -> Result<(Point3, [f64; 4]), Refused> {
     let mut c = start;
-    let (mut f, mut j, mut x) = equations(c)?;
+    let (mut f, mut j, mut x) = equations(c).ok_or(Refused::Unsettled)?;
+    let mut first: Option<f64> = None;
     for _ in 0..32 {
         if settled(&f) {
-            return isolated(&j, &f, &c).then_some((x, c));
+            let far = norm(&std::array::from_fn::<f64, 4, _>(|k| c[k] - start[k]));
+            if far > 2.0 * first.unwrap_or(0.0) {
+                return Err(Refused::Unsettled);
+            }
+            return if isolated(&j, &f, &c) {
+                Ok((x, c))
+            } else {
+                Err(Refused::NotOne)
+            };
         }
         let step = solve4(std::array::from_fn(|i| {
             std::array::from_fn(|k| if k < 4 { j[i][k] } else { -f[i] })
-        }))?;
-        let mut t = 1.0;
-        loop {
-            let next: [f64; 4] = std::array::from_fn(|k| c[k] + t * step[k]);
-            if let Some((nf, nj, nx)) = equations(next)
-                && merit(&nf) < merit(&f)
-            {
-                (c, f, j, x) = (next, nf, nj, nx);
-                break;
-            }
-            t *= 0.5;
-            if t < f64::EPSILON {
-                return (settled(&f) && isolated(&j, &f, &c)).then_some((x, c));
-            }
-        }
+        }))
+        .ok_or(Refused::NotOne)?;
+        first.get_or_insert(norm(&step));
+        c = std::array::from_fn(|k| c[k] + step[k]);
+        (f, j, x) = equations(c).ok_or(Refused::Unsettled)?;
     }
-    None
+    Err(Refused::Unsettled)
 }
 
 /// Whether the root a solve settled on at `c`, with residual `f` and Jacobian `j` there, is
-/// near and alone, a check in floating point and not a proof: Newton's next step, which
-/// `‖J⁻¹‖ ‖f‖` bounds, is at the rounding of the coordinates; and `J`'s smallest singular value,
-/// which `1/‖J⁻¹‖` bounds below (the Frobenius norm bounds the spectral one above), clears
-/// `√ε ‖J‖`, the rank a Jacobian worked out in floating point can be told to have (Golub and
-/// Van Loan 2013, §5.4.1). A root where the equations are near singular is not one point.
+/// near and alone, a check in floating point and not a proof. Alone: `J`'s smallest singular
+/// value, which `1/‖J⁻¹‖` bounds below (the Frobenius norm bounds the spectral one above),
+/// clears `√ε ‖J‖`, the rank a Jacobian worked out in floating point can be told to have (Golub
+/// and Van Loan 2013, §5.4.1); a root where the equations are near singular is not one point.
+/// Near: Newton's next step, which `‖J⁻¹‖ ‖f‖` bounds, is within `√ε` of the coordinates' size,
+/// what a residual at rounding leaves of a root of the condition the first test allows.
 fn isolated(j: &[[f64; 4]; 4], f: &[f64; 4], c: &[f64; 4]) -> bool {
-    let mut inv = 0.0;
+    let mut inv: f64 = 0.0;
     for k in 0..4 {
         let Some(col) = solve4(std::array::from_fn(|i| {
             std::array::from_fn(|l| match l {
@@ -127,14 +144,15 @@ fn isolated(j: &[[f64; 4]; 4], f: &[f64; 4], c: &[f64; 4]) -> bool {
     }
     let inv = inv.sqrt();
     let size = norm(&j.iter().flatten().copied().collect::<Vec<_>>());
-    inv * norm(f) <= 1e-12 * (1.0 + norm(c)) && 1.0 / inv >= f64::EPSILON.sqrt() * size
+    inv * norm(f) <= f64::EPSILON.sqrt() * (1.0 + norm(c))
+        && 1.0 / inv >= f64::EPSILON.sqrt() * size
 }
 
 /// The crossing of sheets `a` and `b` from `start`, their plane coordinates on a point of their
 /// fitted surfaces' crossing, with the coordinate the crossing leans on most held there.
-pub(super) fn crossing(a: Sheet, b: Sheet, start: (Vec2, Vec2)) -> Option<Placed> {
+pub(super) fn crossing(a: Sheet, b: Sheet, start: (Vec2, Vec2)) -> Result<Placed, Refused> {
     let c0 = four(start);
-    let (_, j0, x0) = gap(a, b, c0)?;
+    let (_, j0, x0) = gap(a, b, c0).ok_or(Refused::Unsettled)?;
     let k = pin(&j0);
     // The gap is found when it is at the rounding of the points' size.
     let settled = 1e-13 * (1.0 + x0.norm());
@@ -144,30 +162,38 @@ pub(super) fn crossing(a: Sheet, b: Sheet, start: (Vec2, Vec2)) -> Option<Placed
         row[k] = 1.0;
         Some(([f[0], f[1], f[2], c[k] - c0[k]], [j[0], j[1], j[2], row], x))
     };
-    newton(c0, &equations, &|f| norm(f), &|f| norm(&f[..3]) <= settled)
-        .map(|(x, c)| (x, pair(c)))
+    newton(c0, &equations, &|f| norm(&f[..3]) <= settled).map(|(x, c)| (x, pair(c)))
 }
 
 /// The point where the crossing of sheets `a` and `b` meets the line where `b` folds, the zero of
 /// `fold`: four equations, the gap and the fold, in the four coordinates, from `start`.
-pub(super) fn on_fold(a: Sheet, b: Sheet, fold: Fold, start: (Vec2, Vec2)) -> Option<Placed> {
+#[allow(dead_code)]
+pub(super) fn on_fold(
+    a: Sheet,
+    b: Sheet,
+    fold: Fold,
+    start: (Vec2, Vec2),
+) -> Result<Placed, Refused> {
     let c0 = four(start);
-    let (_, _, x0) = gap(a, b, c0)?;
-    let (_, g0) = fold(start.1)?;
-    // The fold's value over its gradient is the distance to its zero in the plane: the merit
-    // weighs it so, in the plane's units as the gap's derivatives are.
+    let (_, _, x0) = gap(a, b, c0).ok_or(Refused::Unsettled)?;
+    let (_, g0) = fold(start.1).ok_or(Refused::Unsettled)?;
+    // The fold's value over its gradient is the distance to its zero in the plane: it is
+    // settled when that is at rounding.
     let w = 1.0 / g0.norm();
     if !w.is_finite() {
-        return None;
+        return Err(Refused::NotOne);
     }
     let settled = 1e-13 * (1.0 + x0.norm());
     let equations = |c: [f64; 4]| {
         let (f, j, x) = gap(a, b, c)?;
         let (g, dg) = fold(pair(c).1)?;
-        Some(([f[0], f[1], f[2], g], [j[0], j[1], j[2], [0.0, 0.0, dg.x, dg.y]], x))
+        Some((
+            [f[0], f[1], f[2], g],
+            [j[0], j[1], j[2], [0.0, 0.0, dg.x, dg.y]],
+            x,
+        ))
     };
-    let merit = |f: &[f64; 4]| norm(&[f[0], f[1], f[2], f[3] * w]);
-    newton(c0, &equations, &merit, &|f| {
+    newton(c0, &equations, &|f| {
         norm(&f[..3]) <= settled && (f[3] * w).abs() <= settled
     })
     .map(|(x, c)| (x, pair(c)))
@@ -213,14 +239,19 @@ mod tests {
         for v in [0.6, -0.6] {
             let (qa, qb) = on_crossing(v);
             let (x, (pa, pb)) = crossing(&plane, &cusp, (qa, qb)).expect("the crossing is placed");
-            assert!((pa - qa).norm() <= 1e-14 && (pb - qb).norm() <= 1e-14, "v = {v}");
+            assert!(
+                (pa - qa).norm() <= 1e-14 && (pb - qb).norm() <= 1e-14,
+                "v = {v}"
+            );
             assert!(x.dist(cusp(qb).unwrap().0) <= 1e-14, "v = {v}");
         }
     }
 
     #[test]
     fn a_crossing_beside_a_fold_is_placed_on_its_own_side() {
-        for v in [0.2, 0.05, 0.01, 0.002, 2e-4, -2e-4, -0.002, -0.01, -0.05, -0.2] {
+        for v in [
+            0.2, 0.05, 0.01, 0.002, 2e-4, -2e-4, -0.002, -0.01, -0.05, -0.2,
+        ] {
             // A start as a fit leaves it: a hair off across the crossing, and far along the
             // direction the folding sheet hardly moves in.
             let (qa, qb) = on_crossing(v);
@@ -231,9 +262,15 @@ mod tests {
             let (x, (pa, pb)) = crossing(&plane, &cusp, start).expect("the crossing is placed");
             let w = pb.y;
             assert!(w * v > 0.0, "v = {v}: placed on the other side, at {w}");
-            assert!((w - v).abs() <= 0.2 * v.abs(), "v = {v}: placed far along, at {w}");
+            assert!(
+                (w - v).abs() <= 0.2 * v.abs(),
+                "v = {v}: placed far along, at {w}"
+            );
             let (ea, eb) = on_crossing(w);
-            assert!((pa - ea).norm() <= 1e-10 && (pb - eb).norm() <= 1e-10, "v = {v}");
+            assert!(
+                (pa - ea).norm() <= 1e-10 && (pb - eb).norm() <= 1e-10,
+                "v = {v}"
+            );
             assert!(x.dist(cusp(pb).unwrap().0) <= 1e-12, "v = {v}");
         }
     }
@@ -250,7 +287,10 @@ mod tests {
             let w = pb.y;
             assert!(w * v < 0.0, "v = {v}: settled at {w}");
             let (ea, eb) = on_crossing(w);
-            assert!((pa - ea).norm() <= 1e-10 && (pb - eb).norm() <= 1e-10, "v = {v}");
+            assert!(
+                (pa - ea).norm() <= 1e-10 && (pb - eb).norm() <= 1e-10,
+                "v = {v}"
+            );
             assert!(x.dist(cusp(eb).unwrap().0) <= 1e-12, "v = {v}");
         }
     }
@@ -281,6 +321,6 @@ mod tests {
         };
         let fold = |q: Vec2| Some((2.0 * q.y, Vec2::new(0.0, 2.0)));
         let start = (Vec2::new(0.3, 1e-6), Vec2::new(0.3, 1e-3));
-        assert!(on_fold(&flat, &cusp, &fold, start).is_none());
+        assert_eq!(on_fold(&flat, &cusp, &fold, start), Err(Refused::NotOne));
     }
 }

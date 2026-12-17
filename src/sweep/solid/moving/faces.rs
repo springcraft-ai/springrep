@@ -97,6 +97,7 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
                 cusp_split,
             )?;
             made.extend(sides.into_iter().map(|mut s| {
+                s.plane = Some(k);
                 if refused.is_some() {
                     s.folds = true;
                     s.doubt.clone_from(&refused);
@@ -608,6 +609,7 @@ fn make_sides(
             doubt: None,
             inner,
             edge: None,
+            plane: None,
         });
     }
     let dropped = if had_fins {

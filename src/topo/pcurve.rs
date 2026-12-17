@@ -85,6 +85,20 @@ pub(crate) fn fit_spline(
     range: (f64, f64),
     pts: &[Vec2],
 ) -> Option<BSpline> {
+    fit_spline_guided(s, curve, range, pts, &|_, uv| uv)
+}
+
+/// [`fit_spline`], each point it settles onto the curve started from `guide(t, guess)` for the
+/// curve's point at `t` rather than from the guess: where `s` nearly drops a direction, as beside
+/// a line where it folds, many parameters reach a point within the fit, and a caller that knows
+/// which the curve runs through says so.
+pub(crate) fn fit_spline_guided(
+    s: &Surface,
+    curve: &Curve,
+    range: (f64, f64),
+    pts: &[Vec2],
+    guide: &dyn Fn(f64, Vec2) -> Vec2,
+) -> Option<BSpline> {
     let (lo, hi) = range;
     if pts.len() < 2 || hi <= lo {
         return None;
@@ -127,7 +141,7 @@ pub(crate) fn fit_spline(
             continue;
         }
         let p = curve.eval(t);
-        if let Some(q) = settle(s, p, *q, held) {
+        if let Some(q) = settle(s, p, guide(t, *q), held) {
             ts.push(t);
             uvs.push(q);
         }
@@ -156,7 +170,7 @@ pub(crate) fn fit_spline(
                 if mid > ts[i] + spacing && mid < ts[i + 1] - spacing {
                     let guess = spline_uv(&spline, mid);
                     next_t.push(mid);
-                    next_uv.push(settle(s, curve.eval(mid), guess, held)?);
+                    next_uv.push(settle(s, curve.eval(mid), guide(mid, guess), held)?);
                 }
                 break;
             }

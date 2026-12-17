@@ -213,7 +213,16 @@ fn trimmed(run: &Run, body: &Brep, motion: &Motion, feature: &str) -> Result<Bre
     let mut reach = trim::Reach::new(body, motion, (0.0, 1.0))
         .ok_or_else(|| Error::Unsupported("no closed-form depth".into()))?;
     reach.hair = reach.hair.max(tol::LINEAR);
-    trim::crossed(faces, pool, pieces, &pinches, &images, &reach)
+    trim::crossed(
+        faces,
+        pool,
+        pieces,
+        &pinches,
+        &images,
+        &|_, _| None,
+        &[],
+        &reach,
+    )
 }
 
 /// A span's vertices and pieces that are the span before's, each by its place in that span.
@@ -609,6 +618,9 @@ struct Side {
     inner: bool,
     /// The edge whose plane of (τ, edge parameter) its surface is fitted at, for an edge's face.
     edge: Option<usize>,
+    /// For a face's sheet, which of the face's grazing curves ([`charmap::CharMap::of`]) has the
+    /// plane its surface is fitted over.
+    plane: Option<usize>,
 }
 
 /// A stretch of the motion's parameter, and whether a face moves within its own surface at each
@@ -1005,12 +1017,56 @@ impl<'a> Ctx<'a> {
                 .map(|(&p, im)| (p, vec![im.clone()]))
                 .collect(),
         };
+        // Each spline sheet's own map over the plane its surface is fitted over, whose two
+        // coordinates are the surface's parameters: the trim places the crossings it finds on the
+        // fitted surfaces on these. A plane or an extrusion is taken only where the map lies on it
+        // within rounding, and has none.
+        let whole: Vec<&Side> = self.sides.iter().filter(|s| s.whole).collect();
+        let mut maps: HashMap<usize, Vec<charmap::CharMap>> = HashMap::default();
+        for s in &whole {
+            if s.edge.is_none() && s.plane.is_some() && !maps.contains_key(&s.owner) {
+                maps.insert(s.owner, charmap::CharMap::of(self, s.owner)?);
+            }
+        }
+        let exact = |i: usize, q: Vec2| -> Option<(Point3, Vec3, Vec3)> {
+            let side = whole.get(i)?;
+            if !matches!(side.face.surface, Surface::Nurbs(_)) {
+                return None;
+            }
+            let pose = self.motion.pose_jet(Jet::var(0, q.x))?;
+            let p = match (side.edge, side.plane) {
+                (Some(e), _) => {
+                    let (p, d) = self.edges[e].curve.d1(q.y);
+                    let p = Jet3::new(
+                        Jet::constant(p.x) + (Jet::var(1, q.y) - Jet::constant(q.y)).scale(d.x),
+                        Jet::constant(p.y) + (Jet::var(1, q.y) - Jet::constant(q.y)).scale(d.y),
+                        Jet::constant(p.z) + (Jet::var(1, q.y) - Jet::constant(q.y)).scale(d.z),
+                    );
+                    pose.point(p)
+                }
+                (None, Some(k)) => maps.get(&side.owner)?.get(k)?.sheet_jet(q)?.0,
+                (None, None) => return None,
+            };
+            Some((p.value(), p.d1(0), p.d1(1)))
+        };
+        // Which sheet each face lies on: the faces on the two sides of a line where a sheet
+        // folds carry the same one.
+        let sheets: Vec<Option<(usize, usize)>> = whole
+            .iter()
+            .map(|s| match (s.edge, s.plane) {
+                (Some(e), _) => Some((usize::MAX, e)),
+                (None, Some(k)) => Some((s.owner, k)),
+                (None, None) => None,
+            })
+            .collect();
         trim::crossed(
             faces,
             self.pool.clone(),
             self.pieces.clone(),
             &self.pinches,
             &images,
+            &exact,
+            &sheets,
             reach,
         )
     }

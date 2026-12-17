@@ -478,6 +478,7 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
                     // An edge sweeps its face across the way it moves, not along an envelope.
                     inner: false,
                     edge: Some(e),
+                    plane: None,
                 });
             }
         }

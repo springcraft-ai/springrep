@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+use super::polish;
 use super::{Reach, Sub, cut_trim, pinch, still};
 use crate::{
     Error, Result,
@@ -30,7 +31,7 @@ use crate::{
     math::{Aabb, Point3, Vec2, Vec3},
     sweep::solid::grazing::FIT,
     tol,
-    topo::pcurve::fit_spline,
+    topo::pcurve::{fit_spline, fit_spline_guided},
 };
 
 /// A search for where a piece passes through a face on a spline surface: the piece and the
@@ -96,17 +97,27 @@ struct Stretch {
     /// on a spline surface that crosses itself a point of space has two, and only these say
     /// which sheet the curve runs on.
     sheets: Option<Rc<Vec<(Point3, Vec2, Vec2)>>>,
+    /// Whether the curve and its samples are placed on the faces' sheets' maps.
+    placed: bool,
 }
 
 /// The solid `faces` bound once each is cut where the others pass through it and keeps what
 /// `reach` does not reach into. `faces` lie on `pieces` between the vertices of `pool`, and
 /// share every piece of their boundaries in pairs.
+///
+/// `exact` gives, where it can, face `i`'s sheet's own point at parameters `q` of its surface and
+/// its derivatives along the two: each crossing found on the fitted surfaces is placed on those
+/// (see [`polish`]); `sheets` names the sheet each face lies on, where it is known, so that a
+/// piece between two faces of one sheet is a line where that sheet folds.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::sweep::solid) fn crossed(
     faces: Vec<OutFace>,
     mut pool: Vec<Point3>,
     mut pieces: Vec<PieceGeom>,
     pinches: &[usize],
     images: &Images,
+    exact: Exact,
+    sheets: &[Option<(usize, usize)>],
     reach: &Reach,
 ) -> Result<Brep> {
     let doms: Vec<Domain> = faces
@@ -793,7 +804,7 @@ pub(in crate::sweep::solid) fn crossed(
         .collect();
     let traced: Vec<_> = traces
         .iter()
-        .map(|trace| trace.run(&surfaces, &doms, &boxes, &pool, reach))
+        .map(|trace| trace.run(&surfaces, &doms, &boxes, &pool, (exact, sheets), reach))
         .collect::<Result<_>>()?;
     let base = pool.len();
     for (trace, found) in traces.iter().zip(traced) {
@@ -852,7 +863,7 @@ pub(in crate::sweep::solid) fn crossed(
                     vs.push(v);
                 }
                 let found = Trace::new(&faces, &doms, &pool, &subs, &contacts, (a, b), vs, &[v])
-                    .run(&surfaces, &doms, &boxes, &pool, reach)?;
+                    .run(&surfaces, &doms, &boxes, &pool, (exact, sheets), reach)?;
                 let base = pool.len();
                 let traced = take_up(&mut pool, base, (a, b), found);
                 more |= !traced.is_empty();
@@ -939,11 +950,40 @@ pub(in crate::sweep::solid) fn crossed(
                 // On a spline surface, which may pass through itself, the curve's image is drawn
                 // through them: a point's projection could fall on another sheet.
                 Some(uvs) if matches!(s, Surface::Nurbs(_)) => {
-                    let spline = fit_spline(s, &st.curve, st.range, &uvs).ok_or_else(|| {
-                        Error::Numerical(
-                            "a swept sheet's crossing with itself has no image on it".into(),
+                    // Where both faces have maps, each point the image is drawn through is placed
+                    // on them, from the walk's parameters beside it: near a line where a sheet
+                    // folds only the pair's crossing says which of the parameters that reach a
+                    // point the curve runs through.
+                    let (fa, fb) = st.faces;
+                    let mapped = st.placed
+                        && s.u_period().is_none()
+                        && s.v_period().is_none()
+                        && st.sheets.as_ref().is_some_and(|h| {
+                            exact(fa, h[0].1).is_some() && exact(fb, h[0].2).is_some()
+                        });
+                    let guide = |t: f64, guess: Vec2| -> Vec2 {
+                        let Some(h) = st.sheets.as_ref().filter(|_| mapped) else {
+                            return guess;
+                        };
+                        let other = beside(h, st.curve.eval(t), side == 0);
+                        let uv = if side == 0 {
+                            (guess, other)
+                        } else {
+                            (other, guess)
+                        };
+                        // Where the solve refuses, as on a stretch's last part joined to a
+                        // vertex, the stretch's own samples there say where the image runs.
+                        onto_maps(exact, (fa, fb), uv).map_or_else(
+                            |_| beside(h, st.curve.eval(t), side == 1),
+                            |(_, q)| if side == 0 { q.0 } else { q.1 },
                         )
-                    })?;
+                    };
+                    let spline = fit_spline_guided(s, &st.curve, st.range, &uvs, &guide)
+                        .ok_or_else(|| {
+                            Error::Numerical(
+                                "a swept sheet's crossing with itself has no image on it".into(),
+                            )
+                        })?;
                     (UvMap::Spline(Rc::new(spline)), uvs[0], uvs[uvs.len() - 1])
                 }
                 // Elsewhere its ends' say which side of a seam it ends on.
@@ -1331,6 +1371,8 @@ struct Raw {
     range: (f64, f64),
     ends: (usize, usize),
     sheets: Vec<(Point3, Vec2, Vec2)>,
+    /// Whether its points are placed on the sheets' maps.
+    placed: bool,
 }
 
 /// The vertices a trace works among: those of the pool, and after them the ones it adds, which
@@ -1420,10 +1462,11 @@ impl<'a> Trace<'a> {
         doms: &[Domain],
         boxes: &[Aabb],
         pool: &[Point3],
+        maps: Maps,
         reach: &Reach,
     ) -> Result<(Vec<Point3>, Vec<Raw>)> {
         let branches = self.walk.run(surfaces, doms, boxes)?;
-        trace_pair(self, surfaces, doms, pool, branches, reach)
+        trace_pair(self, surfaces, doms, pool, branches, maps, reach)
     }
 }
 
@@ -1444,6 +1487,7 @@ fn take_up(
             range: r.range,
             ends: (real(r.ends.0), real(r.ends.1)),
             sheets: Some(Rc::new(r.sheets)),
+            placed: r.placed,
         })
         .filter(|st| st.ends.0 != st.ends.1)
         .collect()
@@ -1457,6 +1501,7 @@ fn trace_pair(
     doms: &[Domain],
     pool: &[Point3],
     branches: Vec<march::WalkedBranch>,
+    (exact, sheets): Maps,
     reach: &Reach,
 ) -> Result<(Vec<Point3>, Vec<Raw>)> {
     let (a, b) = job.walk.faces;
@@ -1466,7 +1511,14 @@ fn trace_pair(
         pool,
         extra: Vec::new(),
     };
-    let inside = |f: usize, p: Point3| !matches!(doms[f].locate(p), Where::Outside);
+    // Where a point's parameters on a face are known, as a crossing placed on the sheets' maps
+    // knows them, the face is read there: a sheet that folds holds two places near the point, one
+    // on each side of its fold, and only the parameters say which.
+    let at_face = |f: usize, p: Point3, uv: Option<Vec2>| match uv {
+        Some(uv) => locate_at(&doms[f], p, uv),
+        None => doms[f].locate(p),
+    };
+    let inside = |f: usize, p: Point3, uv: Option<Vec2>| at_face(f, p, uv) != Where::Outside;
     let mut out: Vec<Raw> = Vec::new();
     for br in branches {
         if br.points.len() < 2 {
@@ -1474,6 +1526,39 @@ fn trace_pair(
         }
         let (pts, uvs) = closed_onto(sa, sb, &br.points, &br.uvs, vs.iter().map(|&v| pool[v]));
         let (pts, uvs) = (&pts, &uvs);
+        // The curve's point at arc length `s`, found on the fitted surfaces and placed on the
+        // sheets' maps where both faces have one, with its parameters on each face.
+        let placed = |s: f64, onto: bool| -> Result<(Point3, Option<UvPair>)> {
+            let p = exact_at(sa, sb, (pts, uvs), shared, s);
+            if !onto {
+                return Ok((p, None));
+            }
+            let (k, f) = chord_at(pts, s);
+            let lerp = |x: Vec2, y: Vec2| x + (y - x) * f;
+            let hint = (lerp(uvs[k].0, uvs[k + 1].0), lerp(uvs[k].1, uvs[k + 1].1));
+            let uv = (sa.project_near(p, hint.0), sb.project_near(p, hint.1));
+            let Ok((_, quv)) = onto_maps(exact, (a, b), uv) else {
+                return Ok((p, None));
+            };
+            // The point is the fitted surfaces' at the parameters the maps settle, halfway
+            // between the two: each lies within its fit of its map, so the two lie that near each
+            // other, and no other point lies within a quarter of the tolerance of both. Its image
+            // on each face is drawn through those parameters, not through a projection, which
+            // beside a fold may fall on the fold's other side.
+            let (fa, fb) = (sa.eval(quv.0.x, quv.0.y), sb.eval(quv.1.x, quv.1.y));
+            // A sheet's fit is held to its map halfway between its grid's points; at the cusp
+            // of a cube turned 37° the two fits part by up to 2.1e-8 where they cross, against a
+            // quarter of the tolerance, 2.5e-8, for an image drawn through them: thin. Fits that
+            // part by more than the tolerance are a fit worse than it is held to be.
+            if fa.dist(fb) > tol::LINEAR {
+                return Err(Error::Numerical(format!(
+                    "a crossing of two swept faces placed on their sheets leaves their fitted \
+                     surfaces near ({:.6}, {:.6}, {:.6})",
+                    p.x, p.y, p.z
+                )));
+            }
+            Ok((fa.lerp(fb, 0.5), Some(quv)))
+        };
         // Where along the branch each vertex lies: on the curve the branch follows, in the plane
         // square to the chord at the vertex's foot on it.
         let mut at: Vec<(f64, usize)> = Vec::new();
@@ -1498,8 +1583,8 @@ fn trace_pair(
             if v0 == v1 {
                 continue;
             }
-            let mid = exact_at(sa, sb, (pts, uvs), shared, 0.5 * (s0 + s1));
-            if !(inside(a, mid) && inside(b, mid)) {
+            let (mid, muv) = placed(0.5 * (s0 + s1), true)?;
+            if !(inside(a, mid, muv.map(|u| u.0)) && inside(b, mid, muv.map(|u| u.1))) {
                 continue;
             }
             // A stretch along an edge of a face's own boundary, between that edge's ends, is the
@@ -1544,11 +1629,6 @@ fn trace_pair(
             }) {
                 continue;
             }
-            let on = |f: f64| exact_at(sa, sb, (pts, uvs), shared, s0 + (s1 - s0) * f);
-            // A vertex lies within the tolerance of both surfaces, not on the curve: the fitted
-            // curve runs through the curve's own points between its ends at the vertices, and is
-            // held to both surfaces between those too.
-            let at_s = |f: f64| on(f);
             let (p0, p1) = (points.at(v0), points.at(v1));
             let size = p0.dist(p1).max(tol::LINEAR);
             // A curve where two surfaces cross is within the tolerance where it is within the
@@ -1561,9 +1641,134 @@ fn trace_pair(
                     0.0,
                 )
             };
-            let (curve, range) =
-                super::super::grazing::fit_exact_lifted(&at_s, (0.0, 1.0), (p0, p1), size, &gaps)
-                    .map(|(c, r, _)| (c, r))?;
+            // How the stretch's points are found. Where both faces have maps its points are placed
+            // on them, read first on a grid from end to end; where some are not placed:
+            // - a run of them up to an end that is a vertex of both faces' boundaries, which the
+            //   placed points close on, is the stretch's end tangent to a line where a sheet folds
+            //   (a solve there is not of one point): it is joined to the vertex ([`Join`]);
+            // - otherwise, where the points placed moved by no more than the tolerance, the
+            //   fitted surfaces' crossing is as good there and all are found on them;
+            // - and where they moved further, the fitted crossing is known to be off, and a
+            //   stretch that cannot be placed whole is refused.
+            let grid = pts.len().clamp(2, 64);
+            let scan: Vec<(f64, Option<(Point3, UvPair)>, f64)> = if muv.is_some() {
+                (0..=grid)
+                    .map(|k| -> Result<_> {
+                        let s = s0 + (s1 - s0) * k as f64 / grid as f64;
+                        let (x, uv) = placed(s, true)?;
+                        let moved = x.dist(exact_at(sa, sb, (pts, uvs), shared, s));
+                        Ok((s, uv.map(|uv| (x, uv)), moved))
+                    })
+                    .collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            };
+            let moved = scan
+                .iter()
+                .filter(|x| x.1.is_some())
+                .map(|x| x.2)
+                .fold(0.0, f64::max);
+            let partly = || {
+                Error::Numerical(format!(
+                    "a crossing of two swept faces is placed on their sheets only in part, and \
+                     where it is it lies {moved:.1e} off the fitted surfaces' crossing, near \
+                     ({:.6}, {:.6}, {:.6})",
+                    mid.x, mid.y, mid.z
+                ))
+            };
+            let how = if scan.is_empty() {
+                How::Fitted
+            } else if scan.iter().all(|x| x.1.is_some()) {
+                How::Placed
+            } else if let Some(join) = Join::of(
+                &scan,
+                (s0, v0),
+                (s1, v1),
+                &points,
+                doms,
+                (exact, sheets),
+                (a, b),
+            ) {
+                How::Joined(join)
+            } else if moved <= tol::LINEAR {
+                How::Fitted
+            } else {
+                return Err(partly());
+            };
+            let point = |how: &How, s: f64| -> Result<(Point3, Option<UvPair>)> {
+                match how {
+                    How::Fitted => placed(s, false),
+                    How::Placed => placed(s, true),
+                    How::Joined(join) if join.covers(s) => {
+                        let (x, qa, qb) = join.at((sa, sb), s);
+                        // Verified as a given contact is: on both fitted surfaces within the
+                        // tolerance, at its parameters on each, and in both faces there.
+                        if sa.eval(qa.x, qa.y).dist(x) > tol::LINEAR
+                            || sb.eval(qb.x, qb.y).dist(x) > tol::LINEAR
+                            || locate_at(&doms[a], x, qa) == Where::Outside
+                            || locate_at(&doms[b], x, qb) == Where::Outside
+                        {
+                            return Err(Error::Numerical(format!(
+                                "a crossing of two swept faces that ends tangent to a fold of \
+                                 one of them leaves them on its way to its end, near ({:.6}, \
+                                 {:.6}, {:.6})",
+                                x.x, x.y, x.z
+                            )));
+                        }
+                        Ok((x, Some((qa, qb))))
+                    }
+                    How::Joined(_) => placed(s, true),
+                }
+            };
+            // Points placed on the sheets' maps are the crossing itself, and the curve keeps to
+            // them in space; points of the fitted surfaces' crossing are settled only across the
+            // two, and along the way both hardly part a straying costs nothing. Also whether
+            // some point the grid did not read was not placed.
+            let fit = |how: &How| {
+                // The fit asks for points by value; the first refusal to place one is kept and
+                // returned once the fit is done.
+                let refused: std::cell::RefCell<Option<Error>> = std::cell::RefCell::new(None);
+                let fell = std::cell::Cell::new(false);
+                let onto = !matches!(how, How::Fitted);
+                // A vertex lies within the tolerance of both surfaces, not on the curve: the
+                // fitted curve runs through the curve's own points between its ends at the
+                // vertices, and is held to both surfaces between those too.
+                let at_s = |f: f64| {
+                    let s = s0 + (s1 - s0) * f;
+                    match point(how, s) {
+                        Ok((x, uv)) => {
+                            fell.set(fell.get() || (onto && uv.is_none()));
+                            x
+                        }
+                        Err(e) => {
+                            refused.borrow_mut().get_or_insert(e);
+                            exact_at(sa, sb, (pts, uvs), shared, s)
+                        }
+                    }
+                };
+                let space = |x: Point3| x;
+                let lift: &dyn Fn(Point3) -> Point3 = if onto { &space } else { &gaps };
+                let fitted = super::super::grazing::fit_exact_lifted(
+                    &at_s,
+                    (0.0, 1.0),
+                    (p0, p1),
+                    size,
+                    lift,
+                )
+                .map(|(c, r, _)| (c, r));
+                let fitted = match refused.into_inner() {
+                    Some(e) => Err(e),
+                    None => fitted,
+                };
+                (fitted, fell.get())
+            };
+            let how = match fit(&how) {
+                (_, true) if moved > tol::LINEAR => return Err(partly()),
+                (_, true) => How::Fitted,
+                (_, false) => how,
+            };
+            let (curve, range) = fit(&how).0?;
+            let onto = !matches!(how, How::Fitted);
             // The stretch's points with the parameters the walk reached them at, its ends the
             // vertices at theirs.
             let place = |x: Point3, s: f64| {
@@ -1574,20 +1779,42 @@ fn trace_pair(
             };
             let n = pts.len().clamp(2, 64);
             let samples: Vec<(Point3, Vec2, Vec2)> = (0..=n)
-                .map(|k| match k {
-                    0 => place(p0, s0),
-                    k if k == n => place(p1, s1),
-                    k => {
-                        let f = k as f64 / n as f64;
-                        place(on(f), s0 + (s1 - s0) * f)
-                    }
+                .map(|k| -> Result<_> {
+                    Ok(match k {
+                        0 => place(p0, s0),
+                        k if k == n => place(p1, s1),
+                        k => {
+                            let s = s0 + (s1 - s0) * k as f64 / n as f64;
+                            match point(&how, s)? {
+                                (x, Some((qa, qb))) => (x, qa, qb),
+                                (x, None) => place(x, s),
+                            }
+                        }
+                    })
                 })
-                .collect();
+                .collect::<Result<_>>()?;
+            // The stretch is the faces' where its placed points lie in both, read at the
+            // parameters the maps settle: its middle does, and a stretch that leaves a face
+            // between its ends crosses the face's boundary there, where no vertex is.
+            if onto {
+                for &(x, qa, qb) in &samples[1..n] {
+                    if locate_at(&doms[a], x, qa) == Where::Outside
+                        || locate_at(&doms[b], x, qb) == Where::Outside
+                    {
+                        return Err(Error::Numerical(format!(
+                            "a crossing of two swept faces placed on their sheets leaves one of \
+                             them between its ends, near ({:.6}, {:.6}, {:.6})",
+                            x.x, x.y, x.z
+                        )));
+                    }
+                }
+            }
             out.push(Raw {
                 curve,
                 range,
                 ends: (v0, v1),
                 sheets: samples,
+                placed: onto,
             });
         }
         // A branch that goes on into both faces past its last vertex there crosses a face's
@@ -1599,8 +1826,11 @@ fn trace_pair(
                 if beyond <= 0.0 || beyond >= len {
                     continue;
                 }
-                let q = exact_at(sa, sb, (pts, uvs), shared, beyond);
-                let strictly = |f: usize| matches!(doms[f].locate(q), Where::Inside(_));
+                let (q, quv) = placed(beyond, true)?;
+                let strictly = |f: usize| {
+                    let uv = quv.map(|u| if f == a { u.0 } else { u.1 });
+                    matches!(at_face(f, q, uv), Where::Inside(_))
+                };
                 let between = at.iter().any(|&(t, _)| (t - s) * dir > 0.0);
                 // Beside an edge the two faces share and meet tangent along, the faces lie within
                 // the tolerance of each other out to the tolerance over the sine of their angle:
@@ -1893,6 +2123,7 @@ fn split_at_thirds(
                 range: (from.0, t),
                 ends: (from.1, v),
                 sheets,
+                placed: st.placed,
             });
             from = (t, v);
         }
@@ -2184,6 +2415,7 @@ fn trace_sheet(
             range,
             ends: (v, x),
             sheets: Some(Rc::new(samples)),
+            placed: false,
         });
     }
     let region = padded(&meet(&boxes[a], &boxes[b]), tol::LINEAR);
@@ -2309,6 +2541,7 @@ fn trace_sheet(
                 range,
                 ends: (v0, v1),
                 sheets: Some(Rc::new(samples)),
+                placed: false,
             });
         }
     }
@@ -2364,6 +2597,235 @@ fn double_point(s: &Surface, k: Vec2, a: Vec2, b: Vec2, sep: f64) -> Option<(Vec
     }
     let r = s.eval(a.x, a.y).dist(s.eval(b.x, b.y));
     (r <= 1e-2 * tol::LINEAR).then_some((a, b))
+}
+
+/// The faces' sheets' maps ([`Exact`]) and which sheet each face lies on.
+type Maps<'e> = (Exact<'e>, &'e [Option<(usize, usize)>]);
+
+/// Face `i`'s sheet's own point at parameters `q` of its surface, with its derivatives along the
+/// two: `None` where the face has no map.
+pub(in crate::sweep::solid) type Exact<'e> =
+    &'e dyn Fn(usize, Vec2) -> Option<(Point3, Vec3, Vec3)>;
+
+/// The crossing of faces `a` and `b` from parameters `uv` on their fitted surfaces, placed on
+/// their sheets' own maps ([`polish::crossing`]). Each fitted surface lies within its fit of its
+/// map, and where two sheets cross at an angle of sine s that moves the crossing of the fitted
+/// ones by as much over s. Refused where either face has no map or the solve finds no point.
+fn onto_maps(
+    exact: Exact,
+    (a, b): (usize, usize),
+    uv: UvPair,
+) -> std::result::Result<(Point3, UvPair), polish::Refused> {
+    polish::crossing(&|q| exact(a, q), &|q| exact(b, q), uv)
+}
+
+/// How a stretch's points are found.
+enum How {
+    /// On the fitted surfaces.
+    Fitted,
+    /// Placed on the faces' sheets' maps.
+    Placed,
+    /// Placed on the maps, and joined to an end where they cannot be.
+    Joined(Join),
+}
+
+/// The last part of a crossing of two sheets that ends tangent to a line where one of them
+/// folds, at a vertex the planner made at that line's end, of which both faces' boundaries know
+/// the parameters. There the crossing's solve is not of one point, and the vertex is known: the
+/// part from the last point placed runs to it, on the sheet that does not fold there, in its
+/// parameters by Hermite's cubic from the placed point's place and rate to the vertex's, where
+/// the crossing arrives along the fold line's own direction; on the other, at its own foot of
+/// that point, continued from the straight way to the vertex's parameters (beside the fold they
+/// move as the root of the way along). The caller verifies each point, as a given contact is.
+struct Join {
+    /// The curve's arc length at the last placed point and at the vertex.
+    span: (f64, f64),
+    /// Whether the first face is the one that does not fold there.
+    first: bool,
+    /// That face's parameters and their rates along the arc at the two.
+    along: [(Vec2, Vec2); 2],
+    /// The other face's parameters at the two.
+    other: [Vec2; 2],
+}
+
+impl Join {
+    /// The join of a stretch from `start` to `end`, each an arc length and a vertex, whose points
+    /// on a grid from end to end are `scan`, where those not placed are a run up to one end.
+    fn of(
+        scan: &[(f64, Option<(Point3, UvPair)>, f64)],
+        start: (f64, usize),
+        end: (f64, usize),
+        points: &Points,
+        doms: &[Domain],
+        (exact, sheets): Maps,
+        (fa, fb): (usize, usize),
+    ) -> Option<Join> {
+        let placed: Vec<bool> = scan.iter().map(|x| x.1.is_some()).collect();
+        let first_gap = placed.iter().position(|&p| !p)?;
+        let last_gap = placed.iter().rposition(|&p| !p)?;
+        // The run not placed reaches one end, and is one run.
+        let (toward_end, (sv, v)) =
+            if last_gap == scan.len() - 1 && placed[first_gap..].iter().all(|&p| !p) {
+                (true, end)
+            } else if first_gap == 0 && placed[..=last_gap].iter().all(|&p| !p) {
+                (false, start)
+            } else {
+                return None;
+            };
+        let kept: Vec<(f64, Point3, UvPair)> = scan
+            .iter()
+            .filter_map(|x| x.1.map(|(p, uv)| (x.0, p, uv)))
+            .collect();
+        let ordered: Vec<&(f64, Point3, UvPair)> = if toward_end {
+            kept.iter().collect()
+        } else {
+            kept.iter().rev().collect()
+        };
+        let [.., before, last] = ordered[..] else {
+            return None;
+        };
+        let pv = points.at(v);
+        // The placed points close on the vertex all the way, and the part joined is shorter than
+        // the part placed: nothing else happens on the way.
+        if ordered
+            .windows(2)
+            .any(|w| w[1].1.dist(pv) >= w[0].1.dist(pv))
+        {
+            return None;
+        }
+        let far = if toward_end { start.0 } else { end.0 };
+        if (sv - last.0).abs() >= (last.0 - far).abs() {
+            return None;
+        }
+        // A line where face `f`'s sheet folds that ends at the vertex: a piece of the face's
+        // boundary there whose face on its other side lies on the same sheet. Its direction there.
+        let fold_at = |f: usize| -> Option<Vec3> {
+            let id = (*sheets.get(f)?)?;
+            doms[f]
+                .loops
+                .iter()
+                .flatten()
+                .filter(|t| t.v0 == v || t.v1 == v)
+                .find_map(|t| {
+                    let twin = (0..doms.len()).any(|g| {
+                        g != f
+                            && sheets.get(g) == Some(&Some(id))
+                            && doms[g].loops.iter().flatten().any(|u| u.piece == t.piece)
+                    });
+                    let c = t.curve.as_ref().filter(|_| twin)?;
+                    Some(c.d1(if t.v0 == v { t.t0 } else { t.t1 }).1)
+                })
+        };
+        let (first, fold) = match (fold_at(fb), fold_at(fa)) {
+            (Some(w), _) => (true, w),
+            (None, Some(w)) => (false, w),
+            (None, None) => return None,
+        };
+        let at = |dom: &Domain, near: Vec2| {
+            dom.loops
+                .iter()
+                .flatten()
+                .flat_map(|t| [(t.v0, t.uv0), (t.v1, t.uv1)])
+                .filter(|&(w, _)| w == v)
+                .map(|(_, uv)| uv)
+                .min_by(|x, y| (*x - near).norm().total_cmp(&(*y - near).norm()))
+        };
+        let (qa, qb) = (at(&doms[fa], last.2.0)?, at(&doms[fb], last.2.1)?);
+        // The end is one where the crossing's solve is not of one point: it arrives tangent to the
+        // fold line. An end the solve settles on, or one it cannot reach, is not.
+        if onto_maps(exact, (fa, fb), (qa, qb)) != Err(polish::Refused::NotOne) {
+            return None;
+        }
+        // The fold line's direction the way the arc runs on there, in the parameters of the
+        // face that does not fold, by least squares.
+        let way = (pv - last.1) * (sv - last.0).signum();
+        let w = fold.unit()? * fold.dot(way).signum();
+        let (f, q, q_last, q_before) = if first {
+            (fa, qa, last.2.0, before.2.0)
+        } else {
+            (fb, qb, last.2.1, before.2.1)
+        };
+        let (_, ax, ay) = exact(f, q)?;
+        let (m00, m01, m11) = (ax.dot(ax), ax.dot(ay), ay.dot(ay));
+        let det = m00 * m11 - m01 * m01;
+        let (r0, r1) = (ax.dot(w), ay.dot(w));
+        let rate_v = Vec2::new((m11 * r0 - m01 * r1) / det, (m00 * r1 - m01 * r0) / det);
+        if !(rate_v.x.is_finite() && rate_v.y.is_finite()) {
+            return None;
+        }
+        let rate_l = (q_last - q_before) * (1.0 / (last.0 - before.0));
+        let other = if first {
+            [last.2.1, qb]
+        } else {
+            [last.2.0, qa]
+        };
+        Some(Join {
+            span: (last.0, sv),
+            first,
+            along: [(q_last, rate_l), (q, rate_v)],
+            other,
+        })
+    }
+
+    fn covers(&self, s: f64) -> bool {
+        let (lo, hi) = (self.span.0.min(self.span.1), self.span.0.max(self.span.1));
+        s > lo && s < hi
+    }
+
+    /// The point at arc length `s`, with its parameters on each face, of fitted surfaces `sa`
+    /// and `sb`.
+    fn at(&self, (sa, sb): (&Surface, &Surface), s: f64) -> (Point3, Vec2, Vec2) {
+        let h = self.span.1 - self.span.0;
+        let t = (s - self.span.0) / h;
+        let (t2, t3) = (t * t, t * t * t);
+        let [(p0, m0), (p1, m1)] = self.along;
+        let q = p0 * (2.0 * t3 - 3.0 * t2 + 1.0)
+            + m0 * (h * (t3 - 2.0 * t2 + t))
+            + p1 * (-2.0 * t3 + 3.0 * t2)
+            + m1 * (h * (t3 - t2));
+        let guess = self.other[0] + (self.other[1] - self.other[0]) * t;
+        if self.first {
+            let x = sa.eval(q.x, q.y);
+            (x, q, sb.project_near(x, guess))
+        } else {
+            let x = sb.eval(q.x, q.y);
+            (x, sa.project_near(x, guess), q)
+        }
+    }
+}
+
+/// The parameters on the face other than `first`'s (on the second face where `first`) of the
+/// point of `samples` nearest `p`, moved toward the next one's by `p`'s share of the way to it.
+fn beside(samples: &[(Point3, Vec2, Vec2)], p: Point3, first: bool) -> Vec2 {
+    let of = |k: usize| if first { samples[k].2 } else { samples[k].1 };
+    let k = (0..samples.len())
+        .min_by(|&i, &j| samples[i].0.dist(p).total_cmp(&samples[j].0.dist(p)))
+        .expect("a stretch has samples");
+    let n = if k + 1 < samples.len()
+        && (k == 0 || samples[k + 1].0.dist(p) < samples[k - 1].0.dist(p))
+    {
+        k + 1
+    } else if k > 0 {
+        k - 1
+    } else {
+        return of(k);
+    };
+    let w = samples[n].0 - samples[k].0;
+    let f = ((p - samples[k].0).dot(w) / w.dot(w).max(1e-300)).clamp(0.0, 1.0);
+    of(k) + (of(n) - of(k)) * f
+}
+
+/// Where `p`, a point of `dom`'s surface at parameters `uv`, lies in its face: [`Domain::locate`],
+/// read at `uv` rather than at the parameters `p` projects to.
+fn locate_at(dom: &Domain, p: Point3, uv: Vec2) -> Where {
+    if dom.on_boundary(p) {
+        return Where::Boundary;
+    }
+    if dom.surface.eval(uv.x, uv.y).dist(p) > tol::LINEAR {
+        return Where::Outside;
+    }
+    dom.inside_point(p, uv)
+        .map_or(Where::Outside, Where::Inside)
 }
 
 pub(super) fn solve4(mut m: [[f64; 5]; 4]) -> Option<[f64; 4]> {
@@ -2871,6 +3333,7 @@ fn follow(
         range,
         ends: (v, end),
         sheets: Some(Rc::new(samples)),
+        placed: false,
     }))
 }
 
@@ -2886,6 +3349,7 @@ mod tests {
             range: (0.0, len),
             ends,
             sheets: Vec::new(),
+            placed: false,
         }
     }
 
