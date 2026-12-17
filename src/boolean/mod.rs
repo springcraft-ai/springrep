@@ -155,7 +155,7 @@ pub(crate) fn boolean_with(a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<
 pub(crate) fn boolean_in(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
     let known = Known {
         facts: facts.clone(),
-        cuts: Vec::new(),
+        ..Default::default()
     };
     boolean_known(ctx, a, b, op, &known)
 }
@@ -173,12 +173,34 @@ pub(crate) struct FaceCut {
     pub points: Vec<Point3>,
 }
 
-/// What an operation knows by construction about how the two inputs meet: [`Facts`], and the
-/// face pairs whose meeting it gives whole ([`FaceCut`]).
+/// Faces `faces[0]` of input 0 and `faces[1]` of input 1 touch where `at` says, as the operation
+/// knows exactly, where their surfaces meet at so small an angle that a trace would leave where
+/// they meet to rounding: a fitting error ε moves the crossing of two surfaces meeting at sine s by
+/// ε/s. Unlike a [`FaceCut`] it is part of their meeting, not the whole: the boolean still looks for
+/// the rest, from seeds on both faces away from the band about the contact where the two stay
+/// within the tolerance of each other. The boolean checks that the contact lies on both faces'
+/// surfaces, and that at a point their tangent planes are one.
+#[derive(Clone, Debug)]
+pub(crate) struct Touching {
+    pub faces: [FaceId; 2],
+    pub at: Touched,
+}
+
+/// Where two faces touch: along a curve over a range, or at a point.
+#[derive(Clone, Debug)]
+pub(crate) enum Touched {
+    Along(Curve, (f64, f64)),
+    At(Point3),
+}
+
+/// What an operation knows by construction about how the two inputs meet: [`Facts`], the face
+/// pairs whose meeting it gives whole ([`FaceCut`]), and curves along which face pairs touch
+/// ([`Touching`]).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Known {
     pub facts: Facts,
     pub cuts: Vec<FaceCut>,
+    pub contacts: Vec<Touching>,
 }
 
 /// [`boolean_in`], taking also the face pairs' meetings in `known`.
@@ -379,9 +401,20 @@ fn follow(known: &Known, a: Option<&Copied>, b: Option<&Copied>) -> Known {
             })
         })
         .collect();
+    let contacts = known
+        .contacts
+        .iter()
+        .filter_map(|c| {
+            Some(Touching {
+                faces: [face(a, c.faces[0])?, face(b, c.faces[1])?],
+                ..c.clone()
+            })
+        })
+        .collect();
     Known {
         facts: Facts { on_face },
         cuts,
+        contacts,
     }
 }
 
@@ -671,6 +704,11 @@ struct Work<'a> {
     on_face: BTreeSet<(usize, usize)>,
     /// The meeting of each face pair the caller gave whole ([`FaceCut`]), by the pair's faces.
     cuts: HashMap<(usize, usize), (Vec<ssi::SsiCurve>, Vec<Point3>)>,
+    /// The curves the caller gave along which face pairs touch ([`Touching`]), by the pair's faces.
+    contacts: HashMap<(usize, usize), Vec<(Rc<Curve>, (f64, f64))>>,
+    /// The points the caller gave where face pairs touch, each with how far the two stay within
+    /// the tolerance of each other about it, by the pair's faces.
+    touched: HashMap<(usize, usize), Vec<contact::Touch>>,
     /// How many vertices of the pool are the inputs' own.
     inputs: usize,
     /// Each placed meeting where an edge runs tangent to a face: the vertex, the edge base and the
@@ -1074,6 +1112,8 @@ impl<'a> Work<'a> {
             hits: Vec::new(),
             on_face: BTreeSet::new(),
             cuts: HashMap::default(),
+            contacts: HashMap::default(),
+            touched: HashMap::default(),
             inputs: 0,
             met: Vec::new(),
             touch_points: Vec::new(),
@@ -1615,6 +1655,7 @@ impl<'a> Work<'a> {
     /// quarter points.
     fn take_facts(&mut self, known: &Known) -> Result<()> {
         self.take_cuts(&known.cuts)?;
+        self.take_contacts(&known.contacts)?;
         let facts = &known.facts;
         for f in &facts.on_face {
             let (side, other) = match f.side {
@@ -1700,6 +1741,76 @@ impl<'a> Work<'a> {
                 return Err(refused());
             }
             self.cuts.insert((fa, fb), (curves, c.points.clone()));
+        }
+        Ok(())
+    }
+
+    /// Where the caller gave face pairs touch: each curve checked on both faces' surfaces at even
+    /// steps along it, ends included; each point on both, where their normals are parallel within
+    /// [`tol::TANGENT`]. A point's reach is the narrowest band either side of it, across the four
+    /// bearings a quarter turn apart in its tangent plane, that the two stay within the tolerance
+    /// of each other over.
+    fn take_contacts(&mut self, contacts: &[Touching]) -> Result<()> {
+        const STEPS: usize = 64;
+        for c in contacts {
+            let (Some(&fa), Some(&fb)) = (
+                self.face_of[0].get(c.faces[0].index()),
+                self.face_of[1].get(c.faces[1].index()),
+            ) else {
+                return Err(Error::InvalidInput(
+                    "a contact names a face not in its input".into(),
+                ));
+            };
+            let (sa, sb) = (&self.faces[fa].dom.surface, &self.faces[fb].dom.surface);
+            let on = |p: Point3| {
+                csi::signed_distance(sa, p).abs() <= tol::LINEAR
+                    && csi::signed_distance(sb, p).abs() <= tol::LINEAR
+            };
+            let refused = || {
+                Error::InvalidInput(format!(
+                    "the contact given for faces {} and {} does not lie on both",
+                    c.faces[0].index(),
+                    c.faces[1].index()
+                ))
+            };
+            match &c.at {
+                Touched::Along(curve, r) => {
+                    let at = |k: usize| r.0 + (r.1 - r.0) * k as f64 / STEPS as f64;
+                    if !(0..=STEPS).all(|k| on(curve.eval(at(k)))) {
+                        return Err(refused());
+                    }
+                    self.contacts
+                        .entry((fa, fb))
+                        .or_default()
+                        .push((Rc::new(curve.clone()), *r));
+                }
+                &Touched::At(p) => {
+                    let (ua, ub) = (sa.project(p), sb.project(p));
+                    let na = sa.normal(ua.x, ua.y);
+                    if !on(p) || na.cross(sb.normal(ub.x, ub.y)).norm() > tol::TANGENT {
+                        return Err(refused());
+                    }
+                    let (_, du, _) = sa.d1(ua.x, ua.y);
+                    let e0 = du.unit_or_zero();
+                    let e1 = na.cross(e0);
+                    let reach = (0..4)
+                        .map(|k| {
+                            let (s, c) = (k as f64 * std::f64::consts::FRAC_PI_4).sin_cos();
+                            contact::band(sa, sb, p, e0 * c + e1 * s)
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    if !(reach > 0.0) {
+                        return Err(refused());
+                    }
+                    self.touched
+                        .entry((fa, fb))
+                        .or_default()
+                        .push(contact::Touch {
+                            p,
+                            reach: reach.max(tol::LINEAR),
+                        });
+                }
+            }
         }
         Ok(())
     }
@@ -2202,6 +2313,21 @@ impl<'a> Work<'a> {
                     Some((b.curve.clone()?, b.range, width))
                 })
                 .collect();
+            // Where the caller gave curves the faces touch along, the rest of their meeting is
+            // looked for from seeds on both faces and off the band about each curve. A branch that
+            // reaches either face from outside it crosses that face's boundary where an edge meets
+            // the other face, which step 1a found and which is among the seeds; so seeds off a face
+            // find nothing on it that those do not, and near a contact they find the touching of the
+            // surfaces carried on past the faces, which has no place a trace can settle.
+            let given_touch = self.contacts.get(&(fa, fb)).cloned().unwrap_or_default();
+            let given_points = self.touched.get(&(fa, fb)).cloned().unwrap_or_default();
+            let near_touch = |p: Point3| {
+                given_touch.iter().any(|(c, r)| {
+                    let (d, t) = csi::curve_distance(c, *r, p);
+                    let (q, dir) = c.d1(t);
+                    d <= crossing_spread(sa, sb, q, dir, tol::LINEAR).max(2.0 * tol::LINEAR)
+                })
+            };
             let mut touches: Vec<contact::Touch> = Vec::new();
             let result = {
                 // The inputs' vertices, then the edges' meetings with faces, then the rest: a
@@ -2216,6 +2342,7 @@ impl<'a> Work<'a> {
                 let touches = &mut touches;
                 let mut seeds = || {
                     *touches = known_touches(pool, sa, sb, &region);
+                    touches.extend(given_points.iter().cloned());
                     let mut out = seeds_for(known.clone(), da, db, &region);
                     out.retain(|&p| !touches.iter().any(|t| p.dist(t.p) <= t.reach));
                     out.retain(|&p| {
@@ -2223,6 +2350,17 @@ impl<'a> Work<'a> {
                             .iter()
                             .any(|(c, r, w)| csi::curve_distance(c, *r, p).0 <= *w)
                     });
+                    if !given_touch.is_empty() {
+                        out.retain(|&p| {
+                            da.locate(p) != Where::Outside
+                                && db.locate(p) != Where::Outside
+                                && !near_touch(p)
+                        });
+                    }
+                    // A point the caller gave where the faces touch is one of both surfaces, so a
+                    // walk that a seed beside it settles onto and that finds no curve leaving it
+                    // is that touch.
+                    out.extend(given_points.iter().map(|t| t.p));
                     out
                 };
                 let (xa, xb) = (&self.faces[fa], &self.faces[fb]);
@@ -2252,6 +2390,27 @@ impl<'a> Work<'a> {
                 self.coincident.push((fa, fb));
                 continue;
             };
+            // A trace along a given contact is that contact found again, less well: the contact
+            // stands for it.
+            if !given_touch.is_empty() {
+                curves.retain(|c| {
+                    !(0..=8).all(|k| {
+                        near_touch(
+                            c.curve
+                                .eval(c.range.0 + (c.range.1 - c.range.0) * k as f64 / 8.0),
+                        )
+                    })
+                });
+                for (c, r) in &given_touch {
+                    let mid = c.eval(0.5 * (r.0 + r.1));
+                    curves.push(ssi::SsiCurve {
+                        curve: (**c).clone(),
+                        range: *r,
+                        closed: c.eval(r.0).dist(c.eval(r.1)) <= tol::LINEAR,
+                        tangent: ssi::tangent_at(sa, sb, mid),
+                    });
+                }
+            }
             // Where the surfaces touch at a known vertex and nowhere else near it, a trace that
             // stays within the touch's reach found only that vertex.
             curves.retain(|c| {
