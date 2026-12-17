@@ -629,5 +629,27 @@ fn a_ring_s_whole_meridian_instants_at_an_end_of_the_span_are_found() {
         }
         let after = meridians(&Run::NONE, &t, (0.0, TAU), &m, (1e-9, 0.25)).unwrap();
         assert!(after.iter().all(|p| p[1] > 1e-6), "{after:?}");
+        let before = meridians(&Run::NONE, &t, (0.0, TAU), &m, (-0.25, -1e-9)).unwrap();
+        assert!(before.iter().all(|p| p[1] < -1e-6), "{before:?}");
     }
+}
+
+// A zero is placed by the box that holds it: in a range that holds the box, out of one the box
+// misses, and at an end the box reaches only where the box is the zero to rounding. A wider box
+// across an end says nothing, and is not taken for a zero at that end.
+#[test]
+fn a_zero_s_box_across_an_end_of_its_range_places_it_only_when_narrow() {
+    let range = (0.0, 1.0);
+    let narrow = 1e-12;
+    assert_eq!(placed(Iv::new(0.2, 0.3), range, narrow), Some(true));
+    assert_eq!(placed(Iv::new(0.0, 1.0), range, narrow), Some(true));
+    assert_eq!(placed(Iv::new(-0.3, -0.2), range, narrow), Some(false));
+    assert_eq!(placed(Iv::new(1.0 + 1e-9, 1.1), range, narrow), Some(false));
+    assert_eq!(placed(Iv::new(-1e-17, 1e-17), range, narrow), Some(true));
+    assert_eq!(
+        placed(Iv::new(1.0 - 4e-13, 1.0 + 4e-13), range, narrow),
+        Some(true)
+    );
+    assert_eq!(placed(Iv::new(-0.02, 0.01), range, narrow), None);
+    assert_eq!(placed(Iv::new(0.99, 1.0 + 1e-9), range, narrow), None);
 }
