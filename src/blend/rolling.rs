@@ -1192,8 +1192,12 @@ impl Roll<'_> {
         {
             let [u, v] = l.faces.map(|f| self.foot_on(f, p).1);
             let t = u.cross(v);
-            if t.dot(along).abs() > tol::ANGULAR {
-                return Ok((p, t * (t.dot(along).signum() / t.norm())));
+            // Near a graze, normalizing the cross product magnifies
+            // the error in the normals at the fitted point.
+            let sine = t.norm();
+            let sense = t.dot(along);
+            if sine > NEARLY_TANGENT && sense.abs() > tol::ANGULAR {
+                return Ok((p, t * (sense.signum() / sine)));
             }
         }
         Ok((p, along))
