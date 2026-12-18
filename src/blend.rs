@@ -2418,11 +2418,14 @@ fn blend_settled(
                         && !sections[*j].convex
                         && matches!(sections[*i].path, Path::Prism { .. })
                             != matches!(sections[*j].path, Path::Prism { .. })
-                        && let Some(out) = rolled_mixed::blend(
-                            ctx, body, &picked, group, radius, kind, pairs.2, feature,
-                        )?
                     {
-                        return Ok(out);
+                        match rolled_mixed::blend(
+                            ctx, body, &picked, group, radius, kind, pairs.2, feature,
+                        ) {
+                            Ok(Some(out)) => return Ok(out),
+                            Ok(None) | Err(Error::Unsupported(_)) => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                     let at = body.vertex(v).point;
                     let walls = |pk: &Picked| {
