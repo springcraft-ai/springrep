@@ -7593,7 +7593,10 @@ fn rolled(
                         return true;
                     }
                     seams.insert(e);
-                    matches!(body.edge_uses(e), &[a,b] if body.coedge_face(a)==body.coedge_face(b))
+                    matches!(
+                        body.edge_uses(e),
+                        &[a, b] if body.coedge_face(a) == body.coedge_face(b)
+                    )
                 });
             // Leave the old chart in place unless a contact passes
             // the far end of a seam along its circle.
