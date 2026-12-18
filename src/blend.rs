@@ -2407,6 +2407,23 @@ fn blend_settled(
                     continue;
                 }
                 {
+                    // A straight and a circular foot can each be swept,
+                    // yet their walls close the groove without mirroring
+                    // one another. Roll each run into the other wall as
+                    // for a groove with a leaning wall.
+                    if let Kind::Fillet { radius } = kind
+                        && spines.is_empty()
+                        && let [group] = groups.as_slice()
+                        && !sections[*i].convex
+                        && !sections[*j].convex
+                        && matches!(sections[*i].path, Path::Prism { .. })
+                            != matches!(sections[*j].path, Path::Prism { .. })
+                        && let Some(out) = rolled_mixed::blend(
+                            ctx, body, &picked, group, radius, kind, pairs.2, feature,
+                        )?
+                    {
+                        return Ok(out);
+                    }
                     let at = body.vertex(v).point;
                     let walls = |pk: &Picked| {
                         pk.faces
