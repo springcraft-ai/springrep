@@ -2590,15 +2590,23 @@ fn carried_along_a_bezier() -> Motion {
     }
 }
 
-// An upright ring carried along a spline path, turning with the path's tangent: a closed solid
-// that holds the ring at the path's start, middle and end and nothing well clear of its track.
+// A leaning ring carried along a spline path, turning with the path's tangent: its grazing curves
+// move over it as the path's bend changes. A point is in the sweep where, at some instant, it
+// lies within the tube's radius of the ring's core circle.
 #[test]
-fn a_ring_carried_along_a_spline_is_swept() {
-    let wheel = Frame::new(Vec3::new(0.0, 0.0, 0.5), Vec3::Y, Vec3::X).unwrap();
-    let ring = crate::primitive::torus(&wheel, 1.5, 0.5, "ring").unwrap();
+fn a_leaning_ring_carried_along_a_spline_is_bounded_where_it_never_holds_a_point() {
+    let (o, axis) = (
+        Point3::new(0.0, 0.0, 0.5),
+        Vec3::new(1.0, 0.3, 1.0).unit().unwrap(),
+    );
+    let (major, minor) = (1.5, 0.5);
+    let wheel = Frame::new(o, axis, Vec3::Y).unwrap();
+    let ring = crate::primitive::torus(&wheel, major, minor, "ring").unwrap();
     let motion = carried_along_a_bezier();
     let b = solid(&ring, &motion, "carried").unwrap();
-    assert!(check::check(&b).is_empty());
-    let v = measure::volume(&b);
-    assert!(v > measure::volume(&ring), "{v}");
+    bounded_where_never_held(&b, &motion, &|p: Point3| {
+        let h = (p - o).dot(axis);
+        let rho = (p - o - axis * h).norm();
+        minor - (rho - major).hypot(h)
+    });
 }

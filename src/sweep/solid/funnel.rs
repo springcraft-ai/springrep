@@ -124,7 +124,7 @@ pub(crate) fn solve(
 }
 
 /// Whether the motion's velocity over `span` has the bounds a search needs: not where it runs
-/// along a path.
+/// along a path that is no open spline, or one whose tangent comes to rest or to `up`.
 pub(crate) fn bounded(motion: &Motion, span: (f64, f64)) -> bool {
     twist(motion, D::var(span.0, span.1)).is_some()
 }
@@ -1015,7 +1015,16 @@ fn pose<T: Ad>(m: &Motion, tau: T) -> Option<Pose<T>> {
             Pose::rotation(screw.origin, k, turn.scale(screw.sign))
                 .then(&Pose::translation(along3(k * screw.rise, turn)))
         }
-        Motion::Along { path, range, up } => riding(path, *range, *up, tau)?.0,
+        Motion::Along { path, range, up } => pieced(
+            path,
+            *range,
+            tau,
+            &|t| Some(riding(path, *range, *up, t)?.0),
+            &|a: Pose<T>, b: Pose<T>| Pose {
+                r: std::array::from_fn(|i| hull3(a.r[i], b.r[i])),
+                t: hull3(a.t, b.t),
+            },
+        )?,
         Motion::Then(a, b) => pose(a, tau)?.then(&pose(b, tau)?),
     })
 }
@@ -1103,6 +1112,68 @@ fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
             .collect();
     }
     Some(out)
+}
+
+fn hull3<T: Ad>(a: [T; 3], b: [T; 3]) -> [T; 3] {
+    std::array::from_fn(|k| a[k].hull(b[k]))
+}
+
+/// How many times [`pieced`] halves a stretch of a path whose bound fails, before it gives up.
+const HALVINGS: usize = 6;
+
+/// `f` over `tau`, a stretch of a motion along `path`: where `f` has no bound over the whole of
+/// it, as across a knot of the path or where the path turns too far for one hull of its tangent
+/// to clear zero, the stretch is cut at the path's knots and then halved, and the pieces' bounds
+/// joined by `join`. `None` where a piece [`HALVINGS`] deep still has none.
+fn pieced<T: Ad, R>(
+    path: &Curve,
+    range: (f64, f64),
+    tau: T,
+    f: &dyn Fn(T) -> Option<R>,
+    join: &dyn Fn(R, R) -> R,
+) -> Option<R> {
+    if let Some(r) = f(tau) {
+        return Some(r);
+    }
+    let at = tau.iv();
+    let dt = range.1 - range.0;
+    let mut cuts = vec![at.lo, at.hi];
+    if let (Curve::BSpline(b), true) = (path, dt != 0.0) {
+        cuts.extend(
+            b.knots()
+                .iter()
+                .map(|k| (k - range.0) / dt)
+                .filter(|&t| at.lo < t && t < at.hi),
+        );
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    fn halved<T: Ad, R>(
+        tau: T,
+        (lo, hi): (f64, f64),
+        depth: usize,
+        f: &dyn Fn(T) -> Option<R>,
+        join: &dyn Fn(R, R) -> R,
+    ) -> Option<R> {
+        if let Some(r) = f(tau.within(Iv::new(lo, hi))) {
+            return Some(r);
+        }
+        let mid = 0.5 * (lo + hi);
+        if depth == 0 || !(lo < mid && mid < hi) {
+            return None;
+        }
+        let a = halved(tau, (lo, mid), depth - 1, f, join)?;
+        Some(join(a, halved(tau, (mid, hi), depth - 1, f, join)?))
+    }
+    let mut all: Option<R> = None;
+    for w in cuts.windows(2) {
+        let r = halved(tau, (w[0], w[1]), HALVINGS, f, join)?;
+        all = Some(match all {
+            Some(a) => join(a, r),
+            None => r,
+        });
+    }
+    all
 }
 
 /// The pose of a body a frame riding `path` carries at `tau`, and the world velocity of the
@@ -1194,15 +1265,21 @@ fn twist_of<T: Ad>(m: &Motion, tau: T) -> Option<([T; 3], [T; 3])> {
             };
             Some((wide(tw.omega), wide(tw.v)))
         }
-        Motion::Along { path, range, up } => {
-            let (pose, omega, v) = riding(path, *range, *up, tau)?;
-            // The velocity of each point of the body as drawn: the world's, turned back by
-            // the pose, as [`Motion::body_twist`].
-            Some((
-                pose.back_vector(omega),
-                pose.back_vector(add3(cross3(omega, pose.t), v)),
-            ))
-        }
+        // The velocity of each point of the body as drawn: the world's, turned back by the
+        // pose, as [`Motion::body_twist`].
+        Motion::Along { path, range, up } => pieced(
+            path,
+            *range,
+            tau,
+            &|t| {
+                let (pose, omega, v) = riding(path, *range, *up, t)?;
+                Some((
+                    pose.back_vector(omega),
+                    pose.back_vector(add3(cross3(omega, pose.t), v)),
+                ))
+            },
+            &|a: ([T; 3], [T; 3]), b: ([T; 3], [T; 3])| (hull3(a.0, b.0), hull3(a.1, b.1)),
+        ),
         Motion::Then(a, b) => {
             let pa = pose(a, tau)?;
             let (oa, va) = twist_of(a, tau)?;

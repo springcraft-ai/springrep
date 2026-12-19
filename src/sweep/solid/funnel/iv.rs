@@ -373,6 +373,10 @@ pub(crate) trait Ad: Copy {
     fn widen(self, e: f64) -> Self;
     /// The interval of its values.
     fn iv(self) -> Iv;
+    /// It where its values lie in `v`, a part of them: the derivatives' bounds as they are.
+    fn within(self, v: Iv) -> Self;
+    /// Bounds holding both it and `o`.
+    fn hull(self, o: Self) -> Self;
     /// `g` of it, from bounds over its values of `g` and of `g`'s first three derivatives: the
     /// chain rule, to the order the kind carries (Faà di Bruno's formula).
     fn lift(self, g: [Iv; 4]) -> Self;
@@ -428,6 +432,15 @@ impl Ad for D {
     }
     fn iv(self) -> Iv {
         self.v
+    }
+    fn within(self, v: Iv) -> D {
+        D { v, ..self }
+    }
+    fn hull(self, o: D) -> D {
+        D {
+            v: self.v.hull(o.v),
+            d: self.d.hull(o.d),
+        }
     }
     fn lift(self, g: [Iv; 4]) -> D {
         D {
@@ -529,6 +542,17 @@ impl Ad for D2 {
     }
     fn iv(self) -> Iv {
         self.v
+    }
+    fn within(self, v: Iv) -> D2 {
+        D2 { v, ..self }
+    }
+    fn hull(self, o: D2) -> D2 {
+        D2 {
+            v: self.v.hull(o.v),
+            d: self.d.hull(o.d),
+            dd: self.dd.hull(o.dd),
+            ddd: self.ddd.hull(o.ddd),
+        }
     }
     // With g1, g2, g3 the derivatives of g: (g(f))'' = g2 f'^2 + g1 f'', and the third is
     // g3 f'^3 + 3 g2 f' f'' + g1 f(3).
