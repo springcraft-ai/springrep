@@ -161,3 +161,65 @@ fn ball_turned(body: &Brep, motion: &Motion, stops: &[f64], size: f64) -> Option
     b.transform(&turn);
     Some(b)
 }
+
+/// The least cosine between a ball's axis and the way its center moves, over a stretch of the
+/// motion the ball is swept over with that axis: the grazing circle, across the way, then stays
+/// at least a sixth of a turn from both poles.
+const CONE: f64 = 0.5;
+
+/// Instants along the motion the way a ball's center moves is read at for [`ball_spans`].
+const READS: usize = 256;
+
+/// Where `body` is one whole sphere whose center never rests and whose axis the center's way
+/// leaves the cone of [`CONE`] about: stretches of the motion, each with the ball turned about
+/// its center so its axis runs along the mean of the center's way over the stretch, every way
+/// in the stretch within the cone about it. Each turned ball is the same solid, and the sweep is
+/// the union of the stretches' sweeps. `None` for any other body, or a ball whose axis already
+/// serves.
+pub(super) fn ball_spans(body: &Brep, motion: &Motion) -> Option<Vec<((f64, f64), Brep)>> {
+    let mut faces = body.face_ids();
+    let (Some(f), None) = (faces.next(), faces.next()) else {
+        return None;
+    };
+    let Surface::Sphere(sphere) = &body.face(f).surface else {
+        return None;
+    };
+    let (c, z) = (sphere.frame.origin, sphere.frame.z);
+    let size = measure::bbox(body).diagonal();
+    let ways: Vec<Vec3> = (0..=READS)
+        .map(|k| {
+            let tw = motion.body_twist(k as f64 / READS as f64);
+            let w = tw.at(c);
+            (w.norm() > 1e-9 * (tw.omega.norm() * size + tw.v.norm())).then(|| w.unit())?
+        })
+        .collect::<Option<_>>()?;
+    let first = z.dot(ways[0]).signum();
+    if ways.iter().all(|w| z.dot(*w) * first >= CONE) {
+        return None;
+    }
+    // The longest stretch from each start whose ways all lie in the cone about their mean.
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < READS {
+        let (mut sum, mut j, mut axis) = (ways[i], i, ways[i]);
+        while j < READS {
+            let next = sum + ways[j + 1];
+            let Some(mean) = next.unit() else { break };
+            if ways[i..=j + 1].iter().any(|w| mean.dot(*w) < CONE) {
+                break;
+            }
+            (sum, j, axis) = (next, j + 1, mean);
+        }
+        if j == i {
+            return None;
+        }
+        let cross = z.cross(axis);
+        let about = cross.unit().or_else(|| sphere.frame.x.unit())?;
+        let turn = Transform::rotation(c, about, cross.norm().atan2(z.dot(axis)));
+        let mut ball = body.clone();
+        ball.transform(&turn);
+        out.push(((i as f64 / READS as f64, j as f64 / READS as f64), ball));
+        i = j;
+    }
+    Some(out)
+}
