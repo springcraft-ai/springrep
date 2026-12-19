@@ -6,7 +6,7 @@
 use super::super::grazing::FIT;
 use crate::{
     Error, Result,
-    geom::{BSpline, Curve, Extrusion, NurbsSurface, Plane, Surface},
+    geom::{BSpline, Curve, Extrusion, NurbsCurve, NurbsSurface, Plane, Surface},
     math::{Frame, Point3, Transform, Vec2},
 };
 
@@ -181,7 +181,63 @@ pub(super) fn carried(
     let Ok(piece) = curve.segment(lo.y.max(a), hi.y.min(b)) else {
         return Ok(None);
     };
-    let pts = piece.control_points();
+    let net = Net {
+        degree: piece.degree(),
+        knots: piece.knots(),
+        pts: piece.control_points(),
+        weights: None,
+    };
+    carried_net(&net, &|y| curve.eval(y), pose, lo, hi, sites, drops).map(Some)
+}
+
+/// [`carried`] for a rational spline: the same sum with each control point's weight, which a pose
+/// leaves as it is, so the surface carries the curve's weights along `y` and is the map exactly
+/// there too; the weighted shares are still positive and sum to one. The surface runs over the
+/// whole of the curve's parameters. `None` for a curve that closes on itself, a stretch that is
+/// not inside the curve's parameters, or a weight that is not positive.
+pub(super) fn carried_rational(
+    curve: &NurbsCurve,
+    pose: &dyn Fn(f64) -> Transform,
+    lo: Vec2,
+    hi: Vec2,
+    sites: &[Vec2],
+    drops: &[Vec2],
+) -> Result<Option<Surface>> {
+    let (a, b) = curve.domain();
+    let slack = 1e-9 * (b - a);
+    let closed = curve.eval(a).dist(curve.eval(b)) <= crate::tol::LINEAR;
+    let positive = curve.weights().is_none_or(|w| w.iter().all(|&x| x > 0.0));
+    if closed || !positive || lo.y < a - slack || hi.y > b + slack {
+        return Ok(None);
+    }
+    let net = Net {
+        degree: curve.degree(),
+        knots: curve.knots(),
+        pts: curve.control_points(),
+        weights: curve.weights(),
+    };
+    let (lo, hi) = (Vec2::new(lo.x, a), Vec2::new(hi.x, b));
+    carried_net(&net, &|y| curve.eval(y), pose, lo, hi, sites, drops).map(Some)
+}
+
+/// A spline curve's parts: its degree, knots, control points and, where it is rational, weights.
+struct Net<'a> {
+    degree: usize,
+    knots: &'a [f64],
+    pts: &'a [Point3],
+    weights: Option<&'a [f64]>,
+}
+
+fn carried_net(
+    net: &Net,
+    curve: &dyn Fn(f64) -> Point3,
+    pose: &dyn Fn(f64) -> Transform,
+    lo: Vec2,
+    hi: Vec2,
+    sites: &[Vec2],
+    drops: &[Vec2],
+) -> Result<Surface> {
+    let pts = net.pts;
     let mut xs = through(
         (0..=16)
             .map(|i| lo.x + (hi.x - lo.x) * i as f64 / 16.0)
@@ -219,12 +275,16 @@ pub(super) fn carried(
             let ctrl: Vec<Point3> = (0..cu)
                 .flat_map(|i| paths.iter().map(move |path| path.ctrl[i]))
                 .collect();
+            // Each line of the net along `x` has the weight of its control point of the curve.
+            let weights = net
+                .weights
+                .map(|w| (0..cu).flat_map(|_| w.iter().copied()).collect());
             let s = NurbsSurface::new(
-                (paths[0].degree, piece.degree()),
-                (paths[0].knots.clone(), piece.knots().to_vec()),
+                (paths[0].degree, net.degree),
+                (paths[0].knots.clone(), net.knots.to_vec()),
                 (cu, pts.len()),
                 ctrl,
-                None,
+                weights,
             )?;
             // As [`surface`] holds the sheet's own drop in rank to each site where the map
             // drops: the lines beside the site are halved until it maps within the fit.
@@ -237,7 +297,7 @@ pub(super) fn carried(
                 if w.x < xa || w.x > xb || w.y < lo.y || w.y > hi.y {
                     continue;
                 }
-                let off = s.eval(w.x, w.y).dist(pose(q.x).point(curve.eval(q.y)));
+                let off = s.eval(w.x, w.y).dist(pose(q.x).point(curve(q.y)));
                 if off > SHEET_FIT {
                     for k in [i.wrapping_sub(1), i] {
                         if let Some(b) = bad.get_mut(k) {
@@ -247,7 +307,7 @@ pub(super) fn carried(
                 }
             }
             if bad.iter().all(|&e| e <= SHEET_FIT) {
-                return Ok(Some(Surface::Nurbs(Box::new(s))));
+                return Ok(Surface::Nurbs(Box::new(s)));
             }
         }
         xs = refine(&xs, &bad);
@@ -559,6 +619,82 @@ mod tests {
         // A periodic spline, or a stretch past the curve's parameters, is left to the grid.
         assert!(
             carried(&curve, &pose, lo, Vec2::new(1.0, b + 1.0), &[], &[])
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // A half circle of radius 5 as a rational spline of two quarter arcs, turned and pushed along
+    // an axis: its sheet carries the curve's weights, so each of its points lies on the carried
+    // circle, 5 from the carried center, and within the fit of the carried curve. A circle that
+    // closes is left to the grid.
+    #[test]
+    fn a_carried_rational_spline_keeps_its_weights_along_its_sheet() {
+        let (r, w) = (5.0, 0.5f64.sqrt());
+        let center = Point3::new(2.0, 0.0, 1.0);
+        let at = |x: f64, y: f64| center + Vec3::new(r * x, r * y, 0.0);
+        let half = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            vec![
+                at(1.0, 0.0),
+                at(1.0, 1.0),
+                at(0.0, 1.0),
+                at(-1.0, 1.0),
+                at(-1.0, 0.0),
+            ],
+            Some(vec![1.0, w, 1.0, w, 1.0]),
+        )
+        .unwrap();
+        let pose = |x: f64| {
+            Transform::rotation(
+                Point3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 1.0).unit().unwrap(),
+                2.0 * x,
+            )
+            .then(&Transform::translation(Vec3::new(0.0, 3.0 * x * x, x)))
+        };
+        let (lo, hi) = (Vec2::new(0.0, 0.3), Vec2::new(1.0, 1.7));
+        let site = Vec2::new(0.4321, 0.9);
+        let Some(Surface::Nurbs(s)) = carried_rational(&half, &pose, lo, hi, &[site], &[]).unwrap()
+        else {
+            panic!("not a spline");
+        };
+        assert!(s.weights().is_some());
+        let on = pose(site.x).point(half.eval(site.y));
+        assert!(s.eval(site.x, site.y).dist(on) <= 1e-12);
+        let n = 61;
+        for i in 0..=n {
+            let x = i as f64 / n as f64;
+            for j in 0..=n {
+                let y = 2.0 * j as f64 / n as f64;
+                let p = s.eval(x, y);
+                let off = p.dist(pose(x).point(half.eval(y)));
+                assert!(off <= SHEET_FIT, "({x}, {y}) {off:e}");
+                let round = (p.dist(pose(x).point(center)) - r).abs();
+                assert!(round <= SHEET_FIT, "({x}, {y}) {round:e}");
+            }
+        }
+        let whole = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+            vec![
+                at(1.0, 0.0),
+                at(1.0, 1.0),
+                at(0.0, 1.0),
+                at(-1.0, 1.0),
+                at(-1.0, 0.0),
+                at(-1.0, -1.0),
+                at(0.0, -1.0),
+                at(1.0, -1.0),
+                at(1.0, 0.0),
+            ],
+            Some(vec![1.0, w, 1.0, w, 1.0, w, 1.0, w, 1.0]),
+        )
+        .unwrap();
+        let (lo, hi) = (Vec2::new(0.0, 0.5), Vec2::new(1.0, 3.5));
+        assert!(
+            carried_rational(&whole, &pose, lo, hi, &[], &[])
                 .unwrap()
                 .is_none()
         );

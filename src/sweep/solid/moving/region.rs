@@ -138,7 +138,8 @@ pub(super) fn sheet<'a>(
 }
 
 /// [`sheet`] of an edge's sweep, `map` carrying `curve` by `pose`: where the curve evaluates a
-/// spline, the surface that is the map exactly along the curve ([`fit::carried`]).
+/// spline, rational or not, the surface that is the map exactly along the curve
+/// ([`fit::carried`], [`fit::carried_rational`]).
 pub(super) fn sheet_carried<'a>(
     ctx: &Ctx,
     plane: &Plane,
@@ -146,11 +147,16 @@ pub(super) fn sheet_carried<'a>(
     curve: &Curve,
     pose: &dyn Fn(f64) -> Transform,
 ) -> Result<Sheet<'a>> {
-    if let Some(c) = curve.spline()
-        && let Some((lo, hi)) = span(plane, &(0..plane.links.len()).collect::<Vec<_>>())
-        && let Some(surface) = fit::carried(c, pose, lo, hi, &sites(plane), &drops(ctx, plane))?
-    {
-        return Ok(Sheet { surface, map });
+    if let Some((lo, hi)) = span(plane, &(0..plane.links.len()).collect::<Vec<_>>()) {
+        let (sites, drops) = (sites(plane), drops(ctx, plane));
+        let surface = match (curve.spline(), curve) {
+            (Some(c), _) => fit::carried(c, pose, lo, hi, &sites, &drops)?,
+            (None, Curve::Nurbs(c)) => fit::carried_rational(c, pose, lo, hi, &sites, &drops)?,
+            _ => None,
+        };
+        if let Some(surface) = surface {
+            return Ok(Sheet { surface, map });
+        }
     }
     sheet(ctx, plane, map, &|_| true)
 }
