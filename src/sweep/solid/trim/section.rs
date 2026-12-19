@@ -321,6 +321,42 @@ pub(crate) enum Shape {
     /// Each face's plane as its outward unit normal `n` and offset `d`: the body is where
     /// `n·p ≤ d` for every face.
     Convex(Vec<(Vec3, f64)>),
+    /// A right prism over an outline of straight sides, convex or not, holes and all.
+    Prism(Prism),
+}
+
+/// A right prism: the points whose height along `axis` lies between `low` and `high` and whose
+/// place across it, read along `x` and `y`, lies inside the outline `sides` runs round.
+#[derive(Clone, Debug)]
+pub(crate) struct Prism {
+    pub axis: Vec3,
+    pub x: Vec3,
+    pub y: Vec3,
+    pub low: f64,
+    pub high: f64,
+    pub sides: Vec<(Vec2, Vec2)>,
+}
+
+impl Prism {
+    /// How deep `p` lies: the lesser of its depth between the two ends and its depth in the
+    /// outline, which is its distance from the nearest side, less than zero outside. A point is
+    /// inside the outline where a ray from it crosses an odd number of sides.
+    fn depth(&self, p: Point3) -> f64 {
+        let p = p - Point3::ZERO;
+        let (h, q) = (p.dot(self.axis), Vec2::new(p.dot(self.x), p.dot(self.y)));
+        let mut near = f64::INFINITY;
+        let mut inside = false;
+        for &(a, b) in &self.sides {
+            let d = b - a;
+            let t = ((q - a).dot(d) / d.dot(d)).clamp(0.0, 1.0);
+            near = near.min((q - (a + d * t)).norm());
+            if (a.y > q.y) != (b.y > q.y) && q.x < a.x + (q.y - a.y) * d.x / d.y {
+                inside = !inside;
+            }
+        }
+        let across = if inside { near } else { -near };
+        across.min(h - self.low).min(self.high - h)
+    }
 }
 
 impl Shape {
@@ -329,7 +365,9 @@ impl Shape {
         if let Some(s) = Section::of(body) {
             return Some(Shape::Revolved(s));
         }
-        convex(body).map(Shape::Convex)
+        convex(body)
+            .map(Shape::Convex)
+            .or_else(|| prism(body, None).map(Shape::Prism))
     }
 
     /// How deep `p` lies in the body, positive inside. Inside it is the distance from the surface;
@@ -343,8 +381,85 @@ impl Shape {
                 .iter()
                 .map(|(n, d)| d - n.dot(p))
                 .fold(f64::INFINITY, f64::min),
+            Shape::Prism(prism) => prism.depth(p),
         }
     }
+}
+
+/// `body` as a right prism, where every face is a plane, two of them face opposite ways and
+/// every other one stands square to those two: the two are its ends, and the outline is the
+/// straight edges of one end. A block is a prism three ways: `along` names the way its axis is
+/// to run, either way round.
+pub(crate) fn prism(body: &Brep, along: Option<Vec3>) -> Option<Prism> {
+    let size = crate::measure::bbox(body).diagonal().max(1e-300);
+    let planes: Vec<(crate::topo::FaceId, Vec3, f64)> = body
+        .face_ids()
+        .map(|f| {
+            let face = body.face(f);
+            let Surface::Plane(pl) = &face.surface else {
+                return None;
+            };
+            let n = if face.reversed {
+                -pl.frame.z
+            } else {
+                pl.frame.z
+            };
+            Some((f, n, n.dot(pl.frame.origin - Point3::ZERO)))
+        })
+        .collect::<Option<_>>()?;
+    // The axis: a face's normal that every other face's is along, against or square to.
+    let (_, axis, _) = *planes.iter().find(|(_, a, _)| {
+        along.is_none_or(|d| a.cross(d).norm() <= 1e-9 * d.norm())
+            && planes.iter().all(|(_, n, _)| {
+                let c = n.dot(*a);
+                c.abs() <= 1e-12 || c.abs() >= 1.0 - 1e-12
+            })
+            && planes.iter().any(|(_, n, _)| n.dot(*a) <= -1.0 + 1e-12)
+    })?;
+    let ends = |sign: f64| -> Vec<(crate::topo::FaceId, f64)> {
+        planes
+            .iter()
+            .filter(|(_, n, _)| n.dot(axis) * sign >= 1.0 - 1e-12)
+            .map(|&(f, _, d)| (f, d * sign))
+            .collect()
+    };
+    let (tops, bottoms) = (ends(1.0), ends(-1.0));
+    let (high, low) = (tops.first()?.1, bottoms.first()?.1);
+    let level = |all: &[(crate::topo::FaceId, f64)], h: f64| {
+        all.iter().all(|(_, d)| (d - h).abs() <= 1e-12 * size)
+    };
+    if !(level(&tops, high) && level(&bottoms, low) && high > low) {
+        return None;
+    }
+    let x = axis.any_perpendicular().unit()?;
+    let y = axis.cross(x);
+    let flat = |p: Point3| {
+        let p = p - Point3::ZERO;
+        Vec2::new(p.dot(x), p.dot(y))
+    };
+    let mut sides = Vec::new();
+    for &(f, _) in &tops {
+        for &lp in &body.face(f).loops {
+            for &c in &body.lp(lp).coedges {
+                let edge = body.edge(body.coedge(c).edge);
+                if !matches!(edge.curve, Some(crate::geom::Curve::Line(_))) {
+                    return None;
+                }
+                let (a, b) = (body.vertex(edge.start).point, body.vertex(edge.end).point);
+                if a.dist(b) > 1e-12 * size {
+                    sides.push((flat(a), flat(b)));
+                }
+            }
+        }
+    }
+    (sides.len() >= 3).then_some(Prism {
+        axis,
+        x,
+        y,
+        low,
+        high,
+        sides,
+    })
 }
 
 /// The planes of `body`'s faces where every face is a plane and every vertex lies on the inner
