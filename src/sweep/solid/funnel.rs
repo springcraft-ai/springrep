@@ -1015,13 +1015,159 @@ fn pose<T: Ad>(m: &Motion, tau: T) -> Option<Pose<T>> {
             Pose::rotation(screw.origin, k, turn.scale(screw.sign))
                 .then(&Pose::translation(along3(k * screw.rise, turn)))
         }
-        Motion::Along { .. } => return None,
+        Motion::Along { path, range, up } => riding(path, *range, *up, tau)?.0,
         Motion::Then(a, b) => pose(a, tau)?.then(&pose(b, tau)?),
     })
 }
 
+fn inner3<T: Ad>(a: [T; 3], b: [T; 3]) -> T {
+    a[0].mul(b[0]).add(a[1].mul(b[1])).add(a[2].mul(b[2]))
+}
+
+fn scaled3<T: Ad>(a: [T; 3], k: T) -> [T; 3] {
+    std::array::from_fn(|i| a[i].mul(k))
+}
+
+/// Bounds of a spline path and of its first five derivatives over the parameters `s`, which lie
+/// in one of its spans: the span as a Bézier curve, each derivative's control points from the
+/// differences of the last one's, cut down to `s` by de Casteljau's steps, whose hull holds the
+/// derivative there (G. Farin, "Curves and Surfaces for CAGD", 5th ed., 2002, secs. 4.3, 5.3).
+/// `None` for another kind of curve, or parameters across a knot, where the higher derivatives
+/// jump.
+fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
+    let Curve::BSpline(b) = path else {
+        return None;
+    };
+    if b.is_periodic() {
+        return None;
+    }
+    let (knots, p) = (b.knots(), b.degree());
+    let (ka, kb) = knots
+        .windows(2)
+        .map(|w| (w[0], w[1]))
+        .find(|&(x, y)| x < y && x <= s.lo && s.hi <= y)?;
+    let piece = b.segment(ka, kb).ok()?;
+    let mut ctrl: Vec<Vec3> = piece.control_points().to_vec();
+    if ctrl.len() != p + 1 {
+        return None;
+    }
+    let h = kb - ka;
+    let (xa, xb) = ((s.lo - ka) / h, (s.hi - ka) / h);
+    let mut out = [[Iv::ZERO; 3]; 6];
+    for (k, slot) in out.iter_mut().enumerate() {
+        if ctrl.is_empty() {
+            break;
+        }
+        // The piece over `[xa, xb]`: its left part to `xb`, then that part's right from `xa`.
+        let cut = |pts: &[Vec3], x: f64, left: bool| -> Vec<Vec3> {
+            let mut row = pts.to_vec();
+            let mut side = Vec::with_capacity(pts.len());
+            while !row.is_empty() {
+                side.push(if left { row[0] } else { row[row.len() - 1] });
+                row = row.windows(2).map(|w| w[0].lerp(w[1], x)).collect();
+            }
+            if !left {
+                side.reverse();
+            }
+            side
+        };
+        let upto = cut(&ctrl, xb, true);
+        let over = if xb > 0.0 {
+            cut(&upto, xa / xb, false)
+        } else {
+            upto
+        };
+        let big = over.iter().fold(0.0_f64, |m, q| m.max(q.norm()));
+        for (i, iv) in slot.iter_mut().enumerate() {
+            let (lo, hi) = over
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |m, q| {
+                    (m.0.min(q[i]), m.1.max(q[i]))
+                });
+            *iv = Iv::new(lo, hi).spread(64.0 * f64::EPSILON * big);
+        }
+        let n = ctrl.len() - 1;
+        ctrl = ctrl
+            .windows(2)
+            .map(|w| (w[1] - w[0]) * (n as f64 / h))
+            .collect();
+        let _ = k;
+    }
+    Some(out)
+}
+
+/// The pose of a body a frame riding `path` carries at `tau`, and the world velocity of the
+/// motion there as a field (`x` moves at `ω × x + v`), each bounded with its derivatives. The
+/// frame is [`Motion::Along`]'s: its x along the path's tangent, its z as near `up` as square to
+/// the tangent allows, and the body is drawn in the frame at the range's start. `None` where
+/// [`path_bounds`] has none, or the bounds leave the tangent's length or its angle from `up`
+/// reaching zero.
+fn riding<T: Ad>(
+    path: &Curve,
+    range: (f64, f64),
+    up: Vec3,
+    tau: T,
+) -> Option<(Pose<T>, [T; 3], [T; 3])> {
+    let dt = range.1 - range.0;
+    let at = tau.iv();
+    let s = Iv::new(range.0 + dt * at.lo, range.0 + dt * at.hi)
+        .spread(4.0 * f64::EPSILON * (range.0.abs() + range.1.abs()));
+    let s = Iv::new(
+        s.lo.max(range.0.min(range.1)),
+        s.hi.min(range.0.max(range.1)),
+    );
+    let b = path_bounds(path, s)?;
+    // The path's `m`th derivative along its own parameter, as a function of `tau`.
+    let der = |m: usize| -> [T; 3] {
+        std::array::from_fn(|i| {
+            tau.lift(std::array::from_fn(|k| match b.get(m + k) {
+                Some(d) => d[i].scale(dt.powi(k as i32)),
+                None => Iv::ZERO,
+            }))
+        })
+    };
+    let (c, d1, d2) = (der(0), der(1), der(2));
+    let upv: [T; 3] = constant3(up);
+    let len = inner3(d1, d1).root()?;
+    let x = scaled3(d1, len.inverse()?);
+    let dx = scaled3(sub3(d2, scaled3(x, inner3(d2, x))), len.inverse()?);
+    let w = sub3(upv, scaled3(x, inner3(upv, x)));
+    let wn = inner3(w, w).root()?;
+    let z = scaled3(w, wn.inverse()?);
+    let dw = {
+        let sum = add3(scaled3(dx, inner3(upv, x)), scaled3(x, inner3(upv, dx)));
+        sub3(constant3(Vec3::ZERO), sum)
+    };
+    let dz = scaled3(sub3(dw, scaled3(z, inner3(dw, z))), wn.inverse()?);
+    let y = cross3(z, x);
+    let dy = add3(cross3(dz, x), cross3(z, dx));
+    let axes = [x, y, z];
+    let rates = [dx, dy, dz];
+    let half = (0..3).fold(constant3::<T>(Vec3::ZERO), |sum, i| {
+        add3(sum, cross3(axes[i], rates[i]))
+    });
+    let omega: [T; 3] = std::array::from_fn(|i| half[i].scale(0.5 * dt));
+    let speed: [T; 3] = std::array::from_fn(|i| d1[i].scale(dt));
+    let v = sub3(speed, cross3(omega, c));
+    // The frame at the range's start, undone: the body is drawn there.
+    let (c0, t0, _) = path.d2(range.0);
+    let x0 = t0.unit()?;
+    let z0 = (up - x0 * up.dot(x0)).unit()?;
+    let y0 = z0.cross(x0);
+    let start = [x0, y0, z0];
+    let back = Pose {
+        r: std::array::from_fn(|i| constant3(start[i])),
+        t: std::array::from_fn(|i| T::constant(-start[i].dot(c0))),
+    };
+    let frame = Pose {
+        r: std::array::from_fn(|i| std::array::from_fn(|j| axes[j][i])),
+        t: c,
+    };
+    Some((back.then(&frame), omega, v))
+}
+
 /// The body twist `(ω, v)` over the span `tau` runs over, with its derivatives: `None` for a
-/// frame along a path. As [`Motion::body_twist_jet`], which it bounds.
+/// frame along a path [`riding`] does not bound. As [`Motion::body_twist_jet`], which it bounds.
 pub(crate) fn twist(m: &Motion, tau: D) -> Option<(D3, D3)> {
     let (o, v) = twist_of(m, tau)?;
     Some((D3(o), D3(v)))
@@ -1043,7 +1189,15 @@ fn twist_of<T: Ad>(m: &Motion, tau: T) -> Option<([T; 3], [T; 3])> {
             };
             Some((wide(tw.omega), wide(tw.v)))
         }
-        Motion::Along { .. } => None,
+        Motion::Along { path, range, up } => {
+            let (pose, omega, v) = riding(path, *range, *up, tau)?;
+            // The velocity of each point of the body as drawn: the world's, turned back by
+            // the pose, as [`Motion::body_twist`].
+            Some((
+                pose.back_vector(omega),
+                pose.back_vector(add3(cross3(omega, pose.t), v)),
+            ))
+        }
         Motion::Then(a, b) => {
             let pa = pose(a, tau)?;
             let (oa, va) = twist_of(a, tau)?;
