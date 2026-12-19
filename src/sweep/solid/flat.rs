@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    geom::BSpline,
+    geom::{BSpline, Surface},
     hash::{HashMap, HashSet},
     math::{Frame, Point3, Transform, Vec2, Vec3},
     measure,
@@ -48,6 +48,11 @@ struct Piece {
 /// general sweep: `body` is no right prism, `motion` takes it out of its plane, or the region did
 /// not come out as one outer loop with holes.
 pub(super) fn sweep(body: &Brep, motion: &Motion, feature: &str) -> Result<Option<Brep>> {
+    // A body with a face that is no plane is no prism: told before anything is measured.
+    let flat = |f| matches!(body.face(f).surface, Surface::Plane(_));
+    if !body.face_ids().all(flat) {
+        return Ok(None);
+    }
     let size = measure::bbox(body).diagonal();
     // The line the motion turns about runs along the prism's axis.
     let Some(turning) = (0..=INSTANTS).find_map(|k| {
@@ -65,12 +70,12 @@ pub(super) fn sweep(body: &Brep, motion: &Motion, feature: &str) -> Result<Optio
         let speed = tw.omega.norm() * size + tw.v.norm();
         tw.omega.cross(axis).norm() * size <= 1e-10 * speed && tw.v.dot(axis).abs() <= 1e-10 * speed
     });
-    let Some(reach) = Reach::new(body, motion, (0.0, 1.0)) else {
-        return Ok(None);
-    };
     if !across {
         return Ok(None);
     }
+    let Some(reach) = Reach::new(body, motion, (0.0, 1.0)) else {
+        return Ok(None);
+    };
     let mid = 0.5 * (prism.low + prism.high);
     let sides = prism_sides(&prism.sides, size);
     match region(motion, &sides, (axis, x, y), mid, &reach, size) {

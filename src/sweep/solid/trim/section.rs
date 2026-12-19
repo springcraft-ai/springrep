@@ -391,7 +391,6 @@ impl Shape {
 /// straight edges of one end. A block is a prism three ways: `along` names the way its axis is
 /// to run, either way round.
 pub(crate) fn prism(body: &Brep, along: Option<Vec3>) -> Option<Prism> {
-    let size = crate::measure::bbox(body).diagonal().max(1e-300);
     let planes: Vec<(crate::topo::FaceId, Vec3, f64)> = body
         .face_ids()
         .map(|f| {
@@ -407,6 +406,8 @@ pub(crate) fn prism(body: &Brep, along: Option<Vec3>) -> Option<Prism> {
             Some((f, n, n.dot(pl.frame.origin - Point3::ZERO)))
         })
         .collect::<Option<_>>()?;
+    // Only now the body's size, which costs more to read than its faces' kinds.
+    let size = crate::measure::bbox(body).diagonal().max(1e-300);
     // The axis: a face's normal that every other face's is along, against or square to.
     let (_, axis, _) = *planes.iter().find(|(_, a, _)| {
         along.is_none_or(|d| a.cross(d).norm() <= 1e-9 * d.norm())
