@@ -1032,8 +1032,9 @@ fn scaled3<T: Ad>(a: [T; 3], k: T) -> [T; 3] {
 /// in one of its spans: the span as a Bézier curve, each derivative's control points from the
 /// differences of the last one's, cut down to `s` by de Casteljau's steps, whose hull holds the
 /// derivative there (G. Farin, "Curves and Surfaces for CAGD", 5th ed., 2002, secs. 4.3, 5.3).
-/// `None` for another kind of curve, or parameters across a knot, where the higher derivatives
-/// jump.
+/// The control points of a piece cut past the span's end are still that polynomial's over the
+/// piece. `None` for another kind of curve, or parameters across a knot, where the higher
+/// derivatives jump.
 fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
     let Curve::BSpline(b) = path else {
         return None;
@@ -1042,10 +1043,19 @@ fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
         return None;
     }
     let (knots, p) = (b.knots(), b.degree());
-    let (ka, kb) = knots
+    // The span holding `s`; past either end of the path the end span's own polynomial runs on,
+    // as the path's evaluation does.
+    let spans: Vec<(f64, f64)> = knots
         .windows(2)
         .map(|w| (w[0], w[1]))
-        .find(|&(x, y)| x < y && x <= s.lo && s.hi <= y)?;
+        .filter(|&(x, y)| x < y)
+        .collect();
+    let last = spans.len().checked_sub(1)?;
+    let (ka, kb) = spans
+        .iter()
+        .enumerate()
+        .find(|&(i, &(x, y))| (i == 0 || x <= s.lo) && (i == last || s.hi <= y))
+        .map(|(_, &k)| k)?;
     let piece = b.segment(ka, kb).ok()?;
     let mut ctrl: Vec<Vec3> = piece.control_points().to_vec();
     if ctrl.len() != p + 1 {
@@ -1054,7 +1064,7 @@ fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
     let h = kb - ka;
     let (xa, xb) = ((s.lo - ka) / h, (s.hi - ka) / h);
     let mut out = [[Iv::ZERO; 3]; 6];
-    for (k, slot) in out.iter_mut().enumerate() {
+    for slot in out.iter_mut() {
         if ctrl.is_empty() {
             break;
         }
@@ -1071,11 +1081,11 @@ fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
             }
             side
         };
-        let upto = cut(&ctrl, xb, true);
-        let over = if xb > 0.0 {
-            cut(&upto, xa / xb, false)
+        // Whichever order divides by the larger length.
+        let over = if xb.abs() >= 0.5 {
+            cut(&cut(&ctrl, xb, true), xa / xb, false)
         } else {
-            upto
+            cut(&cut(&ctrl, xa, false), (xb - xa) / (1.0 - xa), true)
         };
         let big = over.iter().fold(0.0_f64, |m, q| m.max(q.norm()));
         for (i, iv) in slot.iter_mut().enumerate() {
@@ -1091,7 +1101,6 @@ fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
             .windows(2)
             .map(|w| (w[1] - w[0]) * (n as f64 / h))
             .collect();
-        let _ = k;
     }
     Some(out)
 }
@@ -1112,10 +1121,6 @@ fn riding<T: Ad>(
     let at = tau.iv();
     let s = Iv::new(range.0 + dt * at.lo, range.0 + dt * at.hi)
         .spread(4.0 * f64::EPSILON * (range.0.abs() + range.1.abs()));
-    let s = Iv::new(
-        s.lo.max(range.0.min(range.1)),
-        s.hi.min(range.0.max(range.1)),
-    );
     let b = path_bounds(path, s)?;
     // The path's `m`th derivative along its own parameter, as a function of `tau`.
     let der = |m: usize| -> [T; 3] {
