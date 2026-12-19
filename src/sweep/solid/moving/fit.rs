@@ -484,6 +484,7 @@ pub(super) fn fit_curve(at: &dyn Fn(f64) -> Point3, range: (f64, f64)) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::Vec3;
 
     // Two values of one place, found apart and a rounding from each other, are one site: the grid
     // has one line there, not two with a span of no width between.
@@ -502,6 +503,65 @@ mod tests {
         // A site a rounding from a bound adds no line beside it.
         let lines = through(vec![0.0, 0.5, 1.0], [1e-15, 1.0 - 1e-15].into_iter());
         assert_eq!(lines, vec![0.0, 0.5, 1.0]);
+    }
+
+    // A cubic spline through points round a spiral, turned and pushed along an axis: its sheet
+    // keeps the spline's own knots along it, where the spline's third derivative jumps, and lies
+    // within the fit of the carried curve everywhere, at those knots too. The sheet holds a part
+    // of the curve inside its parameters, cut at no knot.
+    #[test]
+    fn a_carried_spline_keeps_its_knots_along_its_sheet() {
+        let pts: Vec<Point3> = (0..=40)
+            .map(|k| {
+                let a = 0.2 * k as f64;
+                Point3::new((6.0 + 0.1 * a) * a.cos(), (6.0 + 0.1 * a) * a.sin(), a)
+            })
+            .collect();
+        let curve = BSpline::interpolate(&pts).unwrap();
+        let (a, b) = curve.domain();
+        let pose = |x: f64| {
+            Transform::rotation(
+                Point3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 1.0).unit().unwrap(),
+                2.0 * x,
+            )
+            .then(&Transform::translation(Vec3::new(0.0, 3.0 * x * x, x)))
+        };
+        let map = |q: Vec2| pose(q.x).point(curve.eval(q.y));
+        let (lo, hi) = (
+            Vec2::new(0.0, a + 0.137 * (b - a)),
+            Vec2::new(1.0, a + 0.911 * (b - a)),
+        );
+        let site = Vec2::new(0.4321, a + 0.5 * (b - a));
+        let Some(Surface::Nurbs(s)) = carried(&curve, &pose, lo, hi, &[site], &[]).unwrap() else {
+            panic!("not a spline");
+        };
+        assert!(s.eval(site.x, site.y).dist(map(site)) <= 1e-12);
+        let inner: Vec<f64> = curve
+            .knots()
+            .iter()
+            .copied()
+            .filter(|&k| lo.y < k && k < hi.y)
+            .collect();
+        assert!(inner.len() > 20);
+        let n = 61;
+        for i in 0..=n {
+            let x = i as f64 / n as f64;
+            for y in (0..=n)
+                .map(|j| lo.y + (hi.y - lo.y) * j as f64 / n as f64)
+                .chain(inner.iter().flat_map(|&k| [k - 1e-3, k, k + 1e-3]))
+            {
+                let q = Vec2::new(x, y);
+                let off = s.eval(x, y).dist(map(q));
+                assert!(off <= SHEET_FIT, "{q:?} {off:e}");
+            }
+        }
+        // A periodic spline, or a stretch past the curve's parameters, is left to the grid.
+        assert!(
+            carried(&curve, &pose, lo, Vec2::new(1.0, b + 1.0), &[], &[])
+                .unwrap()
+                .is_none()
+        );
     }
 
     // A sheet that rises by 1 across a band a hundredth wide, `z = tanh((y − ½) / 0.01)`, needs
