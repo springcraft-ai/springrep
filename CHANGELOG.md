@@ -34,6 +34,7 @@ A face turned from a spline whose parameter runs into the thousands, as one
 parametrised by its length in mm does, is boxed whole. Its box held only its
 edges, so a STEP read refused a void inside such a shell as lying outside it,
 and a difference refused or dropped one (#802).
+
 `sweep::solid` sweeps a ball along a motion that turns the way its center moves,
 read in the ball itself, by more than its axis can stay clear of: the motion is
 cut into stretches and the ball is swept over each with its axis along the way
