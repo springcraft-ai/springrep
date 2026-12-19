@@ -2454,11 +2454,11 @@ fn a_ball_turned_while_slid_is_a_tube_about_its_centers_path() {
     assert!(rel(got, want) < 1e-7, "{got} {want}");
 }
 
-/// A plus-shaped prism from z = −10 to 0, its four arms 30 long and 8 wide about the z axis, and
+/// A plus-shaped prism from z = −3 to 0, its four arms 9 long and 2 wide about the z axis, and
 /// how deep it holds a point: the deeper of its two crossed bars.
 fn plus_prism() -> (Brep, impl Fn(Point3) -> f64) {
     use crate::math::Vec2;
-    let (a, w) = (30.0, 4.0);
+    let (a, w) = (9.0, 1.0);
     let pts: Vec<Vec2> = [
         (a, -w),
         (a, w),
@@ -2477,17 +2477,17 @@ fn plus_prism() -> (Brep, impl Fn(Point3) -> f64) {
     .map(|&(x, y)| Vec2::new(x, y))
     .collect();
     let plus = crate::profile::Profile::polygon(&pts, &["plus"]);
-    let low = Frame::WORLD.translated(Vec3::new(0.0, 0.0, -10.0));
-    let tool = crate::sweep::extrude(&plus, &low, 10.0, "tool").unwrap();
+    let low = Frame::WORLD.translated(Vec3::new(0.0, 0.0, -3.0));
+    let tool = crate::sweep::extrude(&plus, &low, 3.0, "tool").unwrap();
     let inside = move |p: Point3| {
         let bar = |hx: f64, hy: f64| (hx - p.x.abs()).min(hy - p.y.abs());
-        bar(a, w).max(bar(w, a)).min(-p.z).min(p.z + 10.0)
+        bar(a, w).max(bar(w, a)).min(-p.z).min(p.z + 3.0)
     };
     (tool, inside)
 }
 
 /// The plus turned by `3π·f` about its own axis while that axis is carried by `2π·f` about the
-/// upright line through (−50, 0), as a shaper's cutter turns in mesh with its wheel.
+/// upright line through (−14, 0), as a shaper's cutter turns in mesh with its wheel.
 fn in_mesh(f: f64) -> Motion {
     Motion::Then(
         Box::new(Motion::Turn {
@@ -2497,7 +2497,7 @@ fn in_mesh(f: f64) -> Motion {
             to: 3.0 * PI * f,
         }),
         Box::new(Motion::Turn {
-            origin: Point3::new(-50.0, 0.0, 0.0),
+            origin: Point3::new(-14.0, 0.0, 0.0),
             axis: Vec3::Z,
             from: 0.0,
             to: 2.0 * PI * f,

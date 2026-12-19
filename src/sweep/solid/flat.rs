@@ -3,9 +3,9 @@
 //! so the solid is the prism over the region the outline passes through.
 //!
 //! The boundary of what a moving flat region passes through lies on its outline where the motion
-//! starts and ends, on the paths of its corners, and on the envelope of each side: the path of the
-//! side's point that moves along the side, the foot on it of the center the outline turns about
-//! at that instant (K. Abdel-Malek, J. Yang, D. Blackmore and K. Joy, "Swept volumes:
+//! starts and ends, on the paths of its corners, and on the envelope of each side. A side touches
+//! its envelope at its one point whose velocity has no part across the side, and in a plane that
+//! point is where the perpendicular from the instant's turning center meets the side (K. Abdel-Malek, J. Yang, D. Blackmore and K. Joy, "Swept volumes:
 //! foundation, perspectives, and applications", Int. J. Shape Modeling 12(1), 2006). Those
 //! curves are cut where they cross one another, a piece is kept where the motion reaches one side
 //! of it and not the other ([`Reach`]), and the kept pieces close into the region's loops.
@@ -44,8 +44,9 @@ struct Piece {
     to: f64,
 }
 
-/// The sweep of `body` under `motion` where it is a prism moved across its axis; `None` for any
-/// other body or motion, or where the flat region is not found, for the general sweep to take.
+/// `body` swept under `motion` as the prism over a flat region. `Ok(None)` leaves the job to the
+/// general sweep: `body` is no right prism, `motion` takes it out of its plane, or the region did
+/// not come out as one outer loop with holes.
 pub(super) fn sweep(body: &Brep, motion: &Motion, feature: &str) -> Result<Option<Brep>> {
     let size = measure::bbox(body).diagonal();
     // The line the motion turns about runs along the prism's axis.
@@ -278,11 +279,15 @@ fn region(
             if at.dist(ends[first].0) <= join && chain.len() > 1 {
                 break;
             }
-            let next: Vec<usize> = (0..pieces.len())
-                .filter(|&k| !used[k] && ends[k].0.dist(at) <= join)
-                .collect();
-            let [k] = next[..] else {
-                if next.is_empty() && at.dist(ends[first].0) <= join {
+            // Exactly one unused piece starts where this one ends.
+            let mut starts = ends
+                .iter()
+                .enumerate()
+                .filter(|&(k, e)| e.0.dist(at) <= join && !used[k])
+                .map(|(k, _)| k);
+            let (Some(k), None) = (starts.next(), starts.next()) else {
+                // A piece that ends where it starts is a loop by itself.
+                if chain.len() == 1 && at.dist(ends[first].0) <= join {
                     break;
                 }
                 return Err(failed("has a boundary that does not close"));
@@ -388,9 +393,10 @@ fn crossings(lines: &[Vec<(f64, Vec2)>]) -> Vec<(usize, usize, f64, f64)> {
         )
     };
     let mut grid: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::default();
-    for (i, line) in lines.iter().enumerate() {
-        for k in 0..line.len() - 1 {
-            let (a, b) = (cell(line[k].1), cell(line[k + 1].1));
+    for (curve, line) in lines.iter().enumerate() {
+        for (k, chord) in line.windows(2).enumerate() {
+            let i = curve;
+            let (a, b) = (cell(chord[0].1), cell(chord[1].1));
             for cx in a.0.min(b.0)..=a.0.max(b.0) {
                 for cy in a.1.min(b.1)..=a.1.max(b.1) {
                     grid.entry((cx, cy)).or_default().push((i, k));
@@ -479,7 +485,8 @@ fn nearest(path: &Path, line: &[(f64, Vec2)], e: Vec2) -> Option<f64> {
 fn spline(path: &Path, piece: &Piece, a: Vec2, b: Vec2) -> Result<Segment> {
     let (lo, hi) = (piece.from.min(piece.to), piece.from.max(piece.to));
     let reversed = piece.from > piece.to;
-    let (first, last) = if reversed { (b, a) } else { (a, b) };
+    // The spline runs up the curve's parameter, so against the piece where that runs down.
+    let [first, last] = if reversed { [b, a] } else { [a, b] };
     let at = |s: f64| {
         let q = if s <= lo {
             first
@@ -492,9 +499,8 @@ fn spline(path: &Path, piece: &Piece, a: Vec2, b: Vec2) -> Result<Segment> {
     };
     let mut n = 8usize;
     while n <= 1 << 14 {
-        let xs: Vec<f64> = (0..=n)
-            .map(|i| lo + (hi - lo) * i as f64 / n as f64)
-            .collect();
+        let step = (hi - lo) / n as f64;
+        let xs: Vec<f64> = (0..=n).map(|i| lo + step * i as f64).collect();
         let pts: Vec<Point3> = xs.iter().map(|&s| at(s)).collect();
         let curve = BSpline::interpolate_at(&pts, &xs)?;
         let worst = (0..n)
