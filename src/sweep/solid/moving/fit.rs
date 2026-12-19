@@ -7,7 +7,7 @@ use super::super::grazing::FIT;
 use crate::{
     Error, Result,
     geom::{BSpline, Curve, Extrusion, NurbsSurface, Plane, Surface},
-    math::{Frame, Point3, Vec2},
+    math::{Frame, Point3, Transform, Vec2},
 };
 
 /// How near a fitted sheet lies to its map. Tighter than a curve's: where a sheet's two parameter
@@ -147,6 +147,111 @@ pub(super) fn surface(
         xs = refine(&xs, &bad_x);
         ys = refine(&ys, &bad_y);
         if xs.len() > 4097 || ys.len() > 1025 || xs.len() * ys.len() > 1 << 18 {
+            break;
+        }
+    }
+    Err(Error::Numerical(
+        "a swept surface's fit did not reach its tolerance".into(),
+    ))
+}
+
+/// The surface the spline `curve` sweeps over its parameters `lo.y` to `hi.y` as `pose` carries
+/// it over `lo.x` to `hi.x`: `(x, y) ↦ pose(x)·curve(y)`, through the map exactly at each of
+/// `sites`. A spline is a sum of its control points, each weighted by a function of the curve's
+/// parameter alone, and a pose carries that sum to the sum of the carried points. So the surface
+/// keeps the curve's own knots and degree along `y`, where it is the map exactly, and each control
+/// point's path is interpolated along `x`, the lines refined until every path lies within
+/// [`SHEET_FIT`] of its map halfway between them: the weights are positive and sum to one, so the
+/// surface then lies as near. A grid's interpolant along `y` instead strays at each of the curve's
+/// knots, where the curve's higher derivatives jump and the interpolant's do not. `None` for a
+/// periodic spline, or a stretch that is not inside the curve's parameters.
+pub(super) fn carried(
+    curve: &BSpline,
+    pose: &dyn Fn(f64) -> Transform,
+    lo: Vec2,
+    hi: Vec2,
+    sites: &[Vec2],
+    drops: &[Vec2],
+) -> Result<Option<Surface>> {
+    let (a, b) = curve.domain();
+    let slack = 1e-9 * (b - a);
+    if curve.is_periodic() || lo.y < a - slack || hi.y > b + slack {
+        return Ok(None);
+    }
+    let Ok(piece) = curve.segment(lo.y.max(a), hi.y.min(b)) else {
+        return Ok(None);
+    };
+    let pts = piece.control_points();
+    let mut xs = through(
+        (0..=16)
+            .map(|i| lo.x + (hi.x - lo.x) * i as f64 / 16.0)
+            .collect(),
+        sites.iter().map(|q| q.x),
+    );
+    for _ in 0..16 {
+        let poses: Vec<Transform> = xs.iter().map(|&x| pose(x)).collect();
+        let mut paths: Vec<Spline> = Vec::with_capacity(pts.len());
+        for &q in pts {
+            let carried: Vec<Point3> = poses.iter().map(|t| t.point(q)).collect();
+            paths.push(interpolate(&carried, &xs)?);
+        }
+        let mut bad: Vec<f64> = xs
+            .windows(2)
+            .map(|w| {
+                let x = 0.5 * (w[0] + w[1]);
+                let at = pose(x);
+                let (first, basis) = local_basis(paths[0].degree, &paths[0].knots, x);
+                paths
+                    .iter()
+                    .zip(pts)
+                    .map(|(path, &q)| {
+                        let on = basis
+                            .iter()
+                            .enumerate()
+                            .fold(Point3::ZERO, |sum, (k, w)| sum + path.ctrl[first + k] * *w);
+                        on.dist(at.point(q))
+                    })
+                    .fold(0.0, f64::max)
+            })
+            .collect();
+        if bad.iter().all(|&e| e <= SHEET_FIT) {
+            let cu = paths[0].ctrl.len();
+            let ctrl: Vec<Point3> = (0..cu)
+                .flat_map(|i| paths.iter().map(move |path| path.ctrl[i]))
+                .collect();
+            let s = NurbsSurface::new(
+                (paths[0].degree, piece.degree()),
+                (paths[0].knots.clone(), piece.knots().to_vec()),
+                (cu, pts.len()),
+                ctrl,
+                None,
+            )?;
+            // As [`surface`] holds the sheet's own drop in rank to each site where the map
+            // drops: the lines beside the site are halved until it maps within the fit.
+            for q in drops {
+                let Some(w) = super::super::trim::rank_drop(&s, *q) else {
+                    continue;
+                };
+                let i = xs.partition_point(|&l| l < q.x);
+                let (xa, xb) = (xs[i.saturating_sub(1)], xs[(i + 1).min(xs.len() - 1)]);
+                if w.x < xa || w.x > xb || w.y < lo.y || w.y > hi.y {
+                    continue;
+                }
+                let off = s.eval(w.x, w.y).dist(pose(q.x).point(curve.eval(q.y)));
+                if off > SHEET_FIT {
+                    for k in [i.wrapping_sub(1), i] {
+                        if let Some(b) = bad.get_mut(k) {
+                            *b = b.max(off);
+                        }
+                    }
+                }
+            }
+            if bad.iter().all(|&e| e <= SHEET_FIT) {
+                return Ok(Some(Surface::Nurbs(Box::new(s))));
+            }
+        }
+        xs = refine(&xs, &bad);
+        if xs.len() > 4097 {
             break;
         }
     }
