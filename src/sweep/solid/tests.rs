@@ -2447,33 +2447,9 @@ fn a_ball_turned_while_slid_is_a_tube_about_its_centers_path() {
         "ball",
     )
     .unwrap();
-    let motion = Motion::Then(
-        Box::new(Motion::Turn {
-            origin: Point3::ZERO,
-            axis: Vec3::Z,
-            from: 0.0,
-            to: PI,
-        }),
-        Box::new(Motion::Slide(Vec3::new(25.0, 0.0, 0.0))),
-    );
-    let b = solid(&ball, &motion, "sw").unwrap();
+    let b = solid(&ball, &turned_while_slid(), "sw").unwrap();
     assert!(check::check(&b).is_empty());
-    let speed = |t: f64| (625.0 - 250.0 * PI * (PI * t).sin() + 25.0 * PI * PI).sqrt();
-    let n = 2000;
-    let length = (0..=n)
-        .map(|k| {
-            let w = if k == 0 || k == n {
-                1.0
-            } else if k % 2 == 1 {
-                4.0
-            } else {
-                2.0
-            };
-            w * speed(k as f64 / n as f64)
-        })
-        .sum::<f64>()
-        / (3.0 * n as f64);
-    let want = PI * r * r * length + 4.0 * PI * r * r * r / 3.0;
+    let want = PI * r * r * trochoid_length() + 4.0 * PI * r * r * r / 3.0;
     let got = measure::volume(&b);
     assert!(rel(got, want) < 1e-7, "{got} {want}");
 }
