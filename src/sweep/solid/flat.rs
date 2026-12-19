@@ -221,8 +221,8 @@ fn region(
         let c = &mut cuts[i];
         c.sort_by(f64::total_cmp);
         let mut last = c[0];
-        for k in 1..c.len() {
-            let (s0, s1) = (last, c[k]);
+        for &s1 in c.iter().skip(1) {
+            let s0 = last;
             if (path.at)(s0).dist((path.at)(s1)) <= near
                 && s1 - s0 < 0.5 * (path.range.1 - path.range.0)
             {
