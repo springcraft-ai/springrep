@@ -53,7 +53,8 @@ use crate::{
 
 /// `body` swept under `motion` as the prism over a flat region. `Ok(None)` leaves the job to the
 /// general sweep: `body` is no right prism, `motion` takes it out of its plane or does not turn
-/// it at one rate, or the region did not come out as one outer loop with holes.
+/// it at one rate, the region did not come out as one outer loop with holes, or the solid over
+/// it fails the checks.
 pub(super) fn sweep(body: &Brep, motion: &Motion, feature: &str) -> Result<Option<Brep>> {
     // The line the motion turns about runs along the prism's axis, and the motion keeps the
     // prism's planes in themselves: both read from the motion as it is written.
@@ -90,6 +91,11 @@ pub(super) fn sweep(body: &Brep, motion: &Motion, feature: &str) -> Result<Optio
             let mut solid =
                 crate::sweep::extrude(&profile, &frame, prism.high - prism.low, feature)?;
             solid.transform(&motion.rate(0.0).0);
+            // The crossings and the kept pieces are read at sampled places, so a crossing can
+            // be missed: a solid the checks fault is left to the general sweep too.
+            if !crate::check::check(&solid).is_empty() {
+                return Ok(None);
+            }
             Ok(Some(solid))
         }
         Err(Error::Canceled) => Err(Error::Canceled),
