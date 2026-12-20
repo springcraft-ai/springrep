@@ -386,6 +386,11 @@ impl Shape {
     }
 }
 
+/// Whether two unit directions run along one line, either way, within the angular tolerance.
+fn same_way(a: Vec3, b: Vec3) -> bool {
+    a.cross(b).norm() <= crate::tol::ANGULAR
+}
+
 /// `body` as a right prism, where every face is a plane, two of them face opposite ways and
 /// every other one stands square to those two: the two are its ends, and the outline is the
 /// straight edges of one end. A block is a prism three ways: `along` names the way its axis is
@@ -406,28 +411,27 @@ pub(crate) fn prism(body: &Brep, along: Option<Vec3>) -> Option<Prism> {
             Some((f, n, n.dot(pl.frame.origin - Point3::ZERO)))
         })
         .collect::<Option<_>>()?;
-    // Only now the body's size, which costs more to read than its faces' kinds.
-    let size = crate::measure::bbox(body).diagonal().max(1e-300);
     // The axis: a face's normal that every other face's is along, against or square to.
     let (_, axis, _) = *planes.iter().find(|(_, a, _)| {
-        along.is_none_or(|d| a.cross(d).norm() <= 1e-9 * d.norm())
-            && planes.iter().all(|(_, n, _)| {
-                let c = n.dot(*a);
-                c.abs() <= 1e-12 || c.abs() >= 1.0 - 1e-12
-            })
-            && planes.iter().any(|(_, n, _)| n.dot(*a) <= -1.0 + 1e-12)
+        along.is_none_or(|d| a.cross(d).norm() <= crate::tol::ANGULAR * d.norm())
+            && planes
+                .iter()
+                .all(|(_, n, _)| n.dot(*a).abs() <= crate::tol::ANGULAR || same_way(*n, *a))
+            && planes
+                .iter()
+                .any(|(_, n, _)| n.dot(*a) < 0.0 && same_way(*n, *a))
     })?;
     let ends = |sign: f64| -> Vec<(crate::topo::FaceId, f64)> {
         planes
             .iter()
-            .filter(|(_, n, _)| n.dot(axis) * sign >= 1.0 - 1e-12)
+            .filter(|(_, n, _)| n.dot(axis) * sign > 0.0 && same_way(*n, axis))
             .map(|&(f, _, d)| (f, d * sign))
             .collect()
     };
     let (tops, bottoms) = (ends(1.0), ends(-1.0));
     let (high, low) = (tops.first()?.1, bottoms.first()?.1);
     let level = |all: &[(crate::topo::FaceId, f64)], h: f64| {
-        all.iter().all(|(_, d)| (d - h).abs() <= 1e-12 * size)
+        all.iter().all(|(_, d)| (d - h).abs() <= crate::tol::LINEAR)
     };
     if !(level(&tops, high) && level(&bottoms, low) && high > low) {
         return None;
@@ -446,10 +450,18 @@ pub(crate) fn prism(body: &Brep, along: Option<Vec3>) -> Option<Prism> {
                 if !matches!(edge.curve, Some(crate::geom::Curve::Line(_))) {
                     return None;
                 }
+                // Along the loop, which runs with the end's material on its left seen from
+                // outside: the outline's inside is on each side's left across the axis.
                 let (a, b) = (body.vertex(edge.start).point, body.vertex(edge.end).point);
-                if a.dist(b) > 1e-12 * size {
-                    sides.push((flat(a), flat(b)));
+                let (a, b) = if body.coedge(c).reversed {
+                    (b, a)
+                } else {
+                    (a, b)
+                };
+                if a.dist(b) <= crate::tol::LINEAR {
+                    return None;
                 }
+                sides.push((flat(a), flat(b)));
             }
         }
     }

@@ -12,6 +12,7 @@ mod edges;
 mod faces;
 mod fins;
 mod fit;
+pub(super) use fit::fit_curve;
 pub(super) mod graph;
 mod region;
 pub(super) mod roots;

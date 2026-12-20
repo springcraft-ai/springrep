@@ -2530,3 +2530,40 @@ fn a_plus_turned_in_mesh_all_the_way_round_is_a_ring() {
     assert_eq!(flat, 2);
     bounded_where_never_held(&b, &motion, &inside);
 }
+
+// A square 2 wide and 2 tall turned three times backward about its own upright axis while that
+// axis is carried once round the z axis, 5 away, as a planet on its carrier: the solid is bounded
+// where the square never holds a point. Its corners' paths run into one another, a quarter of
+// the motion apart.
+#[test]
+fn a_square_on_a_planet_carrier_is_bounded_where_it_never_holds_a_point() {
+    use crate::math::Vec2;
+    let pts: Vec<Vec2> = [(4.0, -1.0), (6.0, -1.0), (6.0, 1.0), (4.0, 1.0)]
+        .iter()
+        .map(|&(x, y)| Vec2::new(x, y))
+        .collect();
+    let square = crate::profile::Profile::polygon(&pts, &["square"]);
+    let tool = crate::sweep::extrude(&square, &Frame::WORLD, 2.0, "tool").unwrap();
+    let inside = |p: Point3| {
+        (1.0 - (p.x - 5.0).abs())
+            .min(1.0 - p.y.abs())
+            .min(p.z)
+            .min(2.0 - p.z)
+    };
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::new(5.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: 0.0,
+            to: -6.0 * PI,
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            from: 0.0,
+            to: 2.0 * PI,
+        }),
+    );
+    let b = solid(&tool, &motion, "cut").unwrap();
+    bounded_where_never_held(&b, &motion, &inside);
+}

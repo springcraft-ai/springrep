@@ -35,11 +35,12 @@ parametrised by its length in mm does, is boxed whole. Its box held only its
 edges, so a STEP read refused a void inside such a shell as lying outside it,
 and a difference refused or dropped one (#802).
 
-`sweep::solid` sweeps a right prism that a motion only turns about lines along
-its axis and slides across it as the prism over the flat region its outline
-passes through, whether the outline is convex or not. A plus-shaped cutter
-turning in mesh with a wheel gave a solid that passed through itself; a square
-on a planet carrier took seven seconds and now takes a tenth of one.
+`sweep::solid` sweeps a right prism whose motion only turns it about lines
+along its axis, at one rate that is not zero, and slides it across the axis, as
+the prism over the flat region its outline passes through, whether the outline
+is convex or not. A plus-shaped cutter turning in mesh with a wheel gave a
+solid that passed through itself; a square on a planet carrier took seven
+seconds and now takes a tenth of one.
 
 `sweep::solid` fits the face an edge sweeps exactly along the edge where the
 edge's curve is a spline, rational or not, or the crossing of two surfaces: the

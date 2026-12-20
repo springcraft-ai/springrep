@@ -684,4 +684,20 @@ fn a_prism_that_is_not_convex_has_a_closed_form_depth() {
     assert!((depth(10.0, 10.0, -5.0) + 6.0).abs() < 1e-12);
     // Past an end over the middle.
     assert!((depth(0.0, 0.0, 2.0) + 2.0).abs() < 1e-12);
+    // Each side of the outline runs with the inside on its left, seen along the axis.
+    let Shape::Prism(prism) = &shape else {
+        unreachable!();
+    };
+    assert_eq!(prism.sides.len(), 12);
+    for &(a, b) in &prism.sides {
+        let left = (b - a).perp() * (1e-3 / (b - a).norm());
+        let at = |q: Vec2| {
+            crate::math::Point3::ZERO
+                + prism.x * q.x
+                + prism.y * q.y
+                + prism.axis * (0.5 * (prism.low + prism.high))
+        };
+        assert!(shape.depth(at(a.lerp(b, 0.5) + left)) > 0.0);
+        assert!(shape.depth(at(a.lerp(b, 0.5) - left)) < 0.0);
+    }
 }
