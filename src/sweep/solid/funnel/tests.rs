@@ -784,3 +784,37 @@ fn a_graph_along_v_is_taken_where_there_is_one_when_asked_for_first() {
     assert!(!holds(&f, 0.05, 0.5, 0.5));
     assert!(!holds(&g, 0.05, 0.5, 0.5));
 }
+
+// A path a thousand kilometres from the origin and straight to a billionth: its second
+// derivative's control points are differences of differences of points whose own rounding is a
+// tenth of a nanometre, so the hull of the second derivative along the path, whose computed
+// control points are exactly zero, is no narrower than that rounding carried through the two
+// differences, and holds the zero it bounds.
+#[test]
+fn a_nearly_straight_paths_derivative_hulls_carry_the_rounding_of_its_points() {
+    let far = 1e9;
+    let path = Curve::BSpline(
+        crate::geom::BSpline::new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![
+                Vec3::new(far, 0.0, 0.0),
+                Vec3::new(far + 1.0, 0.0, 0.0),
+                Vec3::new(far + 2.0, 0.0, 0.0),
+                Vec3::new(far + 3.0, 1e-9, 0.0),
+            ],
+        )
+        .unwrap(),
+    );
+    let bounds = super::path_bounds(&path, Iv::new(0.25, 0.5)).unwrap();
+    let second = bounds[2][0];
+    assert!(second.lo <= 0.0 && 0.0 <= second.hi);
+    // One rounding of a point, through `·3` and `·2` and two differences of two.
+    assert!(
+        second.hi - second.lo >= 24.0 * f64::EPSILON * far,
+        "{second:?}"
+    );
+    // The first derivative along the path is 3 throughout, and is held closely still.
+    let first = bounds[1][0];
+    assert!(first.lo <= 3.0 && 3.0 <= first.hi && first.hi - first.lo < 1e-3);
+}

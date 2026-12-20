@@ -1073,6 +1073,14 @@ fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
     let h = kb - ka;
     let (xa, xb) = ((s.lo - ka) / h, (s.hi - ka) / h);
     let mut out = [[Iv::ZERO; 3]; 6];
+    let size = |pts: &[Vec3]| pts.iter().fold(0.0_f64, |m, q| m.max(q.norm()));
+    // What `steps` steps `a + (b − a)·x` can round off a point by, each within three roundings
+    // of the larger of the points it reads and writes, `big` the largest of them.
+    let rounded = |steps: usize, big: f64| (4 * steps) as f64 * f64::EPSILON * big;
+    // How far a point of `ctrl` may lie from the span's own at this order of derivative. At
+    // first what cutting the span out of the spline rounded off, a knot put in `p` times at each
+    // end; then, from one order to the next, what the differences below make of it.
+    let mut carried = rounded(2 * p, size(&ctrl));
     for slot in out.iter_mut() {
         if ctrl.is_empty() {
             break;
@@ -1091,21 +1099,24 @@ fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
             side
         };
         // Whichever order divides by the larger length.
-        let over = if xb.abs() >= 0.5 {
-            cut(&cut(&ctrl, xb, true), xa / xb, false)
+        let (first, second, from_left) = if xb.abs() >= 0.5 {
+            (xb, xa / xb, true)
         } else {
-            cut(&cut(&ctrl, xa, false), (xb - xa) / (1.0 - xa), true)
+            (xa, (xb - xa) / (1.0 - xa), false)
         };
-        // What rounding can add to a point of `over`. Each is reached from `ctrl` by at most
-        // `2n` steps `a + (b − a)·x`, `n` the degree here, each within three roundings of the
-        // larger of the points it reads and writes; and the ratio that places the second cut,
-        // a rounding off, moves a point by that share of the hull's width, at most `2n` times a
-        // control point's size.
-        let big = ctrl
-            .iter()
-            .chain(&over)
-            .fold(0.0_f64, |m, q| m.max(q.norm()));
-        let rounding = (8 * ctrl.len()) as f64 * f64::EPSILON * big;
+        let over = cut(&cut(&ctrl, first, from_left), second, !from_left);
+        // A step weighs the two points it reads by `1 − x` and `x`, which sum past one in size
+        // where the piece runs past the span's end: by that much, a step at most, the cut
+        // points and what `ctrl` carries grow, over the `n` steps of each cut, `n` the degree
+        // here. The slack is what `ctrl` carries so grown, what the two cuts' steps round off,
+        // and what the ratio placing the second cut, a rounding off, moves a point by: that
+        // share of the hull's width, at most `2n` times a control point's size.
+        let n = ctrl.len() - 1;
+        let weight = |x: f64| (1.0 - x).abs() + x.abs();
+        let grown =
+            (weight(first) * weight(second)).powi(n as i32) * (1.0 + (4 * n) as f64 * f64::EPSILON);
+        let big = grown * size(&ctrl).max(size(&over));
+        let rounding = grown * carried + rounded(2 * n, big) + rounded(n, big);
         for (i, iv) in slot.iter_mut().enumerate() {
             let (lo, hi) = over
                 .iter()
@@ -1114,11 +1125,13 @@ fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
                 });
             *iv = Iv::new(lo, hi).spread(rounding);
         }
-        let n = ctrl.len() - 1;
+        // The next order's control points are differences of these: each carries the two it is
+        // taken from, scaled, and the rounding of its own subtraction and scaling.
         ctrl = ctrl
             .windows(2)
             .map(|w| (w[1] - w[0]) * (n as f64 / h))
             .collect();
+        carried = 2.0 * carried * (n as f64 / h) + rounded(1, size(&ctrl));
     }
     Some(out)
 }
