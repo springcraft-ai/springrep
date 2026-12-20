@@ -22,6 +22,7 @@ use crate::{
     math::{Frame, Point3, Transform, Vec2, Vec3},
     measure,
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
+    tol,
     topo::Brep,
 };
 
@@ -53,32 +54,35 @@ pub(super) fn sweep(body: &Brep, motion: &Motion, feature: &str) -> Result<Optio
     if !body.face_ids().all(flat) {
         return Ok(None);
     }
-    let size = measure::bbox(body).diagonal();
-    // The line the motion turns about runs along the prism's axis.
-    let Some(turning) = (0..=INSTANTS).find_map(|k| {
-        let tw = motion.body_twist(k as f64 / INSTANTS as f64);
-        (tw.omega.norm() * size > 1e-9 * tw.v.norm()).then(|| tw.omega.unit())?
-    }) else {
+    // The line the motion turns about runs along the prism's axis, and the motion keeps the
+    // prism's planes in themselves: both read from the motion as it is written.
+    let Some(turning) = motion.turns_about() else {
         return Ok(None);
     };
     let Some(prism) = prism(body, Some(turning)) else {
         return Ok(None);
     };
     let (axis, x, y) = (prism.axis, prism.x, prism.y);
-    let across = (0..=INSTANTS).all(|k| {
-        let tw = motion.body_twist(k as f64 / INSTANTS as f64);
-        let speed = tw.omega.norm() * size + tw.v.norm();
-        tw.omega.cross(axis).norm() * size <= 1e-10 * speed && tw.v.dot(axis).abs() <= 1e-10 * speed
-    });
-    if !across {
+    if !motion.keeps_planes_across(axis) {
         return Ok(None);
     }
+    // A side's envelope is read below as the path of the foot of the center the outline turns
+    // about, which is there, and moves smoothly, only while the outline turns: at an instant
+    // it does not, a side whose way runs along it is on the boundary whole. So the motion turns
+    // at one rate throughout, and not at none.
+    let Some(turn) = motion.steady_turn_about(axis) else {
+        return Ok(None);
+    };
+    if turn.abs() <= tol::ANGULAR {
+        return Ok(None);
+    }
+    let size = measure::bbox(body).diagonal();
     let Some(reach) = Reach::new(body, motion, (0.0, 1.0)) else {
         return Ok(None);
     };
     let mid = 0.5 * (prism.low + prism.high);
     let sides = prism_sides(&prism.sides, size);
-    match region(motion, &sides, (axis, x, y), mid, &reach, size) {
+    match region(motion, &sides, turn, (axis, x, y), mid, &reach, size) {
         Ok(loops) => {
             let Some(profile) = profile(&loops) else {
                 return Ok(None);
@@ -114,6 +118,7 @@ struct Closed {
 fn region(
     motion: &Motion,
     sides: &[(Vec2, Vec2)],
+    turn: f64,
     (axis, x, y): (Vec3, Vec3, Vec3),
     mid: f64,
     reach: &Reach,
@@ -135,11 +140,7 @@ fn region(
     // Where the foot of the turning center lies along side `(a, b)` at `tau`, as a share of it.
     let foot = move |tau: f64, a: Vec2, b: Vec2| -> Option<f64> {
         let tw = motion.body_twist(tau);
-        let w = tw.omega.dot(axis);
-        let speed = tw.omega.norm() * size + tw.v.norm();
-        if w.abs() * size <= 1e-9 * speed {
-            return None;
-        }
+        let w = turn;
         // The velocity of the outline's point `q` is `w·perp(q) + v`: zero at the center.
         let v = Vec2::new(tw.v.dot(x), tw.v.dot(y));
         let c = Vec2::new(-v.y / w, v.x / w);
