@@ -238,6 +238,30 @@ struct Search<'a> {
     prefer: Option<usize>,
     stack: Vec<Cell>,
     out: Funnel,
+    /// The motion's twists over each stretch of instants a box has had, by the stretch's ends.
+    twists: crate::hash::HashMap<(u64, u64), Twists>,
+}
+
+/// The motion's twist over one stretch of instants, as a box's bounds read it: over the stretch,
+/// and with its derivatives to the second order at the stretch's middle and over it. A box is
+/// halved along the surface's parameters far more often than along the motion's, so many boxes
+/// have one stretch, and the twist of a motion made of several is a large part of a box's cost.
+#[derive(Clone, Copy)]
+struct Twists {
+    over: (D3, D3),
+    mid2: ([D2; 3], [D2; 3]),
+    over2: ([D2; 3], [D2; 3]),
+}
+
+impl Twists {
+    fn of(motion: &Motion, lo: f64, hi: f64) -> Twists {
+        let m = 0.5 * (lo + hi);
+        Twists {
+            over: twist(motion, D::var(lo, hi)).expect("checked in solve"),
+            mid2: twist2(motion, D2::var(m, m)).expect("checked in solve"),
+            over2: twist2(motion, D2::var(lo, hi)).expect("checked in solve"),
+        }
+    }
 }
 
 impl<'a> Search<'a> {
@@ -256,6 +280,7 @@ impl<'a> Search<'a> {
             prefer,
             stack,
             out: Funnel::default(),
+            twists: Default::default(),
         })
     }
 
@@ -265,7 +290,12 @@ impl<'a> Search<'a> {
             return Ok(true);
         };
         let (surface, motion, uv, prefer) = (&*self.surface, self.motion, self.uv, self.prefer);
-        let b = cell.bounds(surface, motion);
+        let stretch = (cell.lo[2].to_bits(), cell.hi[2].to_bits());
+        let twists = *self
+            .twists
+            .entry(stretch)
+            .or_insert_with(|| Twists::of(motion, cell.lo[2], cell.hi[2]));
+        let b = cell.bounds(surface, motion, &twists);
         if !b.g.holds_zero() {
             return Ok(false);
         }
@@ -447,11 +477,11 @@ impl Cell {
         ]
     }
 
-    fn bounds(&self, surface: &Surface, motion: &Motion) -> Bounds {
+    fn bounds(&self, surface: &Surface, motion: &Motion, twists: &Twists) -> Bounds {
         let w = self.width();
-        let tw = twist(motion, D::var(self.lo[2], self.hi[2])).expect("checked in solve");
+        let tw = twists.over;
         match (&self.nets, self.chart, surface) {
-            (Some(nets), _, _) => nets.bounds(surface, motion, self, &tw),
+            (Some(nets), _, _) => nets.bounds(surface, motion, self, twists),
             (None, Chart::Stereo { below }, Surface::Sphere(s)) => stereo(
                 s,
                 below,
@@ -742,7 +772,7 @@ impl Nets {
     /// span bound it, and their differences its derivatives. A face that slides nearly along
     /// itself, a thread turned about its axis, has `f` a small difference of large terms: this
     /// keeps the difference, where bounding each term over the span would lose it.
-    fn bounds(&self, surface: &Surface, motion: &Motion, cell: &Cell, tw: &(D3, D3)) -> Bounds {
+    fn bounds(&self, surface: &Surface, motion: &Motion, cell: &Cell, twists: &Twists) -> Bounds {
         let w = cell.width();
         let m = cell.mid();
         let half = 0.5 * w[2];
@@ -760,12 +790,11 @@ impl Nets {
                 o[2],
             ]
         };
-        let at_mid = twist2(motion, D2::var(m[2], m[2])).expect("checked in solve");
-        let over = twist2(motion, D2::var(cell.lo[2], cell.hi[2])).expect("checked in solve");
+        let (at_mid, over) = (twists.mid2, twists.over2);
         let t0 = about(&at_mid, &|d| d.v);
         let t1 = about(&at_mid, &|d| d.d);
         let t2 = about(&over, &|d| d.dd);
-        let (omega, vel) = tw;
+        let (omega, vel) = &twists.over;
         let vc = vel.add(omega.cross(D3::constant(c)));
         let twv: [Iv; 6] = [
             vc.0[0].v,
@@ -788,16 +817,16 @@ impl Nets {
         // What rounding in building the polynomials and in these sums can move a value by: each
         // control value is a sum of products of the patch's, as many as there are control values.
         let terms = nets[0].c.len() as f64;
-        let noise = |m: &dyn Fn(&Net) -> f64| -> f64 {
-            (0..6).map(|i| m(nets[i]) * twv[i].mag()).sum::<f64>() * 8.0 * terms * f64::EPSILON
+        // Each takes a size of each of the six polynomials, measured once.
+        let noise = |m: &[f64; 6]| -> f64 {
+            (0..6).map(|i| m[i] * twv[i].mag()).sum::<f64>() * 8.0 * terms * f64::EPSILON
         };
         // What is left of the twist past the two polynomials: the rounding of the twist at the
         // middle, and Taylor's remainder.
-        let left = |m: &dyn Fn(&Net) -> f64| -> f64 {
+        let left = |m: &[f64; 6]| -> f64 {
             (0..6)
                 .map(|i| {
-                    m(nets[i])
-                        * (t0[i].rad() + half * t1[i].rad() + 0.5 * half * half * t2[i].mag())
+                    m[i] * (t0[i].rad() + half * t1[i].rad() + 0.5 * half * half * t2[i].mag())
                 })
                 .sum::<f64>()
         };
@@ -806,9 +835,10 @@ impl Nets {
         let (p0, p1) = (sum(&t0), sum(&t1));
         let swing = p1.scaled(half);
         let (first, last) = (p0.minus(&swing), p0.plus(&swing));
-        let g = range(both(first.range(), last.range()), 1.0).spread(left(&mag) + noise(&mag));
+        let mags = nets.map(mag);
+        let g = range(both(first.range(), last.range()), 1.0).spread(left(&mags) + noise(&mags));
         let along = |across_u: bool, width: f64| -> (Iv, f64) {
-            let d = |n: &Net| mag_d(n, across_u);
+            let d = nets.map(|n| mag_d(n, across_u));
             let rest = left(&d);
             let hull = both(
                 first.derivative_range(across_u),
@@ -820,9 +850,9 @@ impl Nets {
         let ((gu, su), (gv, sv)) = (along(true, w[0]), along(false, w[1]));
         // `f`'s rate is `P₁` give or take `|τ − τ₀|` times the second derivative's bound.
         let st = (0..6)
-            .map(|i| mag(nets[i]) * (t1[i].rad() + half * t2[i].mag()))
+            .map(|i| mags[i] * (t1[i].rad() + half * t2[i].mag()))
             .sum::<f64>();
-        let gt = range(p1.range(), 1.0).spread(st + noise(&mag));
+        let gt = range(p1.range(), 1.0).spread(st + noise(&mags));
         let share = |part: f64, of: Iv| {
             let width = of.hi - of.lo;
             if width > 0.0 { 2.0 * part / width } else { 0.0 }

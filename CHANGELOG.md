@@ -24,7 +24,9 @@ The search for the face's grazing curves as a graph runs along both of its
 parameters side by side and takes the first proved, bounds the rate to the
 second order in the motion, and halves a box along the motion where that is
 what loosens the bound. A hob thread that took three minutes to search takes
-under two seconds.
+under two seconds. The search also reads the motion's twist once for each
+stretch of instants its boxes share and measures each polynomial once a box,
+which more than halves the time of a search that opens millions of boxes.
 
 A face turned from a spline whose parameter runs into the thousands, as one
 parametrised by its length in mm does, is boxed whole. Its box held only its
