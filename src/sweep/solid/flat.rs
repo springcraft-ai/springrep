@@ -98,7 +98,7 @@ pub(super) fn sweep(body: &Brep, motion: &Motion, feature: &str) -> Result<Optio
 }
 
 /// A place two candidate curves share by how they are made, or where two were found to cross.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Place {
     /// A corner of the outline at an instant, the instant by its bits.
     Corner(usize, u64),
@@ -119,7 +119,7 @@ enum Kind {
 
 /// A candidate curve of the boundary: a stretch of a curve that can bound the region, with the
 /// region on one known side of it.
-struct Cand<'a> {
+struct Candidate<'a> {
     kind: Kind,
     /// Its point at each parameter over `range`.
     at: Box<dyn Fn(f64) -> Vec2 + 'a>,
@@ -133,7 +133,7 @@ struct Cand<'a> {
     ends: (Place, Place),
 }
 
-impl Cand<'_> {
+impl Candidate<'_> {
     /// Its range in its curve's parameter.
     fn span(&self) -> (f64, f64) {
         (self.range.0 * self.scale, self.range.1 * self.scale)
@@ -273,7 +273,7 @@ fn region(
             bends: kept(&es, if turn > 0.0 { -1 } else { 1 }),
         });
     }
-    let mut cands: Vec<Cand> = Vec::new();
+    let mut curves: Vec<Candidate> = Vec::new();
     // The outline as the motion starts and as it ends. A side's point at share `s` moves across
     // the side at `turn·|d|·(s − t)`, `t` the foot's share, to the inside where that is positive:
     // the start bounds the region where the outline moves in from it, the end where it moved
@@ -303,7 +303,7 @@ fn region(
                     Place::Foot(i, tau.to_bits())
                 }
             };
-            cands.push(Cand {
+            curves.push(Candidate {
                 kind: Kind::Side(i, tau),
                 at: Box::new(move |s| p.lerp(q, s)),
                 range: (s0, s1),
@@ -341,7 +341,7 @@ fn region(
                     cuts.push(part.1);
                     for w in cuts.windows(2) {
                         let at = move |tau: f64| carried(tau, q);
-                        cands.push(Cand {
+                        curves.push(Candidate {
                             kind: Kind::Corner(k),
                             curve: fit_curve(&|tau| flat3(at(tau)), (w[0], w[1]))?,
                             at: Box::new(at),
@@ -376,7 +376,7 @@ fn region(
                     }
                 };
                 let at = move |tau: f64| carried(tau, a.lerp(b, foot(tau, a, b)));
-                cands.push(Cand {
+                curves.push(Candidate {
                     kind: Kind::Envelope(i),
                     curve: fit_curve(&|tau| flat3(at(tau)), (t0, t1))?,
                     at: Box::new(at),
@@ -398,8 +398,8 @@ fn region(
     };
     let mut nodes: Vec<Vec2> = Vec::new();
     let mut ids: HashMap<Place, usize> = HashMap::default();
-    let mut cuts: Vec<Vec<(f64, usize)>> = Vec::with_capacity(cands.len());
-    for c in &cands {
+    let mut cuts: Vec<Vec<(f64, usize)>> = Vec::with_capacity(curves.len());
+    for c in &curves {
         let mut id = |place: Place| {
             *ids.entry(place).or_insert_with(|| {
                 nodes.push(position(place));
@@ -408,9 +408,9 @@ fn region(
         };
         cuts.push(vec![(c.range.0, id(c.ends.0)), (c.range.1, id(c.ends.1))]);
     }
-    let hulls: Vec<(Vec2, Vec2)> = cands.iter().map(Cand::hull).collect();
-    for i in 0..cands.len() {
-        for j in i + 1..cands.len() {
+    let hulls: Vec<(Vec2, Vec2)> = curves.iter().map(Candidate::hull).collect();
+    for i in 0..curves.len() {
+        for j in i + 1..curves.len() {
             let ((lo, hi), (lp, hp)) = (hulls[i], hulls[j]);
             let gap = (lo.x - hp.x)
                 .max(lp.x - hi.x)
@@ -419,7 +419,7 @@ fn region(
             if gap > tol::LINEAR {
                 continue;
             }
-            let (c, e) = (&cands[i], &cands[j]);
+            let (c, e) = (&curves[i], &curves[j]);
             if touch_only(motion, turn, (x, y), sides, &ends, &carried, (c, e))? {
                 continue;
             }
@@ -441,7 +441,7 @@ fn region(
     // A node on a curve it was not found on cuts that curve too: where two curves run along
     // each other, as the paths of two corners a turn of the outline carries into one another
     // do, neither crosses the other, and each ends within the other.
-    for (i, c) in cands.iter().enumerate() {
+    for (c, i) in curves.iter().zip(0..) {
         let ((lo, hi), span) = (hulls[i], c.span());
         for (n, &q) in nodes.iter().enumerate() {
             let outside = (lo.x - q.x).max(q.x - hi.x).max(lo.y - q.y).max(q.y - hi.y);
@@ -455,32 +455,22 @@ fn region(
         }
     }
     // Nodes within the tolerance of each other are one point.
-    let mut same: Vec<usize> = (0..nodes.len()).collect();
-    fn root(same: &mut [usize], mut k: usize) -> usize {
-        while same[k] != k {
-            same[k] = same[same[k]];
-            k = same[k];
-        }
-        k
-    }
-    for i in 0..nodes.len() {
-        for j in i + 1..nodes.len() {
-            if nodes[i].dist(nodes[j]) <= tol::LINEAR {
-                let (a, b) = (root(&mut same, i), root(&mut same, j));
-                same[a.max(b)] = a.min(b);
-            }
-        }
+    // Each node stands for the first node within the tolerance of it.
+    let mut same: Vec<usize> = Vec::with_capacity(nodes.len());
+    for (j, q) in nodes.iter().enumerate() {
+        let first = (0..j).find(|&i| nodes[i].dist(*q) <= tol::LINEAR);
+        same.push(first.map_or(j, |i| same[i]));
     }
     // A piece is on the boundary where the motion does not reach its middle: every candidate
     // bounds what the outline passes through beside it, and is inside the region only where
     // the outline reaches it at another instant.
     let held = |q: Vec2| reach.holds(start.point(lift(q) + axis * mid));
     let mut pieces: Vec<Piece> = Vec::new();
-    for (i, c) in cands.iter().enumerate() {
+    for (c, i) in curves.iter().zip(0..) {
         cuts[i].sort_by(|a, b| a.0.total_cmp(&b.0));
         for w in cuts[i].windows(2) {
             let ((lo, a), (hi, b)) = (w[0], w[1]);
-            let (a, b) = (root(&mut same, a), root(&mut same, b));
+            let (a, b) = (same[a], same[b]);
             let middle = (c.at)(0.5 * (lo + hi));
             // Two cuts at one point with nothing between them.
             if a == b && middle.dist(nodes[a]) <= tol::LINEAR {
@@ -536,7 +526,7 @@ fn region(
         // Pieces that follow one another along one corner's path, or one side's envelope, are
         // one curve: the parts it was cut into to find its crossings are not the solid's.
         let follows = |p: &Piece, q: &Piece| {
-            let (c, e) = (&cands[p.cand], &cands[q.cand]);
+            let (c, e) = (&curves[p.cand], &curves[q.cand]);
             let one = match (c.kind, e.kind) {
                 (Kind::Corner(a), Kind::Corner(b)) | (Kind::Envelope(a), Kind::Envelope(b)) => {
                     a == b
@@ -558,7 +548,7 @@ fn region(
                 m += 1;
             }
             let (head, tail) = (&pieces[chain[n]], &pieces[chain[m]]);
-            let c = &cands[head.cand];
+            let c = &curves[head.cand];
             let (a, b) = (nodes[head.from], nodes[tail.to]);
             segments.push(NamedSegment::new(
                 match c.kind {
@@ -694,7 +684,7 @@ fn touch_only(
     sides: &[(Vec2, Vec2)],
     ends: &[(usize, usize)],
     carried: &dyn Fn(f64, Vec2) -> Vec2,
-    (c, e): (&Cand, &Cand),
+    (c, e): (&Candidate, &Candidate),
 ) -> Result<bool> {
     let (i, envelope, other) = match (c.kind, e.kind) {
         (Kind::Side(_, s), Kind::Side(_, t)) => return Ok(s == t),

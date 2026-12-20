@@ -2550,9 +2550,10 @@ fn a_square_on_a_planet_carrier_is_bounded_where_it_never_holds_a_point() {
             .min(p.z)
             .min(2.0 - p.z)
     };
+    let hub = Point3::new(5.0, 0.0, 0.0);
     let motion = Motion::Then(
         Box::new(Motion::Turn {
-            origin: Point3::new(5.0, 0.0, 0.0),
+            origin: hub,
             axis: Vec3::Z,
             from: 0.0,
             to: -6.0 * PI,
