@@ -14,7 +14,7 @@ mod fins;
 mod fit;
 pub(super) mod graph;
 mod region;
-mod roots;
+pub(super) mod roots;
 mod seams;
 mod tails;
 #[cfg(test)]

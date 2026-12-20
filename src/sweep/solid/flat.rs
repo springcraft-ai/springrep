@@ -12,7 +12,12 @@
 
 use super::{
     Motion,
+    funnel::{
+        iv::{D, D3, Iv},
+        twist,
+    },
     grazing::FIT,
+    moving::roots::{Bound, Event, isolate},
     trim::{Reach, prism},
 };
 use crate::{
@@ -25,10 +30,6 @@ use crate::{
     tol,
     topo::Brep,
 };
-
-/// Instants the motion is read at to see that it stays across the axis, and to find where a
-/// side's envelope runs.
-const INSTANTS: usize = 512;
 
 /// A candidate curve: its point at each parameter over `range`, and whether it is straight.
 struct Path<'a> {
@@ -138,14 +139,13 @@ fn region(
         drop(back.point(pose.point(lift(q))))
     };
     // Where the foot of the turning center lies along side `(a, b)` at `tau`, as a share of it.
-    let foot = move |tau: f64, a: Vec2, b: Vec2| -> Option<f64> {
+    let foot = move |tau: f64, a: Vec2, b: Vec2| -> f64 {
         let tw = motion.body_twist(tau);
-        let w = turn;
-        // The velocity of the outline's point `q` is `w·perp(q) + v`: zero at the center.
+        // The velocity of the outline's point `q` is `turn·perp(q) + v`: zero at the center.
         let v = Vec2::new(tw.v.dot(x), tw.v.dot(y));
-        let c = Vec2::new(-v.y / w, v.x / w);
+        let c = Vec2::new(-v.y / turn, v.x / turn);
         let d = b - a;
-        Some((c - a).dot(d) / d.dot(d))
+        (c - a).dot(d) / d.dot(d)
     };
     let mut corners: Vec<Vec2> = Vec::new();
     for &(a, b) in sides {
@@ -177,16 +177,32 @@ fn region(
         });
     }
     for &(a, b) in sides {
-        let on = |tau: f64| foot(tau, a, b).is_some_and(|t| (0.0..=1.0).contains(&t));
-        for (t0, t1) in runs(&on, INSTANTS) {
-            if t1 - t0 <= 1e-9 {
-                continue;
+        // The foot is on the side while its share of it is above 0 and below 1: every instant it
+        // comes to an end of the side is proved, none missed, or the route is left.
+        let share = Share {
+            motion,
+            turn,
+            axes: (x, y),
+            side: (a, b),
+        };
+        let stretches = if motion.steady().is_some() {
+            // One twist throughout, so one foot: on the side for the whole motion or for none of
+            // it. A foot on an end of the side is that corner, whose path is a curve already.
+            let t = foot(0.0, a, b);
+            if 0.0 < t && t < 1.0 {
+                vec![(0.0, 1.0)]
+            } else {
+                Vec::new()
             }
+        } else {
+            let lost = |_| failed("has a side whose foot rests on its end");
+            let above = kept(&isolate(&share.less(0.0)).map_err(lost)?, 1);
+            let below = kept(&isolate(&share.less(1.0)).map_err(lost)?, -1);
+            both(&above, &below)
+        };
+        for (t0, t1) in stretches {
             paths.push(Path {
-                at: Box::new(move |tau| {
-                    let t = foot(tau, a, b).unwrap_or(0.0).clamp(0.0, 1.0);
-                    carried(tau, a.lerp(b, t))
-                }),
+                at: Box::new(move |tau| carried(tau, a.lerp(b, foot(tau, a, b).clamp(0.0, 1.0)))),
                 range: (t0, t1),
                 straight: false,
             });
@@ -323,35 +339,83 @@ fn region(
     Ok(loops)
 }
 
-/// The stretches of `[0, 1]` where `on` holds, read at `n` steps, each end pinned by bisection.
-fn runs(on: &dyn Fn(f64) -> bool, n: usize) -> Vec<(f64, f64)> {
-    let pin = |mut a: f64, mut b: f64| {
-        let ia = on(a);
-        for _ in 0..50 {
-            let m = 0.5 * (a + b);
-            if on(m) == ia {
-                a = m;
-            } else {
-                b = m;
-            }
-        }
-        if ia { a } else { b }
-    };
+/// Where along side `(a, b)` the foot of the center the outline turns about lies, as a share of
+/// the side, less a constant: a function of the instant, bounded with its rate over a stretch of
+/// instants by the motion's twist there. The center is `perp(v)/turn`, `v` the body's velocity at
+/// the origin, so the share is linear in the twist.
+struct Share<'a> {
+    motion: &'a Motion,
+    turn: f64,
+    axes: (Vec3, Vec3),
+    side: (Vec2, Vec2),
+}
+
+struct Less<'a>(&'a Share<'a>, f64);
+
+impl<'a> Share<'a> {
+    fn less(&'a self, k: f64) -> Less<'a> {
+        Less(self, k)
+    }
+}
+
+impl Bound for Less<'_> {
+    fn over(&self, s: Iv) -> Vec<D> {
+        let Less(share, k) = self;
+        let Some((_, v)) = twist(share.motion, D::var(s.lo, s.hi)) else {
+            return Vec::new();
+        };
+        let (a, b) = share.side;
+        let d = b - a;
+        let scale = 1.0 / (share.turn * d.dot(d));
+        let (vx, vy) = (
+            D3::constant(share.axes.0).dot(v),
+            D3::constant(share.axes.1).dot(v),
+        );
+        // `(c − a)·d / d·d` with `c = (−v_y, v_x)/turn`.
+        let t = vx
+            .scale(d.y * scale)
+            .sub(vy.scale(d.x * scale))
+            .plus(-a.dot(d) / d.dot(d) - k);
+        vec![t]
+    }
+}
+
+/// The stretches of `[0, 1]` over which a function keeps the sign `want`, from the events its
+/// search gave in order.
+fn kept(events: &[Event], want: i8) -> Vec<(f64, f64)> {
     let mut out = Vec::new();
-    let mut open: Option<f64> = on(0.0).then_some(0.0);
-    for k in 1..=n {
-        let (t0, t1) = ((k - 1) as f64 / n as f64, k as f64 / n as f64);
-        match (open, on(t1)) {
-            (None, true) => open = Some(pin(t0, t1)),
-            (Some(a), false) => {
-                out.push((a, pin(t0, t1)));
-                open = None;
+    let mut from = 0.0;
+    for (n, e) in events.iter().enumerate() {
+        match *e {
+            Event::Root(r) => from = r,
+            Event::Sign(s) if s == want => {
+                let to = events[n + 1..]
+                    .iter()
+                    .find_map(|e| match e {
+                        Event::Root(r) => Some(*r),
+                        Event::Sign(_) => None,
+                    })
+                    .unwrap_or(1.0);
+                if to > from {
+                    out.push((from, to));
+                }
             }
-            _ => {}
+            Event::Sign(_) => {}
         }
     }
-    if let Some(a) = open {
-        out.push((a, 1.0));
+    out
+}
+
+/// The stretches in both of two lists of stretches, each in order.
+fn both(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for &(a0, a1) in a {
+        for &(b0, b1) in b {
+            let (lo, hi) = (a0.max(b0), a1.min(b1));
+            if lo < hi {
+                out.push((lo, hi));
+            }
+        }
     }
     out
 }
@@ -554,4 +618,75 @@ fn profile(loops: &[Closed]) -> Option<Profile> {
             .map(|i| make(&loops[i])),
     );
     Some(Profile { loops: out })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    // A side's foot under two turns about upright lines at once, as a cutter turns in mesh: the
+    // instants its share of the side passes 0 and 1 are each a root of the share read straight
+    // from the motion, the share keeps the proved sign between them, and no change of sign read
+    // at a thousand instants is without its root.
+    #[test]
+    fn every_instant_a_foot_comes_to_an_end_of_its_side_is_found() {
+        let motion = Motion::Then(
+            Box::new(Motion::Turn {
+                origin: Point3::ZERO,
+                axis: Vec3::Z,
+                from: 0.0,
+                to: 3.0 * PI,
+            }),
+            Box::new(Motion::Turn {
+                origin: Point3::new(-14.0, 0.0, 0.0),
+                axis: Vec3::Z,
+                from: 0.0,
+                to: 2.0 * PI,
+            }),
+        );
+        let turn = motion.steady_turn_about(Vec3::Z).unwrap();
+        assert!((turn - 5.0 * PI).abs() < 1e-12);
+        let (a, b) = (Vec2::new(9.0, -1.0), Vec2::new(9.0, 1.0));
+        let share = Share {
+            motion: &motion,
+            turn,
+            axes: (Vec3::X, Vec3::Y),
+            side: (a, b),
+        };
+        let direct = |tau: f64| {
+            let v = motion.body_twist(tau).v;
+            let c = Vec2::new(-v.y / turn, v.x / turn);
+            (c - a).dot(b - a) / (b - a).dot(b - a)
+        };
+        let mut found = 0;
+        for (k, want) in [(0.0, 1), (1.0, -1)] {
+            let events = isolate(&share.less(k)).unwrap();
+            let roots: Vec<f64> = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Root(r) => Some(*r),
+                    Event::Sign(_) => None,
+                })
+                .collect();
+            found += roots.len();
+            for &r in &roots {
+                assert!((direct(r) - k).abs() < 1e-9, "{r} {}", direct(r));
+            }
+            let stretches = kept(&events, want);
+            for i in 0..=1000 {
+                let tau = i as f64 / 1000.0;
+                if roots.iter().any(|r| (r - tau).abs() < 1e-6) {
+                    continue;
+                }
+                let inside = stretches.iter().any(|&(lo, hi)| lo <= tau && tau <= hi);
+                assert_eq!(inside, (direct(tau) - k) * f64::from(want) > 0.0, "{tau}");
+            }
+        }
+        assert!(found > 0);
+        assert_eq!(
+            both(&[(0.0, 0.4), (0.6, 1.0)], &[(0.3, 0.7)]),
+            vec![(0.3, 0.4), (0.6, 0.7)]
+        );
+    }
 }
