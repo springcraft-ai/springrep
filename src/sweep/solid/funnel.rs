@@ -196,18 +196,24 @@ fn search(
 /// turn, so a face whose curves run nearly along one parameter, where a graph along it takes
 /// boxes without end to prove or to refute, costs no more than twice the other graph. Where the
 /// curves turn back along both, the reason the graph along `v` was lost.
+///
+/// With `v_first` a graph along `v` is taken wherever there is one: a graph along `u` proved
+/// sooner is kept aside until the search along `v` ends, and taken only if that one is lost. A
+/// caller that reads a graph along `v` in closed form asks for this.
 pub(crate) fn solve_either(
     run: &Run,
     surface: &Surface,
     uv: (Vec2, Vec2),
     motion: &Motion,
     span: (f64, f64),
+    v_first: bool,
 ) -> Result<(usize, Funnel)> {
     let mut sides = [
         Some(Search::open(surface, uv, motion, span, Some(1))?),
         Some(Search::open(surface, uv, motion, span, Some(0))?),
     ];
     let mut lost: Option<String> = None;
+    let mut aside: Option<Funnel> = None;
     loop {
         run.poll()?;
         for (side, along) in sides.iter_mut().zip([1, 0]) {
@@ -215,6 +221,10 @@ pub(crate) fn solve_either(
                 continue;
             };
             match search.step() {
+                Ok(true) if along == 0 && v_first => {
+                    aside = Some(std::mem::take(&mut search.out));
+                    *side = None;
+                }
                 Ok(true) => return Ok((along, std::mem::take(&mut search.out))),
                 Ok(false) => {}
                 Err(Error::Unsupported(why)) => {
@@ -223,6 +233,11 @@ pub(crate) fn solve_either(
                 }
                 Err(e) => return Err(e),
             }
+        }
+        if sides[0].is_none()
+            && let Some(funnel) = aside.take()
+        {
+            return Ok((0, funnel));
         }
         if sides.iter().all(Option::is_none) {
             return Err(Error::Unsupported(lost.unwrap_or_default()));

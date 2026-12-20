@@ -26,7 +26,9 @@ second order in the motion, and halves a box along the motion where that is
 what loosens the bound. A hob thread that took three minutes to search takes
 under two seconds. The search also reads the motion's twist once for each
 stretch of instants its boxes share and measures each polynomial once a box,
-which more than halves the time of a search that opens millions of boxes.
+which more than halves the time of a search that opens millions of boxes. An
+extruded spline face keeps its exact grazing curves wherever they are a graph
+along its rulings, as before, however soon the other graph is proved.
 
 A face turned from a spline whose parameter runs into the thousands, as one
 parametrised by its length in mm does, is boxed whole. Its box held only its

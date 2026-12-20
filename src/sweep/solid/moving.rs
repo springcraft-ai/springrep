@@ -513,9 +513,10 @@ fn graph_of(
         }
     }
     let ruled = matches!(surface, Surface::Extrusion(_));
-    match funnel::solve_either(run, surface, uv, motion, span) {
+    match funnel::solve_either(run, surface, uv, motion, span, ruled) {
         // An extrusion's rate is affine along its rulings, so where the curves are graphs over
-        // its curve's parameter their closed form reads them.
+        // its curve's parameter their closed form reads them: that graph is taken wherever there
+        // is one, however soon the other is proved.
         Ok((1, _)) if ruled => Ok(None),
         Ok((along, funnel)) => Ok(Some(Graph { along, funnel })),
         // An extrusion whose curves turn back both ways is left to its closed form.
