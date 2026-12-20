@@ -1,26 +1,39 @@
 //! Whether a contact face lies on its mate's surface, proven rather than sampled.
 //!
-//! Two ways, tried in turn:
+//! Three ways, tried in turn:
 //!
-//! - Where both surfaces are splines, or sweeps with an exact spline form, that may be one surface
-//!   written with other parameters (shifted or scaled, reversed, u and v swapped, other knots),
-//!   both are cut into Bézier patches at the knots of either over the face's window and each pair
-//!   of patches is compared by its control points ([`same_spline`]). This is exact and costs a
-//!   few knot insertions.
-//! - Otherwise the face's own Bézier patches are halved until each is proven within the
-//!   tolerance of the mate's surface by a bound over the whole patch, or one patch's middle, in
-//!   the face, is found off it, or a fixed amount of work runs out ([`certify`]).
+//! - A face of a surface of revolution on one about the same axis, or of an extrusion on one
+//!   swept along the same direction, is compared through its profile alone ([`sweep`]): by the
+//!   profiles' control points where both are one spline, else by a bound over the face's
+//!   profile where the mate's is a line or a circle.
+//! - Where both surfaces have exact spline forms ([`form::Spline`]: splines, extrusions,
+//!   surfaces of revolution and ruled surfaces) that may be one surface written with other
+//!   parameters (shifted or scaled, reversed, u and v swapped, other knots), both are cut into
+//!   Bézier patches at the knots of either over the face's window and each pair of patches is
+//!   compared by its control points ([`same_spline`]). This is exact and costs a few knot
+//!   insertions.
+//! - Otherwise, where the mate is a plane, a sphere, a cylinder, a cone or a torus, the face's
+//!   own Bézier patches are halved until each is proven within the tolerance of it by a bound
+//!   over the whole patch ([`bound::Bound`]), set aside as clear of the face, or has its middle,
+//!   in the face, off it; a fixed amount of work bounds the search ([`certify`]). Against any
+//!   other mate this can only find a point off it.
 //!
-//! Neither accepts on samples: a sample can only prove two surfaces apart.
+//! None accepts on samples: a sample can only prove two surfaces apart.
+
+mod bound;
+mod form;
+mod sweep;
 
 use super::super::domain::{Domain, Trim, UvMap};
 use crate::{
     Result,
     ctx::Ctx,
-    geom::{Bezier, Curve, Surface, bernstein::Net, bezier_runs},
+    geom::{Bezier, Surface, bezier_runs},
     math::{Point3, Vec2, Vec3},
     tol,
 };
+use bound::Bound;
+use form::{Form, Spline};
 
 /// Homogeneous coordinates: the point times the weight, then the weight.
 type H = [f64; 4];
@@ -41,12 +54,39 @@ fn get(v: Vec2, i: usize) -> f64 {
     if i == 0 { v.x } else { v.y }
 }
 
+/// How near a point a surface's or a curve's foot of it is looked for when a map is fitted.
+fn tol_of(p: Point3) -> f64 {
+    1e-6 * (1.0 + p.max_abs())
+}
+
+/// Parameters of a closed curve or surface, `period` apart where they meet, moved by whole
+/// periods onto one stretch shorter than a period where they fit on one: the circle of
+/// parameters cut at the widest gap between them.
+fn unwrap(values: &mut [f64], period: Option<f64>) {
+    let Some(p) = period.filter(|p| *p > 0.0 && p.is_finite()) else {
+        return;
+    };
+    let mut on: Vec<f64> = values.iter().map(|v| v.rem_euclid(p)).collect();
+    on.sort_by(f64::total_cmp);
+    let Some(&last) = on.last() else {
+        return;
+    };
+    // The widest gap, and the value just past it, where the stretch starts.
+    let (mut gap, mut start) = (on[0] + p - last, on[0]);
+    for w in on.windows(2) {
+        if w[1] - w[0] > gap {
+            gap = w[1] - w[0];
+            start = w[1];
+        }
+    }
+    for v in values.iter_mut() {
+        let k = ((*v - start) / p).floor();
+        *v -= k * p;
+    }
+}
+
 /// How many patches [`certify`] looks at before it gives up.
 const CAP: usize = 1 << 13;
-
-/// How far the window grows past the face's box each way, as a share of the box: the trims are
-/// known by their polylines, which a curved trim bulges past between samples.
-const MARGIN: f64 = 1.0 / 16.0;
 
 /// Parameters within this share of a window's width are taken as one, where one of them is a
 /// knot: a knot of one surface carried onto the other by a fitted map lands this near its twin.
@@ -59,12 +99,16 @@ pub(super) struct Face<'a> {
     reversed: bool,
     loops: &'a [Vec<Trim>],
     dom: std::cell::OnceCell<Domain>,
+    guards: std::cell::OnceCell<Vec<Guard>>,
 }
 
 /// An outline in the parameter plane: a box that holds it, and points of it to fit a map by.
 struct Outline {
     lo: Vec2,
     hi: Vec2,
+    /// The box of the trims' own points: the face's boundary passes through these, so they lie
+    /// in the surface's domain. `lo`, `hi` may reach past it by the bands guarding curved trims.
+    core: (Vec2, Vec2),
     points: Vec<Vec2>,
 }
 
@@ -75,7 +119,13 @@ impl<'a> Face<'a> {
             reversed,
             loops,
             dom: std::cell::OnceCell::new(),
+            guards: std::cell::OnceCell::new(),
         }
+    }
+
+    /// Where the face's boundary may run in its parameters ([`guards`]).
+    fn guards(&self) -> &[Guard] {
+        self.guards.get_or_init(|| guards(self.dom()))
     }
 
     pub(super) fn dom(&self) -> &Domain {
@@ -85,7 +135,8 @@ impl<'a> Face<'a> {
 
     /// The outline's box and points on it. Where every trim runs straight in the parameter
     /// plane, or along a spline there, the box is exact and the points are the vertices;
-    /// otherwise both come from the domain's polylines.
+    /// otherwise the box is that of the [`guards`] of its boundary and the points come from the
+    /// domain's polylines.
     fn outline(&self) -> Outline {
         let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
         let mut hi = -lo;
@@ -114,14 +165,22 @@ impl<'a> Face<'a> {
             return Outline {
                 lo,
                 hi,
+                core: (lo, hi),
                 points: corners,
             };
         }
         let dom = self.dom();
         let samples: Vec<Vec2> = dom.samples().iter().flatten().flatten().copied().collect();
+        let (mut lo, mut hi) = (dom.lo, dom.hi);
+        for g in self.guards() {
+            let (a, b) = g.reach();
+            lo = Vec2::new(lo.x.min(a.x), lo.y.min(a.y));
+            hi = Vec2::new(hi.x.max(b.x), hi.y.max(b.y));
+        }
         Outline {
-            lo: dom.lo,
-            hi: dom.hi,
+            lo,
+            hi,
+            core: (dom.lo, dom.hi),
             points: extremes(&samples),
         }
     }
@@ -161,20 +220,22 @@ pub(super) fn lies_on(ctx: &Ctx, face: &Face, b: &Surface) -> Result<Verdict> {
     let Some(window) = window(face.surface, &outline) else {
         return Ok(Verdict::Open);
     };
-    if same_spline(face.surface, &outline, window, b) {
+    if sweep::swept(face.surface, &outline, window, b)
+        || same_spline(face.surface, &outline, window, b)
+    {
         return Ok(Verdict::On);
     }
     certify(ctx, face, window, b)
 }
 
-/// The face's parameter box, grown by [`MARGIN`] and cut to its surface's domain, where the
-/// surface has a spline form.
+/// The face's parameter box, grown by a hair, and cut to its surface's domain, where the surface
+/// has a spline form.
 fn window(surface: &Surface, outline: &Outline) -> Option<(Vec2, Vec2)> {
     let (lo, hi) = (outline.lo, outline.hi);
     if !(lo.x <= hi.x && lo.y <= hi.y) {
         return None;
     }
-    let pad = (hi - lo) * MARGIN;
+    let pad = (hi - lo) * 1e-12;
     let grown = (lo - pad, hi + pad);
     let s = Spline::of(surface, grown)?;
     let (u, v) = (s.domain(0), s.domain(1));
@@ -182,184 +243,131 @@ fn window(surface: &Surface, outline: &Outline) -> Option<(Vec2, Vec2)> {
         Vec2::new(grown.0.x.max(u.0), grown.0.y.max(v.0)),
         Vec2::new(grown.1.x.min(u.1), grown.1.y.min(v.1)),
     );
-    // The face lies in its surface's domain, to the rounding of its polylines.
+    // The face lies in its surface's domain, to the rounding of its polylines; the bands
+    // guarding curved trims may reach past the domain, and are clipped to it.
     let slack = |a: (f64, f64)| SNAP * (a.1 - a.0).abs().max(1.0);
-    (lo.x >= u.0 - slack(u)
-        && hi.x <= u.1 + slack(u)
-        && lo.y >= v.0 - slack(v)
-        && hi.y <= v.1 + slack(v)
+    let (clo, chi) = outline.core;
+    (clo.x >= u.0 - slack(u)
+        && chi.x <= u.1 + slack(u)
+        && clo.y >= v.0 - slack(v)
+        && chi.y <= v.1 + slack(v)
         && clamped.0.x < clamped.1.x
         && clamped.0.y < clamped.1.y)
         .then_some(clamped)
 }
 
-/// A rational tensor-product B-spline in homogeneous coordinates, rows along u.
-struct Spline {
-    deg: [usize; 2],
-    knots: [Vec<f64>; 2],
-    n: [usize; 2],
-    net: Vec<H>,
-    /// How many rounded steps of convex combination made the net from the surface's own.
-    steps: usize,
+/// An affine map of one parameter onto another: `b = off + scale·a`.
+#[derive(Clone, Copy, Debug)]
+struct Affine {
+    off: f64,
+    scale: f64,
 }
 
-impl Spline {
-    /// The surface as a rational B-spline with its own parameters over `window`, where it has
-    /// one: a spline surface as it is, and a spline's extrusion with its line of degree one along
-    /// v from the window's ends.
-    fn of(s: &Surface, window: (Vec2, Vec2)) -> Option<Spline> {
-        let hom = |p: Point3, w: f64| [p.x * w, p.y * w, p.z * w, w];
-        match s {
-            Surface::Nurbs(n) => {
-                let (du, dv) = n.degrees();
-                let (ku, kv) = n.knots();
-                let (nu, nv) = n.counts();
-                let w = n.weights();
-                let net = n
-                    .control_points()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &p)| hom(p, w.map_or(1.0, |w| w[i])))
-                    .collect();
-                Some(Spline {
-                    deg: [du, dv],
-                    knots: [ku.to_vec(), kv.to_vec()],
-                    n: [nu, nv],
-                    net,
-                    steps: 0,
-                })
-            }
-            Surface::Extrusion(e) => {
-                let (p, knots, ctrl, weights): (usize, &[f64], &[Point3], Option<&[f64]>) =
-                    match &e.curve {
-                        Curve::Nurbs(c) => (c.degree(), c.knots(), c.control_points(), c.weights()),
-                        Curve::BSpline(c) if !c.is_periodic() => {
-                            (c.degree(), c.knots(), c.control_points(), None)
-                        }
-                        _ => return None,
-                    };
-                let (v0, v1) = (window.0.y, window.1.y);
-                if !(v0 < v1 && v0.is_finite() && v1.is_finite()) {
-                    return None;
-                }
-                let net = ctrl
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(i, &c)| {
-                        let w = weights.map_or(1.0, |w| w[i]);
-                        [v0, v1].map(|v| hom(c + e.dir * v, w))
-                    })
-                    .collect();
-                Some(Spline {
-                    deg: [p, 1],
-                    knots: [knots.to_vec(), vec![v0, v0, v1, v1]],
-                    n: [ctrl.len(), 2],
-                    net,
-                    steps: 1,
-                })
-            }
-            _ => None,
+impl Affine {
+    const SAME: Affine = Affine {
+        off: 0.0,
+        scale: 1.0,
+    };
+
+    fn b_of(self, a: f64) -> f64 {
+        if self.scale == 1.0 && self.off == 0.0 {
+            a
+        } else {
+            self.off + self.scale * a
         }
     }
 
-    fn domain(&self, axis: usize) -> (f64, f64) {
-        let (k, p) = (&self.knots[axis], self.deg[axis]);
-        (k[p], k[k.len() - 1 - p])
+    fn a_of(self, b: f64) -> f64 {
+        if self.scale == 1.0 && self.off == 0.0 {
+            b
+        } else {
+            (b - self.off) / self.scale
+        }
     }
 
-    /// The knots strictly between `lo` and `hi`, each once.
-    fn knots_inside(&self, axis: usize, lo: f64, hi: f64) -> Vec<f64> {
-        let mut out: Vec<f64> = self.knots[axis]
-            .iter()
-            .copied()
-            .filter(|&k| k > lo && k < hi)
-            .collect();
-        out.dedup();
-        out
-    }
-
-    /// The Bézier patches between the splits along u, `us`, and along v, `vs`, which hold every
-    /// knot strictly inside their range: rows along u of `deg[1] + 1` points, by u run then v
-    /// run. Also the most knots inserted along one line, each a rounded step.
-    fn patches(&self, us: &[f64], vs: &[f64]) -> Option<(Vec<Vec<H>>, usize)> {
-        let [du, dv] = self.deg;
-        let [nu, nv] = self.n;
-        let mut steps = 0;
-        // Along u in each column, then along v in each row of each run.
-        let mut columns = Vec::with_capacity(nv);
-        for j in 0..nv {
-            let col: Vec<H> = (0..nu).map(|i| self.net[i * nv + j]).collect();
-            let (runs, k) = bezier_runs(du, &self.knots[0], &col, us)?;
-            steps = steps.max(k);
-            columns.push(runs);
+    /// The map that best carries the first of each pair to the second, by least squares, the
+    /// second moved by whole periods where it has `period`; a scale within a millionth of ±1
+    /// taken as ±1 where `turns` (an angle onto an angle).
+    fn fit(pairs: &[(f64, f64)], period: Option<f64>, turns: bool) -> Option<Affine> {
+        if pairs.len() < 2 {
+            return None;
         }
-        let mut out = vec![vec![[0.0; 4]; (du + 1) * (dv + 1)]; (us.len() - 1) * (vs.len() - 1)];
-        let mut across = 0;
-        for a in 0..us.len() - 1 {
-            for r in 0..=du {
-                let row: Vec<H> = columns.iter().map(|c| c[a][r]).collect();
-                let (runs, k) = bezier_runs(dv, &self.knots[1], &row, vs)?;
-                across = across.max(k);
-                for (b, run) in runs.into_iter().enumerate() {
-                    out[a * (vs.len() - 1) + b][r * (dv + 1)..(r + 1) * (dv + 1)]
-                        .copy_from_slice(&run);
-                }
-            }
+        let mut second: Vec<f64> = pairs.iter().map(|p| p.1).collect();
+        unwrap(&mut second, period);
+        let pairs: Vec<(f64, f64)> = pairs.iter().zip(second).map(|(p, b)| (p.0, b)).collect();
+        let pairs = &pairs[..];
+        let n = pairs.len() as f64;
+        let ca = pairs.iter().map(|p| p.0).sum::<f64>() / n;
+        let cb = pairs.iter().map(|p| p.1).sum::<f64>() / n;
+        let (mut sxx, mut sxy) = (0.0, 0.0);
+        for &(a, b) in pairs {
+            sxx += (a - ca) * (a - ca);
+            sxy += (a - ca) * (b - cb);
         }
-        Some((out, self.steps + steps + across))
+        let mut scale = sxy / sxx;
+        if !(scale.is_finite() && scale != 0.0) {
+            return None;
+        }
+        if turns && (scale.abs() - 1.0).abs() <= 1e-6 {
+            scale = scale.signum();
+        }
+        let off = pairs.iter().map(|&(a, b)| b - scale * a).sum::<f64>() / n;
+        Some(Affine { off, scale })
     }
 }
 
 /// How `b`'s parameters follow `a`'s: for each of `a`'s, the one of `b`'s it gives and the map
-/// `b = offset + scale · a`.
+/// onto it.
 #[derive(Clone, Copy, Debug)]
 struct Map {
-    ax: [(usize, f64, f64); 2],
+    ax: [(usize, Affine); 2],
 }
 
 impl Map {
     const SAME: Map = Map {
-        ax: [(0, 0.0, 1.0), (1, 0.0, 1.0)],
+        ax: [(0, Affine::SAME), (1, Affine::SAME)],
     };
 
     fn b_of(self, i: usize, a: f64) -> f64 {
-        let (_, off, scale) = self.ax[i];
-        if scale == 1.0 && off == 0.0 {
-            a
-        } else {
-            off + scale * a
-        }
+        self.ax[i].1.b_of(a)
     }
 
     fn a_of(self, i: usize, b: f64) -> f64 {
-        let (_, off, scale) = self.ax[i];
-        if scale == 1.0 && off == 0.0 {
-            b
-        } else {
-            (b - off) / scale
-        }
+        self.ax[i].1.a_of(b)
+    }
+
+    fn rising(self, i: usize) -> bool {
+        self.ax[i].1.scale > 0.0
     }
 }
 
 /// The affine map from the face's parameters to `b`'s that puts its points on `b`, where one
 /// fits: its own parameters where they do, and otherwise a fit to the feet on `b` of the points
-/// of its outline. Only a guess: [`same_spline`] proves what it finds.
-fn fit(a: &Surface, outline: &Outline, b: &Surface) -> Option<Map> {
+/// of its outline; a scale near ±1 is taken as ±1 along each of `turns`. Only a guess:
+/// [`same_spline`] proves what it finds.
+fn fit(a: &Surface, outline: &Outline, b: &Surface, turns: [bool; 2]) -> Option<Map> {
     let uvs = &outline.points;
-    let near = |p: Point3, q: Point3| p.dist(q) <= 1e-6 * (1.0 + p.max_abs());
+    let near = |p: Point3, q: Point3| p.dist(q) <= tol_of(p);
     let points: Vec<(Vec2, Point3)> = uvs.iter().map(|&uv| (uv, a.eval(uv.x, uv.y))).collect();
     if points.iter().all(|&(uv, p)| near(p, b.eval(uv.x, uv.y))) {
         return Some(Map::SAME);
     }
-    let pairs: Vec<(Vec2, Vec2)> = points
+    let mut pairs: Vec<(Vec2, Vec2)> = points
         .iter()
         .filter_map(|&(uv, p)| {
-            let q = b.point_within(p, 1e-6 * (1.0 + p.max_abs()))?;
+            let q = b.point_within(p, tol_of(p))?;
             near(p, b.eval(q.x, q.y)).then_some((uv, q))
         })
         .collect();
     if pairs.len() < 3 {
         return None;
+    }
+    let mut us: Vec<f64> = pairs.iter().map(|p| p.1.x).collect();
+    let mut vs: Vec<f64> = pairs.iter().map(|p| p.1.y).collect();
+    unwrap(&mut us, b.u_period());
+    unwrap(&mut vs, b.v_period());
+    for (k, pair) in pairs.iter_mut().enumerate() {
+        pair.1 = Vec2::new(us[k], vs[k]);
     }
     // Least squares for b = M a + t, one row of M at a time, by the normal equations about the
     // centroid.
@@ -389,21 +397,66 @@ fn fit(a: &Surface, outline: &Outline, b: &Surface) -> Option<Map> {
         ]
     });
     let swap = m[0][1].abs() + m[1][0].abs() > m[0][0].abs() + m[1][1].abs();
-    let mut ax = [(0, 0.0, 0.0); 2];
+    let mut ax = [(0, Affine::SAME); 2];
     for (i, slot) in ax.iter_mut().enumerate() {
         let j = if swap { 1 - i } else { i };
-        let scale = m[j][i];
+        let mut scale = m[j][i];
         if !(scale.is_finite() && scale != 0.0) {
             return None;
+        }
+        if turns[i] && (scale.abs() - 1.0).abs() <= 1e-6 {
+            scale = scale.signum();
         }
         let off = pairs
             .iter()
             .map(|&(pa, pb)| get(pb, j) - scale * get(pa, i))
             .sum::<f64>()
             / n;
-        *slot = (j, off, scale);
+        *slot = (j, Affine { off, scale });
     }
     Some(Map { ax })
+}
+
+/// One parameter of a spline: its degree and knots.
+#[derive(Clone, Copy)]
+struct Axis<'a> {
+    deg: usize,
+    knots: &'a [f64],
+}
+
+impl Axis<'_> {
+    fn of_spline(s: &Spline, i: usize) -> Axis<'_> {
+        Axis {
+            deg: s.deg[i],
+            knots: &s.knots[i],
+        }
+    }
+
+    fn of_form(f: &Form) -> Axis<'_> {
+        Axis {
+            deg: f.deg,
+            knots: &f.knots,
+        }
+    }
+
+    fn domain(&self) -> (f64, f64) {
+        (
+            self.knots[self.deg],
+            self.knots[self.knots.len() - 1 - self.deg],
+        )
+    }
+
+    /// The knots strictly between `lo` and `hi`, each once.
+    fn knots_inside(&self, lo: f64, hi: f64) -> Vec<f64> {
+        let mut out: Vec<f64> = self
+            .knots
+            .iter()
+            .copied()
+            .filter(|&k| k > lo && k < hi)
+            .collect();
+        out.dedup();
+        out
+    }
 }
 
 /// One split of a window along one of `a`'s parameters and its twin along `b`'s, each marked
@@ -416,19 +469,18 @@ struct Split {
     b_own: bool,
 }
 
-/// The splits along `a`'s parameter `i` over `a_win`: its ends, `a`'s knots inside, and `b`'s
-/// knots inside its image, each with its twin, merged where [`SNAP`] takes two as one. `None`
-/// where they do not run the same order on both.
-fn splits(sa: &Spline, sb: &Spline, map: &Map, i: usize, a_win: (f64, f64)) -> Option<Vec<Split>> {
-    let j = map.ax[i].0;
-    let b_ends = (map.b_of(i, a_win.0), map.b_of(i, a_win.1));
+/// The splits along `a`'s parameter over `a_win`: its ends, `a`'s knots inside, and `b`'s knots
+/// inside its image under `map`, each with its twin, merged where [`SNAP`] takes two as one.
+/// `None` where they do not run the same order on both.
+fn splits(sa: Axis, sb: Axis, map: Affine, a_win: (f64, f64)) -> Option<Vec<Split>> {
+    let b_ends = (map.b_of(a_win.0), map.b_of(a_win.1));
     let b_win = (b_ends.0.min(b_ends.1), b_ends.0.max(b_ends.1));
     let snap_a = SNAP * (a_win.1 - a_win.0);
     let snap_b = SNAP * (b_win.1 - b_win.0);
-    let mut own_a = sa.knots_inside(i, a_win.0 - snap_a, a_win.1 + snap_a);
-    own_a.extend([sa.domain(i).0, sa.domain(i).1]);
-    let mut own_b = sb.knots_inside(j, b_win.0 - snap_b, b_win.1 + snap_b);
-    own_b.extend([sb.domain(j).0, sb.domain(j).1]);
+    let mut own_a = sa.knots_inside(a_win.0 - snap_a, a_win.1 + snap_a);
+    own_a.extend([sa.domain().0, sa.domain().1]);
+    let mut own_b = sb.knots_inside(b_win.0 - snap_b, b_win.1 + snap_b);
+    own_b.extend([sb.domain().0, sb.domain().1]);
     let nearest = |x: f64, own: &[f64], snap: f64| {
         own.iter()
             .copied()
@@ -449,11 +501,11 @@ fn splits(sa: &Spline, sb: &Spline, map: &Map, i: usize, a_win: (f64, f64)) -> O
     };
     add(a_win.0, b_ends.0, false, false);
     add(a_win.1, b_ends.1, false, false);
-    for k in sa.knots_inside(i, a_win.0, a_win.1) {
-        add(k, map.b_of(i, k), true, false);
+    for k in sa.knots_inside(a_win.0, a_win.1) {
+        add(k, map.b_of(k), true, false);
     }
-    for k in sb.knots_inside(j, b_win.0, b_win.1) {
-        add(map.a_of(i, k), k, false, true);
+    for k in sb.knots_inside(b_win.0, b_win.1) {
+        add(map.a_of(k), k, false, true);
     }
     all.sort_by(|p, q| p.a.total_cmp(&q.a));
     let mut out: Vec<Split> = Vec::with_capacity(all.len());
@@ -478,7 +530,7 @@ fn splits(sa: &Spline, sb: &Spline, map: &Map, i: usize, a_win: (f64, f64)) -> O
         }
         out.push(s);
     }
-    let rising = map.ax[i].2 > 0.0;
+    let rising = map.scale > 0.0;
     let ordered = out.windows(2).all(|w| {
         w[0].a < w[1].a
             && if rising {
@@ -487,11 +539,27 @@ fn splits(sa: &Spline, sb: &Spline, map: &Map, i: usize, a_win: (f64, f64)) -> O
                 w[0].b > w[1].b
             }
     });
-    let (da, db) = (sa.domain(i), sb.domain(j));
+    let (da, db) = (sa.domain(), sb.domain());
     let inside = out
         .iter()
         .all(|s| s.a >= da.0 && s.a <= da.1 && s.b >= db.0 && s.b <= db.1);
     (ordered && inside && out.len() >= 2).then_some(out)
+}
+
+/// The values of `splits` on `a`'s side, or on `b`'s, rising.
+fn cuts(s: &[Split], on_a: bool) -> Vec<f64> {
+    let mut v: Vec<f64> = s.iter().map(|s| if on_a { s.a } else { s.b }).collect();
+    v.sort_by(f64::total_cmp);
+    v
+}
+
+/// Whether two arc parameters, or two others, may be compared knot to knot.
+fn same_kind(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => (x - y).abs() <= 1e-12 * x.abs().max(y.abs()),
+        _ => false,
+    }
 }
 
 /// Whether the face lies on `b` because both are one spline surface over the face's window,
@@ -506,21 +574,27 @@ fn splits(sa: &Spline, sb: &Spline, map: &Map, i: usize, a_win: (f64, f64)) -> O
 /// reach of `a`'s control points from their box's centre: both patches are convex combinations
 /// of their control points by the Bernstein functions times the weights, and those two sets of
 /// coefficients differ by `ρ` in all. The rounding of every step is added to `d` and `ρ`.
+///
+/// Along a turn written as arcs ([`form::arc_own`]) both are written over windows that are each
+/// other's image, so their arcs meet at the same knots and run alike between them.
 fn same_spline(a: &Surface, outline: &Outline, window: (Vec2, Vec2), b: &Surface) -> bool {
     let Some(sa) = Spline::of(a, window) else {
         return false;
     };
-    if !matches!(b, Surface::Nurbs(_) | Surface::Extrusion(_)) {
+    if !matches!(
+        b,
+        Surface::Nurbs(_) | Surface::Extrusion(_) | Surface::Revolution(_) | Surface::Ruled(_)
+    ) {
         return false;
     }
-    let Some(map) = fit(a, outline, b) else {
+    let Some(map) = fit(a, outline, b, sa.arc.map(|t| t == Some(1.0))) else {
         return false;
     };
     // `b`'s window, cut to its domain, and `a`'s window cut to what that maps back from.
     let mut b_lo = [0.0; 2];
     let mut b_hi = [0.0; 2];
     for i in 0..2 {
-        let (j, _, _) = map.ax[i];
+        let (j, _) = map.ax[i];
         let (p, q) = (map.b_of(i, get(window.0, i)), map.b_of(i, get(window.1, i)));
         b_lo[j] = p.min(q);
         b_hi[j] = p.max(q);
@@ -529,6 +603,9 @@ fn same_spline(a: &Surface, outline: &Outline, window: (Vec2, Vec2), b: &Surface
     let Some(sb) = Spline::of(b, b_box) else {
         return false;
     };
+    if !(0..2).all(|i| same_kind(sa.arc[i], sb.arc[map.ax[i].0])) {
+        return false;
+    }
     let mut a_win = [(0.0, 0.0); 2];
     for (i, w) in a_win.iter_mut().enumerate() {
         let j = map.ax[i].0;
@@ -546,16 +623,16 @@ fn same_spline(a: &Surface, outline: &Outline, window: (Vec2, Vec2), b: &Surface
         }
         *w = (lo, hi);
     }
-    let (Some(su), Some(sv)) = (
-        splits(&sa, &sb, &map, 0, a_win[0]),
-        splits(&sa, &sb, &map, 1, a_win[1]),
-    ) else {
-        return false;
+    let split = |i: usize| {
+        splits(
+            Axis::of_spline(&sa, i),
+            Axis::of_spline(&sb, map.ax[i].0),
+            map.ax[i].1,
+            a_win[i],
+        )
     };
-    let cuts = |s: &[Split], on_a: bool| -> Vec<f64> {
-        let mut v: Vec<f64> = s.iter().map(|s| if on_a { s.a } else { s.b }).collect();
-        v.sort_by(f64::total_cmp);
-        v
+    let (Some(su), Some(sv)) = (split(0), split(1)) else {
+        return false;
     };
     let (Some((pa, steps_a)), Some((pb, steps_b))) =
         (sa.patches(&cuts(&su, true), &cuts(&sv, true)), {
@@ -576,7 +653,7 @@ fn same_spline(a: &Surface, outline: &Outline, window: (Vec2, Vec2), b: &Surface
         for iv in 0..nv {
             // The patch of `b` over the same piece, by `b`'s own run along each of its parameters.
             let idx =
-                |i: usize, run: usize, n: usize| if map.ax[i].2 > 0.0 { run } else { n - 1 - run };
+                |i: usize, run: usize, n: usize| if map.rising(i) { run } else { n - 1 - run };
             let mut at = [0; 2];
             at[map.ax[0].0] = idx(0, iu, nu);
             at[map.ax[1].0] = idx(1, iv, nv);
@@ -586,8 +663,8 @@ fn same_spline(a: &Surface, outline: &Outline, window: (Vec2, Vec2), b: &Surface
             let turned: Vec<H> = (0..len[0])
                 .flat_map(|r| (0..len[1]).map(move |c| (r, c)))
                 .map(|(r, c)| {
-                    let k0 = if map.ax[0].2 > 0.0 { r } else { len[0] - 1 - r };
-                    let k1 = if map.ax[1].2 > 0.0 { c } else { len[1] - 1 - c };
+                    let k0 = if map.rising(0) { r } else { len[0] - 1 - r };
+                    let k1 = if map.rising(1) { c } else { len[1] - 1 - c };
                     let mut k = [0; 2];
                     k[map.ax[0].0] = k0;
                     k[map.ax[1].0] = k1;
@@ -604,6 +681,58 @@ fn same_spline(a: &Surface, outline: &Outline, window: (Vec2, Vec2), b: &Surface
             if d.is_nan() || d > tol::LINEAR {
                 return false;
             }
+        }
+    }
+    true
+}
+
+/// Whether the curve form `a` over `a_win`, which holds the face's own part `face`, lies within
+/// `limit` of a curve whose form over a range of its parameter `b_form` gives, the two one
+/// curve written perhaps with other knots and with its parameter mapped by `map`: as
+/// [`same_spline`], along one parameter.
+fn same_curve(
+    a: &Form,
+    a_win: (f64, f64),
+    face: (f64, f64),
+    b_form: impl Fn(f64, f64) -> Option<Form>,
+    map: Affine,
+    limit: f64,
+) -> bool {
+    let (p, q) = (map.b_of(a_win.0), map.b_of(a_win.1));
+    let Some(fb) = b_form(p.min(q), p.max(q)) else {
+        return false;
+    };
+    if !same_kind(a.arc, fb.arc) {
+        return false;
+    }
+    let (d0, d1) = fb.domain();
+    let (x, y) = (map.a_of(p.min(q).max(d0)), map.a_of(p.max(q).min(d1)));
+    let win = (x.min(y).max(a_win.0), x.max(y).min(a_win.1));
+    let slack = SNAP * (a_win.1 - a_win.0);
+    if !(win.0 <= face.0 + slack && win.1 >= face.1 - slack && win.0 < win.1) {
+        return false;
+    }
+    let Some(s) = splits(Axis::of_form(a), Axis::of_form(&fb), map, win) else {
+        return false;
+    };
+    let (Some((ra, ka)), Some((rb, kb))) = (
+        bezier_runs(a.deg, &a.knots, &a.net, &cuts(&s, true)),
+        bezier_runs(fb.deg, &fb.knots, &fb.net, &cuts(&s, false)),
+    ) else {
+        return false;
+    };
+    let n = ra.len();
+    for (k, x) in ra.into_iter().enumerate() {
+        let mut y = rb[if map.scale > 0.0 { k } else { n - 1 - k }].clone();
+        if map.scale < 0.0 {
+            y.reverse();
+        }
+        let (x, sx) = raised(x, [a.deg + 1, 1], [fb.deg + 1, 1]);
+        let (y, sy) = raised(y, [fb.deg + 1, 1], [a.deg + 1, 1]);
+        let steps = (a.steps + ka).max(fb.steps + kb) + sx.max(sy);
+        let d = gap(&x, &y, steps);
+        if d.is_nan() || d > limit {
+            return false;
         }
     }
     true
@@ -702,139 +831,178 @@ fn gap(a: &[H], b: &[H], steps: usize) -> f64 {
     (d + 2.0 * e_p + rho * (reach + e_p) + 16.0 * eps * (d + reach + p_max)) * (1.0 + 8.0 * eps)
 }
 
-/// How a patch is bounded against the mate's surface.
-enum Bound<'a> {
-    /// The signed distance to a plane, which is linear in the point.
-    Plane { origin: Point3, normal: Vec3 },
-    /// The distance to a sphere, or to a cylinder about `axis`, through the square of the
-    /// distance from the centre or the axis, which is quadratic in the point.
-    Round {
-        origin: Point3,
-        axis: Option<Vec3>,
-        radius: f64,
-    },
-    /// Any other surface, through a ball about the patch's middle and a point of the surface
-    /// near that middle.
-    Ball(&'a Surface),
+/// Where a face's boundary may run in its parameter plane.
+enum Guard {
+    /// Within this distance of the segment between the two points.
+    Seg(Vec2, Vec2, f64),
+    /// In this box.
+    Box(Vec2, Vec2),
 }
 
-impl Bound<'_> {
-    fn of(b: &Surface) -> Bound<'_> {
-        match b {
-            Surface::Plane(p) => Bound::Plane {
-                origin: p.frame.origin,
-                normal: p.frame.z,
-            },
-            Surface::Sphere(s) if s.radius > 0.0 => Bound::Round {
-                origin: s.frame.origin,
-                axis: None,
-                radius: s.radius,
-            },
-            Surface::Cylinder(c) if c.radius > 0.0 => Bound::Round {
-                origin: c.frame.origin,
-                axis: Some(c.frame.z),
-                radius: c.radius,
-            },
-            other => Bound::Ball(other),
+impl Guard {
+    /// The box that holds the guard.
+    fn reach(&self) -> (Vec2, Vec2) {
+        match *self {
+            Guard::Box(a, b) => (a, b),
+            Guard::Seg(a, b, r) => (
+                Vec2::new(a.x.min(b.x) - r, a.y.min(b.y) - r),
+                Vec2::new(a.x.max(b.x) + r, a.y.max(b.y) + r),
+            ),
         }
     }
 
-    /// Whether every point of the patch lies within `limit` of the surface, its net made from
-    /// exact ones by at most `steps` rounded convex combinations.
-    fn holds(&self, bz: &Bezier, steps: usize, limit: f64) -> bool {
-        let net = bz.points();
-        if net.iter().any(|h| h[3].is_nan() || h[3] <= 0.0) {
-            return false;
-        }
-        let eps = f64::EPSILON;
-        let big = net
-            .iter()
-            .flat_map(|h| h.iter().map(|x| x.abs()))
-            .fold(0.0, f64::max);
-        let w_min = net.iter().map(|h| h[3]).fold(f64::INFINITY, f64::min);
-        let point = |h: &H| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
-        let p_max = net.iter().map(|h| point(h).max_abs()).fold(0.0, f64::max);
-        let e_h = 8.0 * eps * big * (steps + 2) as f64;
-        // How far a point of the exact net may lie from the computed one.
-        let e_p = e_h * (1.0 + p_max) / w_min + 4.0 * eps * p_max;
+    /// Whether the guard meets the box `lo..hi`.
+    fn meets(&self, lo: Vec2, hi: Vec2) -> bool {
         match *self {
-            Bound::Plane { origin, normal } => {
-                // The patch lies in the hull of its control points, and the distance to the
-                // plane is linear, so it is greatest at one of them.
-                let far = net
-                    .iter()
-                    .map(|h| (point(h) - origin).dot(normal).abs())
-                    .fold(0.0, f64::max);
-                far + e_p + 8.0 * eps * (p_max + origin.max_abs()) <= limit
-            }
-            Bound::Round {
-                origin,
-                axis,
-                radius,
-            } => {
-                // `n = |X − o·w|² − ((X − o·w)·axis)² − r²·w²`, a polynomial in Bernstein form
-                // over the patch: the squared distance from the centre or the axis, less r²,
-                // times w². With ρ that distance, |ρ − r| = |ρ² − r²| / (ρ + r) ≤ |n| / (w²·r).
-                let (rows, cols) = bz.shape();
-                let comp = |f: &dyn Fn(&H) -> f64| Net {
-                    rows,
-                    cols,
-                    c: net.iter().map(f).collect(),
-                };
-                let x: [Net; 3] = std::array::from_fn(|k| comp(&|h| h[k] - origin[k] * h[3]));
-                let w = comp(&|h| h[3]);
-                let ww = w.times(&w);
-                let mut n = x[0]
-                    .times(&x[0])
-                    .plus(&x[1].times(&x[1]))
-                    .plus(&x[2].times(&x[2]))
-                    .minus(&ww.scaled(radius * radius));
-                if let Some(a) = axis {
-                    let along = x[0]
-                        .scaled(a.x)
-                        .plus(&x[1].scaled(a.y))
-                        .plus(&x[2].scaled(a.z));
-                    n = n.minus(&along.times(&along));
+            Guard::Box(a, b) => a.x <= hi.x && b.x >= lo.x && a.y <= hi.y && b.y >= lo.y,
+            Guard::Seg(a, b, r) => {
+                // The segment clipped to the box grown by `r` (Liang and Barsky).
+                let (lo, hi) = (lo - Vec2::new(r, r), hi + Vec2::new(r, r));
+                let d = b - a;
+                let (mut t0, mut t1) = (0.0f64, 1.0f64);
+                for (p, q) in [
+                    (-d.x, a.x - lo.x),
+                    (d.x, hi.x - a.x),
+                    (-d.y, a.y - lo.y),
+                    (d.y, hi.y - a.y),
+                ] {
+                    if p == 0.0 {
+                        if q < 0.0 {
+                            return false;
+                        }
+                    } else {
+                        let t = q / p;
+                        if p < 0.0 {
+                            t0 = t0.max(t);
+                        } else {
+                            t1 = t1.min(t);
+                        }
+                    }
                 }
-                let (lo, hi) = n.range();
-                let (w2_min, _) = ww.range();
-                if w2_min.is_nan() || w2_min <= 0.0 {
-                    return false;
-                }
-                // The products' rounding, and the effect of the net's own error, on `n`.
-                let s = net
-                    .iter()
-                    .map(|h| (point(h) - origin).norm() * h[3] + radius * h[3])
-                    .fold(0.0, f64::max);
-                let terms = (rows * cols) as f64;
-                let err = 64.0 * eps * s * s * terms
-                    + 4.0 * s * (e_h * (1.0 + origin.max_abs() + radius));
-                let bound = (lo.abs().max(hi.abs()) + err) / (w2_min * radius) * (1.0 + 16.0 * eps);
-                bound <= limit
-            }
-            Bound::Ball(b) => {
-                let [mid, _, _] = bz.at(0.5, 0.5);
-                if mid[3].is_nan() || mid[3] <= 0.0 {
-                    return false;
-                }
-                let c = point(&mid);
-                let reach = net.iter().map(|h| point(h).dist(c)).fold(0.0, f64::max) + e_p;
-                if reach >= limit {
-                    return false;
-                }
-                let Some(uv) = b.point_within(c, limit - reach) else {
-                    return false;
-                };
-                let d = b.eval(uv.x, uv.y).dist(c);
-                (d + reach + 16.0 * eps * (p_max + d)) * (1.0 + 8.0 * eps) <= limit
+                t0 <= t1
             }
         }
     }
+}
+
+/// The guards of the face's boundary: a trim that runs straight in the parameter plane is its
+/// own segment; one that runs along a spline there lies in the boxes of the control points of
+/// its Bézier pieces, halved until small (the convex hull property); a trim projected onto the
+/// surface lies about its polyline, each chord grown by four times how far its curve stands off
+/// the chord's middle, chords halved until that is small beside them. That last is the margin
+/// the face's own winding takes each chord at, and rests on the sampling as it does.
+fn guards(dom: &Domain) -> Vec<Guard> {
+    let size = (dom.hi - dom.lo).norm();
+    let mut out = Vec::new();
+    for (tr, pl) in dom.trims().zip(dom.samples().iter().flatten()) {
+        if let Some([a, b]) = straight(tr) {
+            out.push(Guard::Seg(a, b, 0.0));
+            continue;
+        }
+        if let UvMap::Spline(sp) = &tr.map
+            && spline_guards(sp, tr, size, &mut out)
+        {
+            continue;
+        }
+        // The polyline's points are the trim's at even steps of its own parameter.
+        let n = pl.len() - 1;
+        for i in 0..n {
+            let (ta, tb) = (
+                tr.param(i as f64 / n as f64),
+                tr.param((i + 1) as f64 / n as f64),
+            );
+            band(&dom.surface, tr, (ta, pl[i]), (tb, pl[i + 1]), 0, &mut out);
+        }
+    }
+    out
+}
+
+/// A trim's two ends where it runs straight in the parameter plane.
+fn straight(tr: &Trim) -> Option<[Vec2; 2]> {
+    matches!(tr.map, UvMap::Affine { .. }).then_some([tr.uv0, tr.uv1])
+}
+
+/// The boxes holding a trim that runs along the spline `sp` of the parameter plane; `false`
+/// where the spline's piece cannot be cut out.
+fn spline_guards(sp: &crate::geom::BSpline, tr: &Trim, size: f64, out: &mut Vec<Guard>) -> bool {
+    let (lo, hi) = (tr.t0.min(tr.t1), tr.t0.max(tr.t1));
+    if sp.is_periodic() || lo >= hi || lo.is_nan() || hi.is_nan() {
+        return false;
+    }
+    let p = sp.degree();
+    let net: Vec<H> = sp
+        .control_points()
+        .iter()
+        .map(|q| [q.x, q.y, q.z, 1.0])
+        .collect();
+    let (d0, d1) = sp.domain();
+    if lo < d0 || hi > d1 {
+        return false;
+    }
+    let mut cuts = vec![lo];
+    cuts.extend(sp.knots().iter().copied().filter(|&k| k > lo && k < hi));
+    cuts.push(hi);
+    cuts.dedup();
+    let Some((runs, _)) = bezier_runs(p, sp.knots(), &net, &cuts) else {
+        return false;
+    };
+    let mut stack: Vec<(Bezier, u32)> = runs
+        .into_iter()
+        .map(|r| {
+            let len = r.len();
+            (
+                Bezier::from_net(Vec2::ZERO, Vec2::new(1.0, 1.0), len, 1, r),
+                0,
+            )
+        })
+        .collect();
+    while let Some((bz, depth)) = stack.pop() {
+        let bb = bz.bbox();
+        // Rounding of the cutting: a few units of the last place of the box's extent.
+        let e = 64.0 * f64::EPSILON * (1.0 + bb.max.max_abs().max(bb.min.max_abs()));
+        let (a, b) = (
+            Vec2::new(bb.min.x - e, bb.min.y - e),
+            Vec2::new(bb.max.x + e, bb.max.y + e),
+        );
+        if depth >= 6 || (b - a).norm() <= size / 64.0 {
+            out.push(Guard::Box(a, b));
+            continue;
+        }
+        let [x, y] = bz.halves(true);
+        stack.push((x, depth + 1));
+        stack.push((y, depth + 1));
+    }
+    true
+}
+
+/// The guard of one chord of a projected trim, from `a` at its parameter `ta` to `b` at `tb`:
+/// halved where the trim stands off its middle by more than an eighth of its length.
+fn band(
+    s: &Surface,
+    tr: &Trim,
+    (ta, a): (f64, Vec2),
+    (tb, b): (f64, Vec2),
+    depth: u32,
+    out: &mut Vec<Guard>,
+) {
+    let tm = 0.5 * (ta + tb);
+    let mid = (a + b) * 0.5;
+    let m = tr.uv(s, tm, mid);
+    let dev = m.dist(mid);
+    if depth < 8 && dev * 8.0 > a.dist(b) && dev > 1e-15 * (1.0 + mid.norm()) {
+        band(s, tr, (ta, a), (tm, m), depth + 1, out);
+        band(s, tr, (tm, m), (tb, b), depth + 1, out);
+        return;
+    }
+    let e = 64.0 * f64::EPSILON * (1.0 + mid.norm());
+    out.push(Guard::Seg(a, b, 4.0 * dev + e));
 }
 
 /// Whether the face lies on `b`, by halving its Bézier patches over the window until each is
 /// bounded within the tolerance of `b` ([`Bound`]), set aside as clear of the face, or has its
 /// middle inside the face and off `b`; [`Verdict::Open`] once [`CAP`] patches have been looked at.
+/// A patch is set aside where its middle lies outside the face and its box, in the surface's own
+/// parameters, meets no [`guards`] of the face's boundary.
 fn certify(ctx: &Ctx, face: &Face, window: (Vec2, Vec2), b: &Surface) -> Result<Verdict> {
     let dom = face.dom();
     let Some(sa) = Spline::of(&dom.surface, window) else {
@@ -850,6 +1018,7 @@ fn certify(ctx: &Ctx, face: &Face, window: (Vec2, Vec2), b: &Surface) -> Result<
     let Some((nets, steps)) = sa.patches(&us, &vs) else {
         return Ok(Verdict::Open);
     };
+    let guards = face.guards();
     let (rows, cols) = (sa.deg[0] + 1, sa.deg[1] + 1);
     // Widest first, so that a middle inside the face and off `b` is found before the work
     // goes into the thin patches along the face's outline.
@@ -861,6 +1030,7 @@ fn certify(ctx: &Ctx, face: &Face, window: (Vec2, Vec2), b: &Surface) -> Result<
         queue.push_back((Bezier::from_net(lo, hi, rows, cols, net), steps));
     }
     let bound = Bound::of(b);
+    let own = |p: Vec2| Vec2::new(sa.own(0, p.x), sa.own(1, p.y));
     let mut looked = 0;
     while let Some((bz, depth)) = queue.pop_front() {
         looked += 1;
@@ -870,9 +1040,10 @@ fn certify(ctx: &Ctx, face: &Face, window: (Vec2, Vec2), b: &Surface) -> Result<
         if looked % 64 == 0 {
             ctx.poll()?;
         }
-        let mid = (bz.lo + bz.hi) * 0.5;
-        let (winding, clear) = dom.winding_clear(mid);
-        if winding == 0 && clear >= (bz.hi - bz.lo).norm() * 0.5 {
+        let (lo, hi) = (own(bz.lo), own(bz.hi));
+        let mid = own((bz.lo + bz.hi) * 0.5);
+        let winding = dom.winding(mid);
+        if winding == 0 && !guards.iter().any(|g| g.meets(lo, hi)) {
             continue;
         }
         if bound.holds(&bz, depth, tol::LINEAR) {
@@ -896,8 +1067,11 @@ mod tests {
     use super::*;
     use crate::{
         boolean::domain::{Trim, UvMap},
-        geom::{Cylinder, NurbsSurface, Plane, Sphere, octant},
-        math::Frame,
+        geom::{
+            BSpline, Circle, Cone, Curve, Cylinder, Ellipse, Extrusion, Line, NurbsCurve,
+            NurbsSurface, Plane, Revolution, Ruled, Sphere, Torus, octant,
+        },
+        math::{Frame, Transform},
     };
     use std::f64::consts::FRAC_1_SQRT_2;
 
@@ -1176,5 +1350,297 @@ mod tests {
         };
         assert_eq!(on(&dom, &plane(1.0)), Verdict::On);
         assert!(matches!(on(&dom, &plane(1.0 + 2e-7)), Verdict::Off(_)));
+    }
+
+    /// A rational quadratic curve in the plane y = 0, off the z axis, with a knot inside.
+    fn meridian() -> NurbsCurve {
+        NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0],
+            vec![
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(2.0, 0.0, 1.0),
+                Vec3::new(1.5, 0.0, 2.0),
+                Vec3::new(2.5, 0.0, 3.0),
+            ],
+            Some(vec![1.0, 0.8, 1.3, 1.0]),
+        )
+        .unwrap()
+    }
+
+    /// The same curve with knot `t` inserted (Boehm, 1980), in homogeneous coordinates.
+    fn refined(c: &NurbsCurve, t: f64) -> NurbsCurve {
+        let (p, k, h) = (c.degree(), c.knots(), c.homogeneous());
+        let i = (p..h.len()).rfind(|&i| k[i] <= t).unwrap();
+        let mut out: Vec<H> = Vec::new();
+        for j in 0..=h.len() {
+            out.push(if j + p <= i {
+                h[j]
+            } else if j > i {
+                h[j - 1]
+            } else {
+                let a = (t - k[j]) / (k[j + p] - k[j]);
+                std::array::from_fn(|c| a * h[j][c] + (1.0 - a) * h[j - 1][c])
+            });
+        }
+        let mut knots = k.to_vec();
+        knots.insert(i + 1, t);
+        let ctrl = out
+            .iter()
+            .map(|x| Vec3::new(x[0] / x[3], x[1] / x[3], x[2] / x[3]));
+        let w = out.iter().map(|x| x[3]).collect();
+        NurbsCurve::new(p, knots, ctrl.collect(), Some(w)).unwrap()
+    }
+
+    /// The same curve run backwards over `5 − t`.
+    fn backwards(c: &NurbsCurve) -> NurbsCurve {
+        let knots = c.knots().iter().rev().map(|&k| 5.0 - k).collect();
+        let mut ctrl = c.control_points().to_vec();
+        ctrl.reverse();
+        let mut w = c.weights().map_or(vec![1.0; ctrl.len()], <[f64]>::to_vec);
+        w.reverse();
+        NurbsCurve::new(c.degree(), knots, ctrl, Some(w)).unwrap()
+    }
+
+    /// The spline form of `s` over `w` as a spline surface of its own.
+    fn as_nurbs(s: &Surface, w: (Vec2, Vec2)) -> Surface {
+        let sp = Spline::of(s, w).unwrap();
+        let ctrl = sp
+            .net
+            .iter()
+            .map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]))
+            .collect();
+        let weights = sp.net.iter().map(|h| h[3]).collect();
+        let n = NurbsSurface::new(
+            (sp.deg[0], sp.deg[1]),
+            (sp.knots[0].clone(), sp.knots[1].clone()),
+            (sp.n[0], sp.n[1]),
+            ctrl,
+            Some(weights),
+        )
+        .unwrap();
+        Surface::Nurbs(Box::new(n))
+    }
+
+    fn off(v: Verdict) -> bool {
+        matches!(v, Verdict::Off(_))
+    }
+
+    #[test]
+    fn profiles_prove_sweeps_about_one_axis_and_along_one_direction() {
+        let c = meridian();
+        let revolution = |curve: NurbsCurve, origin: Vec3, axis: Vec3| {
+            Surface::Revolution(Box::new(Revolution {
+                curve: Curve::Nurbs(Box::new(curve)),
+                origin,
+                axis,
+            }))
+        };
+        let a = revolution(c.clone(), Vec3::new(0.0, 0.0, -1.0), Vec3::Z);
+        let face = rect(&a, Vec2::new(0.3, 0.1), Vec2::new(2.0, 0.9));
+        // Another knot, turned a little over a radian about the axis, and the axis written the
+        // other way from another of its points with the curve run backwards.
+        let turn = Transform::rotation(Vec3::ZERO, Vec3::Z, 1.1);
+        let mut moved = refined(&c, 0.7).transformed(&turn);
+        let twin = revolution(moved.clone(), Vec3::new(0.0, 0.0, 4.0), Vec3::Z);
+        assert!(sweep::swept(
+            &a,
+            &face.face().outline(),
+            window(&a, &face.face().outline()).unwrap(),
+            &twin
+        ));
+        assert_eq!(on(&face, &twin), Verdict::On);
+        let back = revolution(backwards(&c).transformed(&turn), Vec3::ZERO, -Vec3::Z);
+        assert_eq!(on(&face, &back), Verdict::On);
+        // A turned copy a hair wider is not the same.
+        moved = moved.transformed(&Transform::translation(Vec3::new(2e-7, 2e-7, 0.0)));
+        let wider = revolution(moved, Vec3::new(0.0, 0.0, 4.0), Vec3::Z);
+        assert_ne!(on(&face, &wider), Verdict::On);
+        // A tilted axis is not the same either.
+        let tilted = revolution(
+            c.clone(),
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::new(1e-6, 0.0, 1.0),
+        );
+        assert_ne!(on(&face, &tilted), Verdict::On);
+
+        // The same curve swept along one direction, the mate's curve moved along it, given
+        // another knot and the direction written the other way.
+        let dir = Vec3::new(0.1, 0.3, 1.0).unit().unwrap();
+        let flat = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0],
+            vec![
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(2.0, 1.0, 0.0),
+                Vec3::new(1.5, 2.0, 0.0),
+                Vec3::new(2.5, 3.0, 0.0),
+            ],
+            Some(vec![1.0, 0.8, 1.3, 1.0]),
+        )
+        .unwrap();
+        let extrusion = |curve: NurbsCurve, dir: Vec3| {
+            Surface::Extrusion(Box::new(Extrusion {
+                curve: Curve::Nurbs(Box::new(curve)),
+                dir,
+            }))
+        };
+        let a = extrusion(flat.clone(), dir);
+        let face = rect(&a, Vec2::new(0.1, -1.0), Vec2::new(0.9, 2.0));
+        let shifted = refined(&flat, 0.2).transformed(&Transform::translation(dir * 2.5));
+        assert_eq!(on(&face, &extrusion(shifted.clone(), -dir)), Verdict::On);
+        let aside = shifted.transformed(&Transform::translation(
+            Vec3::new(0.0, 0.0, 0.0) + dir.any_perpendicular() * 2e-7,
+        ));
+        assert_ne!(on(&face, &extrusion(aside, dir)), Verdict::On);
+    }
+
+    #[test]
+    fn conics_swept_and_ruled_lie_on_their_quadrics() {
+        // A cone written as a turned line, as a spline surface, against the cone itself.
+        let (r, a) = (2.0, 0.4);
+        let cone = |radius: f64| {
+            Surface::Cone(Cone {
+                frame: Frame::WORLD,
+                radius,
+                half_angle: a,
+            })
+        };
+        let line = Curve::Line(Line {
+            origin: Vec3::new(r, 0.0, 0.0),
+            dir: Vec3::new(a.sin(), 0.0, a.cos()),
+        });
+        let turned = Surface::Revolution(Box::new(Revolution {
+            curve: line,
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+        }));
+        let box_ = (Vec2::new(0.2, -1.0), Vec2::new(2.5, 2.0));
+        let face = rect(&turned, box_.0, box_.1);
+        assert_eq!(on(&face, &cone(r)), Verdict::On);
+        let spline = as_nurbs(&turned, box_);
+        let face = rect(&spline, Vec2::new(0.3, -0.9), Vec2::new(2.4, 1.9));
+        assert_eq!(on(&face, &cone(r)), Verdict::On);
+        assert!(off(on(&face, &cone(r + 1e-6))));
+        // A torus the same ways: its tube's circle turned, and that as a spline surface.
+        let torus = |minor: f64| {
+            Surface::Torus(Torus {
+                frame: Frame::WORLD,
+                major: 5.0,
+                minor,
+            })
+        };
+        let tube = Curve::Circle(Circle {
+            frame: Frame::new(Vec3::new(5.0, 0.0, 0.0), -Vec3::Y, Vec3::X).unwrap(),
+            radius: 1.5,
+        });
+        let turned = Surface::Revolution(Box::new(Revolution {
+            curve: tube,
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+        }));
+        let box_ = (Vec2::new(0.1, 0.3), Vec2::new(2.0, 4.0));
+        let face = rect(&turned, box_.0, box_.1);
+        assert_eq!(on(&face, &torus(1.5)), Verdict::On);
+        let spline = as_nurbs(&turned, box_);
+        let face = rect(&spline, Vec2::new(0.2, 0.4), Vec2::new(1.9, 3.9));
+        assert_eq!(on(&face, &torus(1.5)), Verdict::On);
+        assert!(off(on(&face, &torus(1.5 + 1e-6))));
+        // A ruled surface between two arcs of one cylinder, against it.
+        let arc = |z: f64| {
+            Curve::Circle(Circle {
+                frame: Frame::new(Vec3::new(0.0, 0.0, z), Vec3::Z, Vec3::X).unwrap(),
+                radius: 2.0,
+            })
+        };
+        let ruled = Surface::Ruled(Box::new(Ruled {
+            a: arc(0.0),
+            a_range: (0.3, 2.1),
+            b: arc(3.0),
+            b_range: (0.3, 2.1),
+        }));
+        let face = rect(&ruled, Vec2::new(0.1, 0.0), Vec2::new(0.9, 1.0));
+        let cylinder = |radius: f64| {
+            Surface::Cylinder(Cylinder {
+                frame: Frame::WORLD,
+                radius,
+            })
+        };
+        assert_eq!(on(&face, &cylinder(2.0)), Verdict::On);
+        assert!(off(on(&face, &cylinder(2.0 + 1e-6))));
+        // An ellipse swept along its normal, against the same ellipse written half a turn on
+        // and moved along the sweep; and a closed spline swept, across its seam.
+        let ellipse = |frame: Frame| {
+            Surface::Extrusion(Box::new(Extrusion {
+                curve: Curve::Ellipse(Ellipse {
+                    frame,
+                    major: 3.0,
+                    minor: 1.0,
+                }),
+                dir: Vec3::Z,
+            }))
+        };
+        let a = ellipse(Frame::WORLD);
+        let b = ellipse(Frame::new(Vec3::new(0.0, 0.0, 4.0), Vec3::Z, -Vec3::X).unwrap());
+        let face = rect(&a, Vec2::new(-0.5, 0.0), Vec2::new(2.0, 1.0));
+        assert_eq!(on(&face, &b), Verdict::On);
+        let ring = BSpline::periodic_uniform(
+            3,
+            &[
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(0.0, 2.0, 0.0),
+                Vec3::new(-2.0, 0.5, 0.0),
+                Vec3::new(-1.0, -2.0, 0.0),
+                Vec3::new(1.5, -1.5, 0.0),
+            ],
+        )
+        .unwrap();
+        let closed = |dz: f64| {
+            Surface::Extrusion(Box::new(Extrusion {
+                curve: Curve::BSpline(ring.transformed(&Transform::translation(Vec3::Z * dz))),
+                dir: Vec3::Z,
+            }))
+        };
+        let face = rect(&closed(0.0), Vec2::new(3.5, 0.0), Vec2::new(6.5, 1.0));
+        assert_eq!(on(&face, &closed(2.0)), Verdict::On);
+    }
+
+    #[test]
+    fn a_curved_trim_lies_in_its_guards() {
+        let uv = BSpline::new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.4, 0.9, 0.0),
+                Vec3::new(0.8, -0.6, 0.0),
+                Vec3::new(1.2, 0.7, 0.0),
+                Vec3::new(1.6, 0.1, 0.0),
+            ],
+        )
+        .unwrap();
+        let tr = Trim {
+            piece: 0,
+            forward: true,
+            curve: None,
+            pole: Vec3::ZERO,
+            t0: 0.9,
+            t1: 0.1,
+            map: UvMap::Spline(std::rc::Rc::new(uv.clone())),
+            uv0: Vec2::new(uv.eval(0.9).x, uv.eval(0.9).y),
+            uv1: Vec2::new(uv.eval(0.1).x, uv.eval(0.1).y),
+            v0: 0,
+            v1: 1,
+        };
+        let mut guards = Vec::new();
+        assert!(spline_guards(&uv, &tr, 2.0, &mut guards));
+        for k in 0..=400 {
+            let p = uv.eval(0.1 + 0.8 * k as f64 / 400.0);
+            let q = Vec2::new(p.x, p.y);
+            assert!(guards.iter().any(|g| g.meets(q, q)), "{q:?}");
+        }
+        // And nothing far from the curve.
+        let far = Vec2::new(0.8, 2.0);
+        assert!(!guards.iter().any(|g| g.meets(far, far)));
     }
 }

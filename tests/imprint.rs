@@ -6,12 +6,15 @@ use springrep::{
     Error,
     boolean::{Glue, Imprinted, difference, imprint, unify},
     check,
+    geom::BSpline,
     geom::Surface,
     math::{Frame, Transform, Vec3},
     measure,
     mesh::{self, MeshOptions},
     pick,
     primitive::{block, cone, cylinder, slab, sphere, torus},
+    profile::{NamedSegment, Profile, Segment},
+    sweep::{extrude, revolve},
     topo::{Brep, EdgeId, FaceId},
 };
 
@@ -938,4 +941,177 @@ fn a_false_promise_is_no_contact_or_an_error() {
         let err = imprint(&parts, glue).unwrap_err();
         assert!(matches!(err, Error::Numerical(_)), "{err}");
     }
+}
+
+/// The quadratic B-spline whose parameter runs with the sketch coordinate `t` and whose other
+/// coordinate is the polynomial `c0 + c1·t + c2·t²`, over `knots`: each control point the
+/// blossom of that pair at the knots it rests on, `place(value, t)` putting it in the sketch.
+fn quadratic(knots: &[f64], c: [f64; 3], place: impl Fn(f64, f64) -> Vec3) -> BSpline {
+    let n = knots.len() - 3;
+    let ctrl = (0..n)
+        .map(|i| {
+            let (s, t) = (knots[i + 1], knots[i + 2]);
+            place(c[0] + c[1] * (s + t) / 2.0 + c[2] * s * t, (s + t) / 2.0)
+        })
+        .collect();
+    BSpline::new(2, knots.to_vec(), ctrl).unwrap()
+}
+
+fn spline(curve: BSpline, name: &str) -> NamedSegment {
+    NamedSegment::new(
+        Segment::Spline {
+            curve,
+            reversed: false,
+        },
+        name,
+    )
+}
+
+fn p2(x: f64, y: f64) -> springrep::math::Vec2 {
+    springrep::math::Vec2::new(x, y)
+}
+
+/// The radius `f(y) = 2 + y − y²/4` of the turned profiles below, at height `y`.
+fn radius(y: f64) -> f64 {
+    2.0 + y - y * y / 4.0
+}
+
+/// Two parts turned about the y axis of the sketch: one inside the profile `x = f(y)` for `y`
+/// over `lower`, written with a knot at its middle, turned through `turns.0` from the sketch;
+/// one outside it over `upper`, one Bézier piece, turned through `turns.1` and then on by
+/// `turns.2`.
+fn turned_pair(lower: (f64, f64), upper: (f64, f64), turns: (f64, f64, f64)) -> (Brep, Brep) {
+    let f = [2.0, 1.0, -0.25];
+    let place = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let (a0, a1) = lower;
+    let (b0, b1) = upper;
+    let mid = 0.5 * (a0 + a1);
+    let inner = quadratic(&[a0, a0, a0, mid, a1, a1, a1], f, place);
+    let outer = quadratic(&[b0, b0, b0, b1, b1, b1], f, place);
+    let a = Profile::outline(vec![
+        NamedSegment::line(p2(1.0, a0), p2(radius(a0), a0), "a0"),
+        spline(inner, "a1"),
+        NamedSegment::line(p2(radius(a1), a1), p2(1.0, a1), "a2"),
+        NamedSegment::line(p2(1.0, a1), p2(1.0, a0), "a3"),
+    ]);
+    let b = Profile::outline(vec![
+        spline(outer, "b0"),
+        NamedSegment::line(p2(radius(b1), b1), p2(6.0, b1), "b1"),
+        NamedSegment::line(p2(6.0, b1), p2(6.0, b0), "b2"),
+        NamedSegment::line(p2(6.0, b0), p2(radius(b0), b0), "b3"),
+    ]);
+    let inside = revolve(&a, &Frame::WORLD, Vec3::ZERO, Vec3::Y, turns.0, "inside").unwrap();
+    let mut outside = revolve(&b, &Frame::WORLD, Vec3::ZERO, Vec3::Y, turns.1, "outside").unwrap();
+    outside.transform(&Transform::rotation(Vec3::ZERO, Vec3::Y, turns.2));
+    (inside, outside)
+}
+
+/// `∫ f(y)·√(1 + f′(y)²) dy` from `y0` to `y1` for the profile [`radius`]: with `s = f′ =
+/// 1 − y/2`, `f = 3 − s²` and `dy = −2 ds`, it is `2·∫ (3 − s²)·√(1 + s²) ds` from `s1` to `s0`,
+/// whose antiderivative is `3·(s·√(1+s²) + asinh s)/2 − (s·(2s² + 1)·√(1+s²) − asinh s)/8`.
+fn turned_length(y0: f64, y1: f64) -> f64 {
+    let g = |s: f64| {
+        let r = (1.0 + s * s).sqrt();
+        1.5 * (s * r + s.asinh()) - (s * (2.0 * s * s + 1.0) * r - s.asinh()) / 8.0
+    };
+    2.0 * (g(1.0 - y0 / 2.0) - g(1.0 - y1 / 2.0))
+}
+
+#[test]
+fn turned_spline_profiles_meet_over_staggered_turns_and_windows() {
+    // One profile, written with a knot inside by one part and as one Bézier piece by the other,
+    // each part turned through three quarters, the outer one a quarter on: they meet over the
+    // half turn both cover, and the surface there has area π·∫ f·√(1 + f′²) dy.
+    let (inside, outside) = turned_pair((0.0, 3.0), (0.0, 3.0), (1.5 * PI, 1.5 * PI, 0.5 * PI));
+    let area = PI * turned_length(0.0, 3.0);
+    assembly(&[&inside, &outside], &[7, 7], &[area]);
+    assembly(&[&outside, &inside], &[7, 7], &[area]);
+    // Whole turns, the profiles' windows staggered: they meet where both run, y in [1, 3], in
+    // two pieces either side of the turned seam.
+    let (inside, outside) = turned_pair((0.0, 3.0), (1.0, 4.0), (2.0 * PI, 2.0 * PI, 0.5));
+    let parts = [&inside, &outside];
+    let out = imprint(&parts, Glue::Partial).unwrap();
+    let got: f64 = verify(&parts, &out, Glue::Partial).iter().sum();
+    close(got, 2.0 * PI * turned_length(1.0, 3.0));
+}
+
+#[test]
+fn extruded_spline_profiles_meet_with_offset_windows() {
+    // Below the parabola y = x(2 − x)/2 over x in [0, 2], with a knot at its middle, extruded
+    // from z = 0 to 3; above it over x in [1/2, 5/2], one Bézier piece, from z = 1 to 4. They
+    // meet over x in [1/2, 2] and z in [1, 3]: twice the arc length ∫ √(1 + s²) ds over s = 1 − x
+    // from −1 to 1/2, with ∫ √(1 + s²) ds = (s·√(1 + s²) + asinh s)/2.
+    let g = [0.0, 1.0, -0.5];
+    let gy = |x: f64| g[0] + g[1] * x + g[2] * x * x;
+    let flat = |y: f64, x: f64| Vec3::new(x, y, 0.0);
+    let below = Profile::outline(vec![
+        spline(
+            quadratic(&[0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0], g, flat),
+            "a0",
+        ),
+        NamedSegment::line(p2(2.0, 0.0), p2(0.0, 0.0), "a1"),
+    ]);
+    let above = Profile::outline(vec![
+        spline(quadratic(&[0.5, 0.5, 0.5, 2.5, 2.5, 2.5], g, flat), "b0"),
+        NamedSegment::line(p2(2.5, gy(2.5)), p2(2.5, 2.0), "b1"),
+        NamedSegment::line(p2(2.5, 2.0), p2(0.5, 2.0), "b2"),
+        NamedSegment::line(p2(0.5, 2.0), p2(0.5, gy(0.5)), "b3"),
+    ]);
+    let low = extrude(&below, &Frame::WORLD, 3.0, "low").unwrap();
+    let mut high = extrude(&above, &Frame::WORLD, 3.0, "high").unwrap();
+    high.transform(&Transform::translation(Vec3::Z));
+    let half = |s: f64| (s * (1.0 + s * s).sqrt() + s.asinh()) / 2.0;
+    let area = 2.0 * (half(0.5) + half(1.0));
+    assembly(&[&low, &high], &[5, 7], &[area]);
+    assembly(&[&high, &low], &[7, 5], &[area]);
+}
+
+#[test]
+fn turned_splines_lie_on_a_cone_and_a_torus() {
+    // A straight spline from (3, 0) to (1, 2) in a plane through the z axis, turned a whole
+    // turn about it, fits round a cone of radii 3 and 1 and height 2: they meet on the cone's
+    // side, of area π·(3 + 1)·√8.
+    let side = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let straight = BSpline::new(
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(2.0, 1.0, 0.0),
+            Vec3::new(1.0, 2.0, 0.0),
+        ],
+    )
+    .unwrap();
+    let shell = Profile::outline(vec![
+        spline(straight, "s0"),
+        NamedSegment::line(p2(1.0, 2.0), p2(4.0, 2.0), "s1"),
+        NamedSegment::line(p2(4.0, 2.0), p2(4.0, 0.0), "s2"),
+        NamedSegment::line(p2(4.0, 0.0), p2(3.0, 0.0), "s3"),
+    ]);
+    let shell = revolve(&shell, &side, Vec3::ZERO, Vec3::Z, 2.0 * PI, "shell").unwrap();
+    let core = cone(&Frame::WORLD, 3.0, 1.0, 2.0, "core").unwrap();
+    let area = PI * 4.0 * 8.0f64.sqrt();
+    assembly(&[&core, &shell], &[3, 4], &[area]);
+    assembly(&[&shell, &core], &[4, 3], &[area]);
+    // A rational quarter circle, weights 1, √2/2, 1, from the inner equator of a torus of radii
+    // 5 and 1 down to its bottom, turned a whole turn: it cradles that quarter of the tube, of
+    // area ∫ 2π·(5 + cos φ) dφ over φ from π to 3π/2, 5π² − 2π.
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let quarter = Segment::Bezier {
+        ctrl: vec![p2(4.0, 0.0), p2(4.0, -1.0), p2(5.0, -1.0)],
+        weights: vec![1.0, w, 1.0],
+    };
+    let cradle = Profile::outline(vec![
+        NamedSegment::new(quarter, "c0"),
+        NamedSegment::line(p2(5.0, -1.0), p2(5.0, -2.0), "c1"),
+        NamedSegment::line(p2(5.0, -2.0), p2(3.0, -2.0), "c2"),
+        NamedSegment::line(p2(3.0, -2.0), p2(3.0, 0.0), "c3"),
+        NamedSegment::line(p2(3.0, 0.0), p2(4.0, 0.0), "c4"),
+    ]);
+    let cradle = revolve(&cradle, &side, Vec3::ZERO, Vec3::Z, 2.0 * PI, "cradle").unwrap();
+    let ring = torus(&Frame::WORLD, 5.0, 1.0, "ring").unwrap();
+    let area = 5.0 * PI * PI - 2.0 * PI;
+    // Only the torus first: the other way the torus's piece takes the turned surface, and the
+    // torus's pieces no longer join into one face when unified, which [`verify`] asks of them.
+    assembly(&[&ring, &cradle], &[3, 5], &[area]);
 }

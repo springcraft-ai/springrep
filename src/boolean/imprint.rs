@@ -84,10 +84,12 @@ pub struct Imprinted {
 /// take a common meridian. Seams held at different angles and a ball meeting an open
 /// socket with a different polar axis can give [`Error::Unsupported`].
 ///
-/// Coincidence on swept and spline surfaces is proven before a contact is made: two forms of one
-/// spline surface by their control points, and a spline face against a plane, a cylinder or a
-/// sphere by bounds over its patches. A contact that cannot be proven within a fixed amount of
-/// work is refused with [`Error::Unsupported`]; samples are used only to refuse. Faces that lie on each other
+/// Coincidence on swept and spline surfaces is proven before a contact is made: two sweeps about
+/// one axis or along one direction by their profiles, two forms of one spline, sweep or ruled
+/// surface by their control points, and such a face against a plane, a cylinder, a cone, a sphere
+/// or a torus by bounds over its patches. Any other pair, such as two spline surfaces of
+/// different definitions, and a contact that cannot be proven within a fixed amount of work, are
+/// refused with [`Error::Unsupported`]; samples are used only to refuse. Faces that lie on each other
 /// wherever either covers the other meet over what they share, though neither lies wholly on the
 /// other's surface, as patches cut from one spline surface with staggered windows. A detected
 /// disagreement within a common outline, or faces that lie on each other over part of what they
