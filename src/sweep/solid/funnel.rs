@@ -1096,14 +1096,23 @@ fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
         } else {
             cut(&cut(&ctrl, xa, false), (xb - xa) / (1.0 - xa), true)
         };
-        let big = over.iter().fold(0.0_f64, |m, q| m.max(q.norm()));
+        // What rounding can add to a point of `over`. Each is reached from `ctrl` by at most
+        // `2n` steps `a + (b − a)·x`, `n` the degree here, each within three roundings of the
+        // larger of the points it reads and writes; and the ratio that places the second cut,
+        // a rounding off, moves a point by that share of the hull's width, at most `2n` times a
+        // control point's size.
+        let big = ctrl
+            .iter()
+            .chain(&over)
+            .fold(0.0_f64, |m, q| m.max(q.norm()));
+        let rounding = (8 * ctrl.len()) as f64 * f64::EPSILON * big;
         for (i, iv) in slot.iter_mut().enumerate() {
             let (lo, hi) = over
                 .iter()
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |m, q| {
                     (m.0.min(q[i]), m.1.max(q[i]))
                 });
-            *iv = Iv::new(lo, hi).spread(64.0 * f64::EPSILON * big);
+            *iv = Iv::new(lo, hi).spread(rounding);
         }
         let n = ctrl.len() - 1;
         ctrl = ctrl
@@ -1118,7 +1127,10 @@ fn hull3<T: Ad>(a: [T; 3], b: [T; 3]) -> [T; 3] {
     std::array::from_fn(|k| a[k].hull(b[k]))
 }
 
-/// How many times [`pieced`] halves a stretch of a path whose bound fails, before it gives up.
+/// How many times [`pieced`] halves a stretch of a path whose bound fails, before it gives up:
+/// a stop, not a setting. A stretch with no bound this deep has none at any depth where the
+/// path's tangent comes to rest or to `up`, and giving up only leaves the motion unbounded,
+/// which its sweep then says.
 const HALVINGS: usize = 6;
 
 /// `f` over `tau`, a stretch of a motion along `path`: where `f` has no bound over the whole of
