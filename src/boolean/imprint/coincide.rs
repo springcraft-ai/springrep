@@ -1606,6 +1606,47 @@ mod tests {
     }
 
     #[test]
+    fn a_spindle_torus_bounds_both_its_sheets_and_nothing_else() {
+        // Minor radius 2 about major radius 1: the tube crosses the axis, and the inner sheet,
+        // the far side of the meridian circle about (−1, 0), is part of the surface
+        // (`major + minor·cos v` turns negative). Near the axis G = |y|² + (R² − r²)·w² < 0.
+        let torus = Surface::Torus(Torus {
+            frame: Frame::WORLD,
+            major: 1.0,
+            minor: 2.0,
+        });
+        let bound = Bound::of(&torus);
+        // A flat square through `p` along unit `a` and `b`, half width `s`.
+        let square = |p: Vec3, a: Vec3, b: Vec3, s: f64| {
+            let net = [(-s, -s), (-s, s), (s, -s), (s, s)]
+                .map(|(i, j)| {
+                    let q = p + a * i + b * j;
+                    [q.x, q.y, q.z, 1.0]
+                })
+                .to_vec();
+            Bezier::from_net(Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0), 2, 2, net)
+        };
+        let near = |p: Vec3| ((p.x.hypot(p.y) - 1.0).hypot(p.z) - 2.0).abs();
+        let far = |p: Vec3| ((p.x.hypot(p.y) + 1.0).hypot(p.z) - 2.0).abs();
+        // Off: about the axis at height 0, nearly 1 from either sheet.
+        let p = Vec3::new(0.05, 0.0, 0.0);
+        assert!(near(p).min(far(p)) > 0.9);
+        assert!(!bound.holds(&square(p, Vec3::X, Vec3::Y, 0.01), 0, tol::LINEAR));
+        assert!(!bound.holds(&square(p, Vec3::X, Vec3::Y, 1e-6), 0, tol::LINEAR));
+        // On the inner sheet, where G < 0: a small square tangent there, at ρ = 1/2 on the
+        // circle of radius 2 about (−1, 0). It is accepted, and moved off it, it is not.
+        let h = 1.75f64.sqrt();
+        let p = Vec3::new(0.5, 0.0, h);
+        assert!(far(p) < 1e-15 && near(p) > 0.1);
+        assert!(torus.point_within(p, 1e-12).is_some());
+        let t = Vec3::new(-h, 0.0, 1.5) * 0.5;
+        assert!(bound.holds(&square(p, t, Vec3::Y, 1e-5), 0, tol::LINEAR));
+        let n = Vec3::new(1.5, 0.0, h) * 0.5;
+        let moved = p + n * 1e-6;
+        assert!(!bound.holds(&square(moved, t, Vec3::Y, 1e-5), 0, tol::LINEAR));
+    }
+
+    #[test]
     fn a_curved_trim_lies_in_its_guards() {
         let uv = BSpline::new(
             3,

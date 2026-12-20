@@ -251,7 +251,9 @@ impl Bound<'_> {
                 // With ρ the distance from the centre or the axis, and c the radius there:
                 // `n = w²·(ρ² − c²)` and `d = w·(w·c)`, so that |ρ − |c|| = |ρ² − c²|/(ρ + |c|)
                 // ≤ |n|/|d|; across the axis a cone's generator lies at that, times the cosine
-                // of its half angle, from the point.
+                // of its half angle, from the point. This holds for either sign of c: past the
+                // apex c < 0, and the cone's other nappe, part of the surface, lies at radius |c|
+                // in the point's half-plane, so `bounds` proving one sign of d is enough.
                 let (n, d, cos) = match axis {
                     None => {
                         let ww = w.times(&w);
@@ -281,10 +283,17 @@ impl Bound<'_> {
                 major,
                 minor,
             } => {
-                // With D the distance from the core circle and ρ from the axis, the distance to
-                // the torus is |D − r| ≤ |D² − r²|/r, and D² − r² = g − 2Rρ with
-                // g = |X − o|² + R² − r²; where g > 0, |g − 2Rρ| ≤ |g² − 4R²ρ²|/g. Times w⁴:
-                // `q = G² − 4R²·w²·(|y|² − h²)`, `G = |y|² + (R² − r²)·w²`, over `w²·G`.
+                // With ρ the distance from the axis and h the height, take the meridian circle
+                // of radius r about (R, 0), at distance Dₙ, and the one about (−R, 0), at
+                // distance D_f. Both lie on the surface: the second is the first turned half a
+                // turn, and on a spindle torus (r > R) its arc with ρ ≥ 0 is the inner sheet
+                // (`major + minor·cos v < 0`). So the distance to the torus is at most
+                // min(|Dₙ − r|, |D_f − r|), and |D − r| = |D² − r²|/(D + r) ≤ |D² − r²|/r.
+                // With g = |X − o|² + R² − r², Dₙ² − r² = g − 2Rρ and D_f² − r² = g + 2Rρ, whose
+                // product is q = g² − 4R²ρ². Where g > 0, |g + 2Rρ| ≥ g, so |Dₙ − r| ≤ |q|/(g·r);
+                // where g < 0, |g − 2Rρ| ≥ |g|, so |D_f − r| ≤ |q|/(|g|·r). Either way the
+                // distance is at most |q|/(|g|·r), so `bounds` proving one sign of g is enough.
+                // Times w⁴: `q = G² − 4R²·w²·(|y|² − h²)`, `G = |y|² + (R² − r²)·w²`, over `w²·G`.
                 let (rows, cols) = bz.shape();
                 let input = |f: &dyn Fn(&H) -> f64, m: &dyn Fn(&H) -> f64, e: f64| Tracked {
                     v: Net {
