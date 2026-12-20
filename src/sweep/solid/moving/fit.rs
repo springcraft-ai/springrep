@@ -8,11 +8,22 @@ use crate::{
     Error, Result,
     geom::{BSpline, Curve, Extrusion, NurbsCurve, NurbsSurface, Plane, Surface},
     math::{Frame, Point3, Transform, Vec2},
+    tol,
 };
 
 /// How near a fitted sheet lies to its map. Tighter than a curve's: where a sheet's two parameter
 /// directions run nearly together, a point off it by `d` is read off its parameters by far more.
 const SHEET_FIT: f64 = FIT / 10.0;
+
+/// The spans a sheet's fit starts with along the motion.
+const SPANS: usize = 16;
+
+/// The rounds of refinement a sheet's fit is given before it is refused: a stop for a map no
+/// grid fits, each round at least halving the spans that stray.
+const ROUNDS: usize = 16;
+
+/// The most lines a sheet's fit is let grow to along the motion before it is refused.
+const MOST: usize = 4097;
 
 /// The surface through `map` over the rectangle from `lo` to `hi`, whose points are `size` across,
 /// held to the map where `care` says it matters, and a spline one through it exactly at each of
@@ -68,13 +79,13 @@ pub(super) fn surface(
     // map drops rank, at a cusp of the envelope, is then found at its own parameters, which no
     // projection onto the sheet there can recover.
     let (mut xs, mut ys) = (
-        through(even(lo.x, hi.x, 16), sites.iter().map(|q| q.x)),
+        through(even(lo.x, hi.x, SPANS), sites.iter().map(|q| q.x)),
         even(lo.y, hi.y, if ruled { 1 } else { 4 }),
     );
     if !ruled {
         ys = through(ys, sites.iter().map(|q| q.y));
     }
-    for _ in 0..16 {
+    for _ in 0..ROUNDS {
         let s = grid(map, &xs, &ys)?;
         let err = |u: f64, v: f64| {
             let q = Vec2::new(u, v);
@@ -146,7 +157,7 @@ pub(super) fn surface(
         }
         xs = refine(&xs, &bad_x);
         ys = refine(&ys, &bad_y);
-        if xs.len() > 4097 || ys.len() > 1025 || xs.len() * ys.len() > 1 << 18 {
+        if xs.len() > MOST || ys.len() > 1025 || xs.len() * ys.len() > 1 << 18 {
             break;
         }
     }
@@ -174,8 +185,8 @@ pub(super) fn carried(
     drops: &[Vec2],
 ) -> Result<Option<Surface>> {
     let (a, b) = curve.domain();
-    let slack = 1e-9 * (b - a);
-    if curve.is_periodic() || lo.y < a - slack || hi.y > b + slack {
+    let speed = |y: f64| curve.eval_ders(y, 1)[1].norm();
+    if curve.is_periodic() || !inside((lo.y, hi.y), (a, b), &speed) {
         return Ok(None);
     }
     let Ok(piece) = curve.segment(lo.y.max(a), hi.y.min(b)) else {
@@ -204,10 +215,9 @@ pub(super) fn carried_rational(
     drops: &[Vec2],
 ) -> Result<Option<Surface>> {
     let (a, b) = curve.domain();
-    let slack = 1e-9 * (b - a);
-    let closed = curve.eval(a).dist(curve.eval(b)) <= crate::tol::LINEAR;
+    let closed = curve.eval(a).dist(curve.eval(b)) <= tol::LINEAR;
     let positive = curve.weights().is_none_or(|w| w.iter().all(|&x| x > 0.0));
-    if closed || !positive || lo.y < a - slack || hi.y > b + slack {
+    if closed || !positive || !inside((lo.y, hi.y), (a, b), &|y| curve.d2(y).1.norm()) {
         return Ok(None);
     }
     let net = Net {
@@ -218,6 +228,12 @@ pub(super) fn carried_rational(
     };
     let (lo, hi) = (Vec2::new(lo.x, a), Vec2::new(hi.x, b));
     carried_net(&net, &|y| curve.eval(y), pose, lo, hi, sites, drops).map(Some)
+}
+
+/// Whether the stretch `(lo, hi)` of a curve's parameters lies in its domain `(a, b)`: past an
+/// end by no more than the parameter tolerance there ([`tol::param`]), `speed` the curve's.
+fn inside((lo, hi): (f64, f64), (a, b): (f64, f64), speed: &dyn Fn(f64) -> f64) -> bool {
+    lo >= a - tol::param(speed(a)) && hi <= b + tol::param(speed(b))
 }
 
 /// A spline curve's parts: its degree, knots, control points and, where it is rational, weights.
@@ -239,12 +255,12 @@ fn carried_net(
 ) -> Result<Surface> {
     let pts = net.pts;
     let mut xs = through(
-        (0..=16)
-            .map(|i| lo.x + (hi.x - lo.x) * i as f64 / 16.0)
+        (0..=SPANS)
+            .map(|i| lo.x + (hi.x - lo.x) * i as f64 / SPANS as f64)
             .collect(),
         sites.iter().map(|q| q.x),
     );
-    for _ in 0..16 {
+    for _ in 0..ROUNDS {
         let poses: Vec<Transform> = xs.iter().map(|&x| pose(x)).collect();
         let mut paths: Vec<Spline> = Vec::with_capacity(pts.len());
         for &q in pts {
@@ -311,7 +327,7 @@ fn carried_net(
             }
         }
         xs = refine(&xs, &bad);
-        if xs.len() > 4097 {
+        if xs.len() > MOST {
             break;
         }
     }
