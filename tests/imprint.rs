@@ -583,6 +583,182 @@ fn a_weighted_patch_parts_from_a_plane_at_an_interior_knot() {
 }
 
 #[test]
+fn roofs_that_part_past_a_knot_are_refused() {
+    // The base follows z = 2 + x(2 − x)/2 up to its knot at x = 1 and bends down after it: with
+    // x = 2u its coefficients are the blossom 2 + (s + t) − 2st at the knot pairs, 2, 5/2, 5/2,
+    // 2, and the last, whose basis function lives on the second span alone, is lowered to 3/2.
+    // The cap is the parabola itself over x in [1/4, 9/4], as in the staggered patches above:
+    // the two lie on each other over x in [1/4, 1] and apart over (1, 2].
+    let u = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
+    let v = [0.0, 0.0, 1.0, 1.0];
+    let rows = |c: [f64; 4]| c.map(|h| vec![h; 2]).to_vec();
+    let base = slab(
+        &Frame::WORLD,
+        [2.0, 2.0],
+        (&u, &v),
+        &rows([2.0, 2.5, 2.5, 1.5]),
+        "base",
+    )
+    .unwrap();
+    let whole = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let above = Frame::new(Vec3::new(0.25, 2.0, 4.0), -Vec3::Z, Vec3::X).unwrap();
+    let heights = [1.78125, 1.03125, 2.28125].map(|h| vec![h; 2]);
+    let cap = slab(&above, [2.0, 2.0], (&whole, &v), &heights, "cap").unwrap();
+    for parts in [[&base, &cap], [&cap, &base]] {
+        for glue in [Glue::Off, Glue::Partial] {
+            let err = imprint(&parts, glue).unwrap_err();
+            assert!(
+                matches!(&err, Error::Unsupported(s) if s.contains("apart elsewhere")),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn one_roof_with_other_knots_and_turned_parameters_meets_itself() {
+    // The roof z = 2 + x(2 − x)/2 of the staggered patches above, but the cap from above has
+    // its parameters swapped (u along y, v along x), u scaled to run over [0,4], and a knot
+    // inside v that the base has not. Its heights from z = 4 are h(t) = 2 − X + X²/2 at
+    // X = 1/4 + t, which as a quadratic B-spline has the blossom of h at each pair of knots
+    // for its coefficients.
+    let u = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let v = [0.0, 0.0, 1.0, 1.0];
+    let heights = |a, b, c| [vec![a; 2], vec![b; 2], vec![c; 2]];
+    let base = slab(
+        &Frame::WORLD,
+        [2.0, 2.0],
+        (&u, &v),
+        &heights(2.0, 3.0, 2.0),
+        "base",
+    )
+    .unwrap();
+    let blossom = |s: f64, t: f64| 1.78125 - 0.75 * (s + t) / 2.0 + 0.5 * s * t;
+    let across = [0.0, 0.0, 4.0, 4.0];
+    let along = [0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0];
+    let row: Vec<f64> = (0..4)
+        .map(|j| blossom(along[j + 1], along[j + 2]))
+        .collect();
+    let swapped = Frame::new(Vec3::new(0.25, 0.0, 4.0), -Vec3::Z, Vec3::Y).unwrap();
+    let cap = slab(
+        &swapped,
+        [0.5, 1.0],
+        (&across, &along),
+        &[row.clone(), row],
+        "cap",
+    )
+    .unwrap();
+    let area = 15.0 / 16.0 + 2.0f64.ln() + 2.0f64.sqrt() + 1.0f64.asinh();
+    assembly(&[&base, &cap], &[7, 7], &[area]);
+    assembly(&[&cap, &base], &[7, 7], &[area]);
+}
+
+#[test]
+fn a_flat_spline_roof_lies_on_a_block_top() {
+    // A spline that is a plane, with knots inside, under a block's planar top: the two are
+    // different surfaces, and the contact is proven by bounding the spline's patches.
+    let lower = block(&Frame::WORLD, Vec3::new(2.0, 2.0, 2.0), "lower").unwrap();
+    let above = Frame::new(Vec3::new(0.0, 2.0, 4.0), -Vec3::Z, Vec3::X).unwrap();
+    let u = [0.0, 0.0, 0.0, 0.3, 0.7, 1.0, 1.0, 1.0];
+    let v = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
+    let cap = slab(&above, [2.0, 2.0], (&u, &v), &vec![vec![2.0; 4]; 5], "cap").unwrap();
+    assembly(&[&lower, &cap], &[6, 6], &[4.0]);
+    assembly(&[&cap, &lower], &[6, 6], &[4.0]);
+}
+
+#[test]
+fn a_bump_between_every_sample_is_not_a_contact() {
+    // The cap's underside is z = 2 + D(u)·4v(1 − v) over the block's top, at x = 2u and
+    // y = 2 − 2v, with D of degree 15 the product of (u − r) over the roots r: both ends, and
+    // 13 of the 16 parameters k/17 inside the span. Its heights from z = 4 are its Bernstein
+    // coefficients, D's times 4v(1 − v)'s, which are 0, 2, 0.
+    //
+    // A contact was checked at samples alone before: the plane's side not at all, and the
+    // spline's at degree + 1 parameters inside each span, here k/17 across u and j/4 across v.
+    // D is zero at 13 of them and scaled to 0.4 of the tolerance at the other three, so every
+    // sample lies on the block's top. A polynomial held that small at those parameters still
+    // swings out between them, most near the ends: past the first sample it rises to more than
+    // ten times the tolerance.
+    let lower = block(&Frame::WORLD, Vec3::new(2.0, 2.0, 2.0), "lower").unwrap();
+    let above = Frame::new(Vec3::new(0.0, 2.0, 4.0), -Vec3::Z, Vec3::X).unwrap();
+    let free = [5, 9, 11];
+    let roots: Vec<f64> = [0.0, 1.0]
+        .into_iter()
+        .chain(
+            (1..17)
+                .filter(|k| !free.contains(k))
+                .map(|k| k as f64 / 17.0),
+        )
+        .collect();
+    let binomial =
+        |n: usize, k: usize| (0..k).fold(1.0, |b, i| b * (n - i) as f64 / (i + 1) as f64);
+    // The product in Bernstein form, one factor (u − r) = −r·(1 − u) + (1 − r)·u at a time.
+    let mut d = vec![1.0];
+    for &r in &roots {
+        let n = d.len() - 1;
+        d = (0..=n + 1)
+            .map(|i| {
+                let left = if i <= n {
+                    d[i] * -r * binomial(n, i)
+                } else {
+                    0.0
+                };
+                let right = if i >= 1 {
+                    d[i - 1] * (1.0 - r) * binomial(n, i - 1)
+                } else {
+                    0.0
+                };
+                (left + right) / binomial(n + 1, i)
+            })
+            .collect();
+    }
+    let value = |u: f64| roots.iter().map(|r| u - r).product::<f64>();
+    let small = free
+        .iter()
+        .map(|&k| value(k as f64 / 17.0).abs())
+        .fold(0.0, f64::max);
+    let scale = 0.4e-7 / small;
+    let heights: Vec<Vec<f64>> = d
+        .iter()
+        .map(|&c| vec![2.0, 2.0 - 2.0 * scale * c, 2.0])
+        .collect();
+    let knots_u: Vec<f64> = [0.0; 16].into_iter().chain([1.0; 16]).collect();
+    let knots_v = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let cap = slab(&above, [2.0, 2.0], (&knots_u, &knots_v), &heights, "cap").unwrap();
+    let under = cap
+        .face_ids()
+        .find_map(|f| match &cap.face(f).surface {
+            s @ Surface::Nurbs(_) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let lift = |u: f64, v: f64| under.eval(u, v).z - 2.0;
+    for k in 1..17 {
+        for j in 1..4 {
+            assert!(lift(k as f64 / 17.0, j as f64 / 4.0).abs() <= 0.5e-7);
+        }
+    }
+    let peak = (1..100)
+        .map(|k| lift(k as f64 / 1700.0, 0.5).abs())
+        .fold(0.0, f64::max);
+    assert!(peak > 1e-6, "{peak}");
+    for parts in [[&lower, &cap], [&cap, &lower]] {
+        // The test for shared material finds where the roof dips into the block.
+        assert!(imprint(&parts, Glue::Off).is_err());
+        // Promised none, the contact is refused: a point of the roof is proven off the plane,
+        // inside the block or above it.
+        for glue in [Glue::Partial, Glue::Full] {
+            let err = imprint(&parts, glue).unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidInput(s) if s.contains("0 and 1"))
+                    || matches!(&err, Error::Unsupported(s) if s.contains("disagree")),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_diamond_whose_corners_touch_the_outline_cuts_off_four_corners() {
     let side = 5.0 * 2.0f64.sqrt();
     let frame = Frame::new(Vec3::new(5.0, 0.0, 10.0), Vec3::Z, Vec3::new(1.0, 1.0, 0.0)).unwrap();
