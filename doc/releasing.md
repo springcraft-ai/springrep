@@ -46,17 +46,22 @@ check. If publication was interrupted, allow the crates.io index to catch up bef
 
 - Create GitHub environments `release` and `crates-io`, restricting deployments to the
   `main` branch only. Configure environment reviewers if desired.
-- Install a dedicated GitHub App on `springcraft-ai/springrep` only. Grant **Contents** and
+- Install a private, organization-owned GitHub App on `springcraft-ai/springrep` only.
+  Grant **Contents** and
   **Pull requests** read/write, **Checks** and **Commit statuses** read-only. Give it no
-  ruleset bypass. In `release`, set the variable `RELEASE_APP_CLIENT_ID` and secret
-  `RELEASE_APP_PRIVATE_KEY`. Using an App for the bump PR lets ordinary PR CI run. Tagging
-  and the GitHub release use the job's built-in token.
+  ruleset bypass. Set `RELEASE_APP_CLIENT_ID` in the `release` environment to the App's
+  client ID. No private key is needed.
+- In the App's **Credentials → Workload federation**, create a GitHub Actions policy for
+  `springcraft-ai/springrep`, workflow `.github/workflows/release.yml`, branch `main`,
+  selected event `workflow_dispatch` only. Add the claim `environment` equal to `release`
+  so the publishing job cannot authenticate as the App. Using the App for the bump PR lets
+  ordinary PR CI run. Tagging and the GitHub release use the job's built-in token.
 - In the `springrep` crate settings on crates.io, add a GitHub trusted publisher for owner
   `springcraft-ai`, repository `springrep`, workflow `release.yml`, environment `crates-io`.
   The environment name must match. No permanent registry token is needed.
 - After merging the workflow, preview the already published version and a valid next version.
-  Previews require neither the App key nor publishing credentials. Only a real run exercises
-  the write permissions and trusted publisher.
+  Previews need only read access. Only a real run exercises the App's workload federation
+  and the crates.io trusted publisher.
 
 Run `python3 -B .github/test_release.py` with Python 3.11 or later to exercise the release
 logic against disposable Git repositories without network access.
