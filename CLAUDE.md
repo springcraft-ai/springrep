@@ -38,6 +38,8 @@ cancellation or an error that came from the run rather than from the inputs.
 
 ## No attribution lines
 
-Do not add a `Co-Authored-By` trailer, a `Claude-Session` link or a "Generated with Claude Code"
-line to a commit message or a pull request description. The same settings are in
+Add no line that credits or advertises the agent or its maker to anything you write: commit
+messages, pull request titles and descriptions, issues, comments, reviews and replies, release
+notes, code, documents or any other text. That covers a `Co-Authored-By` trailer, a session link,
+a "Generated with" line and anything like them. The same settings are in
 [`.claude/settings.json`](.claude/settings.json).
