@@ -53,8 +53,10 @@ check. If publication was interrupted, allow the crates.io index to catch up bef
   client ID. No private key is needed.
 - In the App's **Credentials → Workload federation**, create a GitHub Actions policy for
   `springcraft-ai/springrep`, workflow `.github/workflows/release.yml`, branch `main`,
-  selected event `workflow_dispatch` only. Add the claim `environment` equal to `release`
-  so the publishing job cannot authenticate as the App. Using the App for the bump PR lets
+  selected event `workflow_dispatch` only. Add the claim `environment_node_id` equal to the
+  `release` environment's node ID so the publishing job cannot authenticate as the App.
+  Get it with `gh api repos/springcraft-ai/springrep/environments/release --jq .node_id`.
+  If the environment is recreated, update the policy. Using the App for the bump PR lets
   ordinary PR CI run. Tagging and the GitHub release use the job's built-in token.
 - In the `springrep` crate settings on crates.io, add a GitHub trusted publisher for owner
   `springcraft-ai`, repository `springrep`, workflow `release.yml`, environment `crates-io`.
