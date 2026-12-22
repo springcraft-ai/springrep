@@ -1,6 +1,11 @@
 //! The convex hull of two crossing circles on perpendicular planes.
 use super::*;
-use crate::{geom::NurbsSurface, profile::Segment, sew, topo::FaceName};
+use crate::{
+    geom::{NurbsSurface, bernstein::Net},
+    profile::Segment,
+    sew,
+    topo::FaceName,
+};
 use std::f64::consts::{FRAC_PI_2, PI};
 
 fn circle(s: &Section) -> Result<(Point3, f64)> {
@@ -13,6 +18,49 @@ fn circle(s: &Section) -> Result<(Point3, f64)> {
         return Ok((s.frame.to_world(Vec3::new(center.x, center.y, 0.)), radius));
     }
     invalid("a perpendicular developable loft needs two circles")
+}
+
+/// Bound the distance to a pair of exact contacts over a whole Bezier
+/// span. On the first half keep the first contact's direction, on the
+/// other exchange the circles and reverse x. This puts the pole (where
+/// recovering a transverse coordinate from x is ill-conditioned) on
+/// the circle whose direction we keep.
+fn bounded(rows: &[[f64; 4]], l: f64, right: bool, limit: f64) -> bool {
+    let net = |i: usize| Net {
+        rows: rows.len(),
+        cols: 1,
+        c: rows.iter().map(|row| row[i]).collect(),
+    };
+    let (u, v, j, w) = if right {
+        (net(2).scaled(-1.), net(3), net(0).scaled(-1.), net(1))
+    } else {
+        (net(0), net(1), net(2), net(3))
+    };
+    let one = Net {
+        rows: rows.len(),
+        cols: 1,
+        c: vec![1.; rows.len()],
+    };
+    // Bernstein coefficients enclose each polynomial by convexity.
+    // |length - 1| <= |length² - 1|. Clamp u to the negative half
+    // and v to the upper half before normalizing, paying twice the
+    // clamping distance by the triangle inequality.
+    let bound = |p: Net| p.c.iter().map(|x| x.abs()).fold(0., f64::max);
+    let unit = one.times(&one);
+    let radius = |x: &Net, y: &Net| bound(x.times(x).plus(&y.times(y)).minus(&unit));
+    let first = radius(&u, &v) + 2. * (u.range().1.max(0.) + (-v.range().0).max(0.));
+    if first >= limit || first >= 0.5 {
+        return false;
+    }
+    // For the corrected U <= 0, J = U/(1-lU). Bound |J-j| from
+    // the common-support residual, since 1-lU >= 1.
+    let residual = bound(u.minus(&j).times(&one).plus(&u.times(&j).scaled(l)));
+    let dx = residual + first * (1. + l * bound(j.clone()));
+    // W = sqrt(1-J²) >= sqrt(1-1/(1+l)²). Factor W²-w²
+    // and account for any negative excursion of w.
+    let floor = (l * (2. + l)).sqrt() / (1. + l);
+    let dy = (radius(&j, &w) + dx * (1. + bound(j))) / floor + 2. * (-w.range().0).max(0.);
+    dx.hypot(dy) < limit
 }
 
 pub(super) fn hull(a: &Section, b: &Section, feature: &str) -> Result<crate::topo::Brep> {
@@ -51,17 +99,40 @@ pub(super) fn hull(a: &Section, b: &Section, feature: &str) -> Result<crate::top
         .collect();
     let fit = super::super::rail::bezier_fit(&nodes, P)?;
     for n in [4, 8, 16, 32, 64, 128] {
+        // Split where u = j = 0. Pin this common ruling exactly so
+        // both half-curves cover the full range of support directions.
+        let mid = (1. / width.sqrt()).asin() / FRAC_PI_2;
         let mut knots = vec![0.; P + 1];
         let mut rows = Vec::new();
         for i in 0..n {
+            let (start, len) = if i < n / 2 {
+                (0., mid)
+            } else {
+                (mid, 1. - mid)
+            };
             let data: Vec<_> = nodes
                 .iter()
-                .map(|t| contacts((i as f64 + t) / n as f64))
+                .map(|t| contacts(start + len * ((i % (n / 2)) as f64 + t) / (n / 2) as f64))
                 .collect();
             rows.extend(fit.apply(&data).into_iter().skip(usize::from(i > 0)));
             knots.extend(std::iter::repeat_n((i + 1) as f64 / n as f64, P));
         }
         knots.push(1.);
+        rows[P * n / 2] = [0., 1., 0., 1.];
+        rows[P * n][3] = 0.;
+        // A ruling is linear, so its error is bounded by the larger
+        // endpoint error. Reserve most of the tolerance for roundoff,
+        // placement and sewing.
+        if !(0..n).all(|i| {
+            bounded(
+                &rows[i * P..=i * P + P],
+                l,
+                i >= n / 2,
+                0.1 * tol::LINEAR / r,
+            )
+        }) {
+            continue;
+        }
         let patch = |a: f64, b: f64| {
             let ctrl = rows
                 .iter()
@@ -78,19 +149,6 @@ pub(super) fn hull(a: &Section, b: &Section, feature: &str) -> Result<crate::top
             )
         };
         let first = patch(1., 1.)?;
-        // Each ruling is linear, so checking both ends bounds the error
-        // all along it. The other three patches are reflections.
-        if !(0..=16 * n).all(|i| {
-            let t = i as f64 / (16 * n) as f64;
-            let [u, v, j, w] = contacts(t);
-            first
-                .eval(t, 0.)
-                .dist(o + (x * u + y * v) * r)
-                .max(first.eval(t, 1.).dist(q + (x * j + z * w) * r))
-                < tol::LINEAR * 0.01
-        }) {
-            continue;
-        }
         let pieces = [first, patch(-1., 1.)?, patch(-1., -1.)?, patch(1., -1.)?]
             .into_iter()
             .map(|p| sew::Piece::whole(p, FaceName::SIDE))
