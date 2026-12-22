@@ -1,10 +1,10 @@
 //! The convex hull of two crossing circles on perpendicular planes.
 use super::*;
 use crate::{
-    geom::{NurbsSurface, bernstein::Net},
+    geom::{Curve, NurbsSurface, Surface, bernstein::Net},
+    math::Vec2,
     profile::Segment,
-    sew,
-    topo::FaceName,
+    topo::{Brep, FaceName, PCurve},
 };
 use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -148,16 +148,84 @@ pub(super) fn hull(a: &Section, b: &Section, feature: &str) -> Result<crate::top
                 None,
             )
         };
-        let first = patch(1., 1.)?;
-        let pieces = [first, patch(-1., 1.)?, patch(-1., -1.)?, patch(1., -1.)?]
-            .into_iter()
-            .map(|p| sew::Piece::whole(p, FaceName::SIDE))
-            .collect::<Result<Vec<_>>>()?;
-        return sew::sew(&pieces, tol::LINEAR, feature);
+        return join(
+            [
+                patch(1., 1.)?,
+                patch(-1., 1.)?,
+                patch(-1., -1.)?,
+                patch(1., -1.)?,
+            ],
+            o + x * (h / 2.),
+            feature,
+        );
     }
     Err(Error::Unsupported(
         "a developable circle hull beyond the spline fit tolerance".into(),
     ))
+}
+
+/// The four patches share parameter lines. Use those lines directly:
+/// at each end one contact stands still, so projecting a point back
+/// onto the surface there can lose its parameter even at tiny distances.
+fn join(patches: [NurbsSurface; 4], inside: Point3, feature: &str) -> Result<Brep> {
+    let mut body = Brep::new();
+    let a = body.add_vertex(patches[0].eval(0., 0.));
+    let b = body.add_vertex(patches[0].eval(1., 1.));
+    // The first circle's arcs depend only on the first sign; the last
+    // ruling starts at the end of each. The second circle is the reverse.
+    let mut faces = Vec::new();
+    let mut edges = Vec::new();
+    for i in [0, 2] {
+        let p = body.add_vertex(patches[i].eval(1., 0.));
+        let q = body.add_vertex(patches[i].eval(0., 1.));
+        let mut edge = |along_v: bool, at: f64, start, end| {
+            body.add_edge(
+                Curve::Nurbs(Box::new(patches[i].iso_curve(along_v, at))),
+                (0., 1.),
+                start,
+                end,
+            )
+        };
+        edges.push([
+            edge(false, 0., a, p),
+            edge(true, 1., p, b),
+            edge(false, 1., q, b),
+            edge(true, 0., a, q),
+        ]);
+    }
+    let line = |x, y, dx, dy| PCurve::Affine {
+        origin: Vec2::new(x, y),
+        dir: Vec2::new(dx, dy),
+    };
+    for (patch, (i, j)) in patches.into_iter().zip([(0, 0), (1, 0), (1, 1), (0, 1)]) {
+        let surface = Surface::Nurbs(Box::new(patch));
+        let reverse = surface
+            .normal(0.5, 0.5)
+            .dot(inside - surface.eval(0.5, 0.5))
+            > 0.;
+        let f = body.add_face(surface, reverse, [FaceName::new(feature, FaceName::SIDE)]);
+        let mut ring = vec![
+            super::super::coedge(edges[i][0], reverse, line(0., 0., 1., 0.)),
+            super::super::coedge(edges[i][1], reverse, line(1., 0., 0., 1.)),
+            super::super::coedge(edges[j][2], !reverse, line(0., 1., 1., 0.)),
+            super::super::coedge(edges[j][3], !reverse, line(0., 0., 0., 1.)),
+        ];
+        if reverse {
+            ring.reverse();
+        }
+        body.add_loop(f, ring);
+        faces.push(f);
+    }
+    let shell = body.add_shell(faces);
+    body.add_solid(vec![shell]);
+    let issues = crate::check::check(&body);
+    if issues.is_empty() {
+        Ok(body)
+    } else {
+        Err(Error::InvalidResult(
+            issues.iter().map(ToString::to_string).collect(),
+        ))
+    }
 }
 
 #[cfg(test)]
