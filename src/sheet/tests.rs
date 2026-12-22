@@ -401,7 +401,10 @@ fn thickening_a_revolved_parabola_keeps_circular_rims_for_step() {
     // At each end the meridian has slope ±1, so each parallel
     // moves radially by the wall distance divided by √2.
     for r in [5. - 0.25 * FRAC_1_SQRT_2, 5. + 0.25 * FRAC_1_SQRT_2] {
-        assert!(out.edge_ids().any(|id|matches!(&out.edge(id).curve,Some(Curve::Circle(c)) if (c.radius-r).abs()<tol::LINEAR)));
+        assert!(out.edge_ids().any(|id| {
+            matches!(&out.edge(id).curve, Some(Curve::Circle(c))
+                if (c.radius - r).abs() < tol::LINEAR)
+        }));
     }
     crate::step::write(&out, "wall").unwrap();
 }
