@@ -260,7 +260,7 @@ mod tests {
         let area = measure::area(&body);
         let volume = measure::volume(&body);
         for d in [0.5, 1.] {
-            let out = grow(&Ctx::NONE, &body, d, "grow").unwrap();
+            let out = offset(&body, d, "grow").unwrap();
             assert!((measure::area(&out) - area - 4. * PI * d * (w + d)).abs() < 1e-6);
             assert!(
                 (measure::volume(&out)
