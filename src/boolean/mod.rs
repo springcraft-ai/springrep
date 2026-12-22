@@ -258,13 +258,18 @@ fn reseamed(b: &Brep, other: &Brep) -> Option<Brep> {
     }
     let mut out = None;
     for f in b.face_ids() {
-        if let Surface::Cylinder(c)=&b.face(f).surface
-            && other.face_ids().any(|g|matches!(&other.face(g).surface,Surface::Cylinder(k)
-                if (c.radius-k.radius).abs()<=tol::LINEAR && c.frame.z.cross(k.frame.z).norm()>tol::ANGULAR))
-            && b.band_turns_freely(f,&c.frame){
-            let angle=PI/4.;
-            let turn=crate::math::Transform::rotation(c.frame.origin,c.frame.z,angle);
-            out.get_or_insert_with(||b.clone()).turn_seam(f,&turn,angle);
+        if let Surface::Cylinder(c) = &b.face(f).surface
+            && other.face_ids().any(|g| {
+                matches!(&other.face(g).surface, Surface::Cylinder(k)
+                    if (c.radius - k.radius).abs() <= tol::LINEAR
+                        && c.frame.z.cross(k.frame.z).norm() > tol::ANGULAR)
+            })
+            && b.band_turns_freely(f, &c.frame)
+        {
+            let angle = PI / 4.;
+            let turn = crate::math::Transform::rotation(c.frame.origin, c.frame.z, angle);
+            out.get_or_insert_with(|| b.clone())
+                .turn_seam(f, &turn, angle);
         }
     }
     out
