@@ -1324,15 +1324,19 @@ fn fillet_variable_raw(
             if !holds
                 && !s.face_ids().any(|f| {
                     matches!(&s.face(f).surface, Surface::Sphere(ball)
-                    if (p.dist(ball.frame.origin) - ball.radius).abs() <= tol::LINEAR
-                    && !s.face(f).reversed
-                    && s.face(f).loops.iter().flat_map(|&l| &s.lp(l).coedges).any(|&co|{
-                        let edge=s.edge(s.coedge(co).edge);
-                        [edge.start,edge.end].iter().any(|&v|s.vertex(v).point.dist(p)<=tol::LINEAR)
-                    })
-                    && (p - ball.frame.origin).cross(dir).norm() <= tol::LINEAR
-                    && (r_from * (p1 - ball.frame.origin).dot(dir)
-                        - r_to * (p0 - ball.frame.origin).dot(dir)).abs() <= tol::LINEAR * len)
+                        if (p.dist(ball.frame.origin) - ball.radius).abs() <= tol::LINEAR
+                            && !s.face(f).reversed
+                            && s.face(f).loops.iter()
+                                .flat_map(|&l| &s.lp(l).coedges)
+                                .any(|&co| {
+                                    let edge = s.edge(s.coedge(co).edge);
+                                    [edge.start, edge.end].iter()
+                                        .any(|&v| s.vertex(v).point.dist(p) <= tol::LINEAR)
+                                })
+                            && (p - ball.frame.origin).cross(dir).norm() <= tol::LINEAR
+                            && (r_from * (p1 - ball.frame.origin).dot(dir)
+                                - r_to * (p0 - ball.frame.origin).dot(dir)).abs()
+                                <= tol::LINEAR * len)
                 })
             {
                 return Err(Error::InvalidInput(
