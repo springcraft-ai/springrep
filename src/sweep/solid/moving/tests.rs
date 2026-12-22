@@ -164,6 +164,49 @@ fn a_wheeled_rings_wall_meets_the_ring_along_the_circle_they_share() {
     }
 }
 
+#[test]
+fn a_tangent_parallel_does_not_hide_a_second_crossing() {
+    use crate::geom::{Surface, Torus};
+    use crate::math::{Aabb, Vec2};
+    // On the wall ρ = 3 − z², the torus equation (ρ − 2)² + z² = 1
+    // reduces to z²(z² − 1) = 0. This patch touches at 0 and crosses at 1.
+    let at = |z: f64, v: f64| Vec3::new((3. - z * z) * v.cos(), (3. - z * z) * v.sin(), z);
+    let wall = super::fit::surface(
+        &|q| at(q.x, q.y),
+        Vec2::new(-0.4, -0.5),
+        Vec2::new(1.2, 0.5),
+        4.,
+        &|_| true,
+        &[],
+        &[],
+    )
+    .unwrap();
+    let ring = Surface::Torus(Torus {
+        frame: Frame::WORLD,
+        major: 2.,
+        minor: 1.,
+    });
+    let mut region = Aabb::EMPTY;
+    region.add(Vec3::new(1., -2., -0.5));
+    region.add(Vec3::new(4., 2., 1.5));
+    for (a, b) in [(&wall, &ring), (&ring, &wall)] {
+        let mut seeds = || vec![at(0., -0.5), at(1., 0.), at(0., 0.5)];
+        let result = crate::boolean::ssi::intersect(a, b, &region, &mut seeds).unwrap();
+        let crate::boolean::ssi::Ssi::Curves { curves, .. } = result else {
+            panic!("expected two arcs")
+        };
+        assert_eq!(curves.len(), 2);
+        for (z, tangent) in [(0., true), (1., false)] {
+            let arc = curves.iter().find(|c| c.tangent == tangent).unwrap();
+            for v in [-0.5, 0., 0.5] {
+                let p = at(z, v);
+                let t = arc.curve.project(p, arc.range.0, arc.range.1);
+                assert!(arc.curve.eval(t).dist(p) <= crate::tol::LINEAR, "{z} {v}");
+            }
+        }
+    }
+}
+
 // Two cones rolling on each other: turned by t about x and by t/2 about z, the body turns at t = 0
 // about the line along (2, 0, 1), and a box whose ends are square to that line holds them in their
 // own planes there. Each face's grazing curve at the end of the span stopping there is the limit
