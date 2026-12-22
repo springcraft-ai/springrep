@@ -517,7 +517,14 @@ pub(super) mod tests {
         for r in [3., 4.] {
             let out = round(&cut, r);
             assert!(check::check(&out).is_empty());
-            assert!((measure::volume(&out) - measure::volume(&round(&block, r))).abs() < 1e-7);
+            // The core box, six face slabs, twelve quarter cylinders and eight octants.
+            let (a, b, c) = (20. - 2. * r, 14. - 2. * r, 10. - 2. * r);
+            let pi = std::f64::consts::PI;
+            let want = a * b * c
+                + 2. * r * (a * b + b * c + c * a)
+                + pi * r * r * (a + b + c)
+                + 4. * pi * r.powi(3) / 3.;
+            assert!((measure::volume(&out) - want).abs() < 1e-7);
         }
         let b = primitive::block(&Frame::WORLD, Vec3::new(24., 16., 20.), "box").unwrap();
         let sides: Vec<_> = b
