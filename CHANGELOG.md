@@ -2,12 +2,26 @@
 
 ## Unreleased
 
+`edit::move_faces_by` can translate a through bore into an open notch
+where it crosses the outside wall (#907).
+
 Revolving an arc tangent to the axis now keeps the pole of a horn torus
 when placing the sketch away from the origin, including in STEP (#897).
 
 The STEP reader again refuses undefined spline names such as
 `UNIFORM_B_SPLINE_SURFACE` as unsupported, as it did before #391. The STEP
 name for that surface is `UNIFORM_SURFACE` (#900).
+
+Growing a solid past the height of a cylindrical post clips the round
+about its original rim where it meets the grown base (#896).
+
+`draw::scene` and `draw::hidden_lines` cut an edge where the outline of a
+curved face beside it ends on it. The outline could stop beside the edge, and
+the edge, such as the rim of a coped post, was then drawn hidden or visible
+well past the point where it turns away from the viewer (#892).
+
+`sweep::helix` no longer leaves a vanishingly short edge when a pipe
+ends just past a whole turn (#901).
 
 ## 2.6.1
 

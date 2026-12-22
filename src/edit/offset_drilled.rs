@@ -128,6 +128,32 @@ fn hole(s: &Brep, f: FaceId) -> Result<Hole> {
     })
 }
 
+/// A complete through bore between two supporting planes. Extending its
+/// cutter beyond either plane cannot reach any more of the solid.
+pub(super) fn through_bore(s: &Brep, f: FaceId) -> Result<(Frame, f64, f64)> {
+    let Hole {
+        frame,
+        radius,
+        ends: [top, bottom],
+        ..
+    } = hole(s, f)?;
+    let (lo, hi) = crate::measure::extent(s, frame.z);
+    if s.solid_ids().count() != 1
+        || lo < bottom.centre.dot(frame.z) - tol::LINEAR
+        || hi > top.centre.dot(frame.z) + tol::LINEAR
+    {
+        return unsupported("a bore not between supporting planes");
+    }
+    Ok((
+        Frame {
+            origin: bottom.centre,
+            ..frame
+        },
+        radius,
+        top.height - bottom.height,
+    ))
+}
+
 /// A blind bore with a whole disc for its floor, opening in a supporting plane.
 /// Above the mouth no other part can be nearer than the rim or floor: a point
 /// outside the cylinder is at least as far as the rim, one below the floor at
@@ -172,8 +198,35 @@ pub(super) fn blind(s: &Brep, f: FaceId, max_depth: f64) -> Option<Blind> {
     })
 }
 
-/// The common wall and rim checks for through and blind bores.
 fn bore(s: &Brep, f: FaceId) -> Result<Hole> {
+    if !s.face(f).reversed {
+        return unsupported("not an inward cylinder");
+    }
+    cylinder_ends(s, f)
+}
+
+/// A post whose grown base plane reaches the original top rim.
+pub(super) fn short_post(s: &Brep, f: FaceId, distance: f64) -> bool {
+    let Ok(Hole {
+        ends: [mut base, mut top],
+        ..
+    }) = cylinder_ends(s, f)
+    else {
+        return false;
+    };
+    if s.face(base.cap).loops.len() == 1 {
+        std::mem::swap(&mut base, &mut top);
+    }
+    let height = (top.centre - base.centre).dot(base.up);
+    s.face(base.cap).loops.len() > 1
+        && s.face(top.cap).loops.len() == 1
+        && top.up.dot(base.up) > 0.
+        && height > tol::LINEAR
+        && height < distance
+}
+
+/// The common wall and rim checks for through and blind bores and posts.
+fn cylinder_ends(s: &Brep, f: FaceId) -> Result<Hole> {
     let face = s.face(f);
     let Surface::Cylinder(cyl) = &face.surface else {
         return unsupported("a face is not a plane or a cylinder");
@@ -182,7 +235,7 @@ fn bore(s: &Brep, f: FaceId) -> Result<Hole> {
         return unsupported("a hole's wall has more than one loop");
     };
     let coedges = &s.lp(lp).coedges;
-    if !face.reversed || coedges.len() != 4 {
+    if coedges.len() != 4 {
         return unsupported("a cylinder that is not a hole's wall of two rims and a seam");
     }
     let (z, r) = (cyl.frame.z, cyl.radius);
