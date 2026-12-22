@@ -756,6 +756,83 @@ fn cylinder_cylinder(
     None
 }
 
+/// A parallel of a ring torus that is also a tangent iso-curve of a
+/// spline patch. At the ends of a grazing arc the patch can nearly
+/// fold, and projection there can pick the other sheet. Use an interior
+/// point to find the fixed parameter, then follow it to both ends.
+fn tangent_parallel(a: &Surface, b: &Surface, seeds: &[Point3]) -> Option<SsiCurve> {
+    let (wall, patch, ring, torus) = match (a, b) {
+        (Surface::Nurbs(n), Surface::Torus(t)) => (a, n, b, t),
+        (Surface::Torus(t), Surface::Nurbs(n)) => (b, n, a, t),
+        _ => return None,
+    };
+    if seeds.len() < 2 || torus.major <= torus.minor {
+        return None;
+    }
+    let latitude = ring.project(seeds[0]).y;
+    let frame = torus
+        .frame
+        .translated(torus.frame.z * (torus.minor * latitude.sin()));
+    let radius = torus.major + torus.minor * latitude.cos();
+    let on_parallel = |p| {
+        let q = frame.to_local(p);
+        q.z.hypot(q.x.hypot(q.y) - radius) <= tol::LINEAR
+    };
+    if !seeds.iter().copied().all(on_parallel) {
+        return None;
+    }
+    // The seeds can consist of just the two ends. Project their mean
+    // radial direction back onto the parallel before finding the sheet.
+    let sum = seeds
+        .iter()
+        .fold(Vec3::ZERO, |v, &p| v + (p - frame.origin));
+    let radial = (sum - frame.z * sum.dot(frame.z)).unit()?;
+    let uv = wall.project(frame.origin + radial * radius);
+    for (along_v, fixed) in [(true, uv.x), (false, uv.y)] {
+        let iso = patch.iso_curve(along_v, fixed);
+        let (lo, hi) = iso.domain();
+        let mut cuts = vec![lo];
+        cuts.extend(iso.breakpoints(lo, hi));
+        cuts.push(hi);
+        // Check every span. Test the two partials separately against
+        // the torus normal: normalizing their almost vanishing cross
+        // product amplifies the fit error near a fold.
+        let samples = 2 * iso.degree() + 1;
+        let tangent = |s| {
+            let (u, v) = if along_v { (fixed, s) } else { (s, fixed) };
+            let (p, du, dv) = patch.d1(u, v);
+            if !on_parallel(p) {
+                return false;
+            }
+            let q = ring.project(p);
+            let n = ring.normal(q.x, q.y);
+            [du, dv]
+                .iter()
+                .all(|d| d.norm() > 0. && d.dot(n).abs() <= tol::TANGENT * d.norm())
+        };
+        if !tangent(hi)
+            || !cuts.windows(2).all(|w| {
+                (0..samples).all(|i| tangent(w[0] + (w[1] - w[0]) * i as f64 / samples as f64))
+            })
+        {
+            continue;
+        }
+        let curve = Curve::Nurbs(Box::new(iso));
+        if seeds
+            .iter()
+            .all(|&p| curve.eval(curve.project(p, lo, hi)).dist(p) <= tol::LINEAR)
+        {
+            return Some(SsiCurve {
+                closed: curve.eval(lo).dist(curve.eval(hi)) <= tol::LINEAR,
+                curve,
+                range: (lo, hi),
+                tangent: true,
+            });
+        }
+    }
+    None
+}
+
 /// The intersection of `a` and `b` within `region`. `seeds` gives points on both surfaces where
 /// tracing may start, for the pairs with no closed form.
 pub(crate) fn intersect(
@@ -798,6 +875,9 @@ pub(crate) fn intersect_in(
     let seeds = seeds();
     ctx.poll()?;
     let (curves, points) = kept::traced(faces, a, b, region, &seeds, || {
+        if let Some(arc) = tangent_parallel(a, b, &seeds) {
+            return Ok((vec![arc], Vec::new()));
+        }
         march::trace(ctx, a, b, region, &seeds)
     })?;
     Ok(Ssi::Curves { curves, points })
