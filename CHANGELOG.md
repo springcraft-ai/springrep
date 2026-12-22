@@ -2,8 +2,14 @@
 
 ## Unreleased
 
+`edit::offset` can shrink a block with rounded edges and a shallow blind
+bore even when the round's slab cannot be built (#902).
+
 `edit::move_faces_by` can translate a through bore into an open notch
 where it crosses the outside wall (#907).
+
+A shaft shoulder moved into a coaxial round groove trims the groove
+as the cylindrical land disappears (#914).
 
 Revolving an arc tangent to the axis now keeps the pole of a horn torus
 when placing the sketch away from the origin, including in STEP (#897).
@@ -12,16 +18,28 @@ The STEP reader again refuses undefined spline names such as
 `UNIFORM_B_SPLINE_SURFACE` as unsupported, as it did before #391. The STEP
 name for that surface is `UNIFORM_SURFACE` (#900).
 
+An inward shell of a prolate spheroid now trims the folded ends of its
+cavity at the axis beyond the tips' radius of curvature (#912).
+
 Growing a solid past the height of a cylindrical post clips the round
 about its original rim where it meets the grown base (#896).
+
+A variable round can end on a sphere centered at the apex of its
+rolling cone, which clips the contact lines (#916).
 
 `draw::scene` and `draw::hidden_lines` cut an edge where the outline of a
 curved face beside it ends on it. The outline could stop beside the edge, and
 the edge, such as the rim of a coped post, was then drawn hidden or visible
 well past the point where it turns away from the viewer (#892).
 
+`sew::sew` matches circular boundaries whose pieces put their seams
+at different angles (#903).
+
 `sweep::helix` no longer leaves a vanishingly short edge when a pipe
 ends just past a whole turn (#901).
+
+Thickening a surface of revolution keeps its circular parallels exact,
+so the ruled rims can be written to STEP (#913).
 
 ## 2.6.1
 
