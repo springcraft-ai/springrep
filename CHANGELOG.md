@@ -5,6 +5,10 @@
 Revolving an arc tangent to the axis now keeps the pole of a horn torus
 when placing the sketch away from the origin, including in STEP (#897).
 
+The STEP reader again refuses undefined spline names such as
+`UNIFORM_B_SPLINE_SURFACE` as unsupported, as it did before #391. The STEP
+name for that surface is `UNIFORM_SURFACE` (#900).
+
 ## 2.6.1
 
 A boolean can now cut a pin whose flat floor meets the crease on a lofted
