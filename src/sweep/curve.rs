@@ -526,7 +526,8 @@ impl<'a> Track<'a> {
             && scale == 1.
             && profile.loops.len() == 1
             && profile.loops[0].segments.len() == 1
-            && matches!(profile.loops[0].segments[0].segment, crate::profile::Segment::Circle {center,..} if center==Vec2::ZERO)
+            && matches!(profile.loops[0].segments[0].segment,
+                crate::profile::Segment::Circle { center, .. } if center == Vec2::ZERO)
             && path.eval(u1).dist(start) <= tol::LINEAR
             && (path.d1(u1).1.unit_or_zero() - t0).norm() <= tol::ANGULAR;
         let scale_at = move |s: &Station| 1.0 + (scale - 1.0) * (s.along / length);
@@ -1029,7 +1030,8 @@ mod tests {
             "pipe",
         )
         .unwrap();
-        // The cross section and circumference each follow a circle of length 10π.
+        // The one-radian twist leaves the disk unchanged. Multiply its
+        // area π and perimeter 2π by the path length 10π.
         assert!((measure::volume(&pipe) - 10. * PI * PI).abs() < 1e-5);
         assert!((measure::area(&pipe) - 20. * PI * PI).abs() < 1e-5);
     }
