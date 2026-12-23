@@ -167,6 +167,17 @@ fn angle_of(local: Vec3) -> f64 {
 }
 
 impl Surface {
+    /// The frame of a band about an axis, whose seam a turn about the frame's z moves.
+    pub(crate) fn band_frame(&self) -> Option<Frame> {
+        match self {
+            Surface::Cylinder(c) => Some(c.frame),
+            Surface::Cone(c) => Some(c.frame),
+            Surface::Sphere(s) => Some(s.frame),
+            Surface::Torus(t) => Some(t.frame),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Surface::Plane(_) => "plane",

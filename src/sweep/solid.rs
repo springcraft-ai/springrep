@@ -128,6 +128,10 @@ fn sweep(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str, depth: usize) -
         }
         return moving::sweep(ctx, body, motion, feature);
     };
+    // A seam a hair beside a grazing curve is turned off it: the solid is the same wherever its
+    // bands' seams are.
+    let turned = moving::seams::turned_off_steady(body, &twist);
+    let body = turned.as_ref().unwrap_or(body);
     let field = move |p| twist.at(p);
     let cut = cut::cut(body, &field, steady.held())?;
     ctx.poll()?;
