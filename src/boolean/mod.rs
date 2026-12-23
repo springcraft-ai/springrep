@@ -1560,8 +1560,13 @@ impl<'a> Work<'a> {
         self.imprint_on_faces();
         self.dedup();
         self.ctx.poll()?;
-        let (frags, poles, intact) = self.split_faces()?;
+        let (frags, mut poles, intact) = self.split_faces()?;
         let mut kept = self.select(frags, &intact, op)?;
+        if self.keep_images(&kept) {
+            let (frags, new_poles, intact) = self.split_faces()?;
+            kept = self.select(frags, &intact, op)?;
+            poles = new_poles;
+        }
         let mut geoms = self.piece_geoms();
         self.pin_cuts(&mut kept, &mut geoms);
         geoms.extend(poles);
@@ -3327,7 +3332,7 @@ impl<'a> Work<'a> {
         let base = &self.bases[bi];
         let mut inside = Vec::new();
         let rank = match base.kind {
-            // Input edges precede cuts. `dedup` breaks ties between input edges.
+            // Input edges are split in input order; the earlier piece wins a tie in `dedup`.
             BaseKind::Edge => 0,
             // A tangent curve cuts both faces as any other: where the result keeps both, the
             // pieces touch along it, an edge four faces use; where it keeps one, the two halves of
@@ -3387,8 +3392,8 @@ impl<'a> Work<'a> {
     /// original trim by projection. Projection stops at a spline's last
     /// knot even when the original trim runs past it. Prefer to keep
     /// that trim's edge where clamping would move it off the curve.
-    fn needs_image(&self) -> Vec<bool> {
-        let mut keep = vec![false; self.pieces.len()];
+    fn keep_images(&mut self, kept: &[OutFace]) -> bool {
+        let mut replace = HashMap::default();
         for f in &self.faces {
             let Surface::Nurbs(s) = &f.dom.surface else {
                 continue;
@@ -3403,6 +3408,10 @@ impl<'a> Work<'a> {
                     };
                     let bi = self.edge_base[f.side][co.edge.index()];
                     for &i in &self.base_pieces[bi] {
+                        let ci = self.canon[i];
+                        if ci == i || self.pieces[ci].rank != self.pieces[i].rank {
+                            continue;
+                        }
                         let (a, z) = self.pieces[i].range;
                         let outside = |t| {
                             let q = uv.eval(t);
@@ -3419,21 +3428,36 @@ impl<'a> Work<'a> {
                             (x != q.x || y != q.y)
                                 && s.eval(q.x, q.y).dist(s.eval(x, y)) > self.bases[bi].tol
                         };
-                        keep[i] |= outside(a)
+                        if (outside(a)
                             || outside(z)
                             || uv.extremes(Vec3::X, a, z).into_iter().any(outside)
-                            || uv.extremes(Vec3::Y, a, z).into_iter().any(outside);
+                            || uv.extremes(Vec3::Y, a, z).into_iter().any(outside))
+                            && kept.iter().any(|face| {
+                                face.side == Some(f.side)
+                                    && face.loops.iter().flatten().any(|t| t.piece == ci)
+                                    && face.surface == f.dom.surface
+                            })
+                        {
+                            replace.entry(ci).or_insert(i);
+                        }
                     }
                 }
             }
         }
-        keep
+        if replace.is_empty() {
+            return false;
+        }
+        for ci in &mut self.canon {
+            if let Some(&i) = replace.get(ci) {
+                *ci = i;
+            }
+        }
+        true
     }
 
     /// Step 2b: pieces that run along each other become one, the lowest-ranked.
     fn dedup(&mut self) {
         let n = self.pieces.len();
-        let mut keep = None;
         let mut parent: Vec<usize> = (0..n).collect();
         fn find(p: &mut [usize], i: usize) -> usize {
             let mut r = i;
@@ -3478,8 +3502,7 @@ impl<'a> Work<'a> {
                     if same {
                         let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
                         if ri != rj {
-                            let images = keep.get_or_insert_with(|| self.needs_image());
-                            let key = |x: usize| (self.pieces[x].rank, !images[x], x);
+                            let key = |x: usize| (self.pieces[x].rank, x);
                             if key(ri) < key(rj) {
                                 parent[rj] = ri;
                             } else {
