@@ -1573,41 +1573,6 @@ mod tests {
     }
 
     #[test]
-    fn a_nodal_cubic_drawn_up_crosses_itself_along_its_node() {
-        let n = nodal(-2.0, 2.0);
-        let x = everywhere(&n).expect("a crossing");
-        assert!(
-            x.p.x.abs() <= tol::LINEAR && x.p.y.abs() <= tol::LINEAR,
-            "{:?}",
-            x.p
-        );
-        assert!((x.second.x.abs() - 1.0).abs() <= 1e-6, "{:?}", x.second);
-        // Short of t = −1 the loop is open, and the surface crosses itself nowhere.
-        assert!(everywhere(&nodal(-0.9, 2.0)).is_none());
-    }
-
-    #[test]
-    fn a_boundary_iso_curve_still_meets_the_other_sheet() {
-        let s = nodal(-2.0, 2.0);
-        let edge = Curve::Nurbs(Box::new(s.iso_curve(false, 0.)));
-        let part = Part {
-            patch: &|_| true,
-            at: &|_| true,
-            curve: None,
-            plane: None,
-        };
-        let on_edge = Part {
-            curve: Some((&edge, (-1.5, -0.5))),
-            at: &|uv| uv.x < 0. && uv.y.abs() <= tol::LINEAR,
-            ..part
-        };
-        let hits = crossings(&s, &on_edge, &part, true, &|_, _| Known::Open).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert!(hits[0].p.norm() <= tol::LINEAR);
-        assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);
-    }
-
-    #[test]
     fn a_nearby_foot_off_the_edge_is_not_a_second_image() {
         // At z = 1/2 the negative half of the nodal cubic meets the
         // positive half only at t = -1, u = 1. The spatial search can
@@ -1640,6 +1605,41 @@ mod tests {
         let hits = crossings(&s, &edge, &face, true, &|_, _| Known::Open).unwrap();
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(hits[0].p.dist(Vec3::Z * 0.5) <= tol::LINEAR);
+        assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);
+    }
+
+    #[test]
+    fn a_nodal_cubic_drawn_up_crosses_itself_along_its_node() {
+        let n = nodal(-2.0, 2.0);
+        let x = everywhere(&n).expect("a crossing");
+        assert!(
+            x.p.x.abs() <= tol::LINEAR && x.p.y.abs() <= tol::LINEAR,
+            "{:?}",
+            x.p
+        );
+        assert!((x.second.x.abs() - 1.0).abs() <= 1e-6, "{:?}", x.second);
+        // Short of t = −1 the loop is open, and the surface crosses itself nowhere.
+        assert!(everywhere(&nodal(-0.9, 2.0)).is_none());
+    }
+
+    #[test]
+    fn a_boundary_iso_curve_still_meets_the_other_sheet() {
+        let s = nodal(-2.0, 2.0);
+        let edge = Curve::Nurbs(Box::new(s.iso_curve(false, 0.)));
+        let part = Part {
+            patch: &|_| true,
+            at: &|_| true,
+            curve: None,
+            plane: None,
+        };
+        let on_edge = Part {
+            curve: Some((&edge, (-1.5, -0.5))),
+            at: &|uv| uv.x < 0. && uv.y.abs() <= tol::LINEAR,
+            ..part
+        };
+        let hits = crossings(&s, &on_edge, &part, true, &|_, _| Known::Open).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].p.norm() <= tol::LINEAR);
         assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);
     }
 
