@@ -101,13 +101,25 @@ fn params(a: &Surface, b: &Surface, p: Point3) -> UvPair {
     (a.project(p), b.project(p))
 }
 
-fn on_boundary(s: &Surface, uv: Vec2, q: Point3) -> bool {
+/// The walk heads out across a patch side at `q`. Where it can turn
+/// parallel to that side within one step, the meeting need not be an end:
+/// a second arm can run on along the side of a fillet.
+fn leaves_patch(s: &Surface, uv: Vec2, q: Point3, heading: Vec3) -> bool {
     let Surface::Nurbs(n) = s else { return false };
     let ((u0, u1), (v0, v1)) = n.domain();
     let u = if uv.x - u0 < u1 - uv.x { u0 } else { u1 };
     let v = if uv.y - v0 < v1 - uv.y { v0 } else { v1 };
-    (n.u_period().is_none() && n.eval(u, uv.y).dist(q) <= tol::LINEAR)
-        || (n.v_period().is_none() && n.eval(uv.x, v).dist(q) <= tol::LINEAR)
+    let (_, du, dv) = s.d1(uv.x, uv.y);
+    let across = |along: Vec3, out: Vec3| {
+        let normal = along.cross(out).cross(along);
+        heading.dot(normal) > MAX_TURN.sin() * normal.norm()
+    };
+    (n.u_period().is_none()
+        && n.eval(u, uv.y).dist(q) <= tol::LINEAR
+        && across(dv, if u == u0 { -du } else { du }))
+        || (n.v_period().is_none()
+            && n.eval(uv.x, v).dist(q) <= tol::LINEAR
+            && across(du, if v == v0 { -dv } else { dv }))
 }
 
 /// Where the intersection through `p`, at parameters `uv`, meets the edge of a bounded surface's
@@ -700,7 +712,7 @@ fn walk(
             && let Some((ua, ub)) = on_both(q)
             && a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y)).norm() <= tol::TANGENT
             && kappa * p.dist(q) <= MAX_TURN
-            && (on_boundary(a, ua, q) || on_boundary(b, ub, q))
+            && (leaves_patch(a, ua, q, t) || leaves_patch(b, ub, q, t))
             && linked(q)
         {
             pts.push((q, (ua, ub)));
