@@ -1050,7 +1050,7 @@ fn face_side_holds(b: &Brep, f: FaceId) -> &[Vec<Option<Vec<f64>>>] {
 /// bisection; the pieces between them are smooth.
 ///
 /// `None` where they are not looked for: a coedge that is not projected onto a spline, ends on a
-/// pole, runs along a side, or has no entry of its table on one.
+/// pole, runs along a side, or has neither a table entry on a side nor an end held to one.
 fn side_holds(b: &Brep, co: CoedgeId, table: &[Vec2]) -> Option<Vec<f64>> {
     let coedge = b.coedge(co);
     let edge = b.edge(coedge.edge);
@@ -1064,8 +1064,8 @@ fn side_holds(b: &Brep, co: CoedgeId, table: &[Vec2]) -> Option<Vec<f64>> {
             (n.u_period().is_none() && (p.x <= u0 || p.x >= u1))
                 || (n.v_period().is_none() && (p.y <= v0 || p.y >= v1))
         };
-        if !ends_on_pole(&coedge.pcurve, surface, table)
-            && table.iter().any(side)
+        if !table.is_empty()
+            && !ends_on_pole(&coedge.pcurve, surface, table)
             && iso_line(surface, table).is_none()
         {
             let curve = edge.curve.as_ref().expect("projected pcurves have curves");
@@ -1075,9 +1075,21 @@ fn side_holds(b: &Brep, co: CoedgeId, table: &[Vec2]) -> Option<Vec<f64>> {
                 let (q, su, sv) = n.d1(uv.x, uv.y);
                 held_sides(n, uv, su.dot(q - p), sv.dot(q - p))
             };
-            let at = |k: usize| t0 + (t1 - t0) * k as f64 / SIDE_STEPS as f64;
-            let mut cuts = Vec::new();
+            // A table end can round just inside the patch. A hold shorter
+            // than the first table step then leaves no entry on the side,
+            // and even the first point of the quadrature can miss it.
             let mut last = hold(t0);
+            if !table.iter().any(side) && last == (false, false) && hold(t1) == (false, false) {
+                return None;
+            }
+            let at = |k: usize| {
+                if k == SIDE_STEPS {
+                    t1
+                } else {
+                    t0 + (t1 - t0) * k as f64 / SIDE_STEPS as f64
+                }
+            };
+            let mut cuts = Vec::new();
             for k in 1..=SIDE_STEPS {
                 let now = hold(at(k));
                 if now != last {
@@ -3991,6 +4003,63 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_foot_held_for_a_short_stretch_is_found_despite_a_rounded_table_end() {
+        use crate::geom::{Line, NurbsSurface};
+        use crate::topo::CoedgeSpec;
+
+        // S(u,v) = (u,v,0). The foot of (80+t,1-d+t,0) stays on v=1
+        // until t=d. Its contribution to ∮ u dv is ∫[d,1] (80+t) dt.
+        let d = 3e-8;
+        let knots = (vec![0.0, 0.0, 100.0, 100.0], vec![1.0, 1.0, 2.0, 2.0]);
+        let net = [0.0, 100.0]
+            .into_iter()
+            .flat_map(|x| [1.0, 2.0].map(|y| Vec3::new(x, y, 0.0)))
+            .collect();
+        let patch = NurbsSurface::new((1, 1), knots, (2, 2), net, None).unwrap();
+        let mut b = Brep::new();
+        let face = b.add_face(Surface::Nurbs(Box::new(patch)), false, []);
+        let origin = Vec3::new(80.0, 1.0 - d, 0.0);
+        let dir = Vec3::new(1.0, 1.0, 0.0);
+        let start = b.add_vertex(origin);
+        let end = b.add_vertex(origin + dir);
+        let edge = b.add_edge(Curve::Line(Line { origin, dir }), (0.0, 1.0), start, end);
+        for reversed in [false, true] {
+            let seed = if reversed {
+                Vec2::new(81.0, 2.0 - d)
+            } else {
+                Vec2::new(80.0, 1.0)
+            };
+            let lp = b.add_loop(
+                face,
+                vec![CoedgeSpec {
+                    edge,
+                    reversed,
+                    pcurve: PCurve::Projected { seed },
+                }],
+            );
+            let co = b.lp(lp).coedges[0];
+            let mut table = pcurve_table(&b, co);
+            table[if reversed { TABLE } else { 0 }].y = 1.0 + f64::EPSILON;
+            let held = side_holds(&b, co, &table);
+            let got = coedge_integral(
+                &b,
+                co,
+                &table,
+                &|_, u| [u],
+                false,
+                None,
+                [1e-12],
+                EXACT,
+                held.as_deref(),
+                &|| false,
+            );
+            let want = 80.0 * (1.0 - d) + 0.5 * (1.0 - d * d);
+            let signed = if reversed { -want } else { want };
+            assert!((got[0] - signed).abs() < 1e-10, "{got:?}");
         }
     }
 
