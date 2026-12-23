@@ -647,25 +647,34 @@ mod tests {
         let mut weights = Vec::new();
         for (u, square) in [(-1.0, 1.0), (0.0, -1.0), (1.0, 1.0)] {
             let w = 1.0 + u / 10.0;
-            for v in [-1.0, 1.0] {
-                net.push(Vec3::new(u / w + v, square / w, 4e-5 * u / w));
+            // Close the patch in v with two more spans, of period 4 in all.
+            for (v, z) in [(-1.0, 0.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+                net.push(Vec3::new(u / w + v, square / w, 4e-5 * u / w + z));
                 weights.push(w);
             }
         }
-        let knots = (vec![-1., -1., -1., 1., 1., 1.], vec![-1., -1., 1., 1.]);
-        let n = NurbsSurface::new((2, 1), knots, (3, 2), net, Some(weights)).unwrap();
+        let knots = (
+            vec![-1., -1., -1., 1., 1., 1.],
+            vec![-1., -1., 1., 2., 3., 3.],
+        );
+        let n = NurbsSurface::new((2, 1), knots, (3, 4), net, Some(weights)).unwrap();
+        assert_eq!(n.v_period(), Some(4.0));
         let surface = Surface::Nurbs(Box::new(n));
         let g = Graph {
             surface: &surface,
             sigma: 1.0,
             scale: Vec2::new(1.0, 1.0),
         };
-        let at = |u: f64| Vec2::new(u, -u / (1.0 + u / 10.0));
-        for sign in [-1.0, 1.0] {
-            let joined = |t: f64| g.same_node(at(sign * t), at(-sign * t), crate::tol::LINEAR);
-            assert!(joined(1e-4));
-            assert!(!joined(1e-3));
+        for shift in [0.0, 4.0, -8.0] {
+            let at = |u: f64| Vec2::new(u, shift - u / (1.0 + u / 10.0));
+            for sign in [-1.0, 1.0] {
+                let joined = |t: f64| g.same_node(at(sign * t), at(-sign * t), crate::tol::LINEAR);
+                assert!(joined(1e-4));
+                assert!(!joined(1e-3));
+            }
         }
+        // Even the midpoint agrees after two full turns.
+        assert!(!g.same_node(Vec2::ZERO, Vec2::new(0.0, 8.0), crate::tol::LINEAR));
     }
 
     #[test]

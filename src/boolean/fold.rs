@@ -1078,14 +1078,23 @@ pub(super) fn within_vertex(s: &NurbsSurface, a: Vec2, b: Vec2, vertex_tol: f64)
 /// Bound the entire segment in parameter space. Cut each homogeneous
 /// patch it crosses to the rectangle of the segment there, then take
 /// the diagonal. Positive weights put its image in the control hull.
-fn rational_path(s: &NurbsSurface, a: Vec2, b: Vec2, bound: f64) -> bool {
+fn rational_path(s: &NurbsSurface, mut a: Vec2, mut b: Vec2, bound: f64) -> bool {
     use crate::geom::bernstein::binomial;
     let ((u0, u1), (v0, v1)) = s.domain();
-    if [a, b]
-        .iter()
-        .any(|p| !(u0..=u1).contains(&p.x) || !(v0..=v1).contains(&p.y))
-    {
-        return false;
+    // Move the whole segment into the base rectangle. Wrapping the ends
+    // separately could turn a full trip around the surface into a point.
+    for (x, y, lo, hi, period) in [
+        (&mut a.x, &mut b.x, u0, u1, s.u_period()),
+        (&mut a.y, &mut b.y, v0, v1, s.v_period()),
+    ] {
+        if let Some(p) = period {
+            let shift = ((x.min(*y) - lo) / p).floor() * p;
+            *x -= shift;
+            *y -= shift;
+        }
+        if !(lo..=hi).contains(x) || !(lo..=hi).contains(y) {
+            return false;
+        }
     }
     let lift = |p: Vec2| Vec3::new(p.x, p.y, 0.0);
     let line = [lift(a), lift(b)];
