@@ -625,23 +625,23 @@ type Span = (Vec<Vec3>, (f64, f64));
 /// polynomial and open.
 fn spans(c: &Curve, (t0, t1): (f64, f64)) -> Option<Vec<Span>> {
     let (a, z) = (t0.min(t1), t0.max(t1));
-    match c {
-        Curve::Line(_) => Some(vec![(vec![c.eval(a), c.eval(z)], (a, z))]),
-        Curve::BSpline(sp) if !sp.is_periodic() => {
-            let mut ks = vec![a];
-            ks.extend(sp.breakpoints(a, z));
-            ks.push(z);
-            ks.windows(2)
-                .filter(|w| w[1] > w[0])
-                .map(|w| {
-                    sp.segment(w[0], w[1])
-                        .ok()
-                        .map(|x| (x.control_points().to_vec(), x.domain()))
-                })
-                .collect()
-        }
-        _ => None,
+    if matches!(c, Curve::Line(_)) {
+        return Some(vec![(vec![c.eval(a), c.eval(z)], (a, z))]);
     }
+    // An intersection edge evaluates its stored spline too. Its hull
+    // bounds the actual edge used here, even after snapping a face.
+    let sp = c.spline().filter(|sp| !sp.is_periodic())?;
+    let mut ks = vec![a];
+    ks.extend(sp.breakpoints(a, z));
+    ks.push(z);
+    ks.windows(2)
+        .filter(|w| w[1] > w[0])
+        .map(|w| {
+            sp.segment(w[0], w[1])
+                .ok()
+                .map(|x| (x.control_points().to_vec(), x.domain()))
+        })
+        .collect()
 }
 
 /// The parameters of a Bézier curve with control points `pts` over which the hull of its graph
@@ -1795,6 +1795,58 @@ mod tests {
         let cusp = NurbsSurface::new((3, 1), knots, (4, 2), ctrl, None).unwrap();
         assert!(one_place(&cusp, at(-1e-4), at(1e-4)));
         assert!(!one_place(&cusp, at(-1e-2), at(1e-2)));
+    }
+
+    #[test]
+    fn an_intersection_edge_keeps_the_crossing_in_its_trimmed_span() {
+        use crate::geom::{BSpline, IntersectionCurve, Plane, Surface};
+        use crate::math::Frame;
+
+        // Cut the nodal surface at z = 1/2. On [-2, 0] its cubic
+        // (t² - 1, t³ - t, 1/2) meets the other sheet only at t = -1.
+        let s = nodal(-2., 2.);
+        let p = |t: f64| Vec3::new(t * t - 1., t * t * t - t, 0.5);
+        let d = |t: f64| Vec3::new(2. * t, 3. * t * t - 1., 0.);
+        let h = 2. / 3.;
+        let approx = BSpline::new(
+            3,
+            vec![-2., -2., -2., -2., 0., 0., 0., 0.],
+            vec![p(-2.), p(-2.) + d(-2.) * h, p(0.) - d(0.) * h, p(0.)],
+        )
+        .unwrap();
+        let edge = Curve::Intersection(Box::new(IntersectionCurve {
+            approx,
+            surfaces: [
+                Surface::Nurbs(Box::new(s.clone())),
+                Surface::Plane(Plane {
+                    frame: Frame::WORLD.translated(Vec3::Z * 0.5),
+                }),
+            ],
+        }));
+        let (a, b) = (-1.5, -0.5);
+        let runs = spans(&edge, (b, a)).unwrap();
+        assert_eq!(runs.len(), 1);
+        let expected = [p(a), p(a) + d(a) / 3., p(b) - d(b) / 3., p(b)];
+        assert_eq!(runs[0].0.len(), 4);
+        for (q, r) in runs[0].0.iter().zip(expected) {
+            assert!(q.dist(r) <= tol::LINEAR);
+        }
+        let face = Part {
+            patch: &|_| true,
+            at: &|_| true,
+            curve: None,
+            plane: None,
+        };
+        let on_edge = Part {
+            curve: Some((&edge, (a, b))),
+            patch: &|p| p.lo.x <= b && p.hi.x >= a && p.lo.y <= 0.5 && p.hi.y >= 0.5,
+            at: &|uv| uv.x < 0. && (uv.y - 0.5).abs() <= tol::LINEAR,
+            ..face
+        };
+        let hits = crossings(&s, &on_edge, &face, true, &|_, _| Known::Open).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].p.dist(p(-1.)) <= tol::LINEAR);
+        assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);
     }
 
     // The quintic (x, y) = (t², t⁵ − 5t³ + 4t) = (t², t(t² − 1)(t² − 4)), drawn up z from 0 to 1,
