@@ -877,6 +877,26 @@ impl IntersectionCurve {
                             .find(along)
                     })
                     .or_else(|| between(m, Some(near)))
+                    .or_else(|| {
+                        // Beside a curved boundary both the chord and the interpolant
+                        // can leave the patches. The middle of each parameter segment
+                        // stays in its rectangle and supplies another starting point.
+                        let (Surface::Nurbs(sa), Surface::Nurbs(sb)) = (&a, &b) else {
+                            return None;
+                        };
+                        if [sa, sb]
+                            .iter()
+                            .any(|s| s.u_period().is_some() || s.v_period().is_some())
+                        {
+                            return None;
+                        }
+                        let ua = n0.uv.0.lerp(n1.uv.0, 0.5);
+                        let ub = n0.uv.1.lerp(n1.uv.1, 0.5);
+                        let x = sa.eval(ua.x, ua.y).lerp(sb.eval(ub.x, ub.y), 0.5);
+                        between(x, Some((ua, ub)))
+                            .filter(|q| q.p.dist(m) < 0.1 * n0.p.dist(n1.p))
+                            .filter(along)
+                    })
                     .ok_or_else(failed)?;
                 next.push(q);
             }
@@ -1561,6 +1581,60 @@ mod tests {
         for i in 0..=400 {
             let p = pinned.approx.eval(n0 + (n1 - n0) * i as f64 / 400.0);
             assert!(distance_to(&a, p) < tol::LINEAR && distance_to(&b, p) < tol::LINEAR);
+        }
+    }
+
+    #[test]
+    fn fitted_intersection_follows_two_curved_patch_edges_within_tolerance() {
+        // z=y² and z=y²+0.12x+g(1-y²/b²), x>=0. At x=0 the
+        // parabola halfway between them is within g/2 of both.
+        // At y=0 no place on the two edges is closer than g.
+        let b = 0.1;
+        let wall = |slope: f64, g: f64| {
+            let net = [0.0, 1.0]
+                .into_iter()
+                .flat_map(|x| {
+                    let z = slope * x;
+                    [
+                        Vec3::new(x, -b, b * b + z),
+                        Vec3::new(x, 0.0, -b * b + z + 2.0 * g),
+                        Vec3::new(x, b, b * b + z),
+                    ]
+                })
+                .collect();
+            Surface::Nurbs(Box::new(
+                crate::geom::NurbsSurface::new(
+                    (1, 2),
+                    (vec![0.0, 0.0, 1.0, 1.0], vec![-b, -b, -b, b, b, b]),
+                    (2, 3),
+                    net,
+                    None,
+                )
+                .unwrap(),
+            ))
+        };
+        let a = wall(0.0, 0.0);
+        let points = [-b, b].map(|y| Vec3::new(0.0, y, y * y));
+        for g in [0.8 * tol::LINEAR, 4.0 * tol::LINEAR] {
+            let other = wall(0.12, g);
+            for (s, t) in [(&a, &other), (&other, &a)] {
+                let fit = IntersectionCurve::fit(&points, s.clone(), t.clone(), false);
+                if g > tol::LINEAR {
+                    assert!(fit.is_err());
+                    continue;
+                }
+                let curve = fit.unwrap().approx;
+                let (lo, hi) = curve.domain();
+                for i in 0..=64 {
+                    let p = curve.eval(lo + (hi - lo) * f64::from(i) / 64.0);
+                    assert!(p.x.abs() <= tol::LINEAR);
+                    assert!((p.z - p.y * p.y).abs() <= tol::LINEAR);
+                    assert!(
+                        (p.z - p.y * p.y - 0.12 * p.x - g * (1.0 - p.y * p.y / (b * b))).abs()
+                            <= tol::LINEAR
+                    );
+                }
+            }
         }
     }
 
