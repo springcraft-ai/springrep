@@ -13,6 +13,8 @@
 
 use std::rc::Rc;
 
+mod boundary;
+
 pub(crate) use crate::geom::Bezier;
 use crate::{
     geom::{
@@ -103,15 +105,17 @@ pub(crate) fn crossings(
     // A spatial box beside a fold can look as if it holds the edge
     // even when it is on the other sheet. Restrict only the edge's
     // side of the search; the other side can still be anywhere.
-    if let Some((Curve::Nurbs(edge), range)) = first.curve
+    if let Some((edge, range)) = first.curve
         && first.plane.is_none()
+        && (matches!(edge, Curve::Nurbs(_)) || edge.spline().is_some())
         && edge.period().is_none()
         && range.0.min(range.1) >= edge.domain().0
         && range.0.max(range.1) <= edge.domain().1
     {
         let ((a, b), (c, d)) = s.domain();
         for (along_v, at) in [(false, c), (false, d), (true, a), (true, b)] {
-            if s.iso_curve(along_v, at) == **edge {
+            let boundary = Curve::Nurbs(Box::new(s.iso_curve(along_v, at)));
+            if let Some(range) = boundary::along(edge, range, &boundary) {
                 let line = Curve::Line(crate::geom::Line {
                     origin: if along_v { Vec3::X } else { Vec3::Y } * at,
                     dir: if along_v { Vec3::Y } else { Vec3::X },
@@ -119,6 +123,10 @@ pub(crate) fn crossings(
                 let lo = line.eval(range.0.min(range.1));
                 let hi = line.eval(range.0.max(range.1));
                 let on_edge = Part {
+                    // We are looking for a self-crossing of the sheet.
+                    // Solve on the certified boundary itself; `first.at`
+                    // still tests any crossing against the supplied edge.
+                    curve: Some((&boundary, range)),
                     plane: Some((&line, range, 0.0)),
                     patch: &|p| {
                         p.lo.x <= hi.x && lo.x <= p.hi.x && p.lo.y <= hi.y && lo.y <= p.hi.y
