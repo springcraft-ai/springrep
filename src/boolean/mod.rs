@@ -3327,7 +3327,7 @@ impl<'a> Work<'a> {
         let base = &self.bases[bi];
         let mut inside = Vec::new();
         let rank = match base.kind {
-            // Input edges are split in input order; the earlier piece wins a tie in `dedup`.
+            // Input edges precede cuts. `dedup` breaks ties between input edges.
             BaseKind::Edge => 0,
             // A tangent curve cuts both faces as any other: where the result keeps both, the
             // pieces touch along it, an edge four faces use; where it keeps one, the two halves of
@@ -3383,9 +3383,57 @@ impl<'a> Work<'a> {
         }
     }
 
+    /// A coincident edge with a different parameterization replaces the
+    /// original trim by projection. Projection stops at a spline's last
+    /// knot even when the original trim runs past it. Prefer to keep
+    /// that trim's edge where clamping would move it off the curve.
+    fn needs_image(&self) -> Vec<bool> {
+        let mut keep = vec![false; self.pieces.len()];
+        for f in &self.faces {
+            let Surface::Nurbs(s) = &f.dom.surface else {
+                continue;
+            };
+            let ((u0, u1), (v0, v1)) = s.domain();
+            let b = self.breps[f.side];
+            for &lp in &b.face(f.id).loops {
+                for &c in &b.lp(lp).coedges {
+                    let co = b.coedge(c);
+                    let crate::topo::PCurve::Spline { uv } = &co.pcurve else {
+                        continue;
+                    };
+                    let bi = self.edge_base[f.side][co.edge.index()];
+                    for &i in &self.base_pieces[bi] {
+                        let (a, z) = self.pieces[i].range;
+                        let outside = |t| {
+                            let q = uv.eval(t);
+                            let x = if s.u_period().is_some() {
+                                q.x
+                            } else {
+                                q.x.clamp(u0, u1)
+                            };
+                            let y = if s.v_period().is_some() {
+                                q.y
+                            } else {
+                                q.y.clamp(v0, v1)
+                            };
+                            (x != q.x || y != q.y)
+                                && s.eval(q.x, q.y).dist(s.eval(x, y)) > self.bases[bi].tol
+                        };
+                        keep[i] |= outside(a)
+                            || outside(z)
+                            || uv.extremes(Vec3::X, a, z).into_iter().any(outside)
+                            || uv.extremes(Vec3::Y, a, z).into_iter().any(outside);
+                    }
+                }
+            }
+        }
+        keep
+    }
+
     /// Step 2b: pieces that run along each other become one, the lowest-ranked.
     fn dedup(&mut self) {
         let n = self.pieces.len();
+        let mut keep = None;
         let mut parent: Vec<usize> = (0..n).collect();
         fn find(p: &mut [usize], i: usize) -> usize {
             let mut r = i;
@@ -3430,7 +3478,8 @@ impl<'a> Work<'a> {
                     if same {
                         let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
                         if ri != rj {
-                            let key = |x: usize| (self.pieces[x].rank, x);
+                            let images = keep.get_or_insert_with(|| self.needs_image());
+                            let key = |x: usize| (self.pieces[x].rank, !images[x], x);
                             if key(ri) < key(rj) {
                                 parent[rj] = ri;
                             } else {
