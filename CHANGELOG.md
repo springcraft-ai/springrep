@@ -52,6 +52,9 @@ so a ring touching a splined bore retains its full seam and volume (#930).
 Tracing a shared line along a spline boundary keeps distinct crossings
 apart whichever surface is first (#983).
 
+When the faces around a contact edge cannot be ordered at a thin tip,
+the two face fans at its other end can settle the pairing (#964).
+
 When merging nearby splits on a curve widens a vertex, the Boolean
 now checks whether it covers another neighbouring split (#952).
 
