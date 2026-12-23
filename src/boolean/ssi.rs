@@ -16,6 +16,7 @@ use super::{
 };
 
 mod apex;
+mod common_side;
 mod conic;
 mod kept;
 pub(crate) use kept::{Faces, Meetings};
@@ -800,7 +801,10 @@ pub(crate) fn intersect_in(
     ctx.poll()?;
     let (curves, points) = kept::traced(faces, a, b, region, &seeds, || {
         let mut remaining = std::borrow::Cow::Borrowed(seeds.as_slice());
-        let arcs = parallel_arc::take(a, b, &mut remaining);
+        let mut arcs = parallel_arc::take(a, b, &mut remaining);
+        if let (Surface::Nurbs(p), Surface::Nurbs(q)) = (a, b) {
+            arcs.extend(common_side::take(p, q, &mut remaining));
+        }
         let (mut curves, points) = march::trace(ctx, a, b, region, &remaining)?;
         curves.extend(arcs);
         Ok((curves, points))

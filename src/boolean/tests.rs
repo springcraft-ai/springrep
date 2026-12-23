@@ -1,4 +1,92 @@
 use std::f64::consts::{PI, TAU};
+#[test]
+fn a_shared_side_continues_past_an_isolated_tangency() {
+    use super::ssi::{Ssi, intersect};
+    use crate::geom::NurbsSurface;
+    use crate::math::Aabb;
+
+    // On either side of E(y) = (0.05y², y, 0.2y²), take the rulings
+    // (1, -0.5, 0) and (-1, 1, 0.2y). The tangent planes agree at y = 0.
+    let sheet = |off: f64, way: f64, lean: f64, turn: f64| {
+        let mut net = Vec::new();
+        for x in [0.0, 1.0] {
+            for (y, square) in [(-1.0, 1.0), (0.0, -1.0), (1.0, 1.0)] {
+                net.push(Vec3::new(
+                    0.05 * square + off + way * x,
+                    y + lean * x,
+                    0.2 * square + turn * x * y,
+                ));
+            }
+        }
+        let knots = (
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+        );
+        Surface::Nurbs(Box::new(
+            NurbsSurface::new((1, 2), knots, (2, 3), net, None).unwrap(),
+        ))
+    };
+    let (a, b) = (sheet(0.0, 1.0, -0.5, 0.0), sheet(-1e-9, -1.0, 1.0, 0.2));
+    let edge = |y: f64| Vec3::new(0.05 * y * y, y, 0.2 * y * y);
+    let region = Aabb {
+        min: Vec3::new(-1.0, -1.0, -1.0),
+        max: Vec3::new(1.0, 1.0, 1.0),
+    };
+    for (p, q) in [(&a, &b), (&b, &a)] {
+        let Ssi::Curves { curves, .. } =
+            intersect(p, q, &region, &mut || vec![edge(0.03)]).unwrap()
+        else {
+            panic!("expected the shared edge");
+        };
+        assert_eq!(curves.len(), 1);
+        let c = &curves[0];
+        for k in -20..=20 {
+            let r = edge(0.05 * f64::from(k));
+            assert!(super::csi::curve_distance(&c.curve, c.range, r).0 <= crate::tol::LINEAR);
+        }
+    }
+}
+
+#[test]
+fn a_common_side_keeps_the_other_crossing() {
+    use super::ssi::{Ssi, intersect};
+    use crate::geom::NurbsSurface;
+    use crate::math::Aabb;
+    // z = 0 and z = x(x - 1/2), on the unit square.
+    let patch = |scale: f64| {
+        let net = [(0., 0.), (0.5, -0.25), (1., 0.5)]
+            .into_iter()
+            .flat_map(|(x, z)| [0., 1.].map(|y| Vec3::new(x, y, scale * z)))
+            .collect();
+        let knots = (vec![0., 0., 0., 1., 1., 1.], vec![0., 0., 1., 1.]);
+        Surface::Nurbs(Box::new(
+            NurbsSurface::new((2, 1), knots, (3, 2), net, None).unwrap(),
+        ))
+    };
+    let (a, b) = (patch(0.), patch(1.));
+    let region = Aabb {
+        min: Vec3::new(-1., -1., -1.),
+        max: Vec3::new(2., 2., 2.),
+    };
+    for (p, q) in [(&a, &b), (&b, &a)] {
+        let mut seeds = || vec![Vec3::new(0., 0.5, 0.), Vec3::new(0.5, 0.5, 0.)];
+        let Ssi::Curves { curves, .. } = intersect(p, q, &region, &mut seeds).unwrap() else {
+            panic!()
+        };
+        assert_eq!(curves.len(), 2);
+        for x in [0., 0.5] {
+            for y in [0., 0.5, 1.] {
+                let r = Vec3::new(x, y, 0.);
+                assert!(
+                    curves
+                        .iter()
+                        .any(|c| super::csi::curve_distance(&c.curve, c.range, r).0
+                            <= crate::tol::LINEAR)
+                );
+            }
+        }
+    }
+}
 
 #[test]
 fn a_walk_from_a_cusp_of_a_folded_sheet_does_not_leap_the_next_cusp() {
