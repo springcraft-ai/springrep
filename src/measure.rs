@@ -1244,6 +1244,59 @@ fn chords<const K: usize>(
     last
 }
 
+/// Integrate G dx on a projected trim leaving a side near a fold, where
+/// x is v or −u. A small error in the integrated rate can be large beside
+/// the area of a thin face. On each half span take the linear interpolants
+/// L of G and X of x out of the rule:
+///
+/// ∫ G dx = mean(L) Δx + ∫ (G−L) dx − ∫ (x−X) dL.
+///
+/// The last term follows by parts since x−X vanishes at both ends.
+/// Only the residual G−L multiplies the ill-conditioned rate.
+fn held_integral<const K: usize>(
+    uv_and_rate: &dyn Fn(f64) -> (Vec2, Vec2),
+    g: &dyn Fn(Vec2) -> [f64; K],
+    inner_v: bool,
+    cuts: &[f64],
+    tol: [f64; K],
+    rel: f64,
+    halted: &dyn Fn() -> bool,
+) -> [f64; K] {
+    let x = |p: Vec2| if inner_v { -p.x } else { p.y };
+    let mut sum = [0.; K];
+    let mut a = cuts[0];
+    let mut start = uv_and_rate(a).0;
+    let mut left = g(start);
+    for &end in &cuts[1..] {
+        for b in [0.5 * (a + end), end] {
+            if halted() {
+                return sum;
+            }
+            if b == a {
+                continue;
+            }
+            let finish = uv_and_rate(b).0;
+            let right = g(finish);
+            let residual = |t| {
+                let (p, rate) = uv_and_rate(t);
+                let value = g(p);
+                let f = (t - a) / (b - a);
+                let bow = x(p - start.lerp(finish, f));
+                std::array::from_fn(|i| {
+                    let d = right[i] - left[i];
+                    (value[i] - left[i] - d * f) * x(rate) - d * bow / (b - a)
+                })
+            };
+            let part = integrate_pieces(&residual, &[a, b], tol, rel, halted);
+            for i in 0..K {
+                sum[i] += part[i] + 0.5 * (left[i] + right[i]) * x(finish - start);
+            }
+            (a, start, left) = (b, finish, right);
+        }
+    }
+    sum
+}
+
 /// `∮ G dv` (or `−∮ H du`) along one coedge, in its direction, each value to its own tolerance.
 /// `table` is its entry of [`pcurve_tables`], and `holds` of [`side_holds`]; `polar` takes it past
 /// its surface's poles.
@@ -1488,7 +1541,12 @@ fn coedge_integral<const K: usize>(
                     let mut pieces = vec![lo];
                     pieces.extend(cuts.into_iter().filter(|&c| c > lo && c < hi));
                     pieces.push(hi);
-                    let rest = integrate_pieces(&f, &pieces, tol, rel, halted);
+                    let rest = if holds.is_some_and(|h| !h.is_empty()) && (folded(lo) || folded(hi))
+                    {
+                        held_integral(&uv_and_rate, &g, inner_v, &pieces, tol, rel, halted)
+                    } else {
+                        integrate_pieces(&f, &pieces, tol, rel, halted)
+                    };
                     for i in 0..K {
                         sum[i] += rest[i];
                     }
@@ -4003,6 +4061,26 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_hold_near_a_fold_keeps_the_projected_ends() {
+        // u=t², v=t³. Integrating 1+u against dv gives 1+3/5;
+        // integrating 1+v against −du gives −1−2/5.
+        let uv = |t: f64| (Vec2::new(t * t, t * t * t), Vec2::new(2. * t, 3. * t * t));
+        for (inner_v, expected) in [(false, 1.6), (true, -1.4)] {
+            let g = |p: Vec2| [1. + if inner_v { p.y } else { p.x }];
+            let [got] = held_integral(
+                &uv,
+                &g,
+                inner_v,
+                &[0., 0.3, 0.3, 1.],
+                [1e-12],
+                EXACT,
+                &|| false,
+            );
+            assert!((got - expected).abs() < 1e-12);
         }
     }
 
