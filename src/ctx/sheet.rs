@@ -13,6 +13,7 @@ use crate::{
     math::{Frame, Point3, Vec3},
     profile::NamedSegment,
     sew::Span,
+    sheet::Fill,
     sweep::SweepOptions,
     topo::{Brep, FaceId},
 };
@@ -39,6 +40,12 @@ pub fn flipped(ctx: &Ctx, sheet: &Brep) -> Result<Brep> {
 pub fn fill(ctx: &Ctx, boundary: &[Span], feature: &str) -> Result<Brep> {
     ctx.poll()?;
     ctx.finish(crate::sheet::fill(boundary, feature))
+}
+
+/// [`crate::sheet::fill_with`], under `ctx`.
+pub fn fill_with(ctx: &Ctx, boundary: &[Span], options: &Fill, feature: &str) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.finish(crate::sheet::fill_with(boundary, options, feature))
 }
 
 /// [`crate::sheet::extrude`], under `ctx`.

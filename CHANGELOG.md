@@ -16,6 +16,10 @@ by one (#982).
 `face_area` and `volume` keep a trim loop closed when a short edge runs
 close to a side of a spline patch but ends off it in parameters (#978).
 
+`sheet::fill_with` fills a loop through points inside it, such as a domed lid
+over a square opening: `Fill::points` lifts the patch `sheet::fill` makes to
+pass through them, and the edges stay on their spans (#667).
+
 `draw::scene` and `draw::hidden_lines` draw the outline of a spline face where
 it runs along a crease in the face, as on a lofted tube seen square to its plane
 of symmetry or a loft over a spline with a corner in it. It was left out (#974).

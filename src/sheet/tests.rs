@@ -1,3 +1,4 @@
+mod fill_points;
 mod filling;
 mod lofting;
 mod pieces;

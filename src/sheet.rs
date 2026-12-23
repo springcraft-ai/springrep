@@ -12,7 +12,7 @@ mod swept;
 mod thicken;
 
 pub use copy::{flipped, from_faces, from_faces_of};
-pub use fill::fill;
+pub use fill::{Fill, fill, fill_with};
 pub use lofted::loft;
 pub use piece::from_piece;
 pub use swept::{along_curve, extrude, revolve};

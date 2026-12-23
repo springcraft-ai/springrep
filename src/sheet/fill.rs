@@ -1,12 +1,14 @@
-//! A sheet bounded by one loop of spans.
+//! A sheet bounded by one loop of spans, and through points inside it if asked.
+
+mod lift;
 
 use crate::{
     Error, Result, check,
     edit::tweak::fit_offset_curve,
     error::invalid,
-    geom::{Curve, Surface},
+    geom::{Curve, NurbsSurface, Surface},
     loft::rail::{Rail, hom},
-    math::Vec2,
+    math::{Point3, Vec2},
     sew::{
         self, Piece, Span,
         face::{self, Side},
@@ -22,6 +24,33 @@ use crate::{
 /// keeps its curve on the edge and is fitted by a cubic on the patch, to a tenth of the
 /// linear tolerance at each fitted piece's middle. Holes are unsupported.
 pub fn fill(boundary: &[Span], feature: &str) -> Result<Brep> {
+    fill_with(boundary, &Fill::default(), feature)
+}
+
+/// What [`fill_with`] asks of a fill beyond its loop. The default asks nothing.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Fill {
+    /// Points the face passes through, within the linear tolerance.
+    pub points: Vec<Point3>,
+}
+
+impl Fill {
+    /// Sets the [`points`](Self::points) the face passes through.
+    pub fn points(self, points: Vec<Point3>) -> Self {
+        Self { points }
+    }
+}
+
+/// [`fill`], through the points of `options`. The Coons patch is lifted along the loop's mean
+/// normal, by nothing on the loop and as evenly as the points allow between, so the edges stay
+/// on their spans. Points already on the fill leave it as [`fill`] makes it.
+///
+/// Seen along the mean normal, each point must lie inside the loop, off its outline, and no two
+/// points at different heights may coincide; else it is [`Error::InvalidInput`]. The loop needs
+/// at least two spans, so a circle is given as arcs. [`Error::Unsupported`] if the patch folds
+/// over seen that way, as in a loop shaped like an L, or if points are too close to tell apart.
+pub fn fill_with(boundary: &[Span], options: &Fill, feature: &str) -> Result<Brep> {
     let n = boundary.len();
     let Some(first) = boundary.first().map(Span::start) else {
         return invalid("a fill needs a loop");
@@ -43,7 +72,22 @@ pub fn fill(boundary: &[Span], feature: &str) -> Result<Brep> {
     let surface = match Piece::planar(vec![boundary.to_vec()], "filled") {
         Ok(piece) => piece.surface,
         Err(_) if n == 1 => return invalid("a non-planar fill needs at least two spans"),
-        Err(_) => patch(boundary, &mut uv)?,
+        Err(_) => Surface::Nurbs(Box::new(patch(boundary, &mut uv)?)),
+    };
+    let surface = if options.points.is_empty() {
+        surface
+    } else if n == 1 {
+        return invalid("a fill through points needs at least two spans");
+    } else {
+        let mut sides = Vec::with_capacity(n);
+        let base = patch(boundary, &mut sides)?;
+        match lift::through(&base, boundary, &options.points)? {
+            Some(lifted) => {
+                uv = sides;
+                Surface::Nurbs(Box::new(lifted))
+            }
+            None => surface,
+        }
     };
     let mut b = Brep::new();
     let vertices: Vec<_> = boundary.iter().map(|s| b.add_vertex(s.start())).collect();
@@ -81,7 +125,7 @@ pub fn fill(boundary: &[Span], feature: &str) -> Result<Brep> {
     Ok(b)
 }
 
-fn patch(spans: &[Span], uv: &mut Vec<(Vec2, Vec2)>) -> Result<Surface> {
+fn patch(spans: &[Span], uv: &mut Vec<(Vec2, Vec2)>) -> Result<NurbsSurface> {
     let mut lengths = vec![0.0];
     for s in spans {
         let length = s
@@ -155,8 +199,7 @@ fn patch(spans: &[Span], uv: &mut Vec<(Vec2, Vec2)>) -> Result<Surface> {
         Ok(Rail { degree, knots, pw })
     };
     let [bottom, right, top, left] = [side(0)?, side(1)?, side(2)?, side(3)?];
-    let surface = sew::coons_patch([bottom, top.reversed()], [left.reversed(), right])?;
-    Ok(Surface::Nurbs(Box::new(surface)))
+    sew::coons_patch([bottom, top.reversed()], [left.reversed(), right])
 }
 
 fn polynomial(s: &Span) -> Result<Rail> {

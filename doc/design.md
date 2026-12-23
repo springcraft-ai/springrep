@@ -2347,6 +2347,21 @@ get a face of a surface it made itself. The piece goes through the sewing's own 
 seams and poles, up to the point where a solid would be closed, and keeps its front. Healing would
 move a loop onto its surface, so one that starts more than `tol::LINEAR` off it is refused first.
 
+`sheet::fill` spans one loop with a plane or a [Coons patch](#sewing). `sheet::fill_with` takes
+points for it to pass through ([`fill/lift.rs`](../src/sheet/fill/lift.rs)). The patch is lifted
+along the loop's mean normal (Newell's), so seen that way it keeps its outline, and where it did not
+fold it still does not. Each point's foot is where the flattened patch meets it, and the point's
+height above the patch there is what the lift must be. The lift is a tensor cubic spline, zero on
+the loop, of least bending energy `∫ h_xx² + 2·h_xy² + h_yy²` with those heights: a thin plate
+resting on the loop (Timoshenko and Woinowsky-Krieger 1959), with the patch's parameters scaled by
+its lengths through the middle in place of x and y. On a rectangle that is the plate itself; on
+other loops it is only near it, so a dome on a disc given as four arcs is not quite round. The
+energy's matrix is banded and factored once, and the forces at the feet solve a small dense system.
+The grid is 8 spans each way, doubled up to 32 until no two feet are nearer than a span. A side of
+the patch that is a point, where two spans meet, keeps its tangent plane, so the lift is level
+across it. A patch that folds, as in a loop shaped like an L, is refused. Folds are looked for on an
+8 × 8 grid in every knot span.
+
 `check::check_sheet` holds a sheet to the rules of [Validity](#validity) with two changes: every
 non-degenerate edge is used once, on the boundary, or twice, by coedges that run opposite ways in
 faces of one shell, never more; and every shell is in no solid. The volume, inside-out and nesting
@@ -3388,6 +3403,8 @@ The papers this document and the source cite by author and year.
   geometric predicates", _Discrete & Computational Geometry_ 18, 1997, pp. 305–363.
 - **Sugihara and Iri 1989.** K. Sugihara and M. Iri, "A solid modelling system free from topological
   inconsistency", _Journal of Information Processing_ 12(4), 1989.
+- **Timoshenko and Woinowsky-Krieger 1959.** S. Timoshenko and S. Woinowsky-Krieger, _Theory of
+  Plates and Shells_, 2nd ed., McGraw-Hill, 1959.
 - **Wang and Wang 1986.** W. P. Wang and K. K. Wang, "Geometric modeling for swept volume of moving
   solids", _IEEE Computer Graphics and Applications_ 6(12), 1986, pp. 8–17.
 - **Wang et al. 2008.** W. Wang, B. Jüttler, D. Zheng and Y. Liu, "Computation of rotation
