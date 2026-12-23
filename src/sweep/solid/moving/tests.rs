@@ -127,6 +127,11 @@ fn a_wheeled_rings_wall_meets_the_ring_along_the_circle_they_share() {
             major,
             minor,
         });
+        if i == 90 {
+            check_ring_from_boundary_seeds(&wall, &ring, &|f| {
+                map(Vec2::new(t, lo.y + (hi.y - lo.y) * f))
+            });
+        }
         let mut near = Aabb::EMPTY;
         let half = major + minor;
         for (x, y, z) in [(-1., -1., -1.), (-1., 1., 1.), (1., -1., 1.), (1., 1., -1.)] {
@@ -1154,5 +1159,57 @@ fn a_thread_edge_in_mesh_is_searched_for_crossings_of_its_sheet() {
             found.as_ref().is_ok_and(Vec::is_empty),
             "{range:?}: {found:?}"
         );
+    }
+}
+
+fn check_ring_from_boundary_seeds(
+    wall: &crate::geom::Surface,
+    ring: &crate::geom::Surface,
+    at: &dyn Fn(f64) -> Vec3,
+) {
+    use crate::math::{Aabb, Point3};
+    let mut near = Aabb::EMPTY;
+    near.add(Point3::new(21.495448, 12.736972, -1.108102));
+    near.add(Point3::new(25.160552, 14.479028, 1.908102));
+    // Where the wall's boundary meets the ring, on both surfaces to 2e-10: the seeds the boolean of
+    // the whole solid has on both. None lies between the shared circle's ends.
+    let mut seeds = || {
+        [
+            (23.191242290171797, 14.033495005426525, -1.0543747055980361),
+            (23.205297540027164, 14.037506142147203, -1.0544846798292897),
+            (23.189746045409112, 14.033066905029575, 1.854362994308334),
+            (23.193156108902674, 14.034042272948158, 1.854389684160263),
+            (23.20340246576018, 14.0369664055539, 1.8544698559956376),
+            (23.206779092893775, 14.03792786752611, 1.8544962680816595),
+        ]
+        .map(|(x, y, z)| Point3::new(x, y, z))
+        .to_vec()
+    };
+    for (a, b) in [(wall, ring), (ring, wall)] {
+        let found = crate::boolean::ssi::intersect(a, b, &near, &mut seeds).unwrap();
+        let crate::boolean::ssi::Ssi::Curves { curves, .. } = found else {
+            panic!("curves")
+        };
+        let arc = curves
+            .iter()
+            .find(|c| {
+                c.tangent
+                    && c.curve
+                        .eval(c.curve.project(at(0.5), c.range.0, c.range.1))
+                        .dist(at(0.5))
+                        <= crate::tol::LINEAR
+            })
+            .expect("the shared tangent arc");
+        for j in 0..=8 {
+            let p = at(f64::from(j) / 8.0);
+            assert!(
+                arc.curve
+                    .eval(arc.curve.project(p, arc.range.0, arc.range.1))
+                    .dist(p)
+                    <= crate::tol::LINEAR,
+                "the shared circle is missing at {j}/8, {p:?}; {} curves found",
+                curves.len()
+            );
+        }
     }
 }

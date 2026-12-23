@@ -5,7 +5,8 @@
 Tracing the intersection of a swept spline and a cylinder now keeps
 nearby branches separate where they run together in space but in
 opposite directions on the spline. A ring torus grazing a spline
-along a parallel returns that tangent arc (#874).
+along a parallel returns that tangent arc even when all the starting
+points are on other branches near its ends (#874).
 
 Merging grazing meetings on an edge keeps the adjoining pieces joined,
 so a ring touching a splined bore retains its full seam and volume (#930).

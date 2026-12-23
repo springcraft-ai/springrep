@@ -1,7 +1,7 @@
 //! Tangent parallels shared by a ring torus and a polynomial spline patch.
 
 use super::{Curve, Frame, Point3, SsiCurve, Surface, Vec3, tol};
-use crate::geom::{NurbsCurve, NurbsSurface, bernstein::Net, bezier_runs};
+use crate::geom::{NurbsCurve, NurbsSurface, Torus, bernstein::Net, bezier_runs};
 
 /// Group seeds by latitude to propose iso-curves. Only remove seeds
 /// actually on a certified arc: the same pair can also cross elsewhere.
@@ -28,6 +28,28 @@ pub(super) fn take(
         .collect();
     sites.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut arcs = Vec::new();
+    let mut take_arc = |along_v, fixed, latitude: f64, require_seed: bool| {
+        let frame = torus
+            .frame
+            .translated(torus.frame.z * (torus.minor * latitude.sin()));
+        let radius = torus.major + torus.minor * latitude.cos();
+        let iso = patch.iso_curve(along_v, fixed);
+        if !certified(patch, &iso, along_v, fixed, frame, radius, latitude) {
+            return None;
+        }
+        let (lo, hi) = iso.domain();
+        let curve = Curve::Nurbs(Box::new(iso));
+        let before = seeds.len();
+        seeds
+            .to_mut()
+            .retain(|&p| curve.eval(curve.project(p, lo, hi)).dist(p) > tol::LINEAR);
+        (!require_seed || seeds.len() < before).then(|| SsiCurve {
+            closed: curve.eval(lo).dist(curve.eval(hi)) <= tol::LINEAR,
+            curve,
+            range: (lo, hi),
+            tangent: true,
+        })
+    };
     let mut rest = sites.as_slice();
     while let Some(&(latitude, _)) = rest.first() {
         let count = rest.partition_point(|&(v, _)| (v - latitude) * torus.minor <= tol::LINEAR);
@@ -49,28 +71,70 @@ pub(super) fn take(
         };
         let uv = wall.project(frame.origin + radial * radius);
         for (along_v, fixed) in [(true, uv.x), (false, uv.y)] {
-            let iso = patch.iso_curve(along_v, fixed);
-            let (lo, hi) = iso.domain();
-            if !certified(patch, &iso, along_v, fixed, frame, radius, latitude) {
-                continue;
+            if let Some(arc) = take_arc(along_v, fixed, latitude, true) {
+                arcs.push(arc);
+                break;
             }
-            let curve = Curve::Nurbs(Box::new(iso));
-            let before = seeds.len();
-            seeds
-                .to_mut()
-                .retain(|&p| curve.eval(curve.project(p, lo, hi)).dist(p) > tol::LINEAR);
-            if seeds.len() < before {
-                arcs.push(SsiCurve {
-                    closed: curve.eval(lo).dist(curve.eval(hi)) <= tol::LINEAR,
-                    curve,
-                    range: (lo, hi),
-                    tangent: true,
-                });
+        }
+    }
+    if arcs.is_empty() && sites.len() >= 2 {
+        // Near a fold the edge hits can be on other branches, not on
+        // the parallel itself. Look for a stationary distance to the
+        // torus core across the middle of the patch, away from its ends.
+        let uv = sites.iter().fold(crate::math::Vec2::ZERO, |sum, &(_, p)| {
+            sum + wall.project(p)
+        }) * (1.0 / sites.len() as f64);
+        let (u, v) = patch.domain();
+        for (along_v, start, range, free) in [(true, uv.x, u, v), (false, uv.y, v, u)] {
+            let mid = 0.5 * (free.0 + free.1);
+            let fixed = stationary(patch, torus, along_v, mid, start, range);
+            let p = if along_v {
+                patch.eval(fixed, mid)
+            } else {
+                patch.eval(mid, fixed)
+            };
+            if let Some(arc) = take_arc(along_v, fixed, ring.project(p).y, false) {
+                arcs.push(arc);
                 break;
             }
         }
     }
     arcs
+}
+
+/// Newton on half the squared distance to the core circle. Its
+/// derivative is (q - R r)·d where r is the radial unit vector.
+/// This proposes a parameter only; `certified` tests the entire arc.
+fn stationary(
+    patch: &NurbsSurface,
+    torus: &Torus,
+    along_v: bool,
+    mid: f64,
+    mut fixed: f64,
+    range: (f64, f64),
+) -> f64 {
+    for _ in 0..12 {
+        let (p, d, dd) = if along_v {
+            let [p, d, _, dd, ..] = patch.d2(fixed, mid);
+            (p, d, dd)
+        } else {
+            let [p, _, d, _, _, dd] = patch.d2(mid, fixed);
+            (p, d, dd)
+        };
+        let q = p - torus.frame.origin;
+        let z = torus.frame.z;
+        let radial = q - z * q.dot(z);
+        let Some(r) = radial.unit() else { break };
+        let delta = q - r * torus.major;
+        let slope =
+            delta.dot(dd) + d.norm2() - torus.major * z.cross(r).dot(d).powi(2) / radial.norm();
+        let next = fixed - delta.dot(d) / slope;
+        if !(range.0..=range.1).contains(&next) || next == fixed {
+            break;
+        }
+        fixed = next;
+    }
+    fixed
 }
 
 /// Restrict the net and its transverse derivative to the proposed
