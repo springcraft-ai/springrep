@@ -1497,8 +1497,14 @@ fn settle_on(
     if x.dist(s.eval(b.x, b.y)) > reach {
         return Settled::Unsettled;
     }
-    // The curve's own place, a hair from its point on `o`, is the same place, not a crossing.
+    // The patch box may hold the edge even when the sheet does not.
+    // A local projection onto that sheet is a second image only if
+    // it reaches the edge. Otherwise keep searching the pair.
     let own = s.project_near(x, middle(e));
+    if s.eval(own.x, own.y).dist(x) > tol::LINEAR {
+        return Settled::Unsettled;
+    }
+    // The curve's own place, a hair from its point on `o`, is the same place, not a crossing.
     let size = (e.hi - e.lo).norm() + (o.hi - o.lo).norm();
     if apart(own.x, b.x, pu).hypot(apart(own.y, b.y, pv)) <= 0.5 * size {
         return Settled::Unsettled;
@@ -1593,6 +1599,42 @@ mod tests {
         let hits = crossings(&s, &on_edge, &part, true, &|_, _| Known::Open).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].p.norm() <= tol::LINEAR);
+        assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);
+    }
+
+    #[test]
+    fn a_nearby_foot_off_the_edge_is_not_a_second_image() {
+        // At z = 1/2 the negative half of the nodal cubic meets the
+        // positive half only at t = -1, u = 1. The spatial search can
+        // nominate patches from either sheet as the edge's own.
+        let s = nodal(-2., 2.);
+        let c = Curve::BSpline(
+            crate::geom::BSpline::new(
+                3,
+                vec![-2., -2., -2., -2., 0., 0., 0., 0.],
+                vec![
+                    Vec3::new(3., -6., 0.5),
+                    Vec3::new(1. / 3., 4. / 3., 0.5),
+                    Vec3::new(-1., 2. / 3., 0.5),
+                    Vec3::new(-1., 0., 0.5),
+                ],
+            )
+            .unwrap(),
+        );
+        let face = Part {
+            patch: &|_| true,
+            at: &|_| true,
+            curve: None,
+            plane: None,
+        };
+        let edge = Part {
+            curve: Some((&c, (-1.5, -0.5))),
+            at: &|uv| (-1.5..=-0.5).contains(&uv.x) && (uv.y - 0.5).abs() <= tol::LINEAR,
+            ..face
+        };
+        let hits = crossings(&s, &edge, &face, true, &|_, _| Known::Open).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].p.dist(Vec3::Z * 0.5) <= tol::LINEAR);
         assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);
     }
 
