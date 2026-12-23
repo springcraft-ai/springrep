@@ -1908,6 +1908,9 @@ pub(super) fn tolerate(
             let gm = gap_of(&c, rm);
             if gm < gap {
                 (r, gap) = (rm, gm);
+                // The new curve has its own parameter. A widened tolerance
+                // can hide the old pcurve falling short of the next use.
+                raw.pcurves.remove(&raw.edges[e].id);
                 raw.edges[e].curve = c;
             }
         }
