@@ -110,7 +110,7 @@ pub(super) fn turned_off(body: &Brep, motion: &Motion) -> Option<Brep> {
 /// on a band `r` from its axis the paths are `r·s²/2` apart where the motion is square to the
 /// axis. Paths that [`cut::ONE_PLACE`] does not tell apart would be two edges on one line.
 pub(in super::super) fn turned_off_steady(body: &Brep, twist: &Twist) -> Option<Brep> {
-    if let Some((c, z)) = whole_ball(body) {
+    if let Some(Frame { origin: c, z, .. }) = whole_ball(body) {
         let way = twist.at(c).unit()?;
         if z.dot(way).abs() >= CONE {
             return None;
@@ -235,7 +235,7 @@ const WAYS: usize = 64;
 /// center's direction of motion over the motion. `None` where it is no such ball, or where the
 /// center moves no way on the whole.
 fn ball_turned(body: &Brep, motion: &Motion, stops: &[f64], size: f64) -> Option<Brep> {
-    let (c, z) = whole_ball(body)?;
+    let Frame { origin: c, z, .. } = whole_ball(body)?;
     let across = stops.iter().any(|&tau| {
         let tw = motion.body_twist(tau);
         let speed = tw.omega.norm() * size + tw.v.norm();
@@ -262,14 +262,11 @@ fn axis_turned(body: &Brep, c: Point3, z: Vec3, way: Vec3) -> Option<Brep> {
     Some(b)
 }
 
-/// The center and axis of `body` where it is one whole sphere.
-fn whole_ball(body: &Brep) -> Option<(Point3, Vec3)> {
-    let mut faces = body.face_ids();
-    let (Some(f), None) = (faces.next(), faces.next()) else {
-        return None;
-    };
-    match &body.face(f).surface {
-        Surface::Sphere(s) => Some((s.frame.origin, s.frame.z)),
+/// The frame of `body` where it is one whole sphere: about its center, its poles on z.
+fn whole_ball(body: &Brep) -> Option<Frame> {
+    let only = body.face_ids().next()?;
+    match &body.face(only).surface {
+        Surface::Sphere(ball) if body.face_ids().count() == 1 => Some(ball.frame),
         _ => None,
     }
 }
@@ -325,14 +322,8 @@ fn in_cone(motion: &Motion, c: Point3, axis: Vec3, (lo, hi): (f64, f64), depth: 
 /// whose axis already serves, or a motion whose twist has no bounds or leaves a stretch
 /// unproved.
 pub(super) fn ball_spans(body: &Brep, motion: &Motion) -> Option<Vec<((f64, f64), Brep)>> {
-    let mut faces = body.face_ids();
-    let (Some(f), None) = (faces.next(), faces.next()) else {
-        return None;
-    };
-    let Surface::Sphere(sphere) = &body.face(f).surface else {
-        return None;
-    };
-    let (c, z) = (sphere.frame.origin, sphere.frame.z);
+    let frame = whole_ball(body)?;
+    let (c, z) = (frame.origin, frame.z);
     let way = |t: f64| motion.body_twist(t).at(c).unit();
     let drawn = if z.dot(way(0.0)?) < 0.0 { -z } else { z };
     if in_cone(motion, c, drawn, (0.0, 1.0), HALVINGS) {
@@ -353,7 +344,7 @@ pub(super) fn ball_spans(body: &Brep, motion: &Motion) -> Option<Vec<((f64, f64)
             (hi, halved) = (0.5 * (lo + hi), halved + 1);
         };
         let cross = z.cross(axis);
-        let about = cross.unit().or_else(|| sphere.frame.x.unit())?;
+        let about = cross.unit().or_else(|| frame.x.unit())?;
         let turn = Transform::rotation(c, about, cross.norm().atan2(z.dot(axis)));
         let mut ball = body.clone();
         ball.transform(&turn);
