@@ -140,6 +140,18 @@ pub(crate) fn crossings(
     search(s, first, second, all, known, BUDGET)
 }
 
+/// All crossings along an edge on a face. Beside a cusp the patches
+/// either side of the fold can cease to be neighbours in the parameters
+/// before their hulls part in space. Let these pairs split on as at the
+/// fold itself, still under the same budget and tests for separation.
+pub(super) fn along_edge(
+    s: &NurbsSurface,
+    edge: &Part,
+    face: &Part,
+) -> Result<Vec<Crossing>, Undecided> {
+    crossings(s, edge, face, true, &|_, _| Known::Deeper)
+}
+
 /// [`crossings`], giving up past `budget` splits.
 fn search(
     s: &NurbsSurface,
@@ -1501,6 +1513,68 @@ mod tests {
     }
 
     #[test]
+    fn an_edge_leaving_a_cusp_does_not_cross_the_other_sheet() {
+        // S(u,v) = (u², v, u³ + v²). Only ±u can give the same
+        // first coordinate, and their heights differ by 2u³.
+        let b = 10.0;
+        let (h, k) = (b * b, b * b * b);
+        let net = [h, -h / 3.0, -h / 3.0, h]
+            .into_iter()
+            .zip([-k, k, -k, k])
+            .flat_map(|(x, z)| {
+                [
+                    Vec3::new(x, 0.0, z),
+                    Vec3::new(x, b / 2.0, z),
+                    Vec3::new(x, b, z + h),
+                ]
+            })
+            .collect();
+        let s = NurbsSurface::new(
+            (3, 2),
+            (
+                vec![-b, -b, -b, -b, b, b, b, b],
+                vec![0.0, 0.0, 0.0, b, b, b],
+            ),
+            (4, 3),
+            net,
+            None,
+        )
+        .unwrap();
+        // The face narrows to a cusp between u=v and u=v-v²/5.
+        // Its box reaches the other side of the fold, down to u=-10.
+        let c = Curve::BSpline(
+            crate::geom::BSpline::new(
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, b, b, b, b],
+                vec![
+                    Vec3::ZERO,
+                    Vec3::Y * (b / 3.0),
+                    Vec3::new(h / 3.0, 2.0 * b / 3.0, h / 3.0),
+                    Vec3::new(h, b, h + k),
+                ],
+            )
+            .unwrap(),
+        );
+        let edge = Part {
+            curve: Some((&c, (0.0, b))),
+            plane: None,
+            patch: &|p| {
+                let bb = p.bbox();
+                crate::boolean::csi::curve_distance(&c, (0.0, b), bb.center()).0
+                    <= 0.5 * bb.diagonal() + tol::LINEAR
+            },
+            at: &|u| (u.x - u.y).abs() <= tol::LINEAR,
+        };
+        let face = Part {
+            curve: None,
+            plane: None,
+            patch: &|_| true,
+            at: &|u| u.x <= u.y && u.x >= u.y - u.y * u.y / 5.0,
+        };
+        assert!(along_edge(&s, &edge, &face).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_boundary_iso_curve_still_meets_the_other_sheet() {
         let s = nodal(-2.0, 2.0);
         let side = s.iso_curve(false, 0.);
@@ -1525,7 +1599,7 @@ mod tests {
                 at: &|uv| uv.x < 0. && uv.y.abs() <= tol::LINEAR,
                 ..part
             };
-            let hits = crossings(&s, &on_edge, &part, true, &|_, _| Known::Open).unwrap();
+            let hits = along_edge(&s, &on_edge, &part).unwrap();
             assert_eq!(hits.len(), 1);
             assert!(hits[0].p.norm() <= tol::LINEAR);
             assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);

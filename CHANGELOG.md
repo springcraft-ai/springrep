@@ -32,6 +32,8 @@ The search for self-crossings along a spline's boundary can follow the
 edge in the surface parameters beside a fold, as on a worm thread (#932).
 It also recognizes a separately fitted spline edge that follows the
 boundary within tolerance, even with different knots or direction.
+Beside a cusp the search follows the two sides of the fold until their
+bounds separate even where their parameter boxes are no longer neighbours.
 
 `boolean::imprint` proves two copies of one spline profile lie on each other
 when the profile has many knots and lies far from the origin, as neighbouring
