@@ -1548,6 +1548,8 @@ pub(super) struct Tolerated {
     pub ranges: Vec<(f64, f64)>,
     pub vertices: Vec<f64>,
     pub edges: Vec<f64>,
+    /// Raw edge indices, since two halves can share a file id.
+    pub replaced: Vec<usize>,
     pub moved: Option<Healed>,
 }
 
@@ -1871,6 +1873,7 @@ pub(super) fn tolerate(
 ) -> std::result::Result<Tolerated, String> {
     let file = raw.clone();
     let mut ranges = Vec::with_capacity(raw.edges.len());
+    let mut replaced = Vec::new();
     let mut edges = Vec::with_capacity(raw.edges.len());
     let mut vertices = vec![tol::LINEAR; raw.points.len()];
     // The shortest edge ending at each vertex.
@@ -1910,7 +1913,7 @@ pub(super) fn tolerate(
                 (r, gap) = (rm, gm);
                 // The new curve has its own parameter. A widened tolerance
                 // can hide the old pcurve falling short of the next use.
-                raw.pcurves.remove(&raw.edges[e].id);
+                replaced.push(e);
                 raw.edges[e].curve = c;
             }
         }
@@ -1918,7 +1921,7 @@ pub(super) fn tolerate(
         // curve they are paired with, and the edge's tolerance holds them: not the midway curve,
         // whose parameter they do not share.
         if let Some(stated) = stated
-            && raw.edges[e].curve == file.edges[e].curve
+            && replaced.last() != Some(&e)
         {
             gap = gap.max(pcurve_gap(raw, e, &faces, r, stated));
         }
@@ -1959,6 +1962,7 @@ pub(super) fn tolerate(
     }
     Ok(Tolerated {
         ranges,
+        replaced,
         vertices,
         edges,
         moved: movement(&file, raw, &BTreeSet::new()),
