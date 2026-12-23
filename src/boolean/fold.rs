@@ -628,6 +628,29 @@ fn spans(c: &Curve, (t0, t1): (f64, f64)) -> Option<Vec<Span>> {
     if matches!(c, Curve::Line(_)) {
         return Some(vec![(vec![c.eval(a), c.eval(z)], (a, z))]);
     }
+    // A common side may be stored directly as an isocurve. Clipping
+    // the graph against parameter slabs requires polynomial controls.
+    if let Curve::Nurbs(n) = c {
+        if n.weights().is_some() || n.period().is_some() {
+            return None;
+        }
+        let mut cuts = vec![a];
+        cuts.extend(n.breakpoints(a, z));
+        cuts.push(z);
+        let (runs, _) = crate::geom::bezier_runs(n.degree(), n.knots(), &n.homogeneous(), &cuts)?;
+        return Some(
+            runs.into_iter()
+                .zip(cuts.windows(2))
+                .map(|(run, w)| {
+                    let points = run
+                        .into_iter()
+                        .map(|[x, y, z, _]| Vec3::new(x, y, z))
+                        .collect();
+                    (points, (w[0], w[1]))
+                })
+                .collect(),
+        );
+    }
     // An intersection edge evaluates its stored spline too. Its hull
     // bounds the actual edge used here, even after snapping a face.
     let sp = c.spline().filter(|sp| !sp.is_periodic())?;
@@ -1814,7 +1837,8 @@ mod tests {
             vec![p(-2.), p(-2.) + d(-2.) * h, p(0.) - d(0.) * h, p(0.)],
         )
         .unwrap();
-        let edge = Curve::Intersection(Box::new(IntersectionCurve {
+        let iso = Curve::Nurbs(Box::new(s.iso_curve(false, 0.5)));
+        let fitted = Curve::Intersection(Box::new(IntersectionCurve {
             approx,
             surfaces: [
                 Surface::Nurbs(Box::new(s.clone())),
@@ -1823,30 +1847,32 @@ mod tests {
                 }),
             ],
         }));
-        let (a, b) = (-1.5, -0.5);
-        let runs = spans(&edge, (b, a)).unwrap();
-        assert_eq!(runs.len(), 1);
-        let expected = [p(a), p(a) + d(a) / 3., p(b) - d(b) / 3., p(b)];
-        assert_eq!(runs[0].0.len(), 4);
-        for (q, r) in runs[0].0.iter().zip(expected) {
-            assert!(q.dist(r) <= tol::LINEAR);
+        for edge in [iso, fitted] {
+            let (a, b) = (-1.5, -0.5);
+            let runs = spans(&edge, (b, a)).unwrap();
+            assert_eq!(runs.len(), 1);
+            let expected = [p(a), p(a) + d(a) / 3., p(b) - d(b) / 3., p(b)];
+            assert_eq!(runs[0].0.len(), 4);
+            for (q, r) in runs[0].0.iter().zip(expected) {
+                assert!(q.dist(r) <= tol::LINEAR);
+            }
+            let face = Part {
+                patch: &|_| true,
+                at: &|_| true,
+                curve: None,
+                plane: None,
+            };
+            let on_edge = Part {
+                curve: Some((&edge, (a, b))),
+                patch: &|p| p.lo.x <= b && p.hi.x >= a && p.lo.y <= 0.5 && p.hi.y >= 0.5,
+                at: &|uv| uv.x < 0. && (uv.y - 0.5).abs() <= tol::LINEAR,
+                ..face
+            };
+            let hits = crossings(&s, &on_edge, &face, true, &|_, _| Known::Open).unwrap();
+            assert_eq!(hits.len(), 1, "{hits:?}");
+            assert!(hits[0].p.dist(p(-1.)) <= tol::LINEAR);
+            assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);
         }
-        let face = Part {
-            patch: &|_| true,
-            at: &|_| true,
-            curve: None,
-            plane: None,
-        };
-        let on_edge = Part {
-            curve: Some((&edge, (a, b))),
-            patch: &|p| p.lo.x <= b && p.hi.x >= a && p.lo.y <= 0.5 && p.hi.y >= 0.5,
-            at: &|uv| uv.x < 0. && (uv.y - 0.5).abs() <= tol::LINEAR,
-            ..face
-        };
-        let hits = crossings(&s, &on_edge, &face, true, &|_, _| Known::Open).unwrap();
-        assert_eq!(hits.len(), 1, "{hits:?}");
-        assert!(hits[0].p.dist(p(-1.)) <= tol::LINEAR);
-        assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);
     }
 
     // The quintic (x, y) = (t², t⁵ − 5t³ + 4t) = (t², t(t² − 1)(t² − 4)), drawn up z from 0 to 1,
