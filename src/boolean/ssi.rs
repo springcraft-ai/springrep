@@ -801,11 +801,11 @@ pub(crate) fn intersect_in(
     ctx.poll()?;
     let (curves, points) = kept::traced(faces, a, b, region, &seeds, || {
         let mut remaining = std::borrow::Cow::Borrowed(seeds.as_slice());
-        let mut arcs = parallel_arc::take(a, b, &mut remaining);
-        if let (Surface::Nurbs(p), Surface::Nurbs(q)) = (a, b) {
-            arcs.extend(common_side::take(p, q, &mut remaining));
-        }
+        let arcs = parallel_arc::take(a, b, &mut remaining);
+        let sides = common_side::take(a, b, &mut remaining);
         let (mut curves, points) = march::trace(ctx, a, b, region, &remaining)?;
+        curves.retain(|c| !sides.iter().any(|side| common_side::covers(side, c)));
+        curves.extend(sides);
         curves.extend(arcs);
         Ok((curves, points))
     })?;
