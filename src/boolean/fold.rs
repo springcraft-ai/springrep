@@ -1503,22 +1503,33 @@ mod tests {
     #[test]
     fn a_boundary_iso_curve_still_meets_the_other_sheet() {
         let s = nodal(-2.0, 2.0);
-        let edge = Curve::Nurbs(Box::new(s.iso_curve(false, 0.)));
+        let side = s.iso_curve(false, 0.);
         let part = Part {
             patch: &|_| true,
             at: &|_| true,
             curve: None,
             plane: None,
         };
-        let on_edge = Part {
-            curve: Some((&edge, (-1.5, -0.5))),
-            at: &|uv| uv.x < 0. && uv.y.abs() <= tol::LINEAR,
-            ..part
-        };
-        let hits = crossings(&s, &on_edge, &part, true, &|_, _| Known::Open).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert!(hits[0].p.norm() <= tol::LINEAR);
-        assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);
+        for offset in [0., 4e-9] {
+            let points = side
+                .control_points()
+                .iter()
+                .map(|&p| p + Vec3::Y * offset)
+                .collect();
+            let edge = Curve::Nurbs(Box::new(
+                crate::geom::NurbsCurve::new(side.degree(), side.knots().to_vec(), points, None)
+                    .unwrap(),
+            ));
+            let on_edge = Part {
+                curve: Some((&edge, (-1.5, -0.5))),
+                at: &|uv| uv.x < 0. && uv.y.abs() <= tol::LINEAR,
+                ..part
+            };
+            let hits = crossings(&s, &on_edge, &part, true, &|_, _| Known::Open).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0].p.norm() <= tol::LINEAR);
+            assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);
+        }
     }
 
     // The plane folded flat on itself, (x, y) = (u², v): its two sheets lie one on the other, and
