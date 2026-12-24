@@ -734,12 +734,17 @@ fn walk(
             pts.push((q, (ua, ub)));
             return (pts, false, None);
         }
-        // At a shallow saddle the walk can change arms without turning
+        // At a cylinder–spline saddle the walk can change arms without turning
         // more than one step allows. The first seed may be on an arm,
         // just short of the crossing. Solve from there, then check
         // that the nearest known point is itself a saddle and leads
         // to the same stationary point.
         if kind == Walk::Traced
+            && matches!(
+                (a, b),
+                (Surface::Cylinder(_), Surface::Nurbs(_))
+                    | (Surface::Nurbs(_), Surface::Cylinder(_))
+            )
             && let Some(q) = ahead_known
             && on_both(q).is_some()
             && let Some(r) = touching_point(a, b, q).or_else(|| touching_point(b, a, q))
