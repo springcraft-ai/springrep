@@ -557,13 +557,8 @@ impl IntersectionCurve {
                 .map(|_| (p, s, s.degrees().0 == 1 && s.counts().0 == 2)),
             _ => None,
         };
-        let gap = |m: Point3, near: (Vec2, Vec2)| {
-            let n = node(m, Some(near));
-            let (ua, ub) = n.uv;
-            let off = a.eval(ua.x, ua.y).dist(m).max(b.eval(ub.x, ub.y).dist(m));
-            let Some((p, s, along_u)) = section else {
-                return off;
-            };
+        let cut = |(ua, ub): UvPair| {
+            let (p, s, along_u) = section?;
             let uv = if matches!(a, Surface::Nurbs(_)) {
                 ua
             } else {
@@ -577,11 +572,13 @@ impl IntersectionCurve {
             };
             let height = |q: Point3| (q - p.frame.origin).dot(p.frame.z);
             let (h, k) = (height(start), height(end));
-            if h * k <= 0. && (h - k).abs() > tol::TANGENT * start.dist(end) {
-                off.max(m.dist(start.lerp(end, h / (h - k))))
-            } else {
-                off
-            }
+            (h * k <= 0. && (h - k).abs() > tol::TANGENT * start.dist(end))
+                .then(|| start.lerp(end, h / (h - k)))
+        };
+        let gap = |m: Point3, near: UvPair| {
+            let (ua, ub) = node(m, Some(near)).uv;
+            let off = a.eval(ua.x, ua.y).dist(m).max(b.eval(ub.x, ub.y).dist(m));
+            cut((ua, ub)).map_or(off, |q| off.max(m.dist(q)))
         };
         // The direction the branch runs at a point.
         let heading = |n: &Node| {
@@ -642,6 +639,20 @@ impl IntersectionCurve {
                     .ok_or_else(failed)
             })
             .collect::<Result<_>>()?;
+        // Closely spaced points can be within tolerance of the cut on
+        // alternating sides. Interpolating through them magnifies their
+        // offsets in the long spans next to them. Put interior points
+        // on the section itself where it is within tolerance.
+        if section.is_some() {
+            for (i, n) in nodes.iter_mut().enumerate() {
+                if (closed || (i != 0 && i != last))
+                    && let Some(p) = cut(n.uv)
+                    && p.dist(n.p) <= tol::LINEAR
+                {
+                    *n = node(p, Some(n.uv));
+                }
+            }
+        }
         // Where an open branch crosses a line along which either surface is C¹ at most, the
         // curve's curvature turns there too: a node is put where it crosses, found by halving
         // along the chord between the nodes either side, and the curve is joined only C¹ there,
@@ -1350,6 +1361,44 @@ mod tests {
                 }
                 assert!(z.c.iter().all(|e| e.abs() <= 0.1 * tol::LINEAR));
             }
+        }
+    }
+
+    #[test]
+    fn unevenly_spaced_points_follow_the_line_of_a_shallow_plane_cut() {
+        // z = x/2000 meets z = 0 along x = 0. The three closely
+        // spaced points lie on either side of the line by less than
+        // the tolerance, but an interpolant through them swings away.
+        let net = [-1., 1.]
+            .into_iter()
+            .flat_map(|x| [-1., 1.].map(move |y| Vec3::new(x, y, x / 2000.)))
+            .collect();
+        let knots = vec![-1., -1., 1., 1.];
+        let patch = Surface::Nurbs(Box::new(
+            crate::geom::NurbsSurface::new((1, 1), (knots.clone(), knots), (2, 2), net, None)
+                .unwrap(),
+        ));
+        let plane = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        let points = [
+            (0., 0.),
+            (-2e-8, 0.001),
+            (4e-8, 0.0010004),
+            (-2e-8, 0.0010008),
+            (0., 0.002),
+            (0., 0.003),
+        ]
+        .map(|(x, y)| Vec3::new(x, y, 0.));
+        for (a, b) in [(&plane, &patch), (&patch, &plane)] {
+            let c = IntersectionCurve::fit(&points, a.clone(), b.clone(), false)
+                .unwrap()
+                .approx;
+            let ctrl = c.control_points();
+            assert!(ctrl.iter().all(|p| p.x.hypot(p.z) <= tol::LINEAR));
+            assert!(ctrl.windows(2).all(|w| w[0].y <= w[1].y));
+            assert!(c.eval(c.domain().0).dist(points[0]) <= tol::LINEAR);
+            assert!(c.eval(c.domain().1).dist(points[5]) <= tol::LINEAR);
         }
     }
 
