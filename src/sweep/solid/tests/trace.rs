@@ -223,16 +223,21 @@ fn a_turn_whose_line_is_traced_round_another_is_the_turn_about_that() {
         base * size.z
     );
 
-    // One that is not convex, against the turn itself.
+    // Two that are not convex, against the turn itself: a prism, and one that is none.
+    let at_line = at(near, -0.3, 0.0);
     let [long, wide] = [("long", 3.0, 1.0), ("wide", 1.0, 2.0)]
-        .map(|(name, x, y)| block(&at(near, 0.0, 0.0), Vec3::new(x, y, 2.0), name).unwrap());
-    let body = crate::boolean::union(&long, &wide).unwrap();
+        .map(|(name, x, y)| block(&at_line, Vec3::new(x, y, 2.0), name).unwrap());
+    let ell = crate::boolean::union(&long, &wide).unwrap();
+    let mut stepped = slab_and_post();
+    stepped.transform(&crate::math::Transform::translation(at_line.origin));
     let motion = turn_in_two(Point3::new(5.0, 1.0, 0.0), Point3::ZERO, angle);
-    let b = solid(&body, &motion, "sw").unwrap();
-    assert_eq!(check::check(&b), []);
-    let whole = solid(&body, &turn(Point3::ZERO, Vec3::Z, angle), "sw").unwrap();
-    assert!(rel(measure::volume(&b), measure::volume(&whole)) < 1e-8);
-    assert!(rel(measure::area(&b), measure::area(&whole)) < 1e-8);
+    for body in [ell, stepped] {
+        let b = solid(&body, &motion, "sw").unwrap();
+        assert_eq!(check::check(&b), []);
+        let whole = solid(&body, &turn(Point3::ZERO, Vec3::Z, angle), "sw").unwrap();
+        assert!(rel(measure::volume(&b), measure::volume(&whole)) < 1e-8);
+        assert!(rel(measure::area(&b), measure::area(&whole)) < 1e-8);
+    }
 }
 
 // A path a body cannot be swept along is refused with what is wrong with it, not swept some way.
