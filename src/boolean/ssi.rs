@@ -817,7 +817,18 @@ pub(crate) fn intersect_in(
         } else {
             (a, b)
         };
-        let (mut curves, points) = march::trace(ctx, first, second, region, &remaining)?;
+        // At a corner the spline walk can turn back onto its seed
+        // and refine to a single point. In that case trace the whole
+        // pair on the cylinder with the same seeds.
+        let (mut curves, points) = match march::trace(ctx, first, second, region, &remaining) {
+            Err(crate::Error::Numerical(m))
+                if m == crate::geom::SHORT_BRANCH
+                    && matches!((first, second), (Surface::Nurbs(_), Surface::Cylinder(_))) =>
+            {
+                march::trace(ctx, second, first, region, &remaining)?
+            }
+            result => result?,
+        };
         curves.retain(|c| !sides.iter().any(|side| common_side::covers(side, c)));
         curves.extend(sides);
         curves.extend(arcs);
