@@ -8,16 +8,18 @@ use super::super::{
 };
 use crate::{
     ctx::Ctx as Run,
-    geom::NurbsSurface,
-    math::{Point3, Vec2, Vec3},
+    geom::{BSpline, NurbsSurface},
+    loft::{LoftOptions, Section, loft_with},
+    math::{Frame, Point3, Vec2, Vec3},
     measure,
     numeric::jet::Jet,
+    profile::{NamedSegment, Profile, Segment},
     sew::{Piece, Span, sew},
     sweep::{
         Motion,
         solid::{
             funnel::{self, Charted},
-            moving::all_sheets,
+            moving::{all_sheets, parted_sheets},
             trim::tests::cubic_knots,
         },
     },
@@ -208,27 +210,102 @@ fn a_swallowtail_on_a_knot_is_found() {
     assert!(read(Con::Turn(f), -1e-4) * read(Con::Turn(f), 1e-4) < 0.0);
 }
 
-/// The bell `high` tipped by `deg`, carved: valid, bounded by the body's reach, and holding the body.
-fn carved(high: f64, deg: f64, faces: usize) {
-    let (body, motion) = (bell(high), tipped(deg));
+// What a carve needs of a body's grazing curves is their sheets. The first two were refused where the body was
+// also cut along the curves at the motion's ends, for a curve that left its face, and the third for one
+// whose fit did not come near it; the others where the funnel is no graph along one parameter.
+#[test]
+fn a_bar_with_a_rounded_spline_edge_has_its_grazing_sheets() {
+    for (scale, radius, deg) in [
+        (1.0, 0.2, 10.0),
+        (1.0, 0.24, 10.0),
+        (1.4, 0.3, 55.0),
+        (1.0, 0.2, 120.0),
+        (1.4, 0.24, 75.0),
+    ] {
+        let body = super::eased::rounded_bar_of(scale, radius);
+        let sheets = all_sheets(&body, &super::tumble(deg));
+        assert!(sheets.is_ok_and(|s| s.is_some()), "{scale} {radius} {deg}");
+    }
+}
+
+/// A keel: a loft between two outlines, each a line and a spline whose inner knots are double, so that its
+/// curvature jumps there.
+fn keel() -> Brep {
+    let section = |z: f64, by: f64| {
+        let ctrl = [
+            (-3.0, 0.0),
+            (-3.0, 1.2),
+            (-1.6, 1.8),
+            (0.4, 1.7),
+            (1.8, 1.5),
+            (3.0, 0.9),
+            (3.0, 0.0),
+        ];
+        // The control points either side of a double knot lie on one line through it.
+        let ctrl = ctrl.map(|(x, y)| Vec3::new(x * by, y * by, 0.0)).to_vec();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0];
+        let curve = BSpline::new(3, knots, ctrl).unwrap();
+        let outline = vec![
+            NamedSegment::new(
+                Segment::Spline {
+                    curve,
+                    reversed: true,
+                },
+                "side",
+            ),
+            NamedSegment::line(Vec2::new(-3.0 * by, 0.0), Vec2::new(3.0 * by, 0.0), "flat"),
+        ];
+        let plane = Frame::WORLD.translated(Vec3::new(0.0, 0.0, z));
+        Section::new(Profile::outline(outline), plane)
+    };
+    let sections = [section(0.0, 1.0), section(2.0, 1.2), section(4.0, 1.1)];
+    loft_with(&sections, None, false, &LoftOptions::default(), "keel").unwrap()
+}
+
+// Across a double knot the keel's grazing sheet has a crease, which no fit goes over: refused whole, it is
+// parted there.
+#[test]
+#[ignore = "about 15 s: a loft whose curvature jumps at its knots, carved twice"]
+fn a_keel_whose_curvature_jumps_is_carved() {
+    let body = keel();
+    // Along its flat side, turning as it goes, so that the grazing curve crosses the knots.
+    let turn = Motion::Turn {
+        origin: Point3::new(0.5, 0.2, 1.0),
+        axis: Vec3::new(0.1, 0.2, 1.0),
+        from: 0.0,
+        to: 20f64.to_radians(),
+    };
+    let motion = Motion::Then(
+        Box::new(turn),
+        Box::new(Motion::Slide(Vec3::new(8.0, 2.0, 1.0))),
+    );
+    let whole = all_sheets(&body, &motion).unwrap().unwrap().len();
+    let parted = parted_sheets(&body, &motion).unwrap().unwrap().len();
+    assert!(parted > whole, "{whole} {parted}");
+    carved(&body, &motion, 13);
+}
+
+/// The body carved: of so many faces, valid, bounded by the body's reach, and holding the body.
+fn carved(body: &Brep, motion: &Motion, faces: usize) {
     let mut rep = Report::default();
-    let swept = sized::sweep_told(&Run::new(), &body, &motion, "sw", &mut rep, false).unwrap();
+    let swept = sized::sweep_told(&Run::new(), body, motion, "sw", &mut rep, false).unwrap();
     assert_eq!(crate::check::check(&swept), []);
     let v = measure::volume(&swept);
     assert!(rep.removed <= v && v <= rep.removed + rep.wall, "{v}");
     assert_eq!(swept.face_ids().count(), faces);
-    super::build::bounds_the_reach(&swept, &body, &motion);
-    super::build::holds_the_body(&swept, &body, &motion, &[0.0, 0.3, 0.6, 0.8, 1.0]);
+    super::build::bounds_the_reach(&swept, body, motion);
+    super::build::holds_the_body(&swept, body, motion, &[0.0, 0.3, 0.6, 0.8, 1.0]);
 }
 
 #[test]
-fn a_carved_low_bell_tipped_over_holds_it_and_is_bounded_by_its_reach() {
-    carved(1.5, 60.0, 19);
+fn a_carved_bar_barely_turned_holds_it_and_is_bounded_by_its_reach() {
+    let body = super::eased::rounded_bar_of(1.0, 0.2);
+    carved(&body, &super::tumble(10.0), 17);
 }
 
 #[test]
 #[ignore = "about 15 s: a bell whose grazing set takes parts along all three coordinates, either side of a \
             knot, and crosses itself, carved"]
 fn a_carved_bell_tipped_over_holds_it_and_is_bounded_by_its_reach() {
-    carved(3.0, 70.0, 24);
+    carved(&bell(3.0), &tipped(70.0), 24);
 }
