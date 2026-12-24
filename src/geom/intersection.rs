@@ -224,14 +224,32 @@ pub(crate) fn refine_on_contour(
         hb = b.project_onward_at(q, hb).0;
         let qb = b.eval(hb.x, hb.y);
         let nb = b.normal(hb.x, hb.y);
-        let g = (q - qb).dot(nb);
+        // On a tight turn beside a saddle, even a gap at world
+        // rounding can move the contour by a whole step. Measure
+        // both heights about q when a hundredth of a step across
+        // the contour changes the gap by less than that rounding.
+        let mut limit = 1e-14 * (1.0 + q.norm());
+        // Only a short step needs this: on longer steps the chord
+        // check itself allows more than the linear tolerance.
+        let length = step.norm();
+        let g = if let (Surface::Nurbs(x), Surface::Nurbs(y)) = (a, b)
+            && length > 0.
+            && 0.1 * length <= tol::LINEAR
+            && let change = 0.01 * length * su.cross(sv).unit_or_zero().cross(nb).norm()
+            && change < limit
+        {
+            limit = change;
+            x.height_from(uv.x, uv.y, q, nb) - y.height_from(hb.x, hb.y, q, nb)
+        } else {
+            (q - qb).dot(nb)
+        };
         // Off `b`'s edge its nearest point is on the boundary and the gap is not a distance.
         let on_b = q.dist(qb) <= g.abs() + 1e-3 * tol::LINEAR;
         if best.as_ref().is_some_and(|b| g.abs() >= b.0) {
             break;
         }
         best = on_b.then_some((g.abs(), q, (uv, hb)));
-        if g.abs() <= 1e-14 * (1.0 + q.norm()) {
+        if g.abs() <= limit {
             break;
         }
         let grad = Vec2::new(su.dot(nb), sv.dot(nb));
