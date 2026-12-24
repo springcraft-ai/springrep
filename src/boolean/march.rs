@@ -674,7 +674,10 @@ fn walk(
         // the chord check and keep both parameter pairs in input order.
         let contour = |step| {
             refine_on_contour(a, b, uv, step).or_else(|| {
-                if !matches!((a, b), (Surface::Nurbs(_), Surface::Nurbs(_))) {
+                if !matches!(
+                    (a, b),
+                    (Surface::Nurbs(_), Surface::Nurbs(_) | Surface::Cylinder(_))
+                ) {
                     return None;
                 }
                 refine_on_contour(b, a, (uv.1, uv.0), step).map(|(q, (v, u))| (q, (u, v)))
@@ -732,25 +735,27 @@ fn walk(
             return (pts, false, None);
         }
         // At a shallow saddle the walk can change arms without turning
-        // more than one step allows. A nearby seed only starts the
-        // contact solve: stop at a known point of the saddle itself,
-        // so the other arms can start there too.
+        // more than one step allows. The first seed may be on an arm,
+        // just short of the crossing. Solve from there, then check
+        // that the nearest known point is itself a saddle and leads
+        // to the same stationary point.
         if kind == Walk::Traced
             && let Some(q) = ahead_known
             && on_both(q).is_some()
-            && let Some(reach) = super::contact::crossing_reach(a, b, q)
             && let Some(r) = touching_point(a, b, q).or_else(|| touching_point(b, a, q))
+            && let Some(reach) = super::contact::crossing_reach(a, b, r)
             && r.dist(q) <= reach
-            && super::contact::crossing_reach(a, b, r).is_some()
             && let Some(k) = known
                 .iter()
                 .copied()
                 .min_by(|x, y| x.dist(r).total_cmp(&y.dist(r)))
-            && k.dist(r) <= tol::LINEAR
             && (tol::LINEAR..h).contains(&(k - p).dot(t))
             && (k - p).dot(t) > MAX_TURN.cos() * p.dist(k)
             && kappa * p.dist(k) <= MAX_TURN
             && let Some(kuv) = on_both(k)
+            && super::contact::crossing_on_patch(a, b, k, kuv)
+            && let Some(center) = touching_point(a, b, k).or_else(|| touching_point(b, a, k))
+            && center.dist(r) <= tol::LINEAR
             && linked(k)
         {
             pts.push((k, kuv));
@@ -1462,15 +1467,15 @@ mod tests {
             max: p + extent,
         };
         let h = 0.02;
-        for a in [0.0035, 0.004] {
+        for (a, lower) in [(0.0035, -h), (0.004, -h), (0.0035, 0.), (0.004, 0.)] {
             let net = [-1., 1.]
                 .into_iter()
-                .flat_map(|x| [-h, h].map(move |y| p + Vec3::new(x, y, a * x * y)))
+                .flat_map(|x| [lower, h].map(move |y| p + Vec3::new(x, y, a * x * y)))
                 .collect();
             let patch = Surface::Nurbs(Box::new(
                 crate::geom::NurbsSurface::new(
                     (1, 1),
-                    (vec![-1., -1., 1., 1.], vec![-h, -h, h, h]),
+                    (vec![-1., -1., 1., 1.], vec![lower, lower, h, h]),
                     (2, 2),
                     net,
                     None,
@@ -1481,13 +1486,21 @@ mod tests {
                 let x = -y / (a * (radius + (radius * radius - y * y).sqrt()));
                 p + Vec3::new(x, y, a * x * y)
             };
-            let seeds = [p, at(h), at(-h), p - Vec3::X, p + Vec3::X];
+            let (seeds, arms) = if lower < 0. {
+                ([p, at(h), at(-h), p - Vec3::X, p + Vec3::X], 4)
+            } else {
+                // A seed on the side just before the crossing is not the crossing.
+                (
+                    [p, p + Vec3::X, p - Vec3::X, at(h), p + Vec3::X * 0.0005],
+                    3,
+                )
+            };
             for (s, t) in [(&cylinder, &patch), (&patch, &cylinder)] {
                 let (curves, points) = trace(&Ctx::NONE, s, t, &region, &seeds).unwrap();
                 assert_eq!(points.len(), 1);
                 assert!(points[0].dist(p) <= tol::LINEAR);
-                assert_eq!(curves.len(), 4);
-                for &end in &seeds[1..] {
+                assert_eq!(curves.len(), arms);
+                for &end in &seeds[1..=arms] {
                     assert!(
                         curves.iter().any(|c| {
                             let x = c.curve.eval(c.range.0);
