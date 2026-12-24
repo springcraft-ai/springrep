@@ -229,14 +229,14 @@ pub(crate) fn refine_on_contour(
         // both heights about q when a hundredth of a step across
         // the contour changes the gap by less than that rounding.
         let mut limit = 1e-14 * (1.0 + q.norm());
-        // Only a short step needs this: on longer steps the chord
-        // check itself allows more than the linear tolerance.
-        let length = step.norm();
+        // In a band of contact the normals can stay parallel across
+        // the step. There is no resolvable turn to follow there.
+        let tilt = su.cross(sv).unit_or_zero().cross(nb);
         let g = if let (Surface::Nurbs(x), Surface::Nurbs(y)) = (a, b)
-            && length > 0.
-            && 0.1 * length <= tol::LINEAR
-            && let change = 0.01 * length * su.cross(sv).unit_or_zero().cross(nb).norm()
+            && let change = 0.01 * step.norm() * tilt.norm()
+            && change > 0.
             && change < limit
+            && tilt.dist(a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y))) > tol::ANGULAR
         {
             limit = change;
             x.height_from(uv.x, uv.y, q, nb) - y.height_from(hb.x, hb.y, q, nb)
