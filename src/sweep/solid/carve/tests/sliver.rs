@@ -21,7 +21,10 @@ use crate::{
 
 /// The upright prism as high as [`cube`] over the polygon `at`.
 fn prism(at: &[(f64, f64)]) -> Brep {
-    let points: Vec<Vec2> = at.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+    let mut points = Vec::with_capacity(at.len());
+    for &(x, y) in at {
+        points.push(Vec2::new(x, y));
+    }
     let names: Vec<String> = (0..at.len()).map(|k| format!("s{k}")).collect();
     let names: Vec<&str> = names.iter().map(|s| &s[..]).collect();
     let base = Frame::WORLD.translated(Vec3::new(0.0, 0.0, corner().origin.z));
