@@ -283,9 +283,15 @@ pub(crate) enum Charted {
     /// All of it along the one parameter, 0 for `u` or 1 for `v`.
     Along(usize, Funnel),
     /// Along each coordinate, `τ` too, where `f` is steepest along it, the three derivatives each taken
-    /// times the prism's side that way: each box is kept once along each that may be steepest
+    /// times the prism's side that way ([`shares`]): each box is kept once along each that may be steepest
     /// somewhere in it, and beside those along any other it is monotone along ([`Sheet::steepest`]).
-    Steepest([f64; 3], Funnel),
+    Steepest(Funnel),
+}
+
+/// The sides of a face's prism, over its parameters and the motion's instants: what each of the rate's
+/// slopes is taken times to tell which is the steepest.
+pub(crate) fn shares(uv: (Vec2, Vec2), span: (f64, f64)) -> [f64; 3] {
+    [uv.1.x - uv.0.x, uv.1.y - uv.0.y, span.1 - span.0]
 }
 
 /// The funnel of `surface` read as graphs: along one parameter where a search for that ends first, else
@@ -307,7 +313,7 @@ pub(crate) fn charted(
     motion: &Motion,
     span: (f64, f64),
 ) -> Result<Charted> {
-    let share = [uv.1.x - uv.0.x, uv.1.y - uv.0.y, span.1 - span.0];
+    let share = shares(uv, span);
     let mut searches = [Want::Along(1), Want::Along(0), Want::Steepest(share)]
         .into_iter()
         .map(|want| Search::open(surface, uv, motion, span, want))
@@ -321,7 +327,7 @@ pub(crate) fn charted(
                     return Ok(Charted::Along(along, std::mem::take(&mut search.out)));
                 }
                 (Ok(true), _) => {
-                    return Ok(Charted::Steepest(share, std::mem::take(&mut search.out)));
+                    return Ok(Charted::Steepest(std::mem::take(&mut search.out)));
                 }
                 (Ok(false), _) => {}
                 // No graph along the one parameter.

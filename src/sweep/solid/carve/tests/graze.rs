@@ -77,12 +77,11 @@ fn a_bells_funnel_is_read_by_its_steepest_coordinate() {
     let uv = (Vec2::ZERO, Vec2::new(1.0, 1.0));
     let one = funnel::solve_either(&Run::NONE, top, uv, &motion, (0.0, 1.0), false);
     assert!(one.is_err_and(|e| e.to_string().contains("may be singular")));
-    let Charted::Steepest(share, read) =
+    let Charted::Steepest(read) =
         funnel::charted(&Run::NONE, top, uv, &motion, (0.0, 1.0)).unwrap()
     else {
         panic!("a graph along one parameter");
     };
-    assert_eq!(share, [1.0; 3]);
     let sides = read
         .sheets
         .iter()

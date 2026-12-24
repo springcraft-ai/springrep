@@ -1510,7 +1510,7 @@ impl<'a> Net<'a> {
                 surface, form, out, ..
             } => {
                 // A part that ends at a knot has a surface that ends there too.
-                let whole = self.steepest(s).and(self.face_of(s));
+                let whole = self.sided(s).and(self.face_of(s));
                 let uv = whole.map_or(surface, |f| &self.faces[f].surface).project(y);
                 let x = match form {
                     ClosedForm::Line { .. } => {
@@ -1623,7 +1623,7 @@ impl<'a> Net<'a> {
             let x = place(surface, Jet3::constant(y - Point3::ZERO))?;
             Some(over.past(tau, x.value(), but))
         };
-        if let Some((boxes, surface)) = self.steepest(s) {
+        if let Some((boxes, surface)) = self.sided(s) {
             let read = || {
                 let whole = &self.faces[self.face_of(s)?].surface;
                 let near = whole.project(y);
@@ -1642,15 +1642,17 @@ impl<'a> Net<'a> {
             .map_or(0.0, |o| past(o).unwrap_or(f64::INFINITY))
     }
 
-    /// The boxes sheet `s` is solved in, and its surface, where it is the part of its face's grazing set
-    /// that is steepest along one coordinate ([`spline::Boxes::sides`]).
-    fn steepest(&self, s: usize) -> Option<(&spline::Boxes, &Surface)> {
-        self.sheets[s].solved().filter(|x| x.0.share.is_some())
+    /// The boxes sheet `s` is solved in, and its surface, where it is a part of its face's grazing set
+    /// that has sides of its own ([`spline::Boxes::sides`]).
+    fn sided(&self, s: usize) -> Option<(&spline::Boxes, &Surface)> {
+        self.sheets[s]
+            .solved()
+            .filter(|x| x.0.sides().next().is_some())
     }
 
     /// Whether sheet `s` is the chart of a part of its face's grazing set, not of all of it.
     fn is_part(&self, s: usize) -> bool {
-        self.over(s).is_some() || self.steepest(s).is_some()
+        self.over(s).is_some() || self.sided(s).is_some()
     }
 
     /// Whether each contact of `z`, a point of the curve `sys`, is in what its sheet is the chart of.
@@ -1706,7 +1708,7 @@ impl<'a> Net<'a> {
             .map(move |(by, more, _)| (Con::Cut(s, by, more), if more { -1.0 } else { 1.0 }))
             .chain(beyond.flat_map(|t| self.own_cuts(t)).map(|c| (c, 0.0)))
             .chain(
-                (self.steepest(s).into_iter())
+                (self.sided(s).into_iter())
                     .flat_map(|(boxes, _)| boxes.sides())
                     .map(move |(by, more)| (Con::Cut(s, by, more), if more { -1.0 } else { 1.0 })),
             )
@@ -1718,7 +1720,7 @@ impl<'a> Net<'a> {
             .flat_map(Room::own_sides)
             .map(move |(by, more, _)| Con::Cut(s, by, more))
             .chain(
-                (self.steepest(s).into_iter())
+                (self.sided(s).into_iter())
                     .flat_map(|(boxes, _)| boxes.own_sides())
                     .map(move |(by, more)| Con::Cut(s, by, more)),
             )
@@ -1789,7 +1791,7 @@ impl<'a> Net<'a> {
                 self.part(f, rulings, tau, pose.back_vector(p - pose.t))?
                     .diff(2)
             }
-            Con::Cut(of, by, more) if let Some((boxes, own)) = self.steepest(of) => {
+            Con::Cut(of, by, more) if let Some((boxes, own)) = self.sided(of) => {
                 // The part's own polynomials tell its sides on it alone: far past its knots they are
                 // nothing of the face's, whose own steepness goes on over them.
                 let f = self.face_of(of)?;
@@ -4133,7 +4135,7 @@ impl<'a> Net<'a> {
             let (tau, y) = self.sheets[b].generator(z.q[1])?;
             // Past a knot the first ends at, its own polynomials do not pass there: the place is told by
             // the coordinates the two share.
-            if let Some((boxes, _)) = self.steepest(a)
+            if let Some((boxes, _)) = self.sided(a)
                 && let Some(at) = self.sheets[b].solved_jet(z.q[1])
             {
                 let [u, v, _] = at.map(|x| x.value());
