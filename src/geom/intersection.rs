@@ -642,12 +642,16 @@ impl IntersectionCurve {
         // Closely spaced points can be within tolerance of the cut on
         // alternating sides. Interpolating through them magnifies their
         // offsets in the long spans next to them. Put interior points
-        // on the section itself where it is within tolerance.
+        // on the section itself. For a correction larger than the
+        // tolerance, require a forward turn between the neighbours.
         if section.is_some() {
             for (i, n) in nodes.iter_mut().enumerate() {
                 if (closed || (i != 0 && i != last))
                     && let Some(p) = cut(n.uv)
-                    && p.dist(n.p) <= tol::LINEAR
+                    && (p.dist(n.p) <= tol::LINEAR
+                        || (p - points[(i + last) % points.len()])
+                            .dot(points[(i + 1) % points.len()] - p)
+                            > 0.)
                 {
                     *n = node(p, Some(n.uv));
                 }
@@ -1367,8 +1371,9 @@ mod tests {
     #[test]
     fn unevenly_spaced_points_follow_the_line_of_a_shallow_plane_cut() {
         // z = x/2000 meets z = 0 along x = 0. The three closely
-        // spaced points lie on either side of the line by less than
-        // the tolerance, but an interpolant through them swings away.
+        // spaced points straddle the line. In the second case the
+        // middle one is more than LINEAR from the line but only
+        // 8e-11 from the sheet.
         let net = [-1., 1.]
             .into_iter()
             .flat_map(|x| [-1., 1.].map(move |y| Vec3::new(x, y, x / 2000.)))
@@ -1381,24 +1386,26 @@ mod tests {
         let plane = Surface::Plane(Plane {
             frame: Frame::WORLD,
         });
-        let points = [
-            (0., 0.),
-            (-2e-8, 0.001),
-            (4e-8, 0.0010004),
-            (-2e-8, 0.0010008),
-            (0., 0.002),
-            (0., 0.003),
-        ]
-        .map(|(x, y)| Vec3::new(x, y, 0.));
-        for (a, b) in [(&plane, &patch), (&patch, &plane)] {
-            let c = IntersectionCurve::fit(&points, a.clone(), b.clone(), false)
-                .unwrap()
-                .approx;
-            let ctrl = c.control_points();
-            assert!(ctrl.iter().all(|p| p.x.hypot(p.z) <= tol::LINEAR));
-            assert!(ctrl.windows(2).all(|w| w[0].y <= w[1].y));
-            assert!(c.eval(c.domain().0).dist(points[0]) <= tol::LINEAR);
-            assert!(c.eval(c.domain().1).dist(points[5]) <= tol::LINEAR);
+        for offset in [2e-8, 8e-8] {
+            let points = [
+                (0., 0.),
+                (-offset, 0.001),
+                (2. * offset, 0.0010004),
+                (-offset, 0.0010008),
+                (0., 0.002),
+                (0., 0.003),
+            ]
+            .map(|(x, y)| Vec3::new(x, y, 0.));
+            for (a, b) in [(&plane, &patch), (&patch, &plane)] {
+                let c = IntersectionCurve::fit(&points, a.clone(), b.clone(), false)
+                    .unwrap()
+                    .approx;
+                let ctrl = c.control_points();
+                assert!(ctrl.iter().all(|p| p.x.hypot(p.z) <= tol::LINEAR));
+                assert!(ctrl.windows(2).all(|w| w[0].y <= w[1].y));
+                assert!(c.eval(c.domain().0).dist(points[0]) <= tol::LINEAR);
+                assert!(c.eval(c.domain().1).dist(points[5]) <= tol::LINEAR);
+            }
         }
     }
 
