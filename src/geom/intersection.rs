@@ -228,12 +228,14 @@ pub(crate) fn refine_on_contour(
         // rounding can move the contour by a whole step. Measure
         // both heights about q when a hundredth of a step across
         // the contour changes the gap by less than that rounding.
+        // A long step can land at the start of a much tighter turn:
+        // keep the lateral error below a tenth of a tolerance too.
         let mut limit = 1e-14 * (1.0 + q.norm());
         // In a band of contact the normals can stay parallel across
         // the step. There is no resolvable turn to follow there.
         let tilt = su.cross(sv).unit_or_zero().cross(nb);
         let g = if let (Surface::Nurbs(x), Surface::Nurbs(y)) = (a, b)
-            && let change = 0.01 * step.norm() * tilt.norm()
+            && let change = (0.01 * step.norm()).min(0.1 * tol::LINEAR) * tilt.norm()
             && change > 0.
             && change < limit
             && tilt.dist(a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y))) > tol::ANGULAR
