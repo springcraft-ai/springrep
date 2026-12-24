@@ -278,7 +278,7 @@ fn lateral(p: Point3, (qa, na): (Point3, Vec3), (qb, nb): (Point3, Vec3)) -> Opt
     }
     let residual = nb.dot(qb - p) - na.dot(qa - p) * na.dot(nb);
     let round = 16. * f64::EPSILON * (1. + p.norm());
-    Some((residual.abs() - round).max(0.) / sine)
+    (round <= 0.125 * tol::LINEAR * sine).then(|| (residual.abs() - round).max(0.) / sine)
 }
 
 fn refine_to(
@@ -704,7 +704,46 @@ impl IntersectionCurve {
             (h * k <= 0. && (h - k).abs() > tol::TANGENT * start.dist(end))
                 .then(|| start.lerp(end, h / (h - k)))
         };
-        let splines = matches!((&a, &b), (Surface::Nurbs(_), Surface::Nurbs(_)));
+        // At a tangent patch boundary or along a stretch of contact
+        // the end is held by the boundary or by the walk. Moving the
+        // fit toward the intersection of the extended tangent planes
+        // can pull it off the patch or across the contact band.
+        let splines = if let (Surface::Nurbs(x), Surface::Nurbs(y)) = (&a, &b) {
+            let at_side = |s: &super::NurbsSurface, uv: Vec2, p: Point3| {
+                let ((u0, u1), (v0, v1)) = s.domain();
+                (s.u_period().is_none()
+                    && [u0, u1]
+                        .iter()
+                        .any(|&a| s.eval(a, uv.y).dist(p) <= tol::LINEAR))
+                    || (s.v_period().is_none()
+                        && [v0, v1]
+                            .iter()
+                            .any(|&b| s.eval(uv.x, b).dist(p) <= tol::LINEAR))
+            };
+            let at = |i: usize| node(points[i], uvs.map(|x| x[i])).uv;
+            let tangent = |(u, v): UvPair| {
+                a.normal(u.x, u.y).cross(b.normal(v.x, v.y)).norm() <= tol::TANGENT
+            };
+            // A few very short steps can be tangent even at an
+            // isolated crossing. Look for a run on the scale where
+            // a turn of radius RESOLVED departs from its tangent by
+            // a linear tolerance (squared length / radius).
+            let held = |i: usize, reverse: bool| {
+                let (u, v) = at(i);
+                tangent((u, v))
+                    && (at_side(x, u, points[i])
+                        || at_side(y, v, points[i])
+                        || (1..points.len())
+                            .map(|j| if reverse { i - j } else { j })
+                            .take_while(|&j| tangent(at(j)))
+                            .any(|j| {
+                                points[i].dist(points[j]).powi(2) >= tol::LINEAR * tol::RESOLVED
+                            }))
+            };
+            closed || (!points.is_empty() && !held(0, false) && !held(points.len() - 1, true))
+        } else {
+            false
+        };
         let across = |n: &Node| {
             let foot = |s: &Surface, w: Vec2| (s.eval(w.x, w.y), s.normal(w.x, w.y));
             lateral(n.p, foot(&a, n.uv.0), foot(&b, n.uv.1))
