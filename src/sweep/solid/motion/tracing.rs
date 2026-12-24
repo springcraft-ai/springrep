@@ -80,6 +80,15 @@ fn form(path: &Curve) -> Form<'_> {
     }
 }
 
+/// The part of a spline's span that some parameters meet.
+struct Piece {
+    /// The span, and the parameters met.
+    span: (f64, f64),
+    over: Iv,
+    /// The span's control points as a Bézier curve, homogeneous and less a point.
+    ctrl: Vec<[f64; 4]>,
+}
+
 impl Spline<'_> {
     fn domain(&self) -> (f64, f64) {
         (self.knots[self.p], self.knots[self.ctrl.len()])
@@ -127,9 +136,9 @@ impl Spline<'_> {
         c
     }
 
-    /// Its spans that `s` meets, the ends of its domain taken a rounding past: each with its control
-    /// points as a Bézier curve, homogeneous and less the point `from`.
-    fn spans(&self, s: Iv, from: Point3) -> Vec<((f64, f64), Iv, Vec<[f64; 4]>)> {
+    /// Its spans that `s` meets, less the point `from`, the first and the last taken to run on past
+    /// the ends of its domain.
+    fn spans(&self, s: Iv, from: Point3) -> Vec<Piece> {
         let n = self.ctrl.len();
         let pts: Vec<[f64; 4]> = (self.ctrl.iter().enumerate())
             .map(|(i, &q)| {
@@ -147,8 +156,11 @@ impl Spline<'_> {
                     lo: if a == lo { f64::NEG_INFINITY } else { a },
                     hi: if b == hi { f64::INFINITY } else { b },
                 };
-                let bezier = |over| (over, spline_piece(self.p, self.knots, &pts, (a, b)).1);
-                (s.meet(own).map(bezier)).map(|(over, ctrl)| ((a, b), over, ctrl))
+                s.meet(own).map(|over| Piece {
+                    span: (a, b),
+                    over,
+                    ctrl: spline_piece(self.p, self.knots, &pts, (a, b)).1,
+                })
             })
             .collect()
     }
@@ -214,7 +226,7 @@ pub(in crate::sweep::solid) fn bounds(path: &Curve, from: f64, s: Iv) -> Option<
         }
         Form::Spline(b) => {
             let mut all: Option<[[Iv; 3]; 6]> = None;
-            for (span, over, ctrl) in b.spans(s, start) {
+            for Piece { span, over, ctrl } in b.spans(s, start) {
                 // A knot put in `p` times at each end, and the start's taking and the weight's.
                 let steps = 2 * b.p + 2;
                 let a = ctrl.iter().map(|h| Vec3::new(h[0], h[1], h[2])).collect();
@@ -304,7 +316,8 @@ pub(super) fn straight(path: &Curve, range: (f64, f64)) -> Option<Vec3> {
     let dir = way.unit().filter(|_| way.norm() > tol::LINEAR)?;
     let whole = Iv::new(range.0, range.1);
     let mut far = 0.0f64;
-    for ((ka, kb), over, ctrl) in b.spans(whole, from) {
+    for Piece { span, over, ctrl } in b.spans(whole, from) {
+        let (ka, kb) = span;
         let ends = (over.lo.max(ka), over.hi.min(kb));
         if ends.0 >= ends.1 {
             continue;
