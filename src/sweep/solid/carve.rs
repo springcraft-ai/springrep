@@ -1395,7 +1395,7 @@ mod joined;
 mod rim;
 mod shared;
 mod sized;
-pub(super) use sized::sweep;
+pub(super) use sized::{sweep, tried};
 mod slid;
 mod thin;
 mod turn;
