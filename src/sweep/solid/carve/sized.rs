@@ -27,15 +27,11 @@
 //! it, but for one the solid holds deeper, which is searched to the end: a top both missed would go
 //! unseen.
 
-use super::build::{Cut, Made, Refusal, Report, Stock, moved};
-use super::joined;
+use super::build::{Cut, Made, Refusal, Report, Stock, moved, too_many};
 use super::tracks::spans;
 use super::walk::unsupported;
+use super::{MOST, joined};
 use crate::{Error, Result, ctx::Ctx as Run, math::Point3, sweep::Motion, topo::Brep};
-
-/// A carve of so many wall cells or more is not parted again: a fail-safe; a sweep not settled by then is
-/// refused, naming what kept it from being. One parting may leave a carve with more.
-const MOST: usize = 1 << 20;
 
 /// The size of the first cells for what spans `w`: a cell's half diagonal is then no more than `w/2`.
 fn size_for(w: f64) -> f64 {
@@ -46,17 +42,18 @@ fn size_for(w: f64) -> f64 {
 /// and the carve in cells of that size: the narrowest span such that a carve in cells half as wide, by
 /// which the solid is taken, comes to fewer than [`MOST`] wall cells. How many it comes to is told
 /// from a carve sized for the widest span, and again from each that led to a narrower one. Where
-/// it comes to so many for every span, the widest.
+/// it comes to so many for every span, the widest; and a size that comes to so many by itself after all
+/// is not taken.
 fn begun(stock: &Stock, spans: &[f64], rep: &mut Report) -> Result<(f64, Cut)> {
     let cut = |w: f64, rep: &mut Report| stock.cut((size_for(w), size_for(w)), rep);
     let mut w = *(spans.last()).ok_or_else(|| unsupported("a body with no edges"))?;
-    let mut own = cut(w, rep)?;
+    let mut own = cut(w, rep)?.ok_or_else(too_many)?;
     while let Some(&less) = (spans.iter())
         .find(|&&s| stock.cells_at(&own, 0.5 * size_for(s)) < MOST as f64)
         .filter(|&&s| s < w)
     {
-        w = less;
-        own = cut(w, rep)?;
+        let Some(finer) = cut(less, rep)? else { break };
+        (w, own) = (less, finer);
     }
     Ok((w, own))
 }
@@ -132,10 +129,15 @@ fn settled(
     let mut stock = stock.clone();
     let mut roomed = false;
     let mut begun = Some(begun);
+    // Why the cells before these led to no solid.
+    let mut refused = None;
     loop {
         let mut cut = match begun.take() {
             Some(cut) => cut,
-            None => stock.cut((coarse, finest), rep)?,
+            None => match stock.cut((coarse, finest), rep)? {
+                Some(cut) => cut,
+                None => return Err(refused.unwrap_or_else(too_many)),
+            },
         };
         // What is out of reach for another reason than the cells' size: come to at two sizes in a
         // row, it is taken to stay.
@@ -185,17 +187,15 @@ fn settled(
                     e.error()
                 }
             };
-            if cut.cells() >= MOST {
-                return Err(why);
-            }
             rep.rounds.push((cut.cells(), why.to_string()));
             finest *= 0.5;
-            cut = stock.part(cut, finest, rep)?;
+            match stock.part(cut, finest, rep)? {
+                Some(finer) => cut = finer,
+                None => return Err(why),
+            }
         };
-        if cut.cells() >= MOST {
-            return Err(why);
-        }
         rep.rounds.push((cut.cells(), why.to_string()));
+        refused = Some(why);
         (coarse, finest) = (0.5 * coarse, 0.5 * finest);
     }
 }

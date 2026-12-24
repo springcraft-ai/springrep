@@ -1,7 +1,9 @@
 //! Bodies with an edge far shorter than all else of them, which no carve could have cells as narrow as.
 
 use super::super::{
+    Carve, Fine,
     build::{Report, moved, sweep_between},
+    shared::carve_labeled,
     sized,
 };
 use super::{corner, cube, tumble};
@@ -225,4 +227,41 @@ fn a_body_with_no_sliver_is_carved_in_cells_of_its_narrowest_edge() {
     assert_eq!(rep.witness.tracks.all, 0);
     // The second carve's.
     assert!(rep.side <= 0.5 * 0.6 / 3f64.sqrt());
+}
+
+/// A box thin all over, slid: its area over the way it is slid square to them, each of its three sides'
+/// own, and its volume.
+#[test]
+fn a_box_a_millionth_thin_slid_any_way_has_the_volume_its_sides_sweep() {
+    let thin = 1e-6;
+    let way = Vec3::new(1.5, 0.7, 0.9);
+    for (l, w, h) in [(thin, 1.2, 0.8), (1.2, thin, 0.8), (1.2, 0.8, thin)] {
+        let body = block(&Frame::WORLD, Vec3::new(l, w, h), "box").unwrap();
+        let (b, rep) = swept(&body, &Motion::Slide(way));
+        assert!(rep.witness.tracks.all > 0 && rep.cells.0 < 10_000);
+        let want = l * w * h + w * h * way.x + l * h * way.y + l * w * way.z;
+        let v = measure::volume(&b);
+        assert!(
+            (v - want).abs() <= tol::LINEAR * measure::area(&b),
+            "{v} against {want}"
+        );
+    }
+}
+
+/// However small the cells asked for, a carve ends once a level of it comes to as many wall cells as one
+/// may have, and holds no more: here those of a speck slid a million times its size.
+#[test]
+fn a_carve_stops_at_as_many_cells_as_it_may_have() {
+    let most = 1000;
+    let label = |carve: &Carve, f: &Fine, r: f64| carve.label(f, r);
+    let made = |body: &Brep, size: f64| {
+        let motion = Motion::Slide(Vec3::new(1.5, 0.7, 0.9));
+        let carve = Carve::new(body, &motion).unwrap();
+        carve_labeled(&Ctx::NONE, (body, &motion), &carve, (size, most), &label).unwrap()
+    };
+    let speck = block(&Frame::WORLD, Vec3::new(1e-6, 1e-6, 1e-6), "speck").unwrap();
+    assert!(made(&speck, 1e-6).is_none());
+    assert!(made(&cube(), 1e-6).is_none());
+    let (out, labels) = made(&cube(), 0.5).unwrap();
+    assert!(out.fine.len() == labels.len() && labels.len() < most);
 }
