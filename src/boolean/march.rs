@@ -321,6 +321,24 @@ fn skips_in_patch(
     for (s, at0, at1) in [(a, uv.0, ruv.0), (b, uv.1, ruv.1)] {
         let Surface::Nurbs(n) = s else { continue };
         let ((u0, u1), (v0, v1)) = n.domain();
+        // At a fold the two partials can line up. The intersection
+        // tangent may then agree with a distant arm even as the patch
+        // normal turns square to it. Shorten the step before fitting
+        // across that turn. A reversal of the normal alone is harmless.
+        if len > tol::LINEAR && (matches!(a, Surface::Torus(_)) || matches!(b, Surface::Torus(_))) {
+            let area = |at: Vec2| {
+                let (_, u, v) = s.d1(at.x, at.y);
+                (u.cross(v), u.norm() * v.norm())
+            };
+            let (n0, scale0) = area(at0);
+            let (n1, scale1) = area(at1);
+            if (n0.norm() <= f64::EPSILON.sqrt() * scale0
+                || n1.norm() <= f64::EPSILON.sqrt() * scale1)
+                && n0.dot(n1).abs() < MAX_TURN.cos() * n0.norm() * n1.norm()
+            {
+                return true;
+            }
+        }
         if crosses_slit(s, at0, at1, t, tr) {
             return true;
         }
