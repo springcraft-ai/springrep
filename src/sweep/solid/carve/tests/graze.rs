@@ -1,5 +1,9 @@
 //! Spline faces whose grazing curves are no graph over either of their parameters.
 
+use super::super::{
+    Carve,
+    walk::{Con, Net, Sys},
+};
 use crate::{
     ctx::Ctx as Run,
     geom::NurbsSurface,
@@ -169,4 +173,33 @@ fn a_bells_grazing_sheets_go_over_into_each_other() {
         }
     }
     assert!(read > 500 && crossed > 20, "{read} {crossed}");
+}
+
+// Where the fold of a grazing sheet crosses a knot of its face the fold's turn jumps, here from under zero
+// to over it: a swallowtail with no place at which the turn is zero. The sheet's crossing with
+// itself starts there.
+#[test]
+fn a_swallowtail_on_a_knot_is_found() {
+    let (body, motion) = (bell(3.0), tipped(80.0));
+    let carve = Carve::new(&body, &motion).unwrap();
+    let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+    let net = Net::new(&Run::NONE, &carve, &body, sheets, 0.4).unwrap();
+    let steepest_u = |s: &usize| {
+        let of = net.sheets[*s].solved();
+        of.is_some_and(|(b, _)| b.along == 0 && b.rising)
+    };
+    let s = (0..net.sheets.len()).find(steepest_u).unwrap();
+    let f = net.face_of(s).unwrap();
+    let sys = Sys::Cross(s, s);
+    let m = net.pinch(sys).unwrap();
+    // Two places either side of the knot at 0.25, whose middle is off it.
+    let from = [Vec2::new(0.869, 0.246), Vec2::new(0.870, 0.258)];
+    let w = net.pinched(sys, m, from).unwrap().q[0];
+    assert!(
+        (w.y - 0.25).abs() <= 1e-9 && (w.x - 0.87).abs() <= 1e-3,
+        "{w:?}"
+    );
+    let read = |c: Con, by: f64| net.con(s, w + Vec2::new(0.0, by), c).unwrap().0;
+    assert!(read(Con::Bend(f), 0.0).abs() <= 1e-6 * read(Con::Bend(f), 1e-3).abs());
+    assert!(read(Con::Turn(f), -1e-4) * read(Con::Turn(f), 1e-4) < 0.0);
 }

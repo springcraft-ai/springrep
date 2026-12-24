@@ -341,6 +341,8 @@ pub(super) enum Con {
     Side(usize),
     Bend(usize),
     Turn(usize),
+    /// On a grazing sheet: where its point of the face has the parameter `u`, or `v` where so told, given.
+    Knot(bool, f64),
 }
 
 /// A curve's equations: two sheets' points meet, or one sheet's point meets a condition.
@@ -1754,6 +1756,10 @@ impl<'a> Net<'a> {
                 return Some((tau - t, way));
             }
             Con::Par(t) => return Some((q.y - t, Vec2::new(0.0, 1.0))),
+            Con::Knot(v, t) => {
+                let uv = sh.face_uv_jet(q)?;
+                (if v { uv.1 } else { uv.0 }) - Jet::constant(t)
+            }
             Con::Line { at, way } => return Some((way.cross(q - at), Vec2::new(-way.y, way.x))),
             Con::Rate(f) => {
                 let (tau, b) = sh.generator_jet(q)?;
@@ -4260,6 +4266,11 @@ impl<'a> Net<'a> {
                     _ => return None,
                 };
                 let mut w = self.onto(Sys::On(a, one), [mid, mid], &[(0, two)]);
+                if let Pinch::Swallowtail(f) = m {
+                    let far = |w: &Node| (w.q[0] - mid).norm();
+                    let knots = self.swallowtails_on_knots(a, f, mid);
+                    w = (w.into_iter().chain(knots)).min_by(|a, b| far(a).total_cmp(&far(b)));
+                }
                 // The two also run into one where the face is held in its own surface for an
                 // instant and its rate past that does not change.
                 if let Pinch::Swallowtail(f) = m
@@ -4281,6 +4292,46 @@ impl<'a> Net<'a> {
                 Some(w)
             }
         }
+    }
+
+    /// The swallowtails of the grazing sheet `s` of the spline face `f` that lie on a knot next to its place
+    /// at `q`: there the fold's turn ([`Con::Turn`]), which goes with a third derivative of the face, jumps
+    /// past zero from one of its polynomial pieces to the next, and is zero nowhere near.
+    fn swallowtails_on_knots(&self, s: usize, f: usize, q: Vec2) -> Vec<Node> {
+        let sh = &self.sheets[s];
+        let Some((u, v)) = sh.face_uv_jet(q) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for ((along_v, at), knots) in ([(false, u.value()), (true, v.value())].into_iter())
+            .zip(spline::knots(&self.faces[f].surface))
+        {
+            let k = knots.partition_point(|&t| t <= at);
+            let next = [k.checked_sub(1), Some(k)].into_iter().flatten();
+            for &t in next.filter_map(|k| knots.get(k)) {
+                // Not the ends, past which there is no other piece.
+                if t <= knots[0] || t >= knots[knots.len() - 1] {
+                    continue;
+                }
+                let knot = Con::Knot(along_v, t);
+                let Some(w) = self.onto(Sys::On(s, Con::Bend(f)), [q, q], &[(0, knot)]) else {
+                    continue;
+                };
+                // As far to either side as the turn's own differences are read over, and as much
+                // again, so that none of them is taken across the knot.
+                let turn = |side: f64| {
+                    let (_, g) = self.con(s, w.q[0], knot)?;
+                    let step = (sh.hi - sh.lo) * f64::EPSILON.cbrt();
+                    let way = g * (1.0 / g.norm());
+                    let d = way * (2.0 * side * step.x.max(step.y));
+                    Some(self.con(s, w.q[0] + d, Con::Turn(f))?.0)
+                };
+                if (turn(-1.0).zip(turn(1.0))).is_some_and(|(a, b)| a * b < 0.0) {
+                    found.push(w);
+                }
+            }
+        }
+        found
     }
 
     /// The curve's way at `z` in the sense `sense`: its determinants' own, or against it.

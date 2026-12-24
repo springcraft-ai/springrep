@@ -188,7 +188,7 @@ fn face_jet(s: &Surface, u: Jet, v: Jet) -> Option<(Jet3, Jet3)> {
 
 impl ExactSheet {
     /// The face's parameters at `q` as jets in `q`'s two coordinates, on a face's sheet.
-    fn face_uv_jet(&self, q: Vec2) -> Option<(Jet, Jet)> {
+    pub(crate) fn face_uv_jet(&self, q: Vec2) -> Option<(Jet, Jet)> {
         if let Some((pole, surface, out)) = self.round() {
             return Some(pole.place_jet(surface, out, &self.motion, q)?.1);
         }
