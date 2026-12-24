@@ -32,6 +32,7 @@ use std::{
 use super::{
     Carve, Fine, Label, Outcome, WallPoint, shared,
     thin::Built,
+    tracks::Track,
     turn,
     walk::{
         Con, Contact, HALVINGS, Net, Node, SAME, Sys, Unmet, Vertex, WallCurve, lengths, reach_of,
@@ -2364,6 +2365,7 @@ pub(super) fn moved<T>(
         carve: &carve,
         body,
         sheets,
+        tracks: Vec::new(),
     })
 }
 
@@ -2394,10 +2396,12 @@ impl From<Error> for Refusal {
 /// A body moving, its carve and its exact sheets.
 #[derive(Clone)]
 pub(super) struct Stock<'a> {
-    run: &'a Run,
+    pub run: &'a Run,
     pub carve: &'a Carve<'a>,
     pub body: &'a Brep,
     pub sheets: Vec<ExactSheet>,
+    /// What is read of the edges narrower than the cells are sized for.
+    pub tracks: Vec<Track>,
 }
 
 /// A carve's cells and their labels.
@@ -2410,6 +2414,11 @@ impl Cut {
     /// How many wall cells it is parted into.
     pub(super) fn cells(&self) -> usize {
         self.out.fine.len()
+    }
+
+    /// The side of its smallest cells.
+    pub(super) fn side(&self) -> f64 {
+        self.out.side
     }
 }
 
@@ -3106,7 +3115,7 @@ impl<'a> Stock<'a> {
         Ok(Cut { out, labels })
     }
 
-    fn net(&self, side: f64) -> Result<Net<'a>> {
+    pub(super) fn net(&self, side: f64) -> Result<Net<'a>> {
         Net::new(self.run, self.carve, self.body, self.sheets.clone(), side)
     }
 
@@ -3127,7 +3136,7 @@ impl<'a> Stock<'a> {
         let walls: Vec<Option<WallPoint>> = labels.iter().map(|l| l.wall).collect();
         let of = (self.body, self.carve.motion);
         let followed = shared::crewed(&mut net, of, |net, crew| {
-            net.follow(out, &walls, before, crew)
+            net.follow((out, &walls), &self.tracks, before, crew)
         });
         rep.search.reaches = net.reaches.get();
         rep.curves = net.curves.iter().map(|c| net.title(c.sys)).collect();
@@ -3304,7 +3313,7 @@ impl<'a> Stock<'a> {
             &self.net(side)?,
             (self.body, self.carve.motion),
             (&cut.out, &cut.labels),
-            solid,
+            (&self.tracks, solid),
             None,
         )?;
         rep.witnessed += lap(&mut clock);
@@ -3375,7 +3384,7 @@ impl<'a> Stock<'a> {
             &net,
             (self.body, self.carve.motion),
             (&cut.out, &cut.labels),
-            &solid,
+            (&self.tracks, &solid),
             Some(&drawn),
         )?;
         rep.witnessed += lap(&mut clock);

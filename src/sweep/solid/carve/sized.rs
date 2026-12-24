@@ -1,7 +1,15 @@
 //! A sweep by carving at a size of cell found from the body and the build itself.
 //!
-//! The narrowest thing the body's edges span, `w` ([`narrowest`]), sets the first cells: no larger
-//! than `w/√3`, so that a cell's half diagonal is no more than `w/2`. Cells are parted further only
+//! A cell has to tell apart what is as wide as it and no more: two pieces of the wall on two sheets,
+//! that a curve between them be looked for. Where the curve goes, and what narrower pieces hang on it,
+//! is told by the sheets themselves: every curve that leaves each corner is followed, however short
+//! ([`super::walk`]). So a short edge asks for small cells only where nothing else leads to it.
+//!
+//! The first cells are sized for something the body's edges span, `w` ([`spans`]): no larger than
+//! `w/√3`, so that a cell's half diagonal is no more than `w/2`. It is the narrowest of all where
+//! a carve that fine is within reach, and else the narrowest for which it is ([`begun`]). The edges
+//! narrower than `w` are then read along the motion ([`super::tracks`]): each point of them on the
+//! wall leads to the curves about it, and the solid has to end there. Cells are parted further only
 //! where their labels differ, and further yet while the curves and faces they lead to leave some
 //! of them unaccounted for. What comes of it is taken once cells of half the size, parted as far
 //! and once more, lead to the same corners, curves and regions, and the solid built of those
@@ -13,38 +21,44 @@
 //! diagonal is no more than `w/4`, so a ball of radius `w/4` holds the center of the cell its own
 //! center is in: no such ball lies in the one solid and outside the other. What may still differ
 //! is a pocket, a slit, a sliver, or the last opening of a hole that the motion all but closes,
-//! that holds no such ball, and no cell's center or wall point in either carve. That the curves and
-//! faces are the same at two sizes is evidence, not proof, that there is none. And a wall cell's
-//! center is taken to be as deep as the climb from its reads found it, but for one the solid holds
-//! deeper, which is searched to the end: a top both missed would go unseen.
+//! that holds no such ball, no cell's center or wall point in either carve, and no point read of a
+//! narrower edge. That the curves and faces are the same at two sizes is evidence, not proof, that
+//! there is none. And a wall cell's center is taken to be as deep as the climb from its reads found
+//! it, but for one the solid holds deeper, which is searched to the end: a top both missed would go
+//! unseen.
 
-use super::build::{Made, Refusal, Report, Stock, moved};
+use super::build::{Cut, Made, Refusal, Report, Stock, moved};
 use super::joined;
+use super::tracks::spans;
 use super::walk::unsupported;
-use crate::{Error, Result, ctx::Ctx as Run, math::Point3, measure, sweep::Motion, topo::Brep};
+use crate::{Error, Result, ctx::Ctx as Run, math::Point3, sweep::Motion, topo::Brep};
 
 /// A carve of so many wall cells or more is not parted again: a fail-safe; a sweep not settled by then is
 /// refused, naming what kept it from being. One parting may leave a carve with more.
 const MOST: usize = 1 << 20;
 
-/// The narrowest thing the edges of `body` span: of an edge between two vertices how far apart
-/// they are, of one that closes on itself its length over π, the diameter of a circle that long. A
-/// seam counts: it spans a face that has no other edge across it, as a disc's rim. `None` where
-/// the body has no edge.
-fn narrowest(body: &Brep) -> Option<f64> {
-    body.edge_ids()
-        .filter(|&e| body.edge(e).curve.is_some())
-        .map(|e| {
-            let edge = body.edge(e);
-            if edge.start == edge.end {
-                measure::edge_length(body, e) / std::f64::consts::PI
-            } else {
-                body.vertex(edge.start)
-                    .point
-                    .dist(body.vertex(edge.end).point)
-            }
-        })
-        .min_by(f64::total_cmp)
+/// The size of the first cells for what spans `w`: a cell's half diagonal is then no more than `w/2`.
+fn size_for(w: f64) -> f64 {
+    w / 3f64.sqrt()
+}
+
+/// What the first cells are sized for, of `spans`, what the body's edges span with the least first,
+/// and the carve in cells of that size: the narrowest span such that a carve in cells half as wide, by
+/// which the solid is taken, comes to fewer than [`MOST`] wall cells. How many it comes to is told
+/// from a carve sized for the widest span, and again from each that led to a narrower one. Where
+/// it comes to so many for every span, the widest.
+fn begun(stock: &Stock, spans: &[f64], rep: &mut Report) -> Result<(f64, Cut)> {
+    let cut = |w: f64, rep: &mut Report| stock.cut((size_for(w), size_for(w)), rep);
+    let mut w = *(spans.last()).ok_or_else(|| unsupported("a body with no edges"))?;
+    let mut own = cut(w, rep)?;
+    while let Some(&less) = (spans.iter())
+        .find(|&&s| stock.cells_at(&own, 0.5 * size_for(s)) < MOST as f64)
+        .filter(|&&s| s < w)
+    {
+        w = less;
+        own = cut(w, rep)?;
+    }
+    Ok((w, own))
 }
 
 /// The volume `body` sweeps as `motion` carries it, by carving: see the module's own words for
@@ -65,10 +79,19 @@ pub(crate) fn sweep_told(
     rep: &mut Report,
     once: bool,
 ) -> Result<Brep> {
-    let first = narrowest(body).ok_or_else(|| unsupported("a body with no edges"))? / 3f64.sqrt();
+    let spans = spans(body);
     let mut split = None;
+    // The cells' size that the solid is taken by, and what is read of the edges too narrow for them.
+    let mut held = (0.0, Vec::new());
     let got = moved(run, body, motion, &mut |stock| {
-        let got = settled(stock, first, name, rep);
+        let (w, cut) = begun(stock, &spans, rep)?;
+        let mut stock = stock.clone();
+        let side = 0.5 * size_for(w);
+        if spans[0] < w {
+            stock.tracks = stock.read_tracks(w, side)?;
+        }
+        held = (side, stock.tracks.clone());
+        let got = settled(&stock, (size_for(w), cut), name, rep);
         if got.as_ref().is_err_and(|e| *e != Error::Canceled) {
             split = stock.split();
         }
@@ -86,22 +109,34 @@ pub(crate) fn sweep_told(
     rep.sheets.clear();
     // Each part agrees with its own carve. What the two make together is held against one of the
     // whole body and motion, in cells as wide as the second carve of a solid built in one.
-    let side = 0.5 * first;
-    let mut hold = |stock: &Stock| stock.hold(&whole, side, rep);
-    moved(run, body, motion, &mut hold).map_err(told)?;
+    moved(run, body, motion, &mut |stock| {
+        let mut stock = stock.clone();
+        stock.tracks = held.1.clone();
+        stock.hold(&whole, held.0, rep)
+    })
+    .map_err(told)?;
     Ok(whole)
 }
 
-/// The solid two carves in a row lead to, the first in cells no larger than `first`.
-fn settled(stock: &Stock, first: f64, name: &str, rep: &mut Report) -> Result<Brep> {
+/// The solid two carves in a row lead to, the first `begun`, in cells no larger than `first`.
+fn settled(
+    stock: &Stock,
+    (first, begun): (f64, Cut),
+    name: &str,
+    rep: &mut Report,
+) -> Result<Brep> {
     let (mut coarse, mut finest) = (first, first);
     // The corners and what is made of them, as the last carve that led to any had them.
     let mut last: Option<(Vec<Point3>, Made)> = None;
     let mut before = Vec::new();
     let mut stock = stock.clone();
     let mut roomed = false;
+    let mut begun = Some(begun);
     loop {
-        let mut cut = stock.cut((coarse, finest), rep)?;
+        let mut cut = match begun.take() {
+            Some(cut) => cut,
+            None => stock.cut((coarse, finest), rep)?,
+        };
         // What is out of reach for another reason than the cells' size: come to at two sizes in a
         // row, it is taken to stay.
         let mut shape = false;
