@@ -13,7 +13,7 @@
 //! read, and to end at each on the wall ([`super::witness`]).
 //!
 //! What may still go unseen of these is what shows for less than a cell's side along its track and
-//! hangs on no curve found.
+//! hangs on no curve found. A seam is not read: the edges at its ends are, where they are narrow.
 
 use super::{
     Kind, WallPoint,
@@ -157,7 +157,10 @@ impl Net<'_> {
                 let before = (self.curves.clone(), self.corners.clone());
                 match self.seed(sys, z, crew) {
                     Err(Error::Canceled) => return Err(Error::Canceled),
-                    Err(_) => (self.curves, self.corners) = before,
+                    Err(_) => {
+                        crew.drop_orders();
+                        (self.curves, self.corners) = before;
+                    }
                     Ok(_) => {}
                 }
             }
