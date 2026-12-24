@@ -14,7 +14,7 @@ use std::sync::Arc;
 use super::super::brent;
 use crate::sweep::solid::motion::Motion;
 use crate::{
-    geom::{Curve, FirstForm, NurbsSurface, Surface},
+    geom::{Curve, FirstForm, NurbsSurface, Surface, spline_piece},
     math::{Aabb, Point3, Vec2, Vec3},
     mesh::bvh::Bvh,
     numeric::jet::{Jet, Jet3, ORDERS},
@@ -348,36 +348,93 @@ impl Local {
 /// The knots of a spline surface along `u` and along `v` strictly inside `lo` to `hi` at which a part of
 /// its grazing set that is read as a graph of the coordinate `along` over the others ends.
 ///
-/// The graph's own derivatives jump wherever it crosses one along that coordinate, askew of the other two.
-/// Where only the surface's third derivatives jump the graph's second do. Where its second do, the
-/// graph has a crease, and no fit goes over that: only those end it where it is not `steep`. Where it is,
-/// all along its own coordinate do, and those of the other parameter with such a crease, across which
-/// the coordinate the rate is steepest along may change.
+/// The graph's own derivatives jump wherever it crosses one along that coordinate, askew of the other two,
+/// each where the surface's of one order more does. A fit of cubics comes nearer such a line with the
+/// square of its spans where the graph's second derivatives jump there, and no faster than its spans
+/// where it has a crease, not with their fourth power: so it ends at every such knot where the surface's
+/// third derivatives jump. Where it is only the `steep` part, it also ends at a knot of the other
+/// parameter where the surface's second do, across which the coordinate the rate is steepest along may
+/// change.
 pub(crate) fn breaks(
     surface: &NurbsSurface,
     along: usize,
     steep: bool,
     (lo, hi): (Vec2, Vec2),
 ) -> [Vec<f64>; 2] {
-    let ((p, q), (ku, kv)) = (surface.degrees(), surface.knots());
-    let ends = |own: bool, creased: bool| {
-        if steep {
-            own || creased
-        } else {
-            own && creased
-        }
+    let of = |k: usize, knots: &[f64], (a, b): (f64, f64)| {
+        let mut inner: Vec<f64> = (knots.iter().copied())
+            .filter(|&t| t > a && t < b)
+            .collect();
+        inner.dedup();
+        inner.retain(|&t| match k == along {
+            true => parts(surface, k == 1, t, 3),
+            false => steep && parts(surface, k == 1, t, 2),
+        });
+        inner
     };
-    let of = |k: usize, degree: usize, knots: &[f64], (a, b): (f64, f64)| {
-        let mut out: Vec<f64> = Vec::new();
-        for &t in knots.iter().filter(|&&t| t > a && t < b) {
-            let many = knots.iter().filter(|&&x| x == t).count();
-            if out.last() != Some(&t) && ends(k == along, many + 1 >= degree) {
-                out.push(t);
-            }
-        }
-        out
+    let (ku, kv) = surface.knots();
+    [of(0, ku, (lo.x, hi.x)), of(1, kv, (lo.y, hi.y))]
+}
+
+/// Whether a spline surface's derivatives across its knot `t`, along `v` where so told or `u`, jump there
+/// by enough to show, up to those of the order `order`: where the polynomial piece on one side, run on
+/// over the next, departs from that by more than `tol::LINEAR` before its end by what they jump. A knot may
+/// be repeated as often as the degree and the pieces be one surface all the same, as a long thread's are.
+///
+/// The jumps along the lines of the control net bound those on the surface, which are means of them.
+fn parts(surface: &NurbsSurface, along_v: bool, t: f64, order: usize) -> bool {
+    let ((p, q), (ku, kv), (n, m)) = (surface.degrees(), surface.knots(), surface.counts());
+    let (degree, knots) = if along_v { (q, kv) } else { (p, ku) };
+    let many = knots.iter().filter(|&&x| x == t).count();
+    if many + order <= degree {
+        return false;
+    }
+    // The control points that tell the two pieces beside the knot, and their knots.
+    let Some((from, a)) = knots.iter().copied().enumerate().rfind(|k| k.1 < t) else {
+        return false;
     };
-    [of(0, p, ku, (lo.x, hi.x)), of(1, q, kv, (lo.y, hi.y))]
+    let Some(&b) = knots.get(from + many + 1) else {
+        return false;
+    };
+    let (first, last) = (from - degree, from + many);
+    let knots = &knots[first..=last + degree + 1];
+    let wide = (t - a).max(b - t);
+    let own = weighed(surface.control_points(), surface.weights());
+    let lines = if along_v { n } else { m };
+    let off = (0..lines).map(|line| {
+        let net: Vec<[f64; 4]> = (first..=last)
+            .map(|k| {
+                let (p, w) = own(if along_v { line * m + k } else { k * m + line });
+                [p.x * w, p.y * w, p.z * w, w]
+            })
+            .collect();
+        let (_, mut low) = spline_piece(degree, knots, &net, (a, t));
+        let (_, high) = spline_piece(degree, knots, &net, (t, b));
+        low.reverse();
+        // Told from the point at the knot, so that weights that jump by themselves count for nothing.
+        let at = high[0];
+        let from = |h: &[f64; 4]| {
+            let p = |k: usize| (h[k] - at[k] / at[3] * h[3]) / at[3];
+            Vec3::new(p(0), p(1), p(2))
+        };
+        // The terms of a Bezier curve's series about its first end, over the way `x` of its own length:
+        // the control points' differences there, each times the choices of so many of the degree.
+        let terms = |pts: &[[f64; 4]], x: f64| -> Vec<Vec3> {
+            let mut left: Vec<Vec3> = pts.iter().map(from).collect();
+            let mut by = 1.0;
+            (1..=order.min(degree))
+                .map(|k| {
+                    left = left.windows(2).map(|w| w[1] - w[0]).collect();
+                    by *= x * (degree + 1 - k) as f64 / k as f64;
+                    left[0] * by
+                })
+                .collect()
+        };
+        let (l, h) = (terms(&low, -wide / (t - a)), terms(&high, wide / (b - t)));
+        l.iter().zip(&h).map(|(l, h)| (*l - *h).norm()).sum::<f64>()
+    });
+    let off = off.fold(0.0, f64::max);
+    off > tol::LINEAR
 }
 
 /// The knots along `u` and along `v` between which a spline surface is one polynomial piece; none of any
