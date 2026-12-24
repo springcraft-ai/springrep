@@ -122,8 +122,9 @@ fn steep(ctx: &Ctx, f: usize) -> bool {
     change <= 1e-9 * size || (on > 0 && (on as f64) < 0.1 * ((n + 1) * m) as f64)
 }
 
-/// The most steps of Newton's a curve is carried past an end of its solved parameter by: a cap,
-/// which a zero found to rounding ends long before.
+/// The most steps of Newton's a curve is carried past an end of its solved parameter by: a stop,
+/// not a setting. The steps near a simple zero by squares, so they are down to rounding in a few;
+/// where they are not by this many the curve is not carried on there, and no point is given.
 const NEWTON: usize = 64;
 
 /// The grazing curve of face `face` over the span.
@@ -396,7 +397,9 @@ impl<'c, 'a> CharMap<'c, 'a> {
     /// the rate `g` is zero along the curve, the solved parameter moves by `−g_x / g_y` for each
     /// step of the coordinate and by `−g_τ / g_y` for each step of the instant; and where the
     /// curve has left through an end of the solved parameter, it is the zero of the rate past
-    /// that end, where the surface runs on, found by Newton's steps from the end.
+    /// that end, where the surface runs on, found by Newton's steps from the end. The rate's
+    /// derivatives are the exact ones the funnel's bounds are of ([`funnel::rate_d1`]). `None`
+    /// where the steps find no such zero, or the surface has no tangent plane.
     fn continued(&self, tau: f64, x: f64, of: (usize, usize), rising: bool) -> Option<Vec2> {
         if let Some(on) = self.solved(tau, x, of, rising) {
             return Some(on);
@@ -430,57 +433,65 @@ impl<'c, 'a> CharMap<'c, 'a> {
                 Vec2::new(0.0, h)
             }
         };
-        // The steps the slope and the rise are read over.
-        let (h, dt) = (1e-6, 1e-6 * (self.ctx.span.1 - self.ctx.span.0));
+        // The motion at the instant, with its rate, which the rate's derivatives are read from.
+        let tw = funnel::twist(self.ctx.motion, D::var(t, t))?;
+        let s = self.surface();
         let on = match self.solved(t, c, of, rising) {
             Some(on) => on,
             None => {
                 // The rate as the graph reads it, turned to rise along the solved parameter.
-                let s = self.surface();
-                let tw = self.ctx.motion.body_twist(t);
                 let turn = if rising { 1.0 } else { -1.0 };
+                let line = |y: f64| step(other, c) + step(along, y);
                 let rate = |y: f64| {
-                    let uv = step(other, c) + step(along, y);
-                    turn * s.normal(uv.x, uv.y).dot(tw.at(s.eval(uv.x, uv.y)))
+                    let uv = line(y);
+                    turn * funnel::rate(s, self.ctx.motion, uv.x, uv.y, t)
                 };
                 let (lo, hi) = reach[1];
-                let (ga, gb) = (rate(lo), rate(hi));
                 // Positive at the low end, the zero is below it; negative at the high end, above.
-                let end = if ga > 0.0 {
+                let end = if rate(lo) > 0.0 {
                     lo
-                } else if gb < 0.0 {
+                } else if rate(hi) < 0.0 {
                     hi
                 } else {
                     return None;
                 };
                 // Newton's steps from that end, to the zero the curve runs on to past it, where
                 // the surface does: the same curve, as smooth past the end as before it. No
-                // further from the end than the boxes reach along the parameter.
+                // further from the end than the boxes reach along the parameter, and nowhere
+                // the rate does not rise: past either the curve is not carried on.
                 let far = hi - lo;
                 let mut y = end;
+                let mut settled = false;
                 for _ in 0..NEWTON {
-                    let slope = (rate(y + h) - rate(y - h)) / (2.0 * h);
+                    let (g, d) = funnel::rate_d1(s, &tw, line(y))?;
+                    let slope = turn * d[along];
                     if slope <= 0.0 {
-                        break;
+                        return None;
                     }
-                    let next = (y - rate(y) / slope).clamp(end - far, end + far);
+                    let next = y - turn * g / slope;
+                    if (next - end).abs() > far {
+                        return None;
+                    }
                     let moved = (next - y).abs();
                     y = next;
+                    // The step just taken, which bounds what is left once the steps shrink by
+                    // squares, is within the rounding of the parameter it moves.
                     if moved <= 4.0 * f64::EPSILON * (y.abs() + far) {
+                        settled = true;
                         break;
                     }
                 }
-                step(other, c) + step(along, y)
+                if !settled {
+                    return None;
+                }
+                line(y)
             }
         };
         if t == tau && c == x {
             return Some(on);
         }
-        // The rate's slopes by centered differences.
-        let slope =
-            |k: usize| (self.rate(t, on + step(k, h)) - self.rate(t, on - step(k, h))) / (2.0 * h);
-        let drift = (self.rate(t + dt, on) - self.rate(t - dt, on)) / (2.0 * dt);
-        let (gy, gx) = (slope(along), slope(other));
+        let (_, d) = funnel::rate_d1(s, &tw, on)?;
+        let (gy, gx, drift) = (d[along], d[other], d[2]);
         if gy == 0.0 {
             return None;
         }
@@ -494,17 +505,12 @@ impl<'c, 'a> CharMap<'c, 'a> {
     fn part_at(&self, tau: f64, uv: Vec2, along: usize, rising: bool) -> Option<usize> {
         let g = self.ctx.faces[self.face].graph.as_ref()?;
         let p = [uv.x, uv.y, tau];
-        let off = |sh: &funnel::Sheet| {
-            (0..3)
-                .map(|k| (sh.lo[k] - p[k]).max(p[k] - sh.hi[k]).max(0.0))
-                .fold(0.0, f64::max)
-        };
         g.funnel
             .sheets
             .iter()
             .zip(&g.parts)
             .filter(|(sh, _)| sh.along == along && sh.rising == rising)
-            .min_by(|a, b| off(a.0).total_cmp(&off(b.0)))
+            .min_by(|a, b| a.0.beyond(p).total_cmp(&b.0.beyond(p)))
             .map(|(_, &part)| part)
     }
 
@@ -552,21 +558,11 @@ impl<'c, 'a> CharMap<'c, 'a> {
                 Vec2::new(x, y)
             }
         };
-        // The rate at a point of the line: the normal's part of the velocity there. A spline's
-        // point and normal are read in one evaluation, where the normal is its two partial
-        // derivatives' cross product.
+        // The rate at a point of the line: the normal's part of the velocity there.
         let rate = |y: f64| {
             let uv = at(y);
-            if let Surface::Nurbs(n) = s {
-                let (p, su, sv) = n.d1(uv.x, uv.y);
-                let c = su.cross(sv);
-                if c.norm() > 1e-12
-                    && let Some(normal) = c.unit()
-                {
-                    return normal.dot(tw.at(p));
-                }
-            }
-            s.normal(uv.x, uv.y).dot(tw.at(s.eval(uv.x, uv.y)))
+            let (p, normal) = s.eval_with_normal(uv.x, uv.y);
+            normal.dot(tw.at(p))
         };
         let mut found: Option<f64> = None;
         for (sh, &of) in g.funnel.sheets.iter().zip(&g.parts) {

@@ -1265,24 +1265,9 @@ fn spline_drum() -> crate::topo::Brep {
     use crate::geom::NurbsCurve;
     use crate::math::Point3;
     use crate::profile::{NamedSegment, Profile, Segment};
-    let h = std::f64::consts::FRAC_1_SQRT_2;
-    let pts = [
-        (1.0, 0.0),
-        (1.0, 1.0),
-        (0.0, 1.0),
-        (-1.0, 1.0),
-        (-1.0, 0.0),
-        (-1.0, -1.0),
-        (0.0, -1.0),
-        (1.0, -1.0),
-        (1.0, 0.0),
-    ];
-    let w = vec![1.0, h, 1.0, h, 1.0, h, 1.0, h, 1.0];
-    let knots = vec![
-        0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
-    ];
-    let ctrl = pts.iter().map(|&(x, y)| Point3::new(x, y, 0.0)).collect();
-    let curve = NurbsCurve::new(2, knots, ctrl, Some(w)).unwrap();
+    let (pts, w, knots) = crate::sweep::solid::funnel::tests::circle9();
+    let ctrl = pts.map(|(x, y)| Vec3::X * x + Vec3::Y * y).to_vec();
+    let curve = NurbsCurve::new(2, knots, ctrl, Some(w.to_vec())).unwrap();
     let rim = Profile::outline(vec![NamedSegment::new(
         Segment::Nurbs {
             curve,
