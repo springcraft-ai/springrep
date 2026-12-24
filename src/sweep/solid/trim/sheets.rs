@@ -208,19 +208,17 @@ impl ExactSheet {
                 ..
             } => {
                 let tw = self.twist(Jet::var(0, q.x), *still)?;
-                match (form, surface) {
-                    // The rate is affine along an extrusion's rulings, as a cylinder's.
-                    (ClosedForm::Linear { v: (v0, v1) }, Surface::Extrusion(_)) => {
-                        let local = spline::Local::of(surface, Vec2::new(q.y, *v0))?;
-                        let x = Jet::var(1, q.y);
-                        let rate = |v: f64| {
-                            let (p, n) = local.jet(x, Jet::constant(v));
-                            n.dot(tw.0.cross(p) + tw.1)
-                        };
-                        let (g0, g1) = (rate(*v0), rate(*v1));
-                        return Some((x, Jet::constant(*v0) - g0 * (v1 - v0) / (g1 - g0)));
-                    }
-                    _ => {}
+                // The rate is affine along an extrusion's rulings, as a cylinder's.
+                if let (ClosedForm::Linear { v: (v0, v1) }, Surface::Extrusion(_)) = (form, surface)
+                {
+                    let local = spline::Local::of(surface, Vec2::new(q.y, *v0))?;
+                    let x = Jet::var(1, q.y);
+                    let rate = |v: f64| {
+                        let (p, n) = local.jet(x, Jet::constant(v));
+                        n.dot(tw.0.cross(p) + tw.1)
+                    };
+                    let (g0, g1) = (rate(*v0), rate(*v1));
+                    return Some((x, Jet::constant(*v0) - g0 * (v1 - v0) / (g1 - g0)));
                 }
                 closed_uv(form, surface, *out, tw, Jet::var(1, q.y))
             }

@@ -102,9 +102,6 @@ fn solved(
             motion: motion.clone(),
         }
     };
-    let within = |s: &funnel::Sheet, lo: Vec2, hi: Vec2| {
-        s.lo[0] >= lo.x && s.hi[0] <= hi.x && s.lo[1] >= lo.y && s.hi[1] <= hi.y
-    };
     let form = funnel::spline_form(&face.surface, uv);
     let form = match (&face.surface, &form) {
         (_, Some(s)) => s,
