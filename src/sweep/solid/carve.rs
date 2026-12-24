@@ -205,93 +205,6 @@ pub(crate) struct WallPoint {
     kind: Kind,
 }
 
-/// A slide along a Bézier curve after a motion: the body, placed by the motion at `τ`, is moved by
-/// `c(τ) − c(0)`, `c` the Bézier curve of these control points over `[0, 1]`.
-#[derive(Clone, Debug)]
-pub(crate) struct Glide(pub Vec<Point3>);
-
-impl Glide {
-    /// `c(τ) − c(0)`, by de Casteljau's steps.
-    fn at(&self, tau: f64) -> Vec3 {
-        let mut p = self.0.clone();
-        for n in (1..p.len()).rev() {
-            for i in 0..n {
-                p[i] = p[i] + (p[i + 1] - p[i]) * tau;
-            }
-        }
-        p[0] - self.0[0]
-    }
-
-    /// `c′(τ)`: the Bézier curve of the control points' differences, times the degree.
-    fn rate(&self, tau: f64) -> Vec3 {
-        let n = self.0.len().saturating_sub(1);
-        let mut d: Vec<Vec3> = self
-            .0
-            .windows(2)
-            .map(|w| (w[1] - w[0]) * n as f64)
-            .collect();
-        for k in (1..d.len()).rev() {
-            for i in 0..k {
-                d[i] = d[i] + (d[i + 1] - d[i]) * tau;
-            }
-        }
-        d.first().copied().unwrap_or(Vec3::ZERO)
-    }
-
-    /// Bounds over `[0, 1]` on `|c(τ) − c(0)|` and on `|c⁽ʲ⁾|` for `j` from 1 to 4: the `j`th
-    /// derivative of a Bézier curve of degree `n` is one of degree `n − j` whose control points are
-    /// the `j`th differences of the curve's times `n!/(n − j)!`, and a Bézier curve lies in its
-    /// control points' hull.
-    fn bounds(&self) -> [f64; 5] {
-        let n = self.0.len().saturating_sub(1);
-        let mut g = [0.0; 5];
-        g[0] = self.0.iter().map(|p| p.dist(self.0[0])).fold(0.0, f64::max);
-        let mut diff: Vec<Vec3> = self.0.iter().map(|p| *p - Point3::ZERO).collect();
-        let mut scale = 1.0;
-        for (j, gj) in g.iter_mut().enumerate().skip(1) {
-            if j > n {
-                break;
-            }
-            diff = diff.windows(2).map(|w| w[1] - w[0]).collect();
-            scale *= (n + 1 - j) as f64;
-            *gj = scale * diff.iter().map(|d| d.norm()).fold(0.0, f64::max);
-        }
-        g
-    }
-
-    /// `b`, the bounds of a motion undone, made the bounds of the motion followed by the glide.
-    /// Undone, the whole is `x ↦ A(x − g(τ)) + a`, `g = c − c(0)`: its linear part is the
-    /// motion's, and Leibniz's rule bounds the derivatives of `A·g`. The body twist's turn is the
-    /// motion's, and its velocity gains `Aᵀ`-turned `g′`, whose derivative is no more than
-    /// `|A′||g′| + |g″|`.
-    fn undone(&self, b: &BackBounds) -> BackBounds {
-        let g = self.bounds();
-        let choose = |k: usize, j: usize| -> f64 {
-            (0..j).fold(1.0, |c, i| c * (k - i) as f64 / (i + 1) as f64)
-        };
-        let mut out = *b;
-        for k in 0..5 {
-            // `j` counts up one bound and down the other.
-            #[allow(clippy::needless_range_loop)]
-            for j in 0..=k {
-                out.shift[k] += choose(k, j) * b.lin[k - j] * g[j];
-            }
-        }
-        out.v[0] += g[1];
-        out.v[1] += b.lin[1] * g[1] + g[2];
-        out
-    }
-}
-
-/// Where `motion`, then `glide`, puts the body at `τ`.
-fn pose_of(motion: &Motion, glide: Option<&Glide>, tau: f64) -> Transform {
-    let pose = motion.rate(tau).0;
-    match glide {
-        Some(g) => pose.then(&Transform::translation(g.at(tau))),
-        None => pose,
-    }
-}
-
 /// The runs of `n` equal ones of the motion that hold the instants from `x` to `y`, and one more either
 /// side: a place a rounding short of a run's end may be read as in the next, or the other way.
 fn runs_over(n: usize, x: f64, y: f64) -> std::ops::RangeInclusive<usize> {
@@ -342,7 +255,6 @@ pub(crate) struct Carve<'a> {
     shape: Shape<'a>,
     parts: Body<'a>,
     motion: &'a Motion,
-    glide: Option<Glide>,
     span: (f64, f64),
     steady: Option<(Twist, Transform)>,
     bounds: Option<BackBounds>,
@@ -363,28 +275,17 @@ impl<'a> Carve<'a> {
     /// The carve of `body` moved by `motion` over `τ ∈ [0, 1]`, where its depth can be read, its
     /// faces meshed and the motion's speeds bounded; else `None`.
     pub(crate) fn new(body: &'a Brep, motion: &'a Motion) -> Option<Carve<'a>> {
-        Self::with(body, motion, Shape::of(body)?, None)
+        Self::with(body, motion, Shape::of(body)?)
     }
 
-    fn with(
-        body: &'a Brep,
-        motion: &'a Motion,
-        shape: Shape<'a>,
-        glide: Option<Glide>,
-    ) -> Option<Carve<'a>> {
+    fn with(body: &'a Brep, motion: &'a Motion, shape: Shape<'a>) -> Option<Carve<'a>> {
         let parts = Body::of(body)?;
-        let steady = motion
-            .steady()
-            .filter(|_| glide.is_none())
-            .map(|tw| (tw, motion.rate(0.0).0.inverse()));
-        let bounds = match &glide {
-            Some(g) => motion.back_bounds().map(|b| g.undone(&b)),
-            None => motion.back_bounds(),
-        };
+        let steady = motion.steady().map(|tw| (tw, motion.rate(0.0).0.inverse()));
+        let bounds = motion.back_bounds();
         if steady.is_none() && bounds.is_none() {
             return None;
         }
-        let stretches = motion.stretches().filter(|_| glide.is_none());
+        let stretches = motion.stretches();
         let bb = measure::bbox(body);
         let c0 = bb.min + (bb.max - bb.min) * 0.5;
         let rho = 0.5 * bb.diagonal();
@@ -406,7 +307,7 @@ impl<'a> Carve<'a> {
         let grown = Vec3::new(grow, grow, grow);
         let mut swept = Aabb::EMPTY;
         for k in 0..n {
-            let at = pose_of(motion, glide.as_ref(), (k as f64 + 0.5) / n as f64).point(c0);
+            let at = motion.rate((k as f64 + 0.5) / n as f64).0.point(c0);
             swept.add(at - grown);
             swept.add(at + grown);
         }
@@ -417,7 +318,6 @@ impl<'a> Carve<'a> {
             shape,
             parts,
             motion,
-            glide,
             span: (0.0, 1.0),
             steady,
             bounds,
@@ -437,18 +337,12 @@ impl<'a> Carve<'a> {
 
     /// Where the body is at `τ`.
     pub(crate) fn pose(&self, tau: f64) -> Transform {
-        pose_of(self.motion, self.glide.as_ref(), tau)
+        self.motion.rate(tau).0
     }
 
-    /// Where the body is at `τ`, and its velocity there. A glide `g` after the motion leaves the
-    /// turn as it is and makes the velocity at `p` that of the motion at `p − g`, plus `g′`.
+    /// Where the body is at `τ`, and its velocity there.
     pub(crate) fn rate(&self, tau: f64) -> (Transform, Twist) {
-        let (_, twist) = self.motion.rate(tau);
-        let v = match &self.glide {
-            Some(g) => twist.v - twist.omega.cross(g.at(tau)) + g.rate(tau),
-            None => twist.v,
-        };
-        (self.pose(tau), Twist { v, ..twist })
+        self.motion.rate(tau)
     }
 
     /// How deep the body at `τ` holds `p`.
@@ -515,11 +409,8 @@ impl<'a> Carve<'a> {
             .fold(0.0, f64::max)
     }
 
-    /// [`Motion::back_path`] of `p` over the instants from `x` to `y`, where no glide follows.
+    /// [`Motion::back_path`] of `p` over the instants from `x` to `y`.
     fn path(&self, p: Point3, (x, y): (f64, f64)) -> Option<[f64; 3]> {
-        if self.glide.is_some() {
-            return None;
-        }
         self.motion.back_path(p, 0.5 * (x + y), 0.5 * (y - x))
     }
 
@@ -539,12 +430,8 @@ impl<'a> Carve<'a> {
         own.or(self.bounds.as_ref().map(|b| b.of(3, p.norm())))
     }
 
-    /// The first two derivatives of `M(τ)⁻¹·p` along `τ`; `None` as for [`Motion::pose_jet`], or where a
-    /// glide follows.
+    /// The first two derivatives of `M(τ)⁻¹·p` along `τ`; `None` as for [`Motion::pose_jet`].
     fn going(&self, p: Point3, tau: f64) -> Option<[Vec3; 2]> {
-        if self.glide.is_some() {
-            return None;
-        }
         let pose = self.motion.pose_jet(Jet::var(0, tau))?;
         let y = pose.back_vector(Jet3::constant(p - Point3::ZERO) - pose.t);
         Some([1, 2].map(|k| {

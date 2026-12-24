@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+`Motion::Trace` carries a swept body along any curve without turning it,
+so every point of it traces a copy of the path; after turns, in
+`Motion::Then`, it moves the point they turn about.
+
 Sweeping a body by carving takes the smooth edges of rounds as they are
 built: tangent to within the tolerance directions along surfaces are
 told apart by, no longer to rounding, and along an ellipse or a spline
