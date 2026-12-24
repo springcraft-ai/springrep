@@ -705,7 +705,7 @@ impl IntersectionCurve {
                 .then(|| start.lerp(end, h / (h - k)))
         };
         // At a tangent patch boundary or along a stretch of contact
-        // the end is held by the boundary or by the walk. Moving the
+        // the trace is held by the boundary or by the walk. Moving the
         // fit toward the intersection of the extended tangent planes
         // can pull it off the patch or across the contact band.
         let splines = if let (Surface::Nurbs(x), Surface::Nurbs(y)) = (&a, &b) {
@@ -728,19 +728,18 @@ impl IntersectionCurve {
             // isolated crossing. Look for a run on the scale where
             // a turn of radius RESOLVED departs from its tangent by
             // a linear tolerance (squared length / radius).
-            let held = |i: usize, reverse: bool| {
+            let mut start = None;
+            !(0..points.len()).any(|i| {
                 let (u, v) = at(i);
-                tangent((u, v))
-                    && (at_side(x, u, points[i])
-                        || at_side(y, v, points[i])
-                        || (1..points.len())
-                            .map(|j| if reverse { i - j } else { j })
-                            .take_while(|&j| tangent(at(j)))
-                            .any(|j| {
-                                points[i].dist(points[j]).powi(2) >= tol::LINEAR * tol::RESOLVED
-                            }))
-            };
-            closed || (!points.is_empty() && !held(0, false) && !held(points.len() - 1, true))
+                if !tangent((u, v)) {
+                    start = None;
+                    return false;
+                }
+                let p = points[i];
+                let end = !closed && (i == 0 || i + 1 == points.len());
+                (end && (at_side(x, u, p) || at_side(y, v, p)))
+                    || p.dist(*start.get_or_insert(p)).powi(2) >= tol::LINEAR * tol::RESOLVED
+            })
         } else {
             false
         };
