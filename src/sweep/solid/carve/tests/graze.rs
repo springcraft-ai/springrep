@@ -2,12 +2,15 @@
 
 use super::super::{
     Carve,
+    build::Report,
+    sized,
     walk::{Con, Net, Sys},
 };
 use crate::{
     ctx::Ctx as Run,
     geom::NurbsSurface,
     math::{Point3, Vec2, Vec3},
+    measure,
     numeric::jet::Jet,
     sew::{Piece, Span, sew},
     sweep::{
@@ -204,4 +207,29 @@ fn a_swallowtail_on_a_knot_is_found() {
     let read = |c: Con, by: f64| net.con(s, w + Vec2::new(0.0, by), c).unwrap().0;
     assert!(read(Con::Bend(f), 0.0).abs() <= 1e-6 * read(Con::Bend(f), 1e-3).abs());
     assert!(read(Con::Turn(f), -1e-4) * read(Con::Turn(f), 1e-4) < 0.0);
+}
+
+/// The bell `high` tipped by `deg`, carved: valid, bounded by the body's reach, and holding the body.
+fn carved(high: f64, deg: f64, faces: usize) {
+    let (body, motion) = (bell(high), tipped(deg));
+    let mut rep = Report::default();
+    let swept = sized::sweep_told(&Run::new(), &body, &motion, "sw", &mut rep, false).unwrap();
+    assert_eq!(crate::check::check(&swept), []);
+    let v = measure::volume(&swept);
+    assert!(rep.removed <= v && v <= rep.removed + rep.wall, "{v}");
+    assert_eq!(swept.face_ids().count(), faces);
+    super::build::bounds_the_reach(&swept, &body, &motion);
+    super::build::holds_the_body(&swept, &body, &motion, &[0.0, 0.3, 0.6, 0.8, 1.0]);
+}
+
+#[test]
+fn a_carved_low_bell_tipped_over_holds_it_and_is_bounded_by_its_reach() {
+    carved(1.5, 60.0, 19);
+}
+
+#[test]
+#[ignore = "about 15 s: a bell whose grazing set takes parts along all three coordinates, either side of a \
+            knot, and crosses itself, carved"]
+fn a_carved_bell_tipped_over_holds_it_and_is_bounded_by_its_reach() {
+    carved(3.0, 70.0, 24);
 }

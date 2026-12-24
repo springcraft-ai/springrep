@@ -1789,8 +1789,12 @@ impl<'a> Net<'a> {
                 self.part(f, rulings, tau, pose.back_vector(p - pose.t))?
                     .diff(2)
             }
-            Con::Cut(of, by, more) if let Some((boxes, surface)) = self.steepest(of) => {
-                let at = if self.face_of(s) == self.face_of(of) && sh.solved().is_some() {
+            Con::Cut(of, by, more) if let Some((boxes, own)) = self.steepest(of) => {
+                // The part's own polynomials tell its sides on it alone: far past its knots they are
+                // nothing of the face's, whose own steepness goes on over them.
+                let f = self.face_of(of)?;
+                let surface = if s == of { own } else { &self.faces[f].surface };
+                let at = if self.face_of(s) == Some(f) && sh.solved().is_some() {
                     sh.solved_jet(q)?
                 } else {
                     let (tau, b) = sh.generator_jet(q)?;
