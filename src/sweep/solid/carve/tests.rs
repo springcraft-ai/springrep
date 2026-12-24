@@ -320,7 +320,8 @@ fn sampled(carve: &Carve, p: Point3, n: usize) -> f64 {
 // Golden section asks the depth alone, no slope: no top it finds in a cell's runs stands higher
 // than the one climbed to, and a wall point stands where its label's body point is carried to, and
 // is held deeper than the tolerance at no instant golden section finds. A top between two reads
-// may still be passed over, as in one cell of the thread; the solid's witness tells such a point.
+// may still be passed over where the depth slopes the same way at both, as in one cell of the thread;
+// the solid's witness tells such a point.
 #[test]
 fn climbed_labels_reach_the_tops_golden_section_finds_and_stand_on_the_wall() {
     let slid = Motion::Slide(Vec3::new(8.0, 3.0, 0.0));
@@ -337,7 +338,10 @@ fn climbed_labels_reach_the_tops_golden_section_finds_and_stand_on_the_wall() {
         let found = |cell: &Fine, p: Point3| {
             let s = carve.speed(p);
             (cell.runs.iter())
-                .flat_map(|run| Carve::peaks(run).into_iter().map(move |x| (run, x.bracket)))
+                .flat_map(|run| {
+                    let tops = carve.peaks(cell.center, run, 3.0 * out.radius);
+                    tops.into_iter().map(move |x| (run, x.bracket))
+                })
                 .map(|(run, x)| carve.search(p, s, x, (run.a, run.b), 3.0 * out.radius).f)
                 .fold(f64::NEG_INFINITY, f64::max)
         };
@@ -359,11 +363,30 @@ fn climbed_labels_reach_the_tops_golden_section_finds_and_stand_on_the_wall() {
     }
 }
 
+// A wall point may be held deep at an instant its cell's center has no top near: at none sampled over
+// the cell's runs is one held deeper than the tolerance, read for itself where the center was.
+#[test]
+fn a_wall_point_is_held_deep_at_no_instant_its_own_reads_show() {
+    for (body, motion) in [(cube(), tumble(75.0)), (ell(), tumble(40.0))] {
+        let carve = Carve::new(&body, &motion).unwrap();
+        let out = carve.carve(carve.size / 8.0);
+        for cell in &out.fine {
+            let Some(w) = carve.label(cell, out.radius).wall else {
+                continue;
+            };
+            for run in &cell.runs {
+                for k in 0..=1000 {
+                    let t = run.a + (run.b - run.a) * k as f64 / 1000.0;
+                    assert!(carve.exact(w.p, t, 3.0 * out.radius).0 <= tol::LINEAR);
+                }
+            }
+        }
+    }
+}
+
 // A body tumbling along a curved path: its velocity is what its place's difference quotient
 // tends to, and each label's wall point stands where its body point is carried to by both, held
-// deeper than the tolerance at none of the instants sampled. One is, by 0.013 in a cell 0.84 in
-// radius: its center's reads, spaced by how fast it goes along its own path, pass over a second top
-// between two of them, as in [`climbed_labels_reach_the_tops_golden_section_finds_and_stand_on_the_wall`].
+// deeper than the tolerance at none of the instants sampled.
 #[test]
 fn labels_of_a_tumbling_body_follow_its_path() {
     let path = along_bezier([
@@ -383,16 +406,15 @@ fn labels_of_a_tumbling_body_follow_its_path() {
         assert!((quotient - twist.at(pose.point(y))).norm() < 1e-6);
     }
     let out = carve.carve(carve.size / 8.0);
-    let (mut walls, mut buried) = (0, 0);
+    let mut walls = 0;
     for cell in &out.fine {
         let Some(w) = carve.label(cell, out.radius).wall else {
             continue;
         };
         walls += 1;
         assert!(carve.pose(w.tau).point(w.foot).dist(w.p) <= w.off.abs() + tol::LINEAR);
-        buried += usize::from(sampled(&carve, w.p, 200) > tol::LINEAR);
+        assert!(sampled(&carve, w.p, 200) <= tol::LINEAR);
     }
-    assert!(buried <= 1, "{buried} of {walls}");
     assert!(walls * 5 > out.fine.len() * 4, "{walls}");
 }
 

@@ -894,36 +894,62 @@ impl<'a> Carve<'a> {
         Ok(best)
     }
 
-    /// The tops the reads of a run show: the reads no less than those beside them, each with the
-    /// bracket the ones beside it make, or the run's ends, and its share of the run, from the
-    /// least read between it and the top before to the least between it and the next.
-    fn peaks(run: &Run) -> Vec<Peak> {
-        let at = |k: usize| run.reads[k];
-        let n = run.reads.len();
+    /// The tops the reads of a run of the instants of `c` show, each with its bracket, and its share
+    /// of the run, from the least read between it and the top before to the least between it and the
+    /// next.
+    ///
+    /// The slopes at the reads tell of tops the depths alone do not: where the depths fall from read
+    /// to read all along and the slopes turn between two of them, there is a top between those
+    /// ([`climb::turns`]). A read whose slope is not told, `radius` off the body or more, or beside an
+    /// edge, is a top where it is no less than those beside it, as is an end the depth falls from into
+    /// the run.
+    fn peaks(&self, c: Point3, run: &Run, radius: f64) -> Vec<Peak> {
+        let reads: Vec<(f64, f64, Option<f64>)> = (run.reads.iter())
+            .map(|&(t, f)| (t, f, self.at(c, t, radius).slope))
+            .collect();
+        let n = reads.len();
+        let between: Vec<bool> = (reads.windows(2))
+            .map(|w| climb::turns((w[0].1, w[0].2), (w[1].1, w[1].2)))
+            .collect();
         let mut out: Vec<Peak> = Vec::new();
-        // The least read since the last top.
-        let mut low = (run.a, f64::INFINITY);
-        for k in 0..n {
-            let (t, f) = at(k);
-            if f <= low.1 {
-                low = (t, f);
-            }
-            if (k > 0 && at(k - 1).1 >= f) || (k + 1 < n && at(k + 1).1 > f) {
-                continue;
-            }
+        // The read that ends the last top's bracket.
+        let mut past = 0;
+        let mut push = |(x, y): (usize, usize), (from, most): (f64, f64), bracket| {
+            let low = (past..=x.max(past))
+                .min_by(|&i, &j| reads[i].1.total_cmp(&reads[j].1))
+                .map_or(run.a, |k| reads[k].0);
             if let Some(last) = out.last_mut() {
-                last.share.1 = low.0;
+                last.share.1 = low;
             }
             out.push(Peak {
-                from: t,
-                most: f,
-                bracket: (
-                    if k == 0 { run.a } else { at(k - 1).0 },
-                    if k + 1 == n { run.b } else { at(k + 1).0 },
-                ),
-                share: (if out.is_empty() { run.a } else { low.0 }, run.b),
+                from,
+                most,
+                bracket,
+                share: (if out.is_empty() { run.a } else { low }, run.b),
             });
-            low = (t, f);
+            past = y;
+        };
+        for k in 0..n {
+            let (t, f, slope) = reads[k];
+            let (before, after) = (k > 0 && between[k - 1], k + 1 < n && between[k]);
+            let most = (k == 0 || reads[k - 1].1 < f) && (k + 1 == n || reads[k + 1].1 <= f);
+            // An end the depth falls from into the run.
+            let end = (k == 0 && slope.is_some_and(|s| s <= 0.0))
+                || (k + 1 == n && slope.is_some_and(|s| s >= 0.0));
+            if end || most && !before && !after {
+                let bracket = (
+                    if k == 0 { run.a } else { reads[k - 1].0 },
+                    if k + 1 == n { run.b } else { reads[k + 1].0 },
+                );
+                // Where there is a top beside it too, it ends where that one's bracket starts.
+                let x = if before { k } else { k.saturating_sub(1) };
+                let y = if after { k } else { (k + 1).min(n - 1) };
+                push((x, y), (t, f), bracket);
+            }
+            if after {
+                let (u, g, _) = reads[k + 1];
+                push((k, k + 1), if f >= g { (t, f) } else { (u, g) }, (t, u));
+            }
         }
         out
     }
@@ -940,7 +966,7 @@ impl<'a> Carve<'a> {
         let mut out = Vec::new();
         for run in &cell.runs {
             let s = pace.over(run.a, run.b);
-            for peak in Self::peaks(run) {
+            for peak in self.peaks(cell.center, run, 3.0 * r) {
                 let (x0, x1) = peak.bracket;
                 let rise = s * (peak.from - x0).max(x1 - peak.from);
                 if peak.most + rise < most - 2.0 * r {
@@ -1034,7 +1060,11 @@ impl<'a> Carve<'a> {
                 let (on, part) = (pose.point(at), Part::Edge(e));
                 let moved = on.dist(c);
                 let put = (at, part, false);
-                if moved <= r && self.stands((on, moved), m.t, put, &live, radius).is_none() {
+                if moved <= r
+                    && self
+                        .stands((on, moved), m.t, put, (&live, &cell.runs), radius)
+                        .is_none()
+                {
                     m.foot = Some(Foot { at, part, ..foot });
                     (p, d, settled, why) = (on, 0.0, true, 1);
                     break;
@@ -1093,7 +1123,7 @@ impl<'a> Carve<'a> {
                     let on = placed(foot.at, m.t);
                     // An edge nearest to a point inside is one the body is concave along.
                     let put = (foot.at, foot.part, true);
-                    let higher = self.stands((on, moved), m.t, put, &live, radius);
+                    let higher = self.stands((on, moved), m.t, put, (&live, &cell.runs), radius);
                     if higher.is_none() {
                         (p, d, settled, why) = (on, 0.0, true, 1);
                         break;

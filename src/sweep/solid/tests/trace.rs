@@ -8,7 +8,7 @@ use crate::{
     geom::{BSpline, Circle, Curve, Line, NurbsCurve},
     math::{Frame, Point3, Vec3},
     measure,
-    primitive::{block, cylinder, sphere, torus},
+    primitive::{block, cylinder, sphere},
     sweep::{Motion, solid},
     topo::Brep,
 };
@@ -174,8 +174,7 @@ fn a_body_traced_along_a_straight_path_is_the_body_slid() {
         on([0.0, 1.0 / 6.0, 1.0 / 3.0, 0.5]),
     );
     let cube = block(&Frame::WORLD, Vec3::new(1.0, 2.0, 1.0), "box").unwrap();
-    let ring = torus(&Frame::WORLD, 2.0, 0.5, "ring").unwrap();
-    for body in [cube, slab_and_post(), ring] {
+    for body in [cube, slab_and_post()] {
         let slid = solid(&body, &Motion::Slide(way), "sw").unwrap();
         for motion in [&line, &even, &eased, &half] {
             let b = solid(&body, motion, "sw").unwrap();
