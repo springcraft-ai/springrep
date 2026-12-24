@@ -1514,73 +1514,6 @@ mod tests {
     };
 
     #[test]
-    fn a_shallow_crossing_of_two_spline_patches_follows_the_quartic() {
-        use crate::geom::{NurbsSurface, bernstein::Net, bezier_runs};
-        // One patch is flat. The other has z = (y - x⁴)/2000:
-        // only the last Bernstein coefficient of x⁴ is nonzero.
-        let patch = |slope: f64| {
-            let net = (0..=4)
-                .flat_map(|i| {
-                    let x = f64::from(i) / 4.;
-                    let fourth = if i == 4 { 1. } else { 0. };
-                    [-1., 2.].map(move |y| Vec3::new(x, y, slope * (y - fourth)))
-                })
-                .collect();
-            Surface::Nurbs(Box::new(
-                NurbsSurface::new(
-                    (4, 1),
-                    (
-                        vec![0., 0., 0., 0., 0., 1., 1., 1., 1., 1.],
-                        vec![-1., -1., 2., 2.],
-                    ),
-                    (5, 2),
-                    net,
-                    None,
-                )
-                .unwrap(),
-            ))
-        };
-        let (flat, tilted) = (patch(0.), patch(0.0005));
-        let points: Vec<_> = (0..=8)
-            .map(|i| {
-                let x = f64::from(i) / 8.;
-                Vec3::new(x, x.powi(4), 0.)
-            })
-            .collect();
-        for (a, b) in [(&flat, &tilted), (&tilted, &flat)] {
-            let c = IntersectionCurve::fit(&points, a.clone(), b.clone(), false)
-                .unwrap()
-                .approx;
-            let mut cuts = c.knots().to_vec();
-            cuts.dedup();
-            let ctrl: Vec<_> = c
-                .control_points()
-                .iter()
-                .map(|p| [p.x, p.y, p.z, 1.])
-                .collect();
-            let (runs, _) = bezier_runs(c.degree(), c.knots(), &ctrl, &cuts).unwrap();
-            assert_eq!(runs.len(), cuts.len() - 1);
-            assert!(c.eval(cuts[0]).dist(Vec3::ZERO) <= tol::LINEAR);
-            assert!(c.eval(*cuts.last().unwrap()).dist(Vec3::new(1., 1., 0.)) <= tol::LINEAR);
-            // Bound y − x⁴ on the entire span at the fitted x.
-            for run in runs {
-                assert!(run.windows(2).all(|w| w[0][0] <= w[1][0]));
-                let [x, y, z, one] = [0, 1, 2, 3].map(|i| Net {
-                    rows: 1,
-                    cols: run.len(),
-                    c: run.iter().map(|p| p[i]).collect(),
-                });
-                let xx = x.times(&x);
-                let err = y.times(&one).times(&one).times(&one).minus(&xx.times(&xx));
-                for half in err.halves(false) {
-                    assert!(half.c.iter().all(|d| d.abs() <= 0.9 * tol::LINEAR));
-                }
-                assert!(z.c.iter().all(|d| d.abs() <= 0.1 * tol::LINEAR));
-            }
-        }
-    }
-
-    #[test]
     fn clustered_points_follow_the_curved_arm_of_a_cylinder_saddle() {
         use crate::geom::{NurbsSurface, bernstein::Net, bezier_runs};
 
@@ -1709,6 +1642,73 @@ mod tests {
                     assert!(half.c.iter().all(|e| e.abs() <= 0.9 * tol::LINEAR));
                 }
                 assert!(z.c.iter().all(|e| e.abs() <= 0.1 * tol::LINEAR));
+            }
+        }
+    }
+
+    #[test]
+    fn a_shallow_crossing_of_two_spline_patches_follows_the_quartic() {
+        use crate::geom::{NurbsSurface, bernstein::Net, bezier_runs};
+        // One patch is flat. The other has z = (y - x⁴)/2000:
+        // only the last Bernstein coefficient of x⁴ is nonzero.
+        let patch = |slope: f64| {
+            let net = (0..=4)
+                .flat_map(|i| {
+                    let x = f64::from(i) / 4.;
+                    let fourth = if i == 4 { 1. } else { 0. };
+                    [-1., 2.].map(move |y| Vec3::new(x, y, slope * (y - fourth)))
+                })
+                .collect();
+            Surface::Nurbs(Box::new(
+                NurbsSurface::new(
+                    (4, 1),
+                    (
+                        vec![0., 0., 0., 0., 0., 1., 1., 1., 1., 1.],
+                        vec![-1., -1., 2., 2.],
+                    ),
+                    (5, 2),
+                    net,
+                    None,
+                )
+                .unwrap(),
+            ))
+        };
+        let (flat, tilted) = (patch(0.), patch(0.0005));
+        let points: Vec<_> = (0..=8)
+            .map(|i| {
+                let x = f64::from(i) / 8.;
+                Vec3::new(x, x.powi(4), 0.)
+            })
+            .collect();
+        for (a, b) in [(&flat, &tilted), (&tilted, &flat)] {
+            let c = IntersectionCurve::fit(&points, a.clone(), b.clone(), false)
+                .unwrap()
+                .approx;
+            let mut cuts = c.knots().to_vec();
+            cuts.dedup();
+            let ctrl: Vec<_> = c
+                .control_points()
+                .iter()
+                .map(|p| [p.x, p.y, p.z, 1.])
+                .collect();
+            let (runs, _) = bezier_runs(c.degree(), c.knots(), &ctrl, &cuts).unwrap();
+            assert_eq!(runs.len(), cuts.len() - 1);
+            assert!(c.eval(cuts[0]).dist(Vec3::ZERO) <= tol::LINEAR);
+            assert!(c.eval(*cuts.last().unwrap()).dist(Vec3::new(1., 1., 0.)) <= tol::LINEAR);
+            // Bound y − x⁴ on the entire span at the fitted x.
+            for run in runs {
+                assert!(run.windows(2).all(|w| w[0][0] <= w[1][0]));
+                let [x, y, z, one] = [0, 1, 2, 3].map(|i| Net {
+                    rows: 1,
+                    cols: run.len(),
+                    c: run.iter().map(|p| p[i]).collect(),
+                });
+                let xx = x.times(&x);
+                let err = y.times(&one).times(&one).times(&one).minus(&xx.times(&xx));
+                for half in err.halves(false) {
+                    assert!(half.c.iter().all(|d| d.abs() <= 0.9 * tol::LINEAR));
+                }
+                assert!(z.c.iter().all(|d| d.abs() <= 0.1 * tol::LINEAR));
             }
         }
     }
