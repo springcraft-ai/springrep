@@ -876,26 +876,32 @@ impl IntersectionCurve {
                             .filter(|n| on_both(n.p, Some(n.uv)))
                             .find(along)
                     })
-                    .or_else(|| between(m, Some(near)))
                     .or_else(|| {
+                        let middle = between(m, Some(near));
                         // Beside a curved boundary both the chord and the interpolant
                         // can leave the patches. The middle of each parameter segment
-                        // stays in its rectangle and supplies another starting point.
+                        // stays in its rectangle. Try both starts and their midpoint:
+                        // at a shallow angle even a small gap between the two feet
+                        // can put the fit well off the intersection.
                         let (Surface::Nurbs(sa), Surface::Nurbs(sb)) = (&a, &b) else {
-                            return None;
+                            return middle;
                         };
                         if [sa, sb]
                             .iter()
                             .any(|s| s.u_period().is_some() || s.v_period().is_some())
                         {
-                            return None;
+                            return middle;
                         }
                         let ua = n0.uv.0.lerp(n1.uv.0, 0.5);
                         let ub = n0.uv.1.lerp(n1.uv.1, 0.5);
-                        let x = sa.eval(ua.x, ua.y).lerp(sb.eval(ub.x, ub.y), 0.5);
-                        between(x, Some((ua, ub)))
+                        let (x, y) = (sa.eval(ua.x, ua.y), sb.eval(ub.x, ub.y));
+                        [x, y, x.lerp(y, 0.5)]
+                            .into_iter()
+                            .filter_map(|p| between(p, Some((ua, ub))))
                             .filter(|q| q.p.dist(m) < 0.1 * n0.p.dist(n1.p))
                             .filter(along)
+                            .chain(middle)
+                            .min_by(|x, y| gap(x.p, x.uv).total_cmp(&gap(y.p, y.uv)))
                     })
                     .ok_or_else(failed)?;
                 next.push(q);
@@ -1586,6 +1592,7 @@ mod tests {
 
     #[test]
     fn fitted_intersection_follows_two_curved_patch_edges_within_tolerance() {
+        use crate::geom::{bernstein::Net, bezier_runs};
         // z=y² and z=y²+0.12x+g(1-y²/b²), x>=0. At x=0 the
         // parabola halfway between them is within g/2 of both.
         // At y=0 no place on the two edges is closer than g.
@@ -1624,15 +1631,34 @@ mod tests {
                     continue;
                 }
                 let curve = fit.unwrap().approx;
-                let (lo, hi) = curve.domain();
-                for i in 0..=64 {
-                    let p = curve.eval(lo + (hi - lo) * f64::from(i) / 64.0);
-                    assert!(p.x.abs() <= tol::LINEAR);
-                    assert!((p.z - p.y * p.y).abs() <= tol::LINEAR);
-                    assert!(
-                        (p.z - p.y * p.y - 0.12 * p.x - g * (1.0 - p.y * p.y / (b * b))).abs()
-                            <= tol::LINEAR
-                    );
+                let mut cuts = curve.knots().to_vec();
+                cuts.dedup();
+                let ctrl: Vec<_> = curve
+                    .control_points()
+                    .iter()
+                    .map(|p| [p.x, p.y, p.z, 1.0])
+                    .collect();
+                let (runs, _) = bezier_runs(curve.degree(), curve.knots(), &ctrl, &cuts).unwrap();
+                // Bound both height errors on each half span by their
+                // Bernstein coefficients. Multiplication by one raises
+                // the linear terms to the degree of the square.
+                for run in runs {
+                    let [x, y, z, one] = [0, 1, 2, 3].map(|i| Net {
+                        rows: 1,
+                        cols: run.len(),
+                        c: run.iter().map(|p| p[i]).collect(),
+                    });
+                    let yy = y.times(&y);
+                    let first = z.times(&one).minus(&yy);
+                    let second = first
+                        .minus(&x.scaled(0.12).times(&one))
+                        .minus(&one.times(&one).minus(&yy.scaled(1.0 / (b * b))).scaled(g));
+                    assert!(x.c.iter().all(|v| v.abs() <= tol::LINEAR));
+                    for error in [first, second] {
+                        for half in error.halves(false) {
+                            assert!(half.c.iter().all(|e| e.abs() <= tol::LINEAR));
+                        }
+                    }
                 }
             }
         }
