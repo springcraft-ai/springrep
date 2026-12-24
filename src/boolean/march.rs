@@ -731,6 +731,31 @@ fn walk(
             pts.push((q, (ua, ub)));
             return (pts, false, None);
         }
+        // At a shallow saddle the walk can change arms without turning
+        // more than one step allows. A nearby seed only starts the
+        // contact solve: stop at a known point of the saddle itself,
+        // so the other arms can start there too.
+        if kind == Walk::Traced
+            && let Some(q) = ahead_known
+            && on_both(q).is_some()
+            && let Some(reach) = super::contact::crossing_reach(a, b, q)
+            && let Some(r) = touching_point(a, b, q).or_else(|| touching_point(b, a, q))
+            && r.dist(q) <= reach
+            && super::contact::crossing_reach(a, b, r).is_some()
+            && let Some(k) = known
+                .iter()
+                .copied()
+                .min_by(|x, y| x.dist(r).total_cmp(&y.dist(r)))
+            && k.dist(r) <= tol::LINEAR
+            && (tol::LINEAR..h).contains(&(k - p).dot(t))
+            && (k - p).dot(t) > MAX_TURN.cos() * p.dist(k)
+            && kappa * p.dist(k) <= MAX_TURN
+            && let Some(kuv) = on_both(k)
+            && linked(k)
+        {
+            pts.push((k, kuv));
+            return (pts, false, Some(k));
+        }
         if let Some(k) = ahead_known.filter(|_| kind != Walk::Traced) {
             h = h.min((k - p).dot(t));
             if let Some(kuv) = on_both(k)
@@ -1414,6 +1439,68 @@ mod tests {
         math::{Frame, Vec2},
         profile::{PointsInterp, Profile},
     };
+
+    #[test]
+    fn four_arms_meet_at_a_known_shallow_saddle() {
+        // Relative to p, y² + (z + R)² = R² meets z = axy on
+        // y = 0 and x = −y / (a (R + √(R² − y²))) near the origin.
+        // The angle between the arms is less than MAX_TURN.
+        let p = Vec3::new(2., 26., 9.4);
+        let radius = 10.;
+        let cylinder = Surface::Cylinder(Cylinder {
+            frame: Frame {
+                origin: p - Vec3::Z * radius,
+                x: Vec3::Y,
+                y: Vec3::Z,
+                z: Vec3::X,
+            },
+            radius,
+        });
+        let extent = Vec3::new(2., 1., 1.);
+        let region = Aabb {
+            min: p - extent,
+            max: p + extent,
+        };
+        let h = 0.02;
+        for a in [0.0035, 0.004] {
+            let net = [-1., 1.]
+                .into_iter()
+                .flat_map(|x| [-h, h].map(move |y| p + Vec3::new(x, y, a * x * y)))
+                .collect();
+            let patch = Surface::Nurbs(Box::new(
+                crate::geom::NurbsSurface::new(
+                    (1, 1),
+                    (vec![-1., -1., 1., 1.], vec![-h, -h, h, h]),
+                    (2, 2),
+                    net,
+                    None,
+                )
+                .unwrap(),
+            ));
+            let at = |y: f64| {
+                let x = -y / (a * (radius + (radius * radius - y * y).sqrt()));
+                p + Vec3::new(x, y, a * x * y)
+            };
+            let seeds = [p, at(h), at(-h), p - Vec3::X, p + Vec3::X];
+            for (s, t) in [(&cylinder, &patch), (&patch, &cylinder)] {
+                let (curves, points) = trace(&Ctx::NONE, s, t, &region, &seeds).unwrap();
+                assert_eq!(points.len(), 1);
+                assert!(points[0].dist(p) <= tol::LINEAR);
+                assert_eq!(curves.len(), 4);
+                for &end in &seeds[1..] {
+                    assert!(
+                        curves.iter().any(|c| {
+                            let x = c.curve.eval(c.range.0);
+                            let y = c.curve.eval(c.range.1);
+                            x.dist(p).max(y.dist(end)).min(y.dist(p).max(x.dist(end)))
+                                <= tol::LINEAR
+                        }),
+                        "{end:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_stalled_walk_does_not_snap_past_a_crossing_to_the_patch_edge() {
