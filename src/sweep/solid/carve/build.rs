@@ -2760,8 +2760,8 @@ impl<'a> Laid<'a> {
         Some(p.value() + ((c * slow + b) * slow + a) * slow)
     }
 
-    /// Off the sheet, the face's point at the instant of `q` and its other parameter, with the
-    /// one solved for of the region's border's point nearest.
+    /// Off the sheet, the face's point at `q`'s two coordinates, with the one solved for of the
+    /// region's border's point nearest.
     fn beside_ring(&self, q: Vec2) -> Point3 {
         let sh = self.sh;
         let d = self.hi - self.lo;
@@ -2770,19 +2770,12 @@ impl<'a> Laid<'a> {
             (off.x / d.x).hypot(off.y / d.y)
         };
         let near = (self.r.lines.iter().flatten()).min_by(|a, b| far(a).total_cmp(&far(b)));
-        let at = |uv: Vec2| match &sh.map {
-            SheetMap::Graze {
-                surface,
-                form: ClosedForm::Solved(b),
-                ..
-            } => {
-                let uv = b.beside(uv, q.y);
-                Some(sh.motion.rate(q.x).0.point(surface.eval(uv.x, uv.y)))
-            }
-            _ => None,
+        let at = |near: Vec2| {
+            let (b, surface) = sh.solved()?;
+            let [u, v, tau] = b.at(sh.solved_jet(near)?[b.along].value(), [q.x, q.y]);
+            Some(sh.motion.rate(tau).0.point(surface.eval(u, v)))
         };
-        near.and_then(|&n| at(sh.face_uv(n)?))
-            .unwrap_or(Point3::ZERO)
+        near.and_then(|&n| at(n)).unwrap_or(Point3::ZERO)
     }
 }
 
@@ -2857,10 +2850,7 @@ fn rooms_in(sh: &ExactSheet, lo: Vec2, hi: Vec2) -> Vec<(Vec2, Vec2)> {
 
 /// Whether the sheet is solved for a parameter of its face's, and may run on past the face.
 fn solved(sh: &ExactSheet) -> bool {
-    let SheetMap::Graze { form, .. } = &sh.map else {
-        return false;
-    };
-    matches!(form, ClosedForm::Solved(_))
+    sh.solved().is_some()
 }
 
 /// Whether the sheet's point at `q` is one of its own face's, on a sheet that runs on past it over
@@ -2870,7 +2860,7 @@ fn on_own_face(sh: &ExactSheet, q: Vec2) -> bool {
         SheetMap::Graze {
             form: ClosedForm::Solved(b),
             ..
-        } => sh.face_uv(q).is_some_and(|uv| b.reaches(uv)),
+        } => (sh.solved_jet(q)).is_some_and(|at| b.reaches(at.map(|x| x.value()))),
         SheetMap::Graze {
             over: Some(over), ..
         } => {

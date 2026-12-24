@@ -4,7 +4,11 @@
 
 use super::super::trim::sheets::{ExactSheet, Owner, SheetMap, spline::Boxes};
 use super::charmap::{CharMap, ClosedForm};
-use super::{Ctx, Face, Graph, Span, funnel, held, parts, pole, ruled, stills, whole};
+use super::{
+    Ctx, Face, Span,
+    funnel::{self, Charted},
+    held, pole, ruled, stills, whole,
+};
 use crate::{
     Error, Result,
     ctx::Ctx as Run,
@@ -31,55 +35,57 @@ pub(in crate::sweep::solid) fn all_sheets(
 /// its curve's parameter, but one that runs along the rulings is no such graph for long, and its
 /// sheet runs off to infinity beside it: it is read over the rulings wherever the funnel is proved
 /// a graph over them first.
+///
+/// Where the funnel is no graph along either parameter, a sheet is all that hangs together of where the
+/// rate is steepest along one of `u`, `v` and `τ`, rising or falling: on each such part the grazing set
+/// is a graph of that one over the other two, and across a side of it, where two of the slopes are as
+/// steep, another goes on.
 fn solved(face: &Face, motion: &Motion, span: (f64, f64)) -> Result<Option<Vec<ExactSheet>>> {
-    let own;
-    let graph = match (&face.graph, &face.surface) {
-        (Some(g), _) => g,
-        (None, Surface::Extrusion(_)) => {
-            let uv = (face.dom.lo, face.dom.hi);
-            match funnel::solve_either(&Run::NONE, &face.surface, uv, motion, span, false) {
-                Ok((0, funnel)) => {
-                    let parts = parts(&funnel, &face.surface);
-                    own = Graph {
-                        along: 0,
-                        funnel,
-                        parts,
-                    };
-                    &own
-                }
-                Ok(_) | Err(Error::Unsupported(_)) => return Ok(None),
-                Err(e) => return Err(e),
-            }
-        }
+    let ruled = match &face.surface {
+        Surface::Extrusion(_) => true,
+        Surface::Nurbs(_) => false,
         _ => return Ok(None),
     };
-    let (lo, hi) = (face.dom.lo, face.dom.hi);
-    let range = if graph.along == 0 {
-        (lo.y, hi.y)
-    } else {
-        (lo.x, hi.x)
+    let uv = (face.dom.lo, face.dom.hi);
+    let charted = funnel::charted(&Run::NONE, &face.surface, uv, motion, span);
+    let (share, funnel) = match charted {
+        Ok(Charted::Along(1, _)) if ruled => return Ok(None),
+        Ok(Charted::Along(_, funnel)) => (None, funnel),
+        Ok(Charted::Steepest(share, funnel)) => (Some(share), funnel),
+        Err(Error::Unsupported(_)) if ruled => return Ok(None),
+        Err(Error::Unsupported(why)) => {
+            return Err(Error::Unsupported(format!(
+                "a sweep along a motion whose velocity changes on the body, of a {} face: {why}",
+                face.surface.kind()
+            )));
+        }
+        Err(e) => return Err(e),
     };
+    let lo = [uv.0.x, uv.0.y, span.0];
+    let hi = [uv.1.x, uv.1.y, span.1];
     let mut out = Vec::new();
-    for rising in [true, false] {
-        let own = graph.funnel.sheets.iter().filter(|s| s.rising == rising);
-        let boxes = Boxes::parted(
-            graph.along,
-            rising,
-            own.map(|s| (s.lo, s.hi)).collect(),
-            ([lo.x, lo.y, span.0], [hi.x, hi.y, span.1]),
-        );
-        out.extend(boxes.into_iter().map(|boxes| ExactSheet {
-            owner: Owner::Face(face.id),
-            map: SheetMap::Graze {
-                surface: face.surface.clone(),
-                out: face.out,
-                form: ClosedForm::Solved(boxes),
-                still: None,
-                over: None,
-            },
-            lo: Vec2::new(span.0, range.0),
-            hi: Vec2::new(span.1, range.1),
-            motion: motion.clone(),
+    for (along, rising) in [0, 1, 2].into_iter().flat_map(|k| [(k, true), (k, false)]) {
+        let of = |own: bool| {
+            let kept = (funnel.sheets.iter())
+                .filter(|s| (s.along, s.rising, s.steepest) == (along, rising, own));
+            kept.map(|s| (s.lo, s.hi)).collect()
+        };
+        let boxes = Boxes::parted(along, rising, (of(true), of(false)), (lo, hi), share);
+        out.extend(boxes.into_iter().map(|boxes| {
+            let at = |end: [f64; 3]| boxes.place(Vec2::new(end[0], end[1]), end[2]);
+            ExactSheet {
+                owner: Owner::Face(face.id),
+                lo: at(lo),
+                hi: at(hi),
+                map: SheetMap::Graze {
+                    surface: face.surface.clone(),
+                    out: face.out,
+                    form: ClosedForm::Solved(boxes),
+                    still: None,
+                    over: None,
+                },
+                motion: motion.clone(),
+            }
         }));
     }
     Ok(Some(out))
@@ -109,7 +115,7 @@ fn sheets(body: &Brep, motion: &Motion, all: bool) -> Result<Option<Vec<ExactShe
         at: (0.0, 1.0),
         held: (false, false),
     };
-    let ctx = Ctx::new(&Run::NONE, body, motion, span, None)?;
+    let ctx = Ctx::uncut(body, motion, span);
     let mut out = Vec::new();
     for f in 0..ctx.faces.len() {
         let face = &ctx.faces[f];
