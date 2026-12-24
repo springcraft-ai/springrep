@@ -2,7 +2,10 @@
 //! a fitted surface: a face's grazing curve carried over the motion, an edge carried over it, and
 //! each face where the body stands at the motion's two ends ([`ExactSheet`]).
 
-use super::super::trim::sheets::{ExactSheet, Owner, SheetMap, spline::Boxes};
+use super::super::trim::sheets::{
+    ExactSheet, Owner, SheetMap,
+    spline::{self, Boxes},
+};
 use super::charmap::{CharMap, ClosedForm};
 use super::{
     Ctx, Face, Span,
@@ -64,29 +67,78 @@ fn solved(face: &Face, motion: &Motion, span: (f64, f64)) -> Result<Option<Vec<E
     let lo = [uv.0.x, uv.0.y, span.0];
     let hi = [uv.1.x, uv.1.y, span.1];
     let mut out = Vec::new();
+    let sheet = |surface: Surface, boxes: std::sync::Arc<Boxes>| {
+        let at = |end: [f64; 3]| boxes.place(Vec2::new(end[0], end[1]), end[2]);
+        ExactSheet {
+            owner: Owner::Face(face.id),
+            lo: at(boxes.lo),
+            hi: at(boxes.hi),
+            map: SheetMap::Graze {
+                surface,
+                out: face.out,
+                form: ClosedForm::Solved(boxes),
+                still: None,
+                over: None,
+            },
+            motion: motion.clone(),
+        }
+    };
+    let within = |s: &funnel::Sheet, lo: Vec2, hi: Vec2| {
+        s.lo[0] >= lo.x && s.hi[0] <= hi.x && s.lo[1] >= lo.y && s.hi[1] <= hi.y
+    };
+    if let Some(share) = share {
+        let form = match (&face.surface, funnel::spline_form(&face.surface, uv)) {
+            (_, Some(s)) => s,
+            (Surface::Nurbs(s), None) => (**s).clone(),
+            _ => return Ok(None),
+        };
+        for (along, rising) in [0, 1, 2].into_iter().flat_map(|k| [(k, true), (k, false)]) {
+            let [us, vs] = spline::breaks(&form, along, uv).map(|knots| {
+                let ends = std::iter::once(None).chain(knots.iter().map(|&t| Some(t)));
+                let tops = knots.iter().map(|&t| Some(t)).chain([None]);
+                ends.zip(tops).map(|(a, b)| [a, b]).collect::<Vec<_>>()
+            });
+            for (u, v) in us.iter().flat_map(|&u| vs.iter().map(move |&v| (u, v))) {
+                let low = Vec2::new(u[0].unwrap_or(uv.0.x), v[0].unwrap_or(uv.0.y));
+                let high = Vec2::new(u[1].unwrap_or(uv.1.x), v[1].unwrap_or(uv.1.y));
+                let of = |own: bool| {
+                    let kept = (funnel.sheets.iter())
+                        .filter(|s| (s.along, s.rising, s.steepest) == (along, rising, own));
+                    let kept = kept.filter(|s| within(s, low, high));
+                    kept.map(|s| (s.lo, s.hi)).collect()
+                };
+                let ends = ([low.x, low.y, span.0], [high.x, high.y, span.1]);
+                let sets = (of(true), of(false));
+                let parts = Boxes::parted(along, rising, sets, ends, Some(share), [u, v]);
+                if parts.is_empty() {
+                    continue;
+                }
+                let surface = if u.iter().chain(&v).all(Option::is_none) {
+                    face.surface.clone()
+                } else {
+                    let piece = form.segment((low.x, high.x), (low.y, high.y))?;
+                    Surface::Nurbs(Box::new(piece))
+                };
+                out.extend(parts.into_iter().map(|b| sheet(surface.clone(), b)));
+            }
+        }
+        return Ok(Some(out));
+    }
     for (along, rising) in [0, 1, 2].into_iter().flat_map(|k| [(k, true), (k, false)]) {
         let of = |own: bool| {
             let kept = (funnel.sheets.iter())
                 .filter(|s| (s.along, s.rising, s.steepest) == (along, rising, own));
             kept.map(|s| (s.lo, s.hi)).collect()
         };
-        let boxes = Boxes::parted(along, rising, (of(true), of(false)), (lo, hi), share);
-        out.extend(boxes.into_iter().map(|boxes| {
-            let at = |end: [f64; 3]| boxes.place(Vec2::new(end[0], end[1]), end[2]);
-            ExactSheet {
-                owner: Owner::Face(face.id),
-                lo: at(lo),
-                hi: at(hi),
-                map: SheetMap::Graze {
-                    surface: face.surface.clone(),
-                    out: face.out,
-                    form: ClosedForm::Solved(boxes),
-                    still: None,
-                    over: None,
-                },
-                motion: motion.clone(),
-            }
-        }));
+        let boxes = Boxes::parted(
+            along,
+            rising,
+            (of(true), of(false)),
+            (lo, hi),
+            None,
+            Default::default(),
+        );
+        out.extend((boxes.into_iter()).map(|b| sheet(face.surface.clone(), b)));
     }
     Ok(Some(out))
 }

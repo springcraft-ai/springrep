@@ -14,7 +14,7 @@ use std::sync::Arc;
 use super::super::brent;
 use crate::sweep::solid::motion::Motion;
 use crate::{
-    geom::{Curve, FirstForm, Surface},
+    geom::{Curve, FirstForm, NurbsSurface, Surface},
     math::{Aabb, Point3, Vec2, Vec3},
     mesh::bvh::Bvh,
     numeric::jet::{Jet, Jet3, ORDERS},
@@ -345,6 +345,29 @@ impl Local {
     }
 }
 
+/// The knots of a spline surface along `u` and along `v` strictly inside `lo` to `hi` at which a part of
+/// its grazing set that is read as a graph of the coordinate `along` over the others ends: all along
+/// that coordinate, over which the graph's own derivatives jump wherever it crosses one, and along the
+/// other those at which the surface's second derivatives, and with them the rate's slopes, jump.
+pub(crate) fn breaks(
+    surface: &NurbsSurface,
+    along: usize,
+    (lo, hi): (Vec2, Vec2),
+) -> [Vec<f64>; 2] {
+    let ((p, q), (ku, kv)) = (surface.degrees(), surface.knots());
+    let of = |k: usize, degree: usize, knots: &[f64], (a, b): (f64, f64)| {
+        let mut out: Vec<f64> = Vec::new();
+        for &t in knots.iter().filter(|&&t| t > a && t < b) {
+            let many = knots.iter().filter(|&&x| x == t).count();
+            if out.last() != Some(&t) && (k == along || many + 1 >= degree) {
+                out.push(t);
+            }
+        }
+        out
+    };
+    [of(0, p, ku, (lo.x, hi.x)), of(1, q, kv, (lo.y, hi.y))]
+}
+
 /// The knots along `u` and along `v` between which a spline surface is one polynomial piece; none of any
 /// other surface.
 pub(crate) fn knots(surface: &Surface) -> [&[f64]; 2] {
@@ -485,6 +508,9 @@ pub(crate) struct Boxes {
     /// Where the part is where the rate is steepest along `along` alone, what each of its slopes is
     /// taken times for that ([`Boxes::lean`]).
     pub share: Option<[f64; 3]>,
+    /// Along `u` and along `v`, the knots of the face at which the part ends below and above, where another
+    /// goes on: its surface is the face's between them, and runs on past them as that does.
+    knots: [[Option<f64>; 2]; 2],
     /// Over the boxes, in their order.
     tree: Bvh,
 }
@@ -515,6 +541,7 @@ impl Boxes {
         (boxes, beside): (Spans, Spans),
         (lo, hi): ([f64; 3], [f64; 3]),
         share: Option<[f64; 3]>,
+        knots: [[Option<f64>; 2]; 2],
     ) -> Vec<Arc<Boxes>> {
         let tree = tree_of(&boxes);
         let around = tree_of(&beside);
@@ -549,6 +576,7 @@ impl Boxes {
                 lo,
                 hi,
                 share,
+                knots,
             }));
         }
         out
@@ -760,19 +788,25 @@ impl Boxes {
 
     /// The sides of the part of the grazing set that this is, where the rate is steepest along `along`
     /// alone: the rate's slope along another coordinate, the first or the second of [`Boxes::others`],
-    /// there comes to as much as that along its own, with its sign (`true`) or against it.
+    /// there comes to as much as that along its own, with its sign (`true`) or against it. Those told by
+    /// two or three are knots along `u` or `v`, below or above (`true`).
     const SIDES: [(usize, bool); 4] = [(0, false), (0, true), (1, false), (1, true)];
 
     /// Those of its sides told as this part's: of two parts that share a side the one along the
-    /// lesser coordinate has it.
+    /// lesser coordinate has it, or at a knot the one below.
     pub(crate) fn own_sides(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
-        self.sides()
-            .filter(|&(by, _)| self.along < self.others()[by])
+        self.sides().filter(|&(by, more)| match by {
+            0 | 1 => self.along < self.others()[by],
+            _ => more,
+        })
     }
 
     /// All its sides; none where it is not parted so.
     pub(crate) fn sides(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
-        Self::SIDES.into_iter().filter(|_| self.share.is_some())
+        let knots = (0..2).flat_map(move |k| {
+            [false, true].map(|more| self.knots[k][usize::from(more)].map(|_| (2 + k, more)))
+        });
+        (Self::SIDES.into_iter().filter(|_| self.share.is_some())).chain(knots.flatten())
     }
 
     /// What is nothing on the side `(by, more)`, greater than nothing on the part's side of it where not
@@ -787,11 +821,33 @@ impl Boxes {
         at: [f64; 3],
         (by, more): (usize, bool),
     ) -> Option<(f64, [f64; 3])> {
-        let e = self.leaning(surface, motion, self.share?, at)?;
+        let share = self.share?;
+        if by > 1 {
+            let k = by - 2;
+            let mut slopes = [0.0; 3];
+            slopes[k] = 1.0 / share[k];
+            let t = self.knots[k][usize::from(more)]?;
+            return Some(((at[k] - t) / share[k], slopes));
+        }
+        let e = self.leaning(surface, motion, share, at)?;
         let (own, other) = (e[self.along], e[self.others()[by]]);
         let way = if more { -1.0 } else { 1.0 };
         let slopes = std::array::from_fn(|k| other.1[k] + way * own.1[k]);
         Some((other.0 + way * own.0, slopes))
+    }
+
+    /// How far past the knots the part ends at the coordinates `at` lie, as a share of the face's own
+    /// parameters, zero between them; those along `u` or `v` left out where `but` names them.
+    pub(crate) fn past_knots(&self, at: [f64; 3], but: Option<usize>) -> f64 {
+        let Some(share) = self.share else { return 0.0 };
+        (0..2)
+            .filter(|&k| but != Some(2 + k))
+            .flat_map(|k| {
+                let [lo, hi] = self.knots[k];
+                let below = lo.map_or(0.0, |t| t - at[k]);
+                [below, hi.map_or(0.0, |t| at[k] - t)].map(|x| x / share[k])
+            })
+            .fold(0.0, f64::max)
     }
 
     /// How far past the part's sides the coordinates `at` of a grazing point of the face lie, in what
@@ -815,7 +871,7 @@ impl Boxes {
         Some(
             asked
                 .map(|k| e[others[k]].0.abs() - own)
-                .fold((-own).max(0.0), f64::max),
+                .fold((-own).max(self.past_knots(at, but)), f64::max),
         )
     }
 }

@@ -186,7 +186,9 @@ fn a_swallowtail_on_a_knot_is_found() {
     let net = Net::new(&Run::NONE, &carve, &body, sheets, 0.4).unwrap();
     let steepest_u = |s: &usize| {
         let of = net.sheets[*s].solved();
-        of.is_some_and(|(b, _)| b.along == 0 && b.rising)
+        of.is_some_and(|(b, _)| {
+            b.along == 0 && b.rising && b.past_knots([0.78, 0.25, 0.87], None) == 0.0
+        })
     };
     let s = (0..net.sheets.len()).find(steepest_u).unwrap();
     let f = net.face_of(s).unwrap();

@@ -1509,7 +1509,9 @@ impl<'a> Net<'a> {
             SheetMap::Graze {
                 surface, form, out, ..
             } => {
-                let uv = surface.project(y);
+                // A part that ends at a knot has a surface that ends there too.
+                let whole = self.steepest(s).and(self.face_of(s));
+                let uv = whole.map_or(surface, |f| &self.faces[f].surface).project(y);
                 let x = match form {
                     ClosedForm::Line { .. } => {
                         let a = sh.face_uv(Vec2::new(tau, 0.0))?;
@@ -1622,16 +1624,19 @@ impl<'a> Net<'a> {
             Some(over.past(tau, x.value(), but))
         };
         if let Some((boxes, surface)) = self.steepest(s) {
-            let foot = || {
-                let b = Jet3::constant(y - Point3::ZERO);
-                spline::foot_jet(surface, b, surface.project(y))
+            let read = || {
+                let whole = &self.faces[self.face_of(s)?].surface;
+                let near = whole.project(y);
+                // Beyond its knots the part's surface is no longer the face's.
+                let off = boxes.past_knots([near.x, near.y, tau], but);
+                if off > tol::ANGULAR {
+                    return Some(off);
+                }
+                let (u, v) = spline::foot_jet(surface, Jet3::constant(y - Point3::ZERO), near)?;
+                let at = [u.value(), v.value(), tau];
+                boxes.past(surface, self.carve.motion, at, but)
             };
-            return foot()
-                .and_then(|(u, v)| {
-                    let at = [u.value(), v.value(), tau];
-                    boxes.past(surface, self.carve.motion, at, but)
-                })
-                .unwrap_or(f64::INFINITY);
+            return read().unwrap_or(f64::INFINITY);
         }
         self.over(s)
             .map_or(0.0, |o| past(o).unwrap_or(f64::INFINITY))
@@ -1785,16 +1790,13 @@ impl<'a> Net<'a> {
                     .diff(2)
             }
             Con::Cut(of, by, more) if let Some((boxes, surface)) = self.steepest(of) => {
-                let at = match sh.solved() {
-                    Some((_, own)) if self.face_of(s) == self.face_of(of) && own == surface => {
-                        sh.solved_jet(q)?
-                    }
-                    _ => {
-                        let (tau, b) = sh.generator_jet(q)?;
-                        let near = surface.project(b.value());
-                        let (u, v) = spline::foot_jet(surface, b, near)?;
-                        [u, v, tau]
-                    }
+                let at = if self.face_of(s) == self.face_of(of) && sh.solved().is_some() {
+                    sh.solved_jet(q)?
+                } else {
+                    let (tau, b) = sh.generator_jet(q)?;
+                    let near = surface.project(b.value());
+                    let (u, v) = spline::foot_jet(surface, b, near)?;
+                    [u, v, tau]
                 };
                 let now = at.map(|x| x.value());
                 let (value, slopes) = boxes.side(surface, &sh.motion, now, (by, more))?;
@@ -4125,6 +4127,16 @@ impl<'a> Net<'a> {
             self.rolled(a, z.q[1], z.q[0])
         } else {
             let (tau, y) = self.sheets[b].generator(z.q[1])?;
+            // Past a knot the first ends at, its own polynomials do not pass there: the place is told by
+            // the coordinates the two share.
+            if let Some((boxes, _)) = self.steepest(a)
+                && let Some(at) = self.sheets[b].solved_jet(z.q[1])
+            {
+                let [u, v, _] = at.map(|x| x.value());
+                if boxes.past_knots([u, v, tau], None) > tol::ANGULAR {
+                    return Some([z.q[0], boxes.place(Vec2::new(u, v), tau)]);
+                }
+            }
             let q = self.inverse(a, tau, y, Some(z.q[0]))?;
             // Its place there is that of the other branch where the two are not one set there.
             (self.sheets[a].generator(q)?.1.dist(y) <= SAME).then_some(q)?
