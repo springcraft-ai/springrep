@@ -352,13 +352,13 @@ impl Local {
 /// each where the surface's of one order more does. A fit of cubics comes nearer such a line with the
 /// square of its spans where the graph's second derivatives jump there, and no faster than its spans
 /// where it has a crease, not with their fourth power: so it ends at every such knot where the surface's
-/// third derivatives jump. Where it is only the `steep` part, it also ends at a knot of the other
-/// parameter where the surface's second do, across which the coordinate the rate is steepest along may
-/// change.
+/// third derivatives jump, if `own` says so. Where it is only the `steep` part, it also ends at a knot
+/// of the other parameter where the surface's second do, across which the coordinate the rate is
+/// steepest along may change.
 pub(crate) fn breaks(
     surface: &NurbsSurface,
     along: usize,
-    steep: bool,
+    (own, steep): (bool, bool),
     (lo, hi): (Vec2, Vec2),
 ) -> [Vec<f64>; 2] {
     let of = |k: usize, knots: &[f64], (a, b): (f64, f64)| {
@@ -367,7 +367,7 @@ pub(crate) fn breaks(
             .collect();
         inner.dedup();
         inner.retain(|&t| match k == along {
-            true => parts(surface, k == 1, t, 3),
+            true => own && parts(surface, k == 1, t, 3),
             false => steep && parts(surface, k == 1, t, 2),
         });
         inner

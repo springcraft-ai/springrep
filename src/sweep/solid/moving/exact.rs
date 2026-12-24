@@ -30,7 +30,21 @@ pub(in crate::sweep::solid) fn all_sheets(
     body: &Brep,
     motion: &Motion,
 ) -> Result<Option<Vec<ExactSheet>>> {
-    sheets(body, motion, true)
+    sheets(body, motion, true, false)
+}
+
+/// [`all_sheets`], those too parted at the knots of their faces ([`spline::breaks`]) that are graphs along
+/// one parameter of the whole face; `None` where that parts none. Whole, such a sheet has fewer sides, and
+/// is fitted where what its derivatives jump at a knot is little.
+pub(in crate::sweep::solid) fn parted_sheets(
+    body: &Brep,
+    motion: &Motion,
+) -> Result<Option<Vec<ExactSheet>>> {
+    let parted = |s: &ExactSheet| {
+        let of = s.solved();
+        of.is_some_and(|(b, _)| !b.steep && b.sides().next().is_some())
+    };
+    Ok(sheets(body, motion, true, true)?.filter(|s| s.iter().any(parted)))
 }
 
 /// The grazing sheets of a spline face, or an extrusion's, solved in the boxes of its funnel; `None`
@@ -43,8 +57,13 @@ pub(in crate::sweep::solid) fn all_sheets(
 /// rate is steepest along one of `u`, `v` and `τ`, rising or falling: on each such part the grazing set
 /// is a graph of that one over the other two, and across a side of it, where two of the slopes are as
 /// steep, another goes on. Another also goes on across a knot of the face at which a graph's derivatives
-/// jump ([`spline::breaks`]).
-fn solved(face: &Face, motion: &Motion, span: (f64, f64)) -> Result<Option<Vec<ExactSheet>>> {
+/// jump ([`spline::breaks`]), and of a graph along one parameter too where `parted` says so.
+fn solved(
+    face: &Face,
+    motion: &Motion,
+    span: (f64, f64),
+    parted: bool,
+) -> Result<Option<Vec<ExactSheet>>> {
     let ruled = match &face.surface {
         Surface::Extrusion(_) => true,
         Surface::Nurbs(_) => false,
@@ -93,7 +112,7 @@ fn solved(face: &Face, motion: &Motion, span: (f64, f64)) -> Result<Option<Vec<E
         _ => return Ok(None),
     };
     for (along, rising) in [0, 1, 2].into_iter().flat_map(|k| [(k, true), (k, false)]) {
-        let [us, vs] = spline::breaks(form, along, steep, uv).map(|knots| {
+        let [us, vs] = spline::breaks(form, along, (steep || parted, steep), uv).map(|knots| {
             let ends = std::iter::once(None).chain(knots.iter().map(|&t| Some(t)));
             let tops = knots.iter().map(|&t| Some(t)).chain([None]);
             ends.zip(tops).map(|(a, b)| [a, b]).collect::<Vec<_>>()
@@ -147,7 +166,12 @@ fn round(face: &Face, motion: &Motion) -> Result<Option<Vec<pole::Chart>>> {
     }
 }
 
-fn sheets(body: &Brep, motion: &Motion, all: bool) -> Result<Option<Vec<ExactSheet>>> {
+fn sheets(
+    body: &Brep,
+    motion: &Motion,
+    all: bool,
+    parted: bool,
+) -> Result<Option<Vec<ExactSheet>>> {
     let sampled = stills(body, motion);
     if !all && !sampled.is_empty() {
         return Ok(None);
@@ -210,7 +234,7 @@ fn sheets(body: &Brep, motion: &Motion, all: bool) -> Result<Option<Vec<ExactShe
                 motion: motion.clone(),
             });
         }
-        if all && let Some(solved) = solved(face, motion, span.at)? {
+        if all && let Some(solved) = solved(face, motion, span.at, parted)? {
             out.extend(solved);
             continue;
         }

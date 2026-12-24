@@ -68,7 +68,14 @@ pub(crate) fn sweep_told(
     let first = narrowest(body).ok_or_else(|| unsupported("a body with no edges"))? / 3f64.sqrt();
     let mut split = None;
     let got = moved(run, body, motion, &mut |stock| {
-        let got = settled(stock, first, name, rep);
+        let mut got = settled(stock, first, name, rep);
+        // A spline face's grazing sheet is kept whole where it can be.
+        if got.as_ref().is_err_and(|e| *e != Error::Canceled)
+            && let Some(parted) = stock.parted()?
+        {
+            *rep = Report::default();
+            got = settled(&parted, first, name, rep);
+        }
         if got.as_ref().is_err_and(|e| *e != Error::Canceled) {
             split = stock.split();
         }

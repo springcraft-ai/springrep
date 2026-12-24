@@ -4086,7 +4086,24 @@ impl<'a> Net<'a> {
             }
             let middle = self.halfway(sys, &z, &n).filter(|_| l > 2.0 * SAME);
             let read = middle.and_then(|m| Some((m, self.con(s, m.q[i], c)?.0)));
-            let Some((m, v)) = read else { break };
+            let Some((m, v)) = read else {
+                // Across a knot where its face's second derivatives jump, the rate's slopes do: of a
+                // part that ends there the side is none.
+                let off = |w: &Node| {
+                    let x = self.contacts(sys, w)?[i];
+                    let of = match c {
+                        Con::Cut(of, 0 | 1, _) => self.sided(of).zip(self.face_of(of)),
+                        _ => None,
+                    };
+                    let ((boxes, _), f) = of?;
+                    let uv = self.faces[f].surface.project(x.y);
+                    Some(boxes.past_knots([uv.x, uv.y, x.tau], None) > 0.0)
+                };
+                if off(&z) == Some(true) || off(&n) == Some(true) {
+                    return Crossed::Jumped;
+                }
+                break;
+            };
             let short = (v > 0.0) == (a > 0.0);
             let (end, value) = if short {
                 (&mut z, &mut a)

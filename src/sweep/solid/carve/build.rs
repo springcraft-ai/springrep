@@ -2367,6 +2367,17 @@ pub(super) fn moved<T>(
     })
 }
 
+impl Stock<'_> {
+    /// The same with more of its sheets parted ([`moving::parted_sheets`]), where any are.
+    pub(super) fn parted(&self) -> Result<Option<Self>> {
+        let sheets = moving::parted_sheets(self.body, self.carve.motion)?;
+        Ok(sheets.map(|sheets| Stock {
+            sheets,
+            ..self.clone()
+        }))
+    }
+}
+
 /// Why no solid came of a carve.
 pub(super) enum Refusal {
     /// Its curves and faces do not account for all its cells say: smaller cells may.
