@@ -395,10 +395,10 @@ fn labels_of_a_tumbling_body_follow_its_path() {
 
 // Bodies turning about two lines through a point that traces a cubic, as [`crate::sweep::solid`] builds
 // them: a cube, and a slab with a post on it, which is not convex. Each solid's volume lies in what the
-// cells of a carve of its own prove of the sweep, which is within three parts in a hundred.
+// cells of a carve of its own prove of the sweep.
 #[test]
 fn a_body_turning_about_a_point_that_traces_a_cubic_is_swept_to_its_carves_bracket() {
-    let pivot = Point3::new(3.0, 0.0, 2.0);
+    let pivot = Point3::new(2.9, 0.13, 1.9);
     let turn = |axis: Vec3, angle: f64| Motion::Turn {
         origin: pivot,
         axis,
@@ -408,7 +408,7 @@ fn a_body_turning_about_a_point_that_traces_a_cubic_is_swept_to_its_carves_brack
     let turns = Motion::Then(Box::new(turn(Vec3::X, 1.0)), Box::new(turn(Vec3::Z, 0.7)));
     let ctrl = [
         (0.0, 0.0, 0.0),
-        (2.0, 0.0, 0.0),
+        (2.0, 0.5, 0.3),
         (3.0, 2.0, 1.0),
         (5.0, 2.0, 2.5),
     ];
@@ -420,7 +420,6 @@ fn a_body_turning_about_a_point_that_traces_a_cubic_is_swept_to_its_carves_brack
         let carve = Carve::new(&body, &motion).unwrap();
         let out = carve.carve(carve.size / 64.0);
         let v = crate::measure::volume(&b);
-        println!("{v} of {} and {}", out.removed_volume, out.wall_volume);
         bracketed(&out, v);
     }
 }

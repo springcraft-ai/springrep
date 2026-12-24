@@ -224,10 +224,9 @@ fn a_turn_whose_line_is_traced_round_another_is_the_turn_about_that() {
     );
 
     // One that is not convex, against the turn itself.
-    let mut body = slab_and_post();
-    body.transform(&crate::math::Transform::translation(Vec3::new(
-        near, 0.0, 0.0,
-    )));
+    let [long, wide] = [("long", 3.0, 1.0), ("wide", 1.0, 2.0)]
+        .map(|(name, x, y)| block(&at(near, 0.0, 0.0), Vec3::new(x, y, 2.0), name).unwrap());
+    let body = crate::boolean::union(&long, &wide).unwrap();
     let motion = turn_in_two(Point3::new(5.0, 1.0, 0.0), Point3::ZERO, angle);
     let b = solid(&body, &motion, "sw").unwrap();
     assert_eq!(check::check(&b), []);
