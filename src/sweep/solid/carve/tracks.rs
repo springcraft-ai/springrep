@@ -17,7 +17,7 @@
 
 use super::{
     Kind, WallPoint,
-    build::{Cut, Stock},
+    build::Stock,
     shared::{self, Crew},
     walk::{Contact, Found, Job, Near, Net, SAME},
 };
@@ -116,11 +116,11 @@ impl Stock<'_> {
         Ok(out)
     }
 
-    /// How many wall cells `cut` would have, about, were all of it in cells no larger than `size`: a
-    /// surface's cells grow as the square of how much smaller they are.
-    pub(super) fn cells_at(&self, cut: &Cut, size: f64) -> f64 {
-        let side = |size: f64| self.carve.size / (self.carve.depth_for(size) as f64).exp2();
-        cut.cells() as f64 * (cut.side() / side(size)).powi(2)
+    /// How many wall cells a carve that comes to `cells` in cells for the size `of` comes to, about, for
+    /// `size`: a surface's cells grow as the square of how much smaller they are.
+    pub(super) fn cells_at(&self, (cells, of): (usize, f64), size: f64) -> f64 {
+        let level = |size: f64| self.carve.depth_for(size) as f64;
+        cells as f64 * (2.0 * (level(size) - level(of))).exp2()
     }
 }
 

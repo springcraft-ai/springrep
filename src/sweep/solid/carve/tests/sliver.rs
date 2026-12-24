@@ -265,3 +265,27 @@ fn a_carve_stops_at_as_many_cells_as_it_may_have() {
     let (out, labels) = made(&cube(), 0.5).unwrap();
     assert!(out.fine.len() == labels.len() && labels.len() < most);
 }
+
+/// Whatever the cells a carve may have, the span its first are sized for is one whose own count says that
+/// cells half as wide come to fewer, and the more it may have the narrower that is.
+#[test]
+fn the_first_cells_are_sized_for_the_narrowest_span_within_reach() {
+    let sides = [1e-6, 0.01, 0.02, 0.05, 0.1, 0.2, 0.4, 0.8, 1.2];
+    let body = block(&corner(), Vec3::new(1.2, 1.2, 1.2), "cube").unwrap();
+    let mut taken = Vec::new();
+    for most in [300, 1000, 3000, 10_000, 30_000, 100_000] {
+        moved(&Ctx::NONE, &body, &tumble(40.0), &mut |stock| {
+            let (w, cut) = sized::begun(stock, &sides, most, &mut Report::default())?;
+            let half =
+                |s: f64| stock.cells_at((cut.cells(), w / 3f64.sqrt()), 0.5 * s / 3f64.sqrt());
+            assert!(w == 1.2 || half(w) < most as f64, "{w} for {most}");
+            taken.push(w);
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert!(
+        taken.is_sorted_by(|a, b| a >= b) && taken[0] > taken[5],
+        "{taken:?}"
+    );
+}

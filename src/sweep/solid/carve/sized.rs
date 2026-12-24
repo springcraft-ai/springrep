@@ -40,20 +40,30 @@ fn size_for(w: f64) -> f64 {
 
 /// What the first cells are sized for, of `spans`, what the body's edges span with the least first,
 /// and the carve in cells of that size: the narrowest span such that a carve in cells half as wide, by
-/// which the solid is taken, comes to fewer than [`MOST`] wall cells. How many it comes to is told
-/// from a carve sized for the widest span, and again from each that led to a narrower one. Where
-/// it comes to so many for every span, the widest; and a size that comes to so many by itself after all
-/// is not taken.
-fn begun(stock: &Stock, spans: &[f64], rep: &mut Report) -> Result<(f64, Cut)> {
+/// which the solid is taken, comes to fewer than `most` wall cells. How many it comes to is told
+/// from a carve sized for the widest span first, and then from each sized for a narrower one, which is
+/// taken where its own count says so too. Where it comes to so many for every span, the widest.
+pub(super) fn begun(
+    stock: &Stock,
+    spans: &[f64],
+    most: usize,
+    rep: &mut Report,
+) -> Result<(f64, Cut)> {
     let cut = |w: f64, rep: &mut Report| stock.cut((size_for(w), size_for(w)), rep);
     let mut w = *(spans.last()).ok_or_else(|| unsupported("a body with no edges"))?;
     let mut own = cut(w, rep)?.ok_or_else(too_many)?;
-    while let Some(&less) = (spans.iter())
-        .find(|&&s| stock.cells_at(&own, 0.5 * size_for(s)) < MOST as f64)
-        .filter(|&&s| s < w)
-    {
-        let Some(finer) = cut(less, rep)? else { break };
-        (w, own) = (less, finer);
+    // The last carve's count and the size it was for, and the widest span found to be too narrow.
+    let (mut told, mut over) = ((own.cells(), w), 0.0);
+    let within = |(cells, of): (usize, f64), s: f64| {
+        stock.cells_at((cells, size_for(of)), 0.5 * size_for(s)) < most as f64
+    };
+    while let Some(&s) = (spans.iter()).find(|&&s| s > over && s < w && within(told, s)) {
+        let finer = cut(s, rep)?;
+        told = (finer.as_ref().map_or(MOST, Cut::cells), s);
+        match finer.filter(|_| within(told, s)) {
+            Some(finer) => (w, own) = (s, finer),
+            None => over = s,
+        }
     }
     Ok((w, own))
 }
@@ -81,7 +91,7 @@ pub(crate) fn sweep_told(
     // The cells' size that the solid is taken by, and what is read of the edges too narrow for them.
     let mut held = (0.0, Vec::new());
     let got = moved(run, body, motion, &mut |stock| {
-        let (w, cut) = begun(stock, &spans, rep)?;
+        let (w, cut) = begun(stock, &spans, MOST, rep)?;
         let mut stock = stock.clone();
         let side = 0.5 * size_for(w);
         if spans[0] < w {

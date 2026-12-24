@@ -2415,11 +2415,6 @@ impl Cut {
     pub(super) fn cells(&self) -> usize {
         self.out.fine.len()
     }
-
-    /// The side of its smallest cells.
-    pub(super) fn side(&self) -> f64 {
-        self.out.side
-    }
 }
 
 /// How far a surface's second parameter leans on its first, `(x, y + l·x)` for the sheet's own `(x, y)`.
