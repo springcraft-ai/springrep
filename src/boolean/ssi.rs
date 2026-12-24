@@ -809,7 +809,14 @@ pub(crate) fn intersect_in(
         let sides = common_side::take(a, b, &mut remaining);
         // In the grazing band the walk follows the contour on the first
         // patch. Use the one whose boundary supplies the contact curve.
-        let (first, second) = if swap { (b, a) } else { (a, b) };
+        // For a cylinder and a spline only the spline has patch sides
+        // at which the contour must stop. Start there in both orders.
+        let (first, second) = if swap || matches!((a, b), (Surface::Cylinder(_), Surface::Nurbs(_)))
+        {
+            (b, a)
+        } else {
+            (a, b)
+        };
         let (mut curves, points) = march::trace(ctx, first, second, region, &remaining)?;
         curves.retain(|c| !sides.iter().any(|side| common_side::covers(side, c)));
         curves.extend(sides);
