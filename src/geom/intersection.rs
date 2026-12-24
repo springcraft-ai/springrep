@@ -172,6 +172,41 @@ fn cross_roots(
     out.into_iter().map(|(_, q, uv)| (q, uv)).collect()
 }
 
+/// The second derivative of a patch's height along the two tangent
+/// directions. Pull the directions back through the patch differential
+/// before applying its second derivatives. A singular chart gives no
+/// reliable test for a saddle.
+fn height_form(s: &super::NurbsSurface, uv: Vec2, n: Vec3, axes: [Vec3; 2]) -> Option<[f64; 3]> {
+    let [_, x, y, xx, xy, yy] = s.d2(uv.x, uv.y);
+    let c = x.cross(y);
+    let det = c.dot(c);
+    if det <= f64::EPSILON * x.dot(x) * y.dot(y) {
+        return None;
+    }
+    let [e, f] = axes.map(|t| Vec2::new(t.cross(y).dot(c) / det, x.cross(t).dot(c) / det));
+    let h = |p: Vec2, q: Vec2| {
+        n.dot(xx * (p.x * q.x) + xy * (p.x * q.y + p.y * q.x) + yy * (p.y * q.y))
+    };
+    Some([h(e, e), h(e, f), h(f, f)])
+}
+
+/// Use the same curvature test as for a crossing, here at the local
+/// parameters of a step that can still be approaching the saddle.
+fn saddle_gap(a: &super::NurbsSurface, b: &super::NurbsSurface, uv: UvPair, n: Vec3) -> bool {
+    let e = n.any_perpendicular().unit_or_zero();
+    let axes = [e, n.cross(e)];
+    let (Some([x, y, z]), Some([p, q, r])) =
+        (height_form(a, uv.0, n, axes), height_form(b, uv.1, n, axes))
+    else {
+        return false;
+    };
+    let (xx, xy, yy) = (x - p, y - q, z - r);
+    let mid = 0.5 * (xx + yy);
+    let spread = (0.25 * (xx - yy).powi(2) + xy * xy).sqrt();
+    let most = spread + mid.abs();
+    spread - mid.abs() > 1e-3 * most && most >= 1e-3
+}
+
 /// The point of both surfaces about `step` on from the one at `uv`, found on `a`: the zero contour
 /// of the gap from `a` to `b` over `a`'s parameters, reached by Newton steps along the gap's
 /// gradient from the point `step` ahead. Where the surfaces are nearly tangent the nearest point
@@ -239,6 +274,7 @@ pub(crate) fn refine_on_contour(
             && change > 0.
             && change < limit
             && tilt.dist(a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y))) > tol::ANGULAR
+            && saddle_gap(x, y, (uv, hb), nb)
         {
             limit = change;
             x.height_from(uv.x, uv.y, q, nb) - y.height_from(hb.x, hb.y, q, nb)
