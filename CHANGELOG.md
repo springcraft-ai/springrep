@@ -148,6 +148,10 @@ are drawn more than 100 times faster (#1070).
 `face_area` and `volume` keep a trim loop closed when a short edge runs
 close to a side of a spline patch but ends off it in parameters (#978).
 
+Preparing rays on a body with both analytic and curved faces now meshes only the
+curved faces while bounding each analytic face with a single box, and prunes
+seed triangles in the plane across the ray before distance checks (#1070).
+
 `face_area` and `volume` close the gap from a spline trim to its vertex
 near a fold when the whole step stays within the linear tolerance, even
 where it crosses a knot of the surface (#1014).
