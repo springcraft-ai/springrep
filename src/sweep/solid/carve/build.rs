@@ -1309,27 +1309,25 @@ impl Net<'_> {
         Some(p?.dist(m) + m.dist(q?))
     }
 
-    /// With steady motion the normal velocity in the body's frame is fixed.
-    /// Where its harmonic coefficients both come near zero, the angle of
-    /// their vector changes rapidly at the same longitude throughout.
-    /// Keep that longitude on a line of the fitting grid: a shear would
-    /// spread the refinement it needs across both directions of the grid.
-    fn fixed_graze(&self, s: usize) -> bool {
-        let sh = &self.sheets[s];
+    /// Where the harmonic coefficients both come near zero, the angle of
+    /// their vector can change rapidly with longitude. In steady motion
+    /// this happens at fixed longitudes. Even where those places move,
+    /// avoid adding the winding of the seam to their travel across the grid.
+    fn harmonic_graze(&self, s: usize) -> bool {
         matches!(
-            sh.map,
+            self.sheets[s].map,
             SheetMap::Graze {
                 form: ClosedForm::Harmonic { .. },
                 ..
             }
-        ) && sh.motion.steady().is_some()
+        )
     }
 
     /// The line in sheet `s`'s parameters from a corner of the ring `a` through the wall to one of `b`
     /// that crosses none of the sheet's rings, the shortest of those that end at the most tips, where a
     /// crease of the sheet with itself turns back. A crease's two runs are parted by a seam from its tip
     /// ([`Net::part_creased`]), which would run all along beside one that ends short of it.
-    /// Among seams with as many tips on a fixed grazing curve, prefer the one
+    /// Among seams with as many tips on a harmonic grazing curve, prefer the one
     /// crossing the least longitude before comparing lengths in space.
     fn line(&self, s: usize, a: &Winding, b: &Winding, halves: &[Half]) -> Option<Across> {
         let shifts = self.shifts(s);
@@ -1339,7 +1337,7 @@ impl Net<'_> {
             let [g, h] = [ring[i], ring[(i + ring.len() - 1) % ring.len()]];
             usize::from(g == h || halves[g].curve != halves[h].curve)
         };
-        let fixed = self.fixed_graze(s);
+        let harmonic = self.harmonic_graze(s);
         let mut best: Option<(usize, f64, Across)> = None;
         for (i, &g) in a.ring.iter().enumerate() {
             let p = halves[g].pts[0];
@@ -1351,7 +1349,7 @@ impl Net<'_> {
                     let Some(long) = self.long(s, p, q) else {
                         continue;
                     };
-                    let span = if fixed { (q.y - p.y).abs() } else { 0.0 };
+                    let span = if harmonic { (q.y - p.y).abs() } else { 0.0 };
                     if best
                         .as_ref()
                         .is_none_or(|b| (ends, span, long) < (b.0, b.1, b.2.long))
@@ -1452,15 +1450,15 @@ impl Net<'_> {
     }
 
     /// Whether what `line` bounds of sheet `s` winds past a whole turn of it: however its surface's
-    /// parameters lean ([`Net::lean`]), or as they are along a fixed grazing
-    /// curve ([`Net::fixed_graze`]) or where a pole's room lies in its box. The lines of a
+    /// parameters lean ([`Net::lean`]), or as they are along a harmonic grazing
+    /// curve ([`Net::harmonic_graze`]) or where a pole's room lies in its box. The lines of a
     /// leaning surface cross the room aslant, and would have to stand as close all along it as it is
     /// narrow.
     fn wound(&self, s: usize, line: &[Vec2]) -> bool {
         self.lean(s, line).is_none_or(|lean| {
             let (lo, hi) = span(line);
             !lean.is_none()
-                && (self.fixed_graze(s) || !rooms_in(&self.sheets[s], lo, hi).is_empty())
+                && (self.harmonic_graze(s) || !rooms_in(&self.sheets[s], lo, hi).is_empty())
         })
     }
 
