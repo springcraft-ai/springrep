@@ -1291,6 +1291,17 @@ fn a_tumbled_cone_drawn_along_its_seam_is_bounded_where_it_never_holds_a_point()
 /// point is in the swept solid where, at some instant, it lies within the tube's radius of the
 /// ring's middle circle.
 fn ring_after_its_graze_is_bounded_where_it_never_holds_a_point(from: f64) {
+    check_ring_after_graze(from, |ring, motion| solid(ring, motion, "sw").unwrap());
+}
+
+#[test]
+fn a_carved_ring_has_a_cap_bounded_by_two_diagonal_loops() {
+    check_ring_after_graze(64.0, |ring, motion| {
+        carve::sweep(&Ctx::NONE, ring, motion, "sw").unwrap()
+    });
+}
+
+fn check_ring_after_graze(from: f64, build: impl FnOnce(&Brep, &Motion) -> Brep) {
     let (center, big, small) = (Point3::new(3.0, 0.0, 2.0), 1.0, 0.22);
     let frame = Frame::new(center, Vec3::Z, Vec3::X).unwrap();
     let ring = crate::primitive::torus(&frame, big, small, "ring").unwrap();
@@ -1314,7 +1325,7 @@ fn ring_after_its_graze_is_bounded_where_it_never_holds_a_point(from: f64) {
             to,
         }),
     );
-    let b = solid(&ring, &motion, "sw").unwrap();
+    let b = build(&ring, &motion);
     bounded_where_never_held(&b, &motion, &|q: Point3| {
         let d = q - center;
         small - ((d.x * d.x + d.y * d.y).sqrt() - big).hypot(d.z)

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A carved ring can have a cap bounded by loops that go round both
+ways of the torus, winding once in at least one of them. Its grazing
+bands can be split along seams even as the rotation axis changes.
+
 A carve can fit the wall swept by a ring turning about a tilted line
 by dividing its grazing band along a seam, keeping each longitude
 on a line of the fitting grid.
