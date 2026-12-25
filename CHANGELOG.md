@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+Sweeping a body with free-form faces along a motion whose velocity changes
+on the body no longer refuses a spline face as possibly singular, or runs
+without end, where its grazing curves fold: the grazing set is read in
+parts, each along whichever of the face's two parameters or the instant it
+is steepest in, so curves that are born, end or meet during the motion are
+followed. Parts end at knots where the face's derivatives jump.
+
 Sweeping a body by carving takes the smooth edges of rounds as they are
 built: tangent to within the tolerance directions along surfaces are
 told apart by, no longer to rounding, and along an ellipse or a spline
