@@ -104,6 +104,28 @@ fn told(
     rep: &mut Report,
     once: bool,
 ) -> Result<Result<Brep>> {
+    // With up along the circle's axis, the point, tangent and projected
+    // up all turn together about that axis. The riding frame is relative
+    // to its start, so the body's first angle is zero even on a subarc.
+    // Use the turn's bounds and sheets throughout, including on a split.
+    let turn;
+    let motion = if let Motion::Along {
+        path: crate::geom::Curve::Circle(circle),
+        range: (a, b),
+        up,
+    } = motion
+        && circle.frame.z.cross(*up) == crate::math::Vec3::ZERO
+    {
+        turn = Motion::Turn {
+            origin: circle.frame.origin,
+            axis: circle.frame.z,
+            from: 0.0,
+            to: b - a,
+        };
+        &turn
+    } else {
+        motion
+    };
     let spans = spans(body);
     let mut split = None;
     // The cells' size that the solid is taken by, and what is read of the edges too narrow for them.

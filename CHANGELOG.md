@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A carve can follow a frame along a circle when its up direction is
+parallel to the circle's axis. It uses the bounds of the equivalent
+turn from the frame's starting position.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in
