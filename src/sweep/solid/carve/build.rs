@@ -967,17 +967,40 @@ impl Net<'_> {
         if rings.is_empty() {
             return Ok(Vec::new());
         }
-        // The turn as the first coordinate, what is on its left as the second.
-        let along_x = rings[0].turn.y == 0.0;
-        let flat = |q: Vec2| {
-            if along_x { q } else { Vec2::new(q.y, -q.x) }
+        // A simple ring on a torus winds by a primitive pair of integers
+        // (Farb and Margalit, A Primer on Mapping Class Groups, Prop. 1.5).
+        // Count periods before comparing turns: adding a period to a corner
+        // and subtracting the corner need not return the period exactly.
+        let periods = self.periods(s);
+        let turns = |q: Vec2| {
+            let count = |x: f64, p: Option<f64>| p.map_or(0.0, |p| (x / p).round());
+            Vec2::new(count(q.x, periods[0]), count(q.y, periods[1]))
         };
-        let period = self.periods(s)[usize::from(!along_x)].ok_or_else(alone)?;
-        if (rings.iter()).any(|r| flat(r.turn).y != 0.0 || flat(r.turn).x.abs() > 1.5 * period) {
+        let way = turns(rings[0].turn);
+        let along_x = way.x.abs() == 1.0;
+        if (!along_x && way.y.abs() != 1.0)
+            || rings.iter().any(|r| {
+                let t = turns(r.turn);
+                t != way && t != -way
+            })
+        {
             return Err(unsupported(&format!(
-                "a ring that winds round {name} more than once, or two ways"
+                "rings on {name} with different windings or no direction winding once"
             )));
         }
+        // The turn as the first coordinate, what is on its left as the second.
+        // In periods, (x,y) -> (x,y - k x) takes (1,k) to (1,0).
+        // This shear preserves orientation and leaves the transverse period
+        // alone. Only the ordering uses it: seams stay on the original sheet.
+        let period = periods[usize::from(!along_x)].ok_or_else(alone)?;
+        let across = periods[usize::from(along_x)].unwrap_or_default();
+        let flat = |q: Vec2| {
+            if along_x {
+                Vec2::new(q.x, q.y - q.x * (way.y / way.x * across / period))
+            } else {
+                Vec2::new(q.y, q.y * (way.x / way.y * across / period) - q.x)
+            }
+        };
         // How many times the way across from `q` crosses ring `r` and its places periods away.
         let beyond = |q: Vec2, r: &Winding| {
             // The first of the places `q.x + k·period` at a point or past it. The ring's end is its first
