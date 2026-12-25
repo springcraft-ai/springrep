@@ -8,6 +8,12 @@ without end, where its grazing curves fold: the grazing set is read in
 parts, each along whichever of the face's two parameters or the instant it
 is steepest in, so curves that are born, end or meet during the motion are
 followed. Parts end at knots where the face's derivatives jump.
+Sweeping a body by carving no longer takes the size of its cells from the
+body's narrowest edge where that asks for more cells than can be held: a
+body with a sliver edge, or one thin all over, is carved in cells sized for
+its wider features, its narrower edges are read along the motion, and the
+solid has to hold what is read of them. A carve stops at its limit on cells
+while they are made.
 
 Sweeping a body by carving takes the smooth edges of rounds as they are
 built: tangent to within the tolerance directions along surfaces are

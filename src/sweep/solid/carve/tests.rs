@@ -14,6 +14,7 @@ mod groups;
 mod hard;
 mod patches;
 mod skin;
+mod sliver;
 mod smooth;
 mod tally;
 mod thin;
