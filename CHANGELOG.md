@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+When checking a steady sweep for crossings, the search skips groups of
+chords whose boxes are disjoint in the plane of the motion's orbits.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in

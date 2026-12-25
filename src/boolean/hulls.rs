@@ -136,6 +136,40 @@ impl Tree {
         at
     }
 
+    /// Whether `found` accepts a pair of pieces. `may` must accept every
+    /// enclosing pair of boxes of a pair it accepts.
+    pub(crate) fn any_pair(
+        &self,
+        other: &Tree,
+        may: impl Fn(&Aabb, &Aabb) -> bool,
+        mut found: impl FnMut(usize, usize) -> bool,
+    ) -> bool {
+        if self.nodes.is_empty() || other.nodes.is_empty() {
+            return false;
+        }
+        let mut todo = vec![(0, 0)];
+        while let Some((a, b)) = todo.pop() {
+            let (s, t) = (&self.nodes[a], &other.nodes[b]);
+            if !may(&s.bb, &t.bb) {
+                continue;
+            }
+            if let Some((l, r)) = s.kids.filter(|_| s.hi - s.lo >= t.hi - t.lo) {
+                todo.extend([(r, b), (l, b)]);
+            } else if let Some((l, r)) = t.kids {
+                todo.extend([(a, r), (a, l)]);
+            } else {
+                for i in s.lo..s.hi {
+                    for j in t.lo..t.hi {
+                        if may(&self.boxes[i], &other.boxes[j]) && found(i, j) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// For each of this tree's boxes, whether some box of `other` comes within `reach` of it.
     pub(crate) fn near(&self, other: &Tree, reach: f64) -> Vec<bool> {
         let mut out = vec![false; self.boxes.len()];
@@ -189,6 +223,41 @@ mod tests {
         geom::{BSpline, Line},
         math::Vec3,
     };
+
+    #[test]
+    fn shifted_boxes_visit_every_meeting_pair_once() {
+        let boxes = |n: usize| {
+            (0..n)
+                .map(|k| {
+                    let min = Vec3::Y * k as f64;
+                    Aabb {
+                        min,
+                        max: min + Vec3::Y,
+                    }
+                })
+                .collect()
+        };
+        let a = Tree::new(boxes(2 * LEAF + 1));
+        let b = Tree::new(boxes(LEAF + 1));
+        let shift = LEAF as f64;
+        let overlap = |x: &Aabb, y: &Aabb| x.min.y <= y.max.y + shift && x.max.y >= y.min.y + shift;
+        let mut seen = Vec::new();
+        assert!(!a.any_pair(&b, overlap, |i, j| {
+            seen.push((i, j));
+            false
+        }));
+        seen.sort_unstable();
+        let want: Vec<_> = (0..a.boxes.len())
+            .flat_map(|i| {
+                (0..b.boxes.len())
+                    .filter(move |&j| i.abs_diff(j + LEAF) <= 1)
+                    .map(move |j| (i, j))
+            })
+            .collect();
+        assert_eq!(seen, want);
+        assert!(a.any_pair(&b, overlap, |i, j| i == 2 * LEAF && j == LEAF));
+        assert!(!a.any_pair(&Tree::new(Vec::new()), overlap, |_, _| unreachable!()));
+    }
 
     #[test]
     fn each_piece_lies_in_its_box() {

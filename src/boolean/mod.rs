@@ -20,7 +20,7 @@ mod contact;
 pub(crate) mod csi;
 pub(crate) mod domain;
 pub(crate) mod fold;
-mod hulls;
+pub(crate) mod hulls;
 mod imprint;
 pub(crate) mod march;
 mod near;

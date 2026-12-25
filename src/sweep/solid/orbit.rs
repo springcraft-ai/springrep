@@ -12,9 +12,10 @@ use crate::{
     boolean::{
         csi,
         domain::{Domain, Where},
+        hulls::Tree,
     },
     geom::Curve,
-    math::{Vec2, Vec3},
+    math::{Aabb, Vec2, Vec3},
     tol,
 };
 
@@ -29,6 +30,7 @@ type Swept = (Curve, (f64, f64));
 struct Drawing {
     pts: Vec<Vec2>,
     phase: Vec<f64>,
+    chords: Tree,
 }
 
 /// What a whole turn about the axis adds to a point's drawing and to its place along the orbit.
@@ -61,18 +63,27 @@ fn drawn(motion: &Steady, p: Vec3, near: f64) -> (Vec2, f64) {
 }
 
 fn draw(motion: &Steady, (curve, range): &Swept) -> Drawing {
-    let mut out = Drawing {
-        pts: Vec::with_capacity(SAMPLES + 1),
-        phase: Vec::with_capacity(SAMPLES + 1),
-    };
+    let mut pts = Vec::with_capacity(SAMPLES + 1);
+    let mut phase = Vec::with_capacity(SAMPLES + 1);
     for k in 0..=SAMPLES {
         let p = curve.eval(range.0 + (range.1 - range.0) * k as f64 / SAMPLES as f64);
         // An angle is carried on from the last sample's without a jump.
-        let (at, phase) = drawn(motion, p, out.phase.last().copied().unwrap_or(0.0));
-        out.pts.push(at);
-        out.phase.push(phase);
+        let (at, along) = drawn(motion, p, phase.last().copied().unwrap_or(0.0));
+        pts.push(at);
+        phase.push(along);
     }
-    out
+    let chords = Tree::new(
+        pts.windows(2)
+            .map(|pair| {
+                let mut bb = Aabb::EMPTY;
+                for p in pair {
+                    bb.add(Vec3::new(p.x, p.y, 0.0));
+                }
+                bb
+            })
+            .collect(),
+    );
+    Drawing { pts, phase, chords }
 }
 
 /// Where two curves' drawings cross, the second drawn `shift` on, and how far along their orbit
@@ -148,38 +159,43 @@ pub(super) fn crossed(motion: &Steady, curves: &[Swept], size: f64) -> bool {
                     b.pts[0] + shift,
                     b.pts[SAMPLES] + shift,
                 ];
-                for m in 0..SAMPLES {
+                // Only the chords supply seeds here. Their boxes need not
+                // bound the curved drawings between the samples.
+                let overlap = |u: &Aabb, v: &Aabb| {
+                    u.min.x <= v.max.x + shift.x
+                        && v.min.x + shift.x <= u.max.x
+                        && u.min.y <= v.max.y + shift.y
+                        && v.min.y + shift.y <= u.max.y
+                };
+                if a.chords.any_pair(&b.chords, overlap, |m, n| {
                     // A curve's neighbouring stretches meet where they join.
-                    let from = if i == j && k == 0 { m + 2 } else { 0 };
-                    for n in from..SAMPLES {
-                        let (p, q) = (a.pts[m], b.pts[n] + shift);
-                        let (dp, dq) = (a.pts[m + 1] - p, b.pts[n + 1] - b.pts[n]);
-                        let det = dp.cross(dq);
-                        if det.abs() <= 1e-9 * dp.norm() * dq.norm() {
-                            continue;
-                        }
-                        let (s, t) = ((q - p).cross(dq) / det, (q - p).cross(dp) / det);
-                        if !(0.0..1.0).contains(&s) || !(0.0..1.0).contains(&t) {
-                            continue;
-                        }
-                        let phases = [
-                            a.phase[m] + (a.phase[m + 1] - a.phase[m]) * s,
-                            b.phase[n] + (b.phase[n + 1] - b.phase[n]) * t,
-                        ];
-                        let seed = [param(i, m, s), param(j, n, t)];
-                        let pair = [&curves[i], &curves[j]];
-                        let Some((at, apart)) = crossing(motion, pair, seed, phases, shift, size)
-                        else {
-                            continue;
-                        };
-                        let apart = (apart - lag).abs();
-                        if ends.iter().all(|e| e.dist(at) > near)
-                            && apart > slack
-                            && apart < span - slack
-                        {
-                            return true;
-                        }
+                    if i == j && k == 0 && n < m + 2 {
+                        return false;
                     }
+                    let (p, q) = (a.pts[m], b.pts[n] + shift);
+                    let (dp, dq) = (a.pts[m + 1] - p, b.pts[n + 1] - b.pts[n]);
+                    let det = dp.cross(dq);
+                    if det.abs() <= 1e-9 * dp.norm() * dq.norm() {
+                        return false;
+                    }
+                    let (s, t) = ((q - p).cross(dq) / det, (q - p).cross(dp) / det);
+                    if !(0.0..1.0).contains(&s) || !(0.0..1.0).contains(&t) {
+                        return false;
+                    }
+                    let phases = [
+                        a.phase[m] + (a.phase[m + 1] - a.phase[m]) * s,
+                        b.phase[n] + (b.phase[n + 1] - b.phase[n]) * t,
+                    ];
+                    let seed = [param(i, m, s), param(j, n, t)];
+                    let pair = [&curves[i], &curves[j]];
+                    let Some((at, apart)) = crossing(motion, pair, seed, phases, shift, size)
+                    else {
+                        return false;
+                    };
+                    let apart = (apart - lag).abs();
+                    ends.iter().all(|e| e.dist(at) > near) && apart > slack && apart < span - slack
+                }) {
+                    return true;
                 }
             }
         }
