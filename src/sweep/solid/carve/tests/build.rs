@@ -29,6 +29,55 @@ use crate::{
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[test]
+fn a_cone_slid_along_its_axis_keeps_its_point_on_one_cap() {
+    let (r, h, length) = (1.0, 2.0, 3.0);
+    let cone = crate::primitive::cone(&Frame::WORLD, 0.0, r, h, "cone").unwrap();
+    for motion in [
+        Motion::Slide(Vec3::Z * length),
+        Motion::Slide(-Vec3::Z * length),
+    ] {
+        let swept = sized::sweep(&Ctx::NONE, &cone, &motion, "sw").unwrap();
+        sound(&swept);
+        // The base traces a cylinder, with a copy of the cone at one end.
+        has_volume(&swept, PI * r * r * (length + h / 3.0));
+        holds_the_points(&swept, &cone, &motion, &[0.0, 1.0]);
+    }
+}
+
+#[test]
+fn a_pointed_shaft_slid_tip_first_keeps_the_conical_cap() {
+    let (r, shaft, tip, travel) = (1.0, 3.0, 1.0, 2.0);
+    let section = crate::profile::Profile::polygon(
+        &[
+            Vec2::ZERO,
+            Vec2::new(r, 0.0),
+            Vec2::new(r, shaft),
+            Vec2::new(0.0, shaft + tip),
+        ],
+        &["base", "side", "tip", "axis"],
+    );
+    let frame = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let body =
+        crate::sweep::revolve(&section, &frame, Point3::ZERO, Vec3::Z, TAU, "shaft").unwrap();
+    let motion = Motion::Slide(Vec3::Z * travel);
+    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    has_volume(&swept, PI * r * r * (shaft + travel + tip / 3.0));
+    holds_the_points(&swept, &body, &motion, &[0.0, 1.0]);
+}
+
+#[test]
+fn a_cone_slid_sideways_needs_the_curve_traced_by_its_tip() {
+    let cone = crate::primitive::cone(&Frame::WORLD, 0.0, 1.0, 2.0, "cone").unwrap();
+    let motion = Motion::Slide(Vec3::X);
+    let err = sized::sweep(&Ctx::NONE, &cone, &motion, "sw").unwrap_err();
+    assert!(
+        err.to_string().contains("cone tip that may trace a curve"),
+        "{err}"
+    );
+}
+
 pub(super) fn run(body: &Brep, motion: &Motion, resolution: f64) -> (crate::Result<Brep>, Report) {
     run_between(body, motion, (resolution, resolution))
 }

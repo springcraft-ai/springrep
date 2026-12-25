@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+The carve can close a cap at a cone's tip when a steady motion carries
+the tip strictly to one side of every tangent plane there. A tip that
+may trace a curve on the wall is still refused.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in
