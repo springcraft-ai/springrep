@@ -2461,7 +2461,7 @@ rigidly: `solid(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep>`, t
 - `Motion::Along { path, range, up }`: carried by a frame riding a curve, its origin on the curve,
   its x along the tangent and its z as near `up` as square to the tangent allows; the body is drawn
   in the frame at the range's start.
-- `Motion::Trace { path, range }`: carried along a curve without turning, so every point of the body
+- `Motion::Translate { path, range }`: carried along a curve without turning, so every point of the body
   traces a copy of the path: `M(τ)` is the shift by `c(t) − c(range.0)`, `t` running evenly over the
   range. The path is twice continuously differentiable along its parameter there; one with a corner,
   or whose speed or second derivative jumps, is refused, since the grazing curves are read from its

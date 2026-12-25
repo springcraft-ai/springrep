@@ -81,7 +81,7 @@ fn solid_in(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> Result<Br
     let motion = &plain.slides().unwrap_or(plain);
     if motion.rests() {
         return invalid(
-            "a body that turns nowhere is traced along a path that does not come to rest",
+            "a body that turns nowhere is translated along a path that does not come to rest",
         );
     }
     let mut solids = body.solid_ids();

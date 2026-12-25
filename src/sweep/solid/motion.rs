@@ -2,7 +2,7 @@
 //! of the body moves.
 
 mod riding;
-pub(super) mod tracing;
+pub(super) mod translating;
 
 use crate::{
     Result,
@@ -48,7 +48,7 @@ pub enum Motion {
     /// The path may be any curve whose direction, speed and acceleration along its parameter do not
     /// jump inside the range: one with a corner is refused. A body that turns nowhere is besides
     /// refused where the path comes to rest, as at a cusp, unless it runs along a straight line.
-    Trace { path: Curve, range: (f64, f64) },
+    Translate { path: Curve, range: (f64, f64) },
     /// Two motions over one parameter: the first places the body, and the second carries the
     /// whole of it, so at `τ` the body is where the first puts it, moved by the second.
     Then(Box<Motion>, Box<Motion>),
@@ -284,7 +284,7 @@ impl Motion {
                     }
                 }
             }
-            Motion::Trace { path, range } => tracing::validate(path, *range)?,
+            Motion::Translate { path, range } => translating::validate(path, *range)?,
             Motion::Then(a, b) => {
                 a.validate()?;
                 b.validate()?;
@@ -323,7 +323,7 @@ impl Motion {
                 range: *range,
                 up: t.vector(*up),
             },
-            Motion::Trace { path, range } => Motion::Trace {
+            Motion::Translate { path, range } => Motion::Translate {
                 path: path.transformed(t),
                 range: *range,
             },
@@ -367,8 +367,8 @@ impl Motion {
                 };
                 (self.rate(a).0, part)
             }
-            Motion::Trace { path, range } => {
-                let part = Motion::Trace {
+            Motion::Translate { path, range } => {
+                let part = Motion::Translate {
                     path: path.clone(),
                     range: of(*range),
                 };
@@ -436,8 +436,8 @@ impl Motion {
                     },
                 )
             }
-            Motion::Trace { path, range } => {
-                let (by, v) = tracing::place(path, *range, tau);
+            Motion::Translate { path, range } => {
+                let (by, v) = translating::place(path, *range, tau);
                 let omega = Vec3::ZERO;
                 (Transform::translation(by), Twist { omega, v })
             }
@@ -475,8 +475,8 @@ impl Motion {
                 ))
             }
             Motion::Along { path, range, up } => return riding::pose(path, *range, *up, tau),
-            Motion::Trace { path, range } => {
-                PoseJet::translation(tracing::jets(path, *range, tau).0)
+            Motion::Translate { path, range } => {
+                PoseJet::translation(translating::jets(path, *range, tau).0)
             }
             Motion::Then(a, b) => a.pose_jet(tau)?.then(&b.pose_jet(tau)?),
         })
@@ -492,8 +492,8 @@ impl Motion {
                 Some((Jet3::constant(tw.omega), Jet3::constant(tw.v)))
             }
             Motion::Along { path, range, up } => riding::body_twist(path, *range, *up, tau),
-            Motion::Trace { path, range } => {
-                let speed = tracing::jets(path, *range, tau).1;
+            Motion::Translate { path, range } => {
+                let speed = translating::jets(path, *range, tau).1;
                 Some((Jet3::constant(Vec3::ZERO), speed))
             }
             Motion::Then(a, b) => {
@@ -516,17 +516,17 @@ impl Motion {
                 Some(self.body_twist(0.0))
             }
             // One along a line is written as a slide first ([`Motion::plain`]).
-            Motion::Along { .. } | Motion::Trace { .. } | Motion::Then(..) => None,
+            Motion::Along { .. } | Motion::Translate { .. } | Motion::Then(..) => None,
         }
     }
 
-    /// The motion with each path traced at one speed along a line written as the slide it is, and one
-    /// that is all of it, traced along a line at any speed, too: the places it takes the body to are
+    /// The motion with each path translated at one speed along a line written as the slide it is, and one
+    /// that is all of it, translated along a line at any speed, too: the places it takes the body to are
     /// the slide's, and only when differs.
     pub(crate) fn plain(&self) -> Motion {
         fn even(m: &Motion) -> Motion {
             match m {
-                Motion::Trace { path, range } => match tracing::even(path, *range) {
+                Motion::Translate { path, range } => match translating::even(path, *range) {
                     Some(way) => Motion::Slide(way),
                     None => m.clone(),
                 },
@@ -536,7 +536,7 @@ impl Motion {
             }
         }
         match self {
-            Motion::Trace { path, range } => match tracing::straight(path, *range) {
+            Motion::Translate { path, range } => match translating::straight(path, *range) {
                 Some(way) => Motion::Slide(way),
                 None => self.clone(),
             },
@@ -544,7 +544,7 @@ impl Motion {
         }
     }
 
-    /// Whether a motion of traced paths and slides, which turns nowhere, comes to rest at an instant:
+    /// Whether a motion of translated paths and slides, which turns nowhere, comes to rest at an instant:
     /// its velocity there is no more than [`STILL`] of its most, and every face stands still at once.
     ///
     /// A stretch of half width `h` about `m` is let go where the velocity at `m` is more than the
@@ -554,8 +554,8 @@ impl Motion {
         fn shifts(m: &Motion) -> Option<(f64, f64, bool)> {
             match m {
                 Motion::Slide(d) => Some((d.norm(), 0.0, false)),
-                Motion::Trace { path, range } => {
-                    let g = tracing::sizes(path, *range, (0.0, 1.0));
+                Motion::Translate { path, range } => {
+                    let g = translating::sizes(path, *range, (0.0, 1.0));
                     Some((g[1], g[2], true))
                 }
                 Motion::Then(a, b) => {
@@ -600,10 +600,10 @@ impl Motion {
     /// The direction of a line the motion turns about, read from the motion as it is written:
     /// the axis of its first turn or screw, or the `up` of its first frame along a path that is
     /// no line. `None` for a motion that turns nowhere, of slides
-    /// and traced paths alone.
+    /// and translated paths alone.
     pub(crate) fn turns_about(&self) -> Option<Vec3> {
         match self {
-            Motion::Slide(_) | Motion::Trace { .. } => None,
+            Motion::Slide(_) | Motion::Translate { .. } => None,
             Motion::Turn { axis, .. } => axis.unit(),
             Motion::Screw { screw, .. } => screw.axis.unit(),
             Motion::Along { path, up, .. } => match path {
@@ -622,7 +622,7 @@ impl Motion {
     /// bend.
     pub(crate) fn steady_turn_about(&self, k: Vec3) -> Option<f64> {
         match self {
-            Motion::Slide(_) | Motion::Trace { .. } => Some(0.0),
+            Motion::Slide(_) | Motion::Translate { .. } => Some(0.0),
             Motion::Turn { axis, from, to, .. } => Some((to - from) * axis.dot(k).signum()),
             Motion::Screw { screw, from, to } => {
                 Some(screw.sign * (to - from) * screw.axis.dot(k).signum())
@@ -638,7 +638,7 @@ impl Motion {
     /// A slide does where it runs across `k`, and a turn where its axis runs along `k`. A screw
     /// does where its axis runs along `k` and it rises by less than the tolerance over its turn.
     /// A frame along a path does where `up` runs along `k` and the path lies in a plane square to
-    /// `k`: the frame's z is then `up` all along, and its origin stays in the plane. A path traced
+    /// `k`: the frame's z is then `up` all along, and its origin stays in the plane. A path translated
     /// without turning does where it lies in such a plane. A spline
     /// lies in the plane its control points lie in (their weights positive), by the convex hull
     /// property. One motion after another does where both do, for the first keeps `k` where it
@@ -676,7 +676,7 @@ impl Motion {
                 along(screw.axis) && (screw.rise * (to - from)).abs() <= tol::LINEAR
             }
             Motion::Along { path, range, up } => along(*up) && level(path, *range),
-            Motion::Trace { path, range } => level(path, *range),
+            Motion::Translate { path, range } => level(path, *range),
             Motion::Then(a, b) => a.keeps_planes_across(k) && b.keeps_planes_across(k),
         }
     }
@@ -706,8 +706,8 @@ impl Motion {
                 Some((screw.origin, screw.axis)),
                 screw.axis.unit_or_zero() * (screw.rise * (to - from)),
             ),
-            // One traced along a line at one speed is a slide by now ([`Motion::plain`]).
-            Motion::Along { .. } | Motion::Trace { .. } | Motion::Then(..) => return false,
+            // One translated along a line at one speed is a slide by now ([`Motion::plain`]).
+            Motion::Along { .. } | Motion::Translate { .. } | Motion::Then(..) => return false,
         };
         let off = |o: Point3, d: Vec3| {
             (d - o)
@@ -875,22 +875,22 @@ impl Motion {
         Some(out)
     }
 
-    /// The angle all the motion's turns run through, one after another, and for each path traced
+    /// The angle all the motion's turns run through, one after another, and for each path translated
     /// the least rate `w` that bounds its derivatives as a turn's are bounded by its angle
-    /// ([`tracing::quickness`]): each derivative along `τ` of the motion's parts is no more than this
+    /// ([`translating::quickness`]): each derivative along `τ` of the motion's parts is no more than this
     /// sum times the bound of the one before. Infinite where a path has no such rate that is known.
     pub(super) fn turns(&self) -> f64 {
         match self {
             Motion::Slide(_) | Motion::Along { .. } => 0.0,
             Motion::Turn { from, to, .. } | Motion::Screw { from, to, .. } => (to - from).abs(),
-            Motion::Trace { path, range } => tracing::quickness(path, *range),
+            Motion::Translate { path, range } => translating::quickness(path, *range),
             Motion::Then(a, b) => a.turns() + b.turns(),
         }
     }
 
     /// Bounds over the whole motion, `τ ∈ [0, 1]`, on the derivatives up to the fourth of the
     /// placement undone, `x ↦ M(τ)⁻¹·x = A(τ)·x + a(τ)`: `None` for a frame along a path that is
-    /// no spline of one span over the motion ([`riding::bounds`]), and for a path traced that has a
+    /// no spline of one span over the motion ([`riding::bounds`]), and for a path translated that has a
     /// knot inside its range, where its higher derivatives jump and what is solved on them does not
     /// go on through.
     ///
@@ -898,7 +898,7 @@ impl Motion {
     /// φ) K²` for `K` the cross product with the axis. Each derivative of `Q(φ)x` along `φ` is
     /// `±sin φ·Kx ± cos φ·K²x` or `±cos φ·Kx ± sin φ·K²x`, whose two parts stand square to each
     /// other and are each as long as `x`'s part across the axis: so `|A⁽ᵏ⁾| ≤ |Δ|ᵏ`. A slide undone
-    /// is `x − D·τ`, a path traced `x − (c(t) − c(t₀))`, a screw's a turn less its rise along the axis,
+    /// is `x − D·τ`, a path translated `x − (c(t) − c(t₀))`, a screw's a turn less its rise along the axis,
     /// which the turn keeps. Two
     /// motions one after the other are undone in turn, `A = A₁A₂`, `a = A₁a₂ + a₁`, and Leibniz's
     /// rule bounds the derivatives of the products by those of the factors.
@@ -941,11 +941,11 @@ impl Motion {
             Motion::Along { path, range, up } => {
                 return Some(riding::bounds(self, path, *range, *up)?.whole);
             }
-            Motion::Trace { path, range } => {
+            Motion::Translate { path, range } => {
                 if !path.breakpoints(range.0, range.1).is_empty() {
                     return None;
                 }
-                let g = tracing::sizes(path, *range, (0.0, 1.0));
+                let g = translating::sizes(path, *range, (0.0, 1.0));
                 BackBounds {
                     lin: [1.0, 0.0, 0.0, 0.0, 0.0],
                     shift: [g[0], g[1], g[2], g[3], g[4]],
@@ -1042,8 +1042,8 @@ impl Motion {
             }
             Motion::Along { .. } => return None,
             // Undone it is `z` less the path's way.
-            Motion::Trace { path, range } => {
-                let g = tracing::sizes(path, *range, (m - h, m + h));
+            Motion::Translate { path, range } => {
+                let g = translating::sizes(path, *range, (m - h, m + h));
                 [d[0] + g[1], d[1] + g[2], d[2] + g[3]]
             }
             Motion::Then(a, b) => {
@@ -1065,12 +1065,12 @@ impl Motion {
         }
     }
 
-    /// Whether a frame along a path takes part, or a path traced over a knot, where its derivatives
+    /// Whether a frame along a path takes part, or a path translated over a knot, where its derivatives
     /// past the second may jump.
     pub(crate) fn rides(&self) -> bool {
         match self {
             Motion::Along { .. } => true,
-            Motion::Trace { path, range } => !path.breakpoints(range.0, range.1).is_empty(),
+            Motion::Translate { path, range } => !path.breakpoints(range.0, range.1).is_empty(),
             Motion::Then(a, b) => a.rides() || b.rides(),
             Motion::Slide(_) | Motion::Turn { .. } | Motion::Screw { .. } => false,
         }
@@ -1324,7 +1324,7 @@ mod tests {
     // turns about at an instant, the motion keeps planes square to that then too, and not over a path
     // whose derivatives are not all known.
     #[test]
-    fn a_motion_whose_pivot_traces_a_path_stands_still_for_a_plane_across_its_axis() {
+    fn a_motion_whose_pivot_translates_a_path_stands_still_for_a_plane_across_its_axis() {
         use crate::geom::{NurbsCurve, Plane};
         let first = turn(Point3::ZERO, Vec3::X, 1.2);
         let turns = Motion::Then(Box::new(first), Box::new(turn(Point3::ZERO, Vec3::Z, 0.8)));
@@ -1336,7 +1336,10 @@ mod tests {
             let knots = crate::sweep::solid::trim::tests::cubic_knots(&[]);
             let cubic = crate::geom::BSpline::new(3, knots.clone(), ctrl.to_vec()).unwrap();
             let after = |path: Curve| {
-                Motion::Then(Box::new(turns.clone()), Box::new(traced(path, (0.0, 1.0))))
+                Motion::Then(
+                    Box::new(turns.clone()),
+                    Box::new(translated(path, (0.0, 1.0))),
+                )
             };
             let motion = after(Curve::BSpline(cubic));
             let axis = motion.body_twist(at).omega.unit().unwrap();
@@ -1538,8 +1541,8 @@ mod tests {
         let up = Vec3::Z;
         assert!(Motion::Along { path, range, up }.back_bounds().is_none());
     }
-    fn traced(path: Curve, range: (f64, f64)) -> Motion {
-        Motion::Trace { path, range }
+    fn translated(path: Curve, range: (f64, f64)) -> Motion {
+        Motion::Translate { path, range }
     }
 
     fn spline(degree: usize, knots: &[f64], ctrl: &[[f64; 3]]) -> Curve {
@@ -1588,15 +1591,15 @@ mod tests {
             minor: 2.5,
         };
         let smooth = vec![
-            traced(Curve::Line(line), (0.5, 4.0)),
-            traced(Curve::Circle(Circle { frame, radius }), (0.2, 1.7)),
-            traced(Curve::Ellipse(ellipse), (-0.4, 1.1)),
-            traced(
+            translated(Curve::Line(line), (0.5, 4.0)),
+            translated(Curve::Circle(Circle { frame, radius }), (0.2, 1.7)),
+            translated(Curve::Ellipse(ellipse), (-0.4, 1.1)),
+            translated(
                 spline(3, &[0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0], &ctrl),
                 (0.2, 1.9),
             ),
-            traced(Curve::Nurbs(Box::new(rational.unwrap())), (0.1, 0.9)),
-            traced(Curve::Nurbs(Box::new(quintic.unwrap())), (0.0, 1.0)),
+            translated(Curve::Nurbs(Box::new(rational.unwrap())), (0.1, 0.9)),
+            translated(Curve::Nurbs(Box::new(quintic.unwrap())), (0.0, 1.0)),
         ];
         let more = [
             points,
@@ -1610,7 +1613,7 @@ mod tests {
         .map(|c| {
             let path = Curve::BSpline(c.unwrap());
             let range = path.domain();
-            traced(path, range)
+            translated(path, range)
         });
         (smooth, knotted)
     }
@@ -1620,13 +1623,13 @@ mod tests {
         Vec3::new(j.x.d([k, 0, 0]), j.y.d([k, 0, 0]), j.z.d([k, 0, 0]))
     }
 
-    // Each kind of path, traced alone, after a tumble and before one: the body is moved from where it
+    // Each kind of path, translated alone, after a tumble and before one: the body is moved from where it
     // is drawn by what the path goes, turned by the tumble alone; the jets are the pose and the twist
     // `rate` and `body_twist` give, each with the slopes the ones before change at; and the bounds,
     // over the whole motion, along a point's own path and as intervals, hold them. A path's own
     // derivatives grow no faster than its quickness.
     #[test]
-    fn a_traced_path_has_the_jets_and_bounds_of_its_motion() {
+    fn a_translated_path_has_the_jets_and_bounds_of_its_motion() {
         use crate::sweep::solid::funnel::{self, iv::D2};
         let (smooth, knotted) = paths();
         let p = Point3::new(0.3, -0.8, 1.7);
@@ -1634,7 +1637,7 @@ mod tests {
         for (path, whole) in
             (smooth.iter().map(|m| (m, true))).chain(knotted.iter().map(|m| (m, false)))
         {
-            let Motion::Trace { path: c, range } = path else {
+            let Motion::Translate { path: c, range } = path else {
                 unreachable!()
             };
             path.validate().unwrap();
@@ -1718,7 +1721,7 @@ mod tests {
         }
     }
 
-    // What a body cannot be traced along is refused, saying why: no range, a range past the path's
+    // What a body cannot be translated along is refused, saying why: no range, a range past the path's
     // end, a corner, a speed or a second derivative that jumps at a knot. A path that comes to rest is
     // only for a body that turns; one along a line, at any speed that does not go back, is a slide.
     #[test]
@@ -1736,7 +1739,7 @@ mod tests {
                 after,
                 [6.0, 2.0, 1.0],
             ];
-            traced(spline(3, &two, &ctrl), (0.0, 2.0))
+            translated(spline(3, &two, &ctrl), (0.0, 2.0))
         };
         let why = |m: &Motion| m.validate().unwrap_err().to_string();
         let corner = why(&pair([3.0, 1.0, 0.0], [5.0, 1.0, 0.0]));
@@ -1762,10 +1765,10 @@ mod tests {
             (-0.1, 1.0),
             (0.0, 1.1),
         ] {
-            assert!(why(&traced(spline(3, &one, &ctrl), range)).contains("range"));
+            assert!(why(&translated(spline(3, &one, &ctrl), range)).contains("range"));
         }
         // A cusp: the middle of a cubic whose arms cross so far that it stops there.
-        let cusp = traced(
+        let cusp = translated(
             spline(
                 3,
                 &one,
@@ -1784,7 +1787,7 @@ mod tests {
 
         let on = |x: [f64; 4]| {
             let ctrl = x.map(|x| [x, 2.0 * x, 1.0]);
-            traced(spline(3, &one, &ctrl), (0.0, 1.0))
+            translated(spline(3, &one, &ctrl), (0.0, 1.0))
         };
         // From rest to rest, and at one speed.
         for x in [[0.0, 0.0, 3.0, 3.0], [0.0, 1.0, 2.0, 3.0]] {
@@ -1796,7 +1799,7 @@ mod tests {
         // There and back.
         assert!(matches!(
             on([0.0, 4.0, 4.0, 0.0]).plain(),
-            Motion::Trace { .. }
+            Motion::Translate { .. }
         ));
         assert!(on([0.0, 4.0, 4.0, 0.0]).rests());
         // After a turn the instants matter, so only a steady one is a slide.

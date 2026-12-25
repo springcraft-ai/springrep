@@ -283,7 +283,7 @@ fn a_carve_on_threads_finds_what_one_thread_finds() {
     assert!(a == b);
 }
 
-/// Traced along the Bézier curve of the four control points `ctrl`.
+/// Translated along the Bézier curve of the four control points `ctrl`.
 fn along_bezier(ctrl: [Point3; 4]) -> Motion {
     let path = crate::geom::BSpline::new(
         3,
@@ -291,16 +291,16 @@ fn along_bezier(ctrl: [Point3; 4]) -> Motion {
         ctrl.to_vec(),
     )
     .unwrap();
-    Motion::Trace {
+    Motion::Translate {
         path: crate::geom::Curve::BSpline(path),
         range: (0.0, 1.0),
     }
 }
 
-// A ball traced along a Bézier curve of evenly spaced control points on a line, which runs along
+// A ball translated along a Bézier curve of evenly spaced control points on a line, which runs along
 // it at a steady speed, carves the capsule of the ball slid along it.
 #[test]
-fn a_ball_traced_along_a_straight_bezier_carves_the_capsule() {
+fn a_ball_translated_along_a_straight_bezier_carves_the_capsule() {
     let body = ball();
     let motion = along_bezier([0, 1, 2, 3].map(|k| Point3::ZERO + SLIDE * (k as f64 / 3.0)));
     let carve = Carve::meshed(&body, &motion).unwrap();
@@ -427,7 +427,7 @@ fn labels_of_a_tumbling_body_follow_its_path() {
 // them: a cube, and a slab with a post on it, which is not convex. Each solid's volume lies in what the
 // cells of a carve of its own prove of the sweep.
 #[test]
-fn a_body_turning_about_a_point_that_traces_a_cubic_is_swept_to_its_carves_bracket() {
+fn a_body_turning_about_a_point_that_translates_a_cubic_is_swept_to_its_carves_bracket() {
     let pivot = Point3::new(2.9, 0.13, 1.9);
     let turn = |axis: Vec3, angle: f64| Motion::Turn {
         origin: pivot,

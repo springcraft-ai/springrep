@@ -1,4 +1,4 @@
-//! A path traced without turning ([`Motion::Trace`](super::Motion::Trace)): its place and its
+//! A path translated without turning ([`Motion::Translate`](super::Motion::Translate)): its place and its
 //! derivatives at an instant, as jets, and bounded over a stretch.
 //!
 //! The body is moved by `g(τ) = c(t) − c(t₀)`, `t = t₀ + τ·Δ`, so its twist is `(0, Δ·c′(t))` in
@@ -336,7 +336,7 @@ pub(super) fn straight(path: &Curve, range: (f64, f64)) -> Option<Vec3> {
     Some(way)
 }
 
-/// Refuses a path the body cannot be traced along: over no range of it, or one with a break, a
+/// Refuses a path the body cannot be translated along: over no range of it, or one with a break, a
 /// corner, or a jump in its speed or in its second derivative inside the range.
 ///
 /// A jump in the velocity is none where it is no more than [`tol::ANGULAR`] of the path's top speed,
@@ -345,20 +345,20 @@ pub(super) fn straight(path: &Curve, range: (f64, f64)) -> Option<Vec3> {
 pub(super) fn validate(path: &Curve, range: (f64, f64)) -> Result<()> {
     let dt = range.1 - range.0;
     if !(dt > 0.0 && dt.is_finite() && range.0.is_finite()) {
-        return invalid("a path is traced over a range of it");
+        return invalid("a path is translated over a range of it");
     }
     if let Form::Spline(b) = form(path) {
         let (lo, hi) = b.domain();
         if range.0 < lo || range.1 > hi {
-            return invalid("a path is traced over a range inside its own");
+            return invalid("a path is translated over a range inside its own");
         }
     }
     let g = sizes(path, range, (0.0, 1.0));
     if !g.iter().all(|x| x.is_finite()) {
-        return invalid("a path traced has a place and a speed all along it");
+        return invalid("a path translated has a place and a speed all along it");
     }
     if g[0] <= tol::LINEAR {
-        return invalid("a path traced is longer than the tolerance");
+        return invalid("a path translated is longer than the tolerance");
     }
     let Form::Spline(b) = form(path) else {
         return Ok(());
@@ -370,23 +370,23 @@ pub(super) fn validate(path: &Curve, range: (f64, f64)) -> Result<()> {
     for w in stops.windows(3) {
         let (a, z) = (b.at(w[1], 2, true), b.at(w[1], 2, false));
         if a[0].dist(z[0]) > tol::LINEAR {
-            return invalid("a path traced is broken at a knot");
+            return invalid("a path translated is broken at a knot");
         }
         if (z[1] - a[1]).norm() > least {
             let slow = a[1].norm().min(z[1].norm());
             let on = a[1].cross(z[1]).norm() <= least * slow && a[1].dot(z[1]) > 0.0;
             return if on {
                 Err(Error::Unsupported(
-                    "tracing a path whose speed along its parameter jumps".into(),
+                    "translating a path whose speed along its parameter jumps".into(),
                 ))
             } else {
-                invalid("a path traced has a corner")
+                invalid("a path translated has a corner")
             };
         }
         let span = (w[1] - w[0]).max(w[2] - w[1]);
         if (z[2] - a[2]).norm() * span > least {
             return Err(Error::Unsupported(
-                "tracing a path whose second derivative along its parameter jumps".into(),
+                "translating a path whose second derivative along its parameter jumps".into(),
             ));
         }
     }

@@ -44,7 +44,7 @@ pub(crate) mod iv;
 pub(in crate::sweep::solid) mod tests;
 
 use self::iv::{Ad, D, D2, D3, Iv, Iv3};
-use super::motion::{Motion, tracing};
+use super::motion::{Motion, translating};
 use crate::{
     Error, Result,
     ctx::Ctx as Run,
@@ -1073,19 +1073,19 @@ fn pose<T: Ad>(m: &Motion, tau: T) -> Option<Pose<T>> {
                 t: hull3(a.t, b.t),
             },
         )?,
-        Motion::Trace { path, range } => Pose::translation(traced(path, *range, tau, 0)?),
+        Motion::Translate { path, range } => Pose::translation(translated(path, *range, tau, 0)?),
         Motion::Then(a, b) => pose(a, tau)?.then(&pose(b, tau)?),
     })
 }
 
 /// The `m`th derivative along `path`'s own parameter of its place from where `range` starts, as a
-/// function of `tau`; `None` where [`tracing::bounds`] has none.
-fn traced<T: Ad>(path: &Curve, range: (f64, f64), tau: T, m: usize) -> Option<[T; 3]> {
+/// function of `tau`; `None` where [`translating::bounds`] has none.
+fn translated<T: Ad>(path: &Curve, range: (f64, f64), tau: T, m: usize) -> Option<[T; 3]> {
     let dt = range.1 - range.0;
     let at = tau.iv();
     let s = Iv::new(range.0 + dt * at.lo, range.0 + dt * at.hi)
         .spread(4.0 * f64::EPSILON * (range.0.abs() + range.1.abs()));
-    let b = tracing::bounds(path, range.0, s)?;
+    let b = translating::bounds(path, range.0, s)?;
     Some(std::array::from_fn(|i| {
         tau.lift(std::array::from_fn(|k| {
             b[m + k][i].scale(dt.powi(k as i32))
@@ -1379,8 +1379,8 @@ fn twist_of<T: Ad>(m: &Motion, tau: T) -> Option<([T; 3], [T; 3])> {
             &|a: ([T; 3], [T; 3]), b: ([T; 3], [T; 3])| (hull3(a.0, b.0), hull3(a.1, b.1)),
         ),
         // A body that does not turn goes at the path's speed in its own frame too.
-        Motion::Trace { path, range } => {
-            let speed = traced(path, *range, tau, 1)?;
+        Motion::Translate { path, range } => {
+            let speed = translated(path, *range, tau, 1)?;
             let dt = range.1 - range.0;
             Some((constant3(Vec3::ZERO), speed.map(|x| x.scale(dt))))
         }

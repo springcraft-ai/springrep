@@ -166,7 +166,7 @@ pub(in crate::sweep::solid) fn apart(motion: &Motion, s: &Surface, reach: f64) -
 }
 
 /// How many points a function of `τ` made as [`apart`] says is read at, a sum of `more` products of
-/// no more than `of` such sines, cosines and their like each. A path traced takes part as a turn by
+/// no more than `of` such sines, cosines and their like each. A path translated takes part as a turn by
 /// its [`Motion::turns`] does: with `|f⁽ᵏ⁾| ≤ F·wᵏ` on `[0, 1]`, Taylor's series bounds `f` by
 /// `F·e^(w·b)` at every `τ` no farther than `b` from it, as all in the ellipse are. `None` where no
 /// such rate is known of one.

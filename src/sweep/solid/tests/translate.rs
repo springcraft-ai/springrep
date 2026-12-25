@@ -1,4 +1,4 @@
-//! Bodies traced along a path without turning ([`Motion::Trace`]), alone and after turns.
+//! Bodies translated along a path without turning ([`Motion::Translate`]), alone and after turns.
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -20,7 +20,7 @@ fn at(x: f64, y: f64, z: f64) -> Frame {
 /// Round a circle of radius `r` about `center` in the plane across `z`, `x` where its angle is none.
 fn round(center: Point3, (z, x): (Vec3, Vec3), r: f64, range: (f64, f64)) -> Motion {
     let frame = Frame::new(center, z, x).unwrap();
-    Motion::Trace {
+    Motion::Translate {
         path: Curve::Circle(Circle { frame, radius: r }),
         range,
     }
@@ -34,7 +34,7 @@ fn bezier(ctrl: &[[f64; 3]]) -> Motion {
     let p = ctrl.len() - 1;
     let knots = [vec![0.0; p + 1], vec![1.0; p + 1]].concat();
     let ctrl = ctrl.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect();
-    Motion::Trace {
+    Motion::Translate {
         path: Curve::BSpline(BSpline::new(p, knots, ctrl).unwrap()),
         range: (0.0, 1.0),
     }
@@ -68,11 +68,11 @@ fn holds(b: &Brep, area: f64, volume: f64) {
     assert!(rel(a, area) < 1e-8, "area {a} against {area}");
 }
 
-// A ball traced round an arc sweeps a sector of a torus with half a ball at each end, whichever way
+// A ball translated round an arc sweeps a sector of a torus with half a ball at each end, whichever way
 // the arc's plane lies to the ball's axis, and round the whole circle the torus. Along a conic
 // written as a rational spline, whose speed changes, it is the same.
 #[test]
-fn a_ball_traced_round_an_arc_is_a_sector_of_a_torus() {
+fn a_ball_translated_round_an_arc_is_a_sector_of_a_torus() {
     let (r, big) = (1.0, 5.0);
     let ball = sphere(&at(1.0, 2.0, 3.0), r, "ball").unwrap();
     let sector = |angle: f64| {
@@ -107,7 +107,7 @@ fn a_ball_traced_round_an_arc_is_a_sector_of_a_torus() {
     );
     let path = Curve::Nurbs(Box::new(quarter.unwrap()));
     let range = (0.0, 1.0);
-    let b = solid(&ball, &Motion::Trace { path, range }, "sw").unwrap();
+    let b = solid(&ball, &Motion::Translate { path, range }, "sw").unwrap();
     let (area, volume) = sector(FRAC_PI_2);
     holds(&b, area, volume);
     let b = solid(&ball, &level(big, (0.0, TAU)), "sw").unwrap();
@@ -115,7 +115,7 @@ fn a_ball_traced_round_an_arc_is_a_sector_of_a_torus() {
     holds(&b, round * 2.0 * PI * r, round * PI * r * r);
 }
 
-/// The area and the perimeter of what a rectangle `a` by `b` along x and y sweeps, traced round a
+/// The area and the perimeter of what a rectangle `a` by `b` along x and y sweeps, translated round a
 /// quarter of a circle of radius `r` from its x to its y: the path goes neither way back, so its
 /// leading sides sweep `b·r` and `a·r` besides the rectangle, and round it lie the paths of two of
 /// its corners and each of its sides once.
@@ -123,9 +123,9 @@ fn quarter_round(a: f64, b: f64, r: f64) -> (f64, f64) {
     (a * b + (a + b) * r, 2.0 * r * FRAC_PI_2 + 2.0 * (a + b))
 }
 
-// A box traced round a quarter of a circle in the plane of its base: over the region its base sweeps.
+// A box translated round a quarter of a circle in the plane of its base: over the region its base sweeps.
 #[test]
-fn a_box_traced_round_an_arc_is_the_prism_over_what_its_base_sweeps() {
+fn a_box_translated_round_an_arc_is_the_prism_over_what_its_base_sweeps() {
     let (size, r) = (Vec3::new(1.0, 2.0, 3.0), 5.0);
     let cube = block(&at(-0.5, 0.3, 0.2), size, "box").unwrap();
     let b = solid(&cube, &level(r, (0.0, FRAC_PI_2)), "sw").unwrap();
@@ -133,11 +133,11 @@ fn a_box_traced_round_an_arc_is_the_prism_over_what_its_base_sweeps() {
     holds(&b, 2.0 * area + edge * size.z, area * size.z);
 }
 
-// Bodies that are not convex, traced round the same arc. Of the slab and post each level slice sweeps
+// Bodies that are not convex, translated round the same arc. Of the slab and post each level slice sweeps
 // what its own rectangle does, the post's inside the slab's. A box's bore along z is passed over whole
 // by the box beside it, at the start and at the end, so it sweeps what the box does.
 #[test]
-fn bodies_that_are_not_convex_traced_round_an_arc() {
+fn bodies_that_are_not_convex_translated_round_an_arc() {
     let (r, arc) = (5.0, level(5.0, (0.0, FRAC_PI_2)));
     let b = solid(&slab_and_post(), &arc, "sw").unwrap();
     let ((slab, round), (post, about)) = (quarter_round(3.0, 2.0, r), quarter_round(1.0, 1.0, r));
@@ -156,10 +156,10 @@ fn bodies_that_are_not_convex_traced_round_an_arc() {
 // a spline of even speed, and one that starts and ends at rest. After a slide it is the slide of the
 // two ways' sum.
 #[test]
-fn a_body_traced_along_a_straight_path_is_the_body_slid() {
+fn a_body_translated_along_a_straight_path_is_the_body_slid() {
     let way = Vec3::new(3.0, 1.0, 0.5);
     let dir = way.unit().unwrap();
-    let line = Motion::Trace {
+    let line = Motion::Translate {
         path: Curve::Line(Line {
             origin: Point3::new(1.0, 1.0, 1.0),
             dir,
@@ -185,7 +185,7 @@ fn a_body_traced_along_a_straight_path_is_the_body_slid() {
 }
 
 /// The turn by `angle` about the upright line through `about` as a turn by it about the upright line
-/// through `o` and then `o` traced round `about`: the two leave each point in one place, for
+/// through `o` and then `o` translated round `about`: the two leave each point in one place, for
 /// `q + R(p − q) = (o + R(p − o)) + ((q + R(o − q)) − o)`.
 fn turn_in_two(o: Point3, about: Point3, angle: f64) -> Motion {
     let out = o - about;
@@ -204,7 +204,7 @@ fn turn_in_two(o: Point3, about: Point3, angle: f64) -> Motion {
 // to its near side there, and so at the end, what lies in the ring besides its sector is the box and
 // the sliver between the far side and the arc of its corners.
 #[test]
-fn a_turn_whose_line_is_traced_round_another_is_the_turn_about_that() {
+fn a_turn_whose_line_is_translated_round_another_is_the_turn_about_that() {
     let (near, size, angle) = (4.0, Vec3::new(2.0, 1.0, 3.0), 1.1);
     let cube = block(&at(near, -0.5 * size.y, 0.0), size, "box").unwrap();
     let motion = turn_in_two(Point3::new(1.0, 2.0, 0.0), Point3::ZERO, angle);
@@ -246,7 +246,7 @@ fn a_path_with_a_corner_or_a_cusp_is_refused() {
     let why = |m: &Motion| solid(&cube, m, "sw").unwrap_err();
     let legs = [(0.0, 0.0), (5.0, 0.0), (5.0, 5.0)].map(|(x, y)| Vec3::new(x, y, 0.0));
     let legs = BSpline::new(1, vec![0.0, 0.0, 1.0, 2.0, 2.0], legs.to_vec()).unwrap();
-    let corner = Motion::Trace {
+    let corner = Motion::Translate {
         path: Curve::BSpline(legs),
         range: (0.0, 2.0),
     };
