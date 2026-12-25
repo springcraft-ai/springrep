@@ -108,6 +108,8 @@ pub(super) struct FaceRec {
     pub bend: Option<Arc<Bend>>,
     pub out: f64,
     pub edges: Vec<usize>,
+    /// The generator parameter and cap instant of a cone's isolated tip.
+    pub apex: Option<(f64, f64)>,
     /// Whether the motion holds the face in its own surface throughout: it moves nowhere along its
     /// normal, and what it covers over the motion lies on one sheet, the surface as it stands at
     /// every instant ([`Net::cap_sheet`]).
@@ -829,6 +831,7 @@ impl<'a> Net<'a> {
                 surface: f.surface.clone(),
                 out: if f.reversed { -1.0 } else { 1.0 },
                 edges: Vec::new(),
+                apex: None,
                 bend: Bend::of_face(body, id),
                 held: sheets.iter().filter(|s| s.owner == Owner::Face(id)).count() == 1,
                 home: faces.len(),
@@ -897,7 +900,52 @@ impl<'a> Net<'a> {
                 if body.edge_uses(id).iter().all(ball) {
                     continue;
                 }
-                return Err(unsupported("a face that comes to a point"));
+                let [co] = body.edge_uses(id) else {
+                    return Err(unsupported("a face that comes to a point"));
+                };
+                let f = faces
+                    .iter_mut()
+                    .find(|f| f.id == body.coedge_face(*co))
+                    .unwrap();
+                let Surface::Cone(c) = &f.surface else {
+                    return Err(unsupported("a face that comes to a point"));
+                };
+                // The whole neighbourhood of the tip must belong to this
+                // face. A seam may end there, but no other face may.
+                if body.edge_ids().any(|other| {
+                    let edge = body.edge(other);
+                    (edge.start == e.start || edge.end == e.start)
+                        && body
+                            .edge_uses(other)
+                            .iter()
+                            .any(|&u| body.coedge_face(u) != f.id)
+                }) {
+                    return Err(unsupported("a cone tip shared with another face"));
+                }
+                // A sharp vertex traces a wall curve only if some normal in
+                // its normal cone is perpendicular to the velocity (Adsul,
+                // Machchhar and Sohoni, Incorporating Sharp Features in the
+                // General Solid Sweep Framework). At a circular tip the
+                // limiting normals are cos(a) radial(u) - sin(a) z. For a
+                // steady twist the velocity here is fixed in body coordinates.
+                let Some(twist) = carve.motion.steady() else {
+                    return Err(unsupported("a cone tip whose velocity changes in the body"));
+                };
+                let (sin, cos) = c.half_angle.sin_cos();
+                let v = -c.radius / sin;
+                let z = c.frame.z;
+                let tip = c.frame.origin + z * (v * cos);
+                let speed = twist.at(tip);
+                let axial = -speed.dot(z) * sin * f.out;
+                let radial = speed.cross(z).norm() * cos.abs();
+                if axial.abs() <= radial + tol::ANGULAR * speed.norm()
+                    || !v.is_finite()
+                    || body.vertex(e.start).point.dist(tip) > tol::LINEAR
+                {
+                    return Err(unsupported("a cone tip that may trace a curve on the wall"));
+                }
+                f.apex = Some((v, if axial > 0.0 { 1.0 } else { 0.0 }));
+                continue;
             }
             let Some(curve) = &e.curve else {
                 continue;

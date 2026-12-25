@@ -1078,7 +1078,7 @@ impl Net<'_> {
         Ok(out)
     }
 
-    /// The ring a ball's pole makes on its cap `s`, across the wall from `ring`, which winds round it
+    /// The ring a ball's pole or a cone's tip makes on its cap `s`, across the wall from `ring`, which winds round it
     /// with nothing else beyond: a piece of no length that runs back once round the parameters along
     /// the pole. It starts abreast of the ring's corner nearest the pole. `None` where the sheet has
     /// no pole there.
@@ -1089,14 +1089,20 @@ impl Net<'_> {
         halves: &mut Vec<Half>,
         pieces: &mut Vec<PieceGeom>,
     ) -> Option<Winding> {
-        let SheetMap::Cap {
-            surface: Surface::Sphere(_),
-            ..
-        } = &self.sheets[s].map
-        else {
+        let SheetMap::Cap { surface, tau, .. } = &self.sheets[s].map else {
             return None;
         };
-        let v = std::f64::consts::FRAC_PI_2.copysign(ring.turn.x);
+        let v = match surface {
+            Surface::Sphere(_) => std::f64::consts::FRAC_PI_2.copysign(ring.turn.x),
+            Surface::Cone(_) => {
+                let (v, end) = self.faces[self.face_of(s)?].apex?;
+                if *tau != end || (v - ring.line[0].y) * ring.turn.x <= 0.0 {
+                    return None;
+                }
+                v
+            }
+            _ => return None,
+        };
         let corners = ring.ring.iter().map(|&h| halves[h].pts[0]);
         let near = corners.min_by(|a, b| (v - a.y).abs().total_cmp(&(v - b.y).abs()))?;
         let (from, turn) = (Vec2::new(near.x, v), -ring.turn);
