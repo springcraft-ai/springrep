@@ -66,6 +66,9 @@ pub(crate) fn sweep_told(
     once: bool,
 ) -> Result<Brep> {
     let first = narrowest(body).ok_or_else(|| unsupported("a body with no edges"))? / 3f64.sqrt();
+    if let Some(whole) = super::planar::ring(run, body, motion, name, 0.5 * first, rep)? {
+        return Ok(whole);
+    }
     let mut split = None;
     let got = moved(run, body, motion, &mut |stock| {
         let got = settled(stock, first, name, rep);

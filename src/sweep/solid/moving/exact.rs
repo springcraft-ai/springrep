@@ -23,7 +23,16 @@ pub(in crate::sweep::solid) fn all_sheets(
     body: &Brep,
     motion: &Motion,
 ) -> Result<Option<Vec<ExactSheet>>> {
-    sheets(body, motion, true)
+    sheets(body, motion, true, false)
+}
+
+/// For checking a wall built independently, a parallel may cover its
+/// plane twice: only its point at a given pair of parameters is needed.
+pub(in crate::sweep::solid) fn ring_sheets(
+    body: &Brep,
+    motion: &Motion,
+) -> Result<Option<Vec<ExactSheet>>> {
+    sheets(body, motion, true, true)
 }
 
 /// The grazing sheets of a spline face, or an extrusion's, solved in the boxes of its funnel; `None`
@@ -100,7 +109,7 @@ fn round(face: &Face, motion: &Motion) -> Result<Option<Vec<pole::Chart>>> {
     }
 }
 
-fn sheets(body: &Brep, motion: &Motion, all: bool) -> Result<Option<Vec<ExactSheet>>> {
+fn sheets(body: &Brep, motion: &Motion, all: bool, ring: bool) -> Result<Option<Vec<ExactSheet>>> {
     let sampled = stills(body, motion);
     if !all && !sampled.is_empty() {
         return Ok(None);
@@ -193,7 +202,7 @@ fn sheets(body: &Brep, motion: &Motion, all: bool) -> Result<Option<Vec<ExactShe
         if all
             && still.is_none()
             && let Surface::Torus(t) = &face.surface
-            && let Some(forms) = whole::meridians(t, (face.dom.lo.y, face.dom.hi.y), motion)
+            && let Some(forms) = whole::meridians(t, (face.dom.lo.y, face.dom.hi.y), motion, ring)
         {
             let range = (face.dom.lo.y, face.dom.hi.y);
             out.extend(forms.into_iter().map(|form| ExactSheet {

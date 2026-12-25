@@ -1392,6 +1392,7 @@ pub(crate) use bend::Bend;
 mod build;
 mod climb;
 mod joined;
+mod planar;
 mod rim;
 mod shared;
 mod sized;

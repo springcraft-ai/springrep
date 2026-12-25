@@ -2394,7 +2394,7 @@ impl From<Error> for Refusal {
 /// A body moving, its carve and its exact sheets.
 #[derive(Clone)]
 pub(super) struct Stock<'a> {
-    run: &'a Run,
+    pub run: &'a Run,
     pub carve: &'a Carve<'a>,
     pub body: &'a Brep,
     pub sheets: Vec<ExactSheet>,
