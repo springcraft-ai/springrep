@@ -561,6 +561,17 @@ impl Net<'_> {
                 let far = far.map(|q| near.map_or(q, |near| self.beside(s, q, near)));
                 Some(far.unwrap_or(z.q[0]))
             }
+            Sys::On(s, Con::Tau(_))
+                if self
+                    .face_of(s)
+                    .is_some_and(|f| self.faces[f].ridge.is_some())
+                    && matches!(self.sheets[sheet].map, SheetMap::Cap { .. }) =>
+            {
+                // At the tip the point has no longitude. The incident
+                // grazing chart retains the limiting longitude.
+                let q = self.sheets[s].face_uv(z.q[0])?;
+                Some(near.map_or(q, |n| self.beside(sheet, q, n)))
+            }
             Sys::On(s, _) => {
                 let (tau, y) = self.sheets[s].generator(z.q[0])?;
                 self.inverse(sheet, tau, y, near)
@@ -672,6 +683,7 @@ impl Net<'_> {
                     self.con(sheet, q, on)?.1.dot(left) * into
                 }
                 // Along the edge from its corner.
+                (SheetMap::Graze { .. }, Con::Par(v)) => left.y * (sh.lo.y + sh.hi.y - 2.0 * v),
                 (_, Con::Par(_)) => {
                     let e = &self.edges[self.edge_of(sheet)?];
                     left.y * (0.5 * (e.range.0 + e.range.1) - q.y)
@@ -759,6 +771,7 @@ impl Net<'_> {
         halves: &mut Vec<Half>,
         pieces: &mut Vec<PieceGeom>,
     ) -> Result<Vec<Region>> {
+        self.tip_arcs(halves, pieces)?;
         let mut out: Vec<Region> = Vec::new();
         for s in 0..self.sheets.len() {
             let mut left: Vec<usize> = (0..halves.len())
@@ -778,6 +791,15 @@ impl Net<'_> {
                         let end = *halves[last].pts.last().unwrap();
                         let near = |i: usize| {
                             let q = self.beside(s, halves[i].pts[0], end);
+                            if matches!(self.sheets[s].map, SheetMap::Cap { .. })
+                                && self
+                                    .face_of(s)
+                                    .and_then(|f| self.faces[f].ridge)
+                                    .is_some_and(|tip| (tip - end.y).abs() <= tol::LINEAR)
+                                && (q.x - end.x).abs() > tol::ANGULAR
+                            {
+                                return false;
+                            }
                             // A sheet that meets itself has a corner there on either side.
                             if self.apart_round(s, q, end) {
                                 return false;
@@ -1108,6 +1130,60 @@ impl Net<'_> {
         let (from, turn) = (Vec2::new(near.x, v), -ring.turn);
         let p = self.sheets[s].point(from)?;
         let k = self.corner(p, Vec::new(), &mut Vec::new());
+        self.pole_arc(s, k, from, turn, halves, pieces);
+        Some(Winding {
+            ring: vec![halves.len() - 1],
+            line: vec![from],
+            turn,
+        })
+    }
+
+    /// At an exposed tip the two curves on a cap meet at one vertex
+    /// but two longitudes. Join them along the collapsed boundary of
+    /// the cap with the interior on the left.
+    fn tip_arcs(&mut self, halves: &mut Vec<Half>, pieces: &mut Vec<PieceGeom>) -> Result<()> {
+        for s in 0..self.sheets.len() {
+            let sh = &self.sheets[s];
+            let SheetMap::Cap { .. } = sh.map else {
+                continue;
+            };
+            let Some(v) = self.face_of(s).and_then(|f| self.faces[f].ridge) else {
+                continue;
+            };
+            let mut arrivals = halves
+                .iter()
+                .filter(|h| h.sheet == s && (h.pts.last().unwrap().y - v).abs() <= tol::LINEAR);
+            let Some(arrive) = arrivals.next() else {
+                continue;
+            };
+            let k = self.ends(arrive)[1];
+            let mut departures = halves
+                .iter()
+                .filter(|h| h.sheet == s && self.ends(h)[0] == k);
+            let leave = departures
+                .next()
+                .ok_or_else(|| unsupported("a cap that does not leave its tip"))?;
+            if arrivals.next().is_some() || departures.next().is_some() {
+                return Err(unsupported("several cap sectors at a cone tip"));
+            }
+            let from = *arrive.pts.last().unwrap();
+            let sign = (sh.lo.y + sh.hi.y - 2.0 * v).signum();
+            let angle = sign * ((leave.pts[0].x - from.x) * sign).rem_euclid(2.0 * PI);
+            self.pole_arc(s, k, from, Vec2::new(angle, 0.0), halves, pieces);
+        }
+        Ok(())
+    }
+
+    fn pole_arc(
+        &mut self,
+        s: usize,
+        k: usize,
+        from: Vec2,
+        turn: Vec2,
+        halves: &mut Vec<Half>,
+        pieces: &mut Vec<PieceGeom>,
+    ) {
+        let p = self.corners[k].p;
         let node = |q: Vec2| Node { q: [q, q], p };
         let c = self.curves.len();
         self.curves.push(WallCurve {
@@ -1137,11 +1213,6 @@ impl Net<'_> {
             forward: true,
             pts: vec![from, from + turn],
         });
-        Some(Winding {
-            ring: vec![halves.len() - 1],
-            line: vec![from],
-            turn,
-        })
     }
 
     /// The two rings `a` and `b` that wind round sheet `s`, with the wall between them, made one:

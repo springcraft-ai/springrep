@@ -68,12 +68,64 @@ fn a_pointed_shaft_slid_tip_first_keeps_the_conical_cap() {
 }
 
 #[test]
-fn a_cone_slid_sideways_needs_the_curve_traced_by_its_tip() {
+fn a_cone_slid_sideways_has_the_curve_traced_by_its_tip() {
     let cone = crate::primitive::cone(&Frame::WORLD, 0.0, 1.0, 2.0, "cone").unwrap();
     let motion = Motion::Slide(Vec3::X);
-    let err = sized::sweep(&Ctx::NONE, &cone, &motion, "sw").unwrap_err();
+    let swept = sized::sweep(&Ctx::NONE, &cone, &motion, "sw").unwrap();
+    sound(&swept);
+    // The cone plus a unit length of its triangular shadow.
+    has_volume(&swept, 2.0 * PI / 3.0 + 2.0);
+    assert!(swept.edge_ids().any(|i| {
+        let e = swept.edge(i);
+        let a = swept.vertex(e.start).point;
+        let b = swept.vertex(e.end).point;
+        (a.norm() <= tol::LINEAR && b.dist(Vec3::X) <= tol::LINEAR)
+            || (b.norm() <= tol::LINEAR && a.dist(Vec3::X) <= tol::LINEAR)
+    }));
+}
+
+#[test]
+fn a_cone_slid_aslant_exposes_both_limiting_rulings() {
+    let motion = Motion::Slide(Vec3::X + Vec3::Z);
+    for (bottom, top) in [(1.0, 0.0), (0.0, 1.0)] {
+        let body = crate::primitive::cone(&Frame::WORLD, bottom, top, 2.0, "cone").unwrap();
+        let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+        sound(&swept);
+        // Project along the slide onto the base. The shadow adds to
+        // the unit disk the triangle from a point two radii away to
+        // its tangencies, less the sector between the two radii.
+        has_volume(&swept, 2.0 * PI / 3.0 + PI + 3.0_f64.sqrt() - PI / 3.0);
+        holds_the_points(&swept, &body, &motion, &[0.0, 0.5, 1.0]);
+    }
+}
+
+#[test]
+fn a_turn_carries_a_cones_tip_along_a_circular_ridge() {
+    let radius = 3.0;
+    let frame = Frame::WORLD.translated(Vec3::X * radius);
+    let body = crate::primitive::cone(&frame, 0.0, 1.0, 2.0, "cone").unwrap();
+    let motion = Motion::Turn {
+        origin: Vec3::ZERO,
+        axis: Vec3::Z,
+        from: 0.0,
+        to: PI / 2.0,
+    };
+    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    // Each horizontal disk of radius r adds a quarter annulus of
+    // radii R-r and R+r. The integral of r over the height is one.
+    has_volume(&swept, 2.0 * PI / 3.0 + PI * radius);
+    holds_the_points(&swept, &body, &motion, &[0.0, 0.5, 1.0]);
+}
+
+#[test]
+fn a_slide_along_a_ruling_has_no_pair_of_distinct_tip_curves() {
+    let body = crate::primitive::cone(&Frame::WORLD, 0.0, 1.0, 2.0, "cone").unwrap();
+    let motion = Motion::Slide(Vec3::X + Vec3::Z * 2.0);
+    let err = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap_err();
     assert!(
-        err.to_string().contains("cone tip that may trace a curve"),
+        err.to_string()
+            .contains("without two distinct grazing branches"),
         "{err}"
     );
 }

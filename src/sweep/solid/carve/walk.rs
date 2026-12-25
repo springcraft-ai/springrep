@@ -110,6 +110,8 @@ pub(super) struct FaceRec {
     pub edges: Vec<usize>,
     /// The generator parameter and cap instant of a cone's isolated tip.
     pub apex: Option<(f64, f64)>,
+    /// A sharp end at which two grazing charts meet along the tip's path.
+    pub ridge: Option<f64>,
     /// Whether the motion holds the face in its own surface throughout: it moves nowhere along its
     /// normal, and what it covers over the motion lies on one sheet, the surface as it stands at
     /// every instant ([`Net::cap_sheet`]).
@@ -832,6 +834,7 @@ impl<'a> Net<'a> {
                 out: if f.reversed { -1.0 } else { 1.0 },
                 edges: Vec::new(),
                 apex: None,
+                ridge: None,
                 bend: Bend::of_face(body, id),
                 held: sheets.iter().filter(|s| s.owner == Owner::Face(id)).count() == 1,
                 home: faces.len(),
@@ -938,11 +941,30 @@ impl<'a> Net<'a> {
                 let speed = twist.at(tip);
                 let axial = -speed.dot(z) * sin * f.out;
                 let radial = speed.cross(z).norm() * cos.abs();
-                if axial.abs() <= radial + tol::ANGULAR * speed.norm()
-                    || !v.is_finite()
-                    || body.vertex(e.start).point.dist(tip) > tol::LINEAR
-                {
-                    return Err(unsupported("a cone tip that may trace a curve on the wall"));
+                if !v.is_finite() || body.vertex(e.start).point.dist(tip) > tol::LINEAR {
+                    return Err(unsupported("a cone tip off its vertex"));
+                }
+                let slack = tol::ANGULAR * speed.norm();
+                if axial.abs() + slack < radial && f.out * cos > 0.0 {
+                    let across = sheets.iter().filter(|sh| {
+                        sh.owner == Owner::Face(f.id)
+                            && matches!(
+                                sh.map,
+                                SheetMap::Graze {
+                                    form: ClosedForm::Across { .. } | ClosedForm::Ruling { .. },
+                                    ..
+                                }
+                            )
+                    });
+                    if across.count() == 2 {
+                        f.ridge = Some(v);
+                        continue;
+                    }
+                }
+                if axial.abs() <= radial + slack {
+                    return Err(unsupported(
+                        "a cone tip without two distinct grazing branches",
+                    ));
                 }
                 f.apex = Some((v, if axial > 0.0 { 1.0 } else { 0.0 }));
                 continue;
@@ -1894,10 +1916,26 @@ impl<'a> Net<'a> {
                 let (tau, _) = sh.generator_jet(q)?;
                 let p = sh.jet(q)?;
                 let pose = sh.motion.pose_jet(tau + Jet::var(2, 0.0))?;
-                self.level(f, pose.back_vector(p - pose.t))
-                    .0
-                    .diff(2)
-                    .diff(2)
+                let y = pose.back_vector(p - pose.t);
+                // The radial norm is singular at a tip. On a grazing
+                // branch squaring the cone equation scales the second
+                // derivative by twice the positive radial term. At the
+                // tip the quadratic itself distinguishes a sideways pass.
+                let level = if self.faces[f].ridge.is_some()
+                    && let Surface::Cone(c) = &self.faces[f].surface
+                    && matches!(sh.map, SheetMap::Graze { .. })
+                {
+                    let (sin, cos) = c.half_angle.sin_cos();
+                    let d = y - Jet3::constant(c.frame.origin);
+                    let z = Jet3::constant(c.frame.z);
+                    let h = d.dot(z);
+                    let r = d - z.scale(h);
+                    let radius = Jet::constant(c.radius * cos) + h * sin;
+                    r.dot(r) * (cos * cos) - radius * radius
+                } else {
+                    self.level(f, y).0
+                };
+                level.diff(2).diff(2)
             }
             Con::Drift(f) => {
                 let (tau, _) = sh.generator_jet(q)?;
@@ -2488,6 +2526,9 @@ impl<'a> Net<'a> {
             SheetMap::Graze { .. } => {
                 let f = self.face_of(s).unwrap();
                 out.extend(ends);
+                if let Some(v) = self.ridge(s) {
+                    out.push((Con::Par(v), (sh.lo.y + sh.hi.y - 2.0 * v).signum()));
+                }
                 out.push((Con::Bend(f), 1.0));
                 if let Some(rulings) = self.factor(s) {
                     // What [`Con::Bend`] reads is a product too, of the other factor and of how the
@@ -2561,7 +2602,7 @@ impl<'a> Net<'a> {
                             out.extend([(0, at(lo), 1.0), (0, at(hi), -1.0)]);
                         }
                     }
-                    Con::Par(_) => {
+                    Con::Par(_) if self.edge_of(s).is_some() => {
                         for e in &self.verts[self.corner_at(s, on).unwrap()].edges {
                             for f in self.edges[*e].faces {
                                 for c in self.grazing(f) {
@@ -2793,6 +2834,13 @@ impl<'a> Net<'a> {
                 };
                 out.extend([s, other]);
             }
+            Con::Par(v) if self.ridge(s) == Some(v) => {
+                let f = self.face_of(s)?;
+                if !(0.0..=1.0).contains(&tau) {
+                    return None;
+                }
+                out.extend(self.grazes(f).filter(|&g| self.ridge(g) == Some(v)));
+            }
             Con::Par(_) => {
                 if !(0.0..=1.0).contains(&tau) {
                     return None;
@@ -2842,6 +2890,16 @@ impl<'a> Net<'a> {
     fn smooth_between(&self, f: usize, g: usize) -> impl Iterator<Item = usize> + '_ {
         (self.faces[f].edges.iter().copied())
             .filter(move |&e| self.edges[e].side.is_some() && self.other(e, f) == g)
+    }
+
+    fn ridge(&self, s: usize) -> Option<f64> {
+        match self.sheets[s].map {
+            SheetMap::Graze {
+                form: ClosedForm::Across { .. } | ClosedForm::Ruling { .. },
+                ..
+            } => self.faces[self.face_of(s)?].ridge,
+            _ => None,
+        }
     }
 
     fn grazes(&self, f: usize) -> impl Iterator<Item = usize> + '_ {
@@ -5128,6 +5186,17 @@ impl<'a> Net<'a> {
             }
             for &f in &fs {
                 for s in self.grazes(f) {
+                    if let Some(v) = self.ridge(s)
+                        && self.grazes(f).find(|&g| self.ridge(g).is_some()) == Some(s)
+                    {
+                        let q = Vec2::new(c.tau, v);
+                        if self.sheets[s]
+                            .generator(q)
+                            .is_some_and(|(_, y)| y.dist(c.y) <= within.max(SAME))
+                        {
+                            out.push((Sys::On(s, Con::Par(v)), [q, q]));
+                        }
+                    }
                     let Some(q) = self.inverse(s, c.tau, c.y, None) else {
                         continue;
                     };

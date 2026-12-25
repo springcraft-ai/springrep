@@ -3,8 +3,9 @@
 ## Unreleased
 
 The carve can close a cap at a cone's tip when a steady motion carries
-the tip strictly to one side of every tangent plane there. A tip that
-may trace a curve on the wall is still refused.
+the tip strictly to one side of every tangent plane there. Where two
+distinct grazing rulings reach the tip, the carve can follow the tip's
+path as the shared edge of their sheets.
 
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
