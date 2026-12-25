@@ -125,6 +125,10 @@ close to a side of a spline patch but ends off it in parameters (#978).
 near a fold when the whole step stays within the linear tolerance, even
 where it crosses a knot of the surface (#1014).
 
+Drawings look for the crossings of two curves only where the two come near
+each other. Many concentric rims are drawn 50 to 200 times faster, and other
+long curves at fine tolerances up to 50 times faster (#1070).
+
 When a tolerant STEP read replaces an edge's curve between two faces,
 it no longer uses the old curve's pcurves with the new parameter (#993).
 
