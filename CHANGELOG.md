@@ -87,6 +87,10 @@ Short steps along a spline edge on a cylinder, or another surface with an axis,
 skip the exact angle test, as those along a line or a conic do. Drilling 36
 cross holes in a rod takes about 60% of the work (#1033).
 
+Asking whether a point lies inside a face with many holes looks only at the
+loops around it. A drawing of plates full of holes takes about a quarter of the
+time (#1070).
+
 Two spline surfaces meeting along separate curves near a saddle no
 longer join those curves where the gap is smallest (#1029).
 
