@@ -190,6 +190,9 @@ identical output (#1070).
 Intersecting a ray with a spline face is faster and allocates less, speeding up
 scene drawing and ray casting on curved bodies (#1070).
 
+Drawing scenes with curved spline faces traces and trims their outlines faster
+while keeping outline chains deterministic (#1070).
+
 When a tolerant STEP read replaces an edge's curve between two faces,
 it no longer uses the old curve's pcurves with the new parameter (#993).
 
