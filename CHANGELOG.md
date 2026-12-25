@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A carve can fit the wall swept by a ring turning about a tilted line
+by dividing its grazing band along a seam, keeping each longitude
+on a line of the fitting grid.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in
