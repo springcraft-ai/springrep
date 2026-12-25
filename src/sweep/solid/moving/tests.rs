@@ -1174,7 +1174,7 @@ fn an_upright_round_grazes_along_two_meridians_throughout() {
         }
     };
     let quarter = (-0.5 * PI, 0.0);
-    let taken = |t: &Torus, vs, z| super::whole::meridians(t, vs, &along(z)).is_some();
+    let taken = |t: &Torus, vs, z| super::whole::meridians(t, vs, &along(z), false).is_some();
     assert!(taken(&round(0.0), quarter, 0.0));
     assert!(!taken(&round(0.4), quarter, 0.0));
     assert!(!taken(&round(0.0), quarter, 1.0));

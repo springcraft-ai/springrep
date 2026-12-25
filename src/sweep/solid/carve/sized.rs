@@ -34,7 +34,7 @@ use super::{MOST, joined};
 use crate::{Error, Result, ctx::Ctx as Run, math::Point3, sweep::Motion, topo::Brep};
 
 /// The size of the first cells for what spans `w`: a cell's half diagonal is then no more than `w/2`.
-fn size_for(w: f64) -> f64 {
+pub(super) fn size_for(w: f64) -> f64 {
     w / 3f64.sqrt()
 }
 
@@ -105,6 +105,9 @@ fn told(
     once: bool,
 ) -> Result<Result<Brep>> {
     let spans = spans(body);
+    if let Some(whole) = super::planar::ring(run, body, motion, name, &spans, rep)? {
+        return Ok(Ok(whole));
+    }
     let mut split = None;
     // The cells' size that the solid is taken by, and what is read of the edges too narrow for them.
     let mut held = (0.0, Vec::new());
