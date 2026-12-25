@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Where carving is tried after sweeping the faces, a body bounded by
+planes, cylinders, cones, spheres or tori can follow a circular path
+with up parallel to its axis. The carve uses the bounds of the
+equivalent turn from the frame's starting position.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in

@@ -29,6 +29,28 @@ use crate::{
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[test]
+fn a_frame_on_a_circle_turns_from_its_starting_place() {
+    let frame = Frame::WORLD.translated(Vec3::Y);
+    let body = block(
+        &frame.translated(Vec3::new(1.0, 0.5, 0.0)),
+        Vec3::new(1.0, 1.0, 1.0),
+        "box",
+    )
+    .unwrap();
+    let motion = Motion::Along {
+        path: crate::geom::Curve::Circle(crate::geom::Circle { frame, radius: 3.0 }),
+        range: (PI / 2.0, PI),
+        up: -Vec3::Z,
+    };
+    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    // Each horizontal section adds a quarter annulus between the
+    // nearest and farthest corners, at squared radii 5/4 and 25/4.
+    has_volume(&swept, 1.0 + 5.0 * PI / 4.0);
+    holds_the_points(&swept, &body, &motion, &[0.0, 1.0]);
+}
+
 pub(super) fn run(body: &Brep, motion: &Motion, resolution: f64) -> (crate::Result<Brep>, Report) {
     run_between(body, motion, (resolution, resolution))
 }
