@@ -47,9 +47,9 @@ use crate::{
         sew::{self, OutFace, PieceGeom},
     },
     ctx::Ctx as Run,
-    geom::{BSpline, Curve, FirstForm, Surface},
+    geom::{BSpline, Curve, Cylinder, FirstForm, Surface},
     hash::HashMap,
-    math::{Point3, Vec2, Vec3},
+    math::{Frame, Point3, Vec2, Vec3},
     measure,
     sweep::{
         Motion,
@@ -2068,6 +2068,41 @@ impl Net<'_> {
         moving::fit::surface_by(&map, &many, lo, hi, size, &care, drops, own, folds, &slides)
     }
 
+    /// A line parallel to the axis sweeps a cylinder. Keep its angular
+    /// parameter unwrapped so different turns of a screw stay distinct.
+    fn axial(sh: &ExactSheet) -> Option<(Surface, f64)> {
+        let SheetMap::Edge {
+            curve: Curve::Line(line),
+        } = &sh.map
+        else {
+            return None;
+        };
+        let (origin, axis, angle) = match sh.motion {
+            Motion::Turn {
+                origin,
+                axis,
+                from,
+                to,
+            } => (origin, axis, to - from),
+            Motion::Screw { screw, from, to } => {
+                (screw.origin, screw.axis, screw.sign * (to - from))
+            }
+            _ => return None,
+        };
+        let axis = axis.unit()?;
+        if line.dir.cross(axis) != Vec3::ZERO {
+            return None;
+        }
+        let start = sh.motion.rate(0.0).0.point(line.origin);
+        let d = start - origin;
+        let radius = d.cross(axis).norm();
+        if radius <= tol::LINEAR {
+            return None;
+        }
+        let frame = Frame::new(origin, axis, d).ok()?;
+        Some((Surface::Cylinder(Cylinder { frame, radius }), angle))
+    }
+
     /// The surface of the face on region `r` of the sheet `sh`, called `title`, and how its parameters lean from the
     /// sheet's: `own` as the region needs, or squared to its border. With `over` it is fitted over those
     /// of its parameters too, which lean as said there.
@@ -2081,6 +2116,9 @@ impl Net<'_> {
     ) -> Result<(Surface, Lean)> {
         if let SheetMap::Cap { surface, tau, .. } = &sh.map {
             return Ok((surface.transformed(&sh.motion.rate(*tau).0), squared));
+        }
+        if let Some((cylinder, _)) = Self::axial(sh) {
+            return Ok((cylinder, Lean::default()));
         }
         let pts = (r.rings.iter().flatten()).flat_map(|&h| &halves[h].pts);
         let (lo, hi) = span(pts.chain([&r.lines[0][0]]));
@@ -2264,11 +2302,16 @@ impl Net<'_> {
             // A fitted sheet's parameters are the sheet's own, and so are a cap's, which is the
             // face's surface moved. A plane reads its own pcurves exactly from its edges.
             let own = fitted || matches!(sh.map, SheetMap::Cap { .. });
+            let axial = Self::axial(sh);
             let uv_of = |q: Vec2| -> Vec2 {
                 if own {
                     lean.to(q)
                 } else {
-                    surface.project(sh.point(q).unwrap_or(Point3::ZERO))
+                    let mut uv = surface.project(sh.point(q).unwrap_or(Point3::ZERO));
+                    if let Some((_, angle)) = &axial {
+                        uv.x = angle * q.x;
+                    }
+                    uv
                 }
             };
             let mut loops = Vec::new();
