@@ -101,6 +101,9 @@ ray out through an edge or a corner of the outer one's mesh was counted twice, s
 some were called apart, and some in a void were called held. For the same reason
 `swept_contact` could pass over a wall when its ray touched an edge (#1024).
 
+Drawing a scene stops looking along a line of sight at the first face that
+hides the point, so scenes of stacked bodies are drawn sooner (#1070).
+
 Imprinting crosses the edges of each pair of contact faces, where one edge is a
 spline, and locates the pieces that may cut a face across where the face's
 surface is not analytic, ahead on several threads, from copies of the curves
