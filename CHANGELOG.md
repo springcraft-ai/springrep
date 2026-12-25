@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+For a full turn of a straight-sided right prism about a line parallel
+to its axis, the carve can check the disc or annulus swept at each
+height without tracing coincident start and end faces.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in

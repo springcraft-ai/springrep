@@ -29,6 +29,41 @@ use crate::{
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[test]
+fn a_closed_turn_of_a_cube_carves_an_annulus() {
+    let body = block(
+        &Frame::WORLD.translated(Vec3::X),
+        Vec3::new(1.0, 1.0, 1.0),
+        "cube",
+    )
+    .unwrap();
+    let motion = Motion::Turn {
+        origin: Point3::ZERO,
+        axis: Vec3::Z,
+        from: 0.0,
+        to: TAU,
+    };
+    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    // Each section reaches from (1, 0) to (2, 1) in radius.
+    has_volume(&swept, PI * (5.0 - 1.0));
+}
+
+#[test]
+fn a_reverse_turn_of_a_prism_reaches_the_axis_inside_it() {
+    let body = block(&Frame::WORLD, Vec3::new(2.0, 4.0, 1.0), "box").unwrap();
+    let motion = Motion::Turn {
+        origin: Point3::new(1.0, 2.0, 1.0),
+        axis: Vec3::Z,
+        from: PI,
+        to: -PI,
+    };
+    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    // The four corners are at radius sqrt(1² + 2²).
+    has_volume(&swept, 5.0 * PI);
+}
+
 pub(super) fn run(body: &Brep, motion: &Motion, resolution: f64) -> (crate::Result<Brep>, Report) {
     run_between(body, motion, (resolution, resolution))
 }
