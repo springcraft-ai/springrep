@@ -29,6 +29,21 @@ use crate::{
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[test]
+fn a_ring_turned_about_a_tilted_line_keeps_its_grazing_band() {
+    let frame = Frame::WORLD.translated(Vec3::new(3.0, 0.0, 1.5));
+    let body = crate::primitive::torus(&frame, 1.0, 0.22, "ring").unwrap();
+    let motion = Motion::Turn {
+        origin: Point3::new(1.0, 0.0, 0.0),
+        axis: Vec3::new(0.3, 0.2, 1.0),
+        from: 0.0,
+        to: 120f64.to_radians(),
+    };
+    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    holds_the_points(&swept, &body, &motion, &[0.0, 0.5, 1.0]);
+}
+
 pub(super) fn run(body: &Brep, motion: &Motion, resolution: f64) -> (crate::Result<Brep>, Report) {
     run_between(body, motion, (resolution, resolution))
 }
