@@ -156,6 +156,9 @@ Drawings look for the crossings of two curves only where the two come near
 each other. Many concentric rims are drawn 50 to 200 times faster, and other
 long curves at fine tolerances up to 50 times faster (#1070).
 
+Intersecting a ray with a spline face is faster and allocates less, speeding up
+scene drawing and ray casting on curved bodies (#1070).
+
 When a tolerant STEP read replaces an edge's curve between two faces,
 it no longer uses the old curve's pcurves with the new parameter (#993).
 
