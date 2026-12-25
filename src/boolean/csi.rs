@@ -591,7 +591,7 @@ pub(crate) fn curve_surface_in(
                 on_surface: signed_distance(s, l.origin).abs() <= tol::LINEAR,
             }
         }
-        (Curve::Line(l), Surface::Extrusion(e)) => line_extrusion(l.origin, l.dir, e),
+        (Curve::Line(l), Surface::Extrusion(e)) => line_extrusion(l.origin, l.dir, e, range),
         (Curve::Line(l), Surface::Revolution(r)) => match line_revolution(l.origin, l.dir, r) {
             Some(hits) => hits,
             None => return numeric_hits(c, range, s, boxes),
@@ -907,11 +907,88 @@ fn in_order(mut ts: Vec<f64>) -> Vec<f64> {
 /// of the profile's parameter alone, the profile's signed distance from that plane: a sine wave
 /// on a circle or an ellipse, and on a spline a polynomial over each piece. Sampling along the
 /// line instead steps over crossings closer than its step, as a gear's root has.
-fn line_extrusion(o: Point3, d: Vec3, e: &Extrusion) -> Hits {
-    let across = d - e.dir * d.dot(e.dir);
-    let Some(n) = e.dir.cross(across).unit() else {
+fn line_extrusion(o: Point3, d: Vec3, e: &Extrusion, range: (f64, f64)) -> Hits {
+    if range.0 > range.1 {
+        return Hits::default();
+    }
+    let finite_range = (range.0.is_finite() && range.1.is_finite()).then_some(range);
+    let Some((across, on_profile)) = line_extrusion_profile(o, d, e, finite_range) else {
         return Hits::default();
     };
+    if on_profile.on_surface {
+        return on_profile;
+    }
+    let c = &e.curve;
+    let inv_across2 = 1.0 / across.norm2();
+    let ts = on_profile
+        .ts
+        .into_iter()
+        .map(|u| (c.eval(u) - o).dot(across) * inv_across2)
+        .collect();
+    Hits {
+        ts: in_order(ts),
+        on_surface: false,
+    }
+}
+
+/// [`line_extrusion`] restricted to ray parameter `range`, returning each crossing's ray parameter
+/// together with its exact `(u, v)` surface parameters so ray queries avoid re-projecting onto the
+/// extrusion profile curve.
+pub(crate) fn line_extrusion_uv(
+    o: Point3,
+    d: Vec3,
+    e: &Extrusion,
+    range: (f64, f64),
+) -> Vec<(f64, Option<Vec2>)> {
+    if range.0 > range.1 {
+        return Vec::new();
+    }
+    let finite_range = (range.0.is_finite() && range.1.is_finite()).then_some(range);
+    let Some((across, on_profile)) = line_extrusion_profile(o, d, e, finite_range) else {
+        return Vec::new();
+    };
+    if on_profile.on_surface {
+        return Vec::new();
+    }
+    let c = &e.curve;
+    let inv_across2 = 1.0 / across.norm2();
+    let t_lo = range.0 - 2.0 * tol::LINEAR;
+    let t_hi = range.1 + 2.0 * tol::LINEAR;
+    let mut hits: Vec<(f64, Option<Vec2>)> = Vec::with_capacity(on_profile.ts.len());
+    for u in on_profile.ts {
+        let q = c.eval(u);
+        let t = (q - o).dot(across) * inv_across2;
+        if t >= t_lo && t <= t_hi {
+            let v = (o + d * t - q).dot(e.dir);
+            hits.push((t, Some(Vec2::new(u, v))));
+        }
+    }
+    hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    hits.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-12 * (1.0 + a.0.abs().max(b.0.abs())));
+    hits
+}
+
+/// Profile parameters where the extrusion profile meets the plane through `(o, d)` along `e.dir`.
+/// When `range` is given, spline spans whose control-point hull projects outside `range` along
+/// `across` are pruned before root finding.
+fn line_extrusion_profile(
+    o: Point3,
+    d: Vec3,
+    e: &Extrusion,
+    range: Option<(f64, f64)>,
+) -> Option<(Vec3, Hits)> {
+    let across = d - e.dir * d.dot(e.dir);
+    if across.norm() <= tol::ANGULAR {
+        return None;
+    }
+    let n = e.dir.cross(across).unit()?;
+    let across_n2 = across.norm2();
+    let range_bounds = range.map(|(r0, r1)| {
+        (
+            (r0 - 2.0 * tol::LINEAR) * across_n2,
+            (r1 + 2.0 * tol::LINEAR) * across_n2,
+        )
+    });
     let c = &e.curve;
     let height = |u: f64| n.dot(c.eval(u) - o);
     let (lo, hi) = c.domain();
@@ -942,6 +1019,22 @@ fn line_extrusion(o: Point3, d: Vec3, e: &Extrusion) -> Hits {
                 }
             }
         }
+        Curve::BSpline(b) if lo.is_finite() && hi.is_finite() => spline_extrusion_profile(
+            b.degree(),
+            b.knots(),
+            b.control_points(),
+            None,
+            (o, n, across, range_bounds),
+            &height,
+        ),
+        Curve::Nurbs(nc) if lo.is_finite() && hi.is_finite() => spline_extrusion_profile(
+            nc.degree(),
+            nc.knots(),
+            nc.control_points(),
+            Some(&|u| nc.weight(u)),
+            (o, n, across, range_bounds),
+            &height,
+        ),
         _ => match pieces(c, (lo, hi)) {
             Some(pieces) => {
                 let (ts, flat) = piece_roots(&pieces, 1, &height, &mut |u| height(u));
@@ -960,17 +1053,112 @@ fn line_extrusion(o: Point3, d: Vec3, e: &Extrusion) -> Hits {
             }
         },
     };
-    if on_profile.on_surface {
-        return on_profile;
+    Some((across, on_profile))
+}
+
+/// Shared convex-hull pruned root search for `BSpline` (`weight = None`) and `Nurbs` (`weight = Some`)
+/// extrusion profiles against the plane through `(o, across)` with unit normal `n`.
+fn spline_extrusion_profile(
+    p: usize,
+    knots: &[f64],
+    ctrl: &[Point3],
+    weight: Option<&dyn Fn(f64) -> f64>,
+    (o, n, across, range_bounds): (Point3, Vec3, Vec3, Option<(f64, f64)>),
+    height: &dyn Fn(f64) -> f64,
+) -> Hits {
+    let mut roots = Vec::new();
+    let mut flat = true;
+    let mut skipped_height = false;
+    let mut any_active = false;
+    let mut values = Vec::new();
+    let mut knots_buf = Vec::new();
+    for i in p..ctrl.len() {
+        let (a, z) = (knots[i], knots[i + 1]);
+        if z <= a {
+            continue;
+        }
+        let mut pos = true;
+        let mut neg = true;
+        let mut inc = weight.is_none();
+        let mut dec = weight.is_none();
+        let mut prev_h = 0.0;
+        let mut t_min = f64::INFINITY;
+        let mut t_max = f64::NEG_INFINITY;
+        for (idx, &cp) in ctrl[i - p..=i].iter().enumerate() {
+            let rel = cp - o;
+            let h = n.dot(rel);
+            if h <= tol::LINEAR {
+                pos = false;
+            }
+            if h >= -tol::LINEAR {
+                neg = false;
+            }
+            if weight.is_none() && idx > 0 {
+                if h < prev_h {
+                    inc = false;
+                }
+                if h > prev_h {
+                    dec = false;
+                }
+            }
+            prev_h = h;
+            if range_bounds.is_some() {
+                let proj = rel.dot(across);
+                t_min = t_min.min(proj);
+                t_max = t_max.max(proj);
+            }
+        }
+        if let Some((rb_lo, rb_hi)) = range_bounds
+            && (t_max < rb_lo || t_min > rb_hi)
+        {
+            continue;
+        }
+        if pos || neg {
+            skipped_height = true;
+            continue;
+        }
+        any_active = true;
+        if inc || dec {
+            let ha = height(a);
+            let hz = height(z);
+            flat &= ha.abs() <= tol::LINEAR && hz.abs() <= tol::LINEAR;
+            roots.extend(roots_between(&mut |u| height(u), &[a, z]));
+            continue;
+        }
+        let denom = p.max(1) as f64;
+        values.clear();
+        for j in 0..=p {
+            let u = a + (z - a) * (j as f64 / denom);
+            let hv = height(u);
+            flat &= hv.abs() <= tol::LINEAR;
+            values.push(match weight {
+                Some(w) => hv * w(u),
+                None => hv,
+            });
+        }
+        knots_buf.clear();
+        knots_buf.push(a);
+        if let Some(coefficients) = fitted(&values) {
+            knots_buf.extend(
+                stationary_points(&coefficients, 0.0, 1.0)
+                    .into_iter()
+                    .map(|s| a + (z - a) * s),
+            );
+        }
+        knots_buf.push(z);
+        roots.extend(roots_between(&mut |u| height(u), &knots_buf));
     }
-    let ts = on_profile
-        .ts
-        .into_iter()
-        .map(|u| (c.eval(u) - o).dot(across) / across.norm2())
-        .collect();
-    Hits {
-        ts: in_order(ts),
-        on_surface: false,
+    if !any_active {
+        Hits {
+            ts: Vec::new(),
+            on_surface: false,
+        }
+    } else {
+        let on_surface = flat && !skipped_height;
+        Hits {
+            ts: if on_surface { Vec::new() } else { roots },
+            on_surface,
+        }
     }
 }
 
@@ -1188,6 +1376,46 @@ fn line_spline(
     ns: &NurbsSurface,
     range: (f64, f64),
 ) -> Option<Hits> {
+    let hits = line_spline_uv(o, d, s, ns, range)?;
+    Some(Hits {
+        ts: hits.into_iter().map(|(t, _)| t).collect(),
+        on_surface: false,
+    })
+}
+
+/// [`line_spline_uv`], falling back directly to [`numeric_hits`] without repeating the patch
+/// subdivision when the line runs on the surface or exceeds [`SPLINE_PATCHES`].
+pub(crate) fn line_nurbs_uv(
+    o: Point3,
+    d: Vec3,
+    s: &Surface,
+    ns: &NurbsSurface,
+    range: (f64, f64),
+) -> Vec<(f64, Option<Vec2>)> {
+    if let Some(hits) = line_spline_uv(o, d, s, ns, range) {
+        return hits;
+    }
+    let line = Curve::Line(Line { origin: o, dir: d });
+    let mut boxes = CurveBoxes::default();
+    let found = numeric_hits(&line, range, s, &mut boxes);
+    if found.on_surface {
+        return Vec::new();
+    }
+    found.ts.into_iter().map(|t| (t, None)).collect()
+}
+
+/// [`line_spline`], returning each crossing's parameter along the line together with its surface
+/// parameters `(u, v)` when known directly from the solved Bézier patch.
+pub(crate) fn line_spline_uv(
+    o: Point3,
+    d: Vec3,
+    s: &Surface,
+    ns: &NurbsSurface,
+    range: (f64, f64),
+) -> Option<Vec<(f64, Option<Vec2>)>> {
+    if range.0 > range.1 {
+        return Some(Vec::new());
+    }
     // Two directions square to the line and to each other.
     let side = if d.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
     let e1 = d.cross(side).unit()?;
@@ -1208,14 +1436,15 @@ fn line_spline(
         }) || beyond(&|q| q[2] - (range.1 + tol::LINEAR) * q[3])
             || beyond(&|q| (range.0 - tol::LINEAR) * q[3] - q[2])
     };
-    let mut open: Vec<Bezier> = ns
-        .beziers()
-        .iter()
-        .filter(|b| line_passes(o, d, &b.bbox(), range))
-        .map(|b| b.mapped(own))
+    let mut near = Vec::new();
+    ns.bezier_tree().along(o, d, range, tol::LINEAR, &mut near);
+    let beziers = ns.beziers();
+    let mut open: Vec<Bezier> = near
+        .into_iter()
+        .map(|i| beziers[i].mapped(own))
         .filter(|b| !clear(b))
         .collect();
-    let mut ts: Vec<f64> = Vec::new();
+    let mut hits: Vec<(f64, Option<Vec2>)> = Vec::new();
     // Each patch of the tolerance's size the line passes: its stretch of the line, and where on
     // the surface it lies.
     let mut small: Vec<(f64, f64, Vec2)> = Vec::new();
@@ -1226,9 +1455,9 @@ fn line_spline(
         if opened > SPLINE_PATCHES {
             return None;
         }
-        if let Some(t) = only_crossing(&patch) {
+        if let Some((t, uv)) = only_crossing(&patch) {
             if t >= range.0 - tol::LINEAR && t <= range.1 + tol::LINEAR {
-                ts.push(t);
+                hits.push((t, Some(uv)));
             }
             continue;
         }
@@ -1277,44 +1506,29 @@ fn line_spline(
             (b + tol::LINEAR).min(range.1),
         );
         let steps = (((b - a) / tol::LINEAR).ceil() as usize).clamp(2, 32);
-        ts.extend(sampled_roots(&mut height, &[a, b], steps).0);
+        hits.extend(
+            sampled_roots(&mut height, &[a, b], steps)
+                .0
+                .into_iter()
+                .map(|t| (t, None)),
+        );
     }
     // A crossing on the side two patches share is found from both, a rounding apart.
-    ts.sort_by(f64::total_cmp);
-    ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-3 * tol::LINEAR);
-    Some(Hits {
-        ts,
-        on_surface: false,
-    })
-}
-
-/// Whether the line `o + t·d` passes within the tolerance of the box for some `t` in the range.
-fn line_passes(o: Point3, d: Vec3, bb: &Aabb, range: (f64, f64)) -> bool {
-    let (mut lo, mut hi) = range;
-    for k in 0..3 {
-        let (mn, mx) = (bb.min[k] - tol::LINEAR, bb.max[k] + tol::LINEAR);
-        if d[k].abs() < 1e-300 {
-            if o[k] < mn || o[k] > mx {
-                return false;
-            }
-            continue;
-        }
-        let (a, b) = ((mn - o[k]) / d[k], (mx - o[k]) / d[k]);
-        lo = lo.max(a.min(b));
-        hi = hi.min(a.max(b));
-    }
-    hi >= lo
+    hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    hits.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-3 * tol::LINEAR);
+    Some(hits)
 }
 
 /// Where the line crosses a patch read in the line's coordinates (its distances from two planes
 /// through the line, its place along the line, its weight), when the patch can hold one crossing
-/// at most and holds one. `None` where it may hold more, or holds none.
+/// at most and holds one, together with its surface parameters `(u, v)`. `None` where it may hold
+/// more, or holds none.
 ///
 /// The two distances, as functions of the patch's parameters, cannot both vanish twice where that
 /// map is one to one, and it is where its matrix of slopes, turned by a fixed matrix, keeps a
 /// positive definite symmetric part: then two points of the patch always map apart. The slopes
 /// are bounded by the steps between control points, so the bound holds all over the patch.
-fn only_crossing(patch: &Bezier) -> Option<f64> {
+fn only_crossing(patch: &Bezier) -> Option<(f64, Vec2)> {
     let slopes = [patch.slopes(0), patch.slopes(1)];
     let mid = |r: (f64, f64)| 0.5 * (r.0 + r.1);
     // The slopes at their middle, and the turn that makes them the identity there.
@@ -1361,10 +1575,16 @@ fn only_crossing(patch: &Bezier) -> Option<f64> {
     if !inside(s) || !inside(t) {
         return None;
     }
-    let [q, ..] = patch.at(s.clamp(0.0, 1.0), t.clamp(0.0, 1.0));
+    let (sc, tc) = (s.clamp(0.0, 1.0), t.clamp(0.0, 1.0));
+    let [q, ..] = patch.at(sc, tc);
     // On the line within rounding, or the search settled short of it.
     let off = q[0].hypot(q[1]) / q[3];
-    (off <= 1e-3 * tol::LINEAR * (1.0 + (q[2] / q[3]).abs())).then_some(q[2] / q[3])
+    let hit_t = q[2] / q[3];
+    let uv = Vec2::new(
+        patch.lo.x + sc * (patch.hi.x - patch.lo.x),
+        patch.lo.y + tc * (patch.hi.y - patch.lo.y),
+    );
+    (off <= 1e-3 * tol::LINEAR * (1.0 + hit_t.abs())).then_some((hit_t, uv))
 }
 
 /// A line against a torus: the torus is the zero set of the quartic
@@ -3257,5 +3477,139 @@ mod tests {
             (got_sh - want_sh).abs() <= 1e-6 * want_sh,
             "shelled box volume: {got_sh} vs {want_sh}"
         );
+    }
+
+    #[test]
+    fn curve_surface_range_pruned_planar_spline_extrusion_is_not_on_surface() {
+        let ctrl = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(5.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let bsp = crate::geom::BSpline::new(2, knots.clone(), ctrl.clone()).unwrap();
+        // Same straight segment split into two spans to check knot-insertion invariance.
+        let bsp_two = crate::geom::BSpline::new(
+            2,
+            vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(2.5, 0.0, 0.0),
+                Point3::new(7.5, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+            ],
+        )
+        .unwrap();
+        let nurbs =
+            crate::geom::NurbsCurve::new(2, knots, ctrl, Some(vec![1.0, 1.2, 1.0])).unwrap();
+        let line = Curve::Line(Line {
+            origin: Point3::ZERO,
+            dir: Vec3::X,
+        });
+        for curve in [
+            Curve::BSpline(bsp),
+            Curve::BSpline(bsp_two),
+            Curve::Nurbs(Box::new(nurbs)),
+        ] {
+            let surf = Surface::Extrusion(Box::new(Extrusion {
+                curve,
+                dir: Vec3::Z,
+            }));
+            let out_of_range = curve_surface(&line, (20.0, 30.0), &surf);
+            assert!(
+                !out_of_range.on_surface && out_of_range.ts.is_empty(),
+                "out-of-range coplanar spline extrusion must not report on_surface: {out_of_range:?}"
+            );
+            let in_range = curve_surface(&line, (0.0, 10.0), &surf);
+            assert!(
+                in_range.on_surface,
+                "in-range coplanar spline extrusion must report on_surface: {in_range:?}"
+            );
+            let sub_in_range = curve_surface(&line, (1.0, 4.0), &surf);
+            assert!(
+                sub_in_range.on_surface,
+                "sub-range on flat spline extrusion must report on_surface: {sub_in_range:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn line_extrusion_subrange_matches_full_range_on_wavy_bspline_and_nurbs() {
+        let pts = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 2.0, 0.0),
+            Point3::new(2.0, -1.5, 0.0),
+            Point3::new(3.0, 2.5, 0.0),
+            Point3::new(4.0, -1.0, 0.0),
+            Point3::new(5.0, 1.5, 0.0),
+        ];
+        let bsp = crate::geom::BSpline::interpolate(&pts).unwrap();
+        let mut weights = vec![1.0; bsp.control_points().len()];
+        for (i, w) in weights.iter_mut().enumerate() {
+            *w = 1.0 + 0.25 * (i % 3) as f64;
+        }
+        let nurbs = crate::geom::NurbsCurve::new(
+            bsp.degree(),
+            bsp.knots().to_vec(),
+            bsp.control_points().to_vec(),
+            Some(weights),
+        )
+        .unwrap();
+        let o = Point3::new(-1.0, 0.4, 2.5);
+        let d = Vec3::new(1.0, 0.1, 0.2).unit().unwrap();
+        let line = Curve::Line(Line { origin: o, dir: d });
+        for curve in [Curve::BSpline(bsp), Curve::Nurbs(Box::new(nurbs))] {
+            let surf = Surface::Extrusion(Box::new(Extrusion {
+                curve,
+                dir: Vec3::Z,
+            }));
+            let full = curve_surface(&line, (0.0, 10.0), &surf);
+            assert!(!full.on_surface && full.ts.len() >= 4, "{full:?}");
+            for sub in [(0.0, 3.0), (2.5, 5.5), (5.0, 10.0), (12.0, 20.0)] {
+                let got = curve_surface(&line, sub, &surf);
+                let want: Vec<f64> = full
+                    .ts
+                    .iter()
+                    .copied()
+                    .filter(|&t| t >= sub.0 - tol::LINEAR && t <= sub.1 + tol::LINEAR)
+                    .collect();
+                assert!(!got.on_surface);
+                assert_eq!(got.ts.len(), want.len(), "sub={sub:?}: {got:?} vs {want:?}");
+                for (a, b) in got.ts.iter().zip(&want) {
+                    assert!((a - b).abs() <= tol::LINEAR, "sub={sub:?}: {a} vs {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn line_extrusion_profile_range_pruned_planar_spline_is_not_on_surface() {
+        let ctrl = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(5.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let bsp = crate::geom::BSpline::new(2, knots.clone(), ctrl.clone()).unwrap();
+        let nurbs =
+            crate::geom::NurbsCurve::new(2, knots, ctrl, Some(vec![1.0, 1.2, 1.0])).unwrap();
+        for curve in [Curve::BSpline(bsp), Curve::Nurbs(Box::new(nurbs))] {
+            let ext = Extrusion {
+                curve,
+                dir: Vec3::Z,
+            };
+            let (_, hits) =
+                line_extrusion_profile(Point3::ZERO, Vec3::X, &ext, Some((20.0, 30.0))).unwrap();
+            assert!(
+                !hits.on_surface && hits.ts.is_empty(),
+                "range-pruned extrusion must not report on_surface: {hits:?}"
+            );
+            let (_, hits_in) =
+                line_extrusion_profile(Point3::ZERO, Vec3::X, &ext, Some((0.0, 10.0))).unwrap();
+            assert!(
+                hits_in.on_surface,
+                "in-range coplanar extrusion should still report on_surface: {hits_in:?}"
+            );
+        }
     }
 }

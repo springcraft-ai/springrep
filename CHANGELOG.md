@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+Intersecting a line or ray with an extruded spline face now skips profile spans
+outside the plane or ray range, reuses the profile crossing's surface
+parameters, and no longer reports a coplanar ray segment past the profile as
+lying on the surface (#1070).
+
+Intersecting a ray with a spline face now queries the surface's Bézier patch
+tree directly and reuses the solved surface parameters instead of projecting
+each crossing point back onto the surface (#1070).
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in
