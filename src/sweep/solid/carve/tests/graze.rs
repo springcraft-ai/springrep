@@ -46,8 +46,8 @@ pub(super) fn bell(high: f64) -> Brep {
             .map(|i| Span::line(pts[i], pts[(i + 1) % pts.len()]).unwrap())
             .collect()
     };
-    for i in 0..4 {
-        let ((a, b), (c, d)) = (ring[i], ring[(i + 1) % 4]);
+    let next = ring.iter().cycle().skip(1);
+    for (&(a, b), &(c, d)) in ring.iter().zip(next) {
         let side = lines(&[p(a, b, -1.0), p(c, d, -1.0), p(c, d, 0.0), p(a, b, 0.0)]);
         pieces.push(Piece::planar(vec![side], "side").unwrap());
     }
@@ -99,8 +99,13 @@ fn a_bells_funnel_is_read_by_its_steepest_coordinate() {
 fn a_bells_grazing_sheets_go_over_into_each_other() {
     let (body, motion) = (bell(3.0), tipped(75.0));
     let sheets = all_sheets(&body, &motion).unwrap().unwrap();
-    let parts: Vec<_> = sheets.iter().filter(|s| s.solved().is_some()).collect();
-    let mut along: Vec<usize> = parts.iter().map(|s| s.solved().unwrap().0.along).collect();
+    let (mut parts, mut along) = (Vec::new(), Vec::new());
+    for sh in &sheets {
+        if let Some(solved) = sh.solved() {
+            parts.push(sh);
+            along.push(solved.0.along);
+        }
+    }
     along.dedup();
     assert_eq!(along, [0, 1, 2]);
     let near = |a: f64, b: f64, size: f64| assert!((a - b).abs() <= 1e-5 * (1.0 + size), "{a} {b}");
