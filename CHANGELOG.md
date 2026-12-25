@@ -80,6 +80,10 @@ keeps the round's contact with the deck as the radius varies (#1045).
 Uniting a thin pushed ring with a stepped shaft keeps the seam and
 rim of the inner wall separate where they nearly touch (#1041).
 
+Projecting a point onto a NURBS curve of many spans, and asking whether a point
+lies on a face's boundary, skip the spans that lie too far away to matter. Rays
+cast at a helical spring take about a third of the time (#1070).
+
 Intersecting a torus with a swept spline wall can find their tangent
 parallel even when the starting points lie on other branches (#1034).
 
