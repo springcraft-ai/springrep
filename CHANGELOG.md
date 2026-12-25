@@ -183,6 +183,9 @@ Drawings look for the crossings of two curves only where the two come near
 each other. Many concentric rims are drawn 50 to 200 times faster, and other
 long curves at fine tolerances up to 50 times faster (#1070).
 
+Drawing a scene now runs stroke extraction, face outline tracing, ray setup, and
+visibility checks across available threads while keeping identical output (#1070).
+
 Intersecting a ray with a spline face is faster and allocates less, speeding up
 scene drawing and ray casting on curved bodies (#1070).
 
