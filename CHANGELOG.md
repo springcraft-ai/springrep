@@ -5,6 +5,12 @@
 `Motion::Trace` carries a swept body along any curve without turning it,
 so every point of it traces a copy of the path; after turns, in
 `Motion::Then`, it moves the point they turn about.
+Sweeping a body by carving no longer takes the size of its cells from the
+body's narrowest edge where that asks for more cells than can be held: a
+body with a sliver edge, or one thin all over, is carved in cells sized for
+its wider features, its narrower edges are read along the motion, and the
+solid has to hold what is read of them. A carve stops at its limit on cells
+while they are made.
 
 Sweeping a body by carving takes the smooth edges of rounds as they are
 built: tangent to within the tolerance directions along surfaces are
