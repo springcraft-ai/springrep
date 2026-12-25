@@ -30,7 +30,7 @@ pub(in crate::sweep::solid) fn all_sheets(
     body: &Brep,
     motion: &Motion,
 ) -> Result<Option<Vec<ExactSheet>>> {
-    sheets(body, motion, true, false)
+    sheets(body, motion, true, Layout::Whole)
 }
 
 /// [`all_sheets`], those too parted at the knots of their faces ([`spline::breaks`]) that are graphs along
@@ -44,7 +44,16 @@ pub(in crate::sweep::solid) fn parted_sheets(
         let of = s.solved();
         of.is_some_and(|(b, _)| !b.steep && b.sides().next().is_some())
     };
-    Ok(sheets(body, motion, true, true)?.filter(|s| s.iter().any(parted)))
+    Ok(sheets(body, motion, true, Layout::Parted)?.filter(|s| s.iter().any(parted)))
+}
+
+/// For checking a wall built independently, a parallel may cover its
+/// plane twice: only its point at a given pair of parameters is needed.
+pub(in crate::sweep::solid) fn ring_sheets(
+    body: &Brep,
+    motion: &Motion,
+) -> Result<Option<Vec<ExactSheet>>> {
+    sheets(body, motion, true, Layout::Ring)
 }
 
 /// The grazing sheets of a spline face, or an extrusion's, solved in the boxes of its funnel; `None`
@@ -163,12 +172,20 @@ fn round(face: &Face, motion: &Motion) -> Result<Option<Vec<pole::Chart>>> {
     }
 }
 
+enum Layout {
+    Whole,
+    Parted,
+    Ring,
+}
+
 fn sheets(
     body: &Brep,
     motion: &Motion,
     all: bool,
-    parted: bool,
+    layout: Layout,
 ) -> Result<Option<Vec<ExactSheet>>> {
+    let parted = matches!(layout, Layout::Parted);
+    let ring = matches!(layout, Layout::Ring);
     let sampled = stills(body, motion);
     if !all && !sampled.is_empty() {
         return Ok(None);
@@ -261,7 +278,7 @@ fn sheets(
         if all
             && still.is_none()
             && let Surface::Torus(t) = &face.surface
-            && let Some(forms) = whole::meridians(t, (face.dom.lo.y, face.dom.hi.y), motion)
+            && let Some(forms) = whole::meridians(t, (face.dom.lo.y, face.dom.hi.y), motion, ring)
         {
             let range = (face.dom.lo.y, face.dom.hi.y);
             out.extend(forms.into_iter().map(|form| ExactSheet {

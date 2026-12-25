@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A ring torus slid or turned in its own plane can now be carved by
+checking the wall swept by its circular sections. A short slide
+leaves the part common to the holes at its two ends.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in

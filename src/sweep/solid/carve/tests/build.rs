@@ -29,6 +29,51 @@ use crate::{
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[test]
+fn a_short_flat_slide_leaves_the_common_part_of_the_rings_holes() {
+    let ring = crate::primitive::torus(&Frame::WORLD, 3.0, 1.0, "ring").unwrap();
+    let motion = Motion::Slide(Vec3::X * 2.0);
+    let swept = sized::sweep(&Ctx::NONE, &ring, &motion, "sw").unwrap();
+    sound(&swept);
+    let body = Body::of(&swept).unwrap();
+    // Halfway between centers, the equatorial hole extends to
+    // sqrt((3 - 1)² - 1²) on either side.
+    assert!(body.depth(Vec3::X + Vec3::Y) < 0.0);
+    assert!(body.depth(Vec3::X + Vec3::Y * 2.0) > 0.0);
+}
+
+#[test]
+fn a_ring_moved_in_its_plane_past_its_hole_has_two_flat_sides() {
+    let (big, small, length) = (2.0, 1.0, 5.0);
+    let path_radius = 2.0 * big;
+    let ring = crate::primitive::torus(
+        &Frame::WORLD.translated(Vec3::X * path_radius),
+        big,
+        small,
+        "ring",
+    )
+    .unwrap();
+    // The middle has a stadium section. At height z the two ends
+    // together are a disc of radius big + sqrt(small² - z²).
+    let middle = length * (4.0 * big * small + PI * small * small);
+    let ends =
+        PI * (2.0 * big * big * small + PI * big * small * small + 4.0 * small.powi(3) / 3.0);
+    // For an arc the section's centroid travels the same length.
+    for motion in [
+        Motion::Slide(Vec3::X * length),
+        Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            from: 0.0,
+            to: -length / path_radius,
+        },
+    ] {
+        let swept = sized::sweep(&Ctx::NONE, &ring, &motion, "sw").unwrap();
+        sound(&swept);
+        has_volume(&swept, middle + ends);
+    }
+}
+
 pub(super) fn run(body: &Brep, motion: &Motion, resolution: f64) -> (crate::Result<Brep>, Report) {
     run_between(body, motion, (resolution, resolution))
 }

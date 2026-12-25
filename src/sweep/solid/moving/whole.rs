@@ -107,7 +107,12 @@ fn nothing(f: &dyn Fn(D2) -> Option<D2>, scale: f64) -> Option<bool> {
 /// along two whole meridians throughout `motion`: those, and the two parallels where one is inside it:
 /// see the module's words.
 /// `None` where that is not so, or not proved.
-pub(super) fn meridians(torus: &Torus, vs: (f64, f64), motion: &Motion) -> Option<Vec<ClosedForm>> {
+pub(super) fn meridians(
+    torus: &Torus,
+    vs: (f64, f64),
+    motion: &Motion,
+    checking: bool,
+) -> Option<Vec<ClosedForm>> {
     let (o, z) = (fixed(torus.frame.origin), fixed(torus.frame.z));
     // `W` and `m`.
     let read = |tau: D2| -> Option<(V3, V3)> {
@@ -158,7 +163,9 @@ pub(super) fn meridians(torus: &Torus, vs: (f64, f64), motion: &Motion) -> Optio
     if !clear {
         // Where `m` is nothing the parallels cover their planes twice.
         let turning = m.max(fast / torus.major);
-        if nothing(&|t| read(t).map(|(_, m)| dot(&m, &m)), turning * turning) != Some(false) {
+        if !checking
+            && nothing(&|t| read(t).map(|(_, m)| dot(&m, &m)), turning * turning) != Some(false)
+        {
             return None;
         }
         out.extend([false, true].map(|half| ClosedForm::Parallel { half }));
