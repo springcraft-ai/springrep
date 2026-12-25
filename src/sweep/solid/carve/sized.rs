@@ -31,7 +31,9 @@ use super::build::{Cut, Made, Refusal, Report, Stock, moved, too_many};
 use super::tracks::spans;
 use super::walk::unsupported;
 use super::{MOST, joined};
-use crate::{Error, Result, ctx::Ctx as Run, math::Point3, sweep::Motion, topo::Brep};
+use crate::{
+    Error, Result, ctx::Ctx as Run, geom::Surface, math::Point3, sweep::Motion, topo::Brep,
+};
 
 /// The size of the first cells for what spans `w`: a cell's half diagonal is then no more than `w/2`.
 fn size_for(w: f64) -> f64 {
@@ -108,6 +110,8 @@ fn told(
     // up all turn together about that axis. The riding frame is relative
     // to its start, so the body's first angle is zero even on a subarc.
     // Use the turn's bounds and sheets throughout, including on a split.
+    // Keep the path's refusal for faces that need a solved grazing curve:
+    // a turn would start a funnel search on a possibly singular spline.
     let turn;
     let motion = if let Motion::Along {
         path: crate::geom::Curve::Circle(circle),
@@ -115,7 +119,16 @@ fn told(
         up,
     } = motion
         && circle.frame.z.cross(*up) == crate::math::Vec3::ZERO
-    {
+        && body.face_ids().all(|f| {
+            matches!(
+                body.face(f).surface,
+                Surface::Plane(_)
+                    | Surface::Cylinder(_)
+                    | Surface::Cone(_)
+                    | Surface::Sphere(_)
+                    | Surface::Torus(_)
+            )
+        }) {
         turn = Motion::Turn {
             origin: circle.frame.origin,
             axis: circle.frame.z,
