@@ -119,6 +119,10 @@ fn told(
         up,
     } = motion
         && circle.frame.z.cross(*up) == crate::math::Vec3::ZERO
+        // Where the carve is tried first, accepting a path commits the
+        // sweep to this route. Coincident edge sheets can still defeat
+        // the turn even when the path is built from the body's faces.
+        && !super::first(body)
         && body.face_ids().all(|f| {
             matches!(
                 body.face(f).surface,
