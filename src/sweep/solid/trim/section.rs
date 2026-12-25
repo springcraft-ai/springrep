@@ -346,6 +346,11 @@ impl Prism {
     fn depth(&self, p: Point3) -> f64 {
         let p = p - Point3::ZERO;
         let (h, q) = (p.dot(self.axis), Vec2::new(p.dot(self.x), p.dot(self.y)));
+        self.across(q).min(h - self.low).min(self.high - h)
+    }
+
+    /// Signed distance into the outline, positive inside.
+    pub(in crate::sweep::solid) fn across(&self, q: Vec2) -> f64 {
         let mut near = f64::INFINITY;
         let mut inside = false;
         for &(a, b) in &self.sides {
@@ -356,8 +361,7 @@ impl Prism {
                 inside = !inside;
             }
         }
-        let across = if inside { near } else { -near };
-        across.min(h - self.low).min(self.high - h)
+        if inside { near } else { -near }
     }
 }
 

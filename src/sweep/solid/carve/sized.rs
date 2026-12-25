@@ -13,7 +13,9 @@
 //! where their labels differ, and further yet while the curves and faces they lead to leave some
 //! of them unaccounted for. What comes of it is taken once cells of half the size, parted as far
 //! and once more, lead to the same corners, curves and regions, and the solid built of those
-//! agrees with every cell of theirs ([`super::witness`]).
+//! agrees with every cell of theirs ([`super::witness`]). Where the wall
+//! follows from a radial interval ([`turned_prism`]) or a checked union
+//! ([`joined`]), it is held against the second carve directly.
 //!
 //! What that says, and what it does not. Every point of space lies in a cell of the finer carve:
 //! one proved inside the sweep or outside it, where the solid is held to be so too, or a wall
@@ -31,7 +33,15 @@ use super::build::{Cut, Made, Refusal, Report, Stock, moved, too_many};
 use super::tracks::spans;
 use super::walk::unsupported;
 use super::{MOST, joined};
-use crate::{Error, Result, ctx::Ctx as Run, math::Point3, sweep::Motion, topo::Brep};
+use crate::{
+    Error, Result,
+    ctx::Ctx as Run,
+    math::{Frame, Point3, Vec2},
+    profile::Profile,
+    sweep::{Motion, extrude, solid::trim::prism},
+    tol,
+    topo::Brep,
+};
 
 /// The size of the first cells for what spans `w`: a cell's half diagonal is then no more than `w/2`.
 fn size_for(w: f64) -> f64 {
@@ -66,6 +76,48 @@ pub(super) fn begun(
         }
     }
     Ok((w, own))
+}
+
+/// A full turn of a connected right prism about a line along its axis.
+/// Every section normal to the axis has the same outline. Distance to the
+/// axis is continuous, so its image is the interval from the nearest point
+/// of the section to the farthest vertex. Each radius sweeps a whole circle.
+/// The resulting wall must still agree with the cells of the whole carve.
+fn turned_prism(body: &Brep, motion: &Motion, name: &str) -> Option<Brep> {
+    let Motion::Turn {
+        origin,
+        axis,
+        from,
+        to,
+    } = *motion
+    else {
+        return None;
+    };
+    if (to - from).abs() < std::f64::consts::TAU {
+        return None;
+    }
+    let p = prism(body, Some(axis))?;
+    let q = Vec2::new(origin.dot(p.x), origin.dot(p.y));
+    let inner = -p.across(q);
+    let outer = p
+        .sides
+        .iter()
+        .map(|(a, _)| (*a - q).norm())
+        .reduce(f64::max)?;
+    // Use the nearer sense of the prism axis, since a whole turn has
+    // no preferred sense. For axes at angle a the relative rotation
+    // is at most 2a, so a point at distance d moves by at most 2d sin a.
+    let height = origin.dot(p.axis);
+    let reach = outer.hypot((p.low - height).abs().max((p.high - height).abs()));
+    if 2.0 * reach * axis.unit()?.cross(p.axis).norm() > tol::LINEAR {
+        return None;
+    }
+    let mut section = Profile::circle(Vec2::ZERO, 2.0 * outer);
+    if inner > 0.0 {
+        section = section.with_holes(Profile::named_circle(Vec2::ZERO, 2.0 * inner, "inner").loops);
+    }
+    let frame = Frame::new(origin + p.axis * (p.low - height), p.axis, p.x).ok()?;
+    extrude(&section, &frame, p.high - p.low, name).ok()
 }
 
 /// The volume `body` sweeps as `motion` carries it, by carving: see the module's own words for
@@ -119,6 +171,13 @@ fn told(
                 stock.tracks = stock.read_tracks(w, side)?;
             }
             let kept = (side, stock.tracks.clone());
+            if let Some(whole) = turned_prism(body, motion, name) {
+                match stock.hold(&whole, side, rep) {
+                    Ok(()) => return Ok((Ok(whole), kept)),
+                    Err(Error::Canceled) => return Err(Error::Canceled),
+                    Err(_) => {}
+                }
+            }
             Ok::<_, Error>((settled(&stock, (size_for(w), cut), name, rep), kept))
         };
         let mut got;
