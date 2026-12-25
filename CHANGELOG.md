@@ -118,6 +118,9 @@ by one (#982).
 Fitting the intersection of two spline patches checks for drift across
 the curve where the patches cross at a shallow angle (#1021).
 
+Drawing outlines and evaluating surface derivatives on NURBS and other curved
+faces is faster (#1070).
+
 `face_area` and `volume` keep a trim loop closed when a short edge runs
 close to a side of a spline patch but ends off it in parameters (#978).
 
