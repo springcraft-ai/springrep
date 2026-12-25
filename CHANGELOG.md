@@ -165,6 +165,11 @@ seed triangles in the plane across the ray before distance checks (#1070).
 near a fold when the whole step stays within the linear tolerance, even
 where it crosses a knot of the surface (#1014).
 
+Intersecting a line or ray with an extruded spline face now skips profile spans
+outside the plane or ray range, reuses the profile crossing's surface
+parameters, and no longer reports a coplanar ray segment past the profile as
+lying on the surface (#1070).
+
 Drawings look for the crossings of two curves only where the two come near
 each other. Many concentric rims are drawn 50 to 200 times faster, and other
 long curves at fine tolerances up to 50 times faster (#1070).
