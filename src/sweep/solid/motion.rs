@@ -531,10 +531,8 @@ impl Motion {
                     None => m.clone(),
                 },
                 Motion::Then(a, b) => Motion::Then(Box::new(even(a)), Box::new(even(b))),
-                Motion::Slide(_)
-                | Motion::Turn { .. }
-                | Motion::Screw { .. }
-                | Motion::Along { .. } => m.clone(),
+                // The others have no path to be straight.
+                _ => m.clone(),
             }
         }
         match self {
@@ -1063,11 +1061,7 @@ impl Motion {
             Motion::Along { path, range, up } => {
                 Some(riding::bounds(self, path, *range, *up)?.runs)
             }
-            Motion::Slide(_)
-            | Motion::Turn { .. }
-            | Motion::Screw { .. }
-            | Motion::Trace { .. }
-            | Motion::Then(..) => None,
+            _ => None,
         }
     }
 
@@ -1339,7 +1333,7 @@ mod tests {
             let level = level.unwrap();
             let ctrl = [(0.0, 0.0), (2.0, 0.0), (3.0, 2.0), (5.0, 1.0)]
                 .map(|(x, y)| level.x * x + level.y * y);
-            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            let knots = crate::sweep::solid::trim::tests::cubic_knots(&[]);
             let cubic = crate::geom::BSpline::new(3, knots.clone(), ctrl.to_vec()).unwrap();
             let after = |path: Curve| {
                 Motion::Then(Box::new(turns.clone()), Box::new(traced(path, (0.0, 1.0))))
@@ -1568,7 +1562,7 @@ mod tests {
             [4.0, 5.0, 2.0],
             [7.0, 3.0, 3.0],
         ];
-        let points: Vec<Point3> = ctrl.iter().map(|c| Point3::new(c[0], c[1], c[2])).collect();
+        let points = ctrl.map(|[x, y, z]| Point3::new(x, y, z)).to_vec();
         let rational = NurbsCurve::new(
             3,
             vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],

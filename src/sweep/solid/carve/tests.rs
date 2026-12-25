@@ -284,8 +284,12 @@ fn a_carve_on_threads_finds_what_one_thread_finds() {
 
 /// Traced along the Bézier curve of the four control points `ctrl`.
 fn along_bezier(ctrl: [Point3; 4]) -> Motion {
-    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
-    let path = crate::geom::BSpline::new(3, knots, ctrl.to_vec()).unwrap();
+    let path = crate::geom::BSpline::new(
+        3,
+        crate::sweep::solid::trim::tests::cubic_knots(&[]),
+        ctrl.to_vec(),
+    )
+    .unwrap();
     Motion::Trace {
         path: crate::geom::Curve::BSpline(path),
         range: (0.0, 1.0),
