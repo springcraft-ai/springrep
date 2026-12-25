@@ -175,6 +175,10 @@ outside the plane or ray range, reuses the profile crossing's surface
 parameters, and no longer reports a coplanar ray segment past the profile as
 lying on the surface (#1070).
 
+Drawing a scene with repeated congruent bodies now builds ray structures once
+per unique shape, prunes visibility queries through a view-space box tree of
+bodies, and avoids cloning bodies into a combined solid (#1070).
+
 Drawings look for the crossings of two curves only where the two come near
 each other. Many concentric rims are drawn 50 to 200 times faster, and other
 long curves at fine tolerances up to 50 times faster (#1070).
