@@ -141,6 +141,10 @@ not from their chords. A short stretch of an edge that a curved edge just
 covers is no longer drawn as visible, and many concentric rims seen face on
 are drawn more than 100 times faster (#1070).
 
+Drawings look for the edges near each edge in a tree of boxes instead of
+trying all of them, so a scene of thousands of small parts no longer spends
+its time on pairs that lie apart (#1070).
+
 `face_area` and `volume` keep a trim loop closed when a short edge runs
 close to a side of a spline patch but ends off it in parameters (#978).
 

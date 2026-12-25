@@ -14,6 +14,7 @@
 
 mod chords;
 mod conics;
+mod near;
 mod rational;
 mod spline;
 
@@ -21,6 +22,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use chords::ChordTree;
 use conics::Shape;
+use near::NearStrokes;
 use spline::SplineOutline;
 
 use crate::{
@@ -492,6 +494,8 @@ fn draw(
     let mut cuts: Vec<Vec<f64>> = strokes.iter().map(|s| s.met.clone()).collect();
     let mut crossed = Vec::new();
     let smallest = near.max(16.0 * f64::EPSILON * scene_reach);
+    let neighbors = NearStrokes::new(&boxes);
+    let mut others = Vec::new();
     for i in 0..strokes.len() {
         ctx.poll()?;
         let spline = match &strokes[i].curve {
@@ -515,10 +519,8 @@ fn draw(
             (smallest, tolerance),
             &flat,
         )?;
-        for j in 0..strokes.len() {
-            if i == j || boxes[i].zip(boxes[j]).is_some_and(|(a, b)| !a.meets(b)) {
-                continue;
-            }
+        neighbors.of(i, &mut others);
+        for &j in &others {
             ctx.poll()?;
             let (a, b) = (&strokes[i], &strokes[j]);
             let ends = outline_ends(a, b);
