@@ -132,6 +132,11 @@ the curve where the patches cross at a shallow angle (#1021).
 Drawing outlines and evaluating surface derivatives on NURBS and other curved
 faces is faster (#1070).
 
+Drawings find where lines, circles and ellipses cross from their equations,
+not from their chords. A short stretch of an edge that a curved edge just
+covers is no longer drawn as visible, and many concentric rims seen face on
+are drawn more than 100 times faster (#1070).
+
 `face_area` and `volume` keep a trim loop closed when a short edge runs
 close to a side of a spline patch but ends off it in parameters (#978).
 
