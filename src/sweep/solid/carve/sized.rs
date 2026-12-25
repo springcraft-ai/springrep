@@ -83,7 +83,7 @@ pub(crate) fn tried(run: &Run, body: &Brep, motion: &Motion, name: &str) -> Resu
 
 /// [`sweep`], saying in `rep` what it found: of a sweep built in two ([`joined`]), of the last part,
 /// but for the cells, their bracket and the witness, which are of the carve of the whole.
-/// `once` tells that the motion is a part of one cut already.
+/// `once` tells that the motion or a pair of cylinder generators has been parted already.
 pub(crate) fn sweep_told(
     run: &Run,
     body: &Brep,
@@ -131,7 +131,7 @@ fn told(
             (got, held) = carved(&parted, rep)?;
         }
         if got.as_ref().is_err_and(|e| *e != Error::Canceled) {
-            split = stock.split();
+            split = stock.split(once);
         }
         Ok(got)
     })?;

@@ -2,13 +2,19 @@
 //!
 //! What a body sweeps is what its two parts by a plane sweep, together, and what it sweeps over a
 //! motion is what it does over the motion's two stretches: both hold of any body, plane and instant.
-//! Two kinds of place at which a wall covers a plane twice are cut there:
+//! Places at which a wall covers a surface twice are cut apart:
 //!
 //! - the rulings of a cylinder that graze, folded all along the motion on one circle of it
 //!   ([`super::super::moving::ruled::folds`]), reach the same places from both sides of the circle.
 //!   The plane of the circle cuts the body, and the rulings of each part end on it;
 //! - a flat face whose first and last places lie in one plane with its places between out of it. The
-//!   motion is cut at an instant between, and in neither stretch does the face end as it starts.
+//!   motion is cut at an instant between, and in neither stretch does the face end as it starts;
+//! - two straight edges parallel to a turn's or screw's axis and equally far from it sweep the
+//!   same cylinder. Where they overlap in area there is no crossing curve to follow:
+//!   the normals are parallel and even the normal curvatures agree in every direction
+//!   (Patrikalakis, Maekawa and Cho, "Shape Interrogation for Computer Aided Design
+//!   and Manufacturing", §6.1).
+//!   A plane parallel to the axis puts them in separate parts.
 //!
 //! A cut's traced edges lie within half the tolerance of the plane, and a sheet they sweep meets the
 //! plane's last place at any angle: at 12° the crossing of the two is five times as far from the
@@ -40,14 +46,67 @@ use crate::{
 pub(super) enum Split {
     /// Its body, by the plane through the point square to the vector.
     Body(Point3, Vec3),
+    /// Its body, between edges that sweep one cylinder.
+    Cylinder(Point3, Vec3),
     /// Its motion, at the instant.
     Motion(f64),
 }
 
 impl Stock<'_> {
-    /// Where the sweep is to be cut, so that no wall of a part covers a plane twice for one of the
-    /// reasons the module tells; `None` where neither is so.
-    pub(super) fn split(&self) -> Option<Split> {
+    /// A plane separating two generators of one cylinder. Only a proposed cut:
+    /// the union must still agree with the carve of the whole.
+    fn cylinder_cut(&self) -> Option<Split> {
+        let (origin, axis, angle) = match *self.carve.motion {
+            Motion::Turn {
+                origin,
+                axis,
+                from,
+                to,
+            } => (origin, axis, to - from),
+            Motion::Screw { screw, from, to } => (screw.origin, screw.axis, to - from),
+            _ => return None,
+        };
+        let axis = axis.unit()?;
+        let mut radii: Vec<Vec3> = Vec::new();
+        for id in self.body.edge_ids() {
+            let edge = self.body.edge(id);
+            let Some(Curve::Line(line)) = &edge.curve else {
+                continue;
+            };
+            if line.dir.cross(axis).norm() > tol::ANGULAR {
+                continue;
+            }
+            let p = self.body.vertex(edge.start).point - origin;
+            let r = p - axis * p.dot(axis);
+            for &q in &radii {
+                // The angular ranges must overlap.
+                if (r.norm() - q.norm()).abs() > tol::LINEAR
+                    || r.cross(q).norm().atan2(r.dot(q)) >= angle.abs()
+                {
+                    continue;
+                }
+                if let Some(n) = (r - q).unit() {
+                    // A cut through the axis would end the face joining the
+                    // edges exactly on its grazing line. Halfway to one edge
+                    // maximises the lesser clearance from it and that line.
+                    let offset = n.dot(r) / 2.0;
+                    if offset > tol::LINEAR && n.dot(q) < -tol::LINEAR {
+                        return Some(Split::Cylinder(origin + n * offset, n));
+                    }
+                }
+            }
+            radii.push(r);
+        }
+        None
+    }
+
+    /// Where a wall covers one surface twice, as described above.
+    pub(super) fn split(&self, once: bool) -> Option<Split> {
+        self.plane_cut()
+            .or_else(|| if once { None } else { self.cylinder_cut() })
+    }
+
+    fn plane_cut(&self) -> Option<Split> {
         if let Some((_, at, n)) = self.folded() {
             return Some(Split::Body(at, n));
         }
@@ -96,8 +155,9 @@ fn finely_edged(mut part: Brep) -> Brep {
     part
 }
 
-/// The sweep of `body` by its two parts as `split` cuts it. A motion is cut once: `once` tells that
-/// it has been. A body is cut on no circle twice, as each then ends the faces it parts.
+/// The sweep of `body` by its two parts as `split` cuts it. A cut between generators can
+/// introduce more parallel edges, so like a cut of the motion it is tried only once.
+/// A body is cut on no fold circle twice, as each then ends the faces it parts.
 pub(super) fn sweep(
     run: &Run,
     (body, motion): (&Brep, &Motion),
@@ -107,9 +167,10 @@ pub(super) fn sweep(
     once: bool,
 ) -> Result<Brep> {
     let (parts, once) = match split {
-        Split::Body(at, n) => {
+        Split::Body(at, n) | Split::Cylinder(at, n) => {
             let (a, b) = boolean::split(run, body, at, n)?;
             let [a, b] = [a, b].map(finely_edged);
+            let once = once || matches!(split, Split::Cylinder(..));
             ([(a, motion.clone()), (b, motion.clone())], once)
         }
         Split::Motion(_) if once => {

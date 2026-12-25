@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+When two straight edges of a turning box sweep the same cylinder,
+the carve can separate them by cutting the box, sweep each part and
+check their union against the carve of the whole. Straight edges
+parallel to a turn or screw axis keep their exact cylindrical walls
+through the join.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in

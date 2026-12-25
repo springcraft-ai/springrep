@@ -29,6 +29,44 @@ use crate::{
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[test]
+fn two_edges_of_a_turned_box_sweep_the_same_cylinder() {
+    turned_box(10.0, 13.0, 2.0, 3.0, PI / 3.0);
+}
+
+#[test]
+fn a_long_turn_joins_the_outer_walls_on_one_cylinder() {
+    let c = 0.6;
+    turned_box(3.0 - c, 3.0 + c, c, 2.0 * c, 300f64.to_radians());
+}
+
+fn turned_box(a: f64, b: f64, c: f64, h: f64, angle: f64) {
+    let body = block(
+        &Frame::WORLD.translated(Vec3::new(a, -c, 0.0)),
+        Vec3::new(b - a, 2.0 * c, h),
+        "box",
+    )
+    .unwrap();
+    let motion = Motion::Turn {
+        origin: Point3::ZERO,
+        axis: Vec3::Z,
+        from: 0.0,
+        to: angle,
+    };
+    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    // The outer corners pass the same places over angle - 2 phi. Beyond the
+    // rectangle and annular sector, two circular segments fill the ends.
+    let phi = (c / b).atan();
+    let r2 = b * b + c * c;
+    assert!(swept.face_ids().any(|f| matches!(&swept.face(f).surface,
+        Surface::Cylinder(cyl) if (cyl.radius - r2.sqrt()).abs() <= tol::LINEAR)));
+    has_volume(
+        &swept,
+        h * (2.0 * c * (b - a) + angle * (r2 - a * a) / 2.0 + phi * r2 - b * c),
+    );
+}
+
 pub(super) fn run(body: &Brep, motion: &Motion, resolution: f64) -> (crate::Result<Brep>, Report) {
     run_between(body, motion, (resolution, resolution))
 }
