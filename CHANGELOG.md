@@ -95,6 +95,10 @@ Asking whether a point lies inside a face with many holes looks only at the
 loops around it. A drawing of plates full of holes takes about a quarter of the
 time (#1070).
 
+A ray that grazes the outer rim of a torus within the tolerance always
+touches it there, so a drawing no longer shows scraps of an edge that lies
+behind a ring or a round, on the line of its outline (#1070).
+
 Two spline surfaces meeting along separate curves near a saddle no
 longer join those curves where the gap is smallest (#1029).
 
