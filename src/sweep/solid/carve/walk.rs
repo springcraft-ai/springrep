@@ -3047,6 +3047,12 @@ impl<'a> Net<'a> {
     /// the two either answer may come: a bound asked under the very depth told apart would never
     /// be reached at a point just that deep, as a search for where a curve goes under ends on.
     pub(super) fn buried(&self, p: Point3) -> Result<Option<(f64, f64)>> {
+        self.search_depth(p, false)
+    }
+
+    /// A curve walk may first exclude a whole gap by the body's planes.
+    /// The independent witness always does the original depth search.
+    fn search_depth(&self, p: Point3, chords: bool) -> Result<Option<(f64, f64)>> {
         self.reaches.set(self.reaches.get() + 1);
         let (a, b) = self.carve.span;
         let (fa, fb) = (self.carve.depth(p, a), self.carve.depth(p, b));
@@ -3059,7 +3065,10 @@ impl<'a> Net<'a> {
         let mut reads = 0;
         while let Some((x, fx, y, fy)) = gaps.pop() {
             let s = self.carve.speed_over(p, (x, y));
-            if 0.5 * (fx + fy + s * (y - x)) <= SAME || self.rides(p, (x, y)) {
+            if 0.5 * (fx + fy + s * (y - x)) <= SAME
+                || self.rides(p, (x, y))
+                || (chords && self.clear_by_chords(p, x, y)?)
+            {
                 continue;
             }
             // What is left of the span on either side of what the faces clear. A point that moves less
@@ -3091,6 +3100,68 @@ impl<'a> Net<'a> {
             gaps.push((m, fm, y, fy));
         }
         Ok(None)
+    }
+
+    /// Whether no time in `[x,y]` puts `p` deeper than `tol::LINEAR`.
+    /// In the body's frame the path is within `M (b−a)²/8` of its chord
+    /// on `[a,b]`, by the linear interpolation remainder in each unit
+    /// direction, with `M` bounding acceleration. Thus a point that deep
+    /// needs a chord fraction satisfying every plane at once. Intersect
+    /// their intervals, keeping the original search wherever inconclusive.
+    pub(super) fn clear_by_chords(&self, p: Point3, x: f64, y: f64) -> Result<bool> {
+        let (super::Shape::Convex(planes), Some(bounds)) = (&self.carve.shape, &self.carve.bounds)
+        else {
+            return Ok(false);
+        };
+        let accel = bounds.of(2, p.norm()) * super::RAISED;
+        let round = ROUNDED * bounds.of(0, p.norm());
+        let at = |t| self.carve.pose(t).inverse().point(p);
+        let mut spans = vec![(x, y, at(x), at(y))];
+        'span: for _ in 0..READS {
+            let Some((a, b, u, v)) = spans.pop() else {
+                return Ok(true);
+            };
+            self.run.poll()?;
+            let error = accel * (b - a).powi(2) / 8.0;
+            let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+            for &(n, d) in planes {
+                let limit = (d + (error + round + ROUNDED * d.abs() - tol::LINEAR)).next_up();
+                let (l, r) = (n.dot(u) - limit, n.dot(v) - limit);
+                if !l.is_finite() || !r.is_finite() {
+                    return Ok(false);
+                }
+                if l > 0.0 && r > 0.0 {
+                    continue 'span;
+                }
+                if l > 0.0 {
+                    lo = lo.max((l.next_down() / (l - r).next_up()).next_down());
+                }
+                if r > 0.0 {
+                    hi = hi.min(((-l).next_up() / (r - l).next_down()).next_up());
+                }
+                if lo > hi {
+                    continue 'span;
+                }
+            }
+            // Once the chord error is within the clearance sought,
+            // or a sample is deep, leave this gap to the depth search.
+            let m = a + (b - a) * 0.5;
+            if error <= tol::LINEAR || !(a < m && m < b) {
+                return Ok(false);
+            }
+            let w = at(m);
+            if planes.iter().all(|&(n, d)| d - n.dot(w) > tol::LINEAR) {
+                return Ok(false);
+            }
+            let split = (m - a) / (b - a);
+            if hi >= split.next_down() {
+                spans.push((m, b, w, v));
+            }
+            if lo <= split.next_up() {
+                spans.push((a, m, u, w));
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the edges that slide along themselves along one line pass `p` all the while from `x`
@@ -3209,7 +3280,7 @@ impl<'a> Net<'a> {
     /// bounds lies behind that ([`Net::on_held`]), the face covers the point and all about it. The
     /// body holds no point there deeper than nothing, but all behind the surface about it.
     pub(super) fn hidden(&self, sys: Sys, p: Point3) -> Result<Option<(f64, f64)>> {
-        let found = self.buried(p)?;
+        let found = self.search_depth(p, true)?;
         let Some(h) = self.on_held(sys).filter(|_| found.is_none()) else {
             return Ok(found);
         };

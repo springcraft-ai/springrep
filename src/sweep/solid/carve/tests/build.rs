@@ -1080,6 +1080,23 @@ fn an_edge_is_split_where_its_turn_changes_kind() {
     assert!(super::super::turn::parted(&cube()).unwrap().is_none());
 }
 
+#[test]
+fn a_chord_must_enter_all_the_half_spaces_at_once() {
+    use super::super::walk::Net;
+    use crate::sweep::solid::moving::all_sheets;
+    let body = block(&Frame::WORLD, Vec3::new(1.0, 1.0, 1.0), "box").unwrap();
+    let motion = Motion::Slide(Vec3::X + Vec3::Y);
+    let carve = super::Carve::new(&body, &motion).unwrap();
+    let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+    let net = Net::new(&Ctx::NONE, &carve, &body, sheets, carve.size).unwrap();
+    // At half time the inverse path passes (1−d,d). Its greatest
+    // depth is d, though it passes inside each plane separately.
+    for d in [0.0, tol::LINEAR / 2.0, 2.0 * tol::LINEAR] {
+        let p = Vec3::new(1.5 - d, 0.5 + d, 0.5);
+        assert_eq!(net.clear_by_chords(p, 0.0, 1.0).unwrap(), d < tol::LINEAR);
+    }
+}
+
 /// Where the faces' height and bend are said to keep a point out over a span of the motion, reads
 /// of the depth all through the span find it out; and they do say so beside a graze, over spans a
 /// slope alone would halve again and again.

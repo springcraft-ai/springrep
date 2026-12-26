@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+While following a sweep's boundary, the carve can rule out burial
+over a whole time interval using a convex body's face planes.
+
 For two successive steady motions the carve evaluates an edge's
 return to a plane directly, including where the two contacts merge.
 
