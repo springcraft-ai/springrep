@@ -196,6 +196,10 @@ while keeping outline chains deterministic (#1070).
 When a tolerant STEP read replaces an edge's curve between two faces,
 it no longer uses the old curve's pcurves with the new parameter (#993).
 
+Drawing a scene now looks for the places where its edges and outlines cross on
+all available threads. With ten cores, a drawing of many plates, blocks or
+housings takes between two thirds and a quarter of the time (#1070).
+
 `draw::scene` and `draw::hidden_lines` draw the outline of a spline face where
 it runs along a crease in the face, as on a lofted tube seen square to its plane
 of symmetry or a loft over a spline with a corner in it. It was left out (#974).
