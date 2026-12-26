@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+Drawing a scene now looks for the places where its edges and outlines cross on
+all available threads. With ten cores, a drawing of many plates, blocks or
+housings takes between a half and a sixth of the time (#1070).
+
+Drawing scenes with curved spline faces traces and trims their outlines faster
+while keeping outline chains deterministic (#1070).
+
+Drawing a scene now runs stroke extraction, face outline tracing, ray setup, and
+visibility checks across available threads while keeping identical output (#1070).
+
+Drawing a scene with repeated congruent bodies now builds ray structures once
+per unique shape, prunes visibility queries through a view-space box tree of
+bodies, and avoids cloning bodies into a combined solid (#1070).
+
+Projecting a point onto a NURBS curve of many spans, and asking whether a point
+lies on a face's boundary, skip the spans that lie too far away to matter. Rays
+cast at a helical spring take about a third of the time (#1070).
+
+Asking whether a point lies inside a face with many holes looks only at the
+loops around it. A drawing of plates full of holes takes about a quarter of the
+time (#1070).
+
+A ray that grazes the outer rim of a torus within the tolerance always
+touches it there, so a drawing no longer shows scraps of an edge that lies
+behind a ring or a round, on the line of its outline (#1070).
+
+Preparing rays on a body with both analytic and curved faces now meshes only the
+curved faces while bounding each analytic face with a single box, and prunes
+seed triangles in the plane across the ray before distance checks (#1070).
+
+Drawing a scene stops looking along a line of sight at the first face that
+hides the point, so scenes of stacked bodies are drawn sooner (#1070).
+
+Intersecting a ray with a spline face is faster and allocates less, speeding up
+scene drawing and ray casting on curved bodies (#1070).
+
+Intersecting a line or ray with an extruded spline face now skips profile spans
+outside the plane or ray range, reuses the profile crossing's surface
+parameters, and no longer reports a coplanar ray segment past the profile as
+lying on the surface (#1070).
+
+Intersecting a ray with a spline face now queries the surface's Bézier patch
+tree directly and reuses the solved surface parameters instead of projecting
+each crossing point back onto the surface (#1070).
+
+Drawing outlines and evaluating surface derivatives on NURBS and other curved
+faces is faster (#1070).
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in
