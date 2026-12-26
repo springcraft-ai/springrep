@@ -29,6 +29,43 @@ use crate::{
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[test]
+fn a_carved_box_slid_aslant_keeps_its_planes() {
+    let body = block(&Frame::WORLD, Vec3::new(1.0, 2.0, 3.0), "box").unwrap();
+    let motion = Motion::Slide(Vec3::new(2.0, -1.0, 1.0));
+    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    // Each forward face adds its area times the normal travel.
+    has_volume(&swept, 6.0 + 6.0 * 2.0 + 3.0 + 2.0);
+    assert!(
+        swept
+            .face_ids()
+            .all(|f| matches!(swept.face(f).surface, Surface::Plane(_)))
+    );
+}
+
+#[test]
+fn a_carved_turn_back_across_zero_keeps_the_outer_cylinder() {
+    let frame = Frame::WORLD.translated(Vec3::new(2.0, 1.0, 0.0));
+    let body = block(&frame, Vec3::new(1.0, 1.0, 1.0), "box").unwrap();
+    let motion = Motion::Turn {
+        origin: Vec3::ZERO,
+        axis: Vec3::Z,
+        from: PI / 4.0,
+        to: -PI / 4.0,
+    };
+    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    // Each circle cuts a single arc in the square. The turn adds
+    // a quarter annulus between the nearest and farthest corners.
+    has_volume(&swept, 1.0 + PI * (13.0 - 5.0) / 4.0);
+    let r = 3.0_f64.hypot(2.0);
+    assert!(swept.face_ids().any(
+        |f| matches!(&swept.face(f).surface,Surface::Cylinder(c) if (c.radius-r).abs()<=tol::LINEAR)
+    ));
+    holds_the_points(&swept, &body, &motion, &[0.0, 0.5, 1.0]);
+}
+
 pub(super) fn run(body: &Brep, motion: &Motion, resolution: f64) -> (crate::Result<Brep>, Report) {
     run_between(body, motion, (resolution, resolution))
 }
