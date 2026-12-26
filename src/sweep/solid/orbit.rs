@@ -6,7 +6,11 @@
 
 use std::{cell::OnceCell, f64::consts::TAU};
 
-use super::sheet::Steady;
+use super::{
+    funnel::iv::{Iv, Iv3},
+    motion::ROUNDED,
+    sheet::Steady,
+};
 use crate::{
     Result,
     boolean::{
@@ -151,6 +155,39 @@ fn segment(motion: &Steady, (curve, (lo, hi)): &Swept) -> Option<Segment> {
     })
 }
 
+/// A double root can split in rounding. Check the discriminant again
+/// with outward rounding, and only treat an ambiguous pair as a touch
+/// when its entire lobe is thinner than the linear tolerance.
+/// Between the roots the squared radii differ by at most |D/A| (the
+/// value at the vertex of the quadratic). Divide by a lower bound on
+/// their sum of radii, or bound the gap by sqrt(|D/A|) at the axis.
+fn rounded_touch(axis: Vec3, a: &Segment, b: &Segment) -> Option<bool> {
+    let k = Iv3::point(axis);
+    let (x, y) = (Iv3::point(a.start), Iv3::point(b.start));
+    let (dx, dy) = (Iv3::point(a.delta), Iv3::point(b.delta));
+    let height = dy.dot(k);
+    let offset = x.sub(y).dot(k).div(height)?;
+    let slope = dx.dot(k).div(height)?;
+    let (p, u) = (x.cross(k), dx.cross(k));
+    let (q, v) = (y.add(dy.scale(offset)).cross(k), dy.scale(slope).cross(k));
+    let aa = u.sub(v).dot(u.add(v));
+    let bb = p.dot(u).sub(q.dot(v));
+    let cc = p.sub(q).dot(p.add(q));
+    let disc = bb.sqr().sub(aa.mul(cc));
+    if !disc.holds_zero() {
+        return Some(disc.hi < 0.0);
+    }
+    let gap = Iv::point(disc.div(aa)?.mag());
+    let tol2 = Iv::point(tol::LINEAR).sqr();
+    if gap.hi <= tol2.lo {
+        return Some(true);
+    }
+    let radius2 = |z: Iv3| z.0.into_iter().map(Iv::sqr).fold(Iv::ZERO, Iv::add);
+    let unit = Iv::new(0.0, 1.0);
+    let sum = radius2(p.add(u.scale(unit))).add(radius2(q.add(v.scale(unit))));
+    Some(gap.sqr().hi <= tol2.mul(sum).lo)
+}
+
 /// Straight generators under a turn. At a common height the square of
 /// each radius is quadratic. Parameterise by the segment with the
 /// smaller height change, so the other parameter changes no faster.
@@ -179,6 +216,12 @@ fn turning_lines(axis: Vec3, span: f64, a: &Segment, b: &Segment, near: f64, sla
     let bb = p.dot(u) - q.dot(v);
     let cc = (p - q).dot(p + q);
     let disc = bb * bb - aa * cc;
+    if disc > 0.0
+        && disc <= ROUNDED * (bb * bb + (aa * cc).abs())
+        && rounded_touch(axis, a, b) == Some(true)
+    {
+        return false;
+    }
     // Equal graphs and double roots do not cross.
     if disc <= 0.0 {
         return false;
@@ -357,6 +400,7 @@ mod tests {
         // generator is on the negative y axis to separate the phases.
         let a = segment(Vec3::X, Vec3::new(0.0, 2.0, 2.0));
         let b = |delta| segment(-Vec3::Y * (0.6 + delta), Vec3::new(0.0, -1.6, 2.0));
+        assert!(!crossed(&motion, &[a.clone(), b(0.0)], 3.0));
         assert!(!crossed(&motion, &[a.clone(), b(-tol::LINEAR)], 3.0));
         assert!(crossed(&motion, &[a, b(tol::LINEAR)], 3.0));
     }
