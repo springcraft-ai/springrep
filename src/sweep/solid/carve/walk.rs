@@ -2801,6 +2801,21 @@ impl<'a> Net<'a> {
         }
     }
 
+    /// A region is drawn in the home chart, whose finite strip need
+    /// not cover it all. A mate must own the place in its own finite
+    /// parameters and carry it to the same point on the wall.
+    pub(super) fn region_point(&self, home: usize, q: Vec2) -> Option<Point3> {
+        let p = self.sheets[home].point(q)?;
+        if self.local(home, q) {
+            return Some(p);
+        }
+        self.mates(home).find_map(|m| {
+            let (_, shift, scale) = self.charts[m]?;
+            let at = Vec2::new(q.x - shift.x, (q.y - shift.y) / scale);
+            (self.local(m, at) && self.sheets[m].point(at)?.dist(p) <= tol::LINEAR).then_some(p)
+        })
+    }
+
     /// The sheets either side of a curve that runs along a border, at one of its points, by the
     /// body's rates there: two, or it bounds nothing.
     pub(super) fn flanks(&self, sys: Sys, z: &Node) -> Option<Vec<usize>> {

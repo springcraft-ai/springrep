@@ -600,7 +600,7 @@ impl Net<'_> {
                 if r.crossed(q, to) {
                     continue;
                 }
-                let Some(at) = self.sheets[s].point(to).filter(|_| self.local(s, to)) else {
+                let Some(at) = self.region_point(s, to) else {
                     return Ok(false);
                 };
                 if self.buried(at)?.is_some() {

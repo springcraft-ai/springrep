@@ -195,6 +195,56 @@ fn a_carved_turn_back_across_zero_keeps_the_outer_cylinder() {
 }
 
 #[test]
+fn a_shared_wall_ends_where_neither_strip_reaches() {
+    use super::super::walk::Net;
+    use crate::sweep::solid::moving::all_sheets;
+
+    let body = cube();
+    for from in [0.0, 2.0] {
+        let motion = rising_motion(from, 2.0, 0.15);
+        let carve = super::Carve::new(&body, &motion).unwrap();
+        let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+        let net = Net::new(&Ctx::NONE, &carve, &body, sheets, carve.size).unwrap();
+        let (s, (home, shift, _)) = net
+            .charts
+            .iter()
+            .enumerate()
+            .find_map(|(s, &chart)| chart.map(|c| (s, c)))
+            .unwrap();
+        let member = &net.sheets[s];
+        let base = &net.sheets[home];
+        // Halfway along the overhang in time, only the member can
+        // supply the point. The shifted height leaves a gap there.
+        let end = if shift.x > 0.0 { 1.0 } else { 0.0 };
+        let q = Vec2::new(end - shift.x * 0.5, (member.lo.y + member.hi.y) * 0.5);
+        let at = net.in_home(s, q);
+        assert!(!net.local(home, at));
+        let p = net.region_point(home, at).unwrap();
+        assert!(p.dist(member.point(q).unwrap()) <= tol::LINEAR);
+        let [a, b] = [member.lo, member.hi].map(|q| net.in_home(s, q).y);
+        let gap = if a.min(b) > base.lo.y {
+            (a.min(b) + base.lo.y) * 0.5
+        } else {
+            (a.max(b) + base.hi.y) * 0.5
+        };
+        assert!(net.region_point(home, Vec2::new(at.x, gap)).is_none());
+    }
+}
+
+fn rising_motion(from: f64, turn: f64, rise: f64) -> Motion {
+    Motion::Screw {
+        screw: crate::sweep::Helix {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            rise,
+            sign: 1.0,
+        },
+        from,
+        to: from + turn,
+    }
+}
+
+#[test]
 fn a_rise_shifts_the_shared_wall_along_the_axis() {
     let (a, b, c, h) = (2.4_f64, 3.6_f64, 0.6_f64, 1.2_f64);
     let body = block(
@@ -204,16 +254,7 @@ fn a_rise_shifts_the_shared_wall_along_the_axis() {
     )
     .unwrap();
     let (turn, rise) = (4.0, 0.15);
-    let motion = Motion::Screw {
-        screw: crate::sweep::Helix {
-            origin: Vec3::ZERO,
-            axis: Vec3::Z,
-            rise,
-            sign: 1.0,
-        },
-        from: 0.0,
-        to: turn,
-    };
+    let motion = rising_motion(0.0, turn, rise);
     let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
     sound(&swept);
     let phi = (c / b).atan();
