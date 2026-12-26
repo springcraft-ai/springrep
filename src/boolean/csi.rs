@@ -592,10 +592,35 @@ pub(crate) fn curve_surface_in(
             }
         }
         (Curve::Line(l), Surface::Extrusion(e)) => line_extrusion(l.origin, l.dir, e),
-        (Curve::Line(l), Surface::Revolution(r)) => match line_revolution(l.origin, l.dir, r) {
-            Some(hits) => hits,
-            None => return numeric_hits(c, range, s, boxes),
-        },
+        (Curve::Line(l), Surface::Revolution(r)) => {
+            if let Curve::Line(g) = &r.curve
+                && g.dir.dot(r.axis).abs() > tol::ANGULAR
+            {
+                // A straight profile has no finite sampling domain. At
+                // each ray height there is one point of the generator.
+                // Subtract their squared radii, factoring the differences
+                // before taking products. Both radial vectors are affine.
+                let k = r.axis;
+                let dz = g.dir.dot(k);
+                let p = (l.origin - r.origin).cross(k);
+                let u = l.dir.cross(k);
+                let q = (g.origin - r.origin).cross(k)
+                    + g.dir.cross(k) * ((l.origin - g.origin).dot(k) / dz);
+                let v = g.dir.cross(k) * (l.dir.dot(k) / dz);
+                line_quadric(
+                    l.origin,
+                    l.dir,
+                    s,
+                    (u - v).dot(u + v),
+                    2.0 * (p.dot(u) - q.dot(v)),
+                    (p - q).dot(p + q),
+                )
+            } else if let Some(hits) = line_revolution(l.origin, l.dir, r) {
+                hits
+            } else {
+                return numeric_hits(c, range, s, boxes);
+            }
+        }
         (Curve::Line(l), Surface::Ruled(r)) => match line_ruled(l.origin, l.dir, r) {
             Some(hits) => hits,
             None => return numeric_hits(c, range, s, boxes),
@@ -2349,6 +2374,47 @@ mod tests {
         }
         out.sort_by(f64::total_cmp);
         out
+    }
+
+    #[test]
+    fn a_skew_line_turned_about_an_axis_has_two_rings_of_a_given_radius() {
+        // x²+y²=4+z². The ray at radius sqrt(13) meets z=±3.
+        let surface = Surface::Revolution(Box::new(crate::geom::Revolution {
+            curve: Curve::Line(Line {
+                origin: Vec3::X * 2.0,
+                dir: (Vec3::Y + Vec3::Z).unit().unwrap(),
+            }),
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+        }));
+        let ray = Curve::Line(Line {
+            origin: Vec3::new(2.0, 3.0, -4.0),
+            dir: Vec3::Z,
+        });
+        let hits = curve_surface(&ray, (0.0, 8.0), &surface);
+        assert_eq!(hits.ts.len(), 2);
+        for (got, want) in hits.ts.iter().zip([1.0, 7.0]) {
+            assert!((got - want).abs() <= tol::LINEAR);
+        }
+        // A horizontal section is a circle of radius 2 at the waist.
+        for (y, expected) in [(0.0, vec![1.0, 5.0]), (2.0, vec![3.0]), (3.0, vec![])] {
+            let line = Curve::Line(Line {
+                origin: Vec3::new(-3.0, y, 0.0),
+                dir: Vec3::X,
+            });
+            let hits = curve_surface(&line, (0.0, 6.0), &surface);
+            assert!(!hits.on_surface);
+            assert_eq!(hits.ts.len(), expected.len());
+            for (got, want) in hits.ts.iter().zip(expected) {
+                assert!((got - want).abs() <= tol::LINEAR);
+            }
+        }
+        // A ruling in the opposite family lies wholly on the surface.
+        let ruling = Curve::Line(Line {
+            origin: Vec3::X * 2.0,
+            dir: (Vec3::Y - Vec3::Z).unit().unwrap(),
+        });
+        assert!(curve_surface(&ruling, (-1.0, 1.0), &surface).on_surface);
     }
 
     #[test]

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Intersections of a line with a surface made by turning a straight
+line that changes height along the axis use a quadratic in the
+line parameter.
+
 When building a sweep by carving, sliding and turning edges can keep
 their exact surfaces. A straight edge parallel to a screw's axis keeps
 its cylinder, with the turn and rise carried through the seam.
