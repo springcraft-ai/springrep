@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+On a face covering a whole doubly periodic surface, small differences
+between the two drawings of a seam no longer change the measured volume
+when the reference point moves. The integral covers one full period in
+each direction when the paired edges wind once around the surface.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in

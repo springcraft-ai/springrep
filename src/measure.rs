@@ -9,6 +9,7 @@
 //! surface, nor along the curve a surface is turned from, and there the rule's pieces are halved
 //! until the area settles. The boundary integral is adaptive.
 
+mod period;
 mod sample;
 mod section;
 mod slice;
@@ -40,10 +41,17 @@ use crate::{
     },
 };
 
-/// Whether a face's inner integral runs along v, the lowest value its loops reach along that
-/// parameter, where every inner integral starts, and the span they reach along the other; `None`
-/// for a face without loops.
-fn inner_start(b: &Brep, f: FaceId) -> Option<(bool, f64, (f64, f64))> {
+#[derive(Clone, Copy)]
+struct Domain {
+    inner_v: bool,
+    lo: f64,
+    outer: (f64, f64),
+    /// End of the inner integral and signed degree if the face covers a full period.
+    whole: Option<(f64, i64)>,
+}
+
+/// Where the inner integrals start and the span along the other parameter.
+fn inner_start(b: &Brep, f: FaceId) -> Option<Domain> {
     let face = b.face(f);
     let inner_v = match &face.surface {
         Surface::Extrusion(_) | Surface::Ruled(_) => true,
@@ -51,6 +59,9 @@ fn inner_start(b: &Brep, f: FaceId) -> Option<(bool, f64, (f64, f64))> {
         Surface::Nurbs(n) => n.span_counts().1 < n.span_counts().0,
         _ => false,
     };
+    if let Some(domain) = period::whole(b, f, inner_v) {
+        return Some(domain);
+    }
     // Any start serves, since the inner integral from one start differs from that from another by
     // a function of the outer parameter alone, which integrates to nothing round a closed loop.
     // The lowest the loops reach keeps the inner integrals short.
@@ -72,7 +83,12 @@ fn inner_start(b: &Brep, f: FaceId) -> Option<(bool, f64, (f64, f64))> {
             }
         }
     }
-    has.then_some((inner_v, lo, (out_lo, out_hi)))
+    has.then_some(Domain {
+        inner_v,
+        lo,
+        outer: (out_lo, out_hi),
+        whole: None,
+    })
 }
 
 /// `∫ F` along the inner parameter from `lo` to `to` at the other parameter `at`, by a Gauss rule
@@ -255,13 +271,28 @@ fn settled<const K: usize>(
 fn face_sum<const K: usize>(
     b: &Brep,
     f: FaceId,
-    inner_v: bool,
+    domain: Domain,
     inner: &dyn Fn(f64, f64) -> [f64; K],
     polar: Option<&Polar<'_, K>>,
     tol: [f64; K],
     rel: f64,
     halted: &dyn Fn() -> bool,
 ) -> [f64; K] {
+    let inner_v = domain.inner_v;
+    if let Some((to, degree)) = domain.whole {
+        let s = &b.face(f).surface;
+        let (a, z) = domain.outer;
+        let mut cuts = vec![a];
+        cuts.extend(if inner_v {
+            s.u_breakpoints(a, z)
+        } else {
+            s.v_breakpoints(a, z)
+        });
+        cuts.push(z);
+        let per_piece = tol.map(|x| x / (cuts.len() - 1) as f64);
+        return integrate_pieces(&|at| inner(at, to), &cuts, per_piece, rel, halted)
+            .map(|x| degree as f64 * x);
+    }
     let mut total = [0.0; K];
     let (tables, holds) = (pcurve_tables(b, f), face_side_holds(b, f));
     for ((&lp, tables), holds) in b.face(f).loops.iter().zip(tables).zip(holds) {
@@ -327,7 +358,15 @@ fn face_integrals_anew(
     let face = b.face(f);
     let s = &face.surface;
     let sigma = if face.reversed { -1.0 } else { 1.0 };
-    let Some((inner_v, lo, v_span)) = inner_start(b, f) else {
+    let Some(
+        domain @ Domain {
+            inner_v,
+            lo,
+            outer: v_span,
+            ..
+        },
+    ) = inner_start(b, f)
+    else {
         return Ok((0.0, 0.0));
     };
     // Along the inner parameter a plane's and an extrusion's integrands are at most linear.
@@ -432,7 +471,7 @@ fn face_integrals_anew(
     };
     let rel = rel.max(noise_floor(c, scale));
     let tol = [rel * scale * scale, rel * scale * scale * scale];
-    let [a, v] = face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &halted);
+    let [a, v] = face_sum(b, f, domain, &inner, Some(&polar), tol, rel, &halted);
     if stopped.get() {
         return Err(Error::Canceled);
     }
@@ -734,7 +773,15 @@ fn unsettled_area(s: &Surface) -> bool {
 
 fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
     let s = &b.face(f).surface;
-    let Some((inner_v, lo, v_span)) = inner_start(b, f) else {
+    let Some(
+        domain @ Domain {
+            inner_v,
+            lo,
+            outer: v_span,
+            ..
+        },
+    ) = inner_start(b, f)
+    else {
         return [0.0; 11];
     };
     // Along a plane's u the integrands are polynomials of degree at most three.
@@ -801,7 +848,7 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
         across: &across,
         corner: &corner,
     };
-    face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &|| false)
+    face_sum(b, f, domain, &inner, Some(&polar), tol, rel, &|| false)
 }
 
 /// [`face_moments_anew`]'s inner integrals, `∫ F` from `lo` to `to` at `at`, along a straight
@@ -3702,7 +3749,15 @@ fn tight_or_loose_bbox(b: &Brep, tight: bool) -> Aabb {
 /// parameter-plane loops that its area takes, about the face's own box.
 pub fn face_centroid(b: &Brep, f: FaceId) -> Point3 {
     let s = &b.face(f).surface;
-    let Some((inner_v, lo, v_span)) = inner_start(b, f) else {
+    let Some(
+        domain @ Domain {
+            inner_v,
+            lo,
+            outer: v_span,
+            ..
+        },
+    ) = inner_start(b, f)
+    else {
         return Vec3::ZERO;
     };
     let (c, scale) = face_reference(b, f);
@@ -3747,7 +3802,7 @@ pub fn face_centroid(b: &Brep, f: FaceId) -> Point3 {
         across: &across,
         corner: &corner,
     };
-    let [area, x, y, z] = face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &|| false);
+    let [area, x, y, z] = face_sum(b, f, domain, &inner, Some(&polar), tol, rel, &|| false);
     if area == 0.0 {
         // A face of no area is its outline, any point of which serves.
         let first = b
