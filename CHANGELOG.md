@@ -15,6 +15,10 @@ When building a sweep by carving, sliding and turning edges can keep
 their exact surfaces. A straight edge parallel to a screw's axis keeps
 its cylinder, with the turn and rise carried through the seam.
 
+When carving a turn, parallel edges at the same radius from the axis
+can share a cylindrical wall. The boundary follows the exposed parts
+of their overlapping arcs.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in

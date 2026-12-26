@@ -47,9 +47,9 @@ use crate::{
         sew::{self, OutFace, PieceGeom},
     },
     ctx::Ctx as Run,
-    geom::{BSpline, Curve, Extrusion, FirstForm, Revolution, Surface},
+    geom::{BSpline, Curve, Cylinder, Extrusion, FirstForm, Revolution, Surface},
     hash::HashMap,
-    math::{Point3, Vec2, Vec3},
+    math::{Frame, Point3, Vec2, Vec3},
     measure,
     sweep::{
         Motion,
@@ -419,6 +419,94 @@ impl Step {
 }
 
 impl Net<'_> {
+    pub(super) fn home(&self, s: usize) -> usize {
+        self.charts[s].map_or(s, |(h, _, _)| h)
+    }
+
+    pub(super) fn in_home(&self, s: usize, q: Vec2) -> Vec2 {
+        self.charts[s].map_or(q, |(_, shift, scale)| shift + Vec2::new(q.x, q.y * scale))
+    }
+
+    pub(super) fn common_charts(&mut self) {
+        if !matches!(self.carve.motion, Motion::Turn { .. }) {
+            return;
+        }
+        // Along a line parallel to the axis the velocity and the two
+        // plane normals are constant in body coordinates. One local
+        // test therefore covers the entire open strip.
+        let strip = |net: &Self, s: usize| {
+            let Some(e) = net.edge_of(s) else {
+                return false;
+            };
+            let sh = &net.sheets[s];
+            net.edges[e]
+                .faces
+                .iter()
+                .all(|&f| matches!(net.faces[f].surface, Surface::Plane(_)))
+                && net.local(s, (sh.lo + sh.hi) * 0.5)
+        };
+        let mut homes: HashMap<u64, Vec<usize>> = HashMap::default();
+        for (s, sh) in self.sheets.iter().enumerate() {
+            let Some((Surface::Cylinder(c), angle)) = Self::axial(sh) else {
+                continue;
+            };
+            if !strip(self, s) {
+                continue;
+            }
+            let SheetMap::Edge {
+                curve: Curve::Line(l),
+            } = &sh.map
+            else {
+                continue;
+            };
+            let candidates = homes.entry(c.radius.to_bits()).or_default();
+            for &h in candidates.iter() {
+                let other = &self.sheets[h];
+                let Some((Surface::Cylinder(d), _)) = Self::axial(other) else {
+                    continue;
+                };
+                let SheetMap::Edge {
+                    curve: Curve::Line(m),
+                } = &other.map
+                else {
+                    continue;
+                };
+                let phase = c.frame.x.dot(d.frame.y).atan2(c.frame.x.dot(d.frame.x)) / angle;
+                if phase.abs() >= 1.0 || (1.0 + phase.abs()) * angle.abs() >= 2.0 * PI {
+                    continue;
+                }
+                let Some(p) = sh.point(Vec2::ZERO) else {
+                    continue;
+                };
+                let y = sh.motion.rate(phase).0.inverse().point(p);
+                let Some(shift) = self.inverse(h, phase, y, None) else {
+                    continue;
+                };
+                let scale = l.dir.dot(m.dir) / m.dir.dot(m.dir);
+                let q = (sh.lo + sh.hi) * 0.5;
+                let at = (other.lo + other.hi) * 0.5;
+                let Some((a, b)) = self.outward(s, q).zip(self.outward(h, at)) else {
+                    continue;
+                };
+                // Compare normal senses in the radial frames. The
+                // midpoints can be more than a quarter turn apart.
+                let radial =
+                    |sh: &ExactSheet, q: Vec2, frame: &Frame| sh.point(q).map(|p| p - frame.origin);
+                let Some((u, v)) = radial(sh, q, &c.frame).zip(radial(other, at, &d.frame)) else {
+                    continue;
+                };
+                if a.dot(u) * b.dot(v) <= 0.0 {
+                    continue;
+                }
+                self.charts[s] = Some((h, shift, scale));
+                break;
+            }
+            if self.charts[s].is_none() {
+                candidates.push(s);
+            }
+        }
+    }
+
     /// The outward normal of the wall at sheet `s`'s point `q`: square to the sheet, to the side
     /// the body's own normals there point.
     fn outward(&self, s: usize, q: Vec2) -> Option<Vec3> {
@@ -826,12 +914,20 @@ impl Net<'_> {
                 let mut pts = self
                     .along(c, side, s)
                     .ok_or_else(|| lost("not on its own sheet"))?;
+                let left = if let Some((_, _, scale)) = self.charts[s] {
+                    for q in &mut pts {
+                        *q = self.in_home(s, *q);
+                    }
+                    left == (scale > 0.0)
+                } else {
+                    left
+                };
                 if !left {
                     pts.reverse();
                 }
                 out.push(Half {
                     curve: c,
-                    sheet: s,
+                    sheet: self.home(s),
                     side: Some(side),
                     forward: left,
                     pts,
@@ -2232,6 +2328,41 @@ impl Net<'_> {
         let jumps = sh.jumps();
         let slides = |q: Vec2| sh.slides(lean.from(q), jumps?);
         moving::fit::surface_by(&map, &many, lo, hi, size, &care, drops, own, folds, &slides)
+    }
+
+    /// A line parallel to the axis sweeps a cylinder. Keep its angular
+    /// parameter unwrapped so different turns of a screw stay distinct.
+    fn axial(sh: &ExactSheet) -> Option<(Surface, f64)> {
+        let SheetMap::Edge {
+            curve: Curve::Line(line),
+        } = &sh.map
+        else {
+            return None;
+        };
+        let (origin, axis, angle) = match sh.motion {
+            Motion::Turn {
+                origin,
+                axis,
+                from,
+                to,
+            } => (origin, axis, to - from),
+            Motion::Screw { screw, from, to } => {
+                (screw.origin, screw.axis, screw.sign * (to - from))
+            }
+            _ => return None,
+        };
+        let axis = axis.unit()?;
+        if line.dir.cross(axis) != Vec3::ZERO {
+            return None;
+        }
+        let start = sh.motion.rate(0.0).0.point(line.origin);
+        let d = start - origin;
+        let radius = d.cross(axis).norm();
+        if radius <= tol::LINEAR {
+            return None;
+        }
+        let frame = Frame::new(origin, axis, d).ok()?;
+        Some((Surface::Cylinder(Cylinder { frame, radius }), angle))
     }
 
     /// The surface of the face on region `r` of the sheet `sh`, called `title`, and how its parameters lean from the

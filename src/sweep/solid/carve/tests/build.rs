@@ -194,6 +194,67 @@ fn a_carved_turn_back_across_zero_keeps_the_outer_cylinder() {
     holds_the_points(&swept, &body, &motion, &[0.0, 0.5, 1.0]);
 }
 
+#[test]
+fn a_short_turn_leaves_two_separate_arcs_on_the_outer_cylinder() {
+    turned_box(2.0, 3.0, 1.0, 2.0, PI / 8.0);
+}
+
+#[test]
+fn two_edges_of_a_turned_box_sweep_the_same_cylinder() {
+    turned_box(10.0, 13.0, 2.0, 3.0, PI / 3.0);
+}
+
+#[test]
+fn a_reversed_turn_shares_the_rim_in_the_opposite_order() {
+    turned_box(2.4, 3.6, 0.6, 1.2, -PI / 2.0);
+}
+
+#[test]
+fn a_long_turn_joins_the_outer_walls_on_one_cylinder() {
+    let c = 0.6;
+    turned_box(3.0 - c, 3.0 + c, c, 2.0 * c, 300f64.to_radians());
+}
+
+fn turned_box(a: f64, b: f64, c: f64, h: f64, angle: f64) {
+    let body = block(
+        &Frame::WORLD.translated(Vec3::new(a, -c, 0.0)),
+        Vec3::new(b - a, 2.0 * c, h),
+        "box",
+    )
+    .unwrap();
+    let from = if angle < 0.0 { -angle / 2.0 } else { 0.0 };
+    let motion = Motion::Turn {
+        origin: Point3::ZERO,
+        axis: Vec3::Z,
+        from,
+        to: from + angle,
+    };
+    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    // At radius r beyond b the gap between corner paths has angle
+    // max(0, 2 acos(b/r) - turn). Integrating the filled part against
+    // r dr gives the correction to the rectangle and annular sector.
+    let phi = (c / b).atan();
+    let r2 = b * b + c * c;
+    let turn = angle.abs();
+    let half = phi.min(turn / 2.0);
+    let cut = b * half.tan();
+    let section = 2.0 * c * (b - a) + turn * (r2 - a * a) / 2.0 + half * r2 - b * cut;
+    has_volume(&swept, h * section);
+    // Each end keeps a length c-cut on the far side of the box.
+    let perimeter = 2.0 * (b - a + c + c - cut) + a * turn + r2.sqrt() * (turn + 2.0 * half);
+    let area = 2.0 * section + h * perimeter;
+    assert!((measure::area(&swept) - area).abs() <= tol::TANGENT * area);
+    let outer = swept
+        .face_ids()
+        .filter(|&f| {
+            matches!(&swept.face(f).surface,
+        Surface::Cylinder(cyl) if (cyl.radius - r2.sqrt()).abs() <= tol::LINEAR)
+        })
+        .count();
+    assert_eq!(outer, if turn < 2.0 * phi { 2 } else { 1 });
+}
+
 pub(super) fn run(body: &Brep, motion: &Motion, resolution: f64) -> (crate::Result<Brep>, Report) {
     run_between(body, motion, (resolution, resolution))
 }
