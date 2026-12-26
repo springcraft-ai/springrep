@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Finding the nearest point on a B-spline searches the first candidate
+span once and keeps its result while testing the remaining spans.
+
 For two successive steady motions the carve evaluates an edge's
 return to a plane directly, including where the two contacts merge.
 

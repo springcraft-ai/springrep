@@ -538,11 +538,12 @@ impl BSpline {
         else {
             return t0;
         };
-        let bound = search(pieces[first].1, pieces[first].2).0;
-        let mut order: Vec<(f64, f64, f64)> = pieces.into_iter().filter(|q| q.0 <= bound).collect();
+        // Keep the foot that supplied the bound. Resolve ties in the
+        // same order as a stable sort of all pieces by gap.
+        let mut best = search(pieces[first].1, pieces[first].2);
+        let mut order: Vec<_> = pieces.into_iter().filter(|q| q.0 <= best.0).collect();
         order.sort_by(|x, y| x.0.total_cmp(&y.0));
-        let mut best = (f64::INFINITY, t0);
-        for (gap, lo, hi) in order {
+        for (gap, lo, hi) in order.into_iter().skip(1) {
             if gap > best.0 {
                 break;
             }
@@ -1445,6 +1446,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn nearest_keeps_the_first_of_equal_feet() {
+        let s =
+            BSpline::interpolate(&[Vec3::ZERO, Vec3::X, Vec3::ZERO, Vec3::X, Vec3::ZERO]).unwrap();
+        let (a, b) = s.domain();
+        // Looking down the line, every parameter is equally near.
+        assert_eq!(s.nearest(Vec3::Y, Some(Vec3::X), a, b), a);
+        assert_eq!(s.nearest(Vec3::X, None, b, b), b);
     }
 
     #[test]
