@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Joining pieces of a periodic face keeps its original seam when the pieces
+already connect in the same parameter plane. This avoids rejecting a
+Boolean when a cut used as a new seam would cross another seam.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in
