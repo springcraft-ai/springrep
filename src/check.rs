@@ -2699,8 +2699,8 @@ fn crossings(
     crossings_on(ctx, usize::MAX, b, each, cache, open, enough)
 }
 
-/// Minimum sum of [`spline_work`] across a candidate `(edge, face)` batch before spreading it over
-/// worker threads, so small spline solids do not pay thread startup.
+/// Minimum sum of [`spline_work`] times [`edge_spans`] across a candidate
+/// `(edge, face)` batch before spreading it over worker threads.
 const PARALLEL_SPLINE_WORK: usize = 16_384;
 
 /// Maximum uncached `(edge, face)` tasks against faces with a [`spline_work`] collected per worker
@@ -2740,6 +2740,18 @@ fn curve_points(c: &Curve) -> usize {
         Curve::BSpline(b) => b.control_points().len(),
         Curve::Nurbs(n) => n.control_points().len(),
         Curve::Intersection(i) => i.approx.control_points().len(),
+    }
+}
+
+/// Estimate how many pieces of the curve the search against a spline
+/// face visits. A spline with n controls and degree p has n − p knot
+/// intervals, some possibly empty or outside the edge's trim.
+fn edge_spans(c: &Curve) -> usize {
+    match c {
+        Curve::Nurbs(n) => n.control_points().len() - n.degree(),
+        _ => c
+            .spline()
+            .map_or(1, |s| s.control_points().len() - s.degree()),
     }
 }
 
@@ -2926,7 +2938,10 @@ fn crossings_on(
                                                     && !cache.meetings.contains_key(&(se, sy))
                                                     && seen.insert((se, sy))
                                                 {
-                                                    work = work.saturating_add(points);
+                                                    let curve = b.edge(se).curve.as_ref().unwrap();
+                                                    let cost =
+                                                        points.saturating_mul(edge_spans(curve));
+                                                    work = work.saturating_add(cost);
                                                     tasks.push((se, seb, sy, sybox));
                                                     if tasks.len() >= batch_limit {
                                                         stopped_at = k + bk + 1;
@@ -6379,9 +6394,29 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn a_fitted_edge_counts_the_spans_of_its_approximation() {
+        let points: Vec<_> = (0..9).map(|i| Vec3::X * f64::from(i)).collect();
+        let curve = fitted(&points);
+        let s = curve.spline().unwrap();
+        let spans = s.knots().windows(2).filter(|w| w[0] < w[1]).count();
+        assert!(spans > 1);
+        assert_eq!(edge_spans(&curve), spans);
+    }
+
     fn wavy_slab(origin: Point3, size: [f64; 2], peak_left: bool, tag: &str) -> Brep {
         // 256 x 9 cubic control net (2304 control points per spline face), so a single interacting
         // spline cluster exceeds `PARALLEL_SPLINE_WORK` while building quickly.
+        slab_with_rows(origin, size, peak_left, tag, 256)
+    }
+
+    fn slab_with_rows(
+        origin: Point3,
+        size: [f64; 2],
+        peak_left: bool,
+        tag: &str,
+        nu: usize,
+    ) -> Brep {
         let make_knots = |n: usize| {
             let spans = n - 3;
             let mut knots = vec![0.0; 4];
@@ -6391,7 +6426,7 @@ mod tests {
             knots.extend([1.0; 4]);
             knots
         };
-        let (nu, nv) = (256usize, 9usize);
+        let nv = 9usize;
         let ku = make_knots(nu);
         let kv = make_knots(nv);
         let heights: Vec<Vec<f64>> = (0..nu)
@@ -6680,7 +6715,7 @@ mod tests {
     fn parallel_crossings_poll_and_cancel_cleanly_on_spline_solids() {
         let multi_worker = std::thread::available_parallelism().map_or(1, |n| n.get()) > 1;
 
-        // 1. Above-cutoff spline-only cluster (8 tasks x 2304 = 18432 >= PARALLEL_SPLINE_WORK):
+        // 1. Above-cutoff spline-only cluster (at least 8 × 2304 even with one span per edge):
         // verifies cancellation both inside a real parallel worker batch and across the full scan.
         let raw = spline_only_cluster(Point3::ZERO);
         let plain = crossings_on(
@@ -6809,8 +6844,27 @@ mod tests {
             );
         }
 
-        // 2. Below-cutoff serial fallback (6 tasks x 2304 = 13824 < PARALLEL_SPLINE_WORK).
-        let serial_raw = crossing_slabs(0.0);
+        // 2. Crossing slabs with long spline edges, then with a small
+        // net: even four full workers' batches stay below the cutoff.
+        check_slab_cancellation(crossing_slabs(0.0));
+        let slab = |x, tag| slab_with_rows(Point3::new(x, x, 0.0), [8.0, 6.0], false, tag, 4);
+        let mut small = slab(0.0, "a");
+        small.append(&slab(0.5, "b"));
+        let spans = small
+            .edge_ids()
+            .filter_map(|e| small.edge(e).curve.as_ref().map(edge_spans))
+            .max()
+            .unwrap();
+        let points = small
+            .face_ids()
+            .filter_map(|f| spline_work(&small.face(f).surface))
+            .max()
+            .unwrap();
+        assert!(4 * BATCH_PER_THREAD * points * spans < PARALLEL_SPLINE_WORK);
+        check_slab_cancellation(small);
+    }
+
+    fn check_slab_cancellation(serial_raw: Brep) {
         let serial_plain = crossing_sigs(
             &crossings_on(
                 &Ctx::NONE,
@@ -6850,7 +6904,7 @@ mod tests {
                     ),
                     Err(Error::Canceled)
                 ),
-                "serial fallback poll {n} of {sp}"
+                "crossing slabs poll {n} of {sp}"
             );
             let after = crossings_on(
                 &Ctx::NONE,

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Crossing checks account for the number of spans in each spline edge
+when deciding whether to divide the work among threads.
+
 For two successive steady motions the carve evaluates an edge's
 return to a plane directly, including where the two contacts merge.
 
