@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+For two successive steady motions the carve evaluates an edge's
+return to a plane directly, including where the two contacts merge.
+
 Turns compare axial edges in the body's original frame and check
 contacts at the finite ends of their shared cylindrical wall.
 

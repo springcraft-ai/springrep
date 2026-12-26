@@ -2076,6 +2076,19 @@ impl<'a> Net<'a> {
         order: i32,
     ) -> Option<(f64, Vec2, f64)> {
         let sh = &self.sheets[s];
+        if order == 1
+            && let SheetMap::Edge { curve } = &sh.map
+            && let Surface::Plane(plane) = &self.faces[f].surface
+            && let Some(contact) = super::relative::contact(
+                &sh.motion,
+                q,
+                at,
+                curve,
+                plane.frame.z * self.faces[f].out,
+            )
+        {
+            return Some(contact);
+        }
         let p = sh.jet(q)?;
         let height = |t: f64| -> Option<Jet> {
             let pose = sh.motion.pose_jet(Jet::var(2, t))?;
