@@ -415,24 +415,87 @@ impl ExactSheet {
         Some(self.motion.pose_jet(t)?.point(b))
     }
 
+    /// A plane's grazing line and its first derivatives in the body.
+    /// The normal velocity is affine with gradient n × ω. Project the
+    /// chart center onto its zero line, then move along the line as
+    /// in `closed_uv`. Keep extrapolation on the same jets as `jet`.
+    fn plane_line(&self, q: Vec2) -> Option<(Vec2, Point3, Vec3, Vec3)> {
+        let SheetMap::Graze {
+            surface: Surface::Plane(plane),
+            out,
+            form: ClosedForm::Line { center },
+            still: None,
+            ..
+        } = &self.map
+        else {
+            return None;
+        };
+        let Motion::Then(first, last) = &self.motion else {
+            return None;
+        };
+        if !(self.lo.x..=self.hi.x).contains(&q.x) || !(self.lo.y..=self.hi.y).contains(&q.y) {
+            return None;
+        }
+        let (a, b) = (first.steady()?, last.steady()?);
+        let f = &plane.frame;
+        let n = f.z * *out;
+        let p = f.origin + f.x * center.x + f.y * center.y;
+        // Pull the second twist back through the first pose. Its
+        // derivative at p is ω₂ × A(p) − ω₁ × B(p) in that frame.
+        let pose = first.rate(q.x).0;
+        let back = pose.inverse();
+        let w = back.vector(b.omega);
+        let (u, v) = (a.at(p), back.vector(b.at(pose.point(p))));
+        let g = n.cross(a.omega + w);
+        let dg = n.cross(w.cross(a.omega));
+        let len = g.norm();
+        if len == 0.0 {
+            return None;
+        }
+        let m = g / len;
+        let dl = m.dot(dg);
+        let dm = (dg - m * dl) / len;
+        let h = n.dot(u + v) / len;
+        let dh = (n.dot(w.cross(u) - a.omega.cross(v)) - h * dl) / len;
+        let along = f.z.cross(m);
+        let shift = along * q.y - m * h;
+        let dt = f.z.cross(dm) * q.y - dm * h - m * dh;
+        let uv = *center + Vec2::new(f.x.dot(shift), f.y.dot(shift));
+        Some((uv, p + shift, dt, along))
+    }
+
     pub(crate) fn point(&self, q: Vec2) -> Option<Point3> {
+        if let Some((_, p, _, _)) = self.plane_line(q) {
+            return Some(self.motion.rate(q.x).0.point(p));
+        }
         Some(self.jet(q)?.value())
     }
 
     /// The point and its first derivatives along `q`'s two coordinates.
     pub(crate) fn d1(&self, q: Vec2) -> Option<(Point3, Vec3, Vec3)> {
+        if let Some((_, p, u, v)) = self.plane_line(q) {
+            let (pose, twist) = self.motion.rate(q.x);
+            let y = pose.point(p);
+            return Some((y, twist.at(y) + pose.vector(u), pose.vector(v)));
+        }
         let j = self.jet(q)?;
         Some((j.value(), j.d1(0), j.d1(1)))
     }
 
     /// The instant and the body point the sheet's point at `q` is carried from.
     pub(crate) fn generator(&self, q: Vec2) -> Option<(f64, Point3)> {
+        if let Some((_, p, _, _)) = self.plane_line(q) {
+            return Some((q.x, p));
+        }
         let (t, b) = self.generator_jet(q)?;
         Some((t.value(), b.value()))
     }
 
     /// The face's parameters at `q`, on a face's sheet.
     pub(crate) fn face_uv(&self, q: Vec2) -> Option<Vec2> {
+        if let Some((uv, _, _, _)) = self.plane_line(q) {
+            return Some(uv);
+        }
         let (u, v) = self.face_uv_jet(q)?;
         Some(Vec2::new(u.value(), v.value()))
     }

@@ -4,6 +4,8 @@
 
 For two successive steady motions the carve evaluates an edge's
 return to a plane directly, including where the two contacts merge.
+It also evaluates a plane's moving grazing line and its tangents
+directly within the sheet's parameter bounds.
 
 Turns compare axial edges in the body's original frame and check
 contacts at the finite ends of their shared cylindrical wall.

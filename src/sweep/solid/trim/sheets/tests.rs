@@ -70,6 +70,41 @@ fn an_exact_sheet_carries_its_body_point_where_the_face_grazes() {
     }
 }
 
+// Halfway through the tumble both turns are at zero. The top grazes
+// along y = 1/2. In the body that line turns back about (2, 0) at
+// the first turn's rate, the foot following the projection of (3, 0).
+#[test]
+fn the_top_grazing_line_turns_back_in_the_cube() {
+    let sheets = crate::sweep::solid::moving::all_sheets(&cube(), &tumble(75.0))
+        .unwrap()
+        .unwrap();
+    let top = sheets
+        .iter()
+        .find(|s| {
+            matches!(
+                &s.map, SheetMap::Graze { surface: crate::geom::Surface::Plane(p), .. }
+                if p.frame.z == Vec3::Z && p.frame.origin.z > 2.0
+            )
+        })
+        .unwrap();
+    let rate = 0.5 * 75.0_f64.to_radians();
+    for x in [top.lo.y, 0.0, top.hi.y] {
+        let q = Vec2::new(0.5, x);
+        let (_, p, dt, along) = top.plane_line(q).unwrap();
+        assert!(p.dist(Vec3::new(3.0 + x, 0.5, 2.6)) <= crate::tol::LINEAR);
+        assert!(dt.dist(Vec3::new(0.5, -1.0 - x, 0.0) * rate) <= crate::tol::LINEAR);
+        assert!(along.dist(Vec3::X) <= crate::tol::LINEAR);
+        let (p, u, v) = top.d1(q).unwrap();
+        let jet = top.jet(q).unwrap();
+        assert!(p.dist(jet.value()) <= crate::tol::LINEAR);
+        assert!(u.dist(jet.d1(0)) <= crate::tol::LINEAR);
+        assert!(v.dist(jet.d1(1)) <= crate::tol::LINEAR);
+    }
+    let outside = Vec2::new(0.5, top.hi.y.next_up());
+    assert!(top.plane_line(outside).is_none());
+    assert_eq!(top.point(outside), top.jet(outside).map(|j| j.value()));
+}
+
 // The bounds on the placement undone hold the derivatives the jets carry, at instants all along
 // the tumble, for points about the cube.
 #[test]
