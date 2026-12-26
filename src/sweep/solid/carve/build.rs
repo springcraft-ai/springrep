@@ -3252,9 +3252,18 @@ impl Plan<'_> {
     /// The corners where curves meet; a closed curve's own vertex, wherever it was come to first,
     /// is none.
     pub(super) fn corners(&self) -> Vec<Point3> {
+        // Following a contact can leave a point behind when none of
+        // its curves belong to the wall. Only ends of retained curves
+        // occur in the incidence recorded by `made`.
+        let mut used = vec![false; self.net.corners.len()];
+        for c in &self.net.curves {
+            for v in c.ends {
+                used[v] = true;
+            }
+        }
         (self.net.corners.iter())
-            .filter(|v| !v.contacts.is_empty())
-            .map(|v| v.p)
+            .zip(used)
+            .filter_map(|(v, used)| (used && !v.contacts.is_empty()).then_some(v.p))
             .collect()
     }
 
@@ -3718,6 +3727,33 @@ impl<'a> Stock<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_contact_is_a_corner_only_where_a_curve_ends() {
+        let body = crate::primitive::block(&Frame::WORLD, Vec3::new(1.0, 2.0, 3.0), "box").unwrap();
+        let motion = Motion::Slide(Vec3::new(2.0, -1.0, 1.0));
+        moved(&Run::NONE, &body, &motion, &mut |stock| {
+            let mut report = Report::default();
+            let side = 0.5 / 3f64.sqrt();
+            let cut = stock.cut((side, side), &mut report)?.unwrap();
+            let mut plan = stock.plan(&cut, &[], &mut report).map_err(Refusal::error)?;
+            let corners = plan.corners();
+            let made = plan.made(&corners).unwrap();
+            let v = plan.net.curves[0].ends[0];
+            let mut contact = plan.net.corners[v].clone();
+            assert!(!contact.contacts.is_empty());
+            contact.p = Vec3::new(0.5, 1.0, 0.0);
+            let extra = plan.net.corners.len();
+            plan.net.corners.push(contact);
+            assert_eq!(plan.corners(), corners);
+            assert!(plan.made(&corners) == Some(made));
+            plan.net.curves[0].ends[0] = extra;
+            assert!(plan.corners().contains(&plan.net.corners[extra].p));
+            assert!(plan.made(&corners).is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn the_cylinder_of_an_axial_edge_keeps_every_turn_of_a_reversed_screw() {

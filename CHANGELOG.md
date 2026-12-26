@@ -11,7 +11,8 @@ contacts at the finite ends of their shared cylindrical wall.
 When a screw carries two axial edges over the same cylindrical wall,
 the carve can share their overlapping strips and follow the exposed
 rim up to the end of the motion. Region checks account for the
-finite extent of each strip on the shared wall.
+finite extent of each strip on the shared wall. Successive carves
+compare the corners of the curves they retain.
 
 On cones and cylinders under steady motion the carve can follow both
 grazing curves across the full height when every circle has two distinct
