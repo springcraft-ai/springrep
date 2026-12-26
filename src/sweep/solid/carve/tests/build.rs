@@ -30,6 +30,11 @@ use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
+fn a_short_turn_leaves_two_separate_arcs_on_the_outer_cylinder() {
+    turned_box(2.0, 3.0, 1.0, 2.0, PI / 8.0);
+}
+
+#[test]
 fn two_edges_of_a_turned_box_sweep_the_same_cylinder() {
     turned_box(10.0, 13.0, 2.0, 3.0, PI / 3.0);
 }
@@ -61,16 +66,28 @@ fn turned_box(a: f64, b: f64, c: f64, h: f64, angle: f64) {
     };
     let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
     sound(&swept);
-    // The outer corners pass the same places over angle - 2 phi. Beyond the
-    // rectangle and annular sector, two circular segments fill the ends.
+    // At radius r beyond b the gap between corner paths has angle
+    // max(0, 2 acos(b/r) - turn). Integrating the filled part against
+    // r dr gives the correction to the rectangle and annular sector.
     let phi = (c / b).atan();
     let r2 = b * b + c * c;
-    assert!(swept.face_ids().any(|f| matches!(&swept.face(f).surface,
-        Surface::Cylinder(cyl) if (cyl.radius - r2.sqrt()).abs() <= tol::LINEAR)));
-    has_volume(
-        &swept,
-        h * (2.0 * c * (b - a) + angle.abs() * (r2 - a * a) / 2.0 + phi * r2 - b * c),
-    );
+    let turn = angle.abs();
+    let half = phi.min(turn / 2.0);
+    let cut = b * half.tan();
+    let section = 2.0 * c * (b - a) + turn * (r2 - a * a) / 2.0 + half * r2 - b * cut;
+    has_volume(&swept, h * section);
+    // Each end keeps a length c-cut on the far side of the box.
+    let perimeter = 2.0 * (b - a + c + c - cut) + a * turn + r2.sqrt() * (turn + 2.0 * half);
+    let area = 2.0 * section + h * perimeter;
+    assert!((measure::area(&swept) - area).abs() <= tol::TANGENT * area);
+    let outer = swept
+        .face_ids()
+        .filter(|&f| {
+            matches!(&swept.face(f).surface,
+        Surface::Cylinder(cyl) if (cyl.radius - r2.sqrt()).abs() <= tol::LINEAR)
+        })
+        .count();
+    assert_eq!(outer, if turn < 2.0 * phi { 2 } else { 1 });
 }
 
 pub(super) fn run(body: &Brep, motion: &Motion, resolution: f64) -> (crate::Result<Brep>, Report) {

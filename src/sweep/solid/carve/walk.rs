@@ -577,6 +577,7 @@ enum Crossed {
 /// The sheets, the body's features and the carve that reads the reach.
 pub(super) struct Net<'a> {
     pub charts: Vec<Option<(usize, Vec2, f64)>>,
+    members: HashMap<usize, Vec<usize>>,
     pub run: &'a Run,
     pub carve: &'a Carve<'a>,
     pub sheets: Vec<ExactSheet>,
@@ -1043,6 +1044,7 @@ impl<'a> Net<'a> {
         }
         let mut net = Net {
             charts: vec![None; sheets.len()],
+            members: HashMap::default(),
             run,
             carve,
             sheets,
@@ -1064,6 +1066,11 @@ impl<'a> Net<'a> {
         }
         net.turn_poles();
         net.common_charts();
+        for (s, chart) in net.charts.iter().enumerate() {
+            if let Some((h, _, _)) = *chart {
+                net.members.entry(h).or_insert_with(|| vec![h]).push(s);
+            }
+        }
         Ok(net)
     }
 
@@ -2471,6 +2478,54 @@ impl<'a> Net<'a> {
         out
     }
 
+    /// Bounds of each member in the common phase and axial parameter.
+    fn domain_of_strip(&self, s: usize) -> (Vec2, Vec2) {
+        let sh = &self.sheets[s];
+        let [a, b] = [sh.lo, sh.hi].map(|q| self.in_home(s, q));
+        (Vec2::new(a.x, a.y.min(b.y)), Vec2::new(b.x, a.y.max(b.y)))
+    }
+
+    fn mates(&self, s: usize) -> impl Iterator<Item = usize> + '_ {
+        let h = self.home(s);
+        self.members
+            .get(&h)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |&m| m != s)
+    }
+
+    /// A sweep of a vertex is named by any one of its incident edges.
+    /// Return the phase and label of each mate along this rim.
+    fn rims(&self, s: usize, on: Con) -> Vec<(usize, usize, f64)> {
+        if self.members.is_empty() {
+            return Vec::new();
+        }
+        let Some(v) = self.corner_at(s, on) else {
+            return Vec::new();
+        };
+        let mut rims = Vec::new();
+        for &e in &self.verts[v].edges {
+            let Some(a) = self.edge_sheet(e) else {
+                continue;
+            };
+            let edge = &self.edges[e];
+            let t = if edge.verts[0] == v {
+                edge.range.0
+            } else {
+                edge.range.1
+            };
+            let y = self.in_home(a, Vec2::new(0.0, t)).y;
+            for b in self.mates(a) {
+                let (lo, hi) = self.domain_of_strip(b);
+                if lo.y <= y && y <= hi.y {
+                    rims.push((a, b, y));
+                }
+            }
+        }
+        rims
+    }
+
     /// The borders a curve may run into, each with the index of its sheet.
     fn borders_of(&self, sys: Sys) -> Vec<(usize, Con, f64)> {
         match sys {
@@ -2492,6 +2547,18 @@ impl<'a> Net<'a> {
                     .map(|(c, w)| (0, c, w))
                     .collect();
                 match on {
+                    Con::Tau(_) if self.edge_of(s).is_some() => {
+                        let (_, shift, scale) = self.charts[s].unwrap_or((s, Vec2::ZERO, 1.0));
+                        for b in self.mates(s) {
+                            let (lo, hi) = self.domain_of_strip(b);
+                            for y in [lo.y, hi.y] {
+                                let v = (y - shift.y) / scale;
+                                if v > self.sheets[s].lo.y && v < self.sheets[s].hi.y {
+                                    out.push((0, Con::Par(v), 0.0));
+                                }
+                            }
+                        }
+                    }
                     Con::Rate(f) | Con::Part(f, _) if self.edge_of(s).is_some() => {
                         let k = self.edge_of(s).unwrap();
                         let e = &self.edges[k];
@@ -2517,6 +2584,15 @@ impl<'a> Net<'a> {
                         }
                     }
                     Con::Par(_) => {
+                        for (a, b, _) in self.rims(s, on) {
+                            let start = self.domain_of_strip(a).0.x;
+                            let (lo, hi) = self.domain_of_strip(b);
+                            for t in [lo.x - start, hi.x - start] {
+                                if t > 0.0 && t < 1.0 {
+                                    out.push((0, Con::Tau(t), 0.0));
+                                }
+                            }
+                        }
                         for e in &self.verts[self.corner_at(s, on).unwrap()].edges {
                             for f in self.edges[*e].faces {
                                 for c in self.grazing(f) {
@@ -2656,6 +2732,13 @@ impl<'a> Net<'a> {
         match on {
             Con::Tau(end) => match (self.edge_of(s), self.face_of(s)) {
                 (Some(e), _) => {
+                    let at = self.in_home(s, z.q[0]);
+                    if self.mates(s).any(|b| {
+                        let (lo, hi) = self.domain_of_strip(b);
+                        lo.x < at.x && at.x < hi.x && lo.y < at.y && at.y < hi.y
+                    }) {
+                        return None;
+                    }
                     let ed = &self.edges[e];
                     if !ed.closed && (z.q[0].y < ed.range.0 || z.q[0].y > ed.range.1) {
                         return None;
@@ -2751,6 +2834,18 @@ impl<'a> Net<'a> {
             Con::Par(_) => {
                 if !(0.0..=1.0).contains(&tau) {
                     return None;
+                }
+                for (a, b, y) in self.rims(s, on) {
+                    let (own, _) = self.domain_of_strip(a);
+                    let (lo, hi) = self.domain_of_strip(b);
+                    if lo.x < own.x + tau
+                        && own.x + tau < hi.x
+                        && ((y == own.y) != (y == lo.y)
+                            || (lo.y < y && y < hi.y)
+                            || (lo.x, b) < (own.x, a))
+                    {
+                        return None;
+                    }
                 }
                 for &e in &self.verts[self.corner_at(s, on)?].edges {
                     let ed = &self.edges[e];
@@ -5159,9 +5254,41 @@ impl<'a> Net<'a> {
     pub(super) fn corner(
         &mut self,
         p: Point3,
-        contacts: Vec<Contact>,
+        mut contacts: Vec<Contact>,
         todo: &mut Vec<usize>,
     ) -> usize {
+        // At a change of ownership the next curve may leave by a
+        // different body point, at a different instant on the orbit.
+        for i in 0..contacts.len() {
+            let c = contacts[i];
+            for &s in self.members.values().flatten() {
+                let sh = &self.sheets[s];
+                let Some(q) = self.inverse(s, c.tau, c.y, None) else {
+                    continue;
+                };
+                if q.y < sh.lo.y - tol::LINEAR
+                    || q.y > sh.hi.y + tol::LINEAR
+                    || sh.point(q).is_none_or(|z| z.dist(p) > tol::LINEAR)
+                {
+                    continue;
+                }
+                let at = self.in_home(s, q);
+                for b in self.mates(s) {
+                    let (_, shift, scale) = self.charts[b].unwrap_or((b, Vec2::ZERO, 1.0));
+                    let other = Vec2::new(at.x - shift.x, (at.y - shift.y) / scale);
+                    let mate = &self.sheets[b];
+                    if other.y < mate.lo.y - tol::LINEAR || other.y > mate.hi.y + tol::LINEAR {
+                        continue;
+                    }
+                    let other = Vec2::new(other.x.clamp(0.0, 1.0), other.y);
+                    if mate.point(other).is_some_and(|z| z.dist(p) <= tol::LINEAR)
+                        && let Some((tau, y)) = mate.generator(other)
+                    {
+                        contacts.push(Contact { tau, y });
+                    }
+                }
+            }
+        }
         let k = match self.corners.iter().position(|v| v.p.dist(p) <= SAME) {
             Some(k) => k,
             None => {
@@ -5800,6 +5927,33 @@ impl<'a> Net<'a> {
     /// points meet to rounding, and the slope alone opens a gap that the sheet's bend closes.
     pub(super) fn one_contact(&self, sys: Sys, z: &Node) -> bool {
         let Sys::Cross(a, b) = sys else { return false };
+        // A cap can meet a strip along the end of another member.
+        // That contact is already named by the member's Tau border,
+        // including where the union makes the border interior.
+        for (cap, strip, i) in [(a, b, 1), (b, a, 0)] {
+            let SheetMap::Cap { tau, .. } = self.sheets[cap].map else {
+                continue;
+            };
+            let Some(f) = self.face_of(cap) else { continue };
+            for m in self.mates(strip) {
+                let Some(e) = self.edge_of(m) else { continue };
+                if !self.edges[e].faces.contains(&f) {
+                    continue;
+                }
+                let at = self.in_home(strip, z.q[i]);
+                let (_, shift, scale) = self.charts[m].unwrap_or((m, Vec2::ZERO, 1.0));
+                let v = (at.y - shift.y) / scale;
+                let sh = &self.sheets[m];
+                if sh.lo.y <= v
+                    && v <= sh.hi.y
+                    && sh
+                        .point(Vec2::new(tau, v))
+                        .is_some_and(|p| p.dist(z.p) <= tol::LINEAR)
+                {
+                    return true;
+                }
+            }
+        }
         if self
             .contacts(sys, z)
             .is_none_or(|c| self.same(z.p, &c[0], &c[1]))
@@ -5896,9 +6050,9 @@ impl<'a> Net<'a> {
         loop {
             let n = by.len();
             by.retain(|of| {
-                let on = of.iter().any(|s| met.contains(s));
+                let on = of.iter().any(|&s| met.contains(&self.home(s)));
                 if on {
-                    met.extend(*of);
+                    met.extend(of.iter().map(|&s| self.home(s)));
                 }
                 !on
             });
@@ -5927,9 +6081,10 @@ impl<'a> Net<'a> {
         let (d, e) = (m.dot(p - mid), n.dot(q - mid));
         let far = ((d * d - 2.0 * c * d * e + e * e) / (1.0 - c * c)).sqrt();
         far.is_finite()
-            && self.curves.iter().any(|x| {
-                [a, b].iter().all(|s| x.beside.contains(s)) && passes(&x.nodes, mid, reach + far)
-            })
+            && self
+                .curves
+                .iter()
+                .any(|x| self.joins(x, [a, b]) && passes(&x.nodes, mid, reach + far))
     }
 
     /// Follows the curve of `sys` through `z`, and all that hang on it; whether it could be followed.
@@ -6194,14 +6349,23 @@ impl<'a> Net<'a> {
             .collect()
     }
 
+    /// Wall points name the shared chart, while a curve records the
+    /// particular generators it was followed on.
+    fn joins(&self, curve: &WallCurve, sheets: [usize; 2]) -> bool {
+        sheets
+            .into_iter()
+            .all(|s| curve.beside.iter().any(|&b| self.home(b) == s))
+    }
+
     /// Whether a curve followed already between the sheets of `pair` passes near it, or a corner,
     /// where more than two sheets meet and any two of them may neighbor each other.
     fn met(&self, pair: &Pair) -> bool {
         let Near { mid, reach, .. } = pair.near;
         self.corners.iter().any(|v| v.p.dist(mid) <= reach)
-            || self.curves.iter().any(|c| {
-                pair.sheets.iter().all(|s| c.beside.contains(s)) && passes(&c.nodes, mid, reach)
-            })
+            || self
+                .curves
+                .iter()
+                .any(|c| self.joins(c, pair.sheets) && passes(&c.nodes, mid, reach))
     }
 
     /// Follows no curve of the title `lost`, nor any that is joined to it: what [`Net::follow`] would

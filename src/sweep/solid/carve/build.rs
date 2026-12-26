@@ -330,112 +330,6 @@ impl Step {
 }
 
 impl Net<'_> {
-    /// In the common chart the ends of two overlapping strips can be
-    /// interior. Keep the earlier copy of their common rim, and start
-    /// the later copy at its endpoint. Only join entire matching strips.
-    fn join_strips(&mut self) {
-        if !matches!(self.carve.motion, Motion::Turn { .. }) {
-            return;
-        }
-        let mut remove = BTreeSet::new();
-        for (s, chart) in self.charts.iter().enumerate() {
-            let Some((h, shift, _)) = *chart else {
-                continue;
-            };
-            let (early, late) = if shift.x > 0.0 { (h, s) } else { (s, h) };
-            let overlap = 1.0 - shift.x.abs();
-            if !(0.0..1.0).contains(&overlap) {
-                continue;
-            }
-            let Motion::Turn { from, to, .. } = self.carve.motion else {
-                continue;
-            };
-            if (to - from).abs() * (1.0 + shift.x.abs()) >= 2.0 * PI {
-                continue;
-            }
-            let mut cuts = Vec::new();
-            let mut internal = Vec::new();
-            for (i, c) in self.curves.iter().enumerate() {
-                let Sys::On(edge, Con::Tau(t)) = c.sys else {
-                    continue;
-                };
-                if !((edge == early && t == 1.0) || (edge == late && t == 0.0)) {
-                    continue;
-                }
-                let Some(&cap) = c.beside.iter().find(|&&k| k != edge) else {
-                    continue;
-                };
-                if !matches!(self.sheets[cap].map, SheetMap::Cap { .. })
-                    || self
-                        .curves
-                        .iter()
-                        .filter(|other| other.beside.contains(&cap))
-                        .count()
-                        != 1
-                {
-                    continue;
-                }
-                internal.push(i);
-            }
-            if internal.len() != 2 {
-                continue;
-            }
-            for (i, c) in self.curves.iter().enumerate() {
-                let Sys::On(edge, Con::Par(v)) = c.sys else {
-                    continue;
-                };
-                if !c.beside.contains(&late) {
-                    continue;
-                }
-                let Some(&held) = c.beside.iter().find(|&&k| self.held_face(k).is_some()) else {
-                    continue;
-                };
-                let q = Vec2::new(overlap, v);
-                let Some(p) = self.sheets[edge].point(q) else {
-                    continue;
-                };
-                let Some(corner) = self
-                    .curves
-                    .iter()
-                    .filter(|other| {
-                        other.beside.contains(&early)
-                            && other.beside.contains(&held)
-                            && matches!(other.sys, Sys::On(_, Con::Par(_)))
-                    })
-                    .flat_map(|other| other.ends)
-                    .find(|&k| self.corners[k].p.dist(p) <= tol::LINEAR)
-                else {
-                    continue;
-                };
-                let start = usize::from(c.nodes[0].q[0].x > c.nodes.last().unwrap().q[0].x);
-                if !internal
-                    .iter()
-                    .any(|&j| self.curves[j].ends.contains(&c.ends[start]))
-                {
-                    continue;
-                }
-                cuts.push((i, start, corner, Node { p, q: [q, q] }));
-            }
-            if cuts.len() != 2 {
-                continue;
-            }
-            for (i, start, corner, node) in cuts {
-                let c = &mut self.curves[i];
-                c.nodes.retain(|z| z.q[0].x > overlap);
-                if start == 0 {
-                    c.nodes.insert(0, node);
-                } else {
-                    c.nodes.push(node);
-                }
-                c.ends[start] = corner;
-            }
-            remove.extend(internal);
-        }
-        for i in remove.into_iter().rev() {
-            self.curves.remove(i);
-        }
-    }
-
     pub(super) fn home(&self, s: usize) -> usize {
         self.charts[s].map_or(s, |(h, _, _)| h)
     }
@@ -445,27 +339,43 @@ impl Net<'_> {
     }
 
     pub(super) fn common_charts(&mut self) {
+        if !matches!(self.carve.motion, Motion::Turn { .. }) {
+            return;
+        }
+        // Along a line parallel to the axis the velocity and the two
+        // plane normals are constant in body coordinates. One local
+        // test therefore covers the entire open strip.
+        let strip = |net: &Self, s: usize| {
+            let Some(e) = net.edge_of(s) else {
+                return false;
+            };
+            let sh = &net.sheets[s];
+            net.edges[e]
+                .faces
+                .iter()
+                .all(|&f| matches!(net.faces[f].surface, Surface::Plane(_)))
+                && net.local(s, (sh.lo + sh.hi) * 0.5)
+        };
+        let mut homes: HashMap<u64, Vec<usize>> = HashMap::default();
         for (s, sh) in self.sheets.iter().enumerate() {
             let Some((Surface::Cylinder(c), angle)) = Self::axial(sh) else {
                 continue;
             };
+            if !strip(self, s) {
+                continue;
+            }
             let SheetMap::Edge {
                 curve: Curve::Line(l),
             } = &sh.map
             else {
                 continue;
             };
-            for h in 0..s {
-                if self.home(h) != h {
-                    continue;
-                }
+            let candidates = homes.entry(c.radius.to_bits()).or_default();
+            for &h in candidates.iter() {
                 let other = &self.sheets[h];
                 let Some((Surface::Cylinder(d), _)) = Self::axial(other) else {
                     continue;
                 };
-                if c.radius != d.radius {
-                    continue;
-                }
                 let SheetMap::Edge {
                     curve: Curve::Line(m),
                 } = &other.map
@@ -473,7 +383,7 @@ impl Net<'_> {
                     continue;
                 };
                 let phase = c.frame.x.dot(d.frame.y).atan2(c.frame.x.dot(d.frame.x)) / angle;
-                if phase.abs() >= 1.0 {
+                if phase.abs() >= 1.0 || (1.0 + phase.abs()) * angle.abs() >= 2.0 * PI {
                     continue;
                 }
                 let Some(p) = sh.point(Vec2::ZERO) else {
@@ -485,15 +395,25 @@ impl Net<'_> {
                 };
                 let scale = l.dir.dot(m.dir) / m.dir.dot(m.dir);
                 let q = (sh.lo + sh.hi) * 0.5;
-                let at = shift + Vec2::new(q.x, q.y * scale);
+                let at = (other.lo + other.hi) * 0.5;
                 let Some((a, b)) = self.outward(s, q).zip(self.outward(h, at)) else {
                     continue;
                 };
-                if a.dot(b) <= 0.0 {
+                // Compare normal senses in the radial frames. The
+                // midpoints can be more than a quarter turn apart.
+                let radial =
+                    |sh: &ExactSheet, q: Vec2, frame: &Frame| sh.point(q).map(|p| p - frame.origin);
+                let Some((u, v)) = radial(sh, q, &c.frame).zip(radial(other, at, &d.frame)) else {
+                    continue;
+                };
+                if a.dot(u) * b.dot(v) <= 0.0 {
                     continue;
                 }
                 self.charts[s] = Some((h, shift, scale));
                 break;
+            }
+            if self.charts[s].is_none() {
+                candidates.push(s);
             }
         }
     }
@@ -3382,7 +3302,6 @@ impl<'a> Stock<'a> {
             net.lose(lost, (out, &walls), &mut open);
         }
         let kept = net.kept();
-        net.join_strips();
         (rep.search.tried, rep.search.open) = (tried, open.len());
         let gap = |net: &Net, open: &[Unmet]| {
             let of = |i: usize| walls[i].and_then(|w| Some((net.place(&w)?.0, w.p)));
