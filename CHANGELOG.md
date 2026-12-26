@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+For two steady motions the carve evaluates a grazing line's second
+divided height on its own plane directly, including at equal instants.
+
 For two successive steady motions the carve evaluates an edge's
 return to a plane directly, including where the two contacts merge.
 

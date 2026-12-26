@@ -2089,6 +2089,25 @@ impl<'a> Net<'a> {
         {
             return Some(contact);
         }
+        if order == 2
+            && self.face_of(s) == Some(f)
+            && let SheetMap::Graze {
+                form: ClosedForm::Line { .. },
+                still: None,
+                ..
+            } = &sh.map
+            && let Surface::Plane(plane) = &self.faces[f].surface
+            && let Some((_, y)) = sh.generator_jet(q)
+            && let Some(contact) = super::relative::graze(
+                &sh.motion,
+                q.x,
+                at,
+                [y.value(), y.d1(0), y.d1(1)],
+                plane.frame.z * self.faces[f].out,
+            )
+        {
+            return Some(contact);
+        }
         let p = sh.jet(q)?;
         let height = |t: f64| -> Option<Jet> {
             let pose = sh.motion.pose_jet(Jet::var(2, t))?;

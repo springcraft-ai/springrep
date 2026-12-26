@@ -1,4 +1,4 @@
-//! The first divided difference of a plane's height under two steady motions.
+//! Divided differences of a plane's height under two steady motions.
 
 use super::super::motion::{Motion, Twist};
 use crate::{
@@ -47,6 +47,23 @@ fn divided(w: Vec3, d: f64) -> impl Fn(Vec3) -> (Vec3, Vec3) {
     }
 }
 
+/// The two twists in the frame of the first pose at `tau`.
+fn twists(motion: &Motion, tau: f64) -> Option<(Twist, Twist)> {
+    let Motion::Then(first, last) = motion else {
+        return None;
+    };
+    let (a, b) = (first.steady()?, last.steady()?);
+    let pose = first.rate(tau).0;
+    let inv = pose.inverse();
+    Some((
+        a,
+        Twist {
+            omega: inv.vector(b.omega),
+            v: inv.vector(b.at(pose.t)),
+        },
+    ))
+}
+
 /// [`super::walk::Net::quotient`] for an edge on a plane of normal n.
 /// In the frame of the first pose at the edge's instant, the relative
 /// motion is exp(−dA) exp(−dB), with the second twist B expressed in
@@ -58,16 +75,7 @@ pub(super) fn contact(
     curve: &Curve,
     n: Vec3,
 ) -> Option<(f64, Vec2, f64)> {
-    let Motion::Then(first, last) = motion else {
-        return None;
-    };
-    let (a, b) = (first.steady()?, last.steady()?);
-    let pose = first.rate(q.x).0;
-    let inv = pose.inverse();
-    let b = Twist {
-        omega: inv.vector(b.omega),
-        v: inv.vector(b.at(pose.t)),
-    };
+    let (a, b) = twists(motion, q.x)?;
     let d = at - q.x;
     let (y, dy) = curve.d1(q.y);
     let da = divided(a.omega, d);
@@ -81,6 +89,82 @@ pub(super) fn contact(
     // entering that frame and the vector coming back out of it.
     let change = rotate(db(b.omega.cross(a.at(y))).0 - a.omega.cross(v));
     let slope = da(a.omega.cross(dy)).0 + rotate(db(b.omega.cross(dy)).0);
+    Some((
+        n.dot(value),
+        Vec2::new(n.dot(change - end), n.dot(slope)),
+        n.dot(end),
+    ))
+}
+
+/// Send T(y) to E(y) = (D(y) + T(y))/d and its derivative in d.
+/// With W v = ω × v, Rodrigues' formula gives E = c W T − d k W² T,
+/// c = (1 − cos z)/z² and k = (1 − sinc z)/z².
+fn second(w: Vec3, d: f64) -> impl Fn(Vec3) -> (Vec3, Vec3) {
+    let speed = w.norm();
+    let z = speed * d;
+    // Sum c, c′, k and (z k)′ together. Up to one radian the terms
+    // decrease in magnitude; stop when none changes its sum.
+    let (c, dc, k, dk) = if z.abs() <= 1.0 {
+        let mut sums = (0.5, 0.0, 1.0 / 6.0, 1.0 / 6.0);
+        let mut term = 0.5;
+        let mut j = 2.0;
+        loop {
+            let over_z = -z * term / ((j + 1.0) * (j + 2.0));
+            term = over_z * z;
+            let (c, dc, k, dk) = sums;
+            let next = (
+                c + term,
+                dc + j * over_z,
+                k + term / (j + 3.0),
+                dk + (j + 1.0) * term / (j + 3.0),
+            );
+            if sums == next {
+                break sums;
+            }
+            sums = next;
+            j += 2.0;
+        }
+    } else {
+        let s = z.sin() / z;
+        let c = 2.0 * ((0.5 * z).sin() / z).powi(2);
+        let k = (1.0 - s) / (z * z);
+        (c, (s - 2.0 * c) / z, k, (s - z.cos()) / (z * z) - k)
+    };
+    move |u| {
+        let v = w.cross(u);
+        let b = w.cross(v);
+        (v * c - b * (d * k), v * (speed * dc) - b * dk)
+    }
+}
+
+/// A grazing generator y on its own plane has zero height and rate.
+/// Removing both from the composed displacement leaves
+/// E_A(y) + R_A E_B(y) − linear(D_A) B(y).
+pub(super) fn graze(
+    motion: &Motion,
+    tau: f64,
+    at: f64,
+    [y, yt, yu]: [Vec3; 3],
+    n: Vec3,
+) -> Option<(f64, Vec2, f64)> {
+    let (a, b) = twists(motion, tau)?;
+    let d = at - tau;
+    let wa = |v| a.omega.cross(v);
+    let wb = |v| b.omega.cross(v);
+    let da = divided(a.omega, d);
+    let ea = second(a.omega, d);
+    let eb = second(b.omega, d);
+    let rotate = |v| v + da(wa(v)).0 * d;
+    let (ay, by) = (a.at(y), b.at(y));
+    let (u, du) = ea(ay);
+    let (v, dv) = eb(by);
+    let (h, dh) = da(wa(by));
+    let value = u + rotate(v) - h;
+    let end = du + rotate(dv - wa(v)) - dh;
+    let slope = ea(wa(yu)).0 + rotate(eb(wb(yu)).0) - da(wa(wb(yu))).0;
+    // At fixed d the generator enters B's frame with velocity yt + A(y).
+    let entering = wb(yt + ay);
+    let change = ea(wa(yt)).0 + rotate(eb(entering).0 - wa(v)) - da(wa(entering - wa(by))).0;
     Some((
         n.dot(value),
         Vec2::new(n.dot(change - end), n.dot(slope)),
@@ -107,6 +191,21 @@ mod tests {
             to: PI,
         };
         let motion = Motion::Then(Box::new(screw), Box::new(Motion::Slide(Vec3::X)));
+        // On the plane y = 0 the grazing line is x = sin(πτ)/π.
+        // Its returning height is d sin(πt) − x sin(πd). At τ = 1/2
+        // the first term left is −π²d³/3.
+        let line = [Vec3::X / PI, Vec3::ZERO, Vec3::Z];
+        for t in [0.0, 0.5, 1.0] {
+            let d = t - 0.5;
+            let (v, g, end) = graze(&motion, 0.5, t, line, Vec3::Y).unwrap();
+            let expected = if d == 0.0 {
+                Vec3::new(0.0, -2.0 * PI * PI / 3.0, -PI * PI / 3.0)
+            } else {
+                let h = 2.0 / (PI * d * d * d);
+                Vec3::new(-1.0 / (PI * d * d), -h, h + PI * (PI * t).cos() / d)
+            };
+            assert!(expected.dist(Vec3::new(v, g.x, end)) + g.y.abs() <= tol::LINEAR);
+        }
         let edge = Curve::Line(Line {
             origin: Vec3::ZERO,
             dir: Vec3::X,
