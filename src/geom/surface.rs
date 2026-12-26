@@ -891,6 +891,30 @@ impl Surface {
         out
     }
 
+    /// A local perpendicular foot near a piece of a turned profile.
+    /// Another stretch of the profile may come closer to `p` but lie
+    /// outside the face. Work in the meridian through `p`, starting at
+    /// the piece's profile parameter, and check the resulting normal.
+    pub(crate) fn meridian_foot(&self, p: Point3, hint: Vec2) -> Option<Vec2> {
+        let Surface::Revolution(r) = self else {
+            return None;
+        };
+        let frame = Frame::from_axis(r.origin, r.axis).ok()?;
+        let local = frame.to_local(p);
+        let target = Vec2::new(local.x.hypot(local.y), local.z);
+        let range = if r.curve.period().is_some() {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            r.curve.domain()
+        };
+        let v = meridian_newton(r, &frame, target, hint.y, range);
+        let at = frame.to_local(r.curve.eval(v));
+        let uv = Vec2::new(angle_of(local) - angle_of(at), v);
+        let (q, x, y) = self.d1(uv.x, uv.y);
+        let n = x.cross(y).unit()?;
+        ((p - q).cross(n).norm() <= tol::LINEAR).then_some(uv)
+    }
+
     /// Whether a point of the surface may take two pairs of parameters that are not a period
     /// apart ([`Surface::project_all`]): on a surface of revolution, whose meridian may cross its
     /// axis, a cone, whose two sheets meet at its apex, and a spindle torus, whose two meet on its
@@ -2123,6 +2147,27 @@ mod tests {
             Surface::Torus(t) => t.frame,
             _ => unreachable!("cones and tori"),
         }
+    }
+
+    #[test]
+    fn a_turned_line_has_a_second_foot_on_the_other_side_of_its_waist() {
+        let dir = Vec3::new(0.0, 1.0, 0.1).unit().unwrap();
+        let s = Surface::Revolution(Box::new(Revolution {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            curve: Curve::Line(crate::geom::Line {
+                origin: Vec3::X * 2.0,
+                dir,
+            }),
+        }));
+        // The meridian (sqrt(4+t²),t/10) at t=-1 is normal
+        // to the displacement (0.017 sqrt(5),0.17).
+        let p = Vec3::new(1.017 * 5f64.sqrt(), 0.0, 0.07);
+        let uv = s.meridian_foot(p, Vec2::new(0.0, -0.9)).unwrap();
+        let q = s.eval(uv.x, uv.y);
+        assert!(q.dist(Vec3::new(5f64.sqrt(), 0.0, -0.1)) <= tol::LINEAR);
+        let near = s.meridian_foot(p, Vec2::new(0.0, 1.0)).unwrap();
+        assert!(s.eval(near.x, near.y).dist(p) < q.dist(p));
     }
 
     #[test]
