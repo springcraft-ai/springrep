@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+The carve skips refining the distance two edges run together when
+their first bounds already rule out a narrow face at their corner.
+
 For two successive steady motions the carve evaluates an edge's
 return to a plane directly, including where the two contacts merge.
 

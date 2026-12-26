@@ -94,24 +94,31 @@ impl Way<'_> {
     }
 }
 
-/// How far a curve `long` long runs from its start within the tolerance of `other`; `point` tells its
-/// point so far along.
-fn together(long: f64, point: &dyn Fn(f64) -> Point3, other: &Way) -> f64 {
-    let held = |s: f64| other.off(point(s)) <= tol::LINEAR;
-    // Outward by doubling, then halved to where the gap is the tolerance, as near as an edge is known.
+/// Bracket where the curves part by doubling the distance from the
+/// corner. Both bounds are `long` if the whole curve runs beside `other`.
+fn bracket(long: f64, point: &dyn Fn(f64) -> Point3, other: &Way) -> (f64, f64) {
     let (mut lo, mut hi) = (0.0, tol::LINEAR.min(long));
-    while held(hi) {
+    while other.off(point(hi)) <= tol::LINEAR {
         if hi >= long {
-            return long;
+            return (long, long);
         }
         (lo, hi) = (hi, (2.0 * hi).min(long));
     }
+    (lo, hi)
+}
+
+/// Halve the bracket to where the gap is the tolerance, as near as an edge is known.
+fn together((mut lo, mut hi): (f64, f64), point: &dyn Fn(f64) -> Point3, other: &Way) -> f64 {
     loop {
         let m = 0.5 * (lo + hi);
         if hi - lo <= FIT || m <= lo || m >= hi {
             return lo;
         }
-        if held(m) { lo = m } else { hi = m }
+        if other.off(point(m)) <= tol::LINEAR {
+            lo = m
+        } else {
+            hi = m
+        }
     }
 }
 
@@ -207,14 +214,20 @@ impl Net<'_> {
             },
         ];
         let [x, y] = ways;
-        let along = [
-            together(x.long(), &|s| x.point(s), &y),
-            together(y.long(), &|s| y.point(s), &x),
-        ];
-        let whole = [0, 1].map(|k| along[k] >= ways[k].long());
-        if !(whole[0] || whole[1] || bent(along[0], &|s| x.point(s), &y)) {
+        let a = bracket(x.long(), &|s| x.point(s), &y);
+        let b = bracket(y.long(), &|s| y.point(s), &x);
+        let whole = [a.0 >= x.long(), b.0 >= y.long()];
+        // Unless a whole curve goes, only the first needs the bend
+        // test. Its lower bound can never grow past the upper one.
+        let test = !whole[0] && !whole[1];
+        if test && a.1 <= SAME {
             return Ok(None);
         }
+        let first = together(a, &|s| x.point(s), &y);
+        if test && !bent(first, &|s| x.point(s), &y) {
+            return Ok(None);
+        }
+        let along = [first, together(b, &|s| y.point(s), &x)];
         // The wall lies to the left of the ring: between the two just where the way back is to the left
         // of the way on.
         let out = |k: usize| -> Result<Option<Vec2>> {
@@ -266,7 +279,7 @@ impl Net<'_> {
                 piece: &pieces[h.curve],
                 first: h.forward == (k == 1),
             };
-            let along = together(long, &point, &way);
+            let along = together(bracket(long, &point, &way), &point, &way);
             way.piece.curve.is_some() && (along >= long || bent(along, &point, &way))
         })
     }
@@ -742,8 +755,26 @@ mod tests {
     fn beside_axis(angle: f64, bend: f64, long: f64) -> (f64, bool) {
         let (axis, own) = (piece(0.0, 0.0, 1.0), piece(angle, bend, long));
         let [axis, own] = [&axis, &own].map(|piece| Way { piece, first: true });
-        let along = together(own.long(), &|s| own.point(s), &axis);
+        let range = bracket(own.long(), &|s| own.point(s), &axis);
+        let along = together(range, &|s| own.point(s), &axis);
         (along, bent(along, &|s| own.point(s), &axis))
+    }
+
+    #[test]
+    fn a_bracket_ending_at_the_corner_width_rules_out_parting_by_bend() {
+        let axis = piece(0.0, 0.0, 1.0);
+        let way = Way {
+            piece: &axis,
+            first: true,
+        };
+        let point = |s| Vec3::new(s, 0.75 * s, 0.0);
+        let range = bracket(1.0, &point, &way);
+        assert_eq!(range, (tol::LINEAR, SAME));
+        assert!(!bent(together(range, &point, &way), &point, &way));
+        assert_eq!(
+            bracket(tol::LINEAR, &point, &way),
+            (tol::LINEAR, tol::LINEAR)
+        );
     }
 
     #[test]
