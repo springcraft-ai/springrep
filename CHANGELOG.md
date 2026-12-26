@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Depth checks on a turned profile can find a perpendicular foot on
+the trimmed face when the nearest point of the whole surface lies
+outside the trim.
+
 When building a sweep by carving, sliding and turning edges can keep
 their exact surfaces. A straight edge parallel to a screw's axis keeps
 its cylinder, with the turn and rise carried through the seam.

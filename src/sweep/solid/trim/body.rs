@@ -621,9 +621,17 @@ impl<'a> Body<'a> {
             Surface::Extrusion(e) => extrusion_near(e, p, hint.x),
             _ => None,
         };
-        quick
+        let uv = quick
             .filter(|uv| p.dist(s.eval(uv.x, uv.y)) <= gap + self.deflection)
-            .unwrap_or_else(|| s.project_near(p, hint))
+            .unwrap_or_else(|| s.project_near(p, hint));
+        if matches!(s, Surface::Revolution(_))
+            && !self.within(f, uv)
+            && let Some(local) = s.meridian_foot(p, hint)
+            && p.dist(s.eval(local.x, local.y)) <= gap + self.deflection
+        {
+            return local;
+        }
+        uv
     }
 
     /// Every face and edge whose distance from `p` is within `within` of the nearest's, with its
