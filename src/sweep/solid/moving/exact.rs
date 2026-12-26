@@ -153,6 +153,20 @@ fn solved(
 /// circles as before.
 fn round(face: &Face, motion: &Motion) -> Result<Option<Vec<pole::Chart>>> {
     let (lo, hi) = (face.dom.lo, face.dom.hi);
+    if ruled::paired(&face.surface, motion, (lo.y, hi.y)) {
+        return Ok(Some(
+            [false, true]
+                .into_iter()
+                .map(|minus| {
+                    (
+                        ClosedForm::Across { minus },
+                        None,
+                        (Vec2::new(0.0, lo.y), Vec2::new(1.0, hi.y)),
+                    )
+                })
+                .collect(),
+        ));
+    }
     match &face.surface {
         s @ Surface::Torus(_) => pole::charts(s, face.out, (lo.x, hi.x), motion),
         s @ Surface::Cylinder(_) => match pole::charts(s, face.out, (lo.y, hi.y), motion) {

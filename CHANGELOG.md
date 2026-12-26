@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+On cones and cylinders under steady motion the carve can follow both
+grazing curves across the full height when every circle has two distinct
+grazing points, including where a curve passes the surface seam.
+
 The carve can close a cap at a cone's tip when a steady motion carries
 the tip strictly to one side of every tangent plane there. Where two
 distinct grazing rulings reach the tip, the carve can follow the tip's

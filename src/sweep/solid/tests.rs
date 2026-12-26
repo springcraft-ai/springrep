@@ -1682,7 +1682,7 @@ fn a_sweep_built_on_orbits_is_the_one_built_on_traces() {
 /// and `top` a `height` up, carries outward under the velocity `field`: the flow out through its
 /// surface where that is outward, by the midpoint rule. A steady motion that never brings the body
 /// back over where it was sweeps the body and this for as long as it runs.
-fn frustum_outflow(
+pub(super) fn frustum_outflow(
     frame: &Frame,
     (bottom, top, height): (f64, f64, f64),
     field: &dyn Fn(Vec3) -> Vec3,

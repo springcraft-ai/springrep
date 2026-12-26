@@ -30,6 +30,33 @@ use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
+fn a_leaning_cones_two_branches_reach_the_tip_across_the_seam() {
+    let frame = Frame::new(
+        Vec3::new(10.0, -2.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.2),
+        Vec3::X,
+    )
+    .unwrap();
+    let cone = crate::primitive::cone(&frame, 1.0, 0.0, 2.0, "cone").unwrap();
+    let motion = Motion::Screw {
+        screw: crate::sweep::Helix {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            rise: 10.0 / TAU,
+            sign: 1.0,
+        },
+        from: 0.0,
+        to: 1.0,
+    };
+    let swept = sized::sweep(&Ctx::NONE, &cone, &motion, "sw").unwrap();
+    sound(&swept);
+    let field = |p: Vec3| Vec3::Z.cross(p) + Vec3::Z * (10.0 / TAU);
+    let added = crate::sweep::solid::tests::frustum_outflow(&frame, (1.0, 0.0, 2.0), &field);
+    has_volume(&swept, 2.0 * PI / 3.0 + added);
+    holds_the_points(&swept, &cone, &motion, &[0.0, 0.5, 1.0]);
+}
+
+#[test]
 fn a_cone_slid_along_its_axis_keeps_its_point_on_one_cap() {
     let (r, h, length) = (1.0, 2.0, 3.0);
     let cone = crate::primitive::cone(&Frame::WORLD, 0.0, r, h, "cone").unwrap();
