@@ -1486,6 +1486,10 @@ impl<'a> Net<'a> {
     /// [`Net::level`] of a point that stands still, its values alone.
     fn level_at(&self, f: usize, b: Point3) -> (f64, Vec3) {
         let rec = &self.faces[f];
+        if let Surface::Plane(p) = &rec.surface {
+            let n = p.frame.z * rec.out;
+            return ((b - p.frame.origin).dot(n), n);
+        }
         if matches!(rec.surface, Surface::Extrusion(_) | Surface::Nurbs(_)) {
             let none = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
             return spline::height_at(&rec.surface, rec.out, b).unwrap_or((f64::NAN, none));
@@ -6635,4 +6639,26 @@ fn passes(nodes: &[Node], p: Point3, within: f64) -> bool {
 
 fn off_chord(p: Point3, a: Point3, b: Point3) -> f64 {
     p.dist(on_segment(p, a, b))
+}
+
+#[test]
+fn a_planes_height_and_outward_normal_agree_with_its_jet() {
+    let frame = Frame::from_axis(Vec3::X, Vec3::new(1.0, 2.0, 3.0)).unwrap();
+    let body = crate::primitive::block(&frame, Vec3::new(2.0, 2.0, 2.0), "box").unwrap();
+    let center = frame.origin + frame.x + frame.y + frame.z;
+    let motion = crate::sweep::Motion::Slide(frame.x + frame.y + frame.z);
+    super::build::moved(&Run::NONE, &body, &motion, &mut |stock| {
+        let net = stock.net(1.0)?;
+        assert_eq!(net.faces.len(), 6);
+        for f in 0..net.faces.len() {
+            let (height, n) = net.level_at(f, center);
+            assert!((height + 1.0).abs() <= tol::LINEAR);
+            for p in [center, center + n, center + n * 2.0] {
+                let (h, normal) = net.level(f, Jet3::constant(p));
+                assert_eq!(net.level_at(f, p), (h.value(), normal.value()));
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
 }

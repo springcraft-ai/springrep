@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+When tracing a sweep, the carve reads a plane's height and outward
+normal directly where it needs no derivatives.
+
 For two successive steady motions the carve evaluates an edge's
 return to a plane directly, including where the two contacts merge.
 
