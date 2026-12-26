@@ -576,6 +576,7 @@ enum Crossed {
 
 /// The sheets, the body's features and the carve that reads the reach.
 pub(super) struct Net<'a> {
+    pub charts: Vec<Option<(usize, Vec2, f64)>>,
     pub run: &'a Run,
     pub carve: &'a Carve<'a>,
     pub sheets: Vec<ExactSheet>,
@@ -1041,6 +1042,7 @@ impl<'a> Net<'a> {
             }
         }
         let mut net = Net {
+            charts: vec![None; sheets.len()],
             run,
             carve,
             sheets,
@@ -1061,6 +1063,7 @@ impl<'a> Net<'a> {
             net.edges[e].on_circle = net.edges[e].faces.map(|f| net.on_circle(f, e));
         }
         net.turn_poles();
+        net.common_charts();
         Ok(net)
     }
 
@@ -5137,7 +5140,7 @@ impl<'a> Net<'a> {
             for j in i + 1..through.len() {
                 for &(a, qa) in &through[i] {
                     for &(b, qb) in &through[j] {
-                        if self.touch(a, b) {
+                        if self.touch(a, b) || (a != b && self.home(a) == self.home(b)) {
                             continue;
                         }
                         out.push(if (a, qa.x) <= (b, qb.x) {
@@ -5962,6 +5965,11 @@ impl<'a> Net<'a> {
     /// The sheet a label names, and the wall point's parameters on it; none for a body edge at an
     /// end of the motion, which is a curve.
     pub(super) fn place(&self, w: &WallPoint) -> Option<Place> {
+        let (s, q) = self.contact_place(w)?;
+        Some((self.home(s), self.in_home(s, q)))
+    }
+
+    fn contact_place(&self, w: &WallPoint) -> Option<Place> {
         let seam = |e: &EdgeId| self.seams.get(e).map(|&f| Part::Face(self.faces[f].id));
         let part = match &w.part {
             Part::Edge(e) => seam(e).unwrap_or(w.part),

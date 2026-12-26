@@ -47,9 +47,9 @@ use crate::{
         sew::{self, OutFace, PieceGeom},
     },
     ctx::Ctx as Run,
-    geom::{BSpline, Curve, FirstForm, Surface},
+    geom::{BSpline, Curve, Cylinder, FirstForm, Surface},
     hash::HashMap,
-    math::{Point3, Vec2, Vec3},
+    math::{Frame, Point3, Vec2, Vec3},
     measure,
     sweep::{
         Motion,
@@ -330,6 +330,174 @@ impl Step {
 }
 
 impl Net<'_> {
+    /// In the common chart the ends of two overlapping strips can be
+    /// interior. Keep the earlier copy of their common rim, and start
+    /// the later copy at its endpoint. Only join entire matching strips.
+    fn join_strips(&mut self) {
+        if !matches!(self.carve.motion, Motion::Turn { .. }) {
+            return;
+        }
+        let mut remove = BTreeSet::new();
+        for (s, chart) in self.charts.iter().enumerate() {
+            let Some((h, shift, _)) = *chart else {
+                continue;
+            };
+            let (early, late) = if shift.x > 0.0 { (h, s) } else { (s, h) };
+            let overlap = 1.0 - shift.x.abs();
+            if !(0.0..1.0).contains(&overlap) {
+                continue;
+            }
+            let Motion::Turn { from, to, .. } = self.carve.motion else {
+                continue;
+            };
+            if (to - from).abs() * (1.0 + shift.x.abs()) >= 2.0 * PI {
+                continue;
+            }
+            let mut cuts = Vec::new();
+            let mut internal = Vec::new();
+            for (i, c) in self.curves.iter().enumerate() {
+                let Sys::On(edge, Con::Tau(t)) = c.sys else {
+                    continue;
+                };
+                if !((edge == early && t == 1.0) || (edge == late && t == 0.0)) {
+                    continue;
+                }
+                let Some(&cap) = c.beside.iter().find(|&&k| k != edge) else {
+                    continue;
+                };
+                if !matches!(self.sheets[cap].map, SheetMap::Cap { .. })
+                    || self
+                        .curves
+                        .iter()
+                        .filter(|other| other.beside.contains(&cap))
+                        .count()
+                        != 1
+                {
+                    continue;
+                }
+                internal.push(i);
+            }
+            if internal.len() != 2 {
+                continue;
+            }
+            for (i, c) in self.curves.iter().enumerate() {
+                let Sys::On(edge, Con::Par(v)) = c.sys else {
+                    continue;
+                };
+                if !c.beside.contains(&late) {
+                    continue;
+                }
+                let Some(&held) = c.beside.iter().find(|&&k| self.held_face(k).is_some()) else {
+                    continue;
+                };
+                let q = Vec2::new(overlap, v);
+                let Some(p) = self.sheets[edge].point(q) else {
+                    continue;
+                };
+                let Some(corner) = self
+                    .curves
+                    .iter()
+                    .filter(|other| {
+                        other.beside.contains(&early)
+                            && other.beside.contains(&held)
+                            && matches!(other.sys, Sys::On(_, Con::Par(_)))
+                    })
+                    .flat_map(|other| other.ends)
+                    .find(|&k| self.corners[k].p.dist(p) <= tol::LINEAR)
+                else {
+                    continue;
+                };
+                let start = usize::from(c.nodes[0].q[0].x > c.nodes.last().unwrap().q[0].x);
+                if !internal
+                    .iter()
+                    .any(|&j| self.curves[j].ends.contains(&c.ends[start]))
+                {
+                    continue;
+                }
+                cuts.push((i, start, corner, Node { p, q: [q, q] }));
+            }
+            if cuts.len() != 2 {
+                continue;
+            }
+            for (i, start, corner, node) in cuts {
+                let c = &mut self.curves[i];
+                c.nodes.retain(|z| z.q[0].x > overlap);
+                if start == 0 {
+                    c.nodes.insert(0, node);
+                } else {
+                    c.nodes.push(node);
+                }
+                c.ends[start] = corner;
+            }
+            remove.extend(internal);
+        }
+        for i in remove.into_iter().rev() {
+            self.curves.remove(i);
+        }
+    }
+
+    pub(super) fn home(&self, s: usize) -> usize {
+        self.charts[s].map_or(s, |(h, _, _)| h)
+    }
+
+    pub(super) fn in_home(&self, s: usize, q: Vec2) -> Vec2 {
+        self.charts[s].map_or(q, |(_, shift, scale)| shift + Vec2::new(q.x, q.y * scale))
+    }
+
+    pub(super) fn common_charts(&mut self) {
+        for (s, sh) in self.sheets.iter().enumerate() {
+            let Some((Surface::Cylinder(c), angle)) = Self::axial(sh) else {
+                continue;
+            };
+            let SheetMap::Edge {
+                curve: Curve::Line(l),
+            } = &sh.map
+            else {
+                continue;
+            };
+            for h in 0..s {
+                if self.home(h) != h {
+                    continue;
+                }
+                let other = &self.sheets[h];
+                let Some((Surface::Cylinder(d), _)) = Self::axial(other) else {
+                    continue;
+                };
+                if c.radius != d.radius {
+                    continue;
+                }
+                let SheetMap::Edge {
+                    curve: Curve::Line(m),
+                } = &other.map
+                else {
+                    continue;
+                };
+                let phase = c.frame.x.dot(d.frame.y).atan2(c.frame.x.dot(d.frame.x)) / angle;
+                if phase.abs() >= 1.0 {
+                    continue;
+                }
+                let Some(p) = sh.point(Vec2::ZERO) else {
+                    continue;
+                };
+                let y = sh.motion.rate(phase).0.inverse().point(p);
+                let Some(shift) = self.inverse(h, phase, y, None) else {
+                    continue;
+                };
+                let scale = l.dir.dot(m.dir) / m.dir.dot(m.dir);
+                let q = (sh.lo + sh.hi) * 0.5;
+                let at = shift + Vec2::new(q.x, q.y * scale);
+                let Some((a, b)) = self.outward(s, q).zip(self.outward(h, at)) else {
+                    continue;
+                };
+                if a.dot(b) <= 0.0 {
+                    continue;
+                }
+                self.charts[s] = Some((h, shift, scale));
+                break;
+            }
+        }
+    }
+
     /// The outward normal of the wall at sheet `s`'s point `q`: square to the sheet, to the side
     /// the body's own normals there point.
     fn outward(&self, s: usize, q: Vec2) -> Option<Vec3> {
@@ -725,12 +893,20 @@ impl Net<'_> {
                 let mut pts = self
                     .along(c, side, s)
                     .ok_or_else(|| lost("not on its own sheet"))?;
+                let left = if let Some((_, _, scale)) = self.charts[s] {
+                    for q in &mut pts {
+                        *q = self.in_home(s, *q);
+                    }
+                    left == (scale > 0.0)
+                } else {
+                    left
+                };
                 if !left {
                     pts.reverse();
                 }
                 out.push(Half {
                     curve: c,
-                    sheet: s,
+                    sheet: self.home(s),
                     side: Some(side),
                     forward: left,
                     pts,
@@ -2068,6 +2244,41 @@ impl Net<'_> {
         moving::fit::surface_by(&map, &many, lo, hi, size, &care, drops, own, folds, &slides)
     }
 
+    /// A line parallel to the axis sweeps a cylinder. Keep its angular
+    /// parameter unwrapped so different turns of a screw stay distinct.
+    fn axial(sh: &ExactSheet) -> Option<(Surface, f64)> {
+        let SheetMap::Edge {
+            curve: Curve::Line(line),
+        } = &sh.map
+        else {
+            return None;
+        };
+        let (origin, axis, angle) = match sh.motion {
+            Motion::Turn {
+                origin,
+                axis,
+                from,
+                to,
+            } => (origin, axis, to - from),
+            Motion::Screw { screw, from, to } => {
+                (screw.origin, screw.axis, screw.sign * (to - from))
+            }
+            _ => return None,
+        };
+        let axis = axis.unit()?;
+        if line.dir.cross(axis) != Vec3::ZERO {
+            return None;
+        }
+        let start = sh.motion.rate(0.0).0.point(line.origin);
+        let d = start - origin;
+        let radius = d.cross(axis).norm();
+        if radius <= tol::LINEAR {
+            return None;
+        }
+        let frame = Frame::new(origin, axis, d).ok()?;
+        Some((Surface::Cylinder(Cylinder { frame, radius }), angle))
+    }
+
     /// The surface of the face on region `r` of the sheet `sh`, called `title`, and how its parameters lean from the
     /// sheet's: `own` as the region needs, or squared to its border. With `over` it is fitted over those
     /// of its parameters too, which lean as said there.
@@ -2081,6 +2292,9 @@ impl Net<'_> {
     ) -> Result<(Surface, Lean)> {
         if let SheetMap::Cap { surface, tau, .. } = &sh.map {
             return Ok((surface.transformed(&sh.motion.rate(*tau).0), squared));
+        }
+        if let Some((cylinder, _)) = Self::axial(sh) {
+            return Ok((cylinder, Lean::default()));
         }
         let pts = (r.rings.iter().flatten()).flat_map(|&h| &halves[h].pts);
         let (lo, hi) = span(pts.chain([&r.lines[0][0]]));
@@ -2264,11 +2478,16 @@ impl Net<'_> {
             // A fitted sheet's parameters are the sheet's own, and so are a cap's, which is the
             // face's surface moved. A plane reads its own pcurves exactly from its edges.
             let own = fitted || matches!(sh.map, SheetMap::Cap { .. });
+            let axial = Self::axial(sh);
             let uv_of = |q: Vec2| -> Vec2 {
                 if own {
                     lean.to(q)
                 } else {
-                    surface.project(sh.point(q).unwrap_or(Point3::ZERO))
+                    let mut uv = surface.project(sh.point(q).unwrap_or(Point3::ZERO));
+                    if let Some((_, angle)) = &axial {
+                        uv.x = angle * q.x;
+                    }
+                    uv
                 }
             };
             let mut loops = Vec::new();
@@ -3163,6 +3382,7 @@ impl<'a> Stock<'a> {
             net.lose(lost, (out, &walls), &mut open);
         }
         let kept = net.kept();
+        net.join_strips();
         (rep.search.tried, rep.search.open) = (tried, open.len());
         let gap = |net: &Net, open: &[Unmet]| {
             let of = |i: usize| walls[i].and_then(|w| Some((net.place(&w)?.0, w.p)));
