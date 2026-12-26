@@ -246,6 +246,15 @@ fn rising_motion(from: f64, turn: f64, rise: f64) -> Motion {
 
 #[test]
 fn a_rise_shifts_the_shared_wall_along_the_axis() {
+    rising_wall(4.0, 0.15);
+}
+
+#[test]
+fn successive_turns_keep_their_separate_heights() {
+    rising_wall(2.0 * TAU, 0.3);
+}
+
+fn rising_wall(turn: f64, rise: f64) {
     let (a, b, c, h) = (2.4_f64, 3.6_f64, 0.6_f64, 1.2_f64);
     let body = block(
         &Frame::WORLD.translated(Vec3::new(a, -c, 0.0)),
@@ -253,13 +262,14 @@ fn a_rise_shifts_the_shared_wall_along_the_axis() {
         "box",
     )
     .unwrap();
-    let (turn, rise) = (4.0, 0.15);
     let motion = rising_motion(0.0, turn, rise);
     let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
     sound(&swept);
     let phi = (c / b).atan();
     let r2 = b * b + c * c;
-    assert!(2.0 * phi < turn && 2.0 * phi * rise < h && turn + 2.0 * (c / a).atan() < TAU);
+    let width = 2.0 * (c / a).atan();
+    assert!(2.0 * phi < turn && 2.0 * phi * rise < h);
+    assert!(turn + width < TAU || h + width * rise < TAU * rise);
     // Unroll the cylinder of radius r into angle and height. Each
     // angular interval of width w sweeps area h*(turn+w)+rise*turn*w.
     // For r>b the two intervals leave a gap g=2 acos(b/r); subtract
