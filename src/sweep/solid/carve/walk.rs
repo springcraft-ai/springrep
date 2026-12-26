@@ -6061,11 +6061,11 @@ impl<'a> Net<'a> {
                 let (_, shift, scale) = self.charts[m].unwrap_or((m, Vec2::ZERO, 1.0));
                 let v = (at.y - shift.y) / scale;
                 let sh = &self.sheets[m];
-                if sh.lo.y <= v
-                    && v <= sh.hi.y
-                    && sh
-                        .point(Vec2::new(tau, v))
-                        .is_some_and(|p| p.dist(z.p) <= tol::LINEAR)
+                // Test the nearest point on the finite end itself:
+                // a lifted corner can round beyond its parameter range.
+                if sh
+                    .point(Vec2::new(tau, v.clamp(sh.lo.y, sh.hi.y)))
+                    .is_some_and(|p| p.dist(z.p) <= tol::LINEAR)
                 {
                     return true;
                 }

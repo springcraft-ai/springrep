@@ -216,13 +216,24 @@ fn a_long_turn_joins_the_outer_walls_on_one_cylinder() {
 }
 
 fn turned_box(a: f64, b: f64, c: f64, h: f64, angle: f64) {
+    let from = if angle < 0.0 { -angle / 2.0 } else { 0.0 };
+    turned_at(a, b, c, h, angle, from, 0.0);
+}
+
+#[test]
+fn a_common_cylinder_keeps_its_rims_at_a_shifted_height_and_phase() {
+    for from in [0.0, 150f64.to_radians()] {
+        turned_at(2.4, 3.6, 0.6, 1.2, 150f64.to_radians(), from, 0.9);
+    }
+}
+
+fn turned_at(a: f64, b: f64, c: f64, h: f64, angle: f64, from: f64, z: f64) {
     let body = block(
-        &Frame::WORLD.translated(Vec3::new(a, -c, 0.0)),
+        &Frame::WORLD.translated(Vec3::new(a, -c, z)),
         Vec3::new(b - a, 2.0 * c, h),
         "box",
     )
     .unwrap();
-    let from = if angle < 0.0 { -angle / 2.0 } else { 0.0 };
     let motion = Motion::Turn {
         origin: Point3::ZERO,
         axis: Vec3::Z,

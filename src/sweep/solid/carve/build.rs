@@ -475,13 +475,10 @@ impl Net<'_> {
                 if phase.abs() >= 1.0 || (1.0 + phase.abs()) * angle.abs() >= 2.0 * PI {
                     continue;
                 }
-                let Some(p) = sh.point(Vec2::ZERO) else {
-                    continue;
-                };
-                let y = sh.motion.rate(phase).0.inverse().point(p);
-                let Some(shift) = self.inverse(h, phase, y, None) else {
-                    continue;
-                };
+                // A turn preserves axial height. Subtract the two
+                // origins before projecting, without a round trip
+                // through the starting and inverse poses.
+                let shift = Vec2::new(phase, (l.origin - m.origin).dot(m.dir) / m.dir.dot(m.dir));
                 let scale = l.dir.dot(m.dir) / m.dir.dot(m.dir);
                 let q = (sh.lo + sh.hi) * 0.5;
                 let at = (other.lo + other.hi) * 0.5;
@@ -2330,8 +2327,8 @@ impl Net<'_> {
         moving::fit::surface_by(&map, &many, lo, hi, size, &care, drops, own, folds, &slides)
     }
 
-    /// A line parallel to the axis sweeps a cylinder. Keep its angular
-    /// parameter unwrapped so different turns of a screw stay distinct.
+    /// Compare radii and phase differences in the body frame. Applying
+    /// the same initial rotation to both can round equal radii apart.
     fn axial(sh: &ExactSheet) -> Option<(Surface, f64)> {
         let SheetMap::Edge {
             curve: Curve::Line(line),
@@ -2355,8 +2352,7 @@ impl Net<'_> {
         if line.dir.cross(axis) != Vec3::ZERO {
             return None;
         }
-        let start = sh.motion.rate(0.0).0.point(line.origin);
-        let d = start - origin;
+        let d = line.origin - origin;
         let radius = d.cross(axis).norm();
         if radius <= tol::LINEAR {
             return None;
