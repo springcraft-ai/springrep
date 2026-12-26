@@ -4,6 +4,8 @@
 
 When checking a steady sweep for crossings, the search skips groups of
 chords whose boxes are disjoint in the plane of the motion's orbits.
+For straight edges under a turn, it solves for equal squared radii at
+the same height, so it can find two crossings between samples.
 
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs

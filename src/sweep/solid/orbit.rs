@@ -4,7 +4,7 @@
 //! two sheets, or of one sheet twice. An orbit is named by two lengths the motion keeps, so the
 //! curves are drawn in the plane of those two, and the sheets cross where the drawings do.
 
-use std::f64::consts::TAU;
+use std::{cell::OnceCell, f64::consts::TAU};
 
 use super::sheet::Steady;
 use crate::{
@@ -130,25 +130,113 @@ fn crossing(
     None
 }
 
+struct Segment {
+    start: Vec3,
+    delta: Vec3,
+    height: f64,
+    ends: [Vec2; 2],
+}
+
+fn segment(motion: &Steady, (curve, (lo, hi)): &Swept) -> Option<Segment> {
+    let (Steady::Turn { origin, axis, .. }, Curve::Line(_)) = (motion, curve) else {
+        return None;
+    };
+    let [a, b] = [*lo, *hi].map(|t| curve.eval(t) - *origin);
+    let ends = [a, b].map(|p| Vec2::new(p.cross(*axis).norm(), p.dot(*axis)));
+    Some(Segment {
+        start: a,
+        delta: b - a,
+        height: (b - a).dot(*axis),
+        ends,
+    })
+}
+
+/// Straight generators under a turn. At a common height the square of
+/// each radius is quadratic. Parameterise by the segment with the
+/// smaller height change, so the other parameter changes no faster.
+/// This includes a level segment, which may pass the same radius twice.
+fn turning_lines(axis: Vec3, span: f64, a: &Segment, b: &Segment, near: f64, slack: f64) -> bool {
+    let (a, b) = if a.height.abs() <= b.height.abs() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    if b.height == 0.0 {
+        return false;
+    }
+    let offset = (a.start - b.start).dot(axis) / b.height;
+    let slope = a.height / b.height;
+    if offset.min(offset + slope) > 1.0 || offset.max(offset + slope) < 0.0 {
+        return false;
+    }
+    let (p, u) = (a.start.cross(axis), a.delta.cross(axis));
+    let (q, v) = (
+        (b.start + b.delta * offset).cross(axis),
+        b.delta.cross(axis) * slope,
+    );
+    // |p+tu|² - |q+tv|² = A t² + 2 B t + C.
+    let aa = (u - v).dot(u + v);
+    let bb = p.dot(u) - q.dot(v);
+    let cc = (p - q).dot(p + q);
+    let disc = bb * bb - aa * cc;
+    // Equal graphs and double roots do not cross.
+    if disc <= 0.0 {
+        return false;
+    }
+    let root = -bb - disc.sqrt().copysign(bb);
+    for t in [cc / root, root / aa] {
+        let s = offset + slope * t;
+        if !(0.0..=1.0).contains(&t) || !(0.0..=1.0).contains(&s) {
+            continue;
+        }
+        let x = a.start + a.delta * t;
+        let y = b.start + b.delta * s;
+        let at = Vec2::new(x.cross(axis).norm(), x.dot(axis));
+        if a.ends.iter().chain(&b.ends).any(|end| end.dist(at) <= near) {
+            continue;
+        }
+        let (x, y) = (x.cross(axis), y.cross(axis));
+        let lag = axis.dot(x.cross(y)).atan2(x.dot(y)).abs();
+        if [lag, TAU - lag]
+            .into_iter()
+            .any(|d| d > slack && d < span - slack)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether two of the faces that `curves` sweep under `motion`, or one of them twice, hold one
 /// point away from the curves' ends: the drawings cross, at points less than the motion's span
 /// apart along their orbit. `size` is the body's.
 pub(super) fn crossed(motion: &Steady, curves: &[Swept], size: f64) -> bool {
     let span = motion.span();
-    let drawings: Vec<Drawing> = curves.iter().map(|c| draw(motion, c)).collect();
+    let near = 1e-6 * size;
+    let slack = 1e-6 * span;
+    let drawings: Vec<_> = curves
+        .iter()
+        .map(|c| (segment(motion, c), OnceCell::new()))
+        .collect();
     let turn = turn_of(motion);
     let turns = match turn {
         Some(_) => (span / TAU).ceil() as i32 + 1,
         None => 0,
     };
-    let near = 1e-6 * size;
-    let slack = 1e-6 * span;
     let param = |c: usize, m: usize, s: f64| {
         let (t0, t1) = curves[c].1;
         t0 + (t1 - t0) * (m as f64 + s) / SAMPLES as f64
     };
     for (i, a) in drawings.iter().enumerate() {
         for (j, b) in drawings.iter().enumerate().skip(i) {
+            if let (Steady::Turn { axis, .. }, Some(x), Some(y)) = (motion, &a.0, &b.0) {
+                if i != j && turning_lines(*axis, span, x, y, near, slack) {
+                    return true;
+                }
+                continue;
+            }
+            let a = a.1.get_or_init(|| draw(motion, &curves[i]));
+            let b = b.1.get_or_init(|| draw(motion, &curves[j]));
             for k in -turns..=turns {
                 let (shift, lag) = turn.map_or((Vec2::ZERO, 0.0), |(s, p)| {
                     (s * f64::from(k), p * f64::from(k))
@@ -246,6 +334,32 @@ mod tests {
 
     use super::*;
     use crate::geom::Line;
+
+    #[test]
+    fn a_turn_can_cross_twice_between_two_nearby_heights() {
+        let motion = Steady::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            from: 0.0,
+            angle: PI,
+        };
+        let segment = |origin: Vec3, dir: Vec3| {
+            (
+                Curve::Line(Line {
+                    origin,
+                    dir: dir.unit().unwrap(),
+                }),
+                (0.0, dir.norm()),
+            )
+        };
+        // Radius squared 1+z² against (3/5 + 4z/5 + delta)².
+        // At delta zero the difference is (3z-4)²/25. The second
+        // generator is on the negative y axis to separate the phases.
+        let a = segment(Vec3::X, Vec3::new(0.0, 2.0, 2.0));
+        let b = |delta| segment(-Vec3::Y * (0.6 + delta), Vec3::new(0.0, -1.6, 2.0));
+        assert!(!crossed(&motion, &[a.clone(), b(-tol::LINEAR)], 3.0));
+        assert!(crossed(&motion, &[a, b(tol::LINEAR)], 3.0));
+    }
 
     #[test]
     fn sheets_cross_where_two_points_share_an_orbit_within_the_span() {
