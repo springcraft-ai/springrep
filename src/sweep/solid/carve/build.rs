@@ -47,7 +47,7 @@ use crate::{
         sew::{self, OutFace, PieceGeom},
     },
     ctx::Ctx as Run,
-    geom::{BSpline, Curve, FirstForm, Surface},
+    geom::{BSpline, Curve, Extrusion, FirstForm, Revolution, Surface},
     hash::HashMap,
     math::{Point3, Vec2, Vec3},
     measure,
@@ -56,6 +56,7 @@ use crate::{
         solid::{
             grazing::FIT,
             moving::{self, ClosedForm, ruled},
+            sheet::Steady,
             trim::sheets::{ExactSheet, Over, Owner, SheetMap},
         },
     },
@@ -65,6 +66,94 @@ use crate::{
         pcurve::{Extent, LEAST, SPLINE_FIT, extent, fit_spline_beside, fit_spline_within},
     },
 };
+
+/// From an instant and a generator parameter to the surface's own
+/// coordinates. In particular the instant stays lifted across a seam.
+#[derive(Clone, Copy)]
+enum Chart {
+    Fit(Lean),
+    Generator {
+        origin: Vec2,
+        time: Vec2,
+        across: Vec2,
+    },
+}
+
+impl Chart {
+    fn to(self, q: Vec2) -> Vec2 {
+        match self {
+            Self::Fit(l) => l.to(q),
+            Self::Generator {
+                origin,
+                time,
+                across,
+            } => origin + time * q.x + across * q.y,
+        }
+    }
+
+    fn edge(sh: &ExactSheet) -> Option<(Surface, Self)> {
+        let SheetMap::Edge { curve } = &sh.map else {
+            return None;
+        };
+        let steady = Steady::of(&sh.motion)?;
+        if let Steady::Screw { screw, .. } = &steady
+            && !matches!(curve, Curve::Line(l) if l.dir.cross(screw.axis) == Vec3::ZERO)
+        {
+            return None;
+        }
+        let span = steady.span();
+        let range = (sh.lo.y, sh.hi.y);
+        let curve = curve.transformed(&steady.pose0());
+        let simple = match (&steady, &curve) {
+            (Steady::Slide { .. }, Curve::Line(_)) => true,
+            (Steady::Slide { by }, Curve::Circle(c)) => c.frame.z.cross(*by) == Vec3::ZERO,
+            (Steady::Turn { axis, .. }, Curve::Line(l)) => l.dir.cross(*axis) == Vec3::ZERO,
+            (Steady::Screw { .. }, _) => true,
+            _ => false,
+        };
+        if simple {
+            let sheet = steady.sheet(&curve, range, range).ok()?;
+            if sheet.affine && !matches!(sheet.surface, Surface::Nurbs(_)) {
+                return Some((
+                    sheet.surface,
+                    Self::Generator {
+                        origin: sheet.origin,
+                        time: sheet.along * span,
+                        across: sheet.across,
+                    },
+                ));
+            }
+        }
+        let (surface, time, across) = match steady {
+            Steady::Slide { by } => (
+                Surface::Extrusion(Box::new(Extrusion {
+                    curve,
+                    dir: by.unit()?,
+                })),
+                Vec2::new(0.0, span),
+                Vec2::new(1.0, 0.0),
+            ),
+            Steady::Turn { origin, axis, .. } => (
+                Surface::Revolution(Box::new(Revolution {
+                    curve,
+                    origin,
+                    axis,
+                })),
+                Vec2::new(span, 0.0),
+                Vec2::new(0.0, 1.0),
+            ),
+            Steady::Screw { .. } => return None,
+        };
+        Some((
+            surface,
+            Self::Generator {
+                origin: Vec2::ZERO,
+                time,
+                across,
+            },
+        ))
+    }
+}
 
 /// What a sweep by carving found on the way, for a test to check or print.
 #[derive(Default)]
@@ -2155,9 +2244,15 @@ impl Net<'_> {
         size: f64,
         [own, squared]: [Lean; 2],
         over: Option<(Extent, Lean)>,
-    ) -> Result<(Surface, Lean)> {
+    ) -> Result<(Surface, Chart)> {
         if let SheetMap::Cap { surface, tau, .. } = &sh.map {
-            return Ok((surface.transformed(&sh.motion.rate(*tau).0), squared));
+            return Ok((
+                surface.transformed(&sh.motion.rate(*tau).0),
+                Chart::Fit(squared),
+            ));
+        }
+        if let Some(made) = Chart::edge(sh) {
+            return Ok(made);
         }
         let pts = (r.rings.iter().flatten()).flat_map(|&h| &halves[h].pts);
         let (lo, hi) = span(pts.chain([&r.lines[0][0]]));
@@ -2188,7 +2283,7 @@ impl Net<'_> {
                 continue;
             }
             let laid = Laid::new(sh, r, (lo, hi), by, over.map(|x| x.0));
-            made = Net::fitted(&laid, size, &drops).map(|s| (s, by.0));
+            made = Net::fitted(&laid, size, &drops).map(|s| (s, Chart::Fit(by.0)));
             if !matches!(made, Err(Error::Numerical(_))) {
                 break;
             }
@@ -2213,14 +2308,15 @@ impl Net<'_> {
         r: &Region,
         halves: &[Half],
         pieces: &[PieceGeom],
-        made: (Surface, Lean),
-        again: impl Fn((Extent, Lean)) -> Result<(Surface, Lean)>,
-    ) -> Result<(Surface, Lean, Vec<UvMap>)> {
+        made: (Surface, Chart),
+        again: impl Fn((Extent, Lean)) -> Result<(Surface, Chart)>,
+    ) -> Result<(Surface, Chart, Vec<UvMap>)> {
         let (mut surface, mut lean) = made;
         let mut tries = moving::region::AGAIN;
         loop {
             self.run.poll()?;
-            let own = matches!(surface, Surface::Nurbs(_))
+            let own = matches!(lean, Chart::Generator { .. })
+                || matches!(surface, Surface::Nurbs(_))
                 || matches!(self.sheets[r.sheet].map, SheetMap::Cap { .. });
             let drawn = own && !matches!(surface, Surface::Plane(_));
             let within = extent(&surface);
@@ -2275,7 +2371,10 @@ impl Net<'_> {
                 )));
             }
             tries -= 1;
-            (surface, lean) = again((moving::region::past(from, to), lean))?;
+            let Chart::Fit(by) = lean else {
+                return Err(unsupported("a bounded generator surface"));
+            };
+            (surface, lean) = again((moving::region::past(from, to), by))?;
         }
     }
 
@@ -2340,7 +2439,9 @@ impl Net<'_> {
                 .ok_or_else(|| unsupported("a region with no normal"))?;
             // A fitted sheet's parameters are the sheet's own, and so are a cap's, which is the
             // face's surface moved. A plane reads its own pcurves exactly from its edges.
-            let own = fitted || matches!(sh.map, SheetMap::Cap { .. });
+            let own = matches!(lean, Chart::Generator { .. })
+                || fitted
+                || matches!(sh.map, SheetMap::Cap { .. });
             let uv_of = |q: Vec2| -> Vec2 {
                 if own {
                     lean.to(q)
@@ -3487,6 +3588,39 @@ impl<'a> Stock<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cylinder_of_an_axial_edge_keeps_every_turn_of_a_reversed_screw() {
+        let frame = crate::math::Frame::WORLD.translated(Vec3::X * 2.0);
+        let body = crate::primitive::block(&frame, Vec3::new(1.0, 1.0, 1.0), "box").unwrap();
+        let motion = Motion::Screw {
+            screw: crate::sweep::Helix {
+                origin: Vec3::ZERO,
+                axis: Vec3::Z,
+                rise: 0.5,
+                sign: -1.0,
+            },
+            from: PI,
+            to: -3.0 * PI,
+        };
+        let mut count = 0;
+        for sh in moving::all_sheets(&body, &motion).unwrap().unwrap() {
+            let Some((surface, chart)) = Chart::edge(&sh) else {
+                continue;
+            };
+            assert!(matches!(surface, Surface::Cylinder(_)));
+            let start = chart.to(sh.lo);
+            let end = chart.to(Vec2::new(1.0, sh.lo.y));
+            assert!((end.x - start.x - 4.0 * PI).abs() <= tol::ANGULAR);
+            assert!((end.y - start.y + 2.0 * PI).abs() <= tol::LINEAR);
+            for q in [sh.lo, sh.hi, (sh.lo + sh.hi) * 0.5] {
+                let uv = chart.to(q);
+                assert!(surface.eval(uv.x, uv.y).dist(sh.point(q).unwrap()) <= tol::LINEAR);
+            }
+            count += 1;
+        }
+        assert_eq!(count, 4);
+    }
 
     // The two runs of a crease leave its tip up and down the second parameter and bend away from the
     // wall, on the left of the one that comes and the one that goes: x = y² with the wall where x is less.
