@@ -2189,6 +2189,17 @@ impl Net<'_> {
     /// that no points put in fit. An end that is eased is moved over its own stretch alone, by the cubic
     /// that is level at both ends of it.
     pub(super) fn edge(&self, c: &WallCurve, ends: [Point3; 2]) -> Result<(Curve, Vec<Node>, f64)> {
+        self.fit_edge(c, ends, None)
+    }
+
+    /// Where another sheet takes over a side of the edge it needs the
+    /// parameter of each node on the fitted curve, after moving its ends.
+    pub(super) fn fit_edge(
+        &self,
+        c: &WallCurve,
+        ends: [Point3; 2],
+        parameters: Option<&mut Vec<f64>>,
+    ) -> Result<(Curve, Vec<Node>, f64)> {
         let sys = c.sys;
         let mut nodes = c.nodes.clone();
         let mut steps: Vec<Step> = nodes[1..].iter().map(|_| Step::default()).collect();
@@ -2252,20 +2263,32 @@ impl Net<'_> {
             }
             steps = after;
             if next.len() == nodes.len() {
+                let mut times = ts;
                 // Exact points enough that a face's drawing of the edge guesses none between
                 // them: near a swallowtail a guess comes down on another of the sheet's folds.
                 while nodes.len() <= LEAST {
                     let mut more = vec![nodes[0]];
                     let mut after = Vec::with_capacity(2 * steps.len());
-                    for (w, step) in nodes.windows(2).zip(steps) {
+                    let mut refined = Vec::new();
+                    for (j, (w, step)) in nodes.windows(2).zip(steps).enumerate() {
+                        if parameters.is_some() {
+                            refined.push(times[j]);
+                        }
                         match step.middle(|| self.halfway(sys, &w[0], &w[1])) {
                             Some(mid) => {
+                                if parameters.is_some() {
+                                    refined.push(spline.project(mid.p, times[j], times[j + 1]));
+                                }
                                 more.push(mid);
                                 after.extend(step.halves());
                             }
                             None => after.push(step),
                         }
                         more.push(w[1]);
+                    }
+                    if parameters.is_some() {
+                        refined.push(whole);
+                        times = refined;
                     }
                     steps = after;
                     if more.len() == nodes.len() {
@@ -2275,6 +2298,9 @@ impl Net<'_> {
                 }
                 nodes[0].p = ends[0];
                 nodes.last_mut().unwrap().p = ends[1];
+                if let Some(out) = parameters {
+                    *out = times;
+                }
                 return Ok((spline, nodes, whole));
             }
             nodes = next;
@@ -3727,6 +3753,60 @@ impl<'a> Stock<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transferred_side_follows_the_edge_between_its_new_corners() {
+        let body = crate::primitive::block(&Frame::WORLD, Vec3::new(1.0, 2.0, 3.0), "box").unwrap();
+        let motion = Motion::Slide(Vec3::new(2.0, -1.0, 1.0));
+        moved(&Run::NONE, &body, &motion, &mut |stock| {
+            let mut report = Report::default();
+            let side = 0.5 / 3f64.sqrt();
+            let cut = stock.cut((side, side), &mut report)?.unwrap();
+            let mut plan = stock.plan(&cut, &[], &mut report).map_err(Refusal::error)?;
+            let net = &mut plan.net;
+            let h = plan
+                .halves
+                .iter()
+                .position(|half| {
+                    matches!(net.sheets[half.sheet].map, SheetMap::Cap { .. })
+                        && matches!(net.curves[half.curve].sys, Sys::On(_, Con::Tau(_)))
+                })
+                .unwrap();
+            let half = &mut plan.halves[h];
+            half.side = None;
+            let (s, c) = (half.sheet, half.curve);
+            let [a, b] = net.curves[c].ends;
+            let (_, u, v) = net.sheets[s].d1(half.pts[0]).unwrap();
+            // Translate a straight edge in the cap, perpendicular to itself.
+            // Its original trace stays put. Even the added interior points
+            // on the transferred side must follow the translation.
+            let across = u
+                .cross(v)
+                .cross(net.corners[b].p - net.corners[a].p)
+                .unit()
+                .unwrap();
+            for k in [a, b] {
+                net.corners[k].p += across * (0.5 * tol::LINEAR);
+            }
+            let start = net.corners[a].p;
+            net.redrawn(
+                c,
+                &mut Built {
+                    halves: &mut plan.halves,
+                    pieces: &mut plan.pieces,
+                    regions: &mut plan.regions,
+                },
+            )?;
+            let pts = &plan.halves[h].pts;
+            assert!(pts.len() > LEAST);
+            for &q in pts {
+                let p = net.sheets[s].point(q).unwrap();
+                assert!(across.dot(p - start).abs() <= FIT);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn a_contact_is_a_corner_only_where_a_curve_ends() {

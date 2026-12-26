@@ -531,7 +531,7 @@ impl Net<'_> {
     }
 
     /// The edge of curve `c` made anew between its corners, and its halves' places with it.
-    fn redrawn(&mut self, c: usize, on: &mut Built) -> Result<()> {
+    pub(super) fn redrawn(&mut self, c: usize, on: &mut Built) -> Result<()> {
         // Its own end points: an edge is moved to its corners from those.
         let sys = self.curves[c].sys;
         let last = self.curves[c].nodes.len() - 1;
@@ -542,8 +542,10 @@ impl Net<'_> {
             }
         }
         let own = &self.curves[c];
-        let made = self.edge(own, own.ends.map(|v| self.corners[v].p))?;
+        let mut times = Vec::new();
+        let made = self.fit_edge(own, own.ends.map(|v| self.corners[v].p), Some(&mut times))?;
         on.pieces[c] = self.curves[c].drawn(made);
+        debug_assert_eq!(times.len(), self.curves[c].nodes.len());
         for x in self.uses(c, on) {
             let nodes = &self.curves[c].nodes;
             let along = lengths(nodes);
@@ -551,13 +553,21 @@ impl Net<'_> {
             let half = &on.halves[x];
             let at = self.laid(half);
             let mut pts = Vec::with_capacity(nodes.len());
-            for (z, s) in nodes.iter().zip(&along) {
+            for ((z, s), &t) in nodes.iter().zip(&along).zip(&times) {
                 let share = if half.forward {
                     s / whole
                 } else {
                     1.0 - s / whole
                 };
-                let q = self.placed(half, z, along_line(half, &at, share).1)?;
+                let near = along_line(half, &at, share).1;
+                // A transferred half follows the edge brought to its new
+                // corners. The original trace may be farther away.
+                let q = if half.side.is_none() {
+                    let curve = on.pieces[c].curve.as_ref().unwrap();
+                    self.foot(half.sheet, curve.eval(t), near)?
+                } else {
+                    self.placed(half, z, near)?
+                };
                 pts.push(q.ok_or_else(|| {
                     unsupported(&format!(
                         "the curve {} is not on {} where a face beside it is narrower than the tolerance",

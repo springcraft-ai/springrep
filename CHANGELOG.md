@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+When a narrow face closes, an adjacent face taking over an edge
+now follows the fitted edge all the way to its new corners.
+
 For two successive steady motions the carve evaluates an edge's
 return to a plane directly, including where the two contacts merge.
 
