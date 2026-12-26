@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+When a screw carries two axial edges over the same cylindrical wall,
+the carve can share their overlapping strips and follow the exposed
+rim up to the end of the motion.
+
 On cones and cylinders under steady motion the carve can follow both
 grazing curves across the full height when every circle has two distinct
 grazing points, including where a curve passes the surface seam.

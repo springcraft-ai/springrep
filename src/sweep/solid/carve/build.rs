@@ -428,7 +428,10 @@ impl Net<'_> {
     }
 
     pub(super) fn common_charts(&mut self) {
-        if !matches!(self.carve.motion, Motion::Turn { .. }) {
+        if !matches!(
+            self.carve.motion,
+            Motion::Turn { .. } | Motion::Screw { .. }
+        ) {
             return;
         }
         // Along a line parallel to the axis the velocity and the two

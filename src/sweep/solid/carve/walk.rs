@@ -6044,6 +6044,45 @@ impl<'a> Net<'a> {
     /// points meet to rounding, and the slope alone opens a gap that the sheet's bend closes.
     pub(super) fn one_contact(&self, sys: Sys, z: &Node) -> bool {
         let Sys::Cross(a, b) = sys else { return false };
+        // A vertex trajectory may be named by an edge ending on a
+        // strip. Inside a mate's domain it is already accounted for
+        // by the shared rim, even when that mate arrives later.
+        if !self.members.is_empty() {
+            for (s, strip, q) in [(a, b, z.q[0]), (b, a, z.q[1])] {
+                let Some(e) = self.edge_of(s) else { continue };
+                let range = self.edges[e].range;
+                for v in [range.0, range.1] {
+                    if self.sheets[s]
+                        .point(Vec2::new(q.x, v))
+                        .is_none_or(|p| p.dist(z.p) > tol::LINEAR)
+                    {
+                        continue;
+                    }
+                    for (owner, mate, y) in self.rims(s, Con::Par(v)) {
+                        if mate != strip {
+                            continue;
+                        }
+                        let (lo, hi) = self.domain_of_strip(mate);
+                        if !(lo.y < y && y < hi.y) {
+                            continue;
+                        }
+                        // This rim also reaches the mate's first or
+                        // last instant. Test the finite strip in space
+                        // so a rounded phase cannot start a second walk.
+                        let t = self.domain_of_strip(owner).0.x + q.x;
+                        let (_, shift, scale) =
+                            self.charts[mate].unwrap_or((mate, Vec2::ZERO, 1.0));
+                        let other = Vec2::new((t - shift.x).clamp(0.0, 1.0), (y - shift.y) / scale);
+                        if self.sheets[mate]
+                            .point(other)
+                            .is_some_and(|p| p.dist(z.p) <= tol::LINEAR)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
         // A cap can meet a strip along the end of another member.
         // That contact is already named by the member's Tau border,
         // including where the union makes the border interior.
