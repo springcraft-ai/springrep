@@ -195,6 +195,75 @@ fn a_carved_turn_back_across_zero_keeps_the_outer_cylinder() {
 }
 
 #[test]
+fn a_rise_shifts_the_shared_wall_along_the_axis() {
+    let (a, b, c, h) = (2.4_f64, 3.6_f64, 0.6_f64, 1.2_f64);
+    let body = block(
+        &Frame::WORLD.translated(Vec3::new(a, -c, 0.0)),
+        Vec3::new(b - a, 2.0 * c, h),
+        "box",
+    )
+    .unwrap();
+    let (turn, rise) = (4.0, 0.15);
+    let motion = Motion::Screw {
+        screw: crate::sweep::Helix {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            rise,
+            sign: 1.0,
+        },
+        from: 0.0,
+        to: turn,
+    };
+    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    let phi = (c / b).atan();
+    let r2 = b * b + c * c;
+    assert!(2.0 * phi < turn && 2.0 * phi * rise < h && turn + 2.0 * (c / a).atan() < TAU);
+    // Unroll the cylinder of radius r into angle and height. Each
+    // angular interval of width w sweeps area h*(turn+w)+rise*turn*w.
+    // For r>b the two intervals leave a gap g=2 acos(b/r); subtract
+    // their overlap (turn-g)*(h-rise*g). Integrate g and g² against
+    // r dr from b to the outer radius by parts.
+    let one = phi * r2 - b * c;
+    let two = 2.0 * phi * phi * r2 - 4.0 * b * b * (phi * c / b + phi.cos().ln());
+    let base = 2.0 * c * (b - a);
+    let volume = h * (base + turn * (r2 - a * a) / 2.0 + one) + rise * (turn * (base + one) - two);
+    let relative = tol::LINEAR / h;
+    volume_within(&swept, volume, relative * volume);
+    // The two outer helical strips overlap through turn-gap radians.
+    // At either end a vertical step of height rise*g remains over
+    // the gap. A horizontal edge sweeps hypot(x,rise) per radian
+    // per unit length at distance x along it from its nearest point
+    // to the axis. The inner edges sweep for g radians apiece.
+    let gap = 2.0 * phi;
+    let cylinders = a * h * turn + r2.sqrt() * (h * (turn + gap) + rise * gap * (turn - gap));
+    let caps = 2.0 * base + 2.0 * h * (b - a + c);
+    let primitive = |x: f64| (x * x.hypot(rise) + rise * rise * (x / rise).asinh()) / 2.0;
+    let outer = 2.0 * turn * (primitive(c) + primitive(b) - primitive(a));
+    let inner = crate::numeric::integrate(
+        &mut |y| 4.0 * (y / b).atan() * (y.hypot(rise) + rise),
+        0.0,
+        c,
+        tol::LINEAR * c,
+    );
+    let area = cylinders + caps + outer + inner;
+    let got = measure::area(&swept);
+    assert!(
+        (got - area).abs() <= relative * area,
+        "{got} against {area}"
+    );
+    assert_eq!(
+        swept
+            .face_ids()
+            .filter(|&f| matches!(&swept.face(f).surface,
+        Surface::Cylinder(cyl) if (cyl.radius-r2.sqrt()).abs()<=tol::LINEAR))
+            .count(),
+        1
+    );
+    holds_the_points(&swept, &body, &motion, &[0.0, 0.5, 1.0]);
+}
+
+#[test]
 fn a_short_turn_leaves_two_separate_arcs_on_the_outer_cylinder() {
     turned_box(2.0, 3.0, 1.0, 2.0, PI / 8.0);
 }

@@ -428,9 +428,11 @@ impl Net<'_> {
     }
 
     pub(super) fn common_charts(&mut self) {
-        if !matches!(self.carve.motion, Motion::Turn { .. }) {
-            return;
-        }
+        let rise = match self.carve.motion {
+            Motion::Turn { .. } => 0.0,
+            Motion::Screw { screw, from, to } => screw.rise * (to - from),
+            _ => return,
+        };
         // Along a line parallel to the axis the velocity and the two
         // plane normals are constant in body coordinates. One local
         // test therefore covers the entire open strip.
@@ -475,10 +477,11 @@ impl Net<'_> {
                 if phase.abs() >= 1.0 || (1.0 + phase.abs()) * angle.abs() >= 2.0 * PI {
                     continue;
                 }
-                // A turn preserves axial height. Subtract the two
-                // origins before projecting, without a round trip
-                // through the starting and inverse poses.
-                let shift = Vec2::new(phase, (l.origin - m.origin).dot(m.dir) / m.dir.dot(m.dir));
+                // At the same angle the home strip has travelled
+                // `phase` further in time. Subtract that extra rise
+                // before projecting onto its axial parameter.
+                let delta = l.origin - m.origin - c.frame.z * (phase * rise);
+                let shift = Vec2::new(phase, delta.dot(m.dir) / m.dir.dot(m.dir));
                 let scale = l.dir.dot(m.dir) / m.dir.dot(m.dir);
                 let q = (sh.lo + sh.hi) * 0.5;
                 let at = (other.lo + other.hi) * 0.5;
