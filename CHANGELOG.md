@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Measuring spline faces with many knot spans is faster. Along a parameter
+line, looking up the polynomial for a span now takes the same time however
+many spans the integral has crossed.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in

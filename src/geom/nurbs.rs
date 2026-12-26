@@ -1259,9 +1259,10 @@ pub struct IsoLine<'a> {
     /// Where the span polynomials evaluate the surface: the held parameter's span, its local
     /// parameter about the span's nearer end, that end, and the span's width.
     held: Option<(usize, f64, usize, f64)>,
-    /// For each free span and end used so far, the span polynomial with the held parameter put
-    /// in: the homogeneous point's series and its held derivative's, by power of the free one.
-    series: RefCell<Vec<(usize, usize, IsoSeries)>>,
+    /// The last free span used at each end and its polynomial with the held parameter put in.
+    /// A rule visits both ends of a span before moving to the next. Searching all earlier spans
+    /// would make each lookup cost more as the rule advances.
+    series: RefCell<[(usize, IsoSeries); 2]>,
     /// The free span the span polynomials last evaluated the line on, `usize::MAX` before the
     /// first: a rule along the line takes its points span by span.
     last_span: Cell<usize>,
@@ -1311,14 +1312,11 @@ impl IsoLine<'_> {
         let x = (t - free.knots[i]) / h;
         let (x, end) = if x > 0.5 { (x - 1.0, 1) } else { (x, 0) };
         let mut cache = self.series.borrow_mut();
-        let k = match cache.iter().position(|c| c.0 == i && c.1 == end) {
-            Some(k) => k,
-            None => {
-                cache.push((i, end, self.collapse(i, end)));
-                cache.len() - 1
-            }
-        };
-        let c = &cache[k].2;
+        let (span, c) = &mut cache[end];
+        if *span != i {
+            self.collapse(i, end, c);
+            *span = i;
+        }
         let p = c.len() - 1;
         let (mut a0, mut a1, mut a2) = (c[p][0], c[p][1], [0.0; 4]);
         for k in (0..p).rev() {
@@ -1340,7 +1338,7 @@ impl IsoLine<'_> {
     }
 
     /// The span polynomial over free span `i` about its end `end`, the held parameter put in.
-    fn collapse(&self, i: usize, end: usize) -> IsoSeries {
+    fn collapse(&self, i: usize, end: usize, out: &mut IsoSeries) {
         let s = self.surface;
         let (hi, hx, he, hw) = self.held.expect("a polynomial iso line");
         let (pu, pv) = (s.bu.degree, s.bv.degree);
@@ -1357,19 +1355,18 @@ impl IsoLine<'_> {
                 c[f * (pv + 1) + g]
             }
         };
-        (0..=pf)
-            .map(|f| {
-                let (mut val, mut der) = (at(f, ph), [0.0; 4]);
-                for g in (0..ph).rev() {
-                    let next = at(f, g);
-                    for j in 0..4 {
-                        der[j] = der[j] * hx + val[j];
-                        val[j] = val[j] * hx + next[j];
-                    }
+        out.clear();
+        out.extend((0..=pf).map(|f| {
+            let (mut val, mut der) = (at(f, ph), [0.0; 4]);
+            for g in (0..ph).rev() {
+                let next = at(f, g);
+                for j in 0..4 {
+                    der[j] = der[j] * hx + val[j];
+                    val[j] = val[j] * hx + next[j];
                 }
-                [val, der.map(|d| d / hw)]
-            })
-            .collect()
+            }
+            [val, der.map(|d| d / hw)]
+        }));
     }
 
     #[inline(always)]
@@ -2080,7 +2077,7 @@ impl NurbsSurface {
                 origin: Vec3::ZERO,
                 rows: Vec::new(),
                 held: Some((i, x, end, w)),
-                series: RefCell::new(Vec::new()),
+                series: RefCell::new(std::array::from_fn(|_| (usize::MAX, Vec::new()))),
                 last_span: Cell::new(usize::MAX),
             };
         }
@@ -2128,7 +2125,7 @@ impl NurbsSurface {
             origin,
             rows,
             held: None,
-            series: RefCell::new(Vec::new()),
+            series: RefCell::new(std::array::from_fn(|_| (usize::MAX, Vec::new()))),
             last_span: Cell::new(usize::MAX),
         }
     }
@@ -4743,6 +4740,41 @@ pub(crate) mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_iso_line_reuses_both_ends_across_many_spans() {
+        // The graph z = u v, with one span per unit of u.
+        let n = 128;
+        let knots = std::iter::once(0.0)
+            .chain((0..=n).map(|i| i as f64))
+            .chain([n as f64])
+            .collect();
+        let points = (0..=n)
+            .flat_map(|i| [0.0, 1.0].map(move |v| Vec3::new(i as f64, v, i as f64 * v)))
+            .collect();
+        let s = NurbsSurface::new(
+            (1, 1),
+            (knots, vec![0.0, 0.0, 1.0, 1.0]),
+            (n + 1, 2),
+            points,
+            None,
+        )
+        .unwrap();
+        let line = s.iso(false, 0.5);
+        for i in (0..n).chain((0..n).rev()) {
+            for u in [i as f64 + 0.25, i as f64 + 0.75] {
+                assert_eq!(
+                    line.d1(u),
+                    (
+                        Vec3::new(u, 0.5, 0.5 * u),
+                        Vec3::new(1.0, 0.0, 0.5),
+                        Vec3::new(0.0, 1.0, u)
+                    )
+                );
+            }
+            assert!(line.series.borrow().iter().all(|(span, _)| *span == i + 1));
         }
     }
 
