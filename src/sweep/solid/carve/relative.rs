@@ -201,8 +201,9 @@ mod tests {
             let expected = if d == 0.0 {
                 Vec3::new(0.0, -2.0 * PI * PI / 3.0, -PI * PI / 3.0)
             } else {
-                let h = 2.0 / (PI * d * d * d);
-                Vec3::new(-1.0 / (PI * d * d), -h, h + PI * (PI * t).cos() / d)
+                // At either endpoint sin(πd) = 2d, so the height
+                // divided by d² is odd and both partials are even.
+                Vec3::new(-2.0 / (PI * d), -16.0 / PI, 16.0 / PI - 2.0 * PI)
             };
             assert!(expected.dist(Vec3::new(v, g.x, end)) + g.y.abs() <= tol::LINEAR);
         }
