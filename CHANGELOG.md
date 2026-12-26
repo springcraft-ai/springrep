@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Workers checking a swept solid against the carve share the solid's
+mesh and search tree. Each keeps its own search history.
+
 For two successive steady motions the carve evaluates an edge's
 return to a plane directly, including where the two contacts merge.
 

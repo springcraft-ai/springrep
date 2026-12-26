@@ -121,7 +121,8 @@ pub(super) fn witness(
     (tracks, solid): (&[Track], &Brep),
     sheets: Option<&HashMap<FaceId, Vec<usize>>>,
 ) -> Result<Witness> {
-    let read = || Body::of(solid);
+    let read =
+        Body::readers(solid).ok_or_else(|| unsupported("a solid whose depth is not read"))?;
     if read().is_none() {
         return Err(unsupported("a solid whose depth is not read"));
     }
