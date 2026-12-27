@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+When a sweep checks a point against several triangles of one plane,
+cylinder, sphere or ring torus, it can project the point once and
+still choose the parameters separately for each triangle.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in

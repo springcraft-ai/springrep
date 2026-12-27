@@ -859,6 +859,9 @@ impl<'a> Body<'a> {
         let (mut behind, mut out) = (None, None);
         // The feet already weighed on each face.
         let mut feet: Vec<(FaceId, Vec2)> = Vec::new();
+        // Triangles of one face often follow each other. Only the raw
+        // projection is shared: each triangle has its own parameter hint.
+        let mut last = None;
         for &(gap, j) in &near {
             if gap - self.deflection >= best {
                 break;
@@ -866,7 +869,17 @@ impl<'a> Body<'a> {
             match &self.pieces[j] {
                 Piece::Tri(f, _) => {
                     let s = &self.b.face(*f).surface;
-                    let uv = self.foot_by(p, j, *f, gap);
+                    let hint = self.middles[j];
+                    let uv = if let Some((id, uv, su)) = last
+                        && id == *f
+                    {
+                        s.toward(uv, hint, su)
+                    } else if let Some((uv, su)) = s.shared_projection(p) {
+                        last = Some((*f, uv, su));
+                        s.toward(uv, hint, su)
+                    } else {
+                        self.foot_by(p, j, *f, gap)
+                    };
                     if feet.iter().any(|&(g, w)| g == *f && w == uv) {
                         continue;
                     }
