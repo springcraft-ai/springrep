@@ -19,7 +19,7 @@ use crate::{
             moving::ruled,
             trim::{
                 Body, Reach,
-                tests::{cubic_knots, deepest_outside},
+                tests::{DepthSearch, cubic_knots},
             },
         },
     },
@@ -576,17 +576,20 @@ pub(super) fn bounds_the_reach(swept: &Brep, body: &Brep, motion: &Motion) {
     let look = || {
         let carve = super::Carve::new(body, motion).unwrap();
         let reach = Reach::new(body, motion, (0.0, 1.0)).unwrap();
+        let mut search = DepthSearch::new(1 << 24);
         let mut read = Vec::new();
         while let Some(&p) = pts.get(next.fetch_add(1, Ordering::Relaxed)) {
             let never = (f64::NEG_INFINITY, f64::INFINITY);
             let settle = Some(tol::LINEAR);
-            let found = deepest_outside(&reach, p, &[], carve.speed(p), never, settle, 1 << 24);
+            let found = search.deepest_outside(&reach, p, &[], carve.speed(p), never, settle);
             assert!(found.upper - found.best <= tol::LINEAR);
             read.push(found.best);
         }
         read
     };
-    let (low, high) = extent(threads::spread(usize::MAX, look).into_iter().flatten());
+    // A full search can keep 2^24 intervals of five doubles (640 MiB).
+    // Keep at most two such queues even on machines with many cores.
+    let (low, high) = extent(threads::spread(2, look).into_iter().flatten());
     eprintln!(
         "{} points of the solid's faces, their reach from {low:.1e} to {high:.1e}",
         pts.len()

@@ -1083,7 +1083,7 @@ fn a_winding_by_the_tree_is_the_winding_of_every_trim() {
     }
 }
 
-/// What [`deepest_outside`] finds: the deepest depth read and its instant, a true bound on
+/// What [`DepthSearch::deepest_outside`] finds: the deepest depth read and its instant, a true bound on
 /// the depth over the instants searched, and how many depths it read.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::sweep::solid) struct Outside {
@@ -1117,85 +1117,101 @@ impl PartialEq for Gap {
     }
 }
 
-/// The deepest `reach`'s body reaches `p` at the instants of its span outside `windows`, searched by
-/// the method of Piyavskii and Shubert (B. O. Shubert, "A sequential method seeking the global
-/// maximum of a function", SIAM J. Numer. Anal. 9(3), 1972) with `speed` a true bound on how
-/// fast the point moves through the body's frame, so on how fast its depth changes: between
-/// two instants read the depth rises no higher than where lines of that slope from the two
-/// meet. The highest such bound is read next, until the deepest found exceeds `stop.1`, the
-/// bound falls to `stop.0` or below, or neither can happen: the deepest found exceeds
-/// `stop.0` and the bound is no more than `stop.1`. With `settle`, it goes on until the bound
-/// is within `settle` of the deepest found. At most `reads` depths are read, a fail-safe:
-/// the answer then holds its bound as it stands.
-pub(in crate::sweep::solid) fn deepest_outside(
-    reach: &Reach,
-    p: Point3,
-    windows: &[(f64, f64)],
-    speed: f64,
-    stop: (f64, f64),
-    settle: Option<f64>,
+/// One worker's storage for the time intervals of a depth search.
+pub(in crate::sweep::solid) struct DepthSearch {
     reads: usize,
-) -> Outside {
-    let mut pieces: Vec<(f64, f64)> = vec![reach.span()];
-    for &(w0, w1) in windows {
-        pieces = pieces
-            .into_iter()
-            .flat_map(|(x, y)| [(x, y.min(w0)), (x.max(w1), y)])
-            .filter(|(x, y)| x <= y)
-            .collect();
-    }
-    let mut out = Outside {
-        best: f64::NEG_INFINITY,
-        at: f64::NAN,
-        upper: f64::NEG_INFINITY,
-        reads: 0,
-    };
-    // Each gap between two instants read: its upper bound, its ends and their depths, the
-    // highest bound first.
-    let mut gaps: std::collections::BinaryHeap<Gap> = std::collections::BinaryHeap::new();
-    let read = |t: f64, out: &mut Outside| {
-        let d = reach.depth_at(p, t);
-        out.reads += 1;
-        if d > out.best {
-            out.best = d;
-            out.at = t;
-        }
-        d
-    };
-    let roof = |x: f64, fx: f64, y: f64, fy: f64| 0.5 * (fx + fy + speed * (y - x));
-    for &(x, y) in &pieces {
-        let fx = read(x, &mut out);
-        if y > x {
-            let fy = read(y, &mut out);
-            gaps.push(Gap(roof(x, fx, y, fy), x, fx, y, fy));
+    gaps: std::collections::BinaryHeap<Gap>,
+}
+
+impl DepthSearch {
+    pub(in crate::sweep::solid) fn new(reads: usize) -> Self {
+        Self {
+            reads,
+            gaps: std::collections::BinaryHeap::new(),
         }
     }
-    loop {
-        let top = gaps.peek().map(|g| g.0);
-        out.upper = top.map_or(out.best, |u| u.max(out.best));
-        let done = out.best > stop.1
-            || out.upper <= stop.0
-            || match settle {
-                Some(s) => out.upper - out.best <= s,
-                None => out.best > stop.0 && out.upper <= stop.1,
-            };
-        if top.is_none() || done || out.reads >= reads {
-            break;
+
+    /// The deepest `reach`'s body reaches `p` at the instants of its span outside `windows`, searched by
+    /// the method of Piyavskii and Shubert (B. O. Shubert, "A sequential method seeking the global
+    /// maximum of a function", SIAM J. Numer. Anal. 9(3), 1972) with `speed` a true bound on how
+    /// fast the point moves through the body's frame, so on how fast its depth changes: between
+    /// two instants read the depth rises no higher than where lines of that slope from the two
+    /// meet. The highest such bound is read next, until the deepest found exceeds `stop.1`, the
+    /// bound falls to `stop.0` or below, or neither can happen: the deepest found exceeds
+    /// `stop.0` and the bound is no more than `stop.1`. With `settle`, it goes on until the bound
+    /// is within `settle` of the deepest found. At most `reads` depths are read, a fail-safe:
+    /// the answer then holds its bound as it stands.
+    pub(in crate::sweep::solid) fn deepest_outside(
+        &mut self,
+        reach: &Reach,
+        p: Point3,
+        windows: &[(f64, f64)],
+        speed: f64,
+        stop: (f64, f64),
+        settle: Option<f64>,
+    ) -> Outside {
+        let mut pieces: Vec<(f64, f64)> = vec![reach.span()];
+        for &(w0, w1) in windows {
+            pieces = pieces
+                .into_iter()
+                .flat_map(|(x, y)| [(x, y.min(w0)), (x.max(w1), y)])
+                .filter(|(x, y)| x <= y)
+                .collect();
         }
-        let Some(Gap(_, x, fx, y, fy)) = gaps.pop() else {
-            break;
+        let mut out = Outside {
+            best: f64::NEG_INFINITY,
+            at: f64::NAN,
+            upper: f64::NEG_INFINITY,
+            reads: 0,
         };
-        // Where the two lines meet, kept inside the gap.
-        let m = (0.5 * (x + y) + (fy - fx) / (2.0 * speed)).clamp(x, y);
-        if !(m > x && m < y) {
-            // The gap is too short to part: its bound is its higher end.
-            continue;
+        // Each gap between two instants read: its upper bound, its ends and their depths, the
+        // highest bound first.
+        let gaps = &mut self.gaps;
+        gaps.clear();
+        let read = |t: f64, out: &mut Outside| {
+            let d = reach.depth_at(p, t);
+            out.reads += 1;
+            if d > out.best {
+                out.best = d;
+                out.at = t;
+            }
+            d
+        };
+        let roof = |x: f64, fx: f64, y: f64, fy: f64| 0.5 * (fx + fy + speed * (y - x));
+        for &(x, y) in &pieces {
+            let fx = read(x, &mut out);
+            if y > x {
+                let fy = read(y, &mut out);
+                gaps.push(Gap(roof(x, fx, y, fy), x, fx, y, fy));
+            }
         }
-        let fm = read(m, &mut out);
-        gaps.push(Gap(roof(x, fx, m, fm), x, fx, m, fm));
-        gaps.push(Gap(roof(m, fm, y, fy), m, fm, y, fy));
+        loop {
+            let top = gaps.peek().map(|g| g.0);
+            out.upper = top.map_or(out.best, |u| u.max(out.best));
+            let done = out.best > stop.1
+                || out.upper <= stop.0
+                || match settle {
+                    Some(s) => out.upper - out.best <= s,
+                    None => out.best > stop.0 && out.upper <= stop.1,
+                };
+            if top.is_none() || done || out.reads >= self.reads {
+                break;
+            }
+            let Some(Gap(_, x, fx, y, fy)) = gaps.pop() else {
+                break;
+            };
+            // Where the two lines meet, kept inside the gap.
+            let m = (0.5 * (x + y) + (fy - fx) / (2.0 * speed)).clamp(x, y);
+            if !(m > x && m < y) {
+                // The gap is too short to part: its bound is its higher end.
+                continue;
+            }
+            let fm = read(m, &mut out);
+            gaps.push(Gap(roof(x, fx, m, fm), x, fx, m, fm));
+            gaps.push(Gap(roof(m, fm, y, fy), m, fm, y, fy));
+        }
+        out
     }
-    out
 }
 
 // A block two wide slid four along x holds the point (3, 1, 1) a unit deep at τ = 1/2 and as deep
@@ -1207,27 +1223,31 @@ fn the_deepest_depth_outside_a_window_is_found_and_bounded() {
     let motion = Motion::Slide(Vec3::new(4.0, 0.0, 0.0));
     let reach = Reach::new(&b, &motion, (0.0, 1.0)).unwrap();
     let p = Point3::new(3.0, 1.0, 1.0);
-    let whole = deepest_outside(
-        &reach,
-        p,
-        &[],
-        4.0,
-        (f64::NEG_INFINITY, 2.0),
-        Some(1e-9),
-        1 << 16,
-    );
+    let mut search = DepthSearch::new(1 << 16);
+    let whole = search.deepest_outside(&reach, p, &[], 4.0, (f64::NEG_INFINITY, 2.0), Some(1e-9));
     assert!(
         (whole.best - 1.0).abs() <= 1e-9 && whole.upper - whole.best <= 1e-9,
         "{whole:?}"
     );
-    let o = deepest_outside(
+    let o = search.deepest_outside(
         &reach,
         p,
         &[(0.4, 0.6)],
         4.0,
         (f64::NEG_INFINITY, 2.0),
         Some(1e-9),
-        1 << 16,
+    );
+    let fresh = DepthSearch::new(1 << 16).deepest_outside(
+        &reach,
+        p,
+        &[(0.4, 0.6)],
+        4.0,
+        (f64::NEG_INFINITY, 2.0),
+        Some(1e-9),
+    );
+    assert_eq!(
+        (o.reads, o.best, o.upper, o.at),
+        (fresh.reads, fresh.best, fresh.upper, fresh.at)
     );
     assert!((o.best - 0.6).abs() <= 1e-12, "{o:?}");
     assert!(o.upper >= o.best && o.upper - o.best <= 1e-9, "{o:?}");
@@ -1236,8 +1256,8 @@ fn the_deepest_depth_outside_a_window_is_found_and_bounded() {
         "{o:?}"
     );
     // Stopped once past a depth, or once proved short of one.
-    let past = deepest_outside(&reach, p, &[], 4.0, (-1.0, 0.5), None, 1 << 16);
+    let past = search.deepest_outside(&reach, p, &[], 4.0, (-1.0, 0.5), None);
     assert!(past.best > 0.5);
-    let short = deepest_outside(&reach, p, &[(0.2, 0.8)], 4.0, (0.25, 0.9), None, 1 << 16);
+    let short = search.deepest_outside(&reach, p, &[(0.2, 0.8)], 4.0, (0.25, 0.9), None);
     assert!(short.upper <= 0.25, "{short:?}");
 }
