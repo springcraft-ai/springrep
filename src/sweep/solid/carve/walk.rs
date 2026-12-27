@@ -1087,7 +1087,18 @@ impl<'a> Net<'a> {
                 if a.dot(b) < 0.0 {
                     return Err(unsupported("an edge along which the body comes to nothing"));
                 }
-                if [fa, fb].iter().any(|&f| faces[f].apart) {
+                if [fa, fb].iter().any(|&f| {
+                    if !faces[f].apart {
+                        return false;
+                    }
+                    let Surface::Cylinder(c) = &faces[f].surface else {
+                        return true;
+                    };
+                    let crate::sweep::Motion::Turn { axis, .. } = carve.motion else {
+                        return true;
+                    };
+                    c.frame.z.dot(*axis) != 0.
+                }) {
                     return Err(unsupported(
                         "a smooth edge of a face whose grazing curves cross at every instant",
                     ));
@@ -2712,7 +2723,11 @@ impl<'a> Net<'a> {
                 let one = e.side.is_some() && !e.faces.iter().any(|&f| self.faces[f].held);
                 let n = if one { 1 } else { 2 };
                 let moved = e.faces[..n].iter().filter(|&&f| !self.faces[f].held);
-                out.extend(moved.flat_map(|&f| self.grazing(f)).map(|c| (c, 0.0)));
+                out.extend(
+                    moved
+                        .flat_map(|&f| self.trim_rates(self.edge_of(s).unwrap(), f))
+                        .map(|c| (c, 0.0)),
+                );
                 let stills = e.faces.iter().filter_map(|&f| self.faces[f].still);
                 out.extend(stills.map(|t| (Con::Tau(t), 0.0)));
             }
@@ -2860,7 +2875,7 @@ impl<'a> Net<'a> {
                         }
                         for e in &self.verts[self.corner_at(s, on).unwrap()].edges {
                             for f in self.edges[*e].faces {
-                                for c in self.grazing(f) {
+                                for c in self.trim_rates(*e, f) {
                                     if !self.faces[f].held && !out.iter().any(|o| o.1 == c) {
                                         out.push((0, c, 0.0));
                                     }
@@ -3208,6 +3223,11 @@ impl<'a> Net<'a> {
                         out.push(self.edge_sheet(e)?);
                     }
                 }
+                if out.is_empty()
+                    && let Some(g) = self.pole_graze(self.corner_at(s, on)?, tau, y)
+                {
+                    out.push(g);
+                }
                 // A corner of a held face bounds what the face covers on its path.
                 if out.len() == 1 {
                     let mut at = self.verts[self.corner_at(s, on)?].edges.iter();
@@ -3219,6 +3239,47 @@ impl<'a> Net<'a> {
             _ => return None,
         }
         (out.len() == 2).then_some(out)
+    }
+
+    // The grazing great circle has a tangent perpendicular to
+    // the sphere normal and centre velocity. It enters a convex
+    // spherical corner iff one direction lies inside its tangent cone.
+    fn pole_graze(&self, v: usize, tau: f64, y: Point3) -> Option<usize> {
+        let edges = &self.verts[v].edges;
+        let h = edges.iter().find_map(|&e| self.held_by(e))?;
+        if !matches!(self.faces[h].surface, Surface::Plane(_))
+            || !edges.iter().all(|&e| self.edges[e].side.is_some())
+        {
+            return None;
+        }
+        let tw = self.carve.motion.steady()?;
+        for f in edges.iter().flat_map(|&e| self.edges[e].faces) {
+            let Surface::Sphere(ball) = &self.faces[f].surface else {
+                continue;
+            };
+            let n = self.normal(f, y);
+            if self.faces[f].out < 0.
+                || n.dot(self.normal(h, y)) <= 0.
+                || n.cross(self.normal(h, y)).norm() > tol::ANGULAR
+            {
+                continue;
+            }
+            let d = n.cross(tw.at(ball.frame.origin)).unit()?;
+            let sides: Vec<_> = edges
+                .iter()
+                .filter(|&&e| self.edges[e].faces.contains(&f))
+                .map(|&e| self.into(f, e, y).unit().map(|a| a.dot(d)))
+                .collect::<Option<Vec<_>>>()?;
+            if sides.len() != 2
+                || sides[0] * sides[1] <= 0.
+                || sides.iter().any(|x| x.abs() <= tol::ANGULAR)
+            {
+                continue;
+            }
+            let g = self.graze_at(f, tau, y, crate::sweep::solid::grazing::FIT, None)?;
+            return Some(g);
+        }
+        None
     }
 
     /// The grazing sheet of face `f` whose curve at `tau` passes within `within` of the body
@@ -3264,9 +3325,53 @@ impl<'a> Net<'a> {
                 form: ClosedForm::Circle,
                 ..
             } => self.faces[f].beside.is_none(),
-            SheetMap::Graze { .. } => true,
+            SheetMap::Graze { .. } => !self.plane_ruling(f, s),
             _ => false,
         })
+    }
+
+    // Under a steady twist the ruling is fixed in body coordinates.
+    // Its generator is affine in the axial parameter. If both ends
+    // lie on a single straight smooth trim of a held plane, convexity
+    // of the segment bounds the entire generator's distance to it.
+    // The trim's own sweep then already belongs to the plane.
+    fn plane_ruling(&self, f: usize, s: usize) -> bool {
+        let sh = &self.sheets[s];
+        if !matches!(
+            sh.map,
+            SheetMap::Graze {
+                form: ClosedForm::Ruling { .. },
+                surface: Surface::Cylinder(_),
+                ..
+            }
+        ) || self.carve.motion.steady().is_none()
+        {
+            return false;
+        }
+        self.faces[f].edges.iter().any(|&e| {
+            let edge = &self.edges[e];
+            self.eased(e) == Some(f)
+                && matches!(edge.curve, Curve::Line(_))
+                && matches!(self.faces[self.other(e, f)].surface, Surface::Plane(_))
+                && [sh.lo.y, sh.hi.y].into_iter().all(|v| {
+                    sh.generator(Vec2::new(0., v)).is_some_and(|(_, y)| {
+                        let t = edge.curve.project(y, edge.range.0, edge.range.1);
+                        edge.curve.eval(t.clamp(edge.range.0, edge.range.1)).dist(y)
+                            <= crate::sweep::solid::grazing::FIT
+                    })
+                })
+        })
+    }
+    // Along a smooth trim the two normal rates are the same.
+    // At a join to a held face one factor vanishes identically;
+    // Rate reads the first inward derivative there (eased_con).
+    // Keep the product factors separate on the cap itself.
+    fn trim_rates(&self, e: usize, f: usize) -> Vec<Con> {
+        if self.edges[e].side.is_some() {
+            vec![Con::Rate(f)]
+        } else {
+            self.grazing(f)
+        }
     }
 
     // The reach.
@@ -4155,6 +4260,19 @@ impl<'a> Net<'a> {
                 &start,
                 "the rulings that graze with it are folded there, and bound the solid twice",
             ));
+        }
+        // An interior disk in a held plane covers an open initial
+        // segment of every incident trim lying in that plane.
+        if from
+            && let Sys::On(s, Con::Tau(_)) = sys
+            && let Some(e) = self.edge_of(s)
+            && let Some(h) = self.on_held(sys)
+            && self.held_by(e) == Some(h)
+            && matches!(self.faces[h].surface, Surface::Plane(_))
+            && let Some((_, d)) = self.held_cover(h, start.p)?
+            && d > tol::LINEAR
+        {
+            return Ok((vec![start], Stop::None));
         }
         // The determinants [`Net::tangent`] takes the curve's way from never pass through zero on
         // it, so the sense chosen at the start holds all along it.
@@ -5900,7 +6018,7 @@ impl<'a> Net<'a> {
                 if let Some(h) = self.held_by(e) {
                     let g = self.other(e, h);
                     if !self.faces[g].held {
-                        let on = self.grazing(g).into_iter();
+                        let on = self.trim_rates(e, g).into_iter();
                         out.extend(on.map(|c| (Sys::On(s, c), [q, q])));
                     }
                 } else if self.edges[e].side.is_some() {
@@ -5940,7 +6058,22 @@ impl<'a> Net<'a> {
                         mine.push((s, q));
                         out.extend(self.own_cuts(s).map(|c| (Sys::On(s, c), [q, q])));
                         if self.folded(s, q) {
-                            out.push((Sys::On(s, Con::Part(f, true)), [q, q]));
+                            // A fixed ruling along a smooth plane trim already
+                            // has the edge's inward rate as its border equation.
+                            let covered = self.at.face_sheets[f].iter().any(|&g| {
+                                self.plane_ruling(f, g)
+                                    && self.inverse(g, c.tau, c.y, None).is_some_and(|u| {
+                                        self.sheets[g].generator(u).is_some_and(|(_, p)| {
+                                            p.dist(c.y) <= crate::sweep::solid::grazing::FIT
+                                        })
+                                    })
+                            }) && self.faces[f]
+                                .edges
+                                .iter()
+                                .any(|&e| self.eased(e) == Some(f) && self.on_edge(e, c.y));
+                            if !covered {
+                                out.push((Sys::On(s, Con::Part(f, true)), [q, q]));
+                            }
                         }
                         if let Some(end) = at_end {
                             for sys in self.end_curves(s, end) {

@@ -2810,6 +2810,35 @@ mod event_tests {
 
     #[test]
     #[ignore = "experimental event construction"]
+    fn a_spherical_corner_meets_the_held_plane_on_both_turns() {
+        use std::f64::consts::PI;
+        let (h, r) = (0.4_f64, 0.2_f64);
+        let (s, c) = 37_f64.to_radians().sin_cos();
+        let inner = (3. * c - h).hypot(3. * s - h);
+        let outer = (3. * c + h).hypot(3. * s + h);
+        for degrees in [90, 300] {
+            let name = format!("rounded block / turn {degrees} / turned 37°");
+            let (body, motion) = super::super::hard::case(&name);
+            let b = replay(&Ctx::new(), &body, &motion).unwrap();
+            assert_eq!(crate::check::check(&b), []);
+            // At horizontal offset d the square gains an annular sector.
+            // Integrate a + p*d + π*d² through the straight section and
+            // the two round ends. Differentiating in r gives the area.
+            let angle = (degrees as f64).to_radians();
+            let a = 4. * h * h + angle * (outer * outer - inner * inner) / 2.;
+            let p = 8. * h + angle * (outer + inner);
+            let volume = 2. * h * (a + p * r + PI * r * r)
+                + 2. * r * a
+                + PI * p * r * r / 2.
+                + 4. * PI * r * r * r / 3.;
+            let area = 2. * h * (p + 2. * PI * r) + 2. * a + PI * p * r + 4. * PI * r * r;
+            assert!((measure::volume(&b) / volume - 1.).abs() < 1e-7);
+            assert!((measure::area(&b) / area - 1.).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    #[ignore = "experimental event construction"]
     fn an_offset_block_turns_on_two_exact_cylinders() {
         let frame = crate::math::Frame::WORLD.translated(V::X);
         let body = crate::primitive::block(&frame, V::new(1., 1., 1.), "block").unwrap();

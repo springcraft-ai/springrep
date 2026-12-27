@@ -949,6 +949,30 @@ impl Net<'_> {
                     self.con(sheet, q, on)?.1.dot(left) * into
                 }
                 // Along the edge from its corner.
+                // Par belongs to the source edge, not to this grazing
+                // circle. The left displacement in body space enters
+                // the spherical corner iff it enters both trims.
+                (
+                    SheetMap::Graze {
+                        surface: Surface::Sphere(_),
+                        ..
+                    },
+                    Con::Par(_),
+                ) if self.edge_of(s).is_some() && self.held_face(other).is_some() => {
+                    let f = self.face_of(sheet)?;
+                    let vertex = self.corner_at(s, on)?;
+                    let mut sides = self.verts[vertex]
+                        .edges
+                        .iter()
+                        .copied()
+                        .filter(|&e| self.edges[e].faces.contains(&f))
+                        .map(|e| self.into(f, e, y).dot(dy));
+                    let (a, b) = (sides.next()?, sides.next()?);
+                    if sides.next().is_some() || !(a * b > 0.) {
+                        return None;
+                    }
+                    a
+                }
                 (SheetMap::Graze { .. }, Con::Par(v)) => left.y * (sh.lo.y + sh.hi.y - 2.0 * v),
                 (_, Con::Par(_)) => {
                     let e = &self.edges[self.edge_of(sheet)?];
