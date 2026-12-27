@@ -2,6 +2,7 @@ impl Net<'_> {
     // A free vertex of a periodic boundary is chosen by the first seed,
     // independently of either adjacent sheet. Supply seam candidates on
     // the other quadrants as well when a fixed corner needs a connection.
+    #[cfg(test)]
     fn periodic_vertices(&mut self) {
         let mut fixed = vec![false; self.sheets.len()];
         for c in &self.curves {

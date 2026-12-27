@@ -151,7 +151,7 @@ impl Net<'_> {
     /// leave one of its corners (see the module's words).
     pub(super) fn thinned(&mut self, on: &mut Built) -> Result<()> {
         let mut moved: Vec<usize> = Vec::new();
-        while let Some(mut tip) = self.narrow(on)? {
+        while let Some(tip) = self.narrow(on)? {
             self.run.poll()?;
             // Diagnostic: a folded sheet may leave the tolerance tube between
             // two close boundaries. Probe sections before removing the tip.

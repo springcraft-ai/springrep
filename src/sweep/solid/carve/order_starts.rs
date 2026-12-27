@@ -1,7 +1,6 @@
 impl Net<'_> {
     fn start_interior(&mut self, crew: &Crew) -> Result<()> {
         let mut todo = Vec::new();
-        let mut exposed = 0;
         for f in 0..self.faces.len() {
             if self.faces[f].held || self.faces[f].still.is_some() {
                 continue;
@@ -13,10 +12,6 @@ impl Net<'_> {
             let range = match &self.faces[f].surface {
                 Surface::Torus(_) => (sh.lo.x, sh.hi.x),
                 Surface::Cylinder(_) => (sh.lo.y, sh.hi.y),
-                Surface::Sphere(_) if false => {
-                    let half = std::f64::consts::FRAC_PI_2;
-                    (-half, half)
-                }
                 _ => continue,
             };
             let roots = crate::sweep::solid::funnel::interior_contacts(
@@ -24,6 +19,7 @@ impl Net<'_> {
                 &self.faces[f].surface,
                 self.carve.motion,
                 range,
+                &mut self.unresolved,
             )?;
             for (tau, uv) in roots {
                 let y = self.faces[f].surface.eval(uv.x, uv.y);
@@ -31,7 +27,6 @@ impl Net<'_> {
                     continue;
                 }
                 let p = self.carve.pose(tau).point(y);
-                if matches!(self.faces[f].surface, Surface::Sphere(_)) {}
                 if self.corners.iter().any(|v| v.p.dist(p) <= SAME) || self.buried(p)?.is_some() {
                     continue;
                 }
@@ -49,12 +44,9 @@ impl Net<'_> {
                 });
                 if let Some((p, c)) = found {
                     self.corner(p, vec![c], &mut todo);
-                    exposed += 1;
-                } else {
                 }
             }
         }
-        let before = self.curves.len();
         self.spread(todo, crew)?;
 
         Ok(())

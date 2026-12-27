@@ -45,7 +45,6 @@ impl Net<'_> {
                     continue;
                 };
 
-                let mut starts = starts;
 
                 regular.push((f, end));
                 for uv in starts {
@@ -134,7 +133,6 @@ impl Net<'_> {
             self.corner(p, vec![c], &mut todo);
         }
         self.spread(todo, crew)?;
-        let mut starts = 0;
         for (sys, q) in candidates {
             self.run.poll()?;
             let Sys::On(s, _) = sys else { continue };
@@ -164,9 +162,7 @@ impl Net<'_> {
                 continue;
             }
 
-            if self.seed(sys, z, crew)? {
-                starts += 1;
-            }
+            self.seed(sys, z, crew)?;
         }
 
         self.start_interior(crew)?;
