@@ -73,9 +73,9 @@ impl Graph<'_> {
     /// rule is applied on halves of the range until halving no longer changes the sum: beside a
     /// pole the angle about it turns half round over a short stretch of the trim, which one rule
     /// over the whole trim does not resolve.
-    fn swept_area(&self, tr: &Trim) -> f64 {
+    fn swept_area(&self, tr: &Trim, origin: Vec2) -> f64 {
         let chord = |a: Vec2, b: Vec2| {
-            let (p, q) = (self.oriented(a), self.oriented(b));
+            let (p, q) = (self.oriented(a - origin), self.oriented(b - origin));
             0.5 * (p.x * q.y - p.y * q.x)
         };
         if matches!(tr.map, UvMap::Affine { .. }) || tr.curve.is_none() {
@@ -93,7 +93,7 @@ impl Graph<'_> {
                 let uv = tr.uv(self.surface, t, hint);
                 hint = uv;
                 let rate = tr.uv_rate_at(self.surface, t, uv);
-                let (p, d) = (self.oriented(uv), self.oriented(rate));
+                let (p, d) = (self.oriented(uv - origin), self.oriented(rate));
                 sum += w * (p.x * d.y - p.y * d.x);
             }
             (0.5 * sum * h, tr.uv(self.surface, b, hint))
@@ -559,6 +559,11 @@ pub(crate) fn split_sampled(
     // exact integral decides the sign instead. Chords follow a curve a hair from a pole, where a
     // fixed rule's points would not.
     let area = |cyc: &[usize]| -> f64 {
+        // Translation subtracts half the cross product of the offset
+        // and the loop's total increment, zero for a closed loop.
+        // Subtract before scaling so even a short trim far from the
+        // parameter origin contributes products on the loop's scale.
+        let origin = hs[cyc[0]].uv0;
         let (mut fine, mut coarse) = (Vec::new(), Vec::new());
         for &h in cyc {
             let n = match hs[h].map {
@@ -567,9 +572,9 @@ pub(crate) fn split_sampled(
             };
             let pl = hs[h].polyline(surface, n);
             for (k, &p) in pl[..pl.len() - 1].iter().enumerate() {
-                fine.push(g.oriented(p));
+                fine.push(g.oriented(p - origin));
                 if k % 2 == 0 {
-                    coarse.push(g.oriented(p));
+                    coarse.push(g.oriented(p - origin));
                 }
             }
         }
@@ -577,7 +582,7 @@ pub(crate) fn split_sampled(
         if a.abs() > 4.0 * (a - polygon_area(&coarse)).abs() / 3.0 {
             return a;
         }
-        cyc.iter().map(|&h| g.swept_area(&hs[h])).sum()
+        cyc.iter().map(|&h| g.swept_area(&hs[h], origin)).sum()
     };
     // A cycle running only along slits and back, each trim's twin in it too, encloses nothing: a
     // slit inside the face, a loop of its own.
@@ -887,7 +892,7 @@ mod tests {
             sigma: 1.0,
             scale: Vec2::new(1.0, 1.0),
         };
-        let got = g.swept_area(&tr);
+        let got = g.swept_area(&tr, Vec2::ZERO);
         assert!((got - want).abs() < 1e-6, "{got} {want}");
     }
 

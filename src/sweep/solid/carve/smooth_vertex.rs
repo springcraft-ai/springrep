@@ -95,6 +95,14 @@ impl Net<'_> {
         }
         let sys = Sys::On(s, Con::Tau(t));
         let at = self.onto(sys, z.q, &[(0, Con::Rate(f))])?;
+        // Fitted smooth faces can agree in position without their
+        // normals locating the same zero along the shared edge.
+        let other = self.onto(sys, z.q, &[(0, Con::Rate(h))])?;
+        let range = ed.range.0..=ed.range.1;
+
+        if !range.contains(&other.q[0].y) || !(at.p.dist(other.p) <= FIT) {
+            return None;
+        }
         let u = at.q[0].y;
         if !(ed.range.0..=ed.range.1).contains(&u) {
             return None;
