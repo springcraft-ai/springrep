@@ -951,6 +951,30 @@ impl Net<'_> {
                     self.con(sheet, q, on)?.1.dot(left) * into
                 }
                 // Along the edge from its corner.
+                // Par belongs to the source edge, not to this grazing
+                // circle. The left displacement in body space enters
+                // the spherical corner iff it enters both trims.
+                (
+                    SheetMap::Graze {
+                        surface: Surface::Sphere(_),
+                        ..
+                    },
+                    Con::Par(_),
+                ) if self.edge_of(s).is_some() && self.held_face(other).is_some() => {
+                    let f = self.face_of(sheet)?;
+                    let vertex = self.corner_at(s, on)?;
+                    let mut sides = self.verts[vertex]
+                        .edges
+                        .iter()
+                        .copied()
+                        .filter(|&e| self.edges[e].faces.contains(&f))
+                        .map(|e| self.into(f, e, y).dot(dy));
+                    let (a, b) = (sides.next()?, sides.next()?);
+                    if sides.next().is_some() || !(a * b > 0.) {
+                        return None;
+                    }
+                    a
+                }
                 (SheetMap::Graze { .. }, Con::Par(v)) => left.y * (sh.lo.y + sh.hi.y - 2.0 * v),
                 (_, Con::Par(_)) => {
                     let e = &self.edges[self.edge_of(sheet)?];
@@ -2692,6 +2716,9 @@ impl Net<'_> {
                 ));
             }
         }
+        if let Some(made) = Chart::axial_plane(sh) {
+            return Ok(made);
+        }
         if let Some(made) = Chart::meridian(sh) {
             return Ok(made);
         }
@@ -4222,6 +4249,52 @@ impl<'a> Stock<'a> {
     }
 }
 impl Chart {
+    // The zero-rate line of a plane parallel to a turn axis is the
+    // projection of that axis onto the plane. Its line parameter is
+    // affine in height; the instant is affine in longitude.
+    fn axial_plane(sh: &ExactSheet) -> Option<(Surface, Self)> {
+        let SheetMap::Graze {
+            form: ClosedForm::Line { .. },
+            surface: Surface::Plane(p),
+            still: None,
+            ..
+        } = &sh.map
+        else {
+            return None;
+        };
+        let Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = sh.motion
+        else {
+            return None;
+        };
+        if p.frame.z.dot(axis) != 0. {
+            return None;
+        }
+        let axis = axis.unit()?;
+        let (at, _, along) = sh.d1(Vec2::ZERO)?;
+        if along.cross(axis) != Vec3::ZERO || along.dot(axis) == 0. {
+            return None;
+        }
+        let arm = at - origin;
+        let radius = arm.cross(axis).norm();
+        if radius <= tol::LINEAR {
+            return None;
+        }
+        let frame = Frame::new(origin, axis, arm).ok()?;
+        Some((
+            Surface::Cylinder(Cylinder { frame, radius }),
+            Self::Generator {
+                origin: Vec2::new(0., arm.dot(axis)),
+                time: Vec2::new(to - from, 0.),
+                across: Vec2::new(0., along.dot(axis)),
+            },
+        ))
+    }
+
     // A meridian is a circle with radial and axial basis vectors.
     // Its plane is perpendicular to the core velocity. A slide extrudes
     // that circle along its normal. Under a parallel-axis rotation its
