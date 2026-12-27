@@ -4648,7 +4648,7 @@ impl<'a> Net<'a> {
     }
 
     /// The ways of the branches of `sys` through `p`, where `p` is one of [`Net::touches`].
-    fn touching(&self, sys: Sys, p: Point3) -> Option<[Vec3; 2]> {
+    pub(super) fn touching(&self, sys: Sys, p: Point3) -> Option<[Vec3; 2]> {
         let of = self.touches(sys).into_iter();
         of.filter(|(w, _)| w.p.dist(p) <= SAME).map(|x| x.1).next()
     }

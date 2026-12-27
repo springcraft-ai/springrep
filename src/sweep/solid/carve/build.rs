@@ -1159,6 +1159,76 @@ impl Net<'_> {
                 let ring = self.across(s, a, b, &mut rings, halves, pieces)?;
                 rings.push(ring);
             }
+            // At an isolated saddle the two positive sectors on each
+            // sheet meet at exactly one vertex. Splice the oriented
+            // cycles there. A translation by a period leaves winding
+            // unchanged, and the two winding numbers add.
+            if matches!(self.sheets[s].map, SheetMap::Cap { .. }) {
+                let mut splice = None;
+                for i in 0..rings.len() {
+                    if area(&rings[i].1) <= 0. {
+                        continue;
+                    }
+                    for j in 0..i {
+                        if area(&rings[j].1) <= 0. {
+                            continue;
+                        }
+                        let a = &rings[i].0;
+                        let b = &rings[j].0;
+                        let mut shared = vec![];
+                        for (u, &h) in a.iter().enumerate() {
+                            let v = self.ends(&halves[h])[0];
+                            for (w, &g) in b.iter().enumerate() {
+                                if self.ends(&halves[g])[0] == v {
+                                    shared.push((u, w, v))
+                                }
+                            }
+                        }
+                        let &[(u, w, v)] = shared.as_slice() else {
+                            continue;
+                        };
+                        let arms = [
+                            a[u],
+                            a[(u + a.len() - 1) % a.len()],
+                            b[w],
+                            b[(w + b.len() - 1) % b.len()],
+                        ];
+                        let sys = self.curves[halves[arms[0]].curve].sys;
+                        if !arms
+                            .iter()
+                            .all(|&h| self.curves[halves[h].curve].sys == sys)
+                        {
+                            continue;
+                        }
+                        if self.touching(sys, self.corners[v].p).is_none() {
+                            continue;
+                        }
+                        let from = halves[a[u]].pts[0];
+                        let to = halves[b[w]].pts[0];
+                        let shift = self.beside(s, from, to) - from;
+                        if (from + shift - to).norm() > tol::ANGULAR {
+                            continue;
+                        }
+                        if splice.is_some() {
+                            return Err(unsupported("ambiguous saddle pairing"));
+                        }
+                        splice = Some((i, j, u, w, shift));
+                    }
+                }
+                if let Some((i, j, u, w, shift)) = splice {
+                    let (mut a, _) = rings.remove(i);
+                    for &h in &a {
+                        for q in &mut halves[h].pts {
+                            *q = *q + shift
+                        }
+                    }
+                    a.rotate_left(u);
+                    let (b, line) = &mut rings[j];
+                    b.rotate_left(w);
+                    b.extend(a);
+                    *line = corners_line(b, halves);
+                }
+            }
             let (outer, holes): (Vec<_>, Vec<_>) =
                 rings.into_iter().partition(|r| area(&r.1) > 0.0);
             let base = out.len();
@@ -4020,7 +4090,10 @@ impl<'a> Stock<'a> {
             pieces: &mut pieces,
             regions: &mut regions,
         })?;
-        let (faces, pool) = net.solid(&halves, &regions, &pieces, 2.0 * self.carve.rho, name)?;
+        let (mut faces, pool) =
+            net.solid(&halves, &regions, &pieces, 2.0 * self.carve.rho, name)?;
+        through_saddles(&net, &mut faces, &mut pieces)?;
+
         rep.seconds[3] += lap(&mut clock);
         let vtol = vec![tol::LINEAR; pool.len()];
         let mut solid = sew::assemble_in(self.run, faces, &pool, &vtol, &pieces)?;
@@ -4214,4 +4287,166 @@ impl Chart {
             },
         ))
     }
+}
+
+// A crossing splits the tracing graph into four arms. Once both
+// surfaces agree on the two continuations, each pair is one trim
+// with an interior knot at the crossing. Keep the two fits intact.
+fn through_saddles(net: &Net, faces: &mut [OutFace], pieces: &mut Vec<PieceGeom>) -> Result<()> {
+    fn join(a: &BSpline, b: &BSpline, forward: [bool; 2], scale: f64) -> Result<BSpline> {
+        let d = a.degree();
+        if b.degree() != d {
+            return Err(unsupported("different degrees at saddle"));
+        }
+        let mut ctrl = Vec::new();
+        let mut knots = Vec::new();
+        for (i, (s, f)) in [a, b].into_iter().zip(forward).enumerate() {
+            let mut pts = s.control_points().to_vec();
+            let mut ts = s.knots().to_vec();
+            if s.is_periodic()
+                || ts[..=d].iter().any(|&t| t != ts[0])
+                || ts[pts.len()..].iter().any(|&t| t != ts[pts.len()])
+            {
+                return Err(unsupported("unclamped saddle branch"));
+            }
+            if !f {
+                pts.reverse();
+                ts.reverse()
+            }
+            let origin = if i == 0 { ts[ts.len() - 1] } else { ts[0] };
+            for t in &mut ts {
+                *t = if f { *t - origin } else { origin - *t }
+            }
+            if i == 0 {
+                ts.pop();
+            } else {
+                if pts[0].dist(*ctrl.last().unwrap()) * scale > FIT {
+                    return Err(unsupported("separate saddle lifts"));
+                }
+                pts.remove(0);
+                ts.drain(..=d);
+            }
+            ctrl.extend(pts);
+            knots.extend(ts);
+        }
+        BSpline::new(d, knots, ctrl)
+    }
+    for v in 0..net.corners.len() {
+        let arms: Vec<_> = net.curves.iter().filter(|c| c.ends.contains(&v)).collect();
+        if arms.len() != 4 {
+            continue;
+        }
+        let sys = arms[0].sys;
+        if !arms.iter().all(|c| c.sys == sys && c.ends[0] != c.ends[1])
+            || net.touching(sys, net.corners[v].p).is_none()
+        {
+            continue;
+        }
+        let mut pairs = Vec::new();
+        for (i, face) in faces.iter().enumerate() {
+            for ring in &face.loops {
+                for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                    if a.v1 == v {
+                        pairs.push((i, a.piece, b.piece))
+                    }
+                }
+            }
+        }
+        if pairs.len() != 4
+            || !pairs
+                .iter()
+                .all(|&(i, a, b)| pairs.iter().any(|&(j, c, d)| i != j && a == d && b == c))
+        {
+            continue;
+        }
+        for &(_, x, y) in &pairs {
+            if x >= y {
+                continue;
+            }
+            let mut shared = None;
+            for face in faces.iter_mut() {
+                for ring in &mut face.loops {
+                    let Some(k) = ring
+                        .iter()
+                        .position(|t| t.v1 == v && (t.piece == x || t.piece == y))
+                    else {
+                        continue;
+                    };
+                    ring.rotate_left(k);
+                    let mut a = ring.remove(0);
+                    let mut b = ring.remove(0);
+                    let rev = a.piece == y;
+                    if rev {
+                        (a, b) = (b.reversed(), a.reversed())
+                    }
+                    if (a.piece, b.piece) != (x, y) || a.v1 != v || b.v0 != v {
+                        return Err(unsupported("unpaired saddle arms"));
+                    }
+                    let forward = [a.forward, b.forward];
+                    let (UvMap::Spline(u), UvMap::Spline(w)) = (&a.map, &b.map) else {
+                        return Err(unsupported("no saddle parameters"));
+                    };
+                    let Surface::Torus(t) = &face.surface else {
+                        return Err(unsupported("unknown saddle metric"));
+                    };
+                    let uv = join(u, w, forward, t.major + t.minor)?;
+                    let id = if let Some(id) = shared {
+                        id
+                    } else {
+                        let (Some(Curve::BSpline(c)), Some(Curve::BSpline(d))) =
+                            (a.curve.as_deref(), b.curve.as_deref())
+                        else {
+                            return Err(unsupported("no saddle splines"));
+                        };
+                        let sp = join(c, d, forward, 1.)?;
+                        let mut pts = sp.control_points().to_vec();
+                        let i = c.control_points().len() - 1;
+                        let common = net.corners[v].p;
+                        if pts[i].dist(common) > FIT
+                            || d.eval(if forward[1] {
+                                d.domain().0
+                            } else {
+                                d.domain().1
+                            })
+                            .dist(common)
+                                > FIT
+                        {
+                            return Err(unsupported("separate saddle points"));
+                        }
+                        pts[i] = common;
+                        let sp = BSpline::new(sp.degree(), sp.knots().to_vec(), pts)?;
+                        let id = pieces.len();
+                        pieces.push(PieceGeom {
+                            range: sp.domain(),
+                            curve: Some(Rc::new(Curve::BSpline(sp))),
+                            v0: a.v0,
+                            v1: b.v1,
+                            tol: tol::LINEAR,
+                        });
+                        shared = Some(id);
+                        id
+                    };
+                    let pg = &pieces[id];
+                    if uv.domain() != pg.range || (a.v0, b.v1) != (pg.v0, pg.v1) {
+                        return Err(unsupported("saddle parameter mismatch"));
+                    }
+                    let trim = Trim {
+                        piece: id,
+                        forward: true,
+                        curve: pg.curve.clone(),
+                        pole: a.pole,
+                        t0: pg.range.0,
+                        t1: pg.range.1,
+                        map: UvMap::Spline(Rc::new(uv)),
+                        uv0: a.uv0,
+                        uv1: b.uv1,
+                        v0: a.v0,
+                        v1: b.v1,
+                    };
+                    ring.push(if rev { trim.reversed() } else { trim });
+                }
+            }
+        }
+    }
+    Ok(())
 }
