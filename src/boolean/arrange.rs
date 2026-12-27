@@ -559,10 +559,9 @@ pub(crate) fn split_sampled(
     // exact integral decides the sign instead. Chords follow a curve a hair from a pole, where a
     // fixed rule's points would not.
     let area = |cyc: &[usize]| -> f64 {
-        // Translation subtracts half the cross product of the offset
-        // and the loop's total increment, zero for a closed loop.
-        // Subtract before scaling so even a short trim far from the
-        // parameter origin contributes products on the loop's scale.
+        // Translating every trim by the same offset changes the integral by half its
+        // cross product with the total increment, zero for a closed loop. Subtract
+        // before scaling so the products are on the scale of the loop itself.
         let origin = hs[cyc[0]].uv0;
         let (mut fine, mut coarse) = (Vec::new(), Vec::new());
         for &h in cyc {
@@ -837,6 +836,62 @@ mod tests {
             assert!(nodes.iter().zip(&want_nodes).all(|(a, b)| a.0 == b.0
                 && a.1.x.to_bits() == b.1.x.to_bits()
                 && a.1.y.to_bits() == b.1.y.to_bits()));
+        }
+    }
+
+    #[test]
+    fn a_diagonal_splits_a_small_square_far_from_the_parameter_origin() {
+        use crate::geom::{Curve, Line, Plane};
+        use crate::math::Frame;
+        let plane = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        // The square's area, 2^-24, is less than one ulp of 2^16 squared.
+        let a = 65536.0;
+        let b = a + 1.0 / 4096.0;
+        let corners = [
+            Vec2::new(a, a),
+            Vec2::new(b, a),
+            Vec2::new(b, b),
+            Vec2::new(a, b),
+        ];
+        let edge = |piece, v0: usize, v1: usize| {
+            let (uv0, uv1) = (corners[v0], corners[v1]);
+            let origin = plane.eval(uv0.x, uv0.y);
+            let dir = plane.eval(uv1.x, uv1.y) - origin;
+            Trim {
+                piece,
+                v0,
+                v1,
+                uv0,
+                uv1,
+                forward: true,
+                pole: origin,
+                curve: Some(std::rc::Rc::new(Curve::Line(Line { origin, dir }))),
+                t0: 0.0,
+                t1: 1.0,
+                map: UvMap::Affine {
+                    origin: uv0,
+                    dir: uv1 - uv0,
+                },
+            }
+        };
+        let rim = (0..4).map(|i| edge(i, i, (i + 1) % 4)).collect();
+        let pieces = split(
+            &plane,
+            false,
+            vec![rim],
+            vec![edge(4, 0, 2)],
+            &|_| crate::tol::LINEAR,
+            &|_| false,
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(pieces.len(), 2);
+        for piece in pieces {
+            assert_eq!(piece.len(), 1);
+            assert_eq!(piece[0].len(), 3);
+            assert_eq!(piece[0].iter().filter(|t| t.piece == 4).count(), 1);
         }
     }
 
