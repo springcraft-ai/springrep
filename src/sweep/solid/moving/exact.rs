@@ -153,7 +153,7 @@ fn solved(
                     ends,
                     (steep, share),
                     [[None; 2]; 2],
-                    turn,
+                    turn.map(spline::Seam::Periodic),
                 );
                 out.extend(parts.into_iter().map(|b| sheet(face.surface.clone(), b)));
             }
@@ -192,7 +192,9 @@ fn solved(
             };
             let ends = ([low.x, low.y, span.0], [high.x, high.y, span.1]);
             let sets = (of(true), of(false));
-            let parts = Boxes::parted(along, rising, sets, ends, (steep, share), [u, v], None);
+            let seam = (along == 0 && spline::closed_rows(form, low.x, high.x))
+                .then_some(spline::Seam::Clamped);
+            let parts = Boxes::parted(along, rising, sets, ends, (steep, share), [u, v], seam);
             if parts.is_empty() {
                 continue;
             }

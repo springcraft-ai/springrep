@@ -3046,6 +3046,62 @@ mod event_tests {
 
     #[test]
     #[ignore = "experimental event construction"]
+    fn a_rational_drum_can_graze_at_either_end_of_a_clamped_seam() {
+        use crate::geom::{Circle, Curve, NurbsCurve};
+        use crate::profile::{NamedSegment, Profile, Segment};
+        use crate::sweep::solid::funnel;
+        use std::f64::consts::PI;
+        let (pts, w, knots) = funnel::tests::circle9();
+        let ctrl = pts.into_iter().map(|(x, y)| V::new(x, y, 0.)).collect();
+        let curve = NurbsCurve::new(2, knots, ctrl, Some(w.to_vec())).unwrap();
+        let rim = Profile::outline(vec![NamedSegment::new(
+            Segment::Nurbs {
+                curve,
+                reversed: false,
+            },
+            "rim",
+        )]);
+        let angle = 0.8;
+        let motion = Motion::Along {
+            path: Curve::Circle(Circle {
+                frame: Frame::WORLD,
+                radius: 3.,
+            }),
+            range: (0., angle),
+            up: V::Z,
+        };
+        for x in [V::X, -V::X] {
+            let at = Frame::new(3. * V::X, V::Z, x).unwrap();
+            let extruded = crate::sweep::extrude(&rim, &at, 2., "drum").unwrap();
+            let mut spline = extruded.clone();
+            let wide = (Vec2::new(0., -1.), Vec2::new(1., 3.));
+            for f in extruded.face_ids() {
+                if let Some(n) = funnel::spline_form(&extruded.face(f).surface, wide) {
+                    spline.face_mut(f).surface = Surface::Nurbs(Box::new(n));
+                }
+            }
+            assert!(
+                spline
+                    .face_ids()
+                    .any(|f| matches!(spline.face(f).surface, Surface::Nurbs(_)))
+            );
+            for body in [&extruded, &spline] {
+                assert_eq!(crate::check::check(body), []);
+                let b = replay(&Ctx::new(), body, &motion).unwrap();
+                assert_eq!(crate::check::check(&b), []);
+                // The annular sector between radii 2 and 4 has a unit
+                // semicircle at each end. Extrude this section by two.
+                let section = PI + 6. * angle;
+                let perimeter = 2. * PI + 6. * angle;
+                assert!((measure::volume(&b) / (2. * section) - 1.).abs() < 1e-7);
+                assert!((measure::area(&b) / (2. * section + 2. * perimeter) - 1.).abs() < 1e-7);
+                check_intersections(&b, body, &motion, 2. * PI);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "experimental event construction"]
     fn an_offset_block_turns_on_two_exact_cylinders() {
         let frame = crate::math::Frame::WORLD.translated(V::X);
         let body = crate::primitive::block(&frame, V::new(1., 1., 1.), "block").unwrap();

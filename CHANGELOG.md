@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+The carve joins grazing curves across a clamped spline seam when
+the end rows agree and their tangents have the same direction.
+
 Spline bounds use both ends of each polynomial span, retaining grazing
 rulings at repeated knots.
 

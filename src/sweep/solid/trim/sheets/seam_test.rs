@@ -1,4 +1,39 @@
 #[test]
+fn a_clamped_seam_needs_agreement_along_the_whole_row() {
+    let (points, weights, knots) = crate::sweep::solid::funnel::tests::circle9();
+    let mut ctrl = vec![];
+    let mut w = vec![];
+    for ((x, y), weight) in points.into_iter().zip(weights) {
+        for z in [0., 1.] {
+            ctrl.push(Point3::new(x, y, z));
+            w.push(weight);
+        }
+    }
+    let closed = |points: Vec<Point3>, weights: Vec<f64>| {
+        let s = NurbsSurface::new(
+            (2, 1),
+            (knots.clone(), vec![0., 0., 1., 1.]),
+            (9, 2),
+            points,
+            Some(weights),
+        )
+        .unwrap();
+        closed_rows(&s, 0., 1.)
+    };
+    assert!(closed(ctrl.clone(), w.clone()));
+    for i in [2, 3, 15, 17] {
+        let mut changed = ctrl.clone();
+        changed[i].x = changed[i].x.next_up();
+        assert!(!closed(changed, w.clone()));
+    }
+    let mut reversed = ctrl.clone();
+    reversed[14..16].copy_from_slice(&ctrl[2..4]);
+    assert!(!closed(reversed, w.clone()));
+    w[3] = w[3].next_up();
+    assert!(!closed(ctrl, w));
+}
+
+#[test]
 fn grazing_boxes_meet_across_a_periodic_cut_only_over_shared_coordinates() {
     use std::f64::consts::TAU;
     let lo = -1.;
@@ -26,7 +61,7 @@ fn grazing_boxes_meet_across_a_periodic_cut_only_over_shared_coordinates() {
         )
     };
     assert_eq!(parts(None).len(), 4);
-    let round = parts(Some(TAU));
+    let round = parts(Some(Seam::Periodic(TAU)));
     assert_eq!(round.len(), 3);
     let pair = round.iter().find(|b| b.own == 2).unwrap();
     assert!(pair.boxes.contains(&spans[0]) && pair.boxes.contains(&spans[1]));

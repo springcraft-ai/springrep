@@ -580,6 +580,77 @@ fn foot_from(s: &Local, b: Jet3, foot: Vec2) -> Option<(Jet, Jet)> {
     Some((u, v))
 }
 
+/// A clamped surface can join at its two ends without extending periodically.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Seam {
+    Periodic(f64),
+    Clamped,
+}
+
+/// Sufficient condition for the same tangent plane and sense across the
+/// entire seam. The end rows coincide. Constant weights in each row make
+/// the end derivatives positive multiples of convex sums of the offsets
+/// to the adjacent rows. Require each offset to be constant along the seam
+/// and the two offsets, taken in increasing u, to be positively collinear.
+pub(crate) fn closed_rows(s: &NurbsSurface, lo: f64, hi: f64) -> bool {
+    let (n, m) = s.counts();
+    let p = s.degrees().0;
+    let u = s.knots().0;
+    if p == 0
+        || n < 3
+        || lo >= hi
+        || u[p + 1] <= lo
+        || u[n - 1] >= hi
+        || !u[..=p].iter().all(|&x| x == lo)
+        || !u[n..].iter().all(|&x| x == hi)
+    {
+        return false;
+    }
+    let rows = [0, 1, n - 2, n - 1];
+    let own = weighed(s.control_points(), s.weights());
+    if !rows
+        .iter()
+        .all(|&i| (0..m).all(|j| own(i * m + j).1 == own(i * m).1))
+    {
+        return false;
+    }
+    let at = |j: usize| {
+        rows.map(|i| {
+            let p = own(i * m + j).0;
+            [p.x, p.y, p.z]
+        })
+    };
+    let [x, y, z, _] = at(0);
+    let Some(i) = (0..3).find(|&i| x[i] != y[i]) else {
+        return false;
+    };
+    if !((z[i] < x[i] && x[i] < y[i]) || (z[i] > x[i] && x[i] > y[i])) {
+        return false;
+    }
+    for k in 0..3 {
+        if k != i
+            && !crate::mesh::zero_products(&[
+                (x[i], y[k]),
+                (y[i], z[k]),
+                (z[i], x[k]),
+                (-x[i], z[k]),
+                (-z[i], y[k]),
+                (-y[i], x[k]),
+            ])
+        {
+            return false;
+        }
+    }
+    (0..m).all(|j| {
+        let [a, b, c, d] = at(j);
+        a == d
+            && (0..3).all(|k| {
+                (a[k] == x[k] && b[k] == y[k] && c[k] == z[k])
+                    || (x[k] == y[k] && x[k] == z[k] && a[k] == b[k] && a[k] == c[k])
+            })
+    })
+}
+
 /// A part of a spline face's grazing curves over the motion, read as one of the three coordinates
 /// `(u, v, τ)`, `along` (0, 1 or 2), over the other two: boxes of the three, touching, in each of which
 /// the face's rate is proved monotone along `along`, rising in all or falling in all, and outside of
@@ -602,10 +673,8 @@ pub(crate) struct Boxes {
     /// Along `u` and along `v`, the knots of the face at which the part ends below and above, where another
     /// goes on: its surface is the face's between them, and runs on past them as that does.
     knots: [[Option<f64>; 2]; 2],
-    /// The period of `u`, where the face is a cone's or a cylinder's and the boxes were sought over a
-    /// whole turn of it ([`whole_turn`]): the grazing set does not end at the face's seam, and neither
-    /// does a part of it.
-    turn: Option<f64>,
+    /// How boxes at opposite ends of `u` meet.
+    seam: Option<Seam>,
     /// Over the boxes, in their order.
     tree: Bvh,
 }
@@ -662,7 +731,7 @@ impl Boxes {
             share,
             steep: true,
             knots: [[None; 2]; 2],
-            turn,
+            seam: turn.map(Seam::Periodic),
         }))
     }
     /// `boxes`, sought over `lo` to `hi`, parted into those that touch; and with each part, of the boxes
@@ -675,7 +744,7 @@ impl Boxes {
         (lo, hi): ([f64; 3], [f64; 3]),
         (steep, share): (bool, [f64; 3]),
         knots: [[Option<f64>; 2]; 2],
-        turn: Option<f64>,
+        seam: Option<Seam>,
     ) -> Vec<Arc<Boxes>> {
         let tree = tree_of(&boxes);
         let around = tree_of(&beside);
@@ -689,8 +758,8 @@ impl Boxes {
                 max: Point3::new(x, b.max.y, b.max.z),
             };
             [
-                (turn.is_some() && b.min.x == lo[0]).then(|| side(hi[0])),
-                (turn.is_some() && b.max.x == hi[0]).then(|| side(lo[0])),
+                (seam.is_some() && b.min.x == lo[0]).then(|| side(hi[0])),
+                (seam.is_some() && b.max.x == hi[0]).then(|| side(lo[0])),
             ]
         };
         let mut left = vec![true; boxes.len()];
@@ -739,7 +808,7 @@ impl Boxes {
                 steep,
                 share,
                 knots,
-                turn,
+                seam,
             }));
         }
         out
@@ -769,7 +838,7 @@ impl Boxes {
     /// Whether the coordinate solved for, of the coordinates `at`, is one of the face's or the motion's.
     pub(crate) fn reaches(&self, at: [f64; 3]) -> bool {
         // Round a whole turn every longitude is the face's.
-        if self.along == 0 && self.turn.is_some() {
+        if self.along == 0 && matches!(self.seam, Some(Seam::Periodic(_))) {
             return true;
         }
         (self.lo[self.along]..=self.hi[self.along]).contains(&at[self.along])
@@ -780,7 +849,9 @@ impl Boxes {
     /// there already. A curve followed across the seam carries its place a turn on, and the boxes lie
     /// over the face's own turn alone.
     fn home(&self, q: Vec2) -> Vec2 {
-        let Some(p) = self.turn else { return q };
+        let Some(Seam::Periodic(p)) = self.seam else {
+            return q;
+        };
         let (lo, hi) = (self.lo[0], self.hi[0]);
         let own = |x: f64| {
             if (lo..=hi).contains(&x) {
@@ -884,6 +955,18 @@ impl Boxes {
                 } else {
                     brent::root(&mut |y| rate(y), (a, fa * sense), (b, fb * sense), 0.0)
                 };
+                // On a clamped seam the two exact endpoints describe one
+                // root. Keep the lower parameter in either traversal order.
+                if matches!(self.seam, Some(Seam::Clamped))
+                    && let Some((z, _, _)) = found
+                    && ((z == self.lo[0] && y == self.hi[0])
+                        || (z == self.hi[0] && y == self.lo[0]))
+                {
+                    if y == self.lo[0] {
+                        found = Some((y, a, b));
+                    }
+                    continue;
+                }
                 // The rate has one zero in a box: another box's is the same where either box holds
                 // the other's too, as where the two share a side.
                 if let Some((z, lo, hi)) = found
