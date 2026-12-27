@@ -2564,10 +2564,12 @@ mod event_tests {
         Ok(roots)
     }
 
+    type ContactEvents = (Vec<(f64, V)>, Vec<[(f64, V); 2]>);
+
     fn poly_events(
         body: &Brep,
         motion: &Motion,
-    ) -> std::result::Result<(Vec<(f64, V)>, Vec<[(f64, V); 2]>), &'static str> {
+    ) -> std::result::Result<ContactEvents, &'static str> {
         let turn = |m: &Motion| match m {
             Motion::Turn {
                 origin,

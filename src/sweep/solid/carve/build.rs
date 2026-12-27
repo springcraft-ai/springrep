@@ -4152,102 +4152,6 @@ impl<'a> Stock<'a> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    include!("corner_test.rs");
-
-    #[test]
-    fn a_turned_great_circle_keeps_its_meridian_in_both_directions() {
-        let origin = Vec3::new(1., -2., 3.);
-        let axis = Vec3::new(0., 0.6, 0.8);
-        let center = origin + 2. * axis + 3. * Vec3::X;
-        let body = crate::primitive::sphere(&Frame::WORLD.translated(center), 1., "ball").unwrap();
-        for travel in [2. * PI, -2. * PI] {
-            let motion = Motion::Turn {
-                origin,
-                axis,
-                from: -1.,
-                to: travel - 1.,
-            };
-            let mut found = false;
-            for sh in moving::all_sheets(&body, &motion).unwrap().unwrap() {
-                let Some((surface, chart)) = Chart::great_turn(&sh) else {
-                    continue;
-                };
-                found = true;
-                let Surface::Torus(t) = &surface else {
-                    panic!("expected a torus")
-                };
-                assert!((t.major - 3.).abs() <= tol::LINEAR);
-                assert_eq!(t.minor, 1.);
-                assert!((chart.to(sh.hi).x - chart.to(sh.lo).x - travel).abs() <= tol::ANGULAR);
-                for time in [0., 0.3, 0.5, 1.] {
-                    for angle in [0., PI / 2., PI, 1.5 * PI] {
-                        let q = Vec2::new(time, angle);
-                        let uv = chart.to(q);
-                        assert!(surface.eval(uv.x, uv.y).dist(sh.point(q).unwrap()) <= FIT);
-                    }
-                }
-            }
-            assert!(found);
-        }
-    }
-
-    #[test]
-    fn the_cylinder_of_an_axial_edge_keeps_every_turn_of_a_reversed_screw() {
-        let frame = crate::math::Frame::WORLD.translated(Vec3::X * 2.0);
-        let body = crate::primitive::block(&frame, Vec3::new(1.0, 1.0, 1.0), "box").unwrap();
-        let motion = Motion::Screw {
-            screw: crate::sweep::Helix {
-                origin: Vec3::ZERO,
-                axis: Vec3::Z,
-                rise: 0.5,
-                sign: -1.0,
-            },
-            from: PI,
-            to: -3.0 * PI,
-        };
-        let mut count = 0;
-        for sh in moving::all_sheets(&body, &motion).unwrap().unwrap() {
-            let Some((surface, chart)) = Chart::edge(&sh) else {
-                continue;
-            };
-            assert!(matches!(surface, Surface::Cylinder(_)));
-            let start = chart.to(sh.lo);
-            let end = chart.to(Vec2::new(1.0, sh.lo.y));
-            assert!((end.x - start.x - 4.0 * PI).abs() <= tol::ANGULAR);
-            assert!((end.y - start.y + 2.0 * PI).abs() <= tol::LINEAR);
-            for q in [sh.lo, sh.hi, (sh.lo + sh.hi) * 0.5] {
-                let uv = chart.to(q);
-                assert!(surface.eval(uv.x, uv.y).dist(sh.point(q).unwrap()) <= tol::LINEAR);
-            }
-            count += 1;
-        }
-        assert_eq!(count, 4);
-    }
-
-    // The two runs of a crease leave its tip up and down the second parameter and bend away from the
-    // wall, on the left of the one that comes and the one that goes: x = y² with the wall where x is less.
-    // The line that leaves the tip along x = −y/10, y < 0, lies on the wall's side of the chord down to
-    // (1, −1), and sets out on the other side of the curve.
-    #[test]
-    fn a_line_beside_the_chord_of_a_curve_that_turns_sets_out_off_the_wall() {
-        let ways = |sign: f64| -> Vec<Vec2> {
-            let ys = (0..20).map(|k| sign * 0.5f64.powi(k));
-            ys.map(|y| Vec2::new(y * y, y)).collect()
-        };
-        let whole = [ways(1.0), ways(-1.0)];
-        let chords = whole.clone().map(|w| w[..1].to_vec());
-        let (aslant, clear) = (Vec2::new(0.1, -1.0), Vec2::new(-0.1, -1.0));
-        assert!(into(&Some(chords), aslant));
-        let whole = Some(whole);
-        assert!(!into(&whole, aslant));
-        assert!(into(&whole, clear));
-        assert!(!into(&None, clear));
-    }
-}
-
 impl<'a> Stock<'a> {
     #[cfg(test)]
     pub(super) fn build_from_events(
@@ -4609,4 +4513,100 @@ fn through_saddles(net: &Net, faces: &mut [OutFace], pieces: &mut Vec<PieceGeom>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    include!("corner_test.rs");
+
+    #[test]
+    fn a_turned_great_circle_keeps_its_meridian_in_both_directions() {
+        let origin = Vec3::new(1., -2., 3.);
+        let axis = Vec3::new(0., 0.6, 0.8);
+        let center = origin + 2. * axis + 3. * Vec3::X;
+        let body = crate::primitive::sphere(&Frame::WORLD.translated(center), 1., "ball").unwrap();
+        for travel in [2. * PI, -2. * PI] {
+            let motion = Motion::Turn {
+                origin,
+                axis,
+                from: -1.,
+                to: travel - 1.,
+            };
+            let mut found = false;
+            for sh in moving::all_sheets(&body, &motion).unwrap().unwrap() {
+                let Some((surface, chart)) = Chart::great_turn(&sh) else {
+                    continue;
+                };
+                found = true;
+                let Surface::Torus(t) = &surface else {
+                    panic!("expected a torus")
+                };
+                assert!((t.major - 3.).abs() <= tol::LINEAR);
+                assert_eq!(t.minor, 1.);
+                assert!((chart.to(sh.hi).x - chart.to(sh.lo).x - travel).abs() <= tol::ANGULAR);
+                for time in [0., 0.3, 0.5, 1.] {
+                    for angle in [0., PI / 2., PI, 1.5 * PI] {
+                        let q = Vec2::new(time, angle);
+                        let uv = chart.to(q);
+                        assert!(surface.eval(uv.x, uv.y).dist(sh.point(q).unwrap()) <= FIT);
+                    }
+                }
+            }
+            assert!(found);
+        }
+    }
+
+    #[test]
+    fn the_cylinder_of_an_axial_edge_keeps_every_turn_of_a_reversed_screw() {
+        let frame = crate::math::Frame::WORLD.translated(Vec3::X * 2.0);
+        let body = crate::primitive::block(&frame, Vec3::new(1.0, 1.0, 1.0), "box").unwrap();
+        let motion = Motion::Screw {
+            screw: crate::sweep::Helix {
+                origin: Vec3::ZERO,
+                axis: Vec3::Z,
+                rise: 0.5,
+                sign: -1.0,
+            },
+            from: PI,
+            to: -3.0 * PI,
+        };
+        let mut count = 0;
+        for sh in moving::all_sheets(&body, &motion).unwrap().unwrap() {
+            let Some((surface, chart)) = Chart::edge(&sh) else {
+                continue;
+            };
+            assert!(matches!(surface, Surface::Cylinder(_)));
+            let start = chart.to(sh.lo);
+            let end = chart.to(Vec2::new(1.0, sh.lo.y));
+            assert!((end.x - start.x - 4.0 * PI).abs() <= tol::ANGULAR);
+            assert!((end.y - start.y + 2.0 * PI).abs() <= tol::LINEAR);
+            for q in [sh.lo, sh.hi, (sh.lo + sh.hi) * 0.5] {
+                let uv = chart.to(q);
+                assert!(surface.eval(uv.x, uv.y).dist(sh.point(q).unwrap()) <= tol::LINEAR);
+            }
+            count += 1;
+        }
+        assert_eq!(count, 4);
+    }
+
+    // The two runs of a crease leave its tip up and down the second parameter and bend away from the
+    // wall, on the left of the one that comes and the one that goes: x = y² with the wall where x is less.
+    // The line that leaves the tip along x = −y/10, y < 0, lies on the wall's side of the chord down to
+    // (1, −1), and sets out on the other side of the curve.
+    #[test]
+    fn a_line_beside_the_chord_of_a_curve_that_turns_sets_out_off_the_wall() {
+        let ways = |sign: f64| -> Vec<Vec2> {
+            let ys = (0..20).map(|k| sign * 0.5f64.powi(k));
+            ys.map(|y| Vec2::new(y * y, y)).collect()
+        };
+        let whole = [ways(1.0), ways(-1.0)];
+        let chords = whole.clone().map(|w| w[..1].to_vec());
+        let (aslant, clear) = (Vec2::new(0.1, -1.0), Vec2::new(-0.1, -1.0));
+        assert!(into(&Some(chords), aslant));
+        let whole = Some(whole);
+        assert!(!into(&whole, aslant));
+        assert!(into(&whole, clear));
+        assert!(!into(&None, clear));
+    }
 }
