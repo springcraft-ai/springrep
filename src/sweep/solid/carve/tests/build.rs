@@ -2801,6 +2801,55 @@ mod event_tests {
 
     #[test]
     #[ignore = "experimental event construction"]
+    fn a_slide_across_the_hole_diameter_has_two_interior_necks() {
+        use super::super::{crossed, domain, only_seams_twice, thin::thin};
+        use crate::numeric::integrate;
+        let (body, motion) = super::super::hard::case("ring slid by two slides");
+        let slide = motion.slides().unwrap();
+        let b = replay(&Ctx::new(), &body, &slide).unwrap();
+        assert_eq!(check::check(&b), []);
+        only_seams_twice(&b);
+        domain::has_none(&b);
+        crossed::has_none(&b);
+        assert_eq!(b.face_ids().count(), 8);
+        let t = thin(&b);
+        assert!(t.edges.is_empty() && t.vertices.is_empty(), "{t:?}");
+        assert_eq!(t.faces.len(), 2);
+        assert_ne!(t.faces[0].face, t.faces[1].face);
+        for n in t.faces {
+            assert!(!n.corner && n.at.dist(V::new(1.5, 0., 0.)) <= tol::LINEAR);
+        }
+        // At height r sin u the outer disk sweeps a stadium. The hole
+        // is the intersection of the two end disks: any point in both
+        // stays in the disk at every intermediate position by convexity.
+        let (major, r, length) = (2., 0.5, 3.);
+        let lens = |q: f64| {
+            2. * q * q * (length / (2. * q)).acos() - length * (q * q - length * length / 4.).sqrt()
+        };
+        let mut section = |u: f64| {
+            let h = r * u.cos();
+            let p = major + h;
+            (PI * p * p + 2. * length * p - lens(major - h)) * h
+        };
+        // Each curved strip has meridian length r du. The two flat
+        // faces fill the stadium outside the lens at the end heights.
+        let mut strip = |u: f64| {
+            let h = r * u.cos();
+            let q = major - h;
+            r * (TAU * (major + h) + 2. * length + 4. * q * (length / (2. * q)).acos())
+        };
+        let volume = 2. * integrate(&mut section, 0., PI / 2., tol::LINEAR);
+        let area = 2.
+            * (integrate(&mut strip, 0., PI / 2., tol::LINEAR)
+                + PI * major * major
+                + 2. * length * major
+                - lens(major));
+        assert!((measure::volume(&b) / volume - 1.).abs() < 1e-7);
+        assert!((measure::area(&b) / area - 1.).abs() < 1e-7);
+    }
+
+    #[test]
+    #[ignore = "experimental event construction"]
     fn event_sweep_of_a_tumbling_cube() {
         let (body, motion) = (cube(), tumble(75.));
         let result = replay(&Ctx::new(), &body, &motion).unwrap();
