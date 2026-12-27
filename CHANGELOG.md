@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+The circular grazing section of a cylinder turning about a perpendicular
+axis keeps its exact torus when the section clears that axis.
+
 A full turn of a radial cylinder can keep its outer spherical zone,
 inner cylinder and two flat annuli as exact surfaces.
 

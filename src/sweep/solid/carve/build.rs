@@ -4338,14 +4338,6 @@ impl Chart {
     // positive travel the velocity crossed with the outward radial
     // direction points down the axis, reversing the meridian angle.
     fn great_turn(sh: &ExactSheet) -> Option<(Surface, Self)> {
-        let SheetMap::Graze {
-            surface: Surface::Sphere(ball),
-            form: ClosedForm::Great { .. },
-            ..
-        } = &sh.map
-        else {
-            return None;
-        };
         let Motion::Turn {
             origin,
             axis,
@@ -4357,26 +4349,53 @@ impl Chart {
         };
         let axis = axis.unit()?;
         let travel = to - from;
-        let center = sh.motion.rate(0.).0.point(ball.frame.origin);
+        let pose = sh.motion.rate(0.).0;
+        let (center, minor, normal) = match &sh.map {
+            SheetMap::Graze {
+                surface: Surface::Sphere(ball),
+                form: ClosedForm::Great { .. },
+                ..
+            } => (pose.point(ball.frame.origin), ball.radius, None),
+            // For perpendicular axes the cylinder's rate has the
+            // factor a·(base-origin)+v. Its zero section is the circle
+            // in the meridian plane through the rotation axis.
+            SheetMap::Graze {
+                surface: Surface::Cylinder(c),
+                form: ClosedForm::Circle,
+                still: None,
+                over: None,
+                ..
+            } if c.frame.z.dot(axis) == 0. => {
+                let a = c.frame.z;
+                let base = c.frame.origin;
+                (
+                    pose.point(base - a * (base - origin).dot(a)),
+                    c.radius,
+                    Some(pose.vector(a)),
+                )
+            }
+            _ => return None,
+        };
         let arm = center - origin;
         let hub = origin + axis * axis.dot(arm);
         let major = arm.cross(axis).norm();
-        if major <= ball.radius + tol::LINEAR || travel == 0. {
+        if major <= minor + tol::LINEAR || travel == 0. {
             return None;
         }
         let frame = Frame::new(hub, axis, center - hub).ok()?;
         let ray = sh.point(Vec2::ZERO)? - center;
         let start = ray.dot(frame.z).atan2(ray.dot(frame.x));
+        let sense = normal.map_or(-travel.signum(), |a| a.dot(frame.x.cross(axis)).signum());
         Some((
             Surface::Torus(crate::geom::Torus {
                 frame,
                 major,
-                minor: ball.radius,
+                minor,
             }),
             Self::Generator {
                 origin: Vec2::new(0., start),
                 time: Vec2::new(travel, 0.),
-                across: Vec2::new(0., -travel.signum()),
+                across: Vec2::new(0., sense),
             },
         ))
     }
@@ -4660,6 +4679,49 @@ fn through_saddles(net: &Net, faces: &mut [OutFace], pieces: &mut Vec<PieceGeom>
 mod tests {
     use super::*;
     include!("corner_test.rs");
+
+    #[test]
+    fn a_cylinder_section_turns_on_a_torus_in_either_orientation() {
+        let origin = Vec3::new(1., -2., 3.);
+        let center = origin + 3. * Vec3::X + 2. * Vec3::Z;
+        for a in [Vec3::Y, -Vec3::Y] {
+            let frame = Frame::new(center - a, a, Vec3::Z).unwrap();
+            let body = crate::primitive::cylinder(&frame, 0.5, 2., "drum").unwrap();
+            for travel in [1.2, -1.2] {
+                let motion = Motion::Turn {
+                    origin,
+                    axis: Vec3::Z,
+                    from: 0.3,
+                    to: 0.3 + travel,
+                };
+                let mut found = 0;
+                for sh in moving::all_sheets(&body, &motion).unwrap().unwrap() {
+                    let Some((surface, chart)) = Chart::great_turn(&sh) else {
+                        continue;
+                    };
+                    found += 1;
+                    let Surface::Torus(t) = &surface else {
+                        panic!("expected a torus")
+                    };
+                    assert!((t.major - 3.).abs() <= FIT);
+                    assert_eq!(t.minor, 0.5);
+                    for time in [0., 0.3, 0.5, 1.] {
+                        for angle in [0., 0.7, PI / 2., PI, 1.5 * PI, 2. * PI] {
+                            let q = Vec2::new(time, angle);
+                            let uv = chart.to(q);
+                            let p = surface.eval(uv.x, uv.y);
+                            assert!(p.dist(sh.point(q).unwrap()) <= FIT);
+                            let expected = motion.rate(time).0.point(
+                                center + 0.5 * (frame.x * angle.cos() + frame.y * angle.sin()),
+                            );
+                            assert!(p.dist(expected) <= FIT);
+                        }
+                    }
+                }
+                assert_eq!(found, 1);
+            }
+        }
+    }
 
     #[test]
     fn a_turned_great_circle_keeps_its_meridian_in_both_directions() {
