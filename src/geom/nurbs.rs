@@ -742,41 +742,28 @@ impl Bezier {
     }
 }
 
-/// The matrix that turns a polynomial's values at `0, 1/n, …, 1` into its Bézier coefficients.
-fn bernstein_from_values(n: usize) -> Vec<Vec<f64>> {
-    let binomial = |k: usize| (0..k).fold(1.0, |b, i| b * (n - i) as f64 / (i + 1) as f64);
-    let size = n + 1;
-    // Each row: the Bernstein functions at one node, then that row of the identity.
-    let mut m: Vec<Vec<f64>> = (0..size)
-        .map(|j| {
-            let s = j as f64 / n.max(1) as f64;
-            let mut row: Vec<f64> = (0..size)
-                .map(|k| binomial(k) * s.powi(k as i32) * (1.0 - s).powi((n - k) as i32))
-                .collect();
-            row.extend((0..size).map(|k| if k == j { 1.0 } else { 0.0 }));
-            row
-        })
-        .collect();
-    for col in 0..size {
-        let pivot = (col..size)
-            .max_by(|&a, &b| m[a][col].abs().total_cmp(&m[b][col].abs()))
-            .expect("a row is left");
-        m.swap(col, pivot);
-        let by = m[col].clone();
-        for (row, values) in m.iter_mut().enumerate() {
-            let f = if row == col {
-                continue;
-            } else {
-                values[col] / by[col]
-            };
-            for (x, p) in values.iter_mut().zip(&by) {
-                *x -= f * p;
+// The blossom of the span at p-k copies of a and k copies of b
+// is control k of its restriction to [a,b] (Farin, Curves and Surfaces
+// for CAGD). Keep the span fixed even when b is a repeated knot.
+fn restrict_span(basis: &Basis, span: usize, a: f64, b: f64, points: &mut [[f64; 4]]) {
+    let p = basis.degree;
+    let u = &basis.knots;
+    debug_assert!(u[span] <= a && a < b && b <= u[span + 1]);
+    let mut result = [[0.; 4]; M];
+    let mut work = [[0.; 4]; M];
+    for (k, value) in result[..=p].iter_mut().enumerate() {
+        work[..=p].copy_from_slice(points);
+        for r in 1..=p {
+            let t = if r <= p - k { a } else { b };
+            for j in (r..=p).rev() {
+                let i = span - p + j;
+                let q = (t - u[i]) / (u[i + p + 1 - r] - u[i]);
+                work[j] = std::array::from_fn(|c| (1. - q) * work[j - 1][c] + q * work[j][c]);
             }
         }
+        *value = work[p];
     }
-    (0..size)
-        .map(|i| (0..size).map(|k| m[i][size + k] / m[i][i]).collect())
-        .collect()
+    points.copy_from_slice(&result[..=p]);
 }
 
 /// Inserts knot `t` once into a curve of homogeneous control points (Boehm's algorithm).
@@ -2586,51 +2573,32 @@ impl NurbsSurface {
             .get_or_init(|| Bvh::of_boxes(self.patches().iter().map(|q| q.bbox).collect()))
     }
 
-    /// Each of [`NurbsSurface::patches`] as a Bézier patch. A patch lies within one span of each
-    /// parameter, where the surface is a polynomial in homogeneous coordinates, so its values at a
-    /// grid of points fix its Bézier control points.
+    /// Each patch in its own spans, including both one-sided end values.
     pub(crate) fn beziers(&self) -> &[Bezier] {
         self.kept.beziers.get_or_init(|| {
-            let (pu, pv) = (self.bu.degree, self.bv.degree);
-            let (mu, mv) = (bernstein_from_values(pu), bernstein_from_values(pv));
+            let (pu, pv) = self.degrees();
+            let points = self.weighted();
             self.patches()
                 .iter()
                 .map(|patch| {
-                    // Values a hair inside the patch's far sides, on its own spans' polynomial.
-                    let node = |lo: f64, hi: f64, j: usize, n: usize| {
-                        lo + (hi - lo) * (j as f64 / n.max(1) as f64).min(1.0 - 1e-12)
-                    };
-                    let values: Vec<Vec<[f64; 4]>> = (0..=pu)
-                        .map(|i| {
-                            let u = node(patch.lo.x, patch.hi.x, i, pu);
-                            (0..=pv)
-                                .map(|j| self.homogeneous(u, node(patch.lo.y, patch.hi.y, j, pv)))
-                                .collect()
-                        })
-                        .collect();
-                    // Along v in each row, then along u in each column.
-                    let across: Vec<Vec<[f64; 4]>> = values
-                        .iter()
-                        .map(|row| {
-                            (0..=pv)
-                                .map(|k| {
-                                    std::array::from_fn(|c| {
-                                        (0..=pv).map(|j| mv[k][j] * row[j][c]).sum()
-                                    })
-                                })
-                                .collect()
-                        })
-                        .collect();
+                    let (a, b) = (patch.lo, patch.hi);
+                    let i = self.bu.span(a.x);
+                    let j = self.bv.span(a.y);
                     let mut net = Vec::with_capacity((pu + 1) * (pv + 1));
-                    for weights in &mu {
-                        for col in 0..=pv {
-                            net.push(std::array::from_fn(|c| {
-                                weights
-                                    .iter()
-                                    .zip(&across)
-                                    .map(|(w, row)| w * row[col][c])
-                                    .sum()
-                            }));
+                    for row in i - pu..=i {
+                        let end = row * self.bv.n + j;
+                        let start = net.len();
+                        net.extend_from_slice(&points[end - pv..=end]);
+                        restrict_span(&self.bv, j, a.y, b.y, &mut net[start..]);
+                    }
+                    let mut column = [[0.; 4]; M];
+                    for c in 0..=pv {
+                        for (x, row) in column.iter_mut().zip(net.chunks_exact(pv + 1)) {
+                            *x = row[c];
+                        }
+                        restrict_span(&self.bu, i, a.x, b.x, &mut column[..=pu]);
+                        for (x, row) in column.iter().zip(net.chunks_exact_mut(pv + 1)) {
+                            row[c] = *x;
                         }
                     }
                     Bezier {
