@@ -72,6 +72,12 @@ use crate::{
 #[derive(Clone, Copy)]
 enum Chart {
     Fit(Lean),
+    Zone {
+        travel: f64,
+        distance: f64,
+        x: Vec2,
+        y: Vec2,
+    },
     Generator {
         origin: Vec2,
         time: Vec2,
@@ -83,6 +89,19 @@ impl Chart {
     fn to(self, q: Vec2) -> Vec2 {
         match self {
             Self::Fit(l) => l.to(q),
+            Self::Zone {
+                travel,
+                distance,
+                x,
+                y,
+            } => {
+                let (sin, cos) = q.y.sin_cos();
+                let d = x * cos + y * sin;
+                Vec2::new(
+                    travel * q.x + d.x.atan2(distance),
+                    d.y.atan2(distance.hypot(d.x)),
+                )
+            }
             Self::Generator {
                 origin,
                 time,
@@ -1012,6 +1031,16 @@ impl Net<'_> {
                     left.y * (0.5 * (e.range.0 + e.range.1) - q.y)
                 }
                 // Where the edge's two faces' rates differ in sign.
+                (
+                    SheetMap::Edge {
+                        curve: Curve::Circle(c),
+                    },
+                    Con::Rate(_) | Con::Part(..),
+                ) if self.zone_axis(sheet).is_some() => {
+                    // At an extremum of height its second derivative
+                    // determines the side on which height increases.
+                    (c.frame.origin - y).dot(self.zone_axis(sheet)?) * left.y
+                }
                 (SheetMap::Edge { .. }, Con::Rate(f) | Con::Part(f, _)) => {
                     let e = self.edge_of(sheet)?;
                     let (_, slope) = self.con(sheet, q, Con::Rate(f))?;
@@ -1085,7 +1114,11 @@ impl Net<'_> {
 
     /// Whether curve `c` is a seam, which parts a region from itself ([`Net::joined`]).
     pub(super) fn is_seam(&self, c: usize) -> bool {
-        matches!(self.curves[c].sys, Sys::On(_, Con::Line { .. }))
+        let curve = &self.curves[c];
+        matches!(curve.sys, Sys::On(_, Con::Line { .. }))
+            || (self.cycle.is_some()
+                && matches!(self.carve.motion,Motion::Turn{from,to,..} if (to-from).abs()==std::f64::consts::TAU)
+                && matches!(curve.sys, Sys::On(s,Con::Tau(0.)) if curve.beside.as_slice()==[s,s]))
     }
 
     /// The corners a half starts and ends at.
@@ -2753,6 +2786,76 @@ impl Net<'_> {
                 ));
             }
         }
+        if let SheetMap::Edge {
+            curve: Curve::Circle(c),
+        } = &sh.map
+            && let Motion::Turn {
+                origin,
+                axis,
+                from,
+                to,
+            } = sh.motion
+            && (to - from).abs() == std::f64::consts::TAU
+            && let Some(k) = axis.unit()
+        {
+            let arm = c.frame.origin - origin;
+            let radial = arm - k * k.dot(arm);
+            if radial != Vec3::ZERO
+                && radial.cross(c.frame.z) == Vec3::ZERO
+                && k.dot(c.frame.z) == 0.
+            {
+                let hub = origin + k * k.dot(arm);
+                let distance = radial.norm();
+                let frame = Frame::new(hub, k, sh.motion.rate(0.).0.vector(radial))?;
+                let tangent = k.cross(radial) / distance;
+                let project = |a: Vec3| Vec2::new(a.dot(tangent), a.dot(k)) * c.radius;
+                return Ok((
+                    Surface::Sphere(crate::geom::Sphere {
+                        frame,
+                        radius: distance.hypot(c.radius),
+                    }),
+                    Chart::Zone {
+                        travel: to - from,
+                        distance,
+                        x: project(c.frame.x),
+                        y: project(c.frame.y),
+                    },
+                ));
+            }
+        }
+        // For perpendicular axes k and a, the normal rate per radian
+        // factors as (a·(center-origin)+v) n·(k × a). Away from the
+        // zero section the two grazing normals are k and -k.
+        if let SheetMap::Graze {
+            surface: Surface::Cylinder(c),
+            form: ClosedForm::Across { .. } | ClosedForm::Ruling { .. },
+            still: None,
+            ..
+        } = &sh.map
+            && let Motion::Turn {
+                origin,
+                axis,
+                from,
+                to,
+            } = sh.motion
+            && from != to
+            && let Some(k) = axis.unit()
+            && c.frame.z.dot(k) == 0.
+        {
+            let axial = (c.frame.origin - origin).dot(c.frame.z);
+            if axial + sh.lo.y > tol::LINEAR || axial + sh.hi.y < -tol::LINEAR {
+                let q = sh.lo.lerp(sh.hi, 0.5);
+                let (p, u, v) = sh
+                    .d1(q)
+                    .ok_or_else(|| unsupported("undefined transverse ruling"))?;
+                let n = if u.cross(v).dot(k) > 0. { k } else { -k };
+                let frame = Frame::new(p, n, v)?;
+                return Ok((
+                    Surface::Plane(crate::geom::Plane { frame }),
+                    Chart::Fit(squared),
+                ));
+            }
+        }
         if let Some(made) = Chart::axial_ruling(sh) {
             return Ok(made);
         }
@@ -2826,7 +2929,7 @@ impl Net<'_> {
         let mut tries = moving::region::AGAIN;
         loop {
             self.run.poll()?;
-            let own = matches!(lean, Chart::Generator { .. })
+            let own = matches!(lean, Chart::Generator { .. } | Chart::Zone { .. })
                 || matches!(surface, Surface::Nurbs(_))
                 || matches!(self.sheets[r.sheet].map, SheetMap::Cap { .. });
             let drawn = own && !matches!(surface, Surface::Plane(_));
@@ -2957,7 +3060,7 @@ impl Net<'_> {
                 .ok_or_else(|| unsupported("a region with no normal"))?;
             // A fitted sheet's parameters are the sheet's own, and so are a cap's, which is the
             // face's surface moved. A plane reads its own pcurves exactly from its edges.
-            let own = matches!(lean, Chart::Generator { .. })
+            let own = matches!(lean, Chart::Generator { .. } | Chart::Zone { .. })
                 || fitted
                 || matches!(sh.map, SheetMap::Cap { .. });
             let uv_of = |q: Vec2| -> Vec2 {

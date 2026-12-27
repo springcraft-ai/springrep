@@ -2902,6 +2902,47 @@ mod event_tests {
 
     #[test]
     #[ignore = "experimental event construction"]
+    fn a_radial_drum_sweeps_one_spherical_zone_in_either_direction() {
+        for (inner, length, r, from, travel) in [(5., 0.5, 1., 0.3, TAU), (2., 1., 0.5, 0., -TAU)] {
+            let frame = Frame::new(inner * V::Y, V::Y, V::X).unwrap();
+            let body = cylinder(&frame, r, length, "drum").unwrap();
+            let motion = Motion::Turn {
+                origin: 0.5 * V::Z,
+                axis: V::Z,
+                from,
+                to: from + travel,
+            };
+            let b = replay(&Ctx::new(), &body, &motion).unwrap();
+            assert_eq!(check::check(&b), []);
+            let outer = inner + length;
+            let radius = outer.hypot(r);
+            let mut counts = [0; 3];
+            for f in b.face_ids() {
+                match &b.face(f).surface {
+                    Surface::Plane(_) => counts[0] += 1,
+                    Surface::Cylinder(c) if (c.radius - inner).abs() <= tol::LINEAR => {
+                        counts[1] += 1
+                    }
+                    Surface::Sphere(s) if (s.radius - radius).abs() <= tol::LINEAR => {
+                        counts[2] += 1
+                    }
+                    other => panic!("unexpected surface {other:?}"),
+                }
+            }
+            assert_eq!(counts, [2, 1, 1]);
+            // For |z| <= r the section spans radii inner to sqrt(radius²-z²).
+            // Its walls are two annuli, an inner cylinder and a spherical zone.
+            let gap = outer * outer - inner * inner;
+            let volume = TAU * r * (gap + 2. * r * r / 3.);
+            let area = TAU * (gap + 2. * r * (inner + radius));
+            assert!((measure::volume(&b) / volume - 1.).abs() < 1e-7);
+            assert!((measure::area(&b) / area - 1.).abs() < 1e-7);
+            check_intersections(&b, &body, &motion, PI * r * r * length);
+        }
+    }
+
+    #[test]
+    #[ignore = "experimental event construction"]
     fn a_cycle_seam_closes_on_the_same_sheet_or_its_partner() {
         let cube = block(&Frame::WORLD.translated(V::X), V::new(1., 1., 1.), "cube").unwrap();
         let turn = Motion::Turn {

@@ -3032,6 +3032,9 @@ impl<'a> Net<'a> {
         match &sh.map {
             // The face passes the place at some instant: whether it does is told by the reach.
             SheetMap::Cap { .. } if self.held_face(s).is_some() => true,
+            SheetMap::Cap { tau, .. } if self.cycle.is_some() && (*tau == 0. || *tau == 1.) => {
+                false
+            }
             SheetMap::Cap { tau: end, .. } => {
                 let f = self.face_of(s).unwrap();
                 let r = match self.faces[f].still {
@@ -3055,6 +3058,9 @@ impl<'a> Net<'a> {
                     && (0.0..=1.0).contains(&tau)
                     && (e.closed || (q.y >= e.range.0 && q.y <= e.range.1))
                     && a * b < 0.0
+                    && self
+                        .zone_axis(s)
+                        .is_none_or(|axis| e.curve.d1(q.y).1.dot(axis) > 0.)
             }
         }
     }
@@ -3243,6 +3249,27 @@ impl<'a> Net<'a> {
             Con::Rate(f) | Con::Part(f, _) => {
                 let ed = &self.edges[self.edge_of(s)?];
                 let held = ed.closed || (z.q[0].y >= ed.range.0 && z.q[0].y <= ed.range.1);
+                if let Some((plane, wall, outer)) = self.zone_border(s) {
+                    // The two normal rates vanish on the same latitude.
+                    // Trace that border once, using the cylinder's rate.
+                    if !held
+                        || !(0.0..=1.0).contains(&tau)
+                        || f != wall
+                        || self.con(s, z.q[0], Con::Bend(wall))?.0 <= 0.
+                    {
+                        return None;
+                    }
+                    let a = self.graze_at(wall, tau, y, tol::LINEAR, None)?;
+                    let b = if outer {
+                        s
+                    } else {
+                        if self.con(s, z.q[0], Con::Bend(plane))?.0 <= 0. {
+                            return None;
+                        }
+                        self.graze_at(plane, tau, y, tol::LINEAR, None)?
+                    };
+                    return Some(vec![b, a]);
+                }
                 if ed.side.is_some() && self.eased(self.edge_of(s)?).is_none() {
                     // The point's path touches the one face on its way in and the other on its way
                     // out, and must bend away from both.
@@ -6983,6 +7010,10 @@ impl<'a> Net<'a> {
     /// points meet to rounding, and the slope alone opens a gap that the sheet's bend closes.
     pub(super) fn one_contact(&self, sys: Sys, z: &Node) -> bool {
         let Sys::Cross(a, b) = sys else { return false };
+        // The increasing-height half covers each latitude exactly once.
+        if a == b && self.zone_axis(a).is_some() {
+            return true;
+        }
         // A vertex trajectory may be named by an edge ending on a
         // strip. Inside a mate's domain it is already accounted for
         // by the shared rim, even when that mate arrives later.
@@ -8496,6 +8527,70 @@ impl Net<'_> {
         }
         Ok(())
     }
+    // Reflection in the plane of the rotation axis and the rim center
+    // preserves both carriers and reverses both normal rates. A complete
+    // turn sweeps the two halves of this rim over the same spherical zone.
+    pub(super) fn zone_axis(&self, s: usize) -> Option<Vec3> {
+        let crate::sweep::Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = *self.carve.motion
+        else {
+            return None;
+        };
+        if (to - from).abs() != std::f64::consts::TAU {
+            return None;
+        }
+        let edge = &self.edges[self.edge_of(s)?];
+        let Curve::Circle(c) = &edge.curve else {
+            return None;
+        };
+        if !edge.closed || !edge.convex || edge.side.is_some() {
+            return None;
+        }
+        let n = c.frame.z;
+        let k = axis.unit()?;
+        let arm = c.frame.origin - origin;
+        let radial = arm - k * k.dot(arm);
+        if radial == Vec3::ZERO || radial.cross(n) != Vec3::ZERO || k.dot(n) != 0. {
+            return None;
+        }
+        let [mut f, mut g] = edge.faces;
+        if matches!(self.faces[g].surface, Surface::Plane(_)) {
+            std::mem::swap(&mut f, &mut g);
+        }
+        let (Surface::Plane(p), Surface::Cylinder(b)) =
+            (&self.faces[f].surface, &self.faces[g].surface)
+        else {
+            return None;
+        };
+        (p.frame.z.cross(n) == Vec3::ZERO
+            && b.frame.z.cross(n) == Vec3::ZERO
+            && (b.frame.origin - c.frame.origin).cross(n) == Vec3::ZERO)
+            .then_some(k)
+    }
+
+    fn zone_border(&self, s: usize) -> Option<(usize, usize, bool)> {
+        let k = self.zone_axis(s)?;
+        let crate::sweep::Motion::Turn { origin, .. } = *self.carve.motion else {
+            return None;
+        };
+        let edge = &self.edges[self.edge_of(s)?];
+        let Curve::Circle(c) = &edge.curve else {
+            return None;
+        };
+        let [mut f, mut g] = edge.faces;
+        if matches!(self.faces[g].surface, Surface::Plane(_)) {
+            std::mem::swap(&mut f, &mut g)
+        }
+        let arm = c.frame.origin - origin;
+        let radial = arm - k * k.dot(arm);
+        let out = self.normal(f, c.frame.origin).dot(radial) * self.faces[g].out;
+        Some((f, g, out > 0.))
+    }
+
     fn cycle_strip(&self, e: usize, end: f64, p: Point3) -> Option<usize> {
         let map = self.cycle.as_ref()?;
         let faces = self.edges[e].faces;
