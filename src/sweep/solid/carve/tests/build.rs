@@ -196,6 +196,16 @@ fn a_carved_turn_back_across_zero_keeps_the_outer_cylinder() {
 
 #[test]
 fn a_rise_shifts_the_shared_wall_along_the_axis() {
+    rising_wall(0.0, 4.0);
+}
+
+#[test]
+fn the_same_rising_wall_from_two_initial_angles() {
+    rising_wall(0.0, 2.0);
+    rising_wall(2.0, 2.0);
+}
+
+fn rising_wall(from: f64, turn: f64) {
     let (a, b, c, h) = (2.4_f64, 3.6_f64, 0.6_f64, 1.2_f64);
     let body = block(
         &Frame::WORLD.translated(Vec3::new(a, -c, 0.0)),
@@ -203,7 +213,7 @@ fn a_rise_shifts_the_shared_wall_along_the_axis() {
         "box",
     )
     .unwrap();
-    let (turn, rise) = (4.0, 0.15);
+    let rise = 0.15;
     let motion = Motion::Screw {
         screw: crate::sweep::Helix {
             origin: Vec3::ZERO,
@@ -211,8 +221,8 @@ fn a_rise_shifts_the_shared_wall_along_the_axis() {
             rise,
             sign: 1.0,
         },
-        from: 0.0,
-        to: turn,
+        from,
+        to: from + turn,
     };
     let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
     sound(&swept);

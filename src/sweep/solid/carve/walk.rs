@@ -6406,6 +6406,49 @@ impl<'a> Net<'a> {
         found.into_iter().map(|x| (x.0, x.1)).collect()
     }
 
+    /// In the common chart a time end crossing a mate's rim is a
+    /// corner of the union of the two strips. Ask for its contacts
+    /// directly: the exposed part of the end can be arbitrarily short.
+    fn strip_corners(&mut self, crew: &Crew) -> Result<()> {
+        let mut todo = Vec::new();
+        for s in 0..self.sheets.len() {
+            if !self.members.contains_key(&self.home(s)) {
+                continue;
+            }
+            let (lo, hi) = self.domain_of_strip(s);
+            let (_, shift, scale) = self.charts[s].unwrap_or((s, Vec2::ZERO, 1.0));
+            for tau in [0.0, 1.0] {
+                let x = shift.x + tau;
+                let mates: Vec<_> = self.mates(s).collect();
+                for &m in &mates {
+                    let (a, b) = self.domain_of_strip(m);
+                    if !(a.x < x && x < b.x) {
+                        continue;
+                    }
+                    for y in [a.y, b.y] {
+                        if !(lo.y < y && y < hi.y)
+                            || mates.iter().any(|&k| {
+                                let (l, h) = self.domain_of_strip(k);
+                                l.x < x && x < h.x && l.y < y && y < h.y
+                            })
+                        {
+                            continue;
+                        }
+                        let q = Vec2::new(tau, (y - shift.y) / scale);
+                        let sh = &self.sheets[s];
+                        let Some((p, (_, foot))) = sh.point(q).zip(sh.generator(q)) else {
+                            continue;
+                        };
+                        if self.hidden(Sys::On(s, Con::Tau(tau)), p)?.is_none() {
+                            self.corner(p, vec![Contact { tau, y: foot }], &mut todo);
+                        }
+                    }
+                }
+            }
+        }
+        self.spread(todo, crew)
+    }
+
     /// Follows the wall's curves from the carve's neighboring cells whose labels name different
     /// sheets. Returns how many pairs of cells were tried, and those between which no curve was found:
     /// each is held against the regions the curves close ([`Net::parted_by_regions`]). `kept` are the
@@ -6421,6 +6464,9 @@ impl<'a> Net<'a> {
         let pairs = self.neighbors(out, walls);
         let walls_of = |k: usize| pairs[k].cells.map(|i| walls[i]);
         self.follow_kept(kept, crew)?;
+        if !self.members.is_empty() {
+            self.strip_corners(crew)?;
+        }
         let (mut tried, mut open) = (0, Vec::new());
         // The pairs are looked at in their order, twice as many at a time as before while none finds
         // a curve: one found passes near others after it, which are then looked at again.
