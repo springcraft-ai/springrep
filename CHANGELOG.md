@@ -3,7 +3,9 @@
 ## Unreleased
 
 When a ring slides in its plane by the diameter of its hole, carving
-can follow both branches where the two end surfaces touch.
+can follow both branches where the two end surfaces touch. Joining
+the cap regions there requires exact contact. A tumbling cylinder
+keeps its separate cap regions.
 
 When a sphere turns clear of the rotation axis, carving keeps its
 grazing surface as an exact torus.

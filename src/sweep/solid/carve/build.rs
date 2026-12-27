@@ -1230,7 +1230,7 @@ impl Net<'_> {
                         {
                             continue;
                         }
-                        if self.touching(sys, self.corners[v].p).is_none() {
+                        if !self.exact_saddle(sys, self.corners[v].p) {
                             continue;
                         }
                         let from = halves[a[u]].pts[0];
@@ -4498,7 +4498,7 @@ fn through_saddles(net: &Net, faces: &mut [OutFace], pieces: &mut Vec<PieceGeom>
         }
         let sys = arms[0].sys;
         if !arms.iter().all(|c| c.sys == sys && c.ends[0] != c.ends[1])
-            || net.touching(sys, net.corners[v].p).is_none()
+            || !net.exact_saddle(sys, net.corners[v].p)
         {
             continue;
         }

@@ -4907,6 +4907,18 @@ impl<'a> Net<'a> {
         of.filter(|(w, _)| w.p.dist(p) <= SAME).map(|x| x.1).next()
     }
 
+    /// Joining two cap regions through a point needs exact incidence.
+    /// `touches` proves this for inner equators, whereas `ends_touch`
+    /// accepts cylinder axes that miss by up to the linear tolerance.
+    pub(super) fn exact_saddle(&self, sys: Sys, p: Point3) -> bool {
+        let Sys::Cross(i, _) = sys else {
+            return false;
+        };
+        self.face_of(i)
+            .is_some_and(|f| matches!(self.faces[f].surface, Surface::Torus(_)))
+            && self.touching(sys, p).is_some()
+    }
+
     /// The place among [`Net::touches`] that the curve comes to from `z` the way `way` within a step of
     /// the stated resolution, by the parameters nearest those of `z`.
     fn touch_ahead(&self, sys: Sys, z: &Node, way: Vec3) -> Option<Node> {
