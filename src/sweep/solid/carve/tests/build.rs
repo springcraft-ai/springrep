@@ -2811,6 +2811,7 @@ mod event_tests {
     #[test]
     #[ignore = "experimental event construction"]
     fn a_long_slide_of_two_coaxial_bands_keeps_the_outer_crease() {
+        use crate::rays::{Rays, Side};
         use std::f64::consts::{FRAC_PI_2, PI};
         let band = |y, r| {
             let frame = crate::math::Frame::new(V::new(11.5, y, -9.), V::Y, V::X).unwrap();
@@ -2818,7 +2819,8 @@ mod event_tests {
         };
         let body = crate::boolean::union(&band(0., 2.), &band(1.5, 1.5)).unwrap();
         let (major, travel) = (6., 40.);
-        let result = replay(&Ctx::new(), &body, &Motion::Slide(V::Z * travel)).unwrap();
+        let motion = Motion::Slide(V::Z * travel);
+        let result = replay(&Ctx::new(), &body, &motion).unwrap();
         assert_eq!(crate::check::check(&result), []);
         assert_eq!(result.face_ids().count(), 10);
         // The section at height y is a stadium of length travel between
@@ -2844,5 +2846,40 @@ mod event_tests {
         }
         assert!((crate::measure::volume(&result) / volume - 1.).abs() < 1e-7);
         assert!((crate::measure::area(&result) / area - 1.).abs() < 1e-7);
+
+        // The slide exceeds every hole diameter. At a given height the
+        // section reaches from the centre segment to the larger outer
+        // radius. Test both sides, including the filled holes.
+        let rays = Rays::new(&result).unwrap();
+        for i in 0..=32 {
+            for j in 0..=16 {
+                for k in 0..=64 {
+                    let p = V::new(
+                        2. + 19. * i as f64 / 32.,
+                        -3. + 7. * j as f64 / 16.,
+                        -18. + 58. * k as f64 / 64.,
+                    );
+                    let z = p.z - p.z.clamp(-9., travel - 9.);
+                    let r = ((p.x - 11.5).hypot(z) - major).max(0.);
+                    let gap = (r.hypot(p.y) - 2.).min(r.hypot(p.y - 1.5) - 1.5);
+                    assert!(gap.abs() > tol::LINEAR);
+                    assert!(
+                        matches!(
+                            (gap < 0., rays.side(p)),
+                            (true, Side::Inside) | (false, Side::Outside)
+                        ),
+                        "{p:?} at gap {gap}"
+                    );
+                }
+            }
+        }
+        let held = measure::volume(&body);
+        for t in [0., 0.3, 0.5, 1.] {
+            let mut placed = body.clone();
+            placed.transform(&motion.rate(t).0);
+            let common = crate::boolean::intersection(&result, &placed).unwrap();
+            assert_eq!(crate::check::check(&common), []);
+            assert!((measure::volume(&common) / held - 1.).abs() < 1e-7, "{t}");
+        }
     }
 }
