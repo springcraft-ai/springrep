@@ -17,7 +17,7 @@ use super::{
 use crate::{
     Result,
     ctx::{Ctx, boolean, check},
-    geom::Surface,
+    geom::{Surface, Torus},
     math::{Frame, Vec2},
     profile::{NamedSegment, Profile, Segment},
     sweep::{Motion, extrude, revolve, solid::moving},
@@ -69,20 +69,68 @@ pub(super) fn ring(
     side: f64,
     rep: &mut Report,
 ) -> Result<Option<Brep>> {
-    let mut faces = body.face_ids();
-    let (Some(f), None) = (faces.next(), faces.next()) else {
-        return Ok(None);
-    };
-    let Surface::Torus(t) = &body.face(f).surface else {
-        return Ok(None);
-    };
-    let (big, r, z, c) = (t.major, t.minor, t.frame.z, t.frame.origin);
-    if big <= r || body.face(f).reversed {
-        return Ok(None);
-    }
     if !matches!(motion, Motion::Slide(_) | Motion::Turn { .. }) {
         return Ok(None);
     }
+    let mut rings = Vec::new();
+    for f in body.face_ids() {
+        let face = body.face(f);
+        let Surface::Torus(t) = &face.surface else {
+            return Ok(None);
+        };
+        if t.major <= t.minor || face.reversed {
+            return Ok(None);
+        }
+        if !rings.contains(&t) {
+            rings.push(t);
+        }
+    }
+    let Some(&first) = rings.first() else {
+        return Ok(None);
+    };
+    let Some(mut whole) = swept(run, first, motion, name)? else {
+        return Ok(None);
+    };
+    if body.face_ids().nth(1).is_some() {
+        // Sweeping distributes over union. Two outward toroidal patches
+        // could also bound an intersection, so first check both inclusions
+        // against the union of the complete rings.
+        let parts = rings
+            .iter()
+            .map(|t| crate::primitive::torus(&t.frame, t.major, t.minor, name))
+            .collect::<Result<Vec<_>>>()?;
+        let joined = boolean::union_all(run, &parts.iter().collect::<Vec<_>>())?;
+        for (a, b) in [(body, &joined), (&joined, body)] {
+            if boolean::difference(run, a, b)?.solid_ids().next().is_some() {
+                return Ok(None);
+            }
+        }
+        for t in &rings[1..] {
+            let Some(part) = swept(run, t, motion, name)? else {
+                return Ok(None);
+            };
+            whole = boolean::union(run, &whole, &part)?;
+        }
+    }
+    if !check::check(run, &whole)?.is_empty() {
+        return Err(unsupported("a ring's planar sweep did not close"));
+    }
+    let carve =
+        Carve::new(body, motion).ok_or_else(|| unsupported("a ring whose depth is not read"))?;
+    let sheets = moving::ring_sheets(body, motion)?
+        .ok_or_else(|| unsupported("a ring whose parallels are not read"))?;
+    Stock {
+        run,
+        body,
+        carve: &carve,
+        sheets,
+    }
+    .hold(&whole, side, rep)?;
+    Ok(Some(whole))
+}
+
+fn swept(run: &Ctx, t: &Torus, motion: &Motion, name: &str) -> Result<Option<Brep>> {
+    let (big, r, z, c) = (t.major, t.minor, t.frame.z, t.frame.origin);
     let (start, end) = (motion.rate(0.0).0, motion.rate(1.0).0);
     let (a, b) = (start.point(c), end.point(c));
     let round = section(big, r, Part::Middle);
@@ -145,19 +193,5 @@ pub(super) fn ring(
             whole = boolean::difference(run, &whole, &common)?;
         }
     }
-    if !check::check(run, &whole)?.is_empty() {
-        return Err(unsupported("a ring's planar sweep did not close"));
-    }
-    let carve =
-        Carve::new(body, motion).ok_or_else(|| unsupported("a ring whose depth is not read"))?;
-    let sheets = moving::ring_sheets(body, motion)?
-        .ok_or_else(|| unsupported("a ring whose parallels are not read"))?;
-    Stock {
-        run,
-        body,
-        carve: &carve,
-        sheets,
-    }
-    .hold(&whole, side, rep)?;
     Ok(Some(whole))
 }

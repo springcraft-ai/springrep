@@ -30,6 +30,28 @@ use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
+fn overlapping_rings_slid_together_keep_the_valley_between_their_rims() {
+    let ring = |z| {
+        let at = Frame::WORLD.translated(Vec3::Z * z);
+        crate::primitive::torus(&at, 2.0, 1.0, "ring").unwrap()
+    };
+    let body = crate::boolean::union(&ring(-0.5), &ring(0.5)).unwrap();
+    let motion = Motion::Slide(Vec3::X * 5.0);
+    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    let wall = Body::of(&swept).unwrap();
+    // Between the two centers the radius is 2 + sqrt(1 - 1/4).
+    // Halfway from there to the widest part of either rim is outside
+    // at the middle and inside at both centers.
+    let y = 2.0 + (1.0 + (1.0_f64 - 0.5 * 0.5).sqrt()) / 2.0;
+    let p = Vec3::new(2.5, y, 0.0);
+    assert!(wall.depth(p) < 0.0);
+    for z in [-0.5, 0.5] {
+        assert!(wall.depth(p + Vec3::Z * z) > 0.0);
+    }
+}
+
+#[test]
 fn a_short_flat_slide_leaves_the_common_part_of_the_rings_holes() {
     let ring = crate::primitive::torus(&Frame::WORLD, 3.0, 1.0, "ring").unwrap();
     let motion = Motion::Slide(Vec3::X * 2.0);
