@@ -4288,6 +4288,38 @@ impl<'a> Work<'a> {
             .or_else(|| classify::touching(&dom.surface, other, p))
             .or_else(|| classify::contains(other, p))
             .or_else(|| {
+                // The widest scan-line chord need not run near the
+                // tangent locus. A trim normal gives another interior
+                // point. Require both points in the same face interior
+                // and the second to admit a local contact decision.
+                if self.coincident.iter().any(|&(a, b)| a == fi || b == fi) {
+                    return None;
+                }
+                let unique = |x: Point3| {
+                    let mut partner = None;
+                    for (i, (face, _)) in other.iter().enumerate() {
+                        match face.locate(x) {
+                            Where::Outside => {}
+                            Where::Inside(_) if partner.is_none() => partner = Some(i),
+                            _ => return None,
+                        }
+                    }
+                    partner
+                };
+                let g = unique(p)?;
+                let q = dom.interior_point_from_boundary()?;
+                if q == uv || dom.winding(q) == 0 {
+                    return None;
+                }
+                let x = dom.surface.eval(q.x, q.y);
+                if unique(x)? != g {
+                    return None;
+                }
+                let side = classify::touching(&dom.surface, other, x)?;
+
+                Some(side)
+            })
+            .or_else(|| {
                 // A sliver beside a certified parallel may be entirely
                 // in the contact band. Read the bending at the contact
                 // itself, where the normals agree, and check that the
