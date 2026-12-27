@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Boolean face splitting now measures each loop's signed area from one of
+its corners. This keeps a small region far from the parameter origin
+from being mistaken for a hole through cancellation.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in
