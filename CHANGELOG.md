@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+When joining patches across both seams of a periodic surface, the
+sewing step lets adjacent patches choose the seam placement if the
+group has an outer boundary. This keeps the two narrow faces of a
+ring slid across its hole intact.
+
 Curve bounds and crossing checks solve for both turns of a polynomial
 cubic NURBS span even when the two turns fall between adjacent samples.
 

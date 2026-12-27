@@ -468,6 +468,7 @@ pub(super) fn merge_group(
         && group.iter().all(|&i| faces[i].surface == *s)
     {
         let mut parent: Vec<_> = (0..members.len()).collect();
+        let mut seam = [false; 2];
         for (&piece, pair) in &uses {
             let &[(i, a), (j, b)] = pair.as_slice() else {
                 continue;
@@ -480,7 +481,10 @@ pub(super) fn merge_group(
                 continue;
             }
             let (u, v) = (x.mid_uv(s), y.mid_uv(s));
-            if period_shift(s, u, v) == Vec2::ZERO && uv_gap(s, u, v) <= 1e-5 {
+            let shift = period_shift(s, u, v);
+            seam[0] |= shift.x != 0.;
+            seam[1] |= shift.y != 0.;
+            if shift == Vec2::ZERO && uv_gap(s, u, v) <= 1e-5 {
                 let (p, q) = (find(&mut parent, i), find(&mut parent, j));
                 parent[p] = q;
             }
@@ -488,7 +492,11 @@ pub(super) fn merge_group(
         let root = find(&mut parent, 0);
         let joined = (1..members.len()).all(|i| find(&mut parent, i) == root);
 
-        if joined {
+        // Where the group crosses both seams and has a boundary, the
+        // corner of the original chart can cut a boundary region in two.
+        // Place these pieces from their neighbours across the seams.
+        let bounded = uses.values().any(|pair| pair.len() != 2);
+        if joined && !(bounded && seam == [true, true]) {
             shift.fill(Some(Vec2::ZERO));
         }
     }
