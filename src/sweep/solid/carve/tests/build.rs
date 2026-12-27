@@ -2569,6 +2569,57 @@ mod event_tests {
 
     type ContactEvents = (Vec<(f64, V)>, Vec<[(f64, V); 2]>);
 
+    // A closed orbit of a convex prism between invariant planes. Write
+    // its projection as R(bt)(d + R(at)y), with |d|=D and |y|=r.
+    // The polar rate times squared radius, divided by b, is affine
+    // in the cosine between d and R(at)y. At the two extremes it is
+    // (D ± r)(D ± (1+a/b)r). If both factors stay positive, every
+    // material point crosses each ray exactly once, continuously in y.
+    // Each radial section is then an interval, by connectedness. Its
+    // two boundary loops contain the global radial supports seeded by
+    // Net::radial_starts. The end planes have continuous contacts and
+    // cannot supply isolated roots to the two-time search.
+    fn radial_bands(body: &Brep, [a, b]: [Turn; 2]) -> bool {
+        use crate::mesh::zero_products;
+        use std::f64::consts::TAU;
+        if b.travel.abs() != TAU
+            || a.travel == 0.
+            || a.travel % TAU != 0.
+            || (a.k != b.k && a.k != -b.k)
+        {
+            return false;
+        }
+        let k = a.k;
+        if !body.face_ids().all(|f| {
+            let Surface::Plane(p) = &body.face(f).surface else {
+                return false;
+            };
+            let n = p.frame.z;
+            zero_products(&[(n.x, k.x), (n.y, k.y), (n.z, k.z)])
+                || (zero_products(&[(n.x, k.y), (-n.y, k.x)])
+                    && zero_products(&[(n.y, k.z), (-n.z, k.y)])
+                    && zero_products(&[(n.z, k.x), (-n.x, k.z)]))
+        }) {
+            return false;
+        }
+        // Both distances include the same factor |k|. Convexity of
+        // the projected norm puts its maximum at a vertex.
+        let projected = |p| W::point(p).sub(W::point(a.o)).cross(W::point(k));
+        let d = projected(b.o);
+        let Some(distance) = d.dot(d).sqrt() else {
+            return false;
+        };
+        let outer = if a.k == b.k { b.travel } else { -b.travel };
+        let rate = I::point(outer)
+            .add(I::point(a.travel))
+            .mag()
+            .max(outer.abs());
+        body.vertex_ids().all(|id| {
+            let radius = projected(body.vertex(id).point).mag();
+            I::point(radius).scale(rate).hi < distance.scale(outer.abs()).lo
+        })
+    }
+
     fn poly_events(
         body: &Brep,
         motion: &Motion,
@@ -2639,6 +2690,8 @@ mod event_tests {
             && (a.o - b.o).cross(a.k).norm() > tol::LINEAR
         {
             arc_remote(body, Turn { o: a.o - b.o, ..a })?
+        } else if radial_bands(body, [a, b]) {
+            Vec::new()
         } else {
             remote(body, [a, b])?
         };
@@ -2992,6 +3045,63 @@ mod event_tests {
         let result = replay(&Ctx::new(), &body, &motion).unwrap();
         assert_eq!(crate::check::check(&result), []);
         check_intersections(&result, &body, &motion, 1.2_f64.powi(3));
+    }
+
+    #[test]
+    fn closed_orbits_need_strictly_monotone_longitude_to_use_radial_supports() {
+        use std::f64::consts::TAU;
+        let hub = V::X * 5.;
+        let body = block(
+            &Frame::WORLD.translated(hub - V::X - V::Y),
+            V::new(2., 2., 2.),
+            "tool",
+        )
+        .unwrap();
+        let inner = Turn::new(hub, V::Z, 0., -3. * TAU);
+        let outer = Turn::new(V::ZERO, V::Z, 0., TAU);
+        assert!(radial_bands(&body, [inner, outer]));
+        assert!(radial_bands(
+            &body,
+            [inner, Turn::new(V::ZERO, -V::Z, 0., -TAU)]
+        ));
+        for change in [
+            Turn {
+                travel: -5. * TAU,
+                ..inner
+            },
+            Turn {
+                travel: 3. * TAU,
+                ..inner
+            },
+            Turn {
+                travel: -2.5 * TAU,
+                ..inner
+            },
+            Turn { k: V::Y, ..inner },
+        ] {
+            assert!(!radial_bands(&body, [change, outer]));
+        }
+        let motion = Motion::Then(
+            Box::new(Motion::Turn {
+                origin: hub,
+                axis: V::Z,
+                from: 0.,
+                to: inner.travel,
+            }),
+            Box::new(Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to: outer.travel,
+            }),
+        );
+        let b = replay(&Ctx::new(), &body, &motion).unwrap();
+        assert_eq!(check::check(&b), []);
+        let planes = b
+            .face_ids()
+            .filter(|&f| matches!(b.face(f).surface, Surface::Plane(_)))
+            .count();
+        assert_eq!(planes, 2);
     }
 
     fn check_intersections(result: &Brep, body: &Brep, motion: &Motion, volume: f64) {
