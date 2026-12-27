@@ -2823,7 +2823,6 @@ mod event_tests {
     #[ignore = "experimental event construction"]
     fn a_slide_across_the_hole_diameter_has_two_interior_necks() {
         use super::super::{crossed, domain, only_seams_twice, thin::thin};
-        use crate::numeric::integrate;
         let (body, motion) = super::super::hard::case("ring slid by two slides");
         let slide = motion.slides().unwrap();
         let b = replay(&Ctx::new(), &body, &slide).unwrap();
@@ -2831,7 +2830,7 @@ mod event_tests {
         only_seams_twice(&b);
         domain::has_none(&b);
         crossed::has_none(&b);
-        assert_eq!(b.face_ids().count(), 8);
+        check_ring_slide(&b, &body, &motion, 3.);
         let t = thin(&b);
         assert!(t.edges.is_empty() && t.vertices.is_empty(), "{t:?}");
         assert_eq!(t.faces.len(), 2);
@@ -2839,12 +2838,42 @@ mod event_tests {
         for n in t.faces {
             assert!(!n.corner && n.at.dist(V::new(1.5, 0., 0.)) <= tol::LINEAR);
         }
+    }
+
+    #[test]
+    #[ignore = "experimental event construction"]
+    fn a_sliding_ring_can_keep_or_fill_its_hole() {
+        let (body, _) = super::super::hard::case("ring slid by two slides");
+        for length in [2., 5.] {
+            let motion = Motion::Slide(V::X * length);
+            let result = replay(&Ctx::new(), &body, &motion).unwrap();
+            assert_eq!(check::check(&result), []);
+            check_ring_slide(&result, &body, &motion, length);
+        }
+    }
+
+    fn check_ring_slide(b: &Brep, body: &Brep, motion: &Motion, length: f64) {
+        use crate::numeric::integrate;
+        let (major, r) = (2., 0.5);
+        let mut kinds = [0; 3];
+        for id in b.face_ids() {
+            match &b.face(id).surface {
+                Surface::Plane(_) => kinds[0] += 1,
+                Surface::Cylinder(_) => kinds[1] += 1,
+                Surface::Torus(_) => kinds[2] += 1,
+                _ => panic!("unexpected surface"),
+            }
+        }
+        assert_eq!(kinds, [2, 2, if length < 2. * major { 4 } else { 2 }]);
         // At height r sin u the outer disk sweeps a stadium. The hole
         // is the intersection of the two end disks: any point in both
         // stays in the disk at every intermediate position by convexity.
-        let (major, r, length) = (2., 0.5, 3.);
+        let half_arc = |q: f64| (length / (2. * q)).min(1.).acos();
         let lens = |q: f64| {
-            2. * q * q * (length / (2. * q)).acos() - length * (q * q - length * length / 4.).sqrt()
+            if length >= 2. * q {
+                return 0.;
+            }
+            2. * q * q * half_arc(q) - length * (q * q - length * length / 4.).sqrt()
         };
         let mut section = |u: f64| {
             let h = r * u.cos();
@@ -2856,7 +2885,7 @@ mod event_tests {
         let mut strip = |u: f64| {
             let h = r * u.cos();
             let q = major - h;
-            r * (TAU * (major + h) + 2. * length + 4. * q * (length / (2. * q)).acos())
+            r * (TAU * (major + h) + 2. * length + 4. * q * half_arc(q))
         };
         let volume = 2. * integrate(&mut section, 0., PI / 2., tol::LINEAR);
         let area = 2.
@@ -2864,8 +2893,9 @@ mod event_tests {
                 + PI * major * major
                 + 2. * length * major
                 - lens(major));
-        assert!((measure::volume(&b) / volume - 1.).abs() < 1e-7);
-        assert!((measure::area(&b) / area - 1.).abs() < 1e-7);
+        assert!((measure::volume(b) / volume - 1.).abs() < 1e-7);
+        assert!((measure::area(b) / area - 1.).abs() < 1e-7);
+        check_intersections(b, body, motion, TAU * major * PI * r * r);
     }
 
     #[test]
