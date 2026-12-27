@@ -2903,7 +2903,12 @@ mod event_tests {
     #[test]
     #[ignore = "experimental event construction"]
     fn a_radial_drum_sweeps_one_spherical_zone_in_either_direction() {
-        for (inner, length, r, from, travel) in [(5., 0.5, 1., 0.3, TAU), (2., 1., 0.5, 0., -TAU)] {
+        for (inner, length, r, from, travel) in [
+            (5., 0.5, 1., 0.3, TAU),
+            (2., 1., 0.5, 0., TAU),
+            (2., 1., 0.5, 0., -TAU),
+            (5., 0.5, 1., 0.3, -TAU),
+        ] {
             let frame = Frame::new(inner * V::Y, V::Y, V::X).unwrap();
             let body = cylinder(&frame, r, length, "drum").unwrap();
             let motion = Motion::Turn {
@@ -2912,7 +2917,8 @@ mod event_tests {
                 from,
                 to: from + travel,
             };
-            let b = replay(&Ctx::new(), &body, &motion).unwrap();
+            let b = replay(&Ctx::new(), &body, &motion)
+                .unwrap_or_else(|e| panic!("inner radius {inner}, travel {travel}: {e}"));
             assert_eq!(check::check(&b), []);
             let outer = inner + length;
             let radius = outer.hypot(r);
