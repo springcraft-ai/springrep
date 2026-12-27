@@ -74,7 +74,7 @@ impl Net<'_> {
     /// its face by the first changes height only by O(d⁴). Thus
     /// a = -c d/3 to first order. Require the actual crossing after
     /// prediction, including its two charts and the order of contact.
-    fn from_join(&self, sys: Sys, w: Node, e: usize, i: usize, h: f64) -> Option<Node> {
+    fn step_from_join(&self, sys: Sys, w: Node, e: usize, i: usize, h: f64) -> Option<Node> {
         let sheets = self.sheets_of(sys);
         let (s, other) = (sheets[i], sheets[1 - i]);
         let f = self.face_of(s)?;

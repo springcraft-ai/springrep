@@ -391,9 +391,6 @@ impl Net<'_> {
                         None
                     };
                     let mid = if section { middle() } else { None };
-                    if section {
-                        ();
-                    }
                     let q = match off(from).zip(off(to)) {
                         _ if own.is_some() => own.map(|o| o.1),
                         None => None,

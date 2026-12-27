@@ -819,9 +819,7 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
         across: &across,
         corner: &corner,
     };
-    let result = face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &|| false);
-
-    result
+    face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &|| false)
 }
 
 /// [`face_moments_anew`]'s inner integrals, `∫ F` from `lo` to `to` at `at`, along a straight

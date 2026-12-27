@@ -100,7 +100,7 @@ impl Net<'_> {
         let other = self.onto(sys, z.q, &[(0, Con::Rate(h))])?;
         let range = ed.range.0..=ed.range.1;
 
-        if !range.contains(&other.q[0].y) || !(at.p.dist(other.p) <= FIT) {
+        if !range.contains(&other.q[0].y) || !(0.0..=FIT).contains(&at.p.dist(other.p)) {
             return None;
         }
         let u = at.q[0].y;

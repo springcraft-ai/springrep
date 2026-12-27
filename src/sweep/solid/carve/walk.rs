@@ -5007,9 +5007,7 @@ impl<'a> Net<'a> {
         let pose = self.carve.motion.pose_jet(Jet::var(2, end))?;
         let point = pose.back_vector(Jet3::constant(w.p - Point3::ZERO) - pose.t);
         let level = self.level(f, point).0;
-        if !(level.d([0, 0, 3]) * (1. - 2. * end) < 0.) {
-            return None;
-        }
+        (level.d([0, 0, 3]) * (1. - 2. * end) < 0.).then_some(())?;
         let t = self.deepest_about(sys, w.p, end);
         let far = w.p.norm() + self.carve.pose(t).inverse().t.norm() + self.carve.size;
         let depth = self.carve.exact(w.p, t, SAME).0;
@@ -5622,9 +5620,7 @@ impl<'a> Net<'a> {
             return Ok(None);
         };
         if let Pinch::Join(e, i) = m {
-            let result = self.parting_at(sys, w, &|h| self.from_join(sys, w, e, i, h), crew);
-
-            return result;
+            return self.parting_at(sys, w, &|h| self.step_from_join(sys, w, e, i, h), crew);
         }
         if let Pinch::Fold(end, f, i) = m {
             // At a cap fold the first two time derivatives vanish.
@@ -5906,7 +5902,7 @@ impl<'a> Net<'a> {
         let mut qs = from.q[..sheets.len()].to_vec();
         qs.push(q);
         meet.push((i, sheets.len()));
-        self.solve(&all, &mut qs, &meet, &cons).or_else(|| None)?;
+        self.solve(&all, &mut qs, &meet, &cons)?;
         let w = self.node(sys, [qs[0], qs[sheets.len() - 1]])?;
         let qc = qs[sheets.len()];
         let (tau, y) = match self.held_face(c) {
@@ -8187,7 +8183,7 @@ impl Net<'_> {
         };
         let escapes = |way: Vec3| {
             let delta = way * (tol::LINEAR * 0.5);
-            if !(dot_hi(delta, delta) < (tol::LINEAR * tol::LINEAR).next_down()) {
+            if !(..(tol::LINEAR * tol::LINEAR).next_down()).contains(&dot_hi(delta, delta)) {
                 return false;
             }
             self.faces.iter().all(|f| {
@@ -8199,7 +8195,7 @@ impl Net<'_> {
                 // The tentative normal only chooses a separating plane;
                 // its actual support below includes both ends of travel.
                 let n = side * (q.dot(side) - t.major).max(0.) + k * q.dot(k);
-                if !(dot_hi(-n, delta) < 0.) {
+                if !(..0.).contains(&dot_hi(-n, delta)) {
                     return false;
                 }
                 let xy = (squared(n, frame.x) + squared(n, frame.y)).next_up();

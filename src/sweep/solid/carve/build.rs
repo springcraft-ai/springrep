@@ -284,6 +284,9 @@ fn sides(s: usize, halves: &[Half]) -> Vec<[Vec2; 2]> {
 /// comes to it, nearer and nearer: see [`Net::fans`].
 type Fan = [Vec<Vec2>; 2];
 
+type Seeds<'a> = (&'a [(f64, Point3)], &'a [[(f64, Point3); 2]]);
+type Assembly<'a> = (Brep, Net<'a>, HashMap<FaceId, Vec<usize>>);
+
 /// Whether the way `d` out of a corner runs into the wall: round from the way out along the ring to the
 /// way back, however near the corner the two are read. Not known of a corner without its ways.
 fn into(fan: &Option<Fan>, d: Vec2) -> bool {
@@ -970,7 +973,8 @@ impl Net<'_> {
                         .filter(|&e| self.edges[e].faces.contains(&f))
                         .map(|e| self.into(f, e, y).dot(dy));
                     let (a, b) = (sides.next()?, sides.next()?);
-                    if sides.next().is_some() || !(a * b > 0.) {
+                    let same_side = a * b > 0.;
+                    if sides.next().is_some() || !same_side {
                         return None;
                     }
                     a
@@ -3829,7 +3833,7 @@ impl<'a> Stock<'a> {
         cut: &Cut,
         before: &[(WallCurve, [Vertex; 2])],
         rep: &mut Report,
-        seeds: Option<(&[(f64, Point3)], &[[(f64, Point3); 2]])>,
+        seeds: Option<Seeds<'_>>,
     ) -> std::result::Result<Plan<'a>, Refusal> {
         let Cut { out, labels } = cut;
         let mut clock = Instant::now();
@@ -4096,7 +4100,7 @@ impl<'a> Stock<'a> {
         plan: Plan<'a>,
         name: &str,
         rep: &mut Report,
-    ) -> std::result::Result<(Brep, Net<'a>, HashMap<FaceId, Vec<usize>>), Refusal> {
+    ) -> std::result::Result<Assembly<'a>, Refusal> {
         let Plan {
             mut net,
             mut pieces,
@@ -4246,7 +4250,7 @@ mod tests {
 
 impl<'a> Stock<'a> {
     #[cfg(test)]
-    pub(super) fn from_events(
+    pub(super) fn build_from_events(
         &self,
         events: &[(f64, Point3)],
         pairs: &[[(f64, Point3); 2]],

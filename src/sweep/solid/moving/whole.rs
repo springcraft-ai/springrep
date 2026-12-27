@@ -162,9 +162,6 @@ pub(super) fn meridians(torus: &Torus, vs: (f64, f64), motion: &Motion) -> Optio
             let z = torus.frame.z;
             tw.omega.cross(z).norm() == 0. && tw.v.dot(z) == 0.
         });
-        if flat {
-            ();
-        }
         if !flat
             && nothing(&|t| read(t).map(|(_, m)| dot(&m, &m)), turning * turning) != Some(false)
         {

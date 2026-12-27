@@ -123,9 +123,6 @@ impl Net<'_> {
                 } else {
                     usize::from((first[1].tau - end).abs() > (first[0].tau - end).abs())
                 };
-                if together {
-                    ();
-                }
                 let mut z = *start;
                 let mut gap = d;
                 let mut t = first[j].tau;
@@ -136,10 +133,7 @@ impl Net<'_> {
                     }
                     t = (t + end) * 0.5;
                     let q = std::array::from_fn(|k| z.q[k].lerp(w.q[k], 0.5));
-                    let m = self.join_at(sys, q, j, t).or_else(|| {
-                        ();
-                        None
-                    })?;
+                    let m = self.join_at(sys, q, j, t)?;
                     let cs = self.contacts(sys, &m)?;
                     let next = cs[1].tau - cs[0].tau;
                     if next * gap <= 0.
@@ -255,11 +249,7 @@ impl Net<'_> {
             }
             Some(m)
         };
-        let mid = solve();
-        if mid.is_none() {
-            ()
-        }
-        Some(mid)
+        Some(solve())
     }
 }
 

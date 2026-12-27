@@ -2814,7 +2814,7 @@ mod event_tests {
         let side = crate::sweep::solid::carve::tracks::spans(body)[0] / (2. * 3f64.sqrt());
         moved(run, body, motion, &mut |stock| {
             stock
-                .from_events(&events, &pairs, side, &mut Report::default())
+                .build_from_events(&events, &pairs, side, &mut Report::default())
                 .map_err(Refusal::error)
         })
     }
