@@ -515,15 +515,6 @@ impl Net<'_> {
     fn outward(&self, s: usize, q: Vec2) -> Option<Vec3> {
         let sh = &self.sheets[s];
         let (tau, y) = sh.generator(q)?;
-        if self.plane_owner(s)
-            && let SheetMap::Cap {
-                surface: Surface::Plane(p),
-                out,
-                ..
-            } = &sh.map
-        {
-            return Some(sh.motion.rate(tau).0.vector(p.frame.z * *out));
-        }
         let n = match (self.face_of(s), self.edge_of(s)) {
             (Some(f), _) => self.normal(f, y),
             (_, Some(e)) => {
@@ -742,13 +733,19 @@ impl Net<'_> {
         z: &Node,
         near: Option<Vec2>,
     ) -> Option<Vec2> {
-        if self.plane_owner(sheet)
-            && let SheetMap::Cap { surface, tau, .. } = &self.sheets[sheet].map
-        {
-            return Some(surface.project(self.carve.pose(*tau).inverse().point(z.p)));
-        }
         match sys {
             Sys::Cross(..) => Some(z.q[side]),
+            Sys::On(s, Con::Tau(end))
+                if self.cycle.is_some()
+                    && s != sheet
+                    && matches!(
+                        (&self.sheets[s].map, &self.sheets[sheet].map),
+                        (SheetMap::Graze { .. }, SheetMap::Graze { .. })
+                            | (SheetMap::Edge { .. }, SheetMap::Edge { .. })
+                    ) =>
+            {
+                self.across_cycle(sheet, z.p, end, near)
+            }
             Sys::On(s, _) if s == sheet => {
                 let far = self.far_side(sys, z.q[0]).filter(|_| side == 1);
                 // Its angle about the pole is told but for whole turns.
@@ -798,38 +795,6 @@ impl Net<'_> {
         if x.dot(b.p - a.p) < 0.0 {
             r = r.map(|r| -r);
         }
-        if self.plane_owner(sheet)
-            && let Sys::On(s, _) = sys
-        {
-            let Surface::Torus(t) = &self.faces[self.face_of(s)?].surface else {
-                return None;
-            };
-            let (tau, y) = self.sheets[s].generator(z.q[0])?;
-            let center = t.frame.origin;
-            let u = y - center;
-            let mut inward = self
-                .carve
-                .pose(tau)
-                .vector(t.frame.z * u.dot(t.frame.z) - u);
-            if let Sys::On(_, Con::Tau(end)) = sys
-                && u.dot(self.carve.motion.steady()?.at(center)) * (2. * end - 1.) < 0.
-            {
-                inward = -inward
-            }
-            let (_, a, b) = self.sheets[sheet].d1(Vec2::ZERO)?;
-            let forward = if x.dot(self.curves[c].nodes[k + 1].p - self.curves[c].nodes[k].p) > 0. {
-                x
-            } else {
-                -x
-            };
-            let dot = a.cross(b).cross(forward).dot(inward);
-            return (dot != 0.).then_some(dot > 0.);
-        }
-        if self.plane_owner(other)
-            && let Sys::On(_, Con::Par(v)) = sys
-        {
-            return Some(-v.sin() * r[0].x > 0.);
-        }
         if let (Some(f), Sys::On(..)) = (self.held_face(sheet), sys) {
             // What the held face covers lies to the side its own border's inside does.
             let c = self.contacts(sys, &z)?[0];
@@ -842,6 +807,20 @@ impl Net<'_> {
             let f = self.covers(f, y).unwrap_or(f);
             let d = left.dot(sh.motion.rate(tau).0.vector(self.inward(f, y)));
             return (d != 0.0).then_some(d > 0.0);
+        }
+        if self.cycle.is_some()
+            && let Sys::On(s, Con::Tau(end)) = sys
+            && sheet != s
+            && matches!(
+                (&self.sheets[s].map, &self.sheets[sheet].map),
+                (SheetMap::Graze { .. }, SheetMap::Graze { .. })
+                    | (SheetMap::Edge { .. }, SheetMap::Edge { .. })
+            )
+        {
+            let q = self.across_cycle(sheet, z.p, end, None)?;
+            let (_, _, v) = self.sheets[sheet].d1(q)?;
+            let dot = v.dot(b.p - a.p) * (0.5 - end);
+            return (dot != 0.).then_some(dot > 0.);
         }
         // The curve's way, and the way to its left, in the sheet's parameters.
         let (q, way) = match sys {
@@ -890,7 +869,7 @@ impl Net<'_> {
             Sys::On(s, on) => match (&sh.map, on) {
                 // On the side of the instant a face beside it is held where the rates differ in sign.
                 (SheetMap::Edge { .. }, Con::Tau(at))
-                    if at > 0. && at < 1. && self.stood(self.edge_of(sheet)?, at).is_some() =>
+                    if self.stood(self.edge_of(sheet)?, at).is_some() =>
                 {
                     let e = self.edge_of(sheet)?;
                     let f = self.stood(e, at)?;
@@ -2284,9 +2263,6 @@ impl Net<'_> {
 
     /// The curve's point the middle of the parameters at two of its points leads to.
     pub(super) fn halfway(&self, sys: Sys, a: &Node, b: &Node) -> Option<Node> {
-        if let Some(mid) = self.join_mid(sys, a, b) {
-            return mid;
-        }
         self.onto(
             sys,
             [a.q[0].lerp(b.q[0], 0.5), a.q[1].lerp(b.q[1], 0.5)],
@@ -2556,9 +2532,6 @@ impl Net<'_> {
                 surface.transformed(&sh.motion.rate(*tau).0),
                 Chart::Fit(squared),
             ));
-        }
-        if let Some(made) = Chart::meridian(sh) {
-            return Ok(made);
         }
         if let Some(made) = Chart::edge(sh) {
             return Ok(made);
@@ -3514,7 +3487,7 @@ impl Plan<'_> {
 
 /// The label of `f`, a wall cell of half diagonal `r`: a slide that settles where the reach jumps
 /// is no wall point.
-pub(super) fn label(carve: &Carve, f: &Fine, r: f64) -> Label {
+fn label(carve: &Carve, f: &Fine, r: f64) -> Label {
     let mut l = carve.label(f, r);
     l.wall = l.wall.filter(|w| w.off.abs() <= tol::LINEAR);
     l
@@ -3792,9 +3765,7 @@ impl<'a> Stock<'a> {
         rep: &mut Report,
         on_error: impl FnOnce(&Net, Error) -> Refusal,
     ) -> std::result::Result<Plan<'a>, Refusal> {
-        if let Err(e) = net.align_smooth_vertices() {
-            return Err(on_error(&net, e));
-        }
+        net.align_smooth_vertices();
         let mut ends = vec![0; net.corners.len()];
         for e in net.curves.iter().flat_map(|c| c.ends) {
             ends[e] += 1;
@@ -3878,19 +3849,17 @@ impl<'a> Stock<'a> {
     /// by cell, and its volume in the bracket the cells prove, to what the tolerance over its faces
     /// comes to.
     pub(super) fn hold(&self, solid: &Brep, side: f64, rep: &mut Report) -> Result<()> {
-        let clock = Instant::now();
-        let (w, actual, removed, wall) = super::witness::streamed(
+        let cut = self.cut((side, side), rep)?.ok_or_else(too_many)?;
+        rep.carved(&cut.out);
+        let mut clock = Instant::now();
+        rep.witness = witness(
             &self.net(side)?,
             (self.body, self.carve.motion),
-            solid,
-            &self.tracks,
+            (&cut.out, &cut.labels),
+            (&self.tracks, solid),
+            None,
         )?;
-        rep.witness = w;
-        rep.cells = (w.centers.all, w.settled.all);
-        rep.side = actual;
-        rep.removed = removed;
-        rep.wall = wall;
-        rep.witnessed += clock.elapsed().as_secs_f64();
+        rep.witnessed += lap(&mut clock);
 
         rep.witness.verdict()?;
         let clock = Instant::now();
@@ -4068,7 +4037,6 @@ impl<'a> Stock<'a> {
             if moved.is_some() {
                 net = traced(stock)?;
             }
-            net.plane_owners()?;
             net.ensure_exposed()?;
             rep.seconds[2] = lap(&mut clock);
             rep.curves = net.curves.iter().map(|c| net.title(c.sys)).collect();
@@ -4076,72 +4044,11 @@ impl<'a> Stock<'a> {
             rep.seconds[3] += lap(&mut clock);
             stock.assemble(plan, "sw", rep)?.0
         };
+
         let hold = Instant::now();
         let mut independent = Report::default();
         self.hold(&solid, side, &mut independent)?;
 
         Ok(solid)
-    }
-}
-impl Chart {
-    // A meridian is a circle with radial and axial basis vectors.
-    // Its plane is perpendicular to the core velocity. A slide extrudes
-    // that circle along its normal. Under a parallel-axis rotation its
-    // center goes around the axis in the radial plane of the circle.
-    fn meridian(sh: &ExactSheet) -> Option<(Surface, Self)> {
-        let SheetMap::Graze {
-            form: ClosedForm::Meridian { half },
-            surface: Surface::Torus(t),
-            ..
-        } = &sh.map
-        else {
-            return None;
-        };
-        let tw = sh.motion.steady()?;
-        let axis = t.frame.z;
-        if tw.omega.cross(axis) != Vec3::ZERO || tw.v.dot(axis) != 0. {
-            return None;
-        }
-        let v = tw.at(t.frame.origin);
-        let radial = axis.cross(v).unit()? * if *half { -1. } else { 1. };
-        let center = t.frame.origin + radial * t.major;
-        let pose = sh.motion.rate(0.).0;
-        let x = pose.vector(radial);
-        let z = pose.vector(axis);
-        let p = pose.point(center);
-        if tw.omega == Vec3::ZERO {
-            let frame = Frame::new(p, x.cross(z), x).ok()?;
-            return Some((
-                Surface::Cylinder(Cylinder {
-                    frame,
-                    radius: t.minor,
-                }),
-                Self::Generator {
-                    origin: Vec2::ZERO,
-                    time: Vec2::new(0., pose.vector(v).dot(frame.z)),
-                    across: Vec2::new(1., 0.),
-                },
-            ));
-        }
-        let rate = tw.omega.dot(axis);
-        let arm = pose.vector(tw.at(center).cross(axis)) * (1. / rate);
-        let major = arm.norm();
-        if major <= t.minor + tol::LINEAR {
-            return None;
-        }
-        let frame = Frame::new(p - arm, z, arm).ok()?;
-        let flip = x.dot(arm) < 0.;
-        Some((
-            Surface::Torus(crate::geom::Torus {
-                frame,
-                major,
-                minor: t.minor,
-            }),
-            Self::Generator {
-                origin: Vec2::new(0., if flip { PI } else { 0. }),
-                time: Vec2::new(rate, 0.),
-                across: Vec2::new(0., if flip { -1. } else { 1. }),
-            },
-        ))
     }
 }
