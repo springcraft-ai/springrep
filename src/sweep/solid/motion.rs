@@ -520,9 +520,10 @@ impl Motion {
         }
     }
 
-    /// The motion with each path translated at one speed along a line written as the slide it is, and one
-    /// that is all of it, translated along a line at any speed, too: the places it takes the body to are
-    /// the slide's, and only when differs.
+    /// Combine a turn and a circular translation at the same angular rate.
+    /// Reduce straight translations to slides when they have constant speed,
+    /// or at any speed when the translation is the entire motion and only
+    /// the positions it visits matter.
     pub(crate) fn plain(&self) -> Motion {
         fn even(m: &Motion) -> Motion {
             match m {
@@ -530,7 +531,36 @@ impl Motion {
                     Some(way) => Motion::Slide(way),
                     None => m.clone(),
                 },
-                Motion::Then(a, b) => Motion::Then(Box::new(even(a)), Box::new(even(b))),
+                Motion::Then(a, b) => {
+                    let (a, b) = (even(a), even(b));
+                    // The translation is R(t)d - d, where d is the initial
+                    // radius vector. Adding it to o + R(t)(p-o) moves the
+                    // axis to o-d. Equality of the rates matters throughout
+                    // the interval, even when the two end poses agree.
+                    if let Motion::Turn {
+                        origin,
+                        axis,
+                        from: 0.,
+                        to,
+                    } = &a
+                        && let Motion::Translate {
+                            path: Curve::Circle(c),
+                            range: (u, v),
+                        } = &b
+                        && let Some(k) = axis.unit()
+                        && ((k == c.frame.z && *to == v - u) || (k == -c.frame.z && *to == u - v))
+                    {
+                        let (s, cos) = u.sin_cos();
+                        let d = (c.frame.x * cos + c.frame.y * s) * c.radius;
+                        return Motion::Turn {
+                            origin: *origin - d,
+                            axis: *axis,
+                            from: 0.,
+                            to: *to,
+                        };
+                    }
+                    Motion::Then(Box::new(a), Box::new(b))
+                }
                 // The others have no path to be straight.
                 _ => m.clone(),
             }
@@ -1107,6 +1137,40 @@ mod tests {
             path: Curve::Circle(crate::geom::Circle { frame, radius: 3.0 }),
             range: (0.2, 1.7),
             up,
+        }
+    }
+
+    #[test]
+    fn a_turn_translated_at_its_own_rate_has_a_fixed_axis() {
+        let o = Point3::new(2., -1., 3.);
+        let p = Point3::new(1., 4., -2.);
+        for axis in [Vec3::Z, -Vec3::Z] {
+            for travel in [1.5, -1.5] {
+                let path = Curve::Circle(crate::geom::Circle {
+                    frame: crate::math::Frame::WORLD,
+                    radius: 3.,
+                });
+                let pair = |angle| {
+                    Motion::Then(
+                        Box::new(turn(o, axis, angle)),
+                        Box::new(Motion::Translate {
+                            path: path.clone(),
+                            range: (0.25, 0.25 + travel),
+                        }),
+                    )
+                };
+                let angle = travel * axis.z;
+                let m = pair(angle);
+                let simple = m.plain();
+                assert!(matches!(simple, Motion::Turn { .. }));
+                for t in [0., 0.25, 0.5, 0.75, 1.] {
+                    let (a, x) = m.rate(t);
+                    let (b, y) = simple.rate(t);
+                    assert!(a.point(p).dist(b.point(p)) < crate::tol::LINEAR);
+                    assert!(x.at(a.point(p)).dist(y.at(b.point(p))) < crate::tol::LINEAR);
+                }
+                assert!(matches!(pair(angle.next_up()).plain(), Motion::Then(..)));
+            }
         }
     }
 
