@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+When a sphere turns clear of the rotation axis, carving keeps its
+grazing surface as an exact torus.
+
 Turns compare axial edges in the body's original frame and check
 contacts at the finite ends of their shared cylindrical wall.
 

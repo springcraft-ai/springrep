@@ -2722,6 +2722,9 @@ impl Net<'_> {
         if let Some(made) = Chart::meridian(sh) {
             return Ok(made);
         }
+        if let Some(made) = Chart::great_turn(sh) {
+            return Ok(made);
+        }
         if let Some(made) = Chart::edge(sh) {
             return Ok(made);
         }
@@ -4151,6 +4154,43 @@ mod tests {
     include!("corner_test.rs");
 
     #[test]
+    fn a_turned_great_circle_keeps_its_meridian_in_both_directions() {
+        let origin = Vec3::new(1., -2., 3.);
+        let axis = Vec3::new(0., 0.6, 0.8);
+        let center = origin + 2. * axis + 3. * Vec3::X;
+        let body = crate::primitive::sphere(&Frame::WORLD.translated(center), 1., "ball").unwrap();
+        for travel in [2. * PI, -2. * PI] {
+            let motion = Motion::Turn {
+                origin,
+                axis,
+                from: -1.,
+                to: travel - 1.,
+            };
+            let mut found = false;
+            for sh in moving::all_sheets(&body, &motion).unwrap().unwrap() {
+                let Some((surface, chart)) = Chart::great_turn(&sh) else {
+                    continue;
+                };
+                found = true;
+                let Surface::Torus(t) = &surface else {
+                    panic!("expected a torus")
+                };
+                assert!((t.major - 3.).abs() <= tol::LINEAR);
+                assert_eq!(t.minor, 1.);
+                assert!((chart.to(sh.hi).x - chart.to(sh.lo).x - travel).abs() <= tol::ANGULAR);
+                for time in [0., 0.3, 0.5, 1.] {
+                    for angle in [0., PI / 2., PI, 1.5 * PI] {
+                        let q = Vec2::new(time, angle);
+                        let uv = chart.to(q);
+                        assert!(surface.eval(uv.x, uv.y).dist(sh.point(q).unwrap()) <= FIT);
+                    }
+                }
+            }
+            assert!(found);
+        }
+    }
+
+    #[test]
     fn the_cylinder_of_an_axial_edge_keeps_every_turn_of_a_reversed_screw() {
         let frame = crate::math::Frame::WORLD.translated(Vec3::X * 2.0);
         let body = crate::primitive::block(&frame, Vec3::new(1.0, 1.0, 1.0), "box").unwrap();
@@ -4249,6 +4289,54 @@ impl<'a> Stock<'a> {
     }
 }
 impl Chart {
+    // The great circle is normal to the sphere centre's velocity.
+    // In the body's frame its basis is fixed throughout a turn. For
+    // positive travel the velocity crossed with the outward radial
+    // direction points down the axis, reversing the meridian angle.
+    fn great_turn(sh: &ExactSheet) -> Option<(Surface, Self)> {
+        let SheetMap::Graze {
+            surface: Surface::Sphere(ball),
+            form: ClosedForm::Great { .. },
+            ..
+        } = &sh.map
+        else {
+            return None;
+        };
+        let Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = sh.motion
+        else {
+            return None;
+        };
+        let axis = axis.unit()?;
+        let travel = to - from;
+        let center = sh.motion.rate(0.).0.point(ball.frame.origin);
+        let arm = center - origin;
+        let hub = origin + axis * axis.dot(arm);
+        let major = arm.cross(axis).norm();
+        if major <= ball.radius + tol::LINEAR || travel == 0. {
+            return None;
+        }
+        let frame = Frame::new(hub, axis, center - hub).ok()?;
+        let ray = sh.point(Vec2::ZERO)? - center;
+        let start = ray.dot(frame.z).atan2(ray.dot(frame.x));
+        Some((
+            Surface::Torus(crate::geom::Torus {
+                frame,
+                major,
+                minor: ball.radius,
+            }),
+            Self::Generator {
+                origin: Vec2::new(0., start),
+                time: Vec2::new(travel, 0.),
+                across: Vec2::new(0., -travel.signum()),
+            },
+        ))
+    }
+
     // The zero-rate line of a plane parallel to a turn axis is the
     // projection of that axis onto the plane. Its line parameter is
     // affine in height; the instant is affine in longitude.

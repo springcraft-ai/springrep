@@ -2908,6 +2908,43 @@ mod event_tests {
 
     #[test]
     #[ignore = "experimental event construction"]
+    fn a_partial_turn_of_a_ball_keeps_the_torus_and_two_caps() {
+        use std::f64::consts::PI;
+        let frame = crate::math::Frame::WORLD.translated(V::new(4., 0., 0.5));
+        let body = crate::primitive::sphere(&frame, 1., "ball").unwrap();
+        let motion = Motion::Turn {
+            origin: V::ZERO,
+            axis: V::Z,
+            from: 0.,
+            to: 1.2,
+        };
+        let result = replay(&Ctx::new(), &body, &motion).unwrap();
+        assert_eq!(crate::check::check(&result), []);
+        let mut kinds = [0, 0];
+        for f in result.face_ids() {
+            match &result.face(f).surface {
+                Surface::Sphere(_) => kinds[0] += 1,
+                Surface::Torus(_) => kinds[1] += 1,
+                _ => panic!("unexpected surface"),
+            }
+        }
+        assert_eq!(kinds, [2, 1]);
+        // The two hemispheres make one ball. The swept disk has
+        // centre travel 4 × 1.2, area π and perimeter 2π.
+        let length = 4. * 1.2;
+        assert!((measure::volume(&result) / ((4. / 3. + length) * PI) - 1.).abs() < 1e-7);
+        assert!((measure::area(&result) / ((4. + 2. * length) * PI) - 1.).abs() < 1e-7);
+        for t in [0., 0.3, 0.5, 1.] {
+            let mut placed = body.clone();
+            placed.transform(&motion.rate(t).0);
+            let common = crate::boolean::intersection(&result, &placed).unwrap();
+            assert_eq!(crate::check::check(&common), []);
+            assert!((measure::volume(&common) / (4. * PI / 3.) - 1.).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    #[ignore = "experimental event construction"]
     fn riding_a_circle_in_either_direction_starts_at_the_given_body() {
         use crate::math::Frame;
         use std::f64::consts::PI;
