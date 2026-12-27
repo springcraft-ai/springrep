@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+When a cylinder turns about a parallel axis, the carve keeps the
+cylinders swept by its grazing rulings exact.
+
 When a ring slides in its plane by the diameter of its hole, carving
 can follow both branches where the two end surfaces touch. Joining
 the cap regions there requires exact contact. A tumbling cylinder

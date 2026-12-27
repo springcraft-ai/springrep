@@ -2720,7 +2720,7 @@ impl Net<'_> {
                 ));
             }
         }
-        if let Some(made) = Chart::axial_plane(sh) {
+        if let Some(made) = Chart::axial_ruling(sh) {
             return Ok(made);
         }
         if let Some(made) = Chart::meridian(sh) {
@@ -4245,19 +4245,11 @@ impl Chart {
         ))
     }
 
-    // The zero-rate line of a plane parallel to a turn axis is the
-    // projection of that axis onto the plane. Its line parameter is
-    // affine in height; the instant is affine in longitude.
-    fn axial_plane(sh: &ExactSheet) -> Option<(Surface, Self)> {
-        let SheetMap::Graze {
-            form: ClosedForm::Line { .. },
-            surface: Surface::Plane(p),
-            still: None,
-            ..
-        } = &sh.map
-        else {
-            return None;
-        };
+    // A plane parallel to the turn axis grazes on its projection of
+    // the axis. On a parallel cylinder both the normal and the turn
+    // velocity are constant along a ruling, so each angular root is
+    // independent of height. In both cases the ruling sweeps a cylinder.
+    fn axial_ruling(sh: &ExactSheet) -> Option<(Surface, Self)> {
         let Motion::Turn {
             origin,
             axis,
@@ -4267,8 +4259,21 @@ impl Chart {
         else {
             return None;
         };
-        if p.frame.z.dot(axis) != 0. {
-            return None;
+        match &sh.map {
+            SheetMap::Graze {
+                form: ClosedForm::Line { .. },
+                surface: Surface::Plane(p),
+                still: None,
+                ..
+            } if p.frame.z.dot(axis) == 0. => (),
+            SheetMap::Graze {
+                form: ClosedForm::Across { .. },
+                surface: Surface::Cylinder(c),
+                still: None,
+                over: None,
+                ..
+            } if c.frame.z.cross(axis) == Vec3::ZERO => (),
+            _ => return None,
         }
         let axis = axis.unit()?;
         let (at, _, along) = sh.d1(Vec2::ZERO)?;

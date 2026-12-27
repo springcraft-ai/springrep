@@ -2934,11 +2934,31 @@ mod event_tests {
             let b = replay(&Ctx::new(), &body, &motion).unwrap();
             assert_eq!(crate::check::check(&b), []);
             let mut radii = vec![];
+            let mut walls = vec![];
+            let mut kinds = [0; 4];
             for f in b.face_ids() {
-                if let Surface::Torus(t) = &b.face(f).surface {
-                    assert!((t.minor - r).abs() <= tol::LINEAR);
-                    radii.push(t.major);
+                match &b.face(f).surface {
+                    Surface::Plane(_) => kinds[0] += 1,
+                    Surface::Sphere(_) => kinds[1] += 1,
+                    Surface::Cylinder(c) => {
+                        kinds[2] += 1;
+                        if c.radius > r + tol::LINEAR {
+                            walls.push(c.radius);
+                        }
+                    }
+                    Surface::Torus(t) => {
+                        kinds[3] += 1;
+                        assert!((t.minor - r).abs() <= tol::LINEAR);
+                        radii.push(t.major);
+                    }
+                    _ => panic!("unexpected fitted surface on a rounded turn"),
                 }
+            }
+            assert_eq!(kinds, [6, 12, 16, 4]);
+            walls.sort_by(f64::total_cmp);
+            assert_eq!(walls.len(), 2);
+            for (radius, want) in walls.into_iter().zip([inner - r, outer + r]) {
+                assert!((radius - want).abs() <= tol::LINEAR);
             }
             radii.sort_by(f64::total_cmp);
             assert_eq!(radii.len(), 4);
