@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+When searching for the deepest contact of a moving solid, carving reuses
+depth and slope readings at the same point, instant and search radius.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in
