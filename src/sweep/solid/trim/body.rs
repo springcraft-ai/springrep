@@ -790,9 +790,44 @@ impl<'a> Body<'a> {
 
     /// [`Body::nearest_within`], with the way the distance rises too.
     pub(crate) fn foot_within(&self, p: Point3, radius: f64) -> (f64, Option<Foot>) {
+        self.foot_at_distance(p, radius, self.coarse(p))
+    }
+
+    // In the independent witness no part names are prescribed. The
+    // list of near parts is nonempty precisely when one candidate
+    // succeeds: its least distance always survives the final filter.
+    // A piece skipped by near_parts already has an accepted sibling.
+    pub(crate) fn wall_distance(&self, p: Point3, radius: f64, within: f64) -> (f64, bool) {
+        let coarse = self.coarse(p);
+        let first = self.last.get();
+        let d = self.foot_at_distance(p, radius, coarse).0.abs();
         let mut bb = Aabb::EMPTY;
         bb.add(p);
-        let coarse = self.coarse(p);
+        let mut pieces = Vec::new();
+        self.mesh.tree.within(
+            &bb,
+            coarse + 2. * self.mesh.deflection + within,
+            &mut pieces,
+        );
+        if let Some(i) = pieces.iter().position(|&j| j == first) {
+            pieces.swap(0, i)
+        }
+        let named = pieces.into_iter().any(|j| match self.mesh.pieces[j] {
+            Piece::Tri(f, _) => {
+                let s = &self.b.face(f).surface;
+                let uv = s.project_near(p, self.mesh.middles[j]);
+                self.holds_near(f, uv, within) && p.dist(s.eval(uv.x, uv.y)).is_finite()
+            }
+            Piece::Chord(e, _) => {
+                let gap = p.dist(self.mesh.pieces[j].nearest(p));
+                self.on_chord(p, j, e, gap).is_some_and(|x| x.1.is_finite())
+            }
+        });
+        (d, named)
+    }
+    fn foot_at_distance(&self, p: Point3, radius: f64, coarse: f64) -> (f64, Option<Foot>) {
+        let mut bb = Aabb::EMPTY;
+        bb.add(p);
         let delta = self.mesh.deflection;
         let near = if coarse - delta > radius {
             Near {

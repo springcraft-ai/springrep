@@ -319,7 +319,6 @@ fn chunk(
     labels: &[Label],
     tracks: &[Track],
 ) -> Result<Witness> {
-    let sheets: Option<&HashMap<FaceId, Vec<usize>>> = None;
     let mut w = Witness::default();
     let entered = |net: &Net, body: &Body, i: usize| -> bool {
         let (level, ijk, removed) = out.settled[i];
@@ -329,9 +328,6 @@ fn chunk(
 
         bad
     };
-    let across: HashMap<FaceId, Vec<FaceId>> = HashMap::default();
-    let on =
-        |f: FaceId, s: usize| sheets.is_none_or(|of| of.get(&f).is_some_and(|x| x.contains(&s)));
     let walled = |net: &Net, body: &Body, i: usize| -> Result<Cell> {
         let (f, l) = (&out.fine[i], &labels[i]);
         let r = net.carve.cell(f.level, f.ijk).1;
@@ -358,23 +354,13 @@ fn chunk(
                 point: None,
             });
         };
-        let d = body.nearest_within(p.p, r).0.abs();
-        let place = net.place(&p);
-        let near = body.near_parts(p.p, tol::LINEAR);
-        let named = near.iter().any(|&(part, _)| match part {
-            // Two sheets may leave each other so slowly from the edge they meet on that the point
-            // lies on both: so the sheet of a face across an edge is as good.
-            Part::Face(f) => place.is_none_or(|(s, _)| {
-                on(f, s) || across.get(&f).is_some_and(|g| g.iter().any(|&g| on(g, s)))
-            }),
-            // Sheets meet on an edge of the solid, and a label may name any that runs into it.
-            Part::Edge(_) => true,
-        });
+        let (d, named) = body.wall_distance(p.p, r, tol::LINEAR);
+
         // The point is where the body's depth is nothing to within the tolerance. Beside a sharp edge of
         // the body the sweep may hold such a point deeper than that, by as much as the wedge is
         // sharp: the wall is then where the label's own sheet has it, in the same cell.
         let on_sheet = || -> Result<bool> {
-            let at = place.and_then(|(s, q)| net.sheets[s].point(q));
+            let at = net.place(&p).and_then(|(s, q)| net.sheets[s].point(q));
             let Some(at) = at.filter(|at| at.dist(p.p) <= r) else {
                 return Ok(false);
             };
