@@ -1087,7 +1087,22 @@ impl<'a> Net<'a> {
                 if a.dot(b) < 0.0 {
                     return Err(unsupported("an edge along which the body comes to nothing"));
                 }
-                if [fa, fb].iter().any(|&f| faces[f].apart) {
+                if [fa, fb].iter().any(|&f| {
+                    if !faces[f].apart {
+                        return false;
+                    }
+                    let Surface::Cylinder(c) = &faces[f].surface else {
+                        return true;
+                    };
+                    let crate::sweep::Motion::Turn { axis, .. } = carve.motion else {
+                        return true;
+                    };
+                    if c.frame.z.dot(*axis) != 0. {
+                        return true;
+                    }
+
+                    false
+                }) {
                     return Err(unsupported(
                         "a smooth edge of a face whose grazing curves cross at every instant",
                     ));
@@ -1376,6 +1391,18 @@ impl<'a> Net<'a> {
             vec![Con::Part(f, false), Con::Part(f, true)]
         } else {
             vec![Con::Rate(f)]
+        }
+    }
+
+    // Along a smooth trim the two normal rates are the same.
+    // At a join to a held face one factor vanishes identically;
+    // Rate reads the first inward derivative there (eased_con).
+    // Keep the product factors separate on the cap itself.
+    fn trim_rates(&self, e: usize, f: usize) -> Vec<Con> {
+        if self.edges[e].side.is_some() {
+            vec![Con::Rate(f)]
+        } else {
+            self.grazing(f)
         }
     }
 
@@ -2712,7 +2739,11 @@ impl<'a> Net<'a> {
                 let one = e.side.is_some() && !e.faces.iter().any(|&f| self.faces[f].held);
                 let n = if one { 1 } else { 2 };
                 let moved = e.faces[..n].iter().filter(|&&f| !self.faces[f].held);
-                out.extend(moved.flat_map(|&f| self.grazing(f)).map(|c| (c, 0.0)));
+                out.extend(
+                    moved
+                        .flat_map(|&f| self.trim_rates(self.edge_of(s).unwrap(), f))
+                        .map(|c| (c, 0.0)),
+                );
                 let stills = e.faces.iter().filter_map(|&f| self.faces[f].still);
                 out.extend(stills.map(|t| (Con::Tau(t), 0.0)));
             }
@@ -2860,7 +2891,7 @@ impl<'a> Net<'a> {
                         }
                         for e in &self.verts[self.corner_at(s, on).unwrap()].edges {
                             for f in self.edges[*e].faces {
-                                for c in self.grazing(f) {
+                                for c in self.trim_rates(*e, f) {
                                     if !self.faces[f].held && !out.iter().any(|o| o.1 == c) {
                                         out.push((0, c, 0.0));
                                     }
@@ -5853,7 +5884,7 @@ impl<'a> Net<'a> {
                 if let Some(h) = self.held_by(e) {
                     let g = self.other(e, h);
                     if !self.faces[g].held {
-                        let on = self.grazing(g).into_iter();
+                        let on = self.trim_rates(e, g).into_iter();
                         out.extend(on.map(|c| (Sys::On(s, c), [q, q])));
                     }
                 } else if self.edges[e].side.is_some() {
