@@ -419,6 +419,42 @@ impl ExactSheet {
         Some(self.jet(q)?.value())
     }
 
+    /// A sample for the rectangular spline fit. Outside the face the root of the
+    /// affine grazing equation can run to infinity as its slope passes through zero.
+    /// Only the fit needs values there. Tracing still uses the exact root.
+    pub(crate) fn fit_point(&self, q: Vec2) -> Option<Point3> {
+        let SheetMap::Graze {
+            surface,
+            form: ClosedForm::Linear { v: (lo, hi) },
+            ..
+        } = &self.map
+        else {
+            return self.point(q);
+        };
+        let (u, v) = self.face_uv_jet(q)?;
+        if v.value().is_nan() || hi <= lo {
+            return None;
+        }
+        let margin = tol::param(surface.d1(u.value(), *lo).2.norm());
+        let (lo, hi) = (lo - margin, hi + margin);
+        let v = if (lo..=hi).contains(&v.value()) {
+            v
+        } else {
+            // In units of the half range about its middle, let x be the root and
+            // z = 1/x. The geometric sum z Σ_{i=0}^p (1-z²)^i differs from x by
+            // -x(1-z²)^(p+1), so it matches through p derivatives at either end.
+            // It is bounded by min(|x|, (p+1)/|x|) and vanishes at either infinity.
+            let radius = (hi - lo) * 0.5;
+            let mid = lo + radius;
+            let z = radius / (v.value() - mid);
+            let t = 1.0 - z * z;
+            let sum = (0..moving::fit::DEGREE).fold(1.0, |s, _| 1.0 + t * s);
+            Jet::constant(mid + radius * z * sum)
+        };
+        let body = face_jet(surface, u, v)?.0;
+        Some(self.motion.pose_jet(Jet::var(0, q.x))?.point(body).value())
+    }
+
     /// The point and its first derivatives along `q`'s two coordinates.
     pub(crate) fn d1(&self, q: Vec2) -> Option<(Point3, Vec3, Vec3)> {
         let j = self.jet(q)?;

@@ -2585,7 +2585,7 @@ impl<'a> Laid<'a> {
     }
 
     fn point(&self, q: Vec2) -> Point3 {
-        let own = (self.whole || self.holds(q)).then(|| self.sh.point(q));
+        let own = (self.whole || self.holds(q)).then(|| self.sh.fit_point(q));
         (own.flatten())
             .or_else(|| self.in_room(q))
             .or_else(|| self.beyond(q))

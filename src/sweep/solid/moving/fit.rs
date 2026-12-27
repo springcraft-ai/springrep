@@ -624,7 +624,7 @@ fn grid(map: &dyn Fn(Vec2) -> Point3, xs: &[f64], ys: &[f64]) -> Result<NurbsSur
 /// Degree of the splines the grid is interpolated with where it has points enough: a quintic's
 /// error falls with the sixth power of the spacing, so a sheet that winds several turns needs far
 /// fewer spans than a cubic's.
-const DEGREE: usize = 5;
+pub(in crate::sweep::solid) const DEGREE: usize = 5;
 
 /// A B-spline's degree, knots and control points.
 struct Spline {

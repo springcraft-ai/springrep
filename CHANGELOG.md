@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+When fitting a swept face, a grazing point that runs to infinity beyond
+the end of a ruling no longer pulls the spline's control points along
+with it. The fit keeps the grazing points on the face and continues
+smoothly outside it.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in

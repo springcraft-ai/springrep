@@ -6,6 +6,57 @@ use crate::{
     topo::Brep,
 };
 
+#[test]
+fn fit_keeps_the_cylinder_and_crosses_a_pole_outside_it() {
+    use super::{ClosedForm, ExactSheet, Owner};
+    use crate::{geom::Surface, primitive::cylinder, tol};
+
+    // About x with unit advance per radian, the normal velocity on the
+    // unit cylinder is cos(u) - v sin(u). Its root is cot(u).
+    let body = cylinder(&Frame::WORLD, 1.0, 2.0, "drum").unwrap();
+    let id = body
+        .face_ids()
+        .find(|&f| matches!(body.face(f).surface, Surface::Cylinder(_)))
+        .unwrap();
+    let sheet = ExactSheet {
+        owner: Owner::Face(id),
+        map: SheetMap::Graze {
+            surface: body.face(id).surface.clone(),
+            out: 1.0,
+            form: ClosedForm::Linear { v: (0.0, 2.0) },
+            still: None,
+            over: None,
+        },
+        lo: Vec2::new(0.0, -1.0),
+        hi: Vec2::new(1.0, 2.0),
+        motion: Motion::Then(
+            Box::new(Motion::Slide(Vec3::X)),
+            Box::new(Motion::Turn {
+                origin: Vec3::ZERO,
+                axis: Vec3::X,
+                from: 0.0,
+                to: 1.0,
+            }),
+        ),
+    };
+    for v in [0.0, 0.5, 1.0, 2.0, 2.0 + tol::LINEAR * 0.5] {
+        let q = Vec2::new(0.5, 1.0_f64.atan2(v));
+        assert_eq!(sheet.fit_point(q).unwrap(), sheet.point(q).unwrap());
+    }
+    let middle = Vec3::new(1.0, 0.0, 1.0);
+    assert!(sheet.fit_point(Vec2::ZERO).unwrap().dist(middle) <= f64::EPSILON);
+    for u in [-tol::LINEAR, tol::LINEAR] {
+        let q = Vec2::new(0.0, u);
+        assert!(sheet.point(q).unwrap().z.abs() > 0.5 / tol::LINEAR);
+        let p = sheet.fit_point(q).unwrap();
+        // The sum has p+1 terms, each at most one. Allow one further
+        // unit for the angular displacement and one for rounding and margin.
+        let bound = (super::moving::fit::DEGREE + 3) as f64;
+        assert!(p.dist(middle) < bound * tol::LINEAR);
+        assert_eq!(p.z > middle.z, u > 0.0);
+    }
+}
+
 /// The tumbling cube's motion, `trimmed_tumbling_cube`'s, turned `±deg` about x.
 fn tumble(deg: f64) -> Motion {
     let (from, to) = (-deg.to_radians(), deg.to_radians());
