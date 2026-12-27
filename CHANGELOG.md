@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Sweep boundaries that wrap around both periods of a surface can be
+ordered in bands when their loops follow a common primitive winding.
+
 When joining patches across both seams of a periodic surface, the
 sewing step lets adjacent patches choose the seam placement if the
 group has an outer boundary. This keeps the two narrow faces of a

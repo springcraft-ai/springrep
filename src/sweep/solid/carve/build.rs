@@ -350,6 +350,20 @@ struct Winding {
     turn: Vec2,
 }
 
+/// Complete a primitive winding (m,n) to an oriented basis of the period
+/// lattice. Extended Euclid gives m*v - n*u = 1. Thus translating by
+/// (u,v) reaches the very next copy of the ring, skipping no band.
+fn transverse(m: i64, n: i64) -> Option<(i64, i64)> {
+    let (mut a, mut b) = (m, n);
+    let (mut x, mut y) = ((1, 0), (0, 1));
+    while b != 0 {
+        let q = a / b;
+        (a, b) = (b, a % b);
+        (x, y) = (y, (x.0 - q * y.0, x.1 - q * y.1));
+    }
+    (a.abs() == 1).then(|| (-a * x.1, a * x.0))
+}
+
 /// A face to be: its sheet, its rings of half curves, the outer first.
 #[derive(Clone)]
 pub(super) struct Region {
@@ -1432,15 +1446,36 @@ impl Net<'_> {
         }
         // The turn as the first coordinate, what is on its left as the second.
         let along_x = rings[0].turn.y == 0.0;
-        let flat = |q: Vec2| {
-            if along_x { q } else { Vec2::new(q.y, -q.x) }
-        };
         let period = self.periods(s)[usize::from(!along_x)].ok_or_else(alone)?;
-        if (rings.iter()).any(|r| flat(r.turn).y != 0.0 || flat(r.turn).x.abs() > 1.5 * period) {
-            return Err(unsupported(&format!(
-                "a ring that winds round {name} more than once, or two ways"
-            )));
+        let across = self.periods(s)[usize::from(along_x)];
+        let other = across.unwrap_or(1.);
+        let axes = |q: Vec2| if along_x { q } else { Vec2::new(q.y, -q.x) };
+        let turns = |t| {
+            let p = axes(t);
+            ((p.x / period).round() as i64, (p.y / other).round() as i64)
+        };
+        let (m, n) = turns(rings[0].turn);
+        let (m, n) = if m < 0 { (-m, -n) } else { (m, n) };
+        let invalid = || unsupported(&format!("incompatible windings on {name}"));
+        if rings
+            .iter()
+            .any(|r| ![(m, n), (-m, -n)].contains(&turns(r.turn)))
+        {
+            return Err(invalid());
         }
+        let (u, v) = transverse(m, n).ok_or_else(invalid)?;
+        // Only the ordering test needs these coordinates. Leave the
+        // actual trims in the surface's own parameter chart.
+        let flat = |q: Vec2| {
+            let q = axes(q);
+            if n == 0 {
+                return q;
+            }
+            Vec2::new(
+                v as f64 * q.x - u as f64 * q.y * period / other,
+                m as f64 * q.y - n as f64 * q.x * other / period,
+            )
+        };
         // How many times the way across from `q` crosses ring `r` and its places periods away.
         let beyond = |q: Vec2, r: &Winding| {
             // The first of the places `q.x + k·period` at a point or past it. The ring's end is its first
@@ -1465,11 +1500,12 @@ impl Net<'_> {
         // Where the way across is a period too, a ring stands at any of its places periods away. Each
         // is taken between the first ring and that one's next place beyond, and the first at that
         // next place itself where the wall lies on this side of it: so none is open.
-        if let Some(p) = self.periods(s)[usize::from(along_x)] {
+        if let Some(p) = across {
+            let (a, b) = (u as f64 * period, v as f64 * p);
             let up = if along_x {
-                Vec2::new(0.0, p)
+                Vec2::new(a, b)
             } else {
-                Vec2::new(-p, 0.0)
+                Vec2::new(-b, a)
             };
             let mut ways = Vec::new();
             for r in &rings[1..] {
@@ -4687,6 +4723,21 @@ fn through_saddles(net: &Net, faces: &mut [OutFace], pieces: &mut Vec<PieceGeom>
 mod tests {
     use super::*;
     include!("corner_test.rs");
+
+    #[test]
+    fn crossing_one_period_band_keeps_every_lattice_point() {
+        for (m, n) in [(1, 0), (0, 1), (1, -1), (2, 3), (-5, 3), (-3, -7)] {
+            let (u, v) = transverse(m, n).unwrap();
+            assert_eq!(m * v - n * u, 1);
+            for (x, y) in [(1, 0), (0, 1), (-3, 5)] {
+                let (i, j) = (v * x - u * y, m * y - n * x);
+                assert_eq!((m * i + u * j, n * i + v * j), (x, y));
+            }
+        }
+        for (m, n) in [(0, 0), (2, 0), (2, -4), (-6, -9)] {
+            assert_eq!(transverse(m, n), None);
+        }
+    }
 
     #[test]
     fn a_cylinder_section_turns_on_a_torus_in_either_orientation() {
