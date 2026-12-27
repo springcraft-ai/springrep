@@ -3167,9 +3167,27 @@ impl<'a> Net<'a> {
     /// the two either answer may come: a bound asked under the very depth told apart would never
     /// be reached at a point just that deep, as a search for where a curve goes under ends on.
     pub(super) fn buried(&self, p: Point3) -> Result<Option<(f64, f64)>> {
-        let next = self.pruned_buried(p)?;
+        if self.fixed_support(p) {
+            return Ok(None);
+        }
+        self.pruned_buried(p)
+    }
 
-        Ok(next)
+    // Every turn about a line parallel to n preserves n·p, whatever the
+    // line's offset. So does their composition. The maximum over the
+    // vertices bounds the entire polyhedron, including concave faces.
+    fn fixed_support(&self, p: Point3) -> bool {
+        fn fixed(m: &crate::sweep::Motion, n: Vec3) -> bool {
+            use crate::sweep::Motion;
+            match m {
+                Motion::Turn { axis, .. } => *axis == n || *axis == -n,
+                Motion::Then(a, b) => fixed(a, n) && fixed(b, n),
+                _ => false,
+            }
+        }
+        self.supports
+            .iter()
+            .any(|&(n, top)| fixed(self.carve.motion, n) && n.dot(p) >= top)
     }
     fn support_clear(&self, p: Point3, start: f64, end: f64) -> bool {
         let Some(bounds) = self.carve.bounds.as_ref() else {
