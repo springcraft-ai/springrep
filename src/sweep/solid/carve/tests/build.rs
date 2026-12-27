@@ -2998,65 +2998,92 @@ mod event_tests {
         use std::f64::consts::PI;
         let (h, r) = (0.4_f64, 0.2_f64);
         let (s, c) = 37_f64.to_radians().sin_cos();
-        let inner = (3. * c - h).hypot(3. * s - h);
-        let outer = (3. * c + h).hypot(3. * s + h);
         for degrees in [90, 300] {
-            let name = format!("rounded block / turn {degrees} / turned 37°");
-            let (body, motion) = super::super::hard::case(&name);
-            let b = replay(&Ctx::new(), &body, &motion).unwrap();
-            assert_eq!(crate::check::check(&b), []);
-            let mut radii = vec![];
-            let mut walls = vec![];
-            let mut kinds = [0; 4];
-            for f in b.face_ids() {
-                match &b.face(f).surface {
-                    Surface::Plane(_) => kinds[0] += 1,
-                    Surface::Sphere(_) => kinds[1] += 1,
-                    Surface::Cylinder(c) => {
-                        kinds[2] += 1;
-                        if c.radius > r + tol::LINEAR {
-                            walls.push(c.radius);
+            for variant in ["turned 37°", "as drawn", "first half", "second half"] {
+                let aligned = variant != "turned 37°";
+                let (inner, outer) = if aligned {
+                    (3. - h, (3. + h).hypot(h))
+                } else {
+                    (
+                        (3. * c - h).hypot(3. * s - h),
+                        (3. * c + h).hypot(3. * s + h),
+                    )
+                };
+                let name = format!("rounded block / turn {degrees} / {variant}");
+                let (body, motion) = super::super::hard::case(&name);
+                let b =
+                    replay(&Ctx::new(), &body, &motion).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(crate::check::check(&b), []);
+                let mut radii = vec![];
+                let mut walls = vec![];
+                let mut kinds = [0; 4];
+                for f in b.face_ids() {
+                    match &b.face(f).surface {
+                        Surface::Plane(_) => kinds[0] += 1,
+                        Surface::Sphere(_) => kinds[1] += 1,
+                        Surface::Cylinder(c) => {
+                            kinds[2] += 1;
+                            if c.radius > r + tol::LINEAR {
+                                walls.push(c.radius);
+                            }
                         }
+                        Surface::Torus(t) => {
+                            kinds[3] += 1;
+                            assert!((t.minor - r).abs() <= tol::LINEAR);
+                            radii.push(t.major);
+                        }
+                        _ => panic!("unexpected fitted surface on a rounded turn"),
                     }
-                    Surface::Torus(t) => {
-                        kinds[3] += 1;
-                        assert!((t.minor - r).abs() <= tol::LINEAR);
-                        radii.push(t.major);
-                    }
-                    _ => panic!("unexpected fitted surface on a rounded turn"),
                 }
+                assert_eq!(
+                    kinds,
+                    if aligned {
+                        [6, 8, 14, 4]
+                    } else {
+                        [6, 12, 16, 4]
+                    }
+                );
+                walls.sort_by(f64::total_cmp);
+                assert_eq!(walls.len(), 2);
+                for (radius, want) in walls.into_iter().zip([inner - r, outer + r]) {
+                    assert!((radius - want).abs() <= tol::LINEAR);
+                }
+                radii.sort_by(f64::total_cmp);
+                assert_eq!(radii.len(), 4);
+                for (radius, want) in radii.into_iter().zip([inner, inner, outer, outer]) {
+                    assert!((radius - want).abs() <= tol::LINEAR);
+                }
+
+                // The rotated square gains an annular sector. On the
+                // aligned square replace the recessed outer side by an arc:
+                // add sector minus triangle to its area and arc minus side
+                // to its perimeter. Integrate the parallel sections through
+                // the straight middle and the two rounded ends.
+                let angle =
+                    (degrees as f64).to_radians() / if variant.ends_with("half") { 2. } else { 1. };
+                let mut a = 4. * h * h + angle * (outer * outer - inner * inner) / 2.;
+                let mut p = 8. * h + angle * (outer + inner);
+                if aligned {
+                    let alpha = h.atan2(3. + h);
+                    a += alpha * outer * outer - h * (3. + h);
+                    p += 2. * (alpha * outer - h);
+                }
+                let volume = 2. * h * (a + p * r + PI * r * r)
+                    + 2. * r * a
+                    + PI * p * r * r / 2.
+                    + 4. * PI * r * r * r / 3.;
+                let area = 2. * h * (p + 2. * PI * r) + 2. * a + PI * p * r + 4. * PI * r * r;
+                assert!((measure::volume(&b) / volume - 1.).abs() < 1e-7);
+                assert!((measure::area(&b) / area - 1.).abs() < 1e-7);
+                // Core, six slabs, twelve quarter cylinders and eight octants.
+                let held = 8. * h * h * h
+                    + 24. * h * h * r
+                    + 6. * PI * h * r * r
+                    + 4. * PI * r * r * r / 3.;
+                check_intersections(&b, &body, &motion, held);
             }
-            assert_eq!(kinds, [6, 12, 16, 4]);
-            walls.sort_by(f64::total_cmp);
-            assert_eq!(walls.len(), 2);
-            for (radius, want) in walls.into_iter().zip([inner - r, outer + r]) {
-                assert!((radius - want).abs() <= tol::LINEAR);
-            }
-            radii.sort_by(f64::total_cmp);
-            assert_eq!(radii.len(), 4);
-            for (radius, want) in radii.into_iter().zip([inner, inner, outer, outer]) {
-                assert!((radius - want).abs() <= tol::LINEAR);
-            }
-            // At horizontal offset d the square gains an annular sector.
-            // Integrate a + p*d + π*d² through the straight section and
-            // the two round ends. Differentiating in r gives the area.
-            let angle = (degrees as f64).to_radians();
-            let a = 4. * h * h + angle * (outer * outer - inner * inner) / 2.;
-            let p = 8. * h + angle * (outer + inner);
-            let volume = 2. * h * (a + p * r + PI * r * r)
-                + 2. * r * a
-                + PI * p * r * r / 2.
-                + 4. * PI * r * r * r / 3.;
-            let area = 2. * h * (p + 2. * PI * r) + 2. * a + PI * p * r + 4. * PI * r * r;
-            assert!((measure::volume(&b) / volume - 1.).abs() < 1e-7);
-            assert!((measure::area(&b) / area - 1.).abs() < 1e-7);
-            // Core, six slabs, twelve quarter cylinders and eight octants.
-            let held =
-                8. * h * h * h + 24. * h * h * r + 6. * PI * h * r * r + 4. * PI * r * r * r / 3.;
-            check_intersections(&b, &body, &motion, held);
         }
     }
-
     #[test]
     #[ignore = "experimental event construction"]
     fn a_partial_turn_of_a_ball_keeps_the_torus_and_two_caps() {

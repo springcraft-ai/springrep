@@ -5852,6 +5852,10 @@ impl<'a> Net<'a> {
     /// that contact is on, and there is no place between where it comes out. Where the wall does go
     /// this way after all, its regions do not close, or run on over the gap, and are refused.
     fn sunk(&self, sys: Sys, start: &Node, bad: &Node) -> Result<bool> {
+        #[cfg(test)]
+        if self.ball_entry(sys, start, bad).is_some() {
+            return Ok(true);
+        }
         let Some((t, _)) = self.hidden(sys, bad.p)? else {
             return Ok(false);
         };
@@ -8608,5 +8612,416 @@ impl Net<'_> {
             return None;
         }
         self.edge_sheet(j)
+    }
+}
+
+#[cfg(test)]
+impl Net<'_> {
+    // When a second inscribed ball coincides with the circle's
+    // ball at an interior time, every circle point with nonzero
+    // normal speed is strictly inside at some nearby time. A
+    // nonconstant sinusoid has isolated zeros, so this decides
+    // the open germ even where the starting point has zero speed.
+    fn ball_entry(&self, sys: Sys, start: &Node, bad: &Node) -> Option<f64> {
+        use crate::sweep::solid::grazing::FIT;
+        let Sys::On(s, Con::Tau(end)) = sys else {
+            return None;
+        };
+        let e = self.edge_of(s)?;
+        let ed = &self.edges[e];
+        let Curve::Circle(c) = &ed.curve else {
+            return None;
+        };
+        if ed.side.is_none() || (end != 0. && end != 1.) {
+            return None;
+        }
+        let crate::sweep::Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = self.carve.motion
+        else {
+            return None;
+        };
+        let k = axis.unit()?;
+        let w = to - from;
+        // The rim's frame may have been reconstructed from its endpoints.
+        // Use the incident sphere for the orbit identity. At every rim
+        // angle the distance to the corresponding point on its great
+        // circle is bounded by center displacement + radius difference.
+        let local = ed
+            .faces
+            .iter()
+            .find_map(|&i| match &self.faces[i].surface {
+                Surface::Sphere(b) if self.faces[i].out > 0. => Some(b),
+                _ => None,
+            })?;
+        let centre = local.frame.origin;
+        let offset = centre.dist(c.frame.origin) + (local.radius - c.radius).abs();
+        if offset > FIT {
+            return None;
+        }
+        let x = centre - *origin;
+        let speed = k.cross(x);
+        let radial = x - k * x.dot(k);
+        let phase = |u: f64| speed.dot(c.frame.x) * u.cos() + speed.dot(c.frame.y) * u.sin();
+        let lo = start.q[0].y;
+        let hi = bad.q[0].y;
+        // At most one zero on an interval shorter than half a turn.
+        if (hi - lo).abs() >= std::f64::consts::PI || phase(hi) == 0. {
+            return None;
+        }
+        if phase(lo) * phase(hi) < 0. {
+            // The first point is itself a rounded root. Compute the
+            // unique zero between the two samples relative to lo.
+            let slope = speed.dot(c.frame.y) * lo.cos() - speed.dot(c.frame.x) * lo.sin();
+            let mut delta = (-phase(lo)).atan2(slope);
+            if delta.signum() != (hi - lo).signum() {
+                delta += (hi - lo).signum() * std::f64::consts::PI;
+            }
+            let at = self.carve.pose(end).point(ed.curve.eval(lo + delta));
+            let gap = at.dist(start.p);
+            if !(delta.abs() <= (hi - lo).abs() && delta.abs() * c.radius <= FIT && gap <= FIT) {
+                return None;
+            }
+        }
+        for f in &self.faces {
+            let Surface::Sphere(b) = &f.surface else {
+                continue;
+            };
+            let y = b.frame.origin - *origin;
+            if f.out < 0.
+                || b.radius != local.radius
+                || x == y
+                || !crate::mesh::zero_products(&[
+                    (x.x, k.x),
+                    (x.y, k.y),
+                    (x.z, k.z),
+                    (-y.x, k.x),
+                    (-y.y, k.y),
+                    (-y.z, k.z),
+                ])
+                || !crate::mesh::zero_products(&[
+                    (x.x, x.x),
+                    (x.y, x.y),
+                    (x.z, x.z),
+                    (-y.x, y.x),
+                    (-y.y, y.y),
+                    (-y.z, y.z),
+                ])
+            {
+                continue;
+            }
+            let angle = k.dot(y.cross(x)).atan2(y.dot(radial));
+            let t = end + angle / w;
+            if !(t > 0. && t < 1.) {
+                continue;
+            }
+            let near = self.carve.pose(end).point(centre);
+            let other = self.carve.pose(t).point(b.frame.origin);
+            let clearance = self
+                .carve
+                .parts
+                .nearest_within(b.frame.origin, b.radius + FIT)
+                .0;
+            let bound = offset + near.dist(other) + (local.radius - clearance).max(0.);
+            if !bound.is_finite() || bound > FIT {
+                continue;
+            }
+            let p = self.carve.pose(end).inverse().point(bad.p) - *origin;
+            let optimum = t + k.dot(x.cross(p)).atan2(p.dot(radial)) / w;
+            if optimum > 0.
+                && optimum < 1.
+                && self.carve.pose(optimum).point(b.frame.origin).dist(bad.p) + tol::LINEAR
+                    < clearance
+            {
+                return Some(optimum);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+struct OrbitBand {
+    home: usize,
+    member: usize,
+    shift: Vec2,
+    scale: f64,
+    ends: [usize; 2],
+}
+
+#[cfg(test)]
+impl Net<'_> {
+    // A steady turn carries each endpoint of a meridian along a
+    // parallel. Require both complete paths, ending on the opposite
+    // meridian, with no other trim on this sheet.
+    fn whole_strip(&self, sheet: usize, cap: &WallCurve, time: f64) -> Option<()> {
+        use crate::sweep::solid::grazing::FIT;
+        let mut opposite = None;
+        let mut rims = [None; 2];
+        for c in self.curves.iter().filter(|c| c.beside.contains(&sheet)) {
+            if std::ptr::eq(c, cap) {
+                continue;
+            }
+            match c.sys {
+                Sys::On(s, Con::Tau(t)) if s == sheet && t == 1. - time => {
+                    if opposite.replace(c.ends).is_some() {
+                        return None;
+                    }
+                }
+                Sys::On(e, Con::Rate(_) | Con::Par(_)) if self.edge_of(e).is_some() => {
+                    let i = cap.ends.iter().position(|v| c.ends.contains(v))?;
+                    let j = usize::from(c.ends[1] == cap.ends[i]);
+                    let mut pair = [c.nodes.first()?, c.nodes.last()?];
+                    if j == 1 {
+                        pair.reverse()
+                    }
+                    let [a, b] = pair.map(|z| z.q[0]);
+                    if a.x != time || b.x != 1. - time || rims[i].replace(c.ends[1 - j]).is_some() {
+                        return None;
+                    }
+                    let (_, p) = self.sheets[e].generator(a)?;
+                    if c.nodes.windows(2).any(|w| {
+                        (w[1].q[0].x - w[0].q[0].x) * (b.x - a.x) * (if j == 0 { 1. } else { -1. })
+                            <= 0.
+                    }) || c
+                        .nodes
+                        .iter()
+                        .any(|z| self.carve.pose(z.q[0].x).point(p).dist(z.p) > FIT)
+                    {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let [x, y] = [rims[0]?, rims[1]?];
+        (x != y && (opposite? == [x, y] || opposite? == [y, x])).then_some(())
+    }
+
+    // Each complete grazing strip has two constant-time meridians
+    // and two constant-generator rims. Identify the meridian at the
+    // later end of one strip with a section inside its neighbour.
+    fn equal_band(&self, i: usize, j: usize) -> Option<OrbitBand> {
+        use crate::sweep::solid::grazing::FIT;
+        let crate::sweep::Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = *self.carve.motion
+        else {
+            return None;
+        };
+        let k = axis.unit()?;
+        let (a, b) = (&self.curves[i], &self.curves[j]);
+        let (Sys::On(h, Con::Tau(1.)), Sys::On(s, Con::Tau(0.))) = (a.sys, b.sys) else {
+            return None;
+        };
+        if h == s || !a.beside.contains(&h) || !b.beside.contains(&s) {
+            return None;
+        }
+        let support = |id: usize| match &self.sheets[id].map {
+            SheetMap::Graze {
+                surface: Surface::Sphere(c),
+                form: ClosedForm::Great { .. },
+                out,
+                ..
+            } => Some((true, c.frame.origin - origin, c.radius, *out)),
+            SheetMap::Graze {
+                surface: Surface::Cylinder(c),
+                form: ClosedForm::Across { .. },
+                out,
+                over: None,
+                ..
+            } if c.frame.z.cross(k) == Vec3::ZERO => {
+                Some((false, c.frame.origin - origin, c.radius, *out))
+            }
+            _ => None,
+        };
+        let (ball, x, r, n) = support(h)?;
+        let (other, y, d, m) = support(s)?;
+        if ball != other
+            || r != d
+            || n != m
+            || !crate::mesh::zero_products(&[
+                (x.x, k.x),
+                (x.y, k.y),
+                (x.z, k.z),
+                (-y.x, k.x),
+                (-y.y, k.y),
+                (-y.z, k.z),
+            ])
+            || !crate::mesh::zero_products(&[
+                (x.x, x.x),
+                (x.y, x.y),
+                (x.z, x.z),
+                (-y.x, y.x),
+                (-y.y, y.y),
+                (-y.z, y.z),
+            ])
+        {
+            return None;
+        }
+        let angle = k.dot(x.cross(y)).atan2((x - k * x.dot(k)).dot(y));
+        let phase = angle / (to - from);
+        if !(phase > 0. && phase < 1. && angle.abs() + (to - from).abs() < std::f64::consts::TAU) {
+            return None;
+        }
+        let u = a.nodes.first()?.q[0];
+        let v = b.nodes.first()?.q[0];
+        let (_, _, du) = self.sheets[h].d1(u)?;
+        let (_, _, dv) = self.sheets[s].d1(Vec2::new(1. - phase, v.y))?;
+        let at = |z: &Node| self.sheets[s].point(Vec2::new(1. - phase, z.q[0].y));
+        let reverse = at(b.nodes.first()?)?.dist(a.nodes.first()?.p) > FIT;
+        let bv = if reverse {
+            b.nodes.last()?
+        } else {
+            b.nodes.first()?
+        };
+        let (_, _, w) = self.sheets[s].d1(Vec2::new(1. - phase, bv.q[0].y))?;
+        let scale = du.dot(w).signum();
+        if (du - w * scale).norm() > FIT || dv.norm() == 0. {
+            return None;
+        }
+        let shift = Vec2::new(phase, u.y - scale * bv.q[0].y);
+        let mut ends = b.ends;
+        if reverse {
+            ends.reverse()
+        }
+        let other = if reverse {
+            b.nodes.first()?
+        } else {
+            b.nodes.last()?
+        };
+        let span = a.nodes.last()?.q[0].y - u.y;
+        let mismatch = (span - scale * (other.q[0].y - bv.q[0].y)).abs();
+        // A great circle at meridian increment v is C + (P-C)cos v
+        // + P' sin v. Bound the difference by the sum of coefficient
+        // norms, plus the length of any unmatched end. A ruling is
+        // affine. The same bound holds at every time by rigid rotation.
+        let delta = self.sheets[h].point(u)? - at(bv)?;
+        let slope = (du - w * scale).norm();
+        let bound = if ball {
+            if span.abs().max((other.q[0].y - bv.q[0].y).abs()) >= std::f64::consts::PI {
+                return None;
+            }
+            let center = self.carve.pose(1.).point(origin + x)
+                - self.carve.pose(1. - phase).point(origin + y);
+            center.norm() + (delta - center).norm() + slope + r * mismatch
+        } else {
+            delta.norm() + span.abs() * slope + mismatch
+        };
+        if !bound.is_finite() || bound > FIT || at(other)?.dist(a.nodes.last()?.p) > FIT {
+            return None;
+        }
+        self.whole_strip(h, a, 1.)?;
+        self.whole_strip(s, b, 0.)?;
+        Some(OrbitBand {
+            home: h,
+            member: s,
+            shift,
+            scale,
+            ends,
+        })
+    }
+    pub(super) fn union_orbits(&mut self) -> Result<()> {
+        use crate::sweep::solid::grazing::FIT;
+        let mut skip = vec![false; self.curves.len()];
+        let mut cuts = vec![None; self.corners.len()];
+        let mut owners = vec![false; self.sheets.len()];
+        for (i, a) in self.curves.iter().enumerate() {
+            if !matches!(a.sys, Sys::On(_, Con::Tau(1.))) {
+                continue;
+            }
+            for (j, b) in self.curves.iter().enumerate() {
+                if !matches!(b.sys, Sys::On(_, Con::Tau(0.))) {
+                    continue;
+                }
+                let Some(OrbitBand {
+                    home: h,
+                    member: s,
+                    shift,
+                    scale,
+                    ends,
+                }) = self.equal_band(i, j)
+                else {
+                    continue;
+                };
+                if owners[s] || owners[h] || self.charts[h].is_some() {
+                    return Err(unsupported("overlapping orbit groups"));
+                }
+                owners[s] = true;
+                owners[h] = true;
+                if skip[i] || skip[j] || self.charts[s].is_some() {
+                    return Err(unsupported("multiple orbit owners"));
+                }
+                self.charts[s] = Some((h, shift, scale));
+                skip[i] = true;
+                skip[j] = true;
+                for (v, w) in ends.into_iter().zip(self.curves[i].ends) {
+                    if let Some((id, t)) = cuts[v]
+                        && (w != id || t != 1. - shift.x)
+                    {
+                        return Err(unsupported("conflicting orbit cuts"));
+                    }
+                    cuts[v] = Some((w, 1. - shift.x));
+                }
+            }
+        }
+        if !skip.contains(&true) {
+            return Ok(());
+        }
+        let mut kept = Vec::new();
+        for (mut c, remove) in std::mem::take(&mut self.curves).into_iter().zip(skip) {
+            if remove {
+                continue;
+            }
+            for end in 0..2 {
+                let Some((w, t)) = cuts[c.ends[end]] else {
+                    continue;
+                };
+                let Sys::On(e, Con::Rate(_) | Con::Par(_)) = c.sys else {
+                    return Err(unsupported("orbit rim is not a generator path"));
+                };
+                if self.edge_of(e).is_none() {
+                    return Err(unsupported("orbit rim has no edge"));
+                }
+                if end == 1 {
+                    c.nodes.reverse()
+                }
+                let u = c.nodes[0].q[0];
+                let q = Vec2::new(t, u.y);
+                let z = self
+                    .node(c.sys, [q; 2])
+                    .ok_or_else(|| unsupported("orbit rim lift"))?;
+                if z.p.dist(self.corners[w].p) > FIT
+                    || c.nodes.windows(2).any(|p| p[0].q[0].x >= p[1].q[0].x)
+                    || c.nodes.iter().any(|p| {
+                        self.sheets[e]
+                            .point(Vec2::new(p.q[0].x, u.y))
+                            .is_none_or(|x| x.dist(p.p) > FIT)
+                    })
+                {
+                    return Err(unsupported("orbit rim does not follow one body point"));
+                }
+                c.nodes.retain(|p| p.q[0].x > t && z.p.dist(p.p) > FIT);
+                if c.nodes.is_empty() {
+                    return Err(unsupported("empty orbit interval"));
+                }
+                c.nodes.insert(0, z);
+                if end == 1 {
+                    c.nodes.reverse()
+                }
+                c.ends[end] = w;
+                let (tau, y) = self.sheets[e].generator(q).unwrap();
+                self.corners[w].contacts.push(Contact { tau, y });
+            }
+            kept.push(c);
+        }
+        self.curves = kept;
+        Ok(())
     }
 }

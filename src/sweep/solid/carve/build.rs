@@ -4319,6 +4319,7 @@ impl<'a> Stock<'a> {
             }
             rep.search.unresolved = net.unresolved;
             net.plane_owners()?;
+            net.union_orbits()?;
             net.ensure_exposed()?;
             rep.seconds[2] = lap(&mut clock);
             rep.curves = net.curves.iter().map(|c| net.title(c.sys)).collect();
