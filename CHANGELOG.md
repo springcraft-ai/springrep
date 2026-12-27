@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+When two edges meet tangentially, the carve checks both stretches
+leaving the corner before joining their narrow ends. A closed rim
+can also pass close to the other edge on its way back.
+
 The circular grazing section of a cylinder turning about a perpendicular
 axis keeps its exact torus when the section clears that axis.
 

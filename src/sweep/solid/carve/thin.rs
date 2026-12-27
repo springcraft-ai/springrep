@@ -122,6 +122,17 @@ fn bent(along: f64, point: &dyn Fn(f64) -> Point3, other: &Way) -> bool {
     along > SAME && other.off(point(0.5 * along)) < BENT * tol::LINEAR
 }
 
+// A closed edge can be close to the other curve at its returning
+// end. Only the two stretches leaving this corner can be joined.
+// Test the halfway gap on those stretches in both directions.
+fn bent_together(ways: [Way; 2], along: [f64; 2]) -> bool {
+    (0..2).all(|i| {
+        let other = ways[1 - i];
+        let p = ways[i].point(0.5 * along[i]);
+        along[i] > SAME && other.point(other.foot(p, along[1 - i])).dist(p) < BENT * tol::LINEAR
+    })
+}
+
 /// [`Net::along_half`], `at` the half's points on its sheet.
 fn along_line(half: &Half, at: &[Point3], share: f64) -> (usize, Vec2) {
     let whole: f64 = at.windows(2).map(|w| w[0].dist(w[1])).sum();
@@ -214,7 +225,7 @@ impl Net<'_> {
             together(y.long(), &|s| y.point(s), &x),
         ];
         let whole = [0, 1].map(|k| along[k] >= ways[k].long());
-        if !(whole[0] || whole[1] || bent(along[0], &|s| x.point(s), &y)) {
+        if !(whole[0] || whole[1] || bent_together(ways, along)) {
             return Ok(None);
         }
         // The wall lies to the left of the ring: between the two just where the way back is to the left
@@ -784,6 +795,33 @@ mod tests {
         let [axis, own] = [&axis, &own].map(|piece| Way { piece, first: true });
         let along = together(own.long(), &|s| own.point(s), &axis);
         (along, bent(along, &|s| own.point(s), &axis))
+    }
+
+    #[test]
+    fn a_closed_rim_meets_a_tangent_only_on_its_departing_side() {
+        use crate::{geom::Circle, math::Frame};
+        let line = piece(0., 0., 1.);
+        // Unit circle centred on +y, starting at the origin along +x.
+        let frame = Frame::new(Vec3::Y, Vec3::Z, -Vec3::Y).unwrap();
+        let rim = PieceGeom {
+            curve: Some(Rc::new(Curve::Circle(Circle { frame, radius: 1. }))),
+            range: (0., std::f64::consts::TAU),
+            v0: 0,
+            v1: 0,
+            tol: tol::LINEAR,
+        };
+        let x = Way {
+            piece: &line,
+            first: true,
+        };
+        for first in [true, false] {
+            let y = Way { piece: &rim, first };
+            let a = together(x.long(), &|s| x.point(s), &y);
+            let b = together(y.long(), &|s| y.point(s), &x);
+            assert!(bent(a, &|s| x.point(s), &y));
+            assert_eq!(bent_together([x, y], [a, b]), first);
+            assert_eq!(bent_together([y, x], [b, a]), first);
+        }
     }
 
     #[test]
