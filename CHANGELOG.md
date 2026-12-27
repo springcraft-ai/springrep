@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+When a ring slides in its plane by the diameter of its hole, carving
+can follow both branches where the two end surfaces touch.
+
 When a sphere turns clear of the rotation axis, carving keeps its
 grazing surface as an exact torus.
 

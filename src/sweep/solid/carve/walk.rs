@@ -43,6 +43,7 @@
 //! - At an end of the motion, or at an instant its face is held in its own surface, only one side of
 //!   `σ` counts, and the curve goes on as another ([`Pinch::Fold`]).
 
+use crate::mesh::zero_products;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -461,6 +462,31 @@ pub(super) enum Found {
 }
 
 pub(super) type Followed = Result<Found>;
+
+fn inner_touch(d: Vec3, k: Vec3, r: f64, t: f64) -> bool {
+    zero_products(&[(d.x, k.x), (d.y, k.y), (d.z, k.z)])
+        && zero_products(&[
+            (d.x, d.x),
+            (d.y, d.y),
+            (d.z, d.z),
+            (-4. * r, r),
+            (8. * r, t),
+            (-4. * t, t),
+        ])
+}
+
+#[test]
+fn the_inner_equators_must_touch_exactly() {
+    let d = Vec3::new(3., 0., 0.);
+    assert!(inner_touch(d, Vec3::Z, 2., 0.5));
+    // The transverse term disappears in the rounded squared length.
+    let longer = d + Vec3::Y * 2_f64.powi(-28);
+    assert_eq!(longer.dot(longer), d.dot(d));
+    assert!(!inner_touch(longer, Vec3::Z, 2., 0.5));
+    assert!(!inner_touch(d, Vec3::Z, 2_f64.next_up(), 0.5));
+    assert!(!inner_touch(d, Vec3::Z, 2_f64.next_down(), 0.5));
+    assert!(!inner_touch(d, Vec3::X, 2., 0.5));
+}
 
 fn thread_lost() -> Error {
     unsupported("a thread that follows its curves was lost")
@@ -2400,7 +2426,42 @@ impl<'a> Net<'a> {
         let own = (self.face_of(a))
             .filter(|&f| self.face_of(b) == Some(f) && grazes(a) && grazes(b))
             .filter(|&f| self.faces[f].still.is_none());
-        let rows = if let Some((i, _, end)) = self.plane_pair(a, b) {
+        // At fixed height, each pose occupies an annulus. An exposed
+        // meeting of both ends must be on both inner circles: otherwise
+        // some intermediate radius lies strictly inside the annulus
+        // (the squared radius is strictly convex along the slide).
+        // Thus the tube angles agree. Equating heights instead adds
+        // the other factor cos((va+vb)/2), zero on the extreme parallels.
+        let rows = if let crate::sweep::Motion::Slide(delta) = self.carve.motion
+            && let (
+                SheetMap::Cap {
+                    surface: Surface::Torus(r),
+                    tau: t,
+                    ..
+                },
+                SheetMap::Cap { tau: u, .. },
+            ) = (&self.sheets[a].map, &self.sheets[b].map)
+            && t != u
+            && self.face_of(a) == self.face_of(b)
+            && self.faces.len() == 1
+            && self.faces[0].out > 0.
+            && self.faces[0].edges.is_empty()
+            && r.major > r.minor
+            && delta.norm() > tol::LINEAR
+            && zero_products(&[
+                (r.frame.z.x, delta.x),
+                (r.frame.z.y, delta.y),
+                (r.frame.z.z, delta.z),
+            ]) {
+            let dv = qa.y - qb.y;
+            let period = std::f64::consts::TAU;
+            let angle = dv - period * (dv / period).round();
+            [
+                along(r.frame.x),
+                along(r.frame.y),
+                (r.minor * angle, [0., r.minor, 0., -r.minor]),
+            ]
+        } else if let Some((i, _, end)) = self.plane_pair(a, b) {
             let qs = [qa, qb];
             let j = 1 - i;
             let r = self.plane_return([a, b][j], qs[j], end)?;
@@ -4767,7 +4828,7 @@ impl<'a> Net<'a> {
         Some([met + out, met - out])
     }
 
-    /// The points where the two places that a cylinder's face stands at at the motion's ends touch, on
+    /// The points where the two places that a face stands at at the motion's ends touch, on
     /// their crossing `sys`, each with the ways its two branches run through it.
     ///
     /// Two cylinders of one radius whose axes meet, along `a` and `b`, hold one another's points in
@@ -4787,6 +4848,37 @@ impl<'a> Net<'a> {
         let (from, to) = self.carve.span;
         if f != g || s.min(t) != from || s.max(t) != to {
             return Vec::new();
+        }
+        if let Surface::Torus(ring) = &self.faces[f].surface
+            && self.faces[f].edges.is_empty()
+            && self.faces[f].out > 0.
+            && let crate::sweep::Motion::Slide(d) = self.carve.motion
+            && (from, to) == (0., 1.)
+        {
+            use crate::sweep::solid::grazing::FIT;
+            // In the bisecting plane let h measure distance along the
+            // common axis and y along its perpendicular. At the inner
+            // equator the crossing obeys y²=(R−sqrt(r²−h²))²−(R−r)².
+            // The two null lines of its quadratic part have slopes
+            // ±sqrt((R−r)/r). Near misses have different topology.
+            let a = ring.major - ring.minor;
+            let k = ring.frame.z;
+            if a > 0.
+                && inner_touch(*d, k, ring.major, ring.minor)
+                && let Some(l) = k.cross(*d).unit()
+            {
+                let p = ring.frame.origin + *d * 0.5;
+                let q = |i, t: f64| self.inverse(i, t, p - *d * t, None);
+                let v = l * a.sqrt();
+                let h = k * ring.minor.sqrt();
+                if let (Some(x), Some(y), Some(one), Some(two)) =
+                    (q(i, s), q(j, t), (h + v).unit(), (h - v).unit())
+                    && self.sheets[i].point(x).is_some_and(|a| a.dist(p) <= FIT)
+                    && self.sheets[j].point(y).is_some_and(|a| a.dist(p) <= FIT)
+                {
+                    return vec![(Node { p, q: [x, y] }, [one, two])];
+                }
+            }
         }
         let (Some(at), Surface::Cylinder(c)) = (self.ends_touch(f), &self.faces[f].surface) else {
             return Vec::new();
@@ -6662,10 +6754,9 @@ impl<'a> Net<'a> {
             let known = |b: &Contact| a.by.iter().any(|a| self.same(p, a, b));
             a.by.is_empty() || slot.by.iter().all(known)
         };
-        // Two branches through one place run at right angles: a way is that of the branch it is
-        // less than half as far from.
+        // Keep directions within half the acute angle between the two lines.
         let near = match self.touching(slot.sys, p) {
-            Some(_) => std::f64::consts::FRAC_1_SQRT_2,
+            Some([a, b]) => ((1. + a.dot(b).abs()) * 0.5).sqrt(),
             None => 0.0,
         };
         of.iter().any(|s| {
