@@ -3017,6 +3017,9 @@ impl<'a> Net<'a> {
                         };
                         let x = self.carve.pose(1. - end).inverse().point(z.p);
                         let partner = self.graze_at(g, 1. - end, x, tol::LINEAR, None)?;
+                        if partner == s && end != 0. {
+                            return None;
+                        }
                         out.extend([partner, s]);
                     } else {
                         out.extend([self.cap_sheet(f, end)?, s]);
@@ -7400,7 +7403,15 @@ impl Net<'_> {
     // Compare velocities at both ends: rigid velocity is affine so
     // this also bounds the mismatch everywhere on a matched segment.
     fn closed_cycle(&self) -> Option<Vec<usize>> {
+        use crate::sweep::Motion;
         use crate::sweep::solid::grazing::FIT;
+        let m = self.carve.motion;
+        // A complete turn carries each face back to itself, including curved faces.
+        if let Motion::Turn { from, to, .. } = m
+            && (to - from).abs() == std::f64::consts::TAU
+        {
+            return Some((0..self.faces.len()).collect());
+        }
         if self.edges.is_empty()
             || !self
                 .faces
@@ -7410,11 +7421,9 @@ impl Net<'_> {
         {
             return None;
         }
-        let m = self.carve.motion;
         // For two fixed-axis turns A and B, if B has one full turn
         // then B(t+1)A(t+1)=B(t)A(t)S, with S the fixed travel of A.
         // The boundary permutation below must realize S on the body.
-        use crate::sweep::Motion;
         let Motion::Then(inner, outer) = m else {
             return None;
         };

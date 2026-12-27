@@ -702,7 +702,7 @@ impl Net<'_> {
             let sides =
                 (0..2).filter(|&x| !matches!(c.sys, Sys::Cross(..)) || c.beside[x] == r.sheet);
             let own = sides
-                .filter_map(|x| self.on_side(c.sys, x, r.sheet, &m, Some(on)))
+                .filter_map(|x| self.on_side(c, x, r.sheet, &m, Some(on)))
                 .map(|p| self.beside(r.sheet, p, on))
                 .min_by(|a, b| {
                     let far = |p: &Vec2| long(*p - on).norm();
@@ -723,21 +723,23 @@ impl Net<'_> {
         Some(out)
     }
 
-    /// The parameters on `sheet` of the point `z` of a curve of `sys`, one of its two sides; the place
-    /// is looked for from `near`.
+    /// The parameters of `z` on one side of the curve, sought from `near`.
+    /// At a cycle seam the sheet identifies the opposite end unless both
+    /// sides use the same sheet. Only then does the second use decide.
     pub(super) fn on_side(
         &self,
-        sys: Sys,
+        curve: &WallCurve,
         side: usize,
         sheet: usize,
         z: &Node,
         near: Option<Vec2>,
     ) -> Option<Vec2> {
+        let sys = curve.sys;
         match sys {
             Sys::Cross(..) => Some(z.q[side]),
             Sys::On(s, Con::Tau(end))
                 if self.cycle.is_some()
-                    && s != sheet
+                    && (s != sheet || (side == 1 && curve.beside.as_slice() == [s, s]))
                     && matches!(
                         (&self.sheets[s].map, &self.sheets[sheet].map),
                         (SheetMap::Graze { .. }, SheetMap::Graze { .. })
@@ -775,7 +777,7 @@ impl Net<'_> {
         let cv = &self.curves[c];
         let mut out: Vec<Vec2> = Vec::new();
         for z in &cv.nodes {
-            out.push(self.on_side(cv.sys, side, sheet, z, out.last().copied())?);
+            out.push(self.on_side(cv, side, sheet, z, out.last().copied())?);
         }
         Some(out)
     }
@@ -810,7 +812,7 @@ impl Net<'_> {
         }
         if self.cycle.is_some()
             && let Sys::On(s, Con::Tau(end)) = sys
-            && sheet != s
+            && (sheet != s || (side == 1 && other == s))
             && matches!(
                 (&self.sheets[s].map, &self.sheets[sheet].map),
                 (SheetMap::Graze { .. }, SheetMap::Graze { .. })
@@ -1523,7 +1525,13 @@ impl Net<'_> {
                 let near = p.lerp(q, 0.5);
                 let mid = (self.halfway(sys, &corner, &z))
                     .filter(|m| m.p.dist(corner.p) < z.p.dist(corner.p))?;
-                let at = self.on_side(sys, half.side?, half.sheet, &mid, Some(near))?;
+                let at = self.on_side(
+                    &self.curves[half.curve],
+                    half.side?,
+                    half.sheet,
+                    &mid,
+                    Some(near),
+                )?;
                 (z, q) = (mid, self.beside(half.sheet, at, near));
                 out.push(q - p);
             }

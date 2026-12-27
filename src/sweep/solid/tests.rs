@@ -2487,7 +2487,7 @@ fn a_ball_turned_while_slid_is_a_tube_about_its_centers_path() {
 
 /// A plus-shaped prism from z = −3 to 0, its four arms 9 long and 2 wide about the z axis, and
 /// how deep it holds a point: the deeper of its two crossed bars.
-fn plus_prism() -> (Brep, impl Fn(Point3) -> f64) {
+pub(super) fn plus_prism() -> (Brep, impl Fn(Point3) -> f64) {
     use crate::math::Vec2;
     let (a, w) = (9.0, 1.0);
     let pts: Vec<Vec2> = [
@@ -2519,7 +2519,7 @@ fn plus_prism() -> (Brep, impl Fn(Point3) -> f64) {
 
 /// The plus turned by `3π·f` about its own axis while that axis is carried by `2π·f` about the
 /// upright line through (−14, 0), as a shaper's cutter turns in mesh with its wheel.
-fn in_mesh(f: f64) -> Motion {
+pub(super) fn in_mesh(f: f64) -> Motion {
     Motion::Then(
         Box::new(Motion::Turn {
             origin: Point3::ZERO,

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+The experimental carve follows a full turn back to the same face and
+distinguishes the two uses of a seam on a single sheet.
+
 Turns compare axial edges in the body's original frame and check
 contacts at the finite ends of their shared cylindrical wall.
 

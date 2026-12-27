@@ -2668,6 +2668,37 @@ mod event_tests {
 
     #[test]
     #[ignore = "experimental event construction"]
+    fn a_cycle_seam_closes_on_the_same_sheet_or_its_partner() {
+        let cube = block(&Frame::WORLD.translated(V::X), V::new(1., 1., 1.), "cube").unwrap();
+        let turn = Motion::Turn {
+            origin: V::ZERO,
+            axis: V::Z,
+            from: 0.,
+            to: TAU,
+        };
+        let (plus, _) = crate::sweep::solid::tests::plus_prism();
+        let mesh = crate::sweep::solid::tests::in_mesh(1.);
+        for (body, motion, volume) in [(cube, turn, 1.), (plus, mesh, 3. * (2. * 18. * 2. - 4.))] {
+            let result = replay(&Ctx::new(), &body, &motion).unwrap();
+            assert_eq!(check::check(&result), []);
+            if matches!(motion, Motion::Turn { .. }) {
+                // The swept radii run from 1 to sqrt(5) at every height.
+                assert!((measure::volume(&result) / (4. * PI) - 1.).abs() < 1e-7);
+                let area = 8. * PI + TAU * (1. + 5_f64.sqrt());
+                assert!((measure::area(&result) / area - 1.).abs() < 1e-7);
+            }
+            for t in [0., 0.3, 0.5, 1.] {
+                let mut placed = body.clone();
+                placed.transform(&motion.rate(t).0);
+                let common = crate::boolean::intersection(&result, &placed).unwrap();
+                assert_eq!(check::check(&common), []);
+                assert!((measure::volume(&common) / volume - 1.).abs() < 1e-7);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "experimental event construction"]
     fn event_sweep_of_a_tumbling_cube() {
         let (body, motion) = (cube(), tumble(75.));
         let result = replay(&Ctx::new(), &body, &motion).unwrap();
