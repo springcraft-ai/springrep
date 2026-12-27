@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+On a closed turn the carve can join a swept face to its opposite
+end or to the face that replaces it on a symmetric body.
+
 The carve joins grazing curves across a clamped spline seam when
 the end rows agree and their tangents have the same direction.
 

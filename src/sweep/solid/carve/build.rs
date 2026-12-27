@@ -730,7 +730,7 @@ impl Net<'_> {
             let sides =
                 (0..2).filter(|&x| !matches!(c.sys, Sys::Cross(..)) || c.beside[x] == r.sheet);
             let own = sides
-                .filter_map(|x| self.on_side(c.sys, x, r.sheet, &m, Some(on)))
+                .filter_map(|x| self.on_side(c, x, r.sheet, &m, Some(on)))
                 .map(|p| self.beside(r.sheet, p, on))
                 .min_by(|a, b| {
                     let far = |p: &Vec2| long(*p - on).norm();
@@ -751,16 +751,18 @@ impl Net<'_> {
         Some(out)
     }
 
-    /// The parameters on `sheet` of the point `z` of a curve of `sys`, one of its two sides; the place
-    /// is looked for from `near`.
+    /// The parameters of `z` on one side of the curve, sought from `near`.
+    /// At a cycle seam the sheet identifies the opposite end unless both
+    /// sides use the same sheet. Only then does the second use decide.
     pub(super) fn on_side(
         &self,
-        sys: Sys,
+        curve: &WallCurve,
         side: usize,
         sheet: usize,
         z: &Node,
         near: Option<Vec2>,
     ) -> Option<Vec2> {
+        let sys = curve.sys;
         if self.plane_owner(sheet)
             && let SheetMap::Cap { surface, tau, .. } = &self.sheets[sheet].map
         {
@@ -769,6 +771,17 @@ impl Net<'_> {
         }
         match sys {
             Sys::Cross(..) => Some(z.q[side]),
+            Sys::On(s, Con::Tau(end))
+                if self.cycle.is_some()
+                    && (s != sheet || (side == 1 && curve.beside.as_slice() == [s, s]))
+                    && matches!(
+                        (&self.sheets[s].map, &self.sheets[sheet].map),
+                        (SheetMap::Graze { .. }, SheetMap::Graze { .. })
+                            | (SheetMap::Edge { .. }, SheetMap::Edge { .. })
+                    ) =>
+            {
+                self.across_cycle(sheet, z.p, end, near)
+            }
             Sys::On(s, _) if s == sheet => {
                 let far = self.far_side(sys, z.q[0]).filter(|_| side == 1);
                 // Its angle about the pole is told but for whole turns.
@@ -798,7 +811,7 @@ impl Net<'_> {
         let cv = &self.curves[c];
         let mut out: Vec<Vec2> = Vec::new();
         for z in &cv.nodes {
-            out.push(self.on_side(cv.sys, side, sheet, z, out.last().copied())?);
+            out.push(self.on_side(cv, side, sheet, z, out.last().copied())?);
         }
         Some(out)
     }
@@ -886,6 +899,20 @@ impl Net<'_> {
             let f = self.covers(f, y).unwrap_or(f);
             let d = left.dot(sh.motion.rate(tau).0.vector(self.inward(f, y)));
             return (d != 0.0).then_some(d > 0.0);
+        }
+        if self.cycle.is_some()
+            && let Sys::On(s, Con::Tau(end)) = sys
+            && (sheet != s || (side == 1 && other == s))
+            && matches!(
+                (&self.sheets[s].map, &self.sheets[sheet].map),
+                (SheetMap::Graze { .. }, SheetMap::Graze { .. })
+                    | (SheetMap::Edge { .. }, SheetMap::Edge { .. })
+            )
+        {
+            let q = self.across_cycle(sheet, z.p, end, None)?;
+            let (_, _, v) = self.sheets[sheet].d1(q)?;
+            let dot = v.dot(b.p - a.p) * (0.5 - end);
+            return (dot != 0.).then_some(dot > 0.);
         }
         // The curve's way, and the way to its left, in the sheet's parameters.
         let (q, way) = match sys {
@@ -1683,7 +1710,13 @@ impl Net<'_> {
                 let near = p.lerp(q, 0.5);
                 let mid = (self.halfway(sys, &corner, &z))
                     .filter(|m| m.p.dist(corner.p) < z.p.dist(corner.p))?;
-                let at = self.on_side(sys, half.side?, half.sheet, &mid, Some(near))?;
+                let at = self.on_side(
+                    &self.curves[half.curve],
+                    half.side?,
+                    half.sheet,
+                    &mid,
+                    Some(near),
+                )?;
                 (z, q) = (mid, self.beside(half.sheet, at, near));
                 out.push(q - p);
             }

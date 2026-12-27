@@ -684,10 +684,10 @@ impl Net<'_> {
     /// The place of `z`, a point of the curve of `half`, in its sheet's parameters, looked for from
     /// `near`: its own where the sheet is one of the curve's, else the foot of the point on it.
     fn placed(&self, half: &Half, z: &Node, near: Vec2) -> Result<Option<Vec2>> {
-        let sys: Sys = self.curves[half.curve].sys;
+        let curve = &self.curves[half.curve];
         match half.side {
             Some(side) => Ok(self
-                .on_side(sys, side, half.sheet, z, Some(near))
+                .on_side(curve, side, half.sheet, z, Some(near))
                 .map(|q| self.beside(half.sheet, q, near))),
             None => self.foot(half.sheet, z.p, near),
         }
