@@ -447,7 +447,7 @@ impl Net<'_> {
                 .all(|&f| matches!(net.faces[f].surface, Surface::Plane(_)))
                 && net.local(s, (sh.lo + sh.hi) * 0.5)
         };
-        let mut homes: HashMap<u64, Vec<usize>> = HashMap::default();
+        let mut homes: HashMap<u64, Vec<(usize, Vec2, Vec2)>> = HashMap::default();
         for (s, sh) in self.sheets.iter().enumerate() {
             let Some((Surface::Cylinder(c), angle)) = Self::axial(sh) else {
                 continue;
@@ -462,7 +462,8 @@ impl Net<'_> {
                 continue;
             };
             let candidates = homes.entry(c.radius.to_bits()).or_default();
-            for &h in candidates.iter() {
+            for (home, lo, hi) in candidates.iter_mut() {
+                let h = *home;
                 let other = &self.sheets[h];
                 let Some((Surface::Cylinder(d), _)) = Self::axial(other) else {
                     continue;
@@ -474,7 +475,7 @@ impl Net<'_> {
                     continue;
                 };
                 let phase = c.frame.x.dot(d.frame.y).atan2(c.frame.x.dot(d.frame.x)) / angle;
-                if phase.abs() >= 1.0 || (1.0 + phase.abs()) * angle.abs() >= 2.0 * PI {
+                if phase.abs() >= 1.0 {
                     continue;
                 }
                 // At the same angle the home strip has travelled
@@ -483,6 +484,19 @@ impl Net<'_> {
                 let delta = l.origin - m.origin - c.frame.z * (phase * rise);
                 let shift = Vec2::new(phase, delta.dot(m.dir) / m.dir.dot(m.dir));
                 let scale = l.dir.dot(m.dir) / m.dir.dot(m.dir);
+                // Two parameters of the same point differ by whole
+                // turns in time and by the opposite rise in height.
+                // Keep the whole class within one period in at least
+                // one coordinate, including strips already admitted.
+                let [p, q] = [sh.lo, sh.hi].map(|x| shift + Vec2::new(x.x, x.y * scale));
+                let low = Vec2::new(lo.x.min(p.x), lo.y.min(p.y.min(q.y)));
+                let high = Vec2::new(hi.x.max(q.x), hi.y.max(p.y.max(q.y)));
+                let pitch = 2.0 * PI * (rise / angle).abs();
+                if (high.x - low.x) * angle.abs() >= 2.0 * PI - tol::ANGULAR
+                    && (high.y - low.y) * m.dir.norm() + tol::LINEAR >= pitch
+                {
+                    continue;
+                }
                 let q = (sh.lo + sh.hi) * 0.5;
                 let at = (other.lo + other.hi) * 0.5;
                 let Some((a, b)) = self.outward(s, q).zip(self.outward(h, at)) else {
@@ -499,10 +513,11 @@ impl Net<'_> {
                     continue;
                 }
                 self.charts[s] = Some((h, shift, scale));
+                (*lo, *hi) = (low, high);
                 break;
             }
             if self.charts[s].is_none() {
-                candidates.push(s);
+                candidates.push((s, sh.lo, sh.hi));
             }
         }
     }
