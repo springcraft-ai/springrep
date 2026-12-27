@@ -2877,6 +2877,17 @@ mod event_tests {
         holds_the_body(&result, &body, &motion, &[0., 0.3, 0.5, 1.]);
     }
 
+    fn check_intersections(result: &Brep, body: &Brep, motion: &Motion, volume: f64) {
+        for t in [0., 0.3, 0.5, 1.] {
+            let mut placed = body.clone();
+            placed.transform(&motion.rate(t).0);
+            let common = crate::boolean::intersection(result, &placed)
+                .unwrap_or_else(|e| panic!("intersection at {t}: {e}"));
+            assert_eq!(crate::check::check(&common), [], "intersection at {t}");
+            assert!((measure::volume(&common) / volume - 1.).abs() < 1e-7, "{t}");
+        }
+    }
+
     #[test]
     #[ignore = "experimental event construction"]
     fn a_spherical_corner_meets_the_held_plane_on_both_turns() {
@@ -2890,6 +2901,18 @@ mod event_tests {
             let (body, motion) = super::super::hard::case(&name);
             let b = replay(&Ctx::new(), &body, &motion).unwrap();
             assert_eq!(crate::check::check(&b), []);
+            let mut radii = vec![];
+            for f in b.face_ids() {
+                if let Surface::Torus(t) = &b.face(f).surface {
+                    assert!((t.minor - r).abs() <= tol::LINEAR);
+                    radii.push(t.major);
+                }
+            }
+            radii.sort_by(f64::total_cmp);
+            assert_eq!(radii.len(), 4);
+            for (radius, want) in radii.into_iter().zip([inner, inner, outer, outer]) {
+                assert!((radius - want).abs() <= tol::LINEAR);
+            }
             // At horizontal offset d the square gains an annular sector.
             // Integrate a + p*d + π*d² through the straight section and
             // the two round ends. Differentiating in r gives the area.
@@ -2903,6 +2926,10 @@ mod event_tests {
             let area = 2. * h * (p + 2. * PI * r) + 2. * a + PI * p * r + 4. * PI * r * r;
             assert!((measure::volume(&b) / volume - 1.).abs() < 1e-7);
             assert!((measure::area(&b) / area - 1.).abs() < 1e-7);
+            // Core, six slabs, twelve quarter cylinders and eight octants.
+            let held =
+                8. * h * h * h + 24. * h * h * r + 6. * PI * h * r * r + 4. * PI * r * r * r / 3.;
+            check_intersections(&b, &body, &motion, held);
         }
     }
 
@@ -2934,13 +2961,7 @@ mod event_tests {
         let length = 4. * 1.2;
         assert!((measure::volume(&result) / ((4. / 3. + length) * PI) - 1.).abs() < 1e-7);
         assert!((measure::area(&result) / ((4. + 2. * length) * PI) - 1.).abs() < 1e-7);
-        for t in [0., 0.3, 0.5, 1.] {
-            let mut placed = body.clone();
-            placed.transform(&motion.rate(t).0);
-            let common = crate::boolean::intersection(&result, &placed).unwrap();
-            assert_eq!(crate::check::check(&common), []);
-            assert!((measure::volume(&common) / (4. * PI / 3.) - 1.).abs() < 1e-7);
-        }
+        check_intersections(&result, &body, &motion, 4. * PI / 3.);
     }
 
     #[test]
@@ -2967,13 +2988,7 @@ mod event_tests {
             let perimeter = 2. * PI + sector;
             assert!((measure::volume(&result) / section - 1.).abs() < 1e-7);
             assert!((measure::area(&result) / (2. * section + perimeter) - 1.).abs() < 1e-7);
-            for t in [0., 0.3, 0.5, 1.] {
-                let mut placed = body.clone();
-                placed.transform(&motion.rate(t).0);
-                let common = crate::boolean::intersection(&result, &placed).unwrap();
-                assert_eq!(crate::check::check(&common), []);
-                assert!((measure::volume(&common) / PI - 1.).abs() < 1e-7);
-            }
+            check_intersections(&result, &body, &motion, PI);
         }
     }
 
@@ -3012,13 +3027,7 @@ mod event_tests {
             let area = 6. + (5. + 5f64.sqrt()) * angle;
             assert!((measure::volume(&b) / volume - 1.).abs() < 1e-9);
             assert!((measure::area(&b) / area - 1.).abs() < 1e-7);
-            for t in [0., 0.3, 0.5, 1.] {
-                let mut placed = body.clone();
-                placed.transform(&motion.rate(t).0);
-                let common = crate::boolean::intersection(&b, &placed).unwrap();
-                assert_eq!(crate::check::check(&common), []);
-                assert!((measure::volume(&common) / held - 1.).abs() < 1e-7);
-            }
+            check_intersections(&b, &body, &motion, held);
         }
     }
 
@@ -3087,13 +3096,6 @@ mod event_tests {
                 }
             }
         }
-        let held = measure::volume(&body);
-        for t in [0., 0.3, 0.5, 1.] {
-            let mut placed = body.clone();
-            placed.transform(&motion.rate(t).0);
-            let common = crate::boolean::intersection(&result, &placed).unwrap();
-            assert_eq!(crate::check::check(&common), []);
-            assert!((measure::volume(&common) / held - 1.).abs() < 1e-7, "{t}");
-        }
+        check_intersections(&result, &body, &motion, measure::volume(&body));
     }
 }
