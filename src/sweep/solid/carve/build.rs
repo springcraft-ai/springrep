@@ -4307,7 +4307,7 @@ impl<'a> Stock<'a> {
         let mut drawn: HashMap<FaceId, Vec<usize>> = HashMap::default();
         let ids: Vec<FaceId> = solid.face_ids().collect();
         for id in ids {
-            let on = (0..regions.len())
+            let on: Vec<_> = (0..regions.len())
                 .filter(|&k| {
                     solid
                         .face(id)
@@ -4316,8 +4316,20 @@ impl<'a> Stock<'a> {
                 })
                 .map(|k| regions[k].sheet)
                 .collect();
+            // Sewing can join regions. Replace their temporary numbers
+            // with the union of the contributing faces' names. Only a
+            // surface traced by a moving curve gets the sweep's side name.
+            let mut names = BTreeSet::new();
+            for &s in &on {
+                let sh = &net.sheets[s];
+                if let (Owner::Face(f), SheetMap::Cap { .. }) = (sh.owner, &sh.map) {
+                    names.extend(self.body.face(f).names.iter().cloned());
+                } else {
+                    names.insert(FaceName::new(name, FaceName::SIDE));
+                }
+            }
             drawn.insert(id, on);
-            solid.set_face_names(id, [FaceName::new(name, FaceName::SIDE)].into());
+            solid.set_face_names(id, names);
         }
         #[cfg(test)]
         {
@@ -4335,6 +4347,7 @@ impl<'a> Stock<'a> {
     #[cfg(test)]
     pub(super) fn build_from_events(
         &self,
+        name: &str,
         events: &[(f64, Point3)],
         pairs: &[[(f64, Point3); 2]],
         side: f64,
@@ -4368,7 +4381,7 @@ impl<'a> Stock<'a> {
             rep.curves = net.curves.iter().map(|c| net.title(c.sys)).collect();
             let plan = stock.close_curves(net, rep, |_, e| Refusal::from(e))?;
             rep.seconds[3] += lap(&mut clock);
-            stock.assemble(plan, "sw", rep)?.0
+            stock.assemble(plan, name, rep)?.0
         };
         let mut independent = Report::default();
         self.hold(&solid, side, &mut independent)?;
