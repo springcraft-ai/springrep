@@ -7556,7 +7556,7 @@ impl Net<'_> {
         matches!(
             self.sheets[s].map,
             SheetMap::Cap {
-                surface: Surface::Plane(_),
+                surface: Surface::Plane(_) | Surface::Sphere(_),
                 ..
             }
         ) && self
@@ -7573,7 +7573,17 @@ impl Net<'_> {
             return Ok(());
         };
         let flats: Vec<_> = (0..self.sheets.len())
-            .filter_map(|s| self.flat_parallel(s).map(|f| (s, f)))
+            .filter_map(|s| {
+                matches!(
+                    self.sheets[s].map,
+                    SheetMap::Graze {
+                        form: ClosedForm::Parallel { .. },
+                        surface: Surface::Torus(_),
+                        ..
+                    }
+                )
+                .then(|| self.face_of(s).map(|f| (s, f)))?
+            })
             .collect();
         for (s, f) in flats {
             let Surface::Torus(t) = &self.faces[f].surface else {
@@ -7585,7 +7595,22 @@ impl Net<'_> {
             let o = t.frame.origin;
             let velocity = tw.at(o);
             let travel = tw.omega.norm();
-            if travel == 0. {
+            let spherical = self.flat_parallel(s).is_none();
+            if spherical {
+                if travel == 0. || !matches!(self.carve.motion, crate::sweep::Motion::Turn { .. }) {
+                    continue;
+                }
+                let k = tw.omega * (1. / travel);
+                let arm = velocity.cross(k) * (1. / travel);
+                let d = arm.norm();
+                if d <= t.minor || arm.cross(t.frame.z) != Vec3::ZERO || arm.dot(t.frame.z) <= 0. {
+                    continue;
+                }
+                let width = 2. * (t.major.atan2(d) + (t.minor / d.hypot(t.major)).asin());
+                if width + tol::ANGULAR >= travel.min(TAU - travel) {
+                    continue;
+                }
+            } else if travel == 0. {
                 if velocity.norm() <= tol::LINEAR
                     || (velocity.norm() - 2. * t.major).abs() <= tol::LINEAR
                 {
@@ -7605,16 +7630,35 @@ impl Net<'_> {
                 .generator(Vec2::ZERO)
                 .ok_or_else(|| unsupported("parallel generator"))?;
             let sign = (y - o).dot(t.frame.z).signum();
-            let mut frame = t.frame;
-            frame.origin = o + frame.z * (t.minor * sign);
-            sh.map = SheetMap::Cap {
-                surface: Surface::Plane(crate::geom::Plane { frame }),
-                out: sign,
-                tau: 0.,
+            let v = if spherical {
+                let k = tw.omega * (1. / travel);
+                let arm = velocity.cross(k) * (1. / travel);
+                let frame = crate::math::Frame::new(o - arm, k, arm)?;
+                let radius = arm.norm().hypot(t.major) + sign * t.minor;
+                if ((y - frame.origin).norm() - radius).abs() > tol::LINEAR {
+                    return Err(unsupported("parallel radius"));
+                }
+                sh.map = SheetMap::Cap {
+                    surface: Surface::Sphere(crate::geom::Sphere { frame, radius }),
+                    out: sign,
+                    tau: 0.,
+                };
+                sh.lo = Vec2::new(-TAU / 2., -FRAC_PI_2);
+                sh.hi = Vec2::new(TAU / 2., FRAC_PI_2);
+                self.faces[f].surface.project(y).y
+            } else {
+                let mut frame = t.frame;
+                frame.origin = o + frame.z * (t.minor * sign);
+                sh.map = SheetMap::Cap {
+                    surface: Surface::Plane(crate::geom::Plane { frame }),
+                    out: sign,
+                    tau: 0.,
+                };
+                let extent = t.major + velocity.norm();
+                sh.lo = Vec2::new(-extent, -extent);
+                sh.hi = Vec2::new(extent, extent);
+                sign * FRAC_PI_2
             };
-            let extent = t.major + velocity.norm();
-            sh.lo = Vec2::new(-extent, -extent);
-            sh.hi = Vec2::new(extent, extent);
             let owner = self.sheets.len();
             let mut mapped = vec![];
             for mut cv in self.curves.clone() {
@@ -7630,7 +7674,7 @@ impl Net<'_> {
                         let (_, p) = self.sheets[s]
                             .generator(mid.q[0])
                             .ok_or_else(|| unsupported("orbit point"))?;
-                        let arm = p - frame.origin;
+                        let arm = p - o;
                         let direction = velocity * (2. * end - 1.);
                         let rate = arm.dot(direction);
                         if rate.abs() <= tol::LINEAR * velocity.norm() {
@@ -7672,7 +7716,6 @@ impl Net<'_> {
                     }
                 )
             }) {
-                let v = sign * FRAC_PI_2;
                 let sys = Sys::On(m, Con::Par(v));
                 let speed = velocity.norm() + travel * t.major;
                 let count = (speed / self.side).ceil().max(2.) as usize;

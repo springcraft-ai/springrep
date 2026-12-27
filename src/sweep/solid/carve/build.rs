@@ -517,6 +517,20 @@ impl Net<'_> {
         let (tau, y) = sh.generator(q)?;
         if self.plane_owner(s)
             && let SheetMap::Cap {
+                surface: Surface::Sphere(ball),
+                out,
+                ..
+            } = &sh.map
+        {
+            return Some(
+                sh.motion
+                    .rate(tau)
+                    .0
+                    .vector((y - ball.frame.origin).unit()? * *out),
+            );
+        }
+        if self.plane_owner(s)
+            && let SheetMap::Cap {
                 surface: Surface::Plane(p),
                 out,
                 ..
@@ -745,7 +759,8 @@ impl Net<'_> {
         if self.plane_owner(sheet)
             && let SheetMap::Cap { surface, tau, .. } = &self.sheets[sheet].map
         {
-            return Some(surface.project(self.carve.pose(*tau).inverse().point(z.p)));
+            let q = surface.project(self.carve.pose(*tau).inverse().point(z.p));
+            return Some(self.beside(sheet, q, near.unwrap_or(Vec2::ZERO)));
         }
         match sys {
             Sys::Cross(..) => Some(z.q[side]),
@@ -816,7 +831,12 @@ impl Net<'_> {
             {
                 inward = -inward
             }
-            let (_, a, b) = self.sheets[sheet].d1(Vec2::ZERO)?;
+            let q = self.sheets[sheet].map.clone();
+            let SheetMap::Cap { surface, tau, .. } = q else {
+                return None;
+            };
+            let (_, a, b) =
+                self.sheets[sheet].d1(surface.project(self.carve.pose(tau).inverse().point(z.p)))?;
             let forward = if x.dot(self.curves[c].nodes[k + 1].p - self.curves[c].nodes[k].p) > 0. {
                 x
             } else {
@@ -1103,7 +1123,7 @@ impl Net<'_> {
                         ring.push(n);
                     }
                 }
-                let line = ring
+                let line: Vec<Vec2> = ring
                     .iter()
                     .flat_map(|&i| {
                         let p = &halves[i].pts;
@@ -2556,6 +2576,37 @@ impl Net<'_> {
                 surface.transformed(&sh.motion.rate(*tau).0),
                 Chart::Fit(squared),
             ));
+        }
+        if let SheetMap::Graze {
+            form: ClosedForm::Meridian { half },
+            surface: Surface::Torus(t),
+            ..
+        } = &sh.map
+            && let Some(tw) = sh.motion.steady()
+            && tw.omega.norm() > 0.
+            && matches!(sh.motion, crate::sweep::Motion::Turn { .. })
+        {
+            let k = tw.omega.unit().unwrap();
+            let v = tw.at(t.frame.origin);
+            let arm = v.cross(k) * (1. / tw.omega.norm());
+            if arm.cross(t.frame.z) == Vec3::ZERO && arm.dot(t.frame.z) > t.minor {
+                let z = k * if *half { -1. } else { 1. };
+                let pose = sh.motion.rate(0.).0;
+                let origin = t.frame.origin - arm + z * t.major;
+                let frame = Frame::new(pose.point(origin), pose.vector(z), pose.vector(arm))?;
+                return Ok((
+                    Surface::Torus(crate::geom::Torus {
+                        frame,
+                        major: arm.norm(),
+                        minor: t.minor,
+                    }),
+                    Chart::Generator {
+                        origin: Vec2::new(0., PI / 2.),
+                        time: Vec2::new(tw.omega.dot(z), 0.),
+                        across: Vec2::new(0., -1.),
+                    },
+                ));
+            }
         }
         if let Some(made) = Chart::meridian(sh) {
             return Ok(made);
