@@ -421,6 +421,16 @@ pub(super) fn uv_affine(base: &Surface, m: &Surface) -> Option<UvAffine> {
         .then_some(map)
 }
 
+/// Equal surfaces of revolution may have different generating curves.
+/// Their angular offset can vary along the curve, in which case sewing
+/// cannot transfer the trims by an affine change of parameters.
+pub(super) fn compatible_generators(base: &Surface, other: &Surface) -> bool {
+    !matches!(
+        (base, other),
+        (Surface::Revolution(_), Surface::Revolution(_))
+    ) || uv_affine(base, other).is_some()
+}
+
 /// The faces of `group` as one face on the first's surface, or `None` when they do not make one
 /// face with closed parameter-plane loops and a single outer loop. Each member is mapped onto the
 /// first's parameters and moved by whole periods to meet its neighbours; an edge two members share
@@ -706,7 +716,11 @@ pub(super) fn merge_same_domain(
         // The merged face lies on its root's surface, so every face joining it must lie on that
         // surface too: surfaces each within the tolerance of the next can drift apart along a run.
         let (root, other) = (rf.min(rg), rf.max(rg));
-        if !members[other].iter().all(|&x| same(root, x)) {
+        // Keep an incompatible chart out of the group so that the pieces
+        // on the root's own chart can still be joined.
+        if !members[other].iter().all(|&x| {
+            same(root, x) && compatible_generators(&faces[root].surface, &faces[x].surface)
+        }) {
             continue;
         }
         parent[other] = root;

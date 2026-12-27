@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Boolean operations keep separate parameter charts on coincident surfaces
+of revolution when their generators require a varying angular shift.
+Pieces on the same chart can still join.
+
 Curve bounds and crossing checks solve for both turns of a polynomial
 cubic NURBS span even when the two turns fall between adjacent samples.
 
