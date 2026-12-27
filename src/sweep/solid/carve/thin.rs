@@ -151,8 +151,10 @@ impl Net<'_> {
     /// leave one of its corners (see the module's words).
     pub(super) fn thinned(&mut self, on: &mut Built) -> Result<()> {
         let mut moved: Vec<usize> = Vec::new();
-        while let Some(tip) = self.narrow(on)? {
+        while let Some(mut tip) = self.narrow(on)? {
             self.run.poll()?;
+            // Diagnostic: a folded sheet may leave the tolerance tube between
+            // two close boundaries. Probe sections before removing the tip.
             let corner = self.zipped(tip, on)?;
             if !moved.contains(&corner) {
                 moved.push(corner);
@@ -362,9 +364,40 @@ impl Net<'_> {
                         .into_iter()
                         .find(|&(h, _)| both_ways(on.halves[h].curve));
                     let own = own.filter(|&(_, q)| off(q).is_some_and(|d| d <= ASIDE));
+                    // At the end of a motion the cap boundary is a parameter
+                    // line of the grazing sheet. A second branch can return
+                    // there from across a fold. Between their times, find
+                    // the closest point along the section at fixed time.
+                    let section = [g, h].into_iter().any(|k| {
+                        matches!(self.curves[on.halves[k].curve].sys,
+                            Sys::On(sheet,super::walk::Con::Tau(_)) if sheet==s)
+                    });
+                    let middle = || {
+                        let mut place = q;
+                        for _ in 0..STEPS {
+                            let (x, _, v) = self.sheets[s].d1(place)?;
+                            if x.dist(p) <= ASIDE {
+                                return Some(place);
+                            }
+                            let next = place.y + (p - x).dot(v) / v.dot(v);
+                            if !next.is_finite() || next == place.y {
+                                return None;
+                            }
+                            if !(from.y.min(to.y)..=from.y.max(to.y)).contains(&next) {
+                                return None;
+                            }
+                            place.y = next;
+                        }
+                        None
+                    };
+                    let mid = if section { middle() } else { None };
+                    if section {
+                        ();
+                    }
                     let q = match off(from).zip(off(to)) {
                         _ if own.is_some() => own.map(|o| o.1),
                         None => None,
+                        Some((a, b)) if a.max(b) > FIT && mid.is_some() => mid,
                         // Where the corner is one curve's own, the place that has it.
                         Some((a, b)) if a.min(b) <= FIT => Some(if a < b { from } else { to }),
                         // Steps that keep across a fold may all but stand still: then the nearest.
@@ -542,7 +575,9 @@ impl Net<'_> {
             }
         }
         let own = &self.curves[c];
-        let made = self.edge(own, own.ends.map(|v| self.corners[v].p))?;
+        let mut times = vec![];
+        let made =
+            self.edge_with_parameters(own, own.ends.map(|v| self.corners[v].p), &mut times)?;
         on.pieces[c] = self.curves[c].drawn(made);
         for x in self.uses(c, on) {
             let nodes = &self.curves[c].nodes;
@@ -551,13 +586,21 @@ impl Net<'_> {
             let half = &on.halves[x];
             let at = self.laid(half);
             let mut pts = Vec::with_capacity(nodes.len());
-            for (z, s) in nodes.iter().zip(&along) {
+            assert_eq!(nodes.len(), times.len());
+            assert!(times.windows(2).all(|w| w[0] <= w[1]));
+            for ((z, s), &t) in nodes.iter().zip(&along).zip(&times) {
                 let share = if half.forward {
                     s / whole
                 } else {
                     1.0 - s / whole
                 };
-                let q = self.placed(half, z, along_line(half, &at, share).1)?;
+                let seed = along_line(half, &at, share).1;
+                let q = if half.side.is_none() {
+                    let p = on.pieces[c].curve.as_ref().unwrap().eval(t);
+                    self.foot(half.sheet, p, seed)?
+                } else {
+                    self.placed(half, z, seed)?
+                };
                 pts.push(q.ok_or_else(|| {
                     unsupported(&format!(
                         "the curve {} is not on {} where a face beside it is narrower than the tolerance",
@@ -675,7 +718,7 @@ impl Net<'_> {
     /// The place on sheet `s` nearest `p`, by Gauss and Newton's steps from `q`, each halved until it
     /// brings it nearer; `None` where that is farther than the tolerance. A step is finite, so halving
     /// comes to one that moves no parameter, or to nothing, before it has run through a double's exponents.
-    fn foot(&self, s: usize, p: Point3, mut q: Vec2) -> Result<Option<Vec2>> {
+    pub(super) fn foot(&self, s: usize, p: Point3, mut q: Vec2) -> Result<Option<Vec2>> {
         let sh = &self.sheets[s];
         let Some((mut at, mut u, mut v)) = sh.d1(q) else {
             return Ok(None);

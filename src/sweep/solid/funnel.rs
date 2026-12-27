@@ -53,6 +53,10 @@ use crate::{
     tol,
 };
 
+include!("cap_span.rs");
+include!("great.rs");
+include!("contact_order.rs");
+
 /// The coordinates a box of the prism is in, besides `τ`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Chart {
@@ -1797,6 +1801,21 @@ fn zeros(
             if whole { u } else { u.clamp(us.0, us.1) },
             p[1].clamp(span.0, span.1),
         );
+        let mut tau = tau;
+        if inside {
+            for end in [span.0, span.1] {
+                if tau == end || tight[1].lo > end || tight[1].hi < end {
+                    continue;
+                }
+                let (at, _) = rate(tight[0], Iv::new(end, end));
+                if (tau - end).abs() <= f64::EPSILON * full[1]
+                    && tight[1].hi - tight[1].lo <= 1e-12 * full[1]
+                    && at.iter().all(|x| x.lo <= 0. && x.hi >= 0.)
+                {
+                    tau = end;
+                }
+            }
+        }
         // Round a whole turn `u` and `u + 2π` are one meridian.
         let apart = |a: f64, b: f64| {
             let d = (a - b).abs();

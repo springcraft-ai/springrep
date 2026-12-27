@@ -1958,3 +1958,632 @@ fn a_stretch_of_a_motion_places_the_body_as_the_whole_does() {
         }
     }
 }
+
+mod event_tests {
+    use super::*;
+    use crate::math::Vec3 as V;
+    use crate::sweep::solid::funnel::iv::{Iv as I, Iv3 as W};
+    use std::array::from_fn;
+    #[derive(Clone, Copy)]
+    struct Turn {
+        o: V,
+        k: V,
+        start: f64,
+        travel: f64,
+    }
+    impl Turn {
+        fn new(o: V, k: V, a: f64, b: f64) -> Self {
+            Self {
+                o,
+                k: k.unit().unwrap(),
+                start: a,
+                travel: b - a,
+            }
+        }
+    }
+    // Express the second twist at the first rotation's center.
+    // In body coordinates its angular and linear parts rotate together;
+    // every fixed vertex rate is thus one harmonic plus a constant.
+    #[derive(Clone, Copy)]
+    struct Harmonic {
+        c: I,
+        x: I,
+        y: I,
+    }
+    impl Harmonic {
+        fn at(self, t: I, a: Turn) -> (I, I) {
+            let arg = t.scale(-a.travel).sub(I::point(a.start));
+            let (s, c) = (arg.sin(), arg.cos());
+            (
+                self.c.add(self.x.mul(c)).add(self.y.mul(s)),
+                self.y.mul(c).sub(self.x.mul(s)).scale(-a.travel),
+            )
+        }
+    }
+    fn rates([a, b]: [Turn; 2], p: W) -> [Harmonic; 3] {
+        let axis = |r: Turn| {
+            let k = W::point(r.k);
+            k.scale(k.dot(k).sqrt().unwrap().recip().unwrap())
+        };
+        let k = axis(a);
+        let o = W::point(a.o);
+        let w = axis(b).scale(I::point(-b.travel));
+        let v = w.cross(o.sub(W::point(b.o)));
+        let components = |z: W| {
+            let fixed = k.scale(k.dot(z));
+            [fixed, z.sub(fixed), k.cross(z)]
+        };
+        let u = components(w);
+        let l = components(v);
+        let arm = p.sub(o);
+        let mut terms: [W; 3] = from_fn(|i| l[i].add(u[i].cross(arm)));
+        terms[0] = terms[0].add(k.cross(arm).scale(I::point(-a.travel)));
+        from_fn(|i| Harmonic {
+            c: terms[0].0[i],
+            x: terms[1].0[i],
+            y: terms[2].0[i],
+        })
+    }
+    fn isolate(r: Harmonic, a: Turn, speed: f64) -> (Vec<I>, Vec<I>, usize) {
+        let mut proven = vec![];
+        let mut open = vec![];
+        let mut todo = vec![I::new(0., 1.)];
+        let mut work = 0;
+        while let Some(mut t) = todo.pop() {
+            work += 1;
+            let (value, deriv) = r.at(t, a);
+            if !value.holds_zero() {
+                continue;
+            }
+            let at = |x| r.at(I::point(x), a).0;
+            let spread = |t: I| I::point(t.hi).sub(I::point(t.lo)).scale(speed).hi;
+            if !deriv.holds_zero() {
+                let sign = at(t.lo).mul(at(t.hi));
+                if sign.lo > 0. {
+                    continue;
+                }
+                let mut exists = sign.hi < 0.;
+                loop {
+                    let mid = I::point(t.mid());
+                    let dt = r.at(t, a).1.meet(deriv).unwrap();
+                    let next = mid.sub(at(mid.lo).div(dt).unwrap());
+                    exists |= next.lo > t.lo && next.hi < t.hi;
+                    let Some(hit) = t.meet(next) else {
+                        assert!(!exists);
+                        break;
+                    };
+                    if exists && spread(hit) <= tol::LINEAR {
+                        proven.push(hit);
+                        break;
+                    }
+                    if hit == t {
+                        open.push(hit);
+                        break;
+                    }
+                    t = hit;
+                }
+            } else if spread(t) <= tol::LINEAR
+                || t.mid() <= t.lo
+                || t.mid() >= t.hi
+                || r.c.holds_zero() && r.x.holds_zero() && r.y.holds_zero()
+                || a.travel == 0.
+            {
+                open.push(t);
+            } else {
+                todo.extend([I::new(t.lo, t.mid()), I::new(t.mid(), t.hi)]);
+            }
+        }
+        (proven, open, work)
+    }
+
+    fn remote(
+        body: &Brep,
+        [a, b]: [Turn; 2],
+    ) -> std::result::Result<Vec<[(f64, V); 2]>, &'static str> {
+        let include_incident = true;
+        let clock = std::time::Instant::now();
+        let unit = |axis: V| {
+            let w = W::point(axis);
+            w.scale(w.dot(w).sqrt().unwrap().recip().unwrap())
+        };
+        let (ka, kb) = (unit(a.k), unit(b.k));
+        let rotate = |k: W, z: I, v: W| {
+            let c = z.cos();
+            v.scale(c)
+                .add(k.cross(v).scale(z.sin()))
+                .add(k.scale(k.dot(v).mul(I::point(1.).sub(c))))
+        };
+        let origin = W::point(a.o);
+        let offset = origin.sub(W::point(b.o));
+        let wa = ka.scale(I::point(a.travel));
+        let wb = kb.scale(I::point(b.travel));
+        let angle = |t: I| I::point(a.start).add(t.scale(a.travel));
+        let mut roots = vec![];
+        let (mut visits, mut open) = (0, 0);
+        for id in body.vertex_ids() {
+            let y = body.vertex(id).point;
+            let arm = W::point(y).sub(origin);
+            let rate = I::point(a.travel.abs()).add(I::point(b.travel.abs()));
+            let radius = I::point(arm.mag()).add(I::point(offset.mag()));
+            let speed = radius.mul(rate);
+            // A second derivative differentiates each rotation twice in
+            // total. The fixed -offset term only sees the last rotation.
+            let acc = radius
+                .mul(rate.sqr())
+                .add(I::point(offset.mag()).scale(a.travel).scale(a.travel));
+            let value = |t: I, s: I| {
+                let v = rotate(ka, angle(t), arm);
+                let z = t.sub(s).scale(b.travel);
+                let p = rotate(kb, z, v.add(offset));
+                let back = |x| rotate(ka, angle(s).neg(), x);
+                let q = back(p.sub(offset));
+                let dt = back(wb.cross(p).add(rotate(kb, z, wa.cross(v))));
+                let ds = back(wb.cross(p)).add(wa.cross(q)).scale(I::point(-1.));
+                let ts = wa
+                    .cross(dt)
+                    .add(back(wb.cross(wb.cross(p).add(rotate(kb, z, wa.cross(v))))))
+                    .scale(I::point(-1.));
+                let ss = back(wb.cross(wb.cross(p)))
+                    .add(wa.cross(back(wb.cross(p))).scale(I::point(2.)))
+                    .add(wa.cross(wa.cross(q)));
+                (origin.add(q), dt, ds, ts, ss)
+            };
+            // At a cap, solve one height equation in vertex time. The
+            // other half spaces clip the root to the finite convex face.
+            let planes: Vec<_> = body
+                .face_ids()
+                .map(|f| {
+                    let face = body.face(f);
+                    let Surface::Plane(p) = &face.surface else {
+                        unreachable!()
+                    };
+                    let n = if face.reversed { -p.frame.z } else { p.frame.z };
+                    (W::point(n), W::point(p.frame.origin))
+                })
+                .collect();
+            for s in [I::point(0.), I::point(1.)] {
+                let mut todo = vec![(I::new(0., 1.), (0..planes.len()).collect::<Vec<_>>(), false)];
+                while let Some((t, ids, exists)) = todo.pop() {
+                    let m = I::point(t.mid());
+                    let h = t.sub(m);
+                    let (q, dt, ..) = value(m, s);
+                    let diff = acc.mul(I::point(h.mag()));
+                    let rem = diff.mul(I::point(h.mag())).scale(0.5);
+                    let mut split = vec![];
+                    let mut outside = false;
+                    for &(n, p) in &planes {
+                        let z = n
+                            .dot(q.sub(p))
+                            .add(n.dot(dt).mul(h))
+                            .spread(rem.scale(n.mag()).hi);
+                        if z.lo > 0. {
+                            outside = true;
+                            break;
+                        }
+                    }
+                    if outside {
+                        continue;
+                    }
+                    for i in ids {
+                        let (n, p) = planes[i];
+                        let f = n.dot(q.sub(p));
+                        let g = n.dot(dt);
+                        if !f.add(g.mul(h)).spread(rem.scale(n.mag()).hi).holds_zero() {
+                            continue;
+                        }
+                        let slope = g.spread(diff.scale(n.mag()).hi);
+                        if !slope.holds_zero() {
+                            let next = m.sub(f.div(slope).unwrap());
+                            let Some(root) = t.meet(next) else { continue };
+                            // Any root this close to its own endpoint lies
+                            // within the spatial fitting budget of that seed.
+                            if I::point(root.sub(s).mag()).mul(speed).hi
+                                <= crate::sweep::solid::grazing::FIT
+                            {
+                                continue;
+                            }
+                            let unique = exists || next.lo > t.lo && next.hi < t.hi;
+                            if unique && root.meet(s).is_none() {
+                                let point = value(root, s).0;
+                                let x = V::from_array(point.0.map(I::mid));
+                                let fit = crate::sweep::solid::grazing::FIT;
+                                if point.sub(W::point(x)).mag() <= fit
+                                    && I::point(root.hi).sub(I::point(root.lo)).mul(speed).hi <= fit
+                                {
+                                    if planes
+                                        .iter()
+                                        .enumerate()
+                                        .all(|(j, &(a, b))| i == j || a.dot(point.sub(b)).hi < 0.)
+                                    {
+                                        roots.push([(root.mid(), y), (s.lo, x)]);
+                                        continue;
+                                    }
+                                    if planes.iter().any(|&(a, b)| a.dot(point.sub(b)).lo > 0.) {
+                                        continue;
+                                    }
+                                }
+                            }
+                            if root.rad() < t.rad() * 0.5 {
+                                todo.push((root, vec![i], unique));
+                                continue;
+                            }
+                        }
+                        split.push(i);
+                    }
+                    if split.is_empty() {
+                        continue;
+                    }
+                    if m.lo <= t.lo
+                        || m.lo >= t.hi
+                        || I::point(t.hi).sub(I::point(t.lo)).mul(speed).hi <= tol::LINEAR
+                    {
+                        open += split.len();
+                        continue;
+                    }
+                    todo.push((I::new(t.lo, m.lo), split.clone(), false));
+                    todo.push((I::new(m.lo, t.hi), split, false));
+                }
+            }
+
+            // At an interior pose s, tangency to a moving plane requires
+            // both height and its s derivative to vanish. Work in the
+            // source frame; all mixed third derivatives of q are bounded
+            // by differentiating the rotation product three times.
+            let jerk = radius.mul(rate.sqr()).mul(rate).add(
+                I::point(offset.mag())
+                    .mul(I::point(a.travel.abs()).sqr())
+                    .scale(a.travel.abs()),
+            );
+            let start = std::time::Instant::now();
+            let incident_faces: Vec<_> = body
+                .face_ids()
+                .map(|f| {
+                    body.face(f).loops.iter().any(|&lp| {
+                        body.lp(lp).coedges.iter().any(|&c| {
+                            let e = body.edge(body.coedge(c).edge);
+                            e.start == id || e.end == id
+                        })
+                    })
+                })
+                .collect();
+            let anchored: Vec<_> = planes
+                .iter()
+                .enumerate()
+                .map(|(i, &(axis, p))| {
+                    if incident_faces[i] {
+                        assert!(
+                            axis.dot(W::point(y).sub(p)).mag() <= crate::sweep::solid::grazing::FIT
+                        );
+                        (axis, W::point(y))
+                    } else {
+                        (axis, p)
+                    }
+                })
+                .collect();
+            let (prior, count, mut boxes) = (open, roots.len(), 0);
+            let mut todo = vec![(
+                [I::new(0., 1.); 2],
+                (0..planes.len()).collect::<Vec<_>>(),
+                false,
+            )];
+            while let Some(([t, s], ids, exists)) = todo.pop() {
+                boxes += 1;
+                let (m, n) = (I::point(t.mid()), I::point(s.mid()));
+                let (q, dt, ds, ts, ss) = value(m, n);
+                let (h, g) = (t.sub(m), s.sub(n));
+                let w = I::point(h.mag()).add(I::point(g.mag()));
+                let half = w.scale(0.5);
+                let err = w.mul(acc);
+                let der = w.mul(jerk);
+                let range = q.add(dt.scale(h)).add(ds.scale(g));
+                let range = W(range.0.map(|x| x.spread(err.mul(half).hi)));
+                if anchored
+                    .iter()
+                    .any(|&(axis, p)| axis.dot(range.sub(p)).lo > 0.)
+                {
+                    continue;
+                }
+                let mut split = vec![];
+                for i in ids {
+                    let (axis, origin) = anchored[i];
+                    let size = axis.mag();
+                    // On an incident plane take the vertex itself as its
+                    // origin. Bound the offset from the stored plane by FIT.
+                    let incident = incident_faces[i];
+                    let f = axis.dot(q.sub(origin));
+                    let a = axis.dot(dt);
+                    let b = axis.dot(ds);
+                    let c = axis.dot(ts);
+                    let d = axis.dot(ss);
+                    if !f
+                        .add(a.mul(h))
+                        .add(b.mul(g))
+                        .spread(err.mul(half).scale(size).hi)
+                        .holds_zero()
+                        || !b
+                            .add(c.mul(h))
+                            .add(d.mul(g))
+                            .spread(der.mul(half).scale(size).hi)
+                            .holds_zero()
+                    {
+                        continue;
+                    }
+                    if incident {
+                        // f(t,t)=0. At a second root with f_s=0, Rolle's
+                        // theorem twice gives a zero of f_ss between them.
+                        let span = I::point(h.mag()).add(I::point(g.mag().max(t.sub(n).mag())));
+                        if !d.spread(jerk.mul(span).scale(size).hi).holds_zero() {
+                            continue;
+                        }
+                    }
+                    let [a, b] = [a, b].map(|v| v.spread(err.scale(size).hi));
+                    let [c, d] = [c, d].map(|v| v.spread(der.scale(size).hi));
+                    let det = a.mul(d).sub(b.mul(c));
+                    if !det.holds_zero() && (!incident || t.meet(s).is_none()) {
+                        let l = axis.dot(ds);
+                        let nt = m.sub(f.mul(d).sub(l.mul(b)).div(det).unwrap());
+                        let ns = n.sub(l.mul(a).sub(f.mul(c)).div(det).unwrap());
+                        let (Some(u), Some(v)) = (t.meet(nt), s.meet(ns)) else {
+                            assert!(!exists);
+                            continue;
+                        };
+                        let proven =
+                            exists || nt.lo > t.lo && nt.hi < t.hi && ns.lo > s.lo && ns.hi < s.hi;
+                        let fit = crate::sweep::solid::grazing::FIT;
+                        if proven && I::point(u.hi).sub(I::point(u.lo)).mul(speed).hi <= fit {
+                            let point = value(u, v).0;
+                            let x = V::from_array(point.0.map(I::mid));
+                            if anchored
+                                .iter()
+                                .any(|&(axis, p)| axis.dot(point.sub(p)).lo > 0.)
+                            {
+                                continue;
+                            }
+                            if point.sub(W::point(x)).mag() <= fit
+                                && anchored
+                                    .iter()
+                                    .enumerate()
+                                    .all(|(j, &(axis, p))| i == j || axis.dot(point.sub(p)).hi < 0.)
+                            {
+                                roots.push([(u.mid(), y), (v.mid(), x)]);
+                                continue;
+                            }
+                        }
+                        if u.rad().max(v.rad()) < 0.5 * t.rad().max(s.rad()) {
+                            todo.push(([u, v], vec![i], proven));
+                            continue;
+                        }
+                    }
+                    split.push(i);
+                }
+                if split.is_empty() {
+                    continue;
+                }
+                let mut left = [t, s];
+                let mut right = left;
+                let k = usize::from(g.mag() > h.mag());
+                let mid = left[k].mid();
+                if w.mul(speed).hi <= tol::LINEAR || mid <= left[k].lo || mid >= left[k].hi {
+                    open += split.len();
+
+                    continue;
+                }
+                left[k].hi = mid;
+                right[k].lo = mid;
+                todo.push((left, split.clone(), false));
+                todo.push((right, split, false));
+            }
+
+            let mut edges = vec![];
+            for e in body.edge_ids() {
+                let edge = body.edge(e);
+                let incident = edge.start == id || edge.end == id;
+                if incident && !include_incident {
+                    continue;
+                }
+                assert!(matches!(edge.curve, Some(crate::geom::Curve::Line(_))));
+                let x = W::point(body.vertex(edge.start).point);
+                let d = W::point(body.vertex(edge.end).point).sub(x);
+                let k = (0..3)
+                    .max_by(|&i, &j| d.0[i].mig().total_cmp(&d.0[j].mig()))
+                    .unwrap();
+                assert!(d.0[k].mig() > 0.);
+                edges.push((x, d, k, incident));
+            }
+            let whole = I::new(0., 1.);
+            let mut todo = vec![([whole; 2], (0..edges.len()).collect::<Vec<_>>(), false)];
+            while let Some(([t, s], ids, exists)) = todo.pop() {
+                visits += 1;
+                let [m, n] = [t, s].map(|r| I::point(r.mid()));
+                let (q, dt, ds, ..) = value(m, n);
+                let (h, g) = (t.sub(m), s.sub(n));
+                let width = I::point(h.mag()).add(I::point(g.mag()));
+                let slope = width.mul(acc);
+                let error = slope.mul(width).scale(0.5).hi;
+                let range = q.add(dt.scale(h)).add(ds.scale(g));
+                let range = W(range.0.map(|v| v.spread(error)));
+                let mut split = vec![];
+                for id in ids {
+                    let (x, d, k, incident) = edges[id];
+                    if incident {
+                        // q(s,s)=y. A nontrivial contact requires the average
+                        // of q_t(u,s) from u=s to u=t to be parallel to d.
+                        // Bound that derivative over the entire joining strip.
+                        let reach = I::point(h.mag().max(s.sub(m).mag())).add(I::point(g.mag()));
+                        let avg = W(dt.0.map(|v| v.spread(acc.mul(reach).hi)));
+                        if avg.cross(d).0.iter().any(|v| !v.holds_zero()) {
+                            continue;
+                        }
+                    }
+                    let rel = range.sub(x);
+                    let Some(u) = rel.0[k].div(d.0[k]).unwrap().meet(whole) else {
+                        continue;
+                    };
+                    let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+                    if [i, j]
+                        .iter()
+                        .any(|&i| rel.0[i].meet(u.mul(d.0[i])).is_none())
+                    {
+                        continue;
+                    }
+                    let [f, l] = [i, j].map(|i| q.sub(x).cross(d).0[i]);
+                    let jac = |v: W| W(v.0.map(|x| x.spread(slope.hi))).cross(d).0;
+                    let (r, w) = (jac(dt), jac(ds));
+                    let det = r[i].mul(w[j]).sub(r[j].mul(w[i]));
+                    if !det.holds_zero() && (!incident || t.meet(s).is_none()) {
+                        let nt = m.sub(f.mul(w[j]).sub(l.mul(w[i])).div(det).unwrap());
+                        let ns = n.sub(l.mul(r[i]).sub(f.mul(r[j])).div(det).unwrap());
+                        let (Some(t1), Some(s1)) = (nt.meet(t), ns.meet(s)) else {
+                            assert!(!exists);
+                            continue;
+                        };
+                        let proven =
+                            exists || nt.lo > t.lo && nt.hi < t.hi && ns.lo > s.lo && ns.hi < s.hi;
+                        if proven
+                            && I::point(t1.hi).sub(I::point(t1.lo)).mul(speed).hi
+                                <= crate::sweep::solid::grazing::FIT
+                        {
+                            let y1 = value(t1, s1).0;
+                            let along = y1.sub(x).0[k].div(d.0[k]).unwrap();
+                            if along.meet(whole).is_none() {
+                                continue;
+                            }
+                            if along.lo >= 0.
+                                && along.hi <= 1.
+                                && y1.sub(W::point(V::from_array(y1.0.map(I::mid)))).mag()
+                                    <= crate::sweep::solid::grazing::FIT
+                            {
+                                let p = x.add(d.scale(I::point(along.mid())));
+                                roots.push([
+                                    (t1.mid(), y),
+                                    (s1.mid(), V::from_array(p.0.map(I::mid))),
+                                ]);
+                                continue;
+                            }
+                        }
+                        if t1.rad().max(s1.rad()) < t.rad().max(s.rad()) * 0.5 {
+                            todo.push(([t1, s1], vec![id], proven));
+                            continue;
+                        }
+                    }
+                    split.push(id);
+                }
+                if split.is_empty() {
+                    continue;
+                }
+                let mut left = [t, s];
+                let mut right = left;
+                let axis = usize::from(g.mag() > h.mag());
+                let mid = left[axis].mid();
+                if width.mul(speed).hi <= tol::LINEAR
+                    || mid <= left[axis].lo
+                    || mid >= left[axis].hi
+                {
+                    for &id in &split {}
+                    open += split.len();
+                    continue;
+                }
+                left[axis].hi = mid;
+                right[axis].lo = mid;
+                todo.push((left, split.clone(), false));
+                todo.push((right, split, false));
+            }
+        }
+
+        if open > 0 {
+            return Err("unresolved remote contacts");
+        }
+        Ok(roots)
+    }
+
+    fn poly_events(
+        body: &Brep,
+        motion: &Motion,
+    ) -> std::result::Result<(Vec<(f64, V)>, Vec<[(f64, V); 2]>), &'static str> {
+        let turn = |m: &Motion| match m {
+            Motion::Turn {
+                origin,
+                axis,
+                from,
+                to,
+            } => Turn::new(*origin, *axis, *from, *to),
+            _ => unreachable!(),
+        };
+        let Motion::Then(first, last) = &motion else {
+            unreachable!()
+        };
+        let (a, b) = (turn(first), turn(last));
+        let mut events = vec![];
+        for id in body.vertex_ids() {
+            let y = body.vertex(id).point;
+            let p = W::point(y);
+            events.extend([(0., y), (1., y)]);
+            let radius = I::point(p.sub(W::point(a.o)).mag());
+            let speed = radius
+                .scale(a.travel.abs())
+                .add(
+                    radius
+                        .add(I::point(W::point(a.o).sub(W::point(b.o)).mag()))
+                        .scale(b.travel.abs()),
+                )
+                .hi;
+            let components = rates([a, b], p);
+            for f in body.face_ids() {
+                let face = body.face(f);
+                let Surface::Plane(plane) = &face.surface else {
+                    unreachable!()
+                };
+                let normal = plane.frame.z;
+                if normal.dot(y - plane.frame.origin).abs() > tol::LINEAR {
+                    continue;
+                }
+                let dot = |values: [I; 3]| W::point(normal).dot(W(values));
+                let rate = Harmonic {
+                    c: dot(components.map(|x| x.c)),
+                    x: dot(components.map(|x| x.x)),
+                    y: dot(components.map(|x| x.y)),
+                };
+                let (roots, open, _) = isolate(rate, a, speed);
+                if !open.is_empty() {
+                    return Err("unresolved vertex rates");
+                }
+                events.extend(roots.into_iter().map(|t| (t.mid(), y)));
+            }
+        }
+        Ok((events, remote(body, [a, b])?))
+    }
+
+    pub(crate) fn replay(run: &Ctx, body: &Brep, motion: &Motion) -> crate::Result<Brep> {
+        let turns = matches!(motion,Motion::Then(a,b) if matches!(&**a,Motion::Turn{..}) && matches!(&**b,Motion::Turn{..}));
+        let poly = turns
+            && body
+                .face_ids()
+                .all(|id| matches!(body.face(id).surface, Surface::Plane(_)))
+            && body.edge_ids().all(|id| {
+                matches!(
+                    body.edge(id).curve.as_ref(),
+                    Some(crate::geom::Curve::Line(_))
+                )
+            });
+        let (events, pairs) = if poly {
+            poly_events(body, motion).map_err(|s| crate::Error::Unsupported(s.into()))?
+        } else {
+            (vec![], vec![])
+        };
+        let side = crate::sweep::solid::carve::tracks::spans(body)[0] / (2. * 3f64.sqrt());
+        moved(run, body, motion, &mut |stock| {
+            stock
+                .from_events(&events, &pairs, side, &mut Report::default())
+                .map_err(Refusal::error)
+        })
+    }
+
+    #[test]
+    #[ignore = "experimental event construction"]
+    fn event_sweep_of_a_tumbling_cube() {
+        let (body, motion) = (cube(), tumble(75.));
+        let result = replay(&Ctx::new(), &body, &motion).unwrap();
+        assert_eq!(crate::check::check(&result), []);
+        holds_the_body(&result, &body, &motion, &[0., 0.3, 0.5, 1.]);
+    }
+}

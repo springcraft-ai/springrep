@@ -225,7 +225,7 @@ impl Seeds {
                 face_of[k] = Some(*f);
             }
         }
-        let cells = m
+        let mut cells: Vec<_> = m
             .triangles
             .iter()
             .zip(face_of)
@@ -239,6 +239,22 @@ impl Seeds {
         for &q in &m.positions {
             reach.add(q);
         }
+        let mut boxes = tree.boxes().to_vec();
+        for f in b.face_ids() {
+            if let Surface::Nurbs(ns) = &b.face(f).surface {
+                for piece in ns.beziers().iter() {
+                    let bb = piece.bbox();
+                    reach.union(&bb);
+                    boxes.push(bb);
+                    cells.push((f, Cell::Box(bb)));
+                }
+            }
+        }
+        let tree = if boxes.len() == tree.boxes().len() {
+            tree
+        } else {
+            Bvh::of_boxes(boxes)
+        };
         Ok(Arc::new(Seeds {
             cells,
             tree,
@@ -692,8 +708,41 @@ impl<'a> Rays<'a> {
             let face = self.b.face(f);
             let s = &face.surface;
             for span in merged {
+                if let Surface::Nurbs(ns) = s
+                    && let Some(roots) = crate::boolean::csi::spline_parameters(o, d, s, ns, span)
+                {
+                    let dom = self.domain(f);
+                    let mut previous: Option<f64> = None;
+                    for (t, uv) in roots {
+                        if t < t0 - ON || t > t1 + ON {
+                            continue;
+                        }
+                        let q = o + d * t;
+                        let off = s.eval(uv.x, uv.y).dist(q);
+                        let edge = dom.on_boundary(q);
+                        let inside = dom.inside_point(q, uv);
+
+                        if off > dom.widest() || (!edge && (inside.is_none() || off > tol::LINEAR))
+                        {
+                            continue;
+                        }
+                        if previous.is_some_and(|x| (x - t).abs() <= 1e-3 * tol::LINEAR) {
+                            continue;
+                        }
+                        previous = Some(t);
+                        hits.push(Hit {
+                            t: t.clamp(t0, t1),
+                            point: q,
+                            face: f,
+                            normal: dom.outward(inside.unwrap_or(uv)),
+                            on_edge: edge,
+                        });
+                    }
+                    continue;
+                }
                 // A ray that runs in the surface crosses it nowhere.
                 let found = curve_surface(&line, span, s);
+
                 for t in found.ts {
                     if t < t0 - ON || t > t1 + ON {
                         continue;

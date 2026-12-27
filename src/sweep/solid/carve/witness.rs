@@ -103,6 +103,15 @@ struct Cell {
     point: Option<(Point, f64)>,
 }
 
+/// What one place the witness asks of says: a settled cell whether the solid's boundary enters it
+/// or stands on its wrong side, a wall cell as [`Cell`] has it, a point of a narrow edge how far it
+/// stands off what it should.
+enum Said {
+    Settled(bool),
+    Wall(Result<Cell>),
+    Track(f64),
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Point {
     On,
@@ -121,29 +130,22 @@ pub(super) fn witness(
     (tracks, solid): (&[Track], &Brep),
     sheets: Option<&HashMap<FaceId, Vec<usize>>>,
 ) -> Result<Witness> {
-    let read = || Body::of(solid);
+    let phase = std::time::Instant::now();
+    let read =
+        Body::readers(solid).ok_or_else(|| unsupported("a solid whose depth is not read"))?;
     if read().is_none() {
         return Err(unsupported("a solid whose depth is not read"));
     }
     let mut w = Witness::default();
-    let entered = shared::each(net, of, out.settled.len(), &read, &|net, body, i| {
+    let read_time = phase.elapsed();
+    let entered = |net: &Net, body: &Body, i: usize| -> bool {
         let (level, ijk, removed) = out.settled[i];
         let (c, r) = net.carve.cell(level, ijk);
         let d = body.nearest_within(c, r).0;
-        (if removed { d } else { -d }) < r - tol::LINEAR
-    })?;
-    w.settled.all = entered.len();
-    for (&(level, ijk, removed), _) in out.settled.iter().zip(entered).filter(|x| x.1) {
-        w.settled.off += 1;
-        w.against(
-            net.carve.cell(level, ijk).0,
-            if removed {
-                "a cell the body fills is not wholly in it"
-            } else {
-                "a cell the body never enters is not wholly out of it"
-            },
-        );
-    }
+        let bad = (if removed { d } else { -d }) < r - tol::LINEAR;
+
+        bad
+    };
     let mut across: HashMap<FaceId, Vec<FaceId>> = HashMap::default();
     for e in solid.edge_ids() {
         let fs: Vec<FaceId> = solid
@@ -157,7 +159,7 @@ pub(super) fn witness(
     }
     let on =
         |f: FaceId, s: usize| sheets.is_none_or(|of| of.get(&f).is_some_and(|x| x.contains(&s)));
-    let cells = shared::each(net, of, labels.len(), &read, &|net, body, i| {
+    let walled = |net: &Net, body: &Body, i: usize| -> Result<Cell> {
         let (f, l) = (&out.fine[i], &labels[i]);
         let r = net.carve.cell(f.level, f.ijk).1;
         // The reach read at the center: a depth the body does reach, so where it is more than
@@ -203,11 +205,11 @@ pub(super) fn witness(
             let Some(at) = at.filter(|at| at.dist(p.p) <= r) else {
                 return Ok(false);
             };
-            Ok(body.nearest_within(at, r).0.abs() <= SAME && net.buried(at)?.is_none())
+            Ok(body.nearest_within(at, r).0.abs() <= SAME && net.prior_buried(at)?.is_none())
         };
         let point = if named && (d <= SAME || on_sheet()?) {
             Point::On
-        } else if net.buried(p.p)?.is_some() {
+        } else if net.prior_buried(p.p)?.is_some() {
             // A slide misled by a missed top ends inside the sweep: its point is no wall point.
             Point::Misled
         } else if d > SAME {
@@ -217,7 +219,53 @@ pub(super) fn witness(
         };
         let point = Some((point, d));
         Ok(Cell { center, point })
-    })?;
+    };
+    // The points of narrow edges: the body holds each at its instant, so the solid has to; and it
+    // ends at one on the wall.
+    let tracked = |body: &Body, i: usize| -> f64 {
+        let d = body.nearest_within(tracks[i].at.p, SAME).0;
+        if tracks[i].shown { d.abs() } else { -d }
+    };
+    // The three kinds of places in one pass, in this order: each thread makes its carve, its net
+    // and its reader of the solid once, and its reader keeps what it found of the solid for every
+    // place it takes. What each place says is its own, so it is the same however they are dealt.
+    let (settled, walls) = (out.settled.len(), labels.len());
+    let said = shared::each(
+        net,
+        of,
+        settled + walls + tracks.len(),
+        &read,
+        &|net, body, i| {
+            if i < settled {
+                Said::Settled(entered(net, body, i))
+            } else if i < settled + walls {
+                Said::Wall(walled(net, body, i - settled))
+            } else {
+                Said::Track(tracked(body, i - settled - walls))
+            }
+        },
+    )?;
+
+    let (mut bad, mut cells, mut off) = (Vec::new(), Vec::new(), Vec::new());
+    for s in said {
+        match s {
+            Said::Settled(x) => bad.push(x),
+            Said::Wall(x) => cells.push(x),
+            Said::Track(x) => off.push(x),
+        }
+    }
+    w.settled.all = bad.len();
+    for (&(level, ijk, removed), _) in out.settled.iter().zip(bad).filter(|x| x.1) {
+        w.settled.off += 1;
+        w.against(
+            net.carve.cell(level, ijk).0,
+            if removed {
+                "a cell the body fills is not wholly in it"
+            } else {
+                "a cell the body never enters is not wholly out of it"
+            },
+        );
+    }
     for ((f, l), cell) in out.fine.iter().zip(labels).zip(cells) {
         let cell: Cell = cell?;
         w.centers.all += 1;
@@ -247,13 +295,9 @@ pub(super) fn witness(
             w.against(p.p, "a wall point is on no face of its own sheet");
         }
     }
-    // The body holds each point at its instant, so the solid has to; and it ends at one on the wall. On
-    // what sheet is not asked: two may both pass within the tolerance of it, and a feature the solid
-    // lacks has a point farther than that from its boundary, or it is none.
-    let off = shared::each(net, of, tracks.len(), &read, &|_, body, i| {
-        let d = body.nearest_within(tracks[i].at.p, SAME).0;
-        if tracks[i].shown { d.abs() } else { -d }
-    })?;
+    // On what sheet a point of a narrow edge is is not asked: two may both pass within the tolerance
+    // of it, and a feature the solid lacks has a point farther than that from its boundary, or it is
+    // none.
     for (t, off) in tracks.iter().zip(off) {
         w.tracks.all += 1;
         w.tracks.worst = w.tracks.worst.max(off);
@@ -266,4 +310,304 @@ pub(super) fn witness(
         }
     }
     Ok(w)
+}
+
+fn chunk(
+    net: &Net,
+    body: &Body,
+    out: &Outcome,
+    labels: &[Label],
+    tracks: &[Track],
+) -> Result<Witness> {
+    let sheets: Option<&HashMap<FaceId, Vec<usize>>> = None;
+    let mut w = Witness::default();
+    let entered = |net: &Net, body: &Body, i: usize| -> bool {
+        let (level, ijk, removed) = out.settled[i];
+        let (c, r) = net.carve.cell(level, ijk);
+        let d = body.nearest_within(c, r).0;
+        let bad = (if removed { d } else { -d }) < r - tol::LINEAR;
+
+        bad
+    };
+    let across: HashMap<FaceId, Vec<FaceId>> = HashMap::default();
+    let on =
+        |f: FaceId, s: usize| sheets.is_none_or(|of| of.get(&f).is_some_and(|x| x.contains(&s)));
+    let walled = |net: &Net, body: &Body, i: usize| -> Result<Cell> {
+        let (f, l) = (&out.fine[i], &labels[i]);
+        let r = net.carve.cell(f.level, f.ijk).1;
+        // The reach read at the center: a depth the body does reach, so where it is more than
+        // zero the solid must be as deep there or deeper; where less, just as far.
+        // Its runs hold every instant the reach is no less than `−r`, so farther out than that no
+        // reach is known but that it is farther.
+        let d = body.nearest_within(f.center, 3.0 * r).0.max(-r);
+        let amiss = |top: f64| {
+            if top > 0.0 {
+                top - d
+            } else {
+                (top.max(-r) - d).abs()
+            }
+        };
+        let mut center = amiss(l.top);
+        if center > SAME && l.top <= 0.0 && d > l.top {
+            // A label climbs to one top of each of its runs, and may have missed a higher one.
+            center = amiss(net.carve.deepest(f, r, d - SAME)?);
+        }
+        let Some(p) = l.wall else {
+            return Ok(Cell {
+                center,
+                point: None,
+            });
+        };
+        let d = body.nearest_within(p.p, r).0.abs();
+        let place = net.place(&p);
+        let near = body.near_parts(p.p, tol::LINEAR);
+        let named = near.iter().any(|&(part, _)| match part {
+            // Two sheets may leave each other so slowly from the edge they meet on that the point
+            // lies on both: so the sheet of a face across an edge is as good.
+            Part::Face(f) => place.is_none_or(|(s, _)| {
+                on(f, s) || across.get(&f).is_some_and(|g| g.iter().any(|&g| on(g, s)))
+            }),
+            // Sheets meet on an edge of the solid, and a label may name any that runs into it.
+            Part::Edge(_) => true,
+        });
+        // The point is where the body's depth is nothing to within the tolerance. Beside a sharp edge of
+        // the body the sweep may hold such a point deeper than that, by as much as the wedge is
+        // sharp: the wall is then where the label's own sheet has it, in the same cell.
+        let on_sheet = || -> Result<bool> {
+            let at = place.and_then(|(s, q)| net.sheets[s].point(q));
+            let Some(at) = at.filter(|at| at.dist(p.p) <= r) else {
+                return Ok(false);
+            };
+            Ok(body.nearest_within(at, r).0.abs() <= SAME && net.prior_buried(at)?.is_none())
+        };
+        let point = if named && (d <= SAME || on_sheet()?) {
+            Point::On
+        } else if net.prior_buried(p.p)?.is_some() {
+            // A slide misled by a missed top ends inside the sweep: its point is no wall point.
+            Point::Misled
+        } else if d > SAME {
+            Point::OffWall
+        } else {
+            Point::OffSheet
+        };
+        let point = Some((point, d));
+        Ok(Cell { center, point })
+    };
+    // The points of narrow edges: the body holds each at its instant, so the solid has to; and it
+    // ends at one on the wall.
+    let tracked = |body: &Body, i: usize| -> f64 {
+        let d = body.nearest_within(tracks[i].at.p, SAME).0;
+        if tracks[i].shown { d.abs() } else { -d }
+    };
+    // The three kinds of places in one pass, in this order: each thread makes its carve, its net
+    // and its reader of the solid once, and its reader keeps what it found of the solid for every
+    // place it takes. What each place says is its own, so it is the same however they are dealt.
+    let (settled, walls) = (out.settled.len(), labels.len());
+
+    let said = (0..settled + walls + tracks.len()).map(|i| {
+        if i < settled {
+            Said::Settled(entered(net, body, i))
+        } else if i < settled + walls {
+            Said::Wall(walled(net, body, i - settled))
+        } else {
+            Said::Track(tracked(body, i - settled - walls))
+        }
+    });
+    let (mut bad, mut cells, mut off) = (Vec::new(), Vec::new(), Vec::new());
+    for s in said {
+        match s {
+            Said::Settled(x) => bad.push(x),
+            Said::Wall(x) => cells.push(x),
+            Said::Track(x) => off.push(x),
+        }
+    }
+    w.settled.all = bad.len();
+    for (&(level, ijk, removed), _) in out.settled.iter().zip(bad).filter(|x| x.1) {
+        w.settled.off += 1;
+        w.against(
+            net.carve.cell(level, ijk).0,
+            if removed {
+                "a cell the body fills is not wholly in it"
+            } else {
+                "a cell the body never enters is not wholly out of it"
+            },
+        );
+    }
+    for ((f, l), cell) in out.fine.iter().zip(labels).zip(cells) {
+        let cell: Cell = cell?;
+        w.centers.all += 1;
+        w.centers.worst = w.centers.worst.max(cell.center);
+        if cell.center > SAME {
+            w.centers.off += 1;
+            w.against(
+                f.center,
+                "a wall cell's center is not as deep in it as in the sweep",
+            );
+        }
+        let (Some(p), Some((point, d))) = (l.wall, cell.point) else {
+            w.blind += 1;
+            continue;
+        };
+        w.points.all += 1;
+        if point == Point::Misled {
+            w.misled += 1;
+            continue;
+        }
+        w.points.worst = w.points.worst.max(d);
+        if point == Point::OffWall {
+            w.points.off += 1;
+            w.against(p.p, "a wall point is not on its boundary");
+        } else if point == Point::OffSheet {
+            w.off_sheet += 1;
+            w.against(p.p, "a wall point is on no face of its own sheet");
+        }
+    }
+    // On what sheet a point of a narrow edge is is not asked: two may both pass within the tolerance
+    // of it, and a feature the solid lacks has a point farther than that from its boundary, or it is
+    // none.
+    for (t, off) in tracks.iter().zip(off) {
+        w.tracks.all += 1;
+        w.tracks.worst = w.tracks.worst.max(off);
+        if off > SAME {
+            w.tracks.off += 1;
+            w.against(
+                t.at.p,
+                "a point of an edge narrower than the cells is not on its boundary",
+            );
+        }
+    }
+    Ok(w)
+}
+// The depth, cell indices, inherited time intervals and all the witness
+// questions stay the same. Discard a subtree only after its verdict.
+#[derive(Default)]
+struct Checked {
+    cells: Witness,
+    removed: Vec<usize>,
+}
+impl Checked {
+    fn add(&mut self, other: Self) {
+        let w = &mut self.cells;
+        let a = other.cells;
+        w.first = w.first.or(a.first);
+        w.blind += a.blind;
+        w.misled += a.misled;
+        w.off_sheet += a.off_sheet;
+        for (into, from) in [
+            (&mut w.settled, a.settled),
+            (&mut w.centers, a.centers),
+            (&mut w.points, a.points),
+            (&mut w.tracks, a.tracks),
+        ] {
+            into.all += from.all;
+            into.off += from.off;
+            into.worst = into.worst.max(from.worst);
+        }
+        self.removed
+            .resize(self.removed.len().max(other.removed.len()), 0);
+        for (n, k) in self.removed.iter_mut().zip(other.removed) {
+            *n += k
+        }
+    }
+    fn read(net: &Net, body: &Body, out: Outcome, tracks: &[Track]) -> Result<Self> {
+        let mut removed = vec![0; out.levels.len()];
+        for &(level, _, yes) in &out.settled {
+            removed[level] += usize::from(yes)
+        }
+        let mut labels = Vec::with_capacity(out.fine.len());
+        for f in &out.fine {
+            net.run.poll()?;
+            labels.push(super::build::label(net.carve, f, out.radius));
+        }
+        let cells = chunk(net, body, &out, &labels, tracks)?;
+        assert_eq!(cells.settled.all, out.settled.len());
+        assert_eq!(cells.centers.all, out.fine.len());
+        assert_eq!(cells.tracks.all, tracks.len());
+        cells.verdict()?;
+        Ok(Self { cells, removed })
+    }
+    fn branch(
+        net: &Net,
+        body: &Body,
+        from: usize,
+        depth: usize,
+        capacity: usize,
+        cells: super::Cells,
+    ) -> Result<Self> {
+        net.run.poll()?;
+        let mut out = net.carve.empty(depth);
+        let room = super::Room::new(depth, capacity + 1);
+        let mut to = from + 1;
+        let mut worst = cells.len();
+        while to <= depth && worst <= capacity / 8 {
+            worst *= 8;
+            to += 1;
+        }
+        let rest = net.carve.descend(cells, from, to, (depth, &room), &mut out);
+        if room.is_full() {
+            return Err(super::build::too_many());
+        }
+        let mut acc = Self::read(net, body, out, &[])?;
+        for group in rest.chunks(super::SHARE.min(capacity)) {
+            acc.add(Self::branch(
+                net,
+                body,
+                to,
+                depth,
+                capacity,
+                group.to_vec(),
+            )?);
+        }
+        Ok(acc)
+    }
+}
+pub(super) fn streamed(
+    net: &Net,
+    of: (&Brep, &Motion),
+    solid: &Brep,
+    tracks: &[Track],
+) -> Result<(Witness, f64, f64, f64)> {
+    let carve = net.carve;
+    let depth = carve.depth_for(net.side);
+    let mut out = carve.empty(depth);
+    let side = out.side;
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let capacity = (super::MOST - 1) / workers;
+    if capacity < super::SHARE {
+        return Err(super::build::too_many());
+    }
+    let room = super::Room::new(depth, super::MOST);
+    let mut cells = vec![([0, 0, 0], vec![carve.span])];
+    let mut level = 0;
+    while level <= depth && !cells.is_empty() && cells.len() < super::SHARE * workers {
+        net.run.poll()?;
+        cells = carve.descend(cells, level, level + 1, (depth, &room), &mut out);
+        if room.is_full() {
+            return Err(super::build::too_many());
+        }
+        level += 1;
+    }
+    let lost = || unsupported("a solid whose depth is not read");
+    let read = Body::readers(solid).ok_or_else(lost)?;
+    let mut checked = Checked::read(net, &read().ok_or_else(lost)?, out, tracks)?;
+
+    let parts = shared::each_of(1, net, of, cells.len(), &read, &|own, body, i| {
+        Checked::branch(own, body, level, depth, capacity, vec![cells[i].clone()])
+    })?;
+    if parts.len() != cells.len() {
+        return Err(unsupported("missing witness subtree"));
+    }
+    for part in parts {
+        checked.add(part?)
+    }
+    let mut removed = 0.;
+    for (level, n) in checked.removed.into_iter().enumerate() {
+        let volume = (carve.size / (1u64 << level) as f64).powi(3);
+        for _ in 0..n {
+            removed += volume;
+        }
+    }
+    let wall = checked.cells.centers.all as f64 * side.powi(3);
+
+    Ok((checked.cells, side, removed, wall))
 }

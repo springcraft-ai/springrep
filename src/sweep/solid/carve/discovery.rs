@@ -1,0 +1,175 @@
+include!("order_starts.rs");
+include!("quarter.rs");
+impl Net<'_> {
+    fn end_curves(&self, s: usize, end: f64) -> Vec<Sys> {
+        if self.sheets[s]
+            .strip(Vec2::ZERO)
+            .is_some_and(|(t, _)| t.value() == end)
+        {
+            return [true, false]
+                .map(|circle| Sys::On(s, Con::CapBranch(end, circle)))
+                .to_vec();
+        }
+        vec![Sys::On(s, Con::Tau(end))]
+    }
+
+    fn discover_charts(&mut self, crew: &Crew) -> Result<()> {
+        let mut junctions = vec![];
+        let mut candidates = vec![];
+        let mut regular = vec![];
+        for (f, face) in self.faces.iter().enumerate() {
+            if face.held || !matches!(face.surface, Surface::Cylinder(_) | Surface::Torus(_)) {
+                continue;
+            }
+            for end in [0., 1.] {
+                let Some(cap) = self.cap_sheet(f, end) else {
+                    continue;
+                };
+                let sh = &self.sheets[cap];
+                let (lo, hi) = if matches!(face.surface, Surface::Cylinder(_)) {
+                    (sh.lo.y, sh.hi.y)
+                } else {
+                    (sh.lo.x, sh.hi.x)
+                };
+                let Some(starts) = crate::sweep::solid::funnel::cap_span(
+                    self.run,
+                    &face.surface,
+                    self.carve.motion,
+                    end,
+                    lo,
+                    hi,
+                    self.side,
+                ) else {
+                    self.run.poll()?;
+
+                    continue;
+                };
+
+                let mut starts = starts;
+
+                regular.push((f, end));
+                for uv in starts {
+                    let y = face.surface.eval(uv.x, uv.y);
+                    if !self.on_face(f, y) {
+                        continue;
+                    }
+                    for s in self.grazes(f) {
+                        let Some(q) = self.inverse(s, end, y, None) else {
+                            continue;
+                        };
+                        if self.sheets[s]
+                            .generator(q)
+                            .is_none_or(|(_, b)| b.dist(y) > tol::LINEAR)
+                        {
+                            continue;
+                        }
+                        candidates.push((Sys::On(s, Con::Tau(end)), q));
+                    }
+                }
+            }
+        }
+        for (s, sh) in self.sheets.iter().enumerate() {
+            self.run.poll()?;
+            if matches!(sh.map, SheetMap::Cap { .. }) {
+                continue;
+            }
+            if let Some((t, _)) = sh.strip(Vec2::ZERO) {
+                let tau = t.value();
+                if tau == 0. || tau == 1. {
+                    // At an endpoint pole, time minus endpoint is r times
+                    // a first harmonic. Both zeros on r=0 are junctions.
+                    let l = t.diff(0);
+                    let phi = (-l.value()).atan2(l.grad()[1]);
+                    for angle in [phi, phi + std::f64::consts::PI] {
+                        let q = Vec2::new(0., angle);
+                        let Some((_, y)) = sh.generator(q) else {
+                            continue;
+                        };
+                        let p = self.carve.pose(tau).point(y);
+                        if self.face_of(s).is_some_and(|f| self.on_face(f, y))
+                            && self.past(s, tau, y, None) == 0.
+                            && self.buried(p)?.is_none()
+                        {
+                            junctions.push((p, Contact { tau, y }));
+                        }
+                    }
+                }
+            }
+            // Diagnostic transversals in each chart. They propose starts;
+            // they cannot rule out a component between transversals.
+            for end in [0., 1.] {
+                if self.face_of(s).is_some_and(|f| regular.contains(&(f, end)))
+                    && matches!(sh.map, SheetMap::Graze { .. })
+                {
+                    continue;
+                }
+                for sys in self.end_curves(s, end) {
+                    for i in 0..4 {
+                        let f = (i as f64 + 0.5) / 4.;
+                        let q = sh.lo + (sh.hi - sh.lo) * f;
+                        let at = match sys {
+                            Sys::On(_, Con::CapBranch(_, true)) => Vec2::new(0., q.y),
+                            Sys::On(_, Con::CapBranch(_, false)) => {
+                                let l = sh.strip(Vec2::ZERO).unwrap().0.diff(0);
+                                let phi = (-l.value()).atan2(l.grad()[1]);
+                                candidates.push((sys, Vec2::new(q.x, phi + std::f64::consts::PI)));
+                                Vec2::new(q.x, phi)
+                            }
+                            _ => {
+                                if sh.strip(q).is_some() {
+                                    let spot = sh.spot(q);
+                                    let to = Vec2::new(end, spot.y);
+                                    candidates.push((sys, sh.at_spot(to, Vec2::new(-q.x, q.y))));
+                                }
+                                sh.at_instant(end, q)
+                            }
+                        };
+                        candidates.push((sys, at));
+                    }
+                }
+            }
+        }
+        let mut todo = vec![];
+        for (p, c) in junctions {
+            self.corner(p, vec![c], &mut todo);
+        }
+        self.spread(todo, crew)?;
+        let mut starts = 0;
+        for (sys, q) in candidates {
+            self.run.poll()?;
+            let Sys::On(s, _) = sys else { continue };
+            let Some(z) = self.onto(sys, [q, q], &[]) else {
+                continue;
+            };
+            if !self.charted(sys, &z) || self.flanks(sys, &z).is_none() {
+                continue;
+            }
+            let Some((t, _)) = self.sheets[s].instant(z.q[0]) else {
+                continue;
+            };
+            let Sys::On(_, Con::Tau(end) | Con::CapBranch(end, _)) = sys else {
+                continue;
+            };
+            if (t - end).abs() > tol::ANGULAR {
+                continue;
+            }
+            if self
+                .curves
+                .iter()
+                .any(|c| c.sys == sys && self.on_nodes(sys, &c.nodes, z.p).is_some())
+            {
+                continue;
+            }
+            if self.hidden(sys, z.p)?.is_some() {
+                continue;
+            }
+
+            if self.seed(sys, z, crew)? {
+                starts += 1;
+            }
+        }
+
+        self.start_interior(crew)?;
+        Ok(())
+    }
+}

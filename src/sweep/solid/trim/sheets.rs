@@ -186,9 +186,78 @@ fn face_jet(s: &Surface, u: Jet, v: Jet) -> Option<(Jet3, Jet3)> {
         .or_else(|| Some(spline::Local::of(s, Vec2::new(u.value(), v.value()))?.jet(u, v)))
 }
 
+// For |x|>1 set z=1/x. The polynomial z sum_{i=0}^p (1-z²)^i
+// differs from x by -x(1-z²)^(p+1). It joins the identity through
+// degree p at both borders, and has the same limit from either side
+// of the pole. Its magnitude is at most min(|x|,(p+1)/|x|).
+fn extended_ruling(v: f64, lo: f64, hi: f64) -> f64 {
+    if v >= lo && v <= hi {
+        return v;
+    }
+    let mid = lo + (hi - lo) * 0.5;
+    let radius = (hi - lo) * 0.5;
+    let z = radius / (v - mid);
+    let t = 1. - z * z;
+    let sum = (0..moving::fit::DEGREE).fold(1., |s, _| 1. + t * s);
+    mid + radius * z * sum
+}
+
+#[test]
+fn ruling_extension_crosses_a_pole() {
+    let (lo, hi) = (-2., 4.);
+    for i in -1024..=1024 {
+        let z = i as f64 / 1024.;
+        let v = 1. + 3. / z;
+        let y = (extended_ruling(v, lo, hi) - 1.) / 3.;
+        assert!(y.is_finite() && y.abs() <= ((moving::fit::DEGREE + 1) as f64).sqrt());
+        assert!((z * y - (1. - (1. - z * z).powi(6))).abs() <= 8. * f64::EPSILON);
+        let inside = 1. + 3. * z;
+        assert_eq!(inside.to_bits(), extended_ruling(inside, lo, hi).to_bits());
+    }
+    assert_eq!(extended_ruling(f64::NEG_INFINITY, lo, hi), 1.);
+}
+
 impl ExactSheet {
+    /// On a ruling the grazing equation is affine in v. Its root may
+    /// escape to infinity in an unused corner of the fitting rectangle.
+    /// Extend only the values read by the fit. Tracing and verification
+    /// still read the original sheet.
+    pub(crate) fn fit_point(&self, q: Vec2) -> Option<Point3> {
+        let SheetMap::Graze {
+            surface,
+            form: ClosedForm::Linear { v: (lo, hi) },
+            ..
+        } = &self.map
+        else {
+            return self.point(q);
+        };
+        let (u, v) = self.face_uv_jet(q)?;
+        if v.value().is_nan() || hi <= lo {
+            return None;
+        }
+        let margin = tol::param(surface.d1(u.value(), *lo).2.norm());
+        let y = extended_ruling(v.value(), lo - margin, hi + margin);
+        let v = if y == v.value() { v } else { Jet::constant(y) };
+        let b = face_jet(surface, u, v)?.0;
+        Some(self.motion.pose_jet(Jet::var(0, q.x))?.point(b).value())
+    }
     /// The face's parameters at `q` as jets in `q`'s two coordinates, on a face's sheet.
     pub(crate) fn face_uv_jet(&self, q: Vec2) -> Option<(Jet, Jet)> {
+        if let SheetMap::Graze {
+            surface: Surface::Sphere(ball),
+            form: ClosedForm::Great { .. },
+            ..
+        } = &self.map
+        {
+            let f = &ball.frame;
+            let r = self.generator_jet(q)?.1 - Jet3::constant(f.origin);
+            let [x, y, z] = [f.x, f.y, f.z].map(|axis| r.dot(Jet3::constant(axis)));
+            let rho = x * x + y * y;
+            if rho.value() <= 0. {
+                return None;
+            }
+            return Some((Jet::atan2(y, x), Jet::atan2(z, rho.sqrt())));
+        }
         if let Some((pole, surface, out)) = self.round() {
             return Some(pole.place_jet(surface, out, &self.motion, q)?.1);
         }
@@ -318,6 +387,24 @@ impl ExactSheet {
 
     /// The instant and the body point at `q`, as jets in `q`'s two coordinates.
     pub(crate) fn generator_jet(&self, q: Vec2) -> Option<(Jet, Jet3)> {
+        if let SheetMap::Graze {
+            surface: Surface::Sphere(ball),
+            form: ClosedForm::Great { pole, first },
+            ..
+        } = &self.map
+        {
+            let t = Jet::var(0, q.x);
+            let a = Jet::var(1, q.y);
+            let (w, v) = self.motion.body_twist_jet(t)?;
+            let o = Jet3::constant(ball.frame.origin);
+            let speed = w.cross(o) + v;
+            let n = speed.scale(Jet::constant(1.) / speed.dot(speed).sqrt());
+            let bisector = Jet3::constant(*pole) + n;
+            let x = Jet3::constant(*first);
+            let e = x - bisector.scale(x.dot(bisector) * 2. / bisector.dot(bisector));
+            let radial = e.scale(a.cos()) + n.cross(e).scale(a.sin());
+            return Some((t, o + radial.times(ball.radius)));
+        }
         if let Some((pole, surface, out)) = self.round() {
             let (tau, (u, v)) = pole.place_jet(surface, out, &self.motion, q)?;
             return Some((tau, face_jet(surface, u, v)?.0));
@@ -416,23 +503,68 @@ impl ExactSheet {
     }
 
     pub(crate) fn point(&self, q: Vec2) -> Option<Point3> {
+        if let Some((_, p, _, _)) = self.plane_line(q) {
+            return Some(self.motion.rate(q.x).0.point(p));
+        }
+
+        match &self.map {
+            SheetMap::Edge { curve } => {
+                return Some(self.motion.rate(q.x).0.point(curve.eval(q.y)));
+            }
+            SheetMap::Cap { surface, tau, .. } => {
+                return Some(self.motion.rate(*tau).0.point(surface.eval(q.x, q.y)));
+            }
+            _ => {}
+        }
         Some(self.jet(q)?.value())
     }
 
     /// The point and its first derivatives along `q`'s two coordinates.
     pub(crate) fn d1(&self, q: Vec2) -> Option<(Point3, Vec3, Vec3)> {
+        if let Some((_, p, u, v)) = self.plane_line(q) {
+            let (pose, w) = self.motion.rate(q.x);
+            let y = pose.point(p);
+            return Some((y, w.at(y) + pose.vector(u), pose.vector(v)));
+        }
+
+        match &self.map {
+            SheetMap::Edge { curve } => {
+                let (y, v) = curve.d1(q.y);
+                let (pose, w) = self.motion.rate(q.x);
+                let p = pose.point(y);
+                return Some((p, w.at(p), pose.vector(v)));
+            }
+            SheetMap::Cap { surface, tau, .. } => {
+                let (y, u, v) = surface.d1(q.x, q.y);
+                let pose = self.motion.rate(*tau).0;
+                return Some((pose.point(y), pose.vector(u), pose.vector(v)));
+            }
+            _ => {}
+        }
         let j = self.jet(q)?;
         Some((j.value(), j.d1(0), j.d1(1)))
     }
 
     /// The instant and the body point the sheet's point at `q` is carried from.
     pub(crate) fn generator(&self, q: Vec2) -> Option<(f64, Point3)> {
+        if let Some((_, p, _, _)) = self.plane_line(q) {
+            return Some((q.x, p));
+        }
+
+        match &self.map {
+            SheetMap::Edge { curve } => return Some((q.x, curve.eval(q.y))),
+            SheetMap::Cap { surface, tau, .. } => return Some((*tau, surface.eval(q.x, q.y))),
+            _ => {}
+        }
         let (t, b) = self.generator_jet(q)?;
         Some((t.value(), b.value()))
     }
 
     /// The face's parameters at `q`, on a face's sheet.
     pub(crate) fn face_uv(&self, q: Vec2) -> Option<Vec2> {
+        if let Some((uv, _, _, _)) = self.plane_line(q) {
+            return Some(uv);
+        }
         let (u, v) = self.face_uv_jet(q)?;
         Some(Vec2::new(u.value(), v.value()))
     }
@@ -475,4 +607,58 @@ pub(crate) fn min_norm_step(j: &[Vec<f64>], f: &[f64]) -> Option<Vec<f64>> {
             .map(|k| (0..m).map(|r| j[r][k] * lambda[r]).sum())
             .collect(),
     )
+}
+
+impl ExactSheet {
+    // Project the chart center to the zero-rate line, and differentiate
+    // the direction and offset in its own plane.
+    pub(crate) fn plane_line(&self, q: Vec2) -> Option<(Vec2, Point3, Vec3, Vec3)> {
+        // Only specialize the bounded chart. Newton extrapolations
+        // outside it keep exactly the original evaluation.
+        if !(self.lo.x..=self.hi.x).contains(&q.x) || !(self.lo.y..=self.hi.y).contains(&q.y) {
+            return None;
+        }
+        let SheetMap::Graze {
+            surface: Surface::Plane(plane),
+            out,
+            form: ClosedForm::Line { center },
+            still: None,
+            ..
+        } = &self.map
+        else {
+            return None;
+        };
+        let Motion::Then(first, last) = &self.motion else {
+            return None;
+        };
+        let (a, b) = (first.steady()?, last.steady()?);
+        let pose = first.rate(q.x).0;
+        let inv = pose.inverse();
+        let f = &plane.frame;
+        let n = f.z * (*out);
+        let point = f.origin + f.x * center.x + f.y * center.y;
+        let w = inv.vector(b.omega);
+        let by = inv.vector(b.at(pose.point(point)));
+        let ay = a.at(point);
+        let grad = n.cross(a.omega + w);
+        let rate = n.dot(ay + by);
+        let dgrad = n.cross(w.cross(a.omega));
+        let drate = n.dot(w.cross(ay) - a.omega.cross(by));
+        let len = grad.norm();
+        if len == 0. {
+            return None;
+        }
+        let m = grad / len;
+        let dl = m.dot(dgrad);
+        let dm = (dgrad - m * dl) / len;
+        let h = rate / len;
+        let dh = (drate - h * dl) / len;
+        let dir = f.z.cross(m);
+        let shift = dir * q.y - m * h;
+        let dt = f.z.cross(dm) * q.y - dm * h - m * dh;
+        let uv = *center + Vec2::new(f.x.dot(shift), f.y.dot(shift));
+        let p = point + shift;
+
+        Some((uv, p, dt, dir))
+    }
 }

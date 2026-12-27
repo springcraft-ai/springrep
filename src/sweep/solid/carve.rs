@@ -314,7 +314,15 @@ impl<'a> Carve<'a> {
     }
 
     fn with(body: &'a Brep, motion: &'a Motion, shape: Shape<'a>) -> Option<Carve<'a>> {
-        let parts = Body::of(body)?;
+        // A body read by its mesh reads its parts from that mesh, which is not made twice.
+        let shared = match &shape {
+            Shape::Meshed(m) => m.sibling(body),
+            _ => None,
+        };
+        let parts = match shared {
+            Some(parts) => parts,
+            None => Body::of(body)?,
+        };
         let steady = motion.steady().map(|tw| (tw, motion.rate(0.0).0.inverse()));
         let bounds = motion.back_bounds();
         if steady.is_none() && bounds.is_none() {

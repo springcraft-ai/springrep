@@ -382,6 +382,9 @@ impl Region {
     }
 }
 
+include!("corner_fit.rs");
+include!("smooth_vertex.rs");
+
 impl WallCurve {
     /// The edge of what [`Net::edge`] made of it, whose points it takes.
     pub(super) fn drawn(&mut self, (curve, nodes, length): (Curve, Vec<Node>, f64)) -> PieceGeom {
@@ -850,9 +853,10 @@ impl Net<'_> {
                     -sh.instant(q)?.1.dot(left) * rate(f)? * rate(g)? * self.sense(g, at)
                 }
                 // Into the motion from its end.
-                (SheetMap::Edge { .. } | SheetMap::Graze { .. }, Con::Tau(end)) => {
-                    sh.instant(q)?.1.dot(left) * (0.5 - end)
-                }
+                (
+                    SheetMap::Edge { .. } | SheetMap::Graze { .. },
+                    Con::Tau(end) | Con::CapBranch(end, _),
+                ) => sh.instant(q)?.1.dot(left) * (0.5 - end),
                 // Into what the sheet is the chart of from a side of it, the one beyond's too.
                 (SheetMap::Graze { .. }, Con::Cut(_, _, more)) => {
                     let first = sheet == s && !(side == 1 && self.meets_itself(sys));
@@ -883,7 +887,7 @@ impl Net<'_> {
                     dy.dot(self.into(self.face_of(sheet)?, self.edge_of(s)?, y))
                 }
                 // Where the motion leaves the face behind.
-                (SheetMap::Cap { tau, .. }, Con::Tau(_)) => {
+                (SheetMap::Cap { tau, .. }, Con::Tau(_) | Con::CapBranch(..)) => {
                     let f = self.face_of(sheet)?;
                     let (_, slope) = self.con(sheet, q, Con::Rate(f))?;
                     slope.dot(left) * self.leaves(f, *tau)
@@ -1517,6 +1521,25 @@ impl Net<'_> {
     /// Whether the line from `p` to `q` in sheet `s`'s parameters crosses none of `sides`, the chords of
     /// the sheet's rings.
     fn crosses_none(&self, s: usize, sides: &[[Vec2; 2]], p: Vec2, q: Vec2) -> bool {
+        // A straight seam in parameter space can run back over
+        // itself in space. Check where each periodic coordinate
+        // first returns to its starting value. A second parameter
+        // may advance there, as on a helical seam.
+        let d = q - p;
+        for (span, period) in [d.x, d.y].into_iter().zip(self.periods(s)) {
+            if let Some(turn) = period
+                && span.abs() > turn
+            {
+                let at = p.lerp(q, turn / span.abs());
+                if self.sheets[s]
+                    .point(p)
+                    .zip(self.sheets[s].point(at))
+                    .is_some_and(|(a, b)| a.dist(b) <= SAME)
+                {
+                    return false;
+                }
+            }
+        }
         // How far to the left of a line's way another place lies, times the line's length.
         let left = |[a, b]: [Vec2; 2], c: Vec2| (b - a).cross(c - a);
         let at = |x: Vec2| self.sheets[s].point(x);
@@ -1533,7 +1556,10 @@ impl Net<'_> {
                 }
                 // Those that end where the line does are told by the way it sets out.
                 let meets = |e: Vec2, p: Vec2| {
-                    (e - p).norm() < (q - p).norm().max((c - d).norm())
+                    // A different lift of the same vertex can be an
+                    // interior crossing of a seam longer than a period.
+                    self.beside(s, e, p) == e
+                        && (e - p).norm() < (q - p).norm().max((c - d).norm())
                         && at(e).zip(at(p)).is_some_and(|(e, p)| e.dist(p) <= SAME)
                 };
                 [c, d].iter().any(|&e| meets(e, p) || meets(e, q))
@@ -1543,6 +1569,26 @@ impl Net<'_> {
 
     /// How long the line from `p` to `q` in sheet `s`'s parameters is, by its middle.
     pub(super) fn long(&self, s: usize, p: Vec2, q: Vec2) -> Option<f64> {
+        // A chord over more than half a turn can shrink as the arc
+        // grows. Subdivide the estimate until each chord spans at most
+        // half a turn in either periodic coordinate. Only ranks seams.
+        let d = q - p;
+        let turns = [d.x, d.y]
+            .into_iter()
+            .zip(self.periods(s))
+            .filter_map(|(x, period)| period.map(|p| x.abs() / p))
+            .fold(0.0, f64::max);
+        if turns > 1.0 {
+            let n = (2.0 * turns).ceil() as usize;
+            let mut a = self.sheets[s].point(p)?;
+            let mut length = 0.0;
+            for i in 1..=n {
+                let b = self.sheets[s].point(p.lerp(q, i as f64 / n as f64))?;
+                length += a.dist(b);
+                a = b;
+            }
+            return Some(length);
+        }
         let [p, m, q] = [p, p.lerp(q, 0.5), q].map(|x| self.sheets[s].point(x));
         let m = m?;
         Some(p?.dist(m) + m.dist(q?))
@@ -1598,7 +1644,26 @@ impl Net<'_> {
             q: [q, q],
             p: self.corners[v].p,
         };
-        let nodes = vec![node(p, v), node(q, w)];
+        let mut nodes = vec![node(p, v), node(q, w)];
+        // A seam can join two contacts of one vertex. Its chord vanishes
+        // even though the intervening sheet points trace a closed curve.
+        if v == w {
+            let mid = p.lerp(q, 0.5);
+            let point = self.sheets[s]
+                .point(mid)
+                .ok_or_else(|| unsupported("undefined seam midpoint"))?;
+
+            if point.dist(nodes[0].p) <= SAME {
+                return Err(unsupported("unresolved closed seam"));
+            }
+            nodes.insert(
+                1,
+                Node {
+                    q: [mid, mid],
+                    p: point,
+                },
+            );
+        }
         let c = self.curves.len();
         self.curves.push(WallCurve {
             sys: Sys::On(s, Con::Line { at: p, way: q - p }),
@@ -2173,6 +2238,9 @@ impl Net<'_> {
 
     /// The curve's point the middle of the parameters at two of its points leads to.
     pub(super) fn halfway(&self, sys: Sys, a: &Node, b: &Node) -> Option<Node> {
+        if let Some(mid) = self.join_mid(sys, a, b) {
+            return mid;
+        }
         self.onto(
             sys,
             [a.q[0].lerp(b.q[0], 0.5), a.q[1].lerp(b.q[1], 0.5)],
@@ -2189,8 +2257,55 @@ impl Net<'_> {
     /// that no points put in fit. An end that is eased is moved over its own stretch alone, by the cubic
     /// that is level at both ends of it.
     pub(super) fn edge(&self, c: &WallCurve, ends: [Point3; 2]) -> Result<(Curve, Vec<Node>, f64)> {
+        self.edge_with_parameters(c, ends, &mut Vec::new())
+    }
+    pub(super) fn edge_with_parameters(
+        &self,
+        c: &WallCurve,
+        ends: [Point3; 2],
+        params: &mut Vec<f64>,
+    ) -> Result<(Curve, Vec<Node>, f64)> {
         let sys = c.sys;
         let mut nodes = c.nodes.clone();
+        if let Sys::On(s, Con::Par(_)) = sys
+            && self.edge_of(s).is_some()
+        {
+            // A vertex trajectory has one free coordinate: time.
+            // At a shared end recover it along that trajectory, keeping
+            // the source vertex fixed on every incident sheet.
+            let sh = &self.sheets[s];
+            for (k, p) in [0, nodes.len() - 1].into_iter().zip(ends) {
+                let z = nodes[k];
+                if !(FIT..=SAME).contains(&z.p.dist(p)) {
+                    continue;
+                }
+                let mut q = z.q[0];
+                let Some((x, v, _)) = sh.d1(q) else { continue };
+                q.x += (p - x).dot(v) / v.norm2();
+                if !(0.0..=1.0).contains(&q.x) {
+                    continue;
+                }
+                if let Some(next) = self.node(sys, [q, q])
+                    && next.p.dist(p) <= FIT
+                    && let Some(old) = self.contacts(sys, &z)
+                    && let Some(new) = self.contacts(sys, &next)
+                    && self.at_once(p, &old[0], &new[0])
+                {
+                    nodes[k] = next;
+                }
+            }
+        }
+        // A shared vertex can be more accurate than the last step of a
+        // nearly tangent crossing. Keep the vertex fixed and recover its
+        // coordinates on both sheets before interpolating the edge.
+        if matches!(sys, Sys::Cross(..)) {
+            for (k, p) in [0, nodes.len() - 1].into_iter().zip(ends) {
+                let z = nodes[k];
+                if let Some(next) = self.at_vertex(sys, z, p)? {
+                    nodes[k] = next;
+                }
+            }
+        }
         let mut steps: Vec<Step> = nodes[1..].iter().map(|_| Step::default()).collect();
         let off = [ends[0] - nodes[0].p, ends[1] - nodes[nodes.len() - 1].p];
         // Each round halves a span at least, and one as short as a corner is wide is not halved: a
@@ -2209,7 +2324,14 @@ impl Net<'_> {
             let moved = |p: Point3, t: f64| p + off[0] * share(0, t) + off[1] * share(1, whole - t);
             let mut at: Vec<Point3> = nodes.iter().zip(&ts).map(|(x, &t)| moved(x.p, t)).collect();
             (at[0], at[nodes.len() - 1]) = (ends[0], ends[1]);
-            let spline = BSpline::interpolate_at(&at, &ts)?;
+            let spline = BSpline::interpolate_at(&at, &ts).inspect_err(|_| {
+                let i = ts
+                    .windows(2)
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
+                    .unwrap()
+                    .0;
+            })?;
             let spline = Curve::BSpline(spline);
             let mut next = vec![nodes[0]];
             let mut after = Vec::with_capacity(steps.len());
@@ -2254,23 +2376,29 @@ impl Net<'_> {
             if next.len() == nodes.len() {
                 // Exact points enough that a face's drawing of the edge guesses none between
                 // them: near a swallowtail a guess comes down on another of the sheet's folds.
+                *params = ts;
                 while nodes.len() <= LEAST {
+                    let mut times = vec![params[0]];
                     let mut more = vec![nodes[0]];
                     let mut after = Vec::with_capacity(2 * steps.len());
-                    for (w, step) in nodes.windows(2).zip(steps) {
+                    for (j, (w, step)) in nodes.windows(2).zip(steps).enumerate() {
                         match step.middle(|| self.halfway(sys, &w[0], &w[1])) {
                             Some(mid) => {
+                                let t = spline.project(mid.p, params[j], params[j + 1]);
+                                times.push(t);
                                 more.push(mid);
                                 after.extend(step.halves());
                             }
                             None => after.push(step),
                         }
+                        times.push(params[j + 1]);
                         more.push(w[1]);
                     }
                     steps = after;
                     if more.len() == nodes.len() {
                         break;
                     }
+                    *params = times;
                     nodes = more;
                 }
                 nodes[0].p = ends[0];
@@ -2283,8 +2411,8 @@ impl Net<'_> {
 
     /// The surface fitted to sheet `s` over its parameters from `lo` to `hi`, through its drops in
     /// rank `drops`: a spline edge's keeps the edge's own knots, where the spline's higher
-    /// derivatives jump.
-    fn fitted(laid: &Laid, size: f64, drops: &[Vec2]) -> Result<Surface> {
+    /// derivatives jump. Its places are read on the threads of `hands` free at each round.
+    fn fitted(laid: &Laid, size: f64, drops: &[Vec2], hands: &threads::Budget) -> Result<Surface> {
         let (sh, lean) = (laid.sh, laid.lean);
         let to = |qs: &[Vec2]| -> Vec<Vec2> { qs.iter().map(|&q| lean.to(q)).collect() };
         let r = Region {
@@ -2321,9 +2449,10 @@ impl Net<'_> {
             SheetMap::Graze { .. } => (&[][..], drops),
             _ => (drops, &[][..]),
         };
-        // The map takes most of the time, so many places are read on many threads.
+        // The map takes most of the time, so many places are read on many threads: those of the
+        // operation's that no other face's fit is on.
         let many =
-            |qs: &[Vec2]| threads::map(usize::MAX, qs.len(), |i| laid.point(lean.from(qs[i])));
+            |qs: &[Vec2]| threads::map_within(hands, qs.len(), |i| laid.point(lean.from(qs[i])));
         let map = |q: Vec2| laid.point(lean.from(q));
         let jumps = sh.jumps();
         let slides = |q: Vec2| sh.slides(lean.from(q), jumps?);
@@ -2366,7 +2495,7 @@ impl Net<'_> {
 
     /// The surface of the face on region `r` of the sheet `sh`, called `title`, and how its parameters lean from the
     /// sheet's: `own` as the region needs, or squared to its border. With `over` it is fitted over those
-    /// of its parameters too, which lean as said there.
+    /// of its parameters too, which lean as said there. It is fitted on the threads of `hands`.
     fn surface(
         (sh, title): (&ExactSheet, &str),
         r: &Region,
@@ -2374,6 +2503,7 @@ impl Net<'_> {
         size: f64,
         [own, squared]: [Lean; 2],
         over: Option<(Extent, Lean)>,
+        hands: &threads::Budget,
     ) -> Result<(Surface, Chart)> {
         if let SheetMap::Cap { surface, tau, .. } = &sh.map {
             return Ok((
@@ -2413,7 +2543,7 @@ impl Net<'_> {
                 continue;
             }
             let laid = Laid::new(sh, r, (lo, hi), by, over.map(|x| x.0));
-            made = Net::fitted(&laid, size, &drops).map(|s| (s, Chart::Fit(by.0)));
+            made = Net::fitted(&laid, size, &drops, hands).map(|s| (s, Chart::Fit(by.0)));
             if !matches!(made, Err(Error::Numerical(_))) {
                 break;
             }
@@ -2494,6 +2624,7 @@ impl Net<'_> {
             if from == to {
                 return Ok((surface, lean, maps));
             }
+
             if tries == 0 {
                 return Err(unsupported(&format!(
                     "{} has a curve its surface is not fitted to hold",
@@ -2530,8 +2661,13 @@ impl Net<'_> {
             .map(|s| self.sheet_title(s))
             .collect();
         let (sheets, run) = (&self.sheets, self.run);
+        // The machine's threads, shared by the faces' fits and the places each reads, for this
+        // solid alone: a fit takes those free at each of its rounds, so the fits started together
+        // do not ask for them over again, and one left to run alone takes those the others are done
+        // with.
+        let hands = threads::Budget::new();
         // Each face's surface by itself, on whichever thread is free.
-        let made = threads::map(usize::MAX, regions.len(), |k| {
+        let made = threads::map_within(&hands, regions.len(), |k| {
             run.poll()?;
             let r = &regions[k];
             Net::surface(
@@ -2541,6 +2677,7 @@ impl Net<'_> {
                 size,
                 leans[k],
                 None,
+                &hands,
             )
         });
         for (k, (r, made)) in regions.iter().zip(made).enumerate() {
@@ -2550,7 +2687,7 @@ impl Net<'_> {
             let sh = &self.sheets[r.sheet];
             let (surface, lean, drawn) = self.drawn_in(r, halves, pieces, made?, |over| {
                 let named = (&sheets[r.sheet], &titles[r.sheet][..]);
-                Net::surface(named, r, halves, size, leans[k], Some(over))
+                Net::surface(named, r, halves, size, leans[k], Some(over), &hands)
             })?;
             let mut drawn = drawn.into_iter();
             let fitted = matches!(surface, Surface::Nurbs(_));
@@ -2587,6 +2724,7 @@ impl Net<'_> {
                     let pg = &pieces[half.curve];
                     let [v0, v1] = self.ends(half);
                     let map = drawn.next().expect("one for each side of the region");
+
                     let (t0, t1) = if half.forward {
                         pg.range
                     } else {
@@ -2889,11 +3027,19 @@ impl<'a> Laid<'a> {
 
     /// Whether the surface runs through the sheet's own point at `q`.
     fn holds(&self, q: Vec2) -> bool {
+        if let Some((b, Surface::Cylinder(_) | Surface::Cone(_))) = self.sh.solved()
+            && b.steep
+            && b.along < 2
+        {
+            return self.sh.solved_jet(q).is_some_and(|at| {
+                b.steep_here(&at) && (self.onward || b.reaches(at.map(|j| j.value())))
+            });
+        }
         on_own_face(self.sh, q) || self.onward && self.sh.point(q).is_some()
     }
 
     fn point(&self, q: Vec2) -> Point3 {
-        let own = (self.whole || self.holds(q)).then(|| self.sh.point(q));
+        let own = (self.whole || self.holds(q)).then(|| self.sh.fit_point(q));
         (own.flatten())
             .or_else(|| self.in_room(q))
             .or_else(|| self.beyond(q))
@@ -2912,6 +3058,12 @@ impl<'a> Laid<'a> {
                 lo.y + (hi.y - lo.y) * share(j),
             ))
         };
+        if let Some((b, Surface::Cylinder(_) | Surface::Cone(_))) = self.sh.solved()
+            && b.steep
+            && b.along < 2
+        {
+            return false;
+        }
         // Past the side of a room the sheet has points, but no surface runs through them.
         rooms_in(self.sh, self.lo, self.hi).is_empty()
             && (0..=LEAST).all(|i| (0..=LEAST).all(|j| self.sh.point(at(i, j)).is_some()))
@@ -3252,9 +3404,15 @@ impl Plan<'_> {
     /// The corners where curves meet; a closed curve's own vertex, wherever it was come to first,
     /// is none.
     pub(super) fn corners(&self) -> Vec<Point3> {
+        let mut used = vec![false; self.net.corners.len()];
+        for c in &self.net.curves {
+            for v in c.ends {
+                used[v] = true;
+            }
+        }
         (self.net.corners.iter())
-            .filter(|v| !v.contacts.is_empty())
-            .map(|v| v.p)
+            .zip(used)
+            .filter_map(|(v, used)| (used && !v.contacts.is_empty()).then_some(v.p))
             .collect()
     }
 
@@ -3307,7 +3465,7 @@ impl Plan<'_> {
 
 /// The label of `f`, a wall cell of half diagonal `r`: a slide that settles where the reach jumps
 /// is no wall point.
-fn label(carve: &Carve, f: &Fine, r: f64) -> Label {
+pub(super) fn label(carve: &Carve, f: &Fine, r: f64) -> Label {
     let mut l = carve.label(f, r);
     l.wall = l.wall.filter(|w| w.off.abs() <= tol::LINEAR);
     l
@@ -3449,6 +3607,16 @@ impl<'a> Stock<'a> {
         before: &[(WallCurve, [Vertex; 2])],
         rep: &mut Report,
     ) -> std::result::Result<Plan<'a>, Refusal> {
+        self.plan_from(cut, before, rep, None)
+    }
+
+    fn plan_from(
+        &self,
+        cut: &Cut,
+        before: &[(WallCurve, [Vertex; 2])],
+        rep: &mut Report,
+        seeds: Option<(&[(f64, Point3)], &[[(f64, Point3); 2]])>,
+    ) -> std::result::Result<Plan<'a>, Refusal> {
         let Cut { out, labels } = cut;
         let mut clock = Instant::now();
         let mut net = self.net(out.side)?;
@@ -3457,8 +3625,16 @@ impl<'a> Stock<'a> {
         rep.corners.apart = 0.0;
         let walls: Vec<Option<WallPoint>> = labels.iter().map(|l| l.wall).collect();
         let of = (self.body, self.carve.motion);
-        let followed = shared::crewed(&mut net, of, |net, crew| {
-            net.follow((out, &walls), &self.tracks, before, crew)
+        let followed: Result<_> = shared::crewed(&mut net, of, |net, crew| {
+            if let Some((events, pairs)) = seeds {
+                net.start_events(events, pairs, crew)?;
+            }
+            let was = net.curves.len();
+            let result = net.follow((out, &walls), &self.tracks, before, crew)?;
+            if seeds.is_some() {
+                net.ensure_exposed()?;
+            }
+            Ok(result)
         });
         rep.search.reaches = net.reaches.get();
         rep.curves = net.curves.iter().map(|c| net.title(c.sys)).collect();
@@ -3484,82 +3660,19 @@ impl<'a> Stock<'a> {
                 net.sheet_title(b)
             )))
         };
-        let mut ends = vec![0; net.corners.len()];
-        for e in net.curves.iter().flat_map(|c| c.ends) {
-            ends[e] += 1;
-        }
-        // A closed curve's own vertex has no contacts of its own.
-        // At a swallowtail, in the midst of a grazing face, one curve ends alone; where a cap's crossing
-        // with its own grazing sheet comes into the end of the motion, it goes on as that sheet's end.
-        let mut slit = vec![false; ends.len()];
-        for c in &net.curves {
-            let grazes = |s: &usize| matches!(net.sheets[*s].map, SheetMap::Graze { .. });
-            if net.sheets_of(c.sys).iter().any(grazes) {
-                for (v, z) in [
-                    (c.ends[0], &c.nodes[0]),
-                    (c.ends[1], &c.nodes[c.nodes.len() - 1]),
-                ] {
-                    slit[v] |= net.one_contact(c.sys, z);
-                }
-            }
-        }
-        let joint = |v: usize| {
-            slit[v]
-                || net.corners[v].contacts.is_empty()
-                || net.corners[v].contacts.iter().any(|c| {
-                    net.verts
-                        .iter()
-                        .any(|w| w.edges.len() == 2 && w.p.dist(c.y) <= SAME)
-                })
-        };
-        rep.corners.least_ends = (0..ends.len())
-            .filter(|&v| !joint(v))
-            .map(|v| ends[v])
-            .min()
-            .unwrap_or(0);
-        // Each curve's end on each of its sheets, against its corner.
-        for c in &net.curves {
-            for (v, z) in [
-                (c.ends[0], c.nodes[0]),
-                (c.ends[1], *c.nodes.last().unwrap()),
-            ] {
-                for (&s, q) in net.sheets_of(c.sys).iter().zip(z.q) {
-                    let p = net.sheets[s]
-                        .point(q)
-                        .map_or(f64::INFINITY, |p| p.dist(net.corners[v].p));
-                    rep.corners.apart = rep.corners.apart.max(p);
-                }
-            }
-        }
-        let (curves, corners) = (&net.curves, &net.corners);
-        let made = shared::each_of(
-            1,
-            &net,
-            (self.body, self.carve.motion),
-            curves.len(),
-            &|| Some(()),
-            &|net, (), c| net.edge(&curves[c], curves[c].ends.map(|v| corners[v].p)),
-        )?;
-        let mut pieces = Vec::new();
-        for (c, made) in net.curves.iter_mut().zip(made) {
-            pieces.push(c.drawn(made?));
-        }
-        let found = net.halves().and_then(|mut halves| {
-            let regions = net.regions(&mut halves, &mut pieces)?;
-            Ok((halves, regions))
-        });
-        let (halves, regions) = match found {
-            Err(e) if e != Error::Canceled && open.iter().any(|u| u.lone) => {
+        let Plan {
+            net,
+            pieces,
+            halves,
+            regions,
+            ..
+        } = self.close_curves(net, rep, |net, e| {
+            if e != Error::Canceled && open.iter().any(|u| u.lone) {
                 open.retain(|u| u.lone);
-                return Err(gap(&net, &open));
+                return gap(net, &open);
             }
-            found => found?,
-        };
-        rep.faces = regions
-            .iter()
-            .map(|r| format!("{} rings {}", net.sheet_title(r.sheet), r.rings.len()))
-            .collect();
-        rep.holes = regions.iter().map(|r| r.rings.len() - 1).sum();
+            Refusal::from(e)
+        })?;
         (rep.labels.inside, rep.labels.astray) = (0, 0);
         let mut astray = None;
         for (w, f) in walls.iter().zip(&out.fine) {
@@ -3624,23 +3737,116 @@ impl<'a> Stock<'a> {
         })
     }
 
+    fn close_curves(
+        &self,
+        mut net: Net<'a>,
+        rep: &mut Report,
+        on_error: impl FnOnce(&Net, Error) -> Refusal,
+    ) -> std::result::Result<Plan<'a>, Refusal> {
+        if let Err(e) = net.align_smooth_vertices() {
+            return Err(on_error(&net, e));
+        }
+        let mut ends = vec![0; net.corners.len()];
+        for e in net.curves.iter().flat_map(|c| c.ends) {
+            ends[e] += 1;
+        }
+        // A closed curve's own vertex has no contacts of its own.
+        // At a swallowtail, in the midst of a grazing face, one curve ends alone; where a cap's crossing
+        // with its own grazing sheet comes into the end of the motion, it goes on as that sheet's end.
+        let mut slit = vec![false; ends.len()];
+        for c in &net.curves {
+            let grazes = |s: &usize| matches!(net.sheets[*s].map, SheetMap::Graze { .. });
+            if net.sheets_of(c.sys).iter().any(grazes) {
+                for (v, z) in [
+                    (c.ends[0], &c.nodes[0]),
+                    (c.ends[1], &c.nodes[c.nodes.len() - 1]),
+                ] {
+                    slit[v] |= net.one_contact(c.sys, z);
+                }
+            }
+        }
+        let joint = |v: usize| {
+            slit[v]
+                || net.corners[v].contacts.is_empty()
+                || net.corners[v].contacts.iter().any(|c| {
+                    net.verts
+                        .iter()
+                        .any(|w| w.edges.len() == 2 && w.p.dist(c.y) <= SAME)
+                })
+        };
+        rep.corners.least_ends = (0..ends.len())
+            .filter(|&v| !joint(v))
+            .map(|v| ends[v])
+            .min()
+            .unwrap_or(0);
+        // Each curve's end on each of its sheets, against its corner.
+        for c in &net.curves {
+            for (v, z) in [
+                (c.ends[0], c.nodes[0]),
+                (c.ends[1], *c.nodes.last().unwrap()),
+            ] {
+                for (&s, q) in net.sheets_of(c.sys).iter().zip(z.q) {
+                    let p = net.sheets[s]
+                        .point(q)
+                        .map_or(f64::INFINITY, |p| p.dist(net.corners[v].p));
+                    rep.corners.apart = rep.corners.apart.max(p);
+                }
+            }
+        }
+        let (curves, corners) = (&net.curves, &net.corners);
+        let made = shared::each_of(
+            1,
+            &net,
+            (self.body, self.carve.motion),
+            curves.len(),
+            &|| Some(()),
+            &|net, (), c| net.edge(&curves[c], curves[c].ends.map(|v| corners[v].p)),
+        )?;
+        let mut pieces = Vec::new();
+        for (c, made) in net.curves.iter_mut().zip(made) {
+            pieces.push(c.drawn(made?));
+        }
+        let found = net.halves().and_then(|mut halves| {
+            let regions = net.regions(&mut halves, &mut pieces)?;
+            Ok((halves, regions))
+        });
+        let (halves, regions) = found.map_err(|e| on_error(&net, e))?;
+        rep.faces = regions
+            .iter()
+            .map(|r| format!("{} rings {}", net.sheet_title(r.sheet), r.rings.len()))
+            .collect();
+        rep.holes = regions.iter().map(|r| r.rings.len() - 1).sum();
+        Ok(Plan {
+            net,
+            pieces,
+            halves,
+            regions,
+            kept: vec![],
+        })
+    }
+
     /// Holds `solid`, built otherwise than from this carve, against a carve in cells of `side`: cell
     /// by cell, and its volume in the bracket the cells prove, to what the tolerance over its faces
     /// comes to.
     pub(super) fn hold(&self, solid: &Brep, side: f64, rep: &mut Report) -> Result<()> {
-        let cut = self.cut((side, side), rep)?.ok_or_else(too_many)?;
-        rep.carved(&cut.out);
-        let mut clock = Instant::now();
-        rep.witness = witness(
+        let clock = Instant::now();
+        let (w, actual, removed, wall) = super::witness::streamed(
             &self.net(side)?,
             (self.body, self.carve.motion),
-            (&cut.out, &cut.labels),
-            (&self.tracks, solid),
-            None,
+            solid,
+            &self.tracks,
         )?;
-        rep.witnessed += lap(&mut clock);
+        rep.witness = w;
+        rep.cells = (w.centers.all, w.settled.all);
+        rep.side = actual;
+        rep.removed = removed;
+        rep.wall = wall;
+        rep.witnessed += clock.elapsed().as_secs_f64();
+
         rep.witness.verdict()?;
+        let clock = Instant::now();
         let (v, slack) = (measure::volume(solid), tol::LINEAR * measure::area(solid));
+
         let (least, most) = (rep.removed, rep.removed + rep.wall);
         if !(least - slack..=most + slack).contains(&v) {
             return Err(unsupported(&format!(
@@ -3653,11 +3859,31 @@ impl<'a> Stock<'a> {
     /// The solid of `plan`, held against `cut`, the carve it was made from.
     pub(super) fn build(
         &self,
-        plan: Plan,
+        plan: Plan<'a>,
         cut: &Cut,
         name: &str,
         rep: &mut Report,
     ) -> std::result::Result<Brep, Refusal> {
+        let (solid, net, drawn) = self.assemble(plan, name, rep)?;
+        let mut clock = Instant::now();
+        rep.witness = witness(
+            &net,
+            (self.body, self.carve.motion),
+            (&cut.out, &cut.labels),
+            (&self.tracks, &solid),
+            Some(&drawn),
+        )?;
+        rep.witnessed += lap(&mut clock);
+        rep.witness.verdict().map_err(Refusal::Solid)?;
+        Ok(solid)
+    }
+
+    fn assemble(
+        &self,
+        plan: Plan<'a>,
+        name: &str,
+        rep: &mut Report,
+    ) -> std::result::Result<(Brep, Net<'a>, HashMap<FaceId, Vec<usize>>), Refusal> {
         let Plan {
             mut net,
             mut pieces,
@@ -3702,22 +3928,14 @@ impl<'a> Stock<'a> {
                 .collect();
         }
         rep.seconds[4] += lap(&mut clock);
-        rep.witness = witness(
-            &net,
-            (self.body, self.carve.motion),
-            (&cut.out, &cut.labels),
-            (&self.tracks, &solid),
-            Some(&drawn),
-        )?;
-        rep.witnessed += lap(&mut clock);
-        rep.witness.verdict().map_err(Refusal::Solid)?;
-        Ok(solid)
+        Ok((solid, net, drawn))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("corner_test.rs");
 
     #[test]
     fn the_cylinder_of_an_axial_edge_keeps_every_turn_of_a_reversed_screw() {
@@ -3770,5 +3988,48 @@ mod tests {
         assert!(!into(&whole, aslant));
         assert!(into(&whole, clear));
         assert!(!into(&None, clear));
+    }
+}
+
+impl<'a> Stock<'a> {
+    pub(super) fn from_events(
+        &self,
+        events: &[(f64, Point3)],
+        pairs: &[[(f64, Point3); 2]],
+        side: f64,
+        rep: &mut Report,
+    ) -> std::result::Result<Brep, Refusal> {
+        let mut clock = Instant::now();
+        let solid = {
+            let traced = |stock: &Stock<'a>| -> Result<Net<'a>> {
+                let mut net = stock.net(side)?;
+                shared::crewed(&mut net, (stock.body, stock.carve.motion), |net, crew| {
+                    net.start_events(events, pairs, crew)?;
+                    net.finish_events(&stock.tracks, crew)
+                })?;
+                Ok(net)
+            };
+            let mut net = traced(self)?;
+            let changed = net.roomed();
+            let moved = changed.map(|sheets| Stock {
+                sheets,
+                ..self.clone()
+            });
+            let stock = moved.as_ref().unwrap_or(self);
+            if moved.is_some() {
+                net = traced(stock)?;
+            }
+            net.ensure_exposed()?;
+            rep.seconds[2] = lap(&mut clock);
+            rep.curves = net.curves.iter().map(|c| net.title(c.sys)).collect();
+            let plan = stock.close_curves(net, rep, |_, e| Refusal::from(e))?;
+            rep.seconds[3] += lap(&mut clock);
+            stock.assemble(plan, "sw", rep)?.0
+        };
+        let hold = Instant::now();
+        let mut independent = Report::default();
+        self.hold(&solid, side, &mut independent)?;
+
+        Ok(solid)
     }
 }

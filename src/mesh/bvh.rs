@@ -443,10 +443,6 @@ impl Bvh {
 
     /// Every box that meets `q`.
     pub(crate) fn query(&self, q: &Aabb, out: &mut Vec<usize>) {
-        out.clear();
-        if self.nodes.is_empty() {
-            return;
-        }
         let meets = |b: &Aabb| {
             b.min.x <= q.max.x
                 && q.min.x <= b.max.x
@@ -455,6 +451,16 @@ impl Bvh {
                 && b.min.z <= q.max.z
                 && q.min.z <= b.max.z
         };
+        self.matching(meets, out);
+    }
+
+    /// Every box passing a test that, when false, is false for
+    /// every box inside it too.
+    pub(crate) fn matching(&self, meets: impl Fn(&Aabb) -> bool, out: &mut Vec<usize>) {
+        out.clear();
+        if self.nodes.is_empty() {
+            return;
+        }
         let mut stack = vec![0];
         while let Some(n) = stack.pop() {
             let (bb, node) = &self.nodes[n];

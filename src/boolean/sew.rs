@@ -461,6 +461,37 @@ pub(super) fn merge_group(
     }
     let mut shift: Vec<Option<Vec2>> = vec![None; members.len()];
     shift[0] = Some(Vec2::ZERO);
+    // When all members already meet in one parameter plane, preserve
+    // that lift. Traversing a seam first can leave an interior cut in
+    // its place even when all pieces on both sides of the cut survive.
+    if (s.u_period().is_some() || s.v_period().is_some())
+        && group.iter().all(|&i| faces[i].surface == *s)
+    {
+        let mut parent: Vec<_> = (0..members.len()).collect();
+        for (&piece, pair) in &uses {
+            let &[(i, a), (j, b)] = pair.as_slice() else {
+                continue;
+            };
+            if i == j || contact.contains(&piece) {
+                continue;
+            }
+            let (x, y) = (&members[i][a], &members[j][b]);
+            if x.forward == y.forward {
+                continue;
+            }
+            let (u, v) = (x.mid_uv(s), y.mid_uv(s));
+            if period_shift(s, u, v) == Vec2::ZERO && uv_gap(s, u, v) <= 1e-5 {
+                let (p, q) = (find(&mut parent, i), find(&mut parent, j));
+                parent[p] = q;
+            }
+        }
+        let root = find(&mut parent, 0);
+        let joined = (1..members.len()).all(|i| find(&mut parent, i) == root);
+
+        if joined {
+            shift.fill(Some(Vec2::ZERO));
+        }
+    }
     let mut queue = vec![0];
     while let Some(k) = queue.pop() {
         let sk = shift[k].expect("queued members are placed");

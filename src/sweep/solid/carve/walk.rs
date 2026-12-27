@@ -322,6 +322,7 @@ pub(super) fn lengths(nodes: &[Node]) -> Vec<f64> {
 /// the sheet's parameters along a way in them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Con {
+    CapBranch(f64, bool),
     Tau(f64),
     Par(f64),
     Line {
@@ -508,6 +509,8 @@ pub(super) enum Pinch {
     /// point of the edge touches the face to the third order. The face, and which of the two sheets
     /// is the edge's.
     Rim(usize, usize),
+    /// A fold on a smooth edge, with the index of the folded sheet.
+    Join(usize, usize),
     /// A grazing sheet crossing itself: where its two folds run into one, at a swallowtail
     /// (Arnold, "Catastrophe Theory", 1984). Its face.
     Swallowtail(usize),
@@ -523,9 +526,12 @@ impl Pinch {
 
     /// Whether the two sheets are tangent there, so that it has no way out to be followed along.
     fn tangent(self) -> bool {
-        self.turns() || matches!(self, Pinch::Across(..))
+        self.turns() || matches!(self, Pinch::Across(..) | Pinch::Join(..))
     }
 }
+
+include!("smooth_return.rs");
+include!("arrive_join.rs");
 
 /// A curve as far as it is followed.
 struct Walked {
@@ -594,6 +600,7 @@ pub(super) struct Net<'a> {
     rooms: Vec<std::cell::OnceCell<f64>>,
     pub corners: Vec<Vertex>,
     pub reaches: std::cell::Cell<usize>,
+    supports: Vec<(Vec3, f64)>,
     pub faces: Vec<FaceRec>,
     pub edges: Vec<EdgeRec>,
     /// The face each seam lies in, or one of the two faces held in one surface that an edge parts.
@@ -889,6 +896,30 @@ impl<'a> Net<'a> {
             }
         }
         let vids: Vec<_> = body.vertex_ids().collect();
+        let supports = if body
+            .edge_ids()
+            .all(|e| matches!(body.edge(e).curve.as_ref(), Some(Curve::Line(_))))
+            && body
+                .face_ids()
+                .all(|f| matches!(body.face(f).surface, Surface::Plane(_)))
+        {
+            faces
+                .iter()
+                .map(|f| {
+                    let Surface::Plane(plane) = &f.surface else {
+                        unreachable!()
+                    };
+                    let n = plane.frame.z * f.out;
+                    let top = vids
+                        .iter()
+                        .map(|&v| n.dot(body.vertex(v).point))
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    (n, top)
+                })
+                .collect()
+        } else {
+            vec![]
+        };
         let bare = |&v| VertRec {
             p: body.vertex(v).point,
             edges: Vec::new(),
@@ -1121,6 +1152,7 @@ impl<'a> Net<'a> {
             side,
             curves: Vec::new(),
             corners: Vec::new(),
+            supports,
             reaches: std::cell::Cell::new(0),
             faces,
             edges,
@@ -1486,6 +1518,10 @@ impl<'a> Net<'a> {
     /// [`Net::level`] of a point that stands still, its values alone.
     fn level_at(&self, f: usize, b: Point3) -> (f64, Vec3) {
         let rec = &self.faces[f];
+        if let Surface::Plane(plane) = &rec.surface {
+            let n = plane.frame.z * rec.out;
+            return ((b - plane.frame.origin).dot(n), n);
+        }
         if matches!(rec.surface, Surface::Extrusion(_) | Surface::Nurbs(_)) {
             let none = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
             return spline::height_at(&rec.surface, rec.out, b).unwrap_or((f64::NAN, none));
@@ -1593,6 +1629,17 @@ impl<'a> Net<'a> {
                 let whole = self.sided(s).and(self.face_of(s));
                 let uv = whole.map_or(surface, |f| &self.faces[f].surface).project(y);
                 let x = match form {
+                    ClosedForm::Great { pole, first } => {
+                        let Surface::Sphere(ball) = surface else {
+                            return None;
+                        };
+                        let origin = ball.frame.origin;
+                        let n = sh.motion.body_twist(tau).at(origin).unit()?;
+                        let d = n + *pole;
+                        let e = *first - d * (2. * first.dot(d) / d.dot(d));
+                        let r = y - origin;
+                        r.dot(n.cross(e)).atan2(r.dot(e))
+                    }
                     ClosedForm::Line { .. } => {
                         let a = sh.face_uv(Vec2::new(tau, 0.0))?;
                         let d = sh.face_uv(Vec2::new(tau, 1.0))? - a;
@@ -1812,7 +1859,8 @@ impl<'a> Net<'a> {
             SheetMap::Cap { surface, .. } => [surface.u_period(), surface.v_period()],
             SheetMap::Edge { curve } => [None, curve.period()],
             SheetMap::Graze { surface, form, .. } => match form {
-                ClosedForm::Linear { .. }
+                ClosedForm::Great { .. }
+                | ClosedForm::Linear { .. }
                 | ClosedForm::Harmonic { .. }
                 | ClosedForm::Circle
                 | ClosedForm::Parallel { .. } => [None, surface.u_period()],
@@ -1834,9 +1882,38 @@ impl<'a> Net<'a> {
         let j = match c {
             Con::Rate(f) if let Some(e) = eased(f) => self.eased_con(s, q, f, e, false)?,
             Con::Bend(f) if let Some(e) = eased(f) => self.eased_con(s, q, f, e, true)?,
+
+            Con::Rate(f)
+                if self.faces[f].still.is_none()
+                    && self.faces[f].beside.is_none()
+                    && let Surface::Plane(plane) = &self.faces[f].surface
+                    && let SheetMap::Edge { curve } = &sh.map
+                    && let crate::sweep::Motion::Then(first, second) = &sh.motion
+                    && let (Some(a), Some(b)) = (first.steady(), second.steady()) =>
+            {
+                let (y, v) = curve.d1(q.y);
+                let n = plane.frame.z * self.faces[f].out;
+                let pose = first.rate(q.x).0;
+                let inv = pose.inverse();
+                let by = inv.vector(b.at(pose.point(y)));
+                let omega = inv.vector(b.omega);
+                let ay = a.at(y);
+                let dt = omega.cross(ay) - a.omega.cross(by);
+                let du = (omega + a.omega).cross(v);
+                return Some((n.dot(ay + by), Vec2::new(n.dot(dt), n.dot(du))));
+            }
             // Of a face as it stands, which has one instant, its first parameter.
             Con::Tau(t) if matches!(sh.map, SheetMap::Cap { .. }) => {
                 return Some((q.x - t, Vec2::new(1.0, 0.0)));
+            }
+            Con::CapBranch(_, circle) => {
+                // strip(r,phi).time = pole.time + r * L(phi).
+                // The derivative in r gives L even on the circle.
+                if circle {
+                    Jet::var(0, q.x)
+                } else {
+                    sh.strip(q)?.0.diff(0)
+                }
             }
             Con::Tau(t) => {
                 let (tau, way) = sh.instant(q)?;
@@ -2076,6 +2153,23 @@ impl<'a> Net<'a> {
         order: i32,
     ) -> Option<(f64, Vec2, f64)> {
         let sh = &self.sheets[s];
+
+        if order == 2
+            && self.face_of(s) == Some(f)
+            && let Surface::Plane(plane) = &self.faces[f].surface
+            && let Some(result) = second_contact(sh, q, at, plane.frame.z * self.faces[f].out)
+        {
+            return Some(result);
+        }
+        if order == 1
+            && let SheetMap::Edge { curve } = &sh.map
+            && let Surface::Plane(plane) = &self.faces[f].surface
+            && let crate::sweep::Motion::Then(first, last) = &sh.motion
+            && let Some(result) =
+                plane_contact(first, last, q, at, curve, plane.frame.z * self.faces[f].out)
+        {
+            return Some(result);
+        }
         let p = sh.jet(q)?;
         let height = |t: f64| -> Option<Jet> {
             let pose = sh.motion.pose_jet(Jet::var(2, t))?;
@@ -2413,6 +2507,37 @@ impl<'a> Net<'a> {
                     };
                     let all = (cons.iter().enumerate()).all(|(k, c)| met(3 * pairs.len() + k, c.0));
                     let near = moved <= tol::LINEAR && apart <= tol::LINEAR;
+                    // A triple near a fold can have a small initial gap while
+                    // the root is still many tolerances along the sheets.
+                    // Keep the full correction for the convergence test.
+                    if !near
+                        && round < NEWTON
+                        && sheets.len() == 3
+                        && pairs.len() == 2
+                        && cons.is_empty()
+                    {
+                        let mut trial = next;
+                        let mut accepted = false;
+                        for _ in 0..HALVINGS {
+                            for (x, &q) in trial.iter_mut().zip(qs.iter()) {
+                                *x = q.lerp(*x, 0.5);
+                            }
+                            if trial.as_slice() == &*qs {
+                                break;
+                            }
+                            if let Some(t) = eqs(&trial)
+                                && norm(&t.0) < norm(&now.0)
+                            {
+                                qs.copy_from_slice(&trial);
+                                now = t;
+                                accepted = true;
+                                break;
+                            }
+                        }
+                        if accepted {
+                            continue;
+                        }
+                    }
                     return (near && all).then_some(());
                 }
             }
@@ -2438,6 +2563,19 @@ impl<'a> Net<'a> {
 
     /// The point of `sys`, with `more` conditions, that Newton's method reaches from `q`.
     pub(super) fn onto(&self, sys: Sys, q: [Vec2; 2], more: &[(usize, Con)]) -> Option<Node> {
+        if more.is_empty()
+            && let Sys::On(s, c) = sys
+            && matches!(self.sheets[s].map, SheetMap::Edge { .. })
+        {
+            let at = match c {
+                Con::Tau(t) => Some(Vec2::new(t, q[0].y)),
+                Con::Par(v) => Some(Vec2::new(q[0].x, v)),
+                _ => None,
+            };
+            if let Some(at) = at {
+                return self.node(sys, [at; 2]);
+            }
+        }
         let sheets = self.sheets_of(sys);
         let (pairs, mut cons) = Self::eqs_of(sys);
         cons.extend_from_slice(more);
@@ -2629,13 +2767,14 @@ impl<'a> Net<'a> {
                     .into_iter()
                     // Neither another instant nor another place along the edge.
                     .filter(|(c, _)| match on {
-                        Con::Tau(_) => !matches!(c, Con::Tau(_)),
+                        Con::Tau(_) | Con::CapBranch(..) => !matches!(c, Con::Tau(_)),
                         Con::Par(_) => !matches!(c, Con::Par(_)),
                         _ => *c != on,
                     })
                     .map(|(c, w)| (0, c, w))
                     .collect();
                 match on {
+                    Con::CapBranch(end, circle) => out.push((0, Con::CapBranch(end, !circle), 0.)),
                     Con::Tau(_) if self.edge_of(s).is_some() => {
                         let (_, shift, scale) = self.charts[s].unwrap_or((s, Vec2::ZERO, 1.0));
                         for b in self.mates(s) {
@@ -2834,7 +2973,7 @@ impl<'a> Net<'a> {
             return Some(vec![s, self.cap_sheet(g, 0.0)?]);
         }
         match on {
-            Con::Tau(end) => match (self.edge_of(s), self.face_of(s)) {
+            Con::Tau(end) | Con::CapBranch(end, _) => match (self.edge_of(s), self.face_of(s)) {
                 (Some(e), _) => {
                     let at = self.in_home(s, z.q[0]);
                     if self.mates(s).any(|b| {
@@ -3034,6 +3173,112 @@ impl<'a> Net<'a> {
     /// the two either answer may come: a bound asked under the very depth told apart would never
     /// be reached at a point just that deep, as a search for where a curve goes under ends on.
     pub(super) fn buried(&self, p: Point3) -> Result<Option<(f64, f64)>> {
+        let next = self.pruned_buried(p)?;
+
+        Ok(next)
+    }
+    fn support_clear(&self, p: Point3, start: f64, end: f64) -> bool {
+        let Some(bounds) = self.carve.bounds.as_ref() else {
+            return false;
+        };
+        if self.supports.is_empty() {
+            return false;
+        }
+        let accel = bounds.of(2, p.norm());
+        let at = |t| self.carve.pose(t).inverse().point(p);
+        let mut todo = vec![(start, end, at(start), at(end))];
+        'span: while let Some((a, b, u, v)) = todo.pop() {
+            let error = accel * (b - a).powi(2) / 8.;
+            let (mut lo, mut hi) = (0f64, 1f64);
+            for &(n, top) in &self.supports {
+                let limit = top + error - tol::LINEAR;
+                let x = n.dot(u) - limit;
+                let y = n.dot(v) - limit;
+                if x > 0. && y > 0. {
+                    continue 'span;
+                }
+                if x > 0. {
+                    lo = lo.max(x / (x - y))
+                }
+                if y > 0. {
+                    hi = hi.min(x / (x - y))
+                }
+                if lo > hi {
+                    continue 'span;
+                }
+            }
+            let m = (a + b) * 0.5;
+            // Stop refining a chord at the clearance being tested.
+            if error <= tol::LINEAR || !(a < m && m < b) {
+                return false;
+            }
+            let w = at(m);
+            if self
+                .supports
+                .iter()
+                .all(|&(n, top)| n.dot(w) < top - tol::LINEAR)
+            {
+                return false;
+            }
+            if hi >= 0.5 {
+                todo.push((m, b, w, v))
+            }
+            if lo <= 0.5 {
+                todo.push((a, m, u, w))
+            }
+        }
+        true
+    }
+    fn pruned_buried(&self, p: Point3) -> Result<Option<(f64, f64)>> {
+        self.reaches.set(self.reaches.get() + 1);
+        let (a, b) = self.carve.span;
+        let (fa, fb) = (self.carve.depth(p, a), self.carve.depth(p, b));
+        for (t, f) in [(a, fa), (b, fb)] {
+            if f > tol::LINEAR {
+                return Ok(Some((t, f)));
+            }
+        }
+        let mut gaps = vec![(a, fa, b, fb)];
+        let mut reads = 0;
+        while let Some((x, fx, y, fy)) = gaps.pop() {
+            let s = self.carve.speed_over(p, (x, y));
+            if 0.5 * (fx + fy + s * (y - x)) <= SAME || self.rides(p, (x, y)) {
+                continue;
+            }
+            if self.support_clear(p, x, y) {
+                continue;
+            }
+            // What is left of the span on either side of what the faces clear. A point that moves less
+            // than the tolerance in that is read instead.
+            if let Some(Cleared { half, ends }) = self.cleared(p, (x, y), fx.max(fy), s) {
+                let m = 0.5 * (x + y);
+                let (a, b) = (m - half, m + half);
+                if a > x {
+                    gaps.push((x, fx, a, ends[0]));
+                }
+                if b < y {
+                    gaps.push((b, ends[1], y, fy));
+                }
+                continue;
+            }
+            let m = (0.5 * (x + y) + (fy - fx) / (2.0 * s)).clamp(x, y);
+            if !(m > x && m < y) {
+                continue;
+            }
+            reads += 1;
+            if reads > READS {
+                return Err(unsupported("a reach not settled in the reads allowed"));
+            }
+            let fm = self.carve.depth(p, m);
+            if fm > tol::LINEAR {
+                return Ok(Some((m, fm)));
+            }
+            gaps.push((x, fx, m, fm));
+            gaps.push((m, fm, y, fy));
+        }
+        Ok(None)
+    }
+    pub(super) fn prior_buried(&self, p: Point3) -> Result<Option<(f64, f64)>> {
         self.reaches.set(self.reaches.get() + 1);
         let (a, b) = self.carve.span;
         let (fa, fb) = (self.carve.depth(p, a), self.carve.depth(p, b));
@@ -3885,13 +4130,16 @@ impl<'a> Net<'a> {
         // Along the edge itself it is a corner ([`Pinch::Rim`]): past it the face hides its
         // grazing points, and the crossing of the two sheets goes on from there.
         let rim = |f: usize| {
-            matches!(sys, Sys::On(s, Con::Rate(g) | Con::Part(g, _)) if g == f
-                && self.edge_of(s).is_some_and(|e| self.edges[e].side.is_none()))
+            matches!(sys, Sys::On(s, Con::Rate(g) | Con::Part(g, _))
+            if self.edge_of(s).is_some_and(|e| match self.edges[e].side {
+                None => g == f,
+                Some(_) => self.eased(e).is_none() && self.edges[e].faces.contains(&f),
+            }))
         };
         if let Con::Bend(f) = at.borders[k].1
             && !rim(f)
             && !self.one_contact(sys, &w)
-            && !matches!(sys, Sys::On(s, Con::Tau(_)) if self.face_of(s).is_some())
+            && !matches!(sys, Sys::On(s, Con::Tau(_) | Con::CapBranch(..)) if self.face_of(s).is_some())
         {
             let (w, more) = self
                 .before_fold(sys, at.borders[k].0, f, &w)?
@@ -3919,14 +4167,16 @@ impl<'a> Net<'a> {
     /// The next step of a curve, by its sheets alone; the places on it that the body may hold are
     /// left in `at`.
     fn step(&self, at: &mut Walked) -> Result<Step> {
-        let (sys, start, from, sense) = (at.sys, at.start, at.from, at.sense);
-        let (z, mut h) = (at.z, at.h);
-        let (vals, borders) = (&at.vals, &at.borders);
-        self.run.poll()?;
-        let first = at.nodes.len() == 1;
-        let own_sheets = self.sheets_of(sys);
-        let parted = own_sheets.iter().any(|&s| self.is_part(s));
-        let (r, x) = self
+        let refine = true;
+        'advance: loop {
+            let (sys, start, from, sense) = (at.sys, at.start, at.from, at.sense);
+            let (z, mut h) = (at.z, at.h);
+            let (vals, borders) = (&at.vals, &at.borders);
+            self.run.poll()?;
+            let first = at.nodes.len() == 1;
+            let own_sheets = self.sheets_of(sys);
+            let parted = own_sheets.iter().any(|&s| self.is_part(s));
+            let (r, x) = self
             .heading(sys, &z, sense)
             .ok_or_else(|| {
                 self.lost(
@@ -3941,106 +4191,155 @@ impl<'a> Net<'a> {
                     ),
                 )
             })?;
-        // The step: no longer than the stated resolution, under which nothing is promised to
-        // be told apart, and halved until it follows the curve ([`Net::strays`]).
-        let touch = self.touch_ahead(sys, &z, x);
-        let mut next = touch.and_then(|w| Some((w, self.values(sys, borders, &w)?, 0.0, Some(w))));
-        for _ in 0..HALVINGS {
-            if h < tol::LINEAR || next.is_some() {
-                break;
-            }
-            let to = [z.q[0] + r[0] * h, z.q[1] + r[1] * h];
-            let n = self.onto(sys, to, &[]).filter(|n| n.p.dist(z.p) > 0.0);
-            if let Some((n, v)) = n.and_then(|n| Some((n, self.values(sys, borders, &n)?))) {
-                // Its contacts change sides where they have run through each other.
-                if self.swapped(sys, &z, &n)
-                    && let Some(w) = self.runs_into(sys, &z, x)
-                {
-                    // Where charts part the set, their sides are looked for on the way there, not past it,
-                    // where each contact is the other's.
-                    let at_pinch = parted.then(|| self.values(sys, borders, &w)).flatten();
-                    let (n, v) = at_pinch.map_or((n, v), |v| (w, v));
-                    next = Some((n, v, 0.0, Some(w)));
+            // The step: no longer than the stated resolution, under which nothing is promised to
+            // be told apart, and halved until it follows the curve ([`Net::strays`]).
+            let touch = self.touch_ahead(sys, &z, x);
+            let mut next =
+                touch.and_then(|w| Some((w, self.values(sys, borders, &w)?, 0.0, Some(w))));
+            for _ in 0..HALVINGS {
+                if h < tol::LINEAR || next.is_some() {
                     break;
                 }
-                if let Some(off) = self.strays(sys, &z, &n, sense)
-                    && off <= tol::LINEAR
-                {
-                    next = Some((n, v, off, None));
-                    break;
-                }
-            }
-            // Near a pinch the curve slows and turns back on itself: no step passes it.
-            if let Some(w) = self.runs_into(sys, &z, x).filter(|w| w.p.dist(z.p) <= h) {
-                // A side of a chart may lie on the way to it.
-                match parted.then(|| self.values(sys, borders, &w)).flatten() {
-                    Some(v) => {
-                        next = Some((w, v, 0.0, Some(w)));
+                let to = [z.q[0] + r[0] * h, z.q[1] + r[1] * h];
+                let n = self.onto(sys, to, &[]).filter(|n| n.p.dist(z.p) > 0.0);
+                if let Some((n, v)) = n.and_then(|n| Some((n, self.values(sys, borders, &n)?))) {
+                    // Its contacts change sides where they have run through each other.
+                    if let Some(Pinch::Fold(end, _, i)) = self.pinch(sys)
+                        && let Some((t, _)) = self.sheets[self.sheets_of(sys)[i]].instant(n.q[i])
+                        && (t - end) * (0.5 - end) <= 0.
+                        && let Some(w) = self.runs_into(sys, &z, x)
+                        && w.p.dist(z.p) <= h
+                    {
+                        next = Some((
+                            w,
+                            self.values(sys, borders, &w)
+                                .ok_or_else(|| self.lost(sys, &w, "no fold values"))?,
+                            0.,
+                            Some(w),
+                        ));
                         break;
                     }
-                    None => return Ok(Step::Pinched(w)),
+                    if self.swapped(sys, &z, &n)
+                        && let Some(w) = self.runs_into(sys, &z, x)
+                    {
+                        // Where charts part the set, their sides are looked for on the way there, not past it,
+                        // where each contact is the other's.
+                        let at_pinch = parted.then(|| self.values(sys, borders, &w)).flatten();
+                        let (n, v) = at_pinch.map_or((n, v), |v| (w, v));
+                        next = Some((n, v, 0.0, Some(w)));
+                        break;
+                    }
+                    if let Some(off) = self.strays(sys, &z, &n, sense)
+                        && off <= tol::LINEAR
+                    {
+                        next = Some((n, v, off, None));
+                        break;
+                    }
                 }
+                // Near a pinch the curve slows and turns back on itself: no step passes it.
+                if let Some(w) = self.runs_into(sys, &z, x).filter(|w| w.p.dist(z.p) <= h) {
+                    // A side of a chart may lie on the way to it.
+                    match parted.then(|| self.values(sys, borders, &w)).flatten() {
+                        Some(v) => {
+                            next = Some((w, v, 0.0, Some(w)));
+                            break;
+                        }
+                        None => return Ok(Step::Pinched(w)),
+                    }
+                }
+                h *= 0.5;
             }
-            h *= 0.5;
-        }
-        let Some((n, v, off, mut into)) = next else {
-            // Where not even a step of the tolerance holds, a sheet of the curve is folded nearer than
-            // that and the curve has a cusp: it is not followed out of one, as [`Net::tangent`] says.
-            if first {
-                return Ok(Step::None);
-            }
-            return Err(self.lost(
-                sys,
-                &z,
-                &format!(
-                    "no step holds after {} from a corner {from}, at {:?}",
-                    at.nodes.len(),
-                    z.q
-                ),
-            ));
-        };
-        // Where the two contacts run into one, borders of both sheets are crossed at once,
-        // and the crossing alone does not tell where.
-        let turned = |k: usize| (vals[k] > 0.0) != (v[k] > 0.0);
-        if into.is_none() && (0..vals.len()).any(turned) {
-            into = self.runs_into(sys, &z, x).filter(|w| w.p.dist(z.p) <= h);
-        }
-        // The nearest border crossed within the step.
-        let mut hit: Option<(f64, Node, usize)> = None;
-        for (k, &(i, c, want)) in borders.iter().enumerate() {
-            let wrong = want != 0.0 && v[k] * want < 0.0;
-            if !turned(k) {
-                if first && wrong {
-                    // Wrong from the start on: no sheet of the wall that way.
+            let Some((n, v, off, mut into)) = next else {
+                // Where not even a step of the tolerance holds, a sheet of the curve is folded nearer than
+                // that and the curve has a cusp: it is not followed out of one, as [`Net::tangent`] says.
+                if first {
                     return Ok(Step::None);
                 }
-                continue;
-            }
-            let w = match self.crossed(sys, (z, vals[k]), (n, v[k]), (i, c)) {
-                Crossed::At(w) => Some(w),
-                Crossed::Jumped => continue,
-                Crossed::Lost => None,
+                return Err(self.lost(
+                    sys,
+                    &z,
+                    &format!(
+                        "no step holds after {} from a corner {from}, at {:?}",
+                        at.nodes.len(),
+                        z.q
+                    ),
+                ));
             };
-            let Some(w) = w else {
-                if into.is_some() {
-                    continue;
-                }
-                if first && from && self.near_zero(vals, &v, k, z.p.dist(n.p)) {
-                    if wrong {
+            // Where the two contacts run into one, borders of both sheets are crossed at once,
+            // and the crossing alone does not tell where.
+            let turned = |k: usize| (vals[k] > 0.0) != (v[k] > 0.0);
+            if into.is_none() && (0..vals.len()).any(turned) {
+                into = self.runs_into(sys, &z, x).filter(|w| w.p.dist(z.p) <= h);
+            }
+            let mut approach = Vec::new();
+            let mut joining = false;
+            if into.is_none()
+                && (0..vals.len()).any(turned)
+                && let Some((w, path)) = self.arrive_join(sys, &z, x, at.h)
+                && !path.is_empty()
+            {
+                approach = path;
+                joining = true;
+                into = Some(w);
+            }
+            let (n, v) = if joining && let Some(w) = into {
+                (
+                    w,
+                    self.values(sys, borders, &w)
+                        .ok_or_else(|| self.lost(sys, &w, "no join values"))?,
+                )
+            } else {
+                (n, v)
+            };
+            let turned = |k: usize| (vals[k] > 0.0) != (v[k] > 0.0);
+            // The nearest border crossed within the step.
+            let mut hit: Option<(f64, Node, usize)> = None;
+            for (k, &(i, c, want)) in borders.iter().enumerate() {
+                let wrong = want != 0.0 && v[k] * want < 0.0;
+                if !turned(k) {
+                    if first && wrong {
+                        // Wrong from the start on: no sheet of the wall that way.
                         return Ok(Step::None);
                     }
                     continue;
                 }
-                if let Some(f) = self.whole_rulings(sys, &z, &n) {
-                    return Err(self.lost(
+                let w = match self.crossed(sys, (z, vals[k]), (n, v[k]), (i, c)) {
+                    Crossed::At(w) => Some(w),
+                    Crossed::Jumped => continue,
+                    Crossed::Lost => None,
+                };
+                let Some(w) = w else {
+                    if into.is_some() {
+                        continue;
+                    }
+                    if first && from && self.near_zero(vals, &v, k, z.p.dist(n.p)) {
+                        if wrong {
+                            return Ok(Step::None);
+                        }
+                        continue;
+                    }
+                    // A trial step can cross several borders, including one
+                    // beyond the portion where the crossing is regular.
+                    // Return to the last accepted point and shorten the trial.
+                    if refine
+                        && !first
+                        && touch.is_none()
+                        && 0.5 * h >= tol::LINEAR
+                        && 0.5 * h < at.h
+                    {
+                        at.h = 0.5 * h;
+                        continue 'advance;
+                    }
+                    if let Some(f) = self.whole_rulings(sys, &z, &n) {
+                        return Err(self.lost(
  sys,
                         &z,
                         &format!(
                             "whole rulings of f{f} and a circle of it graze at one instant there, which its sheet has no single place for"
                         ),
                     ));
-                }
-                return Err(self.lost(
+                    }
+                    return Err(self.lost(
  sys,
                     &z,
                     &format!(
@@ -4052,119 +4351,154 @@ impl<'a> Net<'a> {
                         n.q
                     ),
                 ));
-            };
-            // The line a side runs on goes on past it.
-            if let Con::Cut(of, by, _) = c
-                && let Some(x) = self.contacts(sys, &w).map(|c| c[i])
-                && self.past(of, x.tau, x.y, Some(by)) > tol::ANGULAR
-            {
-                continue;
-            }
-            if let Con::Side(e) = c {
-                // The face across may run on past the edge: only the edge itself is a side.
-                let y = self.contacts(sys, &w).map(|c| c[i].y);
-                if y.is_none_or(|y| !self.on_edge(e, y)) {
+                };
+                // The line a side runs on goes on past it.
+                if let Con::Cut(of, by, _) = c
+                    && let Some(x) = self.contacts(sys, &w).map(|c| c[i])
+                    && self.past(of, x.tau, x.y, Some(by)) > tol::ANGULAR
+                {
                     continue;
                 }
-            }
-            let at = w.p.dist(z.p);
-            // Past the pinch, or a point the two sheets share as one contact, which is on
-            // their crossing only at the pinch.
-            if into
-                .as_ref()
-                .is_some_and(|m| m.p.dist(z.p) <= at + SAME || self.one_contact(sys, &w))
-            {
-                continue;
-            }
-            if first && from && at <= SAME {
-                // It starts on this border: the way to go is the one into the sheet.
-                if wrong {
+                if let Con::Side(e) = c {
+                    // The face across may run on past the edge: only the edge itself is a side.
+                    let y = self.contacts(sys, &w).map(|c| c[i].y);
+                    if y.is_none_or(|y| !self.on_edge(e, y)) {
+                        continue;
+                    }
+                }
+                let w = if let Con::Side(e) = c {
+                    self.vertex_arrival(sys, &z, &w, i, e).unwrap_or(w)
+                } else {
+                    w
+                };
+                let at = w.p.dist(z.p);
+                // Past the pinch, or a point the two sheets share as one contact, which is on
+                // their crossing only at the pinch.
+                if into
+                    .as_ref()
+                    .is_some_and(|m| m.p.dist(z.p) <= at + SAME || self.one_contact(sys, &w))
+                {
+                    continue;
+                }
+                if first && from && at <= SAME {
+                    // It starts on this border: the way to go is the one into the sheet.
+                    if wrong {
+                        return Ok(Step::None);
+                    }
+                    continue;
+                }
+                // Come in over it from where its sheet bounds nothing.
+                if first && want * vals[k] < 0.0 {
                     return Ok(Step::None);
                 }
-                continue;
+                // A face tangent to a held one along an edge has its bend come to nothing there too: it is
+                // the edge the curve ends at, not a fold.
+                let fold = |k: usize| matches!(borders[k].1, Con::Bend(_));
+                let nearer = |b: &(f64, Node, usize)| match (fold(k), fold(b.2)) {
+                    (false, true) => at <= b.0 + SAME,
+                    (true, false) => at + SAME < b.0,
+                    _ => at < b.0,
+                };
+                if hit.as_ref().is_none_or(nearer) {
+                    hit = Some((at, w, k));
+                }
             }
-            // Come in over it from where its sheet bounds nothing.
-            if first && want * vals[k] < 0.0 {
+            if let (Some(w), None) = (into, &hit) {
+                if joining && first && from {
+                    let mut m = approach[0];
+                    let mut back = Vec::new();
+                    for _ in 0..HALVINGS {
+                        if m.p.dist(z.p) <= tol::LINEAR {
+                            break;
+                        }
+                        let q = std::array::from_fn(|i| z.q[i].lerp(m.q[i], 0.5));
+                        let Some(mid) = self
+                            .onto(sys, q, &[])
+                            .filter(|v| v.p.dist(z.p) < m.p.dist(z.p))
+                        else {
+                            break;
+                        };
+                        m = mid;
+                        back.push(m);
+                    }
+                    at.pending
+                        .extend(back.into_iter().rev().map(|m| (z, m, at.nodes.len())));
+                }
+                for m in approach {
+                    let prev = *at.nodes.last().unwrap();
+                    at.pending.push((prev, m, at.nodes.len()));
+                    at.nodes.push(m);
+                }
+                if joining {
+                    at.pending
+                        .push((*at.nodes.last().unwrap(), w, at.nodes.len()));
+                }
+                if touch.is_some() {
+                    // The body may hold the way there: at a pinch it is the pinch that tells.
+                    at.pending.push((z, w, at.nodes.len()));
+                }
+                return Ok(Step::Pinched(w));
+            }
+            // Before any border on the first step, the sheets must bound the solid by their own
+            // contacts; later no border has been crossed since.
+            let probe = match &hit {
+                Some((_, w, _)) => self
+                    .onto(
+                        sys,
+                        [z.q[0].lerp(w.q[0], 0.5), z.q[1].lerp(w.q[1], 0.5)],
+                        &[],
+                    )
+                    .ok_or_else(|| self.lost(sys, &z, "no middle"))?,
+                None => n,
+            };
+            if first && self.flanks(sys, &probe).is_none() {
                 return Ok(Step::None);
             }
-            // A face tangent to a held one along an edge has its bend come to nothing there too: it is
-            // the edge the curve ends at, not a fold.
-            let fold = |k: usize| matches!(borders[k].1, Con::Bend(_));
-            let nearer = |b: &(f64, Node, usize)| match (fold(k), fold(b.2)) {
-                (false, true) => at <= b.0 + SAME,
-                (true, false) => at + SAME < b.0,
-                _ => at < b.0,
+            let end = hit.as_ref().map_or(n, |x| x.1);
+            if first && from {
+                // Out of a corner the body may hold the curve at once and leave it again within the
+                // step: halfway back to the corner again and again, the nearest place it does. The
+                // places are read from the corner out, so that the first held is the nearest.
+                let mut back = Vec::new();
+                let mut m = end;
+                for _ in 0..HALVINGS {
+                    if m.p.dist(z.p) <= tol::LINEAR {
+                        break;
+                    }
+                    let to = [z.q[0].lerp(m.q[0], 0.5), z.q[1].lerp(m.q[1], 0.5)];
+                    match self
+                        .onto(sys, to, &[])
+                        .filter(|w| w.p.dist(z.p) < m.p.dist(z.p))
+                    {
+                        Some(w) => m = w,
+                        None => break,
+                    }
+                    back.push(m);
+                }
+                (at.pending).extend(back.into_iter().rev().map(|m| (z, m, at.nodes.len())));
+            }
+            at.pending.push((z, end, at.nodes.len()));
+            if let Some((_, w, k)) = hit {
+                if self.one_contact(sys, &w) {}
+                return Ok(Step::Border(w, k));
+            }
+            // Back at a start that is no corner: closed.
+            if !from && let Some(w) = self.returns(sys, &z, &n, &start) {
+                return Ok(Step::Closed(w));
+            }
+            // Past a place where its sheets are tangent, short of any border, the determinants'
+            // sense has turned about: the curve would be followed back the way it came.
+            let step = n.p - z.p;
+            let back = |w: &Node| {
+                let way = self.heading(sys, w, sense);
+                way.is_some_and(|(_, x)| x.dot(step) < 0.0)
             };
-            if hit.as_ref().is_none_or(nearer) {
-                hit = Some((at, w, k));
-            }
-        }
-        if let (Some(w), None) = (into, &hit) {
-            if touch.is_some() {
-                // The body may hold the way there: at a pinch it is the pinch that tells.
-                at.pending.push((z, w, at.nodes.len()));
-            }
-            return Ok(Step::Pinched(w));
-        }
-        // Before any border on the first step, the sheets must bound the solid by their own
-        // contacts; later no border has been crossed since.
-        let probe = match &hit {
-            Some((_, w, _)) => self
-                .onto(
-                    sys,
-                    [z.q[0].lerp(w.q[0], 0.5), z.q[1].lerp(w.q[1], 0.5)],
-                    &[],
-                )
-                .ok_or_else(|| self.lost(sys, &z, "no middle"))?,
-            None => n,
-        };
-        if first && self.flanks(sys, &probe).is_none() {
-            return Ok(Step::None);
-        }
-        let end = hit.as_ref().map_or(n, |x| x.1);
-        if first && from {
-            // Out of a corner the body may hold the curve at once and leave it again within the
-            // step: halfway back to the corner again and again, the nearest place it does. The
-            // places are read from the corner out, so that the first held is the nearest.
-            let mut back = Vec::new();
-            let mut m = end;
-            for _ in 0..HALVINGS {
-                if m.p.dist(z.p) <= tol::LINEAR {
-                    break;
-                }
-                let to = [z.q[0].lerp(m.q[0], 0.5), z.q[1].lerp(m.q[1], 0.5)];
-                match self
-                    .onto(sys, to, &[])
-                    .filter(|w| w.p.dist(z.p) < m.p.dist(z.p))
-                {
-                    Some(w) => m = w,
-                    None => break,
-                }
-                back.push(m);
-            }
-            (at.pending).extend(back.into_iter().rev().map(|m| (z, m, at.nodes.len())));
-        }
-        at.pending.push((z, end, at.nodes.len()));
-        if let Some((_, w, k)) = hit {
-            return Ok(Step::Border(w, k));
-        }
-        // Back at a start that is no corner: closed.
-        if !from && let Some(w) = self.returns(sys, &z, &n, &start) {
-            return Ok(Step::Closed(w));
-        }
-        // Past a place where its sheets are tangent, short of any border, the determinants'
-        // sense has turned about: the curve would be followed back the way it came.
-        let step = n.p - z.p;
-        let back = |w: &Node| {
-            let way = self.heading(sys, w, sense);
-            way.is_some_and(|(_, x)| x.dot(step) < 0.0)
-        };
-        if back(&z) || back(&n) {
-            let near = |p: &Point3| p.dist(n.p) <= self.side;
-            let twice = (self.sheets_of(sys).iter())
-                .filter_map(|&s| self.face_of(s))
-                .any(|f| self.ends_touch(f).is_some_and(|p| p.iter().any(near)));
-            return Err(self.lost(
+            if back(&z) || back(&n) {
+                let near = |p: &Point3| p.dist(n.p) <= self.side;
+                let twice = (self.sheets_of(sys).iter())
+                    .filter_map(|&s| self.face_of(s))
+                    .any(|f| self.ends_touch(f).is_some_and(|p| p.iter().any(near)));
+                return Err(self.lost(
  sys,
                 &n,
                 if twice {
@@ -4173,12 +4507,13 @@ impl<'a> Net<'a> {
                     "its sheets are tangent on the way there"
                 },
             ));
+            }
+            at.nodes.push(n);
+            (at.z, at.vals) = (n, v);
+            // The strays of a cubic grow with the fourth power of its length.
+            at.h = self.side.min(h * (tol::LINEAR / off).sqrt().sqrt());
+            return Ok(Step::On);
         }
-        at.nodes.push(n);
-        (at.z, at.vals) = (n, v);
-        // The strays of a cubic grow with the fourth power of its length.
-        at.h = self.side.min(h * (tol::LINEAR / off).sqrt().sqrt());
-        Ok(Step::On)
     }
 
     /// The two points where the places face `f`, a cylinder's, stands at at the motion's two ends touch,
@@ -4303,7 +4638,16 @@ impl<'a> Net<'a> {
             {
                 return Crossed::Jumped;
             }
-            let middle = self.halfway(sys, &z, &n).filter(|_| l > 2.0 * SAME);
+            let middle = self.halfway(sys, &z, &n).filter(|m| {
+                // At a fold two distinct contacts can be within SAME
+                // in space. Keep halving while the chart bracket shrinks.
+                if l > 2. * SAME {
+                    return true;
+                }
+                let width = (n.q[i] - z.q[i]).norm();
+                matches!(c, Con::Bend(_))
+                    && (m.q[i] - z.q[i]).norm().max((m.q[i] - n.q[i]).norm()) < width
+            });
             let read = middle.and_then(|m| Some((m, self.con(s, m.q[i], c)?.0)));
             let Some((m, v)) = read else {
                 // Across a knot where its face's second derivatives jump, the rate's slopes do: of a
@@ -4334,7 +4678,98 @@ impl<'a> Net<'a> {
         Crossed::Lost
     }
 
+    fn inward_fold(&self, sys: Sys, w: &Node, end: f64, f: usize) -> Option<f64> {
+        if !(end == 0. || end == 1.) {
+            return None;
+        }
+        let pose = self.carve.motion.pose_jet(Jet::var(2, end))?;
+        let point = pose.back_vector(Jet3::constant(w.p - Point3::ZERO) - pose.t);
+        let level = self.level(f, point).0;
+        if !(level.d([0, 0, 3]) * (1. - 2. * end) < 0.) {
+            return None;
+        }
+        let t = self.deepest_about(sys, w.p, end);
+        let far = w.p.norm() + self.carve.pose(t).inverse().t.norm() + self.carve.size;
+        let depth = self.carve.exact(w.p, t, SAME).0;
+        (depth > level.value().abs() + ROUNDED * far).then_some(t)
+    }
+
+    // On the return to an inward cap fold the cap rate changes sign before
+    // the two contacts coincide. Space can turn back before they meet.
+    // Bracket the rate in the time of the grazing contact instead.
+    fn cap_before_pinch(
+        &self,
+        sys: Sys,
+        nodes: &[Node],
+        w: Node,
+        end: f64,
+        f: usize,
+        i: usize,
+    ) -> Option<(usize, Node)> {
+        let sheets = self.sheets_of(sys);
+        let j = 1 - i;
+        let time = |n: &Node| Some(self.sheets[sheets[i]].instant(n.q[i])?.0);
+        let rate =
+            |n: &Node| Some(self.leaves(f, end) * self.con(sheets[j], n.q[j], Con::Rate(f))?.0);
+        let mut b = w;
+        for (k, &a) in nodes.iter().enumerate().rev() {
+            if rate(&a)? <= 0. {
+                b = a;
+                continue;
+            }
+            let mut l = a;
+            for _ in 0..HALVINGS {
+                let (u, v) = (time(&l)?, time(&b)?);
+                let t = (u + v) * 0.5;
+                if t == u || t == v {
+                    break;
+                }
+                let q = std::array::from_fn(|n| l.q[n].lerp(b.q[n], 0.5));
+                let z = self.onto(sys, q, &[(i, Con::Tau(t))])?;
+                if !self.charted(sys, &z) || self.one_contact(sys, &z) {
+                    break;
+                }
+                if rate(&z)? <= 0. {
+                    b = z
+                } else {
+                    l = z
+                }
+                if rate(&b)? < 0. {
+                    let share = rate(&l)? / (rate(&l)? - rate(&b)?);
+                    let q = std::array::from_fn(|n| l.q[n].lerp(b.q[n], share));
+                    if let Some(hit) = self.onto(sys, q, &[(j, Con::Rate(f))])
+                        && (time(&hit)? - time(&l)?) * (time(&hit)? - time(&b)?) <= 0.
+                        && self.charted(sys, &hit)
+                        && !self.one_contact(sys, &hit)
+                        && self.con(sheets[i], hit.q[i], Con::Bend(f))?.0 > 0.
+                    {
+                        return Some((k, hit));
+                    }
+                }
+            }
+            break;
+        }
+        None
+    }
+
     fn end_pinched(&self, sys: Sys, mut nodes: Vec<Node>, w: Node) -> Result<(Vec<Node>, Stop)> {
+        if let Some(Pinch::Fold(end, f, i)) = self.pinch(sys)
+            && self.inward_fold(sys, &w, end, f).is_some()
+        {
+            let hit = self.cap_before_pinch(sys, &nodes, w, end, f, i);
+
+            let (k, z) =
+                hit.ok_or_else(|| self.lost(sys, &w, "no rate crossing before an inward fold"))?;
+            let cs = self
+                .contacts(sys, &z)
+                .ok_or_else(|| self.lost(sys, &z, "missing return contacts"))?;
+            if self.buried(z.p)?.is_some() {
+                return Err(self.lost(sys, &z, "buried return"));
+            }
+            nodes.truncate(k + 1);
+            nodes.push(z);
+            return Ok((nodes, Stop::At(z, cs)));
+        }
         if self.buried(w.p)?.is_some() {
             return Err(unsupported(&format!(
                 "the two contacts of {} run into one inside the solid at {:?}",
@@ -4456,6 +4891,7 @@ impl<'a> Net<'a> {
         };
         let mid = q[0].lerp(near, 0.5);
         match m {
+            Pinch::Join(e, i) => self.joined_fold(sys, e, i, q),
             Pinch::End(end, f, i) | Pinch::Fold(end, f, i) => {
                 let (cap, edge) = if i == 1 { (a, b) } else { (b, a) };
                 let from = self.sheets[edge].at_instant(end, q[i]);
@@ -4464,7 +4900,18 @@ impl<'a> Net<'a> {
                     Pinch::Fold(..) => Con::Bend(f),
                     _ => Con::Rate(f),
                 };
-                let w = self.onto(Sys::On(edge, Con::Tau(end)), [from, from], &[(0, more)])?;
+                let place = self.sheets[edge].point(q[i])?;
+                let w = self
+                    .end_curves(edge, end)
+                    .into_iter()
+                    .filter_map(|on| {
+                        let at = match on {
+                            Sys::On(_, Con::CapBranch(_, true)) => Vec2::new(0., q[i].y),
+                            _ => from,
+                        };
+                        self.onto(on, [at; 2], &[(0, more)])
+                    })
+                    .min_by(|u, v| u.p.dist(place).total_cmp(&v.p.dist(place)))?;
                 let y = self.sheets[edge].generator(w.q[0])?.1;
                 let c = self.inverse(cap, end, y, Some(q[1 - i]))?;
                 self.node(sys, if i == 1 { [c, w.q[0]] } else { [w.q[0], c] })
@@ -4767,11 +5214,37 @@ impl<'a> Net<'a> {
     /// found run into the pinch itself. Neither contact passes a fold on the way to a swallowtail:
     /// where one's bend changes its sign the points found are another pair's.
     fn runs_into(&self, sys: Sys, z: &Node, way: Vec3) -> Option<Node> {
-        let m = self.pinch(sys).filter(|m| m.turns())?;
+        let m = self
+            .pinch(sys)
+            .filter(|m| m.turns() || matches!(m, Pinch::Fold(..)))?;
         let w = self
             .pinched(sys, m, z.q)
             .filter(|w| (w.p - z.p).dot(way) > 0.0)?;
         let sheets = self.sheets_of(sys);
+        if let Pinch::Fold(end, f, i) = m {
+            let sh = &self.sheets[sheets[i]];
+            // A zero of the extended surface can be beyond a trim.
+            // There is then a side to meet before the contacts coalesce.
+            if !self.on_face(f, sh.generator(w.q[i])?.1) {
+                return None;
+            }
+            let mut z = *z;
+            for _ in 0..HALVINGS {
+                let d = z.p.dist(w.p);
+                if d <= SAME {
+                    return Some(w);
+                }
+                let t = sh.instant(z.q[i])?.0;
+                let mid = t + (end - t) * 0.5;
+                let q = [z.q[0].lerp(w.q[0], 0.5), z.q[1].lerp(w.q[1], 0.5)];
+                let half = self.onto(sys, q, &[(i, Con::Tau(mid))])?;
+                if half.p.dist(w.p) >= d || !self.charted(sys, &half) {
+                    return None;
+                }
+                z = half;
+            }
+            return None;
+        }
         let gap =
             |n: &Node| (self.on_first(sys, n)).map_or(f64::INFINITY, |q| (q[1] - q[0]).norm());
         let folds = |n: &Node| match m {
@@ -4826,6 +5299,33 @@ impl<'a> Net<'a> {
         let Some((tau, y)) = self.sheets[a].generator(w.q[0]) else {
             return Ok(None);
         };
+        if let Pinch::Join(e, i) = m {
+            let result = self.parting_at(sys, w, &|h| self.from_join(sys, w, e, i, h), crew);
+
+            return result;
+        }
+        if let Pinch::Fold(end, f, i) = m {
+            // At a cap fold the first two time derivatives vanish.
+            // A negative cubic into the motion places the corner inside.
+            // Confirm it on the trimmed solid, allowing for the residual
+            // of the solved corner as well as coordinate rounding.
+            if self.inward_fold(sys, &w, end, f).is_some() {
+                return Ok(None);
+            }
+            // At higher order contact the return curve may have zero
+            // spatial velocity. Continue in contact time at departure.
+            let s = [a, b][i];
+            let speed = self.carve.speed(w.p);
+            let at = |h: f64| {
+                let t = end + (h / speed).min(0.5).copysign(0.5 - end);
+                let mut q = w.q;
+                let (_, dt) = self.sheets[s].instant(q[i])?;
+                q[i] = q[i] + dt * ((t - end) / dt.dot(dt));
+                let z = self.onto(sys, q, &[(i, Con::Tau(t))])?;
+                (z.p.dist(w.p) > SAME && self.charted(sys, &z)).then_some(z)
+            };
+            return self.parting_at(sys, w, &at, crew);
+        }
         if let Pinch::Across(end, _, i) = m {
             // The point's place in the body at the end lies past the edge on its way through the body,
             // and the one it touched before on the near side: from as far off either way.
@@ -5009,6 +5509,7 @@ impl<'a> Net<'a> {
     /// the curve it is looked for on, or nearer its other end, and no step is longer; what lies farther is
     /// no answer, and the curve is refused as lost.
     fn third_at(&self, sys: Sys, bad: Node, t: f64) -> Result<Option<(Node, Contact)>> {
+        let initial = t;
         let t = self.deepest_about(sys, bad.p, t);
         let y = self.carve.motion.rate(t).0.inverse().point(bad.p);
         let sheets = self.sheets_of(sys);
@@ -5033,6 +5534,7 @@ impl<'a> Net<'a> {
             named.extend(self.faces[f].still.and_then(|at| self.cap_sheet(f, at)));
         }
         let mut best: Option<(f64, Node, Contact)> = None;
+
         for c in named {
             let Some(q) = self.inverse(c, t, y, None) else {
                 continue;
@@ -5047,10 +5549,12 @@ impl<'a> Net<'a> {
             }
             // Told from the contact it may run into, where there is one.
             let i = (0..sheets.len()).find(|&i| self.shared(sheets[i], c).is_some());
+
             let Some((w, more)) = self.third(sys, &bad, i.unwrap_or(0), c, q, t) else {
                 continue;
             };
             let far = w.p.dist(bad.p);
+
             if far > self.side || best.as_ref().is_some_and(|b| b.0 <= far) {
                 continue;
             }
@@ -5081,7 +5585,7 @@ impl<'a> Net<'a> {
         let mut qs = from.q[..sheets.len()].to_vec();
         qs.push(q);
         meet.push((i, sheets.len()));
-        self.solve(&all, &mut qs, &meet, &cons)?;
+        self.solve(&all, &mut qs, &meet, &cons).or_else(|| None)?;
         let w = self.node(sys, [qs[0], qs[sheets.len() - 1]])?;
         let qc = qs[sheets.len()];
         let (tau, y) = match self.held_face(c) {
@@ -5092,6 +5596,7 @@ impl<'a> Net<'a> {
         let twice = |o: &Contact| {
             o.y.dist(y) <= SAME && (o.tau - tau).abs() * self.carve.speed(w.p) <= SAME
         };
+
         (self.held(c, qc, y) && !self.contacts(sys, &w)?.iter().any(twice))
             .then_some((w, Contact { tau, y }))
     }
@@ -5327,7 +5832,9 @@ impl<'a> Net<'a> {
                             out.push((Sys::On(s, Con::Part(f, true)), [q, q]));
                         }
                         if let Some(end) = at_end {
-                            out.push((Sys::On(s, Con::Tau(end)), [q, q]));
+                            for sys in self.end_curves(s, end) {
+                                out.push((sys, [q, q]));
+                            }
                         }
                     }
                 }
@@ -5627,6 +6134,9 @@ impl<'a> Net<'a> {
         }
         for c in contacts {
             let (fs, es) = self.parts(c.y, tol::LINEAR);
+            for &e in &es {
+                self.join_jobs(p, c, e, &mut out);
+            }
             let mut pairs: Vec<Sys> = Vec::new();
             let swept: Vec<usize> = es
                 .iter()
@@ -5682,7 +6192,7 @@ impl<'a> Net<'a> {
                 else {
                     continue;
                 };
-                if !m.tangent() {
+                if !m.tangent() && !matches!(m,Pinch::Fold(t,_,_) if t==0. || t==1.) {
                     let Some((_, x)) = self.tangent(sys, &w) else {
                         continue;
                     };
@@ -6623,3 +7133,259 @@ fn passes(nodes: &[Node], p: Point3, within: f64) -> bool {
 fn off_chord(p: Point3, a: Point3, b: Point3) -> f64 {
     p.dist(on_segment(p, a, b))
 }
+
+impl Net<'_> {
+    pub(super) fn start_events(
+        &mut self,
+        events: &[(f64, Point3)],
+        pairs: &[[(f64, Point3); 2]],
+        crew: &Crew,
+    ) -> Result<()> {
+        let mut todo = vec![];
+        for &(tau, y) in events {
+            let p = self.carve.pose(tau).point(y);
+            if self.buried(p)?.is_none() {
+                self.corner(p, vec![Contact { tau, y }], &mut todo);
+            }
+        }
+        for &[(tau, y), (s, x)] in pairs {
+            let p = self.carve.pose(tau).point(y);
+            assert!(p.dist(self.carve.pose(s).point(x)) <= tol::LINEAR);
+            if self.buried(p)?.is_none() {
+                self.corner(
+                    p,
+                    vec![Contact { tau, y }, Contact { tau: s, y: x }],
+                    &mut todo,
+                );
+            }
+        }
+        let seeds = todo.len();
+        self.spread(todo, crew)?;
+
+        self.discover_charts(crew)
+    }
+    pub(super) fn finish_events(&mut self, tracks: &[Track], crew: &Crew) -> Result<()> {
+        self.follow_tracks(tracks, crew)?;
+        self.cut_at_corners()?;
+        self.drop_hidden();
+        self.periodic_vertices();
+        Ok(())
+    }
+    pub(super) fn ensure_exposed(&self) -> Result<()> {
+        if self.curves.is_empty() {
+            return Err(unsupported("no exposed contact component"));
+        }
+        Ok(())
+    }
+    pub(super) fn integral_control(
+        &self,
+        s: usize,
+        q: Vec2,
+        f: usize,
+        at: f64,
+        order: i32,
+    ) -> Option<(f64, Vec2, f64)> {
+        let sh = &self.sheets[s];
+        let p = sh.jet(q)?;
+        let height = |t: f64| -> Option<Jet> {
+            let pose = sh.motion.pose_jet(Jet::var(2, t))?;
+            Some(self.level(f, pose.back_vector(p - pose.t)).0)
+        };
+        let (tau, way) = sh.instant(q)?;
+        let a = at - tau;
+        let Some(rules) = self.rules(f, p.value(), (at, a), 10 + order) else {
+            let mut l = height(at)?;
+            if self.edge_of(s).is_some() {
+                l = l - self.level(f, sh.generator_jet(q)?.1).0;
+            }
+            let (k, d) = (a.powi(order), l.grad());
+            let v = l.value() / k;
+            let turn = f64::from(order) * v / a;
+            return Some((
+                v,
+                Vec2::new(d[0], d[1]) * (1.0 / k) + way * turn,
+                d[2] / k - turn,
+            ));
+        };
+        let (mut v, mut g, mut end) = (0.0, Vec2::ZERO, 0.0);
+        for (x, w) in rules {
+            let mut w = w;
+            if order == 3 {
+                let l = self.drift(f, p, Jet::var(2, tau + a * x))?;
+                let d = l.grad();
+                w *= 0.5 * (1.0 - x) * (1.0 - x);
+                v += w * l.value();
+                g = g + (Vec2::new(d[0], d[1]) + way * ((1.0 - x) * d[2])) * w;
+                end += w * x * d[2];
+                continue;
+            }
+            let mut l = height(tau + a * x)?;
+            for _ in 0..order {
+                l = l.diff(2);
+            }
+            if order == 2 {
+                w *= 1.0 - x;
+            }
+            let d = l.grad();
+            v += w * l.value();
+            g = g + (Vec2::new(d[0], d[1]) + way * ((1.0 - x) * d[2])) * w;
+            end += w * x * d[2];
+        }
+        if order == 2 && self.faces[f].still == Some(at) && self.edge_of(s).is_some() {
+            let (c, d) = self.con(s, q, Con::Rate(f))?;
+            (v, g) = (v + c, g + d);
+        }
+        Some((v, g, end))
+    }
+}
+// D(X)=(exp(-d T)X-X)/d, evaluated without subtracting positions.
+// Return D, its spatial linear part and the derivative in d.
+fn plane_step(
+    t: crate::sweep::solid::motion::Twist,
+    d: f64,
+) -> impl Fn(Vec3, bool) -> (Vec3, Vec3) {
+    let w = t.omega;
+    let speed = w.norm();
+    let z = d * speed;
+    let sinc = |x: f64| if x == 0. { 1. } else { x.sin() / x };
+    let s = sinc(z);
+    let h = sinc(0.5 * z);
+    let c = 0.5 * h * h;
+    // Below a radian the derivative series alternates with
+    // decreasing terms. The first omitted term bounds the tail.
+    let ds = if z.abs() <= 1. {
+        let mut term = -z / 3.;
+        let mut sum = term;
+        let mut k = 1.;
+        loop {
+            term *= -z * z / (2. * k * (2. * k + 3.));
+            if term.abs() <= f64::EPSILON * sum.abs() {
+                break;
+            }
+            sum += term;
+            k += 1.;
+        }
+        sum
+    } else {
+        (z.cos() - s) / z
+    };
+    let along = if speed == 0. {
+        t.v
+    } else {
+        let axis = w / speed;
+        axis * axis.dot(t.v)
+    };
+    move |p, point| {
+        let v = w.cross(p) + if point { t.v - along } else { Vec3::ZERO };
+        let b = w.cross(v);
+        let shift = if point { along } else { Vec3::ZERO };
+        (b * (d * c) - v * s - shift, b * (s - c) - v * (speed * ds))
+    }
+}
+fn plane_contact(
+    first: &crate::sweep::Motion,
+    last: &crate::sweep::Motion,
+    q: Vec2,
+    at: f64,
+    curve: &Curve,
+    n: Vec3,
+) -> Option<(f64, Vec2, f64)> {
+    use crate::sweep::solid::motion::Twist;
+    let (a, b) = (first.steady()?, last.steady()?);
+    let pose = first.rate(q.x).0;
+    let inv = pose.inverse();
+    let b = Twist {
+        omega: inv.vector(b.omega),
+        v: inv.vector(b.at(pose.t)),
+    };
+    let d = at - q.x;
+    let (y, dy) = curve.d1(q.y);
+    let da = plane_step(a, d);
+    let db = plane_step(b, d);
+    let rotate = |v: Vec3| v + da(v, false).0 * d;
+    let (u, du) = da(y, true);
+    let (v, dv) = db(y, true);
+    let val = u + rotate(v);
+    let end = du + rotate(dv - a.omega.cross(v));
+    // At fixed d the inner increment is conjugated by the
+    // first pose. Differentiate both sides of that conjugation.
+    let change = rotate(db(a.at(y), false).0 - a.omega.cross(v));
+    let slope = da(dy, false).0 + rotate(db(dy, false).0);
+    Some((
+        n.dot(val),
+        Vec2::new(n.dot(change - end), n.dot(slope)),
+        n.dot(end),
+    ))
+}
+// E_T(y) = (exp(-dT)y - y + d T(y))/d²
+//        = c W T(y) - d k W² T(y), W v = omega cross v.
+fn second_step(w: Vec3, d: f64) -> impl Fn(Vec3) -> (Vec3, Vec3) {
+    let speed = w.norm();
+    let z = speed * d;
+    let (c, dc, k, dk) = if z.abs() <= 1. {
+        // c=sum (-z²)^j/(2j+2)!; k=sum (-z²)^j/(2j+3)!.
+        // dc is dc/dz, dk is d(zk)/dz. Accumulate without division by z.
+        let (mut c, mut dc, mut k, mut dk) = (0.5, 0., 1. / 6., 1. / 6.);
+        let mut term = 0.5;
+        let mut j = 2.;
+        loop {
+            let prior = -z * term / ((j + 1.) * (j + 2.));
+            term = prior * z;
+            let delta = [term, j * prior, term / (j + 3.), (j + 1.) * term / (j + 3.)];
+            let next = (c + delta[0], dc + delta[1], k + delta[2], dk + delta[3]);
+            if next == (c, dc, k, dk) {
+                break next;
+            }
+            (c, dc, k, dk) = next;
+            j += 2.;
+        }
+    } else {
+        let s = z.sin() / z;
+        let c = 2. * ((0.5 * z).sin() / z).powi(2);
+        let k = (1. - s) / (z * z);
+        (c, (s - 2. * c) / z, k, (s - z.cos()) / (z * z) - k)
+    };
+    move |u| {
+        let v = w.cross(u);
+        let b = w.cross(v);
+        (v * c - b * (d * k), v * (speed * dc) - b * dk)
+    }
+}
+fn second_contact(sh: &ExactSheet, q: Vec2, at: f64, n: Vec3) -> Option<(f64, Vec2, f64)> {
+    use crate::sweep::solid::motion::Twist;
+    let crate::sweep::Motion::Then(first, last) = &sh.motion else {
+        return None;
+    };
+    let (_, y, yt, yu) = sh.plane_line(q)?;
+    let (a, b) = (first.steady()?, last.steady()?);
+    let pose = first.rate(q.x).0;
+    let inv = pose.inverse();
+    let b = Twist {
+        omega: inv.vector(b.omega),
+        v: inv.vector(b.at(pose.t)),
+    };
+    let d = at - q.x;
+    let da = plane_step(a, d);
+    let ea = second_step(a.omega, d);
+    let eb = second_step(b.omega, d);
+    let wa = |u| a.omega.cross(u);
+    let wb = |u| b.omega.cross(u);
+    let rotate = |u: Vec3| u + da(u, false).0 * d;
+    let (ay, by) = (a.at(y), b.at(y));
+    let (u, du) = ea(ay);
+    let (v, dv) = eb(by);
+    // E_AB = E_A + R_A E_B - D_A(linear) B(y).
+    let (h, dh) = da(by, false);
+    let val = u + rotate(v) - h;
+    let end = du + rotate(dv - wa(v)) - dh;
+    let slope = ea(wa(yu)).0 + rotate(eb(wb(yu)).0) - da(wb(yu), false).0;
+    let by_t = wb(yt + ay) - wa(by);
+    let change = ea(wa(yt)).0 + rotate(eb(wb(yt + ay)).0 - wa(v)) - da(by_t, false).0;
+    Some((
+        n.dot(val),
+        Vec2::new(n.dot(change - end), n.dot(slope)),
+        n.dot(end),
+    ))
+}
+
+include!("discovery.rs");

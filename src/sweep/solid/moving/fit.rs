@@ -333,6 +333,26 @@ pub(in crate::sweep::solid) fn carried(
     let Ok(piece) = curve.segment(lo.y.max(a), hi.y.min(b)) else {
         return Ok(None);
     };
+    // A cut can snap inward to a nearby knot. Include the adjoining
+    // span in that case: it may be a different polynomial.
+    let (l, h) = piece.domain();
+    let piece = if l > lo.y.max(a) || h < hi.y.min(b) {
+        let start = curve
+            .knots()
+            .iter()
+            .copied()
+            .rfind(|&t| t <= lo.y.max(a))
+            .unwrap_or(a);
+        let end = curve
+            .knots()
+            .iter()
+            .copied()
+            .find(|&t| t >= hi.y.min(b))
+            .unwrap_or(b);
+        curve.segment(start, end)?
+    } else {
+        piece
+    };
     let net = Net {
         degree: piece.degree(),
         knots: piece.knots(),
@@ -372,7 +392,7 @@ pub(in crate::sweep::solid) fn carried_rational(
         pts: piece.control_points(),
         weights: piece.weights(),
     };
-    let (lo, hi) = (Vec2::new(lo.x, a), Vec2::new(hi.x, b));
+    let (lo, hi) = (Vec2::new(lo.x, a.min(lo.y)), Vec2::new(hi.x, b.max(hi.y)));
     carried_net(&net, &|y| curve.eval(y), pose, lo, hi, sites, drops).map(Some)
 }
 
@@ -403,6 +423,8 @@ struct Net<'a> {
     weights: Option<&'a [f64]>,
 }
 
+include!("continued.rs");
+
 fn carried_net(
     net: &Net,
     curve: &dyn Fn(f64) -> Point3,
@@ -412,6 +434,20 @@ fn carried_net(
     sites: &[Vec2],
     drops: &[Vec2],
 ) -> Result<Surface> {
+    let extended;
+    let over;
+    let net = if lo.y < net.knots[net.degree] || hi.y > net.knots[net.pts.len()] {
+        extended = continued(net, (lo.y, hi.y))?;
+        over = Net {
+            degree: extended.degree(),
+            knots: extended.knots(),
+            pts: extended.control_points(),
+            weights: extended.weights(),
+        };
+        &over
+    } else {
+        net
+    };
     let pts = net.pts;
     let mut xs = through(
         (0..=SPANS)
@@ -610,6 +646,14 @@ fn grid(map: &dyn Fn(Vec2) -> Point3, xs: &[f64], ys: &[f64]) -> Result<NurbsSur
     let cv = cols[0].ctrl.len();
     let mut ctrl = Vec::with_capacity(cu * cv);
     for c in &cols {
+        if c.ctrl
+            .iter()
+            .any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite())
+        {
+            return Err(Error::Numerical(
+                "nonfinite swept surface control point".into(),
+            ));
+        }
         ctrl.extend_from_slice(&c.ctrl);
     }
     NurbsSurface::new(
@@ -624,7 +668,7 @@ fn grid(map: &dyn Fn(Vec2) -> Point3, xs: &[f64], ys: &[f64]) -> Result<NurbsSur
 /// Degree of the splines the grid is interpolated with where it has points enough: a quintic's
 /// error falls with the sixth power of the spacing, so a sheet that winds several turns needs far
 /// fewer spans than a cubic's.
-const DEGREE: usize = 5;
+pub(in crate::sweep::solid) const DEGREE: usize = 5;
 
 /// A B-spline's degree, knots and control points.
 struct Spline {

@@ -247,6 +247,8 @@ fn settled<const K: usize>(
     std::array::from_fn(|i| x[i] + y[i])
 }
 
+include!("period_domain.rs");
+
 /// `∬ F du dv` over the face's trimmed parameter domain, through Green's theorem, each value to
 /// its own tolerance in `tol`. `inner` is the integral along the inner parameter, from `lo` to
 /// `to` at `at`. Once `halted` says so, the coedges left are not integrated, and the sum means
@@ -262,6 +264,9 @@ fn face_sum<const K: usize>(
     rel: f64,
     halted: &dyn Fn() -> bool,
 ) -> [f64; K] {
+    if let Some(result) = full_period(b, f, inner_v, inner, tol, rel, halted) {
+        return result;
+    }
     let mut total = [0.0; K];
     let (tables, holds) = (pcurve_tables(b, f), face_side_holds(b, f));
     for ((&lp, tables), holds) in b.face(f).loops.iter().zip(tables).zip(holds) {
@@ -312,6 +317,18 @@ fn face_integrals_anew(
     scale: f64,
     rel: f64,
 ) -> Result<(f64, f64)> {
+    face_rule(ctx, b, f, c, scale, rel, true)
+}
+
+fn face_rule(
+    ctx: &Ctx,
+    b: &Brep,
+    f: FaceId,
+    c: Point3,
+    scale: f64,
+    rel: f64,
+    area: bool,
+) -> Result<(f64, f64)> {
     // The rules along each coedge poll before each piece and each halving, a few dozen values
     // apart. Once the run is canceled no piece is integrated further, and the integral unwinds in
     // a moment, to be thrown away. Its parameter curves' tables are worked out before any value is
@@ -339,7 +356,7 @@ fn face_integrals_anew(
     } else {
         24
     };
-    let density = |p: Point3, n: Vec3| [n.norm(), (p - c).dot(n) / 3.0];
+    let density = |p: Point3, n: Vec3| [if area { n.norm() } else { 0. }, (p - c).dot(n) / 3.0];
     // A rough integral's area is not asked for, and its rule stays as it is.
     let area_tol = rel.max(noise_floor(c, scale)) * scale * scale;
     let tail = tail_weights(24);
@@ -433,6 +450,7 @@ fn face_integrals_anew(
     let rel = rel.max(noise_floor(c, scale));
     let tol = [rel * scale * scale, rel * scale * scale * scale];
     let [a, v] = face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &halted);
+
     if stopped.get() {
         return Err(Error::Canceled);
     }
@@ -780,7 +798,7 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
             inner_v,
             order,
             (lo, at, to),
-            &density,
+            &|p, n| density(p, n),
             along,
         )
     };
@@ -801,7 +819,9 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
         across: &across,
         corner: &corner,
     };
-    face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &|| false)
+    let result = face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &|| false);
+
+    result
 }
 
 /// [`face_moments_anew`]'s inner integrals, `∫ F` from `lo` to `to` at `at`, along a straight
@@ -1597,6 +1617,37 @@ fn coedge_integral<const K: usize>(
                     let rest = if holds.is_some_and(|h| !h.is_empty()) && (folded(lo) || folded(hi))
                     {
                         held_integral(&uv_and_rate, &g, inner_v, &pieces, tol, rel, halted)
+                    } else if matches!(surface, Surface::Nurbs(_))
+                        && matches!(
+                            coedge.pcurve,
+                            PCurve::Projected { .. } | PCurve::Spline { .. }
+                        )
+                    {
+                        let extra =
+                            knot_crossings(surface, table, (a, z), &|t| uv_and_rate(t).0, halted);
+
+                        // Divide each original piece's error allowance among its subpieces.
+                        let mut total = [0.0; K];
+                        let mut spans = Vec::new();
+                        for w in pieces.windows(2) {
+                            if halted() {
+                                break;
+                            }
+                            let first = extra.partition_point(|&x| x <= w[0]);
+                            let end = extra.partition_point(|&x| x < w[1]);
+                            spans.clear();
+                            spans.push(w[0]);
+                            if first < end {
+                                spans.extend_from_slice(&extra[first..end]);
+                            }
+                            spans.push(w[1]);
+                            let share = tol.map(|t| t / (spans.len() - 1) as f64);
+                            let part = integrate_pieces(&f, &spans, share, rel, halted);
+                            for i in 0..K {
+                                total[i] += part[i];
+                            }
+                        }
+                        total
                     } else {
                         integrate_pieces(&f, &pieces, tol, rel, halted)
                     };
@@ -1684,6 +1735,85 @@ fn coedge_integral<const K: usize>(
     } else {
         sum
     }
+}
+
+/// Where a curved parameter curve crosses its surface's knot lines, `table` its [`pcurve_tables`]
+/// entry from the edge parameter `a` to `z` and `uv` its parameters at an edge parameter: each
+/// found between two entries that lie either side of a knot line, by bisection to the last bit on
+/// which side `uv` lies. Along each piece between them the inner integral is one polynomial piece
+/// of the surface's along the outer parameter, and the curve's foot a smooth function of its point.
+///
+/// One that crosses a line and back between two entries is not found: the rules settle its piece by
+/// halving, as they do every crossing without these. A periodic parameter that wraps between two
+/// entries, by more than half its period, is not looked at there.
+fn knot_crossings(
+    surface: &Surface,
+    table: &[Vec2],
+    (a, z): (f64, f64),
+    uv: &dyn Fn(f64) -> Vec2,
+    halted: &dyn Fn() -> bool,
+) -> Vec<f64> {
+    if table.len() != TABLE + 1 {
+        return Vec::new();
+    }
+    let at = |k: usize| {
+        if k == TABLE {
+            z
+        } else {
+            a + (z - a) * k as f64 / TABLE as f64
+        }
+    };
+    let mut out = Vec::new();
+    for k in 0..TABLE {
+        let (p, q) = (table[k], table[k + 1]);
+        for (along_u, x, y, period) in [
+            (true, p.x, q.x, surface.u_period()),
+            (false, p.y, q.y, surface.v_period()),
+        ] {
+            if period.is_some_and(|w| (y - x).abs() > 0.5 * w) {
+                continue;
+            }
+            let (lo, hi) = (x.min(y), x.max(y));
+            let knots = if along_u {
+                surface.u_breakpoints(lo, hi)
+            } else {
+                surface.v_breakpoints(lo, hi)
+            };
+            for knot in knots {
+                if halted() {
+                    return Vec::new();
+                }
+                let below = |t: f64| {
+                    let w = uv(t);
+                    (if along_u { w.x } else { w.y }) < knot
+                };
+                let (mut from, mut to) = (at(k), at(k + 1));
+                let first = below(from);
+                if below(to) == first {
+                    continue;
+                }
+                loop {
+                    let m = 0.5 * from + 0.5 * to;
+                    if !m.is_finite() {
+                        break;
+                    }
+                    if m == from || m == to {
+                        break;
+                    }
+                    if below(m) == first {
+                        from = m;
+                    } else {
+                        to = m;
+                    }
+                }
+                out.push(from);
+            }
+        }
+    }
+    out.retain(|&t| a.min(z) < t && t < a.max(z));
+    out.sort_by(f64::total_cmp);
+    out.dedup();
+    out
 }
 
 /// `∫ G dv` along a coedge from the first of `cuts` to the last, in its edge's direction, by
@@ -2243,7 +2373,13 @@ fn rough_volume_in(ctx: &Ctx, b: &Brep, f: FaceId) -> Result<FaceVolume> {
     let (anchor, scale) = face_reference(b, f);
     let v = FaceVolume {
         anchor,
-        volume: face_integrals_in(ctx, b, f, anchor, scale, ROUGH)?.1,
+        // The sign needs only the flux. Keep this reading out of the
+        // combined area and volume memo.
+        volume: if matches!(b.face(f).surface, Surface::Nurbs(_)) {
+            face_rule(ctx, b, f, anchor, scale, ROUGH, false)?.1
+        } else {
+            face_integrals_in(ctx, b, f, anchor, scale, ROUGH)?.1
+        },
         vector_area: vector_area(b, f, anchor, scale),
     };
     Ok(*memo.get_or_init(|| v))
@@ -3771,6 +3907,113 @@ mod tests {
         profile::{NamedSegment, Profile, ProfileLoop, Segment},
         sweep::extrude,
     };
+
+    // A flat spline whose parameters run unevenly along x and y, each by a cubic spline through
+    // the Greville abscissae of uneven knots warped by a cubic: its points are those of the plane,
+    // but its rates change their third derivatives at every knot. A circle on it crosses each knot
+    // line as often as it crosses the line of points that knot maps to, twice inside the circle's
+    // span of x or y, and each crossing is found where the foot is on the line. The disc's area
+    // is πr² and its flux from one below the plane πr²/3.
+    #[test]
+    fn a_projected_circle_on_a_spline_is_cut_where_it_crosses_the_knot_lines() {
+        use crate::geom::{Circle, NurbsSurface};
+        use crate::sew::{Piece, Span};
+        let knots = |inner: &[f64]| {
+            let mut k = vec![0.0; 4];
+            k.extend_from_slice(inner);
+            k.extend([1.0; 4]);
+            k
+        };
+        let (ku, kv) = (
+            knots(&[0.15, 0.3, 0.42, 0.6, 0.71, 0.88]),
+            knots(&[0.2, 0.33, 0.5, 0.64, 0.8]),
+        );
+        let greville = |k: &[f64]| -> Vec<f64> {
+            (0..k.len() - 4)
+                .map(|i| (k[i + 1] + k[i + 2] + k[i + 3]) / 3.0)
+                .collect()
+        };
+        let warp = |g: f64| 4.0 * g + 0.6 * g * g * g;
+        let (xs, ys) = (greville(&ku), greville(&kv));
+        let mut net = Vec::new();
+        for &x in &xs {
+            for &y in &ys {
+                net.push(Vec3::new(warp(x), warp(y), 0.0));
+            }
+        }
+        let shape = (xs.len(), ys.len());
+        let n = NurbsSurface::new((3, 3), (ku.clone(), kv.clone()), shape, net, None).unwrap();
+        let (cx, cy, r) = (2.31, 2.07, 1.53);
+        let circle = Curve::Circle(Circle {
+            frame: Frame::WORLD.translated(Vec3::new(cx, cy, 0.0)),
+            radius: r,
+        });
+        let piece = Piece::bounded(
+            Surface::Nurbs(Box::new(n.clone())),
+            vec![vec![Span::new(circle, 0.0, TAU)]],
+            "disc",
+        );
+        let name = crate::topo::FaceName::new("disc", "top");
+        let b = crate::sew::sheet_of(&Ctx::NONE, &piece, name).unwrap();
+        let f = b.face_ids().next().unwrap();
+        let surface = &b.face(f).surface;
+        // The knot lines' places in x and in y, and how many times the circle crosses them.
+        let lines = |k: &[f64], along_u: bool| -> Vec<f64> {
+            let inner = &k[4..k.len() - 4];
+            (inner.iter())
+                .map(|&t| {
+                    if along_u {
+                        n.eval(t, 0.5).x
+                    } else {
+                        n.eval(0.5, t).y
+                    }
+                })
+                .collect()
+        };
+        let (at_x, at_y) = (lines(&ku, true), lines(&kv, false));
+        let want = 2 * at_x.iter().filter(|&&x| (x - cx).abs() < r).count()
+            + 2 * at_y.iter().filter(|&&y| (y - cy).abs() < r).count();
+        assert!(want >= 12);
+        let mut found = 0;
+        let tables = pcurve_tables(&b, f);
+        for (&lp, tables) in b.face(f).loops.iter().zip(tables) {
+            for (&co, table) in b.lp(lp).coedges.iter().zip(tables) {
+                let (t0, t1) = b.edge(b.coedge(co).edge).range;
+                let ends = if b.coedge(co).reversed {
+                    (t1, t0)
+                } else {
+                    (t0, t1)
+                };
+                let uv = |t: f64| b.coedge_uvs(co, &[t])[0];
+                for t in knot_crossings(surface, table, ends, &uv, &|| false) {
+                    let q = uv(t);
+                    let on = |k: &[f64], x: f64| k.iter().any(|&k| (k - x).abs() <= 1e-12);
+                    assert!(
+                        on(&ku, q.x) || on(&kv, q.y),
+                        "{q:?} at {t} is on no knot line"
+                    );
+                    found += 1;
+                }
+            }
+        }
+        assert_eq!(found, want);
+        let disc = std::f64::consts::PI * r * r;
+        let c = Point3::new(cx, cy, -1.0);
+        let (area, flux) = face_integrals(&b, f, c, 4.0, EXACT);
+        let moments = face_moments_anew(&b, f, c, 4.0);
+        let measures = [
+            (area, disc),
+            (flux, disc / 3.0),
+            (moments[AREA], disc),
+            (moments[0], disc / 3.0),
+        ];
+        for (got, want) in measures {
+            assert!(
+                (got.abs() - want).abs() <= 1e-12 * want,
+                "{got} against {want}"
+            );
+        }
+    }
 
     #[test]
     fn a_short_edge_beside_a_squeezed_side_leaves_the_faces_loop_closed() {

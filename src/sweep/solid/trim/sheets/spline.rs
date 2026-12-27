@@ -542,6 +542,27 @@ pub(crate) fn height_from(surface: &Surface, out: f64, b: Jet3, foot: Vec2) -> O
 /// The parameters of the point of a spline face nearest the body point `b`, `foot` those of its value,
 /// or near them.
 pub(crate) fn foot_jet(surface: &Surface, b: Jet3, foot: Vec2) -> Option<(Jet, Jet)> {
+    // The closest point in the meridian is the orthogonal projection
+    // onto its unit ruling. Use the longitude lift nearest the given foot.
+    if let Some((frame, r, s, c)) = match surface {
+        Surface::Cylinder(a) => Some((&a.frame, a.radius, 0., 1.)),
+        Surface::Cone(a) => {
+            let (s, c) = a.half_angle.sin_cos();
+            Some((&a.frame, a.radius, s, c))
+        }
+        _ => None,
+    } {
+        let d = b - Jet3::constant(frame.origin);
+        let [x, y, z] = [frame.x, frame.y, frame.z].map(|e| d.dot(Jet3::constant(e)));
+        let rho = x * x + y * y;
+        if rho.value() <= 0. {
+            return None;
+        }
+        let u = Jet::atan2(y, x);
+        let period = std::f64::consts::TAU;
+        let lift = period * ((foot.x - u.value()) / period).round();
+        return Some((u + lift, (rho.sqrt() - Jet::constant(r)) * s + z * c));
+    }
     let s = Local::of(surface, foot)?;
     foot_from(&s, b, foot)
 }
@@ -581,8 +602,22 @@ pub(crate) struct Boxes {
     /// Along `u` and along `v`, the knots of the face at which the part ends below and above, where another
     /// goes on: its surface is the face's between them, and runs on past them as that does.
     knots: [[Option<f64>; 2]; 2],
+    /// The period of `u`, where the face is a cone's or a cylinder's and the boxes were sought over a
+    /// whole turn of it ([`whole_turn`]): the grazing set does not end at the face's seam, and neither
+    /// does a part of it.
+    turn: Option<f64>,
     /// Over the boxes, in their order.
     tree: Bvh,
+}
+
+/// The period of a cone's or a cylinder's longitude, where the face from `lo` to `hi` along it goes
+/// the whole way round, as [`Room::wraps`](super::Room::wraps) tells it of a tile.
+pub(crate) fn whole_turn(surface: &Surface, lo: f64, hi: f64) -> Option<f64> {
+    let period = match surface {
+        Surface::Cylinder(_) | Surface::Cone(_) => surface.u_period()?,
+        _ => return None,
+    };
+    (hi - lo >= period * (1.0 - tol::ANGULAR)).then_some(period)
 }
 
 /// Boxes as [`Boxes`] has them, over the face's parameters and the motion's instants in turn.
@@ -602,6 +637,34 @@ fn tree_of(boxes: &Spans) -> Bvh {
 type Leaning = [(f64, [f64; 3]); 3];
 
 impl Boxes {
+    // For a first harmonic in longitude or an affine function on a
+    // ruling there is at most one simple root of each sign (modulo
+    // the period). Its chart continues across box and longitude cuts.
+    pub(crate) fn branch(
+        along: usize,
+        rising: bool,
+        boxes: Spans,
+        (lo, hi): ([f64; 3], [f64; 3]),
+        share: [f64; 3],
+        turn: Option<f64>,
+    ) -> Option<Arc<Self>> {
+        if boxes.is_empty() {
+            return None;
+        }
+        Some(Arc::new(Self {
+            along,
+            rising,
+            tree: tree_of(&boxes),
+            own: boxes.len(),
+            boxes,
+            lo,
+            hi,
+            share,
+            steep: true,
+            knots: [[None; 2]; 2],
+            turn,
+        }))
+    }
     /// `boxes`, sought over `lo` to `hi`, parted into those that touch; and with each part, of the boxes
     /// `beside`, where the rate is as monotone but which belong to no part, those that touch it, so that
     /// it goes on a little past its own.
@@ -612,9 +675,24 @@ impl Boxes {
         (lo, hi): ([f64; 3], [f64; 3]),
         (steep, share): (bool, [f64; 3]),
         knots: [[Option<f64>; 2]; 2],
+        turn: Option<f64>,
     ) -> Vec<Arc<Boxes>> {
         let tree = tree_of(&boxes);
         let around = tree_of(&beside);
+        // Round a whole turn the two ends of `u` are one line of the face, its seam: a box that ends
+        // on it at the one touches every box that ends on it at the other over the same `v` and `τ`.
+        // The image is the box's own side on the seam, set at the other end, so that nothing is
+        // added to an end to find it.
+        let across = |b: &Aabb| {
+            let side = |x: f64| Aabb {
+                min: Point3::new(x, b.min.y, b.min.z),
+                max: Point3::new(x, b.max.y, b.max.z),
+            };
+            [
+                (turn.is_some() && b.min.x == lo[0]).then(|| side(hi[0])),
+                (turn.is_some() && b.max.x == hi[0]).then(|| side(lo[0])),
+            ]
+        };
         let mut left = vec![true; boxes.len()];
         let mut out = Vec::new();
         for first in (0..boxes.len()).rev() {
@@ -629,7 +707,20 @@ impl Boxes {
                 tree.query(&tree.boxes()[own[k]], &mut near);
                 near.sort_unstable();
                 own.extend(near.into_iter().filter(|&b| std::mem::take(&mut left[b])));
-                around.query(&tree.boxes()[own[k]], &mut past);
+                // `Bvh::query` empties what it is given: those beside each box are gathered, not only
+                // those beside the last.
+                let mut more = Vec::new();
+                around.query(&tree.boxes()[own[k]], &mut more);
+                past.extend(more);
+                for image in across(&tree.boxes()[own[k]]).into_iter().flatten() {
+                    let mut over = Vec::new();
+                    tree.query(&image, &mut over);
+                    over.sort_unstable();
+                    own.extend(over.into_iter().filter(|&b| std::mem::take(&mut left[b])));
+                    let mut more = Vec::new();
+                    around.query(&image, &mut more);
+                    past.extend(more);
+                }
                 k += 1;
             }
             past.sort_unstable();
@@ -648,6 +739,7 @@ impl Boxes {
                 steep,
                 share,
                 knots,
+                turn,
             }));
         }
         out
@@ -676,13 +768,47 @@ impl Boxes {
 
     /// Whether the coordinate solved for, of the coordinates `at`, is one of the face's or the motion's.
     pub(crate) fn reaches(&self, at: [f64; 3]) -> bool {
+        // Round a whole turn every longitude is the face's.
+        if self.along == 0 && self.turn.is_some() {
+            return true;
+        }
         (self.lo[self.along]..=self.hi[self.along]).contains(&at[self.along])
+    }
+
+    /// The sheet's parameters `q` with the longitude, where it is one of the two and the face goes the
+    /// whole way round it, taken whole turns to the face's own; unchanged, to the bit, where it is
+    /// there already. A curve followed across the seam carries its place a turn on, and the boxes lie
+    /// over the face's own turn alone.
+    fn home(&self, q: Vec2) -> Vec2 {
+        let Some(p) = self.turn else { return q };
+        let (lo, hi) = (self.lo[0], self.hi[0]);
+        let own = |x: f64| {
+            if (lo..=hi).contains(&x) {
+                x
+            } else {
+                (x - p * ((x - lo) / p).floor()).clamp(lo, hi)
+            }
+        };
+        match self.along {
+            2 => Vec2::new(own(q.x), q.y),
+            1 => Vec2::new(q.x, own(q.y)),
+            _ => q,
+        }
+    }
+
+    /// The longitude `u` of a closed form, a jet, by the whole turns that bring it nearest the middle
+    /// of the face's own: the same point of the surface, with the same derivatives, and one of the
+    /// face's own longitudes wherever the point is the face's.
+    fn lifted(&self, u: Jet) -> Jet {
+        let period = std::f64::consts::TAU;
+        let mid = 0.5 * (self.lo[0] + self.hi[0]);
+        u + period * ((mid - u.value()) / period).round()
     }
 
     /// The rate and its slope along `along` at the coordinates `at`; past the face's own parameters as
     /// its surface's polynomials go on.
     fn slope(&self, surface: &Surface, motion: &Motion, at: [f64; 3]) -> Option<(f64, f64)> {
-        let [u, v, tau] = at;
+        let tau = at[2];
         let on = |k: usize| {
             if k == self.along {
                 Jet::var(0, at[k])
@@ -690,7 +816,7 @@ impl Boxes {
                 Jet::constant(at[k])
             }
         };
-        let (p, n) = Local::of(surface, Vec2::new(u, v))?.jet(on(0), on(1));
+        let (p, n) = super::face_jet(surface, on(0), on(1))?;
         let (omega, vel) = if self.along == 2 {
             motion.body_twist_jet(on(2))?
         } else {
@@ -708,6 +834,8 @@ impl Boxes {
     /// or where the curve is not followed.
     fn solve(&self, surface: &Surface, motion: &Motion, q: Vec2) -> Option<f64> {
         let [a, b] = self.others();
+        // The surface and its rate are the same a whole turn on: what is solved for is too.
+        let q = self.home(q);
         let at = Vec2::new(
             q.x.clamp(self.lo[a], self.hi[a]),
             q.y.clamp(self.lo[b], self.hi[b]),
@@ -809,9 +937,40 @@ impl Boxes {
 
     /// The coordinates `(u, v, τ)` at `q`, as jets in its two.
     pub(super) fn jet(&self, surface: &Surface, motion: &Motion, q: Vec2) -> Option<[Jet; 3]> {
+        if self.along < 2 && matches!(surface, Surface::Cylinder(_) | Surface::Cone(_)) {
+            let t = Jet::var(0, q.x);
+            let form = if self.along == 0 {
+                super::ClosedForm::Across { minus: self.rising }
+            } else {
+                super::ClosedForm::Linear {
+                    v: (self.lo[1], self.hi[1]),
+                }
+            };
+            let (u, v) = super::closed_uv(
+                &form,
+                surface,
+                1.,
+                motion.body_twist_jet(t)?,
+                Jet::var(1, q.y),
+            )?;
+            if !(u.value().is_finite() && v.value().is_finite()) {
+                return None;
+            }
+            // `atan2 ± acos` runs over two turns, and the face's own longitudes over one of them.
+            let u = if self.along == 0 { self.lifted(u) } else { u };
+            if self.along == 1 {
+                let (p, n) =
+                    super::surface_jet(surface, Jet::constant(u.value()), Jet::var(0, v.value()))?;
+                let (w, l) = motion.body_twist_jet(Jet::constant(t.value()))?;
+                if (n.dot(w.cross(p) + l).grad()[0] > 0.) != self.rising {
+                    return None;
+                }
+            }
+            return Some([u, v, t]);
+        }
         let y0 = self.solve(surface, motion, q)?;
         let [u0, v0, _] = self.at(y0, [q.x, q.y]);
-        let s = Local::of(surface, Vec2::new(u0, v0))?;
+        let s = Local::of(surface, Vec2::new(u0, v0));
         let own = [Jet::var(0, q.x), Jet::var(1, q.y)];
         // The velocity does not change with a parameter solved for.
         let tw = match self.along {
@@ -824,7 +983,10 @@ impl Boxes {
                 Some(tw) => tw,
                 None => motion.body_twist_jet(tau)?,
             };
-            let (p, n) = s.jet(u, v);
+            let (p, n) = match &s {
+                Some(s) => s.jet(u, v),
+                None => super::surface_jet(surface, u, v)?,
+            };
             Some(n.dot(omega.cross(p) + vel))
         };
         let slope = rate(Jet::var(2, y0))?.grad()[2];
@@ -838,6 +1000,18 @@ impl Boxes {
         Some(self.at(y, own))
     }
 
+    /// A graph of F=0 has slope -F_j/F_i along coordinate j. On a
+    /// steepest chart each such slope in the scaled coordinates is at
+    /// most one. Beyond that chart a closed root can still be real,
+    /// but may coalesce with the other root inside the fitting box.
+    pub(crate) fn steep_here(&self, at: &[Jet; 3]) -> bool {
+        let g = at[self.along].grad();
+        self.others()
+            .into_iter()
+            .enumerate()
+            .all(|(j, k)| g[j].abs() * self.share[k] <= self.share[self.along])
+    }
+
     /// See [`Leaning`]: at the coordinates `at` of a point of the face, with the shares given.
     fn leaning(
         &self,
@@ -846,8 +1020,7 @@ impl Boxes {
         share: [f64; 3],
         at: [f64; 3],
     ) -> Option<Leaning> {
-        let (p, n) = Local::of(surface, Vec2::new(at[0], at[1]))?
-            .jet(Jet::var(0, at[0]), Jet::var(1, at[1]));
+        let (p, n) = super::face_jet(surface, Jet::var(0, at[0]), Jet::var(1, at[1]))?;
         let (omega, vel) = motion.body_twist_jet(Jet::var(2, at[2]))?;
         let f = n.dot(omega.cross(p) + vel);
         let sense = if self.rising { 1.0 } else { -1.0 };
@@ -952,6 +1125,7 @@ impl Boxes {
 mod tests {
     use super::*;
     use crate::geom;
+    include!("seam_test.rs");
 
     /// Two quarters of a circle of radius 5 as one rational curve, its second a piece `long` for the
     /// first's 1 and turned by `turn` about where they meet: its slope there jumps by `|c'|·sin(turn)`,

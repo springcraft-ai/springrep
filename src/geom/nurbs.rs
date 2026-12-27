@@ -1259,9 +1259,10 @@ pub struct IsoLine<'a> {
     /// Where the span polynomials evaluate the surface: the held parameter's span, its local
     /// parameter about the span's nearer end, that end, and the span's width.
     held: Option<(usize, f64, usize, f64)>,
-    /// For each free span and end used so far, the span polynomial with the held parameter put
-    /// in: the homogeneous point's series and its held derivative's, by power of the free one.
-    series: RefCell<Vec<(usize, usize, IsoSeries)>>,
+    /// The last free span used at each end and its polynomial with the held parameter put in.
+    /// A rule visits both ends of a span before moving to the next. Retaining earlier spans
+    /// would make each lookup cost more as the rule advances.
+    series: RefCell<[(usize, IsoSeries); 2]>,
     /// The free span the span polynomials last evaluated the line on, `usize::MAX` before the
     /// first: a rule along the line takes its points span by span.
     last_span: Cell<usize>,
@@ -1311,14 +1312,11 @@ impl IsoLine<'_> {
         let x = (t - free.knots[i]) / h;
         let (x, end) = if x > 0.5 { (x - 1.0, 1) } else { (x, 0) };
         let mut cache = self.series.borrow_mut();
-        let k = match cache.iter().position(|c| c.0 == i && c.1 == end) {
-            Some(k) => k,
-            None => {
-                cache.push((i, end, self.collapse(i, end)));
-                cache.len() - 1
-            }
-        };
-        let c = &cache[k].2;
+        let (span, c) = &mut cache[end];
+        if *span != i {
+            self.collapse(i, end, c);
+            *span = i;
+        }
         let p = c.len() - 1;
         let (mut a0, mut a1, mut a2) = (c[p][0], c[p][1], [0.0; 4]);
         for k in (0..p).rev() {
@@ -1340,7 +1338,7 @@ impl IsoLine<'_> {
     }
 
     /// The span polynomial over free span `i` about its end `end`, the held parameter put in.
-    fn collapse(&self, i: usize, end: usize) -> IsoSeries {
+    fn collapse(&self, i: usize, end: usize, out: &mut IsoSeries) {
         let s = self.surface;
         let (hi, hx, he, hw) = self.held.expect("a polynomial iso line");
         let (pu, pv) = (s.bu.degree, s.bv.degree);
@@ -1357,19 +1355,18 @@ impl IsoLine<'_> {
                 c[f * (pv + 1) + g]
             }
         };
-        (0..=pf)
-            .map(|f| {
-                let (mut val, mut der) = (at(f, ph), [0.0; 4]);
-                for g in (0..ph).rev() {
-                    let next = at(f, g);
-                    for j in 0..4 {
-                        der[j] = der[j] * hx + val[j];
-                        val[j] = val[j] * hx + next[j];
-                    }
+        out.clear();
+        out.extend((0..=pf).map(|f| {
+            let (mut val, mut der) = (at(f, ph), [0.0; 4]);
+            for g in (0..ph).rev() {
+                let next = at(f, g);
+                for j in 0..4 {
+                    der[j] = der[j] * hx + val[j];
+                    val[j] = val[j] * hx + next[j];
                 }
-                [val, der.map(|d| d / hw)]
-            })
-            .collect()
+            }
+            [val, der.map(|d| d / hw)]
+        }));
     }
 
     #[inline(always)]
@@ -2080,7 +2077,7 @@ impl NurbsSurface {
                 origin: Vec3::ZERO,
                 rows: Vec::new(),
                 held: Some((i, x, end, w)),
-                series: RefCell::new(Vec::new()),
+                series: RefCell::new(std::array::from_fn(|_| (usize::MAX, Vec::new()))),
                 last_span: Cell::new(usize::MAX),
             };
         }
@@ -2128,7 +2125,7 @@ impl NurbsSurface {
             origin,
             rows,
             held: None,
-            series: RefCell::new(Vec::new()),
+            series: RefCell::new(std::array::from_fn(|_| (usize::MAX, Vec::new()))),
             last_span: Cell::new(usize::MAX),
         }
     }
@@ -3704,7 +3701,9 @@ impl NurbsSurface {
                         .zip(&nets.qq[4].c)
                         .all(|(a, w)| a - m * m * w > 0.0);
                 if !far {
+                    let before = bound.looked;
                     bound.piece(Piece::of(bz, &nets, qq, p), 0);
+                    let cost = bound.looked - before;
                 }
             }
         }

@@ -65,7 +65,7 @@ fn solved(
     parted: bool,
 ) -> Result<Option<Vec<ExactSheet>>> {
     let ruled = match &face.surface {
-        Surface::Extrusion(_) => true,
+        Surface::Extrusion(_) | Surface::Cone(_) | Surface::Cylinder(_) => true,
         Surface::Nurbs(_) => false,
         _ => return Ok(None),
     };
@@ -73,6 +73,30 @@ fn solved(
     let charted = funnel::charted(&Run::NONE, &face.surface, uv, motion, span);
     let (steep, funnel) = match charted {
         Ok(Charted::Along(1, _)) if ruled => return Ok(None),
+        // Where the angular derivative is nonzero at every zero,
+        // the two harmonic branches already describe the graph.
+        // Splitting their boxes at longitude zero creates a spurious end.
+        Ok(Charted::Along(0, _))
+            if matches!(face.surface, Surface::Cone(_) | Surface::Cylinder(_)) =>
+        {
+            return Ok(Some(
+                [false, true]
+                    .map(|minus| ExactSheet {
+                        owner: Owner::Face(face.id),
+                        map: SheetMap::Graze {
+                            surface: face.surface.clone(),
+                            out: face.out,
+                            form: ClosedForm::Across { minus },
+                            still: None,
+                            over: None,
+                        },
+                        lo: Vec2::new(span.0, uv.0.y),
+                        hi: Vec2::new(span.1, uv.1.y),
+                        motion: motion.clone(),
+                    })
+                    .to_vec(),
+            ));
+        }
         Ok(Charted::Along(_, funnel)) => (false, funnel),
         Ok(Charted::Steepest(funnel)) => (true, funnel),
         Err(Error::Unsupported(_)) if ruled => return Ok(None),
@@ -102,6 +126,41 @@ fn solved(
             motion: motion.clone(),
         }
     };
+    if matches!(face.surface, Surface::Cone(_) | Surface::Cylinder(_)) {
+        let ends = ([uv.0.x, uv.0.y, span.0], [uv.1.x, uv.1.y, span.1]);
+        // The seam of a face that goes the whole way round is no end of its grazing set.
+        let turn = spline::whole_turn(&face.surface, uv.0.x, uv.1.x);
+        for along in 0..3 {
+            for rising in [false, true] {
+                let of = |own| {
+                    funnel
+                        .sheets
+                        .iter()
+                        .filter(|s| (s.along, s.rising, s.steepest) == (along, rising, own))
+                        .map(|s| (s.lo, s.hi))
+                        .collect()
+                };
+                if steep && along < 2 {
+                    if let Some(b) = Boxes::branch(along, rising, of(true), ends, share, turn) {
+                        out.push(sheet(face.surface.clone(), b));
+                    }
+                    continue;
+                }
+                let parts = Boxes::parted(
+                    along,
+                    rising,
+                    (of(true), of(false)),
+                    ends,
+                    (steep, share),
+                    [[None; 2]; 2],
+                    turn,
+                );
+                out.extend(parts.into_iter().map(|b| sheet(face.surface.clone(), b)));
+            }
+        }
+
+        return Ok(Some(out));
+    }
     let form = funnel::spline_form(&face.surface, uv);
     let form = match (&face.surface, &form) {
         (_, Some(s)) => s,
@@ -133,7 +192,7 @@ fn solved(
             };
             let ends = ([low.x, low.y, span.0], [high.x, high.y, span.1]);
             let sets = (of(true), of(false));
-            let parts = Boxes::parted(along, rising, sets, ends, (steep, share), [u, v]);
+            let parts = Boxes::parted(along, rising, sets, ends, (steep, share), [u, v], None);
             if parts.is_empty() {
                 continue;
             }
@@ -245,7 +304,10 @@ fn sheets(
                 motion: motion.clone(),
             });
         }
-        if all && let Some(solved) = solved(face, motion, span.at, parted)? {
+        if all
+            && !matches!(face.surface, Surface::Cone(_) | Surface::Cylinder(_))
+            && let Some(solved) = solved(face, motion, span.at, parted)?
+        {
             out.extend(solved);
             continue;
         }
@@ -310,6 +372,37 @@ fn sheets(
                 hi,
                 motion: motion.clone(),
             }));
+            continue;
+        }
+        if all
+            && still.is_none()
+            && matches!(face.surface, Surface::Cone(_) | Surface::Cylinder(_))
+            && let Some(charts) = solved(face, motion, span.at, parted)?
+        {
+            out.extend(charts);
+            continue;
+        }
+        if all
+            && still.is_none()
+            && let Surface::Sphere(ball) = &face.surface
+        {
+            let (pole, first) = funnel::great_frame(motion, ball.frame.origin, span.at)
+                .ok_or_else(|| {
+                    Error::Unsupported("a sphere whose velocity has no regular frame".into())
+                })?;
+            out.push(ExactSheet {
+                owner: Owner::Face(face.id),
+                map: SheetMap::Graze {
+                    surface: face.surface.clone(),
+                    out: face.out,
+                    form: ClosedForm::Great { pole, first },
+                    still,
+                    over: None,
+                },
+                lo: Vec2::new(span.at.0, 0.),
+                hi: Vec2::new(span.at.1, std::f64::consts::TAU),
+                motion: motion.clone(),
+            });
             continue;
         }
         for map in CharMap::of(&ctx, f, still)? {

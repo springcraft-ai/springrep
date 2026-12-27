@@ -211,6 +211,7 @@ fn name(sh: &ExactSheet) -> String {
         }
         (Owner::Face(f), SheetMap::Graze { surface, form, .. }) => {
             let b = match form {
+                ClosedForm::Great { .. } => "great circle".into(),
                 ClosedForm::Circle => "circle".into(),
                 ClosedForm::Round(_) => "round".into(),
                 ClosedForm::Line { .. } => "line".into(),

@@ -74,6 +74,10 @@ pub(in crate::sweep::solid) fn surface_jet(s: &Surface, u: Jet, v: Jet) -> Optio
 /// ([`super::whole`]); or, where a carve asks for it, the boxes a curve with no closed form is solved in.
 #[derive(Clone, Debug)]
 pub(in crate::sweep::solid) enum ClosedForm {
+    Great {
+        pole: Vec3,
+        first: Vec3,
+    },
     Line {
         center: Vec2,
     },
@@ -170,7 +174,7 @@ pub(in crate::sweep::solid) fn closed_uv(
             let (along, bend) = whole::parallels(t, (omega, vel));
             Some((xj, Jet::atan2(along, bend) + if half { PI } else { 0.0 }))
         }
-        ClosedForm::Round(_) | ClosedForm::Solved(_) => None,
+        ClosedForm::Great { .. } | ClosedForm::Round(_) | ClosedForm::Solved(_) => None,
     }
 }
 
