@@ -35,6 +35,7 @@ pub struct BSpline {
 /// their convex hull) lies in the ball.
 #[derive(Debug)]
 struct Span {
+    index: usize,
     t0: f64,
     t1: f64,
     centre: Vec3,
@@ -370,6 +371,7 @@ impl BSpline {
                     let centre = pts.iter().fold(Vec3::ZERO, |a, &q| a + q) / pts.len() as f64;
                     let radius = pts.iter().map(|q| q.dist(centre)).fold(0.0, f64::max);
                     Span {
+                        index: i,
                         t0: self.knots[i],
                         t1: self.knots[i + 1],
                         centre,
@@ -421,7 +423,7 @@ impl BSpline {
     /// Parameters strictly inside (t0, t1) where the coordinate along `dir` is stationary: on each
     /// piece that coordinate's derivative is a polynomial of degree below three, solved exactly.
     pub fn extremes(&self, dir: Vec3, t0: f64, t1: f64) -> Vec<f64> {
-        self.extremes_along(&[dir], t0, t1, |_| false)
+        self.extremes_along(&[dir], t0, t1, |_| false, |_| {})
             .swap_remove(0)
     }
 
@@ -437,7 +439,8 @@ impl BSpline {
                 s.centre[k] - s.radius >= ends.min[k] && s.centre[k] + s.radius <= ends.max[k]
             })
         };
-        for ts in self.extremes_along(&[Vec3::X, Vec3::Y, Vec3::Z], t0, t1, inside) {
+        let corners = |t| bb.add(self.eval(t));
+        for ts in self.extremes_along(&[Vec3::X, Vec3::Y, Vec3::Z], t0, t1, inside, corners) {
             for t in ts {
                 bb.add(self.eval(t));
             }
@@ -453,6 +456,7 @@ impl BSpline {
         t0: f64,
         t1: f64,
         inside: impl Fn(&Span) -> bool,
+        mut corner: impl FnMut(f64),
     ) -> Vec<Vec<f64>> {
         let mut outs = vec![Vec::new(); dirs.len()];
         let der = |t: f64| self.eval_ders(t, 1)[1];
@@ -468,13 +472,34 @@ impl BSpline {
             if skip(&piece) {
                 continue;
             }
-            let (lo, hi, _) = piece;
+            let (lo, hi, span) = piece;
             let d_lo = match last {
                 Some((t, d)) if t == lo => d,
                 _ => der(lo),
             };
-            let (d_mid, d_hi) = (der(0.5 * (lo + hi)), der(hi));
-            last = Some((hi, d_hi));
+            let d_mid = der(0.5 * (lo + hi));
+            let right = der(hi);
+            last = Some((hi, right));
+            // A knot repeated degree times can turn a corner without a
+            // stationary point. Fit the derivative on this piece with
+            // its own left limit; keep the right limit for the next.
+            let d_hi = match span {
+                Some(s)
+                    if (self.periodic || s.t1 < self.domain().1)
+                        && self.knots[s.index + self.degree] == s.t1
+                        && (hi < t1
+                            || hi
+                                == self
+                                    .period()
+                                    .map_or(s.t1, |p| s.t1 + ((hi - s.t1) / p).round() * p)) =>
+                {
+                    if hi < t1 {
+                        corner(hi);
+                    }
+                    self.span_series(s.index, true)[1] / (s.t1 - s.t0)
+                }
+                _ => right,
+            };
             for (dir, out) in dirs.iter().zip(&mut outs) {
                 let (g0, g1, g2) = (d_lo.dot(*dir), d_mid.dot(*dir), d_hi.dot(*dir));
                 extremes_on_piece(out, (g0, g1, g2), lo, hi, t0, t1);
@@ -1097,6 +1122,30 @@ fn extremes_on_piece(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_box_includes_a_corner_and_the_extreme_before_it() {
+        // The first piece has x = 4t - 3t². At t = 1 the y slope
+        // reverses and the x slope changes from -2 to 4.
+        let curve = BSpline::new(
+            2,
+            vec![0., 0., 0., 1., 1., 2., 2., 2.],
+            vec![
+                Vec3::ZERO,
+                Vec3::new(2., 1., 0.),
+                Vec3::new(1., 2., 0.),
+                Vec3::new(3., 1., 0.),
+                Vec3::new(4., 0., 0.),
+            ],
+        )
+        .unwrap();
+        for end in [1., 1.0625] {
+            let b = curve.bbox(0., end);
+            assert_eq!(b.max.y, 2.);
+            assert!((b.max.x - 4. / 3.).abs() < 1e-14);
+        }
+        assert_eq!(curve.bbox(0., 0.5).max.y, 1.);
+    }
 
     #[test]
     fn a_cubic_held_at_its_ends_has_the_interpolant_s_knots_and_the_slopes_given() {
