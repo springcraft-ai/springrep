@@ -1082,7 +1082,7 @@ pub(crate) fn chord_params(points: &[Vec3], closed: bool) -> Result<Vec<f64>> {
 
 /// The stationary points in one piece of a coordinate whose derivative is `g0`, `g1`, `g2` at the
 /// piece's start, middle and end: `g(lo + s·(hi − lo)) = g0 + b·s + a·s²` on s ∈ [0, 1].
-fn extremes_on_piece(
+pub(super) fn extremes_on_piece(
     out: &mut Vec<f64>,
     (g0, g1, g2): (f64, f64, f64),
     lo: f64,

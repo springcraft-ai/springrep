@@ -1157,9 +1157,46 @@ impl NurbsCurve {
         }
     }
 
+    /// Two turns of a polynomial cubic can fall between consecutive samples.
+    /// Its derivative is quadratic. Read all three rates on the same span,
+    /// including the incoming derivative at a repeated right knot.
+    fn cubic_rates(&self, a: f64, b: f64) -> Option<[Vec3; 3]> {
+        if self.degree() != 3 || self.weights.is_some() || self.period.is_some() || a >= b {
+            return None;
+        }
+        let i = self.basis.span(a);
+        Some([a, a + (b - a) * 0.5, b].map(|t| {
+            self.basis
+                .ders_then(i, t, 1, |n| self.ders_from(n, 3, i, 1).1)
+        }))
+    }
+
+    fn cubic_extremes(rates: [Vec3; 3], dir: Vec3, a: f64, b: f64) -> Vec<f64> {
+        let [x, y, z] = rates.map(|v| v.dot(dir));
+        let mut out = Vec::new();
+        super::bspline::extremes_on_piece(
+            &mut out,
+            (x, y, z),
+            a,
+            b,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        );
+        out.sort_by(f64::total_cmp);
+        out
+    }
+
     /// Where each of x, y and z is stationary on [a, b], a stretch of one knot span: the roots of
     /// the derivative's coordinates, the three found from one pass of samples.
     fn stationary_on(&self, a: f64, b: f64) -> Stationary {
+        if let Some(rates) = self.cubic_rates(a, b) {
+            return [Vec3::X, Vec3::Y, Vec3::Z].map(|dir| {
+                Self::cubic_extremes(rates, dir, a, b)
+                    .into_iter()
+                    .map(|t| (t, self.eval(t)))
+                    .collect()
+            });
+        }
         let mut rates = |t: f64| {
             let d = self.d1(t).1;
             [d.dot(Vec3::X), d.dot(Vec3::Y), d.dot(Vec3::Z)]
@@ -1195,6 +1232,14 @@ impl NurbsCurve {
             match axis.and_then(|k| Some(&self.stationary_on_span(w[0], w[1])?[k])) {
                 Some(kept) => out.extend(kept.iter().map(|&(t, _)| t).filter(inside)),
                 None => {
+                    if let Some(rates) = self.cubic_rates(w[0], w[1]) {
+                        out.extend(
+                            Self::cubic_extremes(rates, dir, w[0], w[1])
+                                .into_iter()
+                                .filter(inside),
+                        );
+                        continue;
+                    }
                     let mut f = |t: f64| self.d1(t).1.dot(dir);
                     out.extend(
                         numeric::roots(&mut f, w[0], w[1], 12)
@@ -4485,6 +4530,30 @@ pub(crate) mod tests {
                 assert_eq!(bits3(&[at]), bits3(&want[..1]), "point at {u}, {v}");
             }
         }
+    }
+
+    #[test]
+    fn a_cubic_can_turn_twice_before_the_first_sample() {
+        // x' = (t - 0.01)(t - 0.04).
+        let x = [
+            0.,
+            0.0004 / 3.,
+            (0.0008 - 0.025) / 3.,
+            1. / 3. - 0.025 + 0.0004,
+        ];
+        let c = NurbsCurve::new(
+            3,
+            vec![0., 0., 0., 0., 1., 1., 1., 1.],
+            x.map(|v| Vec3::X * v).to_vec(),
+            None,
+        )
+        .unwrap();
+        for dir in [Vec3::X, Vec3::X + Vec3::Y] {
+            let ts = c.extremes(dir, 0., 1.);
+            assert_eq!(ts.len(), 2);
+            assert!((ts[0] - 0.01).abs() < 1e-14 && (ts[1] - 0.04).abs() < 1e-14);
+        }
+        assert!(c.bbox(0., 1.).min.x < -0.000002);
     }
 
     #[test]

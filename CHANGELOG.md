@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Curve bounds and crossing checks solve for both turns of a polynomial
+cubic NURBS span even when the two turns fall between adjacent samples.
+
 When two edges meet tangentially, the carve checks both stretches
 leaving the corner before joining their narrow ends. A closed rim
 can also pass close to the other edge on its way back.
