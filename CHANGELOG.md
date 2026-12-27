@@ -7,6 +7,10 @@ sewing step lets adjacent patches choose the seam placement if the
 group has an outer boundary. This keeps the two narrow faces of a
 ring slid across its hole intact.
 
+Boolean operations keep separate parameter charts on coincident surfaces
+of revolution when their generators require a varying angular shift.
+Pieces on the same chart can still join.
+
 Curve bounds and crossing checks solve for both turns of a polynomial
 cubic NURBS span even when the two turns fall between adjacent samples.
 
