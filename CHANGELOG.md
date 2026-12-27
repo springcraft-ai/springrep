@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Spline bounds use both ends of each polynomial span, retaining grazing
+rulings at repeated knots.
+
 When a cylinder turns about a parallel axis, the carve keeps the
 cylinders swept by its grazing rulings exact.
 
