@@ -2810,6 +2810,51 @@ mod event_tests {
 
     #[test]
     #[ignore = "experimental event construction"]
+    fn an_offset_block_turns_on_two_exact_cylinders() {
+        let frame = crate::math::Frame::WORLD.translated(V::X);
+        let body = crate::primitive::block(&frame, V::new(1., 1., 1.), "block").unwrap();
+        let held = measure::volume(&body);
+        for angle in [0.9, 4.] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to: angle,
+            };
+            let b = replay(&Ctx::new(), &body, &motion).unwrap();
+            assert_eq!(crate::check::check(&b), []);
+            let mut radii = vec![];
+            for f in b.face_ids() {
+                match &b.face(f).surface {
+                    Surface::Cylinder(c) => radii.push(c.radius),
+                    Surface::Plane(_) => (),
+                    _ => panic!("expected only planes and cylinders"),
+                }
+            }
+            radii.sort_by(f64::total_cmp);
+            assert_eq!(b.face_ids().count(), 8);
+            assert_eq!(radii.len(), 2);
+            for (r, want) in radii.into_iter().zip([1., 5f64.sqrt()]) {
+                assert!((r - want).abs() <= tol::LINEAR);
+            }
+            // The section gains angle at every radius from 1 to √5.
+            // Four straight unit segments and two arcs bound its rim.
+            let volume = 1. + 2. * angle;
+            let area = 6. + (5. + 5f64.sqrt()) * angle;
+            assert!((measure::volume(&b) / volume - 1.).abs() < 1e-9);
+            assert!((measure::area(&b) / area - 1.).abs() < 1e-7);
+            for t in [0., 0.3, 0.5, 1.] {
+                let mut placed = body.clone();
+                placed.transform(&motion.rate(t).0);
+                let common = crate::boolean::intersection(&b, &placed).unwrap();
+                assert_eq!(crate::check::check(&common), []);
+                assert!((measure::volume(&common) / held - 1.).abs() < 1e-7);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "experimental event construction"]
     fn a_long_slide_of_two_coaxial_bands_keeps_the_outer_crease() {
         use crate::rays::{Rays, Side};
         use std::f64::consts::{FRAC_PI_2, PI};

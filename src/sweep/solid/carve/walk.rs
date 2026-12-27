@@ -2992,6 +2992,28 @@ impl<'a> Net<'a> {
         })
     }
 
+    /// A plane's normal rate is affine. If it vanishes on a straight
+    /// trim, its inward derivative gives the sign just inside the face.
+    fn trim_rate(&self, f: usize, e: usize, y: Point3) -> Option<f64> {
+        let edge = &self.edges[e];
+        if !edge.convex
+            || edge.side.is_some()
+            || !matches!(self.faces[f].surface, Surface::Plane(_))
+        {
+            return None;
+        }
+        let Curve::Line(line) = &edge.curve else {
+            return None;
+        };
+        let twist = self.carve.motion.steady()?;
+        let n = self.normal(f, y);
+        if n.dot(twist.omega.cross(line.dir)) != 0. || n.dot(twist.at(line.origin)) != 0. {
+            return None;
+        }
+        let d = n.dot(twist.omega.cross(self.into(f, e, y)));
+        (d != 0.).then_some(d)
+    }
+
     /// The sheets either side of a curve that runs along a border, at one of its points, by the
     /// body's rates there: two, or it bounds nothing.
     pub(super) fn flanks(&self, sys: Sys, z: &Node) -> Option<Vec<usize>> {
@@ -3073,6 +3095,11 @@ impl<'a> Net<'a> {
                     }
                     let r = ed.faces.map(|f| self.rate(f, end, y));
                     for (f, r) in ed.faces.into_iter().zip(r) {
+                        let r = if r == 0. {
+                            self.trim_rate(f, e, y).unwrap_or(r)
+                        } else {
+                            r
+                        };
                         if (end == 0.0) == (r < 0.0) {
                             out.push(self.cap_sheet(f, end)?);
                         }
@@ -3087,7 +3114,23 @@ impl<'a> Net<'a> {
                         && self.past(s, tau, y, None) == 0.0
                         && self.con(s, z.q[0], Con::Bend(f))?.0 > 0.0 =>
                 {
-                    out.extend([self.cap_sheet(f, end)?, s]);
+                    // If this face leaves the cap immediately inside the
+                    // trim, the other face must supply the cap there.
+                    let mut owner = f;
+                    for &e in &self.faces[f].edges {
+                        if let Some(d) = self.trim_rate(f, e, y)
+                            && self.on_edge(e, y)
+                            && (1. - 2. * end) * d > 0.
+                        {
+                            let g = self.other(e, f);
+                            if (1. - 2. * end) * self.rate(g, end, y) >= 0. {
+                                return None;
+                            }
+                            owner = g;
+                            break;
+                        }
+                    }
+                    out.extend([self.cap_sheet(owner, end)?, s]);
                 }
                 _ => {}
             },

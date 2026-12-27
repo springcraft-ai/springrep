@@ -2627,6 +2627,9 @@ impl Net<'_> {
                 ));
             }
         }
+        if let Some(made) = Chart::axial_plane(sh) {
+            return Ok(made);
+        }
         if let Some(made) = Chart::meridian(sh) {
             return Ok(made);
         }
@@ -4154,6 +4157,52 @@ impl<'a> Stock<'a> {
     }
 }
 impl Chart {
+    // The zero-rate line of a plane parallel to a turn axis is the
+    // projection of that axis onto the plane. Its line parameter is
+    // affine in height; the instant is affine in longitude.
+    fn axial_plane(sh: &ExactSheet) -> Option<(Surface, Self)> {
+        let SheetMap::Graze {
+            form: ClosedForm::Line { .. },
+            surface: Surface::Plane(p),
+            still: None,
+            ..
+        } = &sh.map
+        else {
+            return None;
+        };
+        let Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = sh.motion
+        else {
+            return None;
+        };
+        if p.frame.z.dot(axis) != 0. {
+            return None;
+        }
+        let axis = axis.unit()?;
+        let (at, _, along) = sh.d1(Vec2::ZERO)?;
+        if along.cross(axis) != Vec3::ZERO || along.dot(axis) == 0. {
+            return None;
+        }
+        let arm = at - origin;
+        let radius = arm.cross(axis).norm();
+        if radius <= tol::LINEAR {
+            return None;
+        }
+        let frame = Frame::new(origin, axis, arm).ok()?;
+        Some((
+            Surface::Cylinder(Cylinder { frame, radius }),
+            Self::Generator {
+                origin: Vec2::new(0., arm.dot(axis)),
+                time: Vec2::new(to - from, 0.),
+                across: Vec2::new(0., along.dot(axis)),
+            },
+        ))
+    }
+
     // A meridian is a circle with radial and axial basis vectors.
     // Its plane is perpendicular to the core velocity. A slide extrudes
     // that circle along its normal. Under a parallel-axis rotation its
