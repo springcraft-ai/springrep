@@ -790,9 +790,16 @@ impl Net<'_> {
         }
         match sys {
             Sys::Cross(..) => Some(z.q[side]),
+            // For edge strips `flanks` puts the opposite time second.
+            // Closing a narrow tip replaces a neighbour but preserves
+            // the surviving half's side. Keep its original time lift.
+            // Distinct grazing strips put the partner first instead.
             Sys::On(s, Con::Tau(end))
                 if self.cycle.is_some()
-                    && (s != sheet || (side == 1 && curve.beside.as_slice() == [s, s]))
+                    && (s != sheet
+                        || (side == 1
+                            && (self.edge_of(s).is_some()
+                                || curve.beside.as_slice() == [s, s])))
                     && matches!(
                         (&self.sheets[s].map, &self.sheets[sheet].map),
                         (SheetMap::Graze { .. }, SheetMap::Graze { .. })
