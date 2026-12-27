@@ -130,21 +130,17 @@ pub(super) fn witness(
     (tracks, solid): (&[Track], &Brep),
     sheets: Option<&HashMap<FaceId, Vec<usize>>>,
 ) -> Result<Witness> {
-    let phase = std::time::Instant::now();
     let read =
         Body::readers(solid).ok_or_else(|| unsupported("a solid whose depth is not read"))?;
     if read().is_none() {
         return Err(unsupported("a solid whose depth is not read"));
     }
     let mut w = Witness::default();
-    let read_time = phase.elapsed();
     let entered = |net: &Net, body: &Body, i: usize| -> bool {
         let (level, ijk, removed) = out.settled[i];
         let (c, r) = net.carve.cell(level, ijk);
         let d = body.nearest_within(c, r).0;
-        let bad = (if removed { d } else { -d }) < r - tol::LINEAR;
-
-        bad
+        (if removed { d } else { -d }) < r - tol::LINEAR
     };
     let mut across: HashMap<FaceId, Vec<FaceId>> = HashMap::default();
     for e in solid.edge_ids() {
@@ -324,9 +320,7 @@ fn chunk(
         let (level, ijk, removed) = out.settled[i];
         let (c, r) = net.carve.cell(level, ijk);
         let d = body.nearest_within(c, r).0;
-        let bad = (if removed { d } else { -d }) < r - tol::LINEAR;
-
-        bad
+        (if removed { d } else { -d }) < r - tol::LINEAR
     };
     let walled = |net: &Net, body: &Body, i: usize| -> Result<Cell> {
         let (f, l) = (&out.fine[i], &labels[i]);

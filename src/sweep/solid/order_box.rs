@@ -38,6 +38,7 @@ pub(super) fn interior_contacts(
     surface: &Surface,
     motion: &Motion,
     range: (f64, f64),
+    unresolved: &mut usize,
 ) -> Result<Vec<(f64, Vec2)>> {
     use std::f64::consts::TAU;
     let mut roots = vec![];
@@ -47,8 +48,6 @@ pub(super) fn interior_contacts(
     if motion.steady().is_some() {
         return Ok(roots);
     }
-    let mut open = 0;
-    let mut visits = 0;
     let span = [range.1 - range.0, TAU, 1.];
     if span[0] <= 0. || twist2(motion, D2::var(0., 1.)).is_none() {
         return Ok(roots);
@@ -59,7 +58,6 @@ pub(super) fn interior_contacts(
     )];
     while let Some((mut bx, mut proved)) = pending.pop() {
         run.poll()?;
-        visits += 1;
         let [x, h, t] = bx;
         let harmonic = |[a, b]: [Iv; 2]| a.mul(h.cos()).add(b.mul(h.sin()));
         let first = match surface {
@@ -107,7 +105,7 @@ pub(super) fn interior_contacts(
                     if size(bx).iter().sum::<f64>() < old.iter().sum() {
                         pending.push((bx, true))
                     } else {
-                        open += 1
+                        *unresolved += 1;
                     }
                     continue;
                 }
@@ -137,7 +135,7 @@ pub(super) fn interior_contacts(
                     // The enclosure can touch the original domain without
                     // proving membership. Keep endpoint cases separate.
                     if unique[2].lo <= 0. || unique[2].hi >= 1. {
-                        open += 1;
+                        *unresolved += 1;
                         continue;
                     }
                     let [x, h, t] = [x, h, t].map(Iv::mid);
@@ -151,7 +149,7 @@ pub(super) fn interior_contacts(
                 }
             }
 
-            open += 1;
+            *unresolved += 1;
             continue;
         }
         let mut right = bx;

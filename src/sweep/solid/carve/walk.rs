@@ -600,6 +600,7 @@ pub(super) struct Net<'a> {
     rooms: Vec<std::cell::OnceCell<f64>>,
     pub corners: Vec<Vertex>,
     pub reaches: std::cell::Cell<usize>,
+    pub unresolved: usize,
     supports: Vec<(Vec3, f64)>,
     pub faces: Vec<FaceRec>,
     pub edges: Vec<EdgeRec>,
@@ -1154,6 +1155,7 @@ impl<'a> Net<'a> {
             corners: Vec::new(),
             supports,
             reaches: std::cell::Cell::new(0),
+            unresolved: 0,
             faces,
             edges,
             seams,
@@ -4547,7 +4549,6 @@ impl<'a> Net<'a> {
             }
             at.pending.push((z, end, at.nodes.len()));
             if let Some((_, w, k)) = hit {
-                if self.one_contact(sys, &w) {}
                 return Ok(Step::Border(w, k));
             }
             // Back at a start that is no corner: closed.
@@ -5577,7 +5578,6 @@ impl<'a> Net<'a> {
     /// the curve it is looked for on, or nearer its other end, and no step is longer; what lies farther is
     /// no answer, and the curve is refused as lost.
     fn third_at(&self, sys: Sys, bad: Node, t: f64) -> Result<Option<(Node, Contact)>> {
-        let initial = t;
         let t = self.deepest_about(sys, bad.p, t);
         let y = self.carve.motion.rate(t).0.inverse().point(bad.p);
         let sheets = self.sheets_of(sys);
@@ -7240,7 +7240,7 @@ impl Net<'_> {
             {
                 continue;
             }
-            if let Some((t, d)) = self.held_cover(h, p)? {
+            if self.held_cover(h, p)?.is_some() {
                 return Ok(false);
             }
         }
@@ -7271,7 +7271,6 @@ impl Net<'_> {
                 );
             }
         }
-        let seeds = todo.len();
         self.spread(todo, crew)?;
 
         self.discover_charts(crew)
@@ -7288,66 +7287,6 @@ impl Net<'_> {
             return Err(unsupported("no exposed contact component"));
         }
         Ok(())
-    }
-    pub(super) fn integral_control(
-        &self,
-        s: usize,
-        q: Vec2,
-        f: usize,
-        at: f64,
-        order: i32,
-    ) -> Option<(f64, Vec2, f64)> {
-        let sh = &self.sheets[s];
-        let p = sh.jet(q)?;
-        let height = |t: f64| -> Option<Jet> {
-            let pose = sh.motion.pose_jet(Jet::var(2, t))?;
-            Some(self.level(f, pose.back_vector(p - pose.t)).0)
-        };
-        let (tau, way) = sh.instant(q)?;
-        let a = at - tau;
-        let Some(rules) = self.rules(f, p.value(), (at, a), 10 + order) else {
-            let mut l = height(at)?;
-            if self.edge_of(s).is_some() {
-                l = l - self.level(f, sh.generator_jet(q)?.1).0;
-            }
-            let (k, d) = (a.powi(order), l.grad());
-            let v = l.value() / k;
-            let turn = f64::from(order) * v / a;
-            return Some((
-                v,
-                Vec2::new(d[0], d[1]) * (1.0 / k) + way * turn,
-                d[2] / k - turn,
-            ));
-        };
-        let (mut v, mut g, mut end) = (0.0, Vec2::ZERO, 0.0);
-        for (x, w) in rules {
-            let mut w = w;
-            if order == 3 {
-                let l = self.drift(f, p, Jet::var(2, tau + a * x))?;
-                let d = l.grad();
-                w *= 0.5 * (1.0 - x) * (1.0 - x);
-                v += w * l.value();
-                g = g + (Vec2::new(d[0], d[1]) + way * ((1.0 - x) * d[2])) * w;
-                end += w * x * d[2];
-                continue;
-            }
-            let mut l = height(tau + a * x)?;
-            for _ in 0..order {
-                l = l.diff(2);
-            }
-            if order == 2 {
-                w *= 1.0 - x;
-            }
-            let d = l.grad();
-            v += w * l.value();
-            g = g + (Vec2::new(d[0], d[1]) + way * ((1.0 - x) * d[2])) * w;
-            end += w * x * d[2];
-        }
-        if order == 2 && self.faces[f].still == Some(at) && self.edge_of(s).is_some() {
-            let (c, d) = self.con(s, q, Con::Rate(f))?;
-            (v, g) = (v + c, g + d);
-        }
-        Some((v, g, end))
     }
 }
 // D(X)=(exp(-d T)X-X)/d, evaluated without subtracting positions.
@@ -7859,7 +7798,7 @@ impl Net<'_> {
             return Ok(());
         };
         let mut add = vec![];
-        for (e, ed) in self.edges.iter().enumerate() {
+        for ed in &self.edges {
             let [f, g] = ed.faces;
             let Surface::Torus(t) = &self.faces[f].surface else {
                 continue;

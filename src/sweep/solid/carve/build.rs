@@ -240,6 +240,8 @@ pub(super) struct Search {
     pub(super) open: usize,
     /// How many times the reach was read at a point.
     pub(super) reaches: usize,
+    /// Interior contact boxes left undecided, including time endpoints.
+    pub(super) unresolved: usize,
 }
 
 /// The sides of a ring: each of its points with the next, the last with the first.
@@ -2409,14 +2411,7 @@ impl Net<'_> {
             let moved = |p: Point3, t: f64| p + off[0] * share(0, t) + off[1] * share(1, whole - t);
             let mut at: Vec<Point3> = nodes.iter().zip(&ts).map(|(x, &t)| moved(x.p, t)).collect();
             (at[0], at[nodes.len() - 1]) = (ends[0], ends[1]);
-            let spline = BSpline::interpolate_at(&at, &ts).inspect_err(|_| {
-                let i = ts
-                    .windows(2)
-                    .enumerate()
-                    .min_by(|(_, a), (_, b)| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
-                    .unwrap()
-                    .0;
-            })?;
+            let spline = BSpline::interpolate_at(&at, &ts)?;
             let spline = Curve::BSpline(spline);
             let mut next = vec![nodes[0]];
             let mut after = Vec::with_capacity(steps.len());
@@ -3748,7 +3743,6 @@ impl<'a> Stock<'a> {
             if let Some((events, pairs)) = seeds {
                 net.start_events(events, pairs, crew)?;
             }
-            let was = net.curves.len();
             let result = net.follow((out, &walls), &self.tracks, before, crew)?;
             if seeds.is_some() {
                 net.ensure_exposed()?;
@@ -3756,6 +3750,7 @@ impl<'a> Stock<'a> {
             Ok(result)
         });
         rep.search.reaches = net.reaches.get();
+        rep.search.unresolved = net.unresolved;
         rep.curves = net.curves.iter().map(|c| net.title(c.sys)).collect();
         rep.ends = net.curves.iter().map(|c| c.ends).collect();
         rep.corners.count = net.corners.len();
@@ -3963,7 +3958,6 @@ impl<'a> Stock<'a> {
         rep.witnessed += clock.elapsed().as_secs_f64();
 
         rep.witness.verdict()?;
-        let clock = Instant::now();
         let (v, slack) = (measure::volume(solid), tol::LINEAR * measure::area(solid));
 
         let (least, most) = (rep.removed, rep.removed + rep.wall);
@@ -4138,6 +4132,7 @@ impl<'a> Stock<'a> {
             if moved.is_some() {
                 net = traced(stock)?;
             }
+            rep.search.unresolved = net.unresolved;
             net.plane_owners()?;
             net.ensure_exposed()?;
             rep.seconds[2] = lap(&mut clock);
@@ -4146,7 +4141,6 @@ impl<'a> Stock<'a> {
             rep.seconds[3] += lap(&mut clock);
             stock.assemble(plan, "sw", rep)?.0
         };
-        let hold = Instant::now();
         let mut independent = Report::default();
         self.hold(&solid, side, &mut independent)?;
 

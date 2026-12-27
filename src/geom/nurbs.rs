@@ -3701,9 +3701,7 @@ impl NurbsSurface {
                         .zip(&nets.qq[4].c)
                         .all(|(a, w)| a - m * m * w > 0.0);
                 if !far {
-                    let before = bound.looked;
                     bound.piece(Piece::of(bz, &nets, qq, p), 0);
-                    let cost = bound.looked - before;
                 }
             }
         }

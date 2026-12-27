@@ -411,8 +411,13 @@ fn told(rep: &Report) -> String {
         rep.corners.apart
     );
     let read = format!(
-        "tried {} open {}; {} reaches; labels inside {} astray {}",
-        rep.search.tried, rep.search.open, rep.search.reaches, rep.labels.inside, rep.labels.astray
+        "tried {} open {}; {} reaches; {} unresolved contact boxes; labels inside {} astray {}",
+        rep.search.tried,
+        rep.search.open,
+        rep.search.reaches,
+        rep.search.unresolved,
+        rep.labels.inside,
+        rep.labels.astray
     );
     format!(
         "{found}; {read}; seconds carve {carve:.1} parted {parted:.1} curves {curves:.1} fits {fits:.1} assembly {assembly:.1}\nwitness {:?} in {:.1} s",
@@ -2119,7 +2124,6 @@ mod event_tests {
         [a, b]: [Turn; 2],
     ) -> std::result::Result<Vec<[(f64, V); 2]>, &'static str> {
         let include_incident = true;
-        let clock = std::time::Instant::now();
         let unit = |axis: V| {
             let w = W::point(axis);
             w.scale(w.dot(w).sqrt().unwrap().recip().unwrap())
@@ -2137,7 +2141,7 @@ mod event_tests {
         let wb = kb.scale(I::point(b.travel));
         let angle = |t: I| I::point(a.start).add(t.scale(a.travel));
         let mut roots = vec![];
-        let (mut visits, mut open) = (0, 0);
+        let mut open = 0;
         for id in body.vertex_ids() {
             let y = body.vertex(id).point;
             let arm = W::point(y).sub(origin);
@@ -2272,7 +2276,6 @@ mod event_tests {
                     .mul(I::point(a.travel.abs()).sqr())
                     .scale(a.travel.abs()),
             );
-            let start = std::time::Instant::now();
             let incident_faces: Vec<_> = body
                 .face_ids()
                 .map(|f| {
@@ -2298,14 +2301,12 @@ mod event_tests {
                     }
                 })
                 .collect();
-            let (prior, count, mut boxes) = (open, roots.len(), 0);
             let mut todo = vec![(
                 [I::new(0., 1.); 2],
                 (0..planes.len()).collect::<Vec<_>>(),
                 false,
             )];
             while let Some(([t, s], ids, exists)) = todo.pop() {
-                boxes += 1;
                 let (m, n) = (I::point(t.mid()), I::point(s.mid()));
                 let (q, dt, ds, ts, ss) = value(m, n);
                 let (h, g) = (t.sub(m), s.sub(n));
@@ -2445,7 +2446,6 @@ mod event_tests {
             let whole = I::new(0., 1.);
             let mut todo = vec![([whole; 2], (0..edges.len()).collect::<Vec<_>>(), false)];
             while let Some(([t, s], ids, exists)) = todo.pop() {
-                visits += 1;
                 let [m, n] = [t, s].map(|r| I::point(r.mid()));
                 let (q, dt, ds, ..) = value(m, n);
                 let (h, g) = (t.sub(m), s.sub(n));
@@ -2548,7 +2548,6 @@ mod event_tests {
                     || mid <= left[axis].lo
                     || mid >= left[axis].hi
                 {
-                    for &id in &split {}
                     open += split.len();
                     continue;
                 }
