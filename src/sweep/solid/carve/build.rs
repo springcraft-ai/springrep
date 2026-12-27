@@ -3495,7 +3495,7 @@ impl Plan<'_> {
 
 /// The label of `f`, a wall cell of half diagonal `r`: a slide that settles where the reach jumps
 /// is no wall point.
-fn label(carve: &Carve, f: &Fine, r: f64) -> Label {
+pub(super) fn label(carve: &Carve, f: &Fine, r: f64) -> Label {
     let mut l = carve.label(f, r);
     l.wall = l.wall.filter(|w| w.off.abs() <= tol::LINEAR);
     l
