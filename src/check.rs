@@ -2699,9 +2699,20 @@ fn crossings(
     crossings_on(ctx, usize::MAX, b, each, cache, open, enough)
 }
 
-/// Minimum sum of [`spline_work`] across a candidate `(edge, face)` batch before spreading it over
-/// worker threads, so small spline solids do not pay thread startup.
+/// Minimum sum of [`spline_work`] times [`edge_spans`] across a candidate
+/// batch before spreading it over worker threads.
 const PARALLEL_SPLINE_WORK: usize = 16_384;
+
+/// Each knot span of a trimmed edge can meet the face separately.
+/// For a long periodic range one turn suffices to estimate the work.
+fn edge_spans(curve: &Curve, (a, b): (f64, f64)) -> usize {
+    let (lo, hi) = if curve.period().is_some_and(|p| (a - b).abs() >= p) {
+        curve.domain()
+    } else {
+        (a.min(b), a.max(b))
+    };
+    1 + curve.breakpoints(lo, hi).len()
+}
 
 /// Maximum uncached `(edge, face)` tasks against faces with a [`spline_work`] collected per worker
 /// thread in one deferred batch, bounding speculative work ahead of an early stop.
@@ -2926,7 +2937,16 @@ fn crossings_on(
                                                     && !cache.meetings.contains_key(&(se, sy))
                                                     && seen.insert((se, sy))
                                                 {
-                                                    work = work.saturating_add(points);
+                                                    if work < PARALLEL_SPLINE_WORK {
+                                                        let edge = b.edge(se);
+                                                        let spans =
+                                                            edge.curve.as_ref().map_or(1, |c| {
+                                                                edge_spans(c, edge.range)
+                                                            });
+                                                        work = work.saturating_add(
+                                                            points.saturating_mul(spans),
+                                                        );
+                                                    }
                                                     tasks.push((se, seb, sy, sybox));
                                                     if tasks.len() >= batch_limit {
                                                         stopped_at = k + bk + 1;
@@ -6467,6 +6487,16 @@ mod tests {
             out.append(&wedge);
         }
         out
+    }
+
+    #[test]
+    fn crossing_work_counts_distinct_knots_inside_the_edge() {
+        let knots = vec![0., 0., 0., 1., 1., 2., 3., 3., 3.];
+        let points = (0..6).map(|i| Vec3::X * f64::from(i)).collect();
+        let curve = Curve::BSpline(BSpline::new(2, knots, points).unwrap());
+        assert_eq!(edge_spans(&curve, (0., 3.)), 3);
+        assert_eq!(edge_spans(&curve, (2.5, 1.)), 2);
+        assert_eq!(edge_spans(&curve, (1., 2.)), 1);
     }
 
     #[test]

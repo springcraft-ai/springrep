@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Validation counts the knot spans of trimmed edges when deciding
+whether to check their crossings with spline faces in parallel.
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in
