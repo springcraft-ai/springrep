@@ -8435,7 +8435,6 @@ impl Net<'_> {
     // With parallel axes the squared distance after the inner turn
     // is a constant plus a first harmonic. On planar polygons its
     // maximum is attained by a vertex, by convexity of the norm.
-    #[cfg(test)]
     fn radial_starts(&mut self, crew: &Crew) -> Result<()> {
         use crate::sweep::Motion;
         use std::f64::consts::TAU;
