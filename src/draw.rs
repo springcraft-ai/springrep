@@ -839,6 +839,35 @@ fn emit_stroke_runs(
     Ok(())
 }
 
+const SPLINE_FACE_WORK: usize = 2_000;
+
+/// Rough microseconds a face adds to a drawing.
+fn face_work(s: &Surface) -> usize {
+    match s {
+        Surface::Plane(_) => 1,
+        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) | Surface::Torus(_) => 50,
+        Surface::Nurbs(n) => SPLINE_FACE_WORK + n.control_points().len(),
+        _ => SPLINE_FACE_WORK,
+    }
+}
+
+fn body_work(b: &Brep) -> usize {
+    b.face_ids().map(|f| face_work(&b.face(f).surface)).sum()
+}
+
+fn workers_for(work: impl Iterator<Item = usize>) -> usize {
+    work.count().max(1)
+}
+
+fn visibility_workers_for(
+    _bodies: &[&Brep],
+    _protos: &[usize],
+    total_intervals: usize,
+    worker_cap: usize,
+) -> usize {
+    visibility_workers(total_intervals, worker_cap)
+}
+
 /// Splits `worker_cap` across body workers and per-body face workers so nested
 /// `spread_try_chunks` calls never exceed `worker_cap` concurrent threads.
 fn stroke_worker_budget(active_bodies: usize, worker_cap: usize) -> (usize, usize) {
@@ -870,7 +899,8 @@ fn extract_all_body_strokes(
     view: &Frame,
     worker_cap: usize,
 ) -> Result<Vec<BodyStrokes>> {
-    let (body_workers, face_workers) = stroke_worker_budget(active_bodies.len(), worker_cap);
+    let wanted = workers_for(active_bodies.iter().map(|&i| body_work(bodies[i])));
+    let (body_workers, face_workers) = stroke_worker_budget(wanted, worker_cap);
     if body_workers <= 1 {
         return active_bodies
             .iter()
@@ -921,9 +951,10 @@ fn prepare_proto_rays<'a>(
     protos: &[usize],
     worker_cap: usize,
 ) -> Result<Option<Vec<Option<Rays<'a>>>>> {
-    if protos.len() > 1 && worker_cap > 1 {
+    let workers = workers_for(protos.iter().map(|&p| body_work(bodies[p]))).min(worker_cap);
+    if workers > 1 {
         threads::spread_try_chunks(
-            protos.len().min(worker_cap),
+            workers,
             protos.len(),
             1,
             || (),
@@ -956,7 +987,7 @@ fn classify_all_strokes<'a>(
         .iter()
         .map(|ts| ts.len().saturating_sub(1))
         .sum();
-    let vis_workers = visibility_workers(total_intervals, worker_cap);
+    let vis_workers = visibility_workers_for(sc.bodies, sc.protos, total_intervals, worker_cap);
     if vis_workers <= 1 {
         let proto_rays = match single_worker_rays {
             Some(rays) => rays,
@@ -1380,6 +1411,12 @@ fn strokes(
         .collect();
     let mut out: Vec<Stroke> = Vec::new();
     let mut met: Vec<(EdgeId, f64)> = Vec::new();
+    let face_workers = workers_for(
+        candidate_faces
+            .iter()
+            .map(|&f| face_work(&b.face(f).surface)),
+    )
+    .min(face_workers);
     if face_workers <= 1 || candidate_faces.len() < 2 {
         for f in candidate_faces {
             let (fo, fm) =
@@ -1389,7 +1426,7 @@ fn strokes(
         }
     } else {
         let mut ordered: Vec<(usize, FaceOutlines)> = threads::spread_try_chunks(
-            candidate_faces.len().min(face_workers),
+            face_workers,
             candidate_faces.len(),
             1,
             || (),
@@ -3773,29 +3810,29 @@ mod tests {
         }
     }
 
+    fn assert_same_pieces(left: &[Piece], right: &[Piece], label: &str) {
+        assert_eq!(left.len(), right.len(), "{label}: piece count");
+        for (idx, (a, b)) in left.iter().zip(right).enumerate() {
+            assert_eq!(a.body, b.body, "{label} piece {idx}: body");
+            assert_eq!(a.source, b.source, "{label} piece {idx}: source");
+            assert_eq!(a.kind, b.kind, "{label} piece {idx}: kind");
+            assert_eq!(a.visible, b.visible, "{label} piece {idx}: visible");
+            assert_eq!(a.points.len(), b.points.len(), "{label} piece {idx}: pts");
+            for (pa, pb) in a.points.iter().zip(&b.points) {
+                assert_eq!(pa.x.to_bits(), pb.x.to_bits(), "{label} piece {idx}: x");
+                assert_eq!(pa.y.to_bits(), pb.y.to_bits(), "{label} piece {idx}: y");
+                assert_eq!(pa.z.to_bits(), pb.z.to_bits(), "{label} piece {idx}: z");
+            }
+            assert_eq!(
+                a.curve.as_ref().map(|(_, s, e)| (s.to_bits(), e.to_bits())),
+                b.curve.as_ref().map(|(_, s, e)| (s.to_bits(), e.to_bits())),
+                "{label} piece {idx}: curve"
+            );
+        }
+    }
+
     #[test]
     fn scene_output_is_invariant_across_1_2_and_many_threads() {
-        let assert_same_pieces = |left: &[Piece], right: &[Piece], label: &str| {
-            assert_eq!(left.len(), right.len(), "{label}: piece count");
-            for (idx, (a, b)) in left.iter().zip(right).enumerate() {
-                assert_eq!(a.body, b.body, "{label} piece {idx}: body");
-                assert_eq!(a.source, b.source, "{label} piece {idx}: source");
-                assert_eq!(a.kind, b.kind, "{label} piece {idx}: kind");
-                assert_eq!(a.visible, b.visible, "{label} piece {idx}: visible");
-                assert_eq!(a.points.len(), b.points.len(), "{label} piece {idx}: pts");
-                for (pa, pb) in a.points.iter().zip(&b.points) {
-                    assert_eq!(pa.x.to_bits(), pb.x.to_bits(), "{label} piece {idx}: x");
-                    assert_eq!(pa.y.to_bits(), pb.y.to_bits(), "{label} piece {idx}: y");
-                    assert_eq!(pa.z.to_bits(), pb.z.to_bits(), "{label} piece {idx}: z");
-                }
-                assert_eq!(
-                    a.curve.as_ref().map(|(_, s, e)| (s.to_bits(), e.to_bits())),
-                    b.curve.as_ref().map(|(_, s, e)| (s.to_bits(), e.to_bits())),
-                    "{label} piece {idx}: curve"
-                );
-            }
-        };
-
         let b0 = primitive::block(&Frame::WORLD, Vec3::new(10.0, 6.0, 4.0), "b0").unwrap();
         let edges: Vec<_> = b0.edge_ids().collect();
         let filleted = crate::blend::fillet_edges(&b0, &edges, 1.0, "f").unwrap();
@@ -3898,7 +3935,7 @@ mod tests {
         let edges: Vec<_> = b0.edge_ids().collect();
         let filleted = crate::blend::fillet_edges(&b0, &edges, 1.0, "f").unwrap();
         let mut bodies = vec![filleted.clone()];
-        for i in 1..8 {
+        for i in 1..16 {
             let mut c = filleted.clone();
             c.transform(&Transform::translation(Vec3::new(
                 14.0 * (i % 4) as f64,
@@ -3909,16 +3946,22 @@ mod tests {
         }
         let refs: Vec<&Brep> = bodies.iter().collect();
         let dir = Vec3::new(0.25, -0.35, -0.9).unit().unwrap();
-        let full_polls = {
+        let (full_polls, piece_count) = {
             let ctx = Ctx::canceling_at(u64::MAX);
-            assert!(
-                !scene_with_workers(&ctx, &refs, dir, 0.05, true, 8)
-                    .unwrap()
-                    .is_empty()
-            );
-            ctx.polls()
+            let pieces = scene_with_workers(&ctx, &refs, dir, 0.05, true, 8).unwrap();
+            assert!(!pieces.is_empty());
+            (ctx.polls(), pieces.len())
         };
-        for cut in [5, (full_polls / 4).max(1), (full_polls / 2).max(1)] {
+        assert!(
+            visibility_workers_for(&refs, &[0], piece_count, 8) > 1,
+            "cancel scene must exercise parallel visibility (pieces={piece_count})"
+        );
+        for cut in [
+            5,
+            (full_polls / 4).max(1),
+            (full_polls / 2).max(1),
+            (full_polls * 3 / 4).max(1),
+        ] {
             let ctx = Ctx::canceling_at(cut);
             let res = scene_with_workers(&ctx, &refs, dir, 0.05, true, 8);
             assert!(matches!(res, Err(Error::Canceled)), "cut={cut}: {res:?}");
@@ -3927,6 +3970,100 @@ mod tests {
                 "cut={cut}: expected early stop, polls={} vs full={full_polls}",
                 ctx.polls()
             );
+        }
+    }
+
+    fn test_wavy_loft(scale_x: f64) -> Brep {
+        use crate::{
+            loft::{Section, loft},
+            profile::{NamedSegment as S, Profile, ProfileLoop, Segment},
+        };
+        let section_at = |z: f64, phase: f64, amp: f64| {
+            let mut pts = Vec::new();
+            for i in 0..=16 {
+                let t = i as f64 / 16.0;
+                let x = (-12.0 + 24.0 * t) * scale_x;
+                let y = 5.0 + amp * (t * TAU * 1.5 + phase).sin();
+                pts.push(Vec3::new(x, y, 0.0));
+            }
+            let top = BSpline::interpolate(&pts).unwrap();
+            let prof = Profile {
+                loops: vec![ProfileLoop {
+                    segments: vec![
+                        S::line(
+                            Vec2::new(-12.0 * scale_x, -5.0),
+                            Vec2::new(12.0 * scale_x, -5.0),
+                            "bot",
+                        ),
+                        S::line(
+                            Vec2::new(12.0 * scale_x, -5.0),
+                            Vec2::new(12.0 * scale_x, pts[16].y),
+                            "r",
+                        ),
+                        S::new(
+                            Segment::Spline {
+                                curve: top,
+                                reversed: true,
+                            },
+                            "wave",
+                        ),
+                        S::line(
+                            Vec2::new(-12.0 * scale_x, pts[0].y),
+                            Vec2::new(-12.0 * scale_x, -5.0),
+                            "l",
+                        ),
+                    ],
+                }],
+            };
+            Section::new(prof, Frame::WORLD.translated(Vec3::Z * z))
+        };
+        let sections = vec![
+            section_at(0.0, 0.0, 1.6),
+            section_at(4.0, 0.8, 2.2),
+            section_at(8.0, 1.6, 1.4),
+            section_at(12.0, 2.4, 2.0),
+        ];
+        loft(&sections, false, "loft").unwrap()
+    }
+
+    #[test]
+    fn threads_are_asked_for_by_work_not_by_count() {
+        let bodies = |bs: &[&Brep]| workers_for(bs.iter().map(|b| body_work(b)));
+        let faces = |b: &Brep| workers_for(b.face_ids().map(|f| face_work(&b.face(f).surface)));
+        let block = primitive::block(&Frame::WORLD, Vec3::new(10.0, 6.0, 4.0), "b").unwrap();
+        let cyl = primitive::cylinder(&Frame::WORLD, 4.0, 10.0, "c").unwrap();
+        let cone = primitive::cone(&Frame::WORLD, 4.0, 2.0, 8.0, "k").unwrap();
+        let edges: Vec<_> = block.edge_ids().collect();
+        let filleted = crate::blend::fillet_edges(&block, &edges, 1.0, "f").unwrap();
+        let loft = test_wavy_loft(1.0);
+
+        assert_eq!(bodies(&[&block; 2]), 1);
+        assert_eq!(bodies(&[&block, &cyl, &cone]), 1);
+        assert_eq!(bodies(&[&block; 30]), 1);
+        assert_eq!(bodies(&[&block, &filleted]), 1);
+        assert_eq!(bodies(&[&block, &loft]), 1);
+        assert_eq!(faces(&filleted), 1);
+        assert_eq!(visibility_workers_for(&[&block], &[0], 1_000, 8), 1);
+
+        assert_eq!(bodies(&[&filleted; 4]), 4);
+        assert_eq!(bodies(&[&loft; 2]), 2);
+        assert!(faces(&loft) > 1);
+        assert_eq!(visibility_workers_for(&[&loft], &[0], 512, 8), 8);
+        assert!(visibility_workers_for(&[&filleted], &[0], 2_000, 8) > 1);
+    }
+
+    #[test]
+    fn two_lofts_are_drawn_the_same_on_1_2_and_8_workers() {
+        let dir = Vec3::new(0.35, 0.5, 0.8);
+        let a = test_wavy_loft(1.0);
+        let mut b = test_wavy_loft(1.08);
+        b.transform(&Transform::translation(Vec3::new(30.0, 0.0, 0.0)));
+        for (label, bodies) in [("loft_single", &[&a][..]), ("loft_pair", &[&a, &b])] {
+            let one = scene_with_workers(&Ctx::NONE, bodies, dir, 0.05, true, 1).unwrap();
+            for workers in [2usize, 8] {
+                let got = scene_with_workers(&Ctx::NONE, bodies, dir, 0.05, true, workers).unwrap();
+                assert_same_pieces(&one, &got, &format!("{label} workers={workers}"));
+            }
         }
     }
 }
