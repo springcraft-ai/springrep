@@ -2807,4 +2807,42 @@ mod event_tests {
         assert_eq!(crate::check::check(&result), []);
         holds_the_body(&result, &body, &motion, &[0., 0.3, 0.5, 1.]);
     }
+
+    #[test]
+    #[ignore = "experimental event construction"]
+    fn a_long_slide_of_two_coaxial_bands_keeps_the_outer_crease() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let band = |y, r| {
+            let frame = crate::math::Frame::new(V::new(11.5, y, -9.), V::Y, V::X).unwrap();
+            crate::primitive::torus(&frame, 6., r, "ring").unwrap()
+        };
+        let body = crate::boolean::union(&band(0., 2.), &band(1.5, 1.5)).unwrap();
+        let (major, travel) = (6., 40.);
+        let result = replay(&Ctx::new(), &body, &Motion::Slide(V::Z * travel)).unwrap();
+        assert_eq!(crate::check::check(&result), []);
+        assert_eq!(result.face_ids().count(), 10);
+        // The section at height y is a stadium of length travel between
+        // centres. The wider band changes at 4-y² = 2.25-(y-1.5)².
+        // With y = centre + r sin t its outer radius is major + r cos t.
+        // Integrate the stadium area against dy, its perimeter against r dt.
+        let end = PI * major * major + 2. * travel * major;
+        let perimeter = 2. * (PI * major + travel);
+        let (mut volume, mut area) = (0., 2. * end);
+        for (r, lo, hi) in [
+            (2., -FRAC_PI_2, (2f64 / 3.).asin()),
+            (1.5, (-1f64 / 9.).asin(), FRAC_PI_2),
+        ] {
+            for (t, sign) in [(lo, -1.), (hi, 1.)] {
+                let (s, c) = t.sin_cos();
+                volume += sign
+                    * r
+                    * (end * s
+                        + perimeter * r * (t + s * c) / 2.
+                        + PI * r * r * (s - s * s * s / 3.));
+                area += sign * r * (perimeter * t + 2. * PI * r * s);
+            }
+        }
+        assert!((crate::measure::volume(&result) / volume - 1.).abs() < 1e-7);
+        assert!((crate::measure::area(&result) / area - 1.).abs() < 1e-7);
+    }
 }

@@ -117,6 +117,7 @@ impl Runs {
 
 /// The pieces of one solid and their search tree, shared by its depth readers.
 struct SearchMesh {
+    groups: OnceLock<Vec<(Aabb, Option<FaceId>, Vec2, Vec2)>>,
     pieces: Vec<Piece>,
     /// The parameters each chord runs over on its edge, by piece past the triangles.
     spans: Vec<(f64, f64)>,
@@ -347,6 +348,7 @@ impl<'a> Body<'a> {
             })
             .collect();
         Some(Arc::new(SearchMesh {
+            groups: OnceLock::new(),
             middles,
             spans,
             closed: closes(&pieces),
@@ -790,7 +792,114 @@ impl<'a> Body<'a> {
 
     /// [`Body::nearest_within`], with the way the distance rises too.
     pub(crate) fn foot_within(&self, p: Point3, radius: f64) -> (f64, Option<Foot>) {
+        if let Some((d, foot)) = self.common_foot(p, radius) {
+            return (d, Some(foot));
+        }
         self.foot_at_distance(p, radius, self.coarse(p))
+    }
+
+    fn common_foot(&self, p: Point3, radius: f64) -> Option<(f64, Foot)> {
+        let mesh = &self.mesh;
+        let groups = mesh.groups.get_or_init(|| {
+            // Group by face and quadrant in each periodic coordinate.
+            // Each group's spatial box encloses all constituent boxes.
+            // A chord group is never usable for a face projection.
+            let mut index = HashMap::default();
+            let mut groups: Vec<(Aabb, Option<FaceId>, Vec2, Vec2)> = vec![];
+            for (j, piece) in mesh.pieces.iter().enumerate() {
+                let (face, uv, u, v) = match piece {
+                    Piece::Tri(f, _) => {
+                        let s = &self.b.face(*f).surface;
+                        let q = mesh.middles[j];
+                        let quadrant =
+                            |x: f64, t: Option<f64>| t.map_or(0, |t| (4. * x / t).floor() as i64);
+                        (
+                            Some(*f),
+                            q,
+                            quadrant(q.x, s.u_period()),
+                            quadrant(q.y, s.v_period()),
+                        )
+                    }
+                    Piece::Chord(e, _) => (None, Vec2::ZERO, e.index() as i64, 0),
+                };
+                let id = *index.entry((face, u, v)).or_insert_with(|| {
+                    groups.push((Aabb::EMPTY, face, uv, uv));
+                    groups.len() - 1
+                });
+                let (bb, _, lo, hi) = &mut groups[id];
+                bb.union(&mesh.tree.boxes()[j]);
+                *lo = Vec2::new(lo.x.min(uv.x), lo.y.min(uv.y));
+                *hi = Vec2::new(hi.x.max(uv.x), hi.y.max(uv.y));
+            }
+            groups
+        });
+        let mut bb = Aabb::EMPTY;
+        bb.add(p);
+        let delta = mesh.deflection;
+        let gap = |a: &Aabb| crate::mesh::bvh::box_gap(a, &bb);
+        let f = groups
+            .iter()
+            .find(|g| gap(&g.0) <= radius + delta + tol::LINEAR)?
+            .1?;
+        let face = self.b.face(f);
+        let s = &face.surface;
+        match s {
+            Surface::Plane(_) | Surface::Cylinder(_) | Surface::Sphere(_) => {}
+            Surface::Torus(t) if t.major > t.minor => {}
+            _ => return None,
+        }
+        // For a foot in the trim at distance d the nearest mesh
+        // distance m satisfies m <= d + delta. Hence d <= radius
+        // forces an exact read and d + 3 delta encloses every box
+        // consulted by that read. All must give one parameter lift.
+        let raw = s.project(p);
+        let q = s.eval(raw.x, raw.y);
+        let d = p.dist(q);
+        if d > radius || !d.is_finite() {
+            return None;
+        }
+        if s.d1(raw.x, raw.y).1.norm() <= tol::LINEAR {
+            return None;
+        }
+        let mut image = None;
+        let (u, v) = (s.u_period(), s.v_period());
+        let lift = |x: f64, h: f64, t: Option<f64>| t.map_or(x, |t| x + ((h - x) / t).round() * t);
+        for &(bounds, owner, lo, hi) in groups {
+            if gap(&bounds) > (d + delta) + 2. * delta + tol::LINEAR {
+                continue;
+            }
+            if owner != Some(f) {
+                return None;
+            }
+            // The integral period shift is monotone in each hint.
+            for h in [lo, hi] {
+                let q = Vec2::new(lift(raw.x, h.x, u), lift(raw.y, h.y, v));
+                let first = image.get_or_insert(q);
+                if q.x.to_bits() != first.x.to_bits() || q.y.to_bits() != first.y.to_bits() {
+                    return None;
+                }
+            }
+        }
+        let uv = image?;
+        let at = s.eval(uv.x, uv.y);
+        let d = p.dist(at);
+        if d > radius || at.dist(q) > tol::LINEAR || !self.within(f, uv) {
+            return None;
+        }
+        let n = s.normal(uv.x, uv.y);
+        let n = if face.reversed { -n } else { n };
+        let along = (p - at).dot(n);
+        if along == 0. || !along.is_finite() {
+            return None;
+        }
+        Some((
+            if along < 0. { d } else { -d },
+            Foot {
+                at,
+                part: Part::Face(f),
+                up: Some(-n),
+            },
+        ))
     }
 
     // In the independent witness no part names are prescribed. The
