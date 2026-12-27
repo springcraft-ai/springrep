@@ -372,7 +372,7 @@ pub(crate) fn scene_in(
     tolerance: f64,
     smooth: bool,
 ) -> Result<Vec<Piece>> {
-    scene_with_workers(ctx, bodies, direction, tolerance, smooth, default_workers())
+    scene_with_workers(ctx, bodies, direction, tolerance, smooth, usize::MAX)
 }
 
 fn default_workers() -> usize {
@@ -855,17 +855,33 @@ fn body_work(b: &Brep) -> usize {
     b.face_ids().map(|f| face_work(&b.face(f).surface)).sum()
 }
 
+/// Threads worth using for tasks of these rough microseconds: one more for each millisecond of
+/// work beside the longest task, as starting a thread takes up to 60 µs.
 fn workers_for(work: impl Iterator<Item = usize>) -> usize {
-    work.count().max(1)
+    let (tasks, total, longest) = work.fold((0usize, 0usize, 0usize), |(n, total, longest), w| {
+        (n + 1, total.saturating_add(w), longest.max(w))
+    });
+    (1 + total.saturating_sub(longest) / 1_000).min(tasks.max(1))
 }
 
 fn visibility_workers_for(
-    _bodies: &[&Brep],
-    _protos: &[usize],
+    bodies: &[&Brep],
+    protos: &[usize],
     total_intervals: usize,
     worker_cap: usize,
 ) -> usize {
-    visibility_workers(total_intervals, worker_cap)
+    let has_splines = protos.iter().any(|&p| {
+        let b = bodies[p];
+        b.face_ids()
+            .any(|f| face_work(&b.face(f).surface) >= SPLINE_FACE_WORK)
+    });
+    // A ray meets a spline face some ten times slower than any other.
+    let ray_work = if has_splines {
+        total_intervals
+    } else {
+        total_intervals / 8
+    };
+    visibility_workers(ray_work, worker_cap)
 }
 
 /// Splits `worker_cap` across body workers and per-body face workers so nested
@@ -900,7 +916,12 @@ fn extract_all_body_strokes(
     worker_cap: usize,
 ) -> Result<Vec<BodyStrokes>> {
     let wanted = workers_for(active_bodies.iter().map(|&i| body_work(bodies[i])));
-    let (body_workers, face_workers) = stroke_worker_budget(wanted, worker_cap);
+    let cap = if wanted > 1 {
+        worker_cap.min(default_workers())
+    } else {
+        worker_cap
+    };
+    let (body_workers, face_workers) = stroke_worker_budget(wanted, cap);
     if body_workers <= 1 {
         return active_bodies
             .iter()
@@ -1052,7 +1073,7 @@ fn draw_bodies(
         tolerance,
         all_smooth,
         is_scene,
-        default_workers(),
+        usize::MAX,
         emit,
     )
 }
@@ -1417,7 +1438,7 @@ fn strokes(
             .map(|&f| face_work(&b.face(f).surface)),
     )
     .min(face_workers);
-    if face_workers <= 1 || candidate_faces.len() < 2 {
+    if face_workers <= 1 {
         for f in candidate_faces {
             let (fo, fm) =
                 face_outlines(ctx, b, f, d, tolerance, &edges, &face_edge_ids[f.index()])?;
@@ -3838,7 +3859,7 @@ mod tests {
         let filleted = crate::blend::fillet_edges(&b0, &edges, 1.0, "f").unwrap();
         let dir = Vec3::new(0.3, -0.4, -0.86).unit().unwrap();
 
-        // Single multi-face curved body (exercises parallel face-outline extraction and visibility).
+        // Single filleted block (stays on one thread; confirms invariance against multi-worker caps).
         let single_1 = scene_with_workers(&Ctx::NONE, &[&filleted], dir, 0.05, true, 1).unwrap();
         for workers in [2usize, 8] {
             let got =
@@ -3901,8 +3922,8 @@ mod tests {
             &spring_far,
         ];
         let multi_1 = scene_with_workers(&Ctx::NONE, &bodies, dir, 0.05, true, 1).unwrap();
-        // Each piece comes from at least one visibility interval, so >=512 pieces guarantees
-        // `total_intervals >= 512` and exercises all 8 visibility workers.
+        // The scene includes spline springs, so visibility uses raw interval counts; >=512 pieces
+        // guarantees `total_intervals >= 512` and exercises all 8 visibility workers.
         assert!(
             multi_1.len() >= 512 && visibility_workers(multi_1.len(), 8) == 8,
             "expected >=512 pieces so all 8 visibility workers run, got {}",
@@ -3960,7 +3981,7 @@ mod tests {
             5,
             (full_polls / 4).max(1),
             (full_polls / 2).max(1),
-            (full_polls * 3 / 4).max(1),
+            (full_polls * 7 / 8).max(1),
         ] {
             let ctx = Ctx::canceling_at(cut);
             let res = scene_with_workers(&ctx, &refs, dir, 0.05, true, 8);
