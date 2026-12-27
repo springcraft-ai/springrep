@@ -2057,6 +2057,32 @@ mod event_tests {
                         break;
                     }
                     if hit == t {
+                        // A cap vertex is already seeded. All possible times
+                        // in this monotone interval map inside its FIT ball.
+                        if (hit.lo == 0. || hit.hi == 1.)
+                            && spread(hit) <= crate::sweep::solid::grazing::FIT
+                        {
+                            break;
+                        }
+
+                        // The bisection cut may coincide with a simple root.
+                        // Require a strict Newton inclusion across the cut,
+                        // entirely inside the motion interval.
+                        // The unclipped image encloses any root on either side.
+                        let wide = next.spread(next.rad().max(f64::EPSILON));
+                        let slope = r.at(wide, a).1;
+                        if !slope.holds_zero()
+                            && spread(wide) <= tol::LINEAR
+                            && wide.lo > 0.
+                            && wide.hi < 1.
+                        {
+                            let m = I::point(wide.mid());
+                            let step = m.sub(at(m.lo).div(slope).unwrap());
+                            if step.lo > wide.lo && step.hi < wide.hi {
+                                proven.push(step);
+                                break;
+                            }
+                        }
                         open.push(hit);
                         break;
                     }
@@ -2073,7 +2099,19 @@ mod event_tests {
                 todo.extend([I::new(t.lo, t.mid()), I::new(t.mid(), t.hi)]);
             }
         }
-        (proven, open, work)
+        proven.sort_by(|a, b| a.lo.total_cmp(&b.lo));
+        let mut unique: Vec<I> = vec![];
+        for t in proven {
+            if let Some(last) = unique.last_mut()
+                && t.lo <= last.hi
+                && !r.at(I::new(last.lo, t.hi.max(last.hi)), a).1.holds_zero()
+            {
+                *last = last.meet(t).unwrap();
+            } else {
+                unique.push(t);
+            }
+        }
+        (unique, open, work)
     }
 
     fn remote(
@@ -2330,6 +2368,18 @@ mod event_tests {
                         let proven =
                             exists || nt.lo > t.lo && nt.hi < t.hi && ns.lo > s.lo && ns.hi < s.hi;
                         let fit = crate::sweep::solid::grazing::FIT;
+                        if !proven && nt.rad().max(ns.rad()) < t.rad().max(s.rad()) * 0.5 {
+                            let wide = [nt, ns].map(|x| x.spread(x.rad().max(f64::EPSILON)));
+                            if wide.iter().all(|x| x.lo > 0. && x.hi < 1.)
+                                && wide[0].meet(wide[1]).is_none()
+                                && wide[0].rad().max(wide[1].rad()) < t.rad().max(s.rad()) * 0.5
+                            {
+                                // Every root of the original box lies in the
+                                // Newton image. Reprove inclusion on its hull.
+                                todo.push((wide, vec![i], false));
+                                continue;
+                            }
+                        }
                         if proven && I::point(u.hi).sub(I::point(u.lo)).mul(speed).hi <= fit {
                             let point = value(u, v).0;
                             let x = V::from_array(point.0.map(I::mid));
@@ -2374,6 +2424,7 @@ mod event_tests {
                 todo.push((right, split, false));
             }
 
+            let mut edge_ends = vec![];
             let mut edges = vec![];
             for e in body.edge_ids() {
                 let edge = body.edge(e);
@@ -2388,6 +2439,7 @@ mod event_tests {
                     .max_by(|&i, &j| d.0[i].mig().total_cmp(&d.0[j].mig()))
                     .unwrap();
                 assert!(d.0[k].mig() > 0.);
+                edge_ends.push(body.vertex(edge.end).point);
                 edges.push((x, d, k, incident));
             }
             let whole = I::new(0., 1.);
@@ -2447,6 +2499,23 @@ mod event_tests {
                             let along = y1.sub(x).0[k].div(d.0[k]).unwrap();
                             if along.meet(whole).is_none() {
                                 continue;
+                            }
+                            if along.lo < 0. || along.hi > 1. {
+                                // A certified infinite-line crossing could be
+                                // just outside the closed segment. Seed the
+                                // actual vertex only if the whole enclosure
+                                // is within FIT of it in source coordinates.
+                                let endpoint = if along.lo < 0. {
+                                    V::from_array(x.0.map(I::mid))
+                                } else {
+                                    edge_ends[id]
+                                };
+                                let dist = y1.sub(W::point(endpoint)).mag();
+
+                                if dist <= crate::sweep::solid::grazing::FIT {
+                                    roots.push([(t1.mid(), y), (s1.mid(), endpoint)]);
+                                    continue;
+                                }
                             }
                             if along.lo >= 0.
                                 && along.hi <= 1.
@@ -2543,6 +2612,16 @@ mod event_tests {
                     x: dot(components.map(|x| x.x)),
                     y: dot(components.map(|x| x.y)),
                 };
+                // Exact coordinate-axis test: both angular velocities
+                // are parallel to the face normal, at every instant.
+                if (0..3).any(|i| {
+                    [a.k, b.k, normal].iter().all(|v| {
+                        let c = [v.x, v.y, v.z];
+                        c[i] != 0. && c[(i + 1) % 3] == 0. && c[(i + 2) % 3] == 0.
+                    })
+                }) {
+                    continue;
+                }
                 let (roots, open, _) = isolate(rate, a, speed);
                 if !open.is_empty() {
                     return Err("unresolved vertex rates");
@@ -2550,7 +2629,140 @@ mod event_tests {
                 events.extend(roots.into_iter().map(|t| (t.mid(), y)));
             }
         }
-        Ok((events, remote(body, [a, b])?))
+        let pairs = if a.k == b.k
+            && a.travel == -b.travel
+            && a.travel != 0.
+            && (a.o - b.o).cross(a.k).norm() > tol::LINEAR
+        {
+            arc_remote(body, Turn { o: a.o - b.o, ..a })?
+        } else {
+            remote(body, [a, b])?
+        };
+        Ok((events, pairs))
+    }
+    // When the two rotations cancel, every source point moves by the
+    // same translation. In the fixed orientation of the body its varying
+    // part is u(t)=Rot(k,-a(t))(o1-o2), projected off k. A second contact
+    // x on the body must satisfy x-y=u(t)-u(s).
+    fn arc_remote(body: &Brep, a: Turn) -> std::result::Result<Vec<[(f64, V); 2]>, &'static str> {
+        use crate::sweep::solid::grazing::FIT;
+        use std::f64::consts::TAU;
+        let k = a.k;
+        let r = a.o - k * k.dot(a.o);
+        let radius = r.norm();
+        if radius <= tol::LINEAR || a.travel == 0. {
+            return Err("degenerate translation orbit");
+        }
+        let x = r * (1. / radius);
+        let y = k.cross(x);
+        let u = |t: f64| {
+            let (s, c) = (-a.start - a.travel * t).sin_cos();
+            (x * c + y * s) * radius
+        };
+        let times = |p: V| {
+            let phase = p.dot(y).atan2(p.dot(x));
+            let mut out = vec![];
+            let first = ((-a.start - a.travel.max(0.) - phase) / TAU).floor() as i64;
+            let last = ((-a.start - a.travel.min(0.) - phase) / TAU).ceil() as i64;
+            for i in first..=last {
+                let t = ((-a.start - phase - TAU * i as f64) / a.travel).clamp(0., 1.);
+                if u(t).dist(p) <= FIT && !out.contains(&t) {
+                    out.push(t)
+                }
+            }
+            out
+        };
+        let planes: Vec<_> = body
+            .face_ids()
+            .map(|f| {
+                let face = body.face(f);
+                let Surface::Plane(p) = &face.surface else {
+                    unreachable!()
+                };
+                (
+                    if face.reversed { -p.frame.z } else { p.frame.z },
+                    p.frame.origin,
+                )
+            })
+            .collect();
+        let mut roots = vec![];
+        for id in body.vertex_ids() {
+            let p = body.vertex(id).point;
+            let mut push = |t: f64, s: f64, q: V| {
+                if t == s || planes.iter().any(|&(n, o)| n.dot(q - o) > FIT) {
+                    return;
+                }
+                if roots.iter().any(|pair: &[(f64, V); 2]| {
+                    pair[0].1 == p
+                        && (pair[0].0 - t).abs() * radius * a.travel.abs() <= FIT
+                        && (pair[1].0 - s).abs() * radius * a.travel.abs() <= FIT
+                }) {
+                    return;
+                }
+                roots.push([(t, p), (s, q)]);
+            };
+            // A cap or a plane at a stationary instant. The latter occurs
+            // when u(s) is parallel to its projected normal.
+            for &(n, o) in &planes {
+                let h = n - k * k.dot(n);
+                let Some(axis) = h.unit() else { continue };
+                let mut stops = vec![0., 1.];
+                for sign in [-1., 1.] {
+                    stops.extend(times(axis * (sign * radius)))
+                }
+                for s in stops {
+                    let along = (n.dot(o - p) + h.dot(u(s))) / h.norm();
+                    if along.abs() > radius + FIT {
+                        continue;
+                    }
+                    let off = ((radius - along.abs()).max(0.) * (radius + along.abs())).sqrt();
+                    for sign in [-1., 1.] {
+                        for t in times(axis * along + k.cross(axis) * (sign * off)) {
+                            let q = p + (u(t) - u(s));
+                            if q.dist(p) > FIT && n.dot(q - o).abs() <= FIT {
+                                push(t, s, q)
+                            }
+                        }
+                    }
+                }
+            }
+            // In the transverse section each nonparallel edge is a point.
+            // An edge lying in the section intersects a continuous family
+            // of orbits, with limits at its vertices or a stationary face.
+            for e in body.edge_ids() {
+                let edge = body.edge(e);
+                let l = body.vertex(edge.start).point;
+                let h = body.vertex(edge.end).point;
+                let slope = k.dot(h - l);
+                let mut cut = vec![l, h];
+                if slope != 0. {
+                    let at = k.dot(p - l) / slope;
+                    if (0.0..=1.).contains(&at) {
+                        cut.push(l + (h - l) * at)
+                    }
+                }
+                for q in cut {
+                    let d = q - p;
+                    if k.dot(d).abs() > FIT || d.norm() <= FIT || d.norm() > 2. * radius + FIT {
+                        continue;
+                    }
+                    let half = d.norm() * 0.5;
+                    let off = ((radius - half).max(0.) * (radius + half)).sqrt();
+                    for sign in [-1., 1.] {
+                        let mid = k.cross(d) * (sign * off / d.norm());
+                        for t in times(mid + d * 0.5) {
+                            for s in times(mid - d * 0.5) {
+                                if (p + (u(t) - u(s))).dist(q) <= FIT {
+                                    push(t, s, q)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(roots)
     }
 
     pub(crate) fn replay(run: &Ctx, body: &Brep, motion: &Motion) -> crate::Result<Brep> {
@@ -2565,7 +2777,16 @@ mod event_tests {
                     Some(crate::geom::Curve::Line(_))
                 )
             });
-        let (events, pairs) = if poly {
+        let (events, pairs) = if poly
+            && body.face_ids().all(|id| {
+                let f = body.face(id);
+                let Surface::Plane(p) = &f.surface else {
+                    return false;
+                };
+                let n = if f.reversed { -p.frame.z } else { p.frame.z };
+                body.vertex_ids()
+                    .all(|v| n.dot(body.vertex(v).point - p.frame.origin) <= tol::LINEAR)
+            }) {
             poly_events(body, motion).map_err(|s| crate::Error::Unsupported(s.into()))?
         } else {
             (vec![], vec![])

@@ -2387,43 +2387,58 @@ impl<'a> Net<'a> {
         let own = (self.face_of(a))
             .filter(|&f| self.face_of(b) == Some(f) && grazes(a) && grazes(b))
             .filter(|&f| self.faces[f].still.is_none());
-        let rows = match self.shared(a, b) {
-            // Two grazing contacts of one face: they are told apart by their instants, and the second's
-            // place on the curve that grazes at its own by the way along that.
-            None if let Some(f) = own => {
-                let (at, way) = self.sheets[b].instant(qb)?;
-                let [one, two] = self.twice(a, qa, f, at)?;
-                let row = |x: (f64, Vec2, f64)| (x.0, [x.1.x, x.1.y, x.2 * way.x, x.2 * way.y]);
-                let e = d[1].1 * -way.y + d[1].2 * way.x;
-                [along(e.unit()?), row(one), row(two)]
-            }
-            None => [Vec3::X, Vec3::Y, Vec3::Z].map(along),
-            Some(sh) => {
-                let ((s, q), (o, qo)) = if sh.base == 0 {
-                    ((a, qa), (b, qb))
-                } else {
-                    ((b, qb), (a, qa))
-                };
-                let y = self.sheets[o].generator(qo)?.1;
-                let (tau, way) = self.sheets[o].instant(qo)?;
-                let pose = self.sheets[o].motion.rate(tau).0;
-                let across = |(f, order): (usize, i32)| {
-                    let (v, g, end) = self.quotient(s, q, f, tau, order)?;
-                    let mut row = [0.0; 4];
-                    let (i, j) = (2 * sh.base, 2 - 2 * sh.base);
-                    (row[i], row[i + 1]) = (g.x, g.y);
-                    (row[j], row[j + 1]) = (end * way.x, end * way.y);
-                    Some((v, row))
-                };
-                let n = pose.vector(self.normal(sh.faces[0].0, y));
-                match sh.faces[..] {
-                    [f] => {
-                        let e = n.any_perpendicular();
-                        [along(e), along(n.cross(e)), across(f)?]
-                    }
-                    _ => {
-                        let t = n.cross(pose.vector(self.normal(sh.faces[1].0, y)));
-                        [along(t.unit()?), across(sh.faces[0])?, across(sh.faces[1])?]
+        let rows = if let Some((i, _, end)) = self.plane_pair(a, b) {
+            let qs = [qa, qb];
+            let j = 1 - i;
+            let r = self.plane_return([a, b][j], qs[j], end)?;
+            let mut rate = [0.; 4];
+            rate[2 * j..2 * j + 2].copy_from_slice(&r.grad()[..2]);
+            let mut axial = [0.; 4];
+            axial[2 * i + 1] = -qs[i].y.sin();
+            [
+                along(d[i].1.unit()?),
+                (qs[i].y.cos(), axial),
+                (r.value(), rate),
+            ]
+        } else {
+            match self.shared(a, b) {
+                // Two grazing contacts of one face: they are told apart by their instants, and the second's
+                // place on the curve that grazes at its own by the way along that.
+                None if let Some(f) = own => {
+                    let (at, way) = self.sheets[b].instant(qb)?;
+                    let [one, two] = self.twice(a, qa, f, at)?;
+                    let row = |x: (f64, Vec2, f64)| (x.0, [x.1.x, x.1.y, x.2 * way.x, x.2 * way.y]);
+                    let e = d[1].1 * -way.y + d[1].2 * way.x;
+                    [along(e.unit()?), row(one), row(two)]
+                }
+                None => [Vec3::X, Vec3::Y, Vec3::Z].map(along),
+                Some(sh) => {
+                    let ((s, q), (o, qo)) = if sh.base == 0 {
+                        ((a, qa), (b, qb))
+                    } else {
+                        ((b, qb), (a, qa))
+                    };
+                    let y = self.sheets[o].generator(qo)?.1;
+                    let (tau, way) = self.sheets[o].instant(qo)?;
+                    let pose = self.sheets[o].motion.rate(tau).0;
+                    let across = |(f, order): (usize, i32)| {
+                        let (v, g, end) = self.quotient(s, q, f, tau, order)?;
+                        let mut row = [0.0; 4];
+                        let (i, j) = (2 * sh.base, 2 - 2 * sh.base);
+                        (row[i], row[i + 1]) = (g.x, g.y);
+                        (row[j], row[j + 1]) = (end * way.x, end * way.y);
+                        Some((v, row))
+                    };
+                    let n = pose.vector(self.normal(sh.faces[0].0, y));
+                    match sh.faces[..] {
+                        [f] => {
+                            let e = n.any_perpendicular();
+                            [along(e), along(n.cross(e)), across(f)?]
+                        }
+                        _ => {
+                            let t = n.cross(pose.vector(self.normal(sh.faces[1].0, y)));
+                            [along(t.unit()?), across(sh.faces[0])?, across(sh.faces[1])?]
+                        }
                     }
                 }
             }
@@ -2755,6 +2770,28 @@ impl<'a> Net<'a> {
 
     /// The borders a curve may run into, each with the index of its sheet.
     fn borders_of(&self, sys: Sys) -> Vec<(usize, Con, f64)> {
+        if let Sys::Cross(a, b) = sys
+            && let Some((cap, f, _)) = self.plane_pair(a, b)
+        {
+            return [a, b]
+                .into_iter()
+                .enumerate()
+                .flat_map(|(i, s)| {
+                    self.borders(s).into_iter().filter_map(move |(c, w)| {
+                        // The cap parallel is an equation of this branch, and
+                        // the plane's axial velocity is identically zero.
+                        if i == cap && c == Con::Part(f, false)
+                            || i != cap && c == Con::Way(f, false)
+                        {
+                            None
+                        } else {
+                            Some((i, c, w))
+                        }
+                    })
+                })
+                .collect();
+        }
+
         match sys {
             Sys::Cross(a, b) => [a, b]
                 .into_iter()
@@ -2985,6 +3022,30 @@ impl<'a> Net<'a> {
                     let ed = &self.edges[e];
                     if !ed.closed && (z.q[0].y < ed.range.0 || z.q[0].y > ed.range.1) {
                         return None;
+                    }
+                    if (end == 0. || end == 1.) && self.stood(e, end).is_some() {
+                        // On the one available side of the cap, the sign
+                        // of a vanishing rate is the sign of the divided
+                        // rate times the inward direction of time.
+                        let mut signs = [0.; 2];
+                        for (i, f) in ed.faces.into_iter().enumerate() {
+                            if self.faces[f].held {
+                                out.push(self.cap_sheet(f, end)?);
+                                continue;
+                            }
+                            signs[i] = if self.faces[f].still == Some(end) {
+                                self.con(s, z.q[0], Con::Rate(f))?.0 * (1. - 2. * end)
+                            } else {
+                                self.rate(f, end, y)
+                            };
+                            if (1. - 2. * end) * signs[i] < 0. {
+                                out.push(self.cap_sheet(f, end)?)
+                            }
+                        }
+                        if ed.convex && signs[0] * signs[1] < 0. {
+                            out.push(s)
+                        }
+                        return (out.len() == 2).then_some(out);
                     }
                     if let Some(f) = self.stood(e, end) {
                         // The rate over `f` changes sign there, so the edge sweeps on one side.
@@ -3445,6 +3506,9 @@ impl<'a> Net<'a> {
         let Some(h) = self.on_held(sys).filter(|_| found.is_none()) else {
             return Ok(found);
         };
+        self.held_cover(h, p)
+    }
+    fn held_cover(&self, h: usize, p: Point3) -> Result<Option<(f64, f64)>> {
         // As the depth is settled: how far inside a point is changes no faster than it moves.
         let (a, b) = self.carve.span;
         let (fa, fb) = (self.within(h, p, a), self.within(h, p, b));
@@ -6330,7 +6394,14 @@ impl<'a> Net<'a> {
             self.level(f, Jet3::constant(y)).0.value().abs() <= SAME
         };
         let whole = |f: &usize| [a, 0.5 * (a + b), b].iter().all(|&t| on(*f, t));
-        let touched = |c: &Contact| self.parts(c.y, SAME).0.iter().any(whole);
+
+        let touched = |c: &Contact| {
+            self.parts(c.y, SAME)
+                .0
+                .iter()
+                .filter(|&&f| !self.faces[f].held)
+                .any(whole)
+        };
         if e == Error::Canceled || !contacts.iter().any(touched) {
             return e;
         }
@@ -7135,6 +7206,42 @@ fn off_chord(p: Point3, a: Point3, b: Point3) -> f64 {
 }
 
 impl Net<'_> {
+    fn event_exposed(&self, p: Point3, y: Point3) -> Result<bool> {
+        if self.buried(p)?.is_some() {
+            return Ok(false);
+        }
+        if !self
+            .faces
+            .iter()
+            .all(|f| matches!(f.surface, Surface::Plane(_)))
+            || !self.edges.iter().all(|e| matches!(e.curve, Curve::Line(_)))
+        {
+            return Ok(true);
+        }
+        // A planar polygon whose plane supports the whole body at
+        // every instant covers a neighborhood on the wall at an
+        // interior witness. No other face can end the wall there.
+        for (h, face) in self.faces.iter().enumerate() {
+            if !face.held || !self.on_face(h, y) {
+                continue;
+            }
+            let Surface::Plane(plane) = &face.surface else {
+                continue;
+            };
+            let n = plane.frame.z * face.out;
+            if self
+                .verts
+                .iter()
+                .any(|v| n.dot(v.p - plane.frame.origin) > 0.)
+            {
+                continue;
+            }
+            if let Some((t, d)) = self.held_cover(h, p)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     pub(super) fn start_events(
         &mut self,
         events: &[(f64, Point3)],
@@ -7142,16 +7249,17 @@ impl Net<'_> {
         crew: &Crew,
     ) -> Result<()> {
         let mut todo = vec![];
+        self.orbit_seeds(&mut todo)?;
         for &(tau, y) in events {
             let p = self.carve.pose(tau).point(y);
-            if self.buried(p)?.is_none() {
+            if self.event_exposed(p, y)? {
                 self.corner(p, vec![Contact { tau, y }], &mut todo);
             }
         }
         for &[(tau, y), (s, x)] in pairs {
             let p = self.carve.pose(tau).point(y);
             assert!(p.dist(self.carve.pose(s).point(x)) <= tol::LINEAR);
-            if self.buried(p)?.is_none() {
+            if self.event_exposed(p, y)? {
                 self.corner(
                     p,
                     vec![Contact { tau, y }, Contact { tau: s, y: x }],
@@ -7389,3 +7497,266 @@ fn second_contact(sh: &ExactSheet, q: Vec2, at: f64, n: Vec3) -> Option<(f64, Ve
 }
 
 include!("discovery.rs");
+impl Net<'_> {
+    fn flat_parallel(&self, s: usize) -> Option<usize> {
+        let SheetMap::Graze {
+            form: ClosedForm::Parallel { .. },
+            surface: Surface::Torus(t),
+            ..
+        } = &self.sheets[s].map
+        else {
+            return None;
+        };
+        let tw = self.carve.motion.steady()?;
+        let z = t.frame.z;
+        (tw.omega.cross(z).norm() == 0. && tw.v.dot(z) == 0.).then(|| self.face_of(s))?
+    }
+    fn plane_pair(&self, a: usize, b: usize) -> Option<(usize, usize, f64)> {
+        let ss = [a, b];
+        for i in 0..2 {
+            if let SheetMap::Cap { tau, .. } = self.sheets[ss[i]].map
+                && let Some(f) = self.flat_parallel(ss[1 - i])
+                && self.face_of(ss[i]) == Some(f)
+            {
+                return Some((i, f, tau));
+            }
+        }
+        None
+    }
+
+    // In the returning circle frame let D be its displacement from the cap
+    // center and q its radius vector. Then 2 q.D + D.D = 0. Divide out the
+    // travel (sine of half the angle for a turn), keeping the returning root.
+    fn plane_return(&self, s: usize, q: Vec2, end: f64) -> Option<Jet> {
+        let sh = &self.sheets[s];
+        let Surface::Torus(t) = &self.faces[self.face_of(s)?].surface else {
+            return None;
+        };
+        let (time, y) = sh.generator_jet(q)?;
+        let k = Jet3::constant;
+        let arm = y - k(t.frame.origin);
+        let dt = time - Jet::constant(end);
+        let tw = sh.motion.steady()?;
+        let speed = tw.omega.norm();
+        if speed == 0. {
+            return Some(arm.dot(k(tw.v)) + dt * (0.5 * tw.v.dot(tw.v)));
+        }
+        let axis = tw.omega * (1. / speed);
+        let velocity = tw.omega.cross(t.frame.origin) + tw.v;
+        let radius = velocity.cross(axis) * (1. / speed);
+        let half = dt * (0.5 * speed);
+        Some(
+            arm.dot(k(axis.cross(radius))) * half.cos()
+                + (arm.dot(k(radius)) + Jet::constant(radius.dot(radius))) * half.sin(),
+        )
+    }
+}
+impl Net<'_> {
+    pub(super) fn plane_owner(&self, s: usize) -> bool {
+        matches!(
+            self.sheets[s].map,
+            SheetMap::Cap {
+                surface: Surface::Plane(_),
+                ..
+            }
+        ) && self
+            .face_of(s)
+            .is_some_and(|f| matches!(self.faces[f].surface, Surface::Torus(_)))
+    }
+    // For a complete circular generator in an invariant plane, the two
+    // sheets over each orbit form one interval if travel exceeds the
+    // largest gap. The two limits of the orbit coordinate are the folds
+    // where the generator's velocity is tangent to the circle.
+    pub(super) fn plane_owners(&mut self) -> Result<()> {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        let Some(tw) = self.carve.motion.steady() else {
+            return Ok(());
+        };
+        let flats: Vec<_> = (0..self.sheets.len())
+            .filter_map(|s| self.flat_parallel(s).map(|f| (s, f)))
+            .collect();
+        for (s, f) in flats {
+            let Surface::Torus(t) = &self.faces[f].surface else {
+                continue;
+            };
+            if !self.faces[f].edges.is_empty() || self.faces[f].out < 0. {
+                continue;
+            }
+            let o = t.frame.origin;
+            let velocity = tw.at(o);
+            let travel = tw.omega.norm();
+            if travel == 0. {
+                if velocity.norm() <= tol::LINEAR
+                    || (velocity.norm() - 2. * t.major).abs() <= tol::LINEAR
+                {
+                    continue;
+                }
+            } else {
+                let d = velocity.norm() / travel;
+                if d <= t.major + t.minor
+                    || travel <= 2. * (t.major / d).asin() + tol::ANGULAR
+                    || TAU - travel <= 2. * ((t.major + t.minor) / d).asin() + tol::ANGULAR
+                {
+                    continue;
+                }
+            }
+            let mut sh = self.sheets[s].clone();
+            let (_, y) = sh
+                .generator(Vec2::ZERO)
+                .ok_or_else(|| unsupported("parallel generator"))?;
+            let sign = (y - o).dot(t.frame.z).signum();
+            let mut frame = t.frame;
+            frame.origin = o + frame.z * (t.minor * sign);
+            sh.map = SheetMap::Cap {
+                surface: Surface::Plane(crate::geom::Plane { frame }),
+                out: sign,
+                tau: 0.,
+            };
+            let extent = t.major + velocity.norm();
+            sh.lo = Vec2::new(-extent, -extent);
+            sh.hi = Vec2::new(extent, extent);
+            let owner = self.sheets.len();
+            let mut mapped = vec![];
+            for mut cv in self.curves.clone() {
+                match cv.sys {
+                    Sys::On(a, Con::Tau(end)) if a == s => {
+                        // A first harmonic on the circle has only two rate
+                        // zeros. Between them the cap is on the outer rim
+                        // when it faces away from the travel. On the other
+                        // half, the other end circle cuts out the inner rim.
+                        let (_, mid) = self
+                            .middle(cv.sys, &cv.nodes)
+                            .ok_or_else(|| unsupported("orbit arc"))?;
+                        let (_, p) = self.sheets[s]
+                            .generator(mid.q[0])
+                            .ok_or_else(|| unsupported("orbit point"))?;
+                        let arm = p - frame.origin;
+                        let direction = velocity * (2. * end - 1.);
+                        let rate = arm.dot(direction);
+                        if rate.abs() <= tol::LINEAR * velocity.norm() {
+                            return Err(unsupported("short orbit arc"));
+                        }
+                        if rate < 0. {
+                            if travel != 0. {
+                                continue;
+                            }
+                            let gap = (arm + direction).norm() - t.major;
+                            if gap.abs() <= tol::LINEAR {
+                                return Err(unsupported("unresolved orbit limit"));
+                            }
+                            if gap > 0. {
+                                continue;
+                            }
+                        }
+                        let cap = self
+                            .cap_sheet(f, end)
+                            .ok_or_else(|| unsupported("parallel cap"))?;
+                        cv.beside = vec![s, cap];
+                        cv.beside[0] = owner;
+                    }
+                    // A return to the same cap circle at a distinct time
+                    // lies strictly inside the occupied orbit interval.
+                    Sys::Cross(a, b) if (a == s || b == s) && self.plane_pair(a, b).is_some() => {
+                        continue;
+                    }
+                    _ => {}
+                }
+                mapped.push(cv)
+            }
+            for m in self.grazes(f).filter(|&m| {
+                matches!(
+                    self.sheets[m].map,
+                    SheetMap::Graze {
+                        form: ClosedForm::Meridian { .. },
+                        ..
+                    }
+                )
+            }) {
+                let v = sign * FRAC_PI_2;
+                let sys = Sys::On(m, Con::Par(v));
+                let speed = velocity.norm() + travel * t.major;
+                let count = (speed / self.side).ceil().max(2.) as usize;
+                let mut nodes = vec![];
+                for i in 0..=count {
+                    let q = Vec2::new(i as f64 / count as f64, v);
+                    let z = self
+                        .node(sys, [q, q])
+                        .ok_or_else(|| unsupported("parallel fold"))?;
+                    if self.buried(z.p)?.is_some() {
+                        return Err(unsupported("occluded parallel fold"));
+                    }
+                    nodes.push(z)
+                }
+                let end = |p: Point3| {
+                    self.corners
+                        .iter()
+                        .position(|c| c.p.dist(p) <= SAME)
+                        .ok_or_else(|| unsupported("unmatched parallel fold"))
+                };
+                let ends = [end(nodes[0].p)?, end(nodes[count].p)?];
+                mapped.push(WallCurve {
+                    sys,
+                    nodes,
+                    ends,
+                    beside: vec![m, owner],
+                    eased: [None, None],
+                });
+            }
+
+            self.sheets.push(sh);
+            self.at.of.push(Feature::Face(f));
+            self.charts.push(None);
+            self.curves = mapped;
+        }
+        Ok(())
+    }
+}
+impl Net<'_> {
+    // At a planar circle the two cap contacts bound a missing interval
+    // on the orbit exactly where the end circles meet. For translation,
+    // squared distance to the moving center is convex: the entire hole
+    // at each height is the intersection of the two open end disks.
+    fn orbit_seeds(&mut self, todo: &mut Vec<usize>) -> Result<()> {
+        let Some(tw) = self.carve.motion.steady() else {
+            return Ok(());
+        };
+        if tw.omega.norm() != 0. {
+            return Ok(());
+        }
+        let d = tw.v.norm();
+        for s in 0..self.sheets.len() {
+            let Some(f) = self.flat_parallel(s) else {
+                continue;
+            };
+            if !self.faces[f].edges.is_empty() || self.faces[f].out < 0. {
+                continue;
+            }
+            let Surface::Torus(t) = &self.faces[f].surface else {
+                continue;
+            };
+            if d <= tol::LINEAR || d >= 2. * t.major - tol::LINEAR {
+                continue;
+            }
+            let (_, y) = self.sheets[s]
+                .generator(Vec2::ZERO)
+                .ok_or_else(|| unsupported("orbit latitude"))?;
+            let o = t.frame.origin;
+            let z = t.frame.z;
+            let center = o + z * (y - o).dot(z) + tw.v * 0.5;
+            let arm = z.cross(tw.v) * (((t.major - d * 0.5) * (t.major + d * 0.5)).sqrt() / d);
+            for p in [center + arm, center - arm] {
+                let cs = vec![
+                    Contact { tau: 0., y: p },
+                    Contact {
+                        tau: 1.,
+                        y: p - tw.v,
+                    },
+                ];
+                if self.buried(p)?.is_none() {
+                    self.corner(p, cs, todo);
+                }
+            }
+        }
+        Ok(())
+    }
+}

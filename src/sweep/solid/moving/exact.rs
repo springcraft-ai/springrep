@@ -280,7 +280,7 @@ fn sheets(
             // One held at an end of the motion, or more than once, is not read.
             Some(at) => match at[..] {
                 [] => None,
-                [t] if t > 0.0 && t < 1.0 => Some(t),
+                [t] if (t > 0.0 && t < 1.0) || matches!(face.surface, Surface::Plane(_)) => Some(t),
                 _ => return Ok(None),
             },
             None if all
@@ -291,7 +291,7 @@ fn sheets(
             }
             None => None,
         };
-        if let Some(tau) = still {
+        if let Some(tau) = still.filter(|&t| t > 0. && t < 1.) {
             out.push(ExactSheet {
                 owner: Owner::Face(face.id),
                 map: SheetMap::Cap {

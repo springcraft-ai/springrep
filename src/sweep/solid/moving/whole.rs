@@ -158,7 +158,16 @@ pub(super) fn meridians(torus: &Torus, vs: (f64, f64), motion: &Motion) -> Optio
     if !clear {
         // Where `m` is nothing the parallels cover their planes twice.
         let turning = m.max(fast / torus.major);
-        if nothing(&|t| read(t).map(|(_, m)| dot(&m, &m)), turning * turning) != Some(false) {
+        let flat = motion.steady().is_some_and(|tw| {
+            let z = torus.frame.z;
+            tw.omega.cross(z).norm() == 0. && tw.v.dot(z) == 0.
+        });
+        if flat {
+            ();
+        }
+        if !flat
+            && nothing(&|t| read(t).map(|(_, m)| dot(&m, &m)), turning * turning) != Some(false)
+        {
             return None;
         }
         out.extend([false, true].map(|half| ClosedForm::Parallel { half }));
