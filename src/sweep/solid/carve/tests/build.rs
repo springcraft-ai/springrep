@@ -2765,6 +2765,27 @@ mod event_tests {
     }
 
     pub(crate) fn replay(run: &Ctx, body: &Brep, motion: &Motion) -> crate::Result<Brep> {
+        // The path point, tangent and projected up all turn by the
+        // same angle. The initial frame cancels in the relative pose.
+        let turn;
+        let motion = if let Motion::Along {
+            path: crate::geom::Curve::Circle(c),
+            range: (a, b),
+            up,
+        } = motion
+            && c.frame.z.cross(*up) == V::ZERO
+            && up.norm() > 0.
+        {
+            turn = Motion::Turn {
+                origin: c.frame.origin,
+                axis: c.frame.z,
+                from: 0.,
+                to: b - a,
+            };
+            &turn
+        } else {
+            motion
+        };
         let turns = matches!(motion,Motion::Then(a,b) if matches!(&**a,Motion::Turn{..}) && matches!(&**b,Motion::Turn{..}));
         let poly = turns
             && body
@@ -2882,6 +2903,40 @@ mod event_tests {
             let area = 2. * h * (p + 2. * PI * r) + 2. * a + PI * p * r + 4. * PI * r * r;
             assert!((measure::volume(&b) / volume - 1.).abs() < 1e-7);
             assert!((measure::area(&b) / area - 1.).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    #[ignore = "experimental event construction"]
+    fn riding_a_circle_in_either_direction_starts_at_the_given_body() {
+        use crate::math::Frame;
+        use std::f64::consts::PI;
+        let frame = Frame::new(3. * V::X, V::Z, V::Y).unwrap();
+        let body = crate::primitive::cylinder(&frame, 1., 1., "drum").unwrap();
+        for (a, b, up) in [(0., 0.8, V::Z), (1.2, 0.4, -V::Z)] {
+            let motion = Motion::Along {
+                path: crate::geom::Curve::Circle(crate::geom::Circle {
+                    frame: Frame::WORLD,
+                    radius: 3.,
+                }),
+                range: (a, b),
+                up,
+            };
+            let result = replay(&Ctx::new(), &body, &motion).unwrap();
+            assert_eq!(crate::check::check(&result), []);
+            // The section has two semicircles and arcs of radii 2 and 4.
+            let sector = 6. * (b - a).abs();
+            let section = PI + sector;
+            let perimeter = 2. * PI + sector;
+            assert!((measure::volume(&result) / section - 1.).abs() < 1e-7);
+            assert!((measure::area(&result) / (2. * section + perimeter) - 1.).abs() < 1e-7);
+            for t in [0., 0.3, 0.5, 1.] {
+                let mut placed = body.clone();
+                placed.transform(&motion.rate(t).0);
+                let common = crate::boolean::intersection(&result, &placed).unwrap();
+                assert_eq!(crate::check::check(&common), []);
+                assert!((measure::volume(&common) / PI - 1.).abs() < 1e-7);
+            }
         }
     }
 
