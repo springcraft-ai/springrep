@@ -8569,10 +8569,14 @@ impl Net<'_> {
         else {
             return None;
         };
+        // Choose the half facing the rim center's velocity. At offset u
+        // the rim tangent is n × u, so its dot with the signed axis below
+        // has the sign of u · ((to - from) k × radial). This choice survives
+        // reversing the rim normal or reversing both axis and angles.
         (p.frame.z.cross(n) == Vec3::ZERO
             && b.frame.z.cross(n) == Vec3::ZERO
             && (b.frame.origin - c.frame.origin).cross(n) == Vec3::ZERO)
-            .then_some(k)
+            .then_some(k * (to - from).signum() * n.dot(radial).signum())
     }
 
     fn zone_border(&self, s: usize) -> Option<(usize, usize, bool)> {

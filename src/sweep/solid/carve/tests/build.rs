@@ -2903,22 +2903,28 @@ mod event_tests {
     #[test]
     #[ignore = "experimental event construction"]
     fn a_radial_drum_sweeps_one_spherical_zone_in_either_direction() {
-        for (inner, length, r, from, travel) in [
-            (5., 0.5, 1., 0.3, TAU),
-            (2., 1., 0.5, 0., TAU),
-            (2., 1., 0.5, 0., -TAU),
-            (5., 0.5, 1., 0.3, -TAU),
-        ] {
-            let frame = Frame::new(inner * V::Y, V::Y, V::X).unwrap();
-            let body = cylinder(&frame, r, length, "drum").unwrap();
-            let motion = Motion::Turn {
-                origin: 0.5 * V::Z,
-                axis: V::Z,
-                from,
-                to: from + travel,
-            };
-            let b = replay(&Ctx::new(), &body, &motion)
-                .unwrap_or_else(|e| panic!("inner radius {inner}, travel {travel}: {e}"));
+        for (inner, length, r, from) in [(5., 0.5, 1., 0.3), (2., 1., 0.5, 0.)] {
+            let outer = inner + length;
+            for (base, normal) in [(inner, V::Y), (outer, -V::Y)] {
+                let frame = Frame::new(base * V::Y, normal, V::X).unwrap();
+                let body = cylinder(&frame, r, length, "drum").unwrap();
+                for travel in [TAU, -TAU] {
+                    for sign in [1., -1.] {
+                        let motion = Motion::Turn {
+                            origin: 0.5 * V::Z,
+                            axis: V::Z * sign,
+                            from: from * sign,
+                            to: (from + travel) * sign,
+                        };
+                        check_zone(&body, &motion, inner, length, r);
+                    }
+                }
+            }
+        }
+
+        fn check_zone(body: &Brep, motion: &Motion, inner: f64, length: f64, r: f64) {
+            let b = replay(&Ctx::new(), body, motion)
+                .unwrap_or_else(|e| panic!("inner radius {inner}, motion {motion:?}: {e}"));
             assert_eq!(check::check(&b), []);
             let outer = inner + length;
             let radius = outer.hypot(r);
@@ -2943,7 +2949,7 @@ mod event_tests {
             let area = TAU * (gap + 2. * r * (inner + radius));
             assert!((measure::volume(&b) / volume - 1.).abs() < 1e-7);
             assert!((measure::area(&b) / area - 1.).abs() < 1e-7);
-            check_intersections(&b, &body, &motion, PI * r * r * length);
+            check_intersections(&b, body, motion, PI * r * r * length);
         }
     }
 

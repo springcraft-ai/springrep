@@ -6,7 +6,7 @@ The circular grazing section of a cylinder turning about a perpendicular
 axis keeps its exact torus when the section clears that axis.
 
 A full turn of a radial cylinder can keep its outer spherical zone,
-inner cylinder and two flat annuli as exact surfaces.
+inner cylinder and two flat annuli as exact surfaces in either direction.
 
 On a closed turn the carve can join a swept face to its opposite
 end or to the face that replaces it on a symmetric body.
