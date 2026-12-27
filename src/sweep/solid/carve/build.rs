@@ -825,6 +825,25 @@ impl Net<'_> {
             let dot = a.cross(b).cross(forward).dot(inward);
             return (dot != 0.).then_some(dot > 0.);
         }
+        if let Sys::On(s, Con::Par(_)) = sys
+            && matches!(
+                self.sheets[s].map,
+                SheetMap::Graze {
+                    form: ClosedForm::Meridian { .. },
+                    ..
+                }
+            )
+            && matches!(
+                self.sheets[other].map,
+                SheetMap::Graze {
+                    form: ClosedForm::Meridian { .. },
+                    ..
+                }
+            )
+        {
+            let (t, y) = self.sheets[s].generator(z.q[0])?;
+            return self.crease_left(sheet, other, y, t, r[0].x);
+        }
         if self.plane_owner(other)
             && let Sys::On(_, Con::Par(v)) = sys
         {

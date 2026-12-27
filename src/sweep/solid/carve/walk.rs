@@ -3234,7 +3234,11 @@ impl<'a> Net<'a> {
     /// the two either answer may come: a bound asked under the very depth told apart would never
     /// be reached at a point just that deep, as a search for where a curve goes under ends on.
     pub(super) fn buried(&self, p: Point3) -> Result<Option<(f64, f64)>> {
-        let next = self.pruned_buried(p)?;
+        let next = if self.slide_clear(p) {
+            None
+        } else {
+            self.pruned_buried(p)?
+        };
 
         Ok(next)
     }
@@ -7575,11 +7579,16 @@ impl Net<'_> {
         let flats: Vec<_> = (0..self.sheets.len())
             .filter_map(|s| self.flat_parallel(s).map(|f| (s, f)))
             .collect();
+        let bands = self.coaxial_bands();
+
+        if bands {
+            self.creases()?
+        }
         for (s, f) in flats {
             let Surface::Torus(t) = &self.faces[f].surface else {
                 continue;
             };
-            if !self.faces[f].edges.is_empty() || self.faces[f].out < 0. {
+            if !bands && !self.faces[f].edges.is_empty() || self.faces[f].out < 0. {
                 continue;
             }
             let o = t.frame.origin;
@@ -7604,6 +7613,9 @@ impl Net<'_> {
             let (_, y) = sh
                 .generator(Vec2::ZERO)
                 .ok_or_else(|| unsupported("parallel generator"))?;
+            if bands && !self.on_face(f, y) {
+                continue;
+            }
             let sign = (y - o).dot(t.frame.z).signum();
             let mut frame = t.frame;
             frame.origin = o + frame.z * (t.minor * sign);
@@ -7758,5 +7770,201 @@ impl Net<'_> {
             }
         }
         Ok(())
+    }
+}
+impl Net<'_> {
+    // Coaxial circular bands with one common core radius. The intervals
+    // in each normal section are concentric. A long translation covers
+    // their inner rims. Wherever the outer profile switches band, both
+    // exterior meridians carry that crease for the whole translation.
+    fn coaxial_bands(&self) -> bool {
+        let Some(tw) = self.carve.motion.steady() else {
+            return false;
+        };
+        if self.edges.is_empty() || tw.omega != Vec3::ZERO {
+            return false;
+        }
+        let Surface::Torus(first) = &self.faces[0].surface else {
+            return false;
+        };
+        let axis = first.frame.z;
+        let o = first.frame.origin;
+        if tw.v.dot(axis) != 0. || tw.v.norm() <= 2. * first.major + tol::LINEAR {
+            return false;
+        }
+        self.faces.iter().all(|f| {
+            let Surface::Torus(t) = &f.surface else {
+                return false;
+            };
+            f.out > 0.
+                && t.frame.z == axis
+                && (t.frame.origin - o).cross(axis) == Vec3::ZERO
+                && t.major == first.major
+                && t.minor < t.major
+        }) && self.edges.iter().all(|e| {
+            let Curve::Circle(c) = &e.curve else {
+                return false;
+            };
+            c.frame.z.cross(axis) == Vec3::ZERO
+                && (c.frame.origin - o).cross(axis).norm() <= tol::LINEAR
+                && e.closed
+                && (e.range.1 - e.range.0 - std::f64::consts::TAU).abs() <= tol::ANGULAR
+        })
+    }
+    fn creases(&mut self) -> Result<()> {
+        let Some(tw) = self.carve.motion.steady() else {
+            return Ok(());
+        };
+        let mut add = vec![];
+        for (e, ed) in self.edges.iter().enumerate() {
+            let [f, g] = ed.faces;
+            let Surface::Torus(t) = &self.faces[f].surface else {
+                continue;
+            };
+            let Curve::Circle(c) = &ed.curve else {
+                continue;
+            };
+            if c.radius < t.major {
+                continue;
+            }
+            let axis = t.frame.z;
+            let radial = axis
+                .cross(tw.v)
+                .unit()
+                .ok_or_else(|| unsupported("stationary crease"))?;
+            for sign in [-1., 1.] {
+                let y = c.frame.origin + radial * (sign * c.radius);
+                let at = |f| {
+                    self.graze_at(f, 0., y, tol::LINEAR, None)
+                        .ok_or_else(|| unsupported("crease meridian"))
+                };
+                let (m, n) = (at(f)?, at(g)?);
+                let v = self.faces[f].surface.project(y).y;
+                let sys = Sys::On(m, Con::Par(v));
+                let count = (tw.v.norm() / self.side).ceil().max(2.) as usize;
+                let mut nodes = vec![];
+                for i in 0..=count {
+                    let q = Vec2::new(i as f64 / count as f64, v);
+                    let z = self
+                        .node(sys, [q, q])
+                        .ok_or_else(|| unsupported("crease node"))?;
+                    if z.p.dist(y + tw.v * q.x) > tol::LINEAR || self.buried(z.p)?.is_some() {
+                        return Err(unsupported("crease off the wall"));
+                    }
+                    nodes.push(z)
+                }
+                let end = |p: Point3| {
+                    self.corners
+                        .iter()
+                        .position(|c| c.p.dist(p) <= SAME)
+                        .ok_or_else(|| unsupported("crease endpoint"))
+                };
+                let ends = [end(nodes[0].p)?, end(nodes[count].p)?];
+
+                add.push(WallCurve {
+                    sys,
+                    nodes,
+                    ends,
+                    beside: vec![m, n],
+                    eased: [None, None],
+                });
+            }
+        }
+        self.curves.extend(add);
+        Ok(())
+    }
+    pub(super) fn crease_left(
+        &self,
+        s: usize,
+        other: usize,
+        y: Point3,
+        t: f64,
+        dt: f64,
+    ) -> Option<bool> {
+        let f = self.face_of(s)?;
+        let g = self.face_of(other)?;
+        let e = self.faces[f]
+            .edges
+            .iter()
+            .copied()
+            .find(|&e| self.other(e, f) == g && self.on_edge(e, y))?;
+        let q = self.inverse(s, t, y, None)?;
+        let dv = self.sheets[s].generator_jet(q)?.1.d1(1);
+        let d = dv.dot(self.into(f, e, y)) * dt;
+        (d != 0.).then_some(d > 0.)
+    }
+}
+// For each torus find a plane separating a ray from the whole moving
+// surface. If all planes admit the same ray, its start is outside the
+// solid: it can reach infinity without crossing any boundary. The
+// displacement to that start bounds depth even in a concave crease.
+impl Net<'_> {
+    fn slide_clear(&self, p: Point3) -> bool {
+        let crate::sweep::Motion::Slide(d) = self.carve.motion else {
+            return false;
+        };
+        if self.carve.span != (0., 1.)
+            || !self
+                .faces
+                .iter()
+                .all(|f| matches!(f.surface, Surface::Torus(_)))
+        {
+            return false;
+        }
+        let Surface::Torus(first) = &self.faces[0].surface else {
+            return false;
+        };
+        let k = first.frame.z;
+        let Some(mut side) = k.cross(*d).unit() else {
+            return false;
+        };
+        if side.dot(p - first.frame.origin) < 0. {
+            side = -side
+        }
+        let dot_hi = |n: Vec3, v: Vec3| {
+            let mut sum = 0f64;
+            for i in 0..3 {
+                sum = (sum + (n[i] * v[i]).next_up()).next_up()
+            }
+            sum
+        };
+        let squared = |n: Vec3, v: Vec3| {
+            let largest = dot_hi(n, v).max(dot_hi(-n, v));
+            (largest * largest).next_up()
+        };
+        let escapes = |way: Vec3| {
+            let delta = way * (tol::LINEAR * 0.5);
+            if !(dot_hi(delta, delta) < (tol::LINEAR * tol::LINEAR).next_down()) {
+                return false;
+            }
+            self.faces.iter().all(|f| {
+                let Surface::Torus(t) = &f.surface else {
+                    return false;
+                };
+                let frame = t.frame;
+                let q = p - frame.origin;
+                // The tentative normal only chooses a separating plane;
+                // its actual support below includes both ends of travel.
+                let n = side * (q.dot(side) - t.major).max(0.) + k * q.dot(k);
+                if !(dot_hi(-n, delta) < 0.) {
+                    return false;
+                }
+                let xy = (squared(n, frame.x) + squared(n, frame.y)).next_up();
+                let xyz = (xy + squared(n, frame.z)).next_up();
+                let core = (t.major * xy.sqrt().next_up()).next_up();
+                let tube = (t.minor * xyz.sqrt().next_up()).next_up();
+                let mut excess = (core + tube).next_up();
+                for term in [
+                    dot_hi(n, frame.origin),
+                    dot_hi(n, *d).max(0.),
+                    dot_hi(-n, p),
+                    dot_hi(-n, delta),
+                ] {
+                    excess = (excess + term).next_up();
+                }
+                excess < 0.
+            })
+        };
+        escapes(side) || escapes(k) || escapes(-k)
     }
 }
