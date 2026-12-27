@@ -2032,13 +2032,12 @@ mod event_tests {
             y: terms[2].0[i],
         })
     }
-    fn isolate(r: Harmonic, a: Turn, speed: f64) -> (Vec<I>, Vec<I>, usize) {
+    fn isolate(run: &Ctx, r: Harmonic, a: Turn, speed: f64) -> crate::Result<Vec<I>> {
         let mut proven = vec![];
-        let mut open = vec![];
+        let unresolved = || crate::Error::Unsupported("unresolved vertex rates".into());
         let mut todo = vec![I::new(0., 1.)];
-        let mut work = 0;
         while let Some(mut t) = todo.pop() {
-            work += 1;
+            run.poll()?;
             let (value, deriv) = r.at(t, a);
             if !value.holds_zero() {
                 continue;
@@ -2052,12 +2051,15 @@ mod event_tests {
                 }
                 let mut exists = sign.hi < 0.;
                 loop {
+                    run.poll()?;
                     let mid = I::point(t.mid());
-                    let dt = r.at(t, a).1.meet(deriv).unwrap();
+                    let dt = r.at(t, a).1.meet(deriv).ok_or_else(unresolved)?;
                     let next = mid.sub(at(mid.lo).div(dt).unwrap());
                     exists |= next.lo > t.lo && next.hi < t.hi;
                     let Some(hit) = t.meet(next) else {
-                        assert!(!exists);
+                        if exists {
+                            return Err(unresolved());
+                        }
                         break;
                     };
                     if exists && spread(hit) <= tol::LINEAR {
@@ -2091,8 +2093,7 @@ mod event_tests {
                                 break;
                             }
                         }
-                        open.push(hit);
-                        break;
+                        return Err(unresolved());
                     }
                     t = hit;
                 }
@@ -2102,7 +2103,7 @@ mod event_tests {
                 || r.c.holds_zero() && r.x.holds_zero() && r.y.holds_zero()
                 || a.travel == 0.
             {
-                open.push(t);
+                return Err(unresolved());
             } else {
                 todo.extend([I::new(t.lo, t.mid()), I::new(t.mid(), t.hi)]);
             }
@@ -2119,13 +2120,11 @@ mod event_tests {
                 unique.push(t);
             }
         }
-        (unique, open, work)
+        Ok(unique)
     }
 
-    fn remote(
-        body: &Brep,
-        [a, b]: [Turn; 2],
-    ) -> std::result::Result<Vec<[(f64, V); 2]>, &'static str> {
+    fn remote(run: &Ctx, body: &Brep, [a, b]: [Turn; 2]) -> crate::Result<Vec<[(f64, V); 2]>> {
+        let unresolved = || crate::Error::Unsupported("unresolved remote contacts".into());
         let include_incident = true;
         let unit = |axis: V| {
             let w = W::point(axis);
@@ -2189,6 +2188,7 @@ mod event_tests {
             for s in [I::point(0.), I::point(1.)] {
                 let mut todo = vec![(I::new(0., 1.), (0..planes.len()).collect::<Vec<_>>(), false)];
                 while let Some((t, ids, exists)) = todo.pop() {
+                    run.poll()?;
                     let m = I::point(t.mid());
                     let h = t.sub(m);
                     let (q, dt, ..) = value(m, s);
@@ -2295,21 +2295,22 @@ mod event_tests {
                 .enumerate()
                 .map(|(i, &(axis, p))| {
                     if incident_faces[i] {
-                        assert!(
-                            axis.dot(W::point(y).sub(p)).mag() <= crate::sweep::solid::grazing::FIT
-                        );
-                        (axis, W::point(y))
+                        if axis.dot(W::point(y).sub(p)).mag() > crate::sweep::solid::grazing::FIT {
+                            return Err(unresolved());
+                        }
+                        Ok((axis, W::point(y)))
                     } else {
-                        (axis, p)
+                        Ok((axis, p))
                     }
                 })
-                .collect();
+                .collect::<crate::Result<_>>()?;
             let mut todo = vec![(
                 [I::new(0., 1.); 2],
                 (0..planes.len()).collect::<Vec<_>>(),
                 false,
             )];
             while let Some(([t, s], ids, exists)) = todo.pop() {
+                run.poll()?;
                 let (m, n) = (I::point(t.mid()), I::point(s.mid()));
                 let (q, dt, ds, ts, ss) = value(m, n);
                 let (h, g) = (t.sub(m), s.sub(n));
@@ -2366,7 +2367,9 @@ mod event_tests {
                         let nt = m.sub(f.mul(d).sub(l.mul(b)).div(det).unwrap());
                         let ns = n.sub(l.mul(a).sub(f.mul(c)).div(det).unwrap());
                         let (Some(u), Some(v)) = (t.meet(nt), s.meet(ns)) else {
-                            assert!(!exists);
+                            if exists {
+                                return Err(unresolved());
+                            }
                             continue;
                         };
                         let proven =
@@ -2442,13 +2445,16 @@ mod event_tests {
                 let k = (0..3)
                     .max_by(|&i, &j| d.0[i].mig().total_cmp(&d.0[j].mig()))
                     .unwrap();
-                assert!(d.0[k].mig() > 0.);
+                if d.0[k].mig() == 0. {
+                    return Err(unresolved());
+                }
                 edge_ends.push(body.vertex(edge.end).point);
                 edges.push((x, d, k, incident));
             }
             let whole = I::new(0., 1.);
             let mut todo = vec![([whole; 2], (0..edges.len()).collect::<Vec<_>>(), false)];
             while let Some(([t, s], ids, exists)) = todo.pop() {
+                run.poll()?;
                 let [m, n] = [t, s].map(|r| I::point(r.mid()));
                 let (q, dt, ds, ..) = value(m, n);
                 let (h, g) = (t.sub(m), s.sub(n));
@@ -2489,7 +2495,9 @@ mod event_tests {
                         let nt = m.sub(f.mul(w[j]).sub(l.mul(w[i])).div(det).unwrap());
                         let ns = n.sub(l.mul(r[i]).sub(f.mul(r[j])).div(det).unwrap());
                         let (Some(t1), Some(s1)) = (nt.meet(t), ns.meet(s)) else {
-                            assert!(!exists);
+                            if exists {
+                                return Err(unresolved());
+                            }
                             continue;
                         };
                         let proven =
@@ -2562,7 +2570,7 @@ mod event_tests {
         }
 
         if open > 0 {
-            return Err("unresolved remote contacts");
+            return Err(unresolved());
         }
         Ok(roots)
     }
@@ -2620,10 +2628,7 @@ mod event_tests {
         })
     }
 
-    fn poly_events(
-        body: &Brep,
-        motion: &Motion,
-    ) -> std::result::Result<ContactEvents, &'static str> {
+    fn poly_events(run: &Ctx, body: &Brep, motion: &Motion) -> crate::Result<ContactEvents> {
         let turn = |m: &Motion| match m {
             Motion::Turn {
                 origin,
@@ -2677,10 +2682,7 @@ mod event_tests {
                 }) {
                     continue;
                 }
-                let (roots, open, _) = isolate(rate, a, speed);
-                if !open.is_empty() {
-                    return Err("unresolved vertex rates");
-                }
+                let roots = isolate(run, rate, a, speed)?;
                 events.extend(roots.into_iter().map(|t| (t.mid(), y)));
             }
         }
@@ -2689,11 +2691,11 @@ mod event_tests {
             && a.travel != 0.
             && (a.o - b.o).cross(a.k).norm() > tol::LINEAR
         {
-            arc_remote(body, Turn { o: a.o - b.o, ..a })?
+            arc_remote(run, body, Turn { o: a.o - b.o, ..a })?
         } else if radial_bands(body, [a, b]) {
             Vec::new()
         } else {
-            remote(body, [a, b])?
+            remote(run, body, [a, b])?
         };
         Ok((events, pairs))
     }
@@ -2701,14 +2703,16 @@ mod event_tests {
     // same translation. In the fixed orientation of the body its varying
     // part is u(t)=Rot(k,-a(t))(o1-o2), projected off k. A second contact
     // x on the body must satisfy x-y=u(t)-u(s).
-    fn arc_remote(body: &Brep, a: Turn) -> std::result::Result<Vec<[(f64, V); 2]>, &'static str> {
+    fn arc_remote(run: &Ctx, body: &Brep, a: Turn) -> crate::Result<Vec<[(f64, V); 2]>> {
         use crate::sweep::solid::grazing::FIT;
         use std::f64::consts::TAU;
         let k = a.k;
         let r = a.o - k * k.dot(a.o);
         let radius = r.norm();
         if radius <= tol::LINEAR || a.travel == 0. {
-            return Err("degenerate translation orbit");
+            return Err(crate::Error::Unsupported(
+                "degenerate translation orbit".into(),
+            ));
         }
         let x = r * (1. / radius);
         let y = k.cross(x);
@@ -2716,18 +2720,19 @@ mod event_tests {
             let (s, c) = (-a.start - a.travel * t).sin_cos();
             (x * c + y * s) * radius
         };
-        let times = |p: V| {
+        let times = |p: V| -> crate::Result<Vec<f64>> {
             let phase = p.dot(y).atan2(p.dot(x));
             let mut out = vec![];
             let first = ((-a.start - a.travel.max(0.) - phase) / TAU).floor() as i64;
             let last = ((-a.start - a.travel.min(0.) - phase) / TAU).ceil() as i64;
             for i in first..=last {
+                run.poll()?;
                 let t = ((-a.start - phase - TAU * i as f64) / a.travel).clamp(0., 1.);
                 if u(t).dist(p) <= FIT && !out.contains(&t) {
                     out.push(t)
                 }
             }
-            out
+            Ok(out)
         };
         let planes: Vec<_> = body
             .face_ids()
@@ -2765,7 +2770,7 @@ mod event_tests {
                 let Some(axis) = h.unit() else { continue };
                 let mut stops = vec![0., 1.];
                 for sign in [-1., 1.] {
-                    stops.extend(times(axis * (sign * radius)))
+                    stops.extend(times(axis * (sign * radius))?)
                 }
                 for s in stops {
                     let along = (n.dot(o - p) + h.dot(u(s))) / h.norm();
@@ -2774,7 +2779,7 @@ mod event_tests {
                     }
                     let off = ((radius - along.abs()).max(0.) * (radius + along.abs())).sqrt();
                     for sign in [-1., 1.] {
-                        for t in times(axis * along + k.cross(axis) * (sign * off)) {
+                        for t in times(axis * along + k.cross(axis) * (sign * off))? {
                             let q = p + (u(t) - u(s));
                             if q.dist(p) > FIT && n.dot(q - o).abs() <= FIT {
                                 push(t, s, q)
@@ -2807,8 +2812,8 @@ mod event_tests {
                     let off = ((radius - half).max(0.) * (radius + half)).sqrt();
                     for sign in [-1., 1.] {
                         let mid = k.cross(d) * (sign * off / d.norm());
-                        for t in times(mid + d * 0.5) {
-                            for s in times(mid - d * 0.5) {
+                        for t in times(mid + d * 0.5)? {
+                            for s in times(mid - d * 0.5)? {
                                 if (p + (u(t) - u(s))).dist(q) <= FIT {
                                     push(t, s, q)
                                 }
@@ -2869,7 +2874,7 @@ mod event_tests {
                 body.vertex_ids()
                     .all(|v| n.dot(body.vertex(v).point - p.frame.origin) <= tol::LINEAR)
             }) {
-            poly_events(body, motion).map_err(|s| crate::Error::Unsupported(s.into()))?
+            poly_events(run, body, motion)?
         } else {
             (vec![], vec![])
         };
@@ -2879,6 +2884,18 @@ mod event_tests {
                 .build_from_events(feature, &events, &pairs, side, &mut Report::default())
                 .map_err(Refusal::error)
         })
+    }
+
+    #[test]
+    fn cancellation_interrupts_remote_contact_subdivision() {
+        let inner = Turn::new(V::X * 5., V::Z, 0., -3. * std::f64::consts::TAU);
+        let outer = Turn::new(V::ZERO, V::Z, 0., std::f64::consts::TAU);
+        let run = Ctx::canceling_at(2);
+        assert!(matches!(
+            remote(&run, &cube(), [inner, outer]),
+            Err(crate::Error::Canceled)
+        ));
+        assert_eq!(run.polls(), 2);
     }
 
     #[test]
