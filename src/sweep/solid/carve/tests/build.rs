@@ -2974,13 +2974,7 @@ mod event_tests {
                 let area = 8. * PI + TAU * (1. + 5_f64.sqrt());
                 assert!((measure::area(&result) / area - 1.).abs() < 1e-7);
             }
-            for t in [0., 0.3, 0.5, 1.] {
-                let mut placed = body.clone();
-                placed.transform(&motion.rate(t).0);
-                let common = crate::boolean::intersection(&result, &placed).unwrap();
-                assert_eq!(check::check(&common), []);
-                assert!((measure::volume(&common) / volume - 1.).abs() < 1e-7);
-            }
+            check_intersections(&result, &body, &motion, volume);
         }
     }
 
@@ -2990,7 +2984,7 @@ mod event_tests {
         let (body, motion) = (cube(), tumble(75.));
         let result = replay(&Ctx::new(), &body, &motion).unwrap();
         assert_eq!(crate::check::check(&result), []);
-        holds_the_body(&result, &body, &motion, &[0., 0.3, 0.5, 1.]);
+        check_intersections(&result, &body, &motion, 1.2_f64.powi(3));
     }
 
     fn check_intersections(result: &Brep, body: &Brep, motion: &Motion, volume: f64) {
