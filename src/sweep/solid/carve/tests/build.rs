@@ -2770,6 +2770,10 @@ mod event_tests {
     }
 
     pub(crate) fn replay(run: &Ctx, body: &Brep, motion: &Motion) -> crate::Result<Brep> {
+        named(run, body, motion, "sw")
+    }
+
+    fn named(run: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> crate::Result<Brep> {
         // The path point, tangent and projected up all turn by the
         // same angle. The initial frame cancels in the relative pose.
         let turn;
@@ -2819,7 +2823,7 @@ mod event_tests {
         let side = crate::sweep::solid::carve::tracks::spans(body)[0] / (2. * 3f64.sqrt());
         moved(run, body, motion, &mut |stock| {
             stock
-                .build_from_events(&events, &pairs, side, &mut Report::default())
+                .build_from_events(feature, &events, &pairs, side, &mut Report::default())
                 .map_err(Refusal::error)
         })
     }
@@ -3094,7 +3098,6 @@ mod event_tests {
         }
     }
     #[test]
-    #[ignore = "experimental event construction"]
     fn a_partial_turn_of_a_ball_keeps_the_torus_and_two_caps() {
         use std::f64::consts::PI;
         let frame = crate::math::Frame::WORLD.translated(V::new(4., 0., 0.5));
@@ -3105,13 +3108,25 @@ mod event_tests {
             from: 0.,
             to: 1.2,
         };
-        let result = replay(&Ctx::new(), &body, &motion).unwrap();
+        let result = named(&Ctx::new(), &body, &motion, "turn").unwrap();
         assert_eq!(crate::check::check(&result), []);
         let mut kinds = [0, 0];
+        let source = &body.face(body.face_ids().next().unwrap()).names;
+        let side: std::collections::BTreeSet<_> = [crate::topo::FaceName::new(
+            "turn",
+            crate::topo::FaceName::SIDE,
+        )]
+        .into();
         for f in result.face_ids() {
             match &result.face(f).surface {
-                Surface::Sphere(_) => kinds[0] += 1,
-                Surface::Torus(_) => kinds[1] += 1,
+                Surface::Sphere(_) => {
+                    assert_eq!(&result.face(f).names, source);
+                    kinds[0] += 1;
+                }
+                Surface::Torus(_) => {
+                    assert_eq!(result.face(f).names, side);
+                    kinds[1] += 1;
+                }
                 _ => panic!("unexpected surface"),
             }
         }
