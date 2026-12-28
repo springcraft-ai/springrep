@@ -1301,6 +1301,11 @@ fn closed_form(a: &Surface, b: &Surface, region: &Aabb, fitted: bool) -> Option<
         (Surface::Cylinder(x), Surface::Cylinder(y)) => {
             return cylinder_cylinder(x, y, region).or_else(|| sweep(a, b));
         }
+        (Surface::Torus(t), Surface::Sphere(s)) | (Surface::Sphere(s), Surface::Torus(t)) => {
+            if let Some(r) = sweep::spine(t, s) {
+                return Some(r);
+            }
+        }
         (Surface::Torus(_), Surface::Torus(_)) => {
             if let Some(r) = tori::intersect(a, b) {
                 return Some(r);

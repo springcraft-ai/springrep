@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+A sphere centered on a torus's spine with the tube radius meets it
+in one exact circle, including where the tube crosses the axis.
+
 When event construction cannot sweep a ball, its diagnostic also
 reports a bend tighter than the radius if one was detected.
 
