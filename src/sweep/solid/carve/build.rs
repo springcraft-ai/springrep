@@ -515,7 +515,7 @@ impl Net<'_> {
                     continue;
                 };
                 let phase = c.frame.x.dot(d.frame.y).atan2(c.frame.x.dot(d.frame.x)) / angle;
-                if phase.abs() >= 1.0 || (1.0 + phase.abs()) * angle.abs() >= 2.0 * PI {
+                if phase.abs() >= 1.0 {
                     continue;
                 }
                 // At the same angle the home strip has travelled
@@ -524,6 +524,34 @@ impl Net<'_> {
                 let delta = l.origin - m.origin - c.frame.z * (phase * rise);
                 let shift = Vec2::new(phase, delta.dot(m.dir) / m.dir.dot(m.dir));
                 let scale = l.dir.dot(m.dir) / m.dir.dot(m.dir);
+                if (1.0 + phase.abs()) * angle.abs() >= 2.0 * PI {
+                    // In the unrolled chart, one turn shifts the
+                    // generator height by minus the pitch. When all
+                    // strips together occupy less than one pitch, no
+                    // other lift of a point belongs to the chart.
+                    if rise == 0. || angle.abs() < 2. * PI {
+                        continue;
+                    }
+                    let (mut lo, mut hi) = (other.lo.y, other.hi.y);
+                    for (i, chart) in self.charts[..s].iter().enumerate() {
+                        if chart.is_some_and(|(owner, _, _)| owner == h) {
+                            let member = &self.sheets[i];
+                            for q in [member.lo, member.hi] {
+                                let y = self.in_home(i, q).y;
+                                lo = lo.min(y);
+                                hi = hi.max(y);
+                            }
+                        }
+                    }
+                    for y in [sh.lo.y, sh.hi.y] {
+                        let at = shift.y + scale * y;
+                        lo = lo.min(at);
+                        hi = hi.max(at);
+                    }
+                    if (hi - lo) * m.dir.norm() + SAME >= rise.abs() * (2. * PI / angle.abs()) {
+                        continue;
+                    }
+                }
                 let q = (sh.lo + sh.hi) * 0.5;
                 let at = (other.lo + other.hi) * 0.5;
                 let Some((a, b)) = self.outward(s, q).zip(self.outward(h, at)) else {

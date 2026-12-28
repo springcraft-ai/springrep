@@ -9,6 +9,9 @@ Screw sweeps keep cylindrical walls traced by axial grazing lines.
 Carved turns keep the cone traced by an inclined plane when the
 grazing region stays on one side of the cone's tip.
 
+Axial edges swept by a full screw turn can share a cylindrical chart
+when their combined height in that chart is less than one pitch.
+
 Sweep boundaries that wrap around both periods of a surface can be
 ordered in bands when their loops follow a common primitive winding.
 
