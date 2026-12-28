@@ -2731,6 +2731,69 @@ impl Net<'_> {
     pub(super) fn edge(&self, c: &WallCurve, ends: [Point3; 2]) -> Result<(Curve, Vec<Node>, f64)> {
         self.edge_with_parameters(c, ends, &mut Vec::new())
     }
+    // At fixed time the grazing set on a moving sphere is the great
+    // circle normal to the centre velocity. Its second coordinate is
+    // already a lifted angle. Keep the lift, including long arcs.
+    fn great_arc(
+        &self,
+        sys: Sys,
+        nodes: &[Node],
+        ends: [Point3; 2],
+    ) -> Option<(Curve, Vec<f64>, f64)> {
+        let Sys::On(s, Con::Tau(t)) = sys else {
+            return None;
+        };
+        let sh = &self.sheets[s];
+        let SheetMap::Graze {
+            surface: Surface::Sphere(ball),
+            form: ClosedForm::Great { .. },
+            ..
+        } = &sh.map
+        else {
+            return None;
+        };
+        let start = nodes.first()?.q[0].y;
+        let delta = nodes.last()?.q[0].y - start;
+        // Subtracting two lifted angles can round a complete turn
+        // past 2π. Only close at the same vertex and within the
+        // angular and arc-length budgets.
+        let mut span = delta.abs();
+        if ends[0] == ends[1] {
+            let error = (span - 2. * PI).abs();
+            if error > tol::ANGULAR || error * ball.radius > FIT {
+                return None;
+            }
+            span = 2. * PI;
+        }
+        if span == 0. || span > 2. * PI {
+            return None;
+        }
+        let center = sh.motion.rate(t).0.point(ball.frame.origin);
+        let (p, _, v) = sh.d1(Vec2::new(t, start))?;
+        let radial = p - center;
+        let frame = Frame::new(center, radial.cross(v) * delta.signum(), radial).ok()?;
+        let curve = Curve::Circle(crate::geom::Circle {
+            frame,
+            radius: ball.radius,
+        });
+        let mut angles = Vec::with_capacity(nodes.len());
+        for (i, n) in nodes.iter().enumerate() {
+            let a = if i + 1 == nodes.len() {
+                span
+            } else {
+                (n.q[0].y - start) * delta.signum()
+            };
+            if angles.last().is_some_and(|&prev| a <= prev) || curve.eval(a).dist(n.p) > FIT {
+                return None;
+            }
+            angles.push(a);
+        }
+        if curve.eval(0.).dist(ends[0]) > FIT || curve.eval(span).dist(ends[1]) > FIT {
+            return None;
+        }
+        Some((curve, angles, span))
+    }
+
     pub(super) fn edge_with_parameters(
         &self,
         c: &WallCurve,
@@ -2784,6 +2847,30 @@ impl Net<'_> {
         nodes.dedup_by(|a, b| a.p == b.p && a.q == b.q);
         if nodes.len() < 2 {
             return Err(unsupported("a curve with no distinct contact samples"));
+        }
+        if let Some((curve, mut angles, span)) = self.great_arc(sys, &nodes, ends) {
+            // Supply the face drawings with at least their usual
+            // number of points, without interpolating a spatial spline.
+            while nodes.len() <= LEAST {
+                let mut more = vec![nodes[0]];
+                for pair in nodes.windows(2) {
+                    let q = pair[0].q[0].lerp(pair[1].q[0], 0.5);
+                    more.push(
+                        self.node(sys, [q, q])
+                            .ok_or_else(|| unsupported("a missing great circle point"))?,
+                    );
+                    more.push(pair[1]);
+                }
+                nodes = more;
+                angles = self
+                    .great_arc(sys, &nodes, ends)
+                    .ok_or_else(|| unsupported("a great circle lost its angle"))?
+                    .1;
+            }
+            *params = angles;
+            nodes[0].p = ends[0];
+            nodes.last_mut().unwrap().p = ends[1];
+            return Ok((curve, nodes, span));
         }
         let mut steps: Vec<Step> = nodes[1..].iter().map(|_| Step::default()).collect();
         let off = [ends[0] - nodes[0].p, ends[1] - nodes[nodes.len() - 1].p];

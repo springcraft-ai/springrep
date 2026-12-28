@@ -2404,6 +2404,23 @@ mod event_tests {
                 }
             }
             assert_eq!(kinds, [2, 1]);
+            // Each end meridian has two arcs, extending from the
+            // equator to the axis at cos(angle) = -1/2.
+            let arcs: Vec<_> = result
+                .edge_ids()
+                .filter_map(|e| {
+                    let edge = result.edge(e);
+                    let crate::geom::Curve::Circle(c) = edge.curve.as_ref()? else {
+                        return None;
+                    };
+                    Some((c.radius, edge.range.1 - edge.range.0))
+                })
+                .collect();
+            assert_eq!(arcs.len(), 4);
+            for (r, angle) in arcs {
+                assert!((r - 1.).abs() <= crate::tol::LINEAR);
+                assert!((angle - (-0.5_f64).acos()).abs() <= crate::tol::ANGULAR);
+            }
             let expected = crate::sweep::solid::tests::turned_ball(1., 0.5, travel.abs());
             assert!((measure::volume(&result) / expected - 1.).abs() < 1e-9);
         }
@@ -2443,6 +2460,17 @@ mod event_tests {
             }
         }
         assert_eq!(kinds, [2, 1]);
+        assert_eq!(
+            result
+                .edge_ids()
+                .filter(|&e| {
+                    let edge = result.edge(e);
+                    matches!(&edge.curve, Some(crate::geom::Curve::Circle(_)))
+                        && (edge.range.1 - edge.range.0 - 2. * PI).abs() <= crate::tol::ANGULAR
+                })
+                .count(),
+            2
+        );
         // The two hemispheres make one ball. The swept disk has
         // centre travel 4 × 1.2, area π and perimeter 2π.
         let length = 4. * 1.2;
