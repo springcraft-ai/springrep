@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Fold partitions stop if a branch would need more cuts than the
+original body has cylindrical faces.
+
 Sweep discovery skips the search for isolated interior contacts when
 a cylinder or torus spins about its axis during a steady motion.
 The moving trims are still traced.

@@ -896,6 +896,17 @@ pub(super) fn sweep(
     feature: &str,
     report: &mut Report,
 ) -> crate::Result<Brep> {
+    construct(run, body, motion, feature, report, None)
+}
+
+fn construct(
+    run: &Ctx,
+    body: &Brep,
+    motion: &Motion,
+    feature: &str,
+    report: &mut Report,
+    cuts_left: Option<usize>,
+) -> crate::Result<Brep> {
     run.poll()?;
     let circle = circular_turn(body, motion);
     let motion = circle.as_ref().unwrap_or(motion);
@@ -962,8 +973,31 @@ pub(super) fn sweep(
         // Each part ends at that circle, so the same fold cannot
         // be interior again. Verify the union against the whole.
         if let Some((_, at, n)) = stock.interior_fold() {
+            // Each original cylinder has at most one stationary
+            // circle. Plane cuts can subdivide a cylinder, but can
+            // only introduce planar carriers. Bound each descent by
+            // the original count even if a trim rounds past the cut.
+            let remaining = cuts_left.unwrap_or_else(|| {
+                body.face_ids()
+                    .filter(|&f| matches!(body.face(f).surface, Surface::Cylinder(_)))
+                    .count()
+            });
+            let Some(next) = remaining.checked_sub(1) else {
+                return Err(super::walk::unsupported(
+                    "a folded ruling still crosses its partition",
+                ));
+            };
             let [a, b] = super::joined::across(run, stock.body, at, n)?;
-            let part = |body: &Brep| sweep(run, body, motion, feature, &mut Report::default());
+            let part = |body: &Brep| {
+                construct(
+                    run,
+                    body,
+                    motion,
+                    feature,
+                    &mut Report::default(),
+                    Some(next),
+                )
+            };
             let whole = super::joined::join(run, part(&a)?, part(&b)?)?;
             stock.hold(&whole, side, report)?;
             return Ok(whole);
@@ -1028,6 +1062,10 @@ mod event_tests {
             to: 0.25 - travel,
         };
         let mut report = Report::default();
+        let stopped = construct(&Ctx::NONE, &body, &motion, "turn", &mut report, Some(0));
+        assert!(
+            matches!(stopped,Err(crate::Error::Unsupported(reason)) if reason.contains("still crosses its partition"))
+        );
         let result = sweep(&Ctx::NONE, &body, &motion, "turn", &mut report).unwrap();
         assert_eq!(check::check(&result), []);
         // At z=r sin(a) the rectangle [l,b] × [-h,h] gains a
