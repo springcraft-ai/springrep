@@ -173,7 +173,7 @@ pub(super) fn witness(
         let mut center = amiss(l.top);
         if center > SAME && l.top <= 0.0 && d > l.top {
             // A label climbs to one top of each of its runs, and may have missed a higher one.
-            center = amiss(net.carve.deepest(f, r, d - SAME)?);
+            center = amiss(net.carve.deepest(net.run, f, r, d - SAME)?);
         }
         let Some(p) = l.wall else {
             return Ok(Cell {
@@ -340,7 +340,7 @@ fn chunk(
         let mut center = amiss(l.top);
         if center > SAME && l.top <= 0.0 && d > l.top {
             // A label climbs to one top of each of its runs, and may have missed a higher one.
-            center = amiss(net.carve.deepest(f, r, d - SAME)?);
+            center = amiss(net.carve.deepest(net.run, f, r, d - SAME)?);
         }
         let Some(p) = l.wall else {
             return Ok(Cell {
