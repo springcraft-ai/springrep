@@ -6063,6 +6063,15 @@ fn a_spline_face_is_written_on_its_surface_cut_to_the_face() {
     assert!(!folds.is_empty());
     assert!(folds.iter().all(|&(_, spans)| spans > 1), "{folds:?}");
     let bare = write_with(&b, "part", &WriteOptions::default().pcurves(false)).unwrap();
+    // The new vertex at a fold cut must end one spline and start the next.
+    let ends = spline_edge_ends(&bare);
+    assert!(!ends.is_empty());
+    for ([s, t], [first, last]) in ends {
+        assert!(
+            s.dist(first) <= crate::tol::LINEAR && t.dist(last) <= crate::tol::LINEAR,
+            "{s:?} {t:?} {first:?} {last:?}"
+        );
+    }
     for text in [bare, write(&b, "part").unwrap()] {
         let back = read(text.as_bytes(), "imp").unwrap().brep;
         assert!(check::check(&back).is_empty(), "{:?}", check::check(&back));

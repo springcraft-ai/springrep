@@ -1537,10 +1537,6 @@ impl Writer {
         };
         let s = self.vertex(b, edge.start, at_start)?;
         let t = self.vertex(b, edge.end, at_end)?;
-        let c = match edge_spline(curve, edge.range) {
-            Some(own) => self.spline_curve(&own)?,
-            None => self.curve(curve)?,
-        };
         // The curve with its pcurve on each face that uses it, which other kernels integrate
         // and check along instead of projecting the curve themselves. A seam needs both.
         let uses: Vec<CoedgeId> = if mate == co {
@@ -1556,29 +1552,35 @@ impl Writer {
             }
         }
         let seam = uses.len() == 2 && b.coedge_face(uses[0]) == b.coedge_face(uses[1]);
-        let geometry = match (pcurves.len(), seam) {
-            (0, _) | (1, true) => c,
-            (2, true) => self.add(format!("SEAM_CURVE('',#{c},{},.CURVE_3D.)", refs(&pcurves))),
-            _ => self.add(format!(
-                "SURFACE_CURVE('',#{c},{},.CURVE_3D.)",
-                refs(&pcurves)
-            )),
-        };
         let (t0, t1) = edge.range;
         let mut cuts: Vec<f64> = (uses.iter())
             .flat_map(|&c| fold_cuts(b, c, &self.form(b, b.coedge_face(c))))
             .collect();
         cuts.sort_by(f64::total_cmp);
         cuts.dedup_by(|x, y| (*x - *y).abs() <= 1e-9 * (t1 - t0));
-        let mut ends = vec![s];
+        let mut ends = vec![(s, t0)];
         for at in cuts {
             let p = self.point(curve.eval(at))?;
-            ends.push(self.add(format!("VERTEX_POINT('',#{p})")));
+            ends.push((self.add(format!("VERTEX_POINT('',#{p})")), at));
         }
-        ends.push(t);
+        ends.push((t, t1));
         let mut ids = Vec::with_capacity(ends.len() - 1);
         for w in ends.windows(2) {
-            let (s, t) = (w[0], w[1]);
+            let ((s, lo), (t, hi)) = (w[0], w[1]);
+            // A fold cut creates a new edge range. Clamp the spline to
+            // that range, keeping the original parameters for its pcurves.
+            let c = match edge_spline(curve, (lo, hi)) {
+                Some(own) => self.spline_curve(&own)?,
+                None => self.curve(curve)?,
+            };
+            let geometry = match (pcurves.len(), seam) {
+                (0, _) | (1, true) => c,
+                (2, true) => self.add(format!("SEAM_CURVE('',#{c},{},.CURVE_3D.)", refs(&pcurves))),
+                _ => self.add(format!(
+                    "SURFACE_CURVE('',#{c},{},.CURVE_3D.)",
+                    refs(&pcurves)
+                )),
+            };
             ids.push(self.add(format!("EDGE_CURVE('',#{s},#{t},#{geometry},.T.)")));
         }
         self.edges.insert((e, first), ids.clone());
