@@ -11,6 +11,9 @@ continuous contacts from isolated changes in the curvature of the path.
 On a cubic span it also looks for circles tangent at three instants
 and chords perpendicular to the path at both ends.
 
+Event construction splits the two end trims where a circular rim
+touches the turn axis and retains the fixed vertex on both sides.
+
 Event construction separates folded cylindrical rulings at their
 stationary circle and checks the joined result against the full sweep.
 

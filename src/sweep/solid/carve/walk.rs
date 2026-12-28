@@ -7705,10 +7705,38 @@ impl Net<'_> {
     }
     pub(super) fn finish_events(&mut self, tracks: &[Track], crew: &Crew) -> Result<()> {
         self.follow_tracks(tracks, crew)?;
+        self.fixed_rims();
         self.cut_at_corners()?;
         self.drop_hidden();
         self.periodic_vertices();
         Ok(())
+    }
+    // A turn axis tangent to a circular rim fixes one material point.
+    // Both end trims pass through it. Split them there after tracing:
+    // there is no trajectory of positive length to follow from it.
+    fn fixed_rims(&mut self) {
+        for e in 0..self.edges.len() {
+            if let Some(y) = self.fixed_rim(e) {
+                self.corner(y, vec![Contact { tau: 0., y }], &mut vec![]);
+            }
+        }
+    }
+
+    pub(super) fn fixed_rim(&self, e: usize) -> Option<Point3> {
+        let crate::sweep::Motion::Turn { origin, axis, .. } = *self.carve.motion else {
+            return None;
+        };
+        let k = axis.unit()?;
+        let edge = &self.edges[e];
+        let Curve::Circle(c) = &edge.curve else {
+            return None;
+        };
+        let d = c.frame.origin - origin;
+        if !edge.closed || k.dot(c.frame.z) != 0. || d.dot(c.frame.z) != 0. {
+            return None;
+        }
+        let y = origin + k * d.dot(k);
+        ((c.frame.origin - y).norm2() == c.radius * c.radius).then_some(y)
     }
     pub(super) fn ensure_exposed(&self) -> Result<()> {
         if self.curves.is_empty() {
