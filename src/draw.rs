@@ -572,7 +572,7 @@ fn collect_cuts(
     blur: f64,
     smallest: f64,
     tolerance: f64,
-    worker_cap: usize,
+    threads_for: &dyn Fn(usize) -> usize,
     cuts: &mut [Vec<f64>],
 ) -> Result<()> {
     let flat = |p: Point3| {
@@ -640,7 +640,7 @@ fn collect_cuts(
         }
         Ok(())
     };
-    let workers = cut_workers(cut_work(&shapes, flats), worker_cap);
+    let workers = threads_for(cut_work(&shapes, flats));
     if workers == 1 {
         let mut scratch = Scratch::default();
         for (i, own) in cuts.iter_mut().enumerate() {
@@ -954,10 +954,10 @@ fn cut_work(shapes: &[Option<Shape>], flats: &[Vec<Vec2>]) -> usize {
     shapes.iter().zip(flats).map(points).sum()
 }
 
-/// The threads that look for cuts, by their [`cut_work`]: one for a few plain bodies, whose cuts
-/// are found sooner than a second thread starts.
+/// The threads that look for cuts, by their [`cut_work`]: one for every 800, which take some
+/// 0.4 ms on plain blocks side by side, as a second thread can cost 0.2 ms.
 fn cut_workers(work: usize, worker_cap: usize) -> usize {
-    (work / 96).clamp(1, worker_cap.max(1))
+    (work / 800).clamp(1, worker_cap.max(1))
 }
 
 fn visibility_workers(total_intervals: usize, worker_cap: usize) -> usize {
@@ -1253,7 +1253,7 @@ fn draw_bodies_with_workers(
         blur,
         smallest,
         tolerance,
-        worker_cap,
+        &|work| cut_workers(work, worker_cap),
         &mut ss.cuts,
     )?;
 
@@ -2753,6 +2753,8 @@ fn one_way_parts<'a>(
 /// The parameters where `s`, cut into `parts`, passes within `near` of `q` seen along the view, one
 /// for each pass: parts whose common end is that near share theirs. Where the stroke starts or ends
 /// there, it is not cut.
+// Inlined, so that it calls `flat` directly: it runs twice for each pair of strokes.
+#[inline(always)]
 fn passes(
     s: &Stroke,
     parts: &[Part],
@@ -4012,18 +4014,18 @@ mod tests {
             assert_same_pieces(&multi_1, &got, &format!("multi workers={workers}"));
         }
 
-        // Two layers of 12 bars across each other, a third that all but repeats the first, and
+        // Two layers of 24 bars across each other, a third that all but repeats the first, and
         // discs over and under them: thousands of crossings, many of them equal or nearly so.
         let bar = |k: usize, z: f64, along_x: bool, off: f64| {
             let at = 3.0 * k as f64 + off;
             let (origin, size) = if along_x {
-                (Vec3::new(-2.0, at, z), Vec3::new(38.0, 1.5, 1.0))
+                (Vec3::new(-2.0, at, z), Vec3::new(74.0, 1.5, 1.0))
             } else {
-                (Vec3::new(at, -2.0, z), Vec3::new(1.5, 38.0, 1.0))
+                (Vec3::new(at, -2.0, z), Vec3::new(1.5, 74.0, 1.0))
             };
             primitive::block(&Frame::WORLD.translated(origin), size, "bar").unwrap()
         };
-        let mut net: Vec<Brep> = (0..12)
+        let mut net: Vec<Brep> = (0..24)
             .flat_map(|k| {
                 let off = 1e-11 * k as f64;
                 [
@@ -4041,8 +4043,8 @@ mod tests {
             let frame = Frame::WORLD.translated(Vec3::new(x, y, z));
             net.push(primitive::cylinder(&frame, r, 1.0, "disc").unwrap());
         }
-        // The 24 ends of each bar's edges alone are enough for 8 threads.
-        assert_eq!(cut_workers(36 * 24, 8), 8);
+        // The 24 ends of each bar's edges alone are enough for a second thread.
+        assert_eq!(cut_workers(72 * 24, 8), 2);
         let refs: Vec<&Brep> = net.iter().collect();
         for d in [-Vec3::Z, dir] {
             let one = scene_with_workers(&Ctx::NONE, &refs, d, 0.05, true, 1).unwrap();
@@ -4120,16 +4122,18 @@ mod tests {
 
     #[test]
     fn few_strokes_are_cut_on_one_thread_and_many_on_no_more_than_the_cap() {
-        // A block's 12 edges, two blocks', and the two rims and two outlines of one disc and of five.
-        for work in [0, 24, 48, 20, 100] {
+        // Up to 50 blocks, by the two ends of each one's 12 edges, and the two rims and two
+        // outlines of one disc and of five; then the most that gets no second thread.
+        for work in (0..=50).map(|blocks| 24 * blocks).chain([20, 100, 1_599]) {
             assert_eq!(cut_workers(work, 8), 1, "work of {work}");
         }
+        // The work of 6 plates with 36 holes each is 8,784.
         for (work, worker_cap, expected) in [
-            (240, 8, 2),
-            (10_000, 8, 8),
-            (10_000, 3, 3),
-            (10_000, 1, 1),
-            (10_000, 0, 1),
+            (1_600, 8, 2),
+            (8_784, 4, 4),
+            (8_784, 10, 10),
+            (8_784, 1, 1),
+            (8_784, 0, 1),
         ] {
             assert_eq!(cut_workers(work, worker_cap), expected);
         }
@@ -4192,15 +4196,25 @@ mod tests {
         if broken {
             samples.pop();
         }
-        let shapes: Vec<Option<Shape>> = strokes.iter().map(|s| Shape::of(s, &view)).collect();
-        // Two points of each line, and 8 for the circle's many.
-        let work = cut_work(&shapes, &flats);
-        assert_eq!(work, 2 * (2 * LINES + 2) + 8);
-        assert_eq!(cut_workers(work, workers), workers);
+        let threads_for = |work| {
+            // Two points of each line, and 8 for the circle's many.
+            assert_eq!(work, 2 * (2 * LINES + 2) + 8);
+            workers
+        };
         let boxes = vec![None; strokes.len()];
         let mut cuts = vec![Vec::new(); strokes.len()];
         collect_cuts(
-            ctx, &strokes, &samples, &flats, &boxes, &view, 1e-8, 1e-6, 1e-8, 1e-4, workers,
+            ctx,
+            &strokes,
+            &samples,
+            &flats,
+            &boxes,
+            &view,
+            1e-8,
+            1e-6,
+            1e-8,
+            1e-4,
+            &threads_for,
             &mut cuts,
         )?;
         Ok(cuts)
