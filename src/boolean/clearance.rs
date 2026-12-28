@@ -32,9 +32,11 @@ struct Span {
 
 fn outline(a: &Domain) -> Option<Vec<Span>> {
     let mut chain = Vec::new();
+    let count = a.trims().count() as f64;
     for l in &a.loops {
         let last = l.last()?;
         let mut prev = last.uv1;
+        let mut from = prev;
         let mut add = |q: Vec2, lo: Vec2, hi: Vec2, pad: Vec2| {
             chain.push(Span {
                 lo: lo.min(prev).min(q) - pad,
@@ -70,16 +72,28 @@ fn outline(a: &Domain) -> Option<Vec<Span>> {
                 .fold(0., f64::max);
             let e = rounding(scale, steps);
             let pad = Vec2::new(e, e);
-            add(tr.uv0, tr.uv0, tr.uv0, pad);
             if tr.t0 > tr.t1 {
                 spans.reverse();
             }
+            // Domain winding sums the angles of the trims without
+            // connecting their ends. A straight join of length L at
+            // distance D turns by at most L/D radians. Keep each join
+            // at least count*L away, so together they turn by at most
+            // one radian, less than the half turn needed to round away
+            // from the closed winding.
+            let gap = tr.uv0 - from;
+            let extra = count * (gap.x.abs() + gap.y.abs());
+            add(tr.uv0, tr.uv0, tr.uv0, pad + Vec2::new(extra, extra));
+            from = tr.uv1;
+            let mut start = tr.uv0;
             for mut span in spans {
                 if tr.t0 > tr.t1 {
                     span.reverse();
                 }
                 let p = Vec2::new(span[0][0], span[0][1]);
-                add(p, p, p, pad);
+                if p != start {
+                    return None;
+                }
                 let (mut lo, mut hi, mut end) = (p, p, p);
                 for c in span {
                     end = Vec2::new(c[0], c[1]);
@@ -87,8 +101,11 @@ fn outline(a: &Domain) -> Option<Vec<Span>> {
                     hi = hi.max(end);
                 }
                 add(end, lo, hi, pad);
+                start = end;
             }
-            add(tr.uv1, tr.uv1, tr.uv1, pad);
+            if start != tr.uv1 {
+                return None;
+            }
         }
     }
     (!chain.is_empty()).then_some(chain)
@@ -263,6 +280,18 @@ fn a_hole_can_exclude_a_whole_tube_but_must_clear_its_rim() {
         assert_eq!(apart(&Ctx::NONE, &dom, &ring).unwrap(), clear);
         assert_eq!(apart(&Ctx::NONE, &ring, &dom).unwrap(), clear);
     }
+
+    // Short runs starting at the corners do not wind around the
+    // centre. Joining their ends would manufacture a hole there.
+    let mut broken = square(0.25, true);
+    for tr in &mut broken {
+        tr.uv1 = tr.uv0 + (tr.uv1 - tr.uv0) * 0.25;
+        let pts = [tr.uv0, tr.uv1].map(|p| Vec3::new(p.x, p.y, 0.));
+        tr.map = UvMap::Spline(Rc::new(BSpline::new(1, k.clone(), pts.to_vec()).unwrap()));
+    }
+    let dom = Domain::new(n.clone(), false, vec![square(0.5, false), broken]);
+    assert_eq!(dom.winding(Vec2::new(0.5, 0.5)), 1);
+    assert!(!apart(&Ctx::NONE, &dom, &ring).unwrap());
 
     // The right side of the hole bows in to x=5/8 at its middle,
     // tangent to the disc. Its chord alone would clear the disc.
