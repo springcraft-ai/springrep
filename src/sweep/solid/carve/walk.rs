@@ -5868,7 +5868,6 @@ impl<'a> Net<'a> {
     /// that contact is on, and there is no place between where it comes out. Where the wall does go
     /// this way after all, its regions do not close, or run on over the gap, and are refused.
     fn sunk(&self, sys: Sys, start: &Node, bad: &Node) -> Result<bool> {
-        #[cfg(test)]
         if self.ball_entry(sys, start, bad).is_some() {
             return Ok(true);
         }
@@ -7904,7 +7903,6 @@ impl Net<'_> {
     // sheets over each orbit form one interval if travel exceeds the
     // largest gap. The two limits of the orbit coordinate are the folds
     // where the generator's velocity is tangent to the circle.
-    #[cfg(test)]
     pub(super) fn plane_owners(&mut self) -> Result<()> {
         use std::f64::consts::{FRAC_PI_2, TAU};
         let Some(tw) = self.carve.motion.steady() else {
@@ -8154,7 +8152,6 @@ impl Net<'_> {
     // in each normal section are concentric. A long translation covers
     // their inner rims. Wherever the outer profile switches band, both
     // exterior meridians carry that crease for the whole translation.
-    #[cfg(test)]
     fn coaxial_bands(&self) -> bool {
         let Some(tw) = self.carve.motion.steady() else {
             return false;
@@ -8189,7 +8186,6 @@ impl Net<'_> {
                 && (e.range.1 - e.range.0 - std::f64::consts::TAU).abs() <= tol::ANGULAR
         })
     }
-    #[cfg(test)]
     fn creases(&mut self) -> Result<()> {
         let Some(tw) = self.carve.motion.steady() else {
             return Ok(());
@@ -8636,7 +8632,6 @@ impl Net<'_> {
     }
 }
 
-#[cfg(test)]
 impl Net<'_> {
     // When a second inscribed ball coincides with the circle's
     // ball at an interior time, every circle point with nonzero
@@ -8764,7 +8759,6 @@ impl Net<'_> {
     }
 }
 
-#[cfg(test)]
 struct OrbitBand {
     home: usize,
     member: usize,
@@ -8773,7 +8767,6 @@ struct OrbitBand {
     ends: [usize; 2],
 }
 
-#[cfg(test)]
 impl Net<'_> {
     // A steady turn carries each endpoint of a meridian along a
     // parallel. Require both complete paths, ending on the opposite
