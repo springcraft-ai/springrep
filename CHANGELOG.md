@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Event tracing uses the same grazing sheets at discovery and at the
+ends of curves. Whole spherical caps place their poles along the
+centre's velocity to keep the grazing circle clear of both poles.
+
 Carved slides keep the cylinders traced by a sphere's great circle
 and by the inner and outer equators of a torus sliding along its axis.
 Screw sweeps keep cylindrical walls traced by axial grazing lines.

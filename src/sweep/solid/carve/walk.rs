@@ -1287,6 +1287,22 @@ impl<'a> Net<'a> {
                 continue;
             };
             let Some(f) = self.face_of(s) else { continue };
+            // On a whole sphere there is no trim beyond which to
+            // place the pole. Make the grazing circle the equator:
+            // its entire exposed hemisphere then has one latitude
+            // range and the rim stays clear of both poles.
+            if self.faces.len() == 1
+                && self.faces[f].edges.is_empty()
+                && *out > 0.
+                && let Ok(frame) = Frame::from_axis(o, w)
+                && let SheetMap::Cap {
+                    surface: Surface::Sphere(ball),
+                    ..
+                } = &mut self.sheets[s].map
+            {
+                ball.frame = frame;
+                continue;
+            }
             let left = |p: Vec3| p.dot(w) >= 0.0 && self.on_face(f, o + p * r);
             if !left(z) && !left(-z) {
                 continue;
