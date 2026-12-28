@@ -176,12 +176,7 @@ impl<'a> Curvature<'a> {
         {
             return None;
         }
-        let (a, b, c) = (
-            (s - r) - 2. * (r - q) + (q - p),
-            3. * ((r - q) - (q - p)),
-            3. * (q - p),
-        );
-        Some(([a, b, c, p], (lo, hi)))
+        Some(([p, q, r, s], (lo, hi)))
     }
 
     // On one cubic span let P(s)=A s³+B s²+C s, relative to
@@ -190,7 +185,12 @@ impl<'a> Curvature<'a> {
     // Coefficients 6,5,4 give n,u,v. Coefficients 3,2,1 are
     // linear in the two coordinates of X and the constant w.
     fn tangent_circle(&self) -> Option<(Vec3, [f64; 3])> {
-        let ([a, b, c, p], (lo, hi)) = self.cubic()?;
+        let ([p, q, r, s], (lo, hi)) = self.cubic()?;
+        let (a, b, c) = (
+            (s - r) - 2. * (r - q) + (q - p),
+            3. * ((r - q) - (q - p)),
+            3. * (q - p),
+        );
         let n = a.norm2();
         if n == 0. {
             return None;
@@ -307,13 +307,17 @@ pub(super) fn normal_chords(surface: &Surface, motion: &Motion) -> Vec<([Vec3; 2
     if r.major <= r.minor || !level_riding(motion, axis) {
         return out;
     }
-    let Some(([a, b, c, _], (lo, hi))) = curve.cubic() else {
+    let Some(([p, q, r1, s], (lo, hi))) = curve.cubic() else {
         return out;
     };
     // Centre the parameter before forming the cubic. In particular
     // a symmetric path can have a triple zero at the midpoint:
     // evaluating expanded powers about the start loses its sign.
-    let (b, c) = (b + 1.5 * a, c + b + 0.75 * a);
+    // Pair opposite controls directly so reversing the path negates
+    // the odd coefficients and leaves the even coefficient unchanged.
+    let a = (s - p) - 3. * (r1 - q);
+    let b = 1.5 * ((s - r1) - (q - p));
+    let c = 0.75 * ((s - p) + (r1 - q));
     let cross = |p: Vec3, q: Vec3| axis.dot(p.cross(q));
     let det = cross(a, b);
     if det == 0. {
