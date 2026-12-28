@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+When the cone and turn axes share a plane, a reflected grazing
+ruling uses the symmetry of the motion to distinguish a hidden
+return from a fold at the end of the turn.
+
 On a partial turn, the spherical rim of a tapered face is used only
 where its outward normal lies between the two adjacent face normals.
 
