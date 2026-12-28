@@ -30,6 +30,49 @@ use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
+fn a_spherical_caps_pole_clears_both_the_trim_and_the_grazing_circle() {
+    use crate::sweep::solid::trim::sheets::SheetMap;
+    let centre = Vec3::X * 6.;
+    let ball = crate::primitive::sphere(&Frame::WORLD.translated(centre), 1., "ball").unwrap();
+    let (s, c) = (PI / 12.).sin_cos();
+    let axis = Vec3::new(0., s, c);
+    let rod = cylinder(&Frame::new(centre, axis, Vec3::X).unwrap(), 0.5, 2., "rod").unwrap();
+    let body = crate::boolean::union(&ball, &rod).unwrap();
+    // The rod cuts off a 30° cap. At the end facing away from the
+    // rod its centre is 15° beyond the hemisphere. Half of the 15°
+    // overlap is available as clearance from each boundary.
+    for to in [-1., 1.] {
+        let motion = Motion::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            from: 0.,
+            to,
+        };
+        moved(&Ctx::NONE, &body, &motion, &mut |stock| {
+            let net = stock.net(0.1)?;
+            let mut caps = 0;
+            for sheet in &net.sheets {
+                if let SheetMap::Cap {
+                    surface: Surface::Sphere(b),
+                    tau,
+                    ..
+                } = &sheet.map
+                {
+                    let w = Vec3::Y * if *tau == 0. { -to } else { to };
+                    let p = b.frame.z;
+                    assert!(p.dot(w).asin() >= PI / 24. - tol::ANGULAR);
+                    assert!(p.dot(axis).acos() <= PI / 6. - PI / 24. + tol::ANGULAR);
+                    caps += 1;
+                }
+            }
+            assert_eq!(caps, 2);
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
 fn a_leaning_cones_two_branches_reach_the_tip_across_the_seam() {
     let frame = Frame::new(
         Vec3::new(10.0, -2.0, 0.0),

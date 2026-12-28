@@ -1246,7 +1246,7 @@ impl<'a> Net<'a> {
         for e in 0..net.edges.len() {
             net.edges[e].on_circle = net.edges[e].faces.map(|f| net.on_circle(f, e));
         }
-        net.turn_poles();
+        net.turn_poles(body);
         net.common_charts();
         for (s, chart) in net.charts.iter().enumerate() {
             if let Some((h, _, _)) = *chart {
@@ -1305,10 +1305,9 @@ impl<'a> Net<'a> {
     /// lies in the part of the face the motion leaves, so that none does: a region round a pole
     /// has no ring in the parameters. That part lies in the half of the sphere toward `w`, so an
     /// axis `p` in that half off the face has both its poles out of it. Such are looked for beyond
-    /// a circle that bounds the face, where the face does not reach: at the middle `a` of what the
-    /// circle cuts off, and halfway from it to `w`; of those the one farthest from the circle and
-    /// from the half's rim is taken. Any axis is right: the choice says only what is refused later.
-    fn turn_poles(&mut self) {
+    /// a circle that bounds the face, where the face does not reach. Prefer the direction with
+    /// most clearance from both that circle and the half's rim.
+    fn turn_poles(&mut self, body: &Brep) {
         for s in 0..self.sheets.len() {
             let SheetMap::Cap {
                 surface: Surface::Sphere(ball),
@@ -1340,7 +1339,21 @@ impl<'a> Net<'a> {
                 ball.frame = frame;
                 continue;
             }
-            let left = |p: Vec3| p.dot(w) >= 0.0 && self.on_face(f, o + p * r);
+            // At a pole the projected longitude is arbitrary and can
+            // miss the trim. A collapsed edge records the pole directly,
+            // even though it is omitted from the net's feature edges.
+            let pole = |q: Point3| {
+                body.face(self.faces[f].id).loops.iter().any(|&lp| {
+                    body.lp(lp).coedges.iter().any(|&co| {
+                        let e = body.edge(body.coedge(co).edge);
+                        e.curve.is_none() && body.vertex(e.start).point.dist(q) <= tol::LINEAR
+                    })
+                })
+            };
+            let left = |p: Vec3| {
+                let q = o + p * r;
+                p.dot(w) >= 0.0 && (self.on_face(f, q) || pole(q))
+            };
             if !left(z) && !left(-z) {
                 continue;
             }
@@ -1357,10 +1370,28 @@ impl<'a> Net<'a> {
                     -c.frame.z
                 };
                 let wide = ((b - o).dot(a) / r).clamp(-1.0, 1.0).acos();
-                for p in [Some(a), (a + w).unit()].into_iter().flatten() {
+                // Along the short arc from a toward w the clearance from the
+                // circle falls as wide − t and that from the hemisphere's
+                // rim rises as latitude + t. Their maximum common clearance
+                // can lie between the two rims even when neither the centre
+                // nor the midpoint of the arc clears both.
+                let latitude = a.dot(w).clamp(-1., 1.).asin();
+                let t = (wide - latitude) * 0.5;
+                let between = if t > 0. && t < std::f64::consts::FRAC_PI_2 - latitude {
+                    a.cross(w)
+                        .cross(a)
+                        .unit()
+                        .and_then(|toward| (a * t.cos() + toward * t.sin()).unit())
+                } else {
+                    None
+                };
+                for p in [Some(a), (a + w).unit(), between].into_iter().flatten() {
                     let clear = (wide - p.dot(a).clamp(-1.0, 1.0).acos())
                         .min(p.dot(w).clamp(-1.0, 1.0).asin());
-                    if clear > best.map_or(0.0, |b| b.0) && !self.on_face(f, o + p * r) {
+                    if clear > best.map_or(0.0, |b| b.0)
+                        && !self.on_face(f, o + p * r)
+                        && !pole(o + p * r)
+                    {
                         best = Some((clear, p));
                     }
                 }

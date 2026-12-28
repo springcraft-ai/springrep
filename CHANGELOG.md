@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Sweeps can place a spherical cap's pole between a circular trim and
+the grazing circle when the two leave only a narrow opening.
+
 Refining a tangent contact between a spline and a ring torus can
 follow a stationary gap between the surfaces.
 
