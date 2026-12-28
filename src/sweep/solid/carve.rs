@@ -1032,13 +1032,15 @@ impl<'a> Carve<'a> {
     /// ([`climb::turns`]). A read whose slope is not told, `radius` off the body or more, or beside an
     /// edge, is a top where it is no less than those beside it, as is an end the depth falls from into
     /// the run.
-    fn peaks(&self, c: Point3, run: &Run, radius: f64) -> Vec<Peak> {
-        let reads: Vec<(f64, f64, Option<f64>)> = (run.reads.iter())
-            .map(|&(t, f)| (t, f, self.at(c, t, radius).slope))
-            .collect();
+    fn peaks(&self, c: Point3, run: &Run, radius: f64) -> (Vec<Peak>, Vec<climb::At>) {
+        // Keep the readings made for the slopes. The depths used to
+        // bracket the peaks still come from the original cell walk.
+        let reads = &run.reads;
+        let samples: Vec<_> = reads.iter().map(|&(t, _)| self.at(c, t, radius)).collect();
         let n = reads.len();
         let between: Vec<bool> = (reads.windows(2))
-            .map(|w| climb::turns((w[0].1, w[0].2), (w[1].1, w[1].2)))
+            .zip(samples.windows(2))
+            .map(|(w, p)| climb::turns((w[0].1, p[0].slope), (w[1].1, p[1].slope)))
             .collect();
         let mut out: Vec<Peak> = Vec::new();
         // The read that ends the last top's bracket.
@@ -1059,7 +1061,8 @@ impl<'a> Carve<'a> {
             past = y;
         };
         for k in 0..n {
-            let (t, f, slope) = reads[k];
+            let (t, f) = reads[k];
+            let slope = samples[k].slope;
             let (before, after) = (k > 0 && between[k - 1], k + 1 < n && between[k]);
             let most = (k == 0 || reads[k - 1].1 < f) && (k + 1 == n || reads[k + 1].1 <= f);
             // An end the depth falls from into the run.
@@ -1076,11 +1079,11 @@ impl<'a> Carve<'a> {
                 push((x, y), (t, f), bracket);
             }
             if after {
-                let (u, g, _) = reads[k + 1];
+                let (u, g) = reads[k + 1];
                 push((k, k + 1), if f >= g { (t, f) } else { (u, g) }, (t, u));
             }
         }
-        out
+        (out, samples)
     }
 
     /// The tops of a finest wall cell of half diagonal `r`: of its center's depth over each run,
@@ -1095,14 +1098,23 @@ impl<'a> Carve<'a> {
         let mut out = Vec::new();
         for run in &cell.runs {
             let s = pace.over(run.a, run.b);
-            for peak in self.peaks(cell.center, run, 3.0 * r) {
+            let radius = 3.0 * r;
+            let (peaks, samples) = self.peaks(cell.center, run, radius);
+            for peak in peaks {
                 let (x0, x1) = peak.bracket;
                 let rise = s * (peak.from - x0).max(x1 - peak.from);
                 if peak.most + rise < most - 2.0 * r {
                     continue;
                 }
                 let ends = (run.a, run.b);
-                let top = self.climb(cell.center, s, peak.from, peak.bracket, ends, 3.0 * r);
+                let top = self.climb(
+                    cell.center,
+                    s,
+                    (peak.from, &samples),
+                    peak.bracket,
+                    ends,
+                    radius,
+                );
                 out.push(Live {
                     bracket: peak.bracket,
                     share: peak.share,

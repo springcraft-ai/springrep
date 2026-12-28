@@ -967,10 +967,11 @@ impl<'a> Body<'a> {
     fn by_distance(&self, p: Point3, bb: &Aabb, reach: f64) -> Vec<(f64, usize)> {
         let mut found = Vec::new();
         self.mesh.tree.within(bb, reach, &mut found);
-        found.sort_unstable();
         let far = |j: usize| (p.dist(self.mesh.pieces[j].nearest(p)), j);
         let mut out: Vec<_> = found.into_iter().map(far).collect();
-        out.sort_by(|x, y| x.0.total_cmp(&y.0));
+        // The piece index breaks ties just as a stable distance sort
+        // of the pieces in mesh order would.
+        out.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
         out
     }
 
@@ -984,6 +985,9 @@ impl<'a> Body<'a> {
         let (mut behind, mut out) = (None, None);
         // The feet already weighed on each face.
         let mut feet: Vec<(FaceId, Vec2)> = Vec::new();
+        // Triangles of one face often follow each other. Only the raw
+        // projection is shared: each triangle has its own parameter hint.
+        let mut last = None;
         for &(gap, j) in &near {
             if gap - self.mesh.deflection >= best {
                 break;
@@ -991,7 +995,17 @@ impl<'a> Body<'a> {
             match &self.mesh.pieces[j] {
                 Piece::Tri(f, _) => {
                     let s = &self.b.face(*f).surface;
-                    let uv = self.foot_by(p, j, *f, gap);
+                    let hint = self.mesh.middles[j];
+                    let uv = if let Some((id, uv, su)) = last
+                        && id == *f
+                    {
+                        s.toward(uv, hint, su)
+                    } else if let Some((uv, su)) = s.shared_projection(p) {
+                        last = Some((*f, uv, su));
+                        s.toward(uv, hint, su)
+                    } else {
+                        self.foot_by(p, j, *f, gap)
+                    };
                     if feet.iter().any(|&(g, w)| g == *f && w == uv) {
                         continue;
                     }
