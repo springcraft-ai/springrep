@@ -3,7 +3,8 @@
 ## Unreleased
 
 STEP writes each spline edge split near a surface fold over the
-parameter range between its own two vertices.
+parameter range between its own two vertices. A full periodic spline
+edge is clamped at its seam.
 
 Joining periodic spline pieces keeps the seam chosen by adjacent edges.
 Cylinders, cones, spheres and tori retain a shared angular chart when possible.

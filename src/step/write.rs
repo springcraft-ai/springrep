@@ -284,7 +284,7 @@ pub(super) fn turn_from(curve: &Curve, range: (f64, f64)) -> Option<Spline> {
 /// the edge's range does not. The stretch keeps the curve's own parameter, so pcurves are as they
 /// were; it is cut out by knot insertion, an end within rounding of a knot taken at the knot. An
 /// edge past where a closed spline's turn ends is cut from the turn from its start ([`turn_from`]).
-/// `None` for an edge on a line or a conic, and for one that spans its curve.
+/// `None` for an edge on a line or a conic, and for one that spans an already clamped curve.
 pub(super) fn edge_spline(curve: &Curve, range: (f64, f64)) -> Option<Spline> {
     let turned = turn_from(curve, range);
     let was_turned = turned.is_some();
@@ -315,13 +315,16 @@ pub(super) fn edge_spline(curve: &Curve, range: (f64, f64)) -> Option<Spline> {
     let slack = 1e-12 * (b - a).abs().max(1.0);
     let snap = |t: f64| {
         let t = t.clamp(a, b);
-        (whole.knots.iter().copied())
+        (whole.knots[p..=whole.ctrl.len()].iter().copied())
             .find(|k| (k - t).abs() <= slack)
             .unwrap_or(t)
     };
     let (t0, t1) = (snap(range.0), snap(range.1));
     let spans = t0 <= a && t1 >= b;
-    if spans || t0 >= t1 {
+    // Even a complete turn needs knot insertion when its end controls
+    // lie beyond the seam, as on a periodic intersection spline.
+    let clamped = whole.knots[0] == a && whole.knots.last() == Some(&b);
+    if (spans && clamped) || t0 >= t1 {
         return was_turned.then_some(whole);
     }
     let rational = whole.weights.is_some();
@@ -2776,6 +2779,23 @@ mod tests {
         assert_eq!(reals([]), "()");
         assert_eq!(refs(&[1, 20]), "(#1,#20)");
         assert_eq!(ints(&[4.0, 1.0]), "(4,1)");
+    }
+
+    #[test]
+    fn a_whole_periodic_edge_is_clamped_at_its_seam() {
+        let ring = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+        let curve = Curve::BSpline(BSpline::periodic_uniform(3, &ring).unwrap());
+        let (lo, hi) = curve.domain();
+        let own = edge_spline(&curve, (lo, hi)).unwrap();
+        let seam = curve.eval(lo);
+        assert!(own.ctrl[0].dist(seam) < crate::tol::LINEAR);
+        assert!(own.ctrl.last().unwrap().dist(seam) < crate::tol::LINEAR);
+        let back = BSpline::new(own.degree, own.knots, own.ctrl).unwrap();
+        assert_eq!(back.domain(), (lo, hi));
+        for i in 0..=16 {
+            let t = lo + (hi - lo) * i as f64 / 16.;
+            assert!(back.eval(t).dist(curve.eval(t)) < crate::tol::LINEAR);
+        }
     }
 
     #[test]
