@@ -5,7 +5,8 @@
 Sweep verification reuses depth readings at identical points, times
 and search radii, and shares analytic projections across triangles
 while keeping each triangle's own parameter hint. Mesh searches use
-bounded local stacks.
+bounded local stacks. When every candidate triangle gives the same
+surface parameters, verification checks that projection once.
 
 Sweeps can place a spherical cap's pole between a circular trim and
 the grazing circle when the two leave only a narrow opening.
