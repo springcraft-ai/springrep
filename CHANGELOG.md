@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Carved turns keep the cone traced by an inclined plane when the
+grazing region stays on one side of the cone's tip.
+
 Sweep boundaries that wrap around both periods of a surface can be
 ordered in bands when their loops follow a common primitive winding.
 
