@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+When event construction cannot sweep a ball, its diagnostic also
+reports a bend tighter than the radius if one was detected.
+
 Event sweeps retain the straight generator and screw motion on
 helical faces whose trims lie within the original edge and motion.
 

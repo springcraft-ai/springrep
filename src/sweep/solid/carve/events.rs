@@ -1005,6 +1005,25 @@ fn construct(
         stock
             .build_from_events(feature, &events, &pairs, side, report)
             .map_err(Refusal::error)
+            .map_err(|error| {
+                // Only a whole sphere is known to contain the inside
+                // of the bend. Keep the tracer's specific refusal too.
+                if let crate::Error::Unsupported(why) = &error
+                    && let Some(f) = body.face_ids().next()
+                    && body.face_ids().nth(1).is_none()
+                    && !body.face(f).reversed
+                    && super::super::moving::tight_center(
+                        &body.face(f).surface,
+                        motion,
+                        stock.carve.span,
+                    )
+                {
+                    return crate::Error::Unsupported(format!(
+                        "{why}; the ball's center turns tighter than its radius"
+                    ));
+                }
+                error
+            })
     })
 }
 
@@ -1013,6 +1032,28 @@ mod event_tests {
     use super::super::tests::cube;
     use super::*;
     use crate::{check, math::Frame, primitive::block};
+
+    #[test]
+    fn the_tight_bend_diagnostic_follows_the_center_under_a_spin() {
+        use super::super::super::moving::tight_center;
+        for (distance, tight) in [(0.5, true), (2., false)] {
+            let center = V::new(distance, 0., 1.);
+            let ball = Surface::Sphere(crate::geom::Sphere {
+                frame: Frame::WORLD.translated(center),
+                radius: 1.,
+            });
+            let turn = |origin, axis| {
+                Box::new(Motion::Turn {
+                    origin,
+                    axis,
+                    from: 0.25,
+                    to: -1.,
+                })
+            };
+            let motion = Motion::Then(turn(center, V::Y), turn(V::ZERO, V::Z));
+            assert_eq!(tight_center(&ball, &motion, (0., 1.)), tight);
+        }
+    }
 
     #[test]
     fn a_reversed_turn_keeps_both_cone_returns_before_the_fold() {

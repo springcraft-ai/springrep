@@ -476,15 +476,20 @@ fn tight_ball(ctx: &Ctx) -> Option<Error> {
 /// Whether face `f` is a sphere's whose center turns tighter than its radius at one of the instants
 /// [`tight_ball`] reads across the span.
 fn turns_tight(ctx: &Ctx, f: usize) -> bool {
+    tight_center(&ctx.faces[f].surface, ctx.motion, ctx.span)
+}
+
+/// A positive sample witnesses a bend tighter than the sphere.
+/// This is diagnostic only: missing a bend cannot certify a sweep.
+pub(super) fn tight_center(surface: &Surface, motion: &Motion, (t0, t1): (f64, f64)) -> bool {
     const INSTANTS: usize = 64;
-    let Surface::Sphere(ball) = &ctx.faces[f].surface else {
+    let Surface::Sphere(ball) = surface else {
         return false;
     };
-    let (t0, t1) = ctx.span;
     let center = Jet3::constant(ball.frame.origin - Point3::ZERO);
     (0..=INSTANTS).any(|k| {
         let tau = t0 + (t1 - t0) * k as f64 / INSTANTS as f64;
-        let Some(pose) = ctx.motion.pose_jet(Jet::var(0, tau)) else {
+        let Some(pose) = motion.pose_jet(Jet::var(0, tau)) else {
             return false;
         };
         let c = pose.point(center);
