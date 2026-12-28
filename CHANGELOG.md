@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+The two halves of a radial cylinder's outer rim can share a spherical
+face on partial turns when their angular intervals overlap at every
+height and leave a gap around the back.
+
 Event construction separates folded cylindrical rulings at their
 stationary circle and checks the joined result against the full sweep.
 

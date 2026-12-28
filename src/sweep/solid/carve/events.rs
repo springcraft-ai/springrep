@@ -979,6 +979,43 @@ mod event_tests {
     use super::super::tests::cube;
     use super::*;
     use crate::{check, math::Frame, primitive::block};
+
+    #[test]
+    fn a_diameter_on_the_turn_axis_joins_both_caps() {
+        use std::f64::consts::FRAC_PI_2;
+        let (r, length, angle) = (0.375, 3.5, 1.5);
+        let origin = V::new(1., 2., -3.);
+        for (axis, start) in [(V::Z, 0.25), (-V::Z, -0.5)] {
+            let frame = Frame::new(origin, V::Y, V::Z).unwrap();
+            let body = crate::primitive::cylinder(&frame, r, length, "rod").unwrap();
+            let motion = Motion::Turn {
+                origin,
+                axis,
+                from: start,
+                to: start - angle,
+            };
+            let mut report = Report::default();
+            let result = sweep(&Ctx::NONE, &body, &motion, "turn", &mut report).unwrap();
+            assert_eq!(check::check(&result), []);
+            let spheres = result
+                .face_ids()
+                .filter(|&f| matches!(result.face(f).surface, Surface::Sphere(_)));
+            assert_eq!(spheres.count(), 1);
+            // At z=r sin(a), the end corners of the section are
+            // at radius hypot(length,w). The turn fills the gap
+            // between them beyond the end plane, up to that radius.
+            let mut section = |a: f64| {
+                let w = r * a.cos();
+                let phi = (w / length).atan();
+                assert!(2. * phi < angle);
+                w * (length * w + (length * length + w * w) * (angle / 2. + phi))
+            };
+            let want = crate::numeric::integrate(&mut section, -FRAC_PI_2, FRAC_PI_2, tol::ANGULAR);
+            assert!((crate::measure::volume(&result) - want).abs() < 1e-9 * want);
+            assert!(report.removed <= want && want <= report.removed + report.wall);
+            assert!(report.witness.centers.all > 0);
+        }
+    }
     #[test]
     fn circular_translation_preserves_the_whole_spheres_centre() {
         let centre = V::new(1., 2., 3.);

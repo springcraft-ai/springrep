@@ -358,6 +358,42 @@ pub(super) enum Sys {
     On(usize, Con),
 }
 
+// Measure the rim angle from its point furthest along the motion.
+// Reflecting a point across the axial plane changes its longitude
+// by twice its azimuth about the turn axis. Advancing the turn by
+// the opposite angle leaves its position in space unchanged.
+pub(super) struct RimLift {
+    base: f64,
+    distance: f64,
+    radius: f64,
+    travel: f64,
+}
+
+impl RimLift {
+    pub(super) fn forward(&self, q: Vec2) -> bool {
+        (q.y - self.base).cos() > 0.
+    }
+
+    fn reflect(&self, q: Vec2) -> Vec2 {
+        let a = q.y - self.base;
+        let azimuth = (self.radius * a.cos()).atan2(self.distance);
+        Vec2::new(
+            q.x + 2. * azimuth / self.travel,
+            self.base + std::f64::consts::PI - a,
+        )
+    }
+
+    pub(super) fn lift(&self, q: Vec2) -> Vec2 {
+        let t = if self.forward(q) {
+            q.x
+        } else {
+            self.reflect(q).x
+        };
+        let (s, c) = (q.y - self.base).sin_cos();
+        Vec2::new(t, self.base + s.atan2(c.abs()))
+    }
+}
+
 /// The sheets' parameters at a point of a curve: one for each of its system's sheets.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Node {
@@ -3074,9 +3110,12 @@ impl<'a> Net<'a> {
                     && (0.0..=1.0).contains(&tau)
                     && (e.closed || (q.y >= e.range.0 && q.y <= e.range.1))
                     && a * b < 0.0
-                    && self
-                        .zone_axis(s)
-                        .is_none_or(|axis| e.curve.d1(q.y).1.dot(axis) > 0.)
+                    && self.zone_axis(s).is_none_or(|axis| {
+                        e.curve.d1(q.y).1.dot(axis) > 0.
+                            || self
+                                .partial_zone(s)
+                                .is_some_and(|zone| zone.reflect(q).x < 0.)
+                    })
             }
         }
     }
@@ -3088,6 +3127,16 @@ impl<'a> Net<'a> {
         let p = self.sheets[home].point(q)?;
         if self.local(home, q) {
             return Some(p);
+        }
+        // The increasing half's longitude may precede its first
+        // instant. Recover the actual contact on the reflected half.
+        if q.x < 0.
+            && let Some(zone) = self.partial_zone(home)
+        {
+            let reflected = zone.reflect(q);
+            return (self.local(home, reflected)
+                && self.sheets[home].point(reflected)?.dist(p) <= tol::LINEAR)
+                .then_some(p);
         }
         self.mates(home).find_map(|m| {
             let (_, shift, scale) = self.charts[m]?;
@@ -3207,6 +3256,11 @@ impl<'a> Net<'a> {
                         return (out.len() == 2).then_some(out);
                     }
                     let r = ed.faces.map(|f| self.rate(f, end, y));
+                    if let Some(zone) = self.partial_zone(s)
+                        && zone.forward(z.q[0]) != (end == 1.)
+                    {
+                        return None;
+                    }
                     for (f, r) in ed.faces.into_iter().zip(r) {
                         let r = if r == 0. {
                             self.trim_rate(f, e, y).unwrap_or(r)
@@ -5261,6 +5315,12 @@ impl<'a> Net<'a> {
                     return across.then_some(Pinch::Across(*tau, f, i));
                 }
                 let e = self.edge_of(edge)?;
+                // A reflected latitude reaches the cap again along
+                // the very same trim. The opposite cylinder section
+                // cannot coalesce with it at a nonzero axis distance.
+                if self.partial_zone(edge).is_some() {
+                    return None;
+                }
                 return self.faces[f]
                     .edges
                     .contains(&e)
@@ -5276,6 +5336,9 @@ impl<'a> Net<'a> {
         let (ea, eb) = (self.edge_of(a)?, self.edge_of(b)?);
         let (ra, rb) = (&self.edges[ea], &self.edges[eb]);
         if ea == eb {
+            if self.zone_axis(a).is_some() {
+                return None;
+            }
             return Some(Pinch::Along(ra.faces[0], ra.faces[1]));
         }
         if ra.closed || rb.closed {
@@ -7080,6 +7143,25 @@ impl<'a> Net<'a> {
                 continue;
             };
             let Some(f) = self.face_of(cap) else { continue };
+            // The sphere of a radial rim meets its end plane only
+            // along the rim. Its coaxial cylinder cuts that sphere
+            // in two circles, one on each side of the centre. Only
+            // the one on the rim's side belongs to this end trim.
+            // A reflected contact can arrive at a different time.
+            if let Some(e) = self.edge_of(strip)
+                && self.edges[e].faces.contains(&f)
+                && self.partial_zone(strip).is_some()
+                && let Curve::Circle(c) = &self.edges[e].curve
+                && let crate::sweep::Motion::Turn { origin, .. } = *self.carve.motion
+            {
+                let y = self.carve.pose(tau).inverse().point(z.p);
+                let n = c.frame.z;
+                if matches!(self.faces[f].surface, Surface::Plane(_))
+                    || n.dot(y - origin) * n.dot(c.frame.origin - origin) > 0.
+                {
+                    return true;
+                }
+            }
             for m in self.mates(strip) {
                 let Some(e) = self.edge_of(m) else { continue };
                 if !self.edges[e].faces.contains(&f) {
@@ -7670,9 +7752,108 @@ impl Net<'_> {
     }
     pub(super) fn finish_events(&mut self, tracks: &[Track], crew: &Crew) -> Result<()> {
         self.follow_tracks(tracks, crew)?;
+        self.axial_caps(crew)?;
         self.cut_at_corners()?;
         self.drop_hidden();
         self.periodic_vertices();
+        Ok(())
+    }
+
+    // The intersection of a planar face containing the turn axis
+    // with its other end is the axis itself. At an interior point
+    // the material fills a half-plane in transverse section, hence
+    // a sector of angle pi plus the travel after a partial turn.
+    fn axial_caps(&mut self, crew: &Crew) -> Result<()> {
+        let crate::sweep::Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = *self.carve.motion
+        else {
+            return Ok(());
+        };
+        let Some(k) = axis.unit() else { return Ok(()) };
+        if (to - from).abs() >= std::f64::consts::PI || from == to {
+            return Ok(());
+        }
+        for f in 0..self.faces.len() {
+            let face = &self.faces[f];
+            let Surface::Plane(plane) = &face.surface else {
+                continue;
+            };
+            let &[e] = face.edges.as_slice() else {
+                continue;
+            };
+            let Curve::Circle(c) = &self.edges[e].curve else {
+                continue;
+            };
+            if !self.edges[e].closed
+                || k.dot(plane.frame.z) != 0.
+                || (plane.frame.origin - origin).dot(plane.frame.z) != 0.
+            {
+                continue;
+            }
+            let center = origin + k * k.dot(c.frame.origin - origin);
+            let h2 = c.radius * c.radius - (center - c.frame.origin).norm2();
+            if h2 <= tol::LINEAR * tol::LINEAR {
+                continue;
+            }
+            let (Some(a), Some(b), Some(s)) = (
+                self.cap_sheet(f, 0.),
+                self.cap_sheet(f, 1.),
+                self.edge_sheet(e),
+            ) else {
+                continue;
+            };
+            let sys = Sys::Cross(a, b);
+            let mut ends = [0; 2];
+            let mut nodes = vec![];
+            for (i, y) in [center - k * h2.sqrt(), center + k * h2.sqrt()]
+                .into_iter()
+                .enumerate()
+            {
+                let mut todo = vec![];
+                ends[i] = self.corner(y, vec![Contact { tau: 0., y }], &mut todo);
+                let (Some(u), Some(v)) =
+                    (self.inverse(a, 0., y, None), self.inverse(b, 1., y, None))
+                else {
+                    return Err(unsupported("fixed cap chord"));
+                };
+                nodes.push(Node { p: y, q: [u, v] });
+                // The material contact is one throughout, but its two
+                // time lifts start different trims of the rim.
+                for t in [0., 1.] {
+                    let trim = Sys::On(s, Con::Tau(t));
+                    let Some(q) = self.inverse(s, t, y, None) else {
+                        continue;
+                    };
+                    let z = Node { p: y, q: [q, q] };
+                    let Some((_, way)) = self.tangent(trim, &z) else {
+                        continue;
+                    };
+                    for dir in [way, -way] {
+                        if self
+                            .curves
+                            .iter()
+                            .any(|c| c.sys == trim && c.ends.contains(&ends[i]))
+                        {
+                            break;
+                        }
+                        let (points, stop) = self.walk(trim, z, dir, true, crew)?;
+                        self.keep(ends[i], trim, points, stop, &mut todo);
+                    }
+                }
+                self.spread(todo, crew)?;
+            }
+            self.curves.push(WallCurve {
+                sys,
+                ends,
+                nodes,
+                beside: vec![a, b],
+                eased: [None; 2],
+            });
+        }
         Ok(())
     }
     pub(super) fn ensure_exposed(&self) -> Result<()> {
@@ -8548,6 +8729,33 @@ impl Net<'_> {
     // preserves both carriers and reverses both normal rates. A complete
     // turn sweeps the two halves of this rim over the same spherical zone.
     pub(super) fn zone_axis(&self, s: usize) -> Option<Vec3> {
+        self.rim_axis(s).map(|v| v.0)
+    }
+
+    pub(super) fn partial_zone(&self, s: usize) -> Option<RimLift> {
+        let crate::sweep::Motion::Turn { from, to, .. } = *self.carve.motion else {
+            return None;
+        };
+        if (to - from).abs() == std::f64::consts::TAU {
+            return None;
+        }
+        let (axis, radial, travel) = self.rim_axis(s)?;
+        let SheetMap::Edge {
+            curve: Curve::Circle(c),
+        } = &self.sheets[s].map
+        else {
+            return None;
+        };
+        let tangent = axis.cross(c.frame.z);
+        Some(RimLift {
+            base: tangent.dot(c.frame.y).atan2(tangent.dot(c.frame.x)),
+            radius: c.radius,
+            distance: radial.norm(),
+            travel,
+        })
+    }
+
+    fn rim_axis(&self, s: usize) -> Option<(Vec3, Vec3, f64)> {
         let crate::sweep::Motion::Turn {
             origin,
             axis,
@@ -8557,9 +8765,6 @@ impl Net<'_> {
         else {
             return None;
         };
-        if (to - from).abs() != std::f64::consts::TAU {
-            return None;
-        }
         let edge = &self.edges[self.edge_of(s)?];
         let Curve::Circle(c) = &edge.curve else {
             return None;
@@ -8583,6 +8788,20 @@ impl Net<'_> {
         else {
             return None;
         };
+        // At height h the material longitudes are ±atan(w/d),
+        // w²=r²-h². Their swept intervals overlap at every latitude
+        // and never wrap if both the turn and its complement exceed
+        // the maximum separation. Only use the outer rim.
+        let travel = (to - from).abs();
+        if travel != std::f64::consts::TAU {
+            let separation = 2. * c.radius.atan2(radial.norm());
+            if travel.min(std::f64::consts::TAU - travel) <= separation
+                || self.normal(f, c.frame.origin).dot(radial) <= 0.
+                || self.faces[g].out <= 0.
+            {
+                return None;
+            }
+        }
         // Choose the half facing the rim center's velocity. At offset u
         // the rim tangent is n × u, so its dot with the signed axis below
         // has the sign of u · ((to - from) k × radial). This choice survives
@@ -8590,7 +8809,11 @@ impl Net<'_> {
         (p.frame.z.cross(n) == Vec3::ZERO
             && b.frame.z.cross(n) == Vec3::ZERO
             && (b.frame.origin - c.frame.origin).cross(n) == Vec3::ZERO)
-            .then_some(k * (to - from).signum() * n.dot(radial).signum())
+            .then_some((
+                k * (to - from).signum() * n.dot(radial).signum(),
+                radial,
+                travel,
+            ))
     }
 
     fn zone_border(&self, s: usize) -> Option<(usize, usize, bool)> {

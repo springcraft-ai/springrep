@@ -1137,7 +1137,13 @@ impl Net<'_> {
                 let mut pts = self
                     .along(c, side, s)
                     .ok_or_else(|| lost("not on its own sheet"))?;
-                let left = if let Some((_, _, scale)) = self.charts[s] {
+                let left = if let Some(zone) = self.partial_zone(s) {
+                    let forward = zone.forward(pts[k].lerp(pts[k + 1], 0.5));
+                    for q in &mut pts {
+                        *q = zone.lift(*q);
+                    }
+                    left == (forward || matches!(cv.sys, Sys::On(_, Con::Part(..) | Con::Rate(_))))
+                } else if let Some((_, _, scale)) = self.charts[s] {
                     for q in &mut pts {
                         *q = self.in_home(s, *q);
                     }
@@ -1699,6 +1705,10 @@ impl Net<'_> {
             SheetMap::Graze {
                 form: ClosedForm::Great { .. },
                 surface: Surface::Sphere(_),
+                ..
+            } | SheetMap::Graze {
+                form: ClosedForm::Ruling { .. } | ClosedForm::Across { .. },
+                surface: Surface::Cylinder(_),
                 ..
             }
         ) {
@@ -2869,7 +2879,7 @@ impl Net<'_> {
     /// sheet's: `own` as the region needs, or squared to its border. With `over` it is fitted over those
     /// of its parameters too, which lean as said there. It is fitted on the threads of `hands`.
     fn surface(
-        (sh, title): (&ExactSheet, &str),
+        (sh, title, partial_zone): (&ExactSheet, &str, bool),
         r: &Region,
         halves: &[Half],
         size: f64,
@@ -2923,7 +2933,7 @@ impl Net<'_> {
                 from,
                 to,
             } = sh.motion
-            && (to - from).abs() == std::f64::consts::TAU
+            && ((to - from).abs() == std::f64::consts::TAU || partial_zone)
             && let Some(k) = axis.unit()
         {
             let arm = c.frame.origin - origin;
@@ -3149,6 +3159,9 @@ impl Net<'_> {
             .map(|s| self.sheet_title(s))
             .collect();
         let (sheets, run) = (&self.sheets, self.run);
+        let zones: Vec<_> = (0..sheets.len())
+            .map(|s| self.partial_zone(s).is_some())
+            .collect();
         // The machine's threads, shared by the faces' fits and the places each reads, for this
         // solid alone: a fit takes those free at each of its rounds, so the fits started together
         // do not ask for them over again, and one left to run alone takes those the others are done
@@ -3159,7 +3172,7 @@ impl Net<'_> {
             run.poll()?;
             let r = &regions[k];
             Net::surface(
-                (&sheets[r.sheet], &titles[r.sheet]),
+                (&sheets[r.sheet], &titles[r.sheet], zones[r.sheet]),
                 r,
                 halves,
                 size,
@@ -3174,7 +3187,7 @@ impl Net<'_> {
             let names: BTreeSet<FaceName> = [FaceName::new(name, k.to_string())].into();
             let sh = &self.sheets[r.sheet];
             let (surface, lean, drawn) = self.drawn_in(r, halves, pieces, made?, |over| {
-                let named = (&sheets[r.sheet], &titles[r.sheet][..]);
+                let named = (&sheets[r.sheet], &titles[r.sheet][..], zones[r.sheet]);
                 Net::surface(named, r, halves, size, leans[k], Some(over), &hands)
             })?;
             let mut drawn = drawn.into_iter();
@@ -3212,6 +3225,12 @@ impl Net<'_> {
                     let pg = &pieces[half.curve];
                     let [v0, v1] = self.ends(half);
                     let map = drawn.next().expect("one for each side of the region");
+                    // A stationary point spans a time interval in
+                    // the tracing chart. A plane has a unique UV at
+                    // that vertex: the adjacent trims meet directly.
+                    if pg.curve.is_none() && v0 == v1 && matches!(surface, Surface::Plane(_)) {
+                        continue;
+                    }
 
                     let (t0, t1) = if half.forward {
                         pg.range
