@@ -122,14 +122,22 @@ impl Chart {
         }
         let span = steady.span();
         let range = (sh.lo.y, sh.hi.y);
-        let curve = curve.transformed(&steady.pose0());
-        let simple = match (&steady, &curve) {
+        // Test incidence in the source frame: the initial turn
+        // preserves it but can round a zero dot product away.
+        let simple = match (&steady, curve) {
             (Steady::Slide { .. }, Curve::Line(_)) => true,
             (Steady::Slide { by }, Curve::Circle(c)) => c.frame.z.cross(*by) == Vec3::ZERO,
             (Steady::Turn { axis, .. }, Curve::Line(l)) => l.dir.cross(*axis) == Vec3::ZERO,
+            (Steady::Turn { origin, axis, .. }, Curve::Circle(c)) => {
+                let arm = c.frame.origin - *origin;
+                c.frame.z.dot(*axis) == 0.
+                    && c.frame.z.dot(arm) == 0.
+                    && arm.cross(*axis).norm2() >= c.radius * c.radius
+            }
             (Steady::Screw { .. }, _) => true,
             _ => false,
         };
+        let curve = curve.transformed(&steady.pose0());
         if simple {
             let sheet = steady.sheet(&curve, range, range).ok()?;
             if sheet.affine && !matches!(sheet.surface, Surface::Nurbs(_)) {
@@ -1204,8 +1212,13 @@ impl Net<'_> {
                         let end = *halves[last].pts.last().unwrap();
                         let near = |i: usize| {
                             let q = self.beside(s, halves[i].pts[0], end);
-                            if fixed.contains(&v) && (q.x - end.x).abs() > tol::ANGULAR {
-                                return false;
+                            if fixed.contains(&v) {
+                                let collapsed = |h: usize| pieces[halves[h].curve].curve.is_none();
+                                if (q.x - end.x).abs() > tol::ANGULAR
+                                    || collapsed(last) == collapsed(i)
+                                {
+                                    return false;
+                                }
                             }
                             if matches!(self.sheets[s].map, SheetMap::Cap { .. })
                                 && self
@@ -1693,6 +1706,39 @@ impl Net<'_> {
         pieces: &mut Vec<PieceGeom>,
     ) -> Result<Vec<usize>> {
         let mut fixed = vec![];
+        // At a tangency with the axis the two sides of a circular
+        // generator meet only at the fixed point. Each side ends
+        // along the whole time interval there, in opposite senses.
+        if let Some(e) = self.edge_of(s)
+            && let Some(p) = self.fixed_rim(e)
+        {
+            let mut links = vec![];
+            for a in halves.iter().filter(|a| a.sheet == s) {
+                let v = self.ends(a)[1];
+                if self.corners[v].p.dist(p) > FIT {
+                    continue;
+                }
+                let from = *a.pts.last().unwrap();
+                let mut next = halves
+                    .iter()
+                    .filter(|b| b.sheet == s && self.ends(b)[0] == v);
+                let (Some(b), Some(c), None) = (next.next(), next.next(), next.next()) else {
+                    continue;
+                };
+                for h in [b, c] {
+                    let to = self.beside(s, h.pts[0], from);
+                    if (to.x - from.x).abs() > tol::ANGULAR && (to.y - from.y).abs() <= tol::ANGULAR
+                    {
+                        links.push((v, from, to - from));
+                    }
+                }
+            }
+            for (v, from, d) in links {
+                fixed.push(v);
+                self.pole_arc(s, v, from, d, halves, pieces);
+            }
+            return Ok(fixed);
+        }
         let sh = &self.sheets[s];
         if !matches!(
             sh.map,

@@ -981,6 +981,41 @@ mod event_tests {
     use crate::{check, math::Frame, primitive::block};
 
     #[test]
+    fn a_tangent_rim_keeps_the_fixed_point_on_both_caps() {
+        use std::f64::consts::PI;
+        let (r, h, travel) = (1., 0.375, 1.2);
+        let origin = V::new(2., -1., 3.);
+        let frame = Frame::new(origin + r * V::X, V::Y, V::X).unwrap();
+        let disc = crate::primitive::cylinder(&frame, r, h, "disc").unwrap();
+        let motion = Motion::Turn {
+            origin,
+            axis: V::Z,
+            from: 0.25,
+            to: 0.25 - travel,
+        };
+        let mut report = Report::default();
+        let result = sweep(&Ctx::NONE, &disc, &motion, "turn", &mut report).unwrap();
+        assert_eq!(check::check(&result), []);
+        let tori = result.face_ids().filter(|&f| {
+            matches!(&result.face(f).surface, Surface::Torus(t)
+                if (t.major-r).abs()<=tol::LINEAR && (t.minor-r).abs()<=tol::LINEAR)
+        });
+        assert_eq!(tori.count(), 2);
+        // At height z write w²=r²-z². The radial interval is
+        // [r-w,hypot(r+w,h)]. Each arc gains the travel in angle,
+        // so the added area is travel times (2rw+h²/2).
+        let want = PI * r * r * h + travel * r * (PI * r * r + h * h);
+        assert!((crate::measure::volume(&result) - want).abs() < 1e-9 * want);
+        assert!(report.removed <= want && want <= report.removed + report.wall);
+        assert!(report.witness.centers.all > 0);
+        assert!(
+            result
+                .vertex_ids()
+                .any(|v| result.vertex(v).point.dist(origin) <= tol::LINEAR)
+        );
+    }
+
+    #[test]
     fn folded_rulings_are_checked_against_the_whole_rod() {
         use std::f64::consts::FRAC_PI_2;
         let (d, r, h, travel) = (4., 0.75, 1., 1.5);
