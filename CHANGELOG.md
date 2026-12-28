@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+A Boolean can establish separation of a trimmed spline face from a
+ring torus when their untrimmed surfaces meet beyond the face.
+
 Boolean ray classification keeps each spline crossing on its own sheet
 when checking whether it lies inside the face.
 

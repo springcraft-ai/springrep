@@ -16,6 +16,7 @@
 
 pub(crate) mod arrange;
 pub(crate) mod classify;
+mod clearance;
 mod contact;
 pub(crate) mod csi;
 pub(crate) mod domain;
@@ -2697,6 +2698,16 @@ impl<'a> Work<'a> {
                         curves: Vec::new(),
                         points: Vec::new(),
                     },
+                    // The carriers can meet beyond the trims. Check the
+                    // entire face here, outside the surface trace cache.
+                    Err(Error::Numerical(_))
+                        if on_edges.is_empty()
+                            && given_touch.is_empty()
+                            && given_points.is_empty()
+                            && clearance::apart(ctx, da, db)? =>
+                    {
+                        continue;
+                    }
                     Err(e) => return Err(self.at_faces(e, &[fa, fb])),
                 }
             };
