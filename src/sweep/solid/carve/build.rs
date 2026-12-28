@@ -107,6 +107,46 @@ impl Chart {
         }
     }
 
+    // For a straight rail the second coordinate of the helical
+    // surface is affine in the edge parameter. Its columns follow
+    // the two endpoints within SCREW_FIT, hence so does every
+    // convex combination. Keep the generator for orbit intersections.
+    fn screw_line(sh: &ExactSheet, lo: Vec2, hi: Vec2) -> Option<(Surface, Self)> {
+        let SheetMap::Edge {
+            curve: curve @ Curve::Line(l),
+        } = &sh.map
+        else {
+            return None;
+        };
+        let steady = Steady::of(&sh.motion)?;
+        let Steady::Screw { screw, .. } = &steady else {
+            return None;
+        };
+        let range = (sh.lo.y, sh.hi.y);
+        if l.dir.cross(screw.axis).norm() <= tol::ANGULAR
+            || range.0 >= range.1
+            || lo.x < 0.
+            || hi.x > 1.
+            || lo.y < range.0
+            || hi.y > range.1
+        {
+            return None;
+        }
+        let curve = curve.transformed(&steady.pose0());
+        let sheet = steady.sheet(&curve, range, range).ok()?;
+        if !sheet.affine || !matches!(&sheet.surface,Surface::Nurbs(n) if n.swept().is_some()) {
+            return None;
+        }
+        Some((
+            sheet.surface,
+            Self::Generator {
+                origin: sheet.origin,
+                time: sheet.along * steady.span(),
+                across: sheet.across,
+            },
+        ))
+    }
+
     fn edge(sh: &ExactSheet) -> Option<(Surface, Self)> {
         let SheetMap::Edge { curve } = &sh.map else {
             return None;
@@ -3071,6 +3111,9 @@ impl Net<'_> {
         }
         let pts = (r.rings.iter().flatten()).flat_map(|&h| &halves[h].pts);
         let (lo, hi) = span(pts.chain([&r.lines[0][0]]));
+        if let Some(made) = Chart::screw_line(sh, lo, hi) {
+            return Ok(made);
+        }
         if let Some(made) = Chart::inclined_plane(sh, lo.y, hi.y) {
             return Ok(made);
         }
@@ -5250,6 +5293,46 @@ mod tests {
                 }
             }
             assert!(found);
+        }
+    }
+
+    #[test]
+    fn a_screwed_line_keeps_its_finite_generator_in_both_directions() {
+        let frame = crate::math::Frame::WORLD.translated(Vec3::X * 2.);
+        let body = crate::primitive::block(&frame, Vec3::new(3., 2., 1.), "bar").unwrap();
+        for (from, to) in [(-1., 3.), (3., -1.)] {
+            let motion = Motion::Screw {
+                screw: crate::sweep::Helix {
+                    origin: Vec3::ZERO,
+                    axis: Vec3::Z,
+                    rise: 0.5,
+                    sign: -1.,
+                },
+                from,
+                to,
+            };
+            let mut count = 0;
+            for sh in moving::all_sheets(&body, &motion).unwrap().unwrap() {
+                let Some((surface, chart)) = Chart::screw_line(&sh, sh.lo, sh.hi) else {
+                    continue;
+                };
+                let Surface::Nurbs(n) = &surface else {
+                    panic!()
+                };
+                let swept = n.swept().unwrap();
+                for t in [0., 0.3, 0.5, 1.] {
+                    for v in [0., 0.5, 1.] {
+                        let q = Vec2::new(t, sh.lo.y + (sh.hi.y - sh.lo.y) * v);
+                        let uv = chart.to(q);
+                        let p = sh.point(q).unwrap();
+                        let carried = swept.motion.pose(uv.x).point(swept.generator.eval(uv.y));
+                        assert!(p.dist(carried) <= FIT);
+                        assert!(p.dist(surface.eval(uv.x, uv.y)) <= FIT);
+                    }
+                }
+                count += 1;
+            }
+            assert_eq!(count, 8);
         }
     }
 

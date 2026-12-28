@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Event sweeps retain the straight generator and screw motion on
+helical faces whose trims lie within the original edge and motion.
+
 On a partial turn, the spherical rim of a tapered face is used only
 where its outward normal lies between the two adjacent face normals.
 
