@@ -961,7 +961,7 @@ pub(super) fn sweep(
         // Cut at its stationary circle before tracing either side.
         // Each part ends at that circle, so the same fold cannot
         // be interior again. Verify the union against the whole.
-        if let Some((_, at, n)) = stock.folded() {
+        if let Some((_, at, n)) = stock.interior_fold() {
             let [a, b] = super::joined::across(run, stock.body, at, n)?;
             let part = |body: &Brep| sweep(run, body, motion, feature, &mut Report::default());
             let whole = super::joined::join(run, part(&a)?, part(&b)?)?;

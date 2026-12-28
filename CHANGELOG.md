@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Under steady motion, event construction checks that the stationary
+circle meets a grazing ruling inside the trimmed cylinder before
+splitting the body at a fold.
+
 For level motion along a spline, sweep contact discovery separates
 continuous contacts from isolated changes in the curvature of the path.
 On a cubic span it also looks for circles tangent at three instants

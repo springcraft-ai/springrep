@@ -4001,6 +4001,45 @@ impl<'a> Stock<'a> {
     /// A face whose rulings that graze are folded all along the motion on a circle inside it, with a
     /// point of that circle's plane and its normal, on the body.
     pub(super) fn folded(&self) -> Option<(FaceId, Point3, Vec3)> {
+        self.folded_where(|_, _, _| true)
+    }
+
+    // Under a steady twist the grazing rulings are fixed on the
+    // cylinder. A fold in the supporting surface calls for a cut
+    // only where a ruling meets the stationary circle inside the
+    // trimmed face. Along a trim the adjacent face owns the join.
+    pub(super) fn interior_fold(&self) -> Option<(FaceId, Point3, Vec3)> {
+        if self.carve.motion.steady().is_none() {
+            return self.folded();
+        }
+        self.folded_where(|f, at, r| {
+            self.sheets.iter().any(|s| {
+                if !matches!(s.owner,Owner::Face(id) if id==f)
+                    || !matches!(
+                        s.map,
+                        SheetMap::Graze {
+                            form: ClosedForm::Ruling { .. },
+                            ..
+                        }
+                    )
+                {
+                    return false;
+                }
+                let Some(uv) = s.face_uv(Vec2::new(0., at)) else {
+                    return false;
+                };
+                let (inside, clear) = self.carve.parts.within_clear(f, uv);
+                // A linear displacement of one tolerance along either
+                // coordinate takes at most max(e, e/r) in the chart.
+                inside && clear > tol::LINEAR.max(tol::LINEAR / r)
+            })
+        })
+    }
+
+    fn folded_where(
+        &self,
+        accept: impl Fn(FaceId, f64, f64) -> bool,
+    ) -> Option<(FaceId, Point3, Vec3)> {
         let motion = self.carve.motion;
         // The rulings either side of the circle that stands still lie in one plane, and there both
         // reach the same places at two instants ([`ruled::folds`]).
@@ -4021,6 +4060,7 @@ impl<'a> Stock<'a> {
             };
             if let Surface::Cylinder(c) = surface
                 && ruled::folds(motion, surface)
+                && accept(f, at, c.radius)
             {
                 return Some((f, c.frame.origin + c.frame.z * at, c.frame.z));
             }

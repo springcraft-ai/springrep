@@ -2190,6 +2190,22 @@ mod event_tests {
     }
 
     #[test]
+    fn a_ruling_along_a_plane_trim_needs_no_interior_cut() {
+        for (name, interior) in [
+            ("rounded block / turn 90 / as drawn", false),
+            ("rod round a circle", true),
+        ] {
+            let (body, motion) = super::super::hard::case(name);
+            super::super::super::build::moved(&Ctx::NONE, &body, &motion, &mut |stock| {
+                assert!(stock.folded().is_some(), "{name}");
+                assert_eq!(stock.interior_fold().is_some(), interior, "{name}");
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
     #[ignore = "experimental event construction"]
     fn a_spherical_corner_meets_the_held_plane_on_both_turns() {
         use std::f64::consts::PI;
