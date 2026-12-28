@@ -6,6 +6,9 @@ Carved slides keep the cylinders traced by a sphere's great circle
 and by the inner and outer equators of a torus sliding along its axis.
 Screw sweeps keep cylindrical walls traced by axial grazing lines.
 
+Carved turns keep the cone traced by an inclined plane when the
+grazing region stays on one side of the cone's tip.
+
 Sweep boundaries that wrap around both periods of a surface can be
 ordered in bands when their loops follow a common primitive winding.
 

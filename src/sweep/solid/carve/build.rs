@@ -2916,6 +2916,9 @@ impl Net<'_> {
         }
         let pts = (r.rings.iter().flatten()).flat_map(|&h| &halves[h].pts);
         let (lo, hi) = span(pts.chain([&r.lines[0][0]]));
+        if let Some(made) = Chart::inclined_plane(sh, lo.y, hi.y) {
+            return Ok(made);
+        }
         // Where the sheet drops in rank at a corner, a pinch, the fit holds the corner and drops
         // there too. The fit is held to the sheet either way: one named here only makes it finer
         // beside the corner.
@@ -4510,6 +4513,66 @@ impl Chart {
         ))
     }
 
+    // For a plane with normal n the turn's grazing equation is
+    // (n × axis)·(p-origin) = 0. Its line lies in a meridian, so
+    // the signed radius and height are affine along the generator.
+    // On one side of the apex this gives the cone's own parameters.
+    fn inclined_plane(sh: &ExactSheet, lo: f64, hi: f64) -> Option<(Surface, Self)> {
+        let Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = sh.motion
+        else {
+            return None;
+        };
+        let SheetMap::Graze {
+            surface: Surface::Plane(p),
+            form: ClosedForm::Line { .. },
+            still: None,
+            ..
+        } = &sh.map
+        else {
+            return None;
+        };
+        let axis = axis.unit()?;
+        if axis.dot(p.frame.z) == 0. || axis.cross(p.frame.z) == Vec3::ZERO {
+            return None;
+        }
+        let mid = 0.5 * (lo + hi);
+        let (at, _, dir) = sh.d1(Vec2::new(0., mid))?;
+        let center = origin + axis * (at - origin).dot(axis);
+        let frame = Frame::new(center, axis, at - center).ok()?;
+        let radius = (at - center).norm();
+        let dr = dir.dot(frame.x);
+        let dh = dir.dot(frame.z);
+        let speed = dr.hypot(dh).copysign(dh);
+        if dh == 0. || dr == 0. || radius - (hi - lo) * 0.5 * dr.abs() <= tol::LINEAR {
+            return None;
+        }
+        let surface = Surface::Cone(crate::geom::Cone {
+            frame,
+            radius,
+            half_angle: (dr / speed).atan2(dh / speed),
+        });
+        let chart = Self::Generator {
+            origin: Vec2::new(0., -mid * speed),
+            time: Vec2::new(to - from, 0.),
+            across: Vec2::new(0., speed),
+        };
+        // The difference of the two generator lines is affine too;
+        // the larger endpoint error bounds it under every rotation.
+        for y in [lo, hi] {
+            let q = Vec2::new(0., y);
+            let uv = chart.to(q);
+            if surface.eval(uv.x, uv.y).dist(sh.point(q)?) > FIT {
+                return None;
+            }
+        }
+        Some((surface, chart))
+    }
+
     // A plane parallel to the turn axis grazes on its projection of
     // the axis. On a parallel cylinder both the normal and the turn
     // velocity are constant along a ruling, so each angular root is
@@ -4873,6 +4936,37 @@ mod tests {
                 count += 1;
             }
             assert_eq!(count, 2);
+        }
+    }
+
+    #[test]
+    fn an_inclined_plane_grazes_on_one_nappe_in_either_direction() {
+        let frame = Frame::new(Vec3::X * 10., Vec3::X + Vec3::Z, Vec3::Y).unwrap();
+        let body = crate::primitive::block(&frame, Vec3::new(2., 3., 4.), "box").unwrap();
+        for travel in [1.2, -1.2] {
+            let motion = Motion::Turn {
+                origin: Vec3::ZERO,
+                axis: Vec3::Z,
+                from: 0.3,
+                to: 0.3 + travel,
+            };
+            let mut count = 0;
+            for sh in moving::all_sheets(&body, &motion).unwrap().unwrap() {
+                let Some((surface, chart)) = Chart::inclined_plane(&sh, -1., 1.) else {
+                    continue;
+                };
+                assert!(matches!(surface, Surface::Cone(_)));
+                for t in [0., 0.5, 1.] {
+                    for y in [-1., 0., 1.] {
+                        let q = Vec2::new(t, y);
+                        let uv = chart.to(q);
+                        assert!(surface.eval(uv.x, uv.y).dist(sh.point(q).unwrap()) <= FIT);
+                    }
+                }
+                assert!(Chart::inclined_plane(&sh, -100., 100.).is_none());
+                count += 1;
+            }
+            assert!(count > 0);
         }
     }
 
