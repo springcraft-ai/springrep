@@ -486,6 +486,79 @@ pub(super) fn triple_contacts(surface: &Surface, motion: &Motion) -> Option<([Ve
     Some(([center - axis * h.sqrt(), center + axis * h.sqrt()], times))
 }
 
+// Write the pose B(t) A(t), with A a spin preserving the carrier
+// and B steady. At a fixed carrier point y = A(t) p the inverse
+// orbit at t+h has the same signed distance as B(t+h)^-1 B(t) y.
+// This depends only on h and y. Every interior zero thus persists
+// along p(t) = A(t)^-1 y. The finite trims still move on the carrier.
+fn steady_carrier(surface: &Surface, motion: &Motion) -> bool {
+    use crate::mesh::zero_products;
+    let Motion::Then(a, b) = motion else {
+        return motion.steady().is_some();
+    };
+    let Motion::Turn { origin, axis, .. } = **a else {
+        return false;
+    };
+    let frame = match surface {
+        Surface::Cylinder(c) => c.frame,
+        Surface::Torus(t) => t.frame,
+        _ => return false,
+    };
+    let z = frame.z;
+    let p = frame.origin;
+    b.steady().is_some()
+        && axis != Vec3::ZERO
+        && [(0, 1), (1, 2), (2, 0)].into_iter().all(|(i, j)| {
+            zero_products(&[(axis[i], z[j]), (-axis[j], z[i])])
+                && zero_products(&[
+                    (origin[i], z[j]),
+                    (-origin[j], z[i]),
+                    (-p[i], z[j]),
+                    (p[j], z[i]),
+                ])
+        })
+}
+
+#[test]
+fn a_carrier_spin_preserves_contact_order_only_on_its_axis() {
+    use crate::{geom::Cylinder, math::Frame};
+    let p = Vec3::new(0., 4., -2.);
+    let frame = Frame::new(p, Vec3::X, Vec3::Y).unwrap();
+    let surface = Surface::Cylinder(Cylinder { frame, radius: 2. });
+    let turn = |origin, axis| Motion::Turn {
+        origin,
+        axis,
+        from: 0.25,
+        to: -1.,
+    };
+    let outer = turn(Vec3::ZERO, Vec3::Z);
+    let then = |a: Motion, b: Motion| Motion::Then(Box::new(a), Box::new(b));
+    let spin = turn(p + Vec3::X, -Vec3::X);
+    let motion = then(spin.clone(), outer.clone());
+    assert!(steady_carrier(&surface, &motion));
+    let ring = Surface::Torus(crate::geom::Torus {
+        frame,
+        major: 2.,
+        minor: 0.5,
+    });
+    assert!(steady_carrier(&ring, &motion));
+    let mut unresolved = 0;
+    assert!(
+        interior_contacts(&Run::NONE, &surface, &motion, (-1., 1.), &mut unresolved)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(unresolved, 0);
+    for a in [
+        turn(p + tol::LINEAR * Vec3::Y, Vec3::X),
+        turn(p, Vec3::X + tol::ANGULAR * Vec3::Z),
+    ] {
+        assert!(!steady_carrier(&ring, &then(a.clone(), outer.clone())));
+        assert!(!steady_carrier(&surface, &then(a, outer.clone())));
+    }
+    assert!(!steady_carrier(&surface, &then(spin, motion)));
+}
+
 pub(super) fn interior_contacts(
     run: &Run,
     surface: &Surface,
@@ -498,7 +571,7 @@ pub(super) fn interior_contacts(
     // Under constant body twist the inverse path at a fixed source
     // point depends only on elapsed time. Every zero of the three
     // derivatives persists in time, so none is isolated.
-    if motion.steady().is_some() {
+    if steady_carrier(surface, motion) {
         return Ok(roots);
     }
     // With height fixed, cylinder contacts persist along the whole

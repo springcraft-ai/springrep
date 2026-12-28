@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Sweep discovery skips the search for isolated interior contacts when
+a cylinder or torus spins about its axis during a steady motion.
+The moving trims are still traced.
+
 Under steady motion, event construction checks that the stationary
 circle meets a grazing ruling inside the trimmed cylinder before
 splitting the body at a fold.
