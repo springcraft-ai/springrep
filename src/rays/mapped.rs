@@ -901,6 +901,43 @@ mod tests {
     }
 
     #[test]
+    fn a_ray_leaves_a_stretched_ball_beside_either_pole_with_either_seed() {
+        let ball = primitive::sphere(&Frame::WORLD, 1., "ball").unwrap();
+        let stretch = Affine {
+            m: [[2., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            t: Vec3::ZERO,
+        };
+        let image = affine(&ball, &stretch).unwrap();
+        let failing = affine(&ball, &stretch).unwrap();
+        assert!(
+            failing
+                .arena()
+                .rays
+                .set(Err(Error::Numerical("no mesh".into())))
+                .is_ok()
+        );
+        for body in [&image, &failing] {
+            let rays = Rays::new(body).unwrap();
+            for sign in [-1., 1.] {
+                let z = 1. - crate::tol::LINEAR / 2.;
+                let origin = Vec3::Z * (sign * z);
+                for x in [-4., 4.] {
+                    let dir = Vec3::new(x, 0., sign).unit().unwrap();
+                    // (x/2)² + z² = 1. Rationalize the positive
+                    // quadratic root to avoid cancellation near z=1.
+                    let a = dir.x * dir.x / 4. + dir.z * dir.z;
+                    let b = z * dir.z.abs();
+                    let c = (1. - z) * (1. + z);
+                    let want = c / (b + (b * b + a * c).sqrt());
+                    let hits = rays.cast(origin, dir, (0., 1.)).unwrap();
+                    assert_eq!(hits.len(), 1, "{hits:?}");
+                    assert!((hits[0].t - want).abs() <= 1e-3 * crate::tol::LINEAR);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_line_from_just_inside_a_stretched_balls_pole_leaves_it_past_the_pole() {
         // The ball of radius 1.25, sheared by an affine map: its one face is a spline with a pole
         // at each end of its axis. A line from 3·10⁻⁸ inside the ball beside the image of a pole,

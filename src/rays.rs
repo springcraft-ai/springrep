@@ -718,7 +718,19 @@ impl<'a> Rays<'a> {
                             continue;
                         }
                         let q = o + d * t;
-                        let off = s.eval(uv.x, uv.y).dist(q);
+                        // A height root beside a pole may have projected
+                        // to the pole itself. Keep the patch's own foot
+                        // when it fits, otherwise search within tolerance
+                        // before testing the face's finite domain.
+                        let at = ns.eval(uv.x, uv.y);
+                        let (mut uv, mut off) = (uv, at.dist(q));
+                        if off > tol::LINEAR
+                            && (ns.line_is_point(false, uv.y) || ns.line_is_point(true, uv.x))
+                            && let Some(on) = ns.onto(q, uv, at)
+                        {
+                            uv = on;
+                            off = ns.eval(on.x, on.y).dist(q);
+                        }
                         let edge = dom.on_boundary(q);
                         let inside = dom.inside_point(q, uv);
 

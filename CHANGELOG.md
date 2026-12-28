@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+A ray crossing beside a spline pole can recover its place on the
+surface when projection from the patch lands on the pole itself.
+
 Mesh sampling excludes clamped spline ends from the search for shared
 interior corners, even when a trim extends slightly past a knot endpoint.
 
