@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+For level motion along a spline, sweep contact discovery separates
+continuous contacts from isolated changes in the curvature of the path.
+On a cubic span it also looks for circles tangent at three instants.
+
 Event construction separates folded cylindrical rulings at their
 stationary circle and checks the joined result against the full sweep.
 

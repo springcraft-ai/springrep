@@ -33,6 +33,316 @@ fn contract_order(x: Domain3, f: Domain3, j: Jacobian3, fj: Jacobian3) -> Option
     Some((y, inside))
 }
 
+// The frame riding a planar curve keeps its up direction. Require
+// exact coordinate alignment and constant control heights: even a
+// small tilt can break up a continuous family of contacts.
+pub(super) fn level_riding(motion: &Motion, axis: Vec3) -> bool {
+    let Motion::Along {
+        path: Curve::BSpline(path),
+        up,
+        ..
+    } = motion
+    else {
+        return false;
+    };
+    [Vec3::X, Vec3::Y, Vec3::Z].into_iter().any(|k| {
+        if (axis != k && axis != -k) || up.cross(k) != Vec3::ZERO || up.dot(k) == 0. {
+            return false;
+        }
+        let points = path.control_points();
+        points.iter().all(|p| p.dot(k) == points[0].dot(k))
+    })
+}
+
+#[test]
+fn planar_order_keeps_both_isolated_curvature_contacts() {
+    // y=x²/3, x=3t-1. At the vertex the centre of curvature is
+    // (0,3/2), and the squared distance to it is 9/4 + x⁴/9.
+    let start = Vec3::new(-1., 1. / 3., 0.);
+    let path = crate::geom::BSpline::new(
+        2,
+        vec![0., 0., 0., 1., 1., 1.],
+        vec![
+            start,
+            Vec3::new(0.5, -2. / 3., 0.),
+            Vec3::new(2., 4. / 3., 0.),
+        ],
+    )
+    .unwrap();
+    let motion = Motion::Along {
+        path: Curve::BSpline(path),
+        range: (0., 1.),
+        up: Vec3::Z,
+    };
+    assert!(level_riding(&motion, Vec3::Z));
+    assert!(!level_riding(&motion, Vec3::new(f64::EPSILON, 0., 1.)));
+    let surface = Surface::Torus(crate::geom::Torus {
+        frame: Frame::WORLD.translated(start),
+        major: 1.4,
+        minor: 0.2,
+    });
+    let mut open = 0;
+    let roots = interior_contacts(
+        &Run::NONE,
+        &surface,
+        &motion,
+        (0., std::f64::consts::TAU),
+        &mut open,
+    )
+    .unwrap();
+    assert_eq!(open, 0);
+    assert_eq!(roots.len(), 2);
+    for sign in [-1., 1.] {
+        let expected = Vec3::new(0., 1.5, sign * 0.03f64.sqrt());
+        assert!(roots.iter().any(|&(t, q)| {
+            let p = motion.rate(t).0.point(surface.eval(q.x, q.y));
+            (t - 1. / 3.).abs() <= tol::ANGULAR && p.dist(expected) <= tol::LINEAR
+        }));
+    }
+}
+
+#[test]
+fn curvature_contacts_on_a_time_split_are_counted_once() {
+    // The same parabola traversed in reverse, with the vertex
+    // exactly on the first subdivision of the time interval.
+    let start = Vec3::new(1., 1. / 3., 0.);
+    let path = crate::geom::BSpline::new(
+        2,
+        vec![0., 0., 0., 1., 1., 1.],
+        vec![
+            start,
+            Vec3::new(0., -1. / 3., 0.),
+            Vec3::new(-1., 1. / 3., 0.),
+        ],
+    )
+    .unwrap();
+    let motion = Motion::Along {
+        path: Curve::BSpline(path),
+        range: (0., 1.),
+        up: -Vec3::Z,
+    };
+    let surface = Surface::Torus(crate::geom::Torus {
+        frame: Frame::WORLD.translated(start),
+        major: 1.4,
+        minor: 0.2,
+    });
+    let mut open = 0;
+    let roots = interior_contacts(
+        &Run::NONE,
+        &surface,
+        &motion,
+        (0., std::f64::consts::TAU),
+        &mut open,
+    )
+    .unwrap();
+    assert_eq!(open, 0);
+    assert_eq!(roots.len(), 2);
+    for sign in [-1., 1.] {
+        let expected = Vec3::new(0., 1.5, sign * 0.03f64.sqrt());
+        assert!(roots.iter().any(|&(t, q)| {
+            let p = motion.rate(t).0.point(surface.eval(q.x, q.y));
+            (t - 0.5).abs() <= tol::ANGULAR && p.dist(expected) <= tol::LINEAR
+        }));
+    }
+}
+
+// When the axis rides the path itself, the radial distance is
+// distance to the path point in the fixed horizontal plane. Write
+// V = v.v and W = z.(v × a). At contact the radius vector is normal
+// to v; second order requires its signed length to be V^(3/2)/W.
+// Third order requires this quotient to be stationary. The riding
+// frame keeps the tangent and normal fixed in body coordinates.
+struct Curvature<'a> {
+    torus: &'a crate::geom::Torus,
+    path: &'a Curve,
+    start: Iv3,
+    range: (f64, f64),
+}
+
+impl<'a> Curvature<'a> {
+    // On one cubic span let P(s)=A s³+B s²+C s, relative to
+    // the first control point. For a circle tangent three times
+    // |P-X|²-r² has three double roots: it is n(s³+u s²+v s+w)².
+    // Coefficients 6,5,4 give n,u,v. Coefficients 3,2,1 are
+    // linear in the two coordinates of X and the constant w.
+    fn tangent_circle(&self) -> Option<(Vec3, [f64; 3])> {
+        let Curve::BSpline(path) = self.path else {
+            return None;
+        };
+        let &[p, q, r, s] = path.control_points() else {
+            return None;
+        };
+        let (lo, hi) = path.domain();
+        if path.degree() != 3
+            || path.is_periodic()
+            || lo >= hi
+            || path.knots()[..4].iter().any(|&k| k != lo)
+            || path.knots()[4..].iter().any(|&k| k != hi)
+        {
+            return None;
+        }
+        let (a, b, c) = (
+            (s - r) - 2. * (r - q) + (q - p),
+            3. * ((r - q) - (q - p)),
+            3. * (q - p),
+        );
+        let n = a.norm2();
+        if n == 0. {
+            return None;
+        }
+        let u = a.dot(b) / n;
+        let v = (b.norm2() + 2. * a.dot(c) - n * u * u) / (2. * n);
+        let frame = &self.torus.frame;
+        let row = |d: Vec3, k: f64| Vec3::new(d.dot(frame.x), d.dot(frame.y), n * k);
+        let (l, m, h) = (row(a, 1.), row(b, u), row(c, v));
+        let det = l.dot(m.cross(h));
+        if det == 0. {
+            return None;
+        }
+        let z = (m.cross(h) * (b.dot(c) - n * u * v)
+            + h.cross(l) * ((c.norm2() - n * v * v) * 0.5))
+            / det;
+        let disc = u * u - 3. * v;
+        if disc <= 0. {
+            return None;
+        }
+        let [i, j] = [-1., 1.].map(|sign| (-u + sign * disc.sqrt()) / 3.);
+        let mut f = |t: f64| ((t + u) * t + v) * t + z.z;
+        if !(0. < i && i < j && j < 1. && f(0.) < 0. && f(i) > 0. && f(j) < 0. && f(1.) > 0.) {
+            return None;
+        }
+        let times = [(0., i), (i, j), (j, 1.)].map(|(a, b)| {
+            let t = crate::numeric::bisect(&mut f, a, b);
+            (lo + (hi - lo) * t - self.range.0) / (self.range.1 - self.range.0)
+        });
+        if !times.iter().all(|&t| t > 0. && t < 1.) {
+            return None;
+        }
+        Some((p + frame.x * z.x + frame.y * z.y, times))
+    }
+
+    fn new(surface: &'a Surface, motion: &'a Motion) -> Option<Self> {
+        let Surface::Torus(torus) = surface else {
+            return None;
+        };
+        let Motion::Along { path, range, .. } = motion else {
+            return None;
+        };
+        let z = torus.frame.z;
+        if (torus.frame.origin - path.eval(range.0)).cross(z) != Vec3::ZERO {
+            return None;
+        }
+        let v = Iv3(path_bounds(path, Iv::point(range.0))?[1]);
+        let start = v.scale(v.dot(v).sqrt()?.recip()?);
+        Some(Self {
+            torus,
+            path,
+            start,
+            range: *range,
+        })
+    }
+
+    fn equations(&self, [x, h, t]: Domain3) -> Option<(Domain3, Jacobian3)> {
+        let r = self.torus;
+        let z = Iv3::point(r.frame.z);
+        let dt = self.range.1 - self.range.0;
+        let s = t.scale(dt).add(Iv::point(self.range.0));
+        let b = path_bounds(self.path, s)?;
+        let derivative = |n: usize| {
+            D3(std::array::from_fn(|i| D {
+                v: b[n][i],
+                d: b[n + 1][i].scale(dt),
+            }))
+        };
+        let (v, a, j) = (derivative(1), derivative(2), derivative(3));
+        let axis = D3::constant(r.frame.z);
+        let speed = v.dot(v);
+        let w = axis.dot(v.cross(a));
+        let dw = axis.dot(v.cross(j));
+        let stationary = speed.mul(dw).sub(w.mul(v.dot(a)).scale(3.));
+        let cube = speed.mul(speed.sqrt()?);
+        let e = D3::along(r.frame.x, D::var(x.lo, x.hi).cos())
+            .add(D3::along(r.frame.y, D::var(x.lo, x.hi).sin()));
+        let n = z.cross(self.start);
+        let normal = e.value().dot(n);
+        let rho = D::var(h.lo, h.hi).cos().scale(r.minor).plus(r.major);
+        let bend = w
+            .mul(D {
+                v: rho.v.mul(normal),
+                d: Iv::ZERO,
+            })
+            .sub(cube);
+        Some((
+            [e.value().dot(self.start), bend.v, stationary.v],
+            [
+                [e.rate().dot(self.start), Iv::ZERO, Iv::ZERO],
+                [
+                    w.v.mul(rho.v).mul(e.rate().dot(n)),
+                    w.v.mul(rho.d).mul(normal),
+                    bend.d,
+                ],
+                [Iv::ZERO, Iv::ZERO, stationary.d],
+            ],
+        ))
+    }
+}
+
+#[test]
+fn three_tangencies_on_a_cubic_give_one_circle() {
+    // P(s)=(s³-s, 1-s²), s=2t-1. Its squared distance to
+    // (0,5/8) is (3/8)² + s²(s²-1/2)².
+    let path = crate::geom::BSpline::new(
+        3,
+        vec![0., 0., 0., 0., 1., 1., 1., 1.],
+        vec![
+            Vec3::ZERO,
+            Vec3::new(4. / 3., 4. / 3., 0.),
+            Vec3::new(-4. / 3., 4. / 3., 0.),
+            Vec3::ZERO,
+        ],
+    )
+    .unwrap();
+    let motion = Motion::Along {
+        path: Curve::BSpline(path),
+        range: (0., 1.),
+        up: Vec3::Z,
+    };
+    let torus = |major| {
+        Surface::Torus(crate::geom::Torus {
+            frame: Frame::WORLD,
+            major,
+            minor: 0.125,
+        })
+    };
+    let (points, times) = triple_contacts(&torus(0.3), &motion).unwrap();
+    for (p, h) in points.into_iter().zip([-0.1, 0.1]) {
+        assert!(p.dist(Vec3::new(0., 0.625, h)) <= tol::LINEAR);
+    }
+    let a = std::f64::consts::FRAC_1_SQRT_2;
+    for (t, s) in times.into_iter().zip([-a, 0., a]) {
+        assert!((2. * t - 1. - s).abs() <= tol::ANGULAR);
+    }
+    assert!(triple_contacts(&torus(0.6), &motion).is_none());
+}
+
+pub(super) fn triple_contacts(surface: &Surface, motion: &Motion) -> Option<([Vec3; 2], [f64; 3])> {
+    let c = Curvature::new(surface, motion)?;
+    let r = c.torus;
+    let axis = r.frame.z;
+    if r.major <= r.minor || !level_riding(motion, axis) {
+        return None;
+    }
+    let (center, times) = c.tangent_circle()?;
+    let at = |t: f64| motion.rate(t).0.point(r.frame.origin);
+    let center = center + axis * axis.dot(at(times[0]) - center);
+    let radius = center.dist(at(times[0]));
+    let h = r.minor * r.minor - (radius - r.major).powi(2);
+    if h <= 0. {
+        return None;
+    }
+    Some(([center - axis * h.sqrt(), center + axis * h.sqrt()], times))
+}
+
 pub(super) fn interior_contacts(
     run: &Run,
     surface: &Surface,
@@ -48,6 +358,37 @@ pub(super) fn interior_contacts(
     if motion.steady().is_some() {
         return Ok(roots);
     }
+    // With height fixed, cylinder contacts persist along the whole
+    // ruling. For a torus write the squared tube distance as
+    // (rho - R)^2 + z^2. Away from rho=R its first three derivatives
+    // vanish exactly when rho's do. At rho=R they vanish whenever
+    // rho'=0: the two meridians normal to the centre velocity at
+    // every instant, or all longitudes if the centre is stationary.
+    // Those are not isolated. Solve only the radial equations.
+    let radial = match surface {
+        Surface::Cylinder(c) if level_riding(motion, c.frame.z) => return Ok(roots),
+        Surface::Torus(r) => r.major > r.minor && level_riding(motion, r.frame.z),
+        _ => false,
+    };
+    let curvature = if radial {
+        Curvature::new(surface, motion)
+    } else {
+        None
+    };
+    let contact = |bx| match &curvature {
+        Some(c) => c.equations(bx),
+        None => contact_box(surface, motion, bx, radial),
+    };
+    // A strict inclusion in a box around a split can certify the
+    // same zero from both children. Keep the box of uniqueness:
+    // any surviving subbox inside it can add no other contact.
+    let mut isolated: Vec<Domain3> = vec![];
+    let mut undecided = vec![];
+    let covered = |b: Domain3, known: &[Domain3]| {
+        known
+            .iter()
+            .any(|outer| (0..3).all(|i| outer[i].lo <= b[i].lo && b[i].hi <= outer[i].hi))
+    };
     let span = [range.1 - range.0, TAU, 1.];
     if span[0] <= 0. || twist2(motion, D2::var(0., 1.)).is_none() {
         return Ok(roots);
@@ -61,6 +402,12 @@ pub(super) fn interior_contacts(
         let [x, h, t] = bx;
         let harmonic = |[a, b]: [Iv; 2]| a.mul(h.cos()).add(b.mul(h.sin()));
         let first = match surface {
+            Surface::Torus(r) if radial => match &curvature {
+                Some(c) => Iv3::along(r.frame.x, x.cos())
+                    .add(Iv3::along(r.frame.y, x.sin()))
+                    .dot(c.start),
+                None => coefficients(r, motion, x, t).0[0],
+            },
             Surface::Torus(r) => harmonic(coefficients(r, motion, x, t).0),
             Surface::Cylinder(r) => harmonic(cylinder_coefficients(r, motion, x, t).0),
             Surface::Sphere(r) => {
@@ -81,17 +428,20 @@ pub(super) fn interior_contacts(
         }
         let size = |v: Domain3| std::array::from_fn::<_, 3, _>(|i| v[i].rad() / span[i]);
         let old = size(bx);
-        if let Some((v, j)) = contact_box(surface, motion, bx) {
+        if let Some((v, j)) = contact(bx) {
             if v.iter().any(|f| !f.holds_zero()) {
                 continue;
             }
-            if let Some((f, jm)) = contact_box(surface, motion, bx.map(|z| Iv::point(z.mid()))) {
+            if let Some((f, jm)) = contact(bx.map(|z| Iv::point(z.mid()))) {
                 let Some((next, inside)) = contract_order(bx, f, j, jm) else {
                     continue;
                 };
                 proved |= inside;
                 bx = next;
                 if proved && bx.iter().all(|v| v.rad() <= tol::ANGULAR) {
+                    if covered(bx, &isolated) {
+                        continue;
+                    }
                     let [x, h, t] = bx.map(Iv::mid);
                     let uv = if matches!(surface, Surface::Torus(_)) {
                         Vec2::new(x, h)
@@ -121,24 +471,37 @@ pub(super) fn interior_contacts(
                 let r = v.rad().max(tol::ANGULAR);
                 Iv::new(v.lo - r, v.hi + r)
             });
-            if let Some((_, j)) = contact_box(surface, motion, wide)
-                && let Some((f, jm)) =
-                    contact_box(surface, motion, wide.map(|v| Iv::point(v.mid())))
-                && let Some((unique, true)) = contract_order(wide, f, j, jm)
+            if let Some((_, j)) = contact(wide)
+                && let Some((f, jm)) = contact(wide.map(|v| Iv::point(v.mid())))
             {
+                // Exclusion does not require strict inclusion. Even
+                // when the image reaches outside the wider box, it
+                // must contain every root of the original box.
+                let Some((unique, inside)) = contract_order(wide, f, j, jm) else {
+                    continue;
+                };
                 let [Some(x), Some(h), Some(t)] = std::array::from_fn(|i| bx[i].meet(unique[i]))
                 else {
                     continue;
                 };
 
-                if unique.iter().all(|v| v.rad() <= tol::ANGULAR) {
+                if inside && unique.iter().all(|v| v.rad() <= tol::ANGULAR) {
                     // The enclosure can touch the original domain without
                     // proving membership. Keep endpoint cases separate.
                     if unique[2].lo <= 0. || unique[2].hi >= 1. {
                         *unresolved += 1;
                         continue;
                     }
-                    let [x, h, t] = [x, h, t].map(Iv::mid);
+                    let at = if curvature.is_some() {
+                        if covered(unique, &isolated) {
+                            continue;
+                        }
+                        isolated.push(wide);
+                        unique
+                    } else {
+                        [x, h, t]
+                    };
+                    let [x, h, t] = at.map(Iv::mid);
                     let uv = if matches!(surface, Surface::Torus(_)) {
                         Vec2::new(x, h)
                     } else {
@@ -149,7 +512,11 @@ pub(super) fn interior_contacts(
                 }
             }
 
-            *unresolved += 1;
+            if curvature.is_some() {
+                undecided.push(bx);
+            } else {
+                *unresolved += 1;
+            }
             continue;
         }
         let mut right = bx;
@@ -158,5 +525,9 @@ pub(super) fn interior_contacts(
         pending.extend([(right, false), (bx, false)]);
     }
 
+    *unresolved += undecided
+        .into_iter()
+        .filter(|b| !covered(*b, &isolated))
+        .count();
     Ok(roots)
 }

@@ -2452,7 +2452,40 @@ impl<'a> Net<'a> {
         // (the squared radius is strictly convex along the slide).
         // Thus the tube angles agree. Equating heights instead adds
         // the other factor cos((va+vb)/2), zero on the extreme parallels.
-        let rows = if let crate::sweep::Motion::Slide(delta) = self.carve.motion
+        let meridian = |s: usize| {
+            matches!(
+                self.sheets[s].map,
+                SheetMap::Graze {
+                    form: ClosedForm::Meridian { .. },
+                    ..
+                }
+            )
+        };
+        let rows = if a != b
+            && let Some(f) = own
+            && let Surface::Torus(r) = &self.faces[f].surface
+            && meridian(a)
+            && meridian(b)
+            && self.at.face_sheets[f]
+                .iter()
+                .copied()
+                .filter(|&s| grazes(s))
+                .all(meridian)
+            && crate::sweep::solid::funnel::level_riding(self.carve.motion, r.frame.z)
+        {
+            // Whole meridians without a grazing parallel inside the
+            // face lie on one monotone branch of height. Equate their
+            // tube angles directly, including at the extreme parallel
+            // where the derivative of height vanishes.
+            let dv = qa.y - qb.y;
+            let period = std::f64::consts::TAU;
+            let angle = dv - period * (dv / period).round();
+            [
+                along(r.frame.x),
+                along(r.frame.y),
+                (r.minor * angle, [0., r.minor, 0., -r.minor]),
+            ]
+        } else if let crate::sweep::Motion::Slide(delta) = self.carve.motion
             && let (
                 SheetMap::Cap {
                     surface: Surface::Torus(r),
@@ -2472,7 +2505,8 @@ impl<'a> Net<'a> {
                 (r.frame.z.x, delta.x),
                 (r.frame.z.y, delta.y),
                 (r.frame.z.z, delta.z),
-            ]) {
+            ])
+        {
             let dv = qa.y - qb.y;
             let period = std::f64::consts::TAU;
             let angle = dv - period * (dv / period).round();
@@ -7643,6 +7677,7 @@ impl Net<'_> {
     ) -> Result<()> {
         let mut todo = vec![];
         self.orbit_seeds(&mut todo)?;
+        self.start_triples(&mut todo)?;
         for &(tau, y) in events {
             let p = self.carve.pose(tau).point(y);
             if self.event_exposed(p, y)? {
