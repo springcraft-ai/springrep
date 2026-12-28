@@ -68,6 +68,14 @@ impl Net<'_> {
         }
         for (s, sh) in self.sheets.iter().enumerate() {
             self.run.poll()?;
+            // Use the same owners as the tracer. A factor of the
+            // grazing equation can already belong to an end rim.
+            if matches!(sh.map, SheetMap::Graze { .. })
+                && let Some(f) = self.face_of(s)
+                && !self.grazes(f).any(|g| g == s)
+            {
+                continue;
+            }
             if matches!(sh.map, SheetMap::Cap { .. }) {
                 continue;
             }

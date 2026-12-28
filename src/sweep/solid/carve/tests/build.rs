@@ -2351,6 +2351,27 @@ mod event_tests {
     }
 
     #[test]
+    fn a_transverse_drum_has_one_owner_for_its_grazing_end_rim() {
+        let frame = Frame::new(5. * V::X, V::Y, V::X).unwrap();
+        let body = cylinder(&frame, 1., 0.5, "drum").unwrap();
+        for to in [0.7_f64, -0.7] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            assert_eq!(check::check(&swept), []);
+            // Each horizontal slice gains a sector between its
+            // nearest and farthest radii. Integrate half the
+            // difference of their squares over the diameter.
+            let want = PI * 0.5 + to.abs() * (5. * PI + 0.25);
+            assert!((measure::volume(&swept) / want - 1.).abs() < 1e-9);
+        }
+    }
+
+    #[test]
     #[ignore = "experimental event construction"]
     fn riding_a_circle_in_either_direction_starts_at_the_given_body() {
         use crate::math::Frame;
