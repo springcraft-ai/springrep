@@ -45,7 +45,6 @@ impl Net<'_> {
                     continue;
                 };
 
-
                 regular.push((f, end));
                 for uv in starts {
                     let y = face.surface.eval(uv.x, uv.y);
@@ -165,7 +164,96 @@ impl Net<'_> {
             self.seed(sys, z, crew)?;
         }
 
+        self.returning_caps(crew)?;
         self.start_interior(crew)?;
         Ok(())
+    }
+
+    // A sphere pierced by the turn axis meets both caps on a circle
+    // through the two fixed points. Opposite the mid-travel centre,
+    // distance squared to the centre at time t is
+    // ρ² + R² + 2ρR cos((2t-1)h), with h half the angle. Its minima
+    // occur at the ends. Seed the positive root on this exposed arc,
+    // and each cap's grazing rim at its outermost point. The fixed
+    // points alone cannot distinguish the two ends of the motion.
+    fn returning_caps(&mut self, crew: &Crew) -> Result<()> {
+        let crate::sweep::Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = self.carve.motion
+        else {
+            return Ok(());
+        };
+        let half = (to - from).abs() * 0.5;
+        if half == 0. || half >= std::f64::consts::PI {
+            return Ok(());
+        }
+        let Some(k) = axis.unit() else { return Ok(()) };
+        let mut todo = vec![];
+        for f in 0..self.faces.len() {
+            let face = &self.faces[f];
+            let Surface::Sphere(ball) = &face.surface else {
+                continue;
+            };
+            if face.out <= 0. {
+                continue;
+            }
+            let center = ball.frame.origin;
+            let r = ball.radius;
+            let hub = *origin + k * k.dot(center - *origin);
+            let arm = center - hub;
+            let big = arm.norm();
+            if big <= tol::LINEAR || r - big <= tol::LINEAR {
+                continue;
+            }
+            let (Some(a), Some(b)) = (self.cap_sheet(f, 0.), self.cap_sheet(f, 1.)) else {
+                continue;
+            };
+            let h = (r - big) * (r + big);
+            let d = big * half.cos();
+            let root = d.hypot(h.sqrt());
+            let rho = if d > 0. { h / (root + d) } else { root - d };
+            let p = self.carve.pose(0.5).point(hub - arm * (rho / big));
+            let y = self.carve.pose(0.).inverse().point(p);
+            let x = self.carve.pose(1.).inverse().point(p);
+            if !self.on_face(f, y) || !self.on_face(f, x) {
+                continue;
+            }
+            let sys = Sys::Cross(a, b);
+            let (Some(u), Some(v)) = (self.inverse(a, 0., y, None), self.inverse(b, 1., x, None))
+            else {
+                continue;
+            };
+            let Some(z) = self.onto(sys, [u, v], &[]) else {
+                continue;
+            };
+            if z.p.dist(p) > crate::sweep::solid::grazing::FIT
+                || self.hidden(sys, z.p)?.is_some()
+                || self.flanks(sys, &z).is_none()
+                || self
+                    .curves
+                    .iter()
+                    .any(|c| c.sys == sys && self.on_nodes(sys, &c.nodes, z.p).is_some())
+            {
+                continue;
+            }
+            self.corner(
+                p,
+                vec![Contact { tau: 0., y }, Contact { tau: 1., y: x }],
+                &mut todo,
+            );
+            let y = center + arm * (r / big);
+            if self.on_face(f, y) {
+                for tau in [0., 1.] {
+                    let w = self.carve.pose(tau).point(y);
+                    if self.buried(w)?.is_none() {
+                        self.corner(w, vec![Contact { tau, y }], &mut todo);
+                    }
+                }
+            }
+        }
+        self.spread(todo, crew)
     }
 }

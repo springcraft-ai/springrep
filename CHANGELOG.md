@@ -12,6 +12,9 @@ grazing region stays on one side of the cone's tip.
 Axial edges swept by a full screw turn can share a cylindrical chart
 when their combined height in that chart is less than one pitch.
 
+Partial turns of a sphere pierced by the rotation axis can keep the
+two spherical caps and the exposed part of the torus between them.
+
 Sweep boundaries that wrap around both periods of a surface can be
 ordered in bands when their loops follow a common primitive winding.
 
