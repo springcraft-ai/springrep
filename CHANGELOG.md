@@ -7,6 +7,9 @@ and search radii, and shares analytic projections across triangles
 while keeping each triangle's own parameter hint. Mesh searches use
 bounded local stacks.
 
+Sweeps can place a spherical cap's pole between a circular trim and
+the grazing circle when the two leave only a narrow opening.
+
 Refining a tangent contact between a spline and a ring torus can
 follow a stationary gap between the surfaces. Patch refinement rejects
 opposed directions on the two sides of a shallow ring cut.
