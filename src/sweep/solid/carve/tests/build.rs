@@ -2092,6 +2092,41 @@ mod event_tests {
     }
 
     #[test]
+    fn only_a_complete_turn_can_identify_reflected_rim_halves() {
+        use crate::sweep::solid::{
+            carve::{Carve, walk::Net},
+            moving::all_sheets,
+        };
+        let axis = V::new(3., 0., 4.);
+        for offset in [0., tol::LINEAR] {
+            let frame = Frame::new(axis + offset * V::Y, axis, V::Y).unwrap();
+            let body = crate::primitive::cone(&frame, 1., 2., 3., "frustum").unwrap();
+            for to in [TAU, -TAU, PI] {
+                let motion = Motion::Turn {
+                    origin: V::ZERO,
+                    axis: V::Z,
+                    from: 0.,
+                    to,
+                };
+                let carve = Carve::new(&body, &motion).unwrap();
+                let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+                let net = Net::new(&Ctx::NONE, &carve, &body, sheets, carve.size).unwrap();
+                let count = (0..net.sheets.len())
+                    .filter(|&s| net.zone_axis(s).is_some())
+                    .count();
+                assert_eq!(
+                    count,
+                    if offset == 0. && to.abs() == TAU {
+                        2
+                    } else {
+                        0
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "experimental event construction"]
     fn a_radial_drum_sweeps_one_spherical_zone_in_either_direction() {
         for (inner, length, r, from) in [(5., 0.5, 1., 0.3), (2., 1., 0.5, 0.)] {

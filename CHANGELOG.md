@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+A full turn can share the two halves of a circular rim on a tapered
+wall when reflection in an axial plane preserves both surfaces.
+
 Event construction now returns the independent carve's wall checks
 and volume bounds in its report. A whole sphere translated along a
 circle can use the exact turn of its centre.

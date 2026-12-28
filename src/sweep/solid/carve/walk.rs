@@ -2903,6 +2903,15 @@ impl<'a> Net<'a> {
                     // Neither another instant nor another place along the edge.
                     .filter(|(c, _)| match on {
                         Con::Tau(_) | Con::CapBranch(..) => !matches!(c, Con::Tau(_)),
+                        // On a sharp tip's trajectory under a steady
+                        // twist the body point and twist are constant.
+                        // Neither factor can change there; at the tip
+                        // the ruling's longitude is undefined.
+                        Con::Par(v)
+                            if self.ridge(s) == Some(v) && self.carve.motion.steady().is_some() =>
+                        {
+                            !matches!(c, Con::Par(_) | Con::Way(..) | Con::Part(..))
+                        }
                         Con::Par(_) => !matches!(c, Con::Par(_)),
                         _ => *c != on,
                     })
@@ -3265,26 +3274,30 @@ impl<'a> Net<'a> {
             Con::Rate(f) | Con::Part(f, _) => {
                 let ed = &self.edges[self.edge_of(s)?];
                 let held = ed.closed || (z.q[0].y >= ed.range.0 && z.q[0].y <= ed.range.1);
-                if let Some((plane, wall, outer)) = self.zone_border(s) {
+                if let Some((plane, wall)) = self.zone_border(s) {
                     // The two normal rates vanish on the same latitude.
-                    // Trace that border once, using the cylinder's rate.
-                    if !held
-                        || !(0.0..=1.0).contains(&tau)
-                        || f != wall
-                        || self.con(s, z.q[0], Con::Bend(wall))?.0 <= 0.
-                    {
+                    // Trace that border once, using the curved face's rate.
+                    if !held || !(0.0..=1.0).contains(&tau) || f != wall {
                         return None;
                     }
-                    let a = self.graze_at(wall, tau, y, tol::LINEAR, None)?;
-                    let b = if outer {
-                        s
+                    // At the extremum both rates vanish. On either
+                    // side they change in opposite senses iff the
+                    // inverse orbit bends out of one face and into
+                    // the other. Only then does the rim supply a
+                    // flank. Taper can reverse which face is left.
+                    let p = self.con(s, z.q[0], Con::Bend(plane))?.0;
+                    let w = self.con(s, z.q[0], Con::Bend(wall))?.0;
+                    let graze = |g| self.graze_at(g, tau, y, tol::LINEAR, None);
+                    let pair = if p > 0. && w > 0. {
+                        vec![graze(plane)?, graze(wall)?]
+                    } else if p < 0. && w > 0. {
+                        vec![s, graze(wall)?]
+                    } else if p > 0. && w < 0. {
+                        vec![s, graze(plane)?]
                     } else {
-                        if self.con(s, z.q[0], Con::Bend(plane))?.0 <= 0. {
-                            return None;
-                        }
-                        self.graze_at(plane, tau, y, tol::LINEAR, None)?
+                        return None;
                     };
-                    return Some(vec![b, a]);
+                    return Some(pair);
                 }
                 if ed.side.is_some() && self.eased(self.edge_of(s)?).is_none() {
                     // The point's path touches the one face on its way in and the other on its way
@@ -5190,6 +5203,20 @@ impl<'a> Net<'a> {
             return Ok((nodes, Stop::At(z, cs)));
         }
         if self.buried(w.p)?.is_some() {
+            // A pinch can end a step before its endpoint enters the
+            // exposure queue. If the contacts coalesce under a third
+            // sheet, the wall ends at that crossing, not at the pinch.
+            if let Some(&last) = nodes.last()
+                && let Some((hit, more)) = self.triple(sys, last, w)?
+                && self.charted(sys, &hit)
+                && !self.one_contact(sys, &hit)
+                && self.flanks(sys, &hit).is_some()
+                && let Some(mut contacts) = self.contacts(sys, &hit)
+            {
+                contacts.push(more);
+                nodes.push(hit);
+                return Ok((nodes, Stop::At(hit, contacts)));
+            }
             return Err(unsupported(&format!(
                 "the two contacts of {} run into one inside the solid at {:?}",
                 self.title(sys),
@@ -6859,9 +6886,26 @@ impl<'a> Net<'a> {
         contacts.iter().any(|c| {
             let (faces, edges) = self.parts(c.y, SAME);
             let &[f] = &faces[..] else { return false };
-            edges.is_empty()
-                && !own.iter().any(|o| self.same(z.p, o, c))
-                && way.dot(self.carve.pose(c.tau).vector(self.normal(f, c.y))) < -tol::TANGENT
+            if !edges.is_empty() || own.iter().any(|o| self.same(z.p, o, c)) {
+                return false;
+            }
+            let pose = self.carve.pose(c.tau);
+            if let Some(v) = self.faces[f].ridge
+                && let Surface::Cone(cone) = &self.faces[f].surface
+            {
+                let (sin, cos) = cone.half_angle.sin_cos();
+                let axis = cone.frame.z;
+                let tip = cone.frame.origin + axis * (v * cos);
+                if c.y.dist(tip) <= SAME {
+                    // At an apex the projected longitude is arbitrary.
+                    // A direction enters the cone only if it goes
+                    // behind every limiting tangent plane.
+                    let k = pose.vector(axis);
+                    return way.cross(k).norm() * cos.abs() - way.dot(k) * sin * self.faces[f].out
+                        < -tol::TANGENT;
+                }
+            }
+            way.dot(pose.vector(self.normal(f, c.y))) < -tol::TANGENT
         })
     }
 
@@ -8546,7 +8590,7 @@ impl Net<'_> {
     }
     // Reflection in the plane of the rotation axis and the rim center
     // preserves both carriers and reverses both normal rates. A complete
-    // turn sweeps the two halves of this rim over the same spherical zone.
+    // turn sweeps the two halves of this rim over the same zone.
     pub(super) fn zone_axis(&self, s: usize) -> Option<Vec3> {
         let crate::sweep::Motion::Turn {
             origin,
@@ -8571,45 +8615,53 @@ impl Net<'_> {
         let k = axis.unit()?;
         let arm = c.frame.origin - origin;
         let radial = arm - k * k.dot(arm);
-        if radial == Vec3::ZERO || radial.cross(n) != Vec3::ZERO || k.dot(n) != 0. {
+        if radial == Vec3::ZERO || n.dot(radial) == 0. {
             return None;
         }
         let [mut f, mut g] = edge.faces;
         if matches!(self.faces[g].surface, Surface::Plane(_)) {
             std::mem::swap(&mut f, &mut g);
         }
-        let (Surface::Plane(p), Surface::Cylinder(b)) =
-            (&self.faces[f].surface, &self.faces[g].surface)
-        else {
+        let Surface::Plane(p) = &self.faces[f].surface else {
             return None;
         };
+        if p.frame.z.cross(n) != Vec3::ZERO {
+            return None;
+        }
+        // Prove the reflection plane contains both axes, including
+        // the rim centre. A nearly coplanar pair can have two
+        // different extrema and must keep both halves.
+        let d = k.cross(n);
+        let in_plane = |v: Vec3| zero_products(&[(d.x, v.x), (d.y, v.y), (d.z, v.z)]);
+        match &self.faces[g].surface {
+            Surface::Cylinder(b)
+                if radial.cross(n) == Vec3::ZERO
+                    && k.dot(n) == 0.
+                    && b.frame.z.cross(n) == Vec3::ZERO
+                    && (b.frame.origin - c.frame.origin).cross(n) == Vec3::ZERO => {}
+            Surface::Cone(b)
+                if b.frame.z.cross(n) == Vec3::ZERO
+                    && d != Vec3::ZERO
+                    && [k, n, arm, b.frame.origin - origin]
+                        .into_iter()
+                        .all(in_plane) => {}
+            _ => return None,
+        }
         // Choose the half facing the rim center's velocity. At offset u
         // the rim tangent is n × u, so its dot with the signed axis below
         // has the sign of u · ((to - from) k × radial). This choice survives
         // reversing the rim normal or reversing both axis and angles.
-        (p.frame.z.cross(n) == Vec3::ZERO
-            && b.frame.z.cross(n) == Vec3::ZERO
-            && (b.frame.origin - c.frame.origin).cross(n) == Vec3::ZERO)
-            .then_some(k * (to - from).signum() * n.dot(radial).signum())
+        Some(k * (to - from).signum() * n.dot(radial).signum())
     }
 
-    fn zone_border(&self, s: usize) -> Option<(usize, usize, bool)> {
-        let k = self.zone_axis(s)?;
-        let crate::sweep::Motion::Turn { origin, .. } = *self.carve.motion else {
-            return None;
-        };
+    fn zone_border(&self, s: usize) -> Option<(usize, usize)> {
+        self.zone_axis(s)?;
         let edge = &self.edges[self.edge_of(s)?];
-        let Curve::Circle(c) = &edge.curve else {
-            return None;
-        };
         let [mut f, mut g] = edge.faces;
         if matches!(self.faces[g].surface, Surface::Plane(_)) {
             std::mem::swap(&mut f, &mut g)
         }
-        let arm = c.frame.origin - origin;
-        let radial = arm - k * k.dot(arm);
-        let out = self.normal(f, c.frame.origin).dot(radial) * self.faces[g].out;
-        Some((f, g, out > 0.))
+        Some((f, g))
     }
 
     fn cycle_strip(&self, e: usize, end: f64, p: Point3) -> Option<usize> {
