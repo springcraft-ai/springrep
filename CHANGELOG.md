@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Joining periodic spline pieces keeps the seam chosen by adjacent edges.
+Cylinders, cones, spheres and tori retain a shared angular chart when possible.
+
 A ray crossing beside a spline pole can recover its place on the
 surface when projection from the patch lands on the pole itself.
 

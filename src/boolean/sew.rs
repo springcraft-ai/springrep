@@ -471,11 +471,14 @@ pub(super) fn merge_group(
     }
     let mut shift: Vec<Option<Vec2>> = vec![None; members.len()];
     shift[0] = Some(Vec2::ZERO);
-    // When all members already meet in one parameter plane, preserve
-    // that lift. Traversing a seam first can leave an interior cut in
-    // its place even when all pieces on both sides of the cut survive.
-    if (s.u_period().is_some() || s.v_period().is_some())
-        && group.iter().all(|&i| faces[i].surface == *s)
+    // Preserve a common angular chart on the elementary surfaces.
+    // Traversing a seam first can leave an interior cut in its place.
+    // For fitted sheets keep placing neighbours by their shared edges:
+    // the ends of the fitting interval need not be the face's seam.
+    if matches!(
+        s,
+        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) | Surface::Torus(_)
+    ) && group.iter().all(|&i| faces[i].surface == *s)
     {
         let mut parent: Vec<_> = (0..members.len()).collect();
         let mut seam = [false; 2];
@@ -621,6 +624,100 @@ pub(super) fn merge_group(
         memo: None,
         side,
     })
+}
+
+#[test]
+fn joining_half_cylinders_keeps_the_seam_in_their_shared_chart() {
+    use super::domain::UvMap;
+    use crate::{
+        geom::{Circle, Cylinder, Line},
+        math::Frame,
+    };
+    use std::f64::consts::{PI, TAU};
+
+    let frame = Frame::WORLD;
+    let surface = Surface::Cylinder(Cylinder { frame, radius: 1. });
+    // Pieces 0 and 1 are the two rulings. Each half has its own bottom and top arcs.
+    let half = |i: usize, turn: f64| {
+        let lo = i as f64 * PI;
+        let hi = lo + PI;
+        let side = |j: usize, angle: f64| {
+            let uv0 = Vec2::new(angle + turn, 0.);
+            let dir = Vec2::new(0., 1.);
+            Trim {
+                piece: j,
+                forward: true,
+                v0: j,
+                v1: j + 2,
+                curve: Some(Rc::new(Curve::Line(Line {
+                    origin: surface.eval(angle, 0.),
+                    dir: Vec3::Z,
+                }))),
+                pole: Vec3::ZERO,
+                t0: 0.,
+                t1: 1.,
+                uv0,
+                uv1: uv0 + dir,
+                map: UvMap::Affine { origin: uv0, dir },
+            }
+        };
+        let arc = |k: usize| {
+            let h = k as f64;
+            Trim {
+                piece: 2 + 2 * i + k,
+                forward: true,
+                v0: i + 2 * k,
+                v1: 1 - i + 2 * k,
+                curve: Some(Rc::new(Curve::Circle(Circle {
+                    frame: frame.translated(Vec3::Z * h),
+                    radius: 1.,
+                }))),
+                pole: Vec3::ZERO,
+                t0: lo,
+                t1: hi,
+                uv0: Vec2::new(lo + turn, h),
+                uv1: Vec2::new(hi + turn, h),
+                map: UvMap::Affine {
+                    origin: Vec2::new(turn, h),
+                    dir: Vec2::new(1., 0.),
+                },
+            }
+        };
+        OutFace {
+            surface: surface.clone(),
+            reversed: false,
+            names: BTreeSet::new(),
+            loops: vec![vec![
+                arc(0),
+                side(1 - i, hi),
+                arc(1).reversed(),
+                side(i, lo).reversed(),
+            ]],
+            memo: None,
+            side: None,
+        }
+    };
+    // With the second half in [-π,0] the shared cut and seam trade places.
+    for (turn, seam) in [(0., 0), (-TAU, 1)] {
+        let mut faces = [half(0, 0.), half(1, turn)];
+        for group in [[0, 1], [1, 0]] {
+            for _ in 0..4 {
+                faces[group[0]].loops[0].rotate_left(1);
+                let face = merge_group(&faces, &group, &[], &[], &BTreeSet::new()).unwrap();
+                assert_eq!(face.loops.len(), 1);
+                let rulings: Vec<_> = face.loops[0]
+                    .iter()
+                    .filter(|t| t.piece < 2)
+                    .map(|t| t.piece)
+                    .collect();
+                assert_eq!(rulings, [seam, seam]);
+            }
+        }
+    }
+    // With no shared chart the second half still needs a period shift.
+    let faces = [half(0, 0.), half(1, TAU)];
+    let face = merge_group(&faces, &[0, 1], &[], &[], &BTreeSet::new()).unwrap();
+    assert_eq!(face.loops[0].len(), 6);
 }
 
 /// Whether `t`'s image on `s` lies within `within` of its curve, at as many points as the checker
