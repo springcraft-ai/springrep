@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+When an intersection on a folded spline patch fails to refine from
+its ends, the fit can start from the middle of the patch parameters
+and check the new point against both surfaces and the curve's direction.
+
 A sphere centered on a torus's spine with the tube radius meets it
 in one exact circle, including where the tube crosses the axis.
 
