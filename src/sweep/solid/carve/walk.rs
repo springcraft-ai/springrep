@@ -8916,9 +8916,30 @@ impl Net<'_> {
                 return None;
             }
             let separation = 2. * c.radius.atan2(((d - b) * (d + b)).sqrt());
-            if travel.min(std::f64::consts::TAU - travel) <= separation
-                || self.normal(f, c.frame.origin).dot(radial) <= 0.
-                || self.faces[g].out <= 0.
+            if travel.min(std::f64::consts::TAU - travel) <= separation {
+                return None;
+            }
+            // The outward sphere radius is r*u + h*n, with u
+            // the radial unit vector of the rim. Resolve it into
+            // the wall normal out*(cos(a)*u - sin(a)*z) and the
+            // cap normal. Both coefficients must be positive.
+            let cap = self.normal(f, c.frame.origin);
+            let h = radial.norm2() / radial.dot(n);
+            let (radial_out, axial_out) = match &self.faces[g].surface {
+                Surface::Cylinder(_) => (self.faces[g].out, 0.),
+                Surface::Cone(w) => {
+                    let (sin, cos) = w.half_angle.sin_cos();
+                    let out = self.faces[g].out;
+                    (out * cos, -out * sin * w.frame.z.dot(cap))
+                }
+                _ => return None,
+            };
+            // The determinant divided by the radius is the sine
+            // of the angle to the wall normal. Leave tangencies
+            // to the ordinary chart even when rounding changes sign.
+            if radial_out <= tol::ANGULAR
+                || h * n.dot(cap) * radial_out - c.radius * axial_out
+                    <= tol::ANGULAR * h.hypot(c.radius)
             {
                 return None;
             }

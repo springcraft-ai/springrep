@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+On a partial turn, the spherical rim of a tapered face is used only
+where its outward normal lies between the two adjacent face normals.
+
 Fold partitions stop if a branch would need more cuts than the
 original body has cylindrical faces.
 
