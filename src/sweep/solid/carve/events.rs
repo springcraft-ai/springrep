@@ -979,6 +979,45 @@ mod event_tests {
     use super::super::tests::cube;
     use super::*;
     use crate::{check, math::Frame, primitive::block};
+
+    #[test]
+    fn folded_rulings_are_checked_against_the_whole_rod() {
+        use std::f64::consts::FRAC_PI_2;
+        let (d, r, h, travel) = (4., 0.75, 1., 1.5);
+        let frame = Frame::new(d * V::X - h * V::Y, V::Y, V::Z).unwrap();
+        let body = crate::primitive::cylinder(&frame, r, 2. * h, "rod").unwrap();
+        let motion = Motion::Turn {
+            origin: V::ZERO,
+            axis: V::Z,
+            from: 0.25,
+            to: 0.25 - travel,
+        };
+        let mut report = Report::default();
+        let result = sweep(&Ctx::NONE, &body, &motion, "turn", &mut report).unwrap();
+        assert_eq!(check::check(&result), []);
+        // At z=r sin(a) the rectangle [l,b] × [-h,h] gains a
+        // sector of angle travel. Beyond b the two arcs on a
+        // circle of radius u also close the gap 2 acos(b/u).
+        let mut section = |a: f64| {
+            let w = r * a.cos();
+            let (l, b) = (d - w, d + w);
+            let outer = b * b + h * h;
+            assert!(travel > 2. * (h / b).atan());
+            w * (4. * w * h + travel * (outer - l * l) / 2. + outer * (h / b).atan() - b * h)
+        };
+        let want = crate::numeric::integrate(&mut section, -FRAC_PI_2, FRAC_PI_2, tol::ANGULAR);
+        assert!(
+            (crate::measure::volume(&result) - want).abs()
+                <= tol::LINEAR * crate::measure::area(&result)
+        );
+        assert!(report.removed <= want && want <= report.removed + report.wall);
+        assert!(report.witness.centers.all > 0);
+        assert_eq!(
+            report.cells,
+            (report.witness.centers.all, report.witness.settled.all)
+        );
+    }
+
     #[test]
     fn circular_translation_preserves_the_whole_spheres_centre() {
         let centre = V::new(1., 2., 3.);
