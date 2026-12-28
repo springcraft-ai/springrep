@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+For level motion along a spline, sweep contact discovery separates
+continuous contacts from isolated changes in the curvature of the path.
+
 Sweep boundaries that wrap around both periods of a surface can be
 ordered in bands when their loops follow a common primitive winding.
 

@@ -1,4 +1,34 @@
 impl Net<'_> {
+    fn start_triples(&mut self, todo: &mut Vec<usize>) -> Result<()> {
+        for f in 0..self.faces.len() {
+            let Some((points, times)) = crate::sweep::solid::funnel::triple_contacts(
+                &self.faces[f].surface,
+                self.carve.motion,
+            ) else {
+                continue;
+            };
+            for p in points {
+                let mut contacts = vec![];
+                for tau in times {
+                    let y = self.carve.pose(tau).inverse().point(p);
+                    if !self.on_face(f, y) || self.graze_at(f, tau, y, tol::LINEAR, None).is_none()
+                    {
+                        break;
+                    }
+                    let c = Contact { tau, y };
+                    if contacts.iter().any(|a| self.same(p, a, &c)) {
+                        break;
+                    }
+                    contacts.push(c);
+                }
+                if contacts.len() == 3 && self.buried(p)?.is_none() {
+                    self.corner(p, contacts, todo);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn start_interior(&mut self, crew: &Crew) -> Result<()> {
         let mut todo = Vec::new();
         for f in 0..self.faces.len() {

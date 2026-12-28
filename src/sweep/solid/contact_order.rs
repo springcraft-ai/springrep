@@ -8,6 +8,7 @@ fn contact_box(
     surface: &Surface,
     motion: &Motion,
     [x, h, t]: Domain3,
+    radial: bool,
 ) -> Option<(Domain3, Jacobian3)> {
     let (om, v) = twist2(motion, D2::var(t.lo, t.hi))?;
     let col = |axis: usize| -> Option<[D; 3]> {
@@ -111,6 +112,9 @@ fn contact_box(
         let dddr = e
             .dot(j)
             .add(spin.mul(along.dot(a).sub(dr.mul(spin))).scale(3.));
+        if radial {
+            return Some([dr, ddr, dddr]);
+        }
         let tangent = c.mul(z.dot(u)).sub(s.mul(dr));
         let accel = c.mul(z.dot(a)).sub(s.mul(ddr));
         let bend = c
@@ -187,6 +191,7 @@ fn contact_orders_bound_the_derivatives_of_inverse_pose_distance() {
                         &surface,
                         &motion,
                         [x, if torus { uv.1 } else { uv.0 }, t].map(Iv::point),
+                        false,
                     )
                     .unwrap();
                     for (r, n) in bound.into_iter().zip([1, 2, 3]) {
