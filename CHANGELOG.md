@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+The grazing edges at the ends of a moving ball's sweep retain
+their great circles when the lifted angles and shared vertices agree.
+
 When event construction cannot sweep a ball, its diagnostic also
 reports a bend tighter than the radius if one was detected.
 
