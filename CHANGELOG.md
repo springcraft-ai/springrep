@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Turning a whole ball about its center before another turn preserves
+the circular orbit of its center and the exact toroidal boundary.
+
 When event construction cannot sweep a ball, its diagnostic also
 reports a bend tighter than the radius if one was detected.
 

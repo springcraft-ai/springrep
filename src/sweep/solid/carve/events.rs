@@ -862,13 +862,6 @@ fn arc_remote(run: &Ctx, body: &Brep, a: Turn) -> crate::Result<Vec<[(f64, V); 2
 // starting radius vector. Rotation about centre-d has that same
 // displacement at the centre at every instant.
 fn circular_turn(body: &Brep, motion: &Motion) -> Option<Motion> {
-    let Motion::Translate {
-        path: crate::geom::Curve::Circle(c),
-        range: (a, b),
-    } = motion
-    else {
-        return None;
-    };
     let mut faces = body.face_ids();
     let face = body.face(faces.next()?);
     let Surface::Sphere(ball) = &face.surface else {
@@ -877,6 +870,32 @@ fn circular_turn(body: &Brep, motion: &Motion) -> Option<Motion> {
     if faces.next().is_some() || face.reversed {
         return None;
     }
+    // A whole ball is determined by its centre and radius at
+    // each instant. A first turn about a line through its centre
+    // changes neither. Check collinearity before subtracting.
+    if let Motion::Then(a, b) = motion
+        && let Motion::Turn { axis, origin, .. } = **a
+        && matches!(**b, Motion::Turn { .. })
+        && axis != V::ZERO
+    {
+        let p = ball.frame.origin;
+        let fixed = [(0, 1), (1, 2), (2, 0)].into_iter().all(|(i, j)| {
+            crate::mesh::zero_products(&[
+                (p[i], axis[j]),
+                (-p[j], axis[i]),
+                (-origin[i], axis[j]),
+                (origin[j], axis[i]),
+            ])
+        });
+        return fixed.then(|| (**b).clone());
+    }
+    let Motion::Translate {
+        path: crate::geom::Curve::Circle(c),
+        range: (a, b),
+    } = motion
+    else {
+        return None;
+    };
     let (sin, cos) = a.sin_cos();
     let d = (c.frame.x * cos + c.frame.y * sin) * c.radius;
     Some(Motion::Turn {
@@ -1216,6 +1235,60 @@ mod event_tests {
             assert!((crate::measure::volume(&result) - want).abs() < 1e-9 * want);
             assert!(report.removed <= want && want <= report.removed + report.wall);
             assert!(report.witness.centers.all > 0);
+        }
+    }
+
+    #[test]
+    fn a_center_spin_keeps_the_outer_torus_on_both_sides_of_the_axis() {
+        for d in [0.5, 0.7] {
+            let center = V::new(d, 0., 1.5);
+            let r = 0.6;
+            let ball =
+                crate::primitive::sphere(&Frame::WORLD.translated(center), r, "ball").unwrap();
+            for (from, to) in [(0., 1.), (0.25, -0.75)] {
+                let motion = |offset: f64| {
+                    Motion::Then(
+                        Box::new(Motion::Turn {
+                            origin: center + V::X + offset * V::Y,
+                            axis: V::X,
+                            from: 0.,
+                            to: 0.6,
+                        }),
+                        Box::new(Motion::Turn {
+                            origin: V::ZERO,
+                            axis: V::Z,
+                            from,
+                            to,
+                        }),
+                    )
+                };
+                assert!(circular_turn(&ball, &motion(tol::LINEAR)).is_none());
+                assert!(circular_turn(&cube(), &motion(0.)).is_none());
+                let motion = motion(0.);
+                let turn = circular_turn(&ball, &motion).unwrap();
+                for t in [0., 0.3, 0.5, 1.] {
+                    assert!(
+                        motion
+                            .rate(t)
+                            .0
+                            .point(center)
+                            .dist(turn.rate(t).0.point(center))
+                            <= tol::LINEAR
+                    );
+                }
+                let mut report = Report::default();
+                let result = sweep(&Ctx::NONE, &ball, &motion, "turn", &mut report).unwrap();
+                assert_eq!(check::check(&result), []);
+                let expected = crate::sweep::solid::tests::turned_ball(r, d, (to - from).abs());
+                assert!((crate::measure::volume(&result) / expected - 1.).abs() < 1e-9);
+                assert!(report.witness.centers.all > 0);
+                assert!(
+                    result
+                        .face_ids()
+                        .any(|f| matches!(&result.face(f).surface,Surface::Torus(t)
+                    if (t.major-d).abs()<=tol::LINEAR && (t.minor-r).abs()<=tol::LINEAR))
+                );
+            }
         }
     }
 
