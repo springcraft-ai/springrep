@@ -1,0 +1,1072 @@
+//! Event discovery for the shared wall tracer and solid builder.
+use super::build::{Refusal, Report, moved};
+use crate::sweep::solid::funnel::iv::{Iv as I, Iv3 as W};
+use crate::{ctx::Ctx, geom::Surface, math::Vec3 as V, sweep::Motion, tol, topo::Brep};
+use std::array::from_fn;
+#[derive(Clone, Copy)]
+struct Turn {
+    o: V,
+    k: V,
+    start: f64,
+    travel: f64,
+}
+#[cfg(test)]
+impl Turn {
+    fn new(o: V, k: V, a: f64, b: f64) -> Self {
+        Self {
+            o,
+            k: k.unit().unwrap(),
+            start: a,
+            travel: b - a,
+        }
+    }
+}
+// Express the second twist at the first rotation's center.
+// In body coordinates its angular and linear parts rotate together;
+// every fixed vertex rate is thus one harmonic plus a constant.
+#[derive(Clone, Copy)]
+struct Harmonic {
+    c: I,
+    x: I,
+    y: I,
+}
+impl Harmonic {
+    fn at(self, t: I, a: Turn) -> (I, I) {
+        let arg = t.scale(-a.travel).sub(I::point(a.start));
+        let (s, c) = (arg.sin(), arg.cos());
+        (
+            self.c.add(self.x.mul(c)).add(self.y.mul(s)),
+            self.y.mul(c).sub(self.x.mul(s)).scale(-a.travel),
+        )
+    }
+}
+fn rates([a, b]: [Turn; 2], p: W) -> [Harmonic; 3] {
+    let axis = |r: Turn| {
+        let k = W::point(r.k);
+        k.scale(k.dot(k).sqrt().unwrap().recip().unwrap())
+    };
+    let k = axis(a);
+    let o = W::point(a.o);
+    let w = axis(b).scale(I::point(-b.travel));
+    let v = w.cross(o.sub(W::point(b.o)));
+    let components = |z: W| {
+        let fixed = k.scale(k.dot(z));
+        [fixed, z.sub(fixed), k.cross(z)]
+    };
+    let u = components(w);
+    let l = components(v);
+    let arm = p.sub(o);
+    let mut terms: [W; 3] = from_fn(|i| l[i].add(u[i].cross(arm)));
+    terms[0] = terms[0].add(k.cross(arm).scale(I::point(-a.travel)));
+    from_fn(|i| Harmonic {
+        c: terms[0].0[i],
+        x: terms[1].0[i],
+        y: terms[2].0[i],
+    })
+}
+fn isolate(run: &Ctx, r: Harmonic, a: Turn, speed: f64) -> crate::Result<Vec<I>> {
+    let mut proven = vec![];
+    let unresolved = || crate::Error::Unsupported("unresolved vertex rates".into());
+    let mut todo = vec![I::new(0., 1.)];
+    while let Some(mut t) = todo.pop() {
+        run.poll()?;
+        let (value, deriv) = r.at(t, a);
+        if !value.holds_zero() {
+            continue;
+        }
+        let at = |x| r.at(I::point(x), a).0;
+        let spread = |t: I| I::point(t.hi).sub(I::point(t.lo)).scale(speed).hi;
+        if !deriv.holds_zero() {
+            let sign = at(t.lo).mul(at(t.hi));
+            if sign.lo > 0. {
+                continue;
+            }
+            let mut exists = sign.hi < 0.;
+            loop {
+                run.poll()?;
+                let mid = I::point(t.mid());
+                let dt = r.at(t, a).1.meet(deriv).ok_or_else(unresolved)?;
+                let next = mid.sub(at(mid.lo).div(dt).unwrap());
+                exists |= next.lo > t.lo && next.hi < t.hi;
+                let Some(hit) = t.meet(next) else {
+                    if exists {
+                        return Err(unresolved());
+                    }
+                    break;
+                };
+                if exists && spread(hit) <= tol::LINEAR {
+                    proven.push(hit);
+                    break;
+                }
+                if hit == t {
+                    // A cap vertex is already seeded. All possible times
+                    // in this monotone interval map inside its FIT ball.
+                    if (hit.lo == 0. || hit.hi == 1.)
+                        && spread(hit) <= crate::sweep::solid::grazing::FIT
+                    {
+                        break;
+                    }
+
+                    // The bisection cut may coincide with a simple root.
+                    // Require a strict Newton inclusion across the cut,
+                    // entirely inside the motion interval.
+                    // The unclipped image encloses any root on either side.
+                    let wide = next.spread(next.rad().max(f64::EPSILON));
+                    let slope = r.at(wide, a).1;
+                    if !slope.holds_zero()
+                        && spread(wide) <= tol::LINEAR
+                        && wide.lo > 0.
+                        && wide.hi < 1.
+                    {
+                        let m = I::point(wide.mid());
+                        let step = m.sub(at(m.lo).div(slope).unwrap());
+                        if step.lo > wide.lo && step.hi < wide.hi {
+                            proven.push(step);
+                            break;
+                        }
+                    }
+                    return Err(unresolved());
+                }
+                t = hit;
+            }
+        } else if spread(t) <= tol::LINEAR
+            || t.mid() <= t.lo
+            || t.mid() >= t.hi
+            || r.c.holds_zero() && r.x.holds_zero() && r.y.holds_zero()
+            || a.travel == 0.
+        {
+            return Err(unresolved());
+        } else {
+            todo.extend([I::new(t.lo, t.mid()), I::new(t.mid(), t.hi)]);
+        }
+    }
+    proven.sort_by(|a, b| a.lo.total_cmp(&b.lo));
+    let mut unique: Vec<I> = vec![];
+    for t in proven {
+        if let Some(last) = unique.last_mut()
+            && t.lo <= last.hi
+            && !r.at(I::new(last.lo, t.hi.max(last.hi)), a).1.holds_zero()
+        {
+            *last = last.meet(t).unwrap();
+        } else {
+            unique.push(t);
+        }
+    }
+    Ok(unique)
+}
+
+fn remote(run: &Ctx, body: &Brep, [a, b]: [Turn; 2]) -> crate::Result<Vec<[(f64, V); 2]>> {
+    let unresolved = || crate::Error::Unsupported("unresolved remote contacts".into());
+    let unit = |axis: V| {
+        let w = W::point(axis);
+        w.scale(w.dot(w).sqrt().unwrap().recip().unwrap())
+    };
+    let (ka, kb) = (unit(a.k), unit(b.k));
+    let rotate = |k: W, z: I, v: W| {
+        let c = z.cos();
+        v.scale(c)
+            .add(k.cross(v).scale(z.sin()))
+            .add(k.scale(k.dot(v).mul(I::point(1.).sub(c))))
+    };
+    let origin = W::point(a.o);
+    let offset = origin.sub(W::point(b.o));
+    let wa = ka.scale(I::point(a.travel));
+    let wb = kb.scale(I::point(b.travel));
+    let angle = |t: I| I::point(a.start).add(t.scale(a.travel));
+    let mut roots = vec![];
+    let mut open = 0;
+    let planes: Vec<_> = body
+        .face_ids()
+        .map(|f| {
+            let face = body.face(f);
+            let Surface::Plane(p) = &face.surface else {
+                return Err(unresolved());
+            };
+            let n = if face.reversed { -p.frame.z } else { p.frame.z };
+            Ok((W::point(n), W::point(p.frame.origin)))
+        })
+        .collect::<crate::Result<_>>()?;
+    for id in body.vertex_ids() {
+        let y = body.vertex(id).point;
+        let arm = W::point(y).sub(origin);
+        let rate = I::point(a.travel.abs()).add(I::point(b.travel.abs()));
+        let radius = I::point(arm.mag()).add(I::point(offset.mag()));
+        let speed = radius.mul(rate);
+        // A second derivative differentiates each rotation twice in
+        // total. The fixed -offset term only sees the last rotation.
+        let acc = radius
+            .mul(rate.sqr())
+            .add(I::point(offset.mag()).scale(a.travel).scale(a.travel));
+        let value = |t: I, s: I| {
+            let v = rotate(ka, angle(t), arm);
+            let z = t.sub(s).scale(b.travel);
+            let p = rotate(kb, z, v.add(offset));
+            let back = |x| rotate(ka, angle(s).neg(), x);
+            let q = back(p.sub(offset));
+            let dt = back(wb.cross(p).add(rotate(kb, z, wa.cross(v))));
+            let ds = back(wb.cross(p)).add(wa.cross(q)).scale(I::point(-1.));
+            let ts = wa
+                .cross(dt)
+                .add(back(wb.cross(wb.cross(p).add(rotate(kb, z, wa.cross(v))))))
+                .scale(I::point(-1.));
+            let ss = back(wb.cross(wb.cross(p)))
+                .add(wa.cross(back(wb.cross(p))).scale(I::point(2.)))
+                .add(wa.cross(wa.cross(q)));
+            (origin.add(q), dt, ds, ts, ss)
+        };
+        // At a cap, solve one height equation in vertex time. The
+        // other half spaces clip the root to the finite convex face.
+        for s in [I::point(0.), I::point(1.)] {
+            let mut todo = vec![(I::new(0., 1.), (0..planes.len()).collect::<Vec<_>>(), false)];
+            while let Some((t, ids, exists)) = todo.pop() {
+                run.poll()?;
+                let m = I::point(t.mid());
+                let h = t.sub(m);
+                let (q, dt, ..) = value(m, s);
+                let diff = acc.mul(I::point(h.mag()));
+                let rem = diff.mul(I::point(h.mag())).scale(0.5);
+                let mut split = vec![];
+                let mut outside = false;
+                for &(n, p) in &planes {
+                    let z = n
+                        .dot(q.sub(p))
+                        .add(n.dot(dt).mul(h))
+                        .spread(rem.scale(n.mag()).hi);
+                    if z.lo > 0. {
+                        outside = true;
+                        break;
+                    }
+                }
+                if outside {
+                    continue;
+                }
+                for i in ids {
+                    let (n, p) = planes[i];
+                    let f = n.dot(q.sub(p));
+                    let g = n.dot(dt);
+                    if !f.add(g.mul(h)).spread(rem.scale(n.mag()).hi).holds_zero() {
+                        continue;
+                    }
+                    let slope = g.spread(diff.scale(n.mag()).hi);
+                    if !slope.holds_zero() {
+                        let next = m.sub(f.div(slope).unwrap());
+                        let Some(root) = t.meet(next) else { continue };
+                        // Any root this close to its own endpoint lies
+                        // within the spatial fitting budget of that seed.
+                        if I::point(root.sub(s).mag()).mul(speed).hi
+                            <= crate::sweep::solid::grazing::FIT
+                        {
+                            continue;
+                        }
+                        let unique = exists || next.lo > t.lo && next.hi < t.hi;
+                        if unique && root.meet(s).is_none() {
+                            let point = value(root, s).0;
+                            let x = V::from_array(point.0.map(I::mid));
+                            let fit = crate::sweep::solid::grazing::FIT;
+                            if point.sub(W::point(x)).mag() <= fit
+                                && I::point(root.hi).sub(I::point(root.lo)).mul(speed).hi <= fit
+                            {
+                                if planes
+                                    .iter()
+                                    .enumerate()
+                                    .all(|(j, &(a, b))| i == j || a.dot(point.sub(b)).hi < 0.)
+                                {
+                                    roots.push([(root.mid(), y), (s.lo, x)]);
+                                    continue;
+                                }
+                                if planes.iter().any(|&(a, b)| a.dot(point.sub(b)).lo > 0.) {
+                                    continue;
+                                }
+                            }
+                        }
+                        if root.rad() < t.rad() * 0.5 {
+                            todo.push((root, vec![i], unique));
+                            continue;
+                        }
+                    }
+                    split.push(i);
+                }
+                if split.is_empty() {
+                    continue;
+                }
+                if m.lo <= t.lo
+                    || m.lo >= t.hi
+                    || I::point(t.hi).sub(I::point(t.lo)).mul(speed).hi <= tol::LINEAR
+                {
+                    open += split.len();
+                    continue;
+                }
+                todo.push((I::new(t.lo, m.lo), split.clone(), false));
+                todo.push((I::new(m.lo, t.hi), split, false));
+            }
+        }
+
+        // At an interior pose s, tangency to a moving plane requires
+        // both height and its s derivative to vanish. Work in the
+        // source frame; all mixed third derivatives of q are bounded
+        // by differentiating the rotation product three times.
+        let jerk = radius.mul(rate.sqr()).mul(rate).add(
+            I::point(offset.mag())
+                .mul(I::point(a.travel.abs()).sqr())
+                .scale(a.travel.abs()),
+        );
+        let incident_faces: Vec<_> = body
+            .face_ids()
+            .map(|f| {
+                body.face(f).loops.iter().any(|&lp| {
+                    body.lp(lp).coedges.iter().any(|&c| {
+                        let e = body.edge(body.coedge(c).edge);
+                        e.start == id || e.end == id
+                    })
+                })
+            })
+            .collect();
+        let anchored: Vec<_> = planes
+            .iter()
+            .enumerate()
+            .map(|(i, &(axis, p))| {
+                if incident_faces[i] {
+                    if axis.dot(W::point(y).sub(p)).mag() > crate::sweep::solid::grazing::FIT {
+                        return Err(unresolved());
+                    }
+                    Ok((axis, W::point(y)))
+                } else {
+                    Ok((axis, p))
+                }
+            })
+            .collect::<crate::Result<_>>()?;
+        let mut todo = vec![(
+            [I::new(0., 1.); 2],
+            (0..planes.len()).collect::<Vec<_>>(),
+            false,
+        )];
+        while let Some(([t, s], ids, exists)) = todo.pop() {
+            run.poll()?;
+            let (m, n) = (I::point(t.mid()), I::point(s.mid()));
+            let (q, dt, ds, ts, ss) = value(m, n);
+            let (h, g) = (t.sub(m), s.sub(n));
+            let w = I::point(h.mag()).add(I::point(g.mag()));
+            let half = w.scale(0.5);
+            let err = w.mul(acc);
+            let der = w.mul(jerk);
+            let range = q.add(dt.scale(h)).add(ds.scale(g));
+            let range = W(range.0.map(|x| x.spread(err.mul(half).hi)));
+            if anchored
+                .iter()
+                .any(|&(axis, p)| axis.dot(range.sub(p)).lo > 0.)
+            {
+                continue;
+            }
+            let mut split = vec![];
+            for i in ids {
+                let (axis, origin) = anchored[i];
+                let size = axis.mag();
+                // On an incident plane take the vertex itself as its
+                // origin. Bound the offset from the stored plane by FIT.
+                let incident = incident_faces[i];
+                let f = axis.dot(q.sub(origin));
+                let a = axis.dot(dt);
+                let b = axis.dot(ds);
+                let c = axis.dot(ts);
+                let d = axis.dot(ss);
+                if !f
+                    .add(a.mul(h))
+                    .add(b.mul(g))
+                    .spread(err.mul(half).scale(size).hi)
+                    .holds_zero()
+                    || !b
+                        .add(c.mul(h))
+                        .add(d.mul(g))
+                        .spread(der.mul(half).scale(size).hi)
+                        .holds_zero()
+                {
+                    continue;
+                }
+                if incident {
+                    // f(t,t)=0. At a second root with f_s=0, Rolle's
+                    // theorem twice gives a zero of f_ss between them.
+                    let span = I::point(h.mag()).add(I::point(g.mag().max(t.sub(n).mag())));
+                    if !d.spread(jerk.mul(span).scale(size).hi).holds_zero() {
+                        continue;
+                    }
+                }
+                let [a, b] = [a, b].map(|v| v.spread(err.scale(size).hi));
+                let [c, d] = [c, d].map(|v| v.spread(der.scale(size).hi));
+                let det = a.mul(d).sub(b.mul(c));
+                if !det.holds_zero() && (!incident || t.meet(s).is_none()) {
+                    let l = axis.dot(ds);
+                    let nt = m.sub(f.mul(d).sub(l.mul(b)).div(det).unwrap());
+                    let ns = n.sub(l.mul(a).sub(f.mul(c)).div(det).unwrap());
+                    let (Some(u), Some(v)) = (t.meet(nt), s.meet(ns)) else {
+                        if exists {
+                            return Err(unresolved());
+                        }
+                        continue;
+                    };
+                    let proven =
+                        exists || nt.lo > t.lo && nt.hi < t.hi && ns.lo > s.lo && ns.hi < s.hi;
+                    let fit = crate::sweep::solid::grazing::FIT;
+                    if !proven && nt.rad().max(ns.rad()) < t.rad().max(s.rad()) * 0.5 {
+                        let wide = [nt, ns].map(|x| x.spread(x.rad().max(f64::EPSILON)));
+                        if wide.iter().all(|x| x.lo > 0. && x.hi < 1.)
+                            && wide[0].meet(wide[1]).is_none()
+                            && wide[0].rad().max(wide[1].rad()) < t.rad().max(s.rad()) * 0.5
+                        {
+                            // Every root of the original box lies in the
+                            // Newton image. Reprove inclusion on its hull.
+                            todo.push((wide, vec![i], false));
+                            continue;
+                        }
+                    }
+                    if proven && I::point(u.hi).sub(I::point(u.lo)).mul(speed).hi <= fit {
+                        let point = value(u, v).0;
+                        let x = V::from_array(point.0.map(I::mid));
+                        if anchored
+                            .iter()
+                            .any(|&(axis, p)| axis.dot(point.sub(p)).lo > 0.)
+                        {
+                            continue;
+                        }
+                        if point.sub(W::point(x)).mag() <= fit
+                            && anchored
+                                .iter()
+                                .enumerate()
+                                .all(|(j, &(axis, p))| i == j || axis.dot(point.sub(p)).hi < 0.)
+                        {
+                            roots.push([(u.mid(), y), (v.mid(), x)]);
+                            continue;
+                        }
+                    }
+                    if u.rad().max(v.rad()) < 0.5 * t.rad().max(s.rad()) {
+                        todo.push(([u, v], vec![i], proven));
+                        continue;
+                    }
+                }
+                split.push(i);
+            }
+            if split.is_empty() {
+                continue;
+            }
+            let mut left = [t, s];
+            let mut right = left;
+            let k = usize::from(g.mag() > h.mag());
+            let mid = left[k].mid();
+            if w.mul(speed).hi <= tol::LINEAR || mid <= left[k].lo || mid >= left[k].hi {
+                open += split.len();
+
+                continue;
+            }
+            left[k].hi = mid;
+            right[k].lo = mid;
+            todo.push((left, split.clone(), false));
+            todo.push((right, split, false));
+        }
+
+        let mut edge_ends = vec![];
+        let mut edges = vec![];
+        for e in body.edge_ids() {
+            let edge = body.edge(e);
+            let incident = edge.start == id || edge.end == id;
+            if !matches!(edge.curve, Some(crate::geom::Curve::Line(_))) {
+                return Err(unresolved());
+            }
+            let x = W::point(body.vertex(edge.start).point);
+            let d = W::point(body.vertex(edge.end).point).sub(x);
+            let k = (0..3)
+                .max_by(|&i, &j| d.0[i].mig().total_cmp(&d.0[j].mig()))
+                .unwrap();
+            if d.0[k].mig() == 0. {
+                return Err(unresolved());
+            }
+            edge_ends.push(body.vertex(edge.end).point);
+            edges.push((x, d, k, incident));
+        }
+        let whole = I::new(0., 1.);
+        let mut todo = vec![([whole; 2], (0..edges.len()).collect::<Vec<_>>(), false)];
+        while let Some(([t, s], ids, exists)) = todo.pop() {
+            run.poll()?;
+            let [m, n] = [t, s].map(|r| I::point(r.mid()));
+            let (q, dt, ds, ..) = value(m, n);
+            let (h, g) = (t.sub(m), s.sub(n));
+            let width = I::point(h.mag()).add(I::point(g.mag()));
+            let slope = width.mul(acc);
+            let error = slope.mul(width).scale(0.5).hi;
+            let range = q.add(dt.scale(h)).add(ds.scale(g));
+            let range = W(range.0.map(|v| v.spread(error)));
+            let mut split = vec![];
+            for id in ids {
+                let (x, d, k, incident) = edges[id];
+                if incident {
+                    // q(s,s)=y. A nontrivial contact requires the average
+                    // of q_t(u,s) from u=s to u=t to be parallel to d.
+                    // Bound that derivative over the entire joining strip.
+                    let reach = I::point(h.mag().max(s.sub(m).mag())).add(I::point(g.mag()));
+                    let avg = W(dt.0.map(|v| v.spread(acc.mul(reach).hi)));
+                    if avg.cross(d).0.iter().any(|v| !v.holds_zero()) {
+                        continue;
+                    }
+                }
+                let rel = range.sub(x);
+                let Some(u) = rel.0[k].div(d.0[k]).unwrap().meet(whole) else {
+                    continue;
+                };
+                let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+                if [i, j]
+                    .iter()
+                    .any(|&i| rel.0[i].meet(u.mul(d.0[i])).is_none())
+                {
+                    continue;
+                }
+                let [f, l] = [i, j].map(|i| q.sub(x).cross(d).0[i]);
+                let jac = |v: W| W(v.0.map(|x| x.spread(slope.hi))).cross(d).0;
+                let (r, w) = (jac(dt), jac(ds));
+                let det = r[i].mul(w[j]).sub(r[j].mul(w[i]));
+                if !det.holds_zero() && (!incident || t.meet(s).is_none()) {
+                    let nt = m.sub(f.mul(w[j]).sub(l.mul(w[i])).div(det).unwrap());
+                    let ns = n.sub(l.mul(r[i]).sub(f.mul(r[j])).div(det).unwrap());
+                    let (Some(t1), Some(s1)) = (nt.meet(t), ns.meet(s)) else {
+                        if exists {
+                            return Err(unresolved());
+                        }
+                        continue;
+                    };
+                    let proven =
+                        exists || nt.lo > t.lo && nt.hi < t.hi && ns.lo > s.lo && ns.hi < s.hi;
+                    if proven
+                        && I::point(t1.hi).sub(I::point(t1.lo)).mul(speed).hi
+                            <= crate::sweep::solid::grazing::FIT
+                    {
+                        let y1 = value(t1, s1).0;
+                        let along = y1.sub(x).0[k].div(d.0[k]).unwrap();
+                        if along.meet(whole).is_none() {
+                            continue;
+                        }
+                        if along.lo < 0. || along.hi > 1. {
+                            // A certified infinite-line crossing could be
+                            // just outside the closed segment. Seed the
+                            // actual vertex only if the whole enclosure
+                            // is within FIT of it in source coordinates.
+                            let endpoint = if along.lo < 0. {
+                                V::from_array(x.0.map(I::mid))
+                            } else {
+                                edge_ends[id]
+                            };
+                            let dist = y1.sub(W::point(endpoint)).mag();
+
+                            if dist <= crate::sweep::solid::grazing::FIT {
+                                roots.push([(t1.mid(), y), (s1.mid(), endpoint)]);
+                                continue;
+                            }
+                        }
+                        if along.lo >= 0.
+                            && along.hi <= 1.
+                            && y1.sub(W::point(V::from_array(y1.0.map(I::mid)))).mag()
+                                <= crate::sweep::solid::grazing::FIT
+                        {
+                            let p = x.add(d.scale(I::point(along.mid())));
+                            roots.push([(t1.mid(), y), (s1.mid(), V::from_array(p.0.map(I::mid)))]);
+                            continue;
+                        }
+                    }
+                    if t1.rad().max(s1.rad()) < t.rad().max(s.rad()) * 0.5 {
+                        todo.push(([t1, s1], vec![id], proven));
+                        continue;
+                    }
+                }
+                split.push(id);
+            }
+            if split.is_empty() {
+                continue;
+            }
+            let mut left = [t, s];
+            let mut right = left;
+            let axis = usize::from(g.mag() > h.mag());
+            let mid = left[axis].mid();
+            if width.mul(speed).hi <= tol::LINEAR || mid <= left[axis].lo || mid >= left[axis].hi {
+                open += split.len();
+                continue;
+            }
+            left[axis].hi = mid;
+            right[axis].lo = mid;
+            todo.push((left, split.clone(), false));
+            todo.push((right, split, false));
+        }
+    }
+
+    if open > 0 {
+        return Err(unresolved());
+    }
+    Ok(roots)
+}
+
+type ContactEvents = (Vec<(f64, V)>, Vec<[(f64, V); 2]>);
+
+// A closed orbit of a convex prism between invariant planes. Write
+// its projection as R(bt)(d + R(at)y), with |d|=D and |y|=r.
+// The polar rate times squared radius, divided by b, is affine
+// in the cosine between d and R(at)y. At the two extremes it is
+// (D ± r)(D ± (1+a/b)r). If both factors stay positive, every
+// material point crosses each ray exactly once, continuously in y.
+// Each radial section is then an interval, by connectedness. Its
+// two boundary loops contain the global radial supports seeded by
+// Net::radial_starts. The end planes have continuous contacts and
+// cannot supply isolated roots to the two-time search.
+fn radial_bands(body: &Brep, [a, b]: [Turn; 2]) -> bool {
+    use crate::mesh::zero_products;
+    use std::f64::consts::TAU;
+    if b.travel.abs() != TAU
+        || a.travel == 0.
+        || a.travel % TAU != 0.
+        || (a.k != b.k && a.k != -b.k)
+    {
+        return false;
+    }
+    let k = a.k;
+    if !body.face_ids().all(|f| {
+        let Surface::Plane(p) = &body.face(f).surface else {
+            return false;
+        };
+        let n = p.frame.z;
+        zero_products(&[(n.x, k.x), (n.y, k.y), (n.z, k.z)])
+            || (zero_products(&[(n.x, k.y), (-n.y, k.x)])
+                && zero_products(&[(n.y, k.z), (-n.z, k.y)])
+                && zero_products(&[(n.z, k.x), (-n.x, k.z)]))
+    }) {
+        return false;
+    }
+    // Both distances include the same factor |k|. Convexity of
+    // the projected norm puts its maximum at a vertex.
+    let projected = |p| W::point(p).sub(W::point(a.o)).cross(W::point(k));
+    let d = projected(b.o);
+    let Some(distance) = d.dot(d).sqrt() else {
+        return false;
+    };
+    let outer = if a.k == b.k { b.travel } else { -b.travel };
+    let rate = I::point(outer)
+        .add(I::point(a.travel))
+        .mag()
+        .max(outer.abs());
+    body.vertex_ids().all(|id| {
+        let radius = projected(body.vertex(id).point).mag();
+        I::point(radius).scale(rate).hi < distance.scale(outer.abs()).lo
+    })
+}
+
+fn poly_events(run: &Ctx, body: &Brep, motion: &Motion) -> crate::Result<ContactEvents> {
+    let invalid = || crate::Error::Unsupported("expected a polyhedron under two turns".into());
+    let turn = |m: &Motion| match m {
+        Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } => Ok(Turn {
+            o: *origin,
+            k: axis.unit().ok_or_else(invalid)?,
+            start: *from,
+            travel: to - from,
+        }),
+        _ => Err(invalid()),
+    };
+    let Motion::Then(first, last) = &motion else {
+        return Err(invalid());
+    };
+    let (a, b) = (turn(first)?, turn(last)?);
+    let mut events = vec![];
+    for id in body.vertex_ids() {
+        let y = body.vertex(id).point;
+        let p = W::point(y);
+        events.extend([(0., y), (1., y)]);
+        let radius = I::point(p.sub(W::point(a.o)).mag());
+        let speed = radius
+            .scale(a.travel.abs())
+            .add(
+                radius
+                    .add(I::point(W::point(a.o).sub(W::point(b.o)).mag()))
+                    .scale(b.travel.abs()),
+            )
+            .hi;
+        let components = rates([a, b], p);
+        for f in body.face_ids() {
+            let face = body.face(f);
+            let Surface::Plane(plane) = &face.surface else {
+                return Err(invalid());
+            };
+            let normal = plane.frame.z;
+            if normal.dot(y - plane.frame.origin).abs() > tol::LINEAR {
+                continue;
+            }
+            let dot = |values: [I; 3]| W::point(normal).dot(W(values));
+            let rate = Harmonic {
+                c: dot(components.map(|x| x.c)),
+                x: dot(components.map(|x| x.x)),
+                y: dot(components.map(|x| x.y)),
+            };
+            // Exact coordinate-axis test: both angular velocities
+            // are parallel to the face normal, at every instant.
+            if (0..3).any(|i| {
+                [a.k, b.k, normal].iter().all(|v| {
+                    let c = [v.x, v.y, v.z];
+                    c[i] != 0. && c[(i + 1) % 3] == 0. && c[(i + 2) % 3] == 0.
+                })
+            }) {
+                continue;
+            }
+            let roots = isolate(run, rate, a, speed)?;
+            events.extend(roots.into_iter().map(|t| (t.mid(), y)));
+        }
+    }
+    let pairs = if a.k == b.k
+        && a.travel == -b.travel
+        && a.travel != 0.
+        && (a.o - b.o).cross(a.k).norm() > tol::LINEAR
+    {
+        arc_remote(run, body, Turn { o: a.o - b.o, ..a })?
+    } else if radial_bands(body, [a, b]) {
+        Vec::new()
+    } else {
+        remote(run, body, [a, b])?
+    };
+    Ok((events, pairs))
+}
+// When the two rotations cancel, every source point moves by the
+// same translation. In the fixed orientation of the body its varying
+// part is u(t)=Rot(k,-a(t))(o1-o2), projected off k. A second contact
+// x on the body must satisfy x-y=u(t)-u(s).
+fn arc_remote(run: &Ctx, body: &Brep, a: Turn) -> crate::Result<Vec<[(f64, V); 2]>> {
+    use crate::sweep::solid::grazing::FIT;
+    use std::f64::consts::TAU;
+    let k = a.k;
+    let r = a.o - k * k.dot(a.o);
+    let radius = r.norm();
+    if radius <= tol::LINEAR || a.travel == 0. {
+        return Err(crate::Error::Unsupported(
+            "degenerate translation orbit".into(),
+        ));
+    }
+    let x = r * (1. / radius);
+    let y = k.cross(x);
+    let u = |t: f64| {
+        let (s, c) = (-a.start - a.travel * t).sin_cos();
+        (x * c + y * s) * radius
+    };
+    let times = |p: V| -> crate::Result<Vec<f64>> {
+        let phase = p.dot(y).atan2(p.dot(x));
+        let mut out = vec![];
+        let first = ((-a.start - a.travel.max(0.) - phase) / TAU).floor() as i64;
+        let last = ((-a.start - a.travel.min(0.) - phase) / TAU).ceil() as i64;
+        for i in first..=last {
+            run.poll()?;
+            let t = ((-a.start - phase - TAU * i as f64) / a.travel).clamp(0., 1.);
+            if u(t).dist(p) <= FIT && !out.contains(&t) {
+                out.push(t)
+            }
+        }
+        Ok(out)
+    };
+    let planes: Vec<_> = body
+        .face_ids()
+        .map(|f| {
+            let face = body.face(f);
+            let Surface::Plane(p) = &face.surface else {
+                return Err(crate::Error::Unsupported("a nonplanar orbit face".into()));
+            };
+            Ok((
+                if face.reversed { -p.frame.z } else { p.frame.z },
+                p.frame.origin,
+            ))
+        })
+        .collect::<crate::Result<_>>()?;
+    let mut roots = vec![];
+    for id in body.vertex_ids() {
+        let p = body.vertex(id).point;
+        let mut push = |t: f64, s: f64, q: V| {
+            if t == s || planes.iter().any(|&(n, o)| n.dot(q - o) > FIT) {
+                return;
+            }
+            if roots.iter().any(|pair: &[(f64, V); 2]| {
+                pair[0].1 == p
+                    && (pair[0].0 - t).abs() * radius * a.travel.abs() <= FIT
+                    && (pair[1].0 - s).abs() * radius * a.travel.abs() <= FIT
+            }) {
+                return;
+            }
+            roots.push([(t, p), (s, q)]);
+        };
+        // A cap or a plane at a stationary instant. The latter occurs
+        // when u(s) is parallel to its projected normal.
+        for &(n, o) in &planes {
+            let h = n - k * k.dot(n);
+            let Some(axis) = h.unit() else { continue };
+            let mut stops = vec![0., 1.];
+            for sign in [-1., 1.] {
+                stops.extend(times(axis * (sign * radius))?)
+            }
+            for s in stops {
+                let along = (n.dot(o - p) + h.dot(u(s))) / h.norm();
+                if along.abs() > radius + FIT {
+                    continue;
+                }
+                let off = ((radius - along.abs()).max(0.) * (radius + along.abs())).sqrt();
+                for sign in [-1., 1.] {
+                    for t in times(axis * along + k.cross(axis) * (sign * off))? {
+                        let q = p + (u(t) - u(s));
+                        if q.dist(p) > FIT && n.dot(q - o).abs() <= FIT {
+                            push(t, s, q)
+                        }
+                    }
+                }
+            }
+        }
+        // In the transverse section each nonparallel edge is a point.
+        // An edge lying in the section intersects a continuous family
+        // of orbits, with limits at its vertices or a stationary face.
+        for e in body.edge_ids() {
+            let edge = body.edge(e);
+            let l = body.vertex(edge.start).point;
+            let h = body.vertex(edge.end).point;
+            let slope = k.dot(h - l);
+            let mut cut = vec![l, h];
+            if slope != 0. {
+                let at = k.dot(p - l) / slope;
+                if (0.0..=1.).contains(&at) {
+                    cut.push(l + (h - l) * at)
+                }
+            }
+            for q in cut {
+                let d = q - p;
+                if k.dot(d).abs() > FIT || d.norm() <= FIT || d.norm() > 2. * radius + FIT {
+                    continue;
+                }
+                let half = d.norm() * 0.5;
+                let off = ((radius - half).max(0.) * (radius + half)).sqrt();
+                for sign in [-1., 1.] {
+                    let mid = k.cross(d) * (sign * off / d.norm());
+                    for t in times(mid + d * 0.5)? {
+                        for s in times(mid - d * 0.5)? {
+                            if (p + (u(t) - u(s))).dist(q) <= FIT {
+                                push(t, s, q)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(roots)
+}
+
+// A translated whole sphere is determined by its centre alone. For
+// circular travel the displacement is R(t)d-d, where d is the
+// starting radius vector. Rotation about centre-d has that same
+// displacement at the centre at every instant.
+fn circular_turn(body: &Brep, motion: &Motion) -> Option<Motion> {
+    let Motion::Translate {
+        path: crate::geom::Curve::Circle(c),
+        range: (a, b),
+    } = motion
+    else {
+        return None;
+    };
+    let mut faces = body.face_ids();
+    let face = body.face(faces.next()?);
+    let Surface::Sphere(ball) = &face.surface else {
+        return None;
+    };
+    if faces.next().is_some() || face.reversed {
+        return None;
+    }
+    let (sin, cos) = a.sin_cos();
+    let d = (c.frame.x * cos + c.frame.y * sin) * c.radius;
+    Some(Motion::Turn {
+        origin: ball.frame.origin - d,
+        axis: c.frame.z,
+        from: 0.,
+        to: b - a,
+    })
+}
+
+/// Discover contacts, build their exposed boundary and verify it against a fresh carve.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn sweep(
+    run: &Ctx,
+    body: &Brep,
+    motion: &Motion,
+    feature: &str,
+    report: &mut Report,
+) -> crate::Result<Brep> {
+    run.poll()?;
+    let circle = circular_turn(body, motion);
+    let motion = circle.as_ref().unwrap_or(motion);
+    // The path point, tangent and projected up all turn by the
+    // same angle. The initial frame cancels in the relative pose.
+    let turn;
+    let motion = if let Motion::Along {
+        path: crate::geom::Curve::Circle(c),
+        range: (a, b),
+        up,
+    } = motion
+        && c.frame.z.cross(*up) == V::ZERO
+        && up.norm() > 0.
+    {
+        turn = Motion::Turn {
+            origin: c.frame.origin,
+            axis: c.frame.z,
+            from: 0.,
+            to: b - a,
+        };
+        &turn
+    } else {
+        motion
+    };
+    let turns = matches!(motion,Motion::Then(a,b) if matches!(&**a,Motion::Turn{..}) && matches!(&**b,Motion::Turn{..}));
+    let poly = turns
+        && body
+            .face_ids()
+            .all(|id| matches!(body.face(id).surface, Surface::Plane(_)))
+        && body.edge_ids().all(|id| {
+            matches!(
+                body.edge(id).curve.as_ref(),
+                Some(crate::geom::Curve::Line(_))
+            )
+        });
+    let (events, pairs) = if poly
+        && body.face_ids().all(|id| {
+            let f = body.face(id);
+            let Surface::Plane(p) = &f.surface else {
+                return false;
+            };
+            let n = if f.reversed { -p.frame.z } else { p.frame.z };
+            body.vertex_ids()
+                .all(|v| n.dot(body.vertex(v).point - p.frame.origin) <= tol::LINEAR)
+        }) {
+        poly_events(run, body, motion)?
+    } else {
+        (vec![], vec![])
+    };
+    let Some(&span) = super::tracks::spans(body).first() else {
+        return Err(crate::Error::Unsupported(
+            "a sweep with no edge span".into(),
+        ));
+    };
+    let side = span / (2. * 3f64.sqrt());
+    if !side.is_finite() || side <= 0. {
+        return Err(crate::Error::Unsupported(
+            "a sweep with no positive finite edge span".into(),
+        ));
+    }
+    moved(run, body, motion, &mut |stock| {
+        stock
+            .build_from_events(feature, &events, &pairs, side, report)
+            .map_err(Refusal::error)
+    })
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::super::tests::cube;
+    use super::*;
+    use crate::{check, math::Frame, primitive::block};
+    #[test]
+    fn circular_translation_preserves_the_whole_spheres_centre() {
+        let centre = V::new(1., 2., 3.);
+        let ball = crate::primitive::sphere(&Frame::WORLD.translated(centre), 1., "ball").unwrap();
+        for range in [(0.3, 1.2), (1.2, 0.3)] {
+            let motion = Motion::Translate {
+                path: crate::geom::Curve::Circle(crate::geom::Circle {
+                    frame: Frame::new(V::X, V::Y, V::X).unwrap(),
+                    radius: 5.,
+                }),
+                range,
+            };
+            assert!(circular_turn(&cube(), &motion).is_none());
+            let turn = circular_turn(&ball, &motion).unwrap();
+            for t in [0., 0.3, 0.5, 1.] {
+                assert!(
+                    motion
+                        .rate(t)
+                        .0
+                        .point(centre)
+                        .dist(turn.rate(t).0.point(centre))
+                        <= tol::LINEAR
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_interrupts_remote_contact_subdivision() {
+        let inner = Turn::new(V::X * 5., V::Z, 0., -3. * std::f64::consts::TAU);
+        let outer = Turn::new(V::ZERO, V::Z, 0., std::f64::consts::TAU);
+        let run = Ctx::canceling_at(2);
+        assert!(matches!(
+            remote(&run, &cube(), [inner, outer]),
+            Err(crate::Error::Canceled)
+        ));
+        assert_eq!(run.polls(), 2);
+    }
+
+    #[test]
+    fn closed_orbits_need_strictly_monotone_longitude_to_use_radial_supports() {
+        use std::f64::consts::TAU;
+        let hub = V::X * 5.;
+        let body = block(
+            &Frame::WORLD.translated(hub - V::X - V::Y),
+            V::new(2., 2., 2.),
+            "tool",
+        )
+        .unwrap();
+        let inner = Turn::new(hub, V::Z, 0., -3. * TAU);
+        let outer = Turn::new(V::ZERO, V::Z, 0., TAU);
+        assert!(radial_bands(&body, [inner, outer]));
+        assert!(radial_bands(
+            &body,
+            [inner, Turn::new(V::ZERO, -V::Z, 0., -TAU)]
+        ));
+        for change in [
+            Turn {
+                travel: -5. * TAU,
+                ..inner
+            },
+            Turn {
+                travel: 3. * TAU,
+                ..inner
+            },
+            Turn {
+                travel: -2.5 * TAU,
+                ..inner
+            },
+            Turn { k: V::Y, ..inner },
+        ] {
+            assert!(!radial_bands(&body, [change, outer]));
+        }
+        let motion = Motion::Then(
+            Box::new(Motion::Turn {
+                origin: hub,
+                axis: V::Z,
+                from: 0.,
+                to: inner.travel,
+            }),
+            Box::new(Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to: outer.travel,
+            }),
+        );
+        let mut report = Report::default();
+        let b = sweep(&Ctx::new(), &body, &motion, "sw", &mut report).unwrap();
+        assert!(report.witness.centers.all > 0);
+        assert!(report.witness.points.all > 0);
+        report.witness.verdict().unwrap();
+        let volume = crate::measure::volume(&b);
+        assert!((report.removed..=report.removed + report.wall).contains(&volume));
+        assert_eq!(check::check(&b), []);
+        let planes = b
+            .face_ids()
+            .filter(|&f| matches!(b.face(f).surface, Surface::Plane(_)))
+            .count();
+        assert_eq!(planes, 2);
+    }
+}

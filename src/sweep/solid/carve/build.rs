@@ -303,7 +303,6 @@ fn sides(s: usize, halves: &[Half]) -> Vec<[Vec2; 2]> {
 /// comes to it, nearer and nearer: see [`Net::fans`].
 type Fan = [Vec<Vec2>; 2];
 
-type Seeds<'a> = (&'a [(f64, Point3)], &'a [[(f64, Point3); 2]]);
 type Assembly<'a> = (Brep, Net<'a>, HashMap<FaceId, Vec<usize>>);
 
 /// Whether the way `d` out of a corner runs into the wall: round from the way out along the ring to the
@@ -4096,16 +4095,6 @@ impl<'a> Stock<'a> {
         before: &[(WallCurve, [Vertex; 2])],
         rep: &mut Report,
     ) -> std::result::Result<Plan<'a>, Refusal> {
-        self.plan_from(cut, before, rep, None)
-    }
-
-    fn plan_from(
-        &self,
-        cut: &Cut,
-        before: &[(WallCurve, [Vertex; 2])],
-        rep: &mut Report,
-        seeds: Option<Seeds<'_>>,
-    ) -> std::result::Result<Plan<'a>, Refusal> {
         let Cut { out, labels } = cut;
         let mut clock = Instant::now();
         let mut net = self.net(out.side)?;
@@ -4115,14 +4104,7 @@ impl<'a> Stock<'a> {
         let walls: Vec<Option<WallPoint>> = labels.iter().map(|l| l.wall).collect();
         let of = (self.body, self.carve.motion);
         let followed: Result<_> = shared::crewed(&mut net, of, |net, crew| {
-            if let Some((events, pairs)) = seeds {
-                net.start_events(events, pairs, crew)?;
-            }
-            let result = net.follow((out, &walls), &self.tracks, before, crew)?;
-            if seeds.is_some() {
-                net.ensure_exposed()?;
-            }
-            Ok(result)
+            net.follow((out, &walls), &self.tracks, before, crew)
         });
         rep.search.reaches = net.reaches.get();
         rep.search.unresolved = net.unresolved;
@@ -4436,7 +4418,6 @@ impl<'a> Stock<'a> {
 }
 
 impl<'a> Stock<'a> {
-    #[cfg(test)]
     pub(super) fn build_from_events(
         &self,
         name: &str,
@@ -4475,8 +4456,7 @@ impl<'a> Stock<'a> {
             rep.seconds[3] += lap(&mut clock);
             stock.assemble(plan, name, rep)?.0
         };
-        let mut independent = Report::default();
-        self.hold(&solid, side, &mut independent)?;
+        self.hold(&solid, side, rep)?;
 
         Ok(solid)
     }

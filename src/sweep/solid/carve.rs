@@ -1360,6 +1360,7 @@ mod bend;
 pub(crate) use bend::Bend;
 mod build;
 mod climb;
+mod events;
 mod joined;
 mod rim;
 mod shared;

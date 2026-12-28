@@ -7636,7 +7636,10 @@ impl Net<'_> {
         }
         for &[(tau, y), (s, x)] in pairs {
             let p = self.carve.pose(tau).point(y);
-            assert!(p.dist(self.carve.pose(s).point(x)) <= tol::LINEAR);
+            let gap = p.dist(self.carve.pose(s).point(x));
+            if !gap.is_finite() || gap > tol::LINEAR {
+                return Err(unsupported("two contact instants disagree on their point"));
+            }
             if self.event_exposed(p, y)? {
                 self.corner(
                     p,
@@ -7650,7 +7653,6 @@ impl Net<'_> {
         self.radial_starts(crew)?;
         self.discover_charts(crew)
     }
-    #[cfg(test)]
     pub(super) fn finish_events(&mut self, tracks: &[Track], crew: &Crew) -> Result<()> {
         self.follow_tracks(tracks, crew)?;
         self.cut_at_corners()?;

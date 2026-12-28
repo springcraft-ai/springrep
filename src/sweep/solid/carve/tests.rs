@@ -86,7 +86,7 @@ fn corner() -> Frame {
     Frame::WORLD.translated(Vec3::new(2.4, -0.6, 1.4))
 }
 
-fn cube() -> Brep {
+pub(super) fn cube() -> Brep {
     block(&corner(), Vec3::new(1.2, 1.2, 1.2), "cube").unwrap()
 }
 

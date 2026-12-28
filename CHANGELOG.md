@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Event construction now returns the independent carve's wall checks
+and volume bounds in its report. A whole sphere translated along a
+circle can use the exact turn of its centre.
+
 Carved slides keep the cylinders traced by a sphere's great circle
 and by the inner and outer equators of a torus sliding along its axis.
 Screw sweeps keep cylindrical walls traced by axial grazing lines.
