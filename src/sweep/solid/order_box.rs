@@ -160,12 +160,7 @@ struct Curvature<'a> {
 }
 
 impl<'a> Curvature<'a> {
-    // On one cubic span let P(s)=A s³+B s²+C s, relative to
-    // the first control point. For a circle tangent three times
-    // |P-X|²-r² has three double roots: it is n(s³+u s²+v s+w)².
-    // Coefficients 6,5,4 give n,u,v. Coefficients 3,2,1 are
-    // linear in the two coordinates of X and the constant w.
-    fn tangent_circle(&self) -> Option<(Vec3, [f64; 3])> {
+    fn cubic(&self) -> Option<([Vec3; 4], (f64, f64))> {
         let Curve::BSpline(path) = self.path else {
             return None;
         };
@@ -186,6 +181,16 @@ impl<'a> Curvature<'a> {
             3. * ((r - q) - (q - p)),
             3. * (q - p),
         );
+        Some(([a, b, c, p], (lo, hi)))
+    }
+
+    // On one cubic span let P(s)=A s³+B s²+C s, relative to
+    // the first control point. For a circle tangent three times
+    // |P-X|²-r² has three double roots: it is n(s³+u s²+v s+w)².
+    // Coefficients 6,5,4 give n,u,v. Coefficients 3,2,1 are
+    // linear in the two coordinates of X and the constant w.
+    fn tangent_circle(&self) -> Option<(Vec3, [f64; 3])> {
+        let ([a, b, c, p], (lo, hi)) = self.cubic()?;
         let n = a.norm2();
         if n == 0. {
             return None;
@@ -287,8 +292,84 @@ impl<'a> Curvature<'a> {
     }
 }
 
+// A chord normal at both ends gives a stationary radius on the
+// locus of circles tangent twice. Put the ends at m±h. The chord
+// divided by 2h is W=P'(m)+Ah². Both tangents are normal to W,
+// so their mean P'(m)+3Ah² is parallel to D=3Am+B. Their cross
+// product gives h²=m²+u m+v. The remaining W·D=0 is cubic in m.
+pub(super) fn normal_chords(surface: &Surface, motion: &Motion) -> Vec<([Vec3; 2], [f64; 2])> {
+    let mut out = vec![];
+    let Some(curve) = Curvature::new(surface, motion) else {
+        return out;
+    };
+    let r = curve.torus;
+    let axis = r.frame.z;
+    if r.major <= r.minor || !level_riding(motion, axis) {
+        return out;
+    }
+    let Some(([a, b, c, _], (lo, hi))) = curve.cubic() else {
+        return out;
+    };
+    // Centre the parameter before forming the cubic. In particular
+    // a symmetric path can have a triple zero at the midpoint:
+    // evaluating expanded powers about the start loses its sign.
+    let (b, c) = (b + 1.5 * a, c + b + 0.75 * a);
+    let cross = |p: Vec3, q: Vec3| axis.dot(p.cross(q));
+    let det = cross(a, b);
+    if det == 0. {
+        return out;
+    }
+    let u = cross(a, c) / det;
+    let v = cross(b, c) / (3. * det);
+    let l = 2. * b + a * u;
+    let k = c + a * v;
+    let (aa, bb, cc) = (
+        12. * a.norm2(),
+        4. * a.dot(b) + 3. * a.dot(l),
+        l.dot(b) + 3. * a.dot(k),
+    );
+    let mut f = |m: f64| ((aa * m + bb) * m + cc) * m + k.dot(b);
+    let mut cuts = vec![-0.5];
+    let disc = bb * bb - 3. * aa * cc;
+    if disc > 0. {
+        for s in [-1., 1.] {
+            let m = (-bb + s * disc.sqrt()) / (3. * aa);
+            if m > -0.5 && m < 0.5 {
+                cuts.push(m);
+            }
+        }
+    }
+    cuts.push(0.5);
+    for ends in cuts.windows(2) {
+        let [x, y] = [ends[0], ends[1]];
+        if (f(x) < 0.) == (f(y) < 0.) {
+            continue;
+        }
+        let m = crate::numeric::bisect(&mut f, x, y);
+        let square = (m + u) * m + v;
+        if square <= 0. {
+            continue;
+        }
+        let h = square.sqrt();
+        let times = [0.5 + m - h, 0.5 + m + h]
+            .map(|s| (lo + (hi - lo) * s - curve.range.0) / (curve.range.1 - curve.range.0));
+        if !times.iter().all(|&t| t > 0. && t < 1.) {
+            continue;
+        }
+        let [p, q] = times.map(|t| motion.rate(t).0.point(r.frame.origin));
+        let radius = p.dist(q) * 0.5;
+        let height2 = r.minor * r.minor - (radius - r.major).powi(2);
+        if height2 > 0. {
+            let center = (p + q) * 0.5;
+            let dz = axis * height2.sqrt();
+            out.push(([center - dz, center + dz], times));
+        }
+    }
+    out
+}
+
 #[test]
-fn three_tangencies_on_a_cubic_give_one_circle() {
+fn three_tangencies_and_a_normal_chord_on_a_cubic() {
     // P(s)=(s³-s, 1-s²), s=2t-1. Its squared distance to
     // (0,5/8) is (3/8)² + s²(s²-1/2)².
     let path = crate::geom::BSpline::new(
@@ -323,6 +404,64 @@ fn three_tangencies_on_a_cubic_give_one_circle() {
         assert!((2. * t - 1. - s).abs() <= tol::ANGULAR);
     }
     assert!(triple_contacts(&torus(0.6), &motion).is_none());
+    // At s=±1/√3 the tangents are vertical. The chord joining
+    // those places is horizontal, with half-length 2/(3√3).
+    let pairs = normal_chords(&torus(0.3), &motion);
+    assert_eq!(pairs.len(), 1);
+    let (points, times) = pairs[0];
+    let h = 1. / 3f64.sqrt();
+    let height = (0.125f64.powi(2) - (2. * h / 3. - 0.3).powi(2)).sqrt();
+    for (p, dz) in points.into_iter().zip([-height, height]) {
+        assert!(p.dist(Vec3::new(0., 2. / 3., dz)) <= tol::LINEAR);
+    }
+    for (t, s) in times.into_iter().zip([-h, h]) {
+        assert!((2. * t - 1. - s).abs() <= tol::ANGULAR);
+    }
+    assert!(normal_chords(&torus(0.6), &motion).is_empty());
+}
+
+#[test]
+fn a_normal_chord_needs_both_instants_in_the_motion() {
+    // In s=4t-1, P=(3s²-2s³, s³-s). The chord from s=0 to
+    // s=1 has vertical tangents of unequal speed at its ends.
+    let value = |s: f64| Vec3::new(s * s * (3. - 2. * s), s * s * s - s, 0.);
+    let deriv = |s: f64| Vec3::new(6. * s * (1. - s), 3. * s * s - 1., 0.);
+    let p = value(-1.);
+    let q = value(3.);
+    let path = Curve::BSpline(
+        crate::geom::BSpline::new(
+            3,
+            vec![0., 0., 0., 0., 1., 1., 1., 1.],
+            vec![p, p + deriv(-1.) * (4. / 3.), q - deriv(3.) * (4. / 3.), q],
+        )
+        .unwrap(),
+    );
+    for range in [(0., 1.), (0.75, 0.), (0.375, 1.)] {
+        let mut frame = Frame::WORLD;
+        frame.origin = path.eval(range.0);
+        let surface = Surface::Torus(crate::geom::Torus {
+            frame,
+            major: 0.5,
+            minor: 0.125,
+        });
+        let motion = Motion::Along {
+            path: path.clone(),
+            range,
+            up: Vec3::Z,
+        };
+        let pairs = normal_chords(&surface, &motion);
+        let find = pairs
+            .iter()
+            .find(|(points, _)| points[0].dist(Vec3::new(0.5, 0., -0.125)) <= tol::LINEAR);
+        if range.0 == 0.375 {
+            assert!(find.is_none());
+        } else {
+            let (_, times) = find.unwrap();
+            for (&t, u) in times.iter().zip([0.25, 0.5]) {
+                assert!((range.0 + t * (range.1 - range.0) - u).abs() <= tol::ANGULAR);
+            }
+        }
+    }
 }
 
 pub(super) fn triple_contacts(surface: &Surface, motion: &Motion) -> Option<([Vec3; 2], [f64; 3])> {

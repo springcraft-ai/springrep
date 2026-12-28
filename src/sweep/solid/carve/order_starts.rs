@@ -1,4 +1,47 @@
 impl Net<'_> {
+    fn start_chords(&mut self, crew: &Crew) -> Result<()> {
+        for f in 0..self.faces.len() {
+            let pairs = crate::sweep::solid::funnel::normal_chords(
+                &self.faces[f].surface,
+                self.carve.motion,
+            );
+            for (points, times) in pairs {
+                for p in points {
+                    self.run.poll()?;
+                    let place = |t| {
+                        let y = self.carve.pose(t).inverse().point(p);
+                        if !self.on_face(f, y) {
+                            return None;
+                        }
+                        let s = self.graze_at(f, t, y, tol::LINEAR, None)?;
+                        Some((s, self.inverse(s, t, y, None)?))
+                    };
+                    let [Some((a, x)), Some((b, y))] = times.map(place) else {
+                        continue;
+                    };
+                    let sys = Sys::Cross(a, b);
+                    let Some(z) = self.onto(sys, [x, y], &[]) else {
+                        continue;
+                    };
+                    if z.p.dist(p) > tol::LINEAR
+                        || !self.charted(sys, &z)
+                        || self.one_contact(sys, &z)
+                        || self.flanks(sys, &z).is_none()
+                        || self
+                            .curves
+                            .iter()
+                            .any(|c| c.sys == sys && self.on_nodes(sys, &c.nodes, p).is_some())
+                        || self.hidden(sys, p)?.is_some()
+                    {
+                        continue;
+                    }
+                    self.seed(sys, z, crew)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn start_triples(&mut self, todo: &mut Vec<usize>) -> Result<()> {
         for f in 0..self.faces.len() {
             let Some((points, times)) = crate::sweep::solid::funnel::triple_contacts(
@@ -78,7 +121,6 @@ impl Net<'_> {
             }
         }
         self.spread(todo, crew)?;
-
-        Ok(())
+        self.start_chords(crew)
     }
 }
