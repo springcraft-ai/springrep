@@ -1015,6 +1015,56 @@ mod event_tests {
     use crate::{check, math::Frame, primitive::block};
 
     #[test]
+    fn a_reversed_turn_keeps_both_cone_returns_before_the_fold() {
+        let (s, c) = 30_f64.to_radians().sin_cos();
+        let axis = V::new(c, 0., s);
+        let half = 25_f64.to_radians();
+        let travel = 150_f64.to_radians();
+        let apex = -2. * axis;
+        let frame = Frame::from_axis(apex, axis).unwrap();
+        let body = crate::primitive::cone(&frame, 0., 7. * half.tan(), 7., "cone").unwrap();
+        let motion = Motion::Turn {
+            origin: V::ZERO,
+            axis: V::Z,
+            from: travel,
+            to: 0.,
+        };
+        let mut report = Report::default();
+        let result = sweep(&Ctx::NONE, &body, &motion, "turn", &mut report).unwrap();
+        assert_eq!(check::check(&result), []);
+        assert!(report.witness.centers.all > 0);
+        let cones = result
+            .face_ids()
+            .filter(|&f| matches!(result.face(f).surface, Surface::Cone(_)));
+        assert_eq!(cones.count(), 8);
+        // On each meridian ruling, the level of the turned cone
+        // |p-apex|² cos²(half) - ((p-apex)·axis)² is quadratic
+        // in the cosine of the relative angle. One root is 1.
+        // After removing x*(cos(angle)-1), the remaining factor
+        // at half travel is affine in distance along the ruling.
+        let (sin, cos) = (travel / 2.).sin_cos();
+        for sign in [-1., 1.] {
+            let dir = axis + sign * half.tan() * V::new(-s, 0., c);
+            let factor = |t: f64| {
+                let p = apex + t * dir;
+                -2. * apex.x * half.cos().powi(2)
+                    - 2. * c * (s * (p.z - apex.z) - c * apex.x)
+                    - c * c * p.x * (1. + cos)
+            };
+            let t = factor(0.) / (factor(0.) - factor(1.));
+            assert!((0.0..7.).contains(&t));
+            let p = apex + t * dir;
+            let expected = V::new(p.x * cos, p.x * sin, p.z);
+            assert!(
+                result
+                    .vertex_ids()
+                    .any(|v| result.vertex(v).point.dist(expected) <= tol::LINEAR),
+                "{expected:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_tangent_rim_keeps_the_fixed_point_on_both_caps() {
         use std::f64::consts::PI;
         let (r, h, travel) = (1., 0.375, 1.2);

@@ -5211,6 +5211,41 @@ impl<'a> Net<'a> {
         if !(end == 0. || end == 1.) {
             return None;
         }
+        // A conical ruling in the plane of the turn and cone axes
+        // is fixed by reflection in that plane. Its inverse orbit
+        // at opposite increments has the same cone level. All odd
+        // derivatives vanish, so a rounded third derivative cannot
+        // establish an inward fold. Exposure still has to be checked.
+        if let crate::sweep::Motion::Turn { axis, origin, .. } = *self.carve.motion
+            && let Surface::Cone(c) = &self.faces[f].surface
+            && self.sheets_of(sys).iter().any(|&s| {
+                matches!(
+                    self.sheets[s].map,
+                    SheetMap::Graze {
+                        form: ClosedForm::Ruling { .. },
+                        ..
+                    }
+                )
+            })
+        {
+            let n = c.frame.z;
+            let d = axis.cross(n);
+            if d != Vec3::ZERO
+                && [axis, n]
+                    .into_iter()
+                    .all(|v| zero_products(&[(d.x, v.x), (d.y, v.y), (d.z, v.z)]))
+                && zero_products(&[
+                    (d.x, c.frame.origin.x),
+                    (d.y, c.frame.origin.y),
+                    (d.z, c.frame.origin.z),
+                    (-d.x, origin.x),
+                    (-d.y, origin.y),
+                    (-d.z, origin.z),
+                ])
+            {
+                return None;
+            }
+        }
         let pose = self.carve.motion.pose_jet(Jet::var(2, end))?;
         let point = pose.back_vector(Jet3::constant(w.p - Point3::ZERO) - pose.t);
         let level = self.level(f, point).0;
