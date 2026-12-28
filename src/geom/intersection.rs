@@ -426,6 +426,20 @@ fn patch_midpoint(a: &Surface, b: &Surface, left: &Node, right: &Node) -> Option
     if !short(v1.x - v0.x, other.u_period()) || !short(v1.y - v0.y, other.v_period()) {
         return None;
     }
+    if let Surface::Torus(t) = other
+        && t.major > t.minor
+    {
+        // A shallow cut can give two circles many tolerances apart
+        // even though the gap between them stays inside the fit band.
+        // Their directed tangents oppose one another. Check the ends
+        // before refining: at a stationary midpoint the cross product
+        // itself can vanish, losing that distinction.
+        let heading = |x: Vec2, v: Vec2| patch.normal(x.x, x.y).cross(other.normal(v.x, v.y));
+        let (l, r) = (heading(u0, v0), heading(u1, v1));
+        if l.norm() > tol::ANGULAR && r.norm() > tol::ANGULAR && l.dot(r) < 0. {
+            return None;
+        }
+    }
     let u = u0.lerp(u1, 0.5);
     let seed = patch.eval(u.x, u.y);
     let hint = order((u, other.project_near(seed, v0)));
@@ -1968,6 +1982,45 @@ mod tests {
                             assert!(y.c.iter().zip(z.c).all(|(u, v)| u.hypot(v) <= tol::LINEAR));
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_patch_section_does_not_bridge_two_shallow_rings() {
+        use crate::geom::{NurbsSurface, Torus};
+        let ring = Surface::Torus(Torus {
+            frame: Frame::WORLD,
+            major: 2.,
+            minor: 1.,
+        });
+        let k = vec![0., 0., 1., 1.];
+        // At height z the two radii are 2 ± sqrt(1 − z²). Both
+        // crossing angles fall below the tangency threshold.
+        for fraction in [0.25, 0.5, 0.75] {
+            let z = (1. - (fraction * tol::TANGENT).powi(2)).sqrt();
+            let offset = ((1. - z) * (1. + z)).sqrt();
+            assert!(offset > tol::LINEAR && offset < tol::TANGENT);
+            let pts = [1.5, 2.5]
+                .into_iter()
+                .flat_map(|x| [0., 1.].map(move |y| Vec3::new(x, y, z)))
+                .collect();
+            let plane = Surface::Nurbs(Box::new(
+                NurbsSurface::new((1, 1), (k.clone(), k.clone()), (2, 2), pts, None).unwrap(),
+            ));
+            for (a, b) in [(&plane, &ring), (&ring, &plane)] {
+                let node = |y: f64, r: f64| {
+                    let p = Vec3::new((r * r - y * y).sqrt(), y, z);
+                    Node {
+                        p,
+                        uv: (a.project(p), b.project(p)),
+                    }
+                };
+                for d in [-offset, offset] {
+                    let (l, r) = (node(0.1, 2. + d), node(0.2, 2. - d));
+                    assert!(patch_midpoint(a, b, &l, &r).is_none());
+                    assert!(patch_midpoint(a, b, &r, &l).is_none());
                 }
             }
         }
