@@ -121,11 +121,14 @@ impl Carve<'_> {
     /// is the mean of the two by their ratio. So one falls past the top soon, and the bracket
     /// closes to it. Where a slope is not told or the reads show more tops than one, golden section
     /// takes over ([`Carve::search`]).
+    ///
+    /// `prior` holds only readings of this same `p` with this same `radius`.
+    /// A top carried over from another point supplies only its instant.
     pub(super) fn climb(
         &self,
         p: Point3,
         s: f64,
-        from: f64,
+        (from, prior): (f64, &[At]),
         (x0, x1): (f64, f64),
         (a, b): (f64, f64),
         radius: f64,
@@ -145,7 +148,11 @@ impl Carve<'_> {
         // Whether a stride was found to have passed over a top.
         let mut passed = false;
         loop {
-            let m = self.at(p, next, radius);
+            let m = prior
+                .iter()
+                .find(|a| a.t.to_bits() == next.to_bits())
+                .copied()
+                .unwrap_or_else(|| self.at(p, next, radius));
             let far = |end: &Option<At>| end.is_none_or(|x| x.slope.is_none());
             let rises = match m.slope {
                 Some(0.0) => return m,
@@ -299,7 +306,7 @@ impl Carve<'_> {
             if best.is_some_and(|b| x.top.f + moved <= b.f) {
                 continue;
             }
-            let found = self.climb(p, s, x.top.t, x.bracket, x.run, radius);
+            let found = self.climb(p, s, (x.top.t, &[]), x.bracket, x.run, radius);
             if best.is_none_or(|b| found.f > b.f) {
                 best = Some(found);
             }
@@ -350,7 +357,7 @@ impl Carve<'_> {
             let (a, b) = x.run;
             if t < x.share.0 || t > x.share.1 {
                 if x.top.f + moved > eps {
-                    let found = self.climb(p, s, x.top.t, x.bracket, x.run, radius);
+                    let found = self.climb(p, s, (x.top.t, &[]), x.bracket, x.run, radius);
                     if found.f > eps {
                         return Some(found);
                     }
@@ -370,7 +377,7 @@ impl Carve<'_> {
                 while gap > self.close(s) {
                     let e = self.at(p, t + way * gap, radius);
                     if e.f > eps {
-                        return Some(self.climb(p, s, e.t, x.bracket, x.run, radius));
+                        return Some(self.climb(p, s, (e.t, &[e]), x.bracket, x.run, radius));
                     }
                     let Some(k) = e.slope else {
                         // Too far off to tell the way it rises from there, or at an edge.
@@ -379,7 +386,7 @@ impl Carve<'_> {
                     };
                     if way * k > 0.0 {
                         // Rising away from `t`: there is another top that way.
-                        let found = self.climb(p, s, e.t, x.bracket, x.run, radius);
+                        let found = self.climb(p, s, (e.t, &[e]), x.bracket, x.run, radius);
                         if found.f > eps {
                             return Some(found);
                         }
@@ -389,7 +396,7 @@ impl Carve<'_> {
                         && f > eps
                     {
                         let ends = (t.min(e.t), t.max(e.t));
-                        let found = self.climb(p, s, e.t - way * d, ends, ends, radius);
+                        let found = self.climb(p, s, (e.t - way * d, &[e]), ends, ends, radius);
                         if found.f > eps {
                             return Some(found);
                         }
@@ -414,7 +421,7 @@ impl Carve<'_> {
                 let holds = x <= t && t <= y;
                 if over.is_some() || !holds && turns((e.f, e.slope), (h.f, h.slope)) {
                     let from = over.unwrap_or(if e.f >= h.f { e } else { h });
-                    let found = self.climb(p, s, from.t, (x, y), (run.a, run.b), radius);
+                    let found = self.climb(p, s, (from.t, &[e, h]), (x, y), (run.a, run.b), radius);
                     if found.f > eps {
                         return Some(found);
                     }

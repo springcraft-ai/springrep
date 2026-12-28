@@ -323,6 +323,53 @@ fn sampled(carve: &Carve, p: Point3, n: usize) -> f64 {
         .fold(f64::NEG_INFINITY, f64::max)
 }
 
+#[test]
+fn climbing_from_the_centers_reads_finds_the_same_contacts_with_fewer_reads() {
+    let (body, motion) = (cube(), tumble(75.0));
+    let carve = Carve::new(&body, &motion).unwrap();
+    let out = carve.carve(carve.size / 8.0);
+    let radius = 3.0 * out.radius;
+    let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+    let contact = |x: super::climb::At| {
+        (
+            x.t.to_bits(),
+            x.f.to_bits(),
+            x.slope.map(f64::to_bits),
+            x.tie,
+            x.up.map(bits),
+            x.foot.map(|f| (f.part, bits(f.at), f.up.map(bits))),
+        )
+    };
+    let mut saved = 0;
+    for cell in &out.fine {
+        let p = cell.center;
+        for run in &cell.runs {
+            let (peaks, samples) = carve.peaks(p, run, radius);
+            let s = carve.pace(p).over(run.a, run.b);
+            for peak in peaks {
+                let climb = |prior: &[super::climb::At]| {
+                    let before = carve.reads();
+                    let top = carve.climb(
+                        p,
+                        s,
+                        (peak.from, prior),
+                        peak.bracket,
+                        (run.a, run.b),
+                        radius,
+                    );
+                    (contact(top), carve.reads() - before)
+                };
+                let (fresh, all) = climb(&[]);
+                let (reused, more) = climb(&samples);
+                assert_eq!(fresh, reused);
+                assert!(more < all);
+                saved += all - more;
+            }
+        }
+    }
+    assert!(saved > 0);
+}
+
 // Golden section asks the depth alone, no slope: no top it finds in a cell's runs stands higher
 // than the one climbed to, and a wall point stands where its label's body point is carried to, and
 // is held deeper than the tolerance at no instant golden section finds. A top between two reads
@@ -345,7 +392,7 @@ fn climbed_labels_reach_the_tops_golden_section_finds_and_stand_on_the_wall() {
             let s = carve.speed(p);
             (cell.runs.iter())
                 .flat_map(|run| {
-                    let tops = carve.peaks(cell.center, run, 3.0 * out.radius);
+                    let (tops, _) = carve.peaks(cell.center, run, 3.0 * out.radius);
                     tops.into_iter().map(move |x| (run, x.bracket))
                 })
                 .map(|(run, x)| carve.search(p, s, x, (run.a, run.b), 3.0 * out.radius).f)
