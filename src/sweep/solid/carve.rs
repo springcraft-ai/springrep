@@ -39,6 +39,78 @@ use crate::{
 };
 use climb::Live;
 
+// Rank by the upper bound, resolving ties at the last position as
+// max_by does. Removing a gap moves the last one into its place, so
+// that bound must move in the ordering too.
+#[derive(Default)]
+struct DepthGaps {
+    gaps: Vec<(f64, f64, f64, f64)>,
+    order: std::collections::BTreeSet<(i64, usize)>,
+}
+
+impl DepthGaps {
+    fn roof(g: &(f64, f64, f64, f64), pace: &Pace) -> f64 {
+        0.5 * (g.1 + g.3 + pace.over(g.0, g.2) * (g.2 - g.0))
+    }
+
+    fn key(bound: f64) -> i64 {
+        // Signed integer order of f64::total_cmp: reverse the
+        // magnitude bits of negative values, retaining the sign.
+        let bits = bound.to_bits() as i64;
+        if bits < 0 { bits ^ i64::MAX } else { bits }
+    }
+
+    fn push(&mut self, gap: (f64, f64, f64, f64), pace: &Pace) {
+        self.order
+            .insert((Self::key(Self::roof(&gap, pace)), self.gaps.len()));
+        self.gaps.push(gap);
+    }
+
+    fn pop_above(&mut self, bound: f64, pace: &Pace) -> Option<(f64, f64, f64, f64)> {
+        let &(_, i) = self.order.last()?;
+        (Self::roof(&self.gaps[i], pace) > bound).then_some(())?;
+        self.order.pop_last();
+        let gap = self.gaps.swap_remove(i);
+        if let Some(moved) = self.gaps.get(i) {
+            let key = Self::key(Self::roof(moved, pace));
+            self.order.remove(&(key, self.gaps.len()));
+            self.order.insert((key, i));
+        }
+        Some(gap)
+    }
+}
+
+#[test]
+fn depth_gaps_keep_the_scan_order_through_ties_and_removals() {
+    let pace = Pace {
+        most: 1.,
+        runs: Vec::new(),
+    };
+    let mut scan = vec![];
+    let mut gaps = DepthGaps::default();
+    for value in [0., 1., -3., 1., 0., -4., -3., 1.] {
+        let t = scan.len() as f64;
+        let gap = (t, value, t + 1., value);
+        gaps.push(gap, &pace);
+        scan.push(gap);
+    }
+    for bound in [1.5, 0., -3., f64::NEG_INFINITY] {
+        loop {
+            let roof = |i: usize| DepthGaps::roof(&scan[i], &pace);
+            let top = (0..scan.len())
+                .max_by(|&i, &j| roof(i).total_cmp(&roof(j)))
+                .filter(|&i| roof(i) > bound);
+            assert_eq!(
+                gaps.pop_above(bound, &pace),
+                top.map(|i| scan.swap_remove(i))
+            );
+            if top.is_none() {
+                break;
+            }
+        }
+    }
+}
+
 /// The most Newton's steps the slide of a cell's center onto the wall takes. It is a choice, and it is
 /// reached: a slide along a crease of the depth nears the wall by a share with each step. A cell whose
 /// slide has not settled by then has no wall point and names no sheet, and what is there is left to its
@@ -910,24 +982,28 @@ impl<'a> Carve<'a> {
     /// `r` of the body, by the method of Piyavskii and Shubert (see [`Carve::settle`]), the gap
     /// between two reads that may rise highest read next, until none can rise more than that over
     /// the most read, or that reaches `enough`.
-    pub(crate) fn deepest(&self, cell: &Fine, r: f64, enough: f64) -> Result<f64> {
+    pub(crate) fn deepest(
+        &self,
+        run: &crate::ctx::Ctx,
+        cell: &Fine,
+        r: f64,
+        enough: f64,
+    ) -> Result<f64> {
         let (c, pace) = (cell.center, self.pace(cell.center));
         let read = |t: f64| self.exact(c, t, 3.0 * r).0;
         let mut best = f64::NEG_INFINITY;
-        let mut gaps = Vec::new();
+        let mut gaps = DepthGaps::default();
         for run in &cell.runs {
             let (fa, fb) = (read(run.a), read(run.b));
             best = best.max(fa).max(fb);
-            gaps.push((run.a, fa, run.b, fb));
+            gaps.push((run.a, fa, run.b, fb), &pace);
         }
         let mut reads = 0;
-        let roof = |g: &(f64, f64, f64, f64)| 0.5 * (g.1 + g.3 + pace.over(g.0, g.2) * (g.2 - g.0));
         while best < enough {
-            let top = (0..gaps.len()).max_by(|&i, &j| roof(&gaps[i]).total_cmp(&roof(&gaps[j])));
-            let Some(top) = top.filter(|&k| roof(&gaps[k]) > best + tol::LINEAR) else {
+            run.poll()?;
+            let Some((x, fx, y, fy)) = gaps.pop_above(best + tol::LINEAR, &pace) else {
                 break;
             };
-            let (x, fx, y, fy) = gaps.swap_remove(top);
             let s = pace.over(x, y);
             let m = (0.5 * (x + y) + (fy - fx) / (2.0 * s)).clamp(x, y);
             if !(m > x && m < y) {
@@ -941,7 +1017,8 @@ impl<'a> Carve<'a> {
             }
             let fm = read(m);
             best = best.max(fm);
-            gaps.extend([(x, fx, m, fm), (m, fm, y, fy)]);
+            gaps.push((x, fx, m, fm), &pace);
+            gaps.push((m, fm, y, fy), &pace);
         }
         Ok(best)
     }
