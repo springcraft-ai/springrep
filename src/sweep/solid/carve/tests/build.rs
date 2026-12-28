@@ -3208,6 +3208,33 @@ mod event_tests {
         }
     }
     #[test]
+    fn a_grazing_circle_closes_at_both_fixed_points_of_a_turn() {
+        let body =
+            crate::primitive::sphere(&Frame::WORLD.translated(V::X * 0.5), 1., "ball").unwrap();
+        for (from, travel) in [(0., 1.), (0.3, -1.)] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from,
+                to: from + travel,
+            };
+            let result = replay(&Ctx::new(), &body, &motion).unwrap();
+            assert_eq!(crate::check::check(&result), []);
+            let mut kinds = [0, 0];
+            for f in result.face_ids() {
+                match &result.face(f).surface {
+                    Surface::Sphere(_) => kinds[0] += 1,
+                    Surface::Torus(_) => kinds[1] += 1,
+                    _ => panic!("unexpected surface"),
+                }
+            }
+            assert_eq!(kinds, [2, 1]);
+            let expected = crate::sweep::solid::tests::turned_ball(1., 0.5, travel.abs());
+            assert!((measure::volume(&result) / expected - 1.).abs() < 1e-9);
+        }
+    }
+
+    #[test]
     fn a_partial_turn_of_a_ball_keeps_the_torus_and_two_caps() {
         use std::f64::consts::PI;
         let frame = crate::math::Frame::WORLD.translated(V::new(4., 0., 0.5));

@@ -1159,6 +1159,7 @@ impl Net<'_> {
         self.tip_arcs(halves, pieces)?;
         let mut out: Vec<Region> = Vec::new();
         for s in 0..self.sheets.len() {
+            let fixed = self.fixed_arcs(s, halves, pieces)?;
             let mut left: Vec<usize> = (0..halves.len())
                 .filter(|&i| halves[i].sheet == s)
                 .collect();
@@ -1176,6 +1177,9 @@ impl Net<'_> {
                         let end = *halves[last].pts.last().unwrap();
                         let near = |i: usize| {
                             let q = self.beside(s, halves[i].pts[0], end);
+                            if fixed.contains(&v) && (q.x - end.x).abs() > tol::ANGULAR {
+                                return false;
+                            }
                             if matches!(self.sheets[s].map, SheetMap::Cap { .. })
                                 && self
                                     .face_of(s)
@@ -1649,6 +1653,60 @@ impl Net<'_> {
             self.pole_arc(s, k, from, Vec2::new(angle, 0.0), halves, pieces);
         }
         Ok(())
+    }
+
+    // On a turning great circle the generator is fixed in the body.
+    // At an axis hit its full time interval therefore maps to the
+    // same point. Keep that interval in the trim, just as the range
+    // of longitudes is retained at a cone tip.
+    fn fixed_arcs(
+        &mut self,
+        s: usize,
+        halves: &mut Vec<Half>,
+        pieces: &mut Vec<PieceGeom>,
+    ) -> Result<Vec<usize>> {
+        let mut fixed = vec![];
+        let sh = &self.sheets[s];
+        if !matches!(
+            sh.map,
+            SheetMap::Graze {
+                form: ClosedForm::Great { .. },
+                surface: Surface::Sphere(_),
+                ..
+            }
+        ) {
+            return Ok(fixed);
+        }
+        let Motion::Turn { origin, axis, .. } = sh.motion else {
+            return Ok(fixed);
+        };
+        let Some(k) = axis.unit() else {
+            return Ok(fixed);
+        };
+        let mut links = vec![];
+        for a in halves.iter().filter(|a| a.sheet == s) {
+            let v = self.ends(a)[1];
+            if (self.corners[v].p - origin).cross(k).norm() > FIT {
+                continue;
+            }
+            let from = *a.pts.last().unwrap();
+            let mut next = halves
+                .iter()
+                .filter(|h| h.sheet == s && self.ends(h)[0] == v);
+            let Some(b) = next.next() else { continue };
+            if next.next().is_some() {
+                return Err(unsupported("several grazing sectors at a fixed point"));
+            }
+            let to = self.beside(s, b.pts[0], from);
+            if (to.x - from.x).abs() > tol::ANGULAR && (to.y - from.y).abs() <= tol::ANGULAR {
+                links.push((v, from, to - from));
+            }
+        }
+        for (v, from, d) in links {
+            fixed.push(v);
+            self.pole_arc(s, v, from, d, halves, pieces);
+        }
+        Ok(fixed)
     }
 
     fn pole_arc(
@@ -4436,7 +4494,10 @@ impl Chart {
         let arm = center - origin;
         let hub = origin + axis * axis.dot(arm);
         let major = arm.cross(axis).norm();
-        if major <= minor + tol::LINEAR || travel == 0. {
+        // A pierced sphere uses only the outer sheet, bounded at
+        // both axis hits by the collapsed time arcs.
+        let pierced = normal.is_none() && major > tol::LINEAR && minor - major > tol::LINEAR;
+        if (!pierced && major <= minor + tol::LINEAR) || travel == 0. {
             return None;
         }
         let frame = Frame::new(hub, axis, center - hub).ok()?;

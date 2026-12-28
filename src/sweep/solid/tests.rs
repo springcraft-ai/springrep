@@ -224,7 +224,7 @@ fn a_ball_turned_about_a_line_adds_a_piece_of_torus() {
 // and the circle of radius ρ about the axis meets it whole for ρ ≤ s − big, else in an arc
 // 2 acos((ρ² + big² − s²)/(2ρ·big)) wide, which the turn widens by θ up to the whole circle: up to
 // ρ_c, where the arc is 2π − θ, the circle is whole. So the solid is ∫∫ ρ min(arc + θ, 2π) dρ dz.
-fn turned_ball(r: f64, big: f64, angle: f64) -> f64 {
+pub(super) fn turned_ball(r: f64, big: f64, angle: f64) -> f64 {
     let slice = |z: f64| {
         let s = (r * r - z * z).sqrt();
         let arc = |rho: f64| {
