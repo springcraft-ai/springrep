@@ -1282,6 +1282,15 @@ mod event_tests {
                 let expected = crate::sweep::solid::tests::turned_ball(r, d, (to - from).abs());
                 assert!((crate::measure::volume(&result) / expected - 1.).abs() < 1e-9);
                 assert!(report.witness.centers.all > 0);
+                // Verify against the original two rotations as well.
+                // The sphere's seam follows a different path under them.
+                let mut original = Report::default();
+                let side = super::super::tracks::spans(&ball)[0] / (2. * 3f64.sqrt());
+                moved(&Ctx::NONE, &ball, &motion, &mut |stock| {
+                    stock.hold(&result, side, &mut original)
+                })
+                .unwrap();
+                assert!(original.witness.centers.all > 0);
                 assert!(
                     result
                         .face_ids()
