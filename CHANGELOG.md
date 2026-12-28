@@ -24,6 +24,9 @@ stationary circle and checks the joined result against the full sweep.
 The independent sweep check orders depth bounds as it subdivides
 the motion, keeping the same order of reads when bounds tie.
 
+A full turn can share the two halves of a circular rim on a tapered
+wall when reflection in an axial plane preserves both surfaces.
+
 Event construction now returns the independent carve's wall checks
 and volume bounds in its report. A whole sphere translated along a
 circle can use the exact turn of its centre.

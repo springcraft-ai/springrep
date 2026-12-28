@@ -2092,6 +2092,56 @@ mod event_tests {
     }
 
     #[test]
+    fn tilted_rim_lifts_require_overlap_and_coplanarity() {
+        use crate::sweep::solid::{
+            carve::{Carve, walk::Net},
+            moving::all_sheets,
+        };
+        let axis = V::new(3., 0., 4.);
+        for offset in [0., tol::LINEAR] {
+            let frame = Frame::new(axis + offset * V::Y, axis, V::Y).unwrap();
+            let body = crate::primitive::cone(&frame, 1., 2., 3., "frustum").unwrap();
+            // At the outer rim d=4.8, r=2, |b|=1.6. The
+            // separation at the equator is below 0.8 radians,
+            // but its maximum is above 0.8.
+            for travel in [TAU, -TAU, PI, -PI, 0.8, TAU - 0.8] {
+                let motion = Motion::Turn {
+                    origin: V::ZERO,
+                    axis: V::Z,
+                    from: 0.,
+                    to: travel,
+                };
+                let carve = Carve::new(&body, &motion).unwrap();
+                let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+                let net = Net::new(&Ctx::NONE, &carve, &body, sheets, carve.size).unwrap();
+                let zones: Vec<_> = (0..net.sheets.len())
+                    .filter(|&s| net.zone_axis(s).is_some())
+                    .collect();
+                let expected = if offset != 0. {
+                    0
+                } else if travel.abs() == TAU {
+                    2
+                } else {
+                    usize::from(travel.abs() == PI)
+                };
+                assert_eq!(zones.len(), expected, "{offset} {travel}");
+                for s in zones {
+                    let Some(zone) = net.partial_zone(s) else {
+                        continue;
+                    };
+                    for angle in [PI / 4., 3. * PI / 4., 5. * PI / 4., 7. * PI / 4.] {
+                        let q = crate::math::Vec2::new(0.01, angle);
+                        let p = net.sheets[s].point(q).unwrap();
+                        let lifted = zone.lift(q);
+                        assert!(net.sheets[s].point(lifted).unwrap().dist(p) <= tol::LINEAR);
+                        assert!(net.region_point(s, lifted).unwrap().dist(p) <= tol::LINEAR);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn partial_rim_lifts_recover_the_finite_turn() {
         use crate::sweep::solid::{
             carve::{Carve, walk::Net},

@@ -74,9 +74,9 @@ enum Chart {
     Fit(Lean),
     Zone {
         travel: f64,
-        distance: f64,
-        x: Vec2,
-        y: Vec2,
+        center: Vec3,
+        x: Vec3,
+        y: Vec3,
     },
     Generator {
         origin: Vec2,
@@ -91,16 +91,13 @@ impl Chart {
             Self::Fit(l) => l.to(q),
             Self::Zone {
                 travel,
-                distance,
+                center,
                 x,
                 y,
             } => {
                 let (sin, cos) = q.y.sin_cos();
-                let d = x * cos + y * sin;
-                Vec2::new(
-                    travel * q.x + d.x.atan2(distance),
-                    d.y.atan2(distance.hypot(d.x)),
-                )
+                let d = center + x * cos + y * sin;
+                Vec2::new(travel * q.x + d.y.atan2(d.x), d.z.atan2(d.x.hypot(d.y)))
             }
             Self::Generator {
                 origin,
@@ -1754,7 +1751,7 @@ impl Net<'_> {
                 ..
             } | SheetMap::Graze {
                 form: ClosedForm::Ruling { .. } | ClosedForm::Across { .. },
-                surface: Surface::Cylinder(_),
+                surface: Surface::Cylinder(_) | Surface::Cone(_),
                 ..
             }
         ) {
@@ -2741,6 +2738,13 @@ impl Net<'_> {
                 }
             }
         }
+        // A step can land exactly on the solved endpoint. There is
+        // only one interpolation condition there. Retain coincident
+        // positions with different contact parameters or seam lifts.
+        nodes.dedup_by(|a, b| a.p == b.p && a.q == b.q);
+        if nodes.len() < 2 {
+            return Err(unsupported("a curve with no distinct contact samples"));
+        }
         let mut steps: Vec<Step> = nodes[1..].iter().map(|_| Step::default()).collect();
         let off = [ends[0] - nodes[0].p, ends[1] - nodes[nodes.len() - 1].p];
         // Each round halves a span at least, and one as short as a corner is wide is not halved: a
@@ -2984,23 +2988,33 @@ impl Net<'_> {
         {
             let arm = c.frame.origin - origin;
             let radial = arm - k * k.dot(arm);
-            if radial != Vec3::ZERO
-                && radial.cross(c.frame.z) == Vec3::ZERO
-                && k.dot(c.frame.z) == 0.
+            // The intersection of the rim and turn axes is at
+            // constant distance from the entire rim. Keep longitude
+            // single-valued relative to the rotating centre.
+            let n = c.frame.z;
+            let d = k.cross(n);
+            let in_plane =
+                |v: Vec3| crate::mesh::zero_products(&[(d.x, v.x), (d.y, v.y), (d.z, v.z)]);
+            if radial.dot(n) != 0.
+                && [arm, k, n].into_iter().all(in_plane)
+                && radial.norm() > c.radius * k.dot(n).abs()
             {
-                let hub = origin + k * k.dot(arm);
                 let distance = radial.norm();
+                let axial = radial.norm2() / radial.dot(n);
+                let hub = c.frame.origin - n * axial;
                 let frame = Frame::new(hub, k, sh.motion.rate(0.).0.vector(radial))?;
                 let tangent = k.cross(radial) / distance;
-                let project = |a: Vec3| Vec2::new(a.dot(tangent), a.dot(k)) * c.radius;
+                let project = |a: Vec3| {
+                    Vec3::new(a.dot(radial / distance), a.dot(tangent), a.dot(k)) * c.radius
+                };
                 return Ok((
                     Surface::Sphere(crate::geom::Sphere {
                         frame,
-                        radius: distance.hypot(c.radius),
+                        radius: axial.hypot(c.radius),
                     }),
                     Chart::Zone {
                         travel: to - from,
-                        distance,
+                        center: Vec3::new(distance, 0., axial * n.dot(k)),
                         x: project(c.frame.x),
                         y: project(c.frame.y),
                     },
@@ -4701,19 +4715,25 @@ impl Chart {
         else {
             return None;
         };
-        let SheetMap::Graze {
-            surface: Surface::Plane(p),
-            form: ClosedForm::Line { .. },
-            still: None,
-            ..
-        } = &sh.map
-        else {
-            return None;
-        };
         let axis = axis.unit()?;
-        if axis.dot(p.frame.z) == 0. || axis.cross(p.frame.z) == Vec3::ZERO {
-            return None;
-        }
+        let ruling = match &sh.map {
+            SheetMap::Graze {
+                surface: Surface::Plane(p),
+                form: ClosedForm::Line { .. },
+                still: None,
+                ..
+            } if axis.dot(p.frame.z) != 0. && axis.cross(p.frame.z) != Vec3::ZERO => false,
+            // Under steady rotation the factored ruling has constant
+            // longitude. A cone generator is affine in slant length,
+            // so the same endpoint bound applies up to an axis hit.
+            SheetMap::Graze {
+                surface: Surface::Cone(_),
+                form: ClosedForm::Ruling { .. },
+                still: None,
+                ..
+            } => true,
+            _ => return None,
+        };
         let mid = 0.5 * (lo + hi);
         let (at, _, dir) = sh.d1(Vec2::new(0., mid))?;
         let center = origin + axis * (at - origin).dot(axis);
@@ -4722,7 +4742,16 @@ impl Chart {
         let dr = dir.dot(frame.x);
         let dh = dir.dot(frame.z);
         let speed = dr.hypot(dh).copysign(dh);
-        if dh == 0. || dr == 0. || radius - (hi - lo) * 0.5 * dr.abs() <= tol::LINEAR {
+        let least = radius - (hi - lo) * 0.5 * dr.abs();
+        if dh == 0.
+            || dr == 0.
+            || radius <= tol::LINEAR
+            || if ruling {
+                least < -FIT
+            } else {
+                least <= tol::LINEAR
+            }
+        {
             return None;
         }
         let surface = Surface::Cone(crate::geom::Cone {
