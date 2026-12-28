@@ -245,6 +245,40 @@ fn rising_motion(from: f64, turn: f64, rise: f64) -> Motion {
 }
 
 #[test]
+fn a_full_turn_can_share_a_chart_only_when_the_other_lifts_are_clear() {
+    use super::super::walk::Net;
+    use crate::sweep::solid::moving::all_sheets;
+    let body = block(
+        &Frame::WORLD.translated(Vec3::new(4., -8., -1.)),
+        Vec3::new(8., 16., 2.),
+        "bar",
+    )
+    .unwrap();
+    for (pitch, shared) in [(6., true), (-6., true), (2., false), (1., false)] {
+        let motion = rising_motion(0., TAU, pitch / TAU);
+        let carve = super::Carve::new(&body, &motion).unwrap();
+        let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+        let net = Net::new(&Ctx::NONE, &carve, &body, sheets, carve.size).unwrap();
+        assert_eq!(net.charts.iter().any(Option::is_some), shared);
+        for (s, member) in net.sheets.iter().enumerate() {
+            let Some((home, _, _)) = net.charts[s] else {
+                continue;
+            };
+            for q in [member.lo, member.hi, (member.lo + member.hi) * 0.5] {
+                let at = net.in_home(s, q);
+                assert!(
+                    net.sheets[home]
+                        .point(at)
+                        .unwrap()
+                        .dist(member.point(q).unwrap())
+                        <= tol::LINEAR
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_rise_shifts_the_shared_wall_along_the_axis() {
     let (a, b, c, h) = (2.4_f64, 3.6_f64, 0.6_f64, 1.2_f64);
     let body = block(
