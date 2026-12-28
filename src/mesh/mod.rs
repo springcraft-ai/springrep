@@ -631,16 +631,10 @@ fn sample_edges(
         if b.coedge_face(faces[0]) == b.coedge_face(faces[1]) {
             continue;
         }
-        let d = c.degree();
-        if d < 2 || c.is_periodic() {
+        if c.degree() < 2 || c.is_periodic() {
             continue;
         }
-        for (i, ks) in c.knots().windows(d).enumerate() {
-            let t = ks[0];
-            if !(edge.range.0 < t && t < edge.range.1 && ks[d - 1] == t) {
-                continue;
-            }
-            let p = c.control_points()[i - 1];
+        for (t, p) in interior_corners(c, edge.range) {
             if c.eval(t).dist(p) > crate::tol::LINEAR {
                 continue;
             }
@@ -685,6 +679,25 @@ fn sample_edges(
     drop_unresolved(b, edges, &mut samples);
     ctx.poll()?;
     Ok((samples, halved))
+}
+
+// An edge range can extend a little past either clamped end. Only
+// knots strictly inside the spline domain can join two spans. A run
+// of degree d starting at knot i meets control point i - 1.
+fn interior_corners(
+    c: &crate::geom::BSpline,
+    range: (f64, f64),
+) -> impl Iterator<Item = (f64, Vec3)> + '_ {
+    let d = c.degree();
+    let (lo, hi) = c.domain();
+    c.knots()[d + 1..c.control_points().len()]
+        .windows(d)
+        .enumerate()
+        .filter_map(move |(j, ks)| {
+            let t = ks[0];
+            (lo < t && t < hi && range.0 < t && t < range.1 && ks[d - 1] == t)
+                .then(|| (t, c.control_points()[j + d]))
+        })
 }
 
 /// Makes each point a face holds (a vertex loop, where something touches the face) that lies on

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Mesh sampling excludes clamped spline ends from the search for shared
+interior corners, even when a trim extends slightly past a knot endpoint.
+
 Periodic sweep trims reject indistinguishable winding indices and
 ambiguous ring order. A shift to another period must advance in the chart.
 
