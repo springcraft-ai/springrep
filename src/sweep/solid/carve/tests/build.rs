@@ -2092,6 +2092,41 @@ mod event_tests {
     }
 
     #[test]
+    fn partial_rim_lifts_recover_the_finite_turn() {
+        use crate::sweep::solid::{
+            carve::{Carve, walk::Net},
+            moving::all_sheets,
+        };
+        for (base, normal) in [(V::ZERO, V::X), (3. * V::X, -V::X)] {
+            let body = cylinder(&Frame::new(base, normal, V::Y).unwrap(), 1., 3., "rod").unwrap();
+            for travel in [0.25, 2., -2., TAU - 0.25] {
+                let motion = Motion::Turn {
+                    origin: V::ZERO,
+                    axis: V::Z,
+                    from: 0.25,
+                    to: 0.25 + travel,
+                };
+                let carve = Carve::new(&body, &motion).unwrap();
+                let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+                let net = Net::new(&Ctx::NONE, &carve, &body, sheets, carve.size).unwrap();
+                let zones: Vec<_> = (0..net.sheets.len())
+                    .filter_map(|s| Some((s, net.partial_zone(s)?)))
+                    .collect();
+                assert_eq!(zones.len(), usize::from(travel.abs() == 2.));
+                for (s, zone) in zones {
+                    for angle in [0., PI / 4., PI, 5. * PI / 4.] {
+                        let start = crate::math::Vec2::new(0.01, angle);
+                        let lifted = zone.lift(start);
+                        let p = net.sheets[s].point(start).unwrap();
+                        assert!(net.region_point(s, lifted).unwrap().dist(p) <= tol::LINEAR);
+                        assert_eq!(lifted.x < 0., !zone.forward(start));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "experimental event construction"]
     fn a_radial_drum_sweeps_one_spherical_zone_in_either_direction() {
         for (inner, length, r, from) in [(5., 0.5, 1., 0.3), (2., 1., 0.5, 0.)] {
