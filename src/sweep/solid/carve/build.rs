@@ -2899,6 +2899,9 @@ impl Net<'_> {
                 ));
             }
         }
+        if let Some(made) = Chart::sliding_circle(sh) {
+            return Ok(made);
+        }
         if let Some(made) = Chart::axial_ruling(sh) {
             return Ok(made);
         }
@@ -4390,6 +4393,56 @@ impl<'a> Stock<'a> {
     }
 }
 impl Chart {
+    // A sphere grazes a slide on the great circle normal to it.
+    // On an axially sliding torus n·v is proportional to sin(latitude),
+    // so both solutions are circles with longitude as their parameter.
+    fn sliding_circle(sh: &ExactSheet) -> Option<(Surface, Self)> {
+        let Motion::Slide(by) = sh.motion else {
+            return None;
+        };
+        let (frame, radius) = match &sh.map {
+            SheetMap::Graze {
+                surface: Surface::Sphere(ball),
+                form: ClosedForm::Great { .. },
+                ..
+            } => {
+                let center = ball.frame.origin;
+                (
+                    Frame::new(center, by, sh.point(Vec2::ZERO)? - center).ok()?,
+                    ball.radius,
+                )
+            }
+            SheetMap::Graze {
+                surface: Surface::Torus(t),
+                form: ClosedForm::Harmonic { half },
+                out,
+                ..
+            } if by.cross(t.frame.z) == Vec3::ZERO && by.dot(t.frame.z) != 0. => {
+                let outer = (by.dot(t.frame.z) * out > 0.) != *half;
+                (
+                    t.frame,
+                    if outer {
+                        t.major + t.minor
+                    } else {
+                        t.major - t.minor
+                    },
+                )
+            }
+            _ => return None,
+        };
+        if radius <= tol::LINEAR {
+            return None;
+        }
+        Some((
+            Surface::Cylinder(Cylinder { frame, radius }),
+            Self::Generator {
+                origin: Vec2::ZERO,
+                time: Vec2::new(0., by.dot(frame.z)),
+                across: Vec2::new(1., 0.),
+            },
+        ))
+    }
+
     // The great circle is normal to the sphere centre's velocity.
     // In the body's frame its basis is fixed throughout a turn. For
     // positive travel the velocity crossed with the outward radial
@@ -4461,15 +4514,21 @@ impl Chart {
     // the axis. On a parallel cylinder both the normal and the turn
     // velocity are constant along a ruling, so each angular root is
     // independent of height. In both cases the ruling sweeps a cylinder.
+    // Screw rise is tangent to the ruling, changing only its height.
     fn axial_ruling(sh: &ExactSheet) -> Option<(Surface, Self)> {
-        let Motion::Turn {
-            origin,
-            axis,
-            from,
-            to,
-        } = sh.motion
-        else {
-            return None;
+        let (origin, axis, time) = match sh.motion {
+            Motion::Turn {
+                origin,
+                axis,
+                from,
+                to,
+            } => (origin, axis, Vec2::new(to - from, 0.)),
+            Motion::Screw { screw, from, to } => (
+                screw.origin,
+                screw.axis,
+                Vec2::new(screw.sign, screw.rise) * (to - from),
+            ),
+            _ => return None,
         };
         match &sh.map {
             SheetMap::Graze {
@@ -4502,7 +4561,7 @@ impl Chart {
             Surface::Cylinder(Cylinder { frame, radius }),
             Self::Generator {
                 origin: Vec2::new(0., arm.dot(axis)),
-                time: Vec2::new(to - from, 0.),
+                time,
                 across: Vec2::new(0., along.dot(axis)),
             },
         ))
@@ -4749,6 +4808,71 @@ mod tests {
         }
         for (m, n) in [(0, 0), (2, 0), (2, -4), (-6, -9)] {
             assert_eq!(transverse(m, n), None);
+        }
+    }
+
+    #[test]
+    fn sliding_grazing_circles_keep_their_cylinders_and_longitudes() {
+        let frame = Frame::new(Vec3::new(1., 0., 2.), Vec3::new(1., 1., 1.), Vec3::X).unwrap();
+        let ball = crate::primitive::sphere(&frame, 1., "ball").unwrap();
+        let ring = crate::primitive::torus(&frame, 3., 1., "ring").unwrap();
+        for (body, by, want) in [
+            (&ball, Vec3::new(3., -2., 4.), 1),
+            (&ring, frame.z * 5., 2),
+            (&ring, Vec3::X, 0),
+        ] {
+            for way in [by, -by] {
+                let mut count = 0;
+                for sh in moving::all_sheets(body, &Motion::Slide(way))
+                    .unwrap()
+                    .unwrap()
+                {
+                    let Some((surface, chart)) = Chart::sliding_circle(&sh) else {
+                        continue;
+                    };
+                    assert!(matches!(surface, Surface::Cylinder(_)));
+                    for time in [0., 0.5, 1.] {
+                        for angle in [-PI, 0., PI / 2., PI, 2. * PI] {
+                            let q = Vec2::new(time, angle);
+                            let uv = chart.to(q);
+                            assert_eq!(uv.x, angle);
+                            assert!(surface.eval(uv.x, uv.y).dist(sh.point(q).unwrap()) <= FIT);
+                        }
+                    }
+                    count += 1;
+                }
+                assert_eq!(count, want);
+            }
+        }
+    }
+
+    #[test]
+    fn a_screwed_axial_ruling_rises_with_the_turn() {
+        let frame = Frame::WORLD.translated(Vec3::X * 4.);
+        let body = crate::primitive::cylinder(&frame, 1., 2., "drum").unwrap();
+        for sign in [-1., 1.] {
+            let motion = Motion::Screw {
+                screw: crate::sweep::Helix {
+                    origin: Vec3::ZERO,
+                    axis: Vec3::Z,
+                    rise: 0.5,
+                    sign,
+                },
+                from: 1.,
+                to: -2.,
+            };
+            let mut count = 0;
+            for sh in moving::all_sheets(&body, &motion).unwrap().unwrap() {
+                let Some((surface, chart)) = Chart::axial_ruling(&sh) else {
+                    continue;
+                };
+                for q in [sh.lo, sh.hi, (sh.lo + sh.hi) * 0.5] {
+                    let uv = chart.to(q);
+                    assert!(surface.eval(uv.x, uv.y).dist(sh.point(q).unwrap()) <= FIT);
+                }
+                count += 1;
+            }
+            assert_eq!(count, 2);
         }
     }
 
