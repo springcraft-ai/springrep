@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Periodic sweep trims reject indistinguishable winding indices and
+ambiguous ring order. A shift to another period must advance in the chart.
+
 When an intersection on a folded spline patch fails to refine from
 its ends, the fit can start from the middle of the patch parameters
 and check the new point against both surfaces and the curve's direction.

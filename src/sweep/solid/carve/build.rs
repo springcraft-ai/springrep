@@ -398,14 +398,23 @@ struct Winding {
 /// lattice. Extended Euclid gives m*v - n*u = 1. Thus translating by
 /// (u,v) reaches the very next copy of the ring, skipping no band.
 fn transverse(m: i64, n: i64) -> Option<(i64, i64)> {
-    let (mut a, mut b) = (m, n);
+    // The last quotient can negate the most negative input.
+    let (mut a, mut b) = (i128::from(m), i128::from(n));
     let (mut x, mut y) = ((1, 0), (0, 1));
     while b != 0 {
         let q = a / b;
         (a, b) = (b, a % b);
         (x, y) = (y, (x.0 - q * y.0, x.1 - q * y.1));
     }
-    (a.abs() == 1).then(|| (-a * x.1, a * x.0))
+    if a.abs() != 1 {
+        return None;
+    }
+    Some(((-a * x.1).try_into().ok()?, (a * x.0).try_into().ok()?))
+}
+
+// Adjacent period indices must still be distinguishable in the chart.
+fn winding_index(x: f64) -> Option<i64> {
+    (x.abs() < (1_u64 << f64::MANTISSA_DIGITS) as f64).then_some(x as i64)
 }
 
 /// A face to be: its sheet, its rings of half curves, the outer first.
@@ -1537,16 +1546,20 @@ impl Net<'_> {
         let across = self.periods(s)[usize::from(along_x)];
         let other = across.unwrap_or(1.);
         let axes = |q: Vec2| if along_x { q } else { Vec2::new(q.y, -q.x) };
-        let turns = |t| {
-            let p = axes(t);
-            ((p.x / period).round() as i64, (p.y / other).round() as i64)
-        };
-        let (m, n) = turns(rings[0].turn);
-        let (m, n) = if m < 0 { (-m, -n) } else { (m, n) };
         let invalid = || unsupported(&format!("incompatible windings on {name}"));
-        if rings
-            .iter()
-            .any(|r| ![(m, n), (-m, -n)].contains(&turns(r.turn)))
+        let turns = |t| -> Option<_> {
+            let p = axes(t);
+            Some((
+                winding_index((p.x / period).round())?,
+                winding_index((p.y / other).round())?,
+            ))
+        };
+        let (m, n) = turns(rings[0].turn).ok_or_else(invalid)?;
+        let (m, n) = if m < 0 { (-m, -n) } else { (m, n) };
+        if m == 0
+            || rings
+                .iter()
+                .any(|r| ![Some((m, n)), Some((-m, -n))].contains(&turns(r.turn)))
         {
             return Err(invalid());
         }
@@ -1598,9 +1611,19 @@ impl Net<'_> {
             for r in &rings[1..] {
                 let (q, mut way) = (r.line[0], Vec2::ZERO);
                 while beyond(flat(q + way), &rings[0]) {
+                    if flat(q + (way + up)).y.partial_cmp(&flat(q + way).y)
+                        != Some(std::cmp::Ordering::Greater)
+                    {
+                        return Err(invalid());
+                    }
                     way = way + up;
                 }
                 while !beyond(flat(q + way - up), &rings[0]) {
+                    if flat(q + (way - up)).y.partial_cmp(&flat(q + way).y)
+                        != Some(std::cmp::Ordering::Less)
+                    {
+                        return Err(invalid());
+                    }
                     way = way - up;
                 }
                 ways.push(way);
@@ -1628,6 +1651,9 @@ impl Net<'_> {
             .collect();
         let mut order: Vec<usize> = (0..rings.len()).collect();
         order.sort_by_key(|&i| rank[i]);
+        if order.iter().enumerate().any(|(i, &j)| rank[j] != i) {
+            return Err(invalid());
+        }
         let mut out = Vec::new();
         // The wall goes on past the first or the last where that is to the left of it.
         let up = |k: usize| flat(rings[k].turn).x > 0.0;
@@ -5191,6 +5217,27 @@ fn through_saddles(net: &Net, faces: &mut [OutFace], pieces: &mut Vec<PieceGeom>
 mod tests {
     use super::*;
     include!("corner_test.rs");
+
+    #[test]
+    fn winding_indices_need_distinct_neighbours() {
+        let limit = (1_u64 << f64::MANTISSA_DIGITS) as f64;
+        for sign in [-1., 1.] {
+            assert_eq!(winding_index(sign * limit), None);
+            assert_eq!(
+                winding_index(sign * (limit - 1.)),
+                Some((sign * (limit - 1.)) as i64)
+            );
+        }
+        assert_eq!(winding_index(f64::NAN), None);
+        assert_eq!(transverse(i64::MIN, 0), None);
+        for (m, n) in [(i64::MIN, -1), (-1, i64::MIN), (i64::MAX, i64::MIN)] {
+            let (u, v) = transverse(m, n).unwrap();
+            assert_eq!(
+                i128::from(m) * i128::from(v) - i128::from(n) * i128::from(u),
+                1
+            );
+        }
+    }
 
     #[test]
     fn crossing_one_period_band_keeps_every_lattice_point() {
