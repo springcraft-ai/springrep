@@ -957,6 +957,17 @@ pub(super) fn sweep(
         ));
     }
     moved(run, body, motion, &mut |stock| {
+        // The two sides of a folded ruling cover one plane twice.
+        // Cut at its stationary circle before tracing either side.
+        // Each part ends at that circle, so the same fold cannot
+        // be interior again. Verify the union against the whole.
+        if let Some((_, at, n)) = stock.folded() {
+            let [a, b] = super::joined::across(run, stock.body, at, n)?;
+            let part = |body: &Brep| sweep(run, body, motion, feature, &mut Report::default());
+            let whole = super::joined::join(run, part(&a)?, part(&b)?)?;
+            stock.hold(&whole, side, report)?;
+            return Ok(whole);
+        }
         stock
             .build_from_events(feature, &events, &pairs, side, report)
             .map_err(Refusal::error)

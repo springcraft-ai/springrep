@@ -96,6 +96,11 @@ fn finely_edged(mut part: Brep) -> Brep {
     part
 }
 
+pub(super) fn across(run: &Run, body: &Brep, at: Point3, n: Vec3) -> Result<[Brep; 2]> {
+    let (a, b) = boolean::split(run, body, at, n)?;
+    Ok([a, b].map(finely_edged))
+}
+
 /// The sweep of `body` by its two parts as `split` cuts it. A motion is cut once: `once` tells that
 /// it has been. A body is cut on no circle twice, as each then ends the faces it parts.
 pub(super) fn sweep(
@@ -108,8 +113,7 @@ pub(super) fn sweep(
 ) -> Result<Brep> {
     let (parts, once) = match split {
         Split::Body(at, n) => {
-            let (a, b) = boolean::split(run, body, at, n)?;
-            let [a, b] = [a, b].map(finely_edged);
+            let [a, b] = across(run, body, at, n)?;
             ([(a, motion.clone()), (b, motion.clone())], once)
         }
         Split::Motion(_) if once => {
@@ -128,6 +132,10 @@ pub(super) fn sweep(
     let [a, b] = parts;
     let a = sweep_told(run, &a.0, &a.1, name, rep, once)?;
     let b = sweep_told(run, &b.0, &b.1, name, rep, once)?;
+    join(run, a, b)
+}
+
+pub(super) fn join(run: &Run, a: Brep, b: Brep) -> Result<Brep> {
     run.poll()?;
     let whole = boolean::union(run, &a, &b)?;
     let common = boolean::intersection(run, &a, &b)?;

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Event construction separates folded cylindrical rulings at their
+stationary circle and checks the joined result against the full sweep.
+
 Event construction now returns the independent carve's wall checks
 and volume bounds in its report. A whole sphere translated along a
 circle can use the exact turn of its centre.
