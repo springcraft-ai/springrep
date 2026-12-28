@@ -5,7 +5,8 @@
 Sweep verification reuses depth readings at identical points, times
 and search radii, and shares analytic projections across triangles
 while keeping each triangle's own parameter hint. Mesh searches use
-bounded local stacks.
+bounded local stacks. When every candidate triangle gives the same
+surface parameters, verification checks that projection once.
 
 Refining a tangent contact between a spline and a ring torus can
 follow a stationary gap between the surfaces.

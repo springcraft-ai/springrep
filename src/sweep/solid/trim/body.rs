@@ -967,6 +967,10 @@ impl<'a> Body<'a> {
     fn by_distance(&self, p: Point3, bb: &Aabb, reach: f64) -> Vec<(f64, usize)> {
         let mut found = Vec::new();
         self.mesh.tree.within(bb, reach, &mut found);
+        self.ordered(p, found)
+    }
+
+    fn ordered(&self, p: Point3, found: Vec<usize>) -> Vec<(f64, usize)> {
         let far = |j: usize| (p.dist(self.mesh.pieces[j].nearest(p)), j);
         let mut out: Vec<_> = found.into_iter().map(far).collect();
         // The piece index breaks ties just as a stable distance sort
@@ -977,10 +981,54 @@ impl<'a> Body<'a> {
 
     /// [`Body::exact`], with the nearest point found and its part.
     fn exact_foot(&self, p: Point3, bb: &Aabb, coarse: f64) -> Near {
+        let mut found = Vec::new();
+        self.mesh
+            .tree
+            .within(bb, coarse + 2.0 * self.mesh.deflection, &mut found);
+        if self.one_image(p, &found) {
+            found.truncate(1);
+        }
+        self.ordered_foot(p, coarse, found)
+    }
+
+    // The first triangle in distance order supplies a foot before any
+    // distance cutoff. If every candidate gives that very same image,
+    // every later triangle would be skipped as a duplicate. Any one
+    // then suffices, including when the trim rejects the image.
+    fn one_image(&self, p: Point3, found: &[usize]) -> bool {
+        let &[j, _, ..] = found else { return false };
+        let Piece::Tri(f, _) = self.mesh.pieces[j] else {
+            return false;
+        };
+        let s = &self.b.face(f).surface;
+        let mut lo = self.mesh.middles[j];
+        let mut hi = lo;
+        for &i in &found[1..] {
+            if !matches!(self.mesh.pieces[i], Piece::Tri(g, _) if g == f) {
+                return false;
+            }
+            let h = self.mesh.middles[i];
+            lo = Vec2::new(lo.x.min(h.x), lo.y.min(h.y));
+            hi = Vec2::new(hi.x.max(h.x), hi.y.max(h.y));
+        }
+        let Some((raw, su)) = s.shared_projection(p) else {
+            return false;
+        };
+        // Away from a pole, each period shift is monotone in its
+        // hint coordinate. At a pole the longitude can be arbitrary.
+        if su.norm() <= tol::LINEAR {
+            return false;
+        }
+        let a = s.toward(raw, lo, su);
+        let b = s.toward(raw, hi, su);
+        a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits()
+    }
+
+    fn ordered_foot(&self, p: Point3, coarse: f64, found: Vec<usize>) -> Near {
         let mut foot = None;
         // Nearest piece first: a face or an edge is no nearer than its piece, less the
         // deflection, so once a foot is found the pieces past it by that much are not asked.
-        let near = self.by_distance(p, bb, coarse + 2.0 * self.mesh.deflection);
+        let near = self.ordered(p, found);
         let mut best = f64::INFINITY;
         let (mut behind, mut out) = (None, None);
         // The feet already weighed on each face.
@@ -1054,4 +1102,42 @@ impl<'a> Body<'a> {
             }
         }
     }
+}
+
+#[test]
+fn a_single_image_gives_the_same_foot_as_all_triangles_in_order() {
+    let ring = crate::primitive::torus(&crate::math::Frame::WORLD, 3., 1., "ring").unwrap();
+    let body = Body::of(&ring).unwrap();
+    let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+    let read = |n: Near| {
+        (
+            n.d.to_bits(),
+            n.behind,
+            n.foot.map(|(p, f)| (bits(p), f)),
+            n.out.map(bits),
+        )
+    };
+    let mut single = 0;
+    for i in 0..16 {
+        for j in 0..16 {
+            let (s, c) = (i as f64 * std::f64::consts::TAU / 16.).sin_cos();
+            let (z, r) = (j as f64 * std::f64::consts::TAU / 16.).sin_cos();
+            for d in [0.95, 1.05] {
+                let p = Vec3::new(c * (3. + d * r), s * (3. + d * r), d * z);
+                let coarse = body.coarse(p);
+                let mut bb = Aabb::EMPTY;
+                bb.add(p);
+                let mut found = Vec::new();
+                body.mesh
+                    .tree
+                    .within(&bb, coarse + 2. * body.mesh.deflection, &mut found);
+                single += usize::from(body.one_image(p, &found));
+                assert_eq!(
+                    read(body.exact_foot(p, &bb, coarse)),
+                    read(body.ordered_foot(p, coarse, found))
+                );
+            }
+        }
+    }
+    assert!(single > 0 && single < 512);
 }
