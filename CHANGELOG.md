@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Boolean ray classification keeps each spline crossing on its own sheet
+when checking whether it lies inside the face.
+
 STEP writes each spline edge split near a surface fold over the
 parameter range between its own two vertices. A full periodic spline
 edge is clamped at its seam.
