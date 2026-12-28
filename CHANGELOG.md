@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Refining a tangent contact between a spline and a ring torus can
+follow a stationary gap between the surfaces.
+
 A Boolean can establish separation of a trimmed spline face from a
 ring torus when their untrimmed surfaces meet beyond the face.
 

@@ -444,6 +444,71 @@ fn patch_midpoint(a: &Surface, b: &Surface, left: &Node, right: &Node) -> Option
                 && within(uv.1, left.uv.1, right.uv.1))
             .then_some(Node { p, uv })
         })
+        .or_else(|| {
+            let Surface::Torus(t) = other else {
+                return None;
+            };
+            if t.major <= t.minor {
+                return None;
+            }
+            // Along a tangent contact the signed gap may have a minimum
+            // without changing sign. Its derivative along a patch line
+            // is that line's tangent dotted with the torus normal.
+            let tangent = |x: Vec2, v: Vec2| {
+                patch.normal(x.x, x.y).cross(other.normal(v.x, v.y)).norm() <= tol::TANGENT
+                    && patch.eval(x.x, x.y).dist(other.eval(v.x, v.y)) <= 0.5 * tol::LINEAR
+            };
+            if !tangent(u0, v0) || !tangent(u1, v1) {
+                return None;
+            }
+            [true, false]
+                .into_iter()
+                .filter_map(|along_u| {
+                    let at = |f: f64| {
+                        let w = u0.lerp(u1, f);
+                        let x = if along_u {
+                            Vec2::new(w.x, u.y)
+                        } else {
+                            Vec2::new(u.x, w.y)
+                        };
+                        let (p, du, dv) = patch.d1(x.x, x.y);
+                        let v = other.project_near(p, v0);
+                        let slope = other.normal(v.x, v.y).dot(if along_u { du } else { dv });
+                        (slope, x, p, v)
+                    };
+                    let (mut lo, mut hi) = (0., 1.);
+                    let sign = at(lo).0.is_sign_positive();
+                    if at(hi).0.is_sign_positive() == sign {
+                        return None;
+                    }
+                    for _ in 0..f64::MANTISSA_DIGITS {
+                        let f = (lo + hi) * 0.5;
+                        if at(f).0.is_sign_positive() == sign {
+                            lo = f
+                        } else {
+                            hi = f
+                        }
+                    }
+                    let (_, x, p, foot) = at((lo + hi) * 0.5);
+                    // On a parallel or meridian the rectangle can have
+                    // zero width. Evaluate the fixed angle itself: a
+                    // fresh projection can round to either side of it.
+                    let v = Vec2::new(
+                        if v0.x == v1.x { v0.x } else { foot.x },
+                        if v0.y == v1.y { v0.y } else { foot.y },
+                    );
+                    (p.dist(mid) < 0.1 * chord.norm()
+                        && within(x, u0, u1)
+                        && within(v, v0, v1)
+                        && tangent(x, foot)
+                        && tangent(x, v))
+                    .then_some(Node {
+                        p,
+                        uv: order((x, v)),
+                    })
+                })
+                .min_by(|x, y| x.p.dist(mid).total_cmp(&y.p.dist(mid)))
+        })
 }
 
 /// Near a tangency, distance to either sheet can be much smaller than
@@ -1902,6 +1967,57 @@ mod tests {
                         for (y, z) in dy.halves(false).into_iter().zip(dz.halves(false)) {
                             assert!(y.c.iter().zip(z.c).all(|(u, v)| u.hypot(v) <= tol::LINEAR));
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tangent_section_follows_the_crown_of_a_ring() {
+        use crate::geom::{NurbsSurface, Torus};
+        let ring = Surface::Torus(Torus {
+            frame: Frame::WORLD,
+            major: 2.,
+            minor: 1.,
+        });
+        let k = vec![0., 0., 1., 1.];
+        // The horizontal plane z=1 touches the ring along x²+y²=4.
+        // A small positive lift keeps the entire section in the
+        // contact band, but leaves no zero of the signed gap.
+        for lift in [0.125 * tol::LINEAR, 2. * tol::LINEAR] {
+            let pts = [1.5, 2.5]
+                .into_iter()
+                .flat_map(|x| [0., 1.].map(|y| Vec3::new(x, y, 1. + lift)))
+                .collect();
+            let plane = Surface::Nurbs(Box::new(
+                NurbsSurface::new((1, 1), (k.clone(), k.clone()), (2, 2), pts, None).unwrap(),
+            ));
+            for (a, b) in [(&plane, &ring), (&ring, &plane)] {
+                let node = |y: f64| {
+                    let p = Vec3::new((4. - y * y).sqrt(), y, 1. + lift);
+                    Node {
+                        p,
+                        uv: (a.project(p), b.project(p)),
+                    }
+                };
+                let (l, r) = (node(0.1), node(0.2));
+                for (x, y) in [(&l, &r), (&r, &l)] {
+                    let q = patch_midpoint(a, b, x, y);
+                    if lift > tol::LINEAR {
+                        assert!(q.is_none());
+                    } else {
+                        let q = q.unwrap_or_else(|| panic!("missed {lift} {:?} {:?}", x.uv, y.uv));
+                        let p = q.p;
+                        for (s, uv, l, r) in
+                            [(a, q.uv.0, x.uv.0, y.uv.0), (b, q.uv.1, x.uv.1, y.uv.1)]
+                        {
+                            assert!((l.x.min(r.x)..=l.x.max(r.x)).contains(&uv.x));
+                            assert!((l.y.min(r.y)..=l.y.max(r.y)).contains(&uv.y));
+                            assert!(s.eval(uv.x, uv.y).dist(p) <= 0.5 * tol::LINEAR);
+                        }
+                        assert!((0.1..0.2).contains(&p.y));
+                        assert!((p.x.hypot(p.y) - 2.).abs() < tol::LINEAR);
                     }
                 }
             }
