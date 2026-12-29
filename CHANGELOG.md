@@ -9,6 +9,9 @@ Two straight edges parallel to a screw axis can now share a
 cylindrical wall where their paths overlap on two neighbouring
 turns. Each edge must be shorter than the pitch.
 
+Converting a spline surface to Bézier patches reuses the
+interpolation steps shared by neighbouring control points.
+
 When checking a swept solid, the winding search can now skip
 parts of a long trim that lie clear of the query point, even when
 the trim winds around a surface several times.
