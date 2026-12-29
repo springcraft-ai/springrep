@@ -3012,6 +3012,32 @@ impl Net<'_> {
         }
     }
 
+    // For a steady twist the normal rate along a torus meridian
+    // is a cos(v) + b sin(v). Its sine coefficient is the axial
+    // speed of the centre plus the axial speed due to rotation at
+    // the major circle. If the former dominates everywhere, neither
+    // angular root can meet the other anywhere in a full turn.
+    fn regular_meridians(sh: &ExactSheet) -> bool {
+        let SheetMap::Graze {
+            surface: Surface::Torus(t),
+            form: ClosedForm::Harmonic { .. },
+            still: None,
+            over: None,
+            ..
+        } = &sh.map
+        else {
+            return false;
+        };
+        let Some(tw) = sh.motion.steady() else {
+            return false;
+        };
+        let z = t.frame.z;
+        let v = tw.at(t.frame.origin);
+        v.dot(z).abs()
+            > t.major * tw.omega.cross(z).norm()
+                + tol::ANGULAR * (v.norm() + t.major * tw.omega.norm())
+    }
+
     /// The surface fitted to sheet `s` over its parameters from `lo` to `hi`, through its drops in
     /// rank `drops`: a spline edge's keeps the edge's own knots, where the spline's higher
     /// derivatives jump. Its places are read on the threads of `hands` free at each round.
@@ -3263,6 +3289,37 @@ impl Net<'_> {
                 })
             })
             .collect();
+        // A steady harmonic torus sheet repeats after one longitude
+        // turn. Keep the trim's lift but fit an entire period without
+        // shearing it in time. A spline over the measured seam width
+        // would wrap by that width instead of the generator's period.
+        let period = std::f64::consts::TAU;
+        if drops.is_empty()
+            && over.is_none()
+            && hi.y - lo.y >= period
+            && Self::regular_meridians(sh)
+        {
+            let end = Vec2::new(hi.x, lo.y + period);
+            let laid = Laid::new(sh, r, (lo, end), (Lean::default(), true), None);
+            let map = |q| laid.point(q);
+            let many = |qs: &[Vec2]| threads::map_within(hands, qs.len(), |i| map(qs[i]));
+            let surface = moving::fit::surface_by(
+                &map,
+                &many,
+                lo,
+                end,
+                size,
+                &|_, _| true,
+                &[],
+                &[],
+                &[],
+                &|_| None,
+            )?;
+            if surface.v_period().is_none() {
+                return Err(unsupported("a grazing sheet that does not close"));
+            }
+            return Ok((surface, Chart::Fit(Lean::default())));
+        }
         // Off the face the series that go on from different places on its border differ, and where they
         // part by more than the fit is close there no fit is found. The sheet's own points there may
         // leave the face's by another fold, and are taken last.
@@ -5334,6 +5391,83 @@ mod tests {
                 assert_eq!(count, want);
             }
         }
+    }
+
+    #[test]
+    fn a_grazing_rings_sloping_trim_keeps_the_generators_period() {
+        let frame = Frame::WORLD.translated(Vec3::X * 3.);
+        let ring = crate::primitive::torus(&frame, 1., 0.25, "ring").unwrap();
+        let motion = Motion::Screw {
+            screw: crate::sweep::Helix {
+                origin: Vec3::ZERO,
+                axis: Vec3::Z,
+                rise: 1.,
+                sign: 1.,
+            },
+            from: 0.,
+            to: 0.5,
+        };
+        let period = 2. * PI;
+        let slope = 0.25;
+        let pts = vec![
+            Vec2::new(0., 0.),
+            Vec2::new(1., slope),
+            Vec2::new(1., period + slope),
+            Vec2::new(0., period),
+        ];
+        let lean = Lean::of(&pts, period).unwrap();
+        let r = Region {
+            sheet: 0,
+            rings: vec![vec![0]],
+            lines: vec![pts.clone()],
+        };
+        let halves = [Half {
+            curve: 0,
+            sheet: 0,
+            side: Some(0),
+            forward: true,
+            pts,
+        }];
+        let mut count = 0;
+        for sh in moving::all_sheets(&ring, &motion).unwrap().unwrap() {
+            if !matches!(
+                sh.map,
+                SheetMap::Graze {
+                    form: ClosedForm::Harmonic { .. },
+                    ..
+                }
+            ) {
+                continue;
+            }
+            let (surface, chart) = Net::surface(
+                (&sh, "ring", false),
+                &r,
+                &halves,
+                8.,
+                [lean; 2],
+                None,
+                &threads::Budget::new(),
+            )
+            .unwrap();
+            assert_eq!(surface.v_period(), Some(period));
+            let mut level = sh.clone();
+            level.motion = Motion::Turn {
+                origin: Vec3::ZERO,
+                axis: Vec3::Z,
+                from: 0.,
+                to: 0.5,
+            };
+            assert!(!Net::regular_meridians(&level));
+            for t in [0., 0.3, 1.] {
+                for y in [-period, 0., period, period + slope * t] {
+                    let q = Vec2::new(t, y);
+                    assert_eq!(chart.to(q), q);
+                    assert!(surface.eval(t, y).dist(sh.point(q).unwrap()) <= FIT);
+                }
+            }
+            count += 1;
+        }
+        assert_eq!(count, 2);
     }
 
     #[test]

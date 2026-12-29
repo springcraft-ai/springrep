@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+For a steady turn or screw, a torus grazing surface can now be
+fitted over one full longitude period even when its trim crosses
+the seam. The trim keeps its original winding.
+
 Partial turns can join the grazing faces across a circular rim
 where both faces move tangent to themselves at the same instant.
 Turning a cone about a parallel axis keeps the conical walls
