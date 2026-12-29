@@ -5,7 +5,8 @@
 A round made with `RimOther::Extend` leaves the face past the rim its own
 names, where that face could be named after the fillet, and is refused wherever
 another round of the same call runs in past that face, where one that only just
-did was cut away.
+did was cut away. One whose rim lies a hair short of where the ball touches the
+face is made, where it could be refused as an invalid result.
 
 STEP export now preserves midpoint-aligned periodic pcurves on tolerant
 periodic NURBS faces that are kept on their original surface, shifting loops by

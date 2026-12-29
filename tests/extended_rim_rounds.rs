@@ -179,6 +179,34 @@ fn the_face_past_a_rim_keeps_its_name_where_a_round_ends_on_it() {
 }
 
 #[test]
+fn a_rim_just_short_of_where_the_ball_touches_the_face_ends_the_plain_round() {
+    // A step's front `h` lower than the radius, its top falling away from it by `h` in 1. For the
+    // smaller `h` the front and the round part by less than the tolerance over so much. The round
+    // fills the spandrel less a wedge along the front, `h³/6` to the leading order. It is 1 wide
+    // and 8 long, so its axis within the tolerance of the plain round's moves no more than that.
+    for h in [1e-6, 1e-5, 1e-4, 4e-4, 5e-4, 1e-3, 1e-2] {
+        let pts = [
+            (0.0, 0.0),
+            (18.0, 0.0),
+            (18.0, 8.0),
+            (8.0, 8.0),
+            (8.0, 9.0 - h),
+            (0.0, 9.0 - 9.0 * h),
+        ]
+        .map(|(x, y)| Vec2::new(x, y));
+        let names = ["below", "side", "low", "front", "high", "back"];
+        let body = extrude(&Profile::polygon(&pts, &names), &Frame::WORLD, 8.0, "s").unwrap();
+        let out = extended(&body, Point3::new(8.0, 8.0, 4.0), 1.0);
+        let added = measure::volume(&out) - measure::volume(&body);
+        let want = 8.0 * (1.0 - PI / 4.0 - h.powi(3) / 6.0);
+        assert!(
+            (added - want).abs() <= 8.0 * 1e-7,
+            "h = {h}: {added} against {want}"
+        );
+    }
+}
+
+#[test]
 fn turned_rounds_stop_at_the_face_past_the_rim() {
     let (r, g) = (3.0, 2.0);
     // A disc of radius 10, 4 thick, a boss `g` inside its rim standing to 10: the boss's foot

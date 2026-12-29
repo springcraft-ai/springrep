@@ -1156,7 +1156,21 @@ fn blend_with(
         && pairs.2.other == RimOther::Extend
     {
         let sized: Vec<(&Picked, Kind)> = picked.iter().map(|pk| (pk, kind)).collect();
-        let (rims, left) = rims_passed(body, &sized);
+        let (mut rims, left) = rims_passed(body, &sized);
+        // A rim just short of where the ball touches the face lies on the ball too, within the
+        // tolerance. The ball that rides it is then the plain one, while the face run on past it
+        // would lie on the round, within the tolerance, all the way to the touch, and the two not
+        // be told apart. So it is ridden, unless that could let the ball ride another rim as well.
+        let grazed = |sp: &Spill| sp.rim.is_some_and(|rim| rim.grazed);
+        let fits = |pk: &Picked| {
+            let fit = fitted(body, pk, kind, &[], RimOther::Extend);
+            matches!(fit, Ok(Ok(_)))
+        };
+        let mut pairs = pairs;
+        if !left && rims.iter().any(grazed) && picked.iter().all(fits) {
+            rims.retain(|sp| !grazed(sp));
+            pairs.2.other = RimOther::Ride;
+        }
         // Picked again on the padded body as after any cut, by what the first pick found.
         let again = &Skip {
             first: (!skip.given.is_empty()).then_some((body, &picked)),
@@ -1241,9 +1255,11 @@ fn rims_passed(body: &Brep, picked: &[(&Picked, Kind)]) -> (Vec<Spill>, bool) {
     let mut left = false;
     for &(pk, kind) in picked {
         match fitted(body, pk, kind, &[], RimOther::Extend) {
-            Ok(Ok((_, _, spills))) => {
-                found.extend(spills.into_iter().filter(|sp| sp.rim.is_some()))
-            }
+            Ok(Ok((s, _, spills))) => found.extend(spills.into_iter().filter_map(|mut sp| {
+                let rim = sp.rim.as_mut()?;
+                rim.grazed = grazes(body, &s, kind, rim.edge);
+                Some(sp)
+            })),
             // An edge no one section sweeps: the rims of its faces near it.
             Err(Error::Unsupported(_)) => {
                 let size = match kind {
@@ -1321,11 +1337,36 @@ fn rims_passed(body: &Brep, picked: &[(&Picked, Kind)]) -> (Vec<Spill>, bool) {
                 let reach = 0.5 * r.at.dist(sp.at) + r.reach.max(sp.reach);
                 r.at = r.at + (sp.at - r.at) * 0.5;
                 r.reach = reach;
+                if let (Some(a), Some(b)) = (&mut r.rim, sp.rim) {
+                    a.grazed &= b.grazed;
+                }
             }
             None => rims.push(sp),
         }
     }
     (rims, left)
+}
+
+/// Whether the edge `rim` lies on the ball of the fillet of section `s`, within the tolerance, all
+/// along it.
+fn grazes(body: &Brep, s: &Section, kind: Kind, rim: EdgeId) -> bool {
+    const SAMPLES: usize = 32;
+    let Kind::Fillet { radius } = kind else {
+        return false;
+    };
+    let edge = body.edge(rim);
+    let (Some(curve), Ok(centre)) = (
+        &edge.curve,
+        fillet_centre(s, radius, if s.convex { -1.0 } else { 1.0 }),
+    ) else {
+        return false;
+    };
+    let (t0, t1) = edge.range;
+    (0..=SAMPLES).all(|m| {
+        let q = curve.eval(t0 + (t1 - t0) * m as f64 / SAMPLES as f64);
+        let (q, beside) = in_section(s, q);
+        !beside || (q.dist(centre) - radius).abs() <= tol::LINEAR
+    })
 }
 
 /// How wide the strip of `pk`'s blend is on each of its faces at the point `p` of its edge: a
@@ -5690,12 +5731,14 @@ struct Spill {
 }
 
 /// The edge a strip is run on past, the surface of the strip's own face with the side of it the
-/// body is padded on or pared from, and whether the blend fills.
+/// body is padded on or pared from, whether the blend fills, and whether the edge lies on the ball,
+/// within the tolerance, just short of where the ball touches that face ([`grazes`]).
 #[derive(Clone, Copy, Debug)]
 struct Rim {
     edge: EdgeId,
     own: Bound,
     fills: bool,
+    grazed: bool,
 }
 
 /// The surface of a face that trims a [`Spill`], and the side of it kept.
@@ -6179,6 +6222,7 @@ fn spill(
             edge,
             own: bound(body, own, q - outward(body, own, q) * step, true)?,
             fills,
+            grazed: false,
         }),
         None => None,
     };
