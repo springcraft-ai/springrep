@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+When checking a swept solid, the winding search can now skip
+parts of a long trim that lie clear of the query point, even when
+the trim winds around a surface several times.
+
 Parallel cylindrical faces can now share the outer wall they sweep
 at different times during a turn or screw motion. Where an end cap
 meets a grazing surface tangentially at a smooth trim, the sweep
