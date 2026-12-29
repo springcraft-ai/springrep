@@ -1195,6 +1195,16 @@ mod tests {
     }
 
     #[test]
+    fn profiles_refuse_a_hole_left_outside_by_a_fillet() {
+        let mut plate = rect(0.0, 0.0, 10.0, 10.0, "p")
+            .combine(&circle(Vec2::new(1.0, 1.0), 0.5, "bore"), Op::Cut)
+            .unwrap();
+        plate.fillet("p_u_min", "p_v_min", 9.0).unwrap();
+        let err = plate.profiles().unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(m) if m.contains("bore_side")));
+    }
+
+    #[test]
     fn fillets_and_offsets() {
         let mut r = rect(0.0, 0.0, 10.0, 6.0, "b");
         assert_eq!(r.fillet("b_u_max", "b_v_max", 2.0).unwrap(), 1);
