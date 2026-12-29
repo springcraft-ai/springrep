@@ -2089,6 +2089,10 @@ mod event_tests {
         };
         let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
         sound(&swept);
+        let cylinders = swept
+            .face_ids()
+            .filter(|&f| matches!(swept.face(f).surface, Surface::Cylinder(_)));
+        assert_eq!(cylinders.count(), 2);
         // At radius r the source spans angles ±[l,u]. In (angle,z−h*angle)
         // the sweep adds travel times the projected height (height+2hu),
         // and fills a gap 2l over the common height height−2hl beyond c.

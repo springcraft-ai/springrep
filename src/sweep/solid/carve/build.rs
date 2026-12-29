@@ -3228,9 +3228,6 @@ impl Net<'_> {
         if let Some(made) = Chart::sliding_circle(sh) {
             return Ok(made);
         }
-        if let Some(made) = Chart::axial_ruling(sh) {
-            return Ok(made);
-        }
         if let Some(made) = Chart::meridian(sh) {
             return Ok(made);
         }
@@ -3241,7 +3238,11 @@ impl Net<'_> {
             return Ok(made);
         }
         let pts = (r.rings.iter().flatten()).flat_map(|&h| &halves[h].pts);
-        let (lo, hi) = span(pts.chain([&r.lines[0][0]]));
+        let seed = r.lines.first().and_then(|line| line.first());
+        let (lo, hi) = span(pts.chain(seed));
+        if let Some(made) = Chart::axial_ruling(sh, lo.y, hi.y) {
+            return Ok(made);
+        }
         if let Some(made) = Chart::screw_line(sh, lo, hi) {
             return Ok(made);
         }
@@ -4955,7 +4956,7 @@ impl Chart {
     // velocity are constant along a ruling, so each angular root is
     // independent of height. In both cases the ruling sweeps a cylinder.
     // Screw rise is tangent to the ruling, changing only its height.
-    fn axial_ruling(sh: &ExactSheet) -> Option<(Surface, Self)> {
+    fn axial_ruling(sh: &ExactSheet, lo: f64, hi: f64) -> Option<(Surface, Self)> {
         let (origin, axis, time) = match sh.motion {
             Motion::Turn {
                 origin,
@@ -4970,25 +4971,29 @@ impl Chart {
             ),
             _ => return None,
         };
-        match &sh.map {
+        let screw = matches!(sh.motion, Motion::Screw { .. });
+        let bounded = match &sh.map {
             SheetMap::Graze {
                 form: ClosedForm::Line { .. },
                 surface: Surface::Plane(p),
                 still: None,
                 ..
-            } if p.frame.z.dot(axis) == 0. => (),
+            } if p.frame.z.dot(axis).abs() <= if screw { tol::ANGULAR } else { 0. } => screw,
             SheetMap::Graze {
                 form: ClosedForm::Across { .. },
                 surface: Surface::Cylinder(c),
                 still: None,
                 over: None,
                 ..
-            } if c.frame.z.cross(axis) == Vec3::ZERO => (),
+            } if c.frame.z.cross(axis) == Vec3::ZERO => false,
             _ => return None,
-        }
+        };
         let axis = axis.unit()?;
         let (at, _, along) = sh.d1(Vec2::ZERO)?;
-        if along.cross(axis) != Vec3::ZERO || along.dot(axis) == 0. {
+        let skew = along.cross(axis);
+        if along.dot(axis) == 0.
+            || (skew != Vec3::ZERO && (!bounded || skew.norm() > tol::ANGULAR * along.norm()))
+        {
             return None;
         }
         let arm = at - origin;
@@ -4997,14 +5002,27 @@ impl Chart {
             return None;
         }
         let frame = Frame::new(origin, axis, arm).ok()?;
-        Some((
-            Surface::Cylinder(Cylinder { frame, radius }),
-            Self::Generator {
-                origin: Vec2::new(0., arm.dot(axis)),
-                time,
-                across: Vec2::new(0., along.dot(axis)),
-            },
-        ))
+        let surface = Surface::Cylinder(Cylinder { frame, radius });
+        let chart = Self::Generator {
+            origin: Vec2::new(0., arm.dot(axis)),
+            time,
+            across: Vec2::new(0., along.dot(axis)),
+        };
+        // Under steady motion the plane's grazing line is fixed in body
+        // coordinates. At time zero its difference from the axial line
+        // is affine, so the endpoint errors bound the whole generator.
+        // The same screw carries both lines at every subsequent instant.
+        if bounded {
+            for y in [lo.min(sh.lo.y), hi.max(sh.hi.y)] {
+                let q = Vec2::new(0., y);
+                let uv = chart.to(q);
+                let error = surface.eval(uv.x, uv.y).dist(sh.point(q)?);
+                if !error.is_finite() || error > FIT {
+                    return None;
+                }
+            }
+        }
+        Some((surface, chart))
     }
 
     // A meridian is a circle with radial and axial basis vectors.
@@ -5324,7 +5342,7 @@ mod tests {
             };
             let mut count = 0;
             for sh in moving::all_sheets(&body, &motion).unwrap().unwrap() {
-                let Some((surface, chart)) = Chart::axial_ruling(&sh) else {
+                let Some((surface, chart)) = Chart::axial_ruling(&sh, sh.lo.y, sh.hi.y) else {
                     continue;
                 };
                 for q in [sh.lo, sh.hi, (sh.lo + sh.hi) * 0.5] {
@@ -5335,6 +5353,38 @@ mod tests {
             }
             assert_eq!(count, 2);
         }
+    }
+
+    #[test]
+    fn an_almost_axial_screw_ruling_needs_a_bound_over_its_full_length() {
+        let slope = tol::ANGULAR / 2.;
+        let frame = Frame::new(Vec3::X * 4., Vec3::X + Vec3::Z * slope, Vec3::Y).unwrap();
+        let body = crate::primitive::block(&frame, Vec3::new(1., 1., 1.), "box").unwrap();
+        let motion = Motion::Screw {
+            screw: crate::sweep::Helix {
+                origin: Vec3::ZERO,
+                axis: Vec3::Z,
+                rise: 0.5,
+                sign: 1.,
+            },
+            from: 0.,
+            to: 2.,
+        };
+        let mut checked = 0;
+        for sh in moving::all_sheets(&body, &motion).unwrap().unwrap() {
+            if let SheetMap::Graze {
+                surface: Surface::Plane(p),
+                ..
+            } = &sh.map
+                && p.frame.z.x.abs() > 0.5
+                && Chart::axial_ruling(&sh, -1., 1.).is_some()
+            {
+                let far = 2. * FIT / slope;
+                assert!(Chart::axial_ruling(&sh, -far, far).is_none());
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
     }
 
     #[test]

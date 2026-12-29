@@ -3,7 +3,9 @@
 ## Unreleased
 
 Axial edges swept around an inclined axis can share a cylindrical
-wall when their radii differ only by rounding.
+wall when their radii differ only by rounding. A plane's grazing
+line can retain a cylinder under a screw when its full length
+stays within the fitting tolerance of an axial line.
 
 Sweep verification reuses depth readings at identical points, times
 and search radii, and shares analytic projections across triangles
