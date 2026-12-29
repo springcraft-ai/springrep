@@ -765,6 +765,10 @@ impl<'a> Body<'a> {
             if winding != 0 || clear > within {
                 return winding != 0;
             }
+        } else if within >= 0. {
+            // With multiple images within_clear returns zero clearance
+            // on either side, so the proximity test always accepts.
+            return true;
         }
         let (inside, clear) = self.within_clear(f, uv);
         inside || clear <= within
