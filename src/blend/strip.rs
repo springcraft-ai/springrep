@@ -132,6 +132,7 @@ fn plane(origin: Point3, normal: Vec3) -> Result<Surface, String> {
 
 impl Lane {
     fn swept(
+        body: &Brep,
         s: &Section,
         o: &Outline,
         closes: [Close; 2],
@@ -208,6 +209,19 @@ impl Lane {
                         Some([_, on, out]) if wide || turn[k] >= out => turn[k] = turn[k].min(on),
                         None if wide => return Err(super::UNDER_END.into()),
                         _ => {}
+                    }
+                }
+                // Across an upright bent the other way the strips must run on to
+                // their contact crossing. Stop short of the meridian opposite the
+                // edge's middle, beyond which `locate` reads the other end.
+                if span + turn[0] + turn[1] >= TAU - 1e-3 {
+                    for k in 0..2 {
+                        if let Close::Kink { upright, .. } = closes[k]
+                            && let Some(&c) = body.edge_uses(upright).first()
+                            && super::run::bend(body, c, Some(o.radius)) == Some(!s.convex)
+                        {
+                            turn[k] = turn[k].min((PI - 0.5 * span - 1e-3).max(0.0));
+                        }
                     }
                 }
                 let total = span + turn[0] + turn[1];
@@ -1014,6 +1028,7 @@ pub(super) fn kink_tool(
         let mut reach = reaches(body, picked, sections, outlines, closes, i)?;
         reach[1 - [k, end][i]] = 0.;
         Lane::swept(
+            body,
             &sections[i],
             &outlines[i],
             closes[i],
@@ -1468,6 +1483,7 @@ pub(super) fn strips(
         let walls = [(a, 0), (b, 1)]
             .map(|(i, k)| cross_wall(body, picked, sections, outlines, closes, i, k, reach[k]));
         lanes.push(Lane::swept(
+            body,
             &run.section,
             &outlines[a],
             [closes[a][0], closes[b][1]],

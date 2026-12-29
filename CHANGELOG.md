@@ -36,6 +36,10 @@ its wider features, its narrower edges are read along the motion, and the
 solid has to hold what is read of them. A carve stops at its limit on cells
 while they are made.
 
+A rim fillet can now cross a slight inward kink beside a corner round
+barely larger than the fillet. It was refused when the extra sweep
+allowed for trimming would take the blend past a full turn (#1099).
+
 Filleting both edges of a narrow face with a ball too large for two
 rounds side by side no longer overflows the stack or returns a wrong
 solid. Two inside corners become one round, a step's outside round runs
