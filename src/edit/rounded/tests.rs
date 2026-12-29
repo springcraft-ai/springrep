@@ -142,6 +142,26 @@ fn an_l_prism_shrunk_rounds_its_concave_edge_both_ways() {
 }
 
 #[test]
+fn shrinking_a_step_clips_the_round_about_its_foot() {
+    let plate = prism(
+        &[
+            [0., 0.],
+            [20., 0.],
+            [20., 10.],
+            [10., 10.],
+            [10., 10.5],
+            [0., 10.5],
+        ],
+        10.,
+    );
+    let out = offset(&plate, -1., "o").unwrap();
+    // Above the 18 × 8 rectangle, take the part of a 9 × ½ strip outside
+    // the unit circle about (10, 10). The circle takes a 60° sector less a triangle.
+    let section = 18. * 8. + 9. * 0.5 - (PI / 6. - 3_f64.sqrt() / 8.);
+    close(measure::volume(&out), 8. * section);
+}
+
+#[test]
 fn a_torus_shrunk_is_the_torus_of_the_thinner_tube() {
     let t = primitive::torus(&Frame::WORLD, 10.0, 3.0, "t").unwrap();
     let out = offset(&t, -1.5, "o").unwrap();
