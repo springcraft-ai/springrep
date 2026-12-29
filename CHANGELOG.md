@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+A round made with `RimOther::Extend` leaves the face past the rim its own
+names, where that face could be named after the fillet, and is refused wherever
+another round of the same call runs in past that face, where one that only just
+did was cut away.
+
 STEP export now preserves midpoint-aligned periodic pcurves on tolerant
 periodic NURBS faces that are kept on their original surface, shifting loops by
 whole periods to stay within one turn instead of dropping their pcurves.

@@ -1045,7 +1045,7 @@ pub(super) fn fillet_in(
         Kind::Fillet { radius } => most.max(radius),
         Kind::Chamfer { setback, .. } => most.max(setback[0]),
     });
-    super::blend_extended(ctx, body, &rims, &sized, reach, feature, |padded| {
+    super::blend_extended(ctx, body, &rims, &sized, reach, |padded| {
         let carried: Option<Vec<EdgeId>> = ids
             .iter()
             .map(|&e| super::carried(body, e, padded))
