@@ -393,6 +393,9 @@ cavity at the axis beyond the tips' radius of curvature (#912).
 Growing a solid past the height of a cylindrical post clips the round
 about its original rim where it meets the grown base (#896).
 
+A fillet round the rim of two overlapping discs now runs far enough
+past each corner for its contact arcs to meet (#1096).
+
 A variable round can end on a sphere centered at the apex of its
 rolling cone, which clips the contact lines (#916).
 

@@ -1248,6 +1248,35 @@ fn onward(body: &Brep, picked: &[Picked], i: usize, k: usize) -> Result<Vec3, St
         .ok_or_else(|| "an edge with no tangent".into())
 }
 
+/// How far past the vertex a circular contact runs to meet another one, measured at
+/// the section's point nearest the axis, as in `Lane::swept`.
+fn circular_reach(
+    picked: &[Picked],
+    sections: &[Section],
+    outlines: &[Outline],
+    (i, k): (usize, usize),
+    other: usize,
+) -> Option<f64> {
+    let contact = |a: usize, b: usize| {
+        let s = &sections[a];
+        let Path::Ring { circle, .. } = s.path else {
+            return None;
+        };
+        let side = (0..2).find(|&c| picked[b].faces.contains(&picked[a].faces[c]))?;
+        let (dir, width) = outlines[a].reach[side];
+        let q = s.p + dir * width;
+        Some(crate::geom::Circle {
+            frame: circle.translated(circle.z * q.y),
+            radius: q.x,
+        })
+    };
+    let a = contact(i, other)?;
+    let at = sections[i].path.place(sections[i].p, k == 1);
+    let far = circles_crossing(&a, &contact(other, i)?, at)?;
+    let turn = (at - a.frame.origin).angle(far - a.frame.origin);
+    Some(turn * nearest_axis(&outlines[i].profile.loops[0].segments))
+}
+
 /// How far past each end a piece's section is swept so its strip can be trimmed there.
 fn reaches(
     body: &Brep,
@@ -1270,13 +1299,16 @@ fn reaches(
                     .map_err(|e| e.to_string())?
                     .1
             }
-            // At an acute angle a, even straight contacts meet r cot(a/2)
-            // past the vertex. Allow for the turn of the circular contact too.
+            // Straight contacts meet r cot(a/2) past the vertex at angle a.
+            // Two circular contacts can bend away from their tangents before they meet.
             Close::Kink { other, end, .. } => {
                 let a = onward(body, picked, i, k)?;
                 let b = onward(body, picked, other, end)?;
                 let r = outlines[i].radius.max(outlines[other].radius);
-                r * ((1. + a.dot(b)) / a.cross(b).norm().max(super::GLANCING)).max(1.)
+                let straight =
+                    r * ((1. + a.dot(b)) / a.cross(b).norm().max(super::GLANCING)).max(1.);
+                straight
+                    .max(circular_reach(picked, sections, outlines, (i, k), other).unwrap_or(0.))
             }
             Close::Hollow { other, .. } => {
                 // Past the other piece's wall by all of both sections, at the angle the edge
