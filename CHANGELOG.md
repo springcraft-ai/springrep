@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Measuring a spline face can now release rows of polynomial
+coefficients as integration moves across the surface. Moving
+the surface still carries the same coefficients with it.
+
 When joining two parts of a solid sweep, the union and the
 intersection used to check its volume can share the work of
 intersecting and splitting the input boundaries. Each operation
