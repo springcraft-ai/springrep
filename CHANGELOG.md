@@ -253,6 +253,10 @@ across a reversal of the intersection tangent (#874).
 A spline ending tangentially along a cylinder now keeps the shared
 boundary while tracing separate crossings of the same surfaces (#958).
 
+`Region::fillet` now follows both edges at an inside corner beside an
+arc. It could round the corner on the wrong side or refuse a fillet
+that fits (#1106).
+
 `check` reports an elliptical edge whose image jumps between sides of
 a circular extrusion without reaching its outline (#935).
 

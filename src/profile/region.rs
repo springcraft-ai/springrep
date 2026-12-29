@@ -828,7 +828,7 @@ fn round_corner(lp: &mut Loop, i: usize, radius: f64, na: &str, nb: &str) -> Res
     let ip = (i + n - 1) % n;
     let (p, q) = (lp.segs[ip].clone(), lp.segs[i].clone());
     let corner = q.geom.start();
-    let mut best: Option<(Vec2, f64, f64)> = None;
+    let mut best: Option<(f64, Geom, f64, f64)> = None;
     for op in parallels(&p.geom, radius) {
         for oq in parallels(&q.geom, radius) {
             for c in carrier_crossings(&op, &oq) {
@@ -837,31 +837,31 @@ fn round_corner(lp: &mut Loop, i: usize, radius: f64, na: &str, nb: &str) -> Res
                 let (dq, tq) = q.geom.closest(fq);
                 let on = dp <= tol::LINEAR && dq <= tol::LINEAR;
                 let apart = fp.dist(corner) > tol::LINEAR && fq.dist(corner) > tol::LINEAR;
-                if on && apart && best.is_none_or(|(b, _, _)| c.dist(corner) < b.dist(corner)) {
-                    best = Some((c, tp, tq));
+                let d = c.dist(corner);
+                if !on || !apart || best.as_ref().is_some_and(|b| b.0 <= d) {
+                    continue;
+                }
+                let (fp, fq) = (p.geom.at(tp), q.geom.at(tq));
+                let a0 = (fp.y - c.y).atan2(fp.x - c.x);
+                let arc = Geom::Arc {
+                    c,
+                    r: radius,
+                    a0,
+                    sweep: wrap((fq.y - c.y).atan2(fq.x - c.x) - a0),
+                };
+                if arc.tangent(0.0).dot(p.geom.tangent(tp)) > 0.0
+                    && arc.tangent(1.0).dot(q.geom.tangent(tq)) > 0.0
+                {
+                    best = Some((d, arc, tp, tq));
                 }
             }
         }
     }
-    let Some((c, tp, tq)) = best else {
+    let Some((_, arc, tp, tq)) = best else {
         return Err(Error::InvalidInput(format!(
             "a fillet of {radius} mm does not fit where {na} meets {nb}"
         )));
     };
-    let (fp, fq) = (p.geom.at(tp), q.geom.at(tq));
-    let a0 = (fp.y - c.y).atan2(fp.x - c.x);
-    let sweep = wrap((fq.y - c.y).atan2(fq.x - c.x) - a0);
-    let arc = Geom::Arc {
-        c,
-        r: radius,
-        a0,
-        sweep,
-    };
-    if arc.tangent(0.0).dot(p.geom.tangent(tp)) < 0.0 {
-        return Err(Error::Numerical(format!(
-            "the fillet where {na} meets {nb} turns against its edges"
-        )));
-    }
     let mut new = Vec::new();
     for (k, s) in lp.segs.iter().enumerate() {
         if k == ip {
