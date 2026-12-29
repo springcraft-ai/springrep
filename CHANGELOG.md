@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Axial edges swept around an inclined axis can share a cylindrical
+wall when their radii differ only by rounding.
+
 Sweep verification reuses depth readings at identical points, times
 and search radii, and shares analytic projections across triangles
 while keeping each triangle's own parameter hint. Mesh searches use

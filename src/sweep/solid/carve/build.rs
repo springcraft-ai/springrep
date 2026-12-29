@@ -541,7 +541,7 @@ impl Net<'_> {
                 .all(|&f| matches!(net.faces[f].surface, Surface::Plane(_)))
                 && net.local(s, (sh.lo + sh.hi) * 0.5)
         };
-        let mut homes: HashMap<u64, Vec<usize>> = HashMap::default();
+        let mut homes = std::collections::BTreeMap::<u64, Vec<usize>>::new();
         for (s, sh) in self.sheets.iter().enumerate() {
             let Some((Surface::Cylinder(c), angle)) = Self::axial(sh) else {
                 continue;
@@ -555,8 +555,13 @@ impl Net<'_> {
             else {
                 continue;
             };
-            let candidates = homes.entry(c.radius.to_bits()).or_default();
-            for &h in candidates.iter() {
+            // Equal radii can round apart in an inclined frame. Search
+            // positive radii in bit order, allowing for the subtraction,
+            // cross product and norm on each of the two arms.
+            let round = (16. * f64::EPSILON * (l.origin - c.frame.origin).norm()).min(FIT);
+            let lo = (c.radius - round).max(0.).to_bits();
+            let hi = (c.radius + round).to_bits();
+            for &h in homes.range(lo..=hi).flat_map(|(_, ids)| ids) {
                 let other = &self.sheets[h];
                 let Some((Surface::Cylinder(d), _)) = Self::axial(other) else {
                     continue;
@@ -577,6 +582,19 @@ impl Net<'_> {
                 let delta = l.origin - m.origin - c.frame.z * (phase * rise);
                 let shift = Vec2::new(phase, delta.dot(m.dir) / m.dir.dot(m.dir));
                 let scale = l.dir.dot(m.dir) / m.dir.dot(m.dir);
+                // At a fixed time the difference of the two maps is
+                // affine along the strip. Advancing both times applies
+                // the same isometry, so the two ends bound it throughout.
+                if c.radius != d.radius
+                    && ![sh.lo.y, sh.hi.y].into_iter().all(|y| {
+                        let q = Vec2::new(0., y);
+                        sh.point(q)
+                            .zip(other.point(shift + Vec2::new(0., scale * y)))
+                            .is_some_and(|(p, r)| p.dist(r) <= round)
+                    })
+                {
+                    continue;
+                }
                 if (1.0 + phase.abs()) * angle.abs() >= 2.0 * PI {
                     // In the unrolled chart, one turn shifts the
                     // generator height by minus the pitch. When all
@@ -624,7 +642,7 @@ impl Net<'_> {
                 break;
             }
             if self.charts[s].is_none() {
-                candidates.push(s);
+                homes.entry(c.radius.to_bits()).or_default().push(s);
             }
         }
     }

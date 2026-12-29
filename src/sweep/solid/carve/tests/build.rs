@@ -288,6 +288,21 @@ fn rising_motion(from: f64, turn: f64, rise: f64) -> Motion {
 }
 
 #[test]
+fn a_small_radial_step_keeps_two_screw_strips_separate() {
+    let motion = rising_motion(0., TAU, 4. / TAU);
+    for offset in [0., -tol::LINEAR, tol::LINEAR] {
+        let frame = Frame::WORLD.translated(Vec3::new(2., -0.5 + offset, 0.));
+        let body = block(&frame, Vec3::new(1., 1., 1.), "bar").unwrap();
+        moved(&Ctx::NONE, &body, &motion, &mut |stock| {
+            let net = stock.net(0.1)?;
+            assert_eq!(net.charts.iter().any(Option::is_some), offset == 0.);
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
 fn a_full_turn_can_share_a_chart_only_when_the_other_lifts_are_clear() {
     use super::super::walk::Net;
     use crate::sweep::solid::moving::all_sheets;
@@ -2053,6 +2068,39 @@ mod event_tests {
 
     fn named(run: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> crate::Result<Brep> {
         super::super::super::events::sweep(run, body, motion, feature, &mut Report::default())
+    }
+
+    #[test]
+    fn two_outer_edges_of_an_inclined_screw_share_a_cylinder() {
+        let f = Frame::new(V::ZERO, V::new(1., 2., 2.), V::new(2., -2., 1.)).unwrap();
+        let (b, c, w, height) = (2.5_f64, 3.5_f64, 0.5_f64, 1.);
+        let base = f.translated(f.x * b - f.y * w + f.z * 2.);
+        let body = block(&base, V::new(c - b, 2. * w, height), "bar").unwrap();
+        let (h, travel) = (4. / TAU, 2. * TAU);
+        let motion = Motion::Screw {
+            screw: crate::sweep::Helix {
+                origin: V::ZERO,
+                axis: f.z,
+                rise: h,
+                sign: 1.,
+            },
+            from: 0.,
+            to: travel,
+        };
+        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&swept);
+        // At radius r the source spans angles ±[l,u]. In (angle,z−h*angle)
+        // the sweep adds travel times the projected height (height+2hu),
+        // and fills a gap 2l over the common height height−2hl beyond c.
+        // Integrate against r dr; u switches from acos(b/r) to asin(w/r)
+        // at hypot(b,w), and l = acos(c/r) beyond c. Turns are disjoint.
+        let r = c.hypot(w);
+        let a = (w / c).atan();
+        let y = r * r * a;
+        let projected = height * (r * r - b * b) / 2. + h * (y + w * (c - 2. * b));
+        let gap = height * (y - c * w) - 2. * h * (y * a - 2. * c * (w * a - c * (r / c).ln()));
+        let want = 2. * w * height * (c - b) + travel * projected + gap;
+        volume_within(&swept, want, tol::LINEAR / height * want);
     }
 
     #[test]
