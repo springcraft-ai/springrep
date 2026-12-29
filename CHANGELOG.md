@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A straight edge shared by two planes can now slide along itself
+when the motion follows a parameter line of either plane. The
+sweep extends the shared edge by the distance travelled.
+
 Straight paths traced by vertices and grazing points on sliding
 edges can now remain lines through assembly. This avoids fitting
 a spline through closely spaced samples near an endpoint.

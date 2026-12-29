@@ -1102,6 +1102,27 @@ mod event_tests {
     use crate::{check, math::Frame, primitive::block};
 
     #[test]
+    fn a_slide_extends_the_common_trim_of_two_held_planes() {
+        let frame = Frame::WORLD.translated(V::new(-2., 3., -1.));
+        let body = block(&frame, V::new(2., 3., 4.), "bar").unwrap();
+        for (axis, length) in [(V::X, 2.), (V::Y, 3.), (V::Z, 4.)] {
+            for travel in [-1., 5.] {
+                let motion = Motion::Slide(axis * travel);
+                let swept =
+                    sweep(&Ctx::NONE, &body, &motion, "slide", &mut Report::default()).unwrap();
+                assert_eq!(check::check(&swept), []);
+                let want = 24. * (1. + travel.abs() / length);
+                assert!((crate::measure::volume(&swept) / want - 1.).abs() < tol::LINEAR / length);
+                assert!(
+                    swept
+                        .face_ids()
+                        .all(|f| matches!(swept.face(f).surface, Surface::Plane(_)))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_transverse_slide_joins_two_cones_at_their_widest_circle() {
         use crate::{math::Vec2, profile::Profile};
         use std::f64::consts::{PI, TAU};

@@ -120,8 +120,7 @@ pub(super) struct FaceRec {
     /// Of a held face, the first of those held in the same surface with the solid on the same
     /// side: what any of them covers lies on that one's sheet. Of any other, itself.
     pub home: usize,
-    /// Of a held spline face whose surface has been continued past it ([`slid`]), how the motion
-    /// runs over its parameters.
+    /// How the motion runs over a continued spline or a held plane's parameters.
     pub flow: Option<slid::Flow>,
     /// Of any other, the instant the motion holds it in its own surface for that instant alone,
     /// where it does. Its rate along its normal is then `τ` less that instant times another, which
@@ -1085,7 +1084,34 @@ impl<'a> Net<'a> {
                 seams.insert(id, fa);
                 continue;
             }
-            let flows = [fa, fb].iter().any(|&f| faces[f].flow.is_some());
+            let mut flows = [fa, fb]
+                .iter()
+                .any(|&f| faces[f].flow.is_some() && matches!(faces[f].surface, Surface::Nurbs(_)));
+            // On a plane the parameter lines already extend without
+            // limit. A translation along one of them takes a parallel
+            // straight trim through exactly the interval of its ends.
+            if faces[fa].held
+                && faces[fb].held
+                && let (crate::sweep::Motion::Slide(d), Curve::Line(l)) = (carve.motion, curve)
+                && l.dir.cross(*d) == Vec3::ZERO
+                && let (Surface::Plane(a), Surface::Plane(b)) =
+                    (&faces[fa].surface, &faces[fb].surface)
+                && a.frame.z.cross(b.frame.z).norm() > tol::TANGENT
+            {
+                for f in [fa, fb] {
+                    let Surface::Plane(p) = &faces[f].surface else {
+                        continue;
+                    };
+                    for (along_u, axis) in [(true, p.frame.x), (false, p.frame.y)] {
+                        let ahead = d.dot(axis);
+                        if axis.cross(*d) == Vec3::ZERO && ahead.abs() > tol::LINEAR {
+                            faces[f].flow = Some(slid::Flow { along_u, ahead });
+                            flows = true;
+                            break;
+                        }
+                    }
+                }
+            }
             if faces[fa].held && faces[fb].held && !flows {
                 return Err(unsupported(
                     "an edge that slides along itself, between two faces held in their own surfaces",
