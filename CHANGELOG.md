@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+When measuring area and volume, idle workers can help integrate
+long spline boundaries. The results are summed in edge order.
+
 Parallel cylindrical faces keep separate grazing surfaces when
 their end orbits coincide, so a rounded corner can turn past a
 matching corner without starting a spurious intersection.
