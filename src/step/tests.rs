@@ -8946,3 +8946,155 @@ fn an_edge_given_a_curve_between_its_faces_drops_the_old_pcurve() {
     let off = of_top(&imp.brep);
     assert!(off.abs() < a * d, "top off by {off:e} mm²");
 }
+
+#[test]
+fn tolerant_read_splits_bowed_long_edge_at_both_short_corners_and_preserves_sources() {
+    use crate::geom::NurbsSurface;
+    use crate::sew::{Piece, Span, sew};
+
+    // Two-tier 10 x 10 x 10 mm block (z in [0, 5] and [5, 10]) with 4e-3 mm corner bevels at
+    // (0, 0) and (10, 0). Along z = 5, the ~9.992 mm front edge meets two short (~5.66e-3 mm)
+    // bevel edges at its ends and borders two coplanar front faces: `front_low` (exact plane
+    // y = 0) and `front_high` (replaced with a cubic NURBS surface bowing in -y by `bow_mid` at
+    // x = 5 and `bow_ends` at both ends).
+    let c = 4e-3_f64;
+    let ring = [
+        (c, 0.0),
+        (10.0 - c, 0.0),
+        (10.0, c),
+        (10.0, 10.0),
+        (0.0, 10.0),
+        (0.0, c),
+    ];
+    let at = |i: usize, z: f64| Vec3::new(ring[i % 6].0, ring[i % 6].1, z);
+    let line = |p: Vec3, q: Vec3| Span::line(p, q).unwrap();
+    let mut pieces = vec![
+        Piece::planar(
+            vec![
+                (0..6)
+                    .rev()
+                    .map(|i| line(at(i + 1, 0.0), at(i, 0.0)))
+                    .collect(),
+            ],
+            "bottom",
+        )
+        .unwrap(),
+        Piece::planar(
+            vec![(0..6).map(|i| line(at(i, 10.0), at(i + 1, 10.0))).collect()],
+            "top",
+        )
+        .unwrap(),
+    ];
+    for (tier, (z0, z1)) in [(0.0, 5.0), (5.0, 10.0)].into_iter().enumerate() {
+        for i in 0..6 {
+            let quad = [
+                line(at(i, z0), at(i + 1, z0)),
+                line(at(i + 1, z0), at(i + 1, z1)),
+                line(at(i + 1, z1), at(i, z1)),
+                line(at(i, z1), at(i, z0)),
+            ];
+            let label = if tier == 1 && i == 0 {
+                "front_high".to_string()
+            } else {
+                format!("side_{tier}_{i}")
+            };
+            pieces.push(Piece::planar(vec![quad.to_vec()], &label).unwrap());
+        }
+    }
+    let base = sew(&pieces, crate::tol::LINEAR, "box").unwrap();
+    assert_eq!(check::check(&base), []);
+    let front_high_fid = base
+        .face_ids()
+        .find(|&f| base.face(f).names.iter().any(|n| n.face == "front_high"))
+        .unwrap();
+
+    let make_step = |bow_mid: f64, bow_ends: f64, stated: f64| {
+        let mut b = base.clone();
+        // Cubic Bezier control points in u so the midpoint (u = 0.5) bows by `bow_mid` in -y:
+        // B(0.5) = 0.25 * bow_ends + 0.75 * y_inner => y_inner = (4 * bow_mid - bow_ends) / 3.
+        let y_inner = (4.0 * bow_mid - bow_ends) / 3.0;
+        let ys = [bow_ends, y_inner, y_inner, bow_ends];
+        let us = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+        let mut net = Vec::new();
+        for (&u, &by) in us.iter().zip(&ys) {
+            let x = c + (10.0 - 2.0 * c) * u;
+            net.push(Vec3::new(x, -by, 5.0));
+            net.push(Vec3::new(x, -by, 10.0));
+        }
+        let patch = NurbsSurface::new(
+            (3, 1),
+            (vec![0., 0., 0., 0., 1., 1., 1., 1.], vec![0., 0., 1., 1.]),
+            (4, 2),
+            net,
+            None,
+        )
+        .unwrap();
+        b.face_mut(front_high_fid).surface = Surface::Nurbs(Box::new(patch));
+        with_uncertainty(&write(&b, "beveled").unwrap(), stated)
+    };
+
+    // 1. Mid-span gap only (`bow_mid = 4e-3`, `bow_ends = 0`): the front z = 5 edge splits at
+    //    both short bevel corners into 3 pieces, assemble passes full check + meshing, and every
+    //    split piece keeps the original file EDGE_CURVE id in `edge_sources` while split vertices
+    //    have empty `vertex_sources`.
+    let good_step = make_step(4e-3, 0.0, 0.01);
+    let imp = read(good_step.as_bytes(), "beveled_good").unwrap();
+    assert!(imp.rejected.is_empty(), "rejected: {:?}", imp.rejected);
+    assert!(!imp.tolerant.is_empty());
+    assert_eq!(check::check(&imp.brep), []);
+    assert_eq!(imp.brep.solid_ids().count(), 1);
+    let m = crate::mesh::tessellate(&imp.brep, &crate::mesh::MeshOptions::within(0.05))
+        .expect("split tolerant solid should mesh cleanly");
+    assert!(!m.triangles.is_empty());
+
+    let mid_front_edges: Vec<_> = imp
+        .brep
+        .edge_ids()
+        .filter(|&e| {
+            let ed = imp.brep.edge(e);
+            let ps = imp.brep.vertex(ed.start).point;
+            let pe = imp.brep.vertex(ed.end).point;
+            (ps.z - 5.0).abs() < 1e-2
+                && (pe.z - 5.0).abs() < 1e-2
+                && ps.y.abs() < 1e-2
+                && pe.y.abs() < 1e-2
+                && (pe.x - ps.x).abs() > 0.01
+        })
+        .collect();
+    assert_eq!(
+        mid_front_edges.len(),
+        3,
+        "front z = 5 edge should split at both short corners into 3 pieces"
+    );
+    let src0 = imp.edge_sources[mid_front_edges[0].index()].clone();
+    assert_eq!(src0.len(), 1);
+    for &e in &mid_front_edges[1..] {
+        assert_eq!(imp.edge_sources[e.index()], src0);
+    }
+    let split_verts = imp
+        .brep
+        .vertex_ids()
+        .filter(|&v| imp.vertex_sources[v.index()].is_empty())
+        .count();
+    assert_eq!(
+        split_verts, 2,
+        "expected 2 reader-made split vertices on the front z = 5 edge"
+    );
+    let expected_vol =
+        1000.0 - 2.0 * 0.5 * c * c * 10.0 + (10.0 - 2.0 * c) * 5.0 * (2.0 / 3.0 * 4e-3);
+    assert!(
+        (measure::volume(&imp.brep) - expected_vol).abs() < 0.05,
+        "vol {} vs {expected_vol}",
+        measure::volume(&imp.brep)
+    );
+
+    // 2. Gap reaches the corner vertices past `MAX_HEAL` (`bow_ends = 0.06`): neither splitting
+    //    nor healing can save the short corners, so `read` must refuse the solid.
+    let bad_step = make_step(0.08, 0.06, 0.1);
+    let imp_bad = read(bad_step.as_bytes(), "beveled_bad").unwrap();
+    assert!(
+        !imp_bad.rejected.is_empty(),
+        "un-splittable solid must be refused"
+    );
+    assert_eq!(imp_bad.brep.solid_ids().count(), 0);
+}

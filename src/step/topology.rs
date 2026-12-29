@@ -2634,7 +2634,7 @@ fn start_at(raw: &Raw, uses: &mut [Use], v: usize) {
 /// Splits edge `e` of `raw` at its parameter `t`, after the read, into itself up to a new vertex
 /// there and a new edge on from it, and gives every face's bounds both in its place. Returns the
 /// vertex and the new edge.
-fn split_read_edge(raw: &mut Raw, e: usize, t: f64) -> (usize, usize) {
+pub(super) fn split_read_edge(raw: &mut Raw, e: usize, t: f64) -> (usize, usize) {
     let edge = raw.edges[e].clone();
     raw.points.push(edge.curve.eval(t));
     raw.vertex_ids.push(edge.id);
@@ -2748,6 +2748,102 @@ fn dropping_one_pcurve_keeps_other_pcurves_on_the_same_edge() {
     raw.pcurves.insert(7, vec![keep.clone(), drop]);
     let builder = Builder::new(&raw, &[(0.0, 1.0)], &[], &[(0, 1)]);
     assert_eq!(builder.pcurves[0], vec![keep]);
+}
+
+#[test]
+fn splitting_a_tolerant_edge_keeps_its_pcurve_choices_in_builder() {
+    use crate::geom::NurbsSurface;
+
+    let patch = |bow: f64| {
+        let us = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+        let mut net = Vec::new();
+        for &u in &us {
+            let x = 10.0 * u;
+            let z = bow * 4.0 * u * (1.0 - u);
+            net.push(Vec3::new(x, -1.0, z));
+            net.push(Vec3::new(x, 1.0, z));
+        }
+        Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (3, 1),
+                (vec![0., 0., 0., 0., 1., 1., 1., 1.], vec![0., 0., 1., 1.]),
+                (4, 2),
+                net,
+                None,
+            )
+            .unwrap(),
+        ))
+    };
+    let mut raw = Raw {
+        points: vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(0.0, 4e-3, 0.0),
+        ],
+        vertex_ids: vec![1, 2, 3],
+        ..Raw::default()
+    };
+    for (id, bow) in [(10, -2e-3), (11, 2e-3), (12, 0.0)] {
+        raw.faces.push(RawFace {
+            id,
+            name: String::new(),
+            surface: patch(bow),
+            reversed: false,
+            bounds: vec![],
+            points: vec![],
+        });
+    }
+    raw.surface_ids.insert(10, 100);
+    raw.surface_ids.insert(11, 101);
+    raw.surface_ids.insert(12, 102);
+    raw.edges.push(RawEdge {
+        id: 20,
+        curve: Curve::Line(Line {
+            origin: Point3::ZERO,
+            dir: Vec3::X,
+        }),
+        start: 0,
+        end: 1,
+        faces: vec![0, 1, 2],
+        sources: vec![],
+    });
+    raw.edges.push(RawEdge {
+        id: 21,
+        curve: Curve::Line(Line {
+            origin: Point3::ZERO,
+            dir: Vec3::Y,
+        }),
+        start: 0,
+        end: 2,
+        faces: vec![0],
+        sources: vec![],
+    });
+    let tight_pc = PCurve::Affine {
+        origin: Vec2::new(0.0, 0.5),
+        dir: Vec2::new(0.1, 0.0),
+    };
+    let loose_pc = PCurve::Affine {
+        origin: Vec2::new(0.0, 0.5 + 3e-3),
+        dir: Vec2::new(0.1, 0.0),
+    };
+    let over_stated_pc = PCurve::Affine {
+        origin: Vec2::new(0.0, 0.5),
+        dir: Vec2::new(0.1, 7.5e-4),
+    };
+    raw.pcurves.insert(
+        20,
+        vec![
+            (102, tight_pc.clone()),
+            (101, loose_pc),
+            (100, over_stated_pc),
+        ],
+    );
+
+    let t = heal::tolerate(&Ctx::NONE, &mut raw, Some(0.01)).unwrap();
+    assert_eq!(raw.edges.len(), 3);
+    let builder = Builder::new(&raw, &t.ranges, &t.replaced, &t.dropped_pcurves);
+    assert_eq!(builder.pcurves[0], vec![(102, tight_pc.clone())]);
+    assert_eq!(builder.pcurves[2], vec![(102, tight_pc)]);
 }
 
 /// Moves the cap seam of bound `k` of face `f`, just turned, to the other pole. A sphere face
@@ -3153,10 +3249,11 @@ fn built(
     let turned = agree_senses(&mut file)?;
     file.stated = uncertainty.filter(|&u| u > tol::LINEAR);
     let names = || file.faces.iter().map(|f| (f.id, f.name.clone())).collect();
-    let sources = || {
-        let edges = file.edges.iter().map(|e| e.sources.clone()).collect();
-        (edges, file.vertex_sources.clone())
+    let sources_of = |r: &Raw| {
+        let edges = r.edges.iter().map(|e| e.sources.clone()).collect();
+        (edges, r.vertex_sources.clone())
     };
+    let sources = || sources_of(&file);
     #[cfg(test)]
     LOOSE_PROBE.with_borrow_mut(|probe| {
         if let Some(found) = probe {
@@ -3215,12 +3312,12 @@ fn built(
             .map_err(|t| format!("kept as the file has it, {t}"))
             .and_then(|t| {
                 assemble(ctx, &raw, &t.ranges, Some(&t))
-                    .map(|b| (b, t.moved))
+                    .map(|b| (b, sources_of(&raw), t.moved))
                     .map_err(|e| format!("kept as the file has it, with local tolerances: {e}"))
             })
     };
     let t = match tolerant(&file) {
-        Ok((b, moved)) if !only_loose() => return Ok((b, names(), sources(), moved, turned)),
+        Ok((b, srcs, moved)) if !only_loose() => return Ok((b, names(), srcs, moved, turned)),
         Ok(_) => String::from("kept as the file has it, which the test sets aside"),
         Err(t) => t,
     };
@@ -3238,8 +3335,8 @@ fn built(
             // A move past what the file states is reported, as an exact heal's is: only
             // [`heal::MAX_HEAL`] refuses one.
             let l = match tolerant(&loose) {
-                Ok((b, moved)) => {
-                    return Ok((b, names(), sources(), farther(healed, moved), turned));
+                Ok((b, srcs, moved)) => {
+                    return Ok((b, names(), srcs, farther(healed, moved), turned));
                 }
                 Err(l) => l,
             };

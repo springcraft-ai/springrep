@@ -1699,6 +1699,7 @@ fn pcurve_gaps(
     let mut dropped = Vec::new();
     for (idx, (id, pc)) in given.iter().enumerate() {
         let mut pc_worst: Option<f64> = None;
+        let mut over_stated = false;
         for &f in faces {
             let face = &raw.faces[f];
             if !matches!(face.surface, Surface::Nurbs(_)) {
@@ -1717,9 +1718,13 @@ fn pcurve_gaps(
                 .fold(0.0, f64::max);
             if gap <= stated {
                 pc_worst = Some(pc_worst.map_or(gap, |w| w.max(gap)));
+            } else {
+                over_stated = true;
             }
         }
-        if let Some(gap) = pc_worst {
+        if over_stated {
+            dropped.push(idx);
+        } else if let Some(gap) = pc_worst {
             if too_wide(gap) {
                 dropped.push(idx);
             } else {
@@ -1927,6 +1932,326 @@ pub(super) fn edge_length(c: &Curve, r: (f64, f64)) -> f64 {
     (0..32).map(|k| at(k).dist(at(k + 1))).sum()
 }
 
+/// The parameter on `c` inside `(r.0, r.1)` at arc length `target` from `r.0` (`from_start`) or
+/// `r.1` (`!from_start`), marching across `c`'s knot spans and bisecting on `edge_length`.
+fn split_param_at_length(c: &Curve, r: (f64, f64), from_start: bool, target: f64) -> Option<f64> {
+    if !(target > 0.0 && r.1 > r.0) {
+        return None;
+    }
+    let mut knots = vec![r.0];
+    for t in c.breakpoints(r.0, r.1) {
+        if t > r.0 && t < r.1 {
+            knots.push(t);
+        }
+    }
+    knots.push(r.1);
+    knots.sort_by(f64::total_cmp);
+    knots.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * (r.1 - r.0));
+    let spans = knots.len().saturating_sub(1).max(1);
+    let per_span = 128usize.div_ceil(spans).max(4);
+    let mut params = Vec::with_capacity(spans * per_span + 1);
+    params.push(knots[0]);
+    for w in knots.windows(2) {
+        for k in 1..=per_span {
+            params.push(w[0] + (w[1] - w[0]) * (k as f64 / per_span as f64));
+        }
+    }
+    if !from_start {
+        params.reverse();
+    }
+    let mut acc = 0.0;
+    let mut prev_t = params[0];
+    let mut prev_p = c.eval(prev_t);
+    let mut bracket = None;
+    for &cur_t in &params[1..] {
+        let cur_p = c.eval(cur_t);
+        let seg = prev_p.dist(cur_p);
+        if acc + seg >= target && seg > 0.0 {
+            bracket = Some((prev_t, cur_t));
+            break;
+        }
+        acc += seg;
+        prev_t = cur_t;
+        prev_p = cur_p;
+    }
+    let (mut lo, mut hi) = bracket?;
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        let sub = if from_start { (r.0, mid) } else { (mid, r.1) };
+        if edge_length(c, sub) < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let t = 0.5 * (lo + hi);
+    (t > r.0 && t < r.1).then_some(t)
+}
+
+/// The gap of edge `e` over sub-range `sub`, keeping the exact curve and pcurve choices already
+/// decided for the whole edge (`is_replaced` and `dropped_for_e`).
+fn sub_edge_gap(
+    raw: &Raw,
+    e: usize,
+    faces: &[usize],
+    sub: (f64, f64),
+    stated: Option<f64>,
+    is_replaced: bool,
+    dropped_for_e: &[usize],
+) -> f64 {
+    let edge = &raw.edges[e];
+    if is_replaced {
+        return faces
+            .iter()
+            .map(|&f| curve_gap(&edge.curve, sub, &raw.faces[f].surface))
+            .fold(0.0, f64::max);
+    }
+    let curve_g = faces
+        .iter()
+        .map(|&f| {
+            curve_gap_with(&edge.curve, sub, &raw.faces[f].surface, |t| {
+                file_distance(raw, e, f, t, dropped_for_e).unwrap_or(f64::INFINITY)
+            })
+        })
+        .fold(0.0, f64::max);
+    let mut kept_pg: f64 = 0.0;
+    if let Some(s) = stated
+        && let Some(given) = raw.pcurves.get(&edge.id)
+    {
+        let mut ts = sample_params(&edge.curve, sub, 8);
+        ts.extend((1..64).map(|k| sub.0 + (sub.1 - sub.0) * k as f64 / 64.0));
+        for (idx, (id, pc)) in given.iter().enumerate() {
+            if dropped_for_e.contains(&idx) {
+                continue;
+            }
+            for &f in faces {
+                let face = &raw.faces[f];
+                if !matches!(face.surface, Surface::Nurbs(_)) {
+                    continue;
+                }
+                if raw.surface_ids.get(&face.id) != Some(id) {
+                    continue;
+                }
+                let g = ts
+                    .iter()
+                    .map(|&t| {
+                        file_uv(pc, t).map_or(f64::INFINITY, |uv| {
+                            face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(t))
+                        })
+                    })
+                    .fold(0.0, f64::max);
+                if g <= s {
+                    kept_pg = kept_pg.max(g);
+                }
+            }
+        }
+    }
+    curve_g.max(kept_pg)
+}
+
+/// Splits long incident edges of vertex `v` near `v` where `v` itself meets its faces and edge
+/// ends within `MAX_SHARE * shortest[v]`, so a wider interior gap further along a long edge does
+/// not inflate `v`'s tolerance past `MAX_SHARE` of a short edge ending at `v`. Every split piece
+/// keeps the whole edge's curve, pcurve choices, and file edge sources, and is accepted only when
+/// every piece and the new split vertex satisfy `MAX_SHARE`.
+#[allow(clippy::too_many_arguments)]
+fn try_split_for_vertex(
+    raw: &mut Raw,
+    v: usize,
+    stated: Option<f64>,
+    ranges: &mut Vec<(f64, f64)>,
+    edges: &mut Vec<f64>,
+    replaced: &mut Vec<usize>,
+    dropped_pcurves: &mut Vec<(usize, usize)>,
+    shortest: &[f64],
+) -> bool {
+    let widened = |gap: f64| {
+        if gap <= tol::LINEAR {
+            tol::LINEAR
+        } else {
+            GAP_MARGIN * gap
+        }
+    };
+    let budget = MAX_SHARE * shortest[v];
+    let p = raw.points[v];
+    let mut offending = Vec::new();
+    for e in 0..raw.edges.len() {
+        let edge = &raw.edges[e];
+        if edge.start != v && edge.end != v {
+            continue;
+        }
+        let r = ranges[e];
+        let at = if edge.start == v { r.0 } else { r.1 };
+        let mut faces = edge.faces.clone();
+        faces.sort_unstable();
+        faces.dedup();
+        let own = faces
+            .iter()
+            .map(|&f| surface_gap(&raw.faces[f].surface, p))
+            .fold(edge.curve.eval(at).dist(p), f64::max);
+        if widened(own) > budget {
+            return false;
+        }
+        if edges[e] > budget {
+            offending.push(e);
+        }
+    }
+    if offending.is_empty() {
+        return false;
+    }
+
+    struct SplitPlan {
+        edge: usize,
+        t_split: f64,
+        t_first: f64,
+        t_second: f64,
+        is_replaced: bool,
+        dropped_for_e: Vec<usize>,
+    }
+
+    let mut plans: Vec<SplitPlan> = Vec::new();
+    for &e in &offending {
+        let edge = &raw.edges[e];
+        if edge.start == edge.end {
+            return false;
+        }
+        let r = ranges[e];
+        let len = edge_length(&edge.curve, r);
+        // Each half at the new split vertex must be long enough to carry `edges[e]`.
+        let min_d = (edges[e] / MAX_SHARE) * 1.05;
+        if len < 2.0 * min_d {
+            return false;
+        }
+        let from_start = edge.start == v;
+        let mut faces = edge.faces.clone();
+        faces.sort_unstable();
+        faces.dedup();
+        let is_replaced = replaced.contains(&e);
+        let dropped_for_e: Vec<usize> = dropped_pcurves
+            .iter()
+            .filter(|&&(ei, _)| ei == e)
+            .map(|&(_, idx)| idx)
+            .collect();
+        let mut chosen = None;
+        for factor in [1.06, 1.15, 1.25] {
+            let target = edges[e] / MAX_SHARE * factor;
+            if target < min_d || len - target < min_d {
+                continue;
+            }
+            let Some(t_split) = split_param_at_length(&edge.curve, r, from_start, target) else {
+                continue;
+            };
+            let sub_first = (r.0, t_split);
+            let sub_second = (t_split, r.1);
+            let len_first = edge_length(&edge.curve, sub_first);
+            let len_second = edge_length(&edge.curve, sub_second);
+            let gap_first = sub_edge_gap(
+                raw,
+                e,
+                &faces,
+                sub_first,
+                stated,
+                is_replaced,
+                &dropped_for_e,
+            );
+            let gap_second = sub_edge_gap(
+                raw,
+                e,
+                &faces,
+                sub_second,
+                stated,
+                is_replaced,
+                &dropped_for_e,
+            );
+            let t_first = widened(gap_first);
+            let t_second = widened(gap_second);
+            let (t_near, len_near, t_far, len_far) = if from_start {
+                (t_first, len_first, t_second, len_second)
+            } else {
+                (t_second, len_second, t_first, len_first)
+            };
+            let p_split = edge.curve.eval(t_split);
+            let split_face_gap = faces
+                .iter()
+                .map(|&f| surface_gap(&raw.faces[f].surface, p_split))
+                .fold(0.0, f64::max);
+            let t_vsplit = t_first.max(t_second).max(widened(split_face_gap));
+            let ok_near = len_near >= shortest[v]
+                && t_near <= budget
+                && (t_near <= tol::LINEAR || t_near <= MAX_SHARE * len_near);
+            let ok_far = t_far <= tol::LINEAR || t_far <= MAX_SHARE * len_far;
+            let ok_vsplit =
+                t_vsplit <= tol::LINEAR || t_vsplit <= MAX_SHARE * len_near.min(len_far);
+            if ok_near && ok_far && ok_vsplit {
+                chosen = Some(SplitPlan {
+                    edge: e,
+                    t_split,
+                    t_first,
+                    t_second,
+                    is_replaced,
+                    dropped_for_e: dropped_for_e.clone(),
+                });
+                break;
+            }
+        }
+        let Some(plan) = chosen else {
+            return false;
+        };
+        plans.push(plan);
+    }
+
+    for plan in plans {
+        let r = ranges[plan.edge];
+        let (_, half) = super::topology::split_read_edge(raw, plan.edge, plan.t_split);
+        if let Some(&h) = raw.held_edges.get(&plan.edge) {
+            raw.held_edges.insert(half, h);
+        }
+        ranges[plan.edge] = (r.0, plan.t_split);
+        ranges.push((plan.t_split, r.1));
+        edges[plan.edge] = plan.t_first;
+        edges.push(plan.t_second);
+        if plan.is_replaced {
+            replaced.push(half);
+        }
+        for idx in plan.dropped_for_e {
+            dropped_pcurves.push((half, idx));
+        }
+    }
+    true
+}
+
+/// Recomputes each vertex's tolerance and shortest incident edge from the current `raw`, `ranges`,
+/// and `edges`.
+fn recompute_vertices(raw: &Raw, ranges: &[(f64, f64)], edges: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let widened = |gap: f64| {
+        if gap <= tol::LINEAR {
+            tol::LINEAR
+        } else {
+            GAP_MARGIN * gap
+        }
+    };
+    let mut vertices = vec![tol::LINEAR; raw.points.len()];
+    let mut shortest = vec![f64::INFINITY; raw.points.len()];
+    for (e, edge) in raw.edges.iter().enumerate() {
+        let r = ranges[e];
+        let length = edge_length(&edge.curve, r);
+        let t = edges[e];
+        let mut faces = edge.faces.clone();
+        faces.sort_unstable();
+        faces.dedup();
+        for (v, at) in [(edge.start, r.0), (edge.end, r.1)] {
+            let p = raw.points[v];
+            let far = faces
+                .iter()
+                .map(|&f| surface_gap(&raw.faces[f].surface, p))
+                .fold(edge.curve.eval(at).dist(p), f64::max);
+            vertices[v] = vertices[v].max(t).max(widened(far));
+            shortest[v] = shortest[v].min(length);
+        }
+    }
+    (vertices, shortest)
+}
+
 /// Keeps a solid's geometry as the file has it where healing could not make it meet within
 /// [`tol::LINEAR`]: each edge and vertex that misses its faces by more gets a local tolerance that
 /// holds the gap it measures, as the exporting system's own does. What the file states as its
@@ -2033,6 +2358,30 @@ pub(super) fn tolerate(
         }
         let edge = &raw.edges[e];
         let t = widened(gap);
+        if stated.is_none()
+            && replaced.last() != Some(&e)
+            && let Some(given) = raw.pcurves.get(&edge.id)
+        {
+            // When `stated` is absent, drop any file NURBS pcurve that misses past `t` on the
+            // whole edge so splitting cannot accept it on one piece while rejecting it on another.
+            let mut ts = sample_params(&edge.curve, r, 8);
+            ts.extend((1..64).map(|k| r.0 + (r.1 - r.0) * k as f64 / 64.0));
+            for (idx, (id, pc)) in given.iter().enumerate() {
+                let fails = faces.iter().any(|&f| {
+                    let face = &raw.faces[f];
+                    matches!(face.surface, Surface::Nurbs(_))
+                        && raw.surface_ids.get(&face.id) == Some(id)
+                        && ts.iter().any(|&param| {
+                            file_uv(pc, param).map_or(f64::INFINITY, |uv| {
+                                face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(param))
+                            }) > t
+                        })
+                });
+                if fails {
+                    dropped_pcurves.push((e, idx));
+                }
+            }
+        }
         if t > tol::LINEAR && t > MAX_SHARE * length {
             return Err(format!(
                 "edge #{} misses its faces by {gap:.1e} mm, too far for an edge {length:.1e} mm long",
@@ -2050,6 +2399,29 @@ pub(super) fn tolerate(
         }
         ranges.push(r);
         edges.push(t);
+    }
+    // Measure movement before any edge split so replaced curves are sampled over their full span.
+    let moved = movement(&file, raw, &BTreeSet::new());
+    let orig_vertices = vertices.len();
+    for v in 0..orig_vertices {
+        if ctx.poll().is_err() {
+            return Err(CANCELED.into());
+        }
+        if vertices[v] > tol::LINEAR
+            && vertices[v] > MAX_SHARE * shortest[v]
+            && try_split_for_vertex(
+                raw,
+                v,
+                stated,
+                &mut ranges,
+                &mut edges,
+                &mut replaced,
+                &mut dropped_pcurves,
+                &shortest,
+            )
+        {
+            (vertices, shortest) = recompute_vertices(raw, &ranges, &edges);
+        }
     }
     for (v, &t) in vertices.iter().enumerate() {
         if ctx.poll().is_err() {
@@ -2071,7 +2443,7 @@ pub(super) fn tolerate(
         dropped_pcurves,
         vertices,
         edges,
-        moved: movement(&file, raw, &BTreeSet::new()),
+        moved,
     })
 }
 
@@ -2718,5 +3090,486 @@ mod tests {
         assert_eq!(b.dropped_pcurves, [(0, 0)]);
         assert_eq!(a.edges, b.edges);
         assert_eq!(a.vertices, b.vertices);
+    }
+
+    fn bowed_nurbs_patch(x_len: f64, bow_at_mid: f64, bow_at_ends: f64) -> Surface {
+        use crate::geom::NurbsSurface;
+
+        let z_of = |u: f64| bow_at_ends + (bow_at_mid - bow_at_ends) * 4.0 * u * (1.0 - u);
+        let us = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+        let mut net = Vec::new();
+        for &u in &us {
+            let x = x_len * u;
+            let z = z_of(u);
+            net.push(Vec3::new(x, -1.0, z));
+            net.push(Vec3::new(x, 1.0, z));
+        }
+        Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (3, 1),
+                (vec![0., 0., 0., 0., 1., 1., 1., 1.], vec![0., 0., 1., 1.]),
+                (4, 2),
+                net,
+                None,
+            )
+            .unwrap(),
+        ))
+    }
+
+    #[test]
+    fn a_long_edge_with_an_interior_gap_splits_near_a_short_neighbour_vertex() {
+        use crate::step::read::EdgeSource;
+        use crate::step::topology::{RawEdge, RawFace, Use};
+
+        // Plane z = 0 and a cubic NURBS patch that meets z = 0 at x = 0 and x = 10, while bowing
+        // to z = 4e-3 mm at x = 5. A 4e-3 mm neighbour edge ends at x = 0.
+        let mut raw = Raw {
+            points: vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(0.0, 4e-3, 0.0),
+            ],
+            vertex_ids: vec![1, 2, 3],
+            vertex_sources: vec![vec![1], vec![2], vec![3]],
+            ..Raw::default()
+        };
+        raw.faces.push(RawFace {
+            id: 10,
+            name: String::new(),
+            surface: plane(Point3::ZERO, Vec3::Z),
+            reversed: false,
+            bounds: vec![(
+                true,
+                vec![Use {
+                    edge: 0,
+                    reversed: false,
+                }],
+            )],
+            points: vec![],
+        });
+        raw.faces.push(RawFace {
+            id: 11,
+            name: String::new(),
+            surface: bowed_nurbs_patch(10.0, 4e-3, 0.0),
+            reversed: false,
+            bounds: vec![(
+                true,
+                vec![Use {
+                    edge: 0,
+                    reversed: true,
+                }],
+            )],
+            points: vec![],
+        });
+        let src = EdgeSource {
+            step_id: 20,
+            reversed: false,
+        };
+        raw.edges.push(RawEdge {
+            id: 20,
+            curve: Curve::Line(Line {
+                origin: Point3::ZERO,
+                dir: Vec3::X,
+            }),
+            start: 0,
+            end: 1,
+            faces: vec![0, 1],
+            sources: vec![src],
+        });
+        raw.edges.push(RawEdge {
+            id: 21,
+            curve: Curve::Line(Line {
+                origin: Point3::ZERO,
+                dir: Vec3::Y,
+            }),
+            start: 0,
+            end: 2,
+            faces: vec![0],
+            sources: vec![EdgeSource {
+                step_id: 21,
+                reversed: false,
+            }],
+        });
+
+        let t = tolerate(&Ctx::NONE, &mut raw, Some(0.01)).unwrap();
+        assert_eq!(raw.edges.len(), 3, "long edge should split near vertex 0");
+        assert!(
+            t.vertices[0] <= MAX_SHARE * 4e-3,
+            "v0 tol={}",
+            t.vertices[0]
+        );
+        // Both split pieces preserve the original file edge source and midway curve choice.
+        assert_eq!(raw.edges[0].sources, vec![src]);
+        assert_eq!(raw.edges[2].sources, vec![src]);
+        assert!(t.replaced.contains(&0) && t.replaced.contains(&2));
+    }
+
+    #[test]
+    fn a_long_edge_with_an_interior_gap_splits_at_both_ends_for_two_short_neighbours() {
+        use crate::step::read::EdgeSource;
+        use crate::step::topology::{RawEdge, RawFace, Use};
+
+        // Same bowed patch over x in [0, 10], with 4e-3 mm short neighbour edges at BOTH x = 0
+        // and x = 10. Splitting near both ends produces 3 pieces (tight start, loose middle,
+        // tight end), each keeping the original file edge source.
+        let mut raw = Raw {
+            points: vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(0.0, 4e-3, 0.0),
+                Point3::new(10.0, 4e-3, 0.0),
+            ],
+            vertex_ids: vec![1, 2, 3, 4],
+            vertex_sources: vec![vec![1], vec![2], vec![3], vec![4]],
+            ..Raw::default()
+        };
+        raw.faces.push(RawFace {
+            id: 10,
+            name: String::new(),
+            surface: plane(Point3::ZERO, Vec3::Z),
+            reversed: false,
+            bounds: vec![(
+                true,
+                vec![Use {
+                    edge: 0,
+                    reversed: false,
+                }],
+            )],
+            points: vec![],
+        });
+        raw.faces.push(RawFace {
+            id: 11,
+            name: String::new(),
+            surface: bowed_nurbs_patch(10.0, 4e-3, 0.0),
+            reversed: false,
+            bounds: vec![(
+                true,
+                vec![Use {
+                    edge: 0,
+                    reversed: true,
+                }],
+            )],
+            points: vec![],
+        });
+        let src = EdgeSource {
+            step_id: 20,
+            reversed: false,
+        };
+        raw.edges.push(RawEdge {
+            id: 20,
+            curve: Curve::Line(Line {
+                origin: Point3::ZERO,
+                dir: Vec3::X,
+            }),
+            start: 0,
+            end: 1,
+            faces: vec![0, 1],
+            sources: vec![src],
+        });
+        raw.edges.push(RawEdge {
+            id: 21,
+            curve: Curve::Line(Line {
+                origin: Point3::ZERO,
+                dir: Vec3::Y,
+            }),
+            start: 0,
+            end: 2,
+            faces: vec![0],
+            sources: vec![EdgeSource {
+                step_id: 21,
+                reversed: false,
+            }],
+        });
+        raw.edges.push(RawEdge {
+            id: 22,
+            curve: Curve::Line(Line {
+                origin: Point3::new(10.0, 0.0, 0.0),
+                dir: Vec3::Y,
+            }),
+            start: 1,
+            end: 3,
+            faces: vec![0],
+            sources: vec![EdgeSource {
+                step_id: 22,
+                reversed: false,
+            }],
+        });
+
+        let t = tolerate(&Ctx::NONE, &mut raw, Some(0.01)).unwrap();
+        assert_eq!(raw.edges.len(), 5, "long edge should split into 3 pieces");
+        assert!(t.vertices[0] <= MAX_SHARE * 4e-3, "v0={}", t.vertices[0]);
+        assert!(t.vertices[1] <= MAX_SHARE * 4e-3, "v1={}", t.vertices[1]);
+        for piece in [0usize, 3, 4] {
+            assert_eq!(raw.edges[piece].sources, vec![src]);
+            assert!(t.replaced.contains(&piece));
+        }
+    }
+
+    #[test]
+    fn an_edge_that_cannot_be_split_is_refused() {
+        use crate::step::topology::{RawEdge, RawFace, Use};
+
+        // 1. Gap reaches the vertex itself (z = 3e-3 mm at x = 0 beside a 4e-3 mm short edge):
+        //    splitting cannot reduce vertex 0's own face gap, so tolerate must refuse it.
+        {
+            let mut raw = Raw {
+                points: vec![
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(10.0, 0.0, 0.0),
+                    Point3::new(0.0, 4e-3, 0.0),
+                ],
+                vertex_ids: vec![1, 2, 3],
+                ..Raw::default()
+            };
+            raw.faces.push(RawFace {
+                id: 10,
+                name: String::new(),
+                surface: plane(Point3::ZERO, Vec3::Z),
+                reversed: false,
+                bounds: vec![(
+                    true,
+                    vec![Use {
+                        edge: 0,
+                        reversed: false,
+                    }],
+                )],
+                points: vec![],
+            });
+            raw.faces.push(RawFace {
+                id: 11,
+                name: String::new(),
+                surface: bowed_nurbs_patch(10.0, 4e-3, 3e-3),
+                reversed: false,
+                bounds: vec![(
+                    true,
+                    vec![Use {
+                        edge: 0,
+                        reversed: true,
+                    }],
+                )],
+                points: vec![],
+            });
+            raw.edges.push(RawEdge {
+                id: 20,
+                curve: Curve::Line(Line {
+                    origin: Point3::ZERO,
+                    dir: Vec3::X,
+                }),
+                start: 0,
+                end: 1,
+                faces: vec![0, 1],
+                sources: vec![],
+            });
+            raw.edges.push(RawEdge {
+                id: 21,
+                curve: Curve::Line(Line {
+                    origin: Point3::ZERO,
+                    dir: Vec3::Y,
+                }),
+                start: 0,
+                end: 2,
+                faces: vec![0],
+                sources: vec![],
+            });
+            assert!(tolerate(&Ctx::NONE, &mut raw, Some(0.01)).is_err());
+        }
+
+        // 2. Edge too short to fit two halves carrying the interior gap (0.02 mm long with 4e-3 mm
+        //    mid-span bow, where each half would need > 0.012 mm): must be refused.
+        {
+            let mut raw = Raw {
+                points: vec![
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(0.02, 0.0, 0.0),
+                    Point3::new(0.0, 4e-3, 0.0),
+                ],
+                vertex_ids: vec![1, 2, 3],
+                ..Raw::default()
+            };
+            raw.faces.push(RawFace {
+                id: 10,
+                name: String::new(),
+                surface: plane(Point3::ZERO, Vec3::Z),
+                reversed: false,
+                bounds: vec![(
+                    true,
+                    vec![Use {
+                        edge: 0,
+                        reversed: false,
+                    }],
+                )],
+                points: vec![],
+            });
+            raw.faces.push(RawFace {
+                id: 11,
+                name: String::new(),
+                surface: bowed_nurbs_patch(0.02, 4e-3, 0.0),
+                reversed: false,
+                bounds: vec![(
+                    true,
+                    vec![Use {
+                        edge: 0,
+                        reversed: true,
+                    }],
+                )],
+                points: vec![],
+            });
+            raw.edges.push(RawEdge {
+                id: 20,
+                curve: Curve::Line(Line {
+                    origin: Point3::ZERO,
+                    dir: Vec3::X,
+                }),
+                start: 0,
+                end: 1,
+                faces: vec![0, 1],
+                sources: vec![],
+            });
+            raw.edges.push(RawEdge {
+                id: 21,
+                curve: Curve::Line(Line {
+                    origin: Point3::ZERO,
+                    dir: Vec3::Y,
+                }),
+                start: 0,
+                end: 2,
+                faces: vec![0],
+                sources: vec![],
+            });
+            assert!(tolerate(&Ctx::NONE, &mut raw, Some(0.01)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_split_edge_keeps_its_file_pcurve_choices_on_every_piece() {
+        use crate::step::topology::{RawEdge, RawFace, Use};
+        use crate::topo::PCurve;
+
+        // Two symmetrically bowed NURBS patches (±2e-3 mm at x = 5, meeting at x = 0 and x = 10),
+        // so the file line z = 0 is already midway (not replaced by `midway()`), plus a planar
+        // NURBS patch at z = 0 (surface #102). Surface #102 carries a tight pcurve, surface #101
+        // carries a loose pcurve shifted 6e-3 mm in y (dropped as too wide for the short
+        // neighbour), and surface #100 carries a pcurve shifted 15e-3 mm in y (above `stated =
+        // 0.01`, dropped on the whole edge so it cannot resurrect on a split piece).
+        let mut raw = Raw {
+            points: vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(0.0, 4e-3, 0.0),
+            ],
+            vertex_ids: vec![1, 2, 3],
+            ..Raw::default()
+        };
+        raw.faces.push(RawFace {
+            id: 10,
+            name: String::new(),
+            surface: bowed_nurbs_patch(10.0, -2e-3, 0.0),
+            reversed: false,
+            bounds: vec![(
+                true,
+                vec![Use {
+                    edge: 0,
+                    reversed: false,
+                }],
+            )],
+            points: vec![],
+        });
+        raw.faces.push(RawFace {
+            id: 11,
+            name: String::new(),
+            surface: bowed_nurbs_patch(10.0, 2e-3, 0.0),
+            reversed: false,
+            bounds: vec![(
+                true,
+                vec![Use {
+                    edge: 0,
+                    reversed: true,
+                }],
+            )],
+            points: vec![],
+        });
+        raw.faces.push(RawFace {
+            id: 12,
+            name: String::new(),
+            surface: bowed_nurbs_patch(10.0, 0.0, 0.0),
+            reversed: false,
+            bounds: vec![],
+            points: vec![],
+        });
+        raw.surface_ids.insert(10, 100);
+        raw.surface_ids.insert(11, 101);
+        raw.surface_ids.insert(12, 102);
+        raw.edges.push(RawEdge {
+            id: 20,
+            curve: Curve::Line(Line {
+                origin: Point3::ZERO,
+                dir: Vec3::X,
+            }),
+            start: 0,
+            end: 1,
+            faces: vec![0, 1, 2],
+            sources: vec![],
+        });
+        raw.edges.push(RawEdge {
+            id: 21,
+            curve: Curve::Line(Line {
+                origin: Point3::ZERO,
+                dir: Vec3::Y,
+            }),
+            start: 0,
+            end: 2,
+            faces: vec![0],
+            sources: vec![],
+        });
+        raw.pcurves.insert(
+            20,
+            vec![
+                (
+                    102,
+                    PCurve::Affine {
+                        origin: Vec2::new(0.0, 0.5),
+                        dir: Vec2::new(0.1, 0.0),
+                    },
+                ),
+                (
+                    101,
+                    PCurve::Affine {
+                        origin: Vec2::new(0.0, 0.5 + 3e-3),
+                        dir: Vec2::new(0.1, 0.0),
+                    },
+                ),
+                (
+                    100,
+                    PCurve::Affine {
+                        origin: Vec2::new(0.0, 0.5),
+                        dir: Vec2::new(0.1, 7.5e-4),
+                    },
+                ),
+            ],
+        );
+
+        let t = tolerate(&Ctx::NONE, &mut raw, Some(0.01)).unwrap();
+        assert_eq!(raw.edges.len(), 3, "edge should split near vertex 0");
+        assert!(
+            !t.replaced.contains(&0) && !t.replaced.contains(&2),
+            "already-midway file curve should not be replaced"
+        );
+        for piece in [0usize, 2] {
+            assert!(
+                !t.dropped_pcurves.contains(&(piece, 0)),
+                "piece {piece} must keep tight pcurve 0: {:?}",
+                t.dropped_pcurves
+            );
+            assert!(
+                t.dropped_pcurves.contains(&(piece, 1)),
+                "piece {piece} must drop loose pcurve 1: {:?}",
+                t.dropped_pcurves
+            );
+            assert!(
+                t.dropped_pcurves.contains(&(piece, 2)),
+                "piece {piece} must drop over-stated pcurve 2: {:?}",
+                t.dropped_pcurves
+            );
+        }
     }
 }
