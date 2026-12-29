@@ -24,8 +24,8 @@ pub(super) struct Shape {
 
 #[derive(Clone, Copy)]
 enum Form {
-    /// `origin + along·t`.
-    Line { along: Vec2 },
+    /// `origin + along·t`, with `norm = |along|`.
+    Line { along: Vec2, norm: f64 },
     /// `origin + x·cos t + y·sin t`.
     Conic(Conic),
 }
@@ -90,7 +90,16 @@ impl Shape {
             (frame.origin, Form::Conic(Conic { x, y }))
         };
         let (origin, form) = match &s.curve {
-            StrokeCurve::Kernel(Curve::Line(l)) => (l.origin, Form::Line { along: flat(l.dir) }),
+            StrokeCurve::Kernel(Curve::Line(l)) => {
+                let along = flat(l.dir);
+                (
+                    l.origin,
+                    Form::Line {
+                        along,
+                        norm: along.norm(),
+                    },
+                )
+            }
             StrokeCurve::Kernel(Curve::Circle(c)) => conic(&c.frame, c.radius, c.radius),
             StrokeCurve::Kernel(Curve::Ellipse(e)) => conic(&e.frame, e.major, e.minor),
             _ => return None,
@@ -101,6 +110,53 @@ impl Shape {
             lo: s.t0.min(s.t1),
             hi: s.t0.max(s.t1),
         })
+    }
+
+    /// Whether this shape is a straight line.
+    pub(super) fn is_line(&self) -> bool {
+        matches!(self.form, Form::Line { .. })
+    }
+
+    /// Where two straight-line shapes cross, returning `(t_self, t_other)` when both are lines
+    /// that cross within their ranges; `None` otherwise or if either is seen end on.
+    pub(super) fn lines_cross(&self, other: &Self, view: &Frame, near: f64) -> Option<(f64, f64)> {
+        let (
+            Form::Line {
+                along: a,
+                norm: a_norm,
+            },
+            Form::Line {
+                along: b,
+                norm: b_norm,
+            },
+        ) = (self.form, other.form)
+        else {
+            return None;
+        };
+        if a_norm * (self.hi - self.lo) <= tol::LINEAR
+            || b_norm * (other.hi - other.lo) <= tol::LINEAR
+        {
+            return None;
+        }
+        let den = a.cross(b);
+        let lim = near.min(tol::LINEAR);
+        // How far each leans off the other's direction over the whole of its range.
+        if !(den.abs() * (self.hi - self.lo) / b_norm > lim
+            && den.abs() * (other.hi - other.lo) / a_norm > lim)
+        {
+            return None;
+        }
+        let between = self.origin - other.origin;
+        let from = Vec2::new(between.dot(view.x), between.dot(view.y));
+        let t = b.cross(from) / den;
+        if !self.holds_norm(a_norm, t) {
+            return None;
+        }
+        // Compute the other parameter from `other`'s side so zero keeps the same sign bit.
+        let back = other.origin - self.origin;
+        let from_back = Vec2::new(back.dot(view.x), back.dot(view.y));
+        let u = a.cross(from_back) / b.cross(a);
+        other.holds_norm(b_norm, u).then_some((t, u))
     }
 
     /// Adds to `out` the parameters where `other` crosses or touches it, within the ranges of both.
@@ -116,31 +172,28 @@ impl Shape {
         near: f64,
         out: &mut Vec<f64>,
     ) -> bool {
+        if let (Form::Line { .. }, Form::Line { .. }) = (self.form, other.form) {
+            if let Some((t, _)) = self.lines_cross(other, view, near) {
+                out.push(t);
+            }
+            return true;
+        }
         if self.is_end_on() || other.is_end_on() {
             return true;
         }
         let between = self.origin - other.origin;
         let from = Vec2::new(between.dot(view.x), between.dot(view.y));
         match (self.form, other.form) {
-            (Form::Line { along: a }, Form::Line { along: b }) => {
-                let den = a.cross(b);
-                // How far each leans off the other's direction over the whole of its range.
-                let lean = [(self, b), (other, a)]
-                    .map(|(line, way)| den.abs() * (line.hi - line.lo) / way.norm());
-                let (t, u) = (b.cross(from) / den, a.cross(from) / den);
-                let met = lean.iter().all(|&l| l > near.min(tol::LINEAR))
-                    && self.holds(a, t)
-                    && other.holds(b, u);
-                out.extend(met.then_some(t));
-            }
-            (Form::Line { along }, Form::Conic(conic)) => {
+            (Form::Line { .. }, Form::Line { .. }) => unreachable!(),
+            (Form::Line { along, norm }, Form::Conic(conic)) => {
                 let ts = other
                     .on_straight(conic, -from, along, near)
                     .map(|m| m.place.dot(along) / along.dot(along));
-                out.extend(ts.filter(|&t| self.holds(along, t)));
+                out.extend(ts.filter(|&t| self.holds_norm(norm, t)));
             }
-            (Form::Conic(conic), Form::Line { along }) => {
-                let on = |m: &Meeting| other.holds(along, m.place.dot(along) / along.dot(along));
+            (Form::Conic(conic), Form::Line { along, norm }) => {
+                let on =
+                    |m: &Meeting| other.holds_norm(norm, m.place.dot(along) / along.dot(along));
                 let met = self.on_straight(conic, from, along, near).filter(on);
                 out.extend(met.map(|m| m.angle));
             }
@@ -235,13 +288,13 @@ impl Shape {
 
     /// Whether it is a line that is no more than a point of the drawing.
     fn is_end_on(&self) -> bool {
-        matches!(self.form, Form::Line { along }
-            if along.norm() * (self.hi - self.lo) <= tol::LINEAR)
+        matches!(self.form, Form::Line { norm, .. }
+            if norm * (self.hi - self.lo) <= tol::LINEAR)
     }
 
     /// Whether the line's range holds `t`, or its end is within the tolerance of there.
-    fn holds(&self, along: Vec2, t: f64) -> bool {
-        let slack = tol::param(along.norm());
+    fn holds_norm(&self, norm: f64, t: f64) -> bool {
+        let slack = tol::param(norm);
         t >= self.lo - slack && t <= self.hi + slack
     }
 
@@ -453,9 +506,13 @@ mod tests {
     }
 
     fn line(from: Vec2, to: Vec2) -> Shape {
+        let along = to - from;
         Shape {
             origin: Point3::new(from.x, from.y, 0.0),
-            form: Form::Line { along: to - from },
+            form: Form::Line {
+                along,
+                norm: along.norm(),
+            },
             lo: 0.0,
             hi: 1.0,
         }
@@ -465,7 +522,7 @@ mod tests {
         let origin = Vec2::new(shape.origin.x, shape.origin.y);
         origin
             + match shape.form {
-                Form::Line { along } => along * t,
+                Form::Line { along, .. } => along * t,
                 Form::Conic(conic) => conic.at(t),
             }
     }
@@ -788,5 +845,103 @@ mod tests {
             most = most.max(ts.len());
         }
         assert_eq!(most, 4);
+    }
+
+    #[test]
+    fn symmetric_line_crossings_match_both_directions_to_the_last_bit() {
+        let view = Frame::from_axis(Point3::ZERO, Vec3::new(0.3, -0.4, -0.85)).unwrap();
+        let make = |o: Point3, d: Vec3, lo: f64, hi: f64| {
+            let along = Vec2::new(d.dot(view.x), d.dot(view.y));
+            Shape {
+                origin: o,
+                form: Form::Line {
+                    along,
+                    norm: along.norm(),
+                },
+                lo,
+                hi,
+            }
+        };
+        let mut state = 19_u64;
+        let mut next = move |lo: f64, hi: f64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            lo + (hi - lo) * (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let mut lines = Vec::new();
+        for _ in 0..80 {
+            let o = Point3::new(next(-20.0, 20.0), next(-20.0, 20.0), next(-20.0, 20.0));
+            let d = Vec3::new(next(-5.0, 5.0), next(-5.0, 5.0), next(-5.0, 5.0));
+            let lo = next(-5.0, 5.0);
+            lines.push(make(o, d, lo, lo + next(0.1, 15.0)));
+        }
+        // Include parallel, collinear, end-on, and crossings at parameter 0.
+        lines.push(make(Point3::ZERO, Vec3::X, 0.0, 10.0));
+        lines.push(make(Point3::new(0.0, 1.0, 0.0), Vec3::X, 0.0, 10.0));
+        lines.push(make(Point3::ZERO, view.z, 0.0, 10.0));
+        lines.push(make(Point3::new(1.0, 2.0, 0.0), Vec3::X, -5.0, 5.0));
+        lines.push(make(
+            Point3::new(1.0, 2.0, 0.0) + view.z * 3.0,
+            Vec3::Y,
+            -5.0,
+            5.0,
+        ));
+        lines.push(make(
+            Point3::new(1.0, 2.0, 0.0) + Vec3::X * 2.0 + view.z * 3.0,
+            Vec3::Y,
+            -5.0,
+            5.0,
+        ));
+
+        let mut hits = 0usize;
+        for i in 0..lines.len() {
+            for j in i + 1..lines.len() {
+                let both = lines[i].lines_cross(&lines[j], &view, 1e-8);
+                let rev = lines[j].lines_cross(&lines[i], &view, 1e-8);
+                match (both, rev) {
+                    (Some((ti, tj)), Some((uj, ui))) => {
+                        hits += 1;
+                        assert_eq!(ti.to_bits(), ui.to_bits());
+                        assert_eq!(tj.to_bits(), uj.to_bits());
+                    }
+                    (None, None) => {}
+                    _ => panic!("asymmetric pair ({i}, {j}): {both:?} vs {rev:?}"),
+                }
+            }
+        }
+        assert!(hits > 100, "expected >100 crossings, got {hits}");
+
+        // Exact crossing at parameter 0 under an axis-aligned view: the sign of zero must match
+        // `crossings` called from either side.
+        let world = Frame::WORLD;
+        let line_world = |o: Point3, d: Vec3, lo: f64, hi: f64| {
+            let along = Vec2::new(d.x, d.y);
+            Shape {
+                origin: o,
+                form: Form::Line {
+                    along,
+                    norm: along.norm(),
+                },
+                lo,
+                hi,
+            }
+        };
+        let horiz = line_world(Point3::new(0.0, 1.0, 0.0), Vec3::X, -4.0, 4.0);
+        let vert = line_world(Point3::new(0.0, 1.0, 2.0), Vec3::Y, -4.0, 4.0);
+        let offset_vert = line_world(Point3::new(2.0, 1.0, 2.0), Vec3::Y, -4.0, 4.0);
+        for (a, b) in [(&horiz, &vert), (&horiz, &offset_vert)] {
+            let (ta, tb) = a.lines_cross(b, &world, 1e-8).unwrap();
+            let (ub, ua) = b.lines_cross(a, &world, 1e-8).unwrap();
+            assert_eq!(ta.to_bits(), ua.to_bits());
+            assert_eq!(tb.to_bits(), ub.to_bits());
+            let (mut ca, mut cb) = (Vec::new(), Vec::new());
+            assert!(a.crossings(b, &world, 1e-8, &mut ca));
+            assert!(b.crossings(a, &world, 1e-8, &mut cb));
+            assert_eq!(ca.len(), 1);
+            assert_eq!(cb.len(), 1);
+            assert_eq!(ta.to_bits(), ca[0].to_bits());
+            assert_eq!(tb.to_bits(), cb[0].to_bits());
+        }
     }
 }

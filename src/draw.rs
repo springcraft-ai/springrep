@@ -614,6 +614,132 @@ fn collect_cuts(
         Vec2::new(l.x, l.y)
     };
     let shapes: Vec<Option<Shape>> = strokes.iter().map(|s| Shape::of(s, view)).collect();
+    let all_lines = shapes
+        .iter()
+        .all(|s| s.as_ref().is_some_and(Shape::is_line));
+
+    let push_cut = |s: &Stroke, ends: &[Point3], t: f64, own: &mut Vec<f64>| {
+        if ends.is_empty() || {
+            let p = s.curve.eval(t);
+            !ends.iter().any(|q| q.dist(p) <= blur)
+        } {
+            own.push(t);
+        }
+    };
+    let add_end_passes = |crossed: &mut Vec<f64>,
+                          target: usize,
+                          other: usize,
+                          parts_target: &[Part],
+                          ends: &[Point3],
+                          own: &mut Vec<f64>| {
+        for &end in flats[other].first().into_iter().chain(flats[other].last()) {
+            if boxes[target].is_some_and(|bb| !bb.contains(end)) {
+                continue;
+            }
+            passes_into(&strokes[target], parts_target, end, near, &flat, crossed);
+            for &t in crossed.iter() {
+                push_cut(&strokes[target], ends, t, own);
+            }
+        }
+    };
+    let cuts_from_other = |crossed: &mut Vec<f64>,
+                           near_chords: &mut Vec<(usize, usize)>,
+                           i: usize,
+                           j: usize,
+                           parts_i: &[Part],
+                           own: &mut Vec<f64>|
+     -> Result<()> {
+        ctx.poll()?;
+        let (a, b) = (&strokes[i], &strokes[j]);
+        let ends = outline_ends(a, b);
+        let pair = shapes[i].as_ref().zip(shapes[j].as_ref());
+        crossed.clear();
+        if pair.is_some_and(|(sa, sb)| sa.crossings(sb, view, near, crossed)) {
+            for &t in crossed.iter() {
+                push_cut(a, &ends, t, own);
+            }
+        } else {
+            chords.get(i).meeting(chords.get(j), near_chords);
+            for &(k, l) in &*near_chords {
+                ctx.poll()?;
+                let (w, x) = (&flats[i][k..], &flats[j][l..]);
+                if let Some((sa, _)) = chords_cross(w[0], w[1], x[0], x[1]) {
+                    let ta = samples[i][k] + (samples[i][k + 1] - samples[i][k]) * sa;
+                    let tb = samples[j][l] + (samples[j][l + 1] - samples[j][l]) * 0.5;
+                    if let Some(t) = pin_crossing(&strokes[i], &strokes[j], ta, tb, &flat) {
+                        push_cut(a, &ends, t, own);
+                    }
+                }
+            }
+        }
+        add_end_passes(crossed, i, j, parts_i, &ends, own);
+        Ok(())
+    };
+
+    let workers = threads_for(cut_work(&shapes, flats));
+    if workers == 1 {
+        let splines: Vec<Option<(Spline, f64)>> = if all_lines {
+            Vec::new()
+        } else {
+            strokes
+                .iter()
+                .map(|s| match &s.curve {
+                    StrokeCurve::Kernel(
+                        c @ (Curve::BSpline(_) | Curve::Intersection(_) | Curve::Nurbs(_)),
+                    ) => projected_spline(c, (s.t0, s.t1), view),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut parts = Vec::with_capacity(strokes.len());
+        for i in 0..strokes.len() {
+            ctx.poll()?;
+            let sp = splines.get(i).and_then(Option::as_ref);
+            parts.push(one_way_parts(
+                ctx,
+                &strokes[i],
+                sp,
+                (&samples[i], &flats[i]),
+                (smallest, tolerance),
+                &flat,
+            )?);
+        }
+        let mut crossed = Vec::new();
+        let mut near_chords = Vec::new();
+        near::for_each_pair(boxes, |i, j| {
+            if let (Some(sa), Some(sb)) = (&shapes[i], &shapes[j])
+                && sa.is_line()
+                && sb.is_line()
+            {
+                ctx.poll()?;
+                let ends = outline_ends(&strokes[i], &strokes[j]);
+                if let Some((ta, tb)) = sa.lines_cross(sb, view, near) {
+                    push_cut(&strokes[i], &ends, ta, &mut cuts[i]);
+                    push_cut(&strokes[j], &ends, tb, &mut cuts[j]);
+                }
+                add_end_passes(&mut crossed, i, j, parts[i].as_slice(), &ends, &mut cuts[i]);
+                add_end_passes(&mut crossed, j, i, parts[j].as_slice(), &ends, &mut cuts[j]);
+                return Ok(());
+            }
+            cuts_from_other(
+                &mut crossed,
+                &mut near_chords,
+                i,
+                j,
+                parts[i].as_slice(),
+                &mut cuts[i],
+            )?;
+            cuts_from_other(
+                &mut crossed,
+                &mut near_chords,
+                j,
+                i,
+                parts[j].as_slice(),
+                &mut cuts[j],
+            )
+        })?;
+        return Ok(());
+    }
     let neighbors = NearStrokes::new(boxes);
     type Scratch = (Vec<f64>, Vec<(usize, usize)>, Vec<usize>);
     // The cuts others make on stroke `i`. It writes to no other stroke's, so any thread can do it.
@@ -638,53 +764,10 @@ fn collect_cuts(
         )?;
         neighbors.of(i, others);
         for &j in &*others {
-            ctx.poll()?;
-            let (a, b) = (&strokes[i], &strokes[j]);
-            let ends = outline_ends(a, b);
-            let is_end = |t: f64| {
-                !ends.is_empty() && {
-                    let p = a.curve.eval(t);
-                    ends.iter().any(|q| q.dist(p) <= blur)
-                }
-            };
-            let shapes = shapes[i].as_ref().zip(shapes[j].as_ref());
-            crossed.clear();
-            if shapes.is_some_and(|(a, b)| a.crossings(b, view, near, crossed)) {
-                own.extend(crossed.iter().copied().filter(|&t| !is_end(t)));
-            } else {
-                chords.get(i).meeting(chords.get(j), near_chords);
-                for &(k, l) in &*near_chords {
-                    ctx.poll()?;
-                    let (w, x) = (&flats[i][k..], &flats[j][l..]);
-                    if let Some((sa, _)) = chords_cross(w[0], w[1], x[0], x[1]) {
-                        let ta = samples[i][k] + (samples[i][k + 1] - samples[i][k]) * sa;
-                        let tb = samples[j][l] + (samples[j][l + 1] - samples[j][l]) * 0.5;
-                        if let Some(t) = pin_crossing(&strokes[i], &strokes[j], ta, tb, &flat)
-                            && !is_end(t)
-                        {
-                            own.push(t);
-                        }
-                    }
-                }
-            }
-            for &end in flats[j].first().into_iter().chain(flats[j].last()) {
-                if boxes[i].is_some_and(|bb| !bb.contains(end)) {
-                    continue;
-                }
-                passes_into(&strokes[i], parts.as_slice(), end, near, &flat, crossed);
-                own.extend(crossed.iter().copied().filter(|&t| !is_end(t)));
-            }
+            cuts_from_other(crossed, near_chords, i, j, parts.as_slice(), own)?;
         }
         Ok(())
     };
-    let workers = threads_for(cut_work(&shapes, flats));
-    if workers == 1 {
-        let mut scratch = Scratch::default();
-        for (i, own) in cuts.iter_mut().enumerate() {
-            cuts_on(&mut scratch, i, own)?;
-        }
-        return Ok(());
-    }
     // One stroke at a time: strokes that take long often come in a row.
     let found = threads::spread_try_chunks(
         workers,
@@ -4811,6 +4894,226 @@ mod tests {
             let line_cuts = canonical_cuts(0.0, 6.0, cuts[3].clone());
             assert_eq!(line_cuts.len(), 3, "expected 1 spline crossing plus ends");
             assert!((line_cuts[1] - 3.0).abs() <= 1e-9);
+        }
+    }
+
+    #[test]
+    fn straight_strokes_on_one_thread_test_each_overlapping_pair_once() {
+        let block = primitive::block(&Frame::WORLD, Vec3::X + Vec3::Y + Vec3::Z, "b").unwrap();
+        let edge = block.edge_ids().next().unwrap();
+        let n = 16usize;
+        let mut strokes = Vec::with_capacity(2 * n);
+        for k in 0..n {
+            let at = k as f64;
+            for (origin, dir) in [
+                (Point3::new(-1.0, at, 0.0), Vec3::X),
+                (Point3::new(at, -1.0, 1.0), Vec3::Y),
+            ] {
+                strokes.push(Stroke {
+                    body: 0,
+                    curve: StrokeCurve::Kernel(Curve::Line(Line { origin, dir })),
+                    t0: 0.0,
+                    t1: n as f64 + 1.0,
+                    faces: Vec::new(),
+                    source: Source::Edge(edge),
+                    kind: Kind::Sharp,
+                    met: Vec::new(),
+                });
+            }
+        }
+        let view = Frame::WORLD;
+        let flat = |p: Point3| Vec2::new(p.x, p.y);
+        let samples: Vec<Vec<f64>> = strokes.iter().map(|s| vec![s.t0, s.t1]).collect();
+        let flats: Vec<Vec<Vec2>> = strokes
+            .iter()
+            .zip(&samples)
+            .map(|(s, ts)| ts.iter().map(|&t| flat(s.curve.eval(t))).collect())
+            .collect();
+        let boxes: Vec<Option<Box2>> = strokes
+            .iter()
+            .zip(&flats)
+            .map(|(s, qs)| stroke_box(s, qs, &view, &flat, 1e-6, n as f64, 0.01))
+            .collect();
+        let chords = LazyChords::new(&strokes, &flats);
+
+        let ctx1 = Ctx::canceling_at(u64::MAX);
+        let mut cuts1 = vec![Vec::new(); strokes.len()];
+        collect_cuts(
+            &ctx1,
+            &strokes,
+            &samples,
+            &chords,
+            &boxes,
+            &view,
+            1e-8,
+            1e-6,
+            1e-8,
+            0.01,
+            &|_| 1,
+            &mut cuts1,
+        )
+        .unwrap();
+        let ctx2 = Ctx::canceling_at(u64::MAX);
+        let mut cuts2 = vec![Vec::new(); strokes.len()];
+        collect_cuts(
+            &ctx2,
+            &strokes,
+            &samples,
+            &chords,
+            &boxes,
+            &view,
+            1e-8,
+            1e-6,
+            1e-8,
+            0.01,
+            &|_| 2,
+            &mut cuts2,
+        )
+        .unwrap();
+
+        // Each of the n*n crossing pairs is visited once on 1 thread, vs twice on 2 threads.
+        assert_eq!(ctx1.polls(), (2 * n + n * n) as u64);
+        assert_eq!(ctx2.polls(), (2 * n + 2 * n * n) as u64);
+        for (i, (a, b)) in cuts1.into_iter().zip(cuts2).enumerate() {
+            let ca = canonical_cuts(0.0, n as f64 + 1.0, a);
+            let cb = canonical_cuts(0.0, n as f64 + 1.0, b);
+            assert_eq!(
+                ca.iter().map(|t| t.to_bits()).collect::<Vec<_>>(),
+                cb.iter().map(|t| t.to_bits()).collect::<Vec<_>>(),
+                "stroke {i}"
+            );
+            assert_eq!(ca.len(), n + 2, "stroke {i}");
+        }
+    }
+
+    #[test]
+    fn straight_edge_end_passes_are_symmetric_on_one_and_two_threads() {
+        let block = primitive::block(&Frame::WORLD, Vec3::X + Vec3::Y + Vec3::Z, "b").unwrap();
+        let edge = block.edge_ids().next().unwrap();
+        let make = |origin: Point3, t1: f64| Stroke {
+            body: 0,
+            curve: StrokeCurve::Kernel(Curve::Line(Line {
+                origin,
+                dir: Vec3::X,
+            })),
+            t0: 0.0,
+            t1,
+            faces: Vec::new(),
+            source: Source::Edge(edge),
+            kind: Kind::Sharp,
+            met: Vec::new(),
+        };
+        let view = Frame::WORLD;
+        let flat = |p: Point3| Vec2::new(p.x, p.y);
+        // Collinear overlapping edges have no `lines_cross` intersection, so only `add_end_passes`
+        // cuts the longer edge at the shorter edge's ends. Checking both stroke orders holds both
+        // halves of the one-thread pair loop.
+        for (long_idx, strokes) in [
+            (
+                0usize,
+                [
+                    make(Point3::new(0.0, 0.0, 0.0), 4.0),
+                    make(Point3::new(1.0, 0.0, 1.0), 2.0),
+                ],
+            ),
+            (
+                1usize,
+                [
+                    make(Point3::new(1.0, 0.0, 1.0), 2.0),
+                    make(Point3::new(0.0, 0.0, 0.0), 4.0),
+                ],
+            ),
+        ] {
+            let samples: Vec<Vec<f64>> = strokes.iter().map(|s| vec![s.t0, s.t1]).collect();
+            let flats: Vec<Vec<Vec2>> = strokes
+                .iter()
+                .zip(&samples)
+                .map(|(s, ts)| ts.iter().map(|&t| flat(s.curve.eval(t))).collect())
+                .collect();
+            let boxes: Vec<Option<Box2>> = strokes
+                .iter()
+                .zip(&flats)
+                .map(|(s, qs)| stroke_box(s, qs, &view, &flat, 1e-6, 10.0, 0.01))
+                .collect();
+            let chords = LazyChords::new(&strokes, &flats);
+            let mut cuts1 = vec![Vec::new(); 2];
+            let mut cuts2 = vec![Vec::new(); 2];
+            collect_cuts(
+                &Ctx::NONE,
+                &strokes,
+                &samples,
+                &chords,
+                &boxes,
+                &view,
+                1e-8,
+                1e-6,
+                1e-8,
+                0.01,
+                &|_| 1,
+                &mut cuts1,
+            )
+            .unwrap();
+            collect_cuts(
+                &Ctx::NONE,
+                &strokes,
+                &samples,
+                &chords,
+                &boxes,
+                &view,
+                1e-8,
+                1e-6,
+                1e-8,
+                0.01,
+                &|_| 2,
+                &mut cuts2,
+            )
+            .unwrap();
+            for (k, (a, b)) in cuts1.into_iter().zip(cuts2).enumerate() {
+                let ca = canonical_cuts(strokes[k].t0, strokes[k].t1, a);
+                let cb = canonical_cuts(strokes[k].t0, strokes[k].t1, b);
+                assert_eq!(
+                    ca.iter().map(|t| t.to_bits()).collect::<Vec<_>>(),
+                    cb.iter().map(|t| t.to_bits()).collect::<Vec<_>>(),
+                    "long_idx={long_idx} stroke={k}"
+                );
+                if k == long_idx {
+                    assert_eq!(ca, vec![0.0, 1.0, 3.0, 4.0], "long_idx={long_idx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn boolean_blocks_about_origin_match_on_one_and_two_threads_to_the_last_bit() {
+        let bl = |o: Vec3, s: Vec3| primitive::block(&Frame::WORLD.translated(o), s, "b").unwrap();
+        // A bar resting on z = 0 crosses the boolean intersection's edge at exact parameter 0 in
+        // 3D while hiding one side of it; distant blocks push cut work past the 2-thread threshold
+        // without occluding the boolean bodies.
+        let mut bodies = vec![
+            bl(Vec3::new(-5.0, 0.0, 0.0), Vec3::new(10.0, 1.0, 1.0)),
+            bl(Vec3::new(1.0, -5.0, 3.0), Vec3::new(1.0, 10.0, 1.0)),
+            crate::boolean::intersection(
+                &bl(Vec3::new(-4.0, -4.0, -1.0), Vec3::new(8.0, 8.0, 1.0)),
+                &bl(Vec3::new(-3.0, -6.0, -2.0), Vec3::new(6.0, 12.0, 3.0)),
+            )
+            .unwrap(),
+            crate::boolean::union(
+                &bl(Vec3::new(-4.0, -1.0, -8.0), Vec3::new(8.0, 2.0, 2.0)),
+                &bl(Vec3::new(-1.0, -4.0, -8.0), Vec3::new(2.0, 8.0, 2.0)),
+            )
+            .unwrap(),
+        ];
+        for k in 0..66 {
+            bodies.push(bl(
+                Vec3::new(100.0 + 3.0 * k as f64, 0.0, 0.0),
+                Vec3::new(1.0, 1.0, 1.0),
+            ));
+        }
+        let refs: Vec<&Brep> = bodies.iter().collect();
+        for dir in [-Vec3::Z, Vec3::new(-0.95, 0.41, -0.59)] {
+            let one = scene_with_workers(&Ctx::NONE, &refs, dir, 0.05, true, 1).unwrap();
+            let two = scene_with_workers(&Ctx::NONE, &refs, dir, 0.05, true, 2).unwrap();
+            assert_same_pieces(&one, &two, &format!("boolean blocks along {dir:?}"));
         }
     }
 }
