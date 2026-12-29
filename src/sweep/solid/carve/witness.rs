@@ -384,17 +384,16 @@ fn chunk(
     // place it takes. What each place says is its own, so it is the same however they are dealt.
     let (settled, walls) = (out.settled.len(), labels.len());
 
-    let said = (0..settled + walls + tracks.len()).map(|i| {
-        if i < settled {
+    let (mut bad, mut cells, mut off) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..settled + walls + tracks.len() {
+        net.run.poll()?;
+        let s = if i < settled {
             Said::Settled(entered(net, body, i))
         } else if i < settled + walls {
             Said::Wall(walled(net, body, i - settled))
         } else {
             Said::Track(tracked(body, i - settled - walls))
-        }
-    });
-    let (mut bad, mut cells, mut off) = (Vec::new(), Vec::new(), Vec::new());
-    for s in said {
+        };
         match s {
             Said::Settled(x) => bad.push(x),
             Said::Wall(x) => cells.push(x),
@@ -590,4 +589,23 @@ pub(super) fn streamed(
     let wall = checked.cells.centers.all as f64 * side.powi(3);
 
     Ok((checked.cells, side, removed, wall))
+}
+
+#[test]
+fn cancellation_interrupts_a_batch_of_settled_cells() {
+    use crate::{Error, ctx::Ctx, math::Vec3, sweep::solid::moving::all_sheets};
+
+    let body = super::tests::cube();
+    let motion = Motion::Slide(Vec3::X);
+    let carve = super::Carve::new(&body, &motion).unwrap();
+    let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+    let run = Ctx::canceling_at(2);
+    let net = Net::new(&run, &carve, &body, sheets, carve.size).unwrap();
+    let reader = Body::readers(&body).unwrap()().unwrap();
+    let mut out = carve.empty(1);
+    out.settled = vec![(1, [0, 0, 0], false), (1, [1, 0, 0], false)];
+    assert!(matches!(
+        chunk(&net, &reader, &out, &[], &[]),
+        Err(Error::Canceled)
+    ));
 }

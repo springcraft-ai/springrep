@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Sweep verification now checks for cancellation between cells
+even when a worker has a large batch left to check.
+
 Two straight edges parallel to a screw axis can now share a
 cylindrical wall where their paths overlap on two neighbouring
 turns. Each edge must be shorter than the pitch.
