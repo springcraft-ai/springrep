@@ -1550,6 +1550,9 @@ Each piece ends where its edge does, in one of eleven ways:
   upright and take or add the region between their end sections with a tool of its own. Its
   two blend faces continue the pieces' to the same crease. Chamfers of such walls take the
   same tool. Where neither construction works, refuse the miter.
+  A strip along an arc turns past its end as far as this corner needs, not by a length: with a
+  ball little smaller than the arc, its contact on the flat face runs about a circle of next to
+  no radius, round which any length would lap.
 - **Crossing at a corner** ([`blend/strip.rs`](../src/blend/strip.rs)). Two pieces, both convex
   or both concave, sharing one face at a vertex of three faces, across a sharp edge between two
   plane walls that no plane mirrors (a post off the middle of a ball, or longer than it is wide; a

@@ -7,6 +7,12 @@ the cone's apex lies. It was refused as ending near the apex, however far off
 that was, where the cone narrows ahead of the edge, as along the uprights of a
 slot through a disc whose rim is chamfered, and at a shallow cone inside or out.
 
+A fillet along a rim that meets an arc at a slight kink is built where the arc
+is barely larger than the ball, or far smaller with the ball rolling outside
+it. It was refused, as "a blend on most of a circle that ends on other faces"
+or as rounds that cross at a slight kink, or between leaning walls took up to
+1e-4 mm³ too little.
+
 A fillet or chamfer as large as a round it runs along is built where the round
 meets the next side at a slight kink, as a line and an arc do whose ends were
 rounded to a few decimals. It narrows there to one point, the round's own
