@@ -857,9 +857,13 @@ impl Motion {
             }
             left.extend([(x, m), (m, y)]);
         }
-        // The velocity since such an instant ([`Motion::body_twist_since`]) is read by how fast
-        // turns run and paths bend, which is not told of a frame along a path, nor of every path.
-        if !out.is_empty() && (self.rides() || !self.turns().is_finite()) {
+        // At a stand the divided twist must be available through
+        // the instant itself. A planar cubic supplies it directly.
+        if !out.is_empty()
+            && (self.rides() || !self.turns().is_finite())
+            && !(matches!(s, Surface::Plane(_))
+                && riding::since(self, Jet::constant(out[0]), out[0]).is_some())
+        {
             return None;
         }
         out.sort_by(f64::total_cmp);
@@ -878,6 +882,9 @@ impl Motion {
     /// roundings, about where `Ωa` is a half, and each is used on its side of that. The jets hold to
     /// the second order.
     pub(crate) fn body_twist_since(&self, tau: Jet, from: f64) -> Option<(Jet3, Jet3)> {
+        if self.rides() {
+            return riding::since(self, tau, from);
+        }
         let a = tau - Jet::constant(from);
         if a.value().abs() * self.turns() > 0.5 {
             let (now, then) = (self.body_twist_jet(tau)?, self.body_twist(from));
@@ -1121,6 +1128,55 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plane_riding_a_cubic_stands_at_its_inflection() {
+        let path = Curve::BSpline(
+            crate::geom::BSpline::new(
+                3,
+                vec![0., 0., 0., 0., 1., 1., 1., 1.],
+                vec![
+                    Vec3::ZERO,
+                    Vec3::X,
+                    Vec3::new(2., 1., 0.),
+                    Vec3::new(3., 1., 0.),
+                ],
+            )
+            .unwrap(),
+        );
+        let ride = |up| Motion::Along {
+            path: path.clone(),
+            range: (0., 1.),
+            up,
+        };
+        let motion = ride(Vec3::Z);
+        let plane = Surface::Plane(crate::geom::Plane {
+            frame: crate::math::Frame::from_axis(Point3::ZERO, Vec3::Y).unwrap(),
+        });
+        assert_eq!(motion.stands(&plane, 2.).unwrap(), vec![0.5]);
+        // With h=t-1/2 the tangent is 3(1,1/2-2h²,0).
+        // Its angular speed is -4h / (1+(1/2-2h²)²).
+        for t in [0.5_f64.next_down(), 0.5, 0.5_f64.next_up(), 0., 1.] {
+            let (omega, v) = motion.body_twist_since(Jet::var(0, t), 0.5).unwrap();
+            let h = t - 0.5;
+            let den = 1. + (0.5 - 2. * h * h).powi(2);
+            assert!((omega.value() + Vec3::Z * (4. / den)).norm() < 1e-14);
+            assert!(
+                (v.value() * h - Vec3::X * (3. * (den.sqrt() - 1.25_f64.sqrt()))).norm() < 1e-14
+            );
+            if t == 0.5 {
+                assert!((v.d1(0) + Vec3::X * (3. / 1.25_f64.sqrt())).norm() < 1e-14);
+            }
+        }
+        assert!(
+            riding::since(
+                &ride(Vec3::Z + Vec3::Y * tol::ANGULAR),
+                Jet::constant(0.5),
+                0.5
+            )
+            .is_none()
+        );
+    }
 
     fn turn(origin: Point3, axis: Vec3, to: f64) -> Motion {
         Motion::Turn {

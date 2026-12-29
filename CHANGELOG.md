@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A planar face carried along a single planar cubic can now pass
+through an inflection where the face momentarily moves in its own
+plane. The path's up direction must be normal to the curve's plane.
+
 Sliding a whole ring torus perpendicular to its axis now skips
 crossings between an end cap and a grazing meridian that lie
 inside the sweep. The exposed walls retain their analytic surfaces.
