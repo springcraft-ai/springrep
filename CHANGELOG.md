@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+STEP export now fits projected pcurves on locally tolerant curved edges to
+their feet on the face's surface within a budget scaled to the edge's local
+tolerance (rejecting wrong-sheet local minima) instead of exhausting the
+sample limit and dropping the pcurve. STEP surface healing also measures
+interior displacement across an adjusted B-spline face's trimmed parameter
+bounds rather than along its boundary edges alone (#1113).
+
 Moving or offsetting faces now keeps local vertex and edge tolerances, pcurves,
 and face memos on untouched geometry—including unmoved loops and edges on faces
 adjacent to a collapse—and validates only the modified neighborhood when the

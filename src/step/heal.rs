@@ -1329,12 +1329,28 @@ fn movement(file: &Raw, healed: &Raw, faces: &BTreeSet<usize>) -> Option<Healed>
     }
     for &f in faces {
         let (s0, s1) = (&file.faces[f].surface, &healed.faces[f].surface);
+        let track_nurbs = s0 != s1 && matches!((s0, s1), (Surface::Nurbs(_), Surface::Nurbs(_)));
+        let (mut u_lo, mut u_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut v_lo, mut v_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut record_uv = |uv: Vec2| {
+            u_lo = u_lo.min(uv.x);
+            u_hi = u_hi.max(uv.x);
+            v_lo = v_lo.min(uv.y);
+            v_hi = v_hi.max(uv.y);
+        };
         for (e, edge) in file.edges.iter().enumerate() {
             if !edge.faces.contains(&f) {
                 continue;
             }
+            if track_nurbs {
+                record_uv(s0.project(file.points[edge.start]));
+                record_uv(s0.project(file.points[edge.end]));
+            }
             for p in inner_samples(file, e, 5) {
                 let uv = s0.project(p);
+                if track_nurbs {
+                    record_uv(uv);
+                }
                 let a = s0.eval(uv.x, uv.y);
                 let uv = s1.project_near(a, uv);
                 let b = s1.eval(uv.x, uv.y);
@@ -1344,6 +1360,33 @@ fn movement(file: &Raw, healed: &Raw, faces: &BTreeSet<usize>) -> Option<Healed>
                     b,
                     format!("the surface of face #{}", file.faces[f].id),
                 );
+            }
+        }
+        if track_nurbs && let Surface::Nurbs(n0) = s0 {
+            let ((du0, du1), (dv0, dv1)) = n0.domain();
+            let span = |lo: f64, hi: f64, dom: (f64, f64), period: Option<f64>| {
+                let ok = lo.is_finite()
+                    && hi.is_finite()
+                    && hi - lo > 1e-9 * (dom.1 - dom.0)
+                    && period.is_none_or(|p| hi - lo < 0.5 * p);
+                if ok { (lo, hi) } else { dom }
+            };
+            let (u0, u1) = span(u_lo, u_hi, (du0, du1), s0.u_period());
+            let (v0, v1) = span(v_lo, v_hi, (dv0, dv1), s0.v_period());
+            for iu in 1..8 {
+                let u = u0 + (u1 - u0) * iu as f64 / 8.0;
+                for iv in 1..8 {
+                    let v = v0 + (v1 - v0) * iv as f64 / 8.0;
+                    let a = s0.eval(u, v);
+                    let uv = s1.project_near(a, Vec2::new(u, v));
+                    let b = s1.eval(uv.x, uv.y);
+                    surfaces = surfaces.max(a.dist(b));
+                    note(
+                        a.dist(b),
+                        b,
+                        format!("the surface of face #{}", file.faces[f].id),
+                    );
+                }
             }
         }
     }
@@ -3571,5 +3614,145 @@ mod tests {
                 t.dropped_pcurves
             );
         }
+    }
+
+    #[test]
+    fn nurbs_surface_movement_detects_interior_deformation() {
+        use crate::{
+            geom::NurbsSurface,
+            step::topology::{RawEdge, RawFace},
+        };
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let mut net0 = Vec::with_capacity(9);
+        let mut net1 = Vec::with_capacity(9);
+        for iu in 0..3 {
+            for iv in 0..3 {
+                let p = Point3::new(iu as f64 * 5.0, iv as f64 * 5.0, 0.0);
+                net0.push(p);
+                let dz = if iu == 1 && iv == 1 { 0.04 } else { 0.0 };
+                net1.push(Point3::new(p.x, p.y, dz));
+            }
+        }
+        let s0 = Surface::Nurbs(Box::new(
+            NurbsSurface::new((2, 2), (knots.clone(), knots.clone()), (3, 3), net0, None).unwrap(),
+        ));
+        let s1 = Surface::Nurbs(Box::new(
+            NurbsSurface::new((2, 2), (knots.clone(), knots), (3, 3), net1, None).unwrap(),
+        ));
+        let make = |surface: Surface| {
+            let mut raw = Raw {
+                points: vec![Point3::new(0.0, 0.0, 0.0), Point3::new(10.0, 0.0, 0.0)],
+                vertex_ids: vec![1, 2],
+                vertex_sources: vec![vec![1], vec![2]],
+                ..Raw::default()
+            };
+            raw.faces.push(RawFace {
+                id: 3,
+                name: String::new(),
+                surface,
+                reversed: false,
+                bounds: vec![],
+                points: vec![],
+            });
+            raw.edges.push(RawEdge {
+                id: 10,
+                curve: Curve::Line(Line {
+                    origin: Point3::new(0.0, 0.0, 0.0),
+                    dir: Vec3::X,
+                }),
+                start: 0,
+                end: 1,
+                faces: vec![0],
+                sources: vec![],
+            });
+            raw
+        };
+        let file = make(s0.clone());
+        let healed = make(s1.clone());
+        let faces = BTreeSet::from([0]);
+        let h = movement(&file, &healed, &faces).expect("interior NURBS deformation reported");
+        // At (u, v) = (0.5, 0.5), B_1^2(0.5)^2 = 0.25, so a 0.04 mm centre pole shift moves
+        // the interior by 0.01 mm while every boundary edge stays exact (0.0 mm).
+        assert!(
+            (h.surfaces - 0.01).abs() < 1e-6 && (h.moved - 0.01).abs() < 1e-6,
+            "got {h:?}"
+        );
+
+        // Also check a small trimmed face `[0, 0.1] x [0, 0.1]` on a `[0, 1] x [0, 1]` spline
+        // patch with double interior knots at `0.1` (Greville abscissae `[0, 0.05, 0.1, 0.55, 1]`).
+        // 1. Shifting pole `(1, 1)` by `0.04` moves `(0.05, 0.05)` by `0.01 mm` while all 4 edges
+        //    of `[0, 0.1]^2` and every untrimmed `1..8` sample on `[0, 1]^2` (`>= 0.125`) stay at
+        //    exact `0.0` — proving the trimmed grid samples inside `[0, 0.1]^2`.
+        // 2. Shifting pole `(3, 3)` by `0.5` (support `[0.1, 1.0]^2`, outside the trimmed face)
+        //    reports `None` (`0.0` movement inside `[0, 0.1]^2`) — proving trimmed-away flaps are
+        //    ignored.
+        let tknots = vec![0.0, 0.0, 0.0, 0.1, 0.1, 1.0, 1.0, 1.0];
+        let greville = [0.0, 0.05, 0.1, 0.55, 1.0];
+        let build_trimmed = |shift: Option<(usize, usize, f64)>| {
+            let mut net = Vec::with_capacity(25);
+            for (iu, &gu) in greville.iter().enumerate() {
+                for (iv, &gv) in greville.iter().enumerate() {
+                    let dz = match shift {
+                        Some((su, sv, d)) if iu == su && iv == sv => d,
+                        _ => 0.0,
+                    };
+                    net.push(Point3::new(10.0 * gu, 10.0 * gv, dz));
+                }
+            }
+            let surf = Surface::Nurbs(Box::new(
+                NurbsSurface::new((2, 2), (tknots.clone(), tknots.clone()), (5, 5), net, None)
+                    .unwrap(),
+            ));
+            let mut r = Raw {
+                points: vec![
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(1.0, 0.0, 0.0),
+                    Point3::new(1.0, 1.0, 0.0),
+                    Point3::new(0.0, 1.0, 0.0),
+                ],
+                vertex_ids: vec![1, 2, 3, 4],
+                vertex_sources: vec![vec![1], vec![2], vec![3], vec![4]],
+                ..Raw::default()
+            };
+            r.faces.push(RawFace {
+                id: 3,
+                name: String::new(),
+                surface: surf,
+                reversed: false,
+                bounds: vec![],
+                points: vec![],
+            });
+            for (id, (a, b, orig, dir)) in [
+                (10, (0, 1, Point3::new(0.0, 0.0, 0.0), Vec3::X)),
+                (11, (1, 2, Point3::new(1.0, 0.0, 0.0), Vec3::Y)),
+                (12, (2, 3, Point3::new(1.0, 1.0, 0.0), -Vec3::X)),
+                (13, (3, 0, Point3::new(0.0, 1.0, 0.0), -Vec3::Y)),
+            ] {
+                r.edges.push(RawEdge {
+                    id,
+                    curve: Curve::Line(Line { origin: orig, dir }),
+                    start: a,
+                    end: b,
+                    faces: vec![0],
+                    sources: vec![],
+                });
+            }
+            r
+        };
+        let t_file = build_trimmed(None);
+        let t_inside = build_trimmed(Some((1, 1, 0.04)));
+        let h_in = movement(&t_file, &t_inside, &faces).expect("trimmed interior shift detected");
+        assert!(
+            (h_in.surfaces - 0.01).abs() < 1e-6 && (h_in.moved - 0.01).abs() < 1e-6,
+            "expected exact 0.01 mm inside [0, 0.1]^2, got {h_in:?}"
+        );
+        let t_outside = build_trimmed(Some((3, 3, 0.5)));
+        let h_out = movement(&t_file, &t_outside, &faces);
+        assert!(
+            h_out
+                .as_ref()
+                .is_none_or(|h| h.surfaces < 1e-12 && h.moved < 1e-12),
+            "trimmed-away flap outside [0, 0.1]^2 should report zero movement, got {h_out:?}"
+        );
     }
 }

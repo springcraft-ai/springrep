@@ -776,8 +776,18 @@ impl Half {
                 .map(|uv| Vec2::new(uv.x, self.to_s(uv.y)))
                 .collect()
         };
-        let off = |t: f64, us: Vec2| surface.eval(us.x, self.to_v(us.y)).dist(curve.eval(t));
-        let fit = fitted(edge.range, sampled, |_| None::<NoPoint>, off)?;
+        let edge_tol = b.edge_tolerance(b.coedge(c).edge);
+        let fit_budget = fit_budget_for(edge_tol);
+        let off = |t: f64, us: Vec2| {
+            surface_off_curve(
+                surface,
+                curve.eval(t),
+                Vec2::new(us.x, self.to_v(us.y)),
+                edge_tol,
+                fit_budget,
+            )
+        };
+        let fit = fitted(edge.range, sampled, |_| None::<NoPoint>, off, fit_budget)?;
         Some(Curve2::Spline {
             degree: fit.degree(),
             knots: fit.knots().to_vec(),
@@ -2019,9 +2029,10 @@ pub(super) fn pcurves_sought() -> usize {
 /// an ellipse turning the plane's way is that conic. A curve that is a parameter line of its
 /// surface by its geometry ([`steady_rate`]) is the line it follows, from the coedge's own
 /// parameters where it starts. Any other is a cubic through the coedge's own parameter-plane
-/// points, at enough of them that the surface over it stays within half the tolerance of the
-/// edge's curve. `None` where no such pcurve is found, or the surface's STEP form has other
-/// parameters than the kernel's that no affine map gives.
+/// points, at enough of them that the surface over it stays within [`PCURVE_FIT`] of the edge's
+/// curve (or within `0.01 * edge_tol` of the curve's foot on the surface for a locally tolerant
+/// edge). `None` where no such pcurve is found, or the surface's STEP form has other parameters
+/// than the kernel's that no affine map gives.
 pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
     let co = b.coedge(c);
     let edge = b.edge(co.edge);
@@ -2130,13 +2141,15 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
             });
         }
     }
-    let off = |t: f64, uv: Vec2| s.eval(uv.x, uv.y).dist(curve.eval(t));
+    let edge_tol = b.edge_tolerance(co.edge);
+    let fit_budget = fit_budget_for(edge_tol);
+    let off = |t: f64, uv: Vec2| surface_off_curve(s, curve.eval(t), uv, edge_tol, fit_budget);
     let between = |uvs: &[Vec2]| {
         let start = if co.reversed { uvs.last() } else { uvs.first() };
         let put = b.uv_between(c, *start?)?;
         Some(move |[a, z]: [UvAt; 2], t| put(if co.reversed { [z, a] } else { [a, z] }, t))
     };
-    let fit = fitted((t0, t1), sampled, between, off)?;
+    let fit = fitted((t0, t1), sampled, between, off, fit_budget)?;
     Some(Curve2::Spline {
         degree: fit.degree(),
         knots: fit.knots().to_vec(),
@@ -2149,12 +2162,39 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
     })
 }
 
+/// Fit budget for a pcurve on an edge with local tolerance `edge_tol`.
+fn fit_budget_for(edge_tol: f64) -> f64 {
+    if edge_tol > tol::LINEAR {
+        PCURVE_FIT.max(0.01 * edge_tol)
+    } else {
+        PCURVE_FIT
+    }
+}
+
+/// How far the fitted pcurve's surface point `s(uv)` strays from edge point `p`: raw 3-D distance
+/// on exact edges, or distance along `s` to the nearest foot on `s` for locally tolerant edges
+/// whose 3-D curve stands up to `edge_tol` off `s` (rejecting wrong-sheet local minima whose foot
+/// lies further from `p` than `edge_tol + fit_budget`).
+fn surface_off_curve(s: &Surface, p: Point3, uv: Vec2, edge_tol: f64, fit_budget: f64) -> f64 {
+    let q = s.eval(uv.x, uv.y);
+    let d = q.dist(p);
+    if edge_tol <= tol::LINEAR || d <= fit_budget {
+        return d;
+    }
+    let foot_uv = s.project_near(p, uv);
+    let foot_q = s.eval(foot_uv.x, foot_uv.y);
+    if !tol::within(foot_q.dist(p), edge_tol + fit_budget, p) {
+        return d;
+    }
+    q.dist(foot_q)
+}
+
 /// What puts no point between two others.
 type NoPoint = fn([UvAt; 2], f64) -> Option<Vec2>;
 
 /// A cubic over `(t0, t1)` through the parameter-plane points `sampled` gives at enough edge
 /// parameters that `off`, how far the surface at a point of it lies from the edge's curve at its
-/// parameter, stays within [`PCURVE_FIT`]. `None` past [`MAX_PCURVE_SAMPLES`]. A finer fit keeps the
+/// parameter, stays within `fit_budget`. `None` past [`MAX_PCURVE_SAMPLES`]. A finer fit keeps the
 /// points of the one before it and takes its new ones from what `between` gives for the first
 /// points sampled: the point at a parameter between two others, from theirs. Once there is none,
 /// every finer fit is sampled whole.
@@ -2163,6 +2203,7 @@ fn fitted<P: Fn([UvAt; 2], f64) -> Option<Vec2>>(
     sampled: impl Fn(&[f64]) -> Vec<Vec2>,
     between: impl Fn(&[Vec2]) -> Option<P>,
     off: impl Fn(f64, Vec2) -> f64,
+    fit_budget: f64,
 ) -> Option<BSpline> {
     let mut ts: Vec<f64> = (0..=8).map(|i| t0 + (t1 - t0) * i as f64 / 8.0).collect();
     let mut uvs = sampled(&ts);
@@ -2175,11 +2216,11 @@ fn fitted<P: Fn([UvAt; 2], f64) -> Option<Vec2>>(
             off(t, Vec2::new(uv.x, uv.y))
         };
         // Points go in only where the fit strays, so the pcurve has about as many poles as the
-        // curve needs there. Each span is read at seven points against 0.45 of the tolerance, so a
-        // stray peaking between them still stays within half: read at three against half, one
-        // reached 5.2e-8 on a lofted helical gear.
+        // curve needs there. Each span is read at seven points against `fit_budget` (0.45 of the
+        // tolerance on exact edges, so a stray peaking between them still stays within half: read
+        // at three against half, one reached 5.2e-8 on a lofted helical gear).
         let strays: Vec<bool> = (ts.windows(2))
-            .map(|w| (1..8).any(|i| off(w[0] + (w[1] - w[0]) * i as f64 / 8.0) > PCURVE_FIT))
+            .map(|w| (1..8).any(|i| off(w[0] + (w[1] - w[0]) * i as f64 / 8.0) > fit_budget))
             .collect();
         let more = strays.iter().filter(|&&stray| stray).count();
         if more == 0 {
@@ -2736,7 +2777,14 @@ mod tests {
                 None
             })
         };
-        fitted((0.0, 1.0), whole, refuse, |t, uv| uv.dist(on(t))).unwrap();
+        fitted(
+            (0.0, 1.0),
+            whole,
+            refuse,
+            |t, uv| uv.dist(on(t)),
+            PCURVE_FIT,
+        )
+        .unwrap();
         assert!(sampled.get() > 2, "{sampled:?}");
         assert_eq!(asked.get(), 1);
     }
@@ -2753,7 +2801,7 @@ mod tests {
             })
         };
         let whole = |ts: &[f64]| ts.iter().map(|&t| on(t)).collect();
-        assert!(fitted((0.0, 1.0), whole, put, |_, _| 1.0).is_none());
+        assert!(fitted((0.0, 1.0), whole, put, |_, _| 1.0, PCURVE_FIT).is_none());
         assert!(asked.get() <= MAX_PCURVE_SAMPLES, "{asked:?}");
     }
 

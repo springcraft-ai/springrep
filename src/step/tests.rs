@@ -9277,3 +9277,145 @@ END-ISO-10303-21;
         measure::volume(&imp.brep)
     );
 }
+
+#[test]
+fn tolerant_curved_edge_keeps_its_pcurve_on_step_write() {
+    // A curved bicubic NURBS roof unioned with a cylindrical boss produces a curved intersection
+    // loop on both the NURBS roof and the cylinder. Shifting that intersection loop's curve by
+    // 2e-5 mm in z with a 3e-5 mm local edge tolerance gives a valid tolerant solid whose
+    // projected pcurve must still be fitted and emitted on STEP write rather than exhausting
+    // MAX_PCURVE_SAMPLES against the 4.5e-8 mm exact budget.
+    let u = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let v = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let heights = [
+        vec![20.0, 22.0, 20.0],
+        vec![23.0, 26.0, 23.0],
+        vec![20.0, 22.0, 20.0],
+    ];
+    let slab =
+        crate::primitive::slab(&Frame::WORLD, [40.0, 30.0], (&u, &v), &heights, "roof").unwrap();
+    let boss_frame = Frame::new(Point3::new(20.0, 15.0, 0.0), Vec3::Z, Vec3::X).unwrap();
+    let boss = crate::primitive::cylinder(&boss_frame, 6.0, 32.0, "boss").unwrap();
+    let combined = crate::boolean::union(&slab, &boss).unwrap();
+
+    // Perturb the curved intersection edge(s) between the NURBS roof and the cylinder by 2e-5 mm
+    // in z and hold them with a 3e-5 mm local tolerance.
+    let roof_face = combined
+        .face_ids()
+        .find(|&f| matches!(combined.face(f).surface, Surface::Nurbs(_)))
+        .unwrap();
+    let cyl_face = combined
+        .face_ids()
+        .find(|&f| matches!(combined.face(f).surface, Surface::Cylinder(_)))
+        .unwrap();
+    let mut ring_edges = crate::hash::HashSet::default();
+    for &lp in &combined.face(roof_face).loops {
+        for &c in &combined.lp(lp).coedges {
+            let e = combined.coedge(c).edge;
+            let on_cyl = combined.face(cyl_face).loops.iter().any(|&clp| {
+                combined
+                    .lp(clp)
+                    .coedges
+                    .iter()
+                    .any(|&cc| combined.coedge(cc).edge == e)
+            });
+            if on_cyl {
+                ring_edges.insert(e);
+            }
+        }
+    }
+    assert!(!ring_edges.is_empty());
+
+    let mut tol_brep = crate::topo::Brep::new();
+    let vs: Vec<_> = combined
+        .vertex_ids()
+        .map(|v| tol_brep.add_vertex(combined.vertex(v).point))
+        .collect();
+    let shift = Vec3::new(0.0, 0.0, 2e-5);
+    let es: Vec<_> = combined
+        .edge_ids()
+        .map(|e| {
+            let x = combined.edge(e);
+            let (s, t) = (vs[x.start.index()], vs[x.end.index()]);
+            match &x.curve {
+                Some(c) if ring_edges.contains(&e) => {
+                    let moved = c.transformed(&crate::math::Transform::translation(shift));
+                    let id = tol_brep.add_edge(moved, x.range, s, t);
+                    tol_brep.set_edge_tolerance(id, 3e-5);
+                    tol_brep.set_vertex_tolerance(s, 3e-5);
+                    tol_brep.set_vertex_tolerance(t, 3e-5);
+                    id
+                }
+                Some(c) => tol_brep.add_edge(c.clone(), x.range, s, t),
+                None => tol_brep.add_degenerate_edge(s, x.range),
+            }
+        })
+        .collect();
+    let fs: Vec<_> = combined
+        .face_ids()
+        .map(|f| {
+            let face = combined.face(f);
+            let id = tol_brep.add_face(face.surface.clone(), face.reversed, face.names.clone());
+            for &lp in &face.loops {
+                let specs = combined
+                    .lp(lp)
+                    .coedges
+                    .iter()
+                    .map(|&c| {
+                        let co = combined.coedge(c);
+                        crate::topo::CoedgeSpec {
+                            edge: es[co.edge.index()],
+                            reversed: co.reversed,
+                            pcurve: if ring_edges.contains(&co.edge) {
+                                let edge = tol_brep.edge(es[co.edge.index()]);
+                                let start = if co.reversed { edge.end } else { edge.start };
+                                let p = tol_brep.vertex(start).point;
+                                crate::topo::PCurve::Projected {
+                                    seed: face.surface.project(p),
+                                }
+                            } else {
+                                co.pcurve.clone()
+                            },
+                        }
+                    })
+                    .collect();
+                tol_brep.add_loop(id, specs);
+            }
+            id
+        })
+        .collect();
+    for sh in combined.shell_ids() {
+        let _ = tol_brep.add_shell(
+            combined
+                .shell(sh)
+                .faces
+                .iter()
+                .map(|f| fs[f.index()])
+                .collect(),
+        );
+    }
+    for so in combined.solid_ids() {
+        tol_brep.add_solid_of(combined.solid(so).shells.clone(), combined.solid(so).outer);
+    }
+    tol_brep.pair_radial();
+    assert_eq!(check::check(&tol_brep), []);
+
+    let step = write(&tol_brep, "tol_roof").unwrap();
+    let expected_pcurves = tol_brep
+        .coedge_ids()
+        .filter(|&c| !tol_brep.edge(tol_brep.coedge(c).edge).is_degenerate())
+        .count();
+    let emitted_pcurves = step.matches("=PCURVE(").count();
+    assert_eq!(
+        emitted_pcurves, expected_pcurves,
+        "dropped PCURVE entities on tolerant curved edge: got {emitted_pcurves}, expected {expected_pcurves}"
+    );
+    let rt = super::read_part(step.as_bytes(), "rt").unwrap();
+    assert_eq!(check::check(&rt), []);
+    assert!(
+        (measure::volume(&rt) - measure::volume(&combined)).abs() < 1e-2,
+        "vol {} vs {}",
+        measure::volume(&rt),
+        measure::volume(&combined)
+    );
+}
