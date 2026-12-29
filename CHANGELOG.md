@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+When checking a swept solid, triangles on the same face can
+share a projection if their parameter ranges show they all
+choose the same point in the same turn of the surface.
+
 When measuring area and volume, idle workers can help integrate
 long spline boundaries. The results are summed in edge order.
 
