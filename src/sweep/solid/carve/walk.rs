@@ -1479,22 +1479,35 @@ impl<'a> Net<'a> {
     }
 
     // On a circular latitude of two coaxial faces each normal is a
-    // constant combination of the radial and axial directions. A turn
-    // about a parallel axis has no axial velocity, so positive radial
-    // components make both normal rates positive multiples of one
-    // another. The common zero joins the two grazing sheets directly.
+    // constant combination of the radial and axial directions. Neither
+    // a transverse slide nor a turn about a parallel axis has axial
+    // velocity, so positive radial components make the rates positive
+    // multiples of one another. The common zero joins the two grazing
+    // sheets directly.
     fn shared_latitude(&self, e: usize) -> bool {
         let edge = &self.edges[e];
-        let (Curve::Circle(c), crate::sweep::Motion::Turn { axis, origin, .. }) =
-            (&edge.curve, self.carve.motion)
-        else {
+        let Curve::Circle(c) = &edge.curve else {
             return false;
+        };
+        let axis = match self.carve.motion {
+            crate::sweep::Motion::Turn { axis, .. } => axis,
+            crate::sweep::Motion::Slide(d) => {
+                let k = &c.frame.z;
+                if !zero_products(&[(k.x, d.x), (k.y, d.y), (k.z, d.z)]) {
+                    return false;
+                }
+                k
+            }
+            _ => return false,
         };
         if !edge.convex || edge.side.is_some() {
             return false;
         }
         let y = edge.curve.eval(edge.range.0);
         if c.frame.z.cross(*axis) != Vec3::ZERO {
+            let crate::sweep::Motion::Turn { origin, .. } = self.carve.motion else {
+                return false;
+            };
             // On the inner end of a radial cylinder, write the point
             // as d X + u Y + v Z about the turn axis Z. The end's
             // outward normal is -X, the barrel's (u Y + v Z)/r.

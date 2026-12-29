@@ -4788,8 +4788,12 @@ impl<'a> Stock<'a> {
 }
 
 impl<'a> Stock<'a> {
+    // The sheets may come from a body with the same sweep, but
+    // the independent occupancy check always uses the original
+    // stock and its own edge span.
     pub(super) fn build_from_events(
         &self,
+        (original, witness_side): (&Stock<'_>, f64),
         name: &str,
         events: &[(f64, Point3)],
         pairs: &[[(f64, Point3); 2]],
@@ -4826,7 +4830,7 @@ impl<'a> Stock<'a> {
             rep.seconds[3] += lap(&mut clock);
             stock.assemble(plan, name, rep)?.0
         };
-        self.hold(&solid, side, rep)?;
+        original.hold(&solid, witness_side, rep)?;
 
         Ok(solid)
     }
