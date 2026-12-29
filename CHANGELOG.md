@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Moving or offsetting faces now keeps local vertex and edge tolerances, pcurves,
+and face memos on untouched geometry—including unmoved loops and edges on faces
+adjacent to a collapse—and validates only the modified neighborhood when the
+input solid is already known sound, while eliminating quadratic scans over
+untouched faces and edges during slabbing, collapse, and corner splits (#1116).
+
 Boolean vertex pooling and edge deduplication now keep distinct vertices and
 edges of the same input shell separate—and never collapse separated tolerant
 shells of one input body across expanded tolerances—while continuing to share

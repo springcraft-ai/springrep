@@ -521,6 +521,38 @@ pub(crate) fn check_to_first_in(ctx: &Ctx, b: &Brep) -> Result<Vec<Issue>> {
     remembered(ctx, b, false, true, false, true, true, true)
 }
 
+/// Whether `b` already carries a recorded solid-validity bit from [`check`] or [`check_to_first_in`].
+pub(crate) fn is_sound_solid(b: &Brep) -> bool {
+    const CHECK_BIT: u64 = 1 << 0b010101;
+    const FIRST_BIT: u64 = 1 << 0b010111;
+    (b.sound().load(std::sync::atomic::Ordering::Acquire) & (CHECK_BIT | FIRST_BIT)) != 0
+}
+
+/// Checks only the local neighborhood of `modified` faces (their edges, their loops, boundary
+/// self-meetings on `modified`, and crossings between any face in `modified` and any face whose
+/// bounding box overlaps it), stopping at the first crossing found. Used by local face moves on
+/// already-valid solids (`base_sound == true`) so untouched regions are not re-scanned in `O(F²)`.
+/// When `base_sound` is false (e.g. an unchecked `Brep` from a public caller), falls back to a
+/// full [`check_to_first_in`] so untouched invalid faces are never waved through.
+pub(crate) fn check_modified_to_first_in(
+    ctx: &Ctx,
+    b: &Brep,
+    modified: &HashSet<FaceId>,
+    base_sound: bool,
+) -> Result<Vec<Issue>> {
+    if !base_sound {
+        return check_to_first_in(ctx, b);
+    }
+    let only: IdSet<FaceId> = modified.iter().copied().collect();
+    let issues = checked_in(ctx, b, false, true, false, true, true, true, Some(&only))?;
+    if issues.is_empty() {
+        const FIRST_BIT: u64 = 1 << 0b010111;
+        b.sound()
+            .fetch_or(FIRST_BIT, std::sync::atomic::Ordering::Release);
+    }
+    Ok(issues)
+}
+
 /// The shell each vertex belongs to, by the faces whose edges end there.
 fn vertex_shells(b: &Brep) -> IdMap<VertexId, ShellId> {
     let mut out = IdMap::default();
@@ -631,6 +663,21 @@ fn checked(
     first: bool,
     signed: bool,
 ) -> Result<Vec<Issue>> {
+    checked_in(ctx, b, each, crossing, sheet, rays, first, signed, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn checked_in(
+    ctx: &Ctx,
+    b: &Brep,
+    each: bool,
+    crossing: bool,
+    sheet: bool,
+    rays: bool,
+    first: bool,
+    signed: bool,
+    only_involving: Option<&IdSet<FaceId>>,
+) -> Result<Vec<Issue>> {
     let mut out = Vec::new();
     let domains = Domains::new(b);
     let found = std::cell::Cell::new(0usize);
@@ -638,8 +685,22 @@ fn checked(
         found.set(found.get() + 1);
         out.push(Issue { message: m });
     };
+    let only_edges: Option<IdSet<EdgeId>> = only_involving.map(|mf| {
+        let mut es = IdSet::default();
+        for &f in mf {
+            for &lp in &b.face(f).loops {
+                for &c in &b.lp(lp).coedges {
+                    es.insert(b.coedge(c).edge);
+                }
+            }
+        }
+        es
+    });
 
     for e in b.edge_ids() {
+        if only_edges.as_ref().is_some_and(|me| !me.contains(&e)) {
+            continue;
+        }
         ctx.poll()?;
         let edge = b.edge(e);
         if edge.range.0.partial_cmp(&edge.range.1) != Some(std::cmp::Ordering::Less) {
@@ -696,6 +757,11 @@ fn checked(
         ));
     }
     for e in b.edge_ids() {
+        if let Some(es) = &only_edges
+            && !es.contains(&e)
+        {
+            continue;
+        }
         ctx.poll()?;
         let edge = b.edge(e);
         let Some(c) = &edge.curve else { continue };
@@ -710,6 +776,11 @@ fn checked(
 
     // Several fans of faces may meet at a vertex: pieces of the solid touch there.
     for e in b.edge_ids() {
+        if let Some(es) = &only_edges
+            && !es.contains(&e)
+        {
+            continue;
+        }
         ctx.poll()?;
         let u = b.edge_uses(e);
         if b.edge(e).is_degenerate() {
@@ -782,6 +853,9 @@ fn checked(
     }
 
     for f in b.face_ids() {
+        if only_involving.is_some_and(|mf| !mf.contains(&f)) {
+            continue;
+        }
         ctx.poll()?;
         let face = b.face(f);
         if face.loops.is_empty() {
@@ -1007,16 +1081,33 @@ fn checked(
         };
         cache.domains.extend(domains.built());
         let mut open: IdSet<SolidId> = IdSet::default();
-        let found = crossings(ctx, b, each, &mut cache, Some(&mut open), &|x| {
-            first && !touching(x)
-        })?;
+        let found = crossings_filtered(
+            ctx,
+            usize::MAX,
+            b,
+            each,
+            &mut cache,
+            Some(&mut open),
+            &|x| first && !touching(x),
+            only_involving,
+        )?;
         // A solid a ray settled, two of whose faces could not be searched for a crossing no edge
         // shows, is settled by its volume after all.
         for &s in outward.intersection(&open) {
             ctx.poll()?;
             let v = measure::enclosed_volume_sign_in(ctx, b, &b.solid_faces(s))?;
             if v.is_nan() || v <= 0.0 {
-                return checked(ctx, b, each, crossing, sheet, false, first, signed);
+                return checked_in(
+                    ctx,
+                    b,
+                    each,
+                    crossing,
+                    sheet,
+                    false,
+                    first,
+                    signed,
+                    only_involving,
+                );
             }
         }
         for x in found.into_iter().filter(|x| !touching(x)) {
@@ -1033,7 +1124,7 @@ fn checked(
             });
         }
         if !(first && !out.is_empty()) {
-            for x in boundary::boundary_meetings(ctx, b, &mut cache, first)? {
+            for x in boundary::boundary_meetings_for(ctx, b, &mut cache, first, only_involving)? {
                 let (p, f) = (x.at, x.face.index());
                 let at = format!("({:.6}, {:.6}, {:.6})", p.x, p.y, p.z);
                 let what = match x.edges {
@@ -1073,7 +1164,17 @@ fn checked(
     // The ray proved nothing if faces pass through each other, lie outside their shell or nest:
     // what the integral would have reported first is reported.
     if !out.is_empty() && !outward.is_empty() {
-        return checked(ctx, b, each, crossing, sheet, false, first, signed);
+        return checked_in(
+            ctx,
+            b,
+            each,
+            crossing,
+            sheet,
+            false,
+            first,
+            signed,
+            only_involving,
+        );
     }
     Ok(out)
 }
@@ -2751,8 +2852,22 @@ fn crossings_on(
     b: &Brep,
     each: bool,
     cache: &mut PairCache,
+    open: Option<&mut IdSet<SolidId>>,
+    enough: &dyn Fn(&Crossing) -> bool,
+) -> Result<Vec<Crossing>> {
+    crossings_filtered(ctx, threads, b, each, cache, open, enough, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn crossings_filtered(
+    ctx: &Ctx,
+    threads: usize,
+    b: &Brep,
+    each: bool,
+    cache: &mut PairCache,
     mut open: Option<&mut IdSet<SolidId>>,
     enough: &dyn Fn(&Crossing) -> bool,
+    only_involving: Option<&IdSet<FaceId>>,
 ) -> Result<Vec<Crossing>> {
     enum PairState {
         Skip,
@@ -2806,7 +2921,8 @@ fn crossings_on(
     };
     let pair_state = |i: usize, j: usize| -> PairState {
         let (fa, fb) = (faces[i], faces[j]);
-        if !boxes_meet(&boxes[i], &boxes[j])
+        if only_involving.is_some_and(|mf| !mf.contains(&fa) && !mf.contains(&fb))
+            || !boxes_meet(&boxes[i], &boxes[j])
             || adjacent.contains(&(fa, fb))
             || (each && solid_of(fa) != solid_of(fb))
         {

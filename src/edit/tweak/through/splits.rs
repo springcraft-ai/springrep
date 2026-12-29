@@ -6,6 +6,7 @@
 use crate::{
     geom::{Curve, Line},
     math::{Point3, Vec2},
+    tol,
     topo::{Brep, CoedgeSpec, EdgeId, FaceId, PCurve, VertexId},
 };
 
@@ -19,14 +20,40 @@ type EdgeSpec = (Option<Curve>, (f64, f64), usize, usize);
 type Use = (usize, bool, Option<PCurve>);
 
 /// `b`'s faces, shells and solids over the vertices `points` and the edges `edges`, each face's
-/// loops as `loops` gives them; curved edges take pcurves projected along them.
-fn rebuild(b: &Brep, points: &[Point3], edges: &[EdgeSpec], loops: &[Vec<Vec<Use>>]) -> Brep {
+/// loops as `loops` gives them; untouched faces keep their original pcurves and memos while
+/// `modified_faces` re-project non-pole pcurves along their edges.
+fn rebuild(
+    b: &Brep,
+    points: &[Point3],
+    v_tols: &[f64],
+    edges: &[EdgeSpec],
+    e_tols: &[f64],
+    loops: &[Vec<Vec<Use>>],
+    modified_faces: &[bool],
+) -> Brep {
     let mut out = Brep::new();
-    let vs: Vec<VertexId> = points.iter().map(|&p| out.add_vertex(p)).collect();
+    let vs: Vec<VertexId> = points
+        .iter()
+        .zip(v_tols)
+        .map(|(&p, &vt)| {
+            let id = out.add_vertex(p);
+            if vt > tol::LINEAR {
+                out.set_vertex_tolerance(id, vt);
+            }
+            id
+        })
+        .collect();
     let es: Vec<EdgeId> = edges
         .iter()
-        .map(|(c, r, s, t)| match c {
-            Some(c) => out.add_edge(c.clone(), *r, vs[*s], vs[*t]),
+        .zip(e_tols)
+        .map(|((c, r, s, t), &et)| match c {
+            Some(c) => {
+                let id = out.add_edge(c.clone(), *r, vs[*s], vs[*t]);
+                if et > tol::LINEAR {
+                    out.set_edge_tolerance(id, et);
+                }
+                id
+            }
             None => out.add_degenerate_edge(vs[*s], *r),
         })
         .collect();
@@ -34,6 +61,26 @@ fn rebuild(b: &Brep, points: &[Point3], edges: &[EdgeSpec], loops: &[Vec<Vec<Use
     for (f, face_loops) in b.face_ids().zip(loops) {
         let face = b.face(f);
         let id = out.add_face(face.surface.clone(), face.reversed, face.names.clone());
+        if !modified_faces[f.index()] {
+            for l in face_loops {
+                let specs = l
+                    .iter()
+                    .map(|(e, reversed, pc)| CoedgeSpec {
+                        edge: es[*e],
+                        reversed: *reversed,
+                        pcurve: pc
+                            .clone()
+                            .expect("an untouched face keeps its original pcurve"),
+                    })
+                    .collect();
+                out.add_loop(id, specs);
+            }
+            if super::super::keep_memos() {
+                out.share_memo(id, b.shared_memo(f));
+            }
+            faces.push(id);
+            continue;
+        }
         for l in face_loops {
             let mut last: Option<Vec2> = None;
             let mut specs = Vec::new();
@@ -80,9 +127,19 @@ fn rebuild(b: &Brep, points: &[Point3], edges: &[EdgeSpec], loops: &[Vec<Vec<Use
     out
 }
 
-/// `b`'s vertices and edges as rebuild specs, and each face's loops as uses of them.
-fn specs(b: &Brep) -> (Vec<Point3>, Vec<EdgeSpec>, Vec<Vec<Vec<Use>>>) {
+/// `b`'s vertices, edges, tolerances, and each face's loops as rebuild specs.
+#[allow(clippy::type_complexity)]
+fn specs(
+    b: &Brep,
+) -> (
+    Vec<Point3>,
+    Vec<f64>,
+    Vec<EdgeSpec>,
+    Vec<f64>,
+    Vec<Vec<Vec<Use>>>,
+) {
     let points = b.vertex_ids().map(|v| b.vertex(v).point).collect();
+    let v_tols = b.vertex_ids().map(|v| b.vertex_tolerance(v)).collect();
     let edges = b
         .edge_ids()
         .map(|e| {
@@ -90,6 +147,7 @@ fn specs(b: &Brep) -> (Vec<Point3>, Vec<EdgeSpec>, Vec<Vec<Vec<Use>>>) {
             (x.curve.clone(), x.range, x.start.index(), x.end.index())
         })
         .collect();
+    let e_tols = b.edge_ids().map(|e| b.edge_tolerance(e)).collect();
     let loops = b
         .face_ids()
         .map(|f| {
@@ -102,31 +160,28 @@ fn specs(b: &Brep) -> (Vec<Point3>, Vec<EdgeSpec>, Vec<Vec<Vec<Use>>>) {
                         .iter()
                         .map(|&c| {
                             let co = b.coedge(c);
-                            let pole = b.edge(co.edge).curve.is_none();
-                            (
-                                co.edge.index(),
-                                co.reversed,
-                                pole.then(|| co.pcurve.clone()),
-                            )
+                            (co.edge.index(), co.reversed, Some(co.pcurve.clone()))
                         })
                         .collect()
                 })
                 .collect()
         })
         .collect();
-    (points, edges, loops)
+    (points, v_tols, edges, e_tols, loops)
 }
 
 /// `b` with each edge split at every vertex lying within `eps` of its inside, more than `eps` from
-/// its ends: where the move has carried a corner onto an edge it did not touch. `None` where no
-/// vertex lies so.
-pub(super) fn split_at_vertices(b: &Brep, eps: f64) -> Option<Brep> {
-    let (points, edges, loops) = specs(b);
+/// its ends: where the move has carried a corner onto an edge it did not touch, together with the
+/// faces whose loops were split. `None` where no vertex lies so.
+pub(super) fn split_at_vertices(b: &Brep, eps: f64) -> Option<(Brep, Vec<FaceId>)> {
+    let (points, v_tols, edges, e_tols, loops) = specs(b);
     let mut new_edges: Vec<EdgeSpec> = Vec::new();
+    let mut new_e_tols: Vec<f64> = Vec::new();
     // Each old edge's pieces, in order along it.
     let mut pieces: Vec<Vec<usize>> = Vec::new();
+    let mut edge_split: Vec<bool> = Vec::with_capacity(edges.len());
     let mut any = false;
-    for (curve, range, s, t) in &edges {
+    for ((curve, range, s, t), &et) in edges.iter().zip(&e_tols) {
         let mut at: Vec<(f64, usize)> = Vec::new();
         if let Some(c) = curve {
             for (v, &p) in points.iter().enumerate() {
@@ -151,16 +206,25 @@ pub(super) fn split_at_vertices(b: &Brep, eps: f64) -> Option<Brep> {
         for &(u, v) in &at {
             ids.push(new_edges.len());
             new_edges.push((curve.clone(), (from_t, u), from_v, v));
+            new_e_tols.push(et);
             (from_t, from_v) = (u, v);
         }
         ids.push(new_edges.len());
         new_edges.push((curve.clone(), (from_t, range.1), from_v, *t));
-        any |= !at.is_empty();
+        new_e_tols.push(et);
+        let was_split = !at.is_empty();
+        any |= was_split;
+        edge_split.push(was_split);
         pieces.push(ids);
     }
     if !any {
         return None;
     }
+    let modified_faces: Vec<bool> = loops
+        .iter()
+        .map(|fl| fl.iter().any(|l| l.iter().any(|&(e, _, _)| edge_split[e])))
+        .collect();
+    let touched: Vec<FaceId> = b.face_ids().filter(|f| modified_faces[f.index()]).collect();
     let loops: Vec<Vec<Vec<Use>>> = loops
         .into_iter()
         .map(|fl| {
@@ -179,7 +243,18 @@ pub(super) fn split_at_vertices(b: &Brep, eps: f64) -> Option<Brep> {
                 .collect()
         })
         .collect();
-    Some(rebuild(b, &points, &new_edges, &loops))
+    Some((
+        rebuild(
+            b,
+            &points,
+            &v_tols,
+            &new_edges,
+            &new_e_tols,
+            &loops,
+            &modified_faces,
+        ),
+        touched,
+    ))
 }
 
 /// The ways to pull vertex `v` of `b` apart, where four faces meet at it about four edges: for
@@ -227,7 +302,11 @@ pub(super) fn corner_splits(b: &Brep, v: VertexId) -> Vec<Brep> {
     if faces.len() != 4 {
         return Vec::new();
     }
-    let (points, edges, loops) = specs(b);
+    let (points, v_tols, edges, e_tols, loops) = specs(b);
+    let mut modified_faces = vec![false; loops.len()];
+    for &f in &faces {
+        modified_faces[f.index()] = true;
+    }
     let mut out = Vec::new();
     for d in 0..2 {
         // The new edge lies on ring[d] and ring[d + 2]; the edges about ring[d + 1] keep `v`,
@@ -240,9 +319,12 @@ pub(super) fn corner_splits(b: &Brep, v: VertexId) -> Vec<Brep> {
         ];
         for dir in [1.0, -1.0] {
             let mut points = points.clone();
+            let mut v_tols = v_tols.clone();
             let w = points.len();
             points.push(b.vertex(v).point);
+            v_tols.push(b.vertex_tolerance(v));
             let mut edges = edges.clone();
+            let mut e_tols = e_tols.clone();
             for &e in &moving {
                 let (_, _, s, t) = &mut edges[e];
                 if *s == v.index() {
@@ -263,6 +345,7 @@ pub(super) fn corner_splits(b: &Brep, v: VertexId) -> Vec<Brep> {
             };
             let e = edges.len();
             edges.push((Some(Curve::Line(line)), (0.0, 0.0), v.index(), w));
+            e_tols.push(tol::LINEAR);
             let mut loops = loops.clone();
             // On `pa` the loop arrives at v from the far side's edge, so it runs w → v; on `pb`
             // it leaves towards the far side, v → w.
@@ -270,7 +353,15 @@ pub(super) fn corner_splits(b: &Brep, v: VertexId) -> Vec<Brep> {
                 let l = &mut loops[c.0.index()][c.1];
                 l.insert(c.2 + 1, (e, reversed, None));
             }
-            out.push(rebuild(b, &points, &edges, &loops));
+            out.push(rebuild(
+                b,
+                &points,
+                &v_tols,
+                &edges,
+                &e_tols,
+                &loops,
+                &modified_faces,
+            ));
         }
     }
     out

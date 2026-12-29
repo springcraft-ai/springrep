@@ -15,7 +15,7 @@ use crate::hash::{HashMap, HashSet};
 
 mod splits;
 
-use super::{move_faces_pinned_in, near_uv, pole_v};
+use super::{near_uv, pole_v};
 use crate::{
     Error, Result,
     boolean::{csi::signed_distance, unify_in},
@@ -175,28 +175,33 @@ pub(crate) fn through(
     b: &Brep,
     paths: &HashMap<FaceId, Path>,
 ) -> Result<(Brep, Vec<FaceId>)> {
+    let base_sound =
+        crate::check::is_sound_solid(b) || crate::check::check_to_first_in(ctx, b)?.is_empty();
     let mut cur = b.clone();
     // The face of `b` each face of `cur` comes from.
     let mut from: HashMap<FaceId, FaceId> = b.face_ids().map(|f| (f, f)).collect();
     let mut s0 = 0.0;
     let mut changed = false;
+    // Faces touched by a collapse or corner split, which need their incident vertices and edges
+    // resettled on subsequent moves—never the whole solid, which would turn a local edit into O(F).
+    let mut dirty: HashSet<FaceId> = HashSet::default();
     // `on` with its faces a share `s` of the way along their paths.
-    let moved = |on: &Brep, from: &HashMap<FaceId, FaceId>, changed: bool, s: f64| {
+    let moved = |on: &Brep, from: &HashMap<FaceId, FaceId>, dirty: &HashSet<FaceId>, s: f64| {
         let mut moved = HashMap::default();
         for f in on.face_ids() {
             if let Some(p) = paths.get(&from[&f]) {
                 moved.insert(f, p(s)?);
-            } else if changed {
-                // After a collapse every vertex settles again where its faces meet, those the
-                // closed faces carried as well.
+            } else if dirty.contains(&f) {
                 moved.insert(f, on.face(f).surface.clone());
             }
         }
-        move_faces_pinned_in(ctx, on, &moved, &HashMap::default())
+        super::move_faces_pinned_sound_in(ctx, on, &moved, &HashMap::default(), base_sound)
     };
+    const MAX_COLLAPSE_ROUNDS: usize = 64;
+    let mut rounds = 0usize;
     loop {
         ctx.poll()?;
-        let at = |s: f64| moved(&cur, &from, changed, s);
+        let at = |s: f64| moved(&cur, &from, &dirty, s);
         let last = match at(1.0) {
             Ok(out) if changed => {
                 let kept: HashSet<FaceId> = from.values().copied().collect();
@@ -207,6 +212,10 @@ pub(crate) fn through(
             Err(Error::Canceled) => return Err(Error::Canceled),
             Err(e) => e,
         };
+        if rounds >= MAX_COLLAPSE_ROUNDS {
+            return Err(last);
+        }
+        rounds += 1;
         let (mut lo, mut hi) = (s0, 1.0);
         // The last two shares the move reached, with every edge's length there: edges shrinking
         // between them are run on to the shortest length the checker passes, and the first to
@@ -214,10 +223,17 @@ pub(crate) fn through(
         // just to its other side, only choose where the bracket is cut: it still closes on a
         // share the move reaches beside one it does not, as halving it does.
         let mut reached: Vec<Reached> = Vec::new();
+        let mut start_ok = true;
         match at(s0) {
             Ok(start) => reached.push(Reached::new(s0, &start)),
             Err(Error::Canceled) => return Err(Error::Canceled),
-            Err(_) => {}
+            Err(_) => {
+                // If even the starting position cannot be rebuilt, bisection over [s0, 1] cannot
+                // advance either—skip directly to `pulled_apart` with `near = None`.
+                if !changed && s0 == 0.0 {
+                    start_ok = false;
+                }
+            }
         }
         let (mut guesses, mut guessed, mut probe) = (0, None::<(f64, f64)>, None::<f64>);
         // Where an edge shrinks in proportion to the move, the first guess is where it closes, and
@@ -236,7 +252,7 @@ pub(crate) fn through(
             .collect();
         // The solid at `lo`, where the search stopped there.
         let mut near = None;
-        while hi - lo > 1e-15 * (1.0 + hi) {
+        while start_ok && hi - lo > 1e-15 * (1.0 + hi) {
             ctx.poll()?;
             let mut mid = 0.5 * (lo + hi);
             if mid <= lo || mid >= hi {
@@ -311,20 +327,33 @@ pub(crate) fn through(
                 probe = Some(if ok { s + step } else { s - step });
             }
         }
-        let near = match near {
-            Some(b) => Some(b),
-            None => match at(lo) {
-                Ok(b) => Some(b),
-                Err(Error::Canceled) => return Err(Error::Canceled),
-                Err(_) => None,
-            },
+        let near = if !start_ok {
+            None
+        } else {
+            match near {
+                Some(b) => Some(b),
+                None => match at(lo) {
+                    Ok(b) => Some(b),
+                    Err(Error::Canceled) => return Err(Error::Canceled),
+                    Err(_) => None,
+                },
+            }
         };
         let closing = match near {
             None => None,
             Some(near) => {
                 // A corner carried onto an edge it did not touch splits the edge there.
-                if let Some(split) = splits::split_at_vertices(&near, CLOSED) {
-                    collapse(&split, CLOSED, &HashSet::default())
+                if let Some((split, split_touched)) = splits::split_at_vertices(&near, CLOSED) {
+                    collapse(&split, CLOSED, &HashSet::default()).map(
+                        |(next, kept, mut collapsed_dirty)| {
+                            for sf in split_touched {
+                                if let Some(nf) = kept[sf.index()] {
+                                    collapsed_dirty.insert(nf);
+                                }
+                            }
+                            (next, kept, collapsed_dirty)
+                        },
+                    )
                 } else {
                     let shrunk = if collapse(&near, CLOSED, &HashSet::default()).is_none() {
                         match at(s0) {
@@ -339,16 +368,30 @@ pub(crate) fn through(
                 }
             }
         };
-        let Some((next, kept)) = closing else {
+        let Some((next, kept, collapsed_dirty)) = closing else {
             // Nothing closed, and the move cannot go on from where it is: a corner of four faces
             // that the move pulls apart into two.
-            let Some((split, s)) =
-                pulled_apart(ctx, &cur, |on, s| moved(on, &from, changed, s), s0)?
+            let scope: HashSet<FaceId> = cur
+                .face_ids()
+                .filter(|f| paths.contains_key(&from[f]) || dirty.contains(f))
+                .collect();
+            let Some((split, s, split_dirty)) = pulled_apart(
+                ctx,
+                &cur,
+                &scope,
+                |on, extra, s| {
+                    let mut all_dirty = dirty.clone();
+                    all_dirty.extend(extra.iter().copied());
+                    moved(on, &from, &all_dirty, s)
+                },
+                s0,
+            )?
             else {
                 return Err(last);
             };
             cur = split;
             s0 = s;
+            dirty.extend(split_dirty);
             changed = true;
             continue;
         };
@@ -376,8 +419,15 @@ pub(crate) fn through(
             .zip(&kept)
             .filter_map(|(f, nf)| nf.map(|nf| (nf, from[&f])))
             .collect();
+        let mut next_dirty: HashSet<FaceId> = cur
+            .face_ids()
+            .zip(&kept)
+            .filter_map(|(f, &nf)| dirty.contains(&f).then_some(nf).flatten())
+            .collect();
+        next_dirty.extend(collapsed_dirty);
         cur = next;
         from = next_from;
+        dirty = next_dirty;
         s0 = lo;
         changed = true;
     }
@@ -449,15 +499,44 @@ const MOST_CORNERS: usize = 4;
 fn pulled_apart(
     ctx: &Ctx,
     cur: &Brep,
-    at: impl Fn(&Brep, f64) -> Result<Brep>,
+    scope: &HashSet<FaceId>,
+    at: impl Fn(&Brep, &HashSet<FaceId>, f64) -> Result<Brep>,
     s0: f64,
-) -> Result<Option<(Brep, f64)>> {
+) -> Result<Option<(Brep, f64, HashSet<FaceId>)>> {
+    let mut local_verts: HashSet<VertexId> = HashSet::default();
+    for &f in scope {
+        for &lp in &cur.face(f).loops {
+            for &c in &cur.lp(lp).coedges {
+                let e = cur.edge(cur.coedge(c).edge);
+                local_verts.insert(e.start);
+                local_verts.insert(e.end);
+            }
+        }
+    }
     let corners: Vec<VertexId> = cur
         .vertex_ids()
-        .filter(|&v| !splits::corner_splits(cur, v).is_empty())
+        .filter(|v| local_verts.contains(v) && !splits::corner_splits(cur, *v).is_empty())
         .collect();
     if corners.is_empty() || corners.len() > MOST_CORNERS {
         return Ok(None);
+    }
+    // Faces incident to each candidate corner so only those local faces are marked dirty.
+    let mut corner_faces: Vec<Vec<FaceId>> = vec![Vec::new(); corners.len()];
+    let corner_idx: HashMap<VertexId, usize> =
+        corners.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+    for f in cur.face_ids() {
+        for &lp in &cur.face(f).loops {
+            for &c in &cur.lp(lp).coedges {
+                let e = cur.edge(cur.coedge(c).edge);
+                for v in [e.start, e.end] {
+                    if let Some(&i) = corner_idx.get(&v)
+                        && !corner_faces[i].contains(&f)
+                    {
+                        corner_faces[i].push(f);
+                    }
+                }
+            }
+        }
     }
     // Each corner kept (0) or pulled apart one of its four ways (1 to 4).
     let mut ways: Vec<Vec<usize>> = (0..5usize.pow(corners.len() as u32))
@@ -476,17 +555,19 @@ fn pulled_apart(
     for way in ways {
         ctx.poll()?;
         let mut split = Some(cur.clone());
-        for (&v, &w) in corners.iter().zip(&way) {
+        let mut extra_dirty: HashSet<FaceId> = HashSet::default();
+        for ((&v, &w), fs) in corners.iter().zip(&way).zip(&corner_faces) {
             if w > 0 {
                 split = split.and_then(|b| splits::corner_splits(&b, v).into_iter().nth(w - 1));
+                extra_dirty.extend(fs.iter().copied());
             }
         }
         let Some(split) = split else { continue };
         let mut step = 1e-9 * (1.0 - s0);
         while step < 1e-2 * (1.0 - s0) {
             ctx.poll()?;
-            match at(&split, s0 + step) {
-                Ok(_) => return Ok(Some((split, s0 + step))),
+            match at(&split, &extra_dirty, s0 + step) {
+                Ok(_) => return Ok(Some((split, s0 + step, extra_dirty))),
                 Err(Error::Canceled) => return Err(Error::Canceled),
                 Err(_) => {}
             }
@@ -525,7 +606,11 @@ fn root(p: &mut [usize], mut i: usize) -> usize {
 /// face to face, taken out; and a face left running along an edge and back that nothing else uses
 /// rid of it. The edges of `shrunk` are closed whatever their length. With, for each face of `b`,
 /// its face in the result. `None` where nothing has closed.
-fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<Option<FaceId>>)> {
+fn collapse(
+    b: &Brep,
+    eps: f64,
+    shrunk: &HashSet<EdgeId>,
+) -> Option<(Brep, Vec<Option<FaceId>>, HashSet<FaceId>)> {
     let eids: Vec<EdgeId> = b.edge_ids().collect();
     let vids: Vec<VertexId> = b.vertex_ids().collect();
     let nv = vids.len();
@@ -684,22 +769,33 @@ fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<O
             gone[f] = true;
         }
     }
-    // Faces face to face: the same edges, one lying on the other.
+    // Faces face to face: the same edges, one lying on the other (O(F) grouped by edge set).
     let faces: Vec<FaceId> = b.face_ids().collect();
+    let mut by_edge_set: HashMap<Vec<usize>, Vec<usize>> = HashMap::default();
     for f in 0..nf {
-        for g in f + 1..nf {
-            if gone[f] || gone[g] || edge_set(&loops[f]) != edge_set(&loops[g]) {
+        if !gone[f] {
+            by_edge_set.entry(edge_set(&loops[f])).or_default().push(f);
+        }
+    }
+    for group in by_edge_set.values().filter(|g| g.len() > 1) {
+        for (idx, &f) in group.iter().enumerate() {
+            if gone[f] {
                 continue;
             }
-            let dom = crate::boolean::face_domain(b, faces[f]);
-            let Some(uv) = dom.interior_point() else {
-                continue;
-            };
-            let p = dom.surface.eval(uv.x, uv.y);
-            let on = &b.face(faces[g]).surface;
-            if crate::boolean::csi::signed_distance(on, p).abs() <= eps {
-                gone[f] = true;
-                gone[g] = true;
+            for &g in &group[idx + 1..] {
+                if gone[g] {
+                    continue;
+                }
+                let dom = crate::boolean::face_domain(b, faces[f]);
+                let Some(uv) = dom.interior_point() else {
+                    continue;
+                };
+                let p = dom.surface.eval(uv.x, uv.y);
+                let on = &b.face(faces[g]).surface;
+                if crate::boolean::csi::signed_distance(on, p).abs() <= eps {
+                    gone[f] = true;
+                    gone[g] = true;
+                }
             }
         }
     }
@@ -712,6 +808,7 @@ fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<O
             *uses.entry(e).or_default() += 1;
         }
     }
+    let mut touched_face = lost.clone();
     let alive: Vec<usize> = (0..nf).filter(|&f| !gone[f]).collect();
     for f in alive {
         for l in &mut loops[f] {
@@ -722,6 +819,7 @@ fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<O
                     n >= 2 && a.0 == c.0 && a.1 != c.1 && matches!(uses[&a.0], 2 | 4)
                 });
                 let Some(k) = found else { break };
+                touched_face[f] = true;
                 *uses.get_mut(&l[k].0).expect("counted") -= 2;
                 let j = (k + 1) % n;
                 let (hi, lo) = (k.max(j), k.min(j));
@@ -734,6 +832,55 @@ fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<O
             gone[f] = true;
         }
     }
+    // Mark which roots absorbed another vertex or edge so only faces touching those entities are
+    // re-seeded and resettled; untouched faces keep their pcurves and memos intact.
+    let mut merged_v = vec![false; nv];
+    for i in 0..nv {
+        let r = root(&mut parent, i);
+        if r != i {
+            merged_v[i] = true;
+            merged_v[r] = true;
+        }
+    }
+    let mut merged_e = vec![false; ne];
+    for (i, to) in into.iter().enumerate() {
+        match *to {
+            None => merged_e[i] = true,
+            Some((t, flip)) if t != i || flip => {
+                merged_e[i] = true;
+                merged_e[t] = true;
+            }
+            _ => {}
+        }
+    }
+    for f in 0..nf {
+        if gone[f] || touched_face[f] {
+            continue;
+        }
+        for &(e, _, c) in loops[f].iter().flatten() {
+            let orig_e = b.coedge(c).edge;
+            if e >= ne || e != orig_e.index() || merged_e[e] {
+                touched_face[f] = true;
+                break;
+            }
+            let x = b.edge(orig_e);
+            if merged_v[x.start.index()] || merged_v[x.end.index()] {
+                touched_face[f] = true;
+                break;
+            }
+        }
+    }
+    let mut max_vtol = vec![tol::LINEAR; nv];
+    for (k, &vid) in vids.iter().enumerate() {
+        let r = root(&mut parent, k);
+        max_vtol[r] = max_vtol[r].max(b.vertex_tolerance(vid));
+    }
+    let mut max_etol: Vec<f64> = eids.iter().map(|&e| b.edge_tolerance(e)).collect();
+    for (j, merged) in into.iter().enumerate() {
+        if let Some((i, _)) = *merged {
+            max_etol[i] = max_etol[i].max(b.edge_tolerance(eids[j]));
+        }
+    }
     let used: std::collections::BTreeSet<usize> = (0..nf)
         .filter(|&f| !gone[f])
         .flat_map(|f| loops[f].iter().flatten().map(|x| x.0).collect::<Vec<_>>())
@@ -742,9 +889,14 @@ fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<O
     let mut verts: HashMap<usize, VertexId> = HashMap::default();
     let mut vertex = |out: &mut Brep, p: &mut Vec<usize>, v: VertexId| -> VertexId {
         let r = root(p, v.index());
-        *verts
-            .entry(r)
-            .or_insert_with(|| out.add_vertex(b.vertex(vids[r]).point))
+        *verts.entry(r).or_insert_with(|| {
+            let nv_id = out.add_vertex(b.vertex(vids[r]).point);
+            let vt = max_vtol[r];
+            if vt > tol::LINEAR {
+                out.set_vertex_tolerance(nv_id, vt);
+            }
+            nv_id
+        })
     };
     let mut edges: HashMap<usize, EdgeId> = HashMap::default();
     for &i in &used {
@@ -756,22 +908,41 @@ fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<O
         let x = b.edge(eids[i]);
         let s = vertex(&mut out, &mut parent, x.start);
         let t = vertex(&mut out, &mut parent, x.end);
-        edges.insert(
-            i,
-            match &x.curve {
-                Some(c) => out.add_edge(c.clone(), x.range, s, t),
-                None => out.add_degenerate_edge(s, x.range),
-            },
-        );
+        let ne_id = match &x.curve {
+            Some(c) => {
+                let id = out.add_edge(c.clone(), x.range, s, t);
+                let et = max_etol[i];
+                if et > tol::LINEAR {
+                    out.set_edge_tolerance(id, et);
+                }
+                id
+            }
+            None => out.add_degenerate_edge(s, x.range),
+        };
+        edges.insert(i, ne_id);
     }
     let mut kept = vec![None; nf];
+    let mut dirty = HashSet::default();
     for f in 0..nf {
         if gone[f] {
             continue;
         }
         let face = b.face(faces[f]);
         let id = out.add_face(face.surface.clone(), face.reversed, face.names.clone());
+        let is_touched = touched_face[f];
         for l in &loops[f] {
+            if !is_touched {
+                let specs: Vec<CoedgeSpec> = l
+                    .iter()
+                    .map(|&(e, reversed, c)| CoedgeSpec {
+                        edge: edges[&e],
+                        reversed,
+                        pcurve: b.coedge(c).pcurve.clone(),
+                    })
+                    .collect();
+                out.add_loop(id, specs);
+                continue;
+            }
             // Keep the original side of a periodic seam. Projecting its
             // first vertex alone may choose the other end of the period.
             let mut last = l.first().map(|&(_, _, c)| {
@@ -816,6 +987,11 @@ fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<O
             }
             out.add_loop(id, specs);
         }
+        if is_touched {
+            dirty.insert(id);
+        } else if super::keep_memos() {
+            out.share_memo(id, b.shared_memo(faces[f]));
+        }
         kept[f] = Some(id);
     }
     for sh in b.shell_ids() {
@@ -831,7 +1007,7 @@ fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<O
         out.add_solid_of(b.solid(so).shells.clone(), b.solid(so).outer);
     }
     out.pair_radial();
-    Some((out, kept))
+    Some((out, kept, dirty))
 }
 
 #[cfg(test)]

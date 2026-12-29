@@ -3,7 +3,7 @@
 
 use std::f64::consts::TAU;
 
-use super::{IdMap, PairCache, boxes_meet, in_box, own_seams};
+use super::{IdMap, IdSet, PairCache, boxes_meet, in_box, own_seams};
 use crate::{
     Result,
     boolean::csi::{curve_curve, curve_distance, within},
@@ -26,9 +26,22 @@ pub(super) fn boundary_meetings(
     cache: &mut PairCache,
     first: bool,
 ) -> Result<Vec<BoundaryMeeting>> {
+    boundary_meetings_for(ctx, b, cache, first, None)
+}
+
+pub(super) fn boundary_meetings_for(
+    ctx: &Ctx,
+    b: &Brep,
+    cache: &mut PairCache,
+    first: bool,
+    only_faces: Option<&IdSet<FaceId>>,
+) -> Result<Vec<BoundaryMeeting>> {
     let mut crossed_by_itself: IdMap<EdgeId, Option<Point3>> = IdMap::default();
     let mut out = Vec::new();
     for face in b.face_ids() {
+        if only_faces.is_some_and(|m| !m.contains(&face)) {
+            continue;
+        }
         ctx.poll()?;
         if let Some((edges, at)) = face_meeting(b, face, cache, &mut crossed_by_itself) {
             out.push(BoundaryMeeting { face, edges, at });

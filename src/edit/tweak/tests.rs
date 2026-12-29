@@ -1510,3 +1510,292 @@ fn edges_moved_onto_in_polls_once_per_coedge() {
         plain
     );
 }
+
+/// Copy `b` with one straight edge's line shifted by `shift` and held by local edge/vertex
+/// tolerances `tol` (> `tol::LINEAR`), mimicking a tolerant STEP solid whose edge stands `shift`
+/// off its vertices and adjacent planes.
+fn with_tolerant_edge(b: &Brep, target: EdgeId, shift: Vec3, tol: f64) -> Brep {
+    let mut out = Brep::new();
+    let vs: Vec<_> = b
+        .vertex_ids()
+        .map(|v| {
+            let id = out.add_vertex(b.vertex(v).point);
+            let vt = b.vertex_tolerance(v);
+            if vt > tol::LINEAR {
+                out.set_vertex_tolerance(id, vt);
+            }
+            id
+        })
+        .collect();
+    let es: Vec<_> = b
+        .edge_ids()
+        .map(|e| {
+            let x = b.edge(e);
+            let (s, t) = (vs[x.start.index()], vs[x.end.index()]);
+            match &x.curve {
+                Some(Curve::Line(l)) if e == target => {
+                    let shifted = Curve::Line(crate::geom::Line {
+                        origin: l.origin + shift,
+                        dir: l.dir,
+                    });
+                    let id = out.add_edge(shifted, x.range, s, t);
+                    out.set_edge_tolerance(id, tol);
+                    out.set_vertex_tolerance(s, tol);
+                    out.set_vertex_tolerance(t, tol);
+                    id
+                }
+                Some(c) => {
+                    let id = out.add_edge(c.clone(), x.range, s, t);
+                    let et = b.edge_tolerance(e);
+                    if et > tol::LINEAR {
+                        out.set_edge_tolerance(id, et);
+                    }
+                    id
+                }
+                None => out.add_degenerate_edge(s, x.range),
+            }
+        })
+        .collect();
+    let fs: Vec<_> = b
+        .face_ids()
+        .map(|f| {
+            let face = b.face(f);
+            let id = out.add_face(face.surface.clone(), face.reversed, face.names.clone());
+            for &lp in &face.loops {
+                let specs = b
+                    .lp(lp)
+                    .coedges
+                    .iter()
+                    .map(|&c| {
+                        let co = b.coedge(c);
+                        CoedgeSpec {
+                            edge: es[co.edge.index()],
+                            reversed: co.reversed,
+                            pcurve: co.pcurve.clone(),
+                        }
+                    })
+                    .collect();
+                out.add_loop(id, specs);
+            }
+            id
+        })
+        .collect();
+    for sh in b.shell_ids() {
+        let _ = out.add_shell(b.shell(sh).faces.iter().map(|f| fs[f.index()]).collect());
+    }
+    for so in b.solid_ids() {
+        out.add_solid_of(b.solid(so).shells.clone(), b.solid(so).outer);
+    }
+    out.pair_radial();
+    out
+}
+
+#[test]
+fn offsetting_a_face_preserves_untouched_tolerances_and_passes_full_check() {
+    let base = crate::primitive::block(&Frame::WORLD, Vec3::new(10.0, 10.0, 10.0), "box").unwrap();
+    let bot = base
+        .face_ids()
+        .find(|&f| {
+            matches!(&base.face(f).surface, Surface::Plane(p) if {
+                let n = if base.face(f).reversed { -p.frame.z } else { p.frame.z };
+                n.dot(-Vec3::Z) > 0.99
+            })
+        })
+        .unwrap();
+    let top = base
+        .face_ids()
+        .find(|&f| {
+            matches!(&base.face(f).surface, Surface::Plane(p) if {
+                let n = if base.face(f).reversed { -p.frame.z } else { p.frame.z };
+                n.dot(Vec3::Z) > 0.99
+            })
+        })
+        .unwrap();
+    let top_edge = base
+        .coedge(base.lp(base.face(top).loops[0]).coedges[0])
+        .edge;
+    let b = with_tolerant_edge(&base, top_edge, Vec3::new(0.0, 0.0, 2e-5), 3e-5);
+    assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+
+    let out = offset_faces(&b, &HashMap::from([(bot, 3.0)])).unwrap();
+    assert!(
+        check::check(&out).is_empty(),
+        "offset_faces broke validity: {:?}",
+        check::check(&out)
+    );
+    let (vt, et) = out.tolerant();
+    assert_eq!(vt.len(), 2, "vt={vt:?}");
+    assert_eq!(et.len(), 1, "et={et:?}");
+    assert!((et[0].1 - 3e-5).abs() <= 1e-12, "et={et:?}");
+    assert!(vt.iter().all(|&(_, t)| (t - 3e-5).abs() <= 1e-12));
+    assert!((measure::volume(&out) - 1300.0).abs() <= 1e-6);
+}
+
+#[test]
+fn offsetting_through_a_step_preserves_distant_local_tolerances() {
+    // Place the stepped prism off the coordinate axes (rotated + translated) so rounding during
+    // vertex settling would disturb unshifted vertices if `dirty` caps were needlessly resettled.
+    let frame = Frame::new(
+        Point3::new(13.0, -7.0, 5.0),
+        Vec3::new(0.2, -0.3, 0.9327379053088815).unit().unwrap(),
+        Vec3::new(0.8, 0.6, 0.0).unit().unwrap(),
+    )
+    .unwrap();
+    let pts = [
+        (0.0, 0.0),
+        (10.0, 0.0),
+        (10.0, 2.0),
+        (4.0, 2.0),
+        (4.0, 6.0),
+        (0.0, 6.0),
+    ]
+    .map(|(x, y)| Vec2::new(x, y));
+    let names = ["e0", "e1", "e2", "e3", "e4", "e5"];
+    let base = sweep::extrude(&Profile::polygon(&pts, &names), &frame, 3.0, "box").unwrap();
+
+    // Perturb the distant cap edge on wall `e0` (which sits directly on a `dirty` cap face!)
+    // AND shift one of its vertices by 1e-5 mm along the cap normal within `3e-5 mm`.
+    let e0 = face(&base, "e0");
+    let cap_edge = base
+        .lp(base.face(e0).loops[0])
+        .coedges
+        .iter()
+        .map(|&c| base.coedge(c).edge)
+        .find(|&e| {
+            let x = base.edge(e);
+            let d = base.vertex(x.end).point - base.vertex(x.start).point;
+            d.dot(frame.z).abs() < 1e-6
+        })
+        .unwrap();
+    let mut step = with_tolerant_edge(&base, cap_edge, frame.z * 2e-5, 3e-5);
+    // Also check a perturbed vertex point within vtol on the cap edge.
+    let v_start = step.edge(cap_edge).start;
+    let moved_pt = step.vertex(v_start).point + frame.z * 1e-5;
+    // Rebuild with the perturbed vertex position (leaving `step` valid under `vtol = 3e-5`).
+    step = {
+        let mut out = Brep::new();
+        let vs: Vec<_> = step
+            .vertex_ids()
+            .map(|v| {
+                let p = if v == v_start {
+                    moved_pt
+                } else {
+                    step.vertex(v).point
+                };
+                let id = out.add_vertex(p);
+                let vt = step.vertex_tolerance(v);
+                if vt > tol::LINEAR {
+                    out.set_vertex_tolerance(id, vt);
+                }
+                id
+            })
+            .collect();
+        let es: Vec<_> = step
+            .edge_ids()
+            .map(|e| {
+                let x = step.edge(e);
+                let (s, t) = (vs[x.start.index()], vs[x.end.index()]);
+                match &x.curve {
+                    Some(c) => {
+                        let id = out.add_edge(c.clone(), x.range, s, t);
+                        let et = step.edge_tolerance(e);
+                        if et > tol::LINEAR {
+                            out.set_edge_tolerance(id, et);
+                        }
+                        id
+                    }
+                    None => out.add_degenerate_edge(s, x.range),
+                }
+            })
+            .collect();
+        let fs: Vec<_> = step
+            .face_ids()
+            .map(|f| {
+                let face = step.face(f);
+                let id = out.add_face(face.surface.clone(), face.reversed, face.names.clone());
+                for &lp in &face.loops {
+                    let specs = step
+                        .lp(lp)
+                        .coedges
+                        .iter()
+                        .map(|&c| {
+                            let co = step.coedge(c);
+                            CoedgeSpec {
+                                edge: es[co.edge.index()],
+                                reversed: co.reversed,
+                                pcurve: co.pcurve.clone(),
+                            }
+                        })
+                        .collect();
+                    out.add_loop(id, specs);
+                }
+                id
+            })
+            .collect();
+        for sh in step.shell_ids() {
+            let _ = out.add_shell(step.shell(sh).faces.iter().map(|f| fs[f.index()]).collect());
+        }
+        for so in step.solid_ids() {
+            out.add_solid_of(step.solid(so).shells.clone(), step.solid(so).outer);
+        }
+        out.pair_radial();
+        out
+    };
+    assert!(check::check(&step).is_empty(), "{:?}", check::check(&step));
+
+    // Moving e2 outward by 4.0 collapses the riser through `through::through` + `collapse`.
+    let out = offset_faces(&step, &HashMap::from([(face(&step, "e2"), 4.0)])).unwrap();
+    assert!(
+        check::check(&out).is_empty(),
+        "step collapse broke validity: {:?}",
+        check::check(&out)
+    );
+    let (vt, et) = out.tolerant();
+    assert!(
+        !vt.is_empty() && !et.is_empty(),
+        "cap-incident tolerances were dropped during through::collapse: vt={vt:?}, et={et:?}"
+    );
+    assert!(
+        et.iter().any(|&(_, t)| (t - 3e-5).abs() <= 1e-12),
+        "expected 3e-5 edge tolerance preserved, got et={et:?}"
+    );
+    assert!(
+        (measure::volume(&out) - 180.0).abs() <= 1e-3,
+        "got volume {}",
+        measure::volume(&out)
+    );
+}
+
+#[test]
+fn offsetting_an_unchecked_invalid_solid_still_catches_untouched_invalid_face() {
+    let base = crate::primitive::block(&Frame::WORLD, Vec3::new(10.0, 10.0, 10.0), "box").unwrap();
+    let bot = base
+        .face_ids()
+        .find(|&f| {
+            matches!(&base.face(f).surface, Surface::Plane(p) if {
+                let n = if base.face(f).reversed { -p.frame.z } else { p.frame.z };
+                n.dot(-Vec3::Z) > 0.99
+            })
+        })
+        .unwrap();
+    let top = base
+        .face_ids()
+        .find(|&f| {
+            matches!(&base.face(f).surface, Surface::Plane(p) if {
+                let n = if base.face(f).reversed { -p.frame.z } else { p.frame.z };
+                n.dot(Vec3::Z) > 0.99
+            })
+        })
+        .unwrap();
+    let top_edge = base
+        .coedge(base.lp(base.face(top).loops[0]).coedges[0])
+        .edge;
+    // Shift top_edge by 1e-3 mm WITHOUT raising its local tolerance (still LINEAR = 1e-7),
+    // leaving an unchecked invalid solid whose bottom face is locally clean.
+    let bad = with_tolerant_edge(&base, top_edge, Vec3::new(0.0, 0.0, 1e-3), tol::LINEAR);
+    let res = offset_faces(&bad, &HashMap::from([(bot, 3.0)]));
+    assert!(
+        res.is_err(),
+        "unchecked invalid solid must not pass offset_faces"
+    );
+}
