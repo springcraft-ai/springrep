@@ -20,6 +20,7 @@ mod rational;
 mod spline;
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::sync::OnceLock;
 
 use chords::ChordTree;
 use conics::Shape;
@@ -562,12 +563,42 @@ fn extract_body_strokes(
     })
 }
 
+/// Per-stroke chord trees built on demand, only for strokes whose crossing check falls back from
+/// closed-form conics to chords.
+struct LazyChords<'a> {
+    flats: &'a [Vec<Vec2>],
+    trees: Vec<OnceLock<ChordTree>>,
+}
+
+impl<'a> LazyChords<'a> {
+    fn new(strokes: &[Stroke], flats: &'a [Vec<Vec2>]) -> Self {
+        let all_lines = strokes
+            .iter()
+            .all(|s| matches!(s.curve, StrokeCurve::Kernel(Curve::Line(_))));
+        let trees = if all_lines {
+            Vec::new()
+        } else {
+            (0..flats.len()).map(|_| OnceLock::new()).collect()
+        };
+        Self { flats, trees }
+    }
+
+    fn get(&self, k: usize) -> &ChordTree {
+        self.trees[k].get_or_init(|| ChordTree::new(&self.flats[k]))
+    }
+
+    #[cfg(test)]
+    fn built(&self) -> usize {
+        self.trees.iter().filter(|c| c.get().is_some()).count()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_cuts(
     ctx: &Ctx,
     strokes: &[Stroke],
     samples: &[Vec<f64>],
-    flats: &[Vec<Vec2>],
+    chords: &LazyChords,
     boxes: &[Option<Box2>],
     view: &Frame,
     near: f64,
@@ -577,12 +608,12 @@ fn collect_cuts(
     threads_for: &dyn Fn(usize) -> usize,
     cuts: &mut [Vec<f64>],
 ) -> Result<()> {
+    let flats = chords.flats;
     let flat = |p: Point3| {
         let l = view.to_local(p);
         Vec2::new(l.x, l.y)
     };
     let shapes: Vec<Option<Shape>> = strokes.iter().map(|s| Shape::of(s, view)).collect();
-    let chords: Vec<ChordTree> = flats.iter().map(|qs| ChordTree::new(qs)).collect();
     let neighbors = NearStrokes::new(boxes);
     type Scratch = (Vec<f64>, Vec<(usize, usize)>, Vec<usize>);
     // The cuts others make on stroke `i`. It writes to no other stroke's, so any thread can do it.
@@ -621,7 +652,7 @@ fn collect_cuts(
             if shapes.is_some_and(|(a, b)| a.crossings(b, view, near, crossed)) {
                 own.extend(crossed.iter().copied().filter(|&t| !is_end(t)));
             } else {
-                chords[i].meeting(&chords[j], near_chords);
+                chords.get(i).meeting(chords.get(j), near_chords);
                 for &(k, l) in &*near_chords {
                     ctx.poll()?;
                     let (w, x) = (&flats[i][k..], &flats[j][l..]);
@@ -1252,7 +1283,7 @@ fn draw_bodies_with_workers(
         ctx,
         &ss.strokes,
         &ss.samples,
-        &ss.flats,
+        &LazyChords::new(&ss.strokes, &ss.flats),
         &boxes,
         &view,
         near,
@@ -4454,11 +4485,12 @@ mod tests {
         };
         let boxes = vec![None; strokes.len()];
         let mut cuts = vec![Vec::new(); strokes.len()];
+        let chords = LazyChords::new(&strokes, &flats);
         collect_cuts(
             ctx,
             &strokes,
             &samples,
-            &flats,
+            &chords,
             &boxes,
             &view,
             1e-8,
@@ -4670,6 +4702,115 @@ mod tests {
                 let got = scene_with_workers(&Ctx::NONE, bodies, dir, 0.05, true, workers).unwrap();
                 assert_same_pieces(&one, &got, &format!("{label} workers={workers}"));
             }
+        }
+    }
+
+    #[test]
+    fn chord_trees_are_built_only_for_pairs_that_fall_back_to_chords() {
+        use crate::geom::BSpline;
+
+        let block = primitive::block(&Frame::WORLD, Vec3::X + Vec3::Y + Vec3::Z, "b").unwrap();
+        let edge = block.edge_ids().next().unwrap();
+        let make = |curve: Curve, t0: f64, t1: f64| Stroke {
+            body: 0,
+            curve: StrokeCurve::Kernel(curve),
+            t0,
+            t1,
+            faces: Vec::new(),
+            source: Source::Edge(edge),
+            kind: Kind::Sharp,
+            met: Vec::new(),
+        };
+        let circle = make(
+            Curve::Circle(Circle {
+                frame: Frame::WORLD,
+                radius: 4.0,
+            }),
+            0.0,
+            TAU,
+        );
+        let line_over_circle = make(
+            Curve::Line(Line {
+                origin: Point3::new(-6.0, 0.0, 1.0),
+                dir: Vec3::X,
+            }),
+            0.0,
+            12.0,
+        );
+        let view = Frame::WORLD;
+        let flat = |p: Point3| Vec2::new(p.x, p.y);
+        let run = |strokes: &[Stroke], workers: usize| -> (Vec<Vec<f64>>, usize) {
+            let samples: Vec<Vec<f64>> = strokes
+                .iter()
+                .map(|s| sample_stroke(&s.curve, s.t0, s.t1, 0.01))
+                .collect();
+            let flats: Vec<Vec<Vec2>> = strokes
+                .iter()
+                .zip(&samples)
+                .map(|(s, ts)| ts.iter().map(|&t| flat(s.curve.eval(t))).collect())
+                .collect();
+            let boxes: Vec<Option<Box2>> = strokes
+                .iter()
+                .zip(&flats)
+                .map(|(s, qs)| stroke_box(s, qs, &view, &flat, 1e-6, 100.0, 0.01))
+                .collect();
+            let chords = LazyChords::new(strokes, &flats);
+            let mut cuts = vec![Vec::new(); strokes.len()];
+            collect_cuts(
+                &Ctx::NONE,
+                strokes,
+                &samples,
+                &chords,
+                &boxes,
+                &view,
+                1e-8,
+                1e-6,
+                1e-8,
+                0.01,
+                &|_| workers,
+                &mut cuts,
+            )
+            .unwrap();
+            (cuts, chords.built())
+        };
+
+        let spline_curve = BSpline::interpolate(&[
+            Vec3::new(20.0, -3.0, 0.0),
+            Vec3::new(21.0, 0.0, 0.0),
+            Vec3::new(20.0, 3.0, 0.0),
+        ])
+        .unwrap();
+        let (sp_lo, sp_hi) = spline_curve.domain();
+        let spline = make(Curve::BSpline(spline_curve), sp_lo, sp_hi);
+        let line_over_spline = make(
+            Curve::Line(Line {
+                origin: Point3::new(18.0, 0.0, 1.0),
+                dir: Vec3::X,
+            }),
+            0.0,
+            6.0,
+        );
+        let all = [circle, line_over_circle, spline, line_over_spline];
+
+        // Lines and circles cross in closed form, so no chord tree is built even though `all_lines`
+        // is false.
+        for workers in [1usize, 2] {
+            let (cuts, built) = run(&all[..2], workers);
+            assert_eq!(built, 0, "workers={workers}");
+            let line_cuts = canonical_cuts(0.0, 12.0, cuts[1].clone());
+            assert_eq!(line_cuts.len(), 4, "expected 2 crossings plus ends");
+            assert!((line_cuts[1] - 2.0).abs() <= 1e-9);
+            assert!((line_cuts[2] - 10.0).abs() <= 1e-9);
+        }
+
+        // Adding a spline that crosses a separate line builds chord trees only for that pair, not
+        // for the unrelated circle and line.
+        for workers in [1usize, 2] {
+            let (cuts, built) = run(&all, workers);
+            assert_eq!(built, 2, "workers={workers}");
+            let line_cuts = canonical_cuts(0.0, 6.0, cuts[3].clone());
+            assert_eq!(line_cuts.len(), 3, "expected 1 spline crossing plus ends");
+            assert!((line_cuts[1] - 3.0).abs() <= 1e-9);
         }
     }
 }
