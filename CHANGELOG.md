@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Sweep tests now check the volume, area and containment of a spline
+drum carried around a circle, and allow exact surfaces of revolution
+on the turned bar in the orbit and trace comparison.
+
 Sweep verification now checks for cancellation between cells
 even when a worker has a large batch left to check.
 

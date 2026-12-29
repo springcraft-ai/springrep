@@ -685,11 +685,10 @@ fn a_drum_carried_round_a_circle_is_a_drum_turned() {
     assert!(rel(got, PI + 6.0 * angle) < 1e-7, "{got}");
 }
 
-// A drum whose side is the spline surface of an extruded rational circle, carried round a circle
-// as the drum above is: a path's motion has no bounds for the funnel, and the side has no closed
-// form for its grazing curves, so the sweep is refused rather than built without them.
+// With the path's axis as up, carrying the drum around the circle is a turn.
+// Its footprint has two semicircular ends and parallel arcs of radii 2 and 4.
 #[test]
-fn a_spline_sided_drum_carried_along_a_path_is_refused() {
+fn a_spline_sided_drum_carried_along_a_circle_sweeps_a_curved_slot() {
     use crate::geom::NurbsCurve;
     use crate::profile::{NamedSegment, Profile, Segment};
     let angle = 0.8;
@@ -739,10 +738,28 @@ fn a_spline_sided_drum_carried_along_a_path_is_refused() {
         range: (0.0, angle),
         up: Vec3::Z,
     };
-    assert!(matches!(
-        solid(&spline, &motion, "sw"),
-        Err(crate::Error::Unsupported(_))
-    ));
+    let length = 3.0 * angle;
+    let section = PI + 2.0 * length;
+    let perimeter = 2.0 * PI + 2.0 * length;
+    let verify = |b: &Brep| {
+        assert!(check::check(b).is_empty());
+        assert!(rel(measure::volume(b), 2.0 * section) < 1e-7);
+        assert!(rel(measure::area(b), 2.0 * (section + perimeter)) < 1e-7);
+        for t in [0.0, 0.3, 0.5, 1.0] {
+            let mut placed = spline.clone();
+            placed.transform(&motion.rate(t).0);
+            let common = crate::boolean::intersection(b, &placed).unwrap();
+            assert!(check::check(&common).is_empty());
+            assert!(rel(measure::volume(&common), 2.0 * PI) < 1e-7);
+        }
+    };
+    verify(&carve::tests::from_events(&spline, &motion));
+    // The public path solver can still decline a spline without velocity bounds.
+    match solid(&spline, &motion, "sw") {
+        Ok(b) => verify(&b),
+        Err(crate::Error::Unsupported(_)) => {}
+        Err(e) => panic!("{e}"),
+    }
 }
 
 // Slid and turned in its own plane at once, a torus grazes along two whole meridians at every
@@ -1637,8 +1654,8 @@ fn a_leaning_block_slid_adds_the_prism_of_its_shadow() {
     assert!(rel(got, size.x * size.y * size.z + shadow) < 1e-12, "{got}");
 }
 
-// A bar leaning across a turn, or lying across a screw's axis, sweeps its edges into spline
-// sheets, which meet each other and the sweep's cones and cylinders along the motion's orbits.
+// A turned bar's edges can give exact surfaces of revolution. Where the
+// sheets are splines, keep the orbit data used to intersect them.
 #[test]
 fn a_sweep_built_on_orbits_is_the_one_built_on_traces() {
     use crate::boolean::ssi::TRACE_ONLY;
@@ -1670,7 +1687,11 @@ fn a_sweep_built_on_orbits_is_the_one_built_on_traces() {
             crate::geom::Surface::Nurbs(n) => n.swept().is_some(),
             _ => false,
         };
-        assert!(built.face_ids().any(swept));
+        let revolution = |f| matches!(built.face(f).surface, crate::geom::Surface::Revolution(_));
+        assert!(
+            built.face_ids().any(swept)
+                || (matches!(motion, Motion::Turn { .. }) && built.face_ids().any(revolution))
+        );
         TRACE_ONLY.set(true);
         let traced = solid(&bar, &motion, "sw");
         TRACE_ONLY.set(false);
