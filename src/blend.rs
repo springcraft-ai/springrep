@@ -5473,7 +5473,17 @@ fn outline(s: &Section, kind: Kind) -> Result<Outline> {
                 ]
             };
             let mut segments = side(0);
-            segments.push(arc(c, radius, t[0], t[1], "blend"));
+            let mut round = arc(c, radius, t[0], t[1], "blend");
+            // At a half turn neither arc is shorter. The round leaves the first contact
+            // back along the face, so its radius and tangent are −sign·n and −m, turned
+            // together from the edge to the contact. Their cross product gives the turn.
+            if let Segment::Arc { sweep, .. } = &mut round.segment
+                && sweep.abs() >= PI - tol::ANGULAR
+                && *sweep * sign * s.n[0].cross(s.m[0]) < 0.0
+            {
+                *sweep -= TAU.copysign(*sweep);
+            }
+            segments.push(round);
             let mut back = side(1);
             back.reverse();
             for sg in &mut back {

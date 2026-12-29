@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+A fillet whose contacts are opposite ends of a diameter now takes the
+same semicircle whichever face comes first. Rounding the rim of half a
+torus at half the tube radius could leave the wrong solid when the order
+of the operands of the intersection was reversed (#1094).
+
 Boolean sewing now extends open revolution and B-spline surfaces polynomially
 when merging adjacent patches and checks that every kept edge of a merged face
 lies inside the chosen bounded surface's parameter domain (for spline, ruled,
