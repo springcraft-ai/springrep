@@ -1485,15 +1485,47 @@ impl<'a> Net<'a> {
     // another. The common zero joins the two grazing sheets directly.
     fn shared_latitude(&self, e: usize) -> bool {
         let edge = &self.edges[e];
-        let (Curve::Circle(c), crate::sweep::Motion::Turn { axis, .. }) =
+        let (Curve::Circle(c), crate::sweep::Motion::Turn { axis, origin, .. }) =
             (&edge.curve, self.carve.motion)
         else {
             return false;
         };
-        if !edge.convex || edge.side.is_some() || c.frame.z.cross(*axis) != Vec3::ZERO {
+        if !edge.convex || edge.side.is_some() {
             return false;
         }
         let y = edge.curve.eval(edge.range.0);
+        if c.frame.z.cross(*axis) != Vec3::ZERO {
+            // On the inner end of a radial cylinder, write the point
+            // as d X + u Y + v Z about the turn axis Z. The end's
+            // outward normal is -X, the barrel's (u Y + v Z)/r.
+            // Their rates per radian are u and d u/r respectively.
+            let n = c.frame.z;
+            let arm = c.frame.origin - *origin;
+            let [mut f, mut g] = edge.faces;
+            if matches!(self.faces[g].surface, Surface::Plane(_)) {
+                std::mem::swap(&mut f, &mut g);
+            }
+            let (Surface::Plane(p), Surface::Cylinder(w)) =
+                (&self.faces[f].surface, &self.faces[g].surface)
+            else {
+                return false;
+            };
+            let d = axis.cross(n);
+            let in_plane = |v: Vec3| zero_products(&[(d.x, v.x), (d.y, v.y), (d.z, v.z)]);
+            return edge.closed
+                && d != Vec3::ZERO
+                && zero_products(&[(n.x, axis.x), (n.y, axis.y), (n.z, axis.z)])
+                && [*axis, n, arm, w.frame.origin - *origin]
+                    .into_iter()
+                    .all(in_plane)
+                && p.frame.z.cross(n) == Vec3::ZERO
+                && w.frame.z.cross(n) == Vec3::ZERO
+                && (w.frame.origin - c.frame.origin).cross(n) == Vec3::ZERO
+                && !self.faces[f].held
+                && !self.faces[g].held
+                && self.normal(f, y).dot(arm) < -tol::LINEAR
+                && self.normal(g, y).dot(y - c.frame.origin) > tol::LINEAR;
+        }
         edge.faces.iter().all(|&f| {
             let face = &self.faces[f];
             let center = match &face.surface {
@@ -1510,7 +1542,13 @@ impl<'a> Net<'a> {
 
     /// Whether edge `e` sweeps a sheet that may bound the solid.
     fn sweeps(&self, e: usize) -> bool {
-        self.edges[e].convex && self.held_by(e).is_none() && !self.shared_latitude(e)
+        self.edges[e].convex
+            && self.held_by(e).is_none()
+            && !self.shared_latitude(e)
+            && !self.edges[e]
+                .faces
+                .iter()
+                .any(|&f| self.trim_ruling(f, e).is_some())
     }
 
     /// The face a sheet of a held face is of: of several held in one surface the first.
@@ -1746,7 +1784,7 @@ impl<'a> Net<'a> {
         foot && self.carve.parts.within(rec.id, uv) || rec.edges.iter().any(|&e| self.on_edge(e, y))
     }
 
-    fn on_edge(&self, e: usize, y: Point3) -> bool {
+    pub(super) fn on_edge(&self, e: usize, y: Point3) -> bool {
         let ed = &self.edges[e];
         ed.curve
             .eval(ed.curve.project(y, ed.range.0, ed.range.1))
@@ -3259,9 +3297,55 @@ impl<'a> Net<'a> {
         })
     }
 
+    // On a cylinder parallel to a turn axis k, the normal rate
+    // per radian is n · (k × arm), arm from the axis to the
+    // cylinder centre. On a radial plane through the turn axis
+    // it vanishes along the whole ruling. Read its inward derivative
+    // there when the plane and barrel supply opposite cap ends.
+    fn trim_ruling(&self, f: usize, e: usize) -> Option<f64> {
+        let edge = &self.edges[e];
+        let (
+            Curve::Line(l),
+            Surface::Cylinder(c),
+            crate::sweep::Motion::Turn {
+                axis,
+                origin,
+                from,
+                to,
+            },
+        ) = (&edge.curve, &self.faces[f].surface, self.carve.motion)
+        else {
+            return None;
+        };
+        let g = self.other(e, f);
+        let Surface::Plane(p) = &self.faces[g].surface else {
+            return None;
+        };
+        let arm = c.frame.origin - *origin;
+        let across = axis.cross(arm);
+        let n = p.frame.z;
+        let in_plane = |v: Vec3| zero_products(&[(n.x, v.x), (n.y, v.y), (n.z, v.z)]);
+        if !edge.convex
+            || edge.side.is_some()
+            || axis.cross(c.frame.z) != Vec3::ZERO
+            || axis.cross(l.dir) != Vec3::ZERO
+            || ![*axis, arm, l.origin - *origin, p.frame.origin - *origin]
+                .into_iter()
+                .all(in_plane)
+        {
+            return None;
+        }
+        let y = l.origin;
+        let d = self.into(f, e, y).dot(across) * self.faces[f].out * (to - from);
+        (d * self.rate(g, 0., y) < 0.).then_some(d)
+    }
+
     /// A plane's normal rate is affine. If it vanishes on a straight
     /// trim, its inward derivative gives the sign just inside the face.
     fn trim_rate(&self, f: usize, e: usize, y: Point3) -> Option<f64> {
+        if let Some(d) = self.trim_ruling(f, e) {
+            return Some(d);
+        }
         let edge = &self.edges[e];
         if !edge.convex
             || edge.side.is_some()
@@ -3369,6 +3453,9 @@ impl<'a> Net<'a> {
                         }
                         return (out.len() == 2).then_some(out);
                     }
+                    if ed.faces.iter().any(|&f| self.trim_ruling(f, e).is_some()) {
+                        return None;
+                    }
                     let r = ed.faces.map(|f| self.rate(f, end, y));
                     if let Some(zone) = self.partial_zone(s)
                         && zone.forward(z.q[0]) != (end == 1.)
@@ -3433,7 +3520,9 @@ impl<'a> Net<'a> {
             Con::Rate(f) | Con::Part(f, _) => {
                 let ed = &self.edges[self.edge_of(s)?];
                 let held = ed.closed || (z.q[0].y >= ed.range.0 && z.q[0].y <= ed.range.1);
-                if let Some((plane, wall)) = self.zone_border(s) {
+                if let Some((plane, wall)) = self.zone_border(s)
+                    && !self.shared_latitude(self.edge_of(s)?)
+                {
                     // The two normal rates vanish on the same latitude.
                     // Trace that border once, using the curved face's rate.
                     if !held || !(0.0..=1.0).contains(&tau) || f != wall {

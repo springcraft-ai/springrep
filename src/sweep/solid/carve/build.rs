@@ -1174,6 +1174,23 @@ impl Net<'_> {
                 (SheetMap::Cap { .. }, Con::Tau(_)) if self.edge_of(s).is_some() => {
                     dy.dot(self.into(self.face_of(sheet)?, self.edge_of(s)?, y))
                 }
+                // A grazing line on a trim can leave the adjacent
+                // face as the cap. Its interior is across the trim,
+                // independent of the slope of its own normal rate.
+                (SheetMap::Cap { .. }, Con::Tau(_)) if self.face_of(s) != self.face_of(sheet) => {
+                    let f = self.face_of(sheet)?;
+                    let g = self.face_of(s)?;
+                    let mut edges = self.faces[f]
+                        .edges
+                        .iter()
+                        .copied()
+                        .filter(|&e| self.other(e, f) == g && self.on_edge(e, y));
+                    let e = edges.next()?;
+                    if edges.next().is_some() {
+                        return None;
+                    }
+                    dy.dot(self.into(f, e, y))
+                }
                 (SheetMap::Graze { .. }, Con::Rate(_) | Con::Part(..)) => {
                     dy.dot(self.into(self.face_of(sheet)?, self.edge_of(s)?, y))
                 }

@@ -2071,6 +2071,56 @@ mod event_tests {
     }
 
     #[test]
+    fn a_radial_cylinders_inner_end_meets_both_flat_walls() {
+        let (a, b, r) = (3_f64, 5_f64, 1_f64);
+        let frame = Frame::new(V::X * a, V::X, V::Y).unwrap();
+        let body = cylinder(&frame, r, b - a, "pin").unwrap();
+        let outer = b.hypot(r);
+        for angle in [PI / 2., -PI / 2.] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to: angle,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&swept);
+            // At height z the rectangle [a,b] × [-h,h], h²=r²-z²,
+            // adds (b-2a)h + (b²+h²)atan(h/b) to the annular sector
+            // from a to hypot(b,h). Integrate the atan term by parts.
+            let want = angle.abs() * r * (b * b - a * a + 2. * r * r / 3.)
+                + PI * r * r * (2. * b / 3. - a)
+                + 2. * PI * outer * outer * r * r / (3. * (outer + b));
+            volume_within(&swept, want, tol::LINEAR * want);
+        }
+    }
+
+    #[test]
+    fn a_half_cylinder_turned_about_a_parallel_axis_keeps_one_half_disk() {
+        let center = V::X * 5.;
+        let drum = cylinder(&Frame::WORLD.translated(center), 1., 1., "drum").unwrap();
+        let cut = block(
+            &Frame::WORLD.translated(center - V::new(2., 2., 1.)),
+            V::new(4., 2., 3.),
+            "cut",
+        )
+        .unwrap();
+        let body = crate::boolean::intersection(&drum, &cut).unwrap();
+        for angle in [PI / 2., -PI / 2.] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to: angle,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&swept);
+            let want = PI / 2. + 2. * center.norm() * angle.abs();
+            volume_within(&swept, want, tol::LINEAR * want);
+        }
+    }
+
+    #[test]
     fn a_turn_joins_the_grazing_faces_at_a_pointed_shafts_rim() {
         let center = V::X * 6.;
         let frame = Frame::new(center, -V::Y, V::X).unwrap();
