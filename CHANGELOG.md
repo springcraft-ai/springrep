@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Parallel cylindrical faces keep separate grazing surfaces when
+their end orbits coincide, so a rounded corner can turn past a
+matching corner without starting a spurious intersection.
+
 Sweep tests now check the volume, area and containment of a spline
 drum carried around a circle, and allow exact surfaces of revolution
 on the turned bar in the orbit and trace comparison.

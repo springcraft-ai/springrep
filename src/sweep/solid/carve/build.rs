@@ -597,6 +597,20 @@ impl Net<'_> {
                 let delta = l.origin - m.origin - c.frame.z * (phase * rise);
                 let shift = Vec2::new(phase, delta.dot(m.dir) / m.dir.dot(m.dir));
                 let scale = l.dir.dot(m.dir) / m.dir.dot(m.dir);
+                // At equal heights the two smooth ends can continue on
+                // the same grazing surface. Splitting only the cylinder
+                // there would start a crossing between tangent neighbours.
+                // Keep their own charts unless the end orbits are distinct.
+                if self.face_of(s).is_some()
+                    && [sh.lo.y, sh.hi.y].into_iter().any(|y| {
+                        let at = shift.y + scale * y;
+                        [other.lo.y, other.hi.y]
+                            .into_iter()
+                            .any(|v| (at - v).abs() * m.dir.norm() <= SAME + 2. * round)
+                    })
+                {
+                    continue;
+                }
                 // At a fixed time the difference of the two maps is
                 // affine along the strip. Advancing both times applies
                 // the same isometry, so the two ends bound it throughout.

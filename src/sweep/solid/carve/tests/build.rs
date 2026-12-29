@@ -300,6 +300,25 @@ fn parallel_barrels_share_only_their_common_screw_orbit() {
         // The two outer barrel axes are at (3.75, offset ± 0.75).
         // Equal radii alone do not put their time intervals in contact.
         let phase = 2. * (0.75_f64 / 3.75).atan();
+        if offset == 0. {
+            // The height shift between the two outer generators is
+            // rise per radian times their phase, independent of travel.
+            for motion in [
+                Motion::Turn {
+                    origin: Vec3::ZERO,
+                    axis: Vec3::Z,
+                    from: 0.,
+                    to: 2.,
+                },
+                rising_motion(0., -2., tol::LINEAR / phase),
+                rising_motion(0., 2., -tol::LINEAR / phase),
+            ] {
+                let carve = super::Carve::new(&body, &motion).unwrap();
+                let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+                let net = Net::new(&Ctx::NONE, &carve, &body, sheets, carve.size).unwrap();
+                assert!(net.charts.iter().all(Option::is_none));
+            }
+        }
         for turn in [2., -2., phase / 2.] {
             let motion = rising_motion(0., turn, 0.25);
             let carve = super::Carve::new(&body, &motion).unwrap();
