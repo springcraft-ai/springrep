@@ -82,6 +82,53 @@ impl Net<'_> {
         Some(n)
     }
 
+    // A regular step through a smooth trim can already locate the join.
+    // Both sides of the same finite edge, the cap rate and the grazing
+    // time must all cross there, with no other border intervening.
+    fn crosses_join(&self, at: &Walked, n: Node, values: &[f64], w: Node) -> bool {
+        let sys = at.sys;
+        let Some(Pinch::Across(end, f, i)) = self.pinch(sys) else {
+            return false;
+        };
+        let Some(join) = self.contacts(sys, &w) else {
+            return false;
+        };
+        let mut sides = [None; 2];
+        let (mut rate, mut time) = (false, false);
+        for (k, &(j, c, _)) in at.borders.iter().enumerate() {
+            if (at.vals[k] > 0.) == (values[k] > 0.) {
+                continue;
+            }
+            let Crossed::At(x) = self.crossed(sys, (at.z, at.vals[k]), (n, values[k]), (j, c))
+            else {
+                return false;
+            };
+            let Some(cs) = self.contacts(sys, &x) else {
+                return false;
+            };
+            if !self.charted(sys, &x)
+                || x.p.dist(w.p) > tol::LINEAR
+                || !self.same(x.p, &cs[0], &cs[1])
+                || !cs.iter().zip(&join).all(|(a, b)| self.same(w.p, a, b))
+            {
+                return false;
+            }
+            match c {
+                Con::Rate(g) if j != i && g == f => rate = true,
+                Con::Tau(t) if j == i && t == end => time = true,
+                Con::Side(e)
+                    if sides[j].is_none()
+                        && self.on_edge(e, cs[j].y)
+                        && self.on_edge(e, join[j].y) =>
+                {
+                    sides[j] = Some(e)
+                }
+                _ => return false,
+            }
+        }
+        rate && time && sides[0].is_some() && sides[0] == sides[1]
+    }
+
     // Follow the two distinct contacts toward the shared edge in time.
     // Check the predicted order and the direction of travel, then solve
     // intermediate points on both sheets until the join is within SAME.

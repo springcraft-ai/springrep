@@ -2632,6 +2632,18 @@ mod event_tests {
     }
 
     #[test]
+    fn a_cap_crossing_a_smooth_trim_fits_up_to_the_join() {
+        let (body, motion) = super::super::hard::case("rounded block / crossed / first half");
+        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&swept);
+        let mut middle = body.clone();
+        middle.transform(&motion.rate(0.5).0);
+        let common = crate::boolean::intersection(&swept, &middle).unwrap();
+        sound(&common);
+        assert!((measure::volume(&common) / measure::volume(&body) - 1.).abs() < 1e-7);
+    }
+
+    #[test]
     fn a_ruling_along_a_plane_trim_needs_no_interior_cut() {
         for (name, interior) in [
             ("rounded block / turn 90 / as drawn", false),

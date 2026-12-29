@@ -621,8 +621,8 @@ enum Step {
     On,
     /// It never left its start.
     None,
-    /// The pinch it runs into.
-    Pinched(Node),
+    /// The pinch it runs into and how many nodes precede it in the fit.
+    Pinched(Node, usize),
     /// The border it ends at, by its number, and where.
     Border(Node, usize),
     /// Its start again.
@@ -4903,7 +4903,10 @@ impl<'a> Net<'a> {
             match step? {
                 Step::On => {}
                 Step::None => return Ok((at.nodes, Stop::None)),
-                Step::Pinched(w) => {
+                Step::Pinched(w, keep) => {
+                    // Only after checking every exposure bracket can we
+                    // leave the arrival probes out of a regular step.
+                    at.nodes.truncate(keep);
                     // In one step from a corner, it is told by a place between them whether the
                     // sheets bound the solid: at the pinch every chart of their set does.
                     let off = |m| self.flanks(sys, &m).is_none();
@@ -5045,7 +5048,7 @@ impl<'a> Net<'a> {
                             next = Some((w, v, 0.0, Some(w)));
                             break;
                         }
-                        None => return Ok(Step::Pinched(w)),
+                        None => return Ok(Step::Pinched(w, at.nodes.len())),
                     }
                 }
                 h *= 0.5;
@@ -5074,11 +5077,13 @@ impl<'a> Net<'a> {
             }
             let mut approach = Vec::new();
             let mut joining = false;
+            let mut regular = false;
             if into.is_none()
                 && (0..vals.len()).any(turned)
                 && let Some((w, path)) = self.arrive_join(sys, &z, x, at.h)
                 && !path.is_empty()
             {
+                regular = !first && self.crosses_join(at, n, &v, w);
                 approach = path;
                 joining = true;
                 into = Some(w);
@@ -5225,6 +5230,10 @@ impl<'a> Net<'a> {
                     at.pending
                         .extend(back.into_iter().rev().map(|m| (z, m, at.nodes.len())));
                 }
+                // The time bisections certify arrival; near tangency their
+                // transverse coordinates lose precision and need not be
+                // interpolation knots when the step already reaches the join.
+                let before = at.nodes.len();
                 for m in approach {
                     let prev = *at.nodes.last().unwrap();
                     at.pending.push((prev, m, at.nodes.len()));
@@ -5238,7 +5247,8 @@ impl<'a> Net<'a> {
                     // The body may hold the way there: at a pinch it is the pinch that tells.
                     at.pending.push((z, w, at.nodes.len()));
                 }
-                return Ok(Step::Pinched(w));
+                let keep = if regular { before } else { at.nodes.len() };
+                return Ok(Step::Pinched(w, keep));
             }
             // Before any border on the first step, the sheets must bound the solid by their own
             // contacts; later no border has been crossed since.

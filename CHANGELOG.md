@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+When a sweep reaches a smooth edge, the cap and grazing surface
+can locate the same contact independently. The curve fit then uses
+the shared endpoint without fitting the extra samples used to
+check the approach.
+
 When checking a swept solid, triangles on the same face can
 share a projection if their parameter ranges show they all
 choose the same point in the same turn of the surface.
