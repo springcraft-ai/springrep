@@ -368,6 +368,10 @@ fn face_rule(
         })
     };
     let along = settle(v_span.1 - v_span.0).filter(|_| unsettled_area(s));
+    let lines = match s {
+        Surface::Nurbs(n) => Some(n.rule_lines(inner_v)),
+        _ => None,
+    };
     let inner = |at: f64, to: f64| -> [f64; 2] {
         let h = to - lo;
         match (s, inner_v) {
@@ -413,10 +417,7 @@ fn face_rule(
             }
             _ => {}
         }
-        let line = match s {
-            Surface::Nurbs(n) => Some(n.rule_line(inner_v, at)),
-            _ => None,
-        };
+        let line = lines.as_ref().map(|line| line(at));
         inner_rule(
             s,
             line.as_ref(),
@@ -773,6 +774,10 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
         tail: &tail,
     };
     let along = unsettled_area(s).then(|| settle(v_span.1 - v_span.0));
+    let lines = match s {
+        Surface::Nurbs(n) => Some(n.rule_lines(inner_v)),
+        _ => None,
+    };
     let inner = |at: f64, to: f64| {
         match (s, inner_v) {
             (Surface::Plane(_), false) | (Surface::Extrusion(_), true) => {
@@ -788,10 +793,7 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
             }
             _ => {}
         }
-        let line = match s {
-            Surface::Nurbs(n) => Some(n.rule_line(inner_v, at)),
-            _ => None,
-        };
+        let line = lines.as_ref().map(|line| line(at));
         inner_rule(
             s,
             line.as_ref(),

@@ -5,7 +5,7 @@
 use std::{
     cell::{Cell, RefCell},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
@@ -1291,7 +1291,7 @@ pub struct IsoLine<'a> {
     /// Where the span polynomials evaluate the surface: the held parameter's span, its local
     /// parameter about the span's nearer end, that end, and the span's width.
     held: Option<(usize, f64, usize, f64)>,
-    strip: Option<Arc<Strip>>,
+    pass: Option<Arc<Vec<CellPoly>>>,
     /// The last free span used at each end and its polynomial with the held parameter put in.
     /// A rule visits both ends of a span before moving to the next. Retaining earlier spans
     /// would make each lookup cost more as the rule advances.
@@ -1375,7 +1375,7 @@ impl IsoLine<'_> {
         let s = self.surface;
         let (hi, hx, he, hw) = self.held.expect("a polynomial iso line");
         let (pu, pv) = (s.bu.degree, s.bv.degree);
-        let slot = self.strip.as_ref().map(|row| &row.cells[2 * i + end]);
+        let slot = |at: usize| self.pass.as_ref().map(|cells| &cells[at]);
         let c = if self.along_v {
             s.cell_in(hi, i, he, end, slot)
         } else {
@@ -1465,8 +1465,7 @@ struct Kept {
     bezier_tree: OnceLock<Bvh>,
     /// The surface over each pair of spans as a polynomial.
     polys: OnceLock<SpanPolys>,
-    strips: [OnceLock<Vec<Mutex<Arc<Strip>>>>; 2],
-    /// Cells computed in a strip, including those since evicted.
+    /// Cells computed during integration, including completed passes.
     /// A rigid copy must move their original coefficients.
     measured: OnceLock<Vec<AtomicBool>>,
     /// What projection's bounded search needs of each Bézier patch, by patch.
@@ -1478,12 +1477,6 @@ struct Kept {
 }
 
 type CellPoly = OnceLock<Box<[[f64; 4]]>>;
-
-#[derive(Debug, Default)]
-struct Strip {
-    span: usize,
-    cells: Vec<CellPoly>,
-}
 
 /// The seeds of global projection: points of the surface with their parameters, row by row along
 /// `u`, `row` to a row, and the spacing they were laid out at along the surface.
@@ -2123,7 +2116,7 @@ impl NurbsSurface {
                 origin: Vec3::ZERO,
                 rows: Vec::new(),
                 held: Some((i, x, end, w)),
-                strip: None,
+                pass: None,
                 series: RefCell::new(std::array::from_fn(|_| (usize::MAX, Vec::new()))),
                 last_span: Cell::new(usize::MAX),
             };
@@ -2172,38 +2165,30 @@ impl NurbsSurface {
             origin,
             rows,
             held: None,
-            strip: None,
+            pass: None,
             series: RefCell::new(std::array::from_fn(|_| (usize::MAX, Vec::new()))),
             last_span: Cell::new(usize::MAX),
         }
     }
 
-    /// A sequence of nearby integration lines reuses each free span's
-    /// coefficients. Keep both ends of as many held spans as can share
-    /// a control point, letting active lines finish on their own copies.
-    pub(crate) fn rule_line(&self, along_v: bool, at: f64) -> IsoLine<'_> {
-        let mut line = self.iso(along_v, at);
-        if let Some((span, _, end, _)) = line.held {
-            let (held, free) = if along_v {
-                (&self.bu, &self.bv)
-            } else {
-                (&self.bv, &self.bu)
-            };
-            let width = held.degree + 1;
-            if held.n - held.degree > width {
-                let rows = self.kept.strips[usize::from(along_v)]
-                    .get_or_init(|| (0..2 * width).map(|_| Mutex::default()).collect());
-                let mut row = rows[2 * (span % width) + end].lock().unwrap();
-                if row.span != span {
-                    *row = Arc::new(Strip {
-                        span,
-                        cells: (0..2 * free.n).map(|_| OnceLock::new()).collect(),
-                    });
-                }
-                line.strip = Some(row.clone());
+    /// Lines of one face integral share the series they compute. Let go of
+    /// them once the last line finishes, keeping prepared series untouched.
+    pub(crate) fn rule_lines<'a>(&'a self, along_v: bool) -> impl Fn(f64) -> IsoLine<'a> {
+        let cells = OnceLock::new();
+        move |at| {
+            let mut line = self.iso(along_v, at);
+            if line.held.is_some() {
+                let pass = cells.get_or_init(|| {
+                    Arc::new(
+                        (0..self.polys().cells.len())
+                            .map(|_| OnceLock::new())
+                            .collect(),
+                    )
+                });
+                line.pass = Some(Arc::clone(pass));
             }
+            line
         }
-        line
     }
 
     /// The control points that move the point at `(u, v)`, as `(index, R)`: the point moves by
@@ -2291,7 +2276,7 @@ impl NurbsSurface {
                             return None;
                         }
                         let (u, v) = (at / (2 * vs.len()), at % (2 * vs.len()));
-                        Some(self.cell_in(us[u / 2], vs[v / 2], u % 2, v % 2, Some(&scratch)))
+                        Some(self.cell_in(us[u / 2], vs[v / 2], u % 2, v % 2, |_| Some(&scratch)))
                     });
                     if let Some(c) = series {
                         let moved: Box<[[f64; 4]]> = c
@@ -3027,7 +3012,7 @@ impl NurbsSurface {
     /// The homogeneous coefficients over spans `iu` and `iv`, about the ends `eu` and `ev` (each
     /// 0 for the start, 1 for the end), row by row along u.
     fn cell(&self, iu: usize, iv: usize, eu: usize, ev: usize) -> &[[f64; 4]] {
-        self.cell_in(iu, iv, eu, ev, None)
+        self.cell_in(iu, iv, eu, ev, |_| None)
     }
 
     #[allow(clippy::needless_range_loop)]
@@ -3037,7 +3022,7 @@ impl NurbsSurface {
         iv: usize,
         eu: usize,
         ev: usize,
-        slot: Option<&'a CellPoly>,
+        slot: impl FnOnce(usize) -> Option<&'a CellPoly>,
     ) -> &'a [[f64; 4]] {
         let polys = self.polys();
         let (su, sv) = (polys.u_slot[iu], polys.v_slot[iv]);
@@ -3046,6 +3031,7 @@ impl NurbsSurface {
         if let Some(c) = kept.get() {
             return c;
         }
+        let slot = slot(at);
         slot.unwrap_or(kept).get_or_init(|| {
             let (pu, pv) = (self.bu.degree, self.bv.degree);
             let (cu, cv) = (&polys.u_basis[su][eu], &polys.v_basis[sv][ev]);
@@ -5127,7 +5113,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rule_lines_keep_their_span_when_a_row_is_reused() {
+    fn rule_lines_release_their_series_without_changing_a_rigid_copy() {
         let knots = vec![0., 0., 0., 0.1, 0.3, 0.6, 0.9, 1., 1., 1.];
         let make = || {
             NurbsSurface::new(
@@ -5143,16 +5129,23 @@ pub(crate) mod tests {
         };
         let (s, reference) = (make(), make());
         for along in [false, true] {
+            let line_at = s.rule_lines(along);
             let lines = [0.01, 0.08, 0.22, 0.6, 0.81, 0.95, 1.]
-                .map(|at| (s.rule_line(along, at), reference.iso(along, at)));
+                .map(|at| (line_at(at), reference.iso(along, at)));
+            let pass = Arc::downgrade(lines[0].0.pass.as_ref().unwrap());
+            drop(line_at);
             for (line, full) in lines {
-                assert!(line.strip.is_some());
+                assert!(Arc::ptr_eq(
+                    line.pass.as_ref().unwrap(),
+                    &pass.upgrade().unwrap()
+                ));
                 for t in [0., 0.03, 0.09, 0.1, 0.42, 0.6, 0.99, 1.] {
                     let (p, u, v) = line.d1(t);
                     let (q, x, y) = full.d1(t);
                     assert_eq!([p, u, v].map(bits), [q, x, y].map(bits));
                 }
             }
+            assert!(pass.upgrade().is_none());
         }
         assert!(s.polys().cells.iter().all(|c| c.get().is_none()));
         let t = Transform::translation(Vec3::new(0.7, -5.2, 3.1));

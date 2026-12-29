@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-Measuring a spline face can now release rows of polynomial
-coefficients as integration moves across the surface. Moving
-the surface still carries the same coefficients with it.
+Measuring a spline face now releases temporary polynomial
+coefficients at the end of the integral. Moving the surface
+still carries the same coefficients with it.
 
 Sweep verification now checks for cancellation between cells
 even when a worker has a large batch left to check.
