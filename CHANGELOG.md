@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+When checking a swept solid, the nearest point search reuses
+a face projection when all nearby triangles give the same
+surface parameters.
+
 Sweep verification now checks for cancellation between cells
 even when a worker has a large batch left to check.
 

@@ -985,12 +985,13 @@ impl<'a> Body<'a> {
 
     /// [`Body::exact`], with the nearest point found and its part.
     fn exact_foot(&self, p: Point3, bb: &Aabb, coarse: f64) -> Near {
+        let reach = coarse + 2.0 * self.mesh.deflection;
         let mut found = Vec::new();
-        self.mesh
-            .tree
-            .within(bb, coarse + 2.0 * self.mesh.deflection, &mut found);
-        if self.one_image(p, &found) {
-            found.truncate(1);
+        self.mesh.tree.within(bb, reach, &mut found);
+        if let Some((f, uv)) = self.one_image(p, &found) {
+            return self
+                .image_foot(p, f, uv, f64::INFINITY)
+                .unwrap_or_else(|| self.mesh_bound(coarse));
         }
         self.ordered_foot(p, coarse, found)
     }
@@ -999,33 +1000,56 @@ impl<'a> Body<'a> {
     // distance cutoff. If every candidate gives that very same image,
     // every later triangle would be skipped as a duplicate. Any one
     // then suffices, including when the trim rejects the image.
-    fn one_image(&self, p: Point3, found: &[usize]) -> bool {
-        let &[j, _, ..] = found else { return false };
+    fn one_image(&self, p: Point3, found: &[usize]) -> Option<(FaceId, Vec2)> {
+        let &j = found.first()?;
         let Piece::Tri(f, _) = self.mesh.pieces[j] else {
-            return false;
+            return None;
         };
         let s = &self.b.face(f).surface;
         let mut lo = self.mesh.middles[j];
         let mut hi = lo;
         for &i in &found[1..] {
             if !matches!(self.mesh.pieces[i], Piece::Tri(g, _) if g == f) {
-                return false;
+                return None;
             }
             let h = self.mesh.middles[i];
             lo = Vec2::new(lo.x.min(h.x), lo.y.min(h.y));
             hi = Vec2::new(hi.x.max(h.x), hi.y.max(h.y));
         }
-        let Some((raw, su)) = s.shared_projection(p) else {
-            return false;
-        };
+        Self::same_lift(s, p, lo, hi).map(|uv| (f, uv))
+    }
+
+    fn same_lift(s: &Surface, p: Point3, lo: Vec2, hi: Vec2) -> Option<Vec2> {
+        let (raw, su) = s.shared_projection(p)?;
         // Away from a pole, each period shift is monotone in its
         // hint coordinate. At a pole the longitude can be arbitrary.
         if su.norm() <= tol::LINEAR {
-            return false;
+            return None;
         }
         let a = s.toward(raw, lo, su);
         let b = s.toward(raw, hi, su);
-        a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits()
+        (a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits()).then_some(a)
+    }
+
+    fn image_foot(&self, p: Point3, f: FaceId, uv: Vec2, best: f64) -> Option<Near> {
+        let face = self.b.face(f);
+        let s = &face.surface;
+        let q = s.eval(uv.x, uv.y);
+        let d = p.dist(q);
+        if d < best && self.within(f, uv) {
+            let n = s.normal(uv.x, uv.y);
+            let n = if face.reversed { -n } else { n };
+            let along = (p - q).dot(n);
+            let clear = !held_back(s, uv);
+            Some(Near {
+                d,
+                foot: Some((q, Part::Face(f))),
+                behind: (along != 0.0 && clear).then_some(along < 0.0),
+                out: clear.then_some(n),
+            })
+        } else {
+            None
+        }
     }
 
     fn ordered_foot(&self, p: Point3, coarse: f64, found: Vec<usize>) -> Near {
@@ -1062,18 +1086,8 @@ impl<'a> Body<'a> {
                         continue;
                     }
                     feet.push((*f, uv));
-                    let q = s.eval(uv.x, uv.y);
-                    let d = p.dist(q);
-                    if d < best && self.within(*f, uv) {
-                        best = d;
-                        foot = Some((q, Part::Face(*f)));
-                        let face = self.b.face(*f);
-                        let n = s.normal(uv.x, uv.y);
-                        let n = if face.reversed { -n } else { n };
-                        let along = (p - q).dot(n);
-                        let clear = !held_back(s, uv);
-                        behind = (along != 0.0 && clear).then_some(along < 0.0);
-                        out = clear.then_some(n);
+                    if let Some(hit) = self.image_foot(p, *f, uv, best) {
+                        (best, foot, behind, out) = (hit.d, hit.foot, hit.behind, hit.out);
                     }
                 }
                 Piece::Chord(e, _) => {
@@ -1098,12 +1112,16 @@ impl<'a> Body<'a> {
                 out,
             }
         } else {
-            Near {
-                d: (coarse - self.mesh.deflection).max(0.0),
-                behind: None,
-                foot: None,
-                out: None,
-            }
+            self.mesh_bound(coarse)
+        }
+    }
+
+    fn mesh_bound(&self, coarse: f64) -> Near {
+        Near {
+            d: (coarse - self.mesh.deflection).max(0.0),
+            behind: None,
+            foot: None,
+            out: None,
         }
     }
 }
@@ -1135,7 +1153,7 @@ fn a_single_image_gives_the_same_foot_as_all_triangles_in_order() {
                 body.mesh
                     .tree
                     .within(&bb, coarse + 2. * body.mesh.deflection, &mut found);
-                single += usize::from(body.one_image(p, &found));
+                single += usize::from(body.one_image(p, &found).is_some());
                 assert_eq!(
                     read(body.exact_foot(p, &bb, coarse)),
                     read(body.ordered_foot(p, coarse, found))
@@ -1144,4 +1162,48 @@ fn a_single_image_gives_the_same_foot_as_all_triangles_in_order() {
         }
     }
     assert!(single > 0 && single < 512);
+}
+
+#[test]
+fn projected_feet_match_the_ordered_search_at_poles_rims_and_corners() {
+    use crate::{math::Frame, primitive};
+    let bits = |v: Vec3| v.to_array().map(f64::to_bits);
+    let read = |n: Near| {
+        (
+            n.d.to_bits(),
+            n.behind,
+            n.foot.map(|(p, f)| (bits(p), f)),
+            n.out.map(bits),
+        )
+    };
+    let frame = &Frame::WORLD;
+    for solid in [
+        primitive::sphere(frame, 1., "sphere").unwrap(),
+        primitive::cylinder(frame, 1., 1., "cylinder").unwrap(),
+        primitive::block(frame, Vec3::new(1., 1., 1.), "block").unwrap(),
+    ] {
+        let readers = Body::readers(&solid).unwrap();
+        let (body, reference) = (readers().unwrap(), readers().unwrap());
+        let e = tol::LINEAR;
+        let coords = [-1., -e, 0., e, 0.5, 1. - e, 1., 1. + e];
+        for x in coords {
+            for y in coords {
+                for z in coords {
+                    let p = Vec3::new(x, y, z);
+                    let coarse = body.coarse(p);
+                    let mut bb = Aabb::EMPTY;
+                    bb.add(p);
+                    let mut found = Vec::new();
+                    body.mesh
+                        .tree
+                        .within(&bb, coarse + 2. * body.mesh.deflection, &mut found);
+                    assert_eq!(
+                        read(body.exact_foot(p, &bb, coarse)),
+                        read(reference.ordered_foot(p, coarse, found)),
+                        "{p:?}"
+                    );
+                }
+            }
+        }
+    }
 }
