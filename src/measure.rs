@@ -414,7 +414,7 @@ fn face_rule(
             _ => {}
         }
         let line = match s {
-            Surface::Nurbs(n) => Some(n.iso(inner_v, at)),
+            Surface::Nurbs(n) => Some(n.rule_line(inner_v, at)),
             _ => None,
         };
         inner_rule(
@@ -789,7 +789,7 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
             _ => {}
         }
         let line = match s {
-            Surface::Nurbs(n) => Some(n.iso(inner_v, at)),
+            Surface::Nurbs(n) => Some(n.rule_line(inner_v, at)),
             _ => None,
         };
         inner_rule(
