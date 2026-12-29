@@ -899,6 +899,72 @@ pub(super) fn sweep(
     construct(run, body, motion, feature, report, None)
 }
 
+// On each chord parallel to the slide the endpoints sweep two
+// intervals. If the travel exceeds the diameter they overlap even
+// on the longest chord. Thus a complete cylindrical wall sweeps
+// the entire volume swept by its fill, including both end disks.
+fn bore(body: &Brep, d: V) -> Option<(crate::math::Frame, f64, f64)> {
+    use crate::geom::Curve;
+    body.face_ids().find_map(|id| {
+        let face = body.face(id);
+        let Surface::Cylinder(c) = &face.surface else {
+            return None;
+        };
+        let k = c.frame.z;
+        if !face.reversed
+            || d.norm() <= 2. * c.radius + tol::LINEAR
+            || !crate::mesh::zero_products(&[(k.x, d.x), (k.y, d.y), (k.z, d.z)])
+        {
+            return None;
+        }
+        let [l] = face.loops[..] else { return None };
+        let mut seam = vec![];
+        let mut rims = vec![];
+        for &co in &body.lp(l).coedges {
+            let edge = body.coedge(co).edge;
+            let e = body.edge(edge);
+            match &e.curve {
+                Some(Curve::Line(line)) if line.dir.cross(k) == V::ZERO => seam.push(edge),
+                Some(Curve::Circle(r))
+                    if r.frame.z.cross(k) == V::ZERO
+                        && r.radius == c.radius
+                        && e.start == e.end
+                        && e.range.1 - e.range.0 == std::f64::consts::TAU
+                        && (r.frame.origin - c.frame.origin).cross(k) == V::ZERO =>
+                {
+                    rims.push(r.frame.origin)
+                }
+                _ => return None,
+            }
+        }
+        let (&[a, b], &[p, q]) = (seam.as_slice(), rims.as_slice()) else {
+            return None;
+        };
+        if a != b || body.edge_uses(a).len() != 2 {
+            return None;
+        }
+        let h = (q - p).dot(k);
+        let mut frame = c.frame;
+        frame.origin = if h > 0. { p } else { q };
+        (h.abs() > tol::LINEAR).then_some((frame, c.radius, h.abs()))
+    })
+}
+
+fn event_side(body: &Brep) -> crate::Result<f64> {
+    let Some(&span) = super::tracks::spans(body).first() else {
+        return Err(crate::Error::Unsupported(
+            "a sweep with no edge span".into(),
+        ));
+    };
+    let side = span / (2. * 3f64.sqrt());
+    if !side.is_finite() || side <= 0. {
+        return Err(crate::Error::Unsupported(
+            "a sweep with no positive finite edge span".into(),
+        ));
+    }
+    Ok(side)
+}
+
 fn construct(
     run: &Ctx,
     body: &Brep,
@@ -956,18 +1022,20 @@ fn construct(
     } else {
         (vec![], vec![])
     };
-    let Some(&span) = super::tracks::spans(body).first() else {
-        return Err(crate::Error::Unsupported(
-            "a sweep with no edge span".into(),
-        ));
-    };
-    let side = span / (2. * 3f64.sqrt());
-    if !side.is_finite() || side <= 0. {
-        return Err(crate::Error::Unsupported(
-            "a sweep with no positive finite edge span".into(),
-        ));
-    }
+    let side = event_side(body)?;
     moved(run, body, motion, &mut |stock| {
+        if let Motion::Slide(d) = motion
+            && let Some((frame, r, h)) = bore(body, *d)
+        {
+            let plug = crate::primitive::cylinder(&frame, r, h, feature)?;
+            let filled = super::joined::join(run, body.clone(), plug)?;
+            let step = event_side(&filled)?;
+            return moved(run, &filled, motion, &mut |source| {
+                source
+                    .build_from_events((stock, side), feature, &events, &pairs, step, report)
+                    .map_err(Refusal::error)
+            });
+        }
         // The two sides of a folded ruling cover one plane twice.
         // Cut at its stationary circle before tracing either side.
         // Each part ends at that circle, so the same fold cannot
@@ -1003,7 +1071,7 @@ fn construct(
             return Ok(whole);
         }
         stock
-            .build_from_events(feature, &events, &pairs, side, report)
+            .build_from_events((stock, side), feature, &events, &pairs, side, report)
             .map_err(Refusal::error)
             .map_err(|error| {
                 // Only a whole sphere is known to contain the inside
@@ -1032,6 +1100,66 @@ mod event_tests {
     use super::super::tests::cube;
     use super::*;
     use crate::{check, math::Frame, primitive::block};
+
+    #[test]
+    fn a_transverse_slide_joins_two_cones_at_their_widest_circle() {
+        use crate::{math::Vec2, profile::Profile};
+        use std::f64::consts::{PI, TAU};
+        let frame = Frame::new(V::ZERO, -V::Y, V::X).unwrap();
+        let section = Profile::polygon(
+            &[
+                Vec2::new(0., -1.),
+                Vec2::new(1., -1.),
+                Vec2::new(2., 0.),
+                Vec2::new(1., 1.),
+                Vec2::new(0., 1.),
+            ],
+            &["base", "lower", "upper", "top", "axis"],
+        );
+        let body = crate::sweep::revolve(&section, &frame, V::ZERO, V::Z, TAU, "solid").unwrap();
+        for d in [V::Y, -V::Y] {
+            let swept = sweep(
+                &Ctx::NONE,
+                &body,
+                &Motion::Slide(d),
+                "slide",
+                &mut Report::default(),
+            )
+            .unwrap();
+            assert_eq!(check::check(&swept), []);
+            // Two frusta plus the prism of their common silhouette.
+            let want = 2. * PI * 7. / 3. + 6.;
+            assert!((crate::measure::volume(&swept) / want - 1.).abs() < tol::LINEAR);
+        }
+    }
+
+    #[test]
+    fn a_bore_can_close_only_after_its_longest_chord_is_covered() {
+        use crate::{math::Vec2, profile::Profile};
+        use std::f64::consts::{PI, TAU};
+        let frame = Frame::new(V::ZERO, -V::Y, V::X).unwrap();
+        let (a, b, h) = (1., 2., 1.);
+        let section = Profile::polygon(
+            &[Vec2::new(a, -h), Vec2::new(b, 0.), Vec2::new(a, h)],
+            &["lower", "upper", "bore"],
+        );
+        let make =
+            |angle| crate::sweep::revolve(&section, &frame, V::ZERO, V::Z, angle, "ring").unwrap();
+        let body = make(TAU);
+        let d = V::X * 3.;
+        assert!(bore(&body, d).is_some());
+        assert!(bore(&body, V::X * (2. * a - tol::LINEAR)).is_none());
+        assert!(bore(&body, d + V::Z * tol::LINEAR).is_none());
+        assert!(bore(&make(PI), d).is_none());
+        let mut report = Report::default();
+        let swept = sweep(&Ctx::NONE, &body, &Motion::Slide(d), "slide", &mut report).unwrap();
+        assert_eq!(check::check(&swept), []);
+        assert!(report.witness.centers.all > 0);
+        assert!(!report.curves.is_empty());
+        // The stadium radius varies linearly from a to b on each half.
+        let want = 2. * h * (PI * (a * a + a * b + b * b) / 3. + d.norm() * (a + b));
+        assert!((crate::measure::volume(&swept) / want - 1.).abs() < tol::LINEAR / h);
+    }
 
     #[test]
     fn the_tight_bend_diagnostic_follows_the_center_under_a_spin() {
