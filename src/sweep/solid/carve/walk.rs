@@ -3365,11 +3365,52 @@ impl<'a> Net<'a> {
         (d != 0.).then_some(d)
     }
 
+    // In a transverse slide of a whole ring, each section normal to
+    // its axis is an annulus. At a meridian contact the squared radial
+    // distance is minimal along the slide. At a distinct cap time it
+    // is strictly larger. If both contacts lie on the annulus boundary,
+    // the intermediate radii are strictly inside. Equal times already
+    // have their own border on the grazing sheet.
+    fn buried_meridian(&self, a: usize, b: usize) -> bool {
+        let crate::sweep::Motion::Slide(d) = self.carve.motion else {
+            return false;
+        };
+        let [face] = self.faces.as_slice() else {
+            return false;
+        };
+        let Surface::Torus(t) = &face.surface else {
+            return false;
+        };
+        face.edges.is_empty()
+            && face.out > 0.
+            && t.major > t.minor
+            && d.norm() > tol::LINEAR
+            && zero_products(&[(t.frame.z.x, d.x), (t.frame.z.y, d.y), (t.frame.z.z, d.z)])
+            && [(a, b), (b, a)].into_iter().any(|(cap, graze)| {
+                matches!(
+                    self.sheets[cap].map,
+                    SheetMap::Cap {
+                        surface: Surface::Torus(_),
+                        ..
+                    }
+                ) && matches!(
+                    self.sheets[graze].map,
+                    SheetMap::Graze {
+                        form: ClosedForm::Meridian { .. },
+                        ..
+                    }
+                )
+            })
+    }
+
     /// The sheets either side of a curve that runs along a border, at one of its points, by the
     /// body's rates there: two, or it bounds nothing.
     pub(super) fn flanks(&self, sys: Sys, z: &Node) -> Option<Vec<usize>> {
         let (s, on) = match sys {
             Sys::Cross(a, b) => {
+                if self.buried_meridian(a, b) {
+                    return None;
+                }
                 return (self.local(a, z.q[0]) && self.local(b, z.q[1])).then(|| vec![a, b]);
             }
             Sys::On(s, on) => (s, on),
