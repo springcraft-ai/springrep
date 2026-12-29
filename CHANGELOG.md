@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+When checking a swept solid, nearby samples in a depth search
+can reuse a list of mesh pieces. Each sample checks that the
+list covers every candidate a fresh search would consider.
+
 When a sweep reaches a smooth edge, the cap and grazing surface
 can locate the same contact independently. The curve fit then uses
 the shared endpoint without fitting the extra samples used to

@@ -279,7 +279,7 @@ impl Carve<'_> {
         // The way the bracket moves, once chosen: it never turns back.
         let mut way = 0;
         loop {
-            let (_, t) = self.top(p, s, x0, x1, Some(radius));
+            let (_, t) = self.top(p, s, x0, x1, radius);
             // Each move doubles the width, so a bracket found narrow reaches the run's end in a
             // few.
             w *= 2.0;

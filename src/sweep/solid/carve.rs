@@ -475,15 +475,6 @@ impl<'a> Carve<'a> {
             .nearest_within(self.pose(tau).inverse().point(p), radius)
     }
 
-    /// The depth read for labels: exact within `radius` of zero where `radius` is given, else the
-    /// carve's own.
-    fn read(&self, p: Point3, tau: f64, radius: Option<f64>) -> f64 {
-        match radius {
-            Some(r) => self.exact(p, tau, r).0,
-            None => self.depth(p, tau),
-        }
-    }
-
     /// No less than the speed of `M(τ)⁻¹·p` along `τ`, so of its depth, at any instant of the motion.
     pub(crate) fn speed(&self, p: Point3) -> f64 {
         self.speed_over(p, self.span)
@@ -795,11 +786,16 @@ impl<'a> Carve<'a> {
     /// the body's frame: where the depth has one top there, the top found is within a quarter of
     /// `tol::LINEAR` of it, even at a corner of the depth, so a slide that asks for `tol::LINEAR`
     /// is not held off by the search's own error.
-    fn top(&self, p: Point3, s: f64, x0: f64, x1: f64, exact: Option<f64>) -> (f64, f64) {
+    fn top(&self, p: Point3, s: f64, x0: f64, x1: f64, radius: f64) -> (f64, f64) {
+        let mut depths = self.parts.depths(radius);
+        let mut read = |t| {
+            self.reads.set(self.reads.get() + 1);
+            depths(self.pose(t).inverse().point(p))
+        };
         let g = 0.5 * (5f64.sqrt() - 1.0);
         let tol_tau = self.close(s);
         let (mut a, mut b) = (x0, x1);
-        let (fa, fb) = (self.read(p, a, exact), self.read(p, b, exact));
+        let (fa, fb) = (read(a), read(b));
         let mut best = if fa >= fb { (fa, a) } else { (fb, b) };
         let keep = |f: f64, x: f64, best: &mut (f64, f64)| {
             if f > best.0 {
@@ -811,7 +807,7 @@ impl<'a> Carve<'a> {
         }
         let mut u = b - g * (b - a);
         let mut v = a + g * (b - a);
-        let (mut fu, mut fv) = (self.read(p, u, exact), self.read(p, v, exact));
+        let (mut fu, mut fv) = (read(u), read(v));
         keep(fu, u, &mut best);
         keep(fv, v, &mut best);
         // The bracket stops shrinking where its points meet in rounding: so far and no farther.
@@ -821,14 +817,14 @@ impl<'a> Carve<'a> {
                 v = u;
                 fv = fu;
                 u = b - g * (b - a);
-                fu = self.read(p, u, exact);
+                fu = read(u);
                 keep(fu, u, &mut best);
             } else {
                 a = u;
                 u = v;
                 fu = fv;
                 v = a + g * (b - a);
-                fv = self.read(p, v, exact);
+                fv = read(v);
                 keep(fv, v, &mut best);
             }
         }

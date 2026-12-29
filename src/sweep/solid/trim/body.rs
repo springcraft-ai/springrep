@@ -806,6 +806,93 @@ impl<'a> Body<'a> {
         self.foot_at_distance(p, radius, self.coarse(p))
     }
 
+    /// Depths for one converging search. Once successive points are within a mesh
+    /// deflection, collect the pieces near a box of that half-width. These choices
+    /// affect only how often the box can be used.
+    pub(crate) fn depths(&self, radius: f64) -> impl FnMut(Point3) -> f64 + '_ {
+        let delta = self.mesh.deflection;
+        let mut previous = None;
+        let mut local = None;
+        move |p: Point3| {
+            if let Some(ref region) = local
+                && let Some(near) = self.local_foot(p, region)
+            {
+                return self.signed_near(p, near).0;
+            }
+            let coarse = self.coarse(p);
+            if local.is_none()
+                && previous.replace(p).is_some_and(|q| p.dist(q) <= delta)
+                && coarse < radius
+            {
+                let pad = Vec3::new(delta, delta, delta);
+                let area = Aabb {
+                    min: p - pad,
+                    max: p + pad,
+                };
+                let upper = (coarse + delta).min(radius);
+                let mut pieces = Vec::new();
+                self.mesh
+                    .tree
+                    .within(&area, upper + 2. * delta, &mut pieces);
+                local = Some(Region {
+                    area,
+                    upper,
+                    seed: self.last.get(),
+                    image: self.hints(&pieces),
+                    pieces,
+                });
+            }
+            self.foot_at_distance(p, radius, coarse).0
+        }
+    }
+
+    /// Check the upper bound afresh against a real piece. Then `coarse <= upper <= radius`,
+    /// so the exact search applies and every box it could visit lies within
+    /// `upper + 2δ` of the region. Use the same point cutoffs and tie order as a fresh search.
+    fn local_foot(&self, p: Point3, region: &Region) -> Option<Near> {
+        let Region {
+            area,
+            upper,
+            seed,
+            pieces,
+            image,
+        } = region;
+        if !(area.min.x <= p.x
+            && p.x <= area.max.x
+            && area.min.y <= p.y
+            && p.y <= area.max.y
+            && area.min.z <= p.z
+            && p.z <= area.max.z)
+        {
+            return None;
+        }
+        let distance = |j: usize| p.dist(self.mesh.pieces[j].nearest(p));
+        let mut coarse = distance(*seed);
+        if coarse > *upper {
+            return None;
+        }
+        if let Some((f, lo, hi)) = *image
+            && let Some(uv) = Self::same_lift(&self.b.face(f).surface, p, lo, hi)
+            && let Some(near) = self.image_foot(p, f, uv, f64::INFINITY)
+        {
+            return Some(near);
+        }
+        let point = Aabb { min: p, max: p };
+        let gap = |j: usize| box_gap(&self.mesh.tree.boxes()[j], &point);
+        for &j in pieces {
+            if j != *seed && gap(j) <= coarse {
+                coarse = coarse.min(distance(j));
+            }
+        }
+        let reach = coarse + 2. * self.mesh.deflection;
+        let found: Vec<_> = pieces
+            .iter()
+            .copied()
+            .filter(|&j| gap(j) <= reach)
+            .collect();
+        Some(self.foot_from_pieces(p, coarse, found))
+    }
+
     // In the independent witness no part names are prescribed. The
     // list of near parts is nonempty precisely when one candidate
     // succeeds: its least distance always survives the final filter.
@@ -852,6 +939,10 @@ impl<'a> Body<'a> {
         } else {
             self.exact_foot(p, &bb, coarse)
         };
+        self.signed_near(p, near)
+    }
+
+    fn signed_near(&self, p: Point3, near: Near) -> (f64, Option<Foot>) {
         // On the faces there is no side to ask.
         let side = (near.d > 0.0).then(|| self.side(p, near.d, near.behind));
         let d = match side.flatten() {
@@ -1002,6 +1093,10 @@ impl<'a> Body<'a> {
         }
         let mut found = Vec::new();
         self.mesh.tree.within(bb, reach, &mut found);
+        self.foot_from_pieces(p, coarse, found)
+    }
+
+    fn foot_from_pieces(&self, p: Point3, coarse: f64, found: Vec<usize>) -> Near {
         if let Some((f, uv)) = self.one_image(p, &found) {
             return self
                 .image_foot(p, f, uv, f64::INFINITY)
@@ -1078,11 +1173,15 @@ impl<'a> Body<'a> {
     // every later triangle would be skipped as a duplicate. Any one
     // then suffices, including when the trim rejects the image.
     fn one_image(&self, p: Point3, found: &[usize]) -> Option<(FaceId, Vec2)> {
+        let (f, lo, hi) = self.hints(found)?;
+        Self::same_lift(&self.b.face(f).surface, p, lo, hi).map(|uv| (f, uv))
+    }
+
+    fn hints(&self, found: &[usize]) -> Option<(FaceId, Vec2, Vec2)> {
         let &j = found.first()?;
         let Piece::Tri(f, _) = self.mesh.pieces[j] else {
             return None;
         };
-        let s = &self.b.face(f).surface;
         let mut lo = self.mesh.middles[j];
         let mut hi = lo;
         for &i in &found[1..] {
@@ -1093,7 +1192,7 @@ impl<'a> Body<'a> {
             lo = Vec2::new(lo.x.min(h.x), lo.y.min(h.y));
             hi = Vec2::new(hi.x.max(h.x), hi.y.max(h.y));
         }
-        Self::same_lift(s, p, lo, hi).map(|uv| (f, uv))
+        Some((f, lo, hi))
     }
 
     fn same_lift(s: &Surface, p: Point3, lo: Vec2, hi: Vec2) -> Option<Vec2> {
@@ -1199,6 +1298,39 @@ impl<'a> Body<'a> {
             behind: None,
             foot: None,
             out: None,
+        }
+    }
+}
+
+/// A superset of the candidates for nearby depth readings in one search.
+struct Region {
+    area: Aabb,
+    upper: f64,
+    seed: usize,
+    pieces: Vec<usize>,
+    image: Option<(FaceId, Vec2, Vec2)>,
+}
+
+#[test]
+fn converging_depths_match_fresh_searches_across_rims_and_seams() {
+    use crate::{math::Frame, primitive};
+    let cylinder = primitive::cylinder(&Frame::WORLD, 1., 1., "cylinder").unwrap();
+    let readers = Body::readers(&cylinder).unwrap();
+    let (body, reference) = (readers().unwrap(), readers().unwrap());
+    let d = body.deflection();
+    for x in [-1., 1.] {
+        for z in [0., 0.5, 1.] {
+            for radius in [d, 4. * d] {
+                let mut read = body.depths(radius);
+                for i in [0., 0.5, -0.5, 1., -1., 2., -4., 0.25, -0.25, 0.] {
+                    let p = Vec3::new(x + i * d, i * d, z - i * d);
+                    assert_eq!(
+                        read(p).to_bits(),
+                        reference.nearest_within(p, radius).0.to_bits(),
+                        "{p:?}"
+                    );
+                }
+            }
         }
     }
 }
