@@ -4,9 +4,81 @@ use super::domain::{Domain, UvMap};
 use crate::{
     Result,
     ctx::Ctx,
-    geom::{Bezier, Surface, bezier_runs},
+    geom::{Bezier, NurbsSurface, Surface, Torus, bezier_runs},
     math::Vec2,
+    numeric::iv::{Iv, Iv3},
 };
+
+// Enclose a polynomial spline's value at a native parameter by
+// de Boor's algorithm (A Practical Guide to Splines, ch. X). Work
+// only on the active net. A denominator containing zero gives no
+// answer, as does a point needing extension or a periodic shift.
+fn enclosed(n: &NurbsSurface, q: Vec2) -> Option<Iv3> {
+    if n.weights().is_some() || n.u_period().is_some() || n.v_period().is_some() {
+        return None;
+    }
+    let span = |k: &[f64], x: f64, degree: usize, count: usize| {
+        (k[degree] <= x && x < k[count]).then(|| k.partition_point(|&s| s <= x) - 1)
+    };
+    let read = |k: &[f64], x: f64, d: usize, h: usize, mut pts: Vec<Iv3>| {
+        for step in 1..=d {
+            for l in (step..=d).rev() {
+                let lo = Iv::point(k[h - d + l]);
+                let hi = Iv::point(k[h + l + 1 - step]);
+                let width = hi.sub(lo);
+                if !width.hi.is_finite() || width.lo <= 0. {
+                    return None;
+                }
+                let inv = width.recip()?;
+                if !inv.hi.is_finite() {
+                    return None;
+                }
+                let a = hi.sub(Iv::point(x)).mul(inv);
+                let b = Iv::point(x).sub(lo).mul(inv);
+                pts[l] = pts[l - 1].scale(a).add(pts[l].scale(b));
+                if !pts[l]
+                    .0
+                    .iter()
+                    .all(|v| v.lo.is_finite() && v.hi.is_finite())
+                {
+                    return None;
+                }
+            }
+        }
+        Some(pts[d])
+    };
+    let (u, v) = n.knots();
+    let (du, dv) = n.degrees();
+    let (m, count) = n.counts();
+    let i = span(u, q.x, du, m)?;
+    let j = span(v, q.y, dv, count)?;
+    let rows = (i - du..=i)
+        .map(|k| {
+            let row = &n.control_points()[k * count + j - dv..=k * count + j];
+            read(v, q.y, dv, j, row.iter().copied().map(Iv3::point).collect())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    read(u, q.x, du, i, rows)
+}
+
+/// The side of a ring torus at the chosen interior parameter of
+/// a spline piece. Invert the stored frame by triple products:
+/// even its departure from orthogonality can matter at this scale.
+/// The squared distance to the spine must exclude the squared tube
+/// radius after outward rounding of both evaluations.
+pub(super) fn tube_side(n: &NurbsSurface, q: Vec2, t: &Torus) -> Option<bool> {
+    if !(t.major > t.minor && t.minor > 0.) {
+        return None;
+    }
+    let f = t.frame;
+    let p = enclosed(n, q)?.sub(Iv3::point(f.origin));
+    let [x, y, z] = [f.x, f.y, f.z].map(Iv3::point);
+    let inv = x.dot(y.cross(z)).recip()?;
+    let [a, b, c] = [y.cross(z), z.cross(x), x.cross(y)].map(|e| p.dot(e).mul(inv));
+    let radial = a.sqr().add(b.sqr()).sqrt()?.sub(Iv::point(t.major));
+    let gap = radial.sqr().add(c.sqr()).sub(Iv::point(t.minor).sqr());
+    (gap.lo.is_finite() && gap.hi.is_finite() && !gap.holds_zero()).then_some(gap.hi < 0.)
+}
 
 // A de Boor step takes two differences and a division for the
 // ratio, used in both coefficients, then a sum of two products.
@@ -207,6 +279,70 @@ pub(super) fn apart(ctx: &Ctx, a: &Domain, b: &Domain) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+#[test]
+fn a_crossing_inside_the_contact_band_needs_a_resolved_side() {
+    use crate::math::{Frame, Vec3};
+    let t = Torus {
+        frame: Frame::WORLD,
+        major: 2.,
+        minor: 1.,
+    };
+    // The plane cuts the tube at x=3, z=0. Its first coordinate
+    // increases twice as fast as u. The knot at 1/2 lies on the cut.
+    let pts = [2., 3., 4.]
+        .into_iter()
+        .flat_map(|x| [-0.5, 0.5].map(|z| Vec3::new(x, 0., z)))
+        .collect();
+    let n = NurbsSurface::new(
+        (1, 1),
+        (vec![0., 0., 0.5, 1., 1.], vec![0., 0., 1., 1.]),
+        (3, 2),
+        pts,
+        None,
+    )
+    .unwrap();
+    let side = |u| tube_side(&n, Vec2::new(u, 0.5), &t);
+    let delta = crate::tol::LINEAR * 1e-4;
+    assert_eq!(side(0.5 - delta), Some(true));
+    assert_eq!(side(0.5 + delta), Some(false));
+    for u in [
+        0.5,
+        0.5_f64.next_up(),
+        0.5_f64.next_down(),
+        -delta,
+        1. + delta,
+    ] {
+        assert_eq!(side(u), None);
+    }
+}
+
+#[test]
+fn a_quintic_patch_crosses_the_inner_wall_in_the_rings_frame() {
+    use crate::math::{Frame, Vec3};
+    let f = Frame::new(
+        Vec3::new(-3., 2., 1.),
+        Vec3::new(1., 2., 2.),
+        Vec3::new(2., -2., 1.),
+    )
+    .unwrap();
+    let t = Torus {
+        frame: f,
+        major: 2.,
+        minor: 1.,
+    };
+    // Elevate the line x = 1/2 + u to degree five in a meridian
+    // plane. At the inner equator increasing u enters the tube.
+    let pts = (0..=5)
+        .flat_map(|i| [-1., 1.].map(move |z| f.origin + f.x * (0.5 + i as f64 / 5.) + f.z * z))
+        .collect();
+    let k = [vec![0.; 6], vec![1.; 6]].concat();
+    let n = NurbsSurface::new((5, 1), (k, vec![0., 0., 1., 1.]), (6, 2), pts, None).unwrap();
+    let delta = crate::tol::LINEAR * 1e-4;
+    for (d, expected) in [(-delta, Some(false)), (0., None), (delta, Some(true))] {
+        assert_eq!(tube_side(&n, Vec2::new(0.5 + d, 0.5), &t), expected);
+    }
 }
 
 #[test]

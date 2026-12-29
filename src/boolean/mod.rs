@@ -4362,7 +4362,31 @@ impl<'a> Work<'a> {
                     matches!(ring.locate(q), Where::Inside(_))
                         && classify::touching(&dom.surface, other, q) == Some(false)
                 });
-                (contact && !ring.reversed && classify::outside_tube(n, t)).then_some(false)
+                if contact && !ring.reversed && classify::outside_tube(n, t) {
+                    return Some(false);
+                }
+                // For a piece bounded entirely by crossings with a
+                // single ring, the usual interior sample can be closer
+                // than the generic rounding guard. Resolve that same
+                // sample directly only away from tangency and seams.
+                let crossing = |tr: &Trim| {
+                    self.pieces.get(tr.piece).is_some_and(|piece| {
+                        matches!(self.bases[piece.base].kind,
+                            BaseKind::Cut {fa, fb, tangent:false} if fa==fi || fb==fi)
+                    })
+                };
+                if ring.reversed || dom.loops.is_empty() || !dom.trims().all(crossing) {
+                    return None;
+                }
+                let Where::Inside(w) = ring.locate(p) else {
+                    return None;
+                };
+                let sine = dom.outward(uv).cross(ring.outward(w)).norm();
+                if sine > tol::TANGENT {
+                    clearance::tube_side(n, uv, t)
+                } else {
+                    None
+                }
             });
         match inside {
             Some(true) => Ok(Class::In),

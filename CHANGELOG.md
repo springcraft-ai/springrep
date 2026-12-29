@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+When a spline face crosses a ring torus at a shallow angle, a
+Boolean can resolve the side of a narrow piece by bounding its
+interior point and the distance to the torus's centre circle.
+
 For a steady turn or screw, a torus grazing surface can now be
 fitted over one full longitude period even when its trim crosses
 the seam. The trim keeps its original winding.
