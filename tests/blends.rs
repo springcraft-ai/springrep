@@ -7,7 +7,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use springrep::{
     Error,
     blend::{chamfer, fillet, fillet_edges, fillet_variable},
-    boolean::{difference, union},
+    boolean::{difference, intersection, union},
     check,
     geom::Surface,
     math::{Frame, Point3, Vec2, Vec3},
@@ -144,6 +144,20 @@ fn a_concave_circular_edge_takes_a_torus_fillet() {
     assert_solid(&b, volume, area);
     assert_eq!(kinds(&b, "torus"), 1);
     assert_eq!(names(&b, "f.round_0"), 1);
+}
+
+#[test]
+fn a_fillet_of_half_the_tube_radius_rounds_the_outside_of_the_rim() {
+    let torus = primitive::spindle_torus(&Frame::WORLD, 1.5, 2.0, "t").unwrap();
+    let half = intersection(&disc("above", 0.0, 10.0, 5.0), &torus).unwrap();
+    let (rim, _) = measure::edge_at(&half, Vec3::Y * 3.5).unwrap();
+    let rounded = fillet_edges(&half, &[rim], 1.0, "f").unwrap();
+    // Outside ρ = 1.5 a quarter disc of radius 2 becomes a half disc of radius 1.
+    // Their areas differ by π/2 and their first moments about ρ = 1.5 by 8/3 − 2/3.
+    let volume = measure::volume(&half) - 2.0 * PI * (1.5 * FRAC_PI_2 + 2.0);
+    // The flat loses an annulus of area 10π and the arcs' moments differ by 4 − 2.
+    let area = measure::area(&half) - 14.0 * PI;
+    assert_solid(&rounded, volume, area);
 }
 
 #[test]
