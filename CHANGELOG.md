@@ -330,6 +330,9 @@ the face, keeping the area and volume of a solid read from STEP (#994).
 When projection stalls beside a spline fold, the STEP reader also checks
 the file's image on the bounded patch before replacing an edge (#997).
 
+`edit::offset` shrinking a plate past the height of a step keeps the
+round centred on the foot of the step and trims it at the new top (#1095).
+
 `edit::offset` can shrink a block with rounded edges and a shallow blind
 bore even when the round's slab cannot be built (#902).
 

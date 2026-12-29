@@ -193,6 +193,18 @@ fn moved_and_rounded(ctx: &Ctx, s: &Brep, open: &[FaceId], by: f64, feature: &st
     if edges.is_empty() {
         return Ok(moved);
     }
+    if by < 0.0 && blend::fillet_rides_rim(&moved, &edges, -by)? {
+        // Riding the rim would move the centre off the original concave edge.
+        // Cut the slabs and tubes with their shared edges known, so a short
+        // step's two levels cannot snap together when the slabs meet.
+        square_openings(ctx, s, open)?;
+        let mut out = s.clone();
+        for part in near_parts(ctx, s, open, -by, feature)? {
+            let facts = blend::shared_edges(&out, &part);
+            out = boolean::boolean_in(ctx, &out, &part, boolean::Op::Difference, &facts)?;
+        }
+        return Ok(out);
+    }
     blend::fillet_edges_in(ctx, &moved, &edges, by.abs(), feature)
 }
 
@@ -209,6 +221,13 @@ pub(super) fn near_inside(
     t: f64,
     feature: &str,
 ) -> Result<Brep> {
+    let parts = near_parts(ctx, s, open, t, feature)?;
+    let refs: Vec<&Brep> = parts.iter().collect();
+    let near = boolean::twins::union_all_in(ctx, &refs)?;
+    boolean::twins::difference_in(ctx, s, &near)
+}
+
+fn near_parts(ctx: &Ctx, s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Vec<Brep>> {
     let kept = |f: FaceId| !open.contains(&f);
     let mut concave = Vec::new();
     for e in concave_edges_in(ctx, s)? {
@@ -226,9 +245,7 @@ pub(super) fn near_inside(
         ctx.poll()?;
         parts.push(near::ball(s.vertex(v).point, t, feature)?);
     }
-    let refs: Vec<&Brep> = parts.iter().collect();
-    let near = boolean::twins::union_all_in(ctx, &refs)?;
-    boolean::twins::difference_in(ctx, s, &near)
+    Ok(parts)
 }
 
 /// An error unless each face of `open` meets the faces beside it at a right angle or less, where

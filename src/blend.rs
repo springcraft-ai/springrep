@@ -228,6 +228,22 @@ pub(crate) fn fillet_edges_in(
     )
 }
 
+/// Whether a fixed section would run off a face onto a rim the ball would ride.
+pub(crate) fn fillet_rides_rim(body: &Brep, edges: &[EdgeId], radius: f64) -> Result<bool> {
+    for pk in Edges::Ids(edges).selected(body)? {
+        if let Ok(s) = section(body, &pk)
+            && let Ok(o) = outline(&s, Kind::Fillet { radius })
+            && matches!(
+                check_width(body, &pk, &s, &o, &[], true, false),
+                Ok(Fit::Rides(_))
+            )
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// [`fillet_edges_in`], refusing where its ball cannot ride a rim if `fallback` says so.
 fn fillet_edges_falling(
     ctx: &Ctx,
