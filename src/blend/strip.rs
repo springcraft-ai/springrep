@@ -22,8 +22,8 @@ use std::cell::Cell;
 use std::f64::consts::{PI, TAU};
 
 use super::{
-    Clip, Outline, Path, Picked, SIDES, Section, angle, end_reach, meridian_past, nearest_axis,
-    ring_frame, ring_turn, sew::Use,
+    Clip, Outline, Path, Picked, SIDES, Section, Trace, angle, end_reach, meridian_past,
+    nearest_axis, ring_frame, ring_turn, sew::Use,
 };
 use crate::{
     boolean::{
@@ -892,6 +892,56 @@ fn corner(
     })
 }
 
+/// The crease of equal rounds along a line and an arc on a flat face, over square walls.
+fn line_arc_crease(line: &Lane, wall: usize, arc: &Lane, at: Point3) -> Option<Run> {
+    let (Surface::Cylinder(c), Surface::Torus(t)) = (line.surface(), arc.surface()) else {
+        return None;
+    };
+    let on_square_walls = |s: &Section| {
+        matches!(s.trace, [Trace::Line, Trace::Line]) && s.n[0].dot(s.n[1]).abs() <= tol::ANGULAR
+    };
+    if c.radius != t.minor || ![line, arc].iter().all(|l| on_square_walls(&l.section)) {
+        return None;
+    }
+    let (along, up) = (c.frame.z, t.frame.z);
+    let f = line.locate(at).1;
+    let section = |s: f64| line.point(if wall == 0 { s } else { 1.0 - s }, f);
+    let a = section(0.0);
+
+    // In plan, put the circle's centre at the origin and the upright at (x,y).
+    // At signed offset d the line is at y+d and the circle has signed radius R+d.
+    // Thus the crossing on the upright's side has X² = x² + 2d(R-y)
+    // = x²(1 + 2d/(R+y)), even when R and y round to the same number.
+    let across = up.cross(along);
+    let v = a - t.frame.origin;
+    let (x, y) = (v.dot(along), v.dot(across));
+    let r = x.hypot(y).copysign(y);
+    let d = (section(1.0) - a).dot(across);
+    if ((r + d).abs() - t.major).abs() > tol::LINEAR || 1.0 + 2.0 * d / (r + y) < 0.0 {
+        return None;
+    }
+    let sample = |s| {
+        let p = section(s);
+        let d = (p - a).dot(across);
+        p + along * (x * ((1.0 + 2.0 * d / (r + y)).sqrt() - 1.0))
+    };
+    let curve = IntersectionCurve::fit_sampled(
+        &sample,
+        (0.0, 1.0),
+        line.surface().clone(),
+        arc.surface().clone(),
+        false,
+        8,
+    )
+    .ok()?;
+    Some(Run {
+        t: curve.approx.domain(),
+        curve: Curve::Intersection(Box::new(curve)),
+        from: a,
+        to: sample(1.0),
+    })
+}
+
 /// The two strips' ends at a corner across a kink between their
 /// walls ([`Close::Kink`]): both wall contacts come to the edge `upright` between the walls at one
 /// point, and the crease runs from there to where the contacts on the face both share meet. The
@@ -920,9 +970,17 @@ fn kink_corner(
     let common = picked[i].faces[ci];
     let up = super::outward(body, common, at);
     let wide = "blends so wide that their contacts on the face they share pass without meeting";
+    let direct = if slight && matches!(body.face(common).surface, Surface::Plane(_)) {
+        let (contact, range) = lanes[i].contact(ci);
+        line_arc_crease(lanes[i], wi, lanes[j], at)
+            .or_else(|| line_arc_crease(lanes[j], wj, lanes[i], at))
+            .filter(|c| curve_distance(contact, range, c.to).0 <= tol::LINEAR)
+    } else {
+        None
+    };
     let far = match (lanes[i].contact(ci).0, lanes[j].contact(cj).0) {
         (Curve::Circle(a), Curve::Circle(b)) => circles_crossing(a, b, at),
-        _ => None,
+        _ => direct.as_ref().map(|c| c.to),
     };
     let far = match far {
         Some(p) => p,
@@ -955,7 +1013,10 @@ fn kink_corner(
                 .into()
         });
     }
-    let crease = crossing(lanes[i], lanes[j].surface(), edge_i, far, slight)?;
+    let crease = match direct {
+        Some(c) => c,
+        None => crossing(lanes[i], lanes[j].surface(), edge_i, far, slight)?,
+    };
     let trim = |w: usize| Trim {
         stops: if w == 0 { [edge_i, far] } else { [far, edge_i] },
         first: w,

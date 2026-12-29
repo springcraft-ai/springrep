@@ -87,6 +87,11 @@ that touch through one another take one surface. A face spanning two faces of
 its mate, or staggered from its mate, is first cut along its mate's outline.
 `Glue::Off` is refused with a tolerance (#999).
 
+Filleting a straight rim and a circular one that meet at a slight
+outward kink takes milliseconds again. The crease follows the crossing
+of the offset line and circle even where the two rounds all but
+coincide (#1100).
+
 Rounding a leaning rod's foot across a wall and a cylindrical deck
 keeps the round's contact with the deck as the radius varies (#1045).
 
