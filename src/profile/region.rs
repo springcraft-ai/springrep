@@ -1178,6 +1178,23 @@ mod tests {
     }
 
     #[test]
+    fn a_fillet_follows_the_disc_at_either_inside_corner() {
+        let body = rect(0.0, 0.0, 10.0, 10.0, "b")
+            .combine(&circle(Vec2::new(11.5, -1.5), 2.5, "d"), Op::Add)
+            .unwrap();
+        // The bottom fillet is centred at (5.5, -4). The two centres, the foot (5.5, 0)
+        // and the corner (9.5, 0) enclose 15 mm². Subtract the two circular sectors.
+        let tilt = (2.5_f64 / 6.0).atan();
+        let added = 15.0 - 8.0 * (PI / 2.0 - tilt) - 2.5 * 2.5 * (0.75_f64.atan() + tilt) / 2.0;
+        for side in ["b_v_min", "b_u_max"] {
+            let mut r = body.clone();
+            assert_eq!(r.fillet(side, "d_side", 4.0).unwrap(), 1);
+            r.check_simple().unwrap();
+            assert!((area(&r) - area(&body) - added).abs() < 1e-9);
+        }
+    }
+
+    #[test]
     fn fillets_and_offsets() {
         let mut r = rect(0.0, 0.0, 10.0, 6.0, "b");
         assert_eq!(r.fillet("b_u_max", "b_v_max", 2.0).unwrap(), 1);
