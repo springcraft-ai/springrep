@@ -510,6 +510,10 @@ impl Region {
 
     /// The outer loops, each with the holes inside it.
     pub fn faces(&self) -> Vec<(Loop, Vec<Loop>)> {
+        self.faces_and_unassigned_holes().0
+    }
+
+    fn faces_and_unassigned_holes(&self) -> (Vec<(Loop, Vec<Loop>)>, Vec<Loop>) {
         let area = |l: &Loop| -> f64 {
             let pts = polygon(l);
             (0..pts.len())
@@ -526,6 +530,7 @@ impl Region {
                 holes.push(l.clone());
             }
         }
+        let mut unassigned = Vec::new();
         for h in holes {
             let p = h.segs[0].geom.at(0.5);
             let probe = h.segs[0].geom.at(0.5) + h.segs[0].geom.tangent(0.5).perp() * -1e-6;
@@ -540,9 +545,12 @@ impl Region {
                 .min_by(|x, y| x.1.total_cmp(&y.1));
             if let Some(o) = owner {
                 o.2.push(h);
+            } else {
+                unassigned.push(h);
             }
         }
-        outers.into_iter().map(|(o, _, h)| (o, h)).collect()
+        let faces = outers.into_iter().map(|(o, _, h)| (o, h)).collect();
+        (faces, unassigned)
     }
 }
 
@@ -637,8 +645,16 @@ impl Region {
     }
 
     /// The region as one profile for each outer loop, with the holes inside it, every edge with
-    /// its names.
+    /// its names. Refuses a hole outside every outer loop.
     pub fn profiles(&self) -> Result<Vec<Profile>> {
+        let (faces, unassigned) = self.faces_and_unassigned_holes();
+        if let Some(hole) = unassigned.first() {
+            let name = hole.segs.iter().find_map(|s| s.names.first());
+            return Err(Error::InvalidInput(match name {
+                Some(n) => format!("the hole {n} lies outside every outline"),
+                None => "a hole lies outside every outline".into(),
+            }));
+        }
         let lp = |l: &Loop| ProfileLoop {
             segments: l
                 .segs
@@ -649,8 +665,7 @@ impl Region {
                 })
                 .collect(),
         };
-        let out: Vec<Profile> = self
-            .faces()
+        let out: Vec<Profile> = faces
             .iter()
             .map(|(outer, holes)| Profile {
                 loops: std::iter::once(outer).chain(holes).map(lp).collect(),

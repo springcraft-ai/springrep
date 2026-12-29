@@ -428,6 +428,10 @@ over its whole domain is also proven on its twin: the bands guarding its curved
 trims reach past the domain, where it has no points, and were taken as part of
 it. Such pairs have been refused since 2.6.0 (#924).
 
+`Region::profiles` now reports a hole left outside every outline, as when
+a fillet cuts away the corner that held it. It used to drop the hole
+without warning (#1107).
+
 Revolving an arc tangent to the axis now keeps the pole of a horn torus
 when placing the sketch away from the origin, including in STEP (#897).
 
