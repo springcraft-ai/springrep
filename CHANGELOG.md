@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Two straight edges parallel to a screw axis can now share a
+cylindrical wall where their paths overlap on two neighbouring
+turns. Each edge must be shorter than the pitch.
+
 Parallel cylindrical faces can now share the outer wall they sweep
 at different times during a turn or screw motion. Where an end cap
 meets a grazing surface tangentially at a smooth trim, the sweep

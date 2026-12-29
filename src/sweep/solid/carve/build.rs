@@ -577,6 +577,9 @@ impl Net<'_> {
             let lo = (c.radius - round).max(0.).to_bits();
             let hi = (c.radius + round).to_bits();
             for &h in homes.range(lo..=hi).flat_map(|(_, ids)| ids) {
+                if self.extra.contains_key(&h) {
+                    continue;
+                }
                 let other = &self.sheets[h];
                 let Some((d, _, m)) = Self::axial(other) else {
                     continue;
@@ -607,6 +610,7 @@ impl Net<'_> {
                 {
                     continue;
                 }
+                let mut extra = None;
                 if (1.0 + phase.abs()) * angle.abs() >= 2.0 * PI {
                     // In the unrolled chart, one turn shifts the
                     // generator height by minus the pitch. When all
@@ -632,7 +636,26 @@ impl Net<'_> {
                         hi = hi.max(at);
                     }
                     if (hi - lo) * m.dir.norm() + SAME >= rise.abs() * (2. * PI / angle.abs()) {
-                        continue;
+                        // Two strips shorter than a pitch can meet on
+                        // at most two adjacent lifts. Require positive
+                        // overlap with both and no other members.
+                        let dt = -(2. * PI / angle.abs()).copysign(phase);
+                        let dy = -dt * rise * c.frame.z.dot(m.dir) / m.dir.dot(m.dir);
+                        let y0 = shift.y + scale * sh.lo.y;
+                        let y1 = shift.y + scale * sh.hi.y;
+                        let overlaps = |d: f64| {
+                            other.hi.y.min(y0.max(y1) + d) - other.lo.y.max(y0.min(y1) + d) > SAME
+                        };
+                        if self.edge_of(s).is_none()
+                            || self.charts.iter().flatten().any(|x| x.0 == h)
+                            || (phase + dt).abs() >= 1.
+                            || (other.hi.y - other.lo.y).max((y1 - y0).abs()) + SAME >= dy.abs()
+                            || !overlaps(0.)
+                            || !overlaps(dy)
+                        {
+                            continue;
+                        }
+                        extra = Some(Vec2::new(dt, dy));
                     }
                 }
                 let q = (sh.lo + sh.hi) * 0.5;
@@ -651,6 +674,10 @@ impl Net<'_> {
                     continue;
                 }
                 self.charts[s] = Some((h, shift, scale));
+                if let Some(delta) = extra {
+                    self.extra.insert(h, delta);
+                    self.extra.insert(s, -delta);
+                }
                 break;
             }
             if self.charts[s].is_none() {
@@ -664,6 +691,21 @@ impl Net<'_> {
     fn outward(&self, s: usize, q: Vec2) -> Option<Vec3> {
         let sh = &self.sheets[s];
         let (tau, y) = sh.generator(q)?;
+        if let SheetMap::Cap {
+            surface: Surface::Cylinder(c),
+            out,
+            ..
+        } = &sh.map
+            && self.face_of(s).is_none()
+        {
+            let r = y - c.frame.origin;
+            return Some(
+                sh.motion
+                    .rate(tau)
+                    .0
+                    .vector((r - c.frame.z * r.dot(c.frame.z)).unit()? * *out),
+            );
+        }
         if self.plane_owner(s)
             && let SheetMap::Cap {
                 surface: Surface::Sphere(ball),
@@ -871,8 +913,11 @@ impl Net<'_> {
             let on = a.lerp(b, share);
             let q = [0, 1].map(|i| y.q[i].lerp(z.q[i], share));
             let m = self.onto(c.sys, q, &[])?;
-            let sides =
-                (0..2).filter(|&x| !matches!(c.sys, Sys::Cross(..)) || c.beside[x] == r.sheet);
+            let sides = (0..2).filter(|&x| {
+                !matches!(c.sys, Sys::Cross(..))
+                    || c.beside[x] == r.sheet
+                    || self.angular_strip(r.sheet) == Some(self.home(c.beside[x]))
+            });
             let own = sides
                 .filter_map(|x| self.on_side(c, x, r.sheet, &m, Some(on)))
                 .map(|p| self.beside(r.sheet, p, on))
@@ -907,7 +952,7 @@ impl Net<'_> {
         near: Option<Vec2>,
     ) -> Option<Vec2> {
         let sys = curve.sys;
-        if self.plane_owner(sheet)
+        if (self.plane_owner(sheet) || self.angular_strip(sheet).is_some())
             && let SheetMap::Cap { surface, tau, .. } = &self.sheets[sheet].map
         {
             let q = surface.project(self.carve.pose(*tau).inverse().point(z.p));
@@ -1265,6 +1310,62 @@ impl Net<'_> {
             }
         }
         Ok(out)
+    }
+
+    // Two overlapping lifts cover a whole longitude. Change from
+    // (time, generator parameter) to (angle, height) after tracing,
+    // so that the shared cylinder has its ordinary angular period.
+    pub(super) fn periodic_strips(&mut self, halves: &mut [Half]) -> Result<()> {
+        if self.extra.is_empty() {
+            return Ok(());
+        }
+        for h in 0..self.sheets.len() {
+            if !self.extra.contains_key(&h) || self.home(h) != h {
+                continue;
+            }
+            let mut sh = self.sheets[h].clone();
+            let Some((c, angle, line)) = Self::axial(&sh) else {
+                return Err(unsupported("missing axial strip"));
+            };
+            let Motion::Screw { screw, from, to } = sh.motion else {
+                return Err(unsupported("missing strip pitch"));
+            };
+            let rise = screw.rise * (to - from);
+            let height = (line.origin - c.frame.origin).dot(c.frame.z);
+            let scale = line.dir.dot(c.frame.z);
+            let q = (sh.lo + sh.hi) * 0.5;
+            let pose = sh.motion.rate(q.x).0;
+            let arm = pose.vector(line.origin - c.frame.origin);
+            let out = self
+                .outward(h, q)
+                .ok_or_else(|| unsupported("no strip normal"))?
+                .dot(arm)
+                .signum();
+            let uv = |q: Vec2| Vec2::new(angle * q.x, height + rise * q.x + scale * q.y);
+            let mut bounds: Option<(Vec2, Vec2)> = None;
+            for half in halves.iter_mut().filter(|a| a.sheet == h) {
+                for q in &mut half.pts {
+                    *q = uv(*q);
+                    let (lo, hi) = bounds.get_or_insert((*q, *q));
+                    *lo = Vec2::new(lo.x.min(q.x), lo.y.min(q.y));
+                    *hi = Vec2::new(hi.x.max(q.x), hi.y.max(q.y));
+                }
+                if angle * scale < 0. {
+                    half.pts.reverse();
+                    half.forward = !half.forward;
+                }
+                half.sheet = self.sheets.len();
+            }
+            let Some(span) = bounds else { continue };
+            (sh.lo, sh.hi) = span;
+            sh.map = SheetMap::Cap {
+                surface: Surface::Cylinder(c),
+                tau: 0.,
+                out,
+            };
+            self.assembly_sheet(h, sh);
+        }
+        Ok(())
     }
 
     /// Whether curve `c` is a seam, which parts a region from itself ([`Net::joined`]).
@@ -4790,6 +4891,7 @@ impl<'a> Stock<'a> {
             pieces.push(c.drawn(made?));
         }
         let found = net.halves().and_then(|mut halves| {
+            net.periodic_strips(&mut halves)?;
             let regions = net.regions(&mut halves, &mut pieces)?;
             Ok((halves, regions))
         });

@@ -652,6 +652,9 @@ pub(super) struct Net<'a> {
     pub(super) cycle: Option<Vec<usize>>,
     pub charts: Vec<Option<(usize, Vec2, f64)>>,
     members: HashMap<usize, Vec<usize>>,
+    pub(super) extra: HashMap<usize, Vec2>,
+    /// From the tracing strip to the angular chart used for assembly.
+    periodic: Vec<(usize, usize)>,
     pub run: &'a Run,
     pub carve: &'a Carve<'a>,
     pub sheets: Vec<ExactSheet>,
@@ -1250,6 +1253,8 @@ impl<'a> Net<'a> {
             cycle: None,
             charts: vec![None; sheets.len()],
             members: HashMap::default(),
+            extra: HashMap::default(),
+            periodic: Vec::new(),
             run,
             carve,
             sheets,
@@ -1438,6 +1443,20 @@ impl<'a> Net<'a> {
     }
 
     // The body's features.
+
+    pub(super) fn assembly_sheet(&mut self, home: usize, sh: ExactSheet) {
+        let s = self.sheets.len();
+        self.periodic.push((home, s));
+        self.sheets.push(sh);
+        self.at.of.push(Feature::None);
+        self.charts.push(None);
+    }
+
+    pub(super) fn angular_strip(&self, s: usize) -> Option<usize> {
+        self.periodic
+            .iter()
+            .find_map(|&(h, a)| (a == s).then_some(h))
+    }
 
     pub(super) fn face_of(&self, s: usize) -> Option<usize> {
         match self.at.of[s] {
@@ -3042,9 +3061,17 @@ impl<'a> Net<'a> {
             .filter(move |&m| m != s)
     }
 
+    // Relative to s, the same finite neighbour may overlap a
+    // second time, one full turn away and one pitch lower.
+    fn copies(&self, s: usize) -> impl Iterator<Item = (usize, Vec2)> + '_ {
+        self.mates(s).flat_map(move |b| {
+            std::iter::once((b, Vec2::ZERO)).chain(self.extra.get(&s).map(|&d| (b, d)))
+        })
+    }
+
     /// A sweep of a vertex is named by any one of its incident edges.
     /// Return the phase and label of each mate along this rim.
-    fn rims(&self, s: usize, on: Con) -> Vec<(usize, usize, f64)> {
+    fn rims(&self, s: usize, on: Con) -> Vec<(usize, usize, f64, Vec2)> {
         if self.members.is_empty() {
             return Vec::new();
         }
@@ -3063,10 +3090,10 @@ impl<'a> Net<'a> {
                 edge.range.1
             };
             let y = self.in_home(a, Vec2::new(0.0, t)).y;
-            for b in self.mates(a) {
+            for (b, d) in self.copies(a) {
                 let (lo, hi) = self.domain_of_strip(b);
-                if lo.y <= y && y <= hi.y {
-                    rims.push((a, b, y));
+                if lo.y + d.y <= y && y <= hi.y + d.y {
+                    rims.push((a, b, y, d));
                 }
             }
         }
@@ -3134,10 +3161,10 @@ impl<'a> Net<'a> {
                     Con::CapBranch(end, circle) => out.push((0, Con::CapBranch(end, !circle), 0.)),
                     Con::Tau(_) if self.edge_of(s).is_some() || self.mates(s).next().is_some() => {
                         let (_, shift, scale) = self.charts[s].unwrap_or((s, Vec2::ZERO, 1.0));
-                        for b in self.mates(s) {
+                        for (b, d) in self.copies(s) {
                             let (lo, hi) = self.domain_of_strip(b);
                             for y in [lo.y, hi.y] {
-                                let v = (y - shift.y) / scale;
+                                let v = (y + d.y - shift.y) / scale;
                                 if v > self.sheets[s].lo.y && v < self.sheets[s].hi.y {
                                     out.push((0, Con::Par(v), 0.0));
                                 }
@@ -3187,10 +3214,10 @@ impl<'a> Net<'a> {
                         }
                     }
                     Con::Par(_) if self.edge_of(s).is_some() => {
-                        for (a, b, _) in self.rims(s, on) {
+                        for (a, b, _, d) in self.rims(s, on) {
                             let start = self.domain_of_strip(a).0.x;
                             let (lo, hi) = self.domain_of_strip(b);
-                            for t in [lo.x - start, hi.x - start] {
+                            for t in [lo.x + d.x - start, hi.x + d.x - start] {
                                 if t > 0.0 && t < 1.0 {
                                     out.push((0, Con::Tau(t), 0.0));
                                 }
@@ -3292,7 +3319,9 @@ impl<'a> Net<'a> {
                 false
             }
             SheetMap::Cap { tau: end, .. } => {
-                let f = self.face_of(s).unwrap();
+                let Some(f) = self.face_of(s) else {
+                    return false;
+                };
                 let r = match self.faces[f].still {
                     Some(_) => self.con(s, q, Con::Rate(f)).map_or(0.0, |r| r.0),
                     None => self.rate(f, *end, y),
@@ -3329,6 +3358,34 @@ impl<'a> Net<'a> {
     /// parameters and carry it to the same point on the wall.
     pub(super) fn region_point(&self, home: usize, q: Vec2) -> Option<Point3> {
         let p = self.sheets[home].point(q)?;
+        if let Some(h) = self.angular_strip(home) {
+            // At this longitude consecutive lifts differ by one pitch.
+            // Each finite strip is shorter, so only the lift nearest
+            // its mid-height can own the point. Verify it in space.
+            let sh = &self.sheets[h];
+            let crate::sweep::Motion::Screw { screw, from, to } = sh.motion else {
+                return None;
+            };
+            let SheetMap::Edge {
+                curve: Curve::Line(line),
+            } = &sh.map
+            else {
+                return None;
+            };
+            let axis = screw.axis.unit()?;
+            let rise = screw.rise * (to - from);
+            let t = q.x / (screw.sign * (to - from));
+            let v = (q.y - (line.origin - screw.origin).dot(axis) - rise * t) / line.dir.dot(axis);
+            let period = *self.extra.get(&h)?;
+            return self.members.get(&h)?.iter().find_map(|&m| {
+                let (lo, hi) = self.domain_of_strip(m);
+                let turns = (((lo.y + hi.y) * 0.5 - v) / period.y).round();
+                let (_, shift, scale) = self.charts[m].unwrap_or((m, Vec2::ZERO, 1.));
+                let at = Vec2::new(t, v) + period * turns - shift;
+                let at = Vec2::new(at.x, at.y / scale);
+                (self.local(m, at) && self.sheets[m].point(at)?.dist(p) <= tol::LINEAR).then_some(p)
+            });
+        }
         if self.local(home, q) {
             return Some(p);
         }
@@ -3477,7 +3534,8 @@ impl<'a> Net<'a> {
         }
         let covered = |a: usize, q: Vec2| {
             let at = self.in_home(a, q);
-            self.mates(a).any(|b| {
+            self.copies(a).any(|(b, d)| {
+                let at = at - d;
                 let (lo, hi) = self.domain_of_strip(b);
                 lo.x < at.x && at.x < hi.x && lo.y < at.y && at.y < hi.y
             })
@@ -3701,9 +3759,10 @@ impl<'a> Net<'a> {
                 if !(0.0..=1.0).contains(&tau) {
                     return None;
                 }
-                for (a, b, y) in self.rims(s, on) {
+                for (a, b, y, d) in self.rims(s, on) {
                     let (own, _) = self.domain_of_strip(a);
                     let (lo, hi) = self.domain_of_strip(b);
+                    let (lo, hi) = (lo + d, hi + d);
                     if lo.x < own.x + tau
                         && own.x + tau < hi.x
                         && ((y == own.y) != (y == lo.y)
@@ -6787,7 +6846,8 @@ impl<'a> Net<'a> {
                     continue;
                 }
                 let at = self.in_home(s, q);
-                for b in self.mates(s) {
+                for (b, d) in self.copies(s) {
+                    let at = at - d;
                     let (_, shift, scale) = self.charts[b].unwrap_or((b, Vec2::ZERO, 1.0));
                     let other = Vec2::new(at.x - shift.x, (at.y - shift.y) / scale);
                     let mate = &self.sheets[b];
@@ -7490,7 +7550,8 @@ impl<'a> Net<'a> {
                     {
                         continue;
                     }
-                    for (owner, mate, y) in self.rims(s, Con::Par(v)) {
+                    for (owner, mate, y, d) in self.rims(s, Con::Par(v)) {
+                        let y = y - d.y;
                         if mate != strip {
                             continue;
                         }
@@ -7501,7 +7562,7 @@ impl<'a> Net<'a> {
                         // This rim also reaches the mate's first or
                         // last instant. Test the finite strip in space
                         // so a rounded phase cannot start a second walk.
-                        let t = self.domain_of_strip(owner).0.x + q.x;
+                        let t = self.domain_of_strip(owner).0.x + q.x - d.x;
                         let (_, shift, scale) =
                             self.charts[mate].unwrap_or((mate, Vec2::ZERO, 1.0));
                         let other = Vec2::new((t - shift.x).clamp(0.0, 1.0), (y - shift.y) / scale);
@@ -7544,12 +7605,12 @@ impl<'a> Net<'a> {
                     return true;
                 }
             }
-            for m in self.mates(strip) {
+            for (m, d) in self.copies(strip) {
                 let Some(e) = self.edge_of(m) else { continue };
                 if !self.edges[e].faces.contains(&f) {
                     continue;
                 }
-                let at = self.in_home(strip, z.q[i]);
+                let at = self.in_home(strip, z.q[i]) - d;
                 let (_, shift, scale) = self.charts[m].unwrap_or((m, Vec2::ZERO, 1.0));
                 let v = (at.y - shift.y) / scale;
                 let sh = &self.sheets[m];
@@ -7783,6 +7844,14 @@ impl<'a> Net<'a> {
     /// end of the motion, which is a curve.
     pub(super) fn place(&self, w: &WallPoint) -> Option<Place> {
         let (s, q) = self.contact_place(w)?;
+        for &(h, a) in &self.periodic {
+            if self.home(s) == h
+                && let SheetMap::Cap { surface, tau, .. } = &self.sheets[a].map
+            {
+                let uv = surface.project(self.carve.pose(*tau).inverse().point(w.p));
+                return Some((a, uv));
+            }
+        }
         Some((self.home(s), self.in_home(s, q)))
     }
 

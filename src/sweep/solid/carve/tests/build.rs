@@ -338,6 +338,81 @@ fn a_small_radial_step_keeps_two_screw_strips_separate() {
 }
 
 #[test]
+fn two_axial_intervals_can_overlap_on_both_neighbouring_turns() {
+    let body = block(
+        &Frame::WORLD.translated(Vec3::new(2., -1., 0.)),
+        Vec3::new(1., 2., 1.),
+        "bar",
+    )
+    .unwrap();
+    // At the two outer corners the short and long angular separations
+    // add to a turn. Both shifts fit inside the height for pitch 1.05;
+    // at pitch 2 only the short one fits. At pitch 1 a strip touches
+    // its own next lift and the two-strip construction cannot apply.
+    let short = 2. * (1_f64 / 3.).atan();
+    for pitch in [1.05, -1.05, 2., 1.] {
+        for travel in [2. * TAU, -2. * TAU] {
+            let motion = rising_motion(0., travel, pitch / TAU);
+            moved(&Ctx::NONE, &body, &motion, &mut |stock| {
+                let mut net = stock.net(0.1)?;
+                assert_eq!(net.extra.len(), if pitch.abs() == 1.05 { 2 } else { 0 });
+                for (s, chart) in net.charts.iter().enumerate() {
+                    let Some((h, shift, _)) = *chart else {
+                        continue;
+                    };
+                    let Some(&other) = net.extra.get(&h) else {
+                        continue;
+                    };
+                    assert!(((shift.x * travel).abs() - short).abs() < tol::ANGULAR);
+                    assert!(
+                        (((shift.x + other.x) * travel).abs() - (TAU - short)).abs() < tol::ANGULAR
+                    );
+                    let sh = &net.sheets[s];
+                    for q in [sh.lo, sh.hi] {
+                        let p = sh.point(q).unwrap();
+                        for d in [Vec2::ZERO, other] {
+                            let at = net.in_home(s, q) + d;
+                            assert!(net.sheets[h].point(at).unwrap().dist(p) < tol::LINEAR);
+                        }
+                    }
+                }
+                if let Some((h, _, _)) = net
+                    .charts
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .find(|(h, _, _)| net.extra.contains_key(h))
+                {
+                    let sh = &net.sheets[h];
+                    let mid = (sh.lo + sh.hi) * 0.5;
+                    let p = sh.point(mid).unwrap();
+                    let mut sides = [super::super::build::Half {
+                        curve: 0,
+                        sheet: h,
+                        side: Some(0),
+                        forward: true,
+                        pts: vec![sh.lo, mid, sh.hi],
+                    }];
+                    net.periodic_strips(&mut sides)?;
+                    let s = sides[0].sheet;
+                    let uv = sides[0].pts[1];
+                    for u in [uv.x - TAU, uv.x, uv.x + TAU] {
+                        assert!(
+                            net.region_point(s, Vec2::new(u, uv.y)).unwrap().dist(p) < tol::LINEAR
+                        );
+                        // Same longitude but above both finite strips.
+                        let above = 1. + (pitch * travel / TAU).max(0.) + pitch.abs();
+                        assert!(net.region_point(s, Vec2::new(u, above)).is_none());
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[test]
 fn a_full_turn_can_share_a_chart_only_when_the_other_lifts_are_clear() {
     use super::super::walk::Net;
     use crate::sweep::solid::moving::all_sheets;
@@ -2189,6 +2264,35 @@ mod event_tests {
                 .filter(|&f| matches!(swept.face(f).surface, Surface::Cone(_)));
             assert_eq!(cones.count(), 4);
         }
+    }
+
+    #[test]
+    fn the_outer_screw_wall_counts_each_overlap_once() {
+        let body = block(
+            &Frame::WORLD.translated(V::new(2., -1., 0.)),
+            V::new(1., 2., 1.),
+            "bar",
+        )
+        .unwrap();
+        let travel = 1.25 * TAU;
+        let rise = 1.05 / TAU;
+        let motion = rising_motion(0., travel, rise);
+        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&swept);
+        // The two outer vertical edges each sweep a unit-high
+        // parallelogram. The intersections on neighbouring turns
+        // are disjoint because the pitch exceeds the height.
+        let r = 3_f64.hypot(1.);
+        let a = 2. * (1_f64 / 3.).atan();
+        let overlap = |u: f64| (travel - u) * (1. - rise * u);
+        let want = r * (2. * travel - overlap(a) - overlap(TAU - a));
+        let area:f64=swept.face_ids().filter(|&f|
+            matches!(&swept.face(f).surface,Surface::Cylinder(c) if (c.radius-r).abs()<tol::LINEAR)
+        ).map(|f|measure::face_area(&swept,f)).sum();
+        assert!(
+            (area / want - 1.).abs() < tol::LINEAR / r,
+            "{area} vs {want}"
+        );
     }
 
     #[test]
