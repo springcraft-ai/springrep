@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Sliding a whole ring torus perpendicular to its axis now skips
+crossings between an end cap and a grazing meridian that lie
+inside the sweep. The exposed walls retain their analytic surfaces.
+
 When a spline face crosses a ring torus at a shallow angle, a
 Boolean can resolve the side of a narrow piece by bounding its
 interior point and the distance to the torus's centre circle.

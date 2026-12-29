@@ -2165,6 +2165,24 @@ mod event_tests {
     }
 
     #[test]
+    fn a_long_transverse_slide_keeps_the_outer_meridians() {
+        let (major, r, length) = (10., 3., 24.);
+        let body = crate::primitive::torus(&Frame::WORLD, major, r, "ring").unwrap();
+        let motion = Motion::Slide(V::X * length);
+        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&swept);
+        // Every horizontal section is a stadium of radius
+        // major + sqrt(r²-z²), even at the two flat ends.
+        let want = PI * (2. * r * major * major + PI * major * r * r + 4. * r * r * r / 3.)
+            + 2. * length * (2. * r * major + PI * r * r / 2.);
+        volume_within(&swept, want, tol::LINEAR * want);
+        assert!(swept.face_ids().all(|f| matches!(
+            swept.face(f).surface,
+            Surface::Plane(_) | Surface::Torus(_) | Surface::Cylinder(_)
+        )));
+    }
+
+    #[test]
     #[ignore = "experimental event construction"]
     fn a_sliding_ring_can_keep_or_fill_its_hole() {
         let (body, _) = super::super::hard::case("ring slid by two slides");
