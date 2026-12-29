@@ -751,17 +751,24 @@ fn restrict_span(basis: &Basis, span: usize, a: f64, b: f64, points: &mut [[f64;
     debug_assert!(u[span] <= a && a < b && b <= u[span + 1]);
     let mut result = [[0.; 4]; M];
     let mut work = [[0.; 4]; M];
-    for (k, value) in result[..=p].iter_mut().enumerate() {
-        work[..=p].copy_from_slice(points);
-        for r in 1..=p {
-            let t = if r <= p - k { a } else { b };
-            for j in (r..=p).rev() {
-                let i = span - p + j;
-                let q = (t - u[i]) / (u[i + p + 1 - r] - u[i]);
-                work[j] = std::array::from_fn(|c| (1. - q) * work[j - 1][c] + q * work[j][c]);
-            }
+    let step = |row: &mut [[f64; 4]], r: usize, t: f64| {
+        for j in (r..=p).rev() {
+            let i = span - p + j;
+            let q = (t - u[i]) / (u[i + p + 1 - r] - u[i]);
+            row[j] = std::array::from_fn(|c| (1. - q) * row[j - 1][c] + q * row[j][c]);
         }
-        *value = work[p];
+    };
+    // Visit controls from last to first. Each takes one more copy of a
+    // than the previous one: keep that row and finish with b on a copy.
+    for n in 0..=p {
+        if n > 0 {
+            step(points, n, a);
+        }
+        work[n..=p].copy_from_slice(&points[n..]);
+        for r in n + 1..=p {
+            step(&mut work, r, b);
+        }
+        result[p - n] = work[p];
     }
     points.copy_from_slice(&result[..=p]);
 }
@@ -4712,6 +4719,45 @@ pub(crate) mod tests {
             .collect();
         let q = fold(rows, s);
         Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3])
+    }
+
+    #[test]
+    fn restricting_a_span_matches_each_blossom_to_the_bit() {
+        for p in 1..=MAX_DEGREE {
+            let mut knots = vec![0.; p + 1];
+            knots.push(0.2);
+            knots.extend(std::iter::repeat_n(0.7, p));
+            knots.extend(std::iter::repeat_n(1., p + 1));
+            let basis = Basis::new(p, knots.clone(), knots.len() - p - 1).unwrap();
+            let controls: Vec<_> = (0..=p)
+                .map(|j| {
+                    let x = j as f64 / p as f64;
+                    [x, x * x, 1. - 2. * x, 1. + x]
+                })
+                .collect();
+            for (span, a, b) in [
+                (p, 0., 0.2),
+                (p + 1, 0.2, 0.7),
+                (p + 1, 0.31, 0.56),
+                (2 * p + 1, 0.7, 1.),
+            ] {
+                let mut got = controls.clone();
+                restrict_span(&basis, span, a, b, &mut got);
+                for (k, value) in got.iter().enumerate() {
+                    let mut row = controls.clone();
+                    for r in 1..=p {
+                        let t = if r <= p - k { a } else { b };
+                        for j in (r..=p).rev() {
+                            let i = span - p + j;
+                            let q = (t - knots[i]) / (knots[i + p + 1 - r] - knots[i]);
+                            row[j] =
+                                std::array::from_fn(|c| (1. - q) * row[j - 1][c] + q * row[j][c]);
+                        }
+                    }
+                    assert_eq!(value.map(f64::to_bits), row[p].map(f64::to_bits));
+                }
+            }
+        }
     }
 
     #[test]
