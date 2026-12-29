@@ -393,6 +393,24 @@ fn a_bevel_wider_than_the_chord_runs_on_to_the_near_side_of_the_cylinder() {
 }
 
 #[test]
+fn a_fillet_just_smaller_than_the_arc_runs_on_past_a_slight_kink() {
+    let kink = -0.01_f64;
+    let plate = line_and_arc(kink);
+    let r = 4.9;
+    let out = springrep::blend::fillet(&plate, &[("p.end", "p.line")], r, "f").unwrap();
+    assert!(check::check(&out).is_empty());
+
+    // The line y = r meets the contact circle of radius 5 − r to the left of its centre.
+    let h = 5.0 * kink.cos() - r;
+    let x = -5.0 * kink.sin() - ((5.0 - r).powi(2) - h * h).sqrt();
+    let tip = Point3::new(x, r, 10.0);
+    assert!(
+        out.vertex_ids()
+            .any(|v| out.vertex(v).point.dist(tip) < tol::LINEAR)
+    );
+}
+
+#[test]
 fn a_round_refuses_to_leave_the_arc_sharp_past_the_straight_walls_plane() {
     let kink = -6.0_f64.to_radians();
     let plate = line_and_arc(kink);
