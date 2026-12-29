@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Boolean vertex pooling and edge deduplication now keep distinct vertices and
+edges of the same input shell separate—and never collapse separated tolerant
+shells of one input body across expanded tolerances—while continuing to share
+exact touching vertices and edges across distinct shells of a multi-solid
+input (#1105).
+
 A fillet whose contacts are opposite ends of a diameter now takes the
 same semicircle whichever face comes first. Rounding the rim of half a
 torus at half the tube radius could leave the wrong solid when the order

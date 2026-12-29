@@ -771,7 +771,7 @@ struct Base {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum BaseKind {
-    Edge,
+    Edge(usize),
     /// The intersection of faces `fa` and `fb`.
     Cut {
         fa: usize,
@@ -1254,12 +1254,120 @@ impl<'a> Work<'a> {
                 w.cap = w.cap.max(t);
             }
         }
+        // Per pool vertex: input `(side, point)` entries already assigned to it.
+        // Vertices of the same input body share a pool vertex only when their input positions
+        // coincide within kernel tolerance (`tol::LINEAR`), never across expanded tolerances.
+        let mut pool_owners: Vec<Vec<(usize, Point3)>> = Vec::new();
+        let can_share_pool = |owners: &[(usize, Point3)], side: usize, p: Point3| {
+            owners
+                .iter()
+                .all(|&(os, op)| os != side || tol::within(p.dist(op), tol::LINEAR, p))
+        };
         for &side in sides {
             let b = breps[side];
-            w.vmap[side] = b
-                .vertex_ids()
-                .map(|v| w.vertex_with(b.vertex(v).point, b.vertex_tolerance(v)))
-                .collect();
+            let n_verts = b.vertex_ids().count();
+            let prior = w.pool.len();
+            let mut assigned: Vec<Option<usize>> = vec![None; n_verts];
+            if prior > 0 {
+                // Collect candidate matches against previously loaded bodies and assign nearest
+                // first so distinct tolerant vertices of `side` cannot collapse onto one pool
+                // vertex, while exact-coincident vertices of `side` still share one.
+                let mut cands: Vec<(f64, VertexId, usize)> = Vec::new();
+                for v in b.vertex_ids() {
+                    let p = b.vertex(v).point;
+                    let t = b.vertex_tolerance(v);
+                    let mut seen_i = Vec::new();
+                    let mut consider = |i: usize| {
+                        if i >= prior || seen_i.contains(&i) {
+                            return;
+                        }
+                        let d = w.pool[i].dist(p);
+                        if d <= tol::between(t, w.vtol[i]) {
+                            seen_i.push(i);
+                            cands.push((d, v, i));
+                        }
+                    };
+                    let reach = (t / CELL).ceil().max(1.0) as i64;
+                    if (2 * reach + 1).pow(3) as usize > prior {
+                        (0..prior).for_each(&mut consider);
+                    } else {
+                        let c = cell(p);
+                        for dx in -reach..=reach {
+                            for dy in -reach..=reach {
+                                for dz in -reach..=reach {
+                                    if let Some(ids) =
+                                        w.grid.get(&[c[0] + dx, c[1] + dy, c[2] + dz])
+                                    {
+                                        ids.iter().for_each(|&i| consider(i));
+                                    }
+                                }
+                            }
+                        }
+                        w.tolerant.iter().for_each(|&i| consider(i));
+                    }
+                }
+                cands.sort_by(|a, b| {
+                    a.0.total_cmp(&b.0)
+                        .then(a.1.index().cmp(&b.1.index()))
+                        .then(a.2.cmp(&b.2))
+                });
+                for (d, v, i) in cands {
+                    let vi = v.index();
+                    if assigned[vi].is_some() {
+                        continue;
+                    }
+                    let p = b.vertex(v).point;
+                    let t = b.vertex_tolerance(v);
+                    if !can_share_pool(&pool_owners[i], side, p) {
+                        continue;
+                    }
+                    assigned[vi] = Some(i);
+                    pool_owners[i].push((side, p));
+                    w.grow_vertex_tol(i, d, t);
+                }
+            }
+            for v in b.vertex_ids() {
+                let vi = v.index();
+                if assigned[vi].is_some() {
+                    continue;
+                }
+                let p = b.vertex(v).point;
+                let t = b.vertex_tolerance(v);
+                // Vertices of the same input body (e.g. exact-touching shells of a multi-solid
+                // input) still share a pool vertex when they coincide within `tol::LINEAR`.
+                let c = cell(p);
+                let mut best: Option<(f64, usize)> = None;
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            if let Some(ids) = w.grid.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) {
+                                for &i in ids {
+                                    if i < prior {
+                                        continue;
+                                    }
+                                    let d = w.pool[i].dist(p);
+                                    if tol::within(d, tol::LINEAR, p)
+                                        && can_share_pool(&pool_owners[i], side, p)
+                                        && best.is_none_or(|b| d < b.0)
+                                    {
+                                        best = Some((d, i));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((d, i)) = best {
+                    assigned[vi] = Some(i);
+                    pool_owners[i].push((side, p));
+                    w.grow_vertex_tol(i, d, t);
+                } else {
+                    let i = w.push_vertex(p, t);
+                    assigned[vi] = Some(i);
+                    pool_owners.push(vec![(side, p)]);
+                }
+            }
+            w.vmap[side] = assigned.into_iter().map(Option::unwrap).collect();
             for e in b.edge_ids() {
                 let edge = b.edge(e);
                 let curve = edge.curve.clone().map(Rc::new);
@@ -1280,7 +1388,7 @@ impl<'a> Work<'a> {
                     pole: b.vertex(edge.start).point,
                     closed: edge.start == edge.end,
                     bbox,
-                    kind: BaseKind::Edge,
+                    kind: BaseKind::Edge(side),
                     tol: b.edge_tolerance(e),
                 });
             }
@@ -1357,6 +1465,10 @@ impl<'a> Work<'a> {
         if let Some(i) = self.coincident_vertex(p, t) {
             return i;
         }
+        self.push_vertex(p, t)
+    }
+
+    fn push_vertex(&mut self, p: Point3, t: f64) -> usize {
         self.pool.push(p);
         self.vtol.push(t);
         self.widest = self.widest.max(t);
@@ -1366,6 +1478,16 @@ impl<'a> Work<'a> {
         }
         self.grid.entry(cell(p)).or_default().push(i);
         i
+    }
+
+    fn grow_vertex_tol(&mut self, i: usize, d: f64, t: f64) {
+        if t > tol::LINEAR || self.vtol[i] > tol::LINEAR {
+            self.vtol[i] = self.vtol[i].max(d + t).min(self.cap);
+            if !self.tolerant.contains(&i) {
+                self.tolerant.push(i);
+            }
+            self.widest = self.widest.max(self.vtol[i]);
+        }
     }
 
     /// The nearest pool vertex within the sum of its tolerance and `t` of `p` (D. J. Jackson,
@@ -1399,13 +1521,7 @@ impl<'a> Work<'a> {
             self.tolerant.iter().for_each(|&i| consider(i));
         }
         let (d, i) = best?;
-        if t > tol::LINEAR || self.vtol[i] > tol::LINEAR {
-            self.vtol[i] = self.vtol[i].max(d + t).min(self.cap);
-            if !self.tolerant.contains(&i) {
-                self.tolerant.push(i);
-            }
-            self.widest = self.widest.max(self.vtol[i]);
-        }
+        self.grow_vertex_tol(i, d, t);
         Some(i)
     }
 
@@ -3347,7 +3463,7 @@ impl<'a> Work<'a> {
         let mut inside = Vec::new();
         let rank = match base.kind {
             // Input edges are split in input order; the earlier piece wins a tie in `dedup`.
-            BaseKind::Edge => 0,
+            BaseKind::Edge(..) => 0,
             // A tangent curve cuts both faces as any other: where the result keeps both, the
             // pieces touch along it, an edge four faces use; where it keeps one, the two halves of
             // that face merge again across it.
@@ -3398,7 +3514,7 @@ impl<'a> Work<'a> {
                 let (sa, sb) = (&self.faces[fa].dom.surface, &self.faces[fb].dom.surface);
                 crossing_spread(sa, sb, q, dir, t)
             }
-            BaseKind::Edge => 0.0,
+            BaseKind::Edge(..) => 0.0,
         }
     }
 
@@ -3533,35 +3649,74 @@ impl<'a> Work<'a> {
                 .or_default()
                 .push(i);
         }
+        let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+        let exact_coincident = |a: usize, b: usize| -> bool {
+            let on = |from: usize, to: usize| {
+                let pt = &self.pieces[to];
+                let ct = self.bases[pt.base].curve.as_ref().expect("has a curve");
+                [0.25, 0.5, 0.75].iter().all(|&f| {
+                    let p = self.piece_point(from, f);
+                    tol::within(csi::curve_distance(ct, pt.range, p).0, tol::LINEAR, p)
+                })
+            };
+            on(a, b) && on(b, a)
+        };
+        let compatible = |a: usize, b: usize| -> bool {
+            let (ba, bb) = (self.pieces[a].base, self.pieces[b].base);
+            if ba == bb {
+                return false;
+            }
+            match (self.bases[ba].kind, self.bases[bb].kind) {
+                (BaseKind::Edge(sa), BaseKind::Edge(sb)) if sa == sb => exact_coincident(a, b),
+                _ => true,
+            }
+        };
         for group in by_ends.values() {
+            let mut cands: Vec<(f64, usize, usize)> = Vec::new();
             for (k, &i) in group.iter().enumerate() {
                 for &j in &group[k + 1..] {
-                    if self.pieces[i].base == self.pieces[j].base {
+                    if !compatible(i, j) {
                         continue;
                     }
                     let pj = &self.pieces[j];
                     let cj = self.bases[pj.base].curve.as_ref().expect("has a curve");
                     let (ti, tj) = (self.bases[self.pieces[i].base].tol, self.bases[pj.base].tol);
                     let within = tol::between(tj, ti);
+                    let mut max_d = 0.0_f64;
                     let same = [0.25, 0.5, 0.75].iter().all(|&f| {
                         let (d, t) = csi::curve_distance(cj, pj.range, self.piece_point(i, f));
+                        max_d = max_d.max(d);
                         let (q, dir) = cj.d1(t);
                         d <= within
                             || d <= self.crossing_spread(self.pieces[i].base, q, dir, tj)
                             || d <= self.crossing_spread(pj.base, q, dir, ti)
                     });
                     if same {
-                        let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
-                        if ri != rj {
-                            let key = |x: usize| (self.pieces[x].rank, x);
-                            if key(ri) < key(rj) {
-                                parent[rj] = ri;
-                            } else {
-                                parent[ri] = rj;
-                            }
-                        }
+                        cands.push((max_d, i, j));
                     }
                 }
+            }
+            cands.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            for (_, i, j) in cands {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri == rj {
+                    continue;
+                }
+                let ok = members[ri]
+                    .iter()
+                    .all(|&a| members[rj].iter().all(|&b| compatible(a, b)));
+                if !ok {
+                    continue;
+                }
+                let key = |x: usize| (self.pieces[x].rank, x);
+                let (root, other) = if key(ri) < key(rj) {
+                    (ri, rj)
+                } else {
+                    (rj, ri)
+                };
+                parent[other] = root;
+                let moved = std::mem::take(&mut members[other]);
+                members[root].extend(moved);
             }
         }
         self.canon = (0..n).map(|i| find(&mut parent, i)).collect();

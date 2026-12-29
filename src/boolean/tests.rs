@@ -2768,7 +2768,7 @@ fn a_cut_beside_an_edge_where_its_faces_cross_at_a_small_angle_is_that_edge() {
     let cut = w.base_pieces[w.bases.len() - 1].clone();
     assert!(cut.len() == 1 && joins(cut[0]), "{cut:?}");
     let edge = (0..w.pieces.len())
-        .find(|&pi| matches!(w.bases[w.pieces[pi].base].kind, BaseKind::Edge) && joins(pi))
+        .find(|&pi| matches!(w.bases[w.pieces[pi].base].kind, BaseKind::Edge(..)) && joins(pi))
         .unwrap();
     assert_eq!(w.canon[cut[0]], w.canon[edge]);
 }
@@ -4224,4 +4224,188 @@ fn merging_bounded_nurbs_faces_keeps_a_covering_surface_or_stays_separate() {
         "three-stack ruled bore faces should merge onto an extended covering surface"
     );
     assert!((measure::volume(&three_stack) - cross_area * 8.0).abs() <= 1e-4);
+}
+
+#[test]
+fn boolean_keeps_distinct_tolerant_vertices_of_same_body_separate() {
+    // Two separate solids in one Brep separated by 0.008 mm across x in [5.0, 5.008], with
+    // vtol = 0.005 mm on the facing corners at y = 0, z = 0 (0.005 + 0.005 = 0.010 > 0.008).
+    // check::check allows vertices of distinct solids to lie within tolerance, and boolean
+    // vertex pooling must not collapse them onto each other when loading the body.
+    let left = extrude(
+        &Profile::rect(Vec2::new(2.5, 5.0), 5.0, 10.0),
+        &Frame::WORLD,
+        4.0,
+        "left",
+    )
+    .unwrap();
+    let right = extrude(
+        &Profile::rect(Vec2::new(7.504, 5.0), 4.992, 10.0),
+        &Frame::WORLD,
+        4.0,
+        "right",
+    )
+    .unwrap();
+    let mut body = left;
+    body.append(&right);
+    let mut marked = 0usize;
+    for vid in body.vertex_ids().collect::<Vec<_>>() {
+        let p = body.vertex(vid).point;
+        if p.z.abs() < 1e-9 && p.y.abs() < 1e-9 && (p.x - 5.004).abs() < 0.01 {
+            body.set_vertex_tolerance(vid, 0.005);
+            marked += 1;
+        }
+    }
+    assert_eq!(marked, 2);
+    assert_eq!(crate::check::check(&body), []);
+
+    // Cut y in [8, 12] across both solids so both enter the boolean Work together while leaving
+    // the tolerant vertices at y = 0 untouched.
+    let cutter = extrude(
+        &Profile::rect(Vec2::new(5.0, 10.0), 12.0, 4.0),
+        &Frame::new(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, Vec3::X).unwrap(),
+        6.0,
+        "cutter",
+    )
+    .unwrap();
+    let got = difference(&body, &cutter).unwrap();
+    assert_eq!(crate::check::check(&got), []);
+    assert_eq!(got.solid_ids().count(), 2);
+    let expected_vol = (5.0 + 4.992) * 8.0 * 4.0;
+    assert!((measure::volume(&got) - expected_vol).abs() <= 1e-6);
+    // Both tolerant vertices at y = 0, z = 0 must remain distinct rather than pooling together.
+    let rim_verts: Vec<_> = got
+        .vertex_ids()
+        .filter(|&v| {
+            let p = got.vertex(v).point;
+            p.z.abs() < 1e-6 && p.y.abs() < 1e-6 && (p.x - 5.004).abs() < 0.01
+        })
+        .collect();
+    assert_eq!(rim_verts.len(), 2);
+
+    // Operand-order symmetry: when `body` is operand 1 and operand 0 carries a wide tolerant
+    // vertex at (5.004, 0, 0) (vtol = 0.006, z in [-4, 0]), at most one of `body`'s two facing
+    // vertices may pool onto it, keeping `body`'s two solids from collapsing onto one vertex.
+    let mut base = extrude(
+        &Profile::rect(Vec2::new(7.502, 5.0), 4.996, 10.0),
+        &Frame::new(Vec3::new(0.0, 0.0, -4.0), Vec3::Z, Vec3::X).unwrap(),
+        4.0,
+        "base",
+    )
+    .unwrap();
+    let v_corner = base
+        .vertex_ids()
+        .find(|&v| base.vertex(v).point.dist(Point3::new(5.004, 0.0, 0.0)) < 1e-9)
+        .unwrap();
+    base.set_vertex_tolerance(v_corner, 0.006);
+    assert_eq!(crate::check::check(&base), []);
+    let united = union(&base, &body).unwrap();
+    assert_eq!(crate::check::check(&united), []);
+    let near_gap: Vec<_> = united
+        .vertex_ids()
+        .filter(|&v| {
+            let p = united.vertex(v).point;
+            p.z.abs() < 1e-6 && p.y.abs() < 1e-6 && (p.x - 5.004).abs() < 0.01
+        })
+        .collect();
+    assert_eq!(
+        near_gap.len(),
+        2,
+        "two separated shells must not weld into 1 vertex"
+    );
+}
+
+#[test]
+fn boolean_keeps_distinct_tolerant_edges_of_same_shell_separate_and_merges_exact_cross_shell_touches()
+ {
+    // 1. A thin lens extruded along Z in [0, 4]: two circular arcs between (0, -5) and (0, 5)
+    //    with sagitta 0.002 mm (0.004 mm apart at y = 0) and etol = vtol = 0.003 mm on both bottom
+    //    arcs (0.006 > 0.004). Distinct edges of one shell must stay separate both when uncut
+    //    (cutting above z = 2) and against transitive dedup through a touching middle edge.
+    let c = 5.0_f64;
+    let s = 0.002_f64;
+    let r = (c * c + s * s) / (2.0 * s);
+    let theta = (c / r).asin();
+    let seg = |segment, name: &str| NamedSegment::new(segment, name);
+    let profile = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                seg(
+                    Segment::Arc {
+                        center: Vec2::new(-(r - s), 0.0),
+                        radius: r,
+                        start: -theta,
+                        sweep: 2.0 * theta,
+                    },
+                    "right",
+                ),
+                seg(
+                    Segment::Arc {
+                        center: Vec2::new(r - s, 0.0),
+                        radius: r,
+                        start: PI - theta,
+                        sweep: 2.0 * theta,
+                    },
+                    "left",
+                ),
+            ],
+        }],
+    };
+    let mut lens = extrude(&profile, &Frame::WORLD, 4.0, "lens").unwrap();
+    let mut marked_edges = 0usize;
+    for eid in lens.edge_ids().collect::<Vec<_>>() {
+        let (start, end) = {
+            let ed = lens.edge(eid);
+            (ed.start, ed.end)
+        };
+        let ps = lens.vertex(start).point;
+        let pe = lens.vertex(end).point;
+        if ps.z.abs() < 1e-9 && pe.z.abs() < 1e-9 {
+            lens.set_edge_tolerance(eid, 0.003);
+            lens.set_vertex_tolerance(start, 0.003);
+            lens.set_vertex_tolerance(end, 0.003);
+            marked_edges += 1;
+        }
+    }
+    assert_eq!(marked_edges, 2);
+    assert_eq!(crate::check::check(&lens), []);
+
+    let lens_area = 2.0 * (r * r * theta - (r - s) * c);
+
+    // 1a. Uncut bottom arcs (cut z in [2, 5]).
+    let top_cut = block([-2.0, -6.0, 2.0], [2.0, 6.0, 5.0]);
+    let got_uncut = difference(&lens, &top_cut).unwrap();
+    assert_eq!(crate::check::check(&got_uncut), []);
+    assert_eq!(got_uncut.solid_ids().count(), 1);
+    assert!((measure::volume(&got_uncut) - lens_area * 2.0).abs() <= 1e-6);
+
+    // 1b. Transitive dedup guard: a block below z = 0 whose top edge runs along x = 0 from
+    //     (0, -5, 0) to (0, 5, 0) sits 0.002 mm (<= 0.003) from BOTH bottom arcs of `lens`.
+    //     Union-find may merge that middle edge with one of the two tolerant arcs (shifting the
+    //     adjacent 10 x 2 wall boundary within etol = 0.003 mm, ~0.0044 mm^3), but must not
+    //     transitively collapse `right` and `left` onto each other.
+    let base_touch = block([0.0, -5.0, -2.0], [2.0, 5.0, 0.0]);
+    let got_transitive = union(&lens, &base_touch).unwrap();
+    assert_eq!(crate::check::check(&got_transitive), []);
+    assert_eq!(got_transitive.solid_ids().count(), 1);
+    let expected_union_vol = lens_area * 4.0 + 2.0 * 10.0 * 2.0;
+    assert!(
+        (measure::volume(&got_transitive) - expected_union_vol).abs() <= 0.01,
+        "vol {} vs {expected_union_vol}",
+        measure::volume(&got_transitive)
+    );
+
+    // 2. Two exact-touching solids in one Brep sharing edge (5, 5, z in [0, 5]) united with a
+    //    bridge block must still pool their exact shared vertices and edges into one valid solid.
+    let cube1 = block([0.0, 0.0, 0.0], [5.0, 5.0, 5.0]);
+    let cube2 = block([5.0, 5.0, 0.0], [10.0, 10.0, 5.0]);
+    let mut pair = cube1;
+    pair.append(&cube2);
+    assert_eq!(crate::check::check(&pair), []);
+    let bridge = block([4.0, 4.0, 1.0], [6.0, 6.0, 4.0]);
+    let bridged = union(&pair, &bridge).unwrap();
+    assert_eq!(crate::check::check(&bridged), []);
+    assert_eq!(bridged.solid_ids().count(), 1);
+    // Two 5x5x5 cubes (250) + bridge (12) minus two 1x1x3 overlaps (6) = 256.
+    assert!((measure::volume(&bridged) - 256.0).abs() <= 1e-6);
 }
