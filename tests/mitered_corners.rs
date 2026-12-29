@@ -316,6 +316,33 @@ fn circular_segment(angle: f64) {
 }
 
 #[test]
+fn two_round_bumps_meet_at_an_inward_corner() {
+    let v = Vec2::new;
+    let c = 1_f64;
+    let w = 5. + c;
+    let a = FRAC_PI_2 + (c / 5.).asin();
+    let profile = Profile::outline(vec![
+        NamedSegment::line(v(-w, -10.), v(w, -10.), "back"),
+        NamedSegment::line(v(w, -10.), v(w, 0.), "right"),
+        NamedSegment::arc(v(c, 0.), 5., 0., a, "one"),
+        NamedSegment::arc(v(-c, 0.), 5., PI - a, a, "two"),
+        NamedSegment::line(v(-w, 0.), v(-w, -10.), "left"),
+    ]);
+    let b = extrude(&profile, &Frame::WORLD, 5., "p").unwrap();
+    let rim = ["p.back", "p.right", "p.one", "p.two", "p.left"].map(|side| ("p.end", side));
+    // The two contacts of radius 4 meet above the line of centers.
+    let tip = Vec3::new(0., (16. - c * c).sqrt(), 5.);
+    for blend in [chamfer, fillet] {
+        let out = blend(&b, &rim, 1., "f").unwrap();
+        assert!(check::check(&out).is_empty());
+        assert!(
+            out.vertex_ids()
+                .any(|v| out.vertex(v).point.dist(tip) < 1e-7)
+        );
+    }
+}
+
+#[test]
 fn a_diagonal_rim_can_clear_the_sweep_but_cut_the_miter() {
     // From (2,2) to x+y=5.6 is 1.6/√2, between 1 and √2.
     let p = [
