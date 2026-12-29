@@ -4087,6 +4087,32 @@ fn a_fillet_rounds_a_knife_edge_where_a_wall_meets_a_groove_at_zero_degrees() {
 }
 
 #[test]
+fn a_fillet_follows_the_rim_of_two_overlapping_discs() {
+    let a = 0.75_f64.acos();
+    let sweep = 2.0 * (PI - a);
+    let outline = Profile::outline(vec![
+        NamedSegment::arc(Vec2::ZERO, 10.0, a, sweep, "left"),
+        NamedSegment::arc(Vec2::new(15.0, 0.0), 10.0, a - PI, sweep, "right"),
+    ]);
+    let body = extrude(&outline, &Frame::WORLD, 5.0, "p").unwrap();
+    let rim = [("p.end", "p.left"), ("p.end", "p.right")];
+    let out = fillet(&body, &rim, 1.0, "f").unwrap();
+
+    // Each half is a major sector and the triangle from its centre to the common chord.
+    // At depth z in the top unit the round adds √(2z − z²) to the contact radius of 9.
+    let area = |r: f64| 2.0 * (r * r * (PI - (7.5 / r).acos()) + 7.5 * (r * r - 7.5 * 7.5).sqrt());
+    let n = 100_000;
+    let layer = |i| {
+        let z = (i as f64 + 0.5) / n as f64;
+        area(9.0 + (2.0 * z - z * z).sqrt())
+    };
+    assert_volume(
+        &out,
+        4.0 * area(10.0) + (0..n).map(layer).sum::<f64>() / n as f64,
+    );
+}
+
+#[test]
 fn rounds_across_a_slight_kink_toward_their_material_cross_on_a_crease() {
     // A plate 10 tall whose rim runs along an arc of radius 30 about the origin and then, kinked
     // toward the plate by `kink` at the vertex between them, along an arc of radius 6; each arc
