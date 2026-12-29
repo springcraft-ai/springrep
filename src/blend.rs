@@ -228,22 +228,6 @@ pub(crate) fn fillet_edges_in(
     )
 }
 
-/// Whether a fixed section would run off a face onto a rim the ball would ride.
-pub(crate) fn fillet_rides_rim(body: &Brep, edges: &[EdgeId], radius: f64) -> Result<bool> {
-    for pk in Edges::Ids(edges).selected(body)? {
-        if let Ok(s) = section(body, &pk)
-            && let Ok(o) = outline(&s, Kind::Fillet { radius })
-            && matches!(
-                check_width(body, &pk, &s, &o, &[], true, false),
-                Ok(Fit::Rides(_))
-            )
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// [`fillet_edges_in`], refusing where its ball cannot ride a rim if `fallback` says so.
 fn fillet_edges_falling(
     ctx: &Ctx,
@@ -648,9 +632,12 @@ fn bevel_reach(s: &Section, distance: f64, angle: f64) -> Result<f64> {
     }
 }
 
-/// [`fillet_edges`], told of `spines`: curves the ball's centres run along beside some of
-/// the edges, as an offset knows them, so the rolling ball's surface there is the pipe about
-/// them, fitted from its exact form ([`Spine`]).
+/// [`fillet_edges`] of a solid whose faces an offset moved by `radius`: each round is about the
+/// edge as it was before the move, whatever the moved faces beside it have room for. A ball that
+/// rode the rim of a face narrower than its reach would leave that edge, so the face is run on past
+/// the rim instead ([`RimOther::Extend`]). `spines` are curves the ball's centres run along beside
+/// some of the edges, as an offset knows them, so the rolling ball's surface there is the pipe
+/// about them, fitted from its exact form ([`Spine`]).
 pub(crate) fn fillet_edges_about(
     ctx: &Ctx,
     body: &Brep,
@@ -664,16 +651,26 @@ pub(crate) fn fillet_edges_about(
         .iter()
         .map(|(a, b)| EdgeName { a, b, exact: true })
         .collect();
+    let rims = Rims {
+        other: RimOther::Extend,
+        ..Rims::RIDE
+    };
     let out = blend_with(
         ctx,
         &apart,
-        Pairs(&pairs, CHAIN_ANGLE, Rims::RIDE, Corner::Either),
+        Pairs(&pairs, CHAIN_ANGLE, rims, Corner::Either),
         &skip,
         Kind::Fillet { radius },
         feature,
         spines,
     )
-    .map_err(|e| own_error(body, e))?;
+    .map_err(|e| match own_error(body, e) {
+        // An offset's caller chose no such setting.
+        Error::Unsupported(why) => {
+            Error::Unsupported(why.replace("blend setting rim_other: extend", "a round run on"))
+        }
+        e => e,
+    })?;
     Ok(own_names(body, out))
 }
 

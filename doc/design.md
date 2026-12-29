@@ -2259,17 +2259,20 @@ walls' slabs reach it as the moved walls would.
 
 ### Shrinking a solid, and round shells
 
-`edit::offset` with a negative `d` shrinks a solid: the points of it at least `|d|` from its
-outside ([`rounded.rs`](../src/edit/rounded.rs)). It moves every face in by `|d|` and rounds each
-concave edge at `|d|`, the round being the cylinder of radius `|d|` about the edge itself; the
-convex edges stay sharp. Where a face beside a concave edge closes on the way (a neck narrower than
-`2|d|`), or a cone's apex is a concave point, it builds the set: a point inside the solid within
-`|d|` of its outside has its foot inside a face, on a concave edge or at a concave corner (a convex
-edge's inward normals all lie nearer one of its faces), so the shrunk solid is the solid less the
-union of each face's slab moved in, a tube about each concave edge and a ball at each corner of
-them (Rossignac and Requicha 1986). Every piece holds only points within `|d|` of the outside, so
-a piece more than needed loses nothing. Where the shrink cuts the solid in two, the difference
-keeps every piece as a solid of its own.
+`edit::offset` with a negative `d` shrinks a solid: the points of it at least `|d|` from its outside
+([`rounded.rs`](../src/edit/rounded.rs)). It moves every face in by `|d|` and rounds each concave
+edge at `|d|`, the round being the cylinder of radius `|d|` about the edge itself; the convex edges
+stay sharp. A moved face can be narrower than its round reaches, as the riser of a step lower than
+`|d|` is. A ball that rode its rim would leave the edge, so there, and where a solid grows, the
+fillet runs the face on past the rim and the face beyond cuts the round off (`RimOther::Extend`,
+above). Where a face beside a concave edge closes on the way (a neck narrower than `2|d|`), or a
+cone's apex is a concave point, it builds the set: a point inside the solid within `|d|` of its
+outside has its foot inside a face, on a concave edge or at a concave corner (a convex edge's inward
+normals all lie nearer one of its faces), so the shrunk solid is the solid less the union of each
+face's slab moved in, a tube about each concave edge and a ball at each corner of them (Rossignac
+and Requicha 1986). Every piece holds only points within `|d|` of the outside, so a piece more than
+needed loses nothing. Where the shrink cuts the solid in two, the difference keeps every piece as a
+solid of its own.
 
 `edit::shell_rounded` hollows a solid as `edit::shell` does, its wall every point within the
 thickness of the faces other than the open ones. An inward wall's cavity is the solid shrunk with

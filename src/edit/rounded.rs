@@ -33,9 +33,9 @@ fn concave_apex(s: &Brep, f: FaceId) -> bool {
 /// edge rounded at `d`, or, where that cannot be followed, `s` less the points within `d` of its
 /// faces, concave edges and concave corners. A solid the distance splits keeps every piece.
 pub(super) fn shrunk(ctx: &Ctx, s: &Brep, d: f64, feature: &str) -> Result<Brep> {
-    // If the round reaches the new top before reaching the wall, a fillet
-    // of the moved faces can slide its centre off the original floor rim.
-    // Cut the tube about that rim instead, clipped by the top's slab.
+    // If the round reaches the new top before reaching the wall, the moved
+    // wall is too low to end it. Cut the tube about the original floor rim
+    // instead, clipped by the top's slab.
     for f in s.face_ids() {
         ctx.poll()?;
         if matches!(s.face(f).surface, Surface::Cylinder(_))
@@ -193,19 +193,7 @@ fn moved_and_rounded(ctx: &Ctx, s: &Brep, open: &[FaceId], by: f64, feature: &st
     if edges.is_empty() {
         return Ok(moved);
     }
-    if by < 0.0 && blend::fillet_rides_rim(&moved, &edges, -by)? {
-        // Riding the rim would move the centre off the original concave edge.
-        // Cut the slabs and tubes with their shared edges known, so a short
-        // step's two levels cannot snap together when the slabs meet.
-        square_openings(ctx, s, open)?;
-        let mut out = s.clone();
-        for part in near_parts(ctx, s, open, -by, feature)? {
-            let facts = blend::shared_edges(&out, &part);
-            out = boolean::boolean_in(ctx, &out, &part, boolean::Op::Difference, &facts)?;
-        }
-        return Ok(out);
-    }
-    blend::fillet_edges_in(ctx, &moved, &edges, by.abs(), feature)
+    blend::fillet_edges_about(ctx, &moved, &edges, by.abs(), &[], feature)
 }
 
 /// `s` less the points within `t` of its faces other than `open`: the union of those faces' slabs
