@@ -2780,10 +2780,14 @@ fn blend_settled(
                     }
                     continue;
                 }
-                // A ball swinging round a sharp edge bent the other way from the pieces, so little
-                // that it stays within the tolerance of them, leaves no patch between them: the
-                // two run on to the plane halfway round, where their sections are one.
-                if let Kind::Fillet { radius } = kind
+                let corner_size = match kind {
+                    Kind::Fillet { radius } => Some(radius),
+                    Kind::Chamfer { .. } => glancing(body, &picked, (*i, *j), v).then_some(size),
+                };
+                // Where the swing round the upright stays within tolerance of both pieces,
+                // their sections agree on the plane halfway round, even when the two offset
+                // curves run too close together to tell where they cross.
+                if let Some(radius) = corner_size
                     && let Some((origin, normal)) = corner::slight_swing(body, &picked, v, radius)
                 {
                     for (k, end, other, theirs) in [(*i, ei, *j, ej), (*j, ej, *i, ei)] {
@@ -2802,7 +2806,7 @@ fn blend_settled(
                 // come to the same point on the upright. Solve for the crease from there
                 // to the intersection of the two offset lines or circles. Square-ended
                 // tools would miss the material beyond the upright.
-                if let Kind::Fillet { radius } = kind
+                if let Some(radius) = corner_size
                     && pairs.2.corner_other == CornerOther::Miter
                     && walls.contains(&None)
                     && let Some(upright) = corner::curved_upright(body, &picked, v, radius)
@@ -3091,6 +3095,7 @@ fn blend_settled(
         // plane. Cut the two pieces and the region between their end
         // sections separately, keeping the same crease as the sewn join.
         if curved_miter.is_some()
+            && matches!(kind, Kind::Fillet { .. })
             && picked.len() == 2
             && convex.iter().all(|&c| c)
             && matches!(&made,Err(why) if why == strip::MISSED_END)

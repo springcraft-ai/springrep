@@ -54,6 +54,9 @@ A fillet beside a pocket, a slot or a post is refused where it would run
 straight on past a rim its ball should ride, and no longer puts a roof over
 the pocket or cuts under the post (#1049).
 
+Chamfers on a flat face now meet across a slight inward kink where a
+round joins a straight side or another round (#1098).
+
 Chamfers that close a corner flat are built where one of the edges there is
 too short for the corner's plane to meet it, as beside a slight kink, as long
 as the points where their bevels cross on the corner's faces lie on those faces
