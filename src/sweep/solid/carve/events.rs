@@ -1117,7 +1117,10 @@ mod event_tests {
             &["base", "lower", "upper", "top", "axis"],
         );
         let body = crate::sweep::revolve(&section, &frame, V::ZERO, V::Z, TAU, "solid").unwrap();
-        for d in [V::Y, -V::Y] {
+        // A whole number of tracing steps can leave a last interval
+        // whose midpoint rounds to one of its ends.
+        let travel = (8. * event_side(&body).unwrap()).next_up();
+        for d in [V::Y, -V::Y, V::Y * travel, -V::Y * travel] {
             let swept = sweep(
                 &Ctx::NONE,
                 &body,
@@ -1128,7 +1131,7 @@ mod event_tests {
             .unwrap();
             assert_eq!(check::check(&swept), []);
             // Two frusta plus the prism of their common silhouette.
-            let want = 2. * PI * 7. / 3. + 6.;
+            let want = 2. * PI * 7. / 3. + 6. * d.norm();
             assert!((crate::measure::volume(&swept) / want - 1.).abs() < tol::LINEAR);
             // The two extreme points of the widest rim travel on
             // straight edges between the two sloping walls.

@@ -2966,13 +2966,27 @@ impl Net<'_> {
             // number of points, without interpolating a spatial spline.
             while nodes.len() <= LEAST {
                 let mut more = vec![nodes[0]];
-                for pair in nodes.windows(2) {
+                for (pair, interval) in nodes.windows(2).zip(values.windows(2)) {
                     let q = pair[0].q[0].lerp(pair[1].q[0], 0.5);
+                    // A step can stop one representable instant short
+                    // of the end. Its rounded midpoint may repeat a
+                    // time or an arc length. Keep both contacts and
+                    // refine the other intervals instead.
+                    if let (Curve::Line(_), Motion::Slide(d)) = (&curve, self.carve.motion) {
+                        let t = (q.x - nodes[0].q[0].x).abs() * d.norm();
+                        if !(interval[0] < t && t < interval[1]) {
+                            more.push(pair[1]);
+                            continue;
+                        }
+                    }
                     more.push(
                         self.node(sys, [q, q])
                             .ok_or_else(|| unsupported("a missing point on an exact edge"))?,
                     );
                     more.push(pair[1]);
+                }
+                if more.len() == nodes.len() {
+                    return Err(unsupported("no distinct midpoint on an exact edge"));
                 }
                 nodes = more;
                 values = exact(&nodes)
