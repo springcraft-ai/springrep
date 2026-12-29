@@ -1451,6 +1451,10 @@ Each piece ends where its edge does, in one of ten ways:
 - **On a cylindrical wall.** Where the walls are square to a flat face and one or both are
   cylinders, the two wall contacts meet on the upright one radius from the face. The contacts
   on the flat face are lines or circles. Their intersection gives the other end of the crease.
+  Sweep each strip past the upright just as far as its contact runs to that intersection, a
+  chamfer's as well: past an inward corner between bumps the contacts turn away from each other
+  and meet farther on than lines at the corner's angle would, and a ring swept much farther than
+  it needs comes round to its other end.
   Solve the crossing on the strips between those points and sew them with one shared edge.
   A plane at the other end of a short arc can cut the round before its contact reaches
   that plane. For two convex rounds, cut the pieces to their own end sections and cut the

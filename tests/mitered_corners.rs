@@ -315,6 +315,153 @@ fn circular_segment(angle: f64) {
     );
 }
 
+/// Simpson's rule for `f` over [0, 1].
+fn unit_integral(f: impl Fn(f64) -> f64) -> f64 {
+    let du = 1. / 512.;
+    (0..512)
+        .map(|i| {
+            let u = i as f64 * du;
+            du * (f(u) + 4. * f(u + du / 2.) + f(u + du)) / 6.
+        })
+        .sum()
+}
+
+/// The volume and area of a prism `h` high with a blend of size `t` round its top. `section`
+/// gives the area and perimeter of its outline moved in by w. At depth z a chamfer has moved in
+/// w = t - z, and a round w = t(1 - sin a) at z = t(1 - cos a); the blend's own area is the
+/// perimeter's integral along its section, as at each depth all its faces have one slope.
+fn blended_prism(h: f64, t: f64, round: bool, section: impl Fn(f64) -> (f64, f64)) -> (f64, f64) {
+    let at = |u: f64| {
+        if round {
+            let sin = (u * FRAC_PI_2).sin();
+            (section(t * (1. - sin)), FRAC_PI_2 * sin, FRAC_PI_2)
+        } else {
+            (section(t * (1. - u)), 1., 2_f64.sqrt())
+        }
+    };
+    let (area, around) = section(0.);
+    let volume = (h - t) * area
+        + t * unit_integral(|u| {
+            let ((area, _), dz, _) = at(u);
+            area * dz
+        });
+    let skin = area
+        + section(t).0
+        + (h - t) * around
+        + t * unit_integral(|u| {
+            let ((_, around), _, along) = at(u);
+            around * along
+        });
+    (volume, skin)
+}
+
+#[test]
+fn overlapping_discs_meet_in_a_miter_at_both_inward_corners() {
+    // Past an inward corner between two bumps the contacts turn away from each other and meet
+    // farther on than two lines at the corner's angle would. The centers run from nearly one
+    // to nearly as far apart as the contacts still meet, and the radii are equal or not.
+    let block = springrep::primitive::block(
+        &Frame::WORLD.translated(Vec3::new(-20., -20., -3.)),
+        Vec3::new(60., 40., 8.),
+        "block",
+    )
+    .unwrap();
+    for (r, s, d, sizes) in [
+        (10., 10., 0.5, [0.1, 1., 4.]),
+        (10., 10., 12., [0.1, 1., 3.]),
+        (10., 10., 15., [0.1, 1., 2.4]),
+        (10., 10., 19., [0.01, 0.1, 0.49]),
+        (10., 5., 6., [0.1, 1., 4.]),
+        (10., 5., 13., [0.1, 0.5, 0.9]),
+    ] {
+        // Half the angle each disc's part inside the other spans at its center.
+        let halves = |r: f64, s: f64| {
+            let x = (d * d + r * r - s * s) / (2. * d);
+            [(x / r).acos(), ((d - x) / s).acos()]
+        };
+        let [a, b] = halves(r, s);
+        let outline = Profile::outline(vec![
+            NamedSegment::arc(Vec2::ZERO, r, a, 2. * (PI - a), "one"),
+            NamedSegment::arc(Vec2::new(d, 0.), s, b - PI, 2. * (PI - b), "two"),
+        ]);
+        let body = extrude(&outline, &Frame::WORLD, 5., "p").unwrap();
+        let pocket = springrep::boolean::difference(&block, &body).unwrap();
+        let section = |w: f64| {
+            let (r, s) = (r - w, s - w);
+            let [a, b] = halves(r, s);
+            let part = |r: f64, a: f64| r * r * (PI - a + a.sin() * a.cos());
+            (part(r, a) + part(s, b), 2. * (r * (PI - a) + s * (PI - b)))
+        };
+        let rim = [("p.end", "p.one"), ("p.end", "p.two")];
+        let turned = [rim[1], rim[0]];
+        for t in sizes {
+            let (volume, area) = blended_prism(5., t, false, section);
+            verify(&chamfer(&body, &rim, t, "c").unwrap(), volume, area);
+            verify(&chamfer(&body, &turned, t, "c").unwrap(), volume, area);
+            let (volume, area) = blended_prism(5., t, true, section);
+            verify(&fillet(&body, &rim, t, "f").unwrap(), volume, area);
+            verify(&fillet(&body, &turned, t, "f").unwrap(), volume, area);
+            // The floor of the pocket the body leaves: the same solid is missing, open on top.
+            let floor = [("p.start", "p.one"), ("p.start", "p.two")];
+            verify(
+                &fillet(&pocket, &floor, t, "f").unwrap(),
+                60. * 40. * 8. - volume,
+                2. * (60. * 40. + 60. * 8. + 40. * 8.) + area - 2. * section(0.).0,
+            );
+        }
+    }
+    // Discs of 10 whose centers are 15 apart: rounds of 2.5 touch on the top, and larger ones pass.
+    let a = 0.75_f64.acos();
+    let outline = Profile::outline(vec![
+        NamedSegment::arc(Vec2::ZERO, 10., a, 2. * (PI - a), "one"),
+        NamedSegment::arc(Vec2::new(15., 0.), 10., a - PI, 2. * (PI - a), "two"),
+    ]);
+    let body = extrude(&outline, &Frame::WORLD, 5., "p").unwrap();
+    let rim = [("p.end", "p.one"), ("p.end", "p.two")];
+    for made in [
+        fillet(&body, &rim, 2.51, "f"),
+        chamfer(&body, &rim, 2.51, "c"),
+    ] {
+        assert!(matches!(made, Err(springrep::Error::Unsupported(_))));
+    }
+}
+
+#[test]
+fn a_blend_round_a_disc_with_a_narrow_tab_stops_short_of_its_other_end() {
+    // The rim's arc is most of a circle: swept much past the miter with one side of the tab, its
+    // strip would come round to the other side's.
+    for (y, sizes) in [(2., [0.5, 1.5, 1.9]), (6., [1., 4., 4.9])] {
+        let x = (100_f64 - y * y).sqrt();
+        let a = (y / 10.).asin();
+        let line = |a: [f64; 2], b: [f64; 2], name| {
+            NamedSegment::line(Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]), name)
+        };
+        let outline = Profile::outline(vec![
+            NamedSegment::arc(Vec2::ZERO, 10., a, 2. * (PI - a), "disc"),
+            line([x, -y], [16., -y], "near"),
+            line([16., -y], [16., y], "tip"),
+            line([16., y], [x, y], "far"),
+        ]);
+        let body = extrude(&outline, &Frame::WORLD, 5., "p").unwrap();
+        // The disc, and the tab less its part in the disc.
+        let section = |w: f64| {
+            let (r, x, y) = (10. - w, 16. - w, y - w);
+            let (a, across) = ((y / r).asin(), (r * r - y * y).sqrt());
+            (
+                r * r * (PI - a) + y * (2. * x - across),
+                2. * (r * (PI - a) + y + x - across),
+            )
+        };
+        let rim = ["p.disc", "p.near", "p.tip", "p.far"].map(|side| ("p.end", side));
+        for t in sizes {
+            let (volume, area) = blended_prism(5., t, false, section);
+            verify(&chamfer(&body, &rim, t, "c").unwrap(), volume, area);
+            let (volume, area) = blended_prism(5., t, true, section);
+            verify(&fillet(&body, &rim, t, "f").unwrap(), volume, area);
+        }
+    }
+}
+
 #[test]
 fn two_round_bumps_meet_at_an_inward_corner() {
     let v = Vec2::new;
@@ -339,6 +486,49 @@ fn two_round_bumps_meet_at_an_inward_corner() {
             out.vertex_ids()
                 .any(|v| out.vertex(v).point.dist(tip) < 1e-7)
         );
+    }
+}
+
+#[test]
+fn a_round_passes_a_slight_kink_beside_an_arc_far_smaller_than_the_ball() {
+    // A square plate of side 20 with a square notch of side 10, whose inner corner an arc of
+    // radius R rounds, turned from either side by a kink of k toward the notch. Past the kink the
+    // arc's strip needs to run on by a turn of about k, and a length measured in the ball's radius
+    // is most of a circle there. Moved in by w the arc has the radius ρ = R + w, and its center lies
+    // h = R cos k + w from both sides of the notch, so it stops φ = acos(h/ρ) short of the foot of
+    // either: with its center it holds ρ²(π/4 − φ) + ρh sin φ of the square h² there.
+    for (r, k) in [
+        (0.01_f64, 0.003_f64),
+        (0.01, 0.03),
+        (0.02, 0.01),
+        (0.02, 0.04),
+    ] {
+        let (at, along) = (10. + r * k.cos(), 10. + r * (k.cos() - k.sin()));
+        let line = |a: [f64; 2], b: [f64; 2], name| {
+            NamedSegment::line(Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]), name)
+        };
+        let turn = 2. * k - FRAC_PI_2;
+        let outline = Profile::outline(vec![
+            line([0., 0.], [20., 0.], "a"),
+            line([20., 0.], [20., 10.], "b"),
+            line([20., 10.], [along, 10.], "c"),
+            NamedSegment::arc(Vec2::new(at, at), r, -FRAC_PI_2 - k, turn, "round"),
+            line([10., along], [10., 20.], "d"),
+            line([10., 20.], [0., 20.], "e"),
+            line([0., 20.], [0., 0.], "f"),
+        ]);
+        let body = extrude(&outline, &Frame::WORLD, 5., "p").unwrap();
+        let section = |w: f64| {
+            let (rho, h) = (r + w, r * k.cos() + w);
+            let phi = (h / rho).acos();
+            let held = rho * rho * (FRAC_PI_4 - phi) + rho * h * phi.sin();
+            let arc = 2. * rho * (FRAC_PI_4 - phi + phi.sin());
+            let side = 20. - 2. * w;
+            (side * side - 100. + h * h - held, 4. * side - 2. * h + arc)
+        };
+        let rim = ["p.a", "p.b", "p.c", "p.round", "p.d", "p.e", "p.f"].map(|side| ("p.end", side));
+        let (volume, area) = blended_prism(5., 1., true, section);
+        verify(&fillet(&body, &rim, 1., "f").unwrap(), volume, area);
     }
 }
 

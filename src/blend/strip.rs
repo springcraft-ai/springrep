@@ -30,7 +30,7 @@ use crate::{
         csi::{curve_distance, curve_surface, signed_distance},
         ssi::{Ssi, intersect, intersect_closed},
     },
-    geom::{Curve, IntersectionCurve, Plane, Surface},
+    geom::{Circle, Curve, IntersectionCurve, Line, Plane, Surface},
     math::{Aabb, Frame, Point3, Vec2, Vec3},
     profile::Segment,
     sweep, tol,
@@ -1066,10 +1066,7 @@ pub(super) fn kink_tool(
     feature: &str,
 ) -> Result<Brep, String> {
     use super::corner::{ToolFace, assemble};
-    use crate::{
-        geom::{Circle, Line},
-        topo::FaceName,
-    };
+    use crate::topo::FaceName;
     let k = closes[0]
         .iter()
         .position(|c| matches!(c, Close::Kink { .. }))
@@ -1273,6 +1270,22 @@ fn circles_crossing(
     Some(a.frame.origin + e * along + n * (sign * off2.sqrt()))
 }
 
+/// Where line `l` and circle `c`, in one plane, cross on the side of `c`'s center along the line
+/// that `side` lies on, as [`circles_crossing`]. None where they do not cross.
+fn line_crossing(l: &Line, c: &Circle, side: Point3) -> Option<Point3> {
+    let foot = l.origin + l.dir * (c.frame.origin - l.origin).dot(l.dir);
+    let off2 = c.radius * c.radius - (foot - c.frame.origin).dot(foot - c.frame.origin);
+    if off2 < 0.0 {
+        return None;
+    }
+    let sign = if (side - foot).dot(l.dir) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    Some(foot + l.dir * (sign * off2.sqrt()))
+}
+
 /// The direction piece `i`'s edge runs on in past its end `k`.
 /// The wall a piece's end `k` crosses past at a corner: the other piece's, as a point and a
 /// normal toward the side the piece's edge lies on, and how far past it the strip runs, the
@@ -1297,6 +1310,10 @@ fn cross_wall(
             wall
         }
         Close::Hollow { other, .. } => {
+            // The strip already runs just as far as it needs to.
+            if run_to_tip(body, picked, sections, outlines, closes, i, k).is_some() {
+                return None;
+            }
             // The edge comes to the wall from the side it leaves the vertex on: a ring's middle,
             // most of a turn away, may lie on the other.
             let edge = body.edge(picked[i].edge);
@@ -1365,6 +1382,98 @@ fn circular_reach(
     Some(turn * nearest_axis(&outlines[i].profile.loops[0].segments))
 }
 
+/// How far past its end `k` piece `i` is swept at an inward corner across an upright standing
+/// straight and square to the flat face it shares with the other piece ([`Close::Kink`],
+/// [`Close::Hollow`]): its wall contact comes to the upright where the edge ends, and its other
+/// contact runs on to where it meets the other piece's, with a little to spare. That point is
+/// solved outright. Between two bumps the contacts turn away from each other past the corner, and
+/// meet farther on than any bound the angle there gives; and a ring swept much farther than it
+/// needs may come round to its other end. None at any other corner, where both contacts are
+/// lines, and where they do not meet past the end.
+fn run_to_tip(
+    body: &Brep,
+    picked: &[Picked],
+    sections: &[Section],
+    outlines: &[Outline],
+    closes: &[[Close; 2]],
+    i: usize,
+    k: usize,
+) -> Option<f64> {
+    let (Close::Kink {
+        other,
+        end,
+        upright,
+    }
+    | Close::Hollow {
+        other,
+        end,
+        upright,
+    }) = closes[i][k]
+    else {
+        return None;
+    };
+    let common = *picked[i]
+        .faces
+        .iter()
+        .find(|f| picked[other].faces.contains(f))?;
+    let edge = body.edge(upright);
+    let (Surface::Plane(flat), Some(Curve::Line(line))) = (&body.face(common).surface, &edge.curve)
+    else {
+        return None;
+    };
+    if line.dir.cross(flat.frame.z).norm() > tol::ANGULAR {
+        return None;
+    }
+    let contact = |i: usize, k: usize| {
+        let side = usize::from(picked[i].faces[0] != common);
+        let (dir, width) = outlines[i].reach[side];
+        let q = sections[i].p + dir * width;
+        match sections[i].path {
+            Path::Prism { frame, .. } => Curve::Line(Line {
+                origin: sections[i].path.place(q, k == 1),
+                dir: frame.z,
+            }),
+            Path::Ring { circle, .. } => Curve::Circle(Circle {
+                frame: circle.translated(circle.z * q.y),
+                radius: q.x,
+            }),
+        }
+    };
+    let ends = body.edge(picked[i].edge);
+    let at = body
+        .vertex(if k == 0 { ends.start } else { ends.end })
+        .point;
+    let tip = match (contact(i, k), contact(other, end)) {
+        (Curve::Circle(a), Curve::Circle(b)) => circles_crossing(&a, &b, at)?,
+        (Curve::Circle(c), Curve::Line(l)) | (Curve::Line(l), Curve::Circle(c)) => {
+            line_crossing(&l, &c, at)?
+        }
+        _ => return None,
+    };
+    let way = if k == 0 { -1.0 } else { 1.0 };
+    // How far past the end the tip lies, and that far and a little more as the strip is swept: a
+    // ring by its turn, measured at the section's point nearest the axis.
+    let spare = 0.05 * outlines[i].radius;
+    let (past, run) = match sections[i].path {
+        Path::Prism { frame, length } => {
+            let past = way * (frame.to_local(tip).z - if k == 0 { 0.0 } else { length });
+            (past, past + spare)
+        }
+        Path::Ring {
+            circle, t0, span, ..
+        } => {
+            let l = circle.to_local(tip);
+            let end = if k == 0 { t0 } else { t0 + span };
+            let past = way * ((l.y.atan2(l.x) - end + PI).rem_euclid(TAU) - PI);
+            let inner = nearest_axis(&outlines[i].profile.loops[0].segments);
+            // Round an arc far smaller than the ball, that much along it is most of a circle.
+            let more = (spare / sections[i].p.x).min(1e-2);
+            (past, (past + more) * inner)
+        }
+    };
+    (past > 0.0).then_some(run)
+}
+
 /// How far past each end a piece's section is swept so its strip can be trimmed there.
 fn reaches(
     body: &Brep,
@@ -1376,6 +1485,10 @@ fn reaches(
 ) -> Result<[f64; 2], String> {
     let mut reach = [0.0; 2];
     for k in 0..2 {
+        if let Some(run) = run_to_tip(body, picked, sections, outlines, closes, i, k) {
+            reach[k] = run;
+            continue;
+        }
         reach[k] = match closes[i][k] {
             Close::Square | Close::Upright { .. } => 0.0,
             Close::Plane { origin, normal } | Close::Miter { origin, normal, .. } => {
