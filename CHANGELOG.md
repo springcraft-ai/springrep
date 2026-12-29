@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+When measuring area and volume, idle workers can help integrate
+long spline boundaries. The results are summed in edge order.
+
 Sweep verification now checks for cancellation between cells
 even when a worker has a large batch left to check.
 
