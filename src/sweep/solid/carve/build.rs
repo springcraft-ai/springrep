@@ -3299,7 +3299,9 @@ impl Net<'_> {
             && hi.y - lo.y >= period
             && Self::regular_meridians(sh)
         {
-            let end = Vec2::new(hi.x, lo.y + period);
+            // Use the same knots for every lift of the boundary.
+            let lo = Vec2::new(lo.x, 0.);
+            let end = Vec2::new(hi.x, period);
             let laid = Laid::new(sh, r, (lo, end), (Lean::default(), true), None);
             let map = |q| laid.point(q);
             let many = |qs: &[Vec2]| threads::map_within(hands, qs.len(), |i| map(qs[i]));
@@ -5409,11 +5411,12 @@ mod tests {
         };
         let period = 2. * PI;
         let slope = 0.25;
+        let start = -period - slope;
         let pts = vec![
-            Vec2::new(0., 0.),
-            Vec2::new(1., slope),
-            Vec2::new(1., period + slope),
-            Vec2::new(0., period),
+            Vec2::new(0., start),
+            Vec2::new(1., start + slope),
+            Vec2::new(1., start + period + slope),
+            Vec2::new(0., start + period),
         ];
         let lean = Lean::of(&pts, period).unwrap();
         let r = Region {
@@ -5450,6 +5453,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(surface.v_period(), Some(period));
+            let Surface::Nurbs(n) = &surface else {
+                panic!("expected a periodic spline")
+            };
+            assert_eq!(n.domain().1, (0., period));
             let mut level = sh.clone();
             level.motion = Motion::Turn {
                 origin: Vec3::ZERO,
