@@ -543,7 +543,9 @@ fn extract_body_strokes(
         let ts = sample_stroke(&s.curve, s.t0, s.t1, tolerance);
         let qs: Vec<Vec2> = ts.iter().map(|&t| flat(s.curve.eval(t))).collect();
         let spline = match &s.curve {
-            StrokeCurve::Kernel(c) => projected_spline(c, (s.t0, s.t1), view),
+            StrokeCurve::Kernel(
+                c @ (Curve::BSpline(_) | Curve::Intersection(_) | Curve::Nurbs(_)),
+            ) => projected_spline(c, (s.t0, s.t1), view),
             _ => None,
         };
         let own = behind_itself(ctx, s, spline.as_ref(), &ts, &qs, view, &flat)?;
@@ -590,7 +592,9 @@ fn collect_cuts(
      -> Result<()> {
         ctx.poll()?;
         let spline = match &strokes[i].curve {
-            StrokeCurve::Kernel(c) => projected_spline(c, (strokes[i].t0, strokes[i].t1), view),
+            StrokeCurve::Kernel(
+                c @ (Curve::BSpline(_) | Curve::Intersection(_) | Curve::Nurbs(_)),
+            ) => projected_spline(c, (strokes[i].t0, strokes[i].t1), view),
             _ => None,
         };
         let parts = one_way_parts(
@@ -607,8 +611,10 @@ fn collect_cuts(
             let (a, b) = (&strokes[i], &strokes[j]);
             let ends = outline_ends(a, b);
             let is_end = |t: f64| {
-                let p = a.curve.eval(t);
-                ends.iter().any(|q| q.dist(p) <= blur)
+                !ends.is_empty() && {
+                    let p = a.curve.eval(t);
+                    ends.iter().any(|q| q.dist(p) <= blur)
+                }
             };
             let shapes = shapes[i].as_ref().zip(shapes[j].as_ref());
             crossed.clear();
@@ -634,8 +640,8 @@ fn collect_cuts(
                 if boxes[i].is_some_and(|bb| !bb.contains(end)) {
                     continue;
                 }
-                let passes = passes(&strokes[i], &parts, end, near, &flat);
-                own.extend(passes.into_iter().filter(|&t| !is_end(t)));
+                passes_into(&strokes[i], parts.as_slice(), end, near, &flat, crossed);
+                own.extend(crossed.iter().copied().filter(|&t| !is_end(t)));
             }
         }
         Ok(())
@@ -2588,8 +2594,28 @@ struct Part<'a> {
     course: Course<'a>,
 }
 
+enum Parts<'a> {
+    None,
+    One(Part<'a>),
+    Many(Vec<Part<'a>>),
+}
+
+impl<'a> Parts<'a> {
+    fn as_slice(&self) -> &[Part<'a>] {
+        match self {
+            Parts::None => &[],
+            Parts::One(part) => std::slice::from_ref(part),
+            Parts::Many(parts) => parts,
+        }
+    }
+}
+
 enum Course<'a> {
-    Line,
+    Line {
+        start: Vec2,
+        end: Vec2,
+        margin: f64,
+    },
     /// Farthest along at the angle `farthest`, by `reach` from `center`.
     Conic {
         center: Vec2,
@@ -2619,8 +2645,8 @@ impl Part<'_> {
         let (lo, hi) = self.range;
         let mut ahead = |t: f64| (flat(s.curve.eval(t)) - q).dot(self.along);
         let t = match &self.course {
-            Course::Line => {
-                let (from, to) = (ahead(lo), ahead(hi));
+            Course::Line { start, end, .. } => {
+                let (from, to) = ((*start - q).dot(self.along), (*end - q).dot(self.along));
                 lo + (hi - lo) * (from / (from - to))
             }
             Course::Conic {
@@ -2671,7 +2697,7 @@ fn one_way_parts<'a>(
     (ts, qs): (&[f64], &[Vec2]),
     (smallest, tolerance): (f64, f64),
     flat: &dyn Fn(Point3) -> Vec2,
-) -> Result<Vec<Part<'a>>> {
+) -> Result<Parts<'a>> {
     let flat_d = |v: Vec3| flat(v + Point3::ZERO);
     let range = (s.t0.min(s.t1), s.t0.max(s.t1));
     let conic = match &s.curve {
@@ -2679,12 +2705,22 @@ fn one_way_parts<'a>(
             let along = flat_d(l.dir);
             // Seen end on, all of it is one point of the drawing.
             let seen = along.norm() * (range.1 - range.0) > smallest;
-            let course = Course::Line;
-            return Ok(Vec::from_iter(seen.then_some(Part {
+            if !seen {
+                return Ok(Parts::None);
+            }
+            debug_assert_eq!(qs.len(), 2);
+            let (start, end) = if s.t0 <= s.t1 {
+                (qs[0], qs[1])
+            } else {
+                (qs[1], qs[0])
+            };
+            let reach = l.origin.max_abs() + range.0.abs().max(range.1.abs()) * l.dir.max_abs();
+            let margin = 128.0 * f64::EPSILON * reach.max(1.0);
+            return Ok(Parts::One(Part {
                 range,
                 along,
-                course,
-            })));
+                course: Course::Line { start, end, margin },
+            }));
         }
         StrokeCurve::Kernel(Curve::Circle(c)) => Some((&c.frame, c.radius, c.radius)),
         StrokeCurve::Kernel(Curve::Ellipse(e)) => Some((&e.frame, e.major, e.minor)),
@@ -2718,7 +2754,7 @@ fn one_way_parts<'a>(
                 },
             }
         };
-        return Ok(cuts.windows(2).map(part).collect());
+        return Ok(Parts::Many(cuts.windows(2).map(part).collect()));
     }
     if let Some((spline, shift)) = spline {
         let part = |stretch: Stretch<'a>| Part {
@@ -2727,7 +2763,7 @@ fn one_way_parts<'a>(
             course: Course::Spline(stretch),
         };
         let stretches = one_way(ctx, spline, smallest)?;
-        return Ok(stretches.into_iter().map(part).collect());
+        return Ok(Parts::Many(stretches.into_iter().map(part).collect()));
     }
     let chords = ts.windows(2).zip(qs.windows(2)).map(|(t, q)| {
         let k = usize::from(t[0] > t[1]);
@@ -2747,7 +2783,7 @@ fn one_way_parts<'a>(
     if s.t0 > s.t1 {
         out.reverse();
     }
-    Ok(out)
+    Ok(Parts::Many(out))
 }
 
 /// The parameters where `s`, cut into `parts`, passes within `near` of `q` seen along the view, one
@@ -2755,15 +2791,40 @@ fn one_way_parts<'a>(
 /// there, it is not cut.
 // Inlined, so that it calls `flat` directly: it runs twice for each pair of strokes.
 #[inline(always)]
-fn passes(
+fn passes_into(
     s: &Stroke,
     parts: &[Part],
     q: Vec2,
     near: f64,
     flat: &dyn Fn(Point3) -> Vec2,
-) -> Vec<f64> {
+    out: &mut Vec<f64>,
+) {
+    out.clear();
+    if let [part] = parts
+        && let Course::Line { start, end, margin } = part.course
+    {
+        // A single-part stroke is never cut at either of its ends.
+        if start.dist(q) <= near || end.dist(q) <= near {
+            return;
+        }
+        // Reject points farther from the supporting line than `abreast` can accept.
+        let seg = end - start;
+        let len2 = seg.dot(seg);
+        let cross = (q - start).cross(seg);
+        let bound = 4.0 * near + margin;
+        if cross * cross > bound * bound * len2 {
+            return;
+        }
+        let Some(t) = part.abreast(s, q, near, flat) else {
+            return;
+        };
+        let t = foot(s, t, part.range, q, flat);
+        if flat(s.curve.eval(t)).dist(q) <= near {
+            out.push(t);
+        }
+        return;
+    }
     let off = |t: f64| flat(s.curve.eval(t)).dist(q);
-    let mut out = Vec::new();
     let mut at_an_end = true;
     let mut pass: Option<(f64, f64)> = None;
     for part in parts {
@@ -2771,7 +2832,9 @@ fn passes(
             continue;
         };
         if off(part.range.0) > near {
-            out.extend(pass.take().filter(|_| !at_an_end));
+            if let Some((t, _)) = pass.take().filter(|_| !at_an_end) {
+                out.push(t);
+            }
             at_an_end = false;
         }
         let t = foot(s, t, part.range, q, flat);
@@ -2780,10 +2843,24 @@ fn passes(
             pass = Some((t, here));
         }
     }
-    if parts.last().is_some_and(|part| off(part.range.1) > near) {
-        out.extend(pass.filter(|_| !at_an_end));
+    if parts.last().is_some_and(|part| off(part.range.1) > near)
+        && let Some((t, _)) = pass.filter(|_| !at_an_end)
+    {
+        out.push(t);
     }
-    out.into_iter().map(|(t, _)| t).collect()
+}
+
+#[cfg(test)]
+fn passes(
+    s: &Stroke,
+    parts: &[Part],
+    q: Vec2,
+    near: f64,
+    flat: &dyn Fn(Point3) -> Vec2,
+) -> Vec<f64> {
+    let mut out = Vec::new();
+    passes_into(s, parts, q, near, flat, &mut out);
+    out
 }
 
 /// The parameter in `range` of the point of stroke `s` nearest `q` seen along the view, by Newton's
@@ -3225,7 +3302,7 @@ mod tests {
             )
             .unwrap();
             for &t in at {
-                let found = passes(&s, &parts, flat(curve.eval(t)), near, &flat);
+                let found = passes(&s, parts.as_slice(), flat(curve.eval(t)), near, &flat);
                 let mut expected = expected(t);
                 expected.sort_by(f64::total_cmp);
                 let agree = found.len() == expected.len()
@@ -3353,9 +3430,183 @@ mod tests {
         let chords = (&ts[..], &qs[..]);
         let parts = one_way_parts(&Ctx::NONE, &s, None, chords, (near, tolerance), &flat).unwrap();
         for beside in [0.0, -0.5] {
-            let found = passes(&s, &parts, Vec2::new(2.5, beside), near, &flat);
+            let found = passes(&s, parts.as_slice(), Vec2::new(2.5, beside), near, &flat);
             let once = found.len() == 1 && (found[0] - 0.5).abs() <= 1e-9;
             assert!(once, "{beside}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_rejects_ends_and_off_line_points_without_evaluating_the_curve() {
+        use std::cell::Cell;
+
+        let view = Frame::from_axis(Point3::ZERO, Vec3::new(0.3, 0.2, -1.0)).unwrap();
+        let flat_raw = |p: Point3| {
+            let l = view.to_local(p);
+            Vec2::new(l.x, l.y)
+        };
+        let block = primitive::block(&Frame::WORLD, Vec3::new(1.0, 1.0, 1.0), "block").unwrap();
+        let edge = block.edge_ids().next().unwrap();
+        let dir = Vec3::new(3.0, 4.0, 1.0).unit().unwrap();
+        let near = 1e-6;
+        for (origin, range) in [
+            (Point3::new(2.0, -1.0, 0.5), (0.0, 10.0)),
+            // Far origin cancelled back by the parameter range.
+            (Point3::ZERO - dir * 1e6, (1e6, 1e6 + 10.0)),
+        ] {
+            let curve = Curve::Line(Line { origin, dir });
+            for (t0, t1) in [range, (range.1, range.0)] {
+                let s = Stroke {
+                    body: 0,
+                    curve: StrokeCurve::Kernel(curve.clone()),
+                    t0,
+                    t1,
+                    faces: Vec::new(),
+                    source: Source::Edge(edge),
+                    kind: Kind::Sharp,
+                    met: Vec::new(),
+                };
+                let qs = [flat_raw(curve.eval(t0)), flat_raw(curve.eval(t1))];
+                let parts = one_way_parts(
+                    &Ctx::NONE,
+                    &s,
+                    None,
+                    (&[t0, t1], &qs),
+                    (near, 0.01),
+                    &flat_raw,
+                )
+                .unwrap();
+                let calls = Cell::new(0usize);
+                let counting_flat = |p: Point3| {
+                    calls.set(calls.get() + 1);
+                    flat_raw(p)
+                };
+                let delta = flat_raw(curve.eval(range.1)) - flat_raw(curve.eval(range.0));
+                let along = delta / delta.norm();
+                let across = along.perp();
+                let mid_t = range.0.midpoint(range.1);
+                let mid = flat_raw(curve.eval(mid_t));
+
+                // Ends and points within `near` of them reject without calling `flat`.
+                for q in [
+                    qs[0],
+                    qs[1],
+                    qs[0] + across * (0.5 * near),
+                    qs[1] - across * (0.5 * near),
+                ] {
+                    calls.set(0);
+                    assert!(passes(&s, parts.as_slice(), q, near, &counting_flat).is_empty());
+                    assert_eq!(calls.get(), 0, "end point {q:?} evaluated curve");
+                }
+                // Off-line points inside the stroke's box reject without calling `flat`.
+                for off in [10.0 * near, 0.1, 1.0] {
+                    calls.set(0);
+                    assert!(
+                        passes(
+                            &s,
+                            parts.as_slice(),
+                            mid + across * off,
+                            near,
+                            &counting_flat
+                        )
+                        .is_empty()
+                    );
+                    assert_eq!(calls.get(), 0, "off-line {off} evaluated curve");
+                }
+                // Interior points within `near` match the closed form; just past `near` or past an
+                // end do not.
+                for off in [0.0, 0.5 * near, -0.95 * near] {
+                    let found = passes(
+                        &s,
+                        parts.as_slice(),
+                        mid + across * off,
+                        near,
+                        &counting_flat,
+                    );
+                    assert_eq!(found.len(), 1, "off={off}: {found:?}");
+                    assert!((found[0] - mid_t).abs() <= 1e-11, "{found:?} vs {mid_t}");
+                }
+                assert!(
+                    passes(
+                        &s,
+                        parts.as_slice(),
+                        mid + across * (1.05 * near),
+                        near,
+                        &counting_flat
+                    )
+                    .is_empty()
+                );
+                let past_end = flat_raw(curve.eval(range.1)) + along * (2.0 * near);
+                assert!(passes(&s, parts.as_slice(), past_end, near, &counting_flat).is_empty());
+            }
+        }
+
+        // Far from the origin (and cancelled back by the parameter range), chord evaluation rounds
+        // farther than `4 * near` from the supporting line; `margin` keeps those interior passes.
+        let far_near = 1e-8;
+        let far_dir = Vec3::new(3.0, 7.0, 0.0).unit().unwrap();
+        let flat_world = |p: Point3| Vec2::new(p.x, p.y);
+        for (origin, range, flat_fn) in [
+            (
+                Point3::ZERO - far_dir * 1e11,
+                (1e11, 1e11 + 10.0),
+                &flat_world as &dyn Fn(Point3) -> Vec2,
+            ),
+            (
+                Point3::new(1e11, 1e11, 0.0),
+                (0.0, 10.0),
+                &flat_raw as &dyn Fn(Point3) -> Vec2,
+            ),
+        ] {
+            let curve = Curve::Line(Line {
+                origin,
+                dir: far_dir,
+            });
+            let s = Stroke {
+                body: 0,
+                curve: StrokeCurve::Kernel(curve.clone()),
+                t0: range.0,
+                t1: range.1,
+                faces: Vec::new(),
+                source: Source::Edge(edge),
+                kind: Kind::Sharp,
+                met: Vec::new(),
+            };
+            let qs = [flat_fn(curve.eval(range.0)), flat_fn(curve.eval(range.1))];
+            let parts = one_way_parts(
+                &Ctx::NONE,
+                &s,
+                None,
+                (&[range.0, range.1], &qs),
+                (far_near, 0.01),
+                flat_fn,
+            )
+            .unwrap();
+            let seg = qs[1] - qs[0];
+            let seg_len = seg.norm();
+            let mut guarded = 0usize;
+            for k in 1..20 {
+                let t = range.0 + 0.31 * k as f64;
+                let q = flat_fn(curve.eval(t));
+                let perp = (q - qs[0]).cross(seg).abs() / seg_len;
+                if perp > 4.0 * far_near
+                    && parts.as_slice()[0]
+                        .abreast(&s, q, far_near, flat_fn)
+                        .is_some()
+                {
+                    guarded += 1;
+                    let found = passes(&s, parts.as_slice(), q, far_near, flat_fn);
+                    assert_eq!(found.len(), 1, "far pass dropped at k={k} (perp={perp:e})");
+                    assert!(
+                        flat_fn(curve.eval(found[0])).dist(q) <= far_near,
+                        "far pass missed at k={k}"
+                    );
+                }
+            }
+            assert!(
+                guarded > 0,
+                "expected rounding > 4*near to exercise the margin guard"
+            );
         }
     }
 
