@@ -187,11 +187,37 @@ impl Bvh {
     /// less: `dist` is what the `i`th box holds is from `p`, no less than the box itself. As
     /// [`Bvh::least`] of a tree of the point alone, but with no queue of nodes: the nearer half of
     /// each is gone into first.
-    pub(crate) fn nearest_to(
+    pub(crate) fn nearest_to(&self, p: Point3, most: f64, dist: impl FnMut(usize) -> f64) -> f64 {
+        self.nearest_visiting(p, most, 0., dist, |_, _| {})
+    }
+
+    /// The same search, retaining boxes within `pad` of the final
+    /// distance. As the best distance only decreases, no box in the
+    /// final band can be pruned. Extra nodes never call `dist`: their
+    /// boxes are already farther than the current best.
+    pub(crate) fn nearest_band(
         &self,
         p: Point3,
         most: f64,
+        pad: f64,
+        dist: impl FnMut(usize) -> f64,
+    ) -> (f64, Vec<usize>) {
+        let mut hits = Vec::new();
+        let d = self.nearest_visiting(p, most, pad, dist, |i, g| hits.push((i, g)));
+        let kept = hits
+            .into_iter()
+            .filter_map(|(i, g)| (g <= d + pad).then_some(i))
+            .collect();
+        (d, kept)
+    }
+
+    fn nearest_visiting(
+        &self,
+        p: Point3,
+        most: f64,
+        pad: f64,
         mut dist: impl FnMut(usize) -> f64,
+        mut visit: impl FnMut(usize, f64),
     ) -> f64 {
         let mut best = most;
         if self.nodes.is_empty() {
@@ -207,7 +233,7 @@ impl Bvh {
         while top != 0 {
             top -= 1;
             let (g, n) = stack[top];
-            if g > best {
+            if g > best + pad {
                 continue;
             }
             match self.nodes[n].1 {
@@ -220,8 +246,12 @@ impl Bvh {
                 }
                 Node::Leaf(lo, hi) => {
                     for &i in &self.order[lo..hi] {
-                        if point_gap(&self.boxes[i], p) <= best {
+                        let g = point_gap(&self.boxes[i], p);
+                        if g <= best {
                             best = best.min(dist(i));
+                        }
+                        if g <= best + pad {
+                            visit(i, g);
                         }
                     }
                 }
@@ -840,6 +870,15 @@ mod tests {
                     let p = point() * 1.5;
                     let want = (0..count).map(|i| of(i, p)).fold(most, f64::min);
                     assert_eq!(tree.nearest_to(p, most, |i| of(i, p)), want);
+                    for pad in [0., 0.1, 1.] {
+                        let (d, mut got) = tree.nearest_band(p, most, pad, |i| of(i, p));
+                        assert_eq!(d.to_bits(), want.to_bits());
+                        let mut ids = Vec::new();
+                        tree.within(&Aabb { min: p, max: p }, want + pad, &mut ids);
+                        ids.sort_unstable();
+                        got.sort_unstable();
+                        assert_eq!(got, ids);
+                    }
                 }
             }
         }

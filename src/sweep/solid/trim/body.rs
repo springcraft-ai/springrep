@@ -790,7 +790,22 @@ impl<'a> Body<'a> {
 
     /// [`Body::nearest_within`], with the way the distance rises too.
     pub(crate) fn foot_within(&self, p: Point3, radius: f64) -> (f64, Option<Foot>) {
-        self.foot_at_distance(p, radius, self.coarse(p))
+        let mut last = self.last.get();
+        let first = p.dist(self.mesh.pieces[last].nearest(p));
+        let mut best = first;
+        let (coarse, found) =
+            self.mesh
+                .tree
+                .nearest_band(p, first, 2. * self.mesh.deflection, |i| {
+                    let d = p.dist(self.mesh.pieces[i].nearest(p));
+                    if d < best {
+                        best = d;
+                        last = i;
+                    }
+                    d
+                });
+        self.last.set(last);
+        self.foot_at_distance(p, radius, coarse, Some(found))
     }
 
     // In the independent witness no part names are prescribed. The
@@ -800,7 +815,7 @@ impl<'a> Body<'a> {
     pub(crate) fn wall_distance(&self, p: Point3, radius: f64, within: f64) -> (f64, bool) {
         let coarse = self.coarse(p);
         let first = self.last.get();
-        let d = self.foot_at_distance(p, radius, coarse).0.abs();
+        let d = self.foot_at_distance(p, radius, coarse, None).0.abs();
         let mut bb = Aabb::EMPTY;
         bb.add(p);
         let mut pieces = Vec::new();
@@ -825,7 +840,13 @@ impl<'a> Body<'a> {
         });
         (d, named)
     }
-    fn foot_at_distance(&self, p: Point3, radius: f64, coarse: f64) -> (f64, Option<Foot>) {
+    fn foot_at_distance(
+        &self,
+        p: Point3,
+        radius: f64,
+        coarse: f64,
+        found: Option<Vec<usize>>,
+    ) -> (f64, Option<Foot>) {
         let mut bb = Aabb::EMPTY;
         bb.add(p);
         let delta = self.mesh.deflection;
@@ -836,6 +857,8 @@ impl<'a> Body<'a> {
                 foot: None,
                 out: None,
             }
+        } else if let Some(found) = found {
+            self.candidate_foot(p, coarse, found)
         } else {
             self.exact_foot(p, &bb, coarse)
         };
@@ -985,6 +1008,10 @@ impl<'a> Body<'a> {
         self.mesh
             .tree
             .within(bb, coarse + 2.0 * self.mesh.deflection, &mut found);
+        self.candidate_foot(p, coarse, found)
+    }
+
+    fn candidate_foot(&self, p: Point3, coarse: f64, mut found: Vec<usize>) -> Near {
         if self.one_image(p, &found) {
             found.truncate(1);
         }

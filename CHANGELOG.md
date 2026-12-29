@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Sweep verification can collect nearby mesh pieces during the
+nearest-point search, avoiding a second tree traversal.
+
 Partial turns can join the grazing faces across a circular rim
 where both faces move tangent to themselves at the same instant.
 Turning a cone about a parallel axis keeps the conical walls
