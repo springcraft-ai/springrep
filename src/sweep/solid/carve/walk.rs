@@ -1478,9 +1478,39 @@ impl<'a> Net<'a> {
         Some((at(h)? - at(-h)?) * (0.5 / h))
     }
 
+    // On a circular latitude of two coaxial faces each normal is a
+    // constant combination of the radial and axial directions. A turn
+    // about a parallel axis has no axial velocity, so positive radial
+    // components make both normal rates positive multiples of one
+    // another. The common zero joins the two grazing sheets directly.
+    fn shared_latitude(&self, e: usize) -> bool {
+        let edge = &self.edges[e];
+        let (Curve::Circle(c), crate::sweep::Motion::Turn { axis, .. }) =
+            (&edge.curve, self.carve.motion)
+        else {
+            return false;
+        };
+        if !edge.convex || edge.side.is_some() || c.frame.z.cross(*axis) != Vec3::ZERO {
+            return false;
+        }
+        let y = edge.curve.eval(edge.range.0);
+        edge.faces.iter().all(|&f| {
+            let face = &self.faces[f];
+            let center = match &face.surface {
+                Surface::Cylinder(a) if a.frame.z.cross(*axis) == Vec3::ZERO => a.frame.origin,
+                Surface::Cone(a) if a.frame.z.cross(*axis) == Vec3::ZERO => a.frame.origin,
+                Surface::Sphere(a) => a.frame.origin,
+                _ => return false,
+            };
+            !face.held
+                && (center - c.frame.origin).cross(*axis) == Vec3::ZERO
+                && self.normal(f, y).dot(y - c.frame.origin) > tol::LINEAR
+        })
+    }
+
     /// Whether edge `e` sweeps a sheet that may bound the solid.
     fn sweeps(&self, e: usize) -> bool {
-        self.edges[e].convex && self.held_by(e).is_none()
+        self.edges[e].convex && self.held_by(e).is_none() && !self.shared_latitude(e)
     }
 
     /// The face a sheet of a held face is of: of several held in one surface the first.
@@ -2899,20 +2929,18 @@ impl<'a> Net<'a> {
                 out.extend(self.faces[f].edges.iter().map(|&e| (Con::Side(e), 0.0)));
             }
             SheetMap::Edge { .. } => {
-                let e = &self.edges[self.edge_of(s).unwrap()];
+                let k = self.edge_of(s).unwrap();
+                let e = &self.edges[k];
                 out.extend(ends);
                 if !e.closed {
                     out.extend([(Con::Par(e.range.0), 1.0), (Con::Par(e.range.1), -1.0)]);
                 }
                 // Along a smooth edge its faces' rates are one, but beside a held face.
-                let one = e.side.is_some() && !e.faces.iter().any(|&f| self.faces[f].held);
+                let one = (e.side.is_some() || self.shared_latitude(k))
+                    && !e.faces.iter().any(|&f| self.faces[f].held);
                 let n = if one { 1 } else { 2 };
                 let moved = e.faces[..n].iter().filter(|&&f| !self.faces[f].held);
-                out.extend(
-                    moved
-                        .flat_map(|&f| self.trim_rates(self.edge_of(s).unwrap(), f))
-                        .map(|c| (c, 0.0)),
-                );
+                out.extend(moved.flat_map(|&f| self.trim_rates(k, f)).map(|c| (c, 0.0)));
                 let stills = e.faces.iter().filter_map(|&f| self.faces[f].still);
                 out.extend(stills.map(|t| (Con::Tau(t), 0.0)));
             }
@@ -3043,13 +3071,18 @@ impl<'a> Net<'a> {
                         let k = self.edge_of(s).unwrap();
                         let e = &self.edges[k];
                         // Another of a face's grazing sheets goes on from each side of one's part.
-                        for f in e.faces.into_iter().filter(|&g| g == f || e.side.is_some()) {
+                        let shared = self.shared_latitude(k);
+                        for f in e
+                            .faces
+                            .into_iter()
+                            .filter(|&g| g == f || e.side.is_some() || shared)
+                        {
                             let cuts = self.at.face_sheets[f]
                                 .iter()
                                 .flat_map(|&s| self.own_cuts(s));
                             out.extend(cuts.map(|c| (0, c, 0.0)));
                         }
-                        if e.side.is_some() && self.eased(k).is_none() {
+                        if shared || (e.side.is_some() && self.eased(k).is_none()) {
                             // Both faces' grazing sheets run from it.
                             out.extend(e.faces.map(|f| (0, Con::Bend(f), 1.0)));
                         } else {
@@ -3352,7 +3385,7 @@ impl<'a> Net<'a> {
                             out.push(self.cap_sheet(f, end)?);
                         }
                     }
-                    if ed.convex && r[0] * r[1] < 0.0 {
+                    if ed.convex && r[0] * r[1] < 0.0 && !self.shared_latitude(e) {
                         out.push(s);
                     }
                 }
@@ -3425,7 +3458,9 @@ impl<'a> Net<'a> {
                     };
                     return Some(pair);
                 }
-                if ed.side.is_some() && self.eased(self.edge_of(s)?).is_none() {
+                if self.shared_latitude(self.edge_of(s)?)
+                    || (ed.side.is_some() && self.eased(self.edge_of(s)?).is_none())
+                {
                     // The point's path touches the one face on its way in and the other on its way
                     // out, and must bend away from both.
                     for g in ed.faces {
@@ -3640,7 +3675,7 @@ impl<'a> Net<'a> {
     // Rate reads the first inward derivative there (eased_con).
     // Keep the product factors separate on the cap itself.
     fn trim_rates(&self, e: usize, f: usize) -> Vec<Con> {
-        if self.edges[e].side.is_some() {
+        if self.edges[e].side.is_some() || self.shared_latitude(e) {
             vec![Con::Rate(f)]
         } else {
             self.grazing(f)
@@ -6410,7 +6445,7 @@ impl<'a> Net<'a> {
                         let on = self.trim_rates(e, g).into_iter();
                         out.extend(on.map(|c| (Sys::On(s, c), [q, q])));
                     }
-                } else if self.edges[e].side.is_some() {
+                } else if self.edges[e].side.is_some() || self.shared_latitude(e) {
                     out.push((Sys::On(s, Con::Rate(self.edges[e].faces[0])), [q, q]));
                 } else if self.edges[e].convex {
                     mine.push((s, q));

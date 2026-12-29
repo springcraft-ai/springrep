@@ -2071,6 +2071,37 @@ mod event_tests {
     }
 
     #[test]
+    fn a_turn_joins_the_grazing_faces_at_a_pointed_shafts_rim() {
+        let center = V::X * 6.;
+        let frame = Frame::new(center, -V::Y, V::X).unwrap();
+        let section = crate::profile::Profile::polygon(
+            &[
+                Vec2::ZERO,
+                Vec2::new(1., 1.),
+                Vec2::new(1., 3.),
+                Vec2::new(0., 3.),
+            ],
+            &["tip", "shaft", "end", "axis"],
+        );
+        let body = crate::sweep::revolve(&section, &frame, center, V::Z, TAU, "shaft").unwrap();
+        for angle in [PI / 2., -PI / 2.] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to: angle,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&swept);
+            // Each disk of radius r adds a band of width 2r along
+            // the arc of its centre. The tip's radius grows from 0 to 1.
+            let arc = center.norm() * angle.abs();
+            let want = PI / 3. + arc + 2. * (PI + 2. * arc);
+            volume_within(&swept, want, tol::LINEAR * want);
+        }
+    }
+
+    #[test]
     fn two_outer_edges_of_an_inclined_screw_share_a_cylinder() {
         let f = Frame::new(V::ZERO, V::new(1., 2., 2.), V::new(2., -2., 1.)).unwrap();
         let (b, c, w, height) = (2.5_f64, 3.5_f64, 0.5_f64, 1.);

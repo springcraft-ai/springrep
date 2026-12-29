@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Partial turns can join the grazing faces across a circular rim
+where both faces move tangent to themselves at the same instant.
+
 Axial edges swept around an inclined axis can share a cylindrical
 wall when their radii differ only by rounding. A plane's grazing
 line can retain a cylinder under a screw when its full length
