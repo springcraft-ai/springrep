@@ -313,6 +313,45 @@ fn a_sewn_miter_and_a_distant_root_cut_by_a_waist_can_share_a_call() {
 }
 
 #[test]
+fn a_bar_round_miters_at_a_disc_and_ends_on_a_rounded_upright() {
+    let a = 6_f64.atan2(8.);
+    let plate = Profile::outline(vec![
+        NamedSegment::arc(Vec2::ZERO, 10., a, 2. * (PI - a), "disc"),
+        line((8., -6.), (30., -6.), "side"),
+        line((30., -6.), (30., 6.), "end_wall"),
+        line((30., 6.), (8., 6.), "side"),
+    ]);
+    let sharp = Profile::rect(Vec2::new(24., 0.), 12., 12.);
+    let rounded = Profile::outline(vec![
+        line((20., -6.), (30., -6.), "right"),
+        line((30., -6.), (30., 6.), "far"),
+        line((30., 6.), (20., 6.), "left"),
+        NamedSegment::arc(Vec2::new(20., 4.), 2., FRAC_PI_2, FRAC_PI_2, "up"),
+        line((18., 4.), (18., -4.), "near"),
+        NamedSegment::arc(Vec2::new(20., -4.), 2., PI, FRAC_PI_2, "up"),
+    ]);
+    let plate = extrude(&plate, &Frame::WORLD, 12., "p").unwrap();
+    // Rounding the disc and mitering it into the sides takes the same amount off
+    // regardless of the uprights ten units away.
+    let taken = |block: &Profile| {
+        let block = extrude(block, &Frame::WORLD, 16., "b").unwrap();
+        let body = union(&plate, &block).unwrap();
+        let edges = [("p.end", "p.side"), ("p.end", "p.disc")];
+        let sides = fillet(&body, &edges[..1], 0.4, "f").unwrap();
+        let all = fillet(&body, &edges, 0.4, "f").unwrap();
+        sound(&all);
+        (
+            measure::volume(&sides) - measure::volume(&all),
+            measure::area(&sides) - measure::area(&all),
+        )
+    };
+    let (volume, area) = taken(&sharp);
+    let (v, a) = taken(&rounded);
+    near("volume taken", v, volume, 1e-8);
+    near("area lost", a, area, 1e-8);
+}
+
+#[test]
 fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
     // The lug's roots, R 2: along its side y = 10 from x = −30 to 0, and along its inner side
     // x = 0 from y = 10 to 15, where the plate's underside narrows to nothing between the root
