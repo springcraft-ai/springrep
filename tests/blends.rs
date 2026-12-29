@@ -743,6 +743,33 @@ fn chamfers_meeting_at_corners_are_mitered() {
 }
 
 #[test]
+fn chamfers_meet_where_a_round_end_kinks_slightly_inward_at_each_side() {
+    // The inset line and circle touch within tolerance at one end and cross at the other.
+    let sweep = PI + 1e-6 + 1e-3;
+    let arc = NamedSegment::arc(Vec2::ZERO, 5.0, -1e-6, sweep, "arc");
+    let (a, b) = (arc.segment.start(), arc.segment.end());
+    let v = Vec2::new;
+    let outline = Profile::outline(vec![
+        NamedSegment::line(v(b.x, -10.0), v(a.x, -10.0), "base"),
+        NamedSegment::line(v(a.x, -10.0), a, "right"),
+        arc,
+        NamedSegment::line(b, v(b.x, -10.0), "left"),
+    ]);
+    let plate = extrude(&outline, &Frame::WORLD, 5.0, "p").unwrap();
+    let top = ["p.base", "p.right", "p.arc", "p.left"].map(|side| ("p.end", side));
+    let out = chamfer(&plate, &top, 1.0, "c").unwrap();
+    // At inset d the section is a rectangle and a half disc, up to two slivers
+    // each at most 5·kink long and 5·(1 − cos(kink)) wide, under 1.3e-8 in area.
+    let width = a.x - b.x;
+    let section = |d: f64| (width - 2.0 * d) * (10.0 - d) + FRAC_PI_2 * (5.0 - d).powi(2);
+    let perimeter = width + 20.0 + a.y + b.y + 5.0 * sweep;
+    let volume = 4.0 * section(0.0) + (section(0.0) + 4.0 * section(0.5) + section(1.0)) / 6.0;
+    let area =
+        section(0.0) + section(1.0) + 4.0 * perimeter + 2f64.sqrt() * (section(0.0) - section(1.0));
+    assert_solid(&out, volume, area);
+}
+
+#[test]
 fn a_chamfer_ending_under_an_overhang_stops_at_its_end_face() {
     // A bar 14 × 20 × 40 with a web 14 × 19 × 10 on top, flush with it at x = 0, x = 14 and
     // y = 0, which leaves a strip of the bar's top 1 wide along y = 20. A chamfer of 4 on the bar's
