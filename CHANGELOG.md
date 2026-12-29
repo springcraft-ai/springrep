@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Boolean sewing now extends open revolution and B-spline surfaces polynomially
+when merging adjacent patches and checks that every kept edge of a merged face
+lies inside the chosen bounded surface's parameter domain (for spline, ruled,
+and open swept or revolved surfaces), trying each distinct surface in the group
+that matches every member before leaving the faces separate. Merging overlapping
+loft spans after a cut or union previously kept a shorter patch and left
+trimmed edges outside its written STEP domain (#1104).
+
 A tolerant STEP read now fits a midway curve, or drops an individual loose
 pcurve, when an edge's curve or pcurve stays within the file's stated
 uncertainty yet misses too far for a short neighbour edge ending at one of

@@ -310,13 +310,15 @@ impl Work<'_> {
                 if let [one] = group[..] {
                     return Ok(faces[one].clone());
                 }
-                sew::merge_group(&faces, group, &self.vtol, geoms, &slits).ok_or_else(|| {
-                    let e = Error::Numerical(
-                        "face split: the parts of a piece do not join across the face's seam"
-                            .into(),
-                    );
-                    self.at_faces(e, &[fi])
-                })
+                sew::merge_group(&faces, group, &self.vtol, geoms, &slits, |_, _| true).ok_or_else(
+                    || {
+                        let e = Error::Numerical(
+                            "face split: the parts of a piece do not join across the face's seam"
+                                .into(),
+                        );
+                        self.at_faces(e, &[fi])
+                    },
+                )
             })
             .collect()
     }

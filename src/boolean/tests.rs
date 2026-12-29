@@ -4059,3 +4059,169 @@ fn a_face_ending_in_a_tip_beside_a_pinch_is_cut_away_from_it() {
         }
     }
 }
+
+#[test]
+fn merging_bounded_nurbs_faces_keeps_a_covering_surface_or_stays_separate() {
+    use crate::loft::{Section, loft};
+    use crate::profile::Profile;
+
+    let assert_edges_within_surface_domain = |b: &Brep, label: &str| -> usize {
+        assert_eq!(crate::check::check(b), [], "{label}: check failed");
+        let mut bounded_nurbs = 0usize;
+        for fid in b.face_ids() {
+            let face = b.face(fid);
+            let ext = crate::topo::pcurve::extent(&face.surface);
+            if matches!(face.surface, Surface::Nurbs(_)) && ext.is_some() {
+                bounded_nurbs += 1;
+            }
+            for &lp in &face.loops {
+                for &cid in &b.lp(lp).coedges {
+                    let co = b.coedge(cid);
+                    let edge = b.edge(co.edge);
+                    let within = edge.curve.as_ref().map_or_else(
+                        || b.vertex_tolerance(edge.start),
+                        |_| b.edge_tolerance(co.edge),
+                    );
+                    let (t0, t1) = edge.range;
+                    let (from, to) = if co.reversed { (t1, t0) } else { (t0, t1) };
+                    let ts: Vec<f64> = (0..=crate::check::SAMPLES)
+                        .map(|i| from + (to - from) * i as f64 / crate::check::SAMPLES as f64)
+                        .collect();
+                    let uvs = b.coedge_uvs(cid, &ts);
+                    for (t, uv) in ts.iter().zip(&uvs) {
+                        let want = edge
+                            .curve
+                            .as_ref()
+                            .map_or_else(|| b.vertex(edge.start).point, |c| c.eval(*t));
+                        let clamped = match ext {
+                            Some((lo, hi)) => {
+                                Vec2::new(uv.x.clamp(lo.x, hi.x), uv.y.clamp(lo.y, hi.y))
+                            }
+                            None => *uv,
+                        };
+                        let d = face.surface.eval(clamped.x, clamped.y).dist(want);
+                        assert!(
+                            tol::within(d, within, want),
+                            "{label}: face {} coedge {} misses bounded surface by {d:e} mm (uv={uv:?}, ext={ext:?})",
+                            fid.index(),
+                            cid.index()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            bounded_nurbs > 0,
+            "{label}: expected at least one bounded NURBS face"
+        );
+        let step_bytes = crate::step::write(b, label).unwrap();
+        let re = crate::step::read_part(step_bytes.as_bytes(), label)
+            .unwrap_or_else(|e| panic!("{label}: STEP round-trip failed: {e}"));
+        assert_eq!(
+            crate::check::check(&re),
+            [],
+            "{label}: round-trip check failed"
+        );
+        bounded_nurbs
+    };
+
+    // Three-section ruled loft with a circular bore and rotated square outer loops so the bore is
+    // represented by two overlapping ruled NURBS patches (z in [-0.4, 4.4] and [3.6, 8.4]).
+    let square_with_bore = |z: f64, shift: usize| {
+        let mut pts = [
+            Vec2::new(12.0, -12.0),
+            Vec2::new(12.0, 12.0),
+            Vec2::new(-12.0, 12.0),
+            Vec2::new(-12.0, -12.0),
+        ];
+        pts.rotate_left(shift % 4);
+        let mut bore = Profile::circle(Vec2::ZERO, 6.0).loops;
+        bore[0].reverse();
+        let profile = Profile::polygon(&pts, &["w0", "w1", "w2", "w3"]).with_holes(bore);
+        Section::new(
+            profile,
+            Frame::new(Vec3::new(0.0, 0.0, z), Vec3::Z, Vec3::X).unwrap(),
+        )
+    };
+    let lofted = loft(
+        &[
+            square_with_bore(0.0, 0),
+            square_with_bore(4.0, 1),
+            square_with_bore(8.0, 2),
+        ],
+        true,
+        "loft",
+    )
+    .unwrap();
+    let cross_area = 24.0 * 24.0 - PI * 9.0;
+    for (z_cut, want_nurbs) in [(3.5, 2), (3.7, 1), (4.2, 1)] {
+        let cutter = block([-20.0, -20.0, -1.0], [20.0, 20.0, z_cut]);
+        let cut = difference(&lofted, &cutter).unwrap();
+        let nurbs = assert_edges_within_surface_domain(&cut, &format!("bore_cut_{z_cut}"));
+        assert_eq!(nurbs, want_nurbs, "z={z_cut}: bore NURBS face count");
+        let h = 8.0 - z_cut;
+        let want_v = cross_area * h;
+        let want_a = 2.0 * cross_area + (96.0 + 6.0 * PI) * h;
+        let (a, v) = measure::area_and_volume(&cut);
+        assert!((v - want_v).abs() <= 1e-4, "z={z_cut}: vol {v} vs {want_v}");
+        assert!(
+            (a - want_a).abs() <= 1e-4,
+            "z={z_cut}: area {a} vs {want_a}"
+        );
+    }
+
+    // Union of a short loft [3.7, 4.0] (lower index) with a tall loft [4.0, 8.0]: the merged bore
+    // must keep the upper surface that covers [3.7, 8.0] (merging into 1 NURBS face), not the
+    // short [3.67, 4.03] patch.
+    let short = loft(
+        &[square_with_bore(3.7, 0), square_with_bore(4.0, 1)],
+        true,
+        "short",
+    )
+    .unwrap();
+    let tall = loft(
+        &[square_with_bore(4.0, 1), square_with_bore(8.0, 2)],
+        true,
+        "tall",
+    )
+    .unwrap();
+    let joined = union(&short, &tall).unwrap();
+    let nurbs = assert_edges_within_surface_domain(&joined, "bore_union");
+    assert_eq!(nurbs, 1, "bore_union should merge onto the covering patch");
+    let (a, v) = measure::area_and_volume(&joined);
+    assert!((v - cross_area * 4.3).abs() <= 1e-4);
+    assert!((a - (2.0 * cross_area + (96.0 + 6.0 * PI) * 4.3)).abs() <= 1e-4);
+
+    // Three stacked patches [0, 3.7], [3.7, 3.95], [3.95, 8.0] combined in one union with the
+    // short middle patch as operand 0 so it becomes the union-find root of a 3-face group:
+    // neither [3.675, 3.975], [-0.37, 4.07], nor [3.545, 8.405] covers [0, 8] as-is, so
+    // `reaching()` extends the ruled NURBS cylinder polynomially to cover [0, 8] and merges
+    // all 3 into 1 valid NURBS face whose STEP domain contains every kept edge.
+    let mid = loft(
+        &[square_with_bore(3.7, 0), square_with_bore(3.95, 1)],
+        true,
+        "mid",
+    )
+    .unwrap();
+    let low = loft(
+        &[square_with_bore(0.0, 0), square_with_bore(3.7, 1)],
+        true,
+        "low",
+    )
+    .unwrap();
+    let high = loft(
+        &[square_with_bore(3.95, 1), square_with_bore(8.0, 2)],
+        true,
+        "high",
+    )
+    .unwrap();
+    let mut ends = low;
+    ends.append(&high);
+    let three_stack = union(&mid, &ends).unwrap();
+    let nurbs = assert_edges_within_surface_domain(&three_stack, "bore_three_stack_union");
+    assert_eq!(
+        nurbs, 1,
+        "three-stack ruled bore faces should merge onto an extended covering surface"
+    );
+    assert!((measure::volume(&three_stack) - cross_area * 8.0).abs() <= 1e-4);
+}

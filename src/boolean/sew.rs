@@ -17,7 +17,7 @@ use super::{
 use crate::{
     Error, Result, check,
     ctx::Ctx,
-    geom::{Curve, Extrusion, Surface},
+    geom::{Curve, Extrusion, NurbsSurface, Revolution, Surface, polynomial_ends},
     math::{Aabb, Point3, Vec2, Vec3},
     measure, tol,
     topo::{
@@ -423,38 +423,145 @@ pub(super) fn uv_affine(base: &Surface, m: &Surface) -> Option<UvAffine> {
         .then_some(map)
 }
 
-/// The surface of the first face of `group`, reaching over all of them, each face's parameters taken
-/// onto the first's by its map in `maps`. An extrusion is read only as far as its curve goes, so
-/// where another face lies past an end of an open spline, the spline's end is run on to it. `None`
-/// where the spline has no such form.
-fn reaching(faces: &[OutFace], group: &[usize], maps: &[UvAffine]) -> Option<Surface> {
-    let base = &faces[group[0]].surface;
-    let Surface::Extrusion(e) = base else {
-        return Some(base.clone());
+/// The surface of `group[base_pos]`, reaching over all of `group`, each face's parameters taken
+/// onto that surface by its map in `maps`. Where another face lies past an end of an open spline
+/// (an extrusion's curve, a revolution's meridian, or an open axis of a B-spline surface), that
+/// end is run on polynomially to cover it. `None` where no such extension exists.
+fn reaching(
+    faces: &[OutFace],
+    group: &[usize],
+    base_pos: usize,
+    maps: &[UvAffine],
+) -> Option<Surface> {
+    let base = &faces[group[base_pos]].surface;
+    let span_of = |axis: usize, (a, b): (f64, f64)| -> Option<(f64, f64)> {
+        let (mut from, mut to) = (a, b);
+        for (&m, map) in group.iter().zip(maps) {
+            if faces[m].surface == *base {
+                continue;
+            }
+            let (lo, hi) = param_box(&faces[m]);
+            for q in [lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)] {
+                let p = map.point(q);
+                let t = if axis == 0 { p.x } else { p.y };
+                (from, to) = (from.min(t), to.max(t));
+            }
+        }
+        let rounding = 1e-9 * (b - a);
+        (from < a - rounding || to > b + rounding).then_some((from, to))
     };
-    if e.curve.period().is_some() {
-        return Some(base.clone());
-    }
-    let (a, b) = e.curve.domain();
-    let (mut from, mut to) = (a, b);
-    for (&m, map) in group.iter().zip(maps) {
-        if faces[m].surface == *base {
-            continue;
+    match base {
+        Surface::Extrusion(e) if e.curve.period().is_none() => {
+            let Some((from, to)) = span_of(0, e.curve.domain()) else {
+                return Some(base.clone());
+            };
+            Some(Surface::Extrusion(Box::new(Extrusion {
+                curve: e.curve.run_on(from, to)?,
+                dir: e.dir,
+            })))
         }
-        let (lo, hi) = param_box(&faces[m]);
-        for q in [lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)] {
-            let u = map.point(q).x;
-            (from, to) = (from.min(u), to.max(u));
+        Surface::Revolution(r) if r.curve.period().is_none() => {
+            let Some((from, to)) = span_of(1, r.curve.domain()) else {
+                return Some(base.clone());
+            };
+            Some(Surface::Revolution(Box::new(Revolution {
+                curve: r.curve.run_on(from, to)?,
+                origin: r.origin,
+                axis: r.axis,
+            })))
         }
+        Surface::Nurbs(n) => {
+            let (du, dv) = n.domain();
+            let ext_u = n.u_period().is_none().then(|| span_of(0, du)).flatten();
+            let ext_v = n.v_period().is_none().then(|| span_of(1, dv)).flatten();
+            if ext_u.is_none() && ext_v.is_none() {
+                return Some(base.clone());
+            }
+            let (pu, pv) = n.degrees();
+            let (mut ku, mut kv) = (n.knots().0.to_vec(), n.knots().1.to_vec());
+            let (nu, nv) = n.counts();
+            let w = n.weights();
+            let mut net: Vec<[f64; 4]> = n
+                .control_points()
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let wi = w.map_or(1.0, |ws| ws[i]);
+                    [p.x * wi, p.y * wi, p.z * wi, wi]
+                })
+                .collect();
+            if let Some((from, to)) = ext_u {
+                let mut next = vec![[0.0; 4]; nu * nv];
+                let mut knots = Vec::new();
+                for j in 0..nv {
+                    let col: Vec<[f64; 4]> = (0..nu).map(|i| net[i * nv + j]).collect();
+                    let (k, moved) = polynomial_ends(pu, &ku, &col, from, to)?;
+                    for (i, q) in moved.into_iter().enumerate() {
+                        next[i * nv + j] = q;
+                    }
+                    knots = k;
+                }
+                ku = knots;
+                net = next;
+            }
+            if let Some((from, to)) = ext_v {
+                let mut next = Vec::with_capacity(nu * nv);
+                let mut knots = Vec::new();
+                for row in net.chunks(nv) {
+                    let (k, moved) = polynomial_ends(pv, &kv, row, from, to)?;
+                    next.extend(moved);
+                    knots = k;
+                }
+                kv = knots;
+                net = next;
+            }
+            if net.iter().any(|q| !(q[3] > 0.0 && q[3].is_finite())) {
+                return None;
+            }
+            let weights = w.map(|_| net.iter().map(|q| q[3]).collect());
+            let ctrl = net
+                .iter()
+                .map(|q| Vec3::new(q[0], q[1], q[2]) / q[3])
+                .collect();
+            let wide = NurbsSurface::restore(
+                (pu, pv),
+                (ku, kv),
+                (nu, nv),
+                ctrl,
+                weights,
+                (n.u_period(), n.v_period()),
+            )
+            .ok()?;
+            Some(Surface::Nurbs(Box::new(wide)))
+        }
+        _ => Some(base.clone()),
     }
-    let rounding = 1e-9 * (b - a);
-    if from >= a - rounding && to <= b + rounding {
-        return Some(base.clone());
+}
+
+/// Parameter bounds along every non-periodic bounded axis of `s`; `None` for unbounded or
+/// periodic analytic surfaces.
+fn surface_extent(s: &Surface) -> Option<(Vec2, Vec2)> {
+    match s {
+        Surface::Nurbs(_) => extent(s).filter(|&(lo, hi)| {
+            lo.x.is_finite() || hi.x.is_finite() || lo.y.is_finite() || hi.y.is_finite()
+        }),
+        Surface::Ruled(_) => Some((Vec2::ZERO, Vec2::new(1.0, 1.0))),
+        Surface::Extrusion(e) if e.curve.period().is_none() => {
+            let (lo, hi) = e.curve.domain();
+            (lo.is_finite() && hi.is_finite()).then_some((
+                Vec2::new(lo, f64::NEG_INFINITY),
+                Vec2::new(hi, f64::INFINITY),
+            ))
+        }
+        Surface::Revolution(r) if r.curve.period().is_none() => {
+            let (lo, hi) = r.curve.domain();
+            (lo.is_finite() && hi.is_finite()).then_some((
+                Vec2::new(f64::NEG_INFINITY, lo),
+                Vec2::new(f64::INFINITY, hi),
+            ))
+        }
+        _ => None,
     }
-    Some(Surface::Extrusion(Box::new(Extrusion {
-        curve: e.curve.run_on(from, to)?,
-        dir: e.dir,
-    })))
 }
 
 /// The box of `face` in its surface's parameters: of points along its trims, grown by a tenth for
@@ -477,6 +584,10 @@ fn param_box(face: &OutFace) -> (Vec2, Vec2) {
             let (a, b) = e.curve.domain();
             (Vec2::new(a, lo.y), Vec2::new(b, hi.y))
         }
+        Surface::Revolution(r) if r.curve.period().is_none() => {
+            let (a, b) = r.curve.domain();
+            (Vec2::new(lo.x, a), Vec2::new(hi.x, b))
+        }
         _ => extent(s).unwrap_or((lo, hi)),
     };
     (
@@ -485,17 +596,54 @@ fn param_box(face: &OutFace) -> (Vec2, Vec2) {
     )
 }
 
-/// The faces of `group` as one face on the first's surface, or `None` when they do not make one
-/// face with closed parameter-plane loops and a single outer loop. Each member is mapped onto the
-/// first's parameters and moved by whole periods to meet its neighbours; an edge two members share
-/// at one place in the parameter plane is inside the merged face, and one they share a period
-/// apart is its seam. `None` too where an edge of a member on another surface lies off the
-/// first's by more than the edge's tolerance: two surfaces within the tolerance of each other are
-/// one domain, but a member's edges lie on its own surface, and on the first's only to within the
-/// gap between the two, which alone can take up the whole tolerance.
+/// The faces of `group` as one face on a member's surface that covers every kept edge within
+/// tolerance, or `None` when no member's surface yields one face with closed parameter-plane loops
+/// and a single outer loop. Each member is mapped onto the chosen surface's parameters and moved by
+/// whole periods to meet its neighbours; an edge two members share at one place in the parameter
+/// plane is inside the merged face, and one they share a period apart is its seam. `None` too where
+/// an edge lies outside a bounded surface's domain or off the surface by more than its tolerance:
+/// two surfaces within the tolerance of each other are one domain, but a member's edges lie on its
+/// own surface, and on another's only within that surface's parameter domain and to within the gap
+/// between the two.
 pub(super) fn merge_group(
     faces: &[OutFace],
     group: &[usize],
+    vtol: &[f64],
+    pieces: &[PieceGeom],
+    contact: &BTreeSet<usize>,
+    same: impl Fn(usize, usize) -> bool,
+) -> Option<OutFace> {
+    if let Some(merged) = merge_group_on(faces, group, 0, vtol, pieces, contact) {
+        return Some(merged);
+    }
+    // On a bounded surface (such as one span of a multi-section ruled NURBS loft), the first
+    // member's patch may end before another member's edges while a different member's surface in
+    // the group covers all of them. Try each distinct member surface that agrees with every other
+    // member before keeping the faces separate.
+    surface_extent(&faces[group[0]].surface)?;
+    for base_pos in 1..group.len() {
+        let base_idx = group[base_pos];
+        let cand = &faces[base_idx].surface;
+        if group[..base_pos]
+            .iter()
+            .any(|&prev| faces[prev].surface == *cand)
+        {
+            continue;
+        }
+        if !group.iter().all(|&m| m == base_idx || same(base_idx, m)) {
+            continue;
+        }
+        if let Some(merged) = merge_group_on(faces, group, base_pos, vtol, pieces, contact) {
+            return Some(merged);
+        }
+    }
+    None
+}
+
+fn merge_group_on(
+    faces: &[OutFace],
+    group: &[usize],
+    base_pos: usize,
     vtol: &[f64],
     pieces: &[PieceGeom],
     contact: &BTreeSet<usize>,
@@ -503,11 +651,11 @@ pub(super) fn merge_group(
     // An imported vertex's edges end anywhere in its sphere, so their images part by up to twice
     // its tolerance.
     let gap = |v: usize| vtol.get(v).map_or(1e-5, |&t| (2.0 * t).max(1e-5));
-    let base = &faces[group[0]];
+    let base = &faces[group[base_pos]];
     let maps: Vec<UvAffine> = (group.iter())
         .map(|&m| uv_affine(&base.surface, &faces[m].surface))
         .collect::<Option<_>>()?;
-    let surface = reaching(faces, group, &maps)?;
+    let surface = reaching(faces, group, base_pos, &maps)?;
     let s = &surface;
     let members: Vec<Vec<Trim>> = (group.iter().zip(&maps))
         .map(|(&m, map)| {
@@ -523,8 +671,8 @@ pub(super) fn merge_group(
         }
     }
     let mut shift: Vec<Option<Vec2>> = vec![None; members.len()];
-    shift[0] = Some(Vec2::ZERO);
-    let mut queue = vec![0];
+    shift[base_pos] = Some(Vec2::ZERO);
+    let mut queue = vec![base_pos];
     while let Some(k) = queue.pop() {
         let sk = shift[k].expect("queued members are placed");
         for (i, t) in members[k].iter().enumerate() {
@@ -540,11 +688,11 @@ pub(super) fn merge_group(
         }
     }
     let mut trims: Vec<Trim> = Vec::new();
-    // Whether each trim is carried over from another surface than the first's.
+    // Whether each trim is carried over from another surface than the chosen one.
     let mut moved: Vec<bool> = Vec::new();
     for (k, ts) in members.iter().enumerate() {
         let d = shift[k]?;
-        let other = faces[group[k]].surface != base.surface;
+        let other = faces[group[k]].surface != *s;
         for t in ts {
             let mut t = t.clone();
             t.uv0 = t.uv0 + d;
@@ -568,12 +716,15 @@ pub(super) fn merge_group(
             }
         }
     }
+    let bounded = surface_extent(s).is_some();
     let trims: Vec<Trim> = trims
         .into_iter()
         .zip(inside)
         .zip(moved)
         .filter(|((_, i), _)| !*i)
-        .map(|((t, _), m)| (!m || on_surface(s, &t, pieces[t.piece].tol)).then_some(t))
+        .map(|((t, _), m)| {
+            ((!m && !bounded) || on_surface(s, &t, pieces[t.piece].tol, m)).then_some(t)
+        })
         .collect::<Option<_>>()?;
     let mut used = vec![false; trims.len()];
     let mut loops: Vec<Vec<Trim>> = Vec::new();
@@ -637,15 +788,45 @@ pub(super) fn merge_group(
     })
 }
 
-/// Whether `t`'s image on `s` lies within `within` of its curve, at as many points as the checker
-/// tests a coedge at.
-fn on_surface(s: &Surface, t: &Trim, within: f64) -> bool {
-    let Some(c) = &t.curve else { return true };
+/// Whether `t`'s image on `s` lies inside `s`'s parameter domain and within `within` of its curve,
+/// at as many points as the checker tests a coedge at.
+fn on_surface(s: &Surface, t: &Trim, within: f64, moved: bool) -> bool {
+    let ext = surface_extent(s);
+    let in_domain = |uv: Vec2| match ext {
+        Some((lo, hi)) => {
+            let in_axis = |val: f64, a: f64, b: f64| {
+                if !a.is_finite() || !b.is_finite() {
+                    return true;
+                }
+                let pad = 1e-6 * (b - a).abs().max(1.0);
+                val >= a - pad && val <= b + pad
+            };
+            in_axis(uv.x, lo.x, hi.x) && in_axis(uv.y, lo.y, hi.y)
+        }
+        None => true,
+    };
+    let clamp_uv = |uv: Vec2| match ext {
+        Some((lo, hi)) => Vec2::new(uv.x.clamp(lo.x, hi.x), uv.y.clamp(lo.y, hi.y)),
+        None => uv,
+    };
+    let Some(c) = &t.curve else {
+        return [t.uv0, t.uv1].into_iter().all(|uv| {
+            if !in_domain(uv) {
+                return false;
+            }
+            let clamped = clamp_uv(uv);
+            tol::within(s.eval(clamped.x, clamped.y).dist(t.pole), within, t.pole)
+        });
+    };
     let n = check::SAMPLES;
     let uvs = t.polyline(s, n);
-    uvs.iter().enumerate().all(|(j, uv)| {
+    uvs.iter().enumerate().all(|(j, &uv)| {
+        if moved && !in_domain(uv) {
+            return false;
+        }
         let want = c.eval(t.param(j as f64 / n as f64));
-        tol::within(s.eval(uv.x, uv.y).dist(want), within, want)
+        let clamped = clamp_uv(uv);
+        tol::within(s.eval(clamped.x, clamped.y).dist(want), within, want)
     })
 }
 
@@ -677,7 +858,8 @@ pub(super) fn merge_same_domain(
     // Told once of each two, which the uses, the pairs of them and the groups all ask of.
     let told: RefCell<HashMap<(usize, usize), bool>> = RefCell::default();
     let same = |f: usize, g: usize| {
-        if let Some(&same) = told.borrow().get(&(f, g)) {
+        let key = (f.min(g), f.max(g));
+        if let Some(&same) = told.borrow().get(&key) {
             return same;
         }
         let (sf, sg) = (&faces[f].surface, &faces[g].surface);
@@ -689,7 +871,7 @@ pub(super) fn merge_same_domain(
         } else {
             sf == sg || same_domain_faces(domain(f), domain(g))
         };
-        told.borrow_mut().insert((f, g), same);
+        told.borrow_mut().insert(key, same);
         same
     };
     let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
@@ -760,7 +942,7 @@ pub(super) fn merge_same_domain(
             out.push(faces[g[0]].clone());
             continue;
         }
-        match merge_group(&faces, g, vtol, pieces, &contact) {
+        match merge_group(&faces, g, vtol, pieces, &contact, same) {
             Some(f) => out.push(f),
             None => out.extend(g.iter().map(|&i| faces[i].clone())),
         }
