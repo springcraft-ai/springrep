@@ -13,6 +13,9 @@ on the turned bar in the orbit and trace comparison.
 Sweep verification now checks for cancellation between cells
 even when a worker has a large batch left to check.
 
+Fitting a swept surface skips groups of boundary chords whose
+height range puts them clear of a sample and its neighbourhood.
+
 Two straight edges parallel to a screw axis can now share a
 cylindrical wall where their paths overlap on two neighbouring
 turns. Each edge must be shorter than the pitch.

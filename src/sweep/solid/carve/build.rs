@@ -442,34 +442,88 @@ impl Region {
             })
         })
     }
+}
 
-    /// Whether some of it lies in the box `h` either way about `q`.
+/// Consecutive chords of the fitted region, with the range of heights
+/// over each half in a balanced tree. Keep them in traversal order.
+struct FitBorder {
+    sides: Vec<(Vec2, Vec2)>,
+    heights: Vec<(f64, f64)>,
+}
+
+impl FitBorder {
+    fn new(sides: Vec<(Vec2, Vec2)>) -> Self {
+        fn span(sides: &[(Vec2, Vec2)], heights: &mut [(f64, f64)]) -> (f64, f64) {
+            if let [(a, b)] = sides {
+                return if a.y.is_finite() && b.y.is_finite() {
+                    (a.y.min(b.y), a.y.max(b.y))
+                } else {
+                    (f64::NEG_INFINITY, f64::INFINITY)
+                };
+            }
+            let mid = sides.len() / 2;
+            let (a, b) = sides.split_at(mid);
+            let (left, right) = heights[1..].split_at_mut(mid - 1);
+            let (l, h) = span(a, left);
+            let (r, s) = span(b, right);
+            heights[0] = (l.min(r), h.max(s));
+            heights[0]
+        }
+        let mut heights = vec![(0., 0.); sides.len().saturating_sub(1)];
+        if !sides.is_empty() {
+            span(&sides, &mut heights);
+        }
+        Self { sides, heights }
+    }
+
+    /// Whether some of the region lies in the box `h` either way about `q`.
     fn enters(&self, q: Vec2, h: Vec2) -> bool {
         let mut inside = false;
-        for line in &self.lines {
-            for (k, a) in line.iter().enumerate() {
-                let (a, b) = (*a - q, line[(k + 1) % line.len()] - q);
-                if (a.y > 0.0) != (b.y > 0.0) && a.x - a.y * (b.x - a.x) / (b.y - a.y) > 0.0 {
-                    inside = !inside;
-                }
-                // The chord, cut to the box: its share that is within each way's sides.
-                let (mut from, mut to) = (0.0f64, 1.0f64);
-                for (a, b, h) in [(a.x, b.x, h.x), (a.y, b.y, h.y)] {
-                    if a == b {
-                        if a.abs() > h {
-                            to = -1.0;
-                        }
-                        continue;
+        Self::visit(&self.sides, &self.heights, q, h, &mut inside) || inside
+    }
+
+    fn visit(
+        sides: &[(Vec2, Vec2)],
+        heights: &[(f64, f64)],
+        q: Vec2,
+        h: Vec2,
+        inside: &mut bool,
+    ) -> bool {
+        if let Some(&(lo, hi)) = heights.first() {
+            let (lo, hi) = (lo - q.y, hi - q.y);
+            // A group wholly above or below cannot cross the horizontal
+            // ray. Require its gap to exceed its own height too: in the
+            // clip below, even after rounding, both numerators then
+            // exceed the denominator in magnitude and have the same sign.
+            if lo.max(-hi) - h.y > hi - lo {
+                return false;
+            }
+            let mid = sides.len() / 2;
+            return Self::visit(&sides[..mid], &heights[1..mid], q, h, inside)
+                || Self::visit(&sides[mid..], &heights[mid..], q, h, inside);
+        }
+        for &(a, b) in sides {
+            let (a, b) = (a - q, b - q);
+            if (a.y > 0.0) != (b.y > 0.0) && a.x - a.y * (b.x - a.x) / (b.y - a.y) > 0.0 {
+                *inside = !*inside;
+            }
+            // The chord, cut to the box: its share that is within each way's sides.
+            let (mut from, mut to) = (0.0f64, 1.0f64);
+            for (a, b, h) in [(a.x, b.x, h.x), (a.y, b.y, h.y)] {
+                if a == b {
+                    if a.abs() > h {
+                        to = -1.0;
                     }
-                    let (s, t) = ((-h - a) / (b - a), (h - a) / (b - a));
-                    (from, to) = (from.max(s.min(t)), to.min(s.max(t)));
+                    continue;
                 }
-                if from <= to {
-                    return true;
-                }
+                let (s, t) = ((-h - a) / (b - a), (h - a) / (b - a));
+                (from, to) = (from.max(s.min(t)), to.min(s.max(t)));
+            }
+            if from <= to {
+                return true;
             }
         }
-        inside
+        false
     }
 }
 
@@ -3252,14 +3306,16 @@ impl Net<'_> {
     /// derivatives jump. Its places are read on the threads of `hands` free at each round.
     fn fitted(laid: &Laid, size: f64, drops: &[Vec2], hands: &threads::Budget) -> Result<Surface> {
         let (sh, lean) = (laid.sh, laid.lean);
-        let to = |qs: &[Vec2]| -> Vec<Vec2> { qs.iter().map(|&q| lean.to(q)).collect() };
-        let r = Region {
-            sheet: laid.r.sheet,
-            rings: Vec::new(),
-            lines: laid.r.lines.iter().map(|l| to(l)).collect(),
-        };
+        let border = FitBorder::new(
+            laid.r
+                .lines
+                .iter()
+                .flat_map(|l| ring_sides(l))
+                .map(|(a, b)| (lean.to(a), lean.to(b)))
+                .collect(),
+        );
         let (lo, hi) = laid.leant();
-        let drops = &to(drops)[..];
+        let drops = &drops.iter().map(|&q| lean.to(q)).collect::<Vec<_>>()[..];
         if let SheetMap::Edge { curve } = &sh.map
             && lean.is_none()
         {
@@ -3279,7 +3335,7 @@ impl Net<'_> {
         // through whatever is there, unchecked. The border itself is checked where the curves
         // along it are drawn on the surface.
         // Off the region the sheet may run off, or end: only what comes near it is held to the map.
-        let care = |q: Vec2, h: Vec2| r.enters(q, h);
+        let care = |q: Vec2, h: Vec2| border.enters(q, h);
         // An envelope's normal is its face's, so its rank drops where one factor is nothing: along
         // a curve, its fold, which the fit's own is held to at the corners. A moving edge's drops at
         // places alone, which the fit's are held to.
@@ -5602,6 +5658,38 @@ fn through_saddles(net: &Net, faces: &mut [OutFace], pieces: &mut Vec<PieceGeom>
 mod tests {
     use super::*;
     include!("corner_test.rs");
+
+    #[test]
+    fn fitting_visits_the_same_boxes_with_or_without_height_bounds() {
+        let ring = |n, radius| {
+            (0..n)
+                .map(|i| {
+                    let t = 2. * PI * f64::from(i) / f64::from(n);
+                    Vec2::new(t.cos(), t.sin()) * radius
+                })
+                .collect::<Vec<_>>()
+        };
+        let rings = [ring(63, 2.), ring(16, 1.)];
+        let border = FitBorder::new(rings.iter().flat_map(|l| ring_sides(l)).collect());
+        let compare = |p, h| {
+            let mut inside = false;
+            let all = FitBorder::visit(&border.sides, &[], p, h, &mut inside) || inside;
+            assert_eq!(border.enters(p, h), all, "{p:?} {h:?}");
+        };
+        for i in -20..=20 {
+            for j in -20..=20 {
+                for h in [Vec2::ZERO, Vec2::new(0.12, 0.17), Vec2::new(1., 0.)] {
+                    compare(Vec2::new(f64::from(i), f64::from(j)) * 0.125, h);
+                }
+            }
+        }
+        for &p in rings.iter().flatten() {
+            for y in [p.y.next_down(), p.y, p.y.next_up()] {
+                compare(Vec2::new(p.x, y), Vec2::ZERO);
+                compare(Vec2::new(p.x, y + 1.), Vec2::new(0., 1.));
+            }
+        }
+    }
 
     #[test]
     fn winding_indices_need_distinct_neighbours() {
