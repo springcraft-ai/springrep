@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+When checking a swept solid, triangles on the same face can
+share a projection if their parameter ranges show they all
+choose the same point in the same turn of the surface.
+
 Sweep verification now checks for cancellation between cells
 even when a worker has a large batch left to check.
 

@@ -27,7 +27,7 @@ use crate::{
     math::{Aabb, Point3, Vec2, Vec3},
     mesh::{
         self,
-        bvh::{Bvh, on_segment, on_triangle},
+        bvh::{Bvh, box_gap, on_segment, on_triangle},
     },
     rays::Rays,
     tol,
@@ -117,6 +117,7 @@ impl Runs {
 
 /// The pieces of one solid and their search tree, shared by its depth readers.
 struct SearchMesh {
+    groups: OnceLock<Groups>,
     pieces: Vec<Piece>,
     /// The parameters each chord runs over on its edge, by piece past the triangles.
     spans: Vec<(f64, f64)>,
@@ -132,6 +133,13 @@ struct SearchMesh {
     closed: bool,
     /// Its faces' and edges' own pieces, found when a reader first asks for them.
     runs: OnceLock<Runs>,
+}
+
+/// Each group's spatial box encloses all its pieces. Alongside it
+/// are the face and bounds of their hints, or no face for chords.
+struct Groups {
+    tree: Bvh,
+    hints: Vec<(Option<FaceId>, Vec2, Vec2)>,
 }
 
 /// A solid, ready to say how deep it holds each point.
@@ -347,6 +355,7 @@ impl<'a> Body<'a> {
             })
             .collect();
         Some(Arc::new(SearchMesh {
+            groups: OnceLock::new(),
             middles,
             spans,
             closed: closes(&pieces),
@@ -985,47 +994,139 @@ impl<'a> Body<'a> {
 
     /// [`Body::exact`], with the nearest point found and its part.
     fn exact_foot(&self, p: Point3, bb: &Aabb, coarse: f64) -> Near {
+        let reach = coarse + 2.0 * self.mesh.deflection;
+        if let Some((f, uv)) = self.common_image(p, bb, reach) {
+            return self
+                .image_foot(p, f, uv, f64::INFINITY)
+                .unwrap_or_else(|| self.mesh_bound(coarse));
+        }
         let mut found = Vec::new();
-        self.mesh
-            .tree
-            .within(bb, coarse + 2.0 * self.mesh.deflection, &mut found);
-        if self.one_image(p, &found) {
-            found.truncate(1);
+        self.mesh.tree.within(bb, reach, &mut found);
+        if let Some((f, uv)) = self.one_image(p, &found) {
+            return self
+                .image_foot(p, f, uv, f64::INFINITY)
+                .unwrap_or_else(|| self.mesh_bound(coarse));
         }
         self.ordered_foot(p, coarse, found)
+    }
+
+    // The same test as one_image on a superset. Every box within reach
+    // belongs to a group within reach, and we require one actual hit.
+    fn common_image(&self, p: Point3, bb: &Aabb, reach: f64) -> Option<(FaceId, Vec2)> {
+        let mesh = &self.mesh;
+        let j = self.last.get();
+        let Piece::Tri(f, _) = mesh.pieces[j] else {
+            return None;
+        };
+        if box_gap(&mesh.tree.boxes()[j], bb) > reach {
+            return None;
+        }
+        let groups = mesh.groups.get_or_init(|| {
+            let mut ids = HashMap::default();
+            let mut hints = Vec::new();
+            let mut boxes = Vec::new();
+            for (k, piece) in mesh.pieces.iter().enumerate() {
+                let (face, hint, u, v) = match piece {
+                    Piece::Tri(g, _) => {
+                        let t = &self.b.face(*g).surface;
+                        let h = mesh.middles[k];
+                        // Quadrants keep hints together well inside a
+                        // half period. Only the actual extrema decide.
+                        let quadrant = |x: f64, period: Option<f64>| {
+                            period.map_or(0, |t| (4. * x / t).floor() as i64)
+                        };
+                        (
+                            Some(*g),
+                            h,
+                            quadrant(h.x, t.u_period()),
+                            quadrant(h.y, t.v_period()),
+                        )
+                    }
+                    Piece::Chord(e, _) => (None, Vec2::ZERO, e.index() as i64, 0),
+                };
+                let id = *ids.entry((face, u, v)).or_insert_with(|| {
+                    boxes.push(Aabb::EMPTY);
+                    hints.push((face, hint, hint));
+                    hints.len() - 1
+                });
+                boxes[id].union(&mesh.tree.boxes()[k]);
+                hints[id].1 = hints[id].1.min(hint);
+                hints[id].2 = hints[id].2.max(hint);
+            }
+            Groups {
+                tree: Bvh::of_boxes(boxes),
+                hints,
+            }
+        });
+        let mut near = Vec::new();
+        groups.tree.within(bb, reach, &mut near);
+        let mut lo = mesh.middles[j];
+        let mut hi = lo;
+        for k in near {
+            let (face, a, b) = groups.hints[k];
+            if face != Some(f) {
+                return None;
+            }
+            lo = lo.min(a);
+            hi = hi.max(b);
+        }
+        Self::same_lift(&self.b.face(f).surface, p, lo, hi).map(|uv| (f, uv))
     }
 
     // The first triangle in distance order supplies a foot before any
     // distance cutoff. If every candidate gives that very same image,
     // every later triangle would be skipped as a duplicate. Any one
     // then suffices, including when the trim rejects the image.
-    fn one_image(&self, p: Point3, found: &[usize]) -> bool {
-        let &[j, _, ..] = found else { return false };
+    fn one_image(&self, p: Point3, found: &[usize]) -> Option<(FaceId, Vec2)> {
+        let &j = found.first()?;
         let Piece::Tri(f, _) = self.mesh.pieces[j] else {
-            return false;
+            return None;
         };
         let s = &self.b.face(f).surface;
         let mut lo = self.mesh.middles[j];
         let mut hi = lo;
         for &i in &found[1..] {
             if !matches!(self.mesh.pieces[i], Piece::Tri(g, _) if g == f) {
-                return false;
+                return None;
             }
             let h = self.mesh.middles[i];
             lo = Vec2::new(lo.x.min(h.x), lo.y.min(h.y));
             hi = Vec2::new(hi.x.max(h.x), hi.y.max(h.y));
         }
-        let Some((raw, su)) = s.shared_projection(p) else {
-            return false;
-        };
+        Self::same_lift(s, p, lo, hi).map(|uv| (f, uv))
+    }
+
+    fn same_lift(s: &Surface, p: Point3, lo: Vec2, hi: Vec2) -> Option<Vec2> {
+        let (raw, su) = s.shared_projection(p)?;
         // Away from a pole, each period shift is monotone in its
         // hint coordinate. At a pole the longitude can be arbitrary.
         if su.norm() <= tol::LINEAR {
-            return false;
+            return None;
         }
         let a = s.toward(raw, lo, su);
         let b = s.toward(raw, hi, su);
-        a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits()
+        (a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits()).then_some(a)
+    }
+
+    fn image_foot(&self, p: Point3, f: FaceId, uv: Vec2, best: f64) -> Option<Near> {
+        let face = self.b.face(f);
+        let s = &face.surface;
+        let q = s.eval(uv.x, uv.y);
+        let d = p.dist(q);
+        if d < best && self.within(f, uv) {
+            let n = s.normal(uv.x, uv.y);
+            let n = if face.reversed { -n } else { n };
+            let along = (p - q).dot(n);
+            let clear = !held_back(s, uv);
+            Some(Near {
+                d,
+                foot: Some((q, Part::Face(f))),
+                behind: (along != 0.0 && clear).then_some(along < 0.0),
+                out: clear.then_some(n),
+            })
+        } else {
+            None
+        }
     }
 
     fn ordered_foot(&self, p: Point3, coarse: f64, found: Vec<usize>) -> Near {
@@ -1062,18 +1163,8 @@ impl<'a> Body<'a> {
                         continue;
                     }
                     feet.push((*f, uv));
-                    let q = s.eval(uv.x, uv.y);
-                    let d = p.dist(q);
-                    if d < best && self.within(*f, uv) {
-                        best = d;
-                        foot = Some((q, Part::Face(*f)));
-                        let face = self.b.face(*f);
-                        let n = s.normal(uv.x, uv.y);
-                        let n = if face.reversed { -n } else { n };
-                        let along = (p - q).dot(n);
-                        let clear = !held_back(s, uv);
-                        behind = (along != 0.0 && clear).then_some(along < 0.0);
-                        out = clear.then_some(n);
+                    if let Some(hit) = self.image_foot(p, *f, uv, best) {
+                        (best, foot, behind, out) = (hit.d, hit.foot, hit.behind, hit.out);
                     }
                 }
                 Piece::Chord(e, _) => {
@@ -1098,12 +1189,16 @@ impl<'a> Body<'a> {
                 out,
             }
         } else {
-            Near {
-                d: (coarse - self.mesh.deflection).max(0.0),
-                behind: None,
-                foot: None,
-                out: None,
-            }
+            self.mesh_bound(coarse)
+        }
+    }
+
+    fn mesh_bound(&self, coarse: f64) -> Near {
+        Near {
+            d: (coarse - self.mesh.deflection).max(0.0),
+            behind: None,
+            foot: None,
+            out: None,
         }
     }
 }
@@ -1122,6 +1217,7 @@ fn a_single_image_gives_the_same_foot_as_all_triangles_in_order() {
         )
     };
     let mut single = 0;
+    let mut grouped = 0;
     for i in 0..16 {
         for j in 0..16 {
             let (s, c) = (i as f64 * std::f64::consts::TAU / 16.).sin_cos();
@@ -1135,7 +1231,12 @@ fn a_single_image_gives_the_same_foot_as_all_triangles_in_order() {
                 body.mesh
                     .tree
                     .within(&bb, coarse + 2. * body.mesh.deflection, &mut found);
-                single += usize::from(body.one_image(p, &found));
+                single += usize::from(body.one_image(p, &found).is_some());
+                if let Some(hit) = body.common_image(p, &bb, coarse + 2. * body.mesh.deflection) {
+                    assert!(found.contains(&body.last.get()));
+                    assert_eq!(Some(hit), body.one_image(p, &found));
+                    grouped += 1;
+                }
                 assert_eq!(
                     read(body.exact_foot(p, &bb, coarse)),
                     read(body.ordered_foot(p, coarse, found))
@@ -1144,4 +1245,49 @@ fn a_single_image_gives_the_same_foot_as_all_triangles_in_order() {
         }
     }
     assert!(single > 0 && single < 512);
+    assert!(grouped > 0);
+}
+
+#[test]
+fn projected_feet_match_the_ordered_search_at_poles_rims_and_corners() {
+    use crate::{math::Frame, primitive};
+    let bits = |v: Vec3| v.to_array().map(f64::to_bits);
+    let read = |n: Near| {
+        (
+            n.d.to_bits(),
+            n.behind,
+            n.foot.map(|(p, f)| (bits(p), f)),
+            n.out.map(bits),
+        )
+    };
+    let frame = &Frame::WORLD;
+    for solid in [
+        primitive::sphere(frame, 1., "sphere").unwrap(),
+        primitive::cylinder(frame, 1., 1., "cylinder").unwrap(),
+        primitive::block(frame, Vec3::new(1., 1., 1.), "block").unwrap(),
+    ] {
+        let readers = Body::readers(&solid).unwrap();
+        let (body, reference) = (readers().unwrap(), readers().unwrap());
+        let e = tol::LINEAR;
+        let coords = [-1., -e, 0., e, 0.5, 1. - e, 1., 1. + e];
+        for x in coords {
+            for y in coords {
+                for z in coords {
+                    let p = Vec3::new(x, y, z);
+                    let coarse = body.coarse(p);
+                    let mut bb = Aabb::EMPTY;
+                    bb.add(p);
+                    let mut found = Vec::new();
+                    body.mesh
+                        .tree
+                        .within(&bb, coarse + 2. * body.mesh.deflection, &mut found);
+                    assert_eq!(
+                        read(body.exact_foot(p, &bb, coarse)),
+                        read(reference.ordered_foot(p, coarse, found)),
+                        "{p:?}"
+                    );
+                }
+            }
+        }
+    }
 }
