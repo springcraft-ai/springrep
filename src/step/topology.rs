@@ -1856,8 +1856,16 @@ impl Builder {
             }
             starts.sort_by(|a, b| a.dist(hint).total_cmp(&b.dist(hint)));
         }
-        let curve = self.b.edge(self.edges[uses[k].edge]).curve.as_ref();
-        let within = self.b.edge_tolerance(self.edges[uses[k].edge]);
+        let edge_id = self.edges[uses[k].edge];
+        let edge = self.b.edge(edge_id);
+        let curve = edge.curve.as_ref();
+        let within = self.b.edge_tolerance(edge_id);
+        let start_vertex = if uses[k].reversed {
+            edge.end
+        } else {
+            edge.start
+        };
+        let start_tol = self.b.vertex_tolerance(start_vertex);
         let (mut plain, mut slits) = (Vec::new(), Vec::new());
         // A seam's two pcurves are both on its surface: one read back over the other's
         // parameters is a slit, as a projection's would be.
@@ -1868,13 +1876,16 @@ impl Builder {
                 .iter()
                 .filter(|(id, _)| *id == on)
             {
-                if let Some(track) = file_track(s, c, pc, ts, pts, first, hint, within) {
+                if let Some(track) = file_track(s, c, pc, ts, pts, first, hint, within, start_tol) {
                     if coincides_with_twin(uses, acc, k, &track.uvs) {
                         file_slits.push(track);
                     } else {
                         plain.push(track);
                     }
                 }
+            }
+            if k > 0 && plain.len() > 1 {
+                plain.sort_by(|a, b| a.uvs[0].dist(hint).total_cmp(&b.uvs[0].dist(hint)));
             }
         }
         for st in starts {
@@ -2208,11 +2219,12 @@ fn shift_into(s: &Surface, tracks: &mut [Track], lo: Vec2, hi: Vec2) {
 
 /// The samples of a use read off `pc`, a pcurve the file gives its edge on a spline surface `s`,
 /// moved by whole periods to start nearest `hint`; `None` where they do not start at `first`,
-/// where the use before ends, or where the surface over them, or between them, leaves the edge's
-/// curve `c` by more than `within`, the edge's tolerance: the kernel's, or one a tolerant read
-/// gave it to hold the file's pcurves (`heal::pcurve_gaps`). Such a pcurve is the curve's own
-/// place on the surface, which a projection cannot find where the surface's map nearly drops
-/// rank: there its nearest point runs off along the map's kernel.
+/// where the use before ends (or within `2 * start_tol` of it on the surface when the shared
+/// vertex carries a local tolerance above `tol::LINEAR`), or where the surface over them, or
+/// between them, leaves the edge's curve `c` by more than `within`, the edge's tolerance: the
+/// kernel's, or one a tolerant read gave it to hold the file's pcurves (`heal::pcurve_gaps`). Such
+/// a pcurve is the curve's own place on the surface, which a projection cannot find where the
+/// surface's map nearly drops rank: there its nearest point runs off along the map's kernel.
 #[allow(clippy::too_many_arguments)]
 fn file_track(
     s: &Surface,
@@ -2223,6 +2235,7 @@ fn file_track(
     first: Option<Vec2>,
     hint: Vec2,
     within: f64,
+    start_tol: f64,
 ) -> Option<Track> {
     let Surface::Nurbs(n) = s else {
         return None;
@@ -2241,7 +2254,14 @@ fn file_track(
     let ((u0, u1), (v0, v1)) = n.domain();
     if let Some(f) = first {
         let q = start + d;
-        if (q.x - f.x).abs() > 1e-9 * (u1 - u0) || (q.y - f.y).abs() > 1e-9 * (v1 - v0) {
+        let uv_close =
+            (q.x - f.x).abs() <= 1e-9 * (u1 - u0) && (q.y - f.y).abs() <= 1e-9 * (v1 - v0);
+        let tol_close = start_tol > tol::LINEAR
+            && closes(s, f, q)
+            && pole_free(s, f) == (false, false)
+            && pole_free(s, q) == (false, false)
+            && check::carried(s, f, q) <= 2.0 * start_tol;
+        if !uv_close && !tol_close {
             return None;
         }
     }

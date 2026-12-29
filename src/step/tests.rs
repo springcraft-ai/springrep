@@ -9098,3 +9098,182 @@ fn tolerant_read_splits_bowed_long_edge_at_both_short_corners_and_preserves_sour
     );
     assert_eq!(imp_bad.brep.solid_ids().count(), 0);
 }
+
+#[test]
+fn tolerant_file_pcurve_with_small_corner_uv_gap_is_kept_and_meshes() {
+    // A 10 x 10 x 10 prism over a 9-to-10 trapezoid (volume 950 mm^3) whose top face is a
+    // bilinear spline S(u, v) = (10u, 10v, 10) and whose back-top edge bows 2e-3 mm in z so the
+    // corner vertex at (0, 9, 10) carries a ~3e-3 mm tolerance. The back-top file pcurve ends at
+    // (0, 0.900005), 5e-5 mm from (0, 0.9); the next edge's file pcurve runs straight from
+    // (0, 0.9) to (0, 0), while its 3-D curve makes a 5.4e-4 mm hook inside the vertex's
+    // tolerance sphere that crosses the back-top edge in parameters if projected.
+    let step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('tolerant file pcurve corner gap'),'2;1');
+FILE_NAME('corner_pcurve.step','2026-01-01T00:00:00',(''),(''),'','springrep','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+#2=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));
+#3=(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());
+#4=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-2),#1,'distance_accuracy_value','');
+#5=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#4)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2,#3)) REPRESENTATION_CONTEXT('',''));
+#6=(GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE',''));
+#10=CARTESIAN_POINT('',(0.,0.,0.));
+#11=CARTESIAN_POINT('',(10.,0.,0.));
+#12=CARTESIAN_POINT('',(10.,10.,0.));
+#13=CARTESIAN_POINT('',(0.,9.,0.));
+#14=CARTESIAN_POINT('',(0.,0.,10.));
+#15=CARTESIAN_POINT('',(10.,0.,10.));
+#16=CARTESIAN_POINT('',(10.,10.,10.));
+#17=CARTESIAN_POINT('',(0.,9.,10.));
+#18=CARTESIAN_POINT('',(0.,10.,10.));
+#19=CARTESIAN_POINT('',(5.,9.5,10.004));
+#20=VERTEX_POINT('',#10);
+#21=VERTEX_POINT('',#11);
+#22=VERTEX_POINT('',#12);
+#23=VERTEX_POINT('',#13);
+#24=VERTEX_POINT('',#14);
+#25=VERTEX_POINT('',#15);
+#26=VERTEX_POINT('',#16);
+#27=VERTEX_POINT('',#17);
+#30=DIRECTION('',(1.,0.,0.));
+#31=DIRECTION('',(0.,1.,0.));
+#32=DIRECTION('',(0.,0.,1.));
+#33=DIRECTION('',(-1.,0.,0.));
+#34=DIRECTION('',(0.,-1.,0.));
+#35=DIRECTION('',(0.,0.,-1.));
+#36=DIRECTION('',(-0.09950371902099892,0.9950371902099892,0.));
+#37=DIRECTION('',(-0.9950371902099892,-0.09950371902099892,0.));
+#40=AXIS2_PLACEMENT_3D('',#10,#35,#30);
+#41=PLANE('',#40);
+#42=AXIS2_PLACEMENT_3D('',#10,#34,#30);
+#43=PLANE('',#42);
+#44=AXIS2_PLACEMENT_3D('',#11,#30,#31);
+#45=PLANE('',#44);
+#46=AXIS2_PLACEMENT_3D('',#12,#36,#37);
+#47=PLANE('',#46);
+#48=AXIS2_PLACEMENT_3D('',#10,#33,#34);
+#49=PLANE('',#48);
+#50=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#14,#18),(#15,#16)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#60=VECTOR('',#30,1.);
+#61=VECTOR('',#31,1.);
+#62=VECTOR('',#32,1.);
+#63=VECTOR('',#37,1.);
+#64=VECTOR('',#34,1.);
+#70=LINE('',#10,#60);
+#71=LINE('',#11,#61);
+#72=LINE('',#12,#63);
+#73=LINE('',#13,#64);
+#74=LINE('',#10,#62);
+#75=LINE('',#11,#62);
+#76=LINE('',#12,#62);
+#77=LINE('',#13,#62);
+#78=LINE('',#14,#60);
+#79=LINE('',#15,#61);
+#80=B_SPLINE_CURVE_WITH_KNOTS('',2,(#16,#19,#17),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);
+#81=CARTESIAN_POINT('',(1.,1.));
+#82=CARTESIAN_POINT('',(0.,0.900005));
+#83=B_SPLINE_CURVE_WITH_KNOTS('',1,(#81,#82),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#84=DEFINITIONAL_REPRESENTATION('',(#83),#6);
+#85=PCURVE('',#50,#84);
+#86=SURFACE_CURVE('',#80,(#85),.CURVE_3D.);
+#200=CARTESIAN_POINT('',(0.0005,9.0002,10.));
+#201=CARTESIAN_POINT('',(0.0005,8.99892,10.));
+#202=B_SPLINE_CURVE_WITH_KNOTS('',1,(#17,#200,#201,#14),.UNSPECIFIED.,.F.,.F.,(2,1,1,2),(0.,0.00005,0.00012,1.),.UNSPECIFIED.);
+#203=CARTESIAN_POINT('',(0.,0.9));
+#204=CARTESIAN_POINT('',(0.,0.));
+#205=B_SPLINE_CURVE_WITH_KNOTS('',1,(#203,#204),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#206=DEFINITIONAL_REPRESENTATION('',(#205),#6);
+#207=PCURVE('',#50,#206);
+#208=SURFACE_CURVE('',#202,(#207),.CURVE_3D.);
+#90=EDGE_CURVE('',#20,#21,#70,.T.);
+#91=EDGE_CURVE('',#21,#22,#71,.T.);
+#92=EDGE_CURVE('',#22,#23,#72,.T.);
+#93=EDGE_CURVE('',#23,#20,#73,.T.);
+#94=EDGE_CURVE('',#20,#24,#74,.T.);
+#95=EDGE_CURVE('',#21,#25,#75,.T.);
+#96=EDGE_CURVE('',#22,#26,#76,.T.);
+#97=EDGE_CURVE('',#23,#27,#77,.T.);
+#98=EDGE_CURVE('',#24,#25,#78,.T.);
+#99=EDGE_CURVE('',#25,#26,#79,.T.);
+#100=EDGE_CURVE('',#26,#27,#86,.T.);
+#101=EDGE_CURVE('',#27,#24,#208,.T.);
+#110=ORIENTED_EDGE('',*,*,#93,.F.);
+#111=ORIENTED_EDGE('',*,*,#92,.F.);
+#112=ORIENTED_EDGE('',*,*,#91,.F.);
+#113=ORIENTED_EDGE('',*,*,#90,.F.);
+#114=EDGE_LOOP('',(#110,#111,#112,#113));
+#115=FACE_OUTER_BOUND('',#114,.T.);
+#116=ADVANCED_FACE('bot',(#115),#41,.T.);
+#120=ORIENTED_EDGE('',*,*,#90,.T.);
+#121=ORIENTED_EDGE('',*,*,#95,.T.);
+#122=ORIENTED_EDGE('',*,*,#98,.F.);
+#123=ORIENTED_EDGE('',*,*,#94,.F.);
+#124=EDGE_LOOP('',(#120,#121,#122,#123));
+#125=FACE_OUTER_BOUND('',#124,.T.);
+#126=ADVANCED_FACE('front',(#125),#43,.T.);
+#130=ORIENTED_EDGE('',*,*,#91,.T.);
+#131=ORIENTED_EDGE('',*,*,#96,.T.);
+#132=ORIENTED_EDGE('',*,*,#99,.F.);
+#133=ORIENTED_EDGE('',*,*,#95,.F.);
+#134=EDGE_LOOP('',(#130,#131,#132,#133));
+#135=FACE_OUTER_BOUND('',#134,.T.);
+#136=ADVANCED_FACE('right',(#135),#45,.T.);
+#140=ORIENTED_EDGE('',*,*,#92,.T.);
+#141=ORIENTED_EDGE('',*,*,#97,.T.);
+#142=ORIENTED_EDGE('',*,*,#100,.F.);
+#143=ORIENTED_EDGE('',*,*,#96,.F.);
+#144=EDGE_LOOP('',(#140,#141,#142,#143));
+#145=FACE_OUTER_BOUND('',#144,.T.);
+#146=ADVANCED_FACE('back',(#145),#47,.T.);
+#150=ORIENTED_EDGE('',*,*,#93,.T.);
+#151=ORIENTED_EDGE('',*,*,#94,.T.);
+#152=ORIENTED_EDGE('',*,*,#101,.F.);
+#153=ORIENTED_EDGE('',*,*,#97,.F.);
+#154=EDGE_LOOP('',(#150,#151,#152,#153));
+#155=FACE_OUTER_BOUND('',#154,.T.);
+#156=ADVANCED_FACE('left',(#155),#49,.T.);
+#160=ORIENTED_EDGE('',*,*,#100,.T.);
+#161=ORIENTED_EDGE('',*,*,#101,.T.);
+#162=ORIENTED_EDGE('',*,*,#98,.T.);
+#163=ORIENTED_EDGE('',*,*,#99,.T.);
+#164=EDGE_LOOP('',(#160,#161,#162,#163));
+#165=FACE_OUTER_BOUND('',#164,.T.);
+#166=ADVANCED_FACE('top',(#165),#50,.T.);
+#170=CLOSED_SHELL('',(#116,#126,#136,#146,#156,#166));
+#171=MANIFOLD_SOLID_BREP('corner_pcurve',#170);
+#172=ADVANCED_BREP_SHAPE_REPRESENTATION('corner_pcurve',(#171),#5);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+    let imp = read(step.as_bytes(), "corner_pcurve").unwrap();
+    assert!(imp.rejected.is_empty(), "rejected: {:?}", imp.rejected);
+    assert!(!imp.tolerant.is_empty());
+    assert_eq!(check::check(&imp.brep), []);
+    let top = imp
+        .brep
+        .face_ids()
+        .find(|&f| matches!(imp.brep.face(f).surface, Surface::Nurbs(_)))
+        .unwrap();
+    let co1 = imp.brep.lp(imp.brep.face(top).loops[0]).coedges[1];
+    assert!(
+        matches!(
+            imp.brep.coedge(co1).pcurve,
+            crate::topo::PCurve::Spline { .. }
+        ),
+        "expected file PCurve::Spline on e_left, got {:?}",
+        imp.brep.coedge(co1).pcurve
+    );
+    let m = crate::mesh::tessellate(&imp.brep, &crate::mesh::MeshOptions::new(0.1, 0.2))
+        .expect("tolerant NURBS face with small file-pcurve corner gap should mesh cleanly");
+    let s = imp.brep.solid_ids().next().unwrap();
+    let rep = crate::mesh::report(&imp.brep, &m, s);
+    assert!(rep.watertight());
+    assert!(
+        (measure::volume(&imp.brep) - 950.0).abs() < 1e-1,
+        "vol {}",
+        measure::volume(&imp.brep)
+    );
+}

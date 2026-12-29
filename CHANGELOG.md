@@ -8,7 +8,10 @@ uncertainty yet misses too far for a short neighbour edge ending at one of
 its vertices. Where a long edge's gap is wide only in the middle while an
 endpoint itself stays tight beside a short neighbour edge, the read splits
 the edge near that vertex so each piece carries its own local tolerance while
-keeping the edge's curve, pcurve choices, and file edge sources (#1088).
+keeping the edge's curve, pcurve choices, and file edge sources. On spline
+faces, a tolerant read also keeps a file's pcurve where it starts within the
+shared vertex's tolerance of the pcurve before it, rather than projecting
+across a turn inside that tolerance (#1088).
 
 Walls extruded from pieces of one spline and merged by `unify` or a boolean
 are swept from a curve as long as the merged face, so the body can be cut,
