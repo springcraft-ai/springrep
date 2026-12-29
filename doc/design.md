@@ -1456,10 +1456,12 @@ Each piece ends where its edge does, in one of ten ways:
   and meet farther on than lines at the corner's angle would, and a ring swept much farther than
   it needs comes round to its other end.
   Solve the crossing on the strips between those points and sew them with one shared edge.
-  A plane at the other end of a short arc can cut the round before its contact reaches
-  that plane. For two convex rounds, cut the pieces to their own end sections and cut the
-  region between those sections with a third tool. Its two curved faces continue the rounds
-  to the same crease. Where neither construction works, refuse the miter.
+  That needs every end of the group to be one a strip can stop at. An end can be one only a
+  tool makes: on a rounded upright or a hole's wall, at a corner's ball, or on a plane that
+  cuts a short arc before its contact reaches it. Then stop the pieces square at the
+  upright and take or add the region between their end sections with a tool of its own. Its
+  two blend faces continue the pieces' to the same crease. Chamfers of such walls take the
+  same tool. Where neither construction works, refuse the miter.
 - **Crossing at a corner** ([`blend/strip.rs`](../src/blend/strip.rs)). Two pieces, both convex
   or both concave, sharing one face at a vertex of three faces, across a sharp edge between two
   plane walls that no plane mirrors (a post off the middle of a ball, or longer than it is wide; a

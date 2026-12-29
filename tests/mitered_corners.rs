@@ -489,6 +489,260 @@ fn two_round_bumps_meet_at_an_inward_corner() {
     }
 }
 
+/// A disc of radius 10 and a bar 12 wide run off it to x = `far`, as an outline: the bar's sides
+/// meet the disc at (8, ±6), across uprights bent the other way from the edges round the outline.
+fn disc_and_bar(far: f64) -> Profile {
+    let a = 6_f64.atan2(8.);
+    let [p, q, r, s] = [(8., -6.), (far, -6.), (far, 6.), (8., 6.)].map(|(x, y)| Vec2::new(x, y));
+    Profile::outline(vec![
+        NamedSegment::arc(Vec2::ZERO, 10., a, 2. * (PI - a), "disc"),
+        NamedSegment::line(p, q, "right"),
+        NamedSegment::line(q, r, "far"),
+        NamedSegment::line(r, s, "left"),
+    ])
+}
+
+/// What one side of the bar runs up to.
+#[derive(Clone, Copy)]
+enum Stop {
+    /// A block from x = 18 as wide as the bar, its upright rounded by this, no less than the
+    /// blend, or sharp at 0.
+    Block(f64),
+    /// A round post, or a round hole, of this radius about (18 + radius, 0).
+    Round(f64),
+    /// The bar's own end at x = 30, blended with the rest.
+    End,
+}
+
+impl Stop {
+    /// With the bar's side `w` in from y = 6: how far out it runs, the area between it and the
+    /// axis from x = 0, and how much of the stop's outline that uncovers.
+    fn at(self, w: f64) -> [f64; 3] {
+        let q = 6. - w;
+        match self {
+            Stop::Block(rho) => {
+                if rho == 0. {
+                    return [18., 18. * q, w];
+                }
+                let u = q - (6. - rho);
+                let (turn, back) = ((u / rho).asin(), (rho * rho - u * u).sqrt());
+                let under = rho * u - 0.5 * (rho * rho * turn + u * back);
+                [18. + rho - back, 18. * q + under, rho * (FRAC_PI_2 - turn)]
+            }
+            Stop::Round(r) => {
+                let (turn, back) = ((q / r).asin(), (r * r - q * q).sqrt());
+                let under = (18. + r) * q - 0.5 * (r * r * turn + q * back);
+                [18. + r - back, under, r * ((6. / r).asin() - turn)]
+            }
+            Stop::End => [30. - w, (30. - w) * q, 0.],
+        }
+    }
+}
+
+/// What a blend of `r` round the top of [`disc_and_bar`] takes, and what it changes the area by. At
+/// the height where it stands `w` in from the walls it leaves the disc of radius 10 - w and the bar
+/// between y = ±(6 - w), up to the stops. The blend's own area is the length of that outline along
+/// the section, and the walls lose the outline they had over the height `r`.
+fn round_disc_and_bar(r: f64, round: bool, stops: [Stop; 2]) -> (f64, f64) {
+    let slice = |w: f64| {
+        let (s, q) = (10. - w, 6. - w);
+        let (turn, x) = ((q / s).asin(), (s * s - q * q).sqrt());
+        let ends = stops.map(|stop| stop.at(w));
+        let mut area = s * s * (PI - turn) - q * x;
+        let mut edge = 2. * s * (PI - turn);
+        let mut bared = 0.;
+        for [out, under, clear] in ends {
+            area += under;
+            edge += out - x;
+            bared += clear;
+        }
+        if let Stop::End = stops[0] {
+            edge += 2. * q;
+        }
+        [area, edge, bared]
+    };
+    let whole = slice(0.);
+    // How far in, and how fast the height and the length along the section run, for t in [0, 1].
+    // A bevel's inset is t² of it, as an upright's outline clears by the root of the inset.
+    let along = |t: f64| {
+        if round {
+            let (sin, turn) = ((FRAC_PI_2 * t).sin(), FRAC_PI_2 * r);
+            [r * (1. - sin), turn * sin, turn]
+        } else {
+            [r * t * t, 2. * r * t, 8_f64.sqrt() * r * t]
+        }
+    };
+    let volume = simpson(|t| {
+        let [w, dz, _] = along(t);
+        (whole[0] - slice(w)[0]) * dz
+    });
+    let blend = simpson(|t| {
+        let [w, dz, ds] = along(t);
+        let [_, edge, bared] = slice(w);
+        edge * ds + bared * dz
+    });
+    (volume, blend + slice(r)[0] - whole[0] - r * whole[1])
+}
+
+/// The integral of `f` over [0, 1], by Simpson's rule.
+fn simpson(f: impl Fn(f64) -> f64) -> f64 {
+    const N: usize = 1024;
+    let at = |i: usize| f(i as f64 / N as f64);
+    let inner: f64 = (1..N).map(|i| [2., 4.][i % 2] * at(i)).sum();
+    (at(0) + inner + at(N)) / (3 * N) as f64
+}
+
+#[test]
+fn a_bar_s_blends_miter_at_a_disc_and_end_on_a_rounded_upright() {
+    let line = |a: [f64; 2], b: [f64; 2], name| {
+        NamedSegment::line(Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]), name)
+    };
+    let plate = extrude(&disc_and_bar(26.), &Frame::WORLD, 12., "p").unwrap();
+    // Both uprights rounded, by more than the blend and by as much, or one of them, or a post.
+    for (stops, sizes) in [
+        ([Stop::Block(2.); 2], [0.4, 2.]),
+        ([Stop::Block(1.), Stop::Block(0.)], [0.4, 1.]),
+        ([Stop::Round(8.); 2], [0.4, 1.5]),
+    ] {
+        let block = match stops {
+            [Stop::Block(a), Stop::Block(b)] => {
+                let mut outline = vec![
+                    line([18. + b, -6.], [30., -6.], "right"),
+                    line([30., -6.], [30., 6.], "far"),
+                    line([30., 6.], [18. + a, 6.], "left"),
+                    NamedSegment::arc(Vec2::new(18. + a, 6. - a), a, FRAC_PI_2, FRAC_PI_2, "up"),
+                    line([18., 6. - a], [18., b - 6.], "near"),
+                ];
+                if b > 0. {
+                    let center = Vec2::new(18. + b, b - 6.);
+                    outline.push(NamedSegment::arc(center, b, PI, FRAC_PI_2, "low"));
+                }
+                Profile::outline(outline)
+            }
+            _ => Profile::named_circle(Vec2::new(26., 0.), 16., "side"),
+        };
+        let body = union(&plate, &extrude(&block, &Frame::WORLD, 16., "b").unwrap()).unwrap();
+        let (volume, area) = (measure::volume(&body), measure::area(&body));
+        let edges = ["p.right", "p.disc", "p.left"].map(|side| ("p.end", side));
+        for r in sizes {
+            let (taken, changed) = round_disc_and_bar(r, true, stops);
+            let b = fillet(&body, &edges, r, "f").unwrap();
+            verify(&b, volume - taken, area + changed);
+            // A round on each of the three walls and nothing else that is new.
+            assert_eq!(b.face_count(), body.face_count() + 3);
+            let turned = [edges[2], edges[1], edges[0]].map(|(a, b)| (b, a));
+            let b = fillet(&body, &turned, r, "f").unwrap();
+            verify(&b, volume - taken, area + changed);
+            let (taken, changed) = round_disc_and_bar(r, false, stops);
+            let b = chamfer(&body, &edges, r, "c").unwrap();
+            verify(&b, volume - taken, area + changed);
+            assert_eq!(b.face_count(), body.face_count() + 3);
+        }
+    }
+}
+
+#[test]
+fn a_keyhole_pocket_s_floor_fills_miter_and_end_on_a_round_hole() {
+    // The same outline sunk 12 deep into a block, its slot opening into a hole of radius 8: a fill
+    // round the pocket's floor adds what the round of the bar's top takes.
+    let block = Profile::rect(Vec2::new(12., 0.), 60., 40.);
+    let hole = Profile::named_circle(Vec2::new(26., 0.), 16., "side");
+    let mut body = extrude(&block, &Frame::WORLD.translated(Vec3::Z * -3.), 15., "s").unwrap();
+    for (tool, low, name) in [(disc_and_bar(26.), 0., "p"), (hole, -5., "h")] {
+        let at = Frame::WORLD.translated(Vec3::Z * low);
+        let tool = extrude(&tool, &at, 20., name).unwrap();
+        body = springrep::boolean::difference(&body, &tool).unwrap();
+    }
+    let edges = ["p.right", "p.disc", "p.left"].map(|side| ("p.start", side));
+    for r in [0.4, 1.5] {
+        let (added, changed) = round_disc_and_bar(r, true, [Stop::Round(8.); 2]);
+        let b = fillet(&body, &edges, r, "f").unwrap();
+        verify(
+            &b,
+            measure::volume(&body) + added,
+            measure::area(&body) + changed,
+        );
+        assert_eq!(b.face_count(), body.face_count() + 3);
+    }
+}
+
+#[test]
+fn rounds_that_miter_at_a_disc_meet_in_balls_at_the_bar_s_end() {
+    // Every edge round the top and the two uprights at the bar's end. Beside the rounds of the top
+    // alone each upright loses (1 - π/4) r² along the 12 - r below its ball, and in the cube of
+    // side r at the corner the octant of a ball, π/6 r³, stays where the two rounds of the top
+    // would leave ∫ (r sin t)² r sin t dt = 2/3 r³.
+    let body = extrude(&disc_and_bar(30.), &Frame::WORLD, 12., "p").unwrap();
+    let mut edges = ["p.right", "p.far", "p.left", "p.disc"]
+        .map(|side| ("p.end", side))
+        .to_vec();
+    edges.extend([("p.right", "p.far"), ("p.far", "p.left")]);
+    for r in [0.4_f64, 1.5] {
+        let (taken, _) = round_disc_and_bar(r, true, [Stop::End; 2]);
+        let corner = STRIP * r * r * (12. - r) + (2. / 3. - PI / 6.) * r.powi(3);
+        let b = fillet(&body, &edges, r, "f").unwrap();
+        let issues = check::check(&b);
+        assert!(issues.is_empty(), "{issues:?}");
+        let (got, want) = (
+            measure::volume(&body) - measure::volume(&b),
+            taken + 2. * corner,
+        );
+        assert!((got - want).abs() < 1e-6, "{r}: {got} against {want}");
+    }
+}
+
+#[test]
+fn a_miter_on_a_short_bowed_rim_takes_any_radius_the_toe_cuts_the_rim_s_round_at() {
+    // A plate whose side y = 0 turns at the origin onto an arc about (-1, 50), which bows out below
+    // it back to y = 0 at (-2, 0), where a toe from (-10, -3) stands in a reflex corner. The two
+    // rounds miter at the origin and the rim's ends on the toe's plane, which leans over the rim:
+    // from w = 0.7446 in it cuts off all the rim's own round, and only the miter is left there.
+    let (c, radius) = (Vec2::new(-1., 50.), 2501_f64.sqrt());
+    let half = (1. / 50_f64).atan();
+    let (toe, end) = (Vec2::new(-10., -3.), Vec2::new(-2., 0.));
+    let points = [(0., 0.), (60., 0.), (60., 20.), (-10., 20.)].map(|(x, y)| Vec2::new(x, y));
+    let mut outline = vec![NamedSegment::arc(
+        c,
+        radius,
+        -FRAC_PI_2 - half,
+        2. * half,
+        "rim",
+    )];
+    for (i, name) in ["side", "butt", "back"].into_iter().enumerate() {
+        outline.push(NamedSegment::line(points[i], points[i + 1], name));
+    }
+    outline.push(NamedSegment::line(points[3], toe, "heel"));
+    outline.push(NamedSegment::line(toe, end, "toe"));
+    let body = extrude(&Profile::outline(outline), &Frame::WORLD, 4., "p").unwrap();
+    let u = (end - toe) * (1. / (end - toe).norm());
+    // The length of the rounds' outline `w` in: from x = 60 to the tip of the miter, on round the
+    // arc to the plane square to it at the origin, and to the toe's plane where that's farther.
+    let length = |w: f64| {
+        let s = radius - w;
+        let turn = |x: f64| ((x - c.x) / s).asin();
+        let tip = c.x + (s * s - (50. - w).powi(2)).sqrt();
+        let b = (end - c).dot(u);
+        let q = end + u * (-b - (b * b - radius * radius + s * s).sqrt());
+        60. - tip + s * (turn(tip) - half + (half - turn(q.x)).max(0.))
+    };
+    for r in [0.5_f64, 1., 1.5, 3.] {
+        // The round is r - √(w(2r - w)) deep `w` in, and what it takes is the integral of that
+        // over the lengths, in two at w = 0.7446, where the rim's own round ends: w = r(1 - cos t).
+        let split = (1. - (0.7446 / r).min(1.)).acos();
+        let part = |from: f64, to: f64| {
+            simpson(|x| {
+                let t = from + (to - from) * x;
+                (to - from) * length(r * (1. - t.cos())) * r * (1. - t.sin()) * r * t.sin()
+            })
+        };
+        let taken = part(0., split) + part(split, FRAC_PI_2);
+        let b = fillet(&body, &[("p.end", "p.side"), ("p.end", "p.rim")], r, "f").unwrap();
+        assert!(check::check(&b).is_empty());
+        let got = measure::volume(&body) - measure::volume(&b);
+        assert!((got - taken).abs() < 1e-6, "{r}: {got} against {taken}");
+    }
+}
+
 #[test]
 fn a_round_passes_a_slight_kink_beside_an_arc_far_smaller_than_the_ball() {
     // A square plate of side 20 with a square notch of side 10, whose inner corner an arc of

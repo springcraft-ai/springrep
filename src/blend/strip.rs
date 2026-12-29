@@ -1051,72 +1051,70 @@ fn kink_corner(
     Ok([trim(wi), trim(wj)])
 }
 
-pub(super) const MISSED_END: &str = "a blend whose contact does not reach the face it ends on";
+const MISSED_END: &str = "a blend whose contact does not reach the face it ends on";
 
-/// The part of a cut between two square end sections, when a wall at
-/// the far end clips one round before its contact reaches that wall.
-/// Use the same intersection as the sewn strips, not a swept patch.
-pub(super) fn kink_tool(
+/// The tool for the miter of two pieces, `pair` their ends there: what lies between the pieces'
+/// square ends at the corner, up to the crease the sewn strips would share, for where an end
+/// elsewhere cannot be built outright. The two walls stand square to the flat face the pieces
+/// share, so both end sections come down the upright between them. It is taken from the body
+/// between convex edges and added to it between concave ones.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn miter_tool(
     body: &Brep,
     picked: &[Picked],
     sections: &[Section],
     outlines: &[Outline],
-    closes: &[[Close; 2]],
+    closes: &[[Option<Close>; 2]],
+    pair: [(usize, usize); 2],
     names: &[std::collections::BTreeSet<crate::topo::FaceName>],
     feature: &str,
 ) -> Result<Brep, String> {
     use super::corner::{ToolFace, assemble};
     use crate::topo::FaceName;
-    let k = closes[0]
-        .iter()
-        .position(|c| matches!(c, Close::Kink { .. }))
-        .ok_or("missing kink")?;
-    let Close::Kink { upright, end, .. } = closes[0][k] else {
-        unreachable!()
+    let [(i, end), (j, _)] = pair;
+    let lost = "a corner one of its two blends does not know";
+    let (upright, slight) = match closes[i][end] {
+        Some(Close::Kink { upright, .. }) => (upright, true),
+        Some(Close::Hollow { upright, .. }) => (upright, false),
+        _ => return Err(lost.into()),
     };
-    if ![closes[0][1 - k], closes[1][1 - end]]
-        .iter()
-        .all(|c| matches!(c, Close::Square | Close::Plane { .. }))
-    {
-        return Err("a miter beside another corner that cannot be sewn".into());
-    }
-    let v = if k == 0 {
-        body.edge(picked[0].edge).start
-    } else {
-        body.edge(picked[0].edge).end
+    let v = {
+        let edge = body.edge(picked[i].edge);
+        if end == 0 { edge.start } else { edge.end }
     };
     let at = body.vertex(v).point;
-    let common = *picked[0]
+    let common = *picked[i]
         .faces
         .iter()
-        .find(|f| picked[1].faces.contains(f))
+        .find(|f| picked[j].faces.contains(f))
         .ok_or("no common face")?;
+    // Out of the tool through the face the pieces share: out of the body too where the tool is cut
+    // from it, into the body where it is added.
     let n = super::outward(body, common, at);
-    // Only the kink needs extra reach. The two ordinary cutting tools
-    // handle their own far ends, including the cut by the toe plane.
-    let lane = |i: usize| {
-        let mut reach = reaches(body, picked, sections, outlines, closes, i)?;
-        reach[1 - [k, end][i]] = 0.;
+    let n = if sections[i].convex { n } else { -n };
+    // Only this corner needs extra reach. The pieces' own tools handle their other ends.
+    let mut here = vec![[Close::Square; 2]; picked.len()];
+    for (k, e) in pair {
+        here[k][e] = closes[k][e].ok_or(lost)?;
+    }
+    let lane = |(k, e): (usize, usize)| {
+        let reach = reaches(body, picked, sections, outlines, &here, k)?;
+        let mut walls = [None; 2];
+        walls[e] = cross_wall(body, picked, sections, outlines, &here, k, e, reach[e]);
         Lane::swept(
             body,
-            &sections[i],
-            &outlines[i],
-            closes[i],
+            &sections[k],
+            &outlines[k],
+            here[k],
             reach,
-            [None; 2],
+            walls,
             feature,
         )
     };
-    let lanes = [lane(0)?, lane(1)?];
-    let trims = kink_corner(
-        body,
-        picked,
-        &[&lanes[0], &lanes[1]],
-        (0, 1),
-        upright,
-        at,
-        true,
-    )?;
+    let lanes = [lane(pair[0])?, lane(pair[1])?];
+    let mut by_piece = vec![&lanes[0]; picked.len()];
+    by_piece[j] = &lanes[1];
+    let trims = kink_corner(body, picked, &by_piece, (i, j), upright, at, slight)?;
     let crease = &trims[0].runs[0];
     let mut tool = Brep::new();
     let top = tool.add_vertex(at);
@@ -1134,17 +1132,17 @@ pub(super) fn kink_tool(
     } else {
         tool.add_edge(crease.curve.clone(), (crease.t.1, crease.t.0), tip, root)
     };
-    // Each extension is bounded by its quarter circle at the upright,
-    // the plate contact to the tip and the common crease. Close the
-    // two extensions with their flat end sections and a single base.
+    // Each extension is bounded by its piece's end section at the upright,
+    // the contact on the shared face to the tip and the common crease. Close
+    // the two extensions with their flat end sections and a single base.
     let mut faces = Vec::new();
     let mut base = Vec::new();
-    for i in 0..2 {
-        let side = usize::from(picked[i].faces[0] != common);
-        let p = lanes[i].point(side as f64, [k, end][i] as f64);
+    for ((k, e), lane) in pair.into_iter().zip(&lanes) {
+        let side = usize::from(picked[k].faces[0] != common);
+        let p = lane.point(side as f64, e as f64);
         let corner = tool.add_vertex(p);
         let radial = line(&mut tool, top, corner)?;
-        let (curve, range) = lanes[i].contact(side);
+        let (curve, range) = lane.contact(side);
         let t = curve.project(p, range.0, range.1);
         let u = curve.project(crease.to, range.0, range.1);
         let rim = if t < u {
@@ -1152,36 +1150,46 @@ pub(super) fn kink_tool(
         } else {
             tool.add_edge(curve.clone(), (u, t), tip, corner)
         };
-        let r = outlines[i].radius;
-        let center = p - n * r;
-        let x = crease.from - center;
-        let frame = Frame::new(center, x.cross(n), x).map_err(|e| e.to_string())?;
-        let arc = tool.add_edge(
-            Curve::Circle(Circle { frame, radius: r }),
-            (0., PI / 2.),
-            root,
-            corner,
-        );
-        let out = super::leaving(body, picked[i].edge, v).ok_or("no tangent at miter")?;
+        let section = match lane.blend {
+            Segment::Arc {
+                center,
+                radius,
+                sweep,
+                ..
+            } => {
+                let center = lane.section.path.place(center, e == 1);
+                let x = crease.from - center;
+                let frame =
+                    Frame::new(center, x.cross(p - center), x).map_err(|e| e.to_string())?;
+                let circle = Curve::Circle(Circle { frame, radius });
+                tool.add_edge(circle, (0., sweep.abs()), root, corner)
+            }
+            _ => line(&mut tool, root, corner)?,
+        };
+        let out = super::leaving(body, picked[k].edge, v).ok_or("no tangent at miter")?;
         faces.push(ToolFace {
             surface: plane(at, out)?,
             out,
             at,
             names: Default::default(),
-            walk: vec![(axis, true, None), (arc, true, None), (radial, false, None)],
+            walk: vec![
+                (axis, true, None),
+                (section, true, None),
+                (radial, false, None),
+            ],
         });
         faces.push(ToolFace {
-            surface: lanes[i].surface().clone(),
+            surface: lane.surface().clone(),
             out: -n,
             at: p,
-            names: names[i].clone(),
+            names: names[k].clone(),
             walk: vec![
-                (arc, true, None),
+                (section, true, None),
                 (rim, t < u, None),
                 (seam, !forward, None),
             ],
         });
-        if i == 0 {
+        if k == i {
             base.extend([(radial, true, None), (rim, t < u, None)])
         } else {
             base.extend([(rim, t > u, None), (radial, false, None)])
