@@ -87,6 +87,50 @@ impl Net<'_> {
     // intermediate points on both sheets until the join is within SAME.
     fn arrive_join(&self, sys: Sys, start: &Node, way: Vec3, h: f64) -> Option<(Node, Vec<Node>)> {
         let Sys::Cross(a, b) = sys else { return None };
+        // At a smooth trim the cap and the adjacent grazing sheet
+        // can meet tangentially. The cap rate then vanishes at the
+        // trim, but solving for that rate on the crossing loses the
+        // first-order separation of the contacts. Solve on the trim
+        // itself and follow the crossing in grazing time to it.
+        if let Some(m @ Pinch::Across(end, f, i)) = self.pinch(sys) {
+            let g = self.face_of([a, b][i])?;
+            let w = self.pinched(sys, m, start.q)?;
+            let delta = w.p - start.p;
+            if delta.dot(way) <= 0. || delta.norm() > h || !self.charted(sys, &w) {
+                return None;
+            }
+            let at = self.contacts(sys, &w)?;
+            if !self
+                .smooth_between(f, g)
+                .any(|e| self.eased(e).is_none() && at.iter().all(|c| self.on_edge(e, c.y)))
+            {
+                return None;
+            }
+            let mut path = Vec::new();
+            let mut z = *start;
+            for _ in 0..HALVINGS {
+                let t = self.contacts(sys, &z)?[i].tau;
+                if z.p.dist(w.p) <= SAME {
+                    return Some((w, path));
+                }
+                let q = std::array::from_fn(|k| z.q[k].lerp(w.q[k], 0.5));
+                let mid = self.onto(sys, q, &[(i, Con::Tau((t + end) * 0.5))])?;
+                let cs = self.contacts(sys, &mid)?;
+                if (cs[i].tau - end) * (cs[i].tau - t) >= 0.
+                    || mid.p.dist(w.p) >= z.p.dist(w.p)
+                    || (mid.p - z.p).dot(w.p - z.p) <= 0.
+                    || !self.charted(sys, &mid)
+                    || !self.on_face(f, cs[1 - i].y)
+                    || !self.on_face(g, cs[i].y)
+                    || self.flanks(sys, &mid).is_none()
+                {
+                    return None;
+                }
+                path.push(mid);
+                z = mid;
+            }
+            return None;
+        }
         if !matches!(self.sheets[a].map, SheetMap::Graze { .. })
             || !matches!(self.sheets[b].map, SheetMap::Graze { .. })
         {

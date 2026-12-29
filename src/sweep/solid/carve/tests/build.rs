@@ -288,6 +288,41 @@ fn rising_motion(from: f64, turn: f64, rise: f64) -> Motion {
 }
 
 #[test]
+fn parallel_barrels_share_only_their_common_screw_orbit() {
+    use super::super::walk::Net;
+    use crate::sweep::solid::moving::all_sheets;
+
+    for offset in [0., tol::LINEAR, -tol::LINEAR] {
+        let frame = Frame::WORLD.translated(Vec3::new(2., -1. + offset, 0.));
+        let body = block(&frame, Vec3::new(2., 2., 2.), "stock").unwrap();
+        let edges: Vec<_> = body.edge_ids().collect();
+        let body = crate::blend::fillet_edges(&body, &edges, 0.25, "round").unwrap();
+        // The two outer barrel axes are at (3.75, offset ± 0.75).
+        // Equal radii alone do not put their time intervals in contact.
+        let phase = 2. * (0.75_f64 / 3.75).atan();
+        for turn in [2., -2., phase / 2.] {
+            let motion = rising_motion(0., turn, 0.25);
+            let carve = super::Carve::new(&body, &motion).unwrap();
+            let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+            let net = Net::new(&Ctx::NONE, &carve, &body, sheets, carve.size).unwrap();
+            let mut count = 0;
+            for (s, chart) in net.charts.iter().enumerate() {
+                let Some((home, shift, _)) = *chart else {
+                    continue;
+                };
+                count += 1;
+                assert!(((shift.x * turn).abs() - phase).abs() < tol::ANGULAR);
+                let q = (net.sheets[s].lo + net.sheets[s].hi) * 0.5;
+                let p = net.sheets[s].point(q).unwrap();
+                let other = net.sheets[home].point(net.in_home(s, q)).unwrap();
+                assert!(other.dist(p) < tol::LINEAR);
+            }
+            assert_eq!(count, usize::from(offset == 0. && turn.abs() > phase));
+        }
+    }
+}
+
+#[test]
 fn a_small_radial_step_keeps_two_screw_strips_separate() {
     let motion = rising_motion(0., TAU, 4. / TAU);
     for offset in [0., -tol::LINEAR, tol::LINEAR] {

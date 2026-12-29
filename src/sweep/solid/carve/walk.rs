@@ -3132,7 +3132,7 @@ impl<'a> Net<'a> {
                     .collect();
                 match on {
                     Con::CapBranch(end, circle) => out.push((0, Con::CapBranch(end, !circle), 0.)),
-                    Con::Tau(_) if self.edge_of(s).is_some() => {
+                    Con::Tau(_) if self.edge_of(s).is_some() || self.mates(s).next().is_some() => {
                         let (_, shift, scale) = self.charts[s].unwrap_or((s, Vec2::ZERO, 1.0));
                         for b in self.mates(s) {
                             let (lo, hi) = self.domain_of_strip(b);
@@ -3147,6 +3147,19 @@ impl<'a> Net<'a> {
                     Con::Rate(f) | Con::Part(f, _) if self.edge_of(s).is_some() => {
                         let k = self.edge_of(s).unwrap();
                         let e = &self.edges[k];
+                        for &g in e.faces.iter().filter(|_| !self.members.is_empty()) {
+                            for a in self.grazes(g) {
+                                for b in self.mates(a) {
+                                    let start = self.domain_of_strip(a).0.x;
+                                    let (lo, hi) = self.domain_of_strip(b);
+                                    for t in [lo.x - start, hi.x - start] {
+                                        if t > 0. && t < 1. {
+                                            out.push((0, Con::Tau(t), 0.));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         // Another of a face's grazing sheets goes on from each side of one's part.
                         let shared = self.shared_latitude(k);
                         for f in e
@@ -3462,16 +3475,17 @@ impl<'a> Net<'a> {
             let g = self.other(e, self.held_face(s)?);
             return Some(vec![s, self.cap_sheet(g, 0.0)?]);
         }
+        let covered = |a: usize, q: Vec2| {
+            let at = self.in_home(a, q);
+            self.mates(a).any(|b| {
+                let (lo, hi) = self.domain_of_strip(b);
+                lo.x < at.x && at.x < hi.x && lo.y < at.y && at.y < hi.y
+            })
+        };
         match on {
+            Con::Tau(_) | Con::CapBranch(..) if covered(s, z.q[0]) => return None,
             Con::Tau(end) | Con::CapBranch(end, _) => match (self.edge_of(s), self.face_of(s)) {
                 (Some(e), _) => {
-                    let at = self.in_home(s, z.q[0]);
-                    if self.mates(s).any(|b| {
-                        let (lo, hi) = self.domain_of_strip(b);
-                        lo.x < at.x && at.x < hi.x && lo.y < at.y && at.y < hi.y
-                    }) {
-                        return None;
-                    }
                     let ed = &self.edges[e];
                     if !ed.closed && (z.q[0].y < ed.range.0 || z.q[0].y > ed.range.1) {
                         return None;
@@ -3637,7 +3651,13 @@ impl<'a> Net<'a> {
                             && (0.0..=1.0).contains(&tau)
                             && self.con(s, z.q[0], Con::Bend(g))?.0 > 0.0
                         {
-                            out.push(self.graze_at(g, tau, y, tol::LINEAR, None)?);
+                            let a = self.graze_at(g, tau, y, tol::LINEAR, None)?;
+                            if self.mates(a).next().is_some()
+                                && covered(a, self.inverse(a, tau, y, None)?)
+                            {
+                                return None;
+                            }
+                            out.push(a);
                         }
                     }
                 } else if (ed.convex || self.held_by(self.edge_of(s)?).is_some())
@@ -7447,6 +7467,11 @@ impl<'a> Net<'a> {
     /// points meet to rounding, and the slope alone opens a gap that the sheet's bend closes.
     pub(super) fn one_contact(&self, sys: Sys, z: &Node) -> bool {
         let Sys::Cross(a, b) = sys else { return false };
+        if !self.members.is_empty()
+            && (self.on_axial_border(a, b, z.q[1]) || self.on_axial_border(b, a, z.q[0]))
+        {
+            return true;
+        }
         // The increasing-height half covers each latitude exactly once.
         if a == b && self.zone_axis(a).is_some() {
             return true;
@@ -7569,6 +7594,59 @@ impl<'a> Net<'a> {
                 let there = p + u * d.x + v * d.y;
                 there.dist(o) <= p.dist(o)
             })
+    }
+
+    // A parallel cylinder meets its outermost orbit only on the
+    // outward radial ruling. A sphere of the same radius centred on
+    // that axis attains this radius only at the ruling's end. In a
+    // shared chart those contacts already belong to the time border
+    // or the smooth trim, even when another strip visits them later.
+    fn on_axial_border(&self, strip: usize, other: usize, q: Vec2) -> bool {
+        let Some(g) = self.face_of(other) else {
+            return false;
+        };
+        if self.face_of(strip).is_none() {
+            return false;
+        }
+        let Some((t, y)) = self.sheets[other].generator(q) else {
+            return false;
+        };
+        self.mates(strip).any(|s| {
+            let Some(f) = self.face_of(s) else {
+                return false;
+            };
+            let Surface::Cylinder(c) = &self.faces[f].surface else {
+                return false;
+            };
+            let v = (y - c.frame.origin).dot(c.frame.z);
+            let sh = &self.sheets[s];
+            let Some((_, p)) = sh.generator(Vec2::new(t, v)) else {
+                return false;
+            };
+            let axis = c.frame.z;
+            match &self.sheets[other].map {
+                SheetMap::Cap { .. } if f == g => self.on_face(f, p),
+                SheetMap::Graze { .. } if s == other => true,
+                SheetMap::Graze {
+                    surface: Surface::Sphere(ball),
+                    ..
+                }
+                | SheetMap::Cap {
+                    surface: Surface::Sphere(ball),
+                    ..
+                } => {
+                    let offset = ball.frame.origin - c.frame.origin;
+                    if c.radius != ball.radius || offset.cross(axis) != Vec3::ZERO {
+                        return false;
+                    }
+                    let Some((_, tip)) = sh.generator(Vec2::new(t, offset.dot(axis))) else {
+                        return false;
+                    };
+                    self.smooth_between(f, g).any(|e| self.on_edge(e, tip))
+                }
+                _ => false,
+            }
+        })
     }
 
     /// The curve's point at the middle of its longest step, which stands farthest from its ends,

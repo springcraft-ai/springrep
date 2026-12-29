@@ -531,6 +531,27 @@ impl Net<'_> {
         // plane normals are constant in body coordinates. One local
         // test therefore covers the entire open strip.
         let strip = |net: &Self, s: usize| {
+            if let Some(f) = net.face_of(s) {
+                let sh = &net.sheets[s];
+                let Surface::Cylinder(c) = &net.faces[f].surface else {
+                    return false;
+                };
+                // A circular end or a parallel straight trim cannot
+                // cut the generator in the open axial interval.
+                return net.faces[f]
+                    .edges
+                    .iter()
+                    .all(|&e| match &net.edges[e].curve {
+                        Curve::Line(l) => l.dir.cross(c.frame.z) == Vec3::ZERO,
+                        Curve::Circle(r) => {
+                            let y = (r.frame.origin - c.frame.origin).dot(c.frame.z);
+                            r.frame.z.cross(c.frame.z) == Vec3::ZERO
+                                && ((y - sh.lo.y).abs() <= FIT || (y - sh.hi.y).abs() <= FIT)
+                        }
+                        _ => false,
+                    })
+                    && net.local(s, (sh.lo + sh.hi) * 0.5);
+            }
             let Some(e) = net.edge_of(s) else {
                 return false;
             };
@@ -543,18 +564,12 @@ impl Net<'_> {
         };
         let mut homes = std::collections::BTreeMap::<u64, Vec<usize>>::new();
         for (s, sh) in self.sheets.iter().enumerate() {
-            let Some((Surface::Cylinder(c), angle)) = Self::axial(sh) else {
+            let Some((c, angle, l)) = Self::axial(sh) else {
                 continue;
             };
             if !strip(self, s) {
                 continue;
             }
-            let SheetMap::Edge {
-                curve: Curve::Line(l),
-            } = &sh.map
-            else {
-                continue;
-            };
             // Equal radii can round apart in an inclined frame. Search
             // positive radii in bit order, allowing for the subtraction,
             // cross product and norm on each of the two arms.
@@ -563,15 +578,12 @@ impl Net<'_> {
             let hi = (c.radius + round).to_bits();
             for &h in homes.range(lo..=hi).flat_map(|(_, ids)| ids) {
                 let other = &self.sheets[h];
-                let Some((Surface::Cylinder(d), _)) = Self::axial(other) else {
+                let Some((d, _, m)) = Self::axial(other) else {
                     continue;
                 };
-                let SheetMap::Edge {
-                    curve: Curve::Line(m),
-                } = &other.map
-                else {
+                if !Self::compatible_strips(sh, other, &c.frame, l.origin, m.origin) {
                     continue;
-                };
+                }
                 let phase = c.frame.x.dot(d.frame.y).atan2(c.frame.x.dot(d.frame.x)) / angle;
                 if phase.abs() >= 1.0 {
                     continue;
@@ -585,7 +597,7 @@ impl Net<'_> {
                 // At a fixed time the difference of the two maps is
                 // affine along the strip. Advancing both times applies
                 // the same isometry, so the two ends bound it throughout.
-                if c.radius != d.radius
+                if (c.radius != d.radius || self.face_of(s).is_some())
                     && ![sh.lo.y, sh.hi.y].into_iter().all(|y| {
                         let q = Vec2::new(0., y);
                         sh.point(q)
@@ -3170,15 +3182,62 @@ impl Net<'_> {
         moving::fit::surface_by(&map, &many, lo, hi, size, &care, drops, own, folds, &slides)
     }
 
+    // For grazing strips we also use radial support to identify
+    // contacts on the common border. Certify equal source radii and
+    // equal distances of the axes, independently of the fitted frame.
+    fn compatible_strips(
+        a: &ExactSheet,
+        b: &ExactSheet,
+        frame: &Frame,
+        p: Point3,
+        q: Point3,
+    ) -> bool {
+        use crate::mesh::zero_products;
+        let cylinder = |s: &ExactSheet| match &s.map {
+            SheetMap::Graze {
+                surface: Surface::Cylinder(c),
+                ..
+            } => Some((c.frame.origin, c.radius)),
+            _ => None,
+        };
+        let ((u, r), (v, s)) = match (cylinder(a), cylinder(b)) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => (x, y),
+            _ => return false,
+        };
+        let o = frame.origin;
+        let (x, y, k) = (u - o, v - o, frame.z);
+        let exact = |u: Point3, d: Vec3| {
+            [(u.x, o.x, d.x), (u.y, o.y, d.y), (u.z, o.z, d.z)]
+                .into_iter()
+                .all(|(a, b, c)| zero_products(&[(a, 1.), (-b, 1.), (-c, 1.)]))
+        };
+        r == s
+            && exact(u, x)
+            && exact(v, y)
+            && (p - u).dot(x - k * x.dot(k)) > 0.
+            && (q - v).dot(y - k * y.dot(k)) > 0.
+            && zero_products(&[
+                (x.x, k.x),
+                (x.y, k.y),
+                (x.z, k.z),
+                (-y.x, k.x),
+                (-y.y, k.y),
+                (-y.z, k.z),
+            ])
+            && zero_products(&[
+                (x.x, x.x),
+                (x.y, x.y),
+                (x.z, x.z),
+                (-y.x, y.x),
+                (-y.y, y.y),
+                (-y.z, y.z),
+            ])
+    }
+
     /// Compare radii and phase differences in the body frame. Applying
     /// the same initial rotation to both can round equal radii apart.
-    fn axial(sh: &ExactSheet) -> Option<(Surface, f64)> {
-        let SheetMap::Edge {
-            curve: Curve::Line(line),
-        } = &sh.map
-        else {
-            return None;
-        };
+    fn axial(sh: &ExactSheet) -> Option<(Cylinder, f64, crate::geom::Line)> {
         let (origin, axis, angle) = match sh.motion {
             Motion::Turn {
                 origin,
@@ -3192,6 +3251,24 @@ impl Net<'_> {
             _ => return None,
         };
         let axis = axis.unit()?;
+        let line = match &sh.map {
+            SheetMap::Edge {
+                curve: Curve::Line(line),
+            } => line.clone(),
+            SheetMap::Graze {
+                surface: Surface::Cylinder(c),
+                form: ClosedForm::Across { .. },
+                still: None,
+                over: None,
+                ..
+            } if c.frame.z.cross(axis) == Vec3::ZERO && angle.abs() < 2. * PI => {
+                crate::geom::Line {
+                    origin: sh.generator(Vec2::ZERO)?.1,
+                    dir: c.frame.z,
+                }
+            }
+            _ => return None,
+        };
         if line.dir.cross(axis) != Vec3::ZERO {
             return None;
         }
@@ -3201,7 +3278,7 @@ impl Net<'_> {
             return None;
         }
         let frame = Frame::new(origin, axis, d).ok()?;
-        Some((Surface::Cylinder(Cylinder { frame, radius }), angle))
+        Some((Cylinder { frame, radius }, angle, line))
     }
 
     /// The surface of the face on region `r` of the sheet `sh`, called `title`, and how its parameters lean from the

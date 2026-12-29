@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Parallel cylindrical faces can now share the outer wall they sweep
+at different times during a turn or screw motion. Where an end cap
+meets a grazing surface tangentially at a smooth trim, the sweep
+can follow the contact in time to the trim.
+
 A straight edge shared by two planes can now slide along itself
 when the motion follows a parameter line of either plane. The
 sweep extends the shared edge by the distance travelled.
