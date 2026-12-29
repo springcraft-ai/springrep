@@ -7232,16 +7232,19 @@ fn check_miter_footprint(
         let side = signed_distance(&limit, origin).signum();
         limits.push((limit, side));
     }
-    // On a sphere the two contact planes may also meet on the
-    // opposite side. Keep the crossing on this upright's hemisphere.
-    if let Surface::Sphere(ball) = shared {
-        let [i, j] = pair;
-        if let (Path::Ring { circle: x, .. }, Path::Ring { circle: y, .. }) =
-            (sections[i].path, sections[j].path)
-            && let Some(axis) = x.z.cross(y.z).unit()
-        {
-            let side = (origin - ball.frame.origin).dot(axis).signum();
-            limits.push((plane(ball.frame.origin, axis)?, side));
+    // Two contact circles can cross twice. Keep the crossing on the
+    // corner's side of the line of centers, or on its hemisphere.
+    let [i, j] = pair;
+    if let (Path::Ring { circle: x, .. }, Path::Ring { circle: y, .. }) =
+        (sections[i].path, sections[j].path)
+    {
+        let (center, normal) = match shared {
+            Surface::Sphere(ball) => (ball.frame.origin, x.z.cross(y.z)),
+            _ => (x.origin, x.z.cross(y.origin - x.origin)),
+        };
+        if let Some(axis) = normal.unit() {
+            let side = (origin - center).dot(axis).signum();
+            limits.push((plane(center, axis)?, side));
         }
     }
     let inside = |p: Point3| {

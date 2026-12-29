@@ -50,6 +50,10 @@ told apart by, no longer to rounding, and along an ellipse or a spline
 as well as a line or a circle. Edges on ellipses and on splines that
 close on themselves now sweep their own sheets there too.
 
+A chamfer or fillet can now follow a rim where two round bumps meet at
+an inward corner. The far side of the plate was mistaken for an edge
+crossing the miter (#1097).
+
 A fillet beside a pocket, a slot or a post is refused where it would run
 straight on past a rim its ball should ride, and no longer puts a roof over
 the pocket or cuts under the post (#1049).
