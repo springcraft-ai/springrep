@@ -2098,6 +2098,11 @@ mod event_tests {
             let arc = center.norm() * angle.abs();
             let want = PI / 3. + arc + 2. * (PI + 2. * arc);
             volume_within(&swept, want, tol::LINEAR * want);
+            // Two end caps and the inner and outer grazing walls.
+            let cones = swept
+                .face_ids()
+                .filter(|&f| matches!(swept.face(f).surface, Surface::Cone(_)));
+            assert_eq!(cones.count(), 4);
         }
     }
 

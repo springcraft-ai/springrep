@@ -4907,6 +4907,17 @@ impl Chart {
                 still: None,
                 ..
             } => true,
+            // With parallel axes the turn velocity along each cone
+            // generator changes only in the azimuthal direction. Its
+            // normal rate is independent of slant length, so either
+            // angular root selects a fixed generator as well.
+            SheetMap::Graze {
+                surface: Surface::Cone(c),
+                form: ClosedForm::Across { .. },
+                still: None,
+                over: None,
+                ..
+            } if c.frame.z.cross(axis) == Vec3::ZERO => true,
             _ => return None,
         };
         let mid = 0.5 * (lo + hi);
