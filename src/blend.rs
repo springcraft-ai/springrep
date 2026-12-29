@@ -3018,6 +3018,16 @@ fn blend_settled(
                 "a straight blend whose contact misses the cylinder or cone it ends on".into(),
             ));
         }
+        if curved_miter.is_some() && groups.len() == 1 {
+            for k in 0..2 {
+                if closes[i][k].is_none()
+                    && matches!(closes[i][1 - k], Some(strip::Close::Kink { .. }))
+                    && beyonds[i][k].as_ref().is_ok_and(run::Beyond::takes_nothing)
+                {
+                    closes[i][k] = rounded_end(&sections[i], &outlines[i], ends[i][k], k);
+                }
+            }
+        }
     }
 
     // A ring ends on the plane between it and the arc across a flat only where that arc ends there
@@ -3044,7 +3054,7 @@ fn blend_settled(
         );
     }
 
-    // Where every piece ends square, on a plane or at a corner with one other, each blend face is
+    // Where every piece ends square, on a wall or at a corner with one other, each blend face is
     // built outright and sewn, with no tool to cut.
     let outright = closes
         .iter()
@@ -8481,6 +8491,38 @@ fn trimmed(
         }
     }
     Ok(tool)
+}
+
+/// A rounded upright tangent to a straight round's wall. Its cut must stop short of
+/// the opposite end section, where the miter starts.
+fn rounded_end(s: &Section, o: &Outline, end: End, k: usize) -> Option<strip::Close> {
+    let Path::Prism { frame, length } = s.path else {
+        return None;
+    };
+    let End::Trim(Clip::About {
+        origin,
+        axis,
+        r0,
+        slope: 0.,
+        inside: false,
+    }) = end
+    else {
+        return None;
+    };
+    let at = s.path.place(s.p, k == 1);
+    let upright =
+        s.m.iter()
+            .any(|m| parallel(axis, frame.x * m.x + frame.y * m.y));
+    if !s.convex || !upright || (at - origin).dot(frame.z).abs() > tol::LINEAR {
+        return None;
+    }
+    // At inset w the upright cuts back by √(r₀² − (r₀ − w)²), greatest at the contact.
+    let w = o.radius;
+    let back = (w * (2. * r0 - w)).sqrt();
+    (w < r0 && !tol::within(length - back, tol::LINEAR, at)).then_some(strip::Close::Upright {
+        frame: Frame::from_axis(origin, axis).ok()?,
+        radius: r0,
+    })
 }
 
 /// Whether a contact line of a straight piece passes outside the cylinder or cone that trims end

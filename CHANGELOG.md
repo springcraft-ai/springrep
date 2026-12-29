@@ -90,6 +90,10 @@ its mate, or staggered from its mate, is first cut along its mate's outline.
 Rounding a leaning rod's foot across a wall and a cylindrical deck
 keeps the round's contact with the deck as the radius varies (#1045).
 
+A straight fillet can now miter into a circular rim at one end and
+stop on a rounded upright at the other, provided the upright's cut
+stops short of the miter (#1101).
+
 Uniting a thin pushed ring with a stepped shaft keeps the seam and
 rim of the inner wall separate where they nearly touch (#1041).
 

@@ -1,6 +1,6 @@
 //! A piece's blend face built alone, as the strip its section sweeps, trimmed where it ends: for
 //! the sewing, with no solid tool and no boolean. A strip ends square on its own section; on a
-//! plane, along the plane's cut of its surface; or at a corner it shares with another strip.
+//! plane or rounded upright, along its cut of the surface; or at a corner it shares with another strip.
 //! Two pieces whose edges are one curve parted at a vertex, as a wall's foot is by a ball's
 //! seam, are one strip.
 //!
@@ -44,6 +44,8 @@ pub(super) enum Close {
     Square,
     /// On the plane through `origin` square to `normal`.
     Plane { origin: Point3, normal: Vec3 },
+    /// Cut back by a cylinder tangent to the wall at the end of the edge.
+    Upright { frame: Frame, radius: f64 },
     /// At a corner with end `end` of piece `other`: across the edge between their two walls,
     /// this piece's wall being the plane through `wall.0` square to `wall.1`. A `mirror` plane
     /// takes each of the two strips onto the other. The blends run on `past` the edge between
@@ -353,6 +355,16 @@ impl Lane {
             .into_iter()
             .map(|t| curve.eval(t))
             .min_by(|a, b| a.dist(near).total_cmp(&b.dist(near)))
+    }
+
+    fn cut(&self, wall: &Surface, at: Point3) -> Result<Trim, String> {
+        let a = self.contact_on(0, wall, at).ok_or(MISSED_END)?;
+        let b = self.contact_on(1, wall, at).ok_or(MISSED_END)?;
+        Ok(Trim {
+            stops: [a, b],
+            first: 0,
+            runs: vec![crossing(self, wall, a, b, false)?],
+        })
     }
 
     /// The surface a contact curve on a face square to `up` sweeps along `up`: the cylinder over a
@@ -1260,7 +1272,7 @@ fn reaches(
     let mut reach = [0.0; 2];
     for k in 0..2 {
         reach[k] = match closes[i][k] {
-            Close::Square => 0.0,
+            Close::Square | Close::Upright { .. } => 0.0,
             Close::Plane { origin, normal } | Close::Miter { origin, normal, .. } => {
                 let clip = super::Clip::Plane {
                     origin,
@@ -1503,14 +1515,11 @@ pub(super) fn strips(
                     {
                         continue;
                     }
-                    let cut = plane(origin, normal)?;
-                    let a = by_piece[i].contact_on(0, &cut, at).ok_or(MISSED_END)?;
-                    let b = by_piece[i].contact_on(1, &cut, at).ok_or(MISSED_END)?;
-                    trims[i][k] = Some(Trim {
-                        stops: [a, b],
-                        first: 0,
-                        runs: vec![crossing(by_piece[i], &cut, a, b, false)?],
-                    });
+                    trims[i][k] = Some(by_piece[i].cut(&plane(origin, normal)?, at)?);
+                }
+                Close::Upright { frame, radius } => {
+                    let wall = Surface::Cylinder(crate::geom::Cylinder { frame, radius });
+                    trims[i][k] = Some(by_piece[i].cut(&wall, at)?);
                 }
                 Close::Cross {
                     other,
