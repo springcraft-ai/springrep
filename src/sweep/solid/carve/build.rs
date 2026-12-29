@@ -2855,6 +2855,54 @@ impl Net<'_> {
         Some((curve, angles, span))
     }
 
+    // During translation the normal rate on an edge depends only
+    // on the edge parameter. An isolated zero travels on a line,
+    // as does a fixed vertex. Keep the lift: on a circular edge the
+    // arc length bounds the displacement from the first generator.
+    fn slide_line(
+        &self,
+        sys: Sys,
+        nodes: &[Node],
+        ends: [Point3; 2],
+    ) -> Option<(Curve, Vec<f64>, f64)> {
+        let Sys::On(s, Con::Rate(_) | Con::Par(_)) = sys else {
+            return None;
+        };
+        let sh = &self.sheets[s];
+        let (Motion::Slide(d), SheetMap::Edge { curve }) = (&sh.motion, &sh.map) else {
+            return None;
+        };
+        let a = nodes.first()?.q[0];
+        let delta = nodes.last()?.q[0].x - a.x;
+        let speed = d.norm();
+        let span = delta.abs() * speed;
+        if span <= tol::LINEAR {
+            return None;
+        }
+        let line = Curve::Line(crate::geom::Line {
+            origin: sh.point(a)?,
+            dir: d.unit()? * delta.signum(),
+        });
+        let mut times = Vec::with_capacity(nodes.len());
+        for n in nodes {
+            let q = n.q[0];
+            if q.y != a.y
+                && !matches!(curve, Curve::Circle(c) if (q.y - a.y).abs() * c.radius <= FIT)
+            {
+                return None;
+            }
+            let t = (q.x - a.x) * delta.signum() * speed;
+            if times.last().is_some_and(|&prev| t <= prev) || line.eval(t).dist(n.p) > FIT {
+                return None;
+            }
+            times.push(t);
+        }
+        if line.eval(0.).dist(ends[0]) > FIT || line.eval(span).dist(ends[1]) > FIT {
+            return None;
+        }
+        Some((line, times, span))
+    }
+
     pub(super) fn edge_with_parameters(
         &self,
         c: &WallCurve,
@@ -2909,7 +2957,11 @@ impl Net<'_> {
         if nodes.len() < 2 {
             return Err(unsupported("a curve with no distinct contact samples"));
         }
-        if let Some((curve, mut angles, span)) = self.great_arc(sys, &nodes, ends) {
+        let exact = |nodes: &[Node]| {
+            self.great_arc(sys, nodes, ends)
+                .or_else(|| self.slide_line(sys, nodes, ends))
+        };
+        if let Some((curve, mut values, span)) = exact(&nodes) {
             // Supply the face drawings with at least their usual
             // number of points, without interpolating a spatial spline.
             while nodes.len() <= LEAST {
@@ -2918,17 +2970,16 @@ impl Net<'_> {
                     let q = pair[0].q[0].lerp(pair[1].q[0], 0.5);
                     more.push(
                         self.node(sys, [q, q])
-                            .ok_or_else(|| unsupported("a missing great circle point"))?,
+                            .ok_or_else(|| unsupported("a missing point on an exact edge"))?,
                     );
                     more.push(pair[1]);
                 }
                 nodes = more;
-                angles = self
-                    .great_arc(sys, &nodes, ends)
-                    .ok_or_else(|| unsupported("a great circle lost its angle"))?
+                values = exact(&nodes)
+                    .ok_or_else(|| unsupported("an exact edge lost its parameter"))?
                     .1;
             }
-            *params = angles;
+            *params = values;
             nodes[0].p = ends[0];
             nodes.last_mut().unwrap().p = ends[1];
             return Ok((curve, nodes, span));

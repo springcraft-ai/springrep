@@ -1130,6 +1130,20 @@ mod event_tests {
             // Two frusta plus the prism of their common silhouette.
             let want = 2. * PI * 7. / 3. + 6.;
             assert!((crate::measure::volume(&swept) / want - 1.).abs() < tol::LINEAR);
+            // The two extreme points of the widest rim travel on
+            // straight edges between the two sloping walls.
+            for x in [-2., 2.] {
+                let p = V::X * x;
+                assert!(swept.edge_ids().any(|id| {
+                    let e = swept.edge(id);
+                    let a = swept.vertex(e.start).point;
+                    let b = swept.vertex(e.end).point;
+                    matches!(e.curve, Some(crate::geom::Curve::Line(_)))
+                        && [(a, b), (b, a)]
+                            .iter()
+                            .any(|&(a, b)| a.dist(p) <= tol::LINEAR && b.dist(p + d) <= tol::LINEAR)
+                }));
+            }
         }
     }
 

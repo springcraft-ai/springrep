@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Straight paths traced by vertices and grazing points on sliding
+edges can now remain lines through assembly. This avoids fitting
+a spline through closely spaced samples near an endpoint.
+
 A planar face carried along a single planar cubic can now pass
 through an inflection where the face momentarily moves in its own
 plane. The path's up direction must be normal to the curve's plane.
