@@ -1,15 +1,18 @@
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use springrep::blend::fillet_edges;
 use springrep::draw::{self, Kind, Piece};
-use springrep::math::{Frame, Point3, Vec3};
+use springrep::math::{Frame, Point3, Transform, Vec3};
 use springrep::primitive::block;
 use springrep::tol;
+use springrep::topo::Brep;
 
 struct CountingAlloc;
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+static COUNT_LOCK: Mutex<()> = Mutex::new(());
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -46,6 +49,7 @@ static ALLOC: CountingAlloc = CountingAlloc;
 
 #[test]
 fn filleted_box_scene_avoids_per_sample_in_face_allocations() {
+    let _guard = COUNT_LOCK.lock().unwrap();
     let boxed = block(&Frame::WORLD, Vec3::new(40.0, 20.0, 15.0), "box").unwrap();
     let edges: Vec<_> = boxed.edge_ids().collect();
     let body = fillet_edges(&boxed, &edges, 3.0, "f").unwrap();
@@ -86,5 +90,41 @@ fn filleted_box_scene_avoids_per_sample_in_face_allocations() {
     assert!(
         allocs < 5_000,
         "expected fewer than 5000 allocations per draw::scene call, got {allocs}"
+    );
+}
+
+#[test]
+fn stacked_blocks_scene_avoids_per_ray_bvh_stack_allocations() {
+    let _guard = COUNT_LOCK.lock().unwrap();
+    let base = block(&Frame::WORLD, Vec3::new(10.0, 8.0, 4.0), "b").unwrap();
+    let bodies: Vec<Brep> = (0..20)
+        .map(|k| {
+            let mut b = base.clone();
+            let a = 0.25 * k as f64;
+            b.transform(&Transform::rotation(Point3::ZERO, Vec3::Z, a).then(
+                &Transform::translation(Vec3::new(
+                    (k % 3) as f64 * 2.0,
+                    ((k + 1) % 3) as f64 * 1.5,
+                    6.0 * k as f64,
+                )),
+            ));
+            b
+        })
+        .collect();
+    let refs: Vec<&Brep> = bodies.iter().collect();
+    let dir = Vec3::new(0.3, -0.4, -0.86).unit().unwrap();
+    // Warm body ray caches before counting steady-state allocations.
+    for _ in 0..2 {
+        let _ = draw::scene(&refs, dir, 0.05, false).unwrap();
+    }
+
+    let before = ALLOCS.load(Ordering::Relaxed);
+    let pieces = draw::scene(&refs, dir, 0.05, false).unwrap();
+    let allocs = ALLOCS.load(Ordering::Relaxed) - before;
+
+    assert!(!pieces.is_empty());
+    assert!(
+        allocs < 7_500,
+        "expected fewer than 7500 allocations per draw::scene call on 20 stacked blocks, got {allocs}"
     );
 }

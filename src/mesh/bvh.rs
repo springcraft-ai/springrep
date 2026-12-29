@@ -155,32 +155,69 @@ impl Bvh {
         at
     }
 
-    /// Every box that, slid any distance either way along `d`, meets `q`: every triangle a line
-    /// along `d` through `q` can cross, so a ray's crossings keep their parity.
-    pub(crate) fn along_line(&self, q: &Aabb, d: Vec3, out: &mut Vec<usize>) {
-        out.clear();
+    /// Visits every box index matching `meets`, using a fixed stack buffer to avoid per-query heap
+    /// allocations, stopping early if `visit` returns `true`.
+    #[inline(always)]
+    fn any_matching(
+        &self,
+        mut meets: impl FnMut(&Aabb) -> bool,
+        mut visit: impl FnMut(usize) -> bool,
+    ) -> bool {
         if self.nodes.is_empty() {
-            return;
+            return false;
         }
-        let mut stack = vec![0];
-        while let Some(n) = stack.pop() {
+        let mut buf = [0usize; 64];
+        let mut len = 1usize;
+        let mut overflow = Vec::new();
+        while let Some(n) = overflow.pop().or_else(|| {
+            if len > 0 {
+                len -= 1;
+                Some(buf[len])
+            } else {
+                None
+            }
+        }) {
             let (bb, node) = &self.nodes[n];
-            if !line_meets(bb, q, d) {
+            if !meets(bb) {
                 continue;
             }
             match *node {
                 Node::Inner(l, r) => {
-                    stack.push(l);
-                    stack.push(r);
+                    for child in [l, r] {
+                        if len < buf.len() {
+                            buf[len] = child;
+                            len += 1;
+                        } else {
+                            overflow.push(child);
+                        }
+                    }
                 }
-                Node::Leaf(lo, hi) => out.extend(
-                    self.order[lo..hi]
-                        .iter()
-                        .copied()
-                        .filter(|&i| line_meets(&self.boxes[i], q, d)),
-                ),
+                Node::Leaf(lo, hi) => {
+                    for &i in &self.order[lo..hi] {
+                        if meets(&self.boxes[i]) && visit(i) {
+                            return true;
+                        }
+                    }
+                }
             }
         }
+        false
+    }
+
+    /// Collects every box index matching `meets`.
+    #[inline(always)]
+    fn collect_matching(&self, meets: impl FnMut(&Aabb) -> bool, out: &mut Vec<usize>) {
+        out.clear();
+        self.any_matching(meets, |i| {
+            out.push(i);
+            false
+        });
+    }
+
+    /// Every box that, slid any distance either way along `d`, meets `q`: every triangle a line
+    /// along `d` through `q` can cross, so a ray's crossings keep their parity.
+    pub(crate) fn along_line(&self, q: &Aabb, d: Vec3, out: &mut Vec<usize>) {
+        self.collect_matching(|b| line_meets(b, q, d), out);
     }
 
     /// The least of `dist(i)` over the boxes that lie within `most` of `p`, or `most` where none is
@@ -228,74 +265,14 @@ impl Bvh {
         &self,
         p: Point3,
         d: f64,
-        mut visit: impl FnMut(usize) -> bool,
+        visit: impl FnMut(usize) -> bool,
     ) -> bool {
-        if self.nodes.is_empty() {
-            return false;
-        }
-        let mut buf = [0usize; 64];
-        let mut len = 1usize;
-        let mut overflow = Vec::new();
-        while let Some(n) = overflow.pop().or_else(|| {
-            if len > 0 {
-                len -= 1;
-                Some(buf[len])
-            } else {
-                None
-            }
-        }) {
-            let (bb, node) = &self.nodes[n];
-            if point_gap(bb, p) > d {
-                continue;
-            }
-            match *node {
-                Node::Inner(l, r) => {
-                    for child in [l, r] {
-                        if len < buf.len() {
-                            buf[len] = child;
-                            len += 1;
-                        } else {
-                            overflow.push(child);
-                        }
-                    }
-                }
-                Node::Leaf(lo, hi) => {
-                    for &i in &self.order[lo..hi] {
-                        if point_gap(&self.boxes[i], p) <= d && visit(i) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
+        self.any_matching(|b| point_gap(b, p) <= d, visit)
     }
 
     /// Every box within straight-line distance `d` of `q`.
     pub(crate) fn within(&self, q: &Aabb, d: f64, out: &mut Vec<usize>) {
-        out.clear();
-        if self.nodes.is_empty() {
-            return;
-        }
-        let mut stack = vec![0];
-        while let Some(n) = stack.pop() {
-            let (bb, node) = &self.nodes[n];
-            if box_gap(bb, q) > d {
-                continue;
-            }
-            match *node {
-                Node::Inner(l, r) => {
-                    stack.push(l);
-                    stack.push(r);
-                }
-                Node::Leaf(lo, hi) => out.extend(
-                    self.order[lo..hi]
-                        .iter()
-                        .copied()
-                        .filter(|&i| box_gap(&self.boxes[i], q) <= d),
-                ),
-            }
-        }
+        self.collect_matching(|b| box_gap(b, q) <= d, out);
     }
 
     /// Every box, widened by `pad` on each side, that the segment `o + t·d` for `t` in `[t0, t1]`
@@ -308,51 +285,65 @@ impl Bvh {
         pad: f64,
         out: &mut Vec<usize>,
     ) {
-        out.clear();
-        if self.nodes.is_empty() {
+        if d.x.abs() < 1e-300 && d.y.abs() < 1e-300 && d.z == -1.0 {
+            self.collect_matching(
+                |b| {
+                    o.x >= b.min.x - pad
+                        && o.x <= b.max.x + pad
+                        && o.y >= b.min.y - pad
+                        && o.y <= b.max.y + pad
+                        && t0.max(o.z - (b.max.z + pad)) <= t1.min(o.z - (b.min.z - pad))
+                },
+                out,
+            );
             return;
         }
-        let meets = |b: &Aabb| {
-            let (mut lo, mut hi) = (t0, t1);
-            for (o, d, a, z) in [
-                (o.x, d.x, b.min.x - pad, b.max.x + pad),
-                (o.y, d.y, b.min.y - pad, b.max.y + pad),
-                (o.z, d.z, b.min.z - pad, b.max.z + pad),
-            ] {
-                if d.abs() < 1e-300 {
-                    if o < a || o > z {
+        let dx_ok = d.x.abs() >= 1e-300;
+        let dy_ok = d.y.abs() >= 1e-300;
+        let dz_ok = d.z.abs() >= 1e-300;
+        self.collect_matching(
+            |b| {
+                let (mut lo, mut hi) = (t0, t1);
+                if !dx_ok {
+                    if o.x < b.min.x - pad || o.x > b.max.x + pad {
                         return false;
                     }
-                    continue;
+                } else {
+                    let (s0, s1) = ((b.min.x - pad - o.x) / d.x, (b.max.x + pad - o.x) / d.x);
+                    lo = lo.max(s0.min(s1));
+                    hi = hi.min(s0.max(s1));
+                    if lo > hi {
+                        return false;
+                    }
                 }
-                let (s0, s1) = ((a - o) / d, (z - o) / d);
-                lo = lo.max(s0.min(s1));
-                hi = hi.min(s0.max(s1));
-                if lo > hi {
-                    return false;
+                if !dy_ok {
+                    if o.y < b.min.y - pad || o.y > b.max.y + pad {
+                        return false;
+                    }
+                } else {
+                    let (s0, s1) = ((b.min.y - pad - o.y) / d.y, (b.max.y + pad - o.y) / d.y);
+                    lo = lo.max(s0.min(s1));
+                    hi = hi.min(s0.max(s1));
+                    if lo > hi {
+                        return false;
+                    }
                 }
-            }
-            true
-        };
-        let mut stack = vec![0];
-        while let Some(n) = stack.pop() {
-            let (bb, node) = &self.nodes[n];
-            if !meets(bb) {
-                continue;
-            }
-            match *node {
-                Node::Inner(l, r) => {
-                    stack.push(l);
-                    stack.push(r);
+                if !dz_ok {
+                    if o.z < b.min.z - pad || o.z > b.max.z + pad {
+                        return false;
+                    }
+                } else {
+                    let (s0, s1) = ((b.min.z - pad - o.z) / d.z, (b.max.z + pad - o.z) / d.z);
+                    lo = lo.max(s0.min(s1));
+                    hi = hi.min(s0.max(s1));
+                    if lo > hi {
+                        return false;
+                    }
                 }
-                Node::Leaf(lo, hi) => out.extend(
-                    self.order[lo..hi]
-                        .iter()
-                        .copied()
-                        .filter(|&i| meets(&self.boxes[i])),
-                ),
-            }
-        }
+                true
+            },
+            out,
+        );
     }
 
     /// Whether `near` holds for some box of `self` and some box of `other` moved by `t` that lie
@@ -491,37 +482,17 @@ impl Bvh {
 
     /// Every box that meets `q`.
     pub(crate) fn query(&self, q: &Aabb, out: &mut Vec<usize>) {
-        out.clear();
-        if self.nodes.is_empty() {
-            return;
-        }
-        let meets = |b: &Aabb| {
-            b.min.x <= q.max.x
-                && q.min.x <= b.max.x
-                && b.min.y <= q.max.y
-                && q.min.y <= b.max.y
-                && b.min.z <= q.max.z
-                && q.min.z <= b.max.z
-        };
-        let mut stack = vec![0];
-        while let Some(n) = stack.pop() {
-            let (bb, node) = &self.nodes[n];
-            if !meets(bb) {
-                continue;
-            }
-            match *node {
-                Node::Inner(l, r) => {
-                    stack.push(l);
-                    stack.push(r);
-                }
-                Node::Leaf(lo, hi) => out.extend(
-                    self.order[lo..hi]
-                        .iter()
-                        .copied()
-                        .filter(|&i| meets(&self.boxes[i])),
-                ),
-            }
-        }
+        self.collect_matching(
+            |b| {
+                b.min.x <= q.max.x
+                    && q.min.x <= b.max.x
+                    && b.min.y <= q.max.y
+                    && q.min.y <= b.max.y
+                    && b.min.z <= q.max.z
+                    && q.min.z <= b.max.z
+            },
+            out,
+        );
     }
 }
 
@@ -876,6 +847,115 @@ mod tests {
                     assert_eq!(got, want);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn along_and_query_agree_with_scanning_every_box() {
+        let mut steps = steps(2468135);
+        let mut next = || (steps() >> 11) as f64 / (1u64 << 53) as f64 * 10.0;
+        let mut point = || Vec3::new(next(), next(), next());
+        let brute_along = |b: &Aabb, o: Point3, d: Vec3, (t0, t1): (f64, f64), pad: f64| {
+            let (mut lo, mut hi) = (t0, t1);
+            for (o, d, a, z) in [
+                (o.x, d.x, b.min.x - pad, b.max.x + pad),
+                (o.y, d.y, b.min.y - pad, b.max.y + pad),
+                (o.z, d.z, b.min.z - pad, b.max.z + pad),
+            ] {
+                if d.abs() < 1e-300 {
+                    if o < a || o > z {
+                        return false;
+                    }
+                    continue;
+                }
+                let (s0, s1) = ((a - o) / d, (z - o) / d);
+                lo = lo.max(s0.min(s1));
+                hi = hi.min(s0.max(s1));
+                if lo > hi {
+                    return false;
+                }
+            }
+            true
+        };
+        for count in [0, 1, 5, 300] {
+            let boxes: Vec<Aabb> = (0..count)
+                .map(|_| {
+                    let mut bb = Aabb::EMPTY;
+                    let p = point();
+                    bb.add(p);
+                    bb.add(p + point() * 0.2);
+                    bb
+                })
+                .collect();
+            let tree = Bvh::of_boxes(boxes.clone());
+            let mut got = Vec::new();
+            for d in [
+                -Vec3::Z,
+                Vec3::Z,
+                Vec3::X,
+                Vec3::new(0.3, -0.5, -0.8).unit().unwrap(),
+            ] {
+                for _ in 0..20 {
+                    let o = point();
+                    let range = (-1.0, 12.0);
+                    let pad = 0.05;
+                    tree.along(o, d, range, pad, &mut got);
+                    got.sort_unstable();
+                    let want: Vec<usize> = (0..count)
+                        .filter(|&i| brute_along(&boxes[i], o, d, range, pad))
+                        .collect();
+                    assert_eq!(got, want, "count={count} d={d:?}");
+                }
+            }
+            for _ in 0..20 {
+                let mut q = Aabb::EMPTY;
+                let p = point();
+                q.add(p);
+                q.add(p + point() * 0.3);
+                tree.query(&q, &mut got);
+                got.sort_unstable();
+                let want: Vec<usize> = (0..count)
+                    .filter(|&i| {
+                        let b = &boxes[i];
+                        b.min.x <= q.max.x
+                            && q.min.x <= b.max.x
+                            && b.min.y <= q.max.y
+                            && q.min.y <= b.max.y
+                            && b.min.z <= q.max.z
+                            && q.min.z <= b.max.z
+                    })
+                    .collect();
+                assert_eq!(got, want, "query count={count}");
+            }
+        }
+
+        // Ranges ending inside the padding on either side of a box must match scanning every box
+        // on the `-Z` fast path too.
+        let pad = 0.05;
+        let unit_box = Aabb {
+            min: Point3::new(0.0, 0.0, 2.0),
+            max: Point3::new(1.0, 1.0, 4.0),
+        };
+        let pad_tree = Bvh::of_boxes(vec![unit_box]);
+        let mut got = Vec::new();
+        for (o, range, expect_hit) in [
+            // Stops inside vs outside top z padding (z = 4.025 vs 4.075).
+            (Point3::new(0.5, 0.5, 6.0), (0.0, 1.975), true),
+            (Point3::new(0.5, 0.5, 6.0), (0.0, 1.925), false),
+            // Starts inside vs outside bottom z padding (z = 1.975 vs 1.925).
+            (Point3::new(0.5, 0.5, 6.0), (4.025, 6.0), true),
+            (Point3::new(0.5, 0.5, 6.0), (4.075, 6.0), false),
+            // Passes inside vs outside x/y padding.
+            (Point3::new(-0.025, 1.025, 6.0), (0.0, 6.0), true),
+            (Point3::new(-0.075, 0.5, 6.0), (0.0, 6.0), false),
+        ] {
+            pad_tree.along(o, -Vec3::Z, range, pad, &mut got);
+            let want: Vec<usize> = brute_along(&unit_box, o, -Vec3::Z, range, pad)
+                .then_some(0)
+                .into_iter()
+                .collect();
+            assert_eq!(got, want, "o={o:?} range={range:?}");
+            assert_eq!(!got.is_empty(), expect_hit, "o={o:?} range={range:?}");
         }
     }
 
