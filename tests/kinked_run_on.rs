@@ -371,6 +371,19 @@ fn line_and_arc(kink: f64) -> Brep {
 }
 
 #[test]
+fn a_round_across_a_slight_kink_ends_its_crease_at_the_near_crossing() {
+    let kink = 1e-4_f64;
+    let plate = line_and_arc(kink);
+    let out = springrep::blend::fillet(&plate, &[("p.end", "p.line")], 1.0, "f").unwrap();
+    // The contacts on top are y = 1 and the circle of radius 4. They stay within tolerance
+    // between the two crossings, but fitting the crease to the midpoint never settles.
+    let x = (16.0 - (5.0 * kink.cos() - 1.0).powi(2)).sqrt() - 5.0 * kink.sin();
+    let end = Point3::new(x, 1.0, 10.0);
+    let near = |v| out.vertex(v).point.dist(end) <= tol::LINEAR;
+    assert!(out.vertex_ids().any(near));
+}
+
+#[test]
 fn a_bevel_wider_than_the_chord_runs_on_to_the_near_side_of_the_cylinder() {
     let kink = 6.0_f64.to_radians();
     let plate = line_and_arc(kink);
