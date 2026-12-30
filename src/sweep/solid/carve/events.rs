@@ -1471,6 +1471,94 @@ mod event_tests {
     use super::*;
     use crate::{check, math::Frame, primitive::block};
 
+    fn oblate(a: f64, c: f64) -> Brep {
+        use crate::{
+            math::Vec2,
+            profile::{NamedSegment as S, Profile, Segment},
+        };
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+        let meridian = Profile::outline(vec![
+            S::new(
+                Segment::Ellipse {
+                    center: Vec2::ZERO,
+                    rotation: 0.,
+                    major: a,
+                    minor: c,
+                    start: -FRAC_PI_2,
+                    sweep: PI,
+                },
+                "skin",
+            ),
+            S::line(Vec2::new(0., c), Vec2::new(0., -c), "axis"),
+        ]);
+        let plane = Frame::new(V::ZERO, -V::Y, V::X).unwrap();
+        crate::sweep::revolve(&meridian, &plane, V::ZERO, V::Z, TAU, "oval").unwrap()
+    }
+
+    #[test]
+    fn a_tilted_screw_keeps_the_same_oblate_contact_across_longitude_lifts() {
+        use crate::math::Vec2;
+        use crate::sweep::solid::{
+            moving::{ClosedForm, all_sheets},
+            trim::sheets::SheetMap,
+        };
+        use std::f64::consts::TAU;
+        let body = oblate(2., 1.);
+        for to in [TAU, -TAU] {
+            let motion = Motion::Screw {
+                screw: crate::sweep::Helix {
+                    origin: V::ZERO,
+                    axis: V::new(0., 0.6, 0.8),
+                    rise: 3. * TAU,
+                    sign: 1.,
+                },
+                from: 0.,
+                to,
+            };
+            let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+            let mut count = 0;
+            for sh in sheets {
+                let SheetMap::Graze {
+                    surface,
+                    form: ClosedForm::Oval,
+                    ..
+                } = &sh.map
+                else {
+                    continue;
+                };
+                count += 1;
+                for i in -8..=8 {
+                    let q = Vec2::new(0.5, TAU * f64::from(i) / 8.);
+                    let uv = sh.face_uv(q).unwrap();
+                    let p = surface.eval(uv.x, uv.y);
+                    let n = V::new(p.x / 4., p.y / 4., p.z);
+                    assert!(n.dot(motion.body_twist(q.x).at(p)).abs() < tol::ANGULAR);
+                    let (a, u, v) = sh.d1(q).unwrap();
+                    let (b, s, t) = sh.d1(q + Vec2::new(0., TAU)).unwrap();
+                    assert!(a.dist(b) < tol::LINEAR);
+                    assert!(u.dist(s) < tol::ANGULAR && v.dist(t) < tol::ANGULAR);
+                }
+            }
+            assert_eq!(count, 1);
+        }
+    }
+
+    #[test]
+    fn an_oblate_meridian_grazes_once_per_longitude_on_a_slide() {
+        use std::f64::consts::PI;
+        let (a, c) = (2., 1.);
+        let body = oblate(a, c);
+        for d in [V::new(2., 0., 3.), V::new(0., 1., -2.)] {
+            let motion = Motion::Slide(d);
+            let solid = sweep(&Ctx::NONE, &body, &motion, "slide", &mut Report::default()).unwrap();
+            assert_eq!(check::check(&solid), []);
+            // In unit-ball coordinates the added volume is the
+            // area of the equator times the slide length.
+            let want = PI * a * a * c * (4. / 3. + V::new(d.x / a, d.y / a, d.z / c).norm());
+            assert!((crate::measure::volume(&solid) / want - 1.).abs() < tol::LINEAR);
+        }
+    }
+
     #[test]
     fn an_affine_ball_slide_has_the_volume_of_the_mapped_capsule() {
         use std::f64::consts::PI;

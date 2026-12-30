@@ -49,6 +49,21 @@ pub(in crate::sweep::solid) fn surface_jet(s: &Surface, u: Jet, v: Jet) -> Optio
             let n = e.scale(v.cos()) + c(f.z).scale(v.sin());
             (c(f.origin) + n.times(s.radius), n)
         }
+        Surface::Revolution(r) => {
+            let crate::geom::Curve::Ellipse(e) = &r.curve else {
+                return None;
+            };
+            if e.frame.origin != r.origin || e.frame.y != r.axis {
+                return None;
+            }
+            let d = c(e.frame.x).scale(u.cos()) + c(r.axis.cross(e.frame.x)).scale(u.sin());
+            let (x, y) = (d.scale(v.cos()), c(r.axis).scale(v.sin()));
+            let n = x.times(e.minor) + y.times(e.major);
+            (
+                c(r.origin) + x.times(e.major) + y.times(e.minor),
+                n.scale(Jet::constant(1.) / n.dot(n).sqrt()),
+            )
+        }
         Surface::Torus(s) => {
             let f = &s.frame;
             let e = radial(f);
@@ -74,6 +89,7 @@ pub(in crate::sweep::solid) fn surface_jet(s: &Surface, u: Jet, v: Jet) -> Optio
 /// ([`super::whole`]); or, where a carve asks for it, the boxes a curve with no closed form is solved in.
 #[derive(Clone, Debug)]
 pub(in crate::sweep::solid) enum ClosedForm {
+    Oval,
     Great {
         pole: Vec3,
         first: Vec3,
@@ -124,6 +140,50 @@ pub(in crate::sweep::solid) fn closed_uv(
         |u: Jet, v: Jet| surface_jet(surface, u, v).map(|(p, n)| n.dot(omega.cross(p) + vel) * out);
     let k = Jet::constant;
     match *form {
+        ClosedForm::Oval => {
+            let Surface::Revolution(r) = surface else {
+                return None;
+            };
+            let crate::geom::Curve::Ellipse(e) = &r.curve else {
+                return None;
+            };
+            let c = Jet3::constant;
+            let axis = c(r.axis);
+            let d = c(e.frame.x).scale(xj.cos()) + c(r.axis.cross(e.frame.x)).scale(xj.sin());
+            let w = omega.cross(c(r.origin)) + vel;
+            // Divide the normal rate by cos(v), positive between
+            // the poles. The result is a+b tan(v)+h sin(v).
+            let a = w.dot(d) * (e.minor / e.major);
+            let b = w.dot(axis);
+            let h = omega.cross(d).dot(axis) * (e.major - e.minor * e.minor / e.major);
+            if b.value().abs() <= h.value().abs() {
+                return None;
+            }
+            let (mut lo, mut hi) = (-FRAC_PI_2, FRAC_PI_2);
+            loop {
+                let v = (lo + hi) * 0.5;
+                if v == lo || v == hi {
+                    break;
+                }
+                let g = a.value() + b.value() * v.tan() + h.value() * v.sin();
+                if g == 0. {
+                    lo = v;
+                    break;
+                }
+                if g.is_sign_positive() == b.value().is_sign_positive() {
+                    hi = v
+                } else {
+                    lo = v
+                }
+            }
+            // Newton doubles the number of correct Taylor orders.
+            let mut v = k(lo);
+            for _ in 0..2 {
+                let cos = v.cos();
+                v = v - (a + b * v.sin() / cos + h * v.sin()) / (b / (cos * cos) + h * cos);
+            }
+            Some((xj, v))
+        }
         ClosedForm::Line { center } => {
             let c = rate(k(0.0), k(0.0))?;
             let a = rate(k(1.0), k(0.0))? - c;

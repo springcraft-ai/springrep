@@ -1952,7 +1952,9 @@ impl Net<'_> {
             return None;
         };
         let v = match surface {
-            Surface::Sphere(_) => std::f64::consts::FRAC_PI_2.copysign(ring.turn.x),
+            Surface::Sphere(_) | Surface::Revolution(_) => {
+                std::f64::consts::FRAC_PI_2.copysign(ring.turn.x)
+            }
             Surface::Cone(_) => {
                 let (v, end) = self.faces[self.face_of(s)?].apex?;
                 if *tau != end || (v - ring.line[0].y) * ring.turn.x <= 0.0 {
@@ -3380,6 +3382,20 @@ impl Net<'_> {
     // the major circle. If the former dominates everywhere, neither
     // angular root can meet the other anywhere in a full turn.
     fn regular_meridians(sh: &ExactSheet) -> bool {
+        // An oval sheet is admitted only for a steady twist with
+        // one simple latitude root at every longitude. Uniqueness
+        // makes that root periodic, including across a lifted trim.
+        if matches!(
+            sh.map,
+            SheetMap::Graze {
+                form: ClosedForm::Oval,
+                still: None,
+                over: None,
+                ..
+            }
+        ) {
+            return true;
+        }
         let SheetMap::Graze {
             surface: Surface::Torus(t),
             form: ClosedForm::Harmonic { .. },
@@ -3743,7 +3759,7 @@ impl Net<'_> {
                 })
             })
             .collect();
-        // A steady harmonic torus sheet repeats after one longitude
+        // A regular meridian sheet repeats after one longitude
         // turn. Keep the trim's lift but fit an entire period without
         // shearing it in time. A spline over the measured seam width
         // would wrap by that width instead of the generator's period.

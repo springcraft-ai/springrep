@@ -277,6 +277,38 @@ fn sheets(
         if face.still {
             continue;
         }
+        if all
+            && let Surface::Revolution(r) = &face.surface
+            && let Curve::Ellipse(e) = &r.curve
+            && r.origin == e.frame.origin
+            && r.axis == e.frame.y
+            && let Some(tw) = motion.steady()
+            && face.dom.lo.y >= -std::f64::consts::FRAC_PI_2 - crate::tol::ANGULAR
+            && face.dom.hi.y <= std::f64::consts::FRAC_PI_2 + crate::tol::ANGULAR
+        {
+            // One root per longitude if the axial speed dominates
+            // the sine coefficient even at its largest magnitude.
+            let h = (e.major - e.minor * e.minor / e.major).abs() * tw.omega.cross(r.axis).norm();
+            if tw.at(r.origin).dot(r.axis).abs()
+                > h + crate::tol::ANGULAR
+                    * (tw.v.norm() + tw.omega.norm() * (r.origin.norm() + e.major))
+            {
+                out.push(ExactSheet {
+                    owner: Owner::Face(face.id),
+                    map: SheetMap::Graze {
+                        surface: face.surface.clone(),
+                        out: face.out,
+                        form: ClosedForm::Oval,
+                        still: None,
+                        over: None,
+                    },
+                    lo: Vec2::new(0., face.dom.lo.x),
+                    hi: Vec2::new(1., face.dom.hi.x),
+                    motion: motion.clone(),
+                });
+                continue;
+            }
+        }
         let still = match all
             .then(|| motion.stands(&face.surface, ctx.size))
             .flatten()
