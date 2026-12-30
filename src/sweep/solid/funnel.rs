@@ -892,6 +892,48 @@ fn mag_d(n: &Net, across_u: bool) -> f64 {
     lo.abs().max(hi.abs())
 }
 
+/// Check the oriented tangent planes across a clamped v seam. On
+/// each common u span the ends of W·N' are polynomial normals with
+/// positive scale. Bound tan of their angle by the cross product
+/// over a strictly positive lower bound on the dot product.
+pub(super) fn aligned_ends(s: &NurbsSurface) -> bool {
+    let (lo, hi) = s.domain().1;
+    let pieces = s.beziers();
+    let end = |p: &crate::geom::Bezier, last: bool| {
+        Some(Nets::of(p)?.a.map(|n| {
+            let j = if last { n.cols - 1 } else { 0 };
+            Net {
+                rows: n.rows,
+                cols: 1,
+                c: (0..n.rows).map(|i| n.at(i, j)).collect(),
+            }
+        }))
+    };
+    let mut count = 0;
+    for a in pieces.iter().filter(|p| p.lo.y == lo) {
+        let Some(b) = pieces
+            .iter()
+            .find(|p| p.hi.y == hi && p.lo.x == a.lo.x && p.hi.x == a.hi.x)
+        else {
+            return false;
+        };
+        let (Some(x), Some(y)) = (end(a, false), end(b, true)) else {
+            return false;
+        };
+        let dot = x[0]
+            .times(&y[0])
+            .plus(&x[1].times(&y[1]))
+            .plus(&x[2].times(&y[2]));
+        let least = dot.range().0;
+        let [i, j, k] = cross_nets(&x, &y).each_ref().map(mag);
+        if !(least > 0. && i.hypot(j).hypot(k) <= tol::ANGULAR * least) {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
 impl Nets {
     fn of(bz: &crate::geom::Bezier) -> Option<Nets> {
         let (rows, cols) = bz.shape();

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+The experimental solid sweep fits a ball's swept tube with matching
+angular derivatives at the seam. A later sweep can trace across that
+seam when the two sides agree in position and tangent plane.
+
 The experimental solid sweep keeps the two flat faces and two
 rounded walls of a ring turned fully about a parallel axis when
 the swept tube stays clear of that axis.

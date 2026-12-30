@@ -584,7 +584,32 @@ fn foot_from(s: &Local, b: Jet3, foot: Vec2) -> Option<(Jet, Jet)> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Seam {
     Periodic(f64),
+    Tube,
     Clamped,
+}
+
+// Equal weights on each pair of ends give both boundary curves
+// the same rational basis. Their difference is a convex combination
+// of the control displacements along the entire seam.
+pub(crate) fn tube(s: &NurbsSurface, lo: f64, hi: f64) -> bool {
+    let (a, b) = s.domain().1;
+    let (_, m) = s.counts();
+    let q = s.degrees().1;
+    let kv = s.knots().1;
+    s.v_period().is_some()
+        && lo <= a
+        && hi >= b
+        && a < b
+        && kv[..=q].iter().all(|&k| k == a)
+        && kv[m..].iter().all(|&k| k == b)
+        && s.weights().is_none_or(|w| {
+            w.chunks_exact(m)
+                .all(|r| r[0] == r[m - 1] && r.iter().all(|&x| x > 0.))
+        })
+        && s.control_points()
+            .chunks_exact(m)
+            .all(|r| r[0].dist(r[m - 1]) <= crate::sweep::solid::grazing::FIT)
+        && crate::sweep::solid::funnel::aligned_ends(s)
 }
 
 /// Sufficient condition for the same tangent plane and sense across the
@@ -673,7 +698,7 @@ pub(crate) struct Boxes {
     /// Along `u` and along `v`, the knots of the face at which the part ends below and above, where another
     /// goes on: its surface is the face's between them, and runs on past them as that does.
     knots: [[Option<f64>; 2]; 2],
-    /// How boxes at opposite ends of `u` meet.
+    /// How boxes at opposite ends of a periodic coordinate meet.
     seam: Option<Seam>,
     /// Over the boxes, in their order.
     tree: Bvh,
@@ -748,18 +773,27 @@ impl Boxes {
     ) -> Vec<Arc<Boxes>> {
         let tree = tree_of(&boxes);
         let around = tree_of(&beside);
-        // Round a whole turn the two ends of `u` are one line of the face, its seam: a box that ends
-        // on it at the one touches every box that ends on it at the other over the same `v` and `τ`.
+        // Across a seam the two boxes must overlap in both other coordinates.
         // The image is the box's own side on the seam, set at the other end, so that nothing is
         // added to an end to find it.
         let across = |b: &Aabb| {
-            let side = |x: f64| Aabb {
-                min: Point3::new(x, b.min.y, b.min.z),
-                max: Point3::new(x, b.max.y, b.max.z),
+            let i = usize::from(matches!(seam, Some(Seam::Tube)));
+            let side = |x: f64| {
+                let set = |p: Point3| {
+                    if i == 0 {
+                        Point3::new(x, p.y, p.z)
+                    } else {
+                        Point3::new(p.x, x, p.z)
+                    }
+                };
+                Aabb {
+                    min: set(b.min),
+                    max: set(b.max),
+                }
             };
             [
-                (seam.is_some() && b.min.x == lo[0]).then(|| side(hi[0])),
-                (seam.is_some() && b.max.x == hi[0]).then(|| side(lo[0])),
+                (seam.is_some() && b.min[i] == lo[i]).then(|| side(hi[i])),
+                (seam.is_some() && b.max[i] == hi[i]).then(|| side(lo[i])),
             ]
         };
         let mut left = vec![true; boxes.len()];
@@ -907,10 +941,22 @@ impl Boxes {
         let [a, b] = self.others();
         // The surface and its rate are the same a whole turn on: what is solved for is too.
         let q = self.home(q);
-        let at = Vec2::new(
-            q.x.clamp(self.lo[a], self.hi[a]),
-            q.y.clamp(self.lo[b], self.hi[b]),
-        );
+        // A trim's end may round past the last polynomial span.
+        // Seed continuation on the spline itself: there are no
+        // boxes to query in the gap. Newton below still uses q,
+        // and the trim remains the boundary of the finite face.
+        let seed = |k: usize, x: f64| {
+            let x = x.clamp(self.lo[k], self.hi[k]);
+            if k < 2
+                && let Surface::Nurbs(s) = surface
+            {
+                let (u, v) = s.domain();
+                let (lo, hi) = [u, v][k];
+                return x.clamp(lo, hi);
+            }
+            x
+        };
+        let at = Vec2::new(seed(a, q.x), seed(b, q.y));
         // At the instant of `q`, where it is not the instant that is solved for.
         let tw = motion.body_twist(if self.along == 2 { self.lo[2] } else { at.x });
         let rate = |y: f64| {
@@ -957,12 +1003,12 @@ impl Boxes {
                 };
                 // On a clamped seam the two exact endpoints describe one
                 // root. Keep the lower parameter in either traversal order.
-                if matches!(self.seam, Some(Seam::Clamped))
+                if matches!(self.seam, Some(Seam::Clamped | Seam::Tube))
                     && let Some((z, _, _)) = found
-                    && ((z == self.lo[0] && y == self.hi[0])
-                        || (z == self.hi[0] && y == self.lo[0]))
+                    && ((z == self.lo[self.along] && y == self.hi[self.along])
+                        || (z == self.hi[self.along] && y == self.lo[self.along]))
                 {
-                    if y == self.lo[0] {
+                    if y == self.lo[self.along] {
                         found = Some((y, a, b));
                     }
                     continue;
