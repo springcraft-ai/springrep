@@ -78,7 +78,7 @@ use crate::{
 const NEWTON: usize = 64;
 /// The most halvings of a bracket, a step or a ball: a fail-safe; a double halved so often is spent.
 pub(super) const HALVINGS: usize = 64;
-/// The most steps of one curve: a fail-safe; a curve that needs more is refused.
+/// The step budget of one curve, apart from the length of a sliding ruling.
 const STEPS: usize = 1 << 16;
 /// The places on a curve asked together whether the body holds them: a matter of cost alone, as any
 /// past the first it holds are asked in vain.
@@ -5047,7 +5047,22 @@ impl<'a> Net<'a> {
         };
         // Many a curve ends where it starts: the first place on it is asked by itself.
         let mut leg = 1;
-        for _ in 0..STEPS {
+        // On a translating edge the normal speed at each material
+        // parameter is constant in time. A regular zero therefore
+        // follows a straight ruling as long as the slide itself.
+        // Allow its full steps in addition to the usual budget for
+        // shortened steps, within the carve's storage limit.
+        let steps = match (self.carve.motion, sys) {
+            (crate::sweep::Motion::Slide(d), Sys::On(s, Con::Rate(_) | Con::Par(_)))
+                if self.edge_of(s).is_some() =>
+            {
+                STEPS
+                    .saturating_add((d.norm() / self.side).ceil() as usize)
+                    .min(super::MOST)
+            }
+            _ => STEPS,
+        };
+        for _ in 0..steps {
             let step = self.step(&mut at);
             if matches!(step, Ok(Step::On)) && at.pending.len() < leg {
                 continue;

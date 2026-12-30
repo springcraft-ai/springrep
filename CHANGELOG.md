@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A long slide can now trace a straight ruling of a moving edge
+past the usual step limit. The extra steps come from the travel
+and the existing cell size.
+
 The experimental sweep can follow a torus grazing along a
 whole meridian during a screw motion when two distinct longitude
 roots persist across the trimmed face.
