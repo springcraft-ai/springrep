@@ -3011,6 +3011,39 @@ mod tests {
     }
 
     #[test]
+    fn a_crossing_skips_distant_chords_but_keeps_an_arc_below_its_chord() {
+        struct Parabola(std::cell::Cell<usize>);
+        impl Run for Parabola {
+            fn param(&self, f: f64) -> f64 {
+                self.0.set(self.0.get() + 1);
+                4.0 * f - 0.5
+            }
+            fn uv(&self, _: &Surface, t: f64, _: Vec2) -> Vec2 {
+                Vec2::new(t, t * t)
+            }
+            fn within(&self, _: Point3, _: f64) -> bool {
+                unreachable!()
+            }
+            fn straight(&self) -> Option<[Vec2; 2]> {
+                None
+            }
+        }
+        let plane = Surface::Plane(crate::geom::Plane {
+            frame: Frame::WORLD,
+        });
+        let tr = Parabola(std::cell::Cell::new(0));
+        let samples = [-0.5, 0.5, 1.5, 2.5, 3.5].map(|t| tr.uv(&plane, t, Vec2::ZERO));
+        let mids = chord_mids(&plane, &tr, &samples);
+        tr.0.set(0);
+        let mut wn = 0;
+        // The ray crosses at x = 1/4, below every sample.
+        let q = Vec2::new(0.0, 1.0 / 16.0);
+        assert!(trim_crossing(&plane, &tr, &samples, &mids, q, &mut wn));
+        assert_eq!(wn, 1);
+        assert!(tr.0.get() < 2 * mids.len());
+    }
+
+    #[test]
     fn domain_winding_skips_far_curved_holes_without_building_chord_mids() {
         use crate::profile::{NamedSegment as S, Profile, ProfileLoop};
         use std::f64::consts::PI;
