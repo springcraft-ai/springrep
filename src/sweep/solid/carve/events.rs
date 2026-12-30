@@ -1007,6 +1007,182 @@ fn radial_tube(body: &Brep, motion: &Motion) -> Option<(crate::math::Frame, f64,
     Some((frame, lo, hi, t.minor))
 }
 
+// Between successive vertex heights a convex polyhedron's sections
+// have their corners on the same edges. When the two extreme tips
+// lie on the axis, every section contains it. Rotation therefore
+// fills a disk up to the most distant corner. Read a slab only if
+// a single edge supplies that radius throughout.
+fn radial_edges(
+    body: &Brep,
+    motion: &Motion,
+) -> Option<(crate::math::Frame, crate::profile::Profile)> {
+    use crate::{
+        math::{Frame, Vec2},
+        mesh::zero_products,
+        profile::{NamedSegment as S, Profile, Segment},
+    };
+    let Motion::Turn {
+        origin,
+        axis,
+        from,
+        to,
+    } = *motion
+    else {
+        return None;
+    };
+    if (to - from).abs() < std::f64::consts::TAU
+        || body.solid_ids().count() != 1
+        || body.shell_ids().count() != 1
+    {
+        return None;
+    }
+    let k = axis.unit()?;
+    let mut points = Vec::new();
+    for id in body.vertex_ids() {
+        let p = body.vertex(id).point;
+        let d = p - origin;
+        if ![
+            (p.x, origin.x, d.x),
+            (p.y, origin.y, d.y),
+            (p.z, origin.z, d.z),
+        ]
+        .into_iter()
+        .all(|(x, y, z)| zero_products(&[(x, 1.), (-y, 1.), (-z, 1.)]))
+        {
+            return None;
+        }
+        points.push(d);
+    }
+    let dot_eq = |a: V, b: V, c: V, d: V| {
+        zero_products(&[
+            (a.x, b.x),
+            (a.y, b.y),
+            (a.z, b.z),
+            (-c.x, d.x),
+            (-c.y, d.y),
+            (-c.z, d.z),
+        ])
+    };
+    let above = |a: V, b: V, c: V, d: V| {
+        let dot = |a: V, b: V| {
+            I::point(a.x)
+                .scale(b.x)
+                .add(I::point(a.y).scale(b.y))
+                .add(I::point(a.z).scale(b.z))
+        };
+        dot(a, b).lo > dot(c, d).hi || dot_eq(a, b, c, d)
+    };
+    for id in body.face_ids() {
+        let f = body.face(id);
+        let Surface::Plane(p) = &f.surface else {
+            return None;
+        };
+        let n = if f.reversed { -p.frame.z } else { p.frame.z };
+        let co = *body.lp(*f.loops.first()?).coedges.first()?;
+        let a = body.vertex(body.edge(body.coedge(co).edge).start).point - origin;
+        let on_support = |&co| {
+            let e = body.edge(body.coedge(co).edge);
+            [e.start, e.end]
+                .iter()
+                .all(|&v| dot_eq(a, n, body.vertex(v).point - origin, n))
+        };
+        if !f
+            .loops
+            .iter()
+            .all(|&lp| body.lp(lp).coedges.iter().all(on_support))
+            || !points.iter().all(|&b| above(a, n, b, n))
+        {
+            return None;
+        }
+    }
+    points.sort_by(|a, b| a.dot(k).total_cmp(&b.dot(k)));
+    points.dedup_by(|a, b| dot_eq(*a, k, *b, k));
+    // Sorting chooses a proposed order; prove each strict
+    // inequality before using that order to assign the edges.
+    if !points
+        .windows(2)
+        .all(|p| above(p[1], k, p[0], k) && !dot_eq(p[1], k, p[0], k))
+    {
+        return None;
+    }
+    let on_axis = |v: V| {
+        zero_products(&[(v.x, k.y), (-v.y, k.x)])
+            && zero_products(&[(v.x, k.z), (-v.z, k.x)])
+            && zero_products(&[(v.y, k.z), (-v.z, k.y)])
+    };
+    let first = *points.first()?;
+    let last = *points.last()?;
+    if !on_axis(first) || !on_axis(last) || points.len() < 3 {
+        return None;
+    }
+    let mut slabs = vec![vec![]; points.len() - 1];
+    for e in body.edge_ids() {
+        let edge = body.edge(e);
+        if !matches!(edge.curve, Some(crate::geom::Curve::Line(_))) {
+            return None;
+        }
+        let mut a = body.vertex(edge.start).point - origin;
+        let mut b = body.vertex(edge.end).point - origin;
+        if a.dot(k) > b.dot(k) {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let level = |v| points.iter().position(|&p| dot_eq(p, k, v, k));
+        let i = level(a)?;
+        if level(b)? != i + 1 {
+            return None;
+        }
+        slabs.get_mut(i)?.push((a, b));
+    }
+    let mut outline = vec![];
+    for edges in slabs {
+        // Squared distances differ by a quadratic. Heights cancel;
+        // compare its three Bernstein coefficients before projection.
+        let &(a, b) = edges.iter().find(|&&(a, b)| {
+            edges
+                .iter()
+                .all(|&(c, d)| above(a, a, c, c) && above(a, b, c, d) && above(b, b, d, d))
+        })?;
+        let (u, v) = (a.dot(k), b.dot(k));
+        if v - u <= tol::LINEAR {
+            return None;
+        }
+        let radial = |p: V| if on_axis(p) { V::ZERO } else { p.cross(k) };
+        let (x, y) = (radial(a), radial(b));
+        let (r, s) = (x.norm(), y.norm());
+        let (p, q) = (Vec2::new(r, u), Vec2::new(s, v));
+        if r == 0. || s == 0. || (x.cross(y) == V::ZERO && x.dot(y) > 0.) {
+            outline.push(S::line(p, q, "side"));
+        } else {
+            // For rho² = |(1-t)x + t y|² the endpoint tangents
+            // meet at t=r/(r+s). Substitution of the rational
+            // quadratic in this identity gives its middle weight.
+            let sum = r * s + x.dot(y);
+            if sum <= tol::ANGULAR * r * s {
+                return None;
+            }
+            let ctrl = Vec2::new(sum / (r + s), (s * u + r * v) / (r + s));
+            let weight = (r + s) / (2. * sum).sqrt();
+            outline.push(S::new(
+                Segment::Bezier {
+                    ctrl: vec![p, ctrl, q],
+                    weights: vec![1., weight, 1.],
+                },
+                "side",
+            ));
+        }
+    }
+    outline.push(S::line(
+        Vec2::new(0., last.dot(k)),
+        Vec2::new(0., first.dot(k)),
+        "axis",
+    ));
+    let x = k.any_perpendicular();
+    Some((
+        Frame::new(origin, x.cross(k), x).ok()?,
+        Profile::outline(outline),
+    ))
+}
+
 fn construct(
     run: &Ctx,
     body: &Brep,
@@ -1066,6 +1242,18 @@ fn construct(
     };
     let side = event_side(body)?;
     moved(run, body, motion, &mut |stock| {
+        if let Some((frame, section)) = radial_edges(body, motion) {
+            let whole = crate::sweep::revolve(
+                &section,
+                &frame,
+                frame.origin,
+                frame.y,
+                std::f64::consts::TAU,
+                feature,
+            )?;
+            stock.hold(&whole, side, report)?;
+            return Ok(whole);
+        }
         if let Some((frame, lo, hi, r)) = radial_tube(body, motion) {
             use crate::{
                 math::Vec2,
@@ -1160,6 +1348,85 @@ mod event_tests {
     use super::super::tests::cube;
     use super::*;
     use crate::{check, math::Frame, primitive::block};
+
+    #[test]
+    fn a_full_turn_takes_the_outer_edge_in_each_height_interval() {
+        use std::f64::consts::{PI, TAU};
+        // Three oblique edge vectors with equal rises. At the
+        // first level the squared radii are 10, 10 and 4; at the
+        // second the radial vectors are their negatives. The
+        // outer middle edge runs from (3,1) to (3,-1), so its
+        // squared radius is 9+(z-3)². Both end pieces are cones.
+        let unit = block(&Frame::WORLD, V::new(1., 1., 1.), "block").unwrap();
+        let skew = crate::edit::affine(
+            &unit,
+            &crate::edit::Affine {
+                m: [[3., -3., 0.], [1., 1., -2.], [2., 2., 2.]],
+                t: V::ZERO,
+            },
+        )
+        .unwrap();
+        let turn = |origin, to| Motion::Turn {
+            origin,
+            axis: V::Z,
+            from: 0.,
+            to,
+        };
+        assert!(radial_edges(&skew, &turn(V::ZERO, PI)).is_none());
+        assert!(radial_edges(&skew, &turn(V::X, TAU)).is_none());
+        let m = turn(V::ZERO, TAU);
+        assert!(radial_edges(&skew, &m).is_some());
+        let spun = sweep(&Ctx::NONE, &skew, &m, "spin", &mut Report::default()).unwrap();
+        assert_eq!(check::check(&spun), []);
+        assert!((crate::measure::volume(&spun) - 32. * PI).abs() < tol::LINEAR);
+        let h = 1.5;
+        let a = V::new(h, h, h);
+        let body = block(&Frame::WORLD.translated(-a), 2. * a, "block").unwrap();
+        for axis in [a, V::new(h, -h, h)] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: axis.unit().unwrap(),
+                from: 0.,
+                to: -TAU,
+            };
+            assert!(radial_edges(&body, &motion).is_some());
+            let b = sweep(&Ctx::NONE, &body, &motion, "spin", &mut Report::default()).unwrap();
+            assert_eq!(check::check(&b), []);
+            // On each of the three equal height intervals the radius
+            // squared is quadratic, so Simpson's rule is exact.
+            let dz = 2. * h / 3f64.sqrt();
+            let at_corner = 8. * h * h / 3.;
+            let want = PI * dz / 6.
+                * (2. * (at_corner + 4. * at_corner / 4.) + 2. * at_corner + 8. * h * h);
+            assert!((crate::measure::volume(&b) - want).abs() < tol::LINEAR * h * h);
+            // At unit half-width each cone has slant height 2.
+            // The middle edge gives r²=2+2z², hence the area
+            // integrand divided by 2π is sqrt(2+6z²).
+            let cones = 4. * PI * (8f64 / 3.).sqrt();
+            let middle = 4. * PI * (1. / 3f64.sqrt() + 1f64.asinh() / 6f64.sqrt());
+            assert!((crate::measure::area(&b) - h * h * (cones + middle)).abs() < tol::LINEAR * h);
+            for t in [0., 0.3, 0.5, 1.] {
+                let mut placed = body.clone();
+                placed.transform(&motion.rate(t).0);
+                let common = crate::boolean::intersection(&b, &placed).unwrap();
+                assert_eq!(check::check(&common), [], "{axis:?} at {t}");
+                let ratio = crate::measure::volume(&common) / (2. * h).powi(3);
+                assert!((ratio - 1.).abs() < 1e-7, "{axis:?} at {t}: {ratio}");
+            }
+            assert_eq!(
+                b.face_ids()
+                    .filter(|&f| matches!(b.face(f).surface, Surface::Cone(_)))
+                    .count(),
+                2
+            );
+            assert_eq!(
+                b.face_ids()
+                    .filter(|&f| matches!(b.face(f).surface, Surface::Revolution(_)))
+                    .count(),
+                1
+            );
+        }
+    }
 
     #[test]
     fn full_turn_offsets_the_radial_interval_of_a_circular_core() {
