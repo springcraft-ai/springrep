@@ -6,10 +6,7 @@ use crate::{
     Result, check,
     math::{Frame, Vec2},
     measure, primitive,
-    profile::{
-        Profile,
-        region::{Op, Region},
-    },
+    profile::region::{Op, Region},
     sweep::{
         revolve,
         solid::carve::{Body, Carve, Class, child, instants, walk::unsupported},
@@ -233,34 +230,137 @@ fn verify(
     Ok(out)
 }
 
-// Blank coordinates are radius and signed altitude from the turn
-// origin. Rotation makes the cut identical on every meridian. Clip
-// the generators before constructing a single face of revolution.
-fn cut(run: &Ctx, blank: &Profile, tool: &Brep, motion: &Motion) -> Result<Brep> {
+// Read a single closed meridian from the stationary solid. A seam
+// occurs twice on the same face and contributes no boundary. After
+// removing seams, each full circle in the boundary becomes one node.
+// A disk supplies a node on the axis; only a single axial interval
+// can be closed unambiguously here.
+fn section(blank: &Brep, frame: Frame) -> Option<Region> {
+    use crate::geom::{Curve, Surface};
+    let axis = frame.y;
+    let on_axis = |p: V| (p - frame.origin).cross(axis) == V::ZERO;
+    let parallel = |v: V| v == axis || v == -axis;
+    if blank.solid_ids().count() != 1 || blank.shell_ids().count() != 1 {
+        return None;
+    }
+    let mut links = Vec::new();
+    let mut poles = Vec::new();
+    for id in blank.face_ids() {
+        let face = blank.face(id);
+        let mut rims = Vec::new();
+        for &lp in &face.loops {
+            for &c in &blank.lp(lp).coedges {
+                let edge = blank.coedge(c).edge;
+                let [a, b] = *blank.edge_uses(edge) else {
+                    return None;
+                };
+                let e = blank.edge(edge);
+                if blank.lp(blank.coedge(a).lp).face == blank.lp(blank.coedge(b).lp).face {
+                    if blank.coedge(a).reversed == blank.coedge(b).reversed {
+                        return None;
+                    }
+                    continue;
+                }
+                let Curve::Circle(circle) = e.curve.as_ref()? else {
+                    return None;
+                };
+                if !parallel(circle.frame.z)
+                    || !on_axis(circle.frame.origin)
+                    || e.start != e.end
+                    || e.range.1 - e.range.0 != TAU
+                {
+                    return None;
+                }
+                rims.push(Vec2::new(
+                    circle.radius,
+                    (circle.frame.origin - frame.origin).dot(axis),
+                ));
+            }
+        }
+        let (mut a, mut b, out) = match &face.surface {
+            Surface::Plane(p) if parallel(p.frame.z) => {
+                let z = (p.frame.origin - frame.origin).dot(axis);
+                let (a, b) = match rims[..] {
+                    [a, b] => (a, b),
+                    [a] => {
+                        let pole = Vec2::new(0., z);
+                        poles.push(pole);
+                        (a, pole)
+                    }
+                    _ => return None,
+                };
+                if a.y != z || b.y != z {
+                    return None;
+                }
+                (a, b, Vec2::new(0., p.frame.z.dot(axis)))
+            }
+            Surface::Cylinder(c) if parallel(c.frame.z) && on_axis(c.frame.origin) => {
+                let [a, b] = rims[..] else { return None };
+                if a.x != c.radius || b.x != c.radius {
+                    return None;
+                }
+                (a, b, Vec2::new(1., 0.))
+            }
+            _ => return None,
+        };
+        if a == b {
+            return None;
+        }
+        if ((b - a).cross(out) > 0.) != face.reversed {
+            std::mem::swap(&mut a, &mut b)
+        }
+        links.push((a, b));
+    }
+    match poles.as_slice() {
+        [] => {}
+        &[a, b] if a.y != b.y => links.push(if a.y > b.y { (a, b) } else { (b, a) }),
+        _ => return None,
+    }
+    let (first, mut next) = links.pop()?;
+    let mut points = vec![first];
+    while next != first {
+        points.push(next);
+        let mut matches = links.iter().enumerate().filter(|(_, pair)| pair.0 == next);
+        let (i, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        next = links.swap_remove(i).1;
+    }
+    (links.is_empty() && points.len() >= 3).then(|| Region::polygon(&points))
+}
+
+// Clip both sets of generators before building any faces. Verify the
+// result against the original solids, including the stationary faces
+// which disappear entirely during the cut.
+fn cut(run: &Ctx, blank: &Brep, tool: &Brep, motion: &Motion) -> Result<(Brep, Boundary)> {
     run.poll()?;
-    let Motion::Turn {
-        origin, from, to, ..
-    } = *motion
-    else {
+    let Motion::Turn { from, to, .. } = *motion else {
         return Err(unsupported("not a turn"));
     };
     let (frame, lo, hi, r) =
         radial_tube(tool, motion).ok_or_else(|| unsupported("no radial interval"))?;
-    if !from.is_finite() || !to.is_finite() || frame.origin != origin {
-        return Err(unsupported("section origins differ"));
+    if !(to - from).is_finite()
+        || !check::check_in(run, blank)?.is_empty()
+        || !check::check_in(run, tool)?.is_empty()
+    {
+        return Err(unsupported("invalid cut inputs"));
     }
-    let stock = Region::of(blank)?;
+    let stock = section(blank, frame).ok_or_else(|| unsupported("no full stock meridian"))?;
     let removed = Region::of(&tube_section(lo, hi, r))?;
     let profiles = stock.combine(&removed, Op::Cut)?.profiles()?;
     let [section] = profiles.as_slice() else {
         return Err(unsupported("separated sections"));
     };
     run.poll()?;
-    revolve(section, &frame, origin, frame.y, TAU, "cut")
+    let result = revolve(section, &frame, frame.origin, frame.y, TAU, "cut")?;
+    let bounds = verify(run, blank, tool, motion, &result)?;
+    Ok((result, bounds))
 }
 
 #[test]
 fn a_turn_trims_the_generators_before_revolution() {
+    use crate::profile::Profile;
     let frame = Frame::new(V::new(5., 0., 0.), V::Z, V::X).unwrap();
     let tool = primitive::torus(&frame, 1., 0.5, "tool").unwrap();
     let meridian = Frame::new(V::ZERO, -V::Y, V::X).unwrap();
@@ -272,12 +372,11 @@ fn a_turn_trims_the_generators_before_revolution() {
         from: 0.,
         to,
     };
-    assert!(cut(&Ctx::NONE, &profile, &tool, &turn(TAU.next_down())).is_err());
-    assert!(cut(&Ctx::canceling_at(1), &profile, &tool, &turn(TAU)).is_err());
+    assert!(cut(&Ctx::NONE, &blank, &tool, &turn(TAU.next_down())).is_err());
+    assert!(cut(&Ctx::canceling_at(1), &blank, &tool, &turn(TAU)).is_err());
     for angle in [TAU, -TAU] {
         let motion = turn(angle);
-        let part = cut(&Ctx::NONE, &profile, &tool, &motion).unwrap();
-        let bounds = verify(&Ctx::NONE, &blank, &tool, &motion, &part).unwrap();
+        let (part, bounds) = cut(&Ctx::NONE, &blank, &tool, &motion).unwrap();
         assert!(
             bounds.fixed > 0 && bounds.moving > 0 && bounds.both > 0,
             "{bounds:?}"
@@ -300,7 +399,34 @@ fn a_turn_trims_the_generators_before_revolution() {
         // A shallow overcut can leave every coarse cell unchanged.
         let offset = (0.5 * tol::LINEAR).sqrt();
         let larger = primitive::torus(&frame, 1., 0.5 + offset, "larger").unwrap();
-        let wrong = cut(&Ctx::NONE, &profile, &larger, &motion).unwrap();
+        let (wrong, _) = cut(&Ctx::NONE, &blank, &larger, &motion).unwrap();
         assert!(verify(&Ctx::NONE, &blank, &tool, &motion, &wrong).is_err());
     }
+}
+
+#[test]
+fn a_disk_and_an_annulus_have_different_axis_ownership() {
+    let tool =
+        primitive::torus(&Frame::new(V::X * 5., V::Z, V::X).unwrap(), 1., 0.5, "ring").unwrap();
+    let motion = Motion::Turn {
+        origin: V::Z * 3.,
+        axis: -V::Z,
+        from: 0.,
+        to: TAU,
+    };
+    let stock = |offset| {
+        primitive::cylinder(
+            &Frame::new(V::X * offset - V::Z * 2., V::Z, V::X).unwrap(),
+            8.,
+            2.,
+            "disk",
+        )
+        .unwrap()
+    };
+    assert!(cut(&Ctx::NONE, &stock(tol::LINEAR), &tool, &motion).is_err());
+    let (part, _) = cut(&Ctx::NONE, &stock(0.), &tool, &motion).unwrap();
+    let volume = PI * 64. * 2. - TAU * 5. * (1. + PI / 8.);
+    let area = TAU * (64. + 8. * 2.) + TAU * 5. * (PI / 2. - 1.);
+    assert!((measure::volume(&part) / volume - 1.).abs() < tol::ANGULAR);
+    assert!((measure::area(&part) / area - 1.).abs() < tol::ANGULAR);
 }
