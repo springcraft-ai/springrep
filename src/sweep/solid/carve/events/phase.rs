@@ -16,6 +16,11 @@
 use crate::numeric::iv::Iv;
 use std::f64::consts::TAU;
 include!("transfer.rs");
+include!("angular.rs");
+include!("contact_root.rs");
+include!("cap_contact.rs");
+include!("stationary.rs");
+include!("placement.rs");
 
 struct Band {
     turns: i32,
