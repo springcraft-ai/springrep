@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+The experimental solid sweep keeps the two flat faces and two
+rounded walls of a ring turned fully about a parallel axis when
+the swept tube stays clear of that axis.
+
 When checking a swept solid, nearby samples in a depth search
 can reuse a list of mesh pieces. Each sample checks that the
 list covers every candidate a fresh search would consider.

@@ -965,6 +965,48 @@ fn event_side(body: &Brep) -> crate::Result<f64> {
     Ok(side)
 }
 
+// A tube is the union of equal balls on its core. A complete turn
+// about a parallel axis carries the connected core through every
+// radius between its two extrema, at one height. Offsetting that
+// annulus by the ball gives two planes and two half torus walls.
+// Keep the inner wall clear of the axis throughout.
+fn radial_tube(body: &Brep, motion: &Motion) -> Option<(crate::math::Frame, f64, f64, f64)> {
+    let Motion::Turn {
+        origin,
+        axis,
+        from,
+        to,
+    } = *motion
+    else {
+        return None;
+    };
+    if (to - from).abs() < std::f64::consts::TAU {
+        return None;
+    }
+    let mut faces = body.face_ids();
+    let face = body.face(faces.next()?);
+    let Surface::Torus(t) = &face.surface else {
+        return None;
+    };
+    let k = axis.unit()?;
+    if faces.next().is_some()
+        || face.reversed
+        || t.major <= t.minor
+        || (k != t.frame.z && k != -t.frame.z)
+    {
+        return None;
+    }
+    let hub = origin + k * (t.frame.origin - origin).dot(k);
+    let arm = t.frame.origin - hub;
+    let d = arm.norm();
+    let (lo, hi) = ((d - t.major).abs(), d + t.major);
+    if lo <= t.minor + tol::LINEAR || hi - lo <= tol::LINEAR {
+        return None;
+    }
+    let frame = crate::math::Frame::new(hub, arm.cross(k), arm).ok()?;
+    Some((frame, lo, hi, t.minor))
+}
+
 fn construct(
     run: &Ctx,
     body: &Brep,
@@ -1024,6 +1066,24 @@ fn construct(
     };
     let side = event_side(body)?;
     moved(run, body, motion, &mut |stock| {
+        if let Some((frame, lo, hi, r)) = radial_tube(body, motion) {
+            use crate::{
+                math::Vec2,
+                profile::{NamedSegment as S, Profile},
+            };
+            use std::f64::consts::{FRAC_PI_2, PI, TAU};
+            let p = Vec2::new;
+            let section = Profile::outline(vec![
+                S::line(p(lo, -r), p(hi, -r), "bottom"),
+                S::arc(p(hi, 0.), r, -FRAC_PI_2, PI, "outer"),
+                S::line(p(hi, r), p(lo, r), "top"),
+                S::arc(p(lo, 0.), r, FRAC_PI_2, PI, "inner"),
+            ]);
+            let whole =
+                crate::sweep::revolve(&section, &frame, frame.origin, frame.y, TAU, feature)?;
+            stock.hold(&whole, side, report)?;
+            return Ok(whole);
+        }
         if let Motion::Slide(d) = motion
             && let Some((frame, r, h)) = bore(body, *d)
         {
@@ -1100,6 +1160,43 @@ mod event_tests {
     use super::super::tests::cube;
     use super::*;
     use crate::{check, math::Frame, primitive::block};
+
+    #[test]
+    fn full_turn_offsets_the_radial_interval_of_a_circular_core() {
+        use std::f64::consts::{PI, TAU};
+        for (d, travel) in [(7., TAU), (1., -TAU)] {
+            let frame = Frame::new(V::new(2., d, 0.), V::X, V::Z).unwrap();
+            let ring = crate::primitive::torus(&frame, 4., 0.75, "ring").unwrap();
+            let turn = |to| Motion::Turn {
+                origin: V::ZERO,
+                axis: -V::X,
+                from: 0.,
+                to,
+            };
+            assert!(radial_tube(&ring, &turn(PI)).is_none());
+            let b = sweep(
+                &Ctx::NONE,
+                &ring,
+                &turn(travel),
+                "turn",
+                &mut Report::default(),
+            )
+            .unwrap();
+            assert_eq!(check::check(&b), []);
+            // Pappus applied to the section and to its perimeter.
+            let path = TAU * d.max(4.);
+            let length = 2. * d.min(4.);
+            let r = 0.75;
+            let volume = path * (2. * r * length + PI * r * r);
+            let area = path * (2. * length + TAU * r);
+            assert!((crate::measure::volume(&b) / volume - 1.).abs() < tol::ANGULAR);
+            assert!((crate::measure::area(&b) / area - 1.).abs() < tol::ANGULAR);
+            assert!(
+                b.face_ids()
+                    .all(|f| matches!(b.face(f).surface, Surface::Plane(_) | Surface::Torus(_)))
+            );
+        }
+    }
 
     #[test]
     fn a_slide_extends_the_common_trim_of_two_held_planes() {
