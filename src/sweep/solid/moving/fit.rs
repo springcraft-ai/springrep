@@ -770,8 +770,10 @@ fn joined(pts: &[Point3], params: &[f64], slope: Vec3) -> Result<Spline> {
     let xyz =
         crate::numeric::solve_banded(rows, rhs.iter().flat_map(|q| [q.x, q.y, q.z]).collect(), 3)?;
     let ctrl = xyz
-        .chunks_exact(3)
-        .map(|v| Point3::new(v[0], v[1], v[2]))
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&[x, y, z]| Point3::new(x, y, z))
         .collect();
     Ok(Spline {
         degree: p,
