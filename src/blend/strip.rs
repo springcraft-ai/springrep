@@ -78,7 +78,8 @@ pub(super) enum Close {
     },
     /// At a corner with end `end` of piece `other`, on the plane through `origin` square to
     /// `normal`, where the two strips' sections are one within the tolerance: both pieces run on
-    /// to it, as round a sharp edge the ball swings too little to part from them.
+    /// to it, as round a sharp edge the ball swings too little to part from them, or across a kink
+    /// so slight that where the two surfaces cross cannot be told.
     Miter {
         other: usize,
         end: usize,

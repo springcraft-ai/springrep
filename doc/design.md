@@ -1432,7 +1432,7 @@ was run over, every sewn blend agrees to 3e-16, except the two whose ends are tr
 edge, where both ways intersect a cone or cylinder with a traced curve: 1.8e-12 in area and 5.3e-12
 in volume (a notch's chamfer) and 4.9e-11 and 1.4e-10 (the notch's round).
 
-Each piece ends where its edge does, in one of ten ways:
+Each piece ends where its edge does, in one of eleven ways:
 
 - **On a neighbour's section.** Pieces whose edges continue each other tangentially share their end
   section exactly. They are glued into one tool along it without a boolean: the two blend surfaces
@@ -1452,6 +1452,14 @@ Each piece ends where its edge does, in one of ten ways:
   the face's boundary for crossings of these limits and for loops wholly inside,
   skipping seams. A rim or hole can interrupt the miter even when both strips fit
   and the tip lies on the face.
+- **Halfway round a slight kink.** Two pieces kinked by `θ`, a line's and one along an arc of radius
+  `r`, have contacts a width `w` off their edges that cross the plane halfway between them `θ²w²/8r`
+  apart. Where both contacts of the one cross it where the other's do, within the tolerance, the
+  sections there are one, and both pieces run on to that plane and end on it. The plane goes through
+  where the edge between the walls comes to the contacts on them, as that edge bends off the plane
+  between leaning walls. So slight a kink, up to 1e-3 rad for a blend 1 wide, lets the two blend
+  surfaces run too close together to tell where they cross. Kinked toward their material between
+  upright walls they are sewn on their crease all the same, both of whose ends are known outright.
 - **On a cylindrical wall.** Where the walls are square to a flat face and one or both are
   cylinders, the two wall contacts meet on the upright one radius from the face. The contacts
   on the flat face are lines or circles. Their intersection gives the other end of the crease.

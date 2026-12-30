@@ -14,7 +14,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use springrep::{
     blend::{EdgeName, chamfer_two_named, fillet},
     check, edit,
-    math::{Frame, Vec2},
+    math::{Frame, Vec2, Vec3},
     measure,
     profile::{NamedSegment, Profile, Segment},
     sweep::extrude,
@@ -392,6 +392,45 @@ fn a_crease_between_leaning_walls_starts_at_the_corner_and_not_beside_it() {
                 (-0.1, Fillet(1.0)),
             ] {
                 assert_blends(&format!("{name} kinked by {kink}"), &outline, lean, blend);
+            }
+        }
+    }
+}
+
+#[test]
+fn blends_across_the_slightest_kinks_end_halfway_round_them() {
+    // Below 1e-7 rad the two are one blend; from there their sections halfway round the kink are
+    // one within the tolerance, up to about 1e-3 rad here, and where they cross cannot be told.
+    let turned = Frame::new(
+        Vec3::new(3.0, -2.0, 7.0),
+        Vec3::new(0.3, -0.5, 0.8),
+        Vec3::new(0.6, 0.7, 0.2),
+    )
+    .unwrap();
+    for kink in [3e-8, 1e-7, 1.1e-6, 1e-5, 3e-4] {
+        for (name, outline) in kinked(kink) {
+            let what = format!("{name} kinked by {kink:e}");
+            for blend in [Chamfer(1.0, 1.0), Chamfer(1.4, 0.5), Fillet(1.0)] {
+                assert_blends_both_ends(&what, &outline, blend, &turned);
+            }
+        }
+    }
+}
+
+#[test]
+fn blends_between_leaning_walls_end_halfway_round_the_slightest_kinks() {
+    // The edge between a plane and a cone bends off the plane halfway round the kink between their
+    // rims, by as much as the sections part there.
+    for kink in [-1e-5, -3e-7, 2e-7, 1e-5, 1e-3] {
+        for (name, outline) in kinked(kink) {
+            if name == "lines" && kink.abs() < 1e-6 {
+                continue; // Flat walls so nearly in line have no edge that can be told.
+            }
+            for lean in [0.3, -0.1] {
+                for blend in [Chamfer(0.4, 1.5), Fillet(0.7)] {
+                    let what = format!("{name} kinked by {kink:e}");
+                    assert_blends(&what, &outline, lean, blend);
+                }
             }
         }
     }

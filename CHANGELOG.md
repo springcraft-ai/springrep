@@ -9,7 +9,10 @@ sewn, and such a corner could only be cut.
 Fillets and chamfers meet at a slight inward kink between walls that lean alike. Below
 0.05 rad they were refused as meeting at a glancing angle. Between leaning walls kinked by
 1e-3 to 1e-2 rad, either way, they were refused where the crease between the two
-started beside its corner and not at it.
+started beside its corner and not at it. At slighter kinks still, from 1e-7 rad, where
+two blends cross often cannot be told: they now end on the plane halfway round, where
+their sections are one within the tolerance. The fillets that were built there between
+leaning walls took up to ten seconds.
 
 Fillets and chamfers are built along a rim where an arc meets a line or another arc at
 an outward kink of about 0.05 to 0.5 rad, as round what two discs have in common. They
