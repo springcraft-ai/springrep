@@ -890,7 +890,18 @@ impl<'a> Net<'a> {
         let mut faces: Vec<FaceRec> = Vec::new();
         for id in body.face_ids() {
             let f = body.face(id);
-            if matches!(f.surface, Surface::Ruled(_) | Surface::Revolution(_)) {
+            if matches!(f.surface, Surface::Ruled(_) | Surface::Revolution(_))
+                && !sheets.iter().any(|s| {
+                    s.owner == Owner::Face(id)
+                        && matches!(
+                            s.map,
+                            SheetMap::Graze {
+                                form: ClosedForm::Oval,
+                                ..
+                            }
+                        )
+                })
+            {
                 return Err(unsupported(&format!("a {} face", f.surface.kind())));
             }
             let apart = sheets.iter().any(|s| {
@@ -1009,7 +1020,18 @@ impl<'a> Net<'a> {
             if e.curve.is_none() {
                 // A pole: no feature of a sphere, but the point of a cone.
                 let ball = |&c: &CoedgeId| {
-                    matches!(body.face(body.coedge_face(c)).surface, Surface::Sphere(_))
+                    let f = body.coedge_face(c);
+                    matches!(body.face(f).surface, Surface::Sphere(_))
+                        || sheets.iter().any(|s| {
+                            s.owner == Owner::Face(f)
+                                && matches!(
+                                    s.map,
+                                    SheetMap::Graze {
+                                        form: ClosedForm::Oval,
+                                        ..
+                                    }
+                                )
+                        })
                 };
                 if body.edge_uses(id).iter().all(ball) {
                     continue;
@@ -1769,6 +1791,18 @@ impl<'a> Net<'a> {
                     q.scale(rho.recip()).times(f.out),
                 )
             }
+            Surface::Revolution(r) => {
+                let none = || {
+                    (
+                        Jet::constant(f64::NAN),
+                        k(Vec3::new(f64::NAN, f64::NAN, f64::NAN)),
+                    )
+                };
+                let Curve::Ellipse(e) = &r.curve else {
+                    return none();
+                };
+                oval_level(b - k(r.origin), r.axis, e.major, e.minor, f.out).unwrap_or_else(none)
+            }
             // A foot not found, as at a spline's centers of curvature: no value, which no solve
             // takes for one.
             s => spline::height(s, f.out, b).unwrap_or((
@@ -1847,7 +1881,7 @@ impl<'a> Net<'a> {
     /// at the end, inside the face but away from the point.
     fn on_face(&self, f: usize, y: Point3) -> bool {
         let rec = &self.faces[f];
-        let uv = rec.surface.project(y);
+        let uv = Self::contact_uv(&rec.surface, y);
         let foot = rec.surface.eval(uv.x, uv.y).dist(y) <= tol::LINEAR;
         foot && self.carve.parts.within(rec.id, uv) || rec.edges.iter().any(|&e| self.on_edge(e, y))
     }
@@ -1862,6 +1896,23 @@ impl<'a> Net<'a> {
 
     // The sheets.
 
+    // A full ellipse sweeps the same surface twice. Use the outward
+    // half for both finite membership and the inverse of a contact.
+    fn contact_uv(surface: &Surface, y: Point3) -> Vec2 {
+        if let Surface::Revolution(r) = surface
+            && let Curve::Ellipse(e) = &r.curve
+        {
+            let p = y - r.origin;
+            let x = p.dot(e.frame.x);
+            let t = p.dot(r.axis.cross(e.frame.x));
+            return Vec2::new(
+                t.atan2(x).rem_euclid(std::f64::consts::TAU),
+                (p.dot(r.axis) / e.minor).atan2(x.hypot(t) / e.major),
+            );
+        }
+        surface.project(y)
+    }
+
     /// The parameters on sheet `s` of the body point `y` at the instant `tau`, those a period
     /// apart brought nearest `hint`.
     pub(super) fn inverse(
@@ -1872,6 +1923,7 @@ impl<'a> Net<'a> {
         hint: Option<Vec2>,
     ) -> Option<Vec2> {
         let sh = &self.sheets[s];
+        let project = |surface: &Surface| Self::contact_uv(surface, y);
         let q = match &sh.map {
             // A held face's body point at any instant, where the body holds that place at the start.
             SheetMap::Cap {
@@ -1880,7 +1932,7 @@ impl<'a> Net<'a> {
                 let p = sh.motion.rate(tau).0.point(y);
                 surface.project(sh.motion.rate(*at).0.inverse().point(p))
             }
-            SheetMap::Cap { surface, .. } => surface.project(y),
+            SheetMap::Cap { surface, .. } => project(surface),
             SheetMap::Edge { curve } => match curve {
                 Curve::Line(l) => Vec2::new(tau, (y - l.origin).dot(l.dir) / l.dir.dot(l.dir)),
                 c => Vec2::new(tau, c.project(y, sh.lo.y, sh.hi.y)),
@@ -1890,7 +1942,7 @@ impl<'a> Net<'a> {
             } => {
                 // A part that ends at a knot has a surface that ends there too.
                 let whole = self.sided(s).and(self.face_of(s));
-                let uv = whole.map_or(surface, |f| &self.faces[f].surface).project(y);
+                let uv = project(whole.map_or(surface, |f| &self.faces[f].surface));
                 let x = match form {
                     ClosedForm::Great { pole, first } => {
                         let Surface::Sphere(ball) = surface else {
@@ -1908,7 +1960,8 @@ impl<'a> Net<'a> {
                         let d = sh.face_uv(Vec2::new(tau, 1.0))? - a;
                         (uv - a).dot(d) / d.dot(d)
                     }
-                    ClosedForm::Linear { .. }
+                    ClosedForm::Oval
+                    | ClosedForm::Linear { .. }
                     | ClosedForm::Harmonic { .. }
                     | ClosedForm::Circle
                     | ClosedForm::Parallel { .. } => uv.x,
@@ -2119,10 +2172,15 @@ impl<'a> Net<'a> {
     /// The periods of sheet `s`'s two parameters.
     pub(super) fn periods(&self, s: usize) -> [Option<f64>; 2] {
         match &self.sheets[s].map {
+            SheetMap::Cap {
+                surface: Surface::Revolution(_),
+                ..
+            } => [Some(std::f64::consts::TAU), None],
             SheetMap::Cap { surface, .. } => [surface.u_period(), surface.v_period()],
             SheetMap::Edge { curve } => [None, curve.period()],
             SheetMap::Graze { surface, form, .. } => match form {
                 ClosedForm::Great { .. }
+                | ClosedForm::Oval
                 | ClosedForm::Linear { .. }
                 | ClosedForm::Harmonic { .. }
                 | ClosedForm::Circle
@@ -8417,6 +8475,65 @@ impl Net<'_> {
         Ok(())
     }
 }
+// At the nearest point p on the spheroid x = p + λ Qp,
+// Q = diag(1/a²,1/a²,1/c²). A solution with λ > -c² is
+// the unique minimum: I + λ Q is positive definite. Solve for
+// s = λ+c² to retain precision near the medial disk.
+fn oval_level(x: Jet3, axis: Vec3, a: f64, c: f64, out: f64) -> Option<(Jet, Jet3)> {
+    let k = Jet3::constant(axis);
+    let h = x.dot(k);
+    let r = x - k.scale(h);
+    let gap = (a - c) * (a + c);
+    let u = a * r.value().norm();
+    let v = c * h.value().abs();
+    let (mut lo, mut hi) = (0., u.hypot(v));
+    if !hi.is_finite() || gap < 0. || (v == 0. && u <= gap) {
+        return None;
+    }
+    loop {
+        let mid = lo + (hi - lo) * 0.5;
+        if mid == lo || mid == hi {
+            break;
+        }
+        let l = u / (mid + gap);
+        let t = v / mid;
+        if l * l + t * t > 1. {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    // Two Newton lifts recover all coefficients through order three.
+    let mut s = Jet::constant(hi);
+    for _ in 0..2 {
+        let b = s + gap;
+        let l = r.dot(r) * (a * a) / (b * b);
+        let t = h * h * (c * c) / (s * s);
+        s = s + (l + t + -1.) / ((l / b + t / s) * 2.);
+    }
+    if !(s.value() > 0. && s.value().is_finite()) {
+        return None;
+    }
+    let g = r.scale((s + gap).recip()) + k.scale(h / s);
+    let norm = g.dot(g).sqrt();
+    Some(((s + -c * c) * norm * out, g.scale(norm.recip()).times(out)))
+}
+
+#[test]
+fn oblate_distance_follows_normal_offsets_at_the_poles_and_equator() {
+    for p in [Vec3::X * 2., Vec3::Z, -Vec3::Z, Vec3::new(1.2, 0., 0.8)] {
+        let n = Vec3::new(p.x / 4., p.y / 4., p.z).unit().unwrap();
+        for d in [-0.125, 0., 0.125] {
+            let x = Jet3::constant(p) + Jet3::constant(n).scale(Jet::var(0, d));
+            let (l, g) = oval_level(x, Vec3::Z, 2., 1., 1.).unwrap();
+            assert!((l.value() - d).abs() < tol::LINEAR);
+            assert!((l.grad()[0] - 1.).abs() < tol::ANGULAR);
+            assert!(g.value().dist(n) < tol::ANGULAR);
+        }
+    }
+    assert!(oval_level(Jet3::constant(Vec3::X), Vec3::Z, 2., 1., 1.).is_none());
+}
+
 // D(X)=(exp(-d T)X-X)/d, evaluated without subtracting positions.
 // Return D, its spatial linear part and the derivative in d.
 fn plane_step(

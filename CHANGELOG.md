@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+The experimental sweep follows an oblate spheroid under a steady
+motion when its axial speed guarantees one grazing latitude at
+each longitude. Unrotated sketch ellipses retain both sketch axes.
+
 The experimental solid sweep keeps the two flat faces and two
 rounded walls of a ring turned fully about a parallel axis when
 the swept tube stays clear of that axis.
