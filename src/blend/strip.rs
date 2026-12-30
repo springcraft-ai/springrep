@@ -58,9 +58,9 @@ pub(super) enum Close {
         past: bool,
     },
     /// At a corner with end `end` of piece `other`, across the edge `upright` between their two
-    /// walls. At a slight kink or a cylindrical wall the two rounds cross on a
-    /// crease from where both wall contacts come to `upright` to where their contacts on the face
-    /// they share meet.
+    /// walls. At a slight kink or a cylindrical wall, or where walls that are not both planes meet
+    /// at a convex edge, the two blends cross on a crease from where both wall contacts come to
+    /// `upright` to where their contacts on the face they share meet.
     Kink {
         other: usize,
         end: usize,

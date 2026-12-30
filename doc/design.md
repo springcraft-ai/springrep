@@ -1500,6 +1500,10 @@ Each piece ends where its edge does, in one of ten ways:
   block on its side, the wall and the block's sides leaning out by one angle, the rim's torus
   and each side's cylinder come to the curved edge between the walls at one point, and rounded
   at 0.5 to 2 the solid holds the volume its sections give to 1e-6.
+  Two convex pieces across a convex edge between such walls cross on a crease from that one point as
+  well, at any angle, whether each runs through the other's wall into air or ends at its own
+  edge's end. So a sharp corner where an arc meets a line does not keep the rest of its rim from
+  being sewn.
 
 Where every piece ends square on its own section, on one plane (another face's, or a miter's
 mirror) or at such a corner, no tool is made and nothing is cut: each piece's section is swept a

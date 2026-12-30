@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A rim with a slight kink is filleted and chamfered where it also has a sharp corner
+between an arc and a line or another arc. Blends that cross past a kink have to be
+sewn, and such a corner could only be cut.
+
 Fillets and chamfers meet at a slight inward kink between walls that lean alike. Below
 0.05 rad they were refused as meeting at a glancing angle.
 

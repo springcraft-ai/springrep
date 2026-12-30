@@ -2671,6 +2671,13 @@ fn blend_settled(
                         past,
                     })
                 };
+                let creased = |upright: EdgeId| {
+                    [(*j, ej), (*i, ei)].map(|(other, end)| strip::Close::Kink {
+                        other,
+                        end,
+                        upright,
+                    })
+                };
                 // Pieces that meet at an angle stay separate tools, cut one after the other: the
                 // second cut meets the first's blend surface across it and leaves their crease,
                 // where a union of the two would have to resolve their shared faces at a seam.
@@ -2765,9 +2772,15 @@ fn blend_settled(
                     ends[*i][ei] = ti;
                     ends[*j][ej] = tj;
                     creases.push([(*i, ei), (*j, ej)]);
-                    // Between plane walls the two blend faces can be built outright as well.
-                    closes[*i][ei] = cross(0, None);
-                    closes[*j][ej] = cross(1, None);
+                    // The two blend faces can be built outright as well.
+                    if walls.iter().all(Option::is_some) {
+                        closes[*i][ei] = cross(0, None);
+                        closes[*j][ej] = cross(1, None);
+                    } else if let Some((_, upright)) =
+                        kink_between(body, &picked, (*i, *j), v, None)
+                    {
+                        [closes[*i][ei], closes[*j][ej]] = creased(upright).map(Some);
+                    }
                     continue;
                 }
                 // Convex pieces over a convex edge between their walls, at a kink too slight for
@@ -2786,19 +2799,8 @@ fn blend_settled(
                     };
                     ends[*i][ei] = End::Trim(end(*i)?);
                     ends[*j][ej] = End::Trim(end(*j)?);
-                    // Below a glancing angle the two rounds' crease can be built outright too.
-                    if glancing(body, &picked, (*i, *j), v) {
-                        closes[*i][ei] = Some(strip::Close::Kink {
-                            other: *j,
-                            end: ej,
-                            upright,
-                        });
-                        closes[*j][ej] = Some(strip::Close::Kink {
-                            other: *i,
-                            end: ei,
-                            upright,
-                        });
-                    }
+                    // The two blends' crease can be built outright too.
+                    [closes[*i][ei], closes[*j][ej]] = creased(upright).map(Some);
                     continue;
                 }
                 let corner_size = match kind {

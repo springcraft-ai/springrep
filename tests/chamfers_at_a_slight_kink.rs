@@ -351,14 +351,28 @@ fn blends_between_leaning_walls_meet_past_an_inward_kink_below_the_glancing_angl
     // wall.
     for kink in [0.02, 0.04] {
         for (name, outline) in kinked(kink) {
-            if ["arcs", "waves"].contains(&name) {
-                continue; // An arc's sharp corner beside them is cut and not sewn.
-            }
             for lean in [0.3, -0.2] {
                 for blend in [Chamfer(0.6, 0.9), Fillet(0.7)] {
                     let what = format!("{name} kinked by {kink}");
                     assert_blends(&what, &outline, lean, blend);
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn blends_cross_past_a_kink_beside_a_sharp_corner_of_an_arc() {
+    // Two blends cross past an inward kink's corner, and that is sewn or not at all. So has to be
+    // the corner where the arc meets the wall round the back, which tools would cut. Across a
+    // slight outward kink two rounds all but coincide, and tools that cut them in turn cannot tell
+    // which takes what.
+    for kink in [-0.02, -1e-3, 0.002, 0.01, 0.1] {
+        for sweep in [0.8, -0.8] {
+            let outline = outline(&[(0.0, Line(12.0)), (kink, Arc(5.0, sweep))]);
+            for blend in [Chamfer(0.4, 0.7), Fillet(0.6)] {
+                let what = format!("kinked by {kink}, an arc of {sweep}");
+                assert_blends_both_ends(&what, &outline, blend, &Frame::WORLD);
             }
         }
     }
