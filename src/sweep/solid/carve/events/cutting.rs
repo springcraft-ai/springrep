@@ -294,6 +294,33 @@ fn section(blank: &Brep, frame: Frame) -> Option<Region> {
                 }
                 (a, b, Vec2::new(0., p.frame.z.dot(axis)))
             }
+            Surface::Cone(c) if parallel(c.frame.z) && on_axis(c.frame.origin) => {
+                use crate::numeric::iv::{Iv, Iv3};
+                let [a, b] = rims[..] else { return None };
+                let direction = c.frame.z.dot(axis);
+                if a.y == b.y || direction.abs() != 1. || a.x.min(b.x) <= tol::LINEAR {
+                    return None;
+                }
+                // At equal height the radial residual is affine on
+                // the positive nappe. Test both ends: distance along
+                // the normal alone can hide a large radial error.
+                // The generator may run toward decreasing height.
+                // Division requires the axial rate to exclude zero;
+                // its sign also orients the radial normal below.
+                let angle = Iv::point(c.half_angle);
+                let slope = angle.sin().div(angle.cos())?.scale(direction);
+                let z = Iv3::point(c.frame.origin)
+                    .sub(Iv3::point(frame.origin))
+                    .dot(Iv3::point(axis));
+                for p in [a, b] {
+                    let r = Iv::point(c.radius).add(Iv::point(p.y).sub(z).mul(slope));
+                    if !(r.lo > 0. && r.sub(Iv::point(p.x)).mag() <= tol::LINEAR / 10.) {
+                        return None;
+                    }
+                }
+                let (sin, cos) = c.half_angle.sin_cos();
+                (a, b, Vec2::new(cos, -sin * direction))
+            }
             Surface::Cylinder(c) if parallel(c.frame.z) && on_axis(c.frame.origin) => {
                 let [a, b] = rims[..] else { return None };
                 if a.x != c.radius || b.x != c.radius {
@@ -401,6 +428,57 @@ fn a_turn_trims_the_generators_before_revolution() {
         let larger = primitive::torus(&frame, 1., 0.5 + offset, "larger").unwrap();
         let (wrong, _) = cut(&Ctx::NONE, &blank, &larger, &motion).unwrap();
         assert!(verify(&Ctx::NONE, &blank, &tool, &motion, &wrong).is_err());
+    }
+}
+
+#[test]
+fn a_tilted_floor_survives_the_cut_as_a_cone() {
+    use crate::{geom::Surface, profile::Profile};
+    let frame = Frame::new(V::ZERO, -V::Y, V::X).unwrap();
+    let tool =
+        primitive::torus(&Frame::new(V::X * 5., V::Z, V::X).unwrap(), 1., 0.5, "ring").unwrap();
+    let (l, r) = (2., 8.);
+    for (a, b) in [(2., 3.), (3., 2.)] {
+        let profile = Profile::polygon(
+            &[
+                Vec2::new(l, -a),
+                Vec2::new(r, -b),
+                Vec2::new(r, 0.),
+                Vec2::new(l, 0.),
+            ],
+            &["floor", "outside", "top", "inside"],
+        );
+        let blank = revolve(&profile, &frame, V::ZERO, V::Z, TAU, "stock").unwrap();
+        let off = Frame::new(V::X * tol::LINEAR, -V::Y, V::X).unwrap();
+        assert!(section(&blank, off).is_none());
+        // Integrate radius times the linear height. The slanted
+        // bottom has the lateral area of a frustum.
+        let volume = TAU * (r - l) * ((2. * l + r) * a + (l + 2. * r) * b) / 6.;
+        let area = PI * (l + r) * ((r - l) + (r - l).hypot(a - b)) + TAU * (l * a + r * b);
+        for axis in [V::Z, -V::Z] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis,
+                from: 0.,
+                to: TAU,
+            };
+            let (part, bounds) = cut(&Ctx::NONE, &blank, &tool, &motion).unwrap();
+            assert!(bounds.fixed > 0 && bounds.moving > 0 && bounds.both > 0);
+            assert_eq!(
+                part.face_ids()
+                    .filter(|&f| matches!(part.face(f).surface, Surface::Cone(_)))
+                    .count(),
+                1
+            );
+            let path = TAU * 5.;
+            assert!(
+                (measure::volume(&part) / (volume - path * (1. + PI / 8.)) - 1.).abs()
+                    < tol::ANGULAR
+            );
+            assert!(
+                (measure::area(&part) / (area + path * (PI / 2. - 1.)) - 1.).abs() < tol::ANGULAR
+            );
+        }
     }
 }
 
