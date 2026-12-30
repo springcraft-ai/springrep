@@ -1186,10 +1186,19 @@ impl<'a> Net<'a> {
             // At its two ends alone an edge may be smooth and still be all of one kind.
             let other = |b: f64| (b < 0.0) != convex;
             let tip = |b: f64| !none(b) && other(b);
+            let at_tip = tip(ends[0]) || tip(ends[ends.len() - 1]);
             if !smooth
                 && (inner.iter().any(|&b| none(b) || other(b))
-                    || tip(ends[0])
-                    || tip(ends[ends.len() - 1]))
+                    || (at_tip
+                        && !turn::terminal(
+                            run,
+                            curve,
+                            range,
+                            dir[0],
+                            [fa, fb].map(|f| (&faces[f].surface, faces[f].out, &faces[f].bend)),
+                            convex,
+                            vs.map(|i| verts[i].p),
+                        )?))
             {
                 return Err(unsupported(
                     "an edge smooth in part, or convex in part and concave in part",

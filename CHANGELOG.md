@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+The experimental sweep checks changes of edge convexity near
+a vertex against bounds on both faces' normals and the edge
+tangent. A terminal reversal must stay within the vertex tolerance
+and the faces must remain tangent there.
+
 The experimental solid sweep can skip a collapsed spline edge
 when other poses contain its entire path and the surrounding
 tolerance band. It can also exclude buried parts of a grazing

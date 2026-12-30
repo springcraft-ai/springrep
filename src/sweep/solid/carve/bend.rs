@@ -276,13 +276,7 @@ impl Piece {
 
     /// The polynomial normal `N`.
     fn normal(&self) -> Net3 {
-        let (x, w) = (&self.x, &self.w);
-        let d = |n: &Net, u: bool| n.derivative(u);
-        let (xu, xv) = (each(x, |n| d(n, true)), each(x, |n| d(n, false)));
-        let (wu, wv) = (d(w, true), d(w, false));
-        let first = each(&cross(&xu, &xv), |n| n.times(w));
-        let first = sum(&first, &each(&cross(x, &xv), |n| n.times(&wu)), -1.0);
-        sum(&first, &each(&cross(&xu, x), |n| n.times(&wv)), -1.0)
+        normal_net(&self.x, &self.w)
     }
 
     fn bound(&self) -> Bound {
@@ -446,6 +440,126 @@ impl Piece {
         }
         most_of
     }
+}
+
+fn normal_net(x: &Net3, w: &Net) -> Net3 {
+    let d = |n: &Net, u: bool| n.derivative(u);
+    let (xu, xv) = (each(x, |n| d(n, true)), each(x, |n| d(n, false)));
+    let (wu, wv) = (d(w, true), d(w, false));
+    let first = each(&cross(&xu, &xv), |n| n.times(w));
+    let first = sum(&first, &each(&cross(x, &xv), |n| n.times(&wu)), -1.0);
+    sum(&first, &each(&cross(&xu, x), |n| n.times(&wv)), -1.0)
+}
+
+// Check every finite patch that can supply a nearest point, including
+// other images of the same place. Subdivide the polynomial normal
+// itself: differences of increasingly short position chords would
+// lose the very angles being tested.
+pub(super) fn normal_cone(
+    s: &Surface,
+    c: Point3,
+    radius: f64,
+    axis: Vec3,
+    angle: f64,
+    left: &mut usize,
+) -> bool {
+    let Surface::Nurbs(n) = s else {
+        return matches!(s, Surface::Plane(_));
+    };
+    let point = Aabb { min: c, max: c };
+    let near = |b: &Bezier| crate::mesh::bvh::box_gap(&point, &b.bbox()) <= radius;
+    let mut hit = false;
+    for patch in n.beziers().iter().filter(|b| near(b)) {
+        hit = true;
+        let (rows, cols) = patch.shape();
+        let coord = |i: usize| Net {
+            rows,
+            cols,
+            c: patch
+                .points()
+                .iter()
+                .map(|h| if i == 3 { h[3] } else { h[i] - c[i] * h[3] })
+                .collect(),
+        };
+        let w = coord(3);
+        if w.range().0 <= 0. {
+            return false;
+        }
+        let normal = normal_net(&[0, 1, 2].map(coord), &w);
+        let mut stack = vec![(patch.clone(), normal)];
+        while let Some((b, n)) = stack.pop() {
+            if *left == 0 {
+                return false;
+            }
+            *left -= 1;
+            let inside = |k| {
+                let v = control(&n, k);
+                let along = v.dot(axis);
+                along > 0. && v.cross(axis).norm() * super::RAISED < angle * along
+            };
+            if (0..n[0].c.len()).all(inside) {
+                continue;
+            }
+            let pos = |i: usize| {
+                let [x, y, z, w] = b.points()[i];
+                Vec3::new(x / w, y / w, z / w)
+            };
+            // A corner outside the cone within the query ball
+            // precludes this bound. Try a shorter edge interval.
+            let (m, k) = b.shape();
+            for (i, j) in [(0, 0), (m - 1, n[0].rows - 1)] {
+                for (r, t) in [(0, 0), (k - 1, n[0].cols - 1)] {
+                    if pos(i * k + r).dist(c) <= radius && !inside(j * n[0].cols + t) {
+                        return false;
+                    }
+                }
+            }
+            let width = |stride: usize, len: usize| {
+                (0..m * k)
+                    .filter(|i| !(i / stride).is_multiple_of(len))
+                    .map(|i| pos(i).dist(pos(i - stride)))
+                    .fold(0., f64::max)
+                    * (len - 1) as f64
+            };
+            let u = width(k, m) > width(1, k);
+            let [a, d] = b.halves(u);
+            if a.hi == b.hi || d.lo == b.lo {
+                return false;
+            }
+            let [[x, y], [v, w], [p, q]] = each2(&n, u);
+            for (part, normal) in [(a, [x, v, p]), (d, [y, w, q])] {
+                if near(&part) {
+                    stack.push((part, normal));
+                }
+            }
+        }
+    }
+    hit
+}
+
+#[test]
+fn a_returning_patch_must_also_fit_the_normal_cone() {
+    // The first strip goes out along x and the second comes back
+    // almost to the origin, with its normal pointing the other way.
+    let face = Surface::Nurbs(Box::new(
+        NurbsSurface::new(
+            (1, 1),
+            (vec![0., 0., 1., 2., 2.], vec![0., 0., 1., 1.]),
+            (3, 2),
+            [Vec3::ZERO, Vec3::X, Vec3::Z * tol::LINEAR]
+                .into_iter()
+                .flat_map(|p| [p, p + Vec3::Y])
+                .collect(),
+            None,
+        )
+        .unwrap(),
+    ));
+    let fits = |r| {
+        let mut left = super::walk::READS;
+        normal_cone(&face, Vec3::ZERO, r, Vec3::Z, tol::TANGENT, &mut left)
+    };
+    assert!(fits(tol::LINEAR / 2.));
+    assert!(!fits(2. * tol::LINEAR));
 }
 
 fn each2(a: &Net3, across_u: bool) -> [[Net; 2]; 3] {

@@ -206,6 +206,189 @@ impl Hinge<'_> {
     }
 }
 
+/// A change of sign at an end can be too short to split off. Require
+/// a definite triple product over each knot span, including the
+/// variation in the fitted edge's tangent. An undecided stretch must
+/// lie entirely within one vertex's linear tolerance by arc length,
+/// and its two outward normals must remain tangent throughout.
+pub(super) fn terminal(
+    run: &crate::ctx::Ctx,
+    curve: &Curve,
+    range: (f64, f64),
+    dir: f64,
+    faces: [(&Surface, f64, &Option<Arc<Bend>>); 2],
+    convex: bool,
+    vertices: [Vec3; 2],
+) -> Result<bool> {
+    let Some(speed) = top_speed(curve) else {
+        return Ok(false);
+    };
+    let speed = speed * super::RAISED;
+    if !speed.is_finite() || speed <= 0. {
+        return Ok(false);
+    }
+    if !matches!(curve, Curve::Line(_))
+        && !curve.spline().is_some_and(|s| {
+            let (lo, hi) = s.domain();
+            !s.is_periodic() && lo <= range.0 && range.1 <= hi
+        })
+    {
+        return Ok(false);
+    }
+    let mut knots = vec![range.0];
+    knots.extend(curve.breakpoints(range.0, range.1));
+    knots.push(range.1);
+    let mut left: Vec<_> = knots.windows(2).map(|w| (w[0], w[1])).collect();
+    let mut definite = false;
+    let mut work = READS;
+    for _ in 0..READS {
+        let Some((a, b)) = left.pop() else {
+            return Ok(definite);
+        };
+        run.poll()?;
+        let m = 0.5 * (a + b);
+        if !(a < m && m < b) {
+            return Ok(false);
+        }
+        let r = speed * (m - a).max(b - m);
+        let c = curve.eval(m);
+        let mut change = 0.;
+        let mut normals = [Vec3::ZERO; 2];
+        let mut reach = [0.; 2];
+        for ((n, radius), (s, out, k)) in normals.iter_mut().zip(&mut reach).zip(faces) {
+            let uv = s.project(c);
+            if let Surface::Nurbs(patch) = s {
+                let ((a, b), (d, e)) = patch.domain();
+                if !(a <= uv.x && uv.x <= b && d <= uv.y && uv.y <= e) {
+                    return Ok(false);
+                }
+            }
+            let off = s.eval(uv.x, uv.y).dist(c);
+            *radius = (off + 2. * r) * super::RAISED;
+            *n = s.normal(uv.x, uv.y) * out;
+            if !n.is_finite() || n.norm() == 0. || !off.is_finite() || off > tol::LINEAR {
+                return Ok(false);
+            }
+            // A foot is at most off+r from the curve and off+2r
+            // from c. The normal offset by h has curvature bounded
+            // by k/(1-|h|k), as in bend::third.
+            let k = bend::greatest(s, k, c, off + 2. * r);
+            let scale = 1. - (off + r) * k;
+            change += if scale > 0. {
+                k * r * super::RAISED / scale
+            } else {
+                f64::INFINITY
+            };
+        }
+        let [n, p] = normals;
+        let axis = n.cross(p) * if convex { dir } else { -dir };
+        // Each normal moves by at most its angular bound. Hence
+        // their cross product moves by at most the sum. A B-spline
+        // derivative is a convex sum of positive multiples of the
+        // active control differences (Piegl and Tiller, ch. 3).
+        let margin = |d: Vec3| {
+            if d.norm() > 0. {
+                axis.dot(d) / d.norm()
+            } else {
+                0.
+            }
+        };
+        let room = match curve {
+            Curve::Line(l) => margin(l.dir),
+            _ => {
+                let s = curve.spline().unwrap();
+                let span = s.knots().partition_point(|&t| t <= m) - 1;
+                s.control_points()[span - s.degree()..=span]
+                    .windows(2)
+                    .map(|w| margin(w[1] - w[0]))
+                    .fold(1., f64::min)
+            }
+        };
+        // Curvature proposes an interval. Require the same conclusion
+        // for every possible nearest image on either finite carrier.
+        // Each cone spends half the available angular margin.
+        let mut confirmed = |budget: f64| {
+            (0..2).all(|i| {
+                bend::normal_cone(
+                    faces[i].0,
+                    c,
+                    reach[i],
+                    normals[i] * faces[i].1,
+                    budget * 0.5,
+                    &mut work,
+                )
+            })
+        };
+        if room > change && confirmed(room) {
+            definite = true;
+            continue;
+        }
+        if !change.is_finite() && 2. * r <= tol::LINEAR {
+            return Ok(false);
+        }
+        let near = vertices[0].dist(c) + r <= tol::LINEAR && speed * (b - range.0) <= tol::LINEAR
+            || vertices[1].dist(c) + r <= tol::LINEAR && speed * (range.1 - a) <= tol::LINEAR;
+        if near {
+            let angle = n.cross(p).norm().atan2(n.dot(p));
+            if angle + change <= tol::TANGENT && confirmed(tol::TANGENT - angle) {
+                continue;
+            }
+            if !change.is_finite() || angle > tol::TANGENT {
+                return Ok(false);
+            }
+        } else if axis.dot(curve.d1(m).1) <= 0.
+            && speed * (m - range.0).min(range.1 - m) > tol::LINEAR
+        {
+            return Ok(false);
+        }
+        if work == 0 {
+            return Ok(false);
+        }
+        left.extend([(m, b), (a, m)]);
+    }
+    Ok(false)
+}
+
+#[test]
+fn a_terminal_reversal_must_fit_inside_the_vertex_and_be_tangent() {
+    use crate::geom::{Line, NurbsSurface, Plane};
+    use crate::math::Frame;
+    let line = Curve::Line(Line {
+        origin: Vec3::ZERO,
+        dir: Vec3::X,
+    });
+    let floor = Surface::Plane(Plane {
+        frame: Frame::WORLD,
+    });
+    // z=(u-x)v: on the common line the signed turn is atan(u-x).
+    let accepts = |x: f64, offset: f64| {
+        let k = vec![0., 0., 1., 1.];
+        let net = vec![
+            Vec3::ZERO,
+            Vec3::new(0., 1., -x),
+            Vec3::X,
+            Vec3::new(1., 1., 1. - x),
+        ];
+        let face = Surface::Nurbs(Box::new(
+            NurbsSurface::new((1, 1), (k.clone(), k), (2, 2), net, None).unwrap(),
+        ));
+        let bend = Bend::of(&face, (Vec2::ZERO, Vec2::new(1., 1.))).map(Arc::new);
+        terminal(
+            &crate::ctx::Ctx::NONE,
+            &line,
+            (0., 1.),
+            1.,
+            [(&floor, 1., &None), (&face, 1., &bend)],
+            true,
+            [Vec3::Y * offset, Vec3::X],
+        )
+        .unwrap()
+    };
+    assert!(accepts(tol::LINEAR / 4., 0.));
+    assert!(!accepts(2. * tol::LINEAR, 0.));
+    assert!(!accepts(tol::LINEAR / 4., tol::LINEAR));
+}
+
 /// No less than the curve's speed over its parameter anywhere, where a bound is known: a spline's
 /// from its derivative's control values, `|c′| ≤ (|w|·|X′| + |X|·|w′|)/w²` for `c = X/w`.
 fn top_speed(c: &Curve) -> Option<f64> {
