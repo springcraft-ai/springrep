@@ -418,7 +418,16 @@ impl<'a> Body<'a> {
 
     /// The distance of the mesh from `p`.
     pub(crate) fn coarse(&self, p: Point3) -> f64 {
-        let near = Cell::new((f64::INFINITY, 0));
+        let first = p.dist(self.mesh.pieces[self.last.get()].nearest(p));
+        self.coarse_from(p, first)
+    }
+
+    fn coarse_from(&self, p: Point3, first: f64) -> f64 {
+        let near = Cell::new(if first < f64::INFINITY {
+            (first, self.last.get())
+        } else {
+            (f64::INFINITY, 0)
+        });
         let away = |j: usize| {
             let d = p.dist(self.mesh.pieces[j].nearest(p));
             if d < near.get().0 {
@@ -427,7 +436,6 @@ impl<'a> Body<'a> {
             d
         };
         // The piece nearest the last point is seldom far from this one's: nothing farther is looked at.
-        let first = away(self.last.get());
         let d = self.mesh.tree.nearest_to(p, first, away);
         self.last.set(near.get().1);
         d
@@ -803,7 +811,28 @@ impl<'a> Body<'a> {
 
     /// [`Body::nearest_within`], with the way the distance rises too.
     pub(crate) fn foot_within(&self, p: Point3, radius: f64) -> (f64, Option<Foot>) {
-        self.foot_at_distance(p, radius, self.coarse(p))
+        let first = p.dist(self.mesh.pieces[self.last.get()].nearest(p));
+        if let Some(near) = self.seed_image(p, radius, first) {
+            return self.signed_near(p, near);
+        }
+        self.foot_at_distance(p, radius, self.coarse_from(p, first))
+    }
+
+    // The last piece bounds the nearest distance from above. If even
+    // that bound calls for an exact foot, check the larger search for
+    // a single image. The seed box must be in even the smallest search,
+    // so the smaller set is nonempty. A rejected foot needs the actual
+    // mesh distance and must go through the ordinary search.
+    fn seed_image(&self, p: Point3, radius: f64, first: f64) -> Option<Near> {
+        let delta = self.mesh.deflection;
+        let bb = Aabb { min: p, max: p };
+        if first - delta <= radius
+            && box_gap(&self.mesh.tree.boxes()[self.last.get()], &bb) <= 2. * delta
+            && let Some((f, uv)) = self.common_image(p, &bb, first + 2. * delta)
+        {
+            return self.image_foot(p, f, uv, f64::INFINITY);
+        }
+        None
     }
 
     /// Depths for one converging search. Once successive points are within a mesh
@@ -1333,6 +1362,68 @@ fn converging_depths_match_fresh_searches_across_rims_and_seams() {
             }
         }
     }
+}
+
+#[test]
+fn a_seed_image_preserves_the_depth_part_point_and_direction() {
+    use crate::{math::Frame, primitive};
+    let bits = |p: Vec3| p.to_array().map(f64::to_bits);
+    let record = |(d, foot): (f64, Option<Foot>)| {
+        (
+            d.to_bits(),
+            foot.map(|x| (x.part, bits(x.at), x.up.map(bits))),
+        )
+    };
+    let mut hits = 0;
+    let mut different_seeds = 0;
+    for b in [
+        primitive::cylinder(&Frame::WORLD, 1., 8., "rod").unwrap(),
+        primitive::torus(&Frame::WORLD, 3., 1., "ring").unwrap(),
+    ] {
+        let readers = Body::readers(&b).unwrap();
+        let (fast, full) = (readers().unwrap(), readers().unwrap());
+        let delta = fast.mesh.deflection;
+        for i in 0..64 {
+            let (s, c) = (std::f64::consts::TAU * i as f64 / 64.).sin_cos();
+            for (r, h) in [(1., 4.), (1., 0.), (4., 0.), (2., 0.), (1., 8.)] {
+                for (k, along) in [
+                    (-4., 0.),
+                    (-1., 0.),
+                    (0., -1.),
+                    (0., 1.),
+                    (0., 0.),
+                    (1., 0.),
+                    (4., 0.),
+                ] {
+                    let p = Vec3::new(c * (r + k * delta), s * (r + k * delta), h)
+                        + Vec3::new(-s, c, 0.) * (along * delta);
+                    let first = p.dist(fast.mesh.pieces[fast.last.get()].nearest(p));
+                    hits += usize::from(fast.seed_image(p, delta, first).is_some());
+                    let expected = full.foot_at_distance(p, delta, full.coarse(p));
+                    assert_eq!(record(fast.foot_within(p, delta)), record(expected));
+                    if fast.last.get() != full.last.get() {
+                        different_seeds += 1;
+                        // The shortcut leaves the old piece in place.
+                        // Subsequent region and wall searches may start
+                        // with different pieces, including at a rim.
+                        let radius = 4. * delta;
+                        let (mut a, mut b) = (fast.depths(radius), full.depths(radius));
+                        for step in [1., 0.5, 0.25, 0.] {
+                            let q = p + Vec3::Z * (step * delta);
+                            assert_eq!(a(q).to_bits(), b(q).to_bits());
+                        }
+                        let wall = |reader: &Body| {
+                            let (d, named) = reader.wall_distance(p, radius, tol::LINEAR);
+                            (d.to_bits(), named)
+                        };
+                        assert_eq!(wall(&fast), wall(&full));
+                    }
+                }
+            }
+        }
+    }
+    assert!(hits > 0);
+    assert!(different_seeds > 0);
 }
 
 #[test]

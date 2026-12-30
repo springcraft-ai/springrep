@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+The sweep can skip a nearest-triangle search when the previous
+triangle bounds the distance tightly enough to establish a single
+projection on a trimmed face.
+
 When a spline edge leaves a fold, the first surface knot can
 still lie where the surface is hard to invert. The STEP writer
 then splits the edge again at a regular knot of the curve,
