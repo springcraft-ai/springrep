@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+When a spline edge leaves a fold, the first surface knot can
+still lie where the surface is hard to invert. The STEP writer
+then splits the edge again at a regular knot of the curve,
+keeping the same surface and curve geometry.
+
 The experimental sweep can follow a torus grazing along a
 whole meridian during a screw motion when two distinct longitude
 roots persist across the trimmed face.

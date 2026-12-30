@@ -988,7 +988,8 @@ fn net_over_face(
 /// on an open NURBS surface and an end of the coedge lies on a fold of it, where the surface's two
 /// rates run together (their angle's squared sine under [`crate::measure::FOLD`]): from each such
 /// end, where the coedge's pcurve first crosses a knot line of the surface, one the end does not
-/// lie on. Nothing for any other coedge, or where the pcurve crosses no knot line. `form` is how
+/// lie on, and, if still folded there, the first regular knot of the edge beyond it.
+/// Nothing for any other coedge, or where the pcurve crosses no knot line. `form` is how
 /// the coedge's face is written.
 ///
 /// A reader may find an edge on a face by inverting its points onto the face's surface by Newton's
@@ -1069,6 +1070,39 @@ fn fold_cuts(b: &Brep, c: CoedgeId, form: &FaceForm) -> Vec<f64> {
             }
         }
         cuts.push(past);
+        // The first surface knot can be arbitrarily close to the
+        // fold. The next stretch then still starts with nearly
+        // parallel rates, and a small fitting error on the edge can
+        // move its inverse a long way along the surface. Separate
+        // that stretch at an existing edge knot off the fold.
+        if c2.track(&[past]).first().is_some_and(|&p| folded(p))
+            && let Some(curve) = &b.edge(b.coedge(c).edge).curve
+        {
+            let knots = match curve {
+                Curve::BSpline(s) => s.knots(),
+                Curve::Intersection(ic) => ic.approx.knots(),
+                Curve::Nurbs(n) => n.knots(),
+                _ => continue,
+            };
+            let regular = |t: f64| {
+                c2.track(&[t]).first().is_some_and(|&p| !folded(p))
+                    && curve.eval(t).dist(curve.eval(past)) > crate::tol::LINEAR
+                    && curve.eval(t).dist(curve.eval(to)) > crate::tol::LINEAR
+            };
+            let next = if from < to {
+                knots
+                    .iter()
+                    .copied()
+                    .find(|&t| t > past + margin && t < to - margin && regular(t))
+            } else {
+                knots
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&t| t < past - margin && t > to + margin && regular(t))
+            };
+            cuts.extend(next);
+        }
     }
     cuts
 }
@@ -2816,6 +2850,46 @@ pub(super) fn step_cone(c: &Cone) -> Result<(Cone, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_knot_line_can_still_be_in_the_fold() {
+        // S(u,v) = (u + v, v², 0). The squared sine of the angle
+        // between its rates is 4v²/(1 + 4v²). The first knot after
+        // the fold is still in its band; the next is well clear.
+        let near = crate::measure::FOLD.sqrt() / 4.;
+        let knots = vec![0., 0., 0., near, 0.5, 1., 1., 1.];
+        let mut ctrl = Vec::new();
+        for u in [0., 1.] {
+            // The quadratic blossom at adjacent knots a,b.
+            for pair in knots[1..7].windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                ctrl.push(Vec3::new(u + (a + b) / 2., a * b, 0.));
+            }
+        }
+        let net = crate::geom::NurbsSurface::new(
+            (1, 2),
+            (vec![0., 0., 1., 1.], knots),
+            (2, 5),
+            ctrl,
+            None,
+        )
+        .unwrap();
+        let patch = crate::sew::Piece::whole(net, "patch").unwrap();
+        let b = crate::sheet::from_piece(&patch, "sheet").unwrap();
+        let f = b.face_ids().next().unwrap();
+        let form = face_form(&b, f);
+        let mut count = 0;
+        for &c in &b.lp(b.face(f).loops[0]).coedges {
+            let cuts = fold_cuts(&b, c, &form);
+            if !cuts.is_empty() {
+                assert_eq!(cuts.len(), 2);
+                assert!((cuts[0] - near).abs() <= tol::LINEAR);
+                assert_eq!(cuts[1], 0.5);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2);
+    }
 
     // A finer fit is sampled whole once a point is refused it, so no other is asked for.
     #[test]
