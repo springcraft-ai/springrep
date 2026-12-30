@@ -59,6 +59,10 @@ too short for the corner's plane to meet it, as beside a slight kink, as long
 as the points where their bevels cross on the corner's faces lie on those faces
 (#1066).
 
+Three chamfers at a convex corner of two planes and a cylindrical outer
+wall can now meet at a point or close flat. The flat cuts the bevels at
+the three crossings of their contacts on the faces (#1102).
+
 A short edge of a carved sweep that runs from a swallowtail's tip to a
 corner standing within the tolerance off its sheet is drawn on its face
 no nearer the sheet than its ends are, so the face's border no longer

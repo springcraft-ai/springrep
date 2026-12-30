@@ -1,14 +1,17 @@
-//! Three or more chamfers meeting at a convex corner of planes, or three at a concave one, every
-//! edge there picked: on each face at the corner the contact lines of its two chamfers cross, and
-//! the corner is closed flat by the plane through those points. The chamfers miter at the corner
-//! as they do one after another ([`super::corner_trims`]), and the corner plane then takes off what
+//! Three or more chamfers meeting at a convex corner of planes, three beside an outer cylindrical
+//! wall, or three at a concave corner of planes. Every edge there is picked. The contacts of
+//! the two chamfers on each face cross. The plane through those points closes the corner flat.
+//! The chamfers miter as they do one after another ([`super::corner_trims`]). The plane takes off what
 //! lies past it, or at a concave corner fills what lies short of it. The plane may run past the end
 //! of an edge, so long as each point lies on its own face: the corner's face goes no further than
 //! they do.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    f64::consts::TAU,
+};
 
-use super::{Clip, Outline, Picked, Section, end_index, faces_at, leaving, outward, run};
+use super::{Clip, Outline, Path, Picked, Section, end_index, faces_at, leaving, outward, run};
 use crate::{
     Error, Result,
     boolean::{self, domain::Where},
@@ -24,16 +27,16 @@ use crate::{
 pub(super) struct Flat {
     centre: Point3,
     normal: Vec3,
-    /// The furthest from `centre` that the plane meets an edge at the corner.
+    /// How far the cutting plane must reach from `centre` to cover the corner.
     reach: f64,
     /// How far the corner stands off the plane.
     height: f64,
     finish: Finish,
     /// Whether the plane runs past the end of an edge.
     past_end: bool,
-    /// Each bevel's plane, in the order its edges were given: a point on it, and its normal away
-    /// from the corner.
-    bevels: Vec<(Point3, Vec3)>,
+    /// The straight bevels' planes and, on a rim, the corner plane. The normal points into
+    /// the part of the tool to keep.
+    bounds: Vec<(Point3, Vec3)>,
     /// The planes each bevel stops at beside those whose edges end before it runs out: through the
     /// corner and the line where the two cross, past which the other takes all that it would.
     pub(super) miters: Vec<Vec<Clip>>,
@@ -42,12 +45,13 @@ pub(super) struct Flat {
 #[derive(Debug)]
 enum Finish {
     Cut,
+    Rim { circle: Frame, section: Vec<Vec2> },
     Fill { corner: Point3, walls: Vec<Vec3> },
 }
 
 /// The flat corner at `v`, where the picked edges `at` meet. Every edge there must be picked and
 /// have the same sense, and the contact lines on the faces must cross in one plane. Where
-/// `point`, none: the mitered chamfers' planes run on to where they meet, and need no plane of
+/// `point`, none: the mitered bevels run on to where they meet, and need no plane of
 /// their own to close them, whether or not their contact lines cross in one.
 pub(super) fn find(
     body: &Brep,
@@ -61,10 +65,17 @@ pub(super) fn find(
     let unsupported = |why: &str| Err(Error::Unsupported(format!("chamfers meeting at {why}")));
     let corner = body.vertex(v).point;
     let faces = faces_at(body, v);
-    if faces
+    let curved: Vec<_> = faces
         .iter()
-        .any(|&f| !matches!(body.face(f).surface, Surface::Plane(_)))
-    {
+        .map(|&f| body.face(f))
+        .filter(|f| !matches!(f.surface, Surface::Plane(_)))
+        .collect();
+    let round = matches!(curved.as_slice(), [wall]
+        if !wall.reversed && matches!(wall.surface, Surface::Cylinder(_)))
+        && faces.len() == 3
+        && at.len() == 3
+        && at.iter().all(|&i| sections[i].convex);
+    if !curved.is_empty() && !round {
         return unsupported("a corner of faces other than planes");
     }
     let mut edges_at = BTreeSet::new();
@@ -91,24 +102,33 @@ pub(super) fn find(
         return Ok(None);
     }
     // Where each chamfer's contact line on a face leaves the corner's section, and its direction.
-    let contact = |i: usize, k: usize| -> Result<(Point3, Vec3)> {
+    let contact = |i: usize, k: usize| -> Result<(Point3, Vec3, Path)> {
         let (s, o, pk) = (&sections[i], &outlines[i], &picked[i]);
         let (dir, w) = o.reach[k];
         let end = end_index(body, pk.edge, v) == 1;
         let d = leaving(body, pk.edge, v)
             .ok_or_else(|| Error::Numerical("an edge with no tangent".into()))?;
-        Ok((s.path.place(s.p + dir * w, end), d))
+        Ok((s.path.place(s.p + dir * w, end), d, s.path))
     };
     let mut points = Vec::new();
     for &f in &faces {
-        let lines: Vec<(Point3, Vec3)> = at
+        let lines: Vec<_> = at
             .iter()
             .filter_map(|&i| {
                 let k = picked[i].faces.iter().position(|&g| g == f)?;
                 Some(contact(i, k))
             })
             .collect::<Result<_>>()?;
-        let [(a, da), (b, db)] = lines[..] else {
+        if let [(a, _, Path::Ring { circle, .. }), (b, d, _)]
+        | [(b, d, _), (a, _, Path::Ring { circle, .. })] = lines[..]
+        {
+            let Some(p) = rim_crossing(circle, a, b, d) else {
+                return unsupported("a corner whose contact lines do not cross");
+            };
+            points.push(p);
+            continue;
+        }
+        let [(a, da, _), (b, db, _)] = lines[..] else {
             return unsupported("a corner whose faces are not each between two chamfers");
         };
         // a + s·da = b + t·db, by least squares in the face's plane.
@@ -159,14 +179,49 @@ pub(super) fn find(
         return unsupported("a corner the plane of its contact points does not stand clear of");
     }
     let past_the_end = || unsupported("a corner whose plane runs past the end of one of its edges");
+    if round {
+        for (&f, &p) in &crossings {
+            if at.iter().any(|&i| {
+                !picked[i].faces.contains(&f) && cuts_crossing(&sections[i], &outlines[i], p)
+            }) {
+                return unsupported("a corner where one bevel takes the other two's crossing");
+            }
+        }
+    }
+    let mut finish = if concave {
+        Finish::Fill {
+            corner,
+            walls: faces.iter().map(|&f| outward(body, f, corner)).collect(),
+        }
+    } else {
+        Finish::Cut
+    };
     let mut reach = 0.0f64;
     let mut past_end = false;
     let mut edges = Vec::new();
     // Each bevel's plane as the points `x` from the corner with `n·x = 1`.
     let mut planes: Vec<Vec3> = Vec::new();
     for &i in at {
+        if let Path::Ring { circle, .. } = sections[i].path {
+            let length = at.iter().find_map(|&j| match sections[j].path {
+                Path::Prism { frame, length } if super::parallel(frame.z, circle.z) => Some(length),
+                _ => None,
+            });
+            let Some(length) = length else {
+                return unsupported("a corner of faces other than planes");
+            };
+            let contacts = outlines[i].reach.map(|(d, w)| sections[i].p + d * w);
+            finish = rim_bevel(circle, contacts, length);
+            continue;
+        }
         let d = leaving(body, picked[i].edge, v)
             .ok_or_else(|| Error::Numerical("an edge with no tangent".into()))?;
+        let [p, q] = picked[i].faces.map(|f| crossings[&f] - corner);
+        let across = d.cross(p - q);
+        planes.push(across * (1.0 / across.dot(p)));
+        if round {
+            continue;
+        }
         let along = -height / normal.dot(d);
         let edge = body.edge(picked[i].edge);
         let length = body
@@ -179,21 +234,20 @@ pub(super) fn find(
         past_end |= along >= length - tol::LINEAR;
         reach = reach.max((corner + d * along).dist(centre));
         edges.push((d, length));
-        let [p, q] = picked[i].faces.map(|f| crossings[&f] - corner);
-        let across = d.cross(p - q);
-        planes.push(across * (1.0 / across.dot(p)));
     }
     let on_face = |(&f, &p): (&FaceId, &Point3)| {
         !matches!(boolean::face_domain(body, f).locate(p), Where::Outside)
     };
-    if past_end && !(planes.iter().all(|n| n.norm().is_finite()) && crossings.iter().all(on_face)) {
+    if (past_end || round)
+        && !(planes.iter().all(|n| n.norm().is_finite()) && crossings.iter().all(on_face))
+    {
         return past_the_end();
     }
     // Bevel `n` meets the edge along `d` at `1 / n·d`.
     let miters = |(k, &n): (usize, &Vec3)| {
         let others = planes.iter().zip(&edges).enumerate();
         others
-            .filter(|&(j, _)| past_end && j != k)
+            .filter(|&(j, _)| j != k)
             .filter(|&(_, (_, &(d, length)))| n.dot(d) * (length - tol::LINEAR) < 1.0)
             .filter_map(|(_, (&m, _))| (m - n).unit())
             .map(|keep| Clip::Plane {
@@ -202,15 +256,18 @@ pub(super) fn find(
             })
             .collect()
     };
-    let miters = planes.iter().enumerate().map(miters).collect();
-    let finish = if concave {
-        Finish::Fill {
-            corner,
-            walls: faces.iter().map(|&f| outward(body, f, corner)).collect(),
-        }
+    let miters = if past_end {
+        planes.iter().enumerate().map(miters).collect()
     } else {
-        Finish::Cut
+        vec![Vec::new(); at.len()]
     };
+    let mut bounds: Vec<_> = planes
+        .iter()
+        .map(|&n| (corner + n * (1.0 / n.norm2()), n))
+        .collect();
+    if round {
+        bounds.push((centre, normal));
+    }
     Ok(Some(Flat {
         centre,
         normal,
@@ -218,12 +275,42 @@ pub(super) fn find(
         height,
         finish,
         past_end,
-        bevels: planes
-            .iter()
-            .map(|&n| (corner + n * (1.0 / n.norm2()), n))
-            .collect(),
+        bounds,
         miters,
     }))
+}
+
+/// The rim bevel leaves a cone down to its contact on the cylinder. The corner plane can
+/// cut the cylinder again past that contact, so follow the wall to the foot of the upright.
+fn rim_bevel(circle: Frame, mut contacts: [Vec2; 2], length: f64) -> Finish {
+    contacts.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let [cap, wall] = contacts;
+    let end = length.copysign(wall.y);
+    let mut section = vec![Vec2::new(0.0, cap.y), cap, wall];
+    if (end - wall.y).abs() > tol::LINEAR {
+        section.push(Vec2::new(wall.x, end));
+    }
+    section.push(Vec2::new(0.0, end));
+    Finish::Rim { circle, section }
+}
+
+/// The opposite bevel takes the crossing if it lies on the edge's side of the bevel in section.
+fn cuts_crossing(s: &Section, o: &Outline, p: Point3) -> bool {
+    let [a, b] = o.reach.map(|(d, w)| s.p + d * w);
+    let side = |q| (b - a).cross(q - a);
+    side(super::in_section(s, p).0) * side(s.p) > 0.0
+}
+
+/// The rim contact through `a` crosses the straight contact from `b` along `d`. On the wall
+/// the latter is a generator. On the cap it enters the contact circle at the first root.
+fn rim_crossing(circle: Frame, a: Point3, b: Point3, d: Vec3) -> Option<Point3> {
+    if super::parallel(d, circle.z) {
+        return Some(b + d * (a - b).dot(d));
+    }
+    let o = circle.origin;
+    let foot = b + d * (o - b).dot(d);
+    let h2 = (a - o).norm2() - (foot - o).norm2();
+    (h2 >= 0.0).then(|| foot - d * h2.sqrt())
 }
 
 /// Close the mitered chamfers with flat corner faces named `<feature>.corner`.
@@ -233,14 +320,25 @@ pub(super) fn finish(out: Brep, flats: &[Flat], feature: &str) -> Result<Brep> {
     // another corner's plane may reach a wall near it.
     let past_end = flats.iter().any(|flat| flat.past_end);
     for flat in flats {
-        let frame = Frame::new(flat.centre, flat.normal, flat.normal.any_perpendicular())?;
-        let side = 2.0 * flat.reach * 1.25;
-        let profile = Profile::rect(Vec2::ZERO, side, side);
-        let mut tool = sweep::extrude(&profile, &frame, 2.0 * flat.height, feature)?;
-        if past_end {
+        let mut tool = if let Finish::Rim { circle, section } = &flat.finish {
+            sweep::revolve(
+                &Profile::polygon(section, &["rim"]),
+                &super::ring_frame(circle, 0.0),
+                circle.origin,
+                circle.z,
+                TAU,
+                feature,
+            )?
+        } else {
+            let frame = Frame::new(flat.centre, flat.normal, flat.normal.any_perpendicular())?;
+            let side = 2.0 * flat.reach * 1.25;
+            let profile = Profile::rect(Vec2::ZERO, side, side);
+            sweep::extrude(&profile, &frame, 2.0 * flat.height, feature)?
+        };
+        if past_end || matches!(flat.finish, Finish::Rim { .. }) {
             // Past the end of an edge the plane may run into the rest of the body, so the tool is
             // only what the bevels leave past it.
-            for &(at, away) in &flat.bevels {
+            for &(at, away) in &flat.bounds {
                 let left = boolean::half_space(&tool, at, away)?;
                 tool = boolean::intersection(&tool, &left)?;
             }
@@ -267,7 +365,7 @@ pub(super) fn finish(out: Brep, flats: &[Flat], feature: &str) -> Result<Brep> {
             tool.set_face_names(f, names);
         }
         out = match flat.finish {
-            Finish::Cut => boolean::difference(&out, &tool)?,
+            Finish::Cut | Finish::Rim { .. } => boolean::difference(&out, &tool)?,
             Finish::Fill { .. } => boolean::union(&out, &tool)?,
         };
     }
