@@ -1405,6 +1405,38 @@ fn a_span_cleared_beside_a_held_faces_edge_covers_the_point_nowhere() {
     }
 }
 
+#[test]
+fn a_periodic_extrusions_bend_covers_both_sides_of_the_join() {
+    use super::super::bend::Bend;
+    use crate::{
+        geom::{BSpline, Curve, Extrusion, Surface},
+        math::{Vec2, Vec3},
+    };
+    let pts = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+    let b = BSpline::periodic_uniform(3, &pts).unwrap();
+    let mut knots = b.knots().to_vec();
+    knots[0] = knots[0].next_up();
+    let changed = BSpline::periodic_cubic(knots, b.control_points().to_vec()).unwrap();
+    let surface = |c| {
+        Surface::Extrusion(Box::new(Extrusion {
+            curve: Curve::BSpline(c),
+            dir: Vec3::Z,
+        }))
+    };
+    let window = (Vec2::new(-0.5, -1.), Vec2::new(0.5, 1.));
+    assert!(Bend::of(&surface(changed), window).is_none());
+    let s = surface(b);
+    let bend = Bend::of(&s, window).unwrap();
+    let Surface::Extrusion(e) = s else {
+        unreachable!()
+    };
+    for u in [-0.25, 0., 0.25] {
+        let (p, d, dd) = e.curve.d2(u);
+        let bound = bend.most(p, crate::tol::LINEAR);
+        assert!(bound.is_finite() && d.cross(dd).norm() / d.norm().powi(3) <= bound);
+    }
+}
+
 /// A spline face's bound on its bend is no less than its curvature anywhere, nor far above it.
 #[test]
 fn a_spline_faces_bend_is_bounded() {

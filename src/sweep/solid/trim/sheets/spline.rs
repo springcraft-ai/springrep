@@ -249,12 +249,14 @@ impl Local {
             Surface::Extrusion(e) => {
                 let flat: (usize, &[f64], usize) = (0, &[0.0, 1.0], 1);
                 let mut s = if let Some(c) = e.curve.spline() {
-                    if c.is_periodic() {
-                        return None;
-                    }
+                    // Evaluate the coefficients on the curve's own
+                    // span. Keep the lifted center in Local: translating
+                    // the parameter by a period leaves all increments
+                    // of the Taylor polynomial unchanged.
+                    let home = Vec2::new(c.wrap(at.x), at.y);
                     let ctrl = c.control_points();
                     let own = (c.degree(), c.knots(), ctrl.len());
-                    series(own, flat, at, &|a, _| (ctrl[a], 1.0))
+                    series(own, flat, home, &|a, _| (ctrl[a], 1.0))
                 } else if let Curve::Nurbs(c) = &e.curve {
                     let ctrl = c.control_points();
                     let own = (c.degree(), c.knots(), ctrl.len());
@@ -1209,6 +1211,29 @@ mod tests {
     use super::*;
     use crate::geom;
     include!("seam_test.rs");
+
+    #[test]
+    fn a_periodic_extrusion_keeps_its_normal_across_lifts() {
+        let profile =
+            geom::BSpline::periodic_uniform(3, &[Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y]).unwrap();
+        let surface = Surface::Extrusion(Box::new(geom::Extrusion {
+            curve: Curve::BSpline(profile),
+            dir: Vec3::Z,
+        }));
+        for u in [-0.25, 0., 0.25] {
+            let (p, du, dv) = surface.d1(u, 2.);
+            let n = du.cross(dv).unit().unwrap();
+            for x in [u - 4., u, u + 4.] {
+                let uv = Vec2::new(x, 2.);
+                let (a, b, c) = Local::of(&surface, uv).unwrap().d1_at(x, 2.);
+                assert!(a.dist(p) < crate::tol::LINEAR);
+                assert!(b.dist(du) < crate::tol::ANGULAR && c == dv);
+                let (h, normal) = height_from(&surface, 1., Jet3::constant(p), uv).unwrap();
+                assert!(h.value().abs() < crate::tol::LINEAR);
+                assert!(normal.value().dist(n) < crate::tol::ANGULAR);
+            }
+        }
+    }
 
     /// Two quarters of a circle of radius 5 as one rational curve, its second a piece `long` for the
     /// first's 1 and turned by `turn` about where they meet: its slope there jumps by `|c'|·sin(turn)`,
