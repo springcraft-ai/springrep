@@ -570,6 +570,34 @@ mod tests {
     }
 
     #[test]
+    fn a_revolution_and_an_extrusion_keep_their_trace() {
+        use crate::geom::{Extrusion, Revolution};
+
+        let curve = Curve::BSpline(BSpline::interpolate(&[Vec3::X, Vec3::Y, Vec3::Z]).unwrap());
+        let a = Surface::Revolution(Box::new(Revolution {
+            curve: curve.clone(),
+            origin: Vec3::ZERO,
+            axis: Vec3::Y,
+        }));
+        let b = Surface::Extrusion(Box::new(Extrusion {
+            curve,
+            dir: Vec3::Z,
+        }));
+        let faces = Faces {
+            a: &Arc::new(FaceMemo::default()),
+            b: &Arc::new(FaceMemo::default()),
+        };
+        let was = hits();
+        for _ in 0..2 {
+            traced(Some(faces), &a, &b, &Aabb::EMPTY, &[], || {
+                Ok((vec![], vec![]))
+            })
+            .unwrap();
+        }
+        assert_eq!(hits(), was + 1);
+    }
+
+    #[test]
     fn a_trace_is_given_again_only_for_the_same_faces_surfaces_region_and_seeds() {
         use crate::{
             boolean::{csi::signed_distance, ssi},
