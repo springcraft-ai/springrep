@@ -162,6 +162,9 @@ Asking whether a point lies inside a face with many holes looks only at the
 loops around it. A drawing of plates full of holes takes about a quarter of the
 time (#1070).
 
+Counting crossings to locate a point in a face now skips curved trims and
+individual chords too far above or below the point to matter (#1129).
+
 A ray that grazes the outer rim of a torus within the tolerance always
 touches it there, so a drawing no longer shows scraps of an edge that lies
 behind a ring or a round, on the line of its outline (#1070).
