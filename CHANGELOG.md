@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+STEP export now keeps a single vertex across non-radial fans that meet on
+distinct loops of the same face instead of splitting them into duplicate
+vertices, while still separating radial edges and pinched single-loop vertices.
+
 Booleans now skip searches for face intersections in grid cells that cannot
 reach the other surface in the region of interest (#1129).
 
