@@ -6,10 +6,11 @@ use std::f64::consts::PI;
 use springrep::{
     boolean::{difference, intersection, union},
     check,
+    geom::BSpline,
     loft::{Section, loft},
     math::{Frame, Point3, Transform, Vec2, Vec3},
     measure, primitive,
-    profile::Profile,
+    profile::{NamedSegment, Profile, Segment},
     step,
     sweep::extrude,
     topo::Brep,
@@ -42,6 +43,32 @@ fn two_flanks_that_graze_share_the_same_sliver_whichever_is_first() {
     // A lens about 2.4e-6 mm³: 0.4 mm³ and 0.7 mm³ of tooth sharing a few millionths.
     assert!((2.0e-6..3.0e-6).contains(&v), "{v}");
     assert!((v - w).abs() < 1e-3 * v, "{v} against {w}");
+}
+
+#[test]
+fn a_thin_lens_between_parabolic_walls_keeps_both_edges_of_each_cap() {
+    let wall = |s: f64, h: f64| {
+        let curve =
+            BSpline::interpolate(&[Vec3::new(-s, s, 0.), Vec3::ZERO, Vec3::new(s, s, 0.)]).unwrap();
+        let p = Profile::outline(vec![
+            NamedSegment::new(
+                Segment::Spline {
+                    curve,
+                    reversed: false,
+                },
+                "wall",
+            ),
+            NamedSegment::line(Vec2::new(s, s), Vec2::new(-s, s), "back"),
+        ]);
+        let f = Frame::WORLD.translated(Vec3::new(0., -s * 6.25e-8, -h));
+        extrude(&p, &f, 2. * h, "part").unwrap()
+    };
+    let lens = intersection(&wall(1., 1.), &wall(-1., 2.)).unwrap();
+    // For |x| ≤ 0.00025, the gap is 1.25e-7 − 2x². The area is 2/3 of the maximum gap,
+    // multiplied by the width.
+    let expected = 2. / 3. * 0.0005 * 1.25e-7 * 2.;
+    let v = measure::volume(&lens);
+    assert!((v - expected).abs() < 1e-6 * expected, "{v}");
 }
 
 #[test]

@@ -333,32 +333,53 @@ fn settle(f: &mut impl FnMut(f64) -> f64, t: f64, w: f64, (lo, hi): (f64, f64)) 
     }
 }
 
+fn sample_points(cuts: &[f64], n: usize) -> Vec<f64> {
+    cuts.windows(2)
+        .flat_map(|w| (0..n).map(move |i| w[0] + (w[1] - w[0]) * i as f64 / n as f64))
+        .chain(std::iter::once(cuts[cuts.len() - 1]))
+        .collect()
+}
+
 /// Sign changes and near-zero minima of `f` on `cuts` spans, `n` samples per span.
 fn sampled_roots(f: &mut impl FnMut(f64) -> f64, cuts: &[f64], n: usize) -> (Vec<f64>, bool) {
+    roots_at(f, &sample_points(cuts, n), |_| true)
+}
+
+fn roots_at(
+    f: &mut impl FnMut(f64) -> f64,
+    at: &[f64],
+    near: impl Fn(usize) -> bool,
+) -> (Vec<f64>, bool) {
     let mut ts = Vec::new();
-    let mut samples: Vec<(f64, f64)> = Vec::new();
-    for w in cuts.windows(2) {
-        for i in 0..n {
-            let t = w[0] + (w[1] - w[0]) * i as f64 / n as f64;
-            samples.push((t, f(t)));
-        }
-    }
-    let last = cuts[cuts.len() - 1];
-    samples.push((last, f(last)));
+    let last = at.len() - 1;
+    // A minimum at either end of a possible crossing needs the original
+    // neighbour on each side. Never compare signs across a cleared interval.
+    let needed = |k: usize| (k > 0 && near(k - 1)) || (k < last && near(k));
+    let samples: Vec<_> = at
+        .iter()
+        .enumerate()
+        .map(|(k, &t)| {
+            let read = (k.saturating_sub(1)..=(k + 1).min(last)).any(needed);
+            (t, if read { f(t) } else { f64::INFINITY })
+        })
+        .collect();
     if samples.iter().all(|s| s.1.abs() <= tol::LINEAR) {
         return (Vec::new(), true);
     }
     for k in 0..samples.len() {
         let (t, v) = samples[k];
+        if !needed(k) {
+            continue;
+        }
         if v == 0.0 {
             ts.push(t);
             continue;
         }
-        if k + 1 < samples.len() {
+        if k < last && near(k) {
             let (t2, v2) = samples[k + 1];
             if v2 != 0.0 && (v < 0.0) != (v2 < 0.0) {
                 let r = numeric::bisect(f, t, t2);
-                ts.push(settle(f, r, t2 - t, (cuts[0], last)));
+                ts.push(settle(f, r, t2 - t, (at[0], at[last])));
             }
         }
         if k > 0 && k + 1 < samples.len() {
@@ -396,7 +417,7 @@ fn sampled_roots(f: &mut impl FnMut(f64) -> f64, cuts: &[f64], n: usize) -> (Vec
             let Some(&(tj, vj)) = samples.get(j) else {
                 continue;
             };
-            if vj.abs() <= tol::LINEAR {
+            if !near(k.min(j)) || vj.abs() <= tol::LINEAR {
                 continue;
             }
             let s = vj.signum();
@@ -434,9 +455,12 @@ fn numeric_hits(c: &Curve, range: (f64, f64), s: &Surface, boxes: &mut CurveBoxe
     cuts.extend(c.breakpoints(range.0, range.1));
     cuts.push(range.1);
     let n = if cuts.len() > 2 { 12 } else { 96 };
+    let samples = sample_points(&cuts, n);
     let mut track = Tracker::new(s);
     let Surface::Nurbs(ns) = s else {
-        let (ts, on) = sampled_roots(&mut |t| track.at(c.eval(t)), &cuts, n);
+        let mut f = |t| track.at(c.eval(t));
+        let near = super::grid::near_intervals(c, s, &samples);
+        let (ts, on) = roots_at(&mut f, &samples, |i| near.as_ref().is_none_or(|n| n[i]));
         return Hits { ts, on_surface: on };
     };
     // Every distance read, by the parameter it was read at.
@@ -453,11 +477,6 @@ fn numeric_hits(c: &Curve, range: (f64, f64), s: &Surface, boxes: &mut CurveBoxe
     };
     // The curve can meet the surface only where a stretch of it between samples comes near a
     // patch's box: only runs of such stretches are sampled, at the same points.
-    let samples: Vec<f64> = cuts
-        .windows(2)
-        .flat_map(|w| (0..n).map(move |i| w[0] + (w[1] - w[0]) * i as f64 / n as f64))
-        .chain(std::iter::once(range.1))
-        .collect();
     // A box that holds a patch's box meets the stretch's wherever the patch's does, so the tree
     // finds a patch exactly where a scan of them all would.
     let tree = ns.patch_tree();

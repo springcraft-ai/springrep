@@ -16,12 +16,41 @@ another round of the same call runs in past that face, where one that only just
 did was cut away. One whose rim lies a hair short of where the ball touches the
 face is made, where it could be refused as an invalid result.
 
+A fillet or chamfer of a flat face's rim is mitered where a round bump meets a
+straight side at an inward corner. It was refused as running past the rim or over
+a hole, as two round bumps were, though what cut it lay beyond the point where the
+two contacts cross again, on the far side of the bump's center.
+
+Fillets and chamfers that miter where a cylindrical wall meets another, as along the
+top of a bar run off a disc, no longer refuse because of an end elsewhere on them:
+on a block's rounded upright, a round post or a hole's wall, at a corner that closes with
+a ball, or on a plane that cuts off the whole round of a short arc. Such a miter was only
+built where every end could be sewn. It is now cut with a tool of its own beside an end
+that needs one, or added where the fillet fills.
+
+Rounds and chamfers of a flat face's rim are built past an inward corner where an arc meets
+another arc or a line, as between two overlapping discs, up to the size at which their contacts
+on the face all but touch. They were refused where the arcs turn away from each other and the
+contacts meet farther on than the angle between them tells, where a blend ran on most of the way
+round its circle, and, for chamfers, at a slight kink.
+
+STEP contact joining now recognises single-vertex bounded curves whose
+endpoints meet within a small fraction of their full length as closed rings,
+preventing tolerant closed B-spline rings in multi-edge loops from being
+dropped as zero-length stubs.
+
+Edge intersections with an extruded or revolved circle or ellipse now skip
+samples where the edge cannot reach the surface (#1129).
+
 STEP export now preserves midpoint-aligned periodic pcurves on tolerant
 periodic NURBS faces that are kept on their original surface, shifting loops by
 whole periods to stay within one turn instead of dropping their pcurves.
 
 Booleans now skip searches for face intersections in grid cells that cannot
 reach the other surface in the region of interest (#1129).
+
+The union, the intersection and the difference now make a correct solid if
+there is a thin lens between two curved walls (#1143).
 
 STEP export now fits projected pcurves on locally tolerant curved edges to
 their feet on the face's surface within a budget scaled to the edge's local

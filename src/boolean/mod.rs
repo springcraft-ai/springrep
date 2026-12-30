@@ -1676,6 +1676,15 @@ impl<'a> Work<'a> {
         self.split_curves();
         self.imprint_on_faces();
         self.dedup();
+        match self.assemble_pieces(op) {
+            Err(e @ Error::InvalidResult(_)) if self.restore_cuts() => self
+                .assemble_pieces(op)
+                .map_err(crate::error::unless_canceled(e)),
+            result => result,
+        }
+    }
+
+    fn assemble_pieces(&mut self, op: Op) -> Result<Brep> {
         self.ctx.poll()?;
         let (frags, mut poles, intact) = self.split_faces()?;
         let mut kept = self.select(frags, &intact, op)?;
@@ -3621,6 +3630,28 @@ impl<'a> Work<'a> {
             }
         }
         true
+    }
+
+    /// Restores each intersection curve that `dedup` merged with an input edge, if that edge is off
+    /// one of the two surfaces. This is only necessary after an error, because a correct solid can
+    /// omit the face.
+    fn restore_cuts(&mut self) -> bool {
+        let mut changed = false;
+        for (i, id) in self.canon.iter_mut().enumerate() {
+            let piece = &self.pieces[*id];
+            let edge = &self.bases[piece.base];
+            if let BaseKind::Edge(_) = edge.kind
+                && let BaseKind::Cut { fa, fb, .. } = self.bases[self.pieces[i].base].kind
+                && let Some(curve) = &edge.curve
+                && [fa, fb].iter().any(|&f| {
+                    !lies_within(curve, piece.range, &self.faces[f].dom.surface, edge.tol)
+                })
+            {
+                *id = i;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Step 2b: pieces that run along each other become one, the lowest-ranked.

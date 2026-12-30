@@ -1445,17 +1445,26 @@ Each piece ends where its edge does, in one of ten ways:
   either.
 - **Room for the miter.** Beyond the two end sections the contacts bound the extra
   region on the shared face. On a plane they are lines or circles; on a sphere they
-  are circles cut by the two contact planes. Check the face's boundary for crossings
-  of these limits and for loops wholly inside, skipping seams. A rim or hole can
-  interrupt the miter even when both strips fit and the tip lies on the face.
+  are circles cut by the two contact planes. A circle can cross the other contact
+  twice, so the region stops at the plane the two crossings mirror each other in:
+  through the axes of both circles, or through the one axis square to a line. Check
+  the face's boundary for crossings of these limits and for loops wholly inside,
+  skipping seams. A rim or hole can interrupt the miter even when both strips fit
+  and the tip lies on the face.
 - **On a cylindrical wall.** Where the walls are square to a flat face and one or both are
   cylinders, the two wall contacts meet on the upright one radius from the face. The contacts
   on the flat face are lines or circles. Their intersection gives the other end of the crease.
+  Sweep each strip past the upright just as far as its contact runs to that intersection, a
+  chamfer's as well: past an inward corner between bumps the contacts turn away from each other
+  and meet farther on than lines at the corner's angle would, and a ring swept much farther than
+  it needs comes round to its other end.
   Solve the crossing on the strips between those points and sew them with one shared edge.
-  A plane at the other end of a short arc can cut the round before its contact reaches
-  that plane. For two convex rounds, cut the pieces to their own end sections and cut the
-  region between those sections with a third tool. Its two curved faces continue the rounds
-  to the same crease. Where neither construction works, refuse the miter.
+  That needs every end of the group to be one a strip can stop at. An end can be one only a
+  tool makes: on a rounded upright or a hole's wall, at a corner's ball, or on a plane that
+  cuts a short arc before its contact reaches it. Then stop the pieces square at the
+  upright and take or add the region between their end sections with a tool of its own. Its
+  two blend faces continue the pieces' to the same crease. Chamfers of such walls take the
+  same tool. Where neither construction works, refuse the miter.
 - **Crossing at a corner** ([`blend/strip.rs`](../src/blend/strip.rs)). Two pieces, both convex
   or both concave, sharing one face at a vertex of three faces, across a sharp edge between two
   plane walls that no plane mirrors (a post off the middle of a ball, or longer than it is wide; a
