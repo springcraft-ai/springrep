@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+When joining two parts of a solid sweep, the union and the
+intersection used to check its volume can share the work of
+intersecting and splitting the input boundaries. Each operation
+still selects and sews its own faces.
+
 Copies of a spline surface now share their control points. This
 reduces copying when a face and its intersection curves use the
 same surface.

@@ -487,6 +487,25 @@ mod tests {
     }
 
     #[test]
+    fn two_selections_from_one_arrangement_match_separate_operations() {
+        use crate::ctx::Ctx;
+        for seed in 1..=3 {
+            let (a, b) = tube(seed);
+            let whole = boolean::union(&a, &b).unwrap();
+            let common = boolean::intersection(&a, &b).unwrap();
+            forget(&a);
+            forget(&b);
+            let (u, i) = boolean::union_and_intersection(&Ctx::NONE, &a, &b).unwrap();
+            assert!(geometry(&u) == geometry(&whole), "union {seed}");
+            assert!(geometry(&i) == geometry(&common), "intersection {seed}");
+            assert!(matches!(
+                boolean::union_and_intersection(&Ctx::canceling_at(1), &a, &b),
+                Err(crate::Error::Canceled)
+            ));
+        }
+    }
+
+    #[test]
     fn a_boolean_repeated_on_the_same_solids_gives_the_same_solid_to_the_last_bit() {
         // Each operation once with nothing kept, then all three again in turn, each taking the
         // traces the others made: `traced` holds every kept trace to the trace made again, and

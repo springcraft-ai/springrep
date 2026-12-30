@@ -137,8 +137,7 @@ pub(super) fn sweep(
 
 pub(super) fn join(run: &Run, a: Brep, b: Brep) -> Result<Brep> {
     run.poll()?;
-    let whole = boolean::union(run, &a, &b)?;
-    let common = boolean::intersection(run, &a, &b)?;
+    let (whole, common) = crate::boolean::union_and_intersection(run, &a, &b)?;
     let sum = |f: &dyn Fn(&Brep) -> f64| f(&a) + f(&b);
     let off = measure::volume(&whole) + measure::volume(&common) - sum(&measure::volume);
     if off.abs() > tol::LINEAR * sum(&measure::area) || !check::check(run, &whole)?.is_empty() {

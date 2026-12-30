@@ -227,6 +227,17 @@ fn combined(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep
     let snapped = snap::snapped(a, b, snap::Reach::Exact);
     let used = snapped.as_ref().unwrap_or(b);
     let first = combined_as(ctx, a, used, op, facts).and_then(|out| not_lost(a, used, op, out));
+    after_exact(ctx, a, b, op, facts, first)
+}
+
+fn after_exact(
+    ctx: &Ctx,
+    a: &Brep,
+    b: &Brep,
+    op: Op,
+    facts: &Known,
+    first: Result<Brep>,
+) -> Result<Brep> {
     // A boolean that was canceled is not retried.
     let Err(err) = first else {
         return first;
@@ -253,6 +264,47 @@ fn combined(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep
             .map_err(crate::error::unless_canceled(err)),
         None => Err(err),
     }
+}
+
+/// Two selections from one arrangement. The two operations meet
+/// exactly the same inputs on their first pass. Keep their image
+/// choices, sewing, validity checks and any later passes separate.
+pub(crate) fn union_and_intersection(ctx: &Ctx, a: &Brep, b: &Brep) -> Result<(Brep, Brep)> {
+    ctx.poll()?;
+    let snapped = snap::snapped(a, b, snap::Reach::Exact);
+    let used = snapped.as_ref().unwrap_or(b);
+    let (ba, bb) = (SolidBoxes::new(a), SolidBoxes::new(used));
+    let facts = Known::default();
+    if ba.ids.len() != 1
+        || bb.ids.len() != 1
+        || !ba.meet(0, &bb, 0)
+        || without_coincident(ctx, a, &ba, used, &bb, Op::Union, &facts)?.is_some()
+    {
+        return Ok((twins::union(ctx, a, b)?, twins::intersection(ctx, a, b)?));
+    }
+    let finish = |op, result: Result<Brep>| {
+        let first = result.and_then(|out| not_lost(a, used, op, out));
+        ctx.finish(after_exact(ctx, a, b, op, &facts, first).map(simplify::merge_edges))
+    };
+    let mut work = Work::new([a, used]);
+    work.ctx = ctx;
+    if work.many_pairs() {
+        work.find_near();
+    }
+    if let Err(e) = work.arrange(&facts) {
+        drop(work);
+        return Ok((finish(Op::Union, Err(e))?, twins::intersection(ctx, a, b)?));
+    }
+    // keep_images can replace the representative of a coincident
+    // piece according to which faces survive the selection.
+    let canon = work.canon.clone();
+    let whole = finish(Op::Union, work.sew_selection(Op::Union))?;
+    ctx.poll()?;
+    work.canon = canon;
+    work.sampler = Sampler::default();
+    let common = work.sew_selection(Op::Intersection);
+    drop(work);
+    Ok((whole, finish(Op::Intersection, common)?))
 }
 
 /// Near the two branch points of crossing cylinders a seam can
@@ -1554,12 +1606,21 @@ impl<'a> Work<'a> {
 
     /// Every step of the boolean after setting up.
     fn finish(mut self, op: Op, facts: &Known) -> Result<Brep> {
+        self.arrange(facts)?;
+        self.sew_selection(op)
+    }
+
+    fn arrange(&mut self, facts: &Known) -> Result<()> {
         self.take_facts(facts)?;
         self.meet()?;
         self.ctx.poll()?;
         self.split_curves();
         self.imprint_on_faces();
         self.dedup();
+        Ok(())
+    }
+
+    fn sew_selection(&mut self, op: Op) -> Result<Brep> {
         self.ctx.poll()?;
         let (frags, mut poles, intact) = self.split_faces()?;
         let mut kept = self.select(frags, &intact, op)?;
