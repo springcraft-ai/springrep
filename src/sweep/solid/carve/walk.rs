@@ -2127,7 +2127,9 @@ impl<'a> Net<'a> {
                 | ClosedForm::Harmonic { .. }
                 | ClosedForm::Circle
                 | ClosedForm::Parallel { .. } => [None, surface.u_period()],
-                ClosedForm::Meridian { .. } => [None, surface.v_period()],
+                ClosedForm::Meridian { .. } | ClosedForm::Across { .. } => {
+                    [None, surface.v_period()]
+                }
                 ClosedForm::Round(pole) => [None, pole.period()],
                 ClosedForm::Solved(b) => {
                     let of = [surface.u_period(), surface.v_period(), None];

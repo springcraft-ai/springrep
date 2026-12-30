@@ -1183,6 +1183,63 @@ fn an_upright_round_grazes_along_two_meridians_throughout() {
 }
 
 #[test]
+fn a_grazing_meridian_can_be_regular_over_a_finite_tube_arc() {
+    use super::charmap::{ClosedForm, closed_uv};
+    use crate::{
+        geom::{Surface, Torus},
+        numeric::jet::{Jet, Jet3},
+        sweep::Helix,
+        tol,
+    };
+    // At the nearest core point the velocity (0,4,3) is
+    // perpendicular to both radial and axial directions.
+    let torus = Torus {
+        frame: Frame::new(7. * Vec3::X, Vec3::new(0., 3., -4.), Vec3::X).unwrap(),
+        major: 3.,
+        minor: 1.,
+    };
+    let surface = Surface::Torus(torus.clone());
+    for to in [2., -2.] {
+        let motion = Motion::Screw {
+            screw: Helix {
+                axis: Vec3::Z,
+                origin: Vec3::ZERO,
+                rise: 3.,
+                sign: 1.,
+            },
+            from: 0.,
+            to,
+        };
+        assert!(super::whole::across(&torus, &motion, (PI - 1., PI + 1.)));
+        // The two branches meet at the quarter turn.
+        assert!(!super::whole::across(&torus, &motion, (0., PI)));
+        let twist = motion.steady().unwrap();
+        for v in [PI - 1., PI, PI + 1.] {
+            let angles = [true, false].map(|minus| {
+                let (u, _) = closed_uv(
+                    &ClosedForm::Across { minus },
+                    &surface,
+                    1.,
+                    (Jet3::constant(twist.omega), Jet3::constant(twist.v)),
+                    Jet::constant(v),
+                )
+                .unwrap();
+                let (p, du, dv) = surface.d1(u.value(), v);
+                assert!(du.cross(dv).unit().unwrap().dot(twist.at(p)).abs() < tol::LINEAR);
+                u.value()
+            });
+            assert!(
+                (angles[0] - angles[1])
+                    .sin()
+                    .hypot(1. - (angles[0] - angles[1]).cos())
+                    > tol::ANGULAR
+            );
+            assert!(angles.iter().any(|u| (u.cos() + 1.).abs() < tol::ANGULAR));
+        }
+    }
+}
+
+#[test]
 fn a_thread_edge_in_mesh_is_searched_for_crossings_of_its_sheet() {
     use crate::boolean::csi::curve_distance;
     use crate::boolean::fold::{Bezier, Known, Part, crossings};

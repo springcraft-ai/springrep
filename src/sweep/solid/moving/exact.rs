@@ -214,7 +214,9 @@ fn solved(
 /// circles as before.
 fn round(face: &Face, motion: &Motion) -> Result<Option<Vec<pole::Chart>>> {
     let (lo, hi) = (face.dom.lo, face.dom.hi);
-    if ruled::paired(&face.surface, motion, (lo.y, hi.y)) {
+    if ruled::paired(&face.surface, motion, (lo.y, hi.y))
+        || matches!(&face.surface,Surface::Torus(t) if whole::across(t,motion,(lo.y,hi.y)))
+    {
         return Ok(Some(
             [false, true]
                 .into_iter()

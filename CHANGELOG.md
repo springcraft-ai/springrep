@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+The experimental sweep can follow a torus grazing along a
+whole meridian during a screw motion when two distinct longitude
+roots persist across the trimmed face.
+
 The experimental solid sweep keeps the two flat faces and two
 rounded walls of a ring turned fully about a parallel axis when
 the swept tube stays clear of that axis.
