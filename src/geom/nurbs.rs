@@ -1537,6 +1537,7 @@ fn box_gap2(b: &Aabb, p: Point3) -> f64 {
 /// in homogeneous coordinates: evaluating it is a Horner pass with no basis recurrence.
 #[derive(Clone, Debug)]
 struct SpanPolys {
+    origin: SeriesOrigin,
     /// Each span's slot among the nonempty ones, by span number; `usize::MAX` for an empty span.
     u_slot: Vec<usize>,
     v_slot: Vec<usize>,
@@ -1546,6 +1547,23 @@ struct SpanPolys {
     /// Row by row along u, `(degree_u + 1)·(degree_v + 1)` coefficients each, by slot pair and
     /// the end each series is about.
     cells: Vec<CellPoly>,
+}
+
+#[derive(Clone, Debug)]
+enum SeriesOrigin {
+    Local,
+    // Only series already read at the instant of the move are
+    // evaluated in the original frame. The rest use the moved net.
+    Deferred(Arc<Vec<Point3>>, Transform, Vec<bool>),
+    Moved,
+}
+
+fn carry_series(t: &Transform, c: &mut [[f64; 4]]) {
+    for row in c {
+        let [x, y, z, w] = *row;
+        let v = t.vector(Vec3::new(x, y, z)) + t.t * w;
+        *row = [v.x, v.y, v.z, w];
+    }
 }
 
 impl PartialEq for NurbsSurface {
@@ -2269,7 +2287,28 @@ impl NurbsSurface {
         )
     }
 
+    /// Move a shared control net once. Each image needs its own span
+    /// reads: a later move carries only the series read on that image.
+    /// The weak reference reserves the original allocation's address.
+    pub(crate) fn mover(t: &Transform) -> impl FnMut(&NurbsSurface) -> NurbsSurface + '_ {
+        let mut moved = crate::hash::HashMap::default();
+        move |s| {
+            let (_, ctrl) = moved
+                .entry(Arc::as_ptr(&s.ctrl))
+                .or_insert_with(|| (Arc::downgrade(&s.ctrl), s.moved_controls(t)));
+            s.carried(t, Some(ctrl.clone()))
+        }
+    }
+
+    fn moved_controls(&self, t: &Transform) -> Arc<Vec<Point3>> {
+        Arc::new(self.ctrl.iter().map(|&p| t.point(p)).collect())
+    }
+
     pub fn transformed(&self, t: &Transform) -> NurbsSurface {
+        self.carried(t, None)
+    }
+
+    fn carried(&self, t: &Transform, moved: Option<Arc<Vec<Point3>>>) -> NurbsSurface {
         // A rigid motion carries what is already worked out with it: the seeds are points of the
         // surface, and each span polynomial's homogeneous coefficients map as the control points
         // do, `(R·c + t·w, w)`.
@@ -2293,34 +2332,43 @@ impl NurbsSurface {
             };
             let (us, vs) = (spans(&sp.u_slot), spans(&sp.v_slot));
             let used = self.kept.measured.get();
+            // Do not retain a chain of frames. A subsequent move
+            // materializes the series in their original operation order.
+            let defer = moved.is_some() && matches!(sp.origin, SeriesOrigin::Local);
+            let mut mask = Vec::new();
             let cells = sp
                 .cells
                 .iter()
                 .enumerate()
                 .map(|(at, cell)| {
                     let out = OnceLock::new();
-                    let scratch = OnceLock::new();
-                    let series = cell.get().map(Box::as_ref).or_else(|| {
-                        if !used?[at].load(Ordering::Relaxed) {
-                            return None;
-                        }
-                        let (u, v) = (at / (2 * vs.len()), at % (2 * vs.len()));
-                        Some(self.cell_in(us[u / 2], vs[v / 2], u % 2, v % 2, Some(&scratch)))
-                    });
-                    if let Some(c) = series {
-                        let moved: Box<[[f64; 4]]> = c
-                            .iter()
-                            .map(|&[x, y, z, w]| {
-                                let v = t.vector(Vec3::new(x, y, z)) + t.t * w;
-                                [v.x, v.y, v.z, w]
-                            })
-                            .collect();
-                        let _ = out.set(moved);
+                    let read = cell.get().is_some()
+                        || used.is_some_and(|bits| bits[at].load(Ordering::Relaxed))
+                        || matches!(&sp.origin,SeriesOrigin::Deferred(_,_,bits) if bits[at]);
+                    if defer {
+                        mask.push(read);
+                        return out;
                     }
+                    if !read {
+                        return out;
+                    }
+                    let scratch = OnceLock::new();
+                    let series = cell.get().map(Box::as_ref).unwrap_or_else(|| {
+                        let (u, v) = (at / (2 * vs.len()), at % (2 * vs.len()));
+                        self.cell_in(us[u / 2], vs[v / 2], u % 2, v % 2, Some(&scratch))
+                    });
+                    let mut moved = Box::from(series);
+                    carry_series(t, &mut moved);
+                    let _ = out.set(moved);
                     out
                 })
                 .collect();
             let _ = polys.set(SpanPolys {
+                origin: if defer {
+                    SeriesOrigin::Deferred(self.ctrl.clone(), *t, mask)
+                } else {
+                    SeriesOrigin::Moved
+                },
                 u_slot: sp.u_slot.clone(),
                 v_slot: sp.v_slot.clone(),
                 u_basis: sp.u_basis.clone(),
@@ -2331,7 +2379,7 @@ impl NurbsSurface {
         NurbsSurface {
             bu: self.bu.clone(),
             bv: self.bv.clone(),
-            ctrl: Arc::new(self.ctrl.iter().map(|&p| t.point(p)).collect()),
+            ctrl: moved.unwrap_or_else(|| self.moved_controls(t)),
             weights: self.weights.clone(),
             u_period: self.u_period,
             v_period: self.v_period,
@@ -3029,6 +3077,7 @@ impl NurbsSurface {
                 .map(|_| OnceLock::new())
                 .collect();
             SpanPolys {
+                origin: SeriesOrigin::Local,
                 u_slot,
                 v_slot,
                 u_basis,
@@ -3061,6 +3110,10 @@ impl NurbsSurface {
             return c;
         }
         slot.unwrap_or(kept).get_or_init(|| {
+            let (ctrl, move_by) = match &polys.origin {
+                SeriesOrigin::Deferred(ctrl, t, mask) if mask[at] => (ctrl, Some(t)),
+                _ => (&self.ctrl, None),
+            };
             let (pu, pv) = (self.bu.degree, self.bv.degree);
             let (cu, cv) = (&polys.u_basis[su][eu], &polys.v_basis[sv][ev]);
             let stride = self.bv.n;
@@ -3070,7 +3123,7 @@ impl NurbsSurface {
                 for b in 0..=pv {
                     let idx = (iu - pu + a) * stride + iv - pv + b;
                     let w = self.weights.as_ref().map_or(1.0, |w| w[idx]);
-                    let p = self.ctrl[idx];
+                    let p = ctrl[idx];
                     let pw = [p.x * w, p.y * w, p.z * w, w];
                     for l in 0..=pv {
                         let c = cv[b][l];
@@ -3091,6 +3144,9 @@ impl NurbsSurface {
                         }
                     }
                 }
+            }
+            if let Some(t) = move_by {
+                carry_series(t, &mut out);
             }
             if slot.is_some() {
                 let used = self.kept.measured.get_or_init(|| {
@@ -5180,6 +5236,121 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_second_move_respects_each_images_own_span_reads() {
+        let knots = vec![0., 0., 0., 1., 1., 1.];
+        let s = NurbsSurface::new(
+            (2, 2),
+            (knots.clone(), knots),
+            (3, 3),
+            (0..9)
+                .map(|i| Vec3::new((i / 3) as f64, (i % 3) as f64, (i * i % 7) as f64))
+                .collect(),
+            None,
+        )
+        .unwrap();
+        let turn = Transform::rotation(Vec3::Y, Vec3::new(1., 2., 3.), 0.73);
+        let slide = Transform::translation(Vec3::new(2.3, -0.8, 1.6));
+        let read = |n: &NurbsSurface| {
+            let (p, u, v) = n.iso(true, 0.37).d1(0.42);
+            [p, u, v].map(bits)
+        };
+        let mut first = NurbsSurface::mover(&turn);
+        let (a, b) = (first(&s), first(&s));
+        let (x, y) = (s.transformed(&turn), s.transformed(&turn));
+        assert_eq!(read(&a), read(&x));
+        assert!(b.kept.polys.get().is_none());
+        let mut next = NurbsSurface::mover(&slide);
+        assert_eq!(read(&next(&a)), read(&x.transformed(&slide)));
+        assert_eq!(read(&next(&b)), read(&y.transformed(&slide)));
+    }
+
+    #[test]
+    fn moving_after_a_strip_is_gone_preserves_each_series() {
+        let t = Transform::rotation(Vec3::Y, Vec3::new(2., -1., 1.), 0.73);
+        let next = Transform::translation(Vec3::new(2.3, -0.8, 1.6));
+        for source in uneven() {
+            let sp = source.polys();
+            let slots = |v: &[usize]| {
+                v.iter()
+                    .enumerate()
+                    .filter_map(|(i, &k)| (k != usize::MAX).then_some(i))
+                    .collect::<Vec<_>>()
+            };
+            let mut cases = Vec::new();
+            for u in slots(&sp.u_slot) {
+                for v in slots(&sp.v_slot) {
+                    for (a, b) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                        cases.push((u, v, a, b));
+                    }
+                }
+            }
+            // One resident series and one whose temporary slot is gone
+            // per span. The other two have never been requested.
+            for &(u, v, a, b) in &cases {
+                match (a, b) {
+                    (0, 0) => {
+                        source.cell(u, v, a, b);
+                    }
+                    (0, 1) => {
+                        source.cell_in(u, v, a, b, Some(&OnceLock::new()));
+                    }
+                    _ => {}
+                }
+            }
+            let moved = NurbsSurface::mover(&t)(&source);
+            let eager = source.transformed(&t);
+            // Read one previously untouched series only on the moved
+            // surface, through a temporary slot, before moving again.
+            for &(u, v, a, b) in &cases {
+                if (a, b) == (1, 0) {
+                    moved.cell_in(u, v, a, b, Some(&OnceLock::new()));
+                    eager.cell(u, v, a, b);
+                }
+            }
+            let twice = NurbsSurface::mover(&next)(&moved);
+            let expected = eager.transformed(&next);
+            let series = |s: &NurbsSurface, (u, v, a, b)| {
+                s.cell(u, v, a, b)
+                    .iter()
+                    .map(|c| c.map(f64::to_bits))
+                    .collect::<Vec<_>>()
+            };
+            for at in cases {
+                assert_eq!(series(&twice, at), series(&expected, at));
+                assert_eq!(series(&moved, at), series(&eager, at));
+            }
+        }
+    }
+
+    #[test]
+    fn carrying_series_preserves_the_frame_in_which_each_was_read() {
+        let first = Transform::rotation(Vec3::X, Vec3::new(1., 2., 3.), 0.37);
+        let second = Transform::translation(Vec3::new(-1.7, 4.8, 0.1));
+        for s in uneven() {
+            let ((a, b), (c, d)) = s.domain();
+            let p = a + (b - a) * 0.1;
+            let q = c + (d - c) * 0.25;
+            let _ = s.d2(p, q);
+            let _ = s.rule_line(true, b).d1(d);
+            let lazy = NurbsSurface::mover(&first)(&s);
+            let eager = s.transformed(&first);
+            assert!(lazy.polys().cells.iter().all(|cell| cell.get().is_none()));
+            // Later reads of the source cannot change which frame
+            // the first move chose. Move again before any lookup.
+            let _ = s.d2(a, d);
+            let twice = NurbsSurface::mover(&second)(&lazy);
+            let reference = eager.transformed(&second);
+            for (x, y) in [(&lazy, &eager), (&twice, &reference)] {
+                for u in [a, p, b] {
+                    for v in [c, q, d] {
+                        assert_eq!(x.d2(u, v).map(bits), y.d2(u, v).map(bits));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rule_lines_keep_their_span_when_a_row_is_reused() {
         let knots = vec![0., 0., 0., 0.1, 0.3, 0.6, 0.9, 1., 1., 1.];
         let make = || {
@@ -5546,6 +5717,15 @@ pub(crate) mod tests {
         // builds from them is its own.
         let turn = Transform::rotation(Vec3::new(0.3, 1.0, -2.0), Vec3::new(2.0, -1.0, 2.0), 1.1);
         let moved = s.transformed(&turn);
+        let mut carry = NurbsSurface::mover(&turn);
+        let a = carry(&s);
+        let b = carry(&copy);
+        assert!(a.same_bits(&moved) && b.same_bits(&moved));
+        assert!(Arc::ptr_eq(&a.ctrl, &b.ctrl));
+        assert!(!Arc::ptr_eq(&a.kept, &b.kept));
+        let other = carry(&bent);
+        assert!(other.same_bits(&bent.transformed(&turn)));
+        assert!(!Arc::ptr_eq(&a.kept, &other.kept));
         assert!(!Arc::ptr_eq(&moved.kept, &s.kept));
         assert!(moved.kept.seed_blocks.get().is_none() && moved.kept.patches.get().is_none());
         for (&(uv, p), &(uv0, p0)) in moved.seeds().iter().zip(s.seeds()) {

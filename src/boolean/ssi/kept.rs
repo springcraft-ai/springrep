@@ -487,6 +487,35 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_cut_tube_carries_each_intersection_with_its_faces() {
+        let (a, b) = tube(1);
+        let cut = boolean::intersection(&a, &b).unwrap();
+        assert!(
+            cut.edge_ids()
+                .any(|e| matches!(cut.edge(e).curve, Some(Curve::Intersection(_))))
+        );
+        let turn = crate::math::Transform::rotation(Vec3::Y, Vec3::X, 0.7);
+        let mut moved = cut.clone();
+        moved.transform(&turn);
+        let mut separate = Writer::default();
+        let mut together = Writer::default();
+        for e in cut.edge_ids() {
+            cut.edge(e)
+                .curve
+                .as_ref()
+                .map(|c| c.transformed(&turn))
+                .put(&mut separate);
+            moved.edge(e).curve.put(&mut together);
+        }
+        for f in cut.face_ids() {
+            cut.face(f).surface.transformed(&turn).put(&mut separate);
+            moved.face(f).surface.put(&mut together);
+        }
+        assert!(separate.0 == together.0);
+        assert!(crate::check::check(&moved).is_empty());
+    }
+
+    #[test]
     fn two_selections_from_one_arrangement_match_separate_operations() {
         use crate::ctx::Ctx;
         for seed in 1..=3 {

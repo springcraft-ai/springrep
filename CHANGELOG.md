@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Moving a solid transforms each shared spline control net once.
+Each surface keeps its own record of the polynomial coefficients
+it has used, so a later move preserves their rounding.
+
 Measuring a spline face can now release rows of polynomial
 coefficients as integration moves across the surface. Moving
 the surface still carries the same coefficients with it.

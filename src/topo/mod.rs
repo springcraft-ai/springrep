@@ -1314,13 +1314,25 @@ impl Brep {
         for v in &mut self.vertices {
             v.point = t.point(v.point);
         }
+        let mut carry = crate::geom::NurbsSurface::mover(t);
+        let mut move_surface = |s: &mut Surface| match s {
+            Surface::Nurbs(n) => **n = carry(n),
+            _ => *s = s.transformed(t),
+        };
         for e in &mut self.edges {
-            if let Some(c) = &e.curve {
-                e.curve = Some(c.transformed(t));
+            match &mut e.curve {
+                Some(Curve::Intersection(c)) => {
+                    c.approx = c.approx.transformed(t);
+                    for s in &mut c.surfaces {
+                        move_surface(s);
+                    }
+                }
+                Some(c) => *c = c.transformed(t),
+                None => {}
             }
         }
         for f in &mut self.faces {
-            f.surface = f.surface.transformed(t);
+            move_surface(&mut f.surface);
         }
         // A face's volume share about its own anchor, and whether its loops are clean, are the
         // same wherever a rigid motion puts it: an assembly sweep moves a part before each
