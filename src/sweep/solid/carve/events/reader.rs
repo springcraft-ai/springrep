@@ -163,6 +163,14 @@ fn cylinder_rail(
     Some((worst, lift))
 }
 
+#[derive(Default, Debug)]
+pub(super) struct SectionErrors {
+    pub(super) boundary: [f64; 4],
+    pub(super) rail: f64,
+    pub(super) edge: f64,
+    pub(super) cylinder: f64,
+}
+
 // Identify the four oriented longitudinal sides independently from the
 // two plane ends. Side i joins corner i to i+1 in the section, and
 // the material lies to the left of that traversal looking down +x.
@@ -176,11 +184,12 @@ fn ring(
     rise: f64,
     ends: Iv,
     corners: [[f64; 2]; 4],
-) -> Option<[f64; 4]> {
+) -> Option<SectionErrors> {
     let mut labels = [None; 4];
     let mut caps = [None; 2];
     let mut edges = [None; 4];
-    let mut errors = [0_f64; 4];
+    let mut section = SectionErrors::default();
+    let errors = &mut section.boundary;
     let mut cylinders = Vec::new();
     if body.face_ids().count() != 6 || body.edge_ids().count() != 12 {
         return None;
@@ -218,10 +227,12 @@ fn ring(
                     return None;
                 }
                 errors[i] = matched.reach;
+                section.rail = section.rail.max(matched.errors[0]);
                 for &id in &body.lp(lp).coedges {
                     let co = body.coedge(id);
                     if matches!(co.pcurve, PCurve::Affine { .. }) {
                         let (high, gap) = wall.shared_rail(body, id, tol::LINEAR)?;
+                        section.edge = section.edge.max(gap);
                         let first = high == rev;
                         let j = (i + usize::from(!first)) % 4;
                         if first != co.reversed
@@ -278,6 +289,7 @@ fn ring(
                 return None;
             }
             let (gap, turns) = cylinder_rail(body, id, &sh, ends, corners[j])?;
+            section.cylinder = section.cylinder.max(gap);
             if lift.replace(turns).is_some_and(|n| n != turns) {
                 return None;
             }
@@ -344,7 +356,7 @@ fn ring(
             seen[j] = true;
         }
     }
-    Some(errors)
+    Some(section)
 }
 // Compare the unwrapped arc at an end of the shaft to the angle
 // between the two labelled corners. Matching one lift at both
@@ -662,7 +674,7 @@ fn radial_end(
     bounded(err).then_some(err.hi)
 }
 
-type SectionRails = (Iv, f64, f64, f64, [[f64; 2]; 4], [f64; 4]);
+type SectionRails = (Iv, f64, f64, f64, [[f64; 2]; 4], SectionErrors);
 
 // The four longitudinal edges suggest a common screw. A knot walk
 // proposes the number of turns only. Endpoint angles determine the
@@ -801,7 +813,7 @@ fn finite_sections_follow_the_axial_advance_and_the_angular_seam() {
         super::phase::check_section(&cut, axis, shift + 3. * rise);
         let (ends, r, k, h, corners, errors) = read_band(&cut, axis).unwrap();
         assert_eq!(ends, Iv::new(shift + 2. * rise, shift + 4. * rise));
-        assert!(errors.into_iter().all(|e| e <= tol::LINEAR));
+        assert!(errors.boundary.into_iter().all(|e| e <= tol::LINEAR));
         assert!((h - rise).abs() * TAU < tol::LINEAR);
         assert_eq!(k, 0.);
         for ([d, w], (radius, side)) in

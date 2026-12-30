@@ -21,6 +21,7 @@ include!("contact_root.rs");
 include!("cap_contact.rs");
 include!("stationary.rs");
 include!("placement.rs");
+include!("displacement.rs");
 
 struct Band {
     turns: i32,
