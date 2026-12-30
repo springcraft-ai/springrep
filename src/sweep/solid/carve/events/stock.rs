@@ -216,6 +216,35 @@ fn placed_turns_bound_the_cut_on_both_sides_of_first_touch() {
     // Half a shaft turn puts the centre of the outermost arc
     // directly below the shaft. No pose reaches a smaller radius.
     let first = 20. - 6.25;
+    let seam = TAU / 4. - TAU / 30.;
+    let window = Iv::new(seam - TAU, seam);
+    let r = first + crate::tol::LINEAR;
+    let arcs = stock.arcs(r, 1., window).unwrap();
+    // The first cut crosses the window seam. Its two pieces must
+    // each have witnesses, leaving a gap at every half pitch.
+    assert_eq!(arcs.removed.len(), shifts.len() + 1);
+    assert_eq!(arcs.possible.len(), shifts.len() + 1);
+    for bound in [window.lo, window.hi] {
+        assert!(arcs.removed.iter().any(|a| encloses(*a, p(bound))));
+    }
+    for shift in &shifts {
+        let at = seam + shift;
+        assert!(arcs.removed.iter().any(|a| encloses(*a, p(at))));
+        assert!(
+            !arcs
+                .possible
+                .iter()
+                .any(|a| encloses(*a, p(at - TAU / 30.)))
+        );
+    }
+    assert!(
+        stock
+            .arcs(first - crate::tol::LINEAR, 1., window)
+            .unwrap()
+            .possible
+            .is_empty()
+    );
+    assert!(stock.arcs(0., 1., window).is_none());
     for shift in &shifts {
         let phi = TAU / 4. - TAU / 30. + shift;
         assert_eq!(test(first - crate::tol::LINEAR, phi), Some(false));

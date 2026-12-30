@@ -23,6 +23,7 @@ include!("stationary.rs");
 include!("placement.rs");
 include!("displacement.rs");
 include!("stock.rs");
+include!("arcs.rs");
 
 struct Band {
     turns: i32,
