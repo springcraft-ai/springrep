@@ -8,7 +8,8 @@ a cusp, where they run back along each other, they then cross once more within a
 the corner, though they stay far within the tolerance of one another until there. That counts as
 the corner now, and edges that cross by more than the tolerance are refused as before. Cusps that
 touch at their points come out right as well: rounded, two such holes could be joined the wrong way
-round without a word. A region with a cusp is offset the right way round it, and rounded there.
+round without a word. A region with a cusp is offset the right way round it, and rounded there. The
+corner where a line is tangent to an ellipse is taken the same way.
 
 Measured volume and area can change for solids with torus faces. When an
 edge lies slightly off a ring torus, measurement now accounts for the gap

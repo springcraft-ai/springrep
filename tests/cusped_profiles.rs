@@ -263,6 +263,53 @@ fn edges_that_cross_beside_their_corner_are_refused_past_the_tolerance() {
 }
 
 #[test]
+fn an_ellipse_and_a_line_meet_in_a_cusp_turned_by_a_hair() {
+    // From the end of its minor axis, 3.6 to a major one of 6, an ellipse bends as a circle of
+    // radius 10 does. Turned about that point by a it reaches 5 a² across the line tangent to it.
+    let (major, minor, sweep) = (6.0, 3.6, 1.1f64);
+    for (a, fits) in [
+        (0.0, true),
+        (1e-6, true),
+        (-1e-6, true),
+        (-5e-5, true),
+        (-1.3e-4, true),
+        (-1.5e-4, false),
+        (-1e-3, false),
+    ] {
+        let center = turned(Vec2::new(0.0, minor), a);
+        let round = Segment::Ellipse {
+            center,
+            rotation: a,
+            major,
+            minor,
+            start: -FRAC_PI_2,
+            sweep,
+        };
+        let line = |a: Vec2, b: Vec2| Segment::Line { a, b };
+        let (cusp, foot, end) = (Vec2::ZERO, Vec2::new(6.0, 0.0), round.end());
+        // The two triangles on the ellipse's center and its end, less its sector.
+        let area = 0.5 * (foot.cross(end) + end.cross(center)) - 0.5 * major * minor * sweep;
+        let mut segments = vec![line(cusp, foot), line(foot, end), round];
+        segments[2].reverse();
+        for _ in 0..2 {
+            let profile = Profile {
+                loops: vec![closed(&segments)],
+            };
+            let made = extrude(&profile, &Frame::WORLD, 2.0, "e");
+            if fits {
+                assert_solid(&made.unwrap(), 2.0 * area, &format!("{a}"));
+            } else {
+                assert!(matches!(made, Err(Error::InvalidInput(_))), "{a}");
+            }
+            segments.reverse();
+            for s in &mut segments {
+                s.reverse();
+            }
+        }
+    }
+}
+
+#[test]
 fn a_hole_ends_in_a_cusp_of_rounded_coordinates() {
     let (side, h) = (30.0, 3.0);
     for bends in CUSPS {
