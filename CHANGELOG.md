@@ -7,6 +7,14 @@ the cone's apex lies. It was refused as ending near the apex, however far off
 that was, where the cone narrows ahead of the edge, as along the uprights of a
 slot through a disc whose rim is chamfered, and at a shallow cone inside or out.
 
+A fillet or chamfer as large as a round it runs along is built where the round
+meets the next side at a slight kink, as a line and an arc do whose ends were
+rounded to a few decimals. It narrows there to one point, the round's own
+center, and was refused as "a blend reaching its circular edge's axis", where
+any smaller one was built and so was one beside sides exactly tangent to the
+round. The kink can be as wide as leaves the next side's contact within the
+tolerance of that center: 4.4e-4 rad beside a round of 1 mm.
+
 Measured volume and area can change for solids with torus faces. When an
 edge lies slightly off a ring torus, measurement now accounts for the gap
 as it projects the edge onto the face. This addresses part of #1093.

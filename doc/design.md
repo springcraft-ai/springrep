@@ -1523,6 +1523,15 @@ Each piece ends where its edge does, in one of eleven ways:
   between leaning walls. So slight a kink, up to 1e-3 rad for a blend 1 wide, lets the two blend
   surfaces run too close together to tell where they cross. Kinked toward their material between
   upright walls they are sewn on their crease all the same, both of whose ends are known outright.
+- **On the arc's own axis.** A ball as large as the arc it rolls along, or a chamfer that wide,
+  narrows to one point on the shared face, the arc's center, and the blend's face is a sector of a
+  sphere or a cone up to its pole. About that point no length is a turn, so nothing can run on past
+  the arc's end. An edge kinked there by θ from an arc of radius r has its contact rθ²/2 off the
+  center. Where that is within the tolerance, the two sections are one within it on the half plane
+  from the axis to where the edge between the walls comes to the contacts, and both pieces end
+  there: the ring exactly as it is swept, its section the crease, and the other where its contacts
+  pass the crease's ends. A wider kink parts the contacts, and is refused where the blend would have
+  to run on.
 - **On a cylindrical wall.** Where the walls are square to a flat face and one or both are
   cylinders, the two wall contacts meet on the upright one radius from the face. The contacts
   on the flat face are lines or circles. Their intersection gives the other end of the crease.

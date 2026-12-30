@@ -126,6 +126,9 @@ struct Lane {
     contacts: [CoedgeId; 2],
     /// The coedge across each end.
     caps: [CoedgeId; 2],
+    /// The face the strip meets only at a point, on its circle's axis. Such a strip is swept to
+    /// just where it ends.
+    pole: Option<usize>,
 }
 
 fn plane(origin: Point3, normal: Vec3) -> Result<Surface, String> {
@@ -174,15 +177,24 @@ impl Lane {
                     return Err("a blend all round a circle has no ends".into());
                 }
                 let inner = nearest_axis(&o.profile.loops[0].segments);
-                if inner <= tol::LINEAR {
-                    return Err("a blend reaching its circular edge's axis".into());
-                }
-                let mut turn = reach.map(|e| e / inner);
+                // About a point on the axis no length is a turn.
+                let on_axis = inner <= tol::LINEAR;
+                let mut turn = reach.map(|e| if on_axis { 0.0 } else { e / inner });
                 for k in 0..2 {
-                    if let Close::Plane { origin, normal } = closes[k]
-                        && let Some(past) = meridian_past(&circle, t0, span, k, origin, normal)
-                    {
-                        turn[k] = past;
+                    let cut = match closes[k] {
+                        Close::Plane { origin, normal } => Some((origin, normal)),
+                        Close::Miter { origin, normal, .. } if on_axis => Some((origin, normal)),
+                        _ => None,
+                    };
+                    let past = cut.and_then(|(origin, normal)| {
+                        meridian_past(&circle, t0, span, k, origin, normal)
+                    });
+                    match past {
+                        Some(past) => turn[k] = past,
+                        None if on_axis && closes[k] != Close::Square => {
+                            return Err(ON_AXIS.into());
+                        }
+                        None => {}
                     }
                 }
                 // Where the bound by the nearest point would go most of the way round, the turn
@@ -255,13 +267,20 @@ impl Lane {
             caps: [order[0]; 2],
             order,
             swept,
+            pole: None,
         };
         let mut found = [[false; 2]; 2];
         for &c in &lane.order.clone() {
             let e = lane.swept.coedge(c).edge;
             let edge = lane.swept.edge(e);
             let Some(curve) = &edge.curve else {
-                return Err("a blend face that reaches a pole".into());
+                let Some(k) = (0..2).find(|&k| lane.blend.at(k as f64).x <= tol::LINEAR) else {
+                    return Err("a blend face that reaches a pole".into());
+                };
+                lane.contacts[k] = c;
+                lane.pole = Some(k);
+                found[0][k] = true;
+                continue;
             };
             let beside = lane
                 .swept
@@ -819,6 +838,9 @@ fn traced_crease(s: &Surface, other: &Surface, a: Point3, b: Point3, region: &Aa
 /// tolerance. Blends that are not tangent to their walls share a corner only within the tolerance.
 const LEVEL: f64 = 1.5 * tol::LINEAR;
 
+/// Why a strip that narrows to a point on its circle's axis cannot be built.
+const ON_AXIS: &str = "a blend reaching its circular edge's axis";
+
 /// One end of a strip, trimmed: where each contact stops, and the curves across the end from the
 /// contact with face `first` to the other.
 struct Trim {
@@ -1272,6 +1294,66 @@ fn miter_corner(
         runs: vec![crease.clone()],
     };
     Ok([trim(wi), trim(wj)])
+}
+
+/// The end of strip `i` at a corner with strip `j`, which runs along a circle and narrows to a
+/// point on the circle's axis, where both end on a plane through that axis ([`Close::Miter`]).
+/// Strip `j` is swept to just that plane, and its section there, at its end `end`, is the crease.
+/// The contact of strip `i` with the face both share is as far from its edge as the axis is, so it
+/// comes to that point.
+fn pole_corner(
+    picked: &[Picked],
+    lanes: &[&Lane],
+    i: usize,
+    (j, end): (usize, usize),
+) -> Result<Trim, String> {
+    let (one, narrow) = (lanes[i], lanes[j]);
+    let shared = |a: usize, b: usize| {
+        (0..2)
+            .find(|&k| picked[b].faces.contains(&picked[a].faces[k]))
+            .ok_or("blends at a corner that share no face")
+    };
+    let (ci, cj) = (shared(i, j)?, shared(j, i)?);
+    let section = narrow
+        .swept
+        .edge(narrow.swept.coedge(narrow.caps[end]).edge);
+    let curve = section.curve.as_ref().expect("checked when swept");
+    let parted = "blends whose sections part on the plane they meet on";
+    const SAMPLES: usize = 16;
+    for n in 0..=SAMPLES {
+        let (from, to) = section.range;
+        let p = curve.eval(from + (to - from) * n as f64 / SAMPLES as f64);
+        if !tol::within(signed_distance(one.surface(), p).abs(), tol::LINEAR, p) {
+            return Err(parted.into());
+        }
+    }
+    let mut crease = Run {
+        curve: curve.clone(),
+        t: section.range,
+        from: narrow.swept.vertex(section.start).point,
+        to: narrow.swept.vertex(section.end).point,
+    };
+    let pole = narrow.point(cj as f64, end as f64);
+    if crease.from.dist(pole) < crease.to.dist(pole) {
+        crease = crease.reversed();
+    }
+    // The strip's contacts stop where they pass the crease's ends, within the tolerance of them.
+    let beside = |k: usize, p: Point3| {
+        let (contact, range) = one.contact(k);
+        let (d, t) = curve_distance(contact, range, p);
+        tol::within(d, tol::LINEAR, p).then(|| contact.eval(t))
+    };
+    crease.from = beside(1 - ci, crease.from).ok_or(parted)?;
+    crease.to = beside(ci, crease.to).ok_or(parted)?;
+    let mut stops = [crease.from, crease.to];
+    if ci == 0 {
+        stops.reverse();
+    }
+    Ok(Trim {
+        stops,
+        first: 1 - ci,
+        runs: vec![crease],
+    })
 }
 
 /// Where circles `a` and `b`, in one plane, cross on the side of the line through their centers
@@ -1863,10 +1945,21 @@ pub(super) fn strips(
                     origin,
                     normal,
                 } => {
-                    let [mine, yours] =
-                        miter_corner(picked, &by_piece, (i, other), plane(origin, normal)?, at)?;
-                    trims[i][k] = Some(mine);
-                    trims[other][end] = Some(yours);
+                    match (by_piece[i].pole, by_piece[other].pole) {
+                        (None, None) => {
+                            let cut = plane(origin, normal)?;
+                            let [mine, yours] =
+                                miter_corner(picked, &by_piece, (i, other), cut, at)?;
+                            trims[i][k] = Some(mine);
+                            trims[other][end] = Some(yours);
+                        }
+                        (None, Some(_)) => {
+                            trims[i][k] = Some(pole_corner(picked, &by_piece, i, (other, end))?);
+                        }
+                        // It ends as it was swept.
+                        (Some(_), None) => {}
+                        (Some(_), Some(_)) => return Err(ON_AXIS.into()),
+                    }
                 }
             }
         }
@@ -1917,7 +2010,23 @@ fn trimmed(
         let c = lane.order[(first + step) % n];
         let co = swept.coedge(c);
         let edge = swept.edge(co.edge);
-        let curve = edge.curve.as_ref().expect("checked when swept");
+        let Some(curve) = &edge.curve else {
+            let v = vertex(&mut face, swept.vertex(edge.start).point);
+            let e = face.add_degenerate_edge(v, edge.range);
+            uses.push((e, Use::Pole));
+            let to = if co.reversed {
+                edge.range.0
+            } else {
+                edge.range.1
+            };
+            seed = Some(swept.coedge_uvs(c, &[to])[0]);
+            specs.push(CoedgeSpec {
+                edge: e,
+                reversed: co.reversed,
+                pcurve: co.pcurve.clone(),
+            });
+            continue;
+        };
         if let Some(k) = lane.contacts.iter().position(|&x| x == c) {
             let mut range = edge.range;
             // A stop two strips share within the tolerance is the vertex itself for both.
