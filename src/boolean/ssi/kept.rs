@@ -17,7 +17,7 @@ use super::SsiCurve;
 use crate::{
     Result,
     codec::{Codec, Writer},
-    geom::Surface,
+    geom::{Curve, Surface},
     math::{Aabb, Point3},
     topo::FaceMemo,
 };
@@ -243,8 +243,8 @@ fn store(faces: Faces, a: &Surface, b: &Surface, key: Vec<u8>, answer: &Traced) 
 
 /// Whether `a` and `b` are one surface to the last bit, for every surface the trace keeps: a
 /// spline by [`crate::geom::NurbsSurface::same_bits`], which holds the sweep it was made by to the
-/// same one, and a plane, cylinder, cone, sphere or torus by the bits of every field. Any other
-/// surface is never kept, as one built on a curve could carry a spline whose sweep its bits omit.
+/// same one, and the others by the bits of every field. An intersection curve can carry a
+/// spline surface whose sweep those bits omit.
 fn same(a: &Surface, b: &Surface) -> bool {
     match (a, b) {
         (Surface::Nurbs(x), Surface::Nurbs(y)) => x.same_bits(y),
@@ -252,16 +252,23 @@ fn same(a: &Surface, b: &Surface) -> bool {
     }
 }
 
-/// Whether a trace on `s` is kept: a spline, or a surface whose fields are all numbers.
+/// Whether a trace on `s` is kept: a spline, a surface whose fields are all numbers, or one turned
+/// or extruded from a curve that its bits tell whole. A rational curve and a ruled surface are not.
 fn keeps(s: &Surface) -> bool {
-    matches!(
-        s,
+    let curve = match s {
+        Surface::Revolution(r) => &r.curve,
+        Surface::Extrusion(e) => &e.curve,
+        Surface::Ruled(_) => return false,
         Surface::Nurbs(_)
-            | Surface::Plane(_)
-            | Surface::Cylinder(_)
-            | Surface::Cone(_)
-            | Surface::Sphere(_)
-            | Surface::Torus(_)
+        | Surface::Plane(_)
+        | Surface::Cylinder(_)
+        | Surface::Cone(_)
+        | Surface::Sphere(_)
+        | Surface::Torus(_) => return true,
+    };
+    matches!(
+        curve,
+        Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_) | Curve::BSpline(_)
     )
 }
 
@@ -422,7 +429,7 @@ mod tests {
     use super::*;
     use crate::{
         boolean,
-        geom::{BSpline, Curve},
+        geom::BSpline,
         math::{Frame, Vec2, Vec3},
         measure, primitive,
         profile::Profile,

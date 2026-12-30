@@ -26,6 +26,9 @@ same semicircle whichever face comes first. Rounding the rim of half a
 torus at half the tube radius could leave the wrong solid when the order
 of the operands of the intersection was reversed (#1094).
 
+Booleans on the same faces now reuse traces of revolutions and extrusions
+of lines, circles, ellipses and non-rational B-splines (#1129).
+
 Boolean sewing now extends open revolution and B-spline surfaces polynomially
 when merging adjacent patches and checks that every kept edge of a merged face
 lies inside the chosen bounded surface's parameter domain (for spline, ruled,
