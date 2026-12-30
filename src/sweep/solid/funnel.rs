@@ -158,6 +158,16 @@ pub(crate) fn bounded(motion: &Motion, span: (f64, f64)) -> bool {
 /// extrusion of a spline curve: the curve's net along `u`, and along `v` the line of degree one
 /// from `v₀` to `v₁`.
 pub(crate) fn spline_form(surface: &Surface, uv: (Vec2, Vec2)) -> Option<NurbsSurface> {
+    extrusion_form(surface, uv, false)
+}
+
+// A curvature bound may use the entire periodic net, including its
+// seam. Funnel cells instead need the lifts of the face's own trims.
+pub(super) fn extrusion_form(
+    surface: &Surface,
+    uv: (Vec2, Vec2),
+    whole: bool,
+) -> Option<NurbsSurface> {
     let Surface::Extrusion(e) = surface else {
         return None;
     };
@@ -169,7 +179,7 @@ pub(crate) fn spline_form(surface: &Surface, uv: (Vec2, Vec2)) -> Option<NurbsSu
                 n.control_points().to_vec(),
                 n.weights().map(<[f64]>::to_vec),
             ),
-            Curve::BSpline(b) if !b.is_periodic() => (
+            Curve::BSpline(b) if !b.is_periodic() || whole => (
                 b.degree(),
                 b.knots().to_vec(),
                 b.control_points().to_vec(),

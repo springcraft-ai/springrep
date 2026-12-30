@@ -189,7 +189,7 @@ impl BSpline {
         out
     }
 
-    fn wrap(&self, t: f64) -> f64 {
+    pub(crate) fn wrap(&self, t: f64) -> f64 {
         let (a, b) = self.domain();
         match self.period() {
             Some(p) => {
