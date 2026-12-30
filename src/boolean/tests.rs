@@ -1,6 +1,26 @@
 use std::f64::consts::{PI, TAU};
 
 #[test]
+fn concentric_cylinders_a_tenth_apart_start_no_walks() {
+    let wall = |radius| {
+        let s = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius,
+        });
+        let mut d = Domain::new(s, false, vec![]);
+        d.lo = Vec2::new(0., -1.);
+        d.hi = Vec2::new(TAU, 1.);
+        d
+    };
+    let region = Aabb {
+        min: Vec3::new(-1., -1., -1.),
+        max: Vec3::new(1., 1., 1.),
+    };
+    let seeds = seeds_for([].iter(), &wall(1.), &wall(1.1), &region);
+    assert_eq!(seeds.len(), 0);
+}
+
+#[test]
 fn a_cylinder_cut_starts_on_the_bounded_patch_in_either_order() {
     use crate::geom::NurbsSurface;
 
