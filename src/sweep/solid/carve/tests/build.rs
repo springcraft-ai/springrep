@@ -2691,6 +2691,24 @@ mod event_tests {
     }
 
     #[test]
+    #[ignore = "long slide with a fine carve"]
+    fn a_drum_slides_more_than_a_curves_usual_budget() {
+        // The rim's span is the diameter, so a full step is at
+        // most 1/sqrt(3). Each straight side needs over 65536.
+        let travel = 40000.;
+        let body = crate::primitive::cylinder(&Frame::WORLD, 1., 2., "drum").unwrap();
+        let motion = Motion::Slide(Vec3::X * travel);
+        let result = replay(&Ctx::new(), &body, &motion).unwrap();
+        assert_eq!(crate::check::check(&result), []);
+        // The section is two semicircles and a strip two units wide.
+        let section = PI + 2. * travel;
+        let perimeter = 2. * (PI + travel);
+        assert!((measure::volume(&result) / (2. * section) - 1.).abs() < 1e-7);
+        assert!((measure::area(&result) / (2. * (section + perimeter)) - 1.).abs() < 1e-7);
+        check_intersections(&result, &body, &motion, 2. * PI);
+    }
+
+    #[test]
     #[ignore = "experimental event construction"]
     fn event_sweep_of_a_tumbling_cube() {
         let (body, motion) = (cube(), tumble(75.));
