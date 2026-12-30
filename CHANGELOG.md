@@ -23,6 +23,9 @@ two opposite tips when one edge sets the outer radius throughout
 each interval between vertex heights. Skew edges give exact
 rational arcs in the turned profile.
 
+The experimental sweep keeps circular arcs traced by vertices
+during a turn, preserving the angle traveled in either direction.
+
 The experimental sweep follows both ends of a half cylinder's
 diameter when the flat face turns about a parallel axis in its plane.
 
