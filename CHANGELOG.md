@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Copies of a spline surface now share their control points. This
+reduces copying when a face and its intersection curves use the
+same surface.
+
 Workers tracing a solid sweep share the contact sheets and their
 spline control nets until a chart changes.
 

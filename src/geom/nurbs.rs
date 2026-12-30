@@ -1441,7 +1441,9 @@ impl IsoLine<'_> {
 pub struct NurbsSurface {
     bu: Basis,
     bv: Basis,
-    ctrl: Vec<Point3>,
+    // A trimmed face and its intersection curves can all carry
+    // copies of the same surface. They share the immutable net.
+    ctrl: Arc<Vec<Point3>>,
     weights: Option<Vec<f64>>,
     u_period: Option<f64>,
     v_period: Option<f64>,
@@ -1553,8 +1555,13 @@ impl NurbsSurface {
         let period = |a: Option<f64>, b: Option<f64>| a.map(f64::to_bits) == b.map(f64::to_bits);
         basis(&self.bu, &o.bu)
             && basis(&self.bv, &o.bv)
-            && self.ctrl.len() == o.ctrl.len()
-            && self.ctrl.iter().zip(&o.ctrl).all(|(a, b)| point(a, b))
+            && (Arc::ptr_eq(&self.ctrl, &o.ctrl)
+                || self.ctrl.len() == o.ctrl.len()
+                    && self
+                        .ctrl
+                        .iter()
+                        .zip(o.ctrl.iter())
+                        .all(|(a, b)| point(a, b)))
             && match (&self.weights, &o.weights) {
                 (None, None) => true,
                 (Some(a), Some(b)) => bits(a, b),
@@ -1588,7 +1595,7 @@ impl NurbsSurface {
         let mut s = NurbsSurface {
             bu,
             bv,
-            ctrl,
+            ctrl: Arc::new(ctrl),
             weights,
             u_period: None,
             v_period: None,
@@ -1626,7 +1633,7 @@ impl NurbsSurface {
         Ok(NurbsSurface {
             bu: Basis::new(degrees.0, knots.0, counts.0)?,
             bv: Basis::new(degrees.1, knots.1, counts.1)?,
-            ctrl,
+            ctrl: Arc::new(ctrl),
             weights,
             u_period: periods.0,
             v_period: periods.1,
@@ -2260,7 +2267,7 @@ impl NurbsSurface {
         NurbsSurface {
             bu: self.bu.clone(),
             bv: self.bv.clone(),
-            ctrl: self.ctrl.iter().map(|&p| t.point(p)).collect(),
+            ctrl: Arc::new(self.ctrl.iter().map(|&p| t.point(p)).collect()),
             weights: self.weights.clone(),
             u_period: self.u_period,
             v_period: self.v_period,
@@ -2294,7 +2301,7 @@ impl NurbsSurface {
     /// The box of the control points, which holds the surface (its weights are positive).
     pub fn hull_box(&self) -> crate::math::Aabb {
         let mut bb = crate::math::Aabb::EMPTY;
-        for &p in &self.ctrl {
+        for &p in self.ctrl.iter() {
             bb.add(p);
         }
         bb
@@ -5149,12 +5156,13 @@ pub(crate) mod tests {
         let s = warped();
         assert!(s.same_bits(&s.clone()));
         let mut moved = s.clone();
-        moved.ctrl[7].x = moved.ctrl[7].x.next_up();
+        assert!(std::sync::Arc::ptr_eq(&s.ctrl, &moved.ctrl));
+        std::sync::Arc::make_mut(&mut moved.ctrl)[7].x = moved.ctrl[7].x.next_up();
         assert!(!s.same_bits(&moved) && s == s.clone());
         let mut flat = s.clone();
-        flat.ctrl[0] = Vec3::new(0.0, 0.0, 0.0);
+        std::sync::Arc::make_mut(&mut flat.ctrl)[0] = Vec3::new(0.0, 0.0, 0.0);
         let mut signed = flat.clone();
-        signed.ctrl[0] = Vec3::new(-0.0, 0.0, 0.0);
+        std::sync::Arc::make_mut(&mut signed.ctrl)[0] = Vec3::new(-0.0, 0.0, 0.0);
         assert!(flat == signed && !flat.same_bits(&signed));
         assert!(!s.same_bits(&tube()) && !tube().same_bits(&s));
     }
