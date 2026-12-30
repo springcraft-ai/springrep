@@ -385,7 +385,12 @@ impl Motion {
 
     /// Where the body is at `τ`, and the velocity of the motion there as a field over space.
     pub(crate) fn rate(&self, tau: f64) -> (Transform, Twist) {
-        match self {
+        self.try_rate(tau).expect("a validated path has a frame")
+    }
+
+    // A trial step beyond the validated path can have no riding frame.
+    pub(crate) fn try_rate(&self, tau: f64) -> Option<(Transform, Twist)> {
+        Some(match self {
             Motion::Slide(d) => (
                 Transform::translation(*d * tau),
                 Twist {
@@ -423,8 +428,8 @@ impl Motion {
             }
             Motion::Along { path, range, up } => {
                 let dt = range.1 - range.0;
-                let at = |t: f64| riding(path, *up, t).expect("a validated path has a frame");
-                let (r0, r) = (at(range.0), at(range.0 + dt * tau));
+                let at = |t: f64| riding(path, *up, t);
+                let (r0, r) = (at(range.0)?, at(range.0 + dt * tau)?);
                 let pose = frame_transform(&r0).inverse().then(&frame_transform(&r));
                 let half: Vec3 = (0..3).fold(Vec3::ZERO, |s, i| s + r.axes[i].cross(r.rates[i]));
                 let omega = half * (0.5 * dt);
@@ -442,8 +447,8 @@ impl Motion {
                 (Transform::translation(by), Twist { omega, v })
             }
             Motion::Then(a, b) => {
-                let (pa, ta) = a.rate(tau);
-                let (pb, tb) = b.rate(tau);
+                let (pa, ta) = a.try_rate(tau)?;
+                let (pb, tb) = b.try_rate(tau)?;
                 let turned = pb.vector(ta.omega);
                 (
                     pa.then(&pb),
@@ -453,7 +458,7 @@ impl Motion {
                     },
                 )
             }
-        }
+        })
     }
 
     /// The pose at `tau`, a jet, with its derivatives along it carried through: `None` for a frame
@@ -727,6 +732,30 @@ impl Motion {
         }
         if let Motion::Then(a, b) = self {
             return a.keeps(s) && b.keeps(&s.transformed(&a.rate(0.0).0));
+        }
+        // The derivative of a spline is a nonnegative combination
+        // of its control differences. If these all point the same
+        // way along a cylinder, the riding frame never turns. Keep
+        // the actual speed: another motion can turn at the same time.
+        if let Motion::Along {
+            path: Curve::BSpline(b),
+            ..
+        } = self
+            && let Surface::Cylinder(c) = s
+        {
+            let k = c.frame.z;
+            let points = b.control_points();
+            let way = (points[points.len() - 1] - points[0]).dot(k);
+            return points.windows(2).all(|pair| {
+                let (a, b) = (pair[0], pair[1]);
+                let zero = |x: f64, y: f64, u: f64, v: f64, i: f64, j: f64| {
+                    crate::mesh::zero_products(&[(x, j), (-y, i), (-u, j), (v, i)])
+                };
+                (b - a).dot(k) * way > 0.
+                    && zero(b.x, b.y, a.x, a.y, k.x, k.y)
+                    && zero(b.y, b.z, a.y, a.z, k.y, k.z)
+                    && zero(b.z, b.x, a.z, a.x, k.z, k.x)
+            });
         }
         // A slide's vector, or a line turned about and the rise along it.
         let (line, rise) = match self {
@@ -1392,6 +1421,51 @@ mod tests {
         // After a move that takes the surface elsewhere, a motion keeps it where it finds it.
         let there = Motion::Then(Box::new(turn(o, z, 0.4)), Box::new(Motion::Slide(Vec3::Y)));
         assert!(!there.keeps(&cylinder));
+    }
+
+    #[test]
+    fn a_trial_beyond_the_path_can_lose_the_riding_frame() {
+        // The tangent of (2t,t²,0) is parallel to up only at t=0,
+        // outside the part of the curve used for this motion.
+        let ride = Motion::Along {
+            path: spline(
+                2,
+                &[0., 0., 0., 1., 1., 1.],
+                &[[0., 0., 0.], [1., 0., 0.], [2., 1., 0.]],
+            ),
+            range: (0.5, 1.),
+            up: Vec3::X,
+        };
+        let motion = Motion::Then(Box::new(Motion::Slide(Vec3::Z)), Box::new(ride));
+        motion.validate().unwrap();
+        assert!(motion.try_rate(0.).is_some());
+        assert!(motion.try_rate(-1.).is_none());
+    }
+
+    #[test]
+    fn a_straight_ride_can_keep_a_cylinder_at_varying_speed() {
+        let wall = Surface::Cylinder(crate::geom::Cylinder {
+            frame: crate::math::Frame::WORLD,
+            radius: 3.,
+        });
+        let ride = |middle| Motion::Along {
+            path: spline(
+                2,
+                &[0., 0., 0., 1., 1., 1.],
+                &[[2., 1., 0.], middle, [2., 1., 6.]],
+            ),
+            range: (0., 1.),
+            up: Vec3::X,
+        };
+        let rising = ride([2., 1., 1.]);
+        assert!(rising.keeps(&wall));
+        assert!(!ride([2., 1. + f64::EPSILON, 1.]).keeps(&wall));
+        assert!(!ride([2., 1., -1.]).keeps(&wall));
+        let motion = Motion::Then(Box::new(turn(Point3::ZERO, Vec3::Z, 2.)), Box::new(rising));
+        assert!(motion.keeps(&wall));
+        let p = motion.rate(0.5).0.point(Vec3::X * 3.);
+        assert!((p.z - 2.).abs() < tol::LINEAR);
+        assert!((p.x.hypot(p.y) - 3.).abs() < tol::LINEAR);
     }
 
     // Two turns about lines through one point turn the body at each instant about one line through
