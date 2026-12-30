@@ -216,6 +216,60 @@ fn placed_turns_bound_the_cut_on_both_sides_of_first_touch() {
     // Half a shaft turn puts the centre of the outermost arc
     // directly below the shaft. No pose reaches a smaller radius.
     let first = 20. - 6.25;
+    let seam = TAU / 4. - TAU / 30.;
+    let window = Iv::new(seam - TAU, seam);
+    let r = first + crate::tol::LINEAR;
+    let arcs = stock.arcs(r, 1., window).unwrap();
+    // The first cut crosses the window seam. Its two pieces must
+    // each have witnesses, leaving a gap at every half pitch.
+    assert_eq!(arcs.removed.len(), shifts.len() + 1);
+    assert_eq!(arcs.possible.len(), shifts.len() + 1);
+    for bound in [window.lo, window.hi] {
+        assert!(arcs.removed.iter().any(|a| encloses(*a, p(bound))));
+    }
+    for shift in &shifts {
+        let at = seam + shift;
+        assert!(arcs.removed.iter().any(|a| encloses(*a, p(at))));
+        assert!(
+            !arcs
+                .possible
+                .iter()
+                .any(|a| encloses(*a, p(at - TAU / 30.)))
+        );
+    }
+    assert!(
+        stock
+            .arcs(first - crate::tol::LINEAR, 1., window)
+            .unwrap()
+            .possible
+            .is_empty()
+    );
+    assert!(stock.arcs(0., 1., window).is_none());
+    let core = stock
+        .retained_volume(Iv::new(0., first - 1.), stock.heights)
+        .unwrap();
+    let exact = TAU / 2. * (first - 1.).powi(2) * 5.;
+    assert!(core.holds_inside(p(exact)));
+    let pad = crate::tol::LINEAR.sqrt();
+    let height = p(1.).spread(pad);
+    let radial = p(first).spread(pad);
+    let touch = stock.cell_arcs(radial, height, window).unwrap();
+    assert!(touch.removed.is_empty() && !touch.possible.is_empty());
+    let radial = p(first + 0.5).spread(pad);
+    let cuts = stock.cell_arcs(radial, height, window).unwrap();
+    let volume = stock.retained_volume(radial, height).unwrap();
+    assert!(volume.lo > 0. && volume.hi < TAU * radial.mid() * 4. * pad * pad);
+    for r in [radial.lo, radial.hi] {
+        for z in [height.lo, height.hi] {
+            for cut in &cuts.removed {
+                assert_eq!(stock.removed(p(r), p(z), p(cut.mid())), Some(true));
+            }
+            for pair in cuts.possible.windows(2) {
+                let gap = Iv::new(pair[0].hi, pair[1].lo);
+                assert_eq!(stock.removed(p(r), p(z), p(gap.mid())), Some(false));
+            }
+        }
+    }
     for shift in &shifts {
         let phi = TAU / 4. - TAU / 30. + shift;
         assert_eq!(test(first - crate::tol::LINEAR, phi), Some(false));
