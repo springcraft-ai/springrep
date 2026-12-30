@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Tolerant STEP reads now keep accurate file NURBS pcurves whose deviation
+exceeds a tight stated file uncertainty yet lies within the edge's own local
+tolerance, re-measuring `file_distance` whenever a loose pcurve is dropped and
+dropping pcurves consistently across both pieces when splitting a tolerant edge.
+
 Booleans now skip searches for face intersections in grid cells that cannot
 reach the other surface in the region of interest (#1129).
 
