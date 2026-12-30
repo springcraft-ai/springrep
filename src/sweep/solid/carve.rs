@@ -134,7 +134,7 @@ const RAISED: f64 = 1.0 + 1e-9;
 
 /// The most pieces the motion is cut into to bound the sweep's box: a fail-safe. The box stays
 /// a true bound whatever the count; fewer pieces only make it looser.
-const BOX_PIECES: usize = 4096;
+pub(super) const BOX_PIECES: usize = 4096;
 
 /// The most reads [`Carve::settle`] takes to settle a run: a fail-safe; a run not settled by then
 /// is kept, which costs its cell's children reads and changes no class.
@@ -142,12 +142,12 @@ const SETTLE_READS: usize = 64;
 
 /// The fewest cells a thread is dealt (see [`shared::carve_labeled`]): so many subtrees a thread
 /// even out their costs. It changes no class.
-const SHARE: usize = 32;
+pub(super) const SHARE: usize = 32;
 
 /// A carve comes to fewer wall cells than this at every level: a fail-safe on its time and its memory,
 /// held while the cells are made ([`Room`]). A sweep not settled by then is refused, naming what
 /// kept it from being.
-const MOST: usize = 1 << 20;
+pub(super) const MOST: usize = 1 << 20;
 
 /// How many wall cells each level of a carve has come to, whichever thread made them, of the `most` it
 /// has to stay under. Each has eight cells within it, so what a carve holds is bounded by this too.
@@ -464,6 +464,11 @@ impl<'a> Carve<'a> {
     pub(crate) fn depth(&self, p: Point3, tau: f64) -> f64 {
         self.reads.set(self.reads.get() + 1);
         self.shape.depth(self.pose(tau).inverse().point(p))
+    }
+
+    pub(super) fn contains_ball(&self, p: Point3, tau: f64, radius: f64) -> bool {
+        self.parts
+            .contains_ball(self.pose(tau).inverse().point(p), radius)
     }
 
     /// The exact signed distance of the body at `τ` from `p`, more than zero inside, where it lies

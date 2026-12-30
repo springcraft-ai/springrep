@@ -1309,6 +1309,52 @@ fn an_edge_is_split_where_its_turn_changes_kind() {
     assert!(super::super::turn::parted(&cube()).unwrap().is_none());
 }
 
+#[test]
+fn independent_faces_keep_the_same_grazing_sheets() {
+    use crate::sweep::solid::moving::{all_sheets, covered_sheets};
+    let mut body = Brep::new();
+    while body.face_count() < 2 * super::super::SHARE {
+        let mut rod = cylinder(&Frame::WORLD, 1., 2., "rod").unwrap();
+        rod.transform(&crate::math::Transform::translation(
+            Vec3::Y * (4. * body.face_count() as f64),
+        ));
+        body.append(&rod);
+    }
+    let motion = Motion::Slide(Vec3::X + Vec3::Z);
+    let carve = super::Carve::new(&body, &motion).unwrap();
+    let serial = all_sheets(&body, &motion).unwrap().unwrap();
+    let spread = covered_sheets(&body, &motion, &carve).unwrap().unwrap();
+    assert_eq!(serial.len(), spread.len());
+    assert!(serial.len() > body.face_count() * 2 + body.edge_ids().count());
+    for (a, b) in serial.iter().zip(spread) {
+        assert_eq!((a.owner, a.lo, a.hi), (b.owner, b.lo, b.hi));
+        for q in [a.lo, (a.lo + a.hi) * 0.5, a.hi] {
+            assert_eq!(a.d1(q), b.d1(q));
+        }
+    }
+}
+
+#[test]
+fn independent_hinges_split_in_the_same_order() {
+    let make = || {
+        let mut body = twisted_block();
+        let mut shift = 0.;
+        while body.edge_ids().count() < 2 * super::super::SHARE {
+            shift += 4.;
+            let mut piece = twisted_block();
+            piece.transform(&crate::math::Transform::translation(Vec3::X * shift));
+            body.append(&piece);
+        }
+        body
+    };
+    let serial = super::super::turn::parted_with(&make(), 1)
+        .unwrap()
+        .unwrap();
+    let spread = super::super::turn::parted(&make()).unwrap().unwrap();
+    assert!(serial.content() == spread.content());
+    assert!(check::check(&spread).is_empty());
+}
+
 /// Where the faces' height and bend are said to keep a point out over a span of the motion, reads
 /// of the depth all through the span find it out; and they do say so beside a graze, over spans a
 /// slope alone would halve again and again.

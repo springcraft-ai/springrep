@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+The experimental solid sweep can skip a collapsed spline edge
+when other poses contain its entire path and the surrounding
+tolerance band. It can also exclude buried parts of a grazing
+surface. Independent edge and face searches run in parallel and
+return their results in the original order.
+
 The experimental solid sweep keeps the two flat faces and two
 rounded walls of a ring turned fully about a parallel axis when
 the swept tube stays clear of that axis.

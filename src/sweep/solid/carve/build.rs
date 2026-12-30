@@ -3934,7 +3934,7 @@ pub(super) fn moved<T>(
     let carve = Carve::new(body, motion)
         .ok_or_else(|| unsupported("a body whose depth is not read or a motion without bounds"))?;
     run.poll()?;
-    let sheets = moving::all_sheets(body, motion)?
+    let sheets = moving::covered_sheets(body, motion, &carve)?
         .ok_or_else(|| unsupported("a face held in its own surface for an instant, of a kind or at a time that is not read"))?;
     run.poll()?;
     make(&Stock {

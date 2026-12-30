@@ -1021,6 +1021,20 @@ impl<'a> Net<'a> {
                     .iter_mut()
                     .find(|f| f.id == body.coedge_face(*co))
                     .unwrap();
+                if e.start == e.end
+                    && let Surface::Nurbs(n) = &f.surface
+                {
+                    let p = body.vertex(e.start).point;
+                    if let Some(radius) = crate::sweep::solid::funnel::pole_radius(
+                        n,
+                        &body.coedge(*co).pcurve,
+                        e.range,
+                        p,
+                    ) && crate::sweep::solid::funnel::covered_path(run, carve, p, radius)?
+                    {
+                        continue;
+                    }
+                }
                 let Surface::Cone(c) = &f.surface else {
                     return Err(unsupported("a face that comes to a point"));
                 };

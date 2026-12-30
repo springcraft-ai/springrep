@@ -316,6 +316,7 @@ pub(crate) fn charted(
     uv: (Vec2, Vec2),
     motion: &Motion,
     span: (f64, f64),
+    carve: Option<&super::carve::Carve<'_>>,
 ) -> Result<Charted> {
     let share = shares(uv, span);
     let mut searches = [Want::Along(1), Want::Along(0), Want::Steepest(share)]
@@ -326,7 +327,7 @@ pub(crate) fn charted(
         run.poll()?;
         for k in 0..searches.len() {
             let search = &mut searches[k];
-            match (search.step(), search.want) {
+            match (search.step_over(carve), search.want) {
                 (Ok(true), Want::Along(along)) => {
                     return Ok(Charted::Along(along, std::mem::take(&mut search.out)));
                 }
@@ -355,6 +356,8 @@ struct Search<'a> {
     out: Funnel,
     /// The motion's twists over each stretch of instants a box has had, by the stretch's ends.
     twists: crate::hash::HashMap<(u64, u64), Twists>,
+    // Open balls in space contained in individual poses of this body.
+    covers: Vec<Cover>,
 }
 
 /// The motion's twist over one stretch of instants, as a box's bounds read it: over the stretch,
@@ -396,11 +399,16 @@ impl<'a> Search<'a> {
             stack,
             out: Funnel::default(),
             twists: Default::default(),
+            covers: Default::default(),
         })
     }
 
     /// Opens the next box: `true` once none is left and the funnel is whole.
     fn step(&mut self) -> Result<bool> {
+        self.step_over(None)
+    }
+
+    fn step_over(&mut self, carve: Option<&super::carve::Carve<'_>>) -> Result<bool> {
         let Some(cell) = self.stack.pop() else {
             return Ok(true);
         };
@@ -459,6 +467,19 @@ impl<'a> Search<'a> {
                 }
             }
         };
+        if matches!(self.want, Want::Steepest(_))
+            && let (Some(carve), Some(net)) = (carve, cell.nets.as_deref())
+            && let Some(radius) = net.tip_radius
+            && cover(
+                carve,
+                net.center,
+                radius,
+                (cell.lo[2], cell.hi[2]),
+                &mut self.covers,
+            )
+        {
+            return Ok(false);
+        }
         // Halve along τ where its span is what keeps the wanted derivative's bound from
         // settling, for halving the patch does not tighten that part; else the longest way.
         let k = if b.span[wanted] > 0.5 {
@@ -468,7 +489,25 @@ impl<'a> Search<'a> {
                 .max_by(|&i, &j| b.size[i].total_cmp(&b.size[j]))
                 .unwrap_or(2)
         };
-        if b.size[k] < tol::LINEAR {
+        // A nonzero partial already proves regularity. The remaining
+        // question can be which graph owns the root: a second slope
+        // may still span zero and overlap the first in magnitude.
+        // Resolve that comparison down to the fitting resolution.
+        // Never keep a box until the usual derivative tests pass.
+        let limit = if matches!(self.want, Want::Steepest(_)) && (0..3).any(clear) {
+            super::grazing::FIT
+        } else {
+            tol::LINEAR
+        };
+        let k = if b.size[k] < limit {
+            (0..3)
+                .max_by(|&i, &j| b.size[i].total_cmp(&b.size[j]))
+                .unwrap_or(k)
+        } else {
+            k
+        };
+        let mid = cell.mid()[k];
+        if b.size[k] < limit || !(cell.lo[k] < mid && mid < cell.hi[k]) {
             let m = cell.mid();
             let at = cell.chart.uv(m[0], m[1]);
             return Err(Error::Unsupported(format!(
@@ -862,6 +901,189 @@ struct Nets {
     a: [Net; 3],
     b: [Net; 3],
     center: Point3,
+    tip_radius: Option<f64>,
+}
+
+struct Cover {
+    center: Point3,
+    clearance: f64,
+}
+
+impl Cover {
+    // Both balls are fixed in space. The inner radius already
+    // includes travel over the entire interval under consideration.
+    fn holds(&self, center: Point3, radius: f64) -> bool {
+        self.center.dist(center) + radius <= self.clearance
+    }
+}
+
+// At the middle instant put the patch's enclosing ball in space.
+// For any other instant in this interval, the distance between the
+// moved center and that fixed point equals the distance in the
+// moving frame, where speed_over bounds the fixed point's speed.
+// One pose containing the enlarged ball removes the entire box
+// from consideration, regardless of its normal or parametrization.
+fn cover(
+    carve: &super::carve::Carve<'_>,
+    center: Point3,
+    radius: f64,
+    span: (f64, f64),
+    covers: &mut Vec<Cover>,
+) -> bool {
+    let mid = (span.0 + span.1) * 0.5;
+    let point = carve.pose(mid).point(center);
+    let speed = carve.speed_over(point, span);
+    let half = (mid - span.0).max(span.1 - mid);
+    let travel = speed * half;
+    if !travel.is_finite() || travel > carve.rho {
+        return false;
+    }
+    let need = radius + travel + tol::LINEAR;
+    if covers.iter().rev().any(|ball| ball.holds(point, need)) {
+        return true;
+    }
+    let mut step = 0.5;
+    while step > half && mid + step > mid {
+        for t in [mid - step, mid + step] {
+            if !(0.0..=1.0).contains(&t) {
+                continue;
+            }
+            let depth = carve.depth(point, t);
+            if depth > need && carve.exact(point, t, need).0 > need {
+                // Depth proposes space for adjacent patches. Only a
+                // boundary clearance check can grant that space.
+                for clearance in [(depth + need) * 0.5, need] {
+                    if carve.contains_ball(point, t, clearance) {
+                        covers.push(Cover {
+                            center: point,
+                            clearance,
+                        });
+                        return true;
+                    }
+                }
+            }
+        }
+        step *= 0.5;
+    }
+    false
+}
+
+// Bound the entire affine trim on a clamped end row, including
+// any small excursion between equal endpoints. A positive-weight
+// spline there lies in the convex hull of that row.
+pub(super) fn pole_radius(
+    n: &NurbsSurface,
+    trim: &crate::topo::PCurve,
+    range: (f64, f64),
+    vertex: Point3,
+) -> Option<f64> {
+    let crate::topo::PCurve::Affine { origin, dir } = *trim else {
+        return None;
+    };
+    let ((u, v), (p, q), (rows, cols)) = (n.knots(), n.degrees(), n.counts());
+    let clamped = |k: &[f64], degree: usize, at: f64| {
+        if k[..=degree].iter().all(|&x| x == at) {
+            Some(false)
+        } else if k[k.len() - degree - 1..].iter().all(|&x| x == at) {
+            Some(true)
+        } else {
+            None
+        }
+    };
+    let within = |(lo, hi): (f64, f64), a: f64, b: f64| {
+        [range.0, range.1]
+            .into_iter()
+            .all(|t| (lo..=hi).contains(&(a + b * t)))
+    };
+    let (us, vs) = n.domain();
+    let (start, count, stride) =
+        if dir.x == 0. && n.u_period().is_none() && within(vs, origin.y, dir.y) {
+            let last = clamped(u, p, origin.x)?;
+            (if last { (rows - 1) * cols } else { 0 }, cols, 1)
+        } else if dir.y == 0. && n.v_period().is_none() && within(us, origin.x, dir.x) {
+            let last = clamped(v, q, origin.y)?;
+            (if last { cols - 1 } else { 0 }, rows, cols)
+        } else {
+            return None;
+        };
+    let mut radius = 0.0_f64;
+    for i in 0..count {
+        let j = start + i * stride;
+        let d = Iv3::point(n.control_points()[j])
+            .sub(Iv3::point(vertex))
+            .mag();
+        if !d.is_finite() || d > tol::LINEAR || n.weights().is_some_and(|w| w[j] <= 0.) {
+            return None;
+        }
+        radius = radius.max(d);
+    }
+    Some(radius)
+}
+
+// A degenerate trim can be ignored only if even its whole moving
+// neighbourhood is interior. Each accepted interval has a fixed
+// covering pose; the poses need not agree at a subdivision point.
+pub(super) fn covered_path(
+    run: &Run,
+    carve: &super::carve::Carve<'_>,
+    center: Point3,
+    radius: f64,
+) -> Result<bool> {
+    let mut todo = vec![(0., 1.)];
+    let mut balls = Vec::new();
+    let mut previous = None;
+    let mut remaining = super::carve::MOST;
+    while let Some((lo, hi)) = todo.pop() {
+        run.poll()?;
+        if remaining == 0 {
+            return Ok(false);
+        }
+        remaining -= 1;
+        let mid = (lo + hi) * 0.5;
+        let point = carve.pose(mid).point(center);
+        let travel = carve.speed_over(point, (lo, hi)) * (mid - lo).max(hi - mid);
+        if !travel.is_finite() || mid <= lo || mid >= hi {
+            return Ok(false);
+        }
+        let need = travel + radius + tol::LINEAR;
+        let holds = |t: f64| {
+            (0.0..=1.0).contains(&t)
+                && carve.depth(point, t) > need
+                && carve.contains_ball(point, t, need)
+        };
+        if previous.is_some_and(|(t, offset)| holds(t) || holds(mid + offset))
+            || cover(carve, center, radius, (lo, hi), &mut balls)
+        {
+            continue;
+        }
+        if travel <= tol::LINEAR {
+            // A distant covering pose can lie between the offsets
+            // tried by cover. A finite search can prove containment
+            // but failure to find a pose must leave the trim in doubt.
+            let mut n = 1;
+            let mut found = None;
+            while n <= super::carve::BOX_PIECES {
+                run.poll()?;
+                for i in (if n == 1 { 0 } else { 1 }..=n).step_by(if n == 1 { 1 } else { 2 }) {
+                    let t = i as f64 / n as f64;
+                    if holds(t) {
+                        found = Some((t, t - mid));
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+                n *= 2;
+            }
+            let Some(pair) = found else { return Ok(false) };
+            previous = Some(pair);
+            continue;
+        }
+        todo.push((mid, hi));
+        todo.push((lo, mid));
+    }
+    Ok(true)
 }
 
 fn times3(s: &Net, v: &[Net; 3]) -> [Net; 3] {
@@ -892,6 +1114,30 @@ fn mag_d(n: &Net, across_u: bool) -> f64 {
     lo.abs().max(hi.abs())
 }
 
+// Only these patches can ask for a proof from the material body.
+fn short_side(bz: &crate::geom::Bezier) -> bool {
+    let (rows, cols) = bz.shape();
+    let point = |i: usize| {
+        let [x, y, z, w] = bz.points()[i];
+        Vec3::new(x / w, y / w, z / w)
+    };
+    let short = |a, b| point(a).dist(point(b)) <= super::grazing::FIT;
+    [0, rows - 1]
+        .into_iter()
+        .any(|i| (1..cols).all(|j| short(i * cols + j, i * cols)))
+        || [0, cols - 1]
+            .into_iter()
+            .any(|j| (1..rows).all(|i| short(i * cols + j, j)))
+}
+
+pub(super) fn needs_body(surface: &Surface, uv: (Vec2, Vec2)) -> bool {
+    let any = |n: &NurbsSurface| n.beziers().iter().any(short_side);
+    match surface {
+        Surface::Nurbs(n) => any(n),
+        _ => spline_form(surface, uv).as_ref().is_some_and(any),
+    }
+}
+
 impl Nets {
     fn of(bz: &crate::geom::Bezier) -> Option<Nets> {
         let (rows, cols) = bz.shape();
@@ -907,6 +1153,11 @@ impl Nets {
         }
         let bb = bz.bbox();
         let center = (bb.min + bb.max) * 0.5;
+        // Subdivision can round the copies of a collapsed point
+        // differently, and their homogeneous weights need not agree.
+        // This only selects where to try a coverage proof. The ball
+        // still bounds every control point, including the entire row.
+        let collapsed = short_side(bz);
         let x: [Net; 3] = std::array::from_fn(|k| net(&|h| h[k] - center[k] * h[3]));
         let xu = x.each_ref().map(|n| n.derivative(true));
         let xv = x.each_ref().map(|n| n.derivative(false));
@@ -922,6 +1173,7 @@ impl Nets {
             a: times3(&w, &n),
             b: cross_nets(&x, &n),
             center,
+            tip_radius: collapsed.then(|| bb.diagonal()),
         })
     }
 
@@ -932,6 +1184,7 @@ impl Nets {
             a: std::array::from_fn(|k| a[k][h].clone()),
             b: std::array::from_fn(|k| b[k][h].clone()),
             center: self.center,
+            tip_radius: self.tip_radius,
         })
     }
 

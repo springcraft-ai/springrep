@@ -8,7 +8,7 @@ use super::super::trim::sheets::{
 };
 use super::charmap::{CharMap, ClosedForm};
 use super::{
-    Ctx, Face, Span,
+    Ctx, Span,
     funnel::{self, Charted},
     held, pole, ruled, stills, whole,
 };
@@ -18,22 +18,42 @@ use crate::{
     geom::{Curve, Surface},
     math::Vec2,
     sweep::solid::motion::Motion,
-    topo::Brep,
+    topo::{Brep, FaceId},
 };
+
+// The immutable data each chart reads. The trim domain's lazy
+// projections stay with the caller.
+struct Patch<'a> {
+    id: FaceId,
+    surface: &'a Surface,
+    out: f64,
+    still: bool,
+    lo: Vec2,
+    hi: Vec2,
+}
 
 /// The exact sheets of `body` carried by `motion` over the whole of it: for each face its grazing
 /// curves, in closed form or solved in the boxes they are proved in, and its places at the two
 /// ends; for each edge its path. A face the motion holds in its own surface throughout has one
 /// place, the start's: its surface stands there at every instant. `None` where a face's curves are
 /// not read.
+#[cfg(test)]
 pub(in crate::sweep::solid) fn all_sheets(
     body: &Brep,
     motion: &Motion,
 ) -> Result<Option<Vec<ExactSheet>>> {
-    sheets(body, motion, true, false)
+    sheets(body, motion, true, false, None)
 }
 
-/// [`all_sheets`], those too parted at the knots of their faces ([`spline::breaks`]) that are graphs along
+pub(in crate::sweep::solid) fn covered_sheets(
+    body: &Brep,
+    motion: &Motion,
+    carve: &super::super::carve::Carve<'_>,
+) -> Result<Option<Vec<ExactSheet>>> {
+    sheets(body, motion, true, false, Some(carve))
+}
+
+/// The sheets, those too parted at the knots of their faces ([`spline::breaks`]) that are graphs along
 /// one parameter of the whole face; `None` where that parts none. Whole, such a sheet has fewer sides, and
 /// is fitted where what its derivatives jump at a knot is little.
 pub(in crate::sweep::solid) fn parted_sheets(
@@ -44,7 +64,7 @@ pub(in crate::sweep::solid) fn parted_sheets(
         let of = s.solved();
         of.is_some_and(|(b, _)| !b.steep && b.sides().next().is_some())
     };
-    Ok(sheets(body, motion, true, true)?.filter(|s| s.iter().any(parted)))
+    Ok(sheets(body, motion, true, true, None)?.filter(|s| s.iter().any(parted)))
 }
 
 /// The grazing sheets of a spline face, or an extrusion's, solved in the boxes of its funnel; `None`
@@ -59,18 +79,19 @@ pub(in crate::sweep::solid) fn parted_sheets(
 /// steep, another goes on. Another also goes on across a knot of the face at which a graph's derivatives
 /// jump ([`spline::breaks`]), and of a graph along one parameter too where `parted` says so.
 fn solved(
-    face: &Face,
+    face: &Patch,
     motion: &Motion,
     span: (f64, f64),
     parted: bool,
+    carve: Option<&super::super::carve::Carve<'_>>,
 ) -> Result<Option<Vec<ExactSheet>>> {
-    let ruled = match &face.surface {
+    let ruled = match face.surface {
         Surface::Extrusion(_) | Surface::Cone(_) | Surface::Cylinder(_) => true,
         Surface::Nurbs(_) => false,
         _ => return Ok(None),
     };
-    let uv = (face.dom.lo, face.dom.hi);
-    let charted = funnel::charted(&Run::NONE, &face.surface, uv, motion, span);
+    let uv = (face.lo, face.hi);
+    let charted = funnel::charted(&Run::NONE, face.surface, uv, motion, span, carve);
     let (steep, funnel) = match charted {
         Ok(Charted::Along(1, _)) if ruled => return Ok(None),
         // Where the angular derivative is nonzero at every zero,
@@ -129,7 +150,7 @@ fn solved(
     if matches!(face.surface, Surface::Cone(_) | Surface::Cylinder(_)) {
         let ends = ([uv.0.x, uv.0.y, span.0], [uv.1.x, uv.1.y, span.1]);
         // The seam of a face that goes the whole way round is no end of its grazing set.
-        let turn = spline::whole_turn(&face.surface, uv.0.x, uv.1.x);
+        let turn = spline::whole_turn(face.surface, uv.0.x, uv.1.x);
         for along in 0..3 {
             for rising in [false, true] {
                 let of = |own| {
@@ -161,8 +182,8 @@ fn solved(
 
         return Ok(Some(out));
     }
-    let form = funnel::spline_form(&face.surface, uv);
-    let form = match (&face.surface, &form) {
+    let form = funnel::spline_form(face.surface, uv);
+    let form = match (face.surface, &form) {
         (_, Some(s)) => s,
         (Surface::Nurbs(s), None) => &**s,
         _ => return Ok(None),
@@ -212,9 +233,9 @@ fn solved(
 /// The charts of the grazing curves of a cylinder's or a torus's face whole circles of which graze at
 /// instants apart ([`pole`]); none where none do. A cylinder of which that is not told is read over its
 /// circles as before.
-fn round(face: &Face, motion: &Motion) -> Result<Option<Vec<pole::Chart>>> {
-    let (lo, hi) = (face.dom.lo, face.dom.hi);
-    if ruled::paired(&face.surface, motion, (lo.y, hi.y)) {
+fn round(face: &Patch, motion: &Motion) -> Result<Option<Vec<pole::Chart>>> {
+    let (lo, hi) = (face.lo, face.hi);
+    if ruled::paired(face.surface, motion, (lo.y, hi.y)) {
         return Ok(Some(
             [false, true]
                 .into_iter()
@@ -228,7 +249,7 @@ fn round(face: &Face, motion: &Motion) -> Result<Option<Vec<pole::Chart>>> {
                 .collect(),
         ));
     }
-    match &face.surface {
+    match face.surface {
         s @ Surface::Torus(_) => pole::charts(s, face.out, (lo.x, hi.x), motion),
         s @ Surface::Cylinder(_) => match pole::charts(s, face.out, (lo.y, hi.y), motion) {
             Err(Error::Unsupported(_)) => Ok(None),
@@ -243,6 +264,7 @@ fn sheets(
     motion: &Motion,
     all: bool,
     parted: bool,
+    carve: Option<&super::super::carve::Carve<'_>>,
 ) -> Result<Option<Vec<ExactSheet>>> {
     let sampled = stills(body, motion);
     if !all && !sampled.is_empty() {
@@ -253,9 +275,21 @@ fn sheets(
         held: (false, false),
     };
     let ctx = Ctx::uncut(body, motion, span);
-    let mut out = Vec::new();
-    for f in 0..ctx.faces.len() {
-        let face = &ctx.faces[f];
+    let size = ctx.size;
+    let patches: Vec<_> = ctx
+        .faces
+        .iter()
+        .map(|face| Patch {
+            id: face.id,
+            surface: &face.surface,
+            out: face.out,
+            still: face.still,
+            lo: face.dom.lo,
+            hi: face.dom.hi,
+        })
+        .collect();
+    let charts = |face: &Patch, carve: Option<&super::super::carve::Carve<'_>>| -> Result<_> {
+        let mut out = Vec::new();
         for tau in [0.0, 1.0] {
             if all && face.still && tau == 1.0 {
                 continue;
@@ -267,18 +301,15 @@ fn sheets(
                     out: face.out,
                     tau,
                 },
-                lo: face.dom.lo,
-                hi: face.dom.hi,
+                lo: face.lo,
+                hi: face.hi,
                 motion: motion.clone(),
             });
         }
         if face.still {
-            continue;
+            return Ok(Some((out, None)));
         }
-        let still = match all
-            .then(|| motion.stands(&face.surface, ctx.size))
-            .flatten()
-        {
+        let still = match all.then(|| motion.stands(face.surface, size)).flatten() {
             // One held at an end of the motion, or more than once, is not read.
             Some(at) => match at[..] {
                 [] => None,
@@ -287,7 +318,7 @@ fn sheets(
             },
             None if all
                 && (!matches!(face.surface, Surface::Nurbs(_) | Surface::Extrusion(_))
-                    || (sampled.iter()).any(|&t| held(body, motion, ctx.size, face.id, t))) =>
+                    || (sampled.iter()).any(|&t| held(body, motion, size, face.id, t))) =>
             {
                 return Ok(None);
             }
@@ -301,20 +332,20 @@ fn sheets(
                     out: face.out,
                     tau,
                 },
-                lo: face.dom.lo,
-                hi: face.dom.hi,
+                lo: face.lo,
+                hi: face.hi,
                 motion: motion.clone(),
             });
         }
         if all
             && !matches!(face.surface, Surface::Cone(_) | Surface::Cylinder(_))
-            && let Some(solved) = solved(face, motion, span.at, parted)?
+            && let Some(solved) = solved(face, motion, span.at, parted, carve)?
         {
             out.extend(solved);
-            continue;
+            return Ok(Some((out, None)));
         }
-        if all && still.is_none() && ruled::apart(motion, &face.surface, ctx.size) {
-            let (lo, hi) = (face.dom.lo, face.dom.hi);
+        if all && still.is_none() && ruled::apart(motion, face.surface, size) {
+            let (lo, hi) = (face.lo, face.hi);
             for (form, range) in [
                 (ClosedForm::Circle, (lo.x, hi.x)),
                 (ClosedForm::Ruling { minus: false }, (lo.y, hi.y)),
@@ -334,14 +365,14 @@ fn sheets(
                     motion: motion.clone(),
                 });
             }
-            continue;
+            return Ok(Some((out, None)));
         }
         if all
             && still.is_none()
-            && let Surface::Torus(t) = &face.surface
-            && let Some(forms) = whole::meridians(t, (face.dom.lo.y, face.dom.hi.y), motion)
+            && let Surface::Torus(t) = face.surface
+            && let Some(forms) = whole::meridians(t, (face.lo.y, face.hi.y), motion)
         {
-            let range = (face.dom.lo.y, face.dom.hi.y);
+            let range = (face.lo.y, face.hi.y);
             out.extend(forms.into_iter().map(|form| ExactSheet {
                 owner: Owner::Face(face.id),
                 map: SheetMap::Graze {
@@ -355,7 +386,7 @@ fn sheets(
                 hi: Vec2::new(span.at.1, range.1),
                 motion: motion.clone(),
             }));
-            continue;
+            return Ok(Some((out, None)));
         }
         if all
             && still.is_none()
@@ -374,19 +405,19 @@ fn sheets(
                 hi,
                 motion: motion.clone(),
             }));
-            continue;
+            return Ok(Some((out, None)));
         }
         if all
             && still.is_none()
             && matches!(face.surface, Surface::Cone(_) | Surface::Cylinder(_))
-            && let Some(charts) = solved(face, motion, span.at, parted)?
+            && let Some(charts) = solved(face, motion, span.at, parted, carve)?
         {
             out.extend(charts);
-            continue;
+            return Ok(Some((out, None)));
         }
         if all
             && still.is_none()
-            && let Surface::Sphere(ball) = &face.surface
+            && let Surface::Sphere(ball) = face.surface
         {
             let (pole, first) = funnel::great_frame(motion, ball.frame.origin, span.at)
                 .ok_or_else(|| {
@@ -405,8 +436,34 @@ fn sheets(
                 hi: Vec2::new(span.at.1, std::f64::consts::TAU),
                 motion: motion.clone(),
             });
-            continue;
+            return Ok(Some((out, None)));
         }
+        Ok(Some((out, Some(still))))
+    };
+    // A search on a collapsed patch can require the caller's depth
+    // reader. Leave those faces to the caller. Consume all results in
+    // face order, including errors and requests for a characteristic map.
+    let workers = ctx.faces.len() / super::super::carve::SHARE;
+    let mut ready = if workers > 1 && carve.is_some() {
+        crate::threads::map(workers, ctx.faces.len(), |f| {
+            let face = &patches[f];
+            (!funnel::needs_body(face.surface, (face.lo, face.hi))).then(|| charts(face, None))
+        })
+    } else {
+        Vec::new()
+    }
+    .into_iter();
+    let mut out = Vec::new();
+    for (f, face) in patches.iter().enumerate() {
+        let Some((own, pending)) = ready
+            .next()
+            .flatten()
+            .unwrap_or_else(|| charts(face, carve))?
+        else {
+            return Ok(None);
+        };
+        out.extend(own);
+        let Some(still) = pending else { continue };
         for map in CharMap::of(&ctx, f, still)? {
             if map.held_ends() {
                 return Ok(None);
@@ -418,7 +475,7 @@ fn sheets(
                 // The line's place `x` runs from its point nearest the face's middle, so no point
                 // of the face lies farther along it than the farthest corner of the face's box.
                 ClosedForm::Line { center } => {
-                    let (lo, hi) = (face.dom.lo, face.dom.hi);
+                    let (lo, hi) = (face.lo, face.hi);
                     let reach = [lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)]
                         .iter()
                         .map(|c| (*c - center).norm())

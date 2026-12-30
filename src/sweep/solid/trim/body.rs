@@ -159,6 +159,143 @@ pub(crate) struct Body<'a> {
     chains: Vec<OnceCell<Chains>>,
 }
 
+// Every coordinate on a finite straight ruling lies between its
+// values on the trims, or at the apex if the ruling stops there.
+// For spline trims include the whole positive-weight net, without
+// needing to isolate stationary parameters.
+fn ruling_box(b: &Brep, f: FaceId) -> Option<Aabb> {
+    let mut bb = Aabb::EMPTY;
+    if let Surface::Cone(c) = &b.face(f).surface {
+        bb.add(c.frame.origin - c.frame.z * (c.radius / c.half_angle.tan()));
+    }
+    for &lp in &b.face(f).loops {
+        for &co in &b.lp(lp).coedges {
+            let e = b.edge(b.coedge(co).edge);
+            bb.add(b.vertex(e.start).point);
+            bb.add(b.vertex(e.end).point);
+            let Some(c) = &e.curve else { continue };
+            let (a, z) = e.range;
+            let (points, domain, period) = if let Some(s) = c.spline() {
+                (s.control_points(), s.domain(), s.period())
+            } else if let Curve::Nurbs(n) = c {
+                (n.control_points(), n.domain(), n.period())
+            } else {
+                bb.union(&c.bbox(a.min(z), a.max(z)));
+                continue;
+            };
+            // Periodic evaluation wraps into this same control hull.
+            // Extrapolation of an open spline can leave it.
+            if period.is_none() && (a.min(z) < domain.0 || a.max(z) > domain.1) {
+                return None;
+            }
+            for &p in points {
+                bb.add(p);
+            }
+        }
+    }
+    (!bb.is_empty() && bb.min.is_finite() && bb.max.is_finite()).then_some(bb)
+}
+
+fn patch_clear(b: &crate::geom::Bezier, point: &Aabb, radius: f64, u: bool) -> bool {
+    let bb = b.bbox();
+    if box_gap(point, &bb) > radius {
+        return true;
+    }
+    let (lo, hi) = if u {
+        (b.lo.x, b.hi.x)
+    } else {
+        (b.lo.y, b.hi.y)
+    };
+    let mid = (lo + hi) * 0.5;
+    if mid <= lo || mid >= hi || bb.diagonal() <= tol::LINEAR {
+        return false;
+    }
+    // A corner belongs to the patch. If it enters the ball, further
+    // subdivision cannot prove separation.
+    let [x, y, z, w] = b.points()[0];
+    if Point3::new(x / w, y / w, z / w).dist(point.min) <= radius {
+        return false;
+    }
+    b.halves(u)
+        .iter()
+        .all(|h| patch_clear(h, point, radius, !u))
+}
+
+#[test]
+fn a_moved_body_checks_the_ball_against_its_moved_boundary() {
+    use crate::math::{Frame, Transform};
+    let b = crate::primitive::cylinder(&Frame::WORLD, 2., 4., "rod").unwrap();
+    let p = Vec3::Z * 2.;
+    let read = Body::of(&b).unwrap();
+    assert!(read.contains_ball(p, 1.));
+    assert!(!read.contains_ball(p, 2.));
+    let mut copy = b.clone();
+    let d = Vec3::X * 8.;
+    copy.transform(&Transform::translation(d));
+    let moved = Body::of(&copy).unwrap();
+    assert!(!moved.contains_ball(p, 1.));
+    assert!(moved.contains_ball(p + d, 1.));
+    assert!(!moved.contains_ball(p + d + Vec3::Y * 1.5, 1.));
+    assert!(!moved.contains_ball(p + d + Vec3::Z * 1.5, 1.));
+    assert!(read.contains_ball(p, 1.));
+}
+
+#[test]
+fn a_trim_box_can_clear_a_ball_beside_an_extruded_arc() {
+    use crate::{
+        math::Frame,
+        profile::{NamedSegment as S, Profile, Segment},
+        sweep::extrude,
+    };
+    let p = Vec2::new;
+    let shape = Profile::outline(vec![
+        S::line(p(0., 0.), p(2., 0.), "bottom"),
+        S::new(
+            Segment::Bezier {
+                ctrl: vec![p(2., 0.), p(3., 1.), p(2., 2.)],
+                weights: vec![1.; 3],
+            },
+            "arc",
+        ),
+        S::line(p(2., 2.), p(0., 2.), "top"),
+        S::line(p(0., 2.), p(0., 0.), "left"),
+    ]);
+    let b = extrude(&shape, &Frame::WORLD, 2., "prism").unwrap();
+    assert!(
+        b.face_ids()
+            .any(|id| matches!(&b.face(id).surface, Surface::Extrusion(_)))
+    );
+    let body = Body::of(&b).unwrap();
+    assert!(body.contains_ball(Vec3::new(1., 1., 1.), 0.5));
+    // The side reaches x=2.5 at y=1; this ball crosses the wall.
+    assert!(!body.contains_ball(Vec3::new(2.25, 1., 1.), 0.3));
+    assert!(!body.contains_ball(Vec3::new(1., 1., 3.), 0.5));
+}
+
+#[test]
+fn a_rational_patch_can_clear_a_ball_inside_its_control_box() {
+    // Quarter cylinder of unit radius. The origin lies in the box
+    // but a concentric ball reaches the wall only at unit radius.
+    let mut ctrl = Vec::new();
+    for z in [-1., 1.] {
+        for (x, y, w) in [
+            (1., 0., 1.),
+            (1., 1., std::f64::consts::FRAC_1_SQRT_2),
+            (0., 1., 1.),
+        ] {
+            ctrl.push([x * w, y * w, z * w, w]);
+        }
+    }
+    let patch = crate::geom::Bezier::from_net(Vec2::ZERO, Vec2::new(1., 1.), 2, 3, ctrl);
+    let origin = Aabb {
+        min: Vec3::ZERO,
+        max: Vec3::ZERO,
+    };
+    assert_eq!(box_gap(&patch.bbox(), &origin), 0.);
+    assert!(patch_clear(&patch, &origin, 0.9, true));
+    assert!(!patch_clear(&patch, &origin, 1., true));
+}
+
 #[test]
 fn depth_readers_share_the_mesh_and_search_it_independently() {
     let b = crate::primitive::block(&crate::math::Frame::WORLD, Vec3::new(2.0, 2.0, 2.0), "box")
@@ -789,6 +926,77 @@ impl<'a> Body<'a> {
     fn exact(&self, p: Point3, bb: &Aabb, coarse: f64) -> (f64, Option<bool>) {
         let near = self.exact_foot(p, bb, coarse);
         (near.d, near.behind)
+    }
+
+    /// Strict containment without using the search mesh's deflection.
+    /// A ball clear of every face is on the same side as its center.
+    pub(crate) fn contains_ball(&self, p: Point3, radius: f64) -> bool {
+        if !p.is_finite() || !radius.is_finite() || radius < 0. {
+            return false;
+        }
+        let Some((tree, owners)) = self.b.arena().clearance.get_or_init(|| {
+            let mut boxes = Vec::new();
+            let mut owners = Vec::new();
+            for id in self.b.face_ids() {
+                let around = |o: Point3, r: f64| {
+                    let d = Vec3::new(r, r, r);
+                    Aabb {
+                        min: o - d,
+                        max: o + d,
+                    }
+                };
+                let bb = match &self.b.face(id).surface {
+                    Surface::Nurbs(n) => {
+                        for (i, patch) in n.patches().iter().enumerate() {
+                            boxes.push(patch.bbox);
+                            owners.push((id, Some(i)));
+                        }
+                        continue;
+                    }
+                    Surface::Sphere(a) => around(a.frame.origin, a.radius),
+                    Surface::Torus(a) => around(a.frame.origin, a.major + a.minor),
+                    Surface::Plane(_)
+                    | Surface::Cylinder(_)
+                    | Surface::Cone(_)
+                    | Surface::Extrusion(_) => ruling_box(self.b, id)?,
+                    _ => return None,
+                };
+                boxes.push(bb);
+                owners.push((id, None));
+            }
+            Some((Bvh::of_boxes(boxes), owners))
+        }) else {
+            return false;
+        };
+        let point = Aabb { min: p, max: p };
+        let mut near = Vec::new();
+        tree.within(&point, radius, &mut near);
+        near.into_iter().all(|i| {
+            let (id, patch) = owners[i];
+            let surface = &self.b.face(id).surface;
+            // For a positive-weight spline use every polynomial piece,
+            // including those outside the trim. A small box still in
+            // doubt is a refusal, never evidence of clearance.
+            if let (Surface::Nurbs(n), Some(i)) = (surface, patch) {
+                return patch_clear(&n.beziers()[i], &point, radius, true);
+            }
+            let gap = match surface {
+                Surface::Plane(a) => (p - a.frame.origin).dot(a.frame.z).abs(),
+                Surface::Cylinder(a) => {
+                    ((p - a.frame.origin).cross(a.frame.z).norm() - a.radius).abs()
+                }
+                Surface::Sphere(a) => return (p.dist(a.frame.origin) - a.radius).abs() > radius,
+                Surface::Torus(a) if a.major > a.minor => {
+                    let q = p - a.frame.origin;
+                    return ((q.cross(a.frame.z).norm() - a.major).hypot(q.dot(a.frame.z))
+                        - a.minor)
+                        .abs()
+                        > radius;
+                }
+                _ => return false,
+            };
+            gap > radius
+        }) && self.rays.holds(p) == Some(true)
     }
 
     /// The signed distance of `p` from the faces, more than zero inside, and the nearest point

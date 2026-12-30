@@ -80,7 +80,7 @@ fn a_bells_funnel_is_read_by_its_steepest_coordinate() {
     let one = funnel::solve_either(&Run::NONE, top, uv, &motion, (0.0, 1.0), false);
     assert!(one.is_err_and(|e| e.to_string().contains("may be singular")));
     let Charted::Steepest(read) =
-        funnel::charted(&Run::NONE, top, uv, &motion, (0.0, 1.0)).unwrap()
+        funnel::charted(&Run::NONE, top, uv, &motion, (0.0, 1.0), None).unwrap()
     else {
         panic!("a graph along one parameter");
     };

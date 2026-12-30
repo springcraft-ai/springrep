@@ -214,6 +214,8 @@ pub(crate) type WithinTurns = Arc<(crate::topo::Brep, Vec<crate::topo::FaceId>)>
 /// What queries derive from a whole arena, kept for as long as the arena stays as it is.
 #[derive(Default)]
 pub(crate) struct ArenaMemo {
+    /// Whole carrier or finite ruling bounds for strict interior ball queries.
+    pub clearance: OnceLock<Option<BoundaryBoxes>>,
     /// The mesh that seeds exact searches (see [`crate::mesh::seed_mesh`]).
     pub seed: OnceLock<Result<Arc<SeedMesh>>>,
     /// That mesh's triangles and the tree over them, for rays.
@@ -229,6 +231,8 @@ pub(crate) struct ArenaMemo {
     /// cut and check once while taking current face names from the solid being written.
     pub within_turns: OnceLock<Option<WithinTurns>>,
 }
+
+pub(crate) type BoundaryBoxes = (crate::mesh::bvh::Bvh, Vec<(super::FaceId, Option<usize>)>);
 
 /// The vertices of each face's pole edges, in the order of its loops and coedges, for faces of
 /// many loops whose keys ask for them (see [`crate::topo::Brep::uv_key`]).

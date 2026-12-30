@@ -13,6 +13,191 @@ use crate::sweep::Helix;
 use crate::sweep::solid::motion::Motion;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+#[test]
+fn a_short_rational_row_still_needs_the_whole_control_hull() {
+    let knots = vec![0., 0., 1., 1.];
+    let points = vec![
+        Vec3::X,
+        Vec3::X * 1f64.next_up(),
+        Vec3::X + Vec3::Y,
+        Vec3::X + Vec3::Z,
+    ];
+    let weights = vec![1., 2., 1., 1.];
+    let whole = crate::geom::Bezier::from_net(
+        Vec2::ZERO,
+        Vec2::new(1., 1.),
+        2,
+        2,
+        points
+            .iter()
+            .zip(&weights)
+            .map(|(p, &w)| [p.x * w, p.y * w, p.z * w, w])
+            .collect(),
+    );
+    let patch = NurbsSurface::new(
+        (1, 1),
+        (knots.clone(), knots),
+        (2, 2),
+        points.clone(),
+        Some(weights),
+    )
+    .unwrap();
+    let net = Nets::of(&whole).unwrap();
+    let radius = net.tip_radius.unwrap();
+    assert!(points.iter().all(|p| p.dist(net.center) <= radius));
+    for half in net.halves(true) {
+        assert_eq!(half.center, net.center);
+        assert_eq!(half.tip_radius, Some(radius));
+    }
+    // The spline can subdivide a single knot span into many patches.
+    // Each ball has to enclose all controls of its own patch.
+    let mut checked = 0;
+    for bz in patch.beziers().iter().filter(|bz| bz.lo.x == 0.) {
+        let local = Nets::of(bz).unwrap();
+        let bound = local.tip_radius.unwrap();
+        for &[x, y, z, w] in bz.points() {
+            assert!(Vec3::new(x / w, y / w, z / w).dist(local.center) <= bound);
+        }
+        checked += 1;
+    }
+    assert!(checked > 0);
+}
+
+#[test]
+fn a_pole_needs_cover_over_the_whole_motion() {
+    let frame = Frame::new(Vec3::X, Vec3::Z, Vec3::X).unwrap();
+    let body = crate::primitive::sphere(&frame, 1., "ball").unwrap();
+    let covered = |angle, p, r| {
+        let m = turn(Vec3::ZERO, Vec3::Z, 0., angle);
+        let carve = super::super::carve::Carve::new(&body, &m).unwrap();
+        covered_path(&Run::NONE, &carve, p, r).unwrap()
+    };
+    // On the unit orbit, a point sixty degrees ahead lies on the
+    // ball. Over a full turn every such point is also a center.
+    let point = Vec3::new(0.5, 3f64.sqrt() * 0.5, 0.);
+    assert!(covered(TAU, point, tol::LINEAR));
+    assert!(!covered(TAU, point, 1.));
+    assert!(!covered(TAU, Vec3::X * 2., 0.));
+    // The final point has no later pose to cover it.
+    assert!(!covered(PI, point, 0.));
+
+    // The center moves by 4t(1-t) along x. The midpoint pose
+    // covers the leading point of both ends, but its own leading
+    // point is on the outermost supporting plane.
+    let path = crate::geom::BSpline::new(
+        2,
+        vec![0., 0., 0., 1., 1., 1.],
+        vec![Vec3::ZERO, Vec3::X * 2., Vec3::ZERO],
+    )
+    .unwrap();
+    let motion = Motion::Translate {
+        path: Curve::BSpline(path),
+        range: (0., 1.),
+    };
+    let carve = super::super::carve::Carve::new(&body, &motion).unwrap();
+    let lead = Vec3::X * 2.;
+    assert!(carve.contains_ball(lead, 0.5, tol::LINEAR));
+    assert!(!covered_path(&Run::NONE, &carve, lead, 0.).unwrap());
+}
+
+#[test]
+fn a_degenerate_trim_needs_its_middle_control_too() {
+    let trim = crate::topo::PCurve::Affine {
+        origin: Vec2::ZERO,
+        dir: Vec2::new(0., 1.),
+    };
+    let check = |offset| {
+        let surface = NurbsSurface::new(
+            (1, 2),
+            (vec![0., 0., 1., 1.], vec![0., 0., 0., 1., 1., 1.]),
+            (2, 3),
+            vec![
+                Vec3::ZERO,
+                Vec3::Y * offset,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::X + Vec3::Y,
+                Vec3::X + Vec3::Z,
+            ],
+            Some(vec![1., 2., 1., 1., 1., 1.]),
+        )
+        .unwrap();
+        assert!(pole_radius(&surface, &trim, (0., 1f64.next_up()), Vec3::ZERO).is_none());
+        pole_radius(&surface, &trim, (0., 1.), Vec3::ZERO)
+    };
+    assert!(check(0.5 * tol::LINEAR).unwrap() >= 0.5 * tol::LINEAR);
+    assert!(check(2. * tol::LINEAR).is_none());
+}
+
+#[test]
+fn another_pose_has_to_cover_the_entire_moving_ball() {
+    let body = crate::primitive::sphere(&Frame::WORLD, 1., "ball").unwrap();
+    let motion = Motion::Slide(Vec3::X * 2.);
+    let carve = super::super::carve::Carve::new(&body, &motion).unwrap();
+    // The leading pole at mid-motion is at the final center.
+    let mut balls = Vec::new();
+    let span = (0.375, 0.625);
+    assert!(cover(&carve, Vec3::X, 0.5, span, &mut balls));
+    assert!(cover(
+        &carve,
+        Vec3::X + Vec3::Y * 0.125,
+        0.25,
+        span,
+        &mut balls
+    ));
+    // Shift the time interval and the material point in opposite
+    // directions. Their world balls still have the same center.
+    assert!(cover(&carve, Vec3::X * 0.75, 0.5, (0.5, 0.75), &mut balls));
+    assert_eq!(balls.len(), 1);
+    assert!(!cover(&carve, Vec3::X, 0.875, span, &mut balls));
+    assert!(!cover(&carve, Vec3::Y, 0.5, span, &mut balls));
+    assert!(!cover(&carve, Vec3::X, 0.5, (0.75, 1.), &mut balls));
+    // Center travel can exceed the patch radius while a single
+    // fixed pose still contains the complete interval.
+    assert!(cover(&carve, Vec3::X, 0.125, span, &mut Vec::new()));
+}
+
+#[test]
+fn a_regular_patch_can_need_a_finer_split_to_choose_the_steepest_graph() {
+    // Up to scale, z=(u-1/2)^2/2 + 3u(v-1/2)^2/2.
+    // Sliding along x gives the zero u=1/2-3(v-1/2)^2/2.
+    // Its u partial never vanishes but the v partial ranges
+    // from -3/2 to 3/2 and crosses both chart boundaries.
+    let size = tol::LINEAR * 0.5;
+    let mut points = Vec::new();
+    for (i, u) in [0., 0.5, 1.].into_iter().enumerate() {
+        for (j, v) in [0., 0.5, 1.].into_iter().enumerate() {
+            let square = |k| if k == 1 { -0.25 } else { 0.25 };
+            points.push(Vec3::new(u, v, 0.5 * square(i) + 1.5 * u * square(j)) * size);
+        }
+    }
+    let knots = vec![0., 0., 0., 1., 1., 1.];
+    let surface = Surface::Nurbs(Box::new(
+        NurbsSurface::new((2, 2), (knots.clone(), knots), (3, 3), points, None).unwrap(),
+    ));
+    let motion = Motion::Slide(Vec3::X * size);
+    let mut search = Search::open(
+        &surface,
+        (Vec2::ZERO, Vec2::new(1., 1.)),
+        &motion,
+        (0., 1.),
+        Want::Steepest([1.; 3]),
+    )
+    .unwrap();
+    while !search.step().unwrap() {}
+    for (v, along) in [(0., 1), (0.5, 0), (1., 1)] {
+        let u = 0.5 - 1.5 * (v - 0.5) * (v - 0.5);
+        assert!(search.out.sheets.iter().any(|s| {
+            s.steepest
+                && s.along == along
+                && [u, v, 0.5]
+                    .into_iter()
+                    .enumerate()
+                    .all(|(k, x)| s.lo[k] <= x && x <= s.hi[k])
+        }));
+    }
+}
+
 fn turn(origin: Point3, axis: Vec3, from: f64, to: f64) -> Motion {
     Motion::Turn {
         origin,
