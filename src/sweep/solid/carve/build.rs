@@ -1289,11 +1289,31 @@ impl Net<'_> {
                 (SheetMap::Edge { .. }, Con::Rate(f) | Con::Part(f, _)) => {
                     let e = self.edge_of(sheet)?;
                     let (_, slope) = self.con(sheet, q, Con::Rate(f))?;
-                    let other = self.con(sheet, q, Con::Rate(self.other(e, f)))?.0;
-                    -slope.dot(left)
-                        * other
-                        * self.sense(f, q.x)
-                        * self.sense(self.other(e, f), q.x)
+                    let g = self.other(e, f);
+                    let (other, second) = self.con(sheet, q, Con::Rate(g))?;
+                    // A partition can end a straight edge at its
+                    // radial minimum. Both plane rates then vanish.
+                    // They are affine along the edge, so opposite
+                    // slopes give a flank on its finite side alone.
+                    let (a, b) = self.edges[e].range;
+                    if other == 0.
+                        && (q.y == a || q.y == b)
+                        && matches!(sh.motion, Motion::Turn { .. })
+                        && matches!(
+                            sh.map,
+                            SheetMap::Edge {
+                                curve: Curve::Line(_)
+                            }
+                        )
+                        && [f, g]
+                            .into_iter()
+                            .all(|i| matches!(self.faces[i].surface, Surface::Plane(_)))
+                        && slope.y * second.y < 0.
+                    {
+                        left.y * (0.5 * (a + b) - q.y)
+                    } else {
+                        -slope.dot(left) * other * self.sense(f, q.x) * self.sense(g, q.x)
+                    }
                 }
                 // Into the face from its edge.
                 (SheetMap::Cap { .. }, Con::Tau(_)) if self.edge_of(s).is_some() => {
@@ -3589,6 +3609,31 @@ impl Net<'_> {
         }
         if let Some(made) = Chart::great_turn(sh) {
             return Ok(made);
+        }
+        // A line normal to the turn axis stays at one height.
+        // At its nearest point to the axis the two derivatives of
+        // the revolution are parallel. When that point ends the
+        // generator, use the plane's regular chart all the way to
+        // the limiting circle. On either side the radius is monotone.
+        if let SheetMap::Edge {
+            curve: Curve::Line(l),
+        } = &sh.map
+            && let Motion::Turn { origin, axis, .. } = sh.motion
+            && let Some(k) = axis.unit()
+            && crate::mesh::zero_products(&[(l.dir.x, k.x), (l.dir.y, k.y), (l.dir.z, k.z)])
+        {
+            let foot = (origin - l.origin).dot(l.dir) / l.dir.norm2();
+            if (foot - sh.lo.y).abs().min((foot - sh.hi.y).abs()) * l.dir.norm() <= FIT
+                && let Some((p, u, v)) = sh.d1(sh.lo.lerp(sh.hi, 0.5))
+                && u.cross(v).dot(k) != 0.
+            {
+                let n = if u.cross(v).dot(k) > 0. { k } else { -k };
+                let frame = Frame::new(p, n, v)?;
+                return Ok((
+                    Surface::Plane(crate::geom::Plane { frame }),
+                    Chart::Fit(squared),
+                ));
+            }
         }
         if let Some(made) = Chart::edge(sh) {
             return Ok(made);
