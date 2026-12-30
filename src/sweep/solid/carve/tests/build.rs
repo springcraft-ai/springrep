@@ -1310,6 +1310,30 @@ fn an_edge_is_split_where_its_turn_changes_kind() {
 }
 
 #[test]
+fn independent_faces_keep_the_same_grazing_sheets() {
+    use crate::sweep::solid::moving::{all_sheets, serial_sheets};
+    let mut body = Brep::new();
+    while body.face_count() < 2 * super::super::SHARE {
+        let mut rod = cylinder(&Frame::WORLD, 1., 2., "rod").unwrap();
+        rod.transform(&crate::math::Transform::translation(
+            Vec3::Y * (4. * body.face_count() as f64),
+        ));
+        body.append(&rod);
+    }
+    let motion = Motion::Slide(Vec3::X + Vec3::Z);
+    let serial = serial_sheets(&body, &motion).unwrap().unwrap();
+    let spread = all_sheets(&body, &motion).unwrap().unwrap();
+    assert_eq!(serial.len(), spread.len());
+    assert!(serial.len() > body.face_count() * 2 + body.edge_ids().count());
+    for (a, b) in serial.iter().zip(spread) {
+        assert_eq!((a.owner, a.lo, a.hi), (b.owner, b.lo, b.hi));
+        for q in [a.lo, (a.lo + a.hi) * 0.5, a.hi] {
+            assert_eq!(a.d1(q), b.d1(q));
+        }
+    }
+}
+
+#[test]
 fn independent_hinges_split_in_the_same_order() {
     let make = || {
         let mut body = twisted_block();

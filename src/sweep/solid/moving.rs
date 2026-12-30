@@ -11,6 +11,8 @@ pub(super) use charmap::{ClosedForm, closed_uv, surface_jet};
 mod cusp;
 mod edges;
 mod exact;
+#[cfg(test)]
+pub(super) use exact::serial_sheets;
 pub(super) use exact::{all_sheets, parted_sheets};
 mod faces;
 mod fins;

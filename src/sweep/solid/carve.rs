@@ -142,7 +142,7 @@ const SETTLE_READS: usize = 64;
 
 /// The fewest cells a thread is dealt (see [`shared::carve_labeled`]): so many subtrees a thread
 /// even out their costs. It changes no class.
-const SHARE: usize = 32;
+pub(super) const SHARE: usize = 32;
 
 /// A carve comes to fewer wall cells than this at every level: a fail-safe on its time and its memory,
 /// held while the cells are made ([`Room`]). A sweep not settled by then is refused, naming what

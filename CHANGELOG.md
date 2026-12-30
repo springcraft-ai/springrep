@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+The experimental solid sweep can prepare grazing sheets for
+independent faces in parallel, keeping the original face order.
+
 The experimental solid sweep can locate changes in the bend
 between adjacent faces on several edges at once. It splits the
 edges in their original order.
