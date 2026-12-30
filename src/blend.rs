@@ -5587,12 +5587,14 @@ fn fillet_centre(s: &Section, radius: f64, sign: f64) -> Result<Vec2> {
         })
     };
     let line_circle = |n: Vec2, c: f64, o: Vec2, r: f64| -> Vec<Vec2> {
-        let foot = o + n * (c - n.dot(o));
-        let h2 = r * r - (c - n.dot(o)).powi(2);
-        if h2 < 0.0 {
+        let off = c - n.dot(o);
+        // Where the ball is just as wide as the solid at its thickest the two only touch, and
+        // rounding can have them miss each other by a hair.
+        if off.abs() - r > tol::LINEAR {
             return Vec::new();
         }
-        let h = h2.sqrt();
+        let foot = o + n * off;
+        let h = (r * r - off * off).max(0.0).sqrt();
         vec![foot + n.perp() * h, foot - n.perp() * h]
     };
     let cands = match (offset(0)?, offset(1)?) {
@@ -5605,11 +5607,13 @@ fn fillet_centre(s: &Section, radius: f64, sign: f64) -> Result<Vec2> {
         (Offset::Circle { o: o0, r: r0 }, Offset::Circle { o: o1, r: r1 }) => {
             let d = o1 - o0;
             let dd = d.norm();
-            if dd <= tol::LINEAR {
+            // How far one circle misses the other, beside it or inside it.
+            let gap = (dd - r0 - r1).max((r0 - r1).abs() - dd);
+            if dd <= tol::LINEAR || gap > tol::LINEAR {
                 Vec::new()
             } else {
                 let u = d * (1.0 / dd);
-                let a = (r0 * r0 - r1 * r1 + dd * dd) / (2.0 * dd);
+                let a = ((r0 * r0 - r1 * r1 + dd * dd) / (2.0 * dd)).clamp(-r0, r0);
                 line_circle(u, a + u.dot(o0), o0, r0)
             }
         }

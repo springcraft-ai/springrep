@@ -1493,7 +1493,7 @@ was run over, every sewn blend agrees to 3e-16, except the two whose ends are tr
 edge, where both ways intersect a cone or cylinder with a traced curve: 1.8e-12 in area and 5.3e-12
 in volume (a notch's chamfer) and 4.9e-11 and 1.4e-10 (the notch's round).
 
-Each piece ends where its edge does, in one of eleven ways:
+Each piece ends where its edge does, in one of twelve ways:
 
 - **On a neighbour's section.** Pieces whose edges continue each other tangentially share their end
   section exactly. Both faces can change at once, as at the foot of a chamfer passing from a flat
@@ -1550,9 +1550,9 @@ Each piece ends where its edge does, in one of eleven ways:
   upright and take or add the region between their end sections with a tool of its own. Its
   two blend faces continue the pieces' to the same crease. Chamfers of such walls take the
   same tool. Where neither construction works, refuse the miter.
-  A strip along an arc turns past its end as far as this corner needs, not by a length: with a
-  ball little smaller than the arc, its contact on the flat face runs about a circle of next to
-  no radius, round which any length would lap.
+  A strip along an arc turns past its end as far as this corner needs where a length would take it
+  most of the way round: with a ball little smaller than the arc, its contact on the flat face runs
+  about a circle of next to no radius.
 - **Crossing at a corner** ([`blend/strip.rs`](../src/blend/strip.rs)). Two pieces, both convex
   or both concave, sharing one face at a vertex of three faces, across a sharp edge between two
   plane walls that no plane mirrors (a post off the middle of a ball, or longer than it is wide; a
