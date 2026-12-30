@@ -1304,8 +1304,9 @@ blend face carries the names of the pair that reached it. At a kink the two piec
 corner of two named edges: the pieces meet in a miter by default. Kinked away from their
 material over a concave upright, two rounds run past it to their common crease; with
 `corner_other: Sweep` the ball turns around the upright instead. Kinked toward their material,
-each piece ends on its own section at the vertex and the two cut one after the other, so the
-solid loses the larger cut where they overlap. An edge two
+each piece ends on its own section at the vertex, or past it where the edge between leaning
+walls runs on past that section, and the two cut one after the other, so the solid loses the
+larger cut where they overlap. An edge two
 pairs pick is blended once, its face named for both. An exact pair takes only the edges where faces
 carrying the two names themselves meet, not every face on their surfaces: where a boss's underside
 lies on the block's top plane, the pair of the boss's side and the underside picks the convex edge

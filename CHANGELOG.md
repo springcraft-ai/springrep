@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+A fillet or chamfer along a rim that kinks slightly toward its material, between
+walls that lean out, takes the whole corner. Past the end of the rim a wedge as deep as
+the blend and up to a few hundredths of a mm wide was left standing, in a solid that
+`check` passes.
+
 A fillet or chamfer of a flat face's rim is mitered where a round bump meets a
 straight side at an inward corner. It was refused as running past the rim or over
 a hole, as two round bumps were, though what cut it lay beyond the point where the

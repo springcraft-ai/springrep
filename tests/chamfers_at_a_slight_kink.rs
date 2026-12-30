@@ -1,0 +1,279 @@
+//! Chamfers and fillets along a rim whose sides meet at a slight kink, as a line and an arc do
+//! whose ends were rounded to a few decimals: an inward or an outward corner of 1e-7 to 0.3 rad.
+//! The two blends at a kink meet on one edge, with no face between them.
+//!
+//! A level section of the blended plate is its outline moved in: a line to a parallel line, an arc
+//! to one about the same center, each run on or cut back to where it crosses the next. A chamfer
+//! set back `a` on the top and `b` on the walls moves it by `a·(1 − h/b)` at the depth `h`, a
+//! fillet of radius `r` by `r·(1 − cos φ)` at `r·(1 − sin φ)`, and walls that lean out by `α` move
+//! it out by `h·tan α`. The section's area is Green's theorem's, and the volume its integral over
+//! the depth, by Simpson's rule.
+
+use std::f64::consts::{FRAC_PI_2, TAU};
+
+use springrep::{
+    blend::{EdgeName, chamfer_two_named, fillet},
+    check, edit,
+    math::{Frame, Vec2},
+    measure,
+    profile::{NamedSegment, Profile, Segment},
+    sweep::extrude,
+    topo::Brep,
+};
+
+const HEIGHT: f64 = 8.0;
+
+/// A side of an outline: a line of a length, or an arc of a radius that turns by an angle, to the
+/// left where it is positive.
+#[derive(Clone, Copy)]
+enum Side {
+    Line(f64),
+    Arc(f64, f64),
+}
+use Side::{Arc, Line};
+
+fn unit(angle: f64) -> Vec2 {
+    Vec2::new(angle.cos(), angle.sin())
+}
+
+/// The outline that runs from the origin along `x`, its material on the left, through `sides`, each
+/// after a turn inward, to the right, by the kink given with it; closed by three lines round the
+/// back, the first 6 long and square to the last side, and the last down onto the first side's
+/// start.
+fn outline(sides: &[(f64, Side)]) -> Vec<Segment> {
+    let (mut p, mut heading) = (Vec2::ZERO, 0.0);
+    let mut out = Vec::new();
+    for &(kink, side) in sides {
+        heading -= kink;
+        let segment = match side {
+            Line(length) => Segment::Line {
+                a: p,
+                b: p + unit(heading) * length,
+            },
+            Arc(radius, sweep) => {
+                let start = heading - FRAC_PI_2 * sweep.signum();
+                heading += sweep;
+                Segment::Arc {
+                    center: p - unit(start) * radius,
+                    radius,
+                    start,
+                    sweep,
+                }
+            }
+        };
+        p = segment.end();
+        out.push(segment);
+    }
+    let corners = [
+        p,
+        p + unit(heading + FRAC_PI_2) * 6.0,
+        Vec2::new(0.0, 26.0),
+        Vec2::ZERO,
+    ];
+    out.extend(
+        corners
+            .windows(2)
+            .map(|w| Segment::Line { a: w[0], b: w[1] }),
+    );
+    out
+}
+
+/// Outlines whose neighboring sides are kinked inward by `k`: a line and a round, a line and a
+/// hollow, two arcs that bend one way and two that bend either way, and two lines.
+fn kinked(k: f64) -> [(&'static str, Vec<Segment>); 5] {
+    let sides = |a, b, c| outline(&[(0.0, a), (k, b), (k, c)]);
+    [
+        ("round", sides(Line(12.0), Arc(5.0, 1.2), Line(9.0))),
+        ("hollow", sides(Line(12.0), Arc(5.0, -0.5), Line(9.0))),
+        ("arcs", sides(Arc(30.0, 0.4), Arc(6.0, 0.8), Line(6.0))),
+        ("waves", sides(Arc(8.0, 0.9), Arc(6.0, -0.8), Line(6.0))),
+        ("lines", outline(&[(0.0, Line(12.0)), (k, Line(9.0))])),
+    ]
+}
+
+/// How far `p` lies in from `side`, and the direction that grows in.
+fn inside(side: &Segment, p: Vec2) -> (f64, Vec2) {
+    match *side {
+        Segment::Line { a, b } => {
+            let n = (b - a).perp() * (1.0 / a.dist(b));
+            ((p - a).dot(n), n)
+        }
+        Segment::Arc {
+            center,
+            radius,
+            sweep,
+            ..
+        } => {
+            let out = (p - center) * (1.0 / p.dist(center));
+            let left = sweep.signum();
+            ((radius - p.dist(center)) * left, out * -left)
+        }
+        _ => unreachable!("lines and arcs"),
+    }
+}
+
+/// The area of `outline` moved in by `x`: each two sides cross where both lie `x` away, by Newton's
+/// method from `x` in from their vertex, which lies nearer that crossing than a line and an arc's
+/// other one.
+fn moved_in(outline: &[Segment], x: f64) -> f64 {
+    let n = outline.len();
+    let corners: Vec<Vec2> = (0..n)
+        .map(|i| {
+            let (a, b) = (&outline[(i + n - 1) % n], &outline[i]);
+            let v = b.start();
+            let mut p = v + (inside(a, v).1 + inside(b, v).1) * (0.5 * x);
+            for _ in 0..50 {
+                let ((da, na), (db, nb)) = (inside(a, p), inside(b, p));
+                let (ra, rb) = (x - da, x - db);
+                let turn = na.cross(nb);
+                p = p + Vec2::new(ra * nb.y - rb * na.y, rb * na.x - ra * nb.x) * (1.0 / turn);
+            }
+            p
+        })
+        .collect();
+    (0..n)
+        .map(|i| {
+            let (p, q) = (corners[i], corners[(i + 1) % n]);
+            match outline[i] {
+                Segment::Arc { center, sweep, .. } => {
+                    let (u, w) = (p - center, q - center);
+                    let turn = u.cross(w).atan2(u.dot(w));
+                    let turn = turn + TAU * ((sweep - turn) / TAU).round();
+                    0.5 * (u.dot(u) * turn + center.cross(q - p))
+                }
+                _ => 0.5 * p.cross(q),
+            }
+        })
+        .sum()
+}
+
+/// ∫ₐᵇ f by Simpson's rule on 400 panels.
+fn integral(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+    const N: usize = 400;
+    let sum: f64 = (0..=N)
+        .map(|k| {
+            let weight = match k {
+                0 | N => 1.0,
+                k if k % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            weight * f(a + (b - a) * k as f64 / N as f64)
+        })
+        .sum();
+    sum * (b - a) / (3 * N) as f64
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Blend {
+    /// Set back on the end of the plate and on its walls.
+    Chamfer(f64, f64),
+    Fillet(f64),
+}
+use Blend::{Chamfer, Fillet};
+
+/// The prism on `outline`, its walls leaning out by `lean` below the top.
+fn plate(outline: &[Segment], lean: f64, at: &Frame) -> Brep {
+    let sides = outline
+        .iter()
+        .enumerate()
+        .map(|(i, s)| NamedSegment::new(s.clone(), format!("s{i}")))
+        .collect();
+    let plate = extrude(&Profile::outline(sides), at, HEIGHT, "p").unwrap();
+    if lean == 0.0 {
+        return plate;
+    }
+    let wall = |i: usize| {
+        plate.face_ids().find(|&f| {
+            plate
+                .face(f)
+                .names
+                .iter()
+                .any(|n| n.face == format!("s{i}"))
+        })
+    };
+    let walls: Vec<_> = (0..outline.len()).map(|i| wall(i).unwrap()).collect();
+    edit::draft(&plate, &walls, &at.translated(at.z * HEIGHT), lean).unwrap()
+}
+
+/// What `blend` all round the top of [`plate`] leaves of it. A fillet's ball lies `r` below the top
+/// and `r` in from the wall, so `r/tan(π/4 + α/2)` in from the rim.
+fn left(outline: &[Segment], lean: f64, blend: Blend) -> f64 {
+    let (deep, blended) = match blend {
+        Chamfer(a, b) => {
+            let (deep, out) = (b * lean.cos(), a + b * lean.sin());
+            let level = |h: f64| moved_in(outline, a - out * h / deep);
+            (deep, integral(level, 0.0, deep))
+        }
+        Fillet(r) => {
+            let (center, end) = (r / (0.5 * (FRAC_PI_2 + lean)).tan(), FRAC_PI_2 - lean);
+            let level = |t: f64| moved_in(outline, center - r * t.sin()) * r * t.sin();
+            (r * (1.0 - end.cos()), integral(level, 0.0, end))
+        }
+    };
+    blended + integral(|h| moved_in(outline, -h * lean.tan()), deep, HEIGHT)
+}
+
+/// Asserts that `out` is sound, has `faces` faces and holds `volume`.
+fn assert_holds(what: &str, out: springrep::Result<Brep>, faces: usize, volume: f64) {
+    let out = out.unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert!(check::check(&out).is_empty(), "{what}");
+    assert_eq!(out.face_count(), faces, "{what}");
+    let got = measure::volume(&out);
+    assert!(
+        (got - volume).abs() <= 2e-9 * volume,
+        "{what}: volume {got}, not {volume}"
+    );
+}
+
+/// `blend` along the rim of `face` with each of `outline`'s walls, or of each of several faces.
+fn blended(
+    body: &Brep,
+    outline: &[Segment],
+    faces: &[&str],
+    blend: Blend,
+) -> springrep::Result<Brep> {
+    let walls: Vec<String> = (0..outline.len()).map(|i| format!("p.s{i}")).collect();
+    let rims: Vec<(&str, &str)> = faces
+        .iter()
+        .flat_map(|&face| walls.iter().map(move |wall| (face, wall.as_str())))
+        .collect();
+    match blend {
+        Chamfer(a, b) => {
+            let name = |&(a, b)| EdgeName { a, b, exact: false };
+            let rims: Vec<_> = rims.iter().map(name).collect();
+            chamfer_two_named(body, &rims, a, b, "c")
+        }
+        Fillet(r) => fillet(body, &rims, r, "f"),
+    }
+}
+
+/// Asserts that `blend` all round the top of [`plate`] builds one face to each wall, and leaves
+/// what its sections do.
+fn assert_blends(what: &str, outline: &[Segment], lean: f64, blend: Blend) {
+    let body = plate(outline, lean, &Frame::WORLD);
+    assert_holds(
+        &format!("{what}, leaning {lean}, {blend:?}"),
+        blended(&body, outline, &["p.end"], blend),
+        body.face_count() + outline.len(),
+        left(outline, lean, blend),
+    );
+}
+
+#[test]
+fn nothing_is_left_standing_past_a_slight_outward_kink_between_walls_that_lean_out() {
+    // The edge between the walls runs on past the end of either rim, by up to 0.02 mm here. A
+    // blend ended on the plane square to its rim there left the wedge past it standing, in a
+    // solid the checker passes.
+    for kink in [0.01, 0.04] {
+        for (name, outline) in kinked(-kink) {
+            for blend in [Chamfer(0.4, 1.5), Chamfer(1.0, 0.5), Fillet(0.3)] {
+                assert_blends(
+                    &format!("{name} kinked out by {kink}"),
+                    &outline,
+                    0.3,
+                    blend,
+                );
+            }
+        }
+    }
+}

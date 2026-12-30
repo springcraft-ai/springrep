@@ -2773,15 +2773,19 @@ fn blend_settled(
                 // Convex pieces over a convex edge between their walls, at a kink too slight for
                 // either to run on through the other's wall by a measure its tangent plane gives:
                 // each runs to its own edge's end, on the plane through the vertex square to its
-                // edge, its section's own plane there. Past the kink the two half-spaces overlap,
-                // and the pieces cut one after the other take the deeper of the two there, which
-                // is the two trimmed against each other; what either would take past its own end
-                // lies in the air beyond the other's wall.
+                // edge, its section's own plane there, or as far past it as the edge between
+                // leaning walls runs on. Past the kink the two half-spaces overlap, and the pieces
+                // cut one after the other take the deeper of the two there, which is the two
+                // trimmed against each other; what either would take past its own end lies in the
+                // air beyond the other's wall.
                 let size = outlines[*i].radius.max(outlines[*j].radius);
                 if let Some(upright) = kinked_into_air(body, &picked, &sections, (*i, *j), v, size)
                 {
-                    ends[*i][ei] = End::Trim(own_end(body, &picked[*i], v)?);
-                    ends[*j][ej] = End::Trim(own_end(body, &picked[*j], v)?);
+                    let end = |k: usize| {
+                        end_past_upright(body, &picked[k], &sections[k], v, upright, size)
+                    };
+                    ends[*i][ei] = End::Trim(end(*i)?);
+                    ends[*j][ej] = End::Trim(end(*j)?);
                     // Below a glancing angle the two rounds' crease can be built outright too.
                     if glancing(body, &picked, (*i, *j), v) {
                         closes[*i][ei] = Some(strip::Close::Kink {
@@ -7591,6 +7595,43 @@ fn own_end(body: &Brep, pk: &Picked, v: VertexId) -> Result<Clip> {
         .ok_or_else(|| Error::Numerical("an edge with no tangent".into()))?;
     Ok(Clip::Plane {
         origin: body.vertex(v).point,
+        keep,
+    })
+}
+
+/// [`own_end`] beside an `upright` between the piece's wall and the next one's, moved on to
+/// where that edge comes within a depth of `size`. An upright between walls that lean outward runs
+/// on past the plane through `v`, and two pieces ending on theirs would leave the wedge between.
+fn end_past_upright(
+    body: &Brep,
+    pk: &Picked,
+    s: &Section,
+    v: VertexId,
+    upright: EdgeId,
+    size: f64,
+) -> Result<Clip> {
+    let end = own_end(body, pk, v)?;
+    let Clip::Plane { origin, keep } = end else {
+        unreachable!("an edge's own end is a plane");
+    };
+    // Twice what its tangent runs on by, as it may curve.
+    let past = 2.0 * size * leaving(body, upright, v).map_or(0.0, |along| -along.dot(keep));
+    if past <= tol::LINEAR {
+        return Ok(end);
+    }
+    // Round an arc the piece stops at once on a plane through its axis, where on any other it runs
+    // past and is trimmed, which one that is most of a circle has no room for.
+    if let Path::Ring { circle, .. } = s.path {
+        let k = end_index(body, pk.edge, v);
+        let origin = ring_point(s, k, past / s.p.x, s.p);
+        let onward = circle.z.cross(origin - circle.origin).unit_or_zero();
+        return Ok(Clip::Plane {
+            origin,
+            keep: if k == 1 { -onward } else { onward },
+        });
+    }
+    Ok(Clip::Plane {
+        origin: origin - keep * past,
         keep,
     })
 }
