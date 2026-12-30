@@ -10,6 +10,14 @@ struct Spiral {
     rate: f64,
 }
 
+struct MatchedWall {
+    index: usize,
+    reversed: bool,
+    reach: f64,
+    model: Spiral,
+    errors: [f64; 2],
+}
+
 impl Wall<'_> {
     // On each knot span interpolate the difference at eight Chebyshev
     // roots. The spline contributes no eighth derivative. The norm of
@@ -184,7 +192,7 @@ impl Wall<'_> {
         rise: f64,
         corners: [[f64; 2]; 4],
         limit: f64,
-    ) -> Option<(usize, bool, f64)> {
+    ) -> Option<MatchedWall> {
         if !axis.is_finite()
             || ![base, slope, rise, limit].into_iter().all(f64::is_finite)
             || rise <= 0.
@@ -228,10 +236,10 @@ impl Wall<'_> {
                 if p.dist(first) > limit {
                     continue;
                 }
-                let Some([position, _]) = self.correspondence(&model) else {
+                let Some(errors) = self.correspondence(&model) else {
                     continue;
                 };
-                let Some(reach) = model.section_bound(self.ends, position) else {
+                let Some(reach) = model.section_bound(self.ends, errors[0]) else {
                     continue;
                 };
                 if reach > limit {
@@ -240,7 +248,13 @@ impl Wall<'_> {
                 if hit.is_some() {
                     return None;
                 }
-                hit = Some((i, reverse, reach));
+                hit = Some(MatchedWall {
+                    index: i,
+                    reversed: reverse,
+                    reach,
+                    model,
+                    errors,
+                });
             }
         }
         hit

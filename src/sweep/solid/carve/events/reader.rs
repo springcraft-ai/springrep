@@ -212,12 +212,12 @@ fn ring(
                 if wall.ends != ends {
                     return None;
                 }
-                let (i, rev, reach) =
-                    wall.candidate(axis, base, slope, rise, corners, tol::LINEAR)?;
+                let matched = wall.candidate(axis, base, slope, rise, corners, tol::LINEAR)?;
+                let (i, rev) = (matched.index, matched.reversed);
                 if labels[i].replace(f).is_some() {
                     return None;
                 }
-                errors[i] = reach;
+                errors[i] = matched.reach;
                 for &id in &body.lp(lp).coedges {
                     let co = body.coedge(id);
                     if matches!(co.pcurve, PCurve::Affine { .. }) {
@@ -230,6 +230,21 @@ fn ring(
                             return None;
                         }
                         errors[i] = errors[i].max(gap);
+                    } else {
+                        let mate = body.lp(body.coedge(body.partner(id)?).lp).face;
+                        let Surface::Plane(p) = &body.face(mate).surface else {
+                            return None;
+                        };
+                        let x = p.frame.origin.x;
+                        let gap = cap_rail(
+                            body,
+                            id,
+                            &matched.model,
+                            x,
+                            [corners[i], corners[(i + 1) % 4]],
+                            x == ends.hi,
+                        )?;
+                        errors[i] = errors[i].max(matched.foot_bound(&wall, gap)?);
                     }
                 }
             }
@@ -323,15 +338,6 @@ fn ring(
             } else {
                 2 + caps.iter().position(|&x| x == Some(mate))?
             };
-            if j >= 2 && matches!(body.face(face?).surface, Surface::Nurbs(_)) {
-                let x = if j == 3 { ends.hi } else { ends.lo };
-                let gap = cap_rail(body, id, &sh, x, [corners[i], corners[(i + 1) % 4]], j == 3)?;
-
-                if gap > tol::LINEAR {
-                    return None;
-                }
-                errors[i] = errors[i].max(gap);
-            }
             if seen[j] {
                 return None;
             }

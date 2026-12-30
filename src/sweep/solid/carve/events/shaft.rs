@@ -13,6 +13,7 @@ use crate::{
 
 include!("spiral.rs");
 include!("reader.rs");
+include!("feet.rs");
 
 fn bounded(v: Iv) -> bool {
     v.lo.is_finite() && v.hi.is_finite() && v.lo <= v.hi
@@ -680,9 +681,12 @@ fn a_clipped_screw_keeps_both_projected_end_images() {
             // the shaft. Each corner gives (radius offset, x - angle).
             let corners = [[-0.5, -0.375], [-0.5, 0.375], [0.5, 0.375], [0.5, -0.375]];
             let read = |corners, rise| wall.candidate(axis, 1.5, 0., rise, corners, tol::LINEAR);
-            let (index, _, gap) = read(corners, 1.).unwrap();
+            let matched = read(corners, 1.).unwrap();
+            let index = matched.index;
             assert_eq!(index, if start > 0. { 1 } else { 3 });
-            assert!(gap < tol::LINEAR);
+            assert!(matched.reach < tol::LINEAR);
+            assert!(matched.foot_bound(&wall, tol::LINEAR).is_none());
+            assert!(matched.foot_bound(&wall, 0.).unwrap() < tol::LINEAR);
             assert!(read(corners, 2.).is_none());
             let mut shifted = corners;
             for corner in &mut shifted {
@@ -691,8 +695,7 @@ fn a_clipped_screw_keeps_both_projected_end_images() {
             assert!(read(shifted, 1.).is_none());
             let mut reversed = corners;
             reversed.reverse();
-            let (other, _, _) = read(reversed, 1.).unwrap();
-            assert_eq!(other, index);
+            assert_eq!(read(reversed, 1.).unwrap().index, index);
             assert!(band.lo <= 2. - start && band.hi >= 4. - start);
             assert!(range.start > 0 && range.end < n.counts().0);
             strips += 1;
