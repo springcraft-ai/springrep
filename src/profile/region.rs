@@ -7,7 +7,7 @@ use std::f64::consts::{PI, TAU};
 
 use super::{NamedSegment, Names, Profile, ProfileLoop, Segment};
 use crate::{
-    error::{Error, Result},
+    error::{Error, Result, invalid},
     math::Vec2,
     tol,
 };
@@ -436,6 +436,34 @@ impl Region {
             round_corner(&mut self.loops[li], i, radius, a, b)?;
             done += 1;
         }
+    }
+
+    /// Rounds the corner at `p` with an arc of `radius` tangent to both edges.
+    /// Errors unless exactly one corner lies within the linear tolerance of `p`.
+    pub fn fillet_at(&mut self, p: Vec2, radius: f64) -> Result<()> {
+        if !(radius.is_finite() && radius > tol::LINEAR) {
+            return invalid("a fillet's radius must be finite and above the linear tolerance");
+        }
+        let mut found = None;
+        for (li, lp) in self.loops.iter().enumerate() {
+            let n = lp.segs.len();
+            for i in 0..n {
+                let (a, b) = (&lp.segs[(i + n - 1) % n].geom, &lp.segs[i].geom);
+                if n > 1
+                    && b.start().dist(p) <= tol::LINEAR
+                    && a.tangent(1.0).dist(b.tangent(0.0)) > tol::ANGULAR
+                {
+                    if found.is_some() {
+                        return invalid(format!("more than one corner at ({}, {})", p.x, p.y));
+                    }
+                    found = Some((li, i));
+                }
+            }
+        }
+        let Some((li, i)) = found else {
+            return invalid(format!("no corner at ({}, {})", p.x, p.y));
+        };
+        round_corner(&mut self.loops[li], i, radius, "one edge", "the next")
     }
 
     /// The region grown by `d` all round (shrunk when negative), each corner it grows round
