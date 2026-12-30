@@ -15,6 +15,7 @@
 //! This uses the specified winding, never a rounded ratio of speeds.
 use crate::numeric::iv::Iv;
 use std::f64::consts::TAU;
+include!("stationary.rs");
 
 struct Band {
     turns: i32,
