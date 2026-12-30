@@ -527,7 +527,9 @@ that touches itself along an edge, and a check without the search for crossings 
 structure) take the volume integral.
 
 Every operation runs the checker on its result and returns `Error::InvalidResult` instead of a
-broken solid. Booleans and blends must keep that contract.
+broken solid, except that a block, cylinder, ball or ring torus is taken as sound where its frame
+and sizes prove it ([`primitive.rs`](../src/primitive.rs), `sound_by_construction`). Booleans and
+blends must keep that contract.
 
 `check::check_each` holds the solids of an arena to the same rules one at a time: vertices of
 different solids may lie within `LINEAR` of each other. That is the contract of a STEP import, whose

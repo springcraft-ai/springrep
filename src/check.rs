@@ -521,9 +521,30 @@ pub(crate) fn check_to_first_in(ctx: &Ctx, b: &Brep) -> Result<Vec<Issue>> {
     remembered(ctx, b, false, true, false, true, true, true)
 }
 
+/// The bit [`check`] records in an arena it finds sound.
+const CHECK_BIT: u64 = 1 << 0b010101;
+
+fn has_pole(b: &Brep, f: FaceId) -> bool {
+    b.face(f).loops.iter().any(|&lp| {
+        b.lp(lp)
+            .coedges
+            .iter()
+            .any(|&c| b.edge(b.coedge(c).edge).is_degenerate())
+    })
+}
+
+/// Records what [`check`] does of an arena it finds sound, for a caller that has proved `b` so by
+/// how it was built: the arena's record, and that the loops of each face without a pole are. The
+/// caller states that proof where it calls this.
+pub(crate) fn record_sound(b: &Brep) {
+    for f in b.face_ids().filter(|&f| !has_pole(b, f)) {
+        let _ = b.memo(f).clean.set(());
+    }
+    b.sound().fetch_or(CHECK_BIT, Ordering::Release);
+}
+
 /// Whether `b` already carries a recorded solid-validity bit from [`check`] or [`check_to_first_in`].
 pub(crate) fn is_sound_solid(b: &Brep) -> bool {
-    const CHECK_BIT: u64 = 1 << 0b010101;
     const FIRST_BIT: u64 = 1 << 0b010111;
     (b.sound().load(std::sync::atomic::Ordering::Acquire) & (CHECK_BIT | FIRST_BIT)) != 0
 }
@@ -874,12 +895,7 @@ fn checked_in(
         // A face's own geometry, once found sound, stays sound while the memo lives. A pole's
         // vertex is not part of that geometry, so a face with one is sampled every time.
         let memo = b.memo(f);
-        let has_pole = face.loops.iter().any(|&lp| {
-            b.lp(lp)
-                .coedges
-                .iter()
-                .any(|&c| b.edge(b.coedge(c).edge).is_degenerate())
-        });
+        let has_pole = has_pole(b, f);
         let sampled = has_pole || memo.clean.get().is_none();
         let before = found.get();
         for (li, &lp) in face.loops.iter().enumerate() {

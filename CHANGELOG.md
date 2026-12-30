@@ -45,6 +45,9 @@ faces, a tolerant read also keeps a file's pcurve where it starts within the
 shared vertex's tolerance of the pcurve before it, rather than projecting
 across a turn inside that tolerance (#1088).
 
+Blocks, cylinders, balls and ring tori are now built without a run of the
+checker where their frame and sizes already prove them sound (#1129).
+
 Walls extruded from pieces of one spline and merged by `unify` or a boolean
 are swept from a curve as long as the merged face, so the body can be cut,
 offset and written to STEP again. Such a body was refused, or as a tool could

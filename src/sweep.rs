@@ -730,7 +730,7 @@ fn hull_distance(pts: &[Vec2]) -> Option<f64> {
     )
 }
 
-fn finish(b: Brep) -> Result<Brep> {
+pub(crate) fn finish(b: Brep) -> Result<Brep> {
     let issues = check::check(&b);
     if issues.is_empty() {
         Ok(b)

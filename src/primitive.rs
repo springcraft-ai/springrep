@@ -9,11 +9,12 @@ pub use slab::slab;
 use std::f64::consts::{PI, TAU};
 
 use crate::Result;
+use crate::check;
 use crate::edit::{Affine, affine};
 use crate::error::invalid;
 use crate::math::{Frame, Vec2, Vec3};
 use crate::profile::{NamedSegment, Profile, ProfileLoop, Segment};
-use crate::sweep::{extrude, revolve};
+use crate::sweep::{extrude_unchecked, finish, revolve_unchecked};
 use crate::tol;
 use crate::topo::Brep;
 
@@ -27,10 +28,42 @@ fn one(segments: Vec<NamedSegment>) -> Profile {
     }
 }
 
-/// Revolves a meridian, drawn with x out from the frame's z axis and y along it, a whole turn.
+/// Revolves a meridian, drawn with x out from the frame's z axis and y along it, a whole turn,
+/// without the check of its result.
 fn turned(meridian: &Profile, frame: &Frame, feature: &str) -> Result<Brep> {
     let plane = Frame::new(frame.origin, -frame.y, frame.x)?;
-    revolve(meridian, &plane, frame.origin, frame.z, TAU, feature)
+    revolve_unchecked(meridian, &plane, frame.origin, frame.z, TAU, feature)
+}
+
+fn finish_primitive(b: Brep, frame: &Frame, sizes: &[f64]) -> Result<Brep> {
+    if !sound_by_construction(frame, sizes) {
+        return finish(b);
+    }
+    check::record_sound(&b);
+    Ok(b)
+}
+
+/// Whether the checker finds nothing in a block, cylinder, ball or ring torus on `frame`. On an
+/// orthonormal frame and without rounding, no two of its vertices, edges and faces that do not
+/// meet are nearer each other than the least of `sizes`, and it reaches no farther from the
+/// frame's origin than twice their sum.
+///
+/// Its faces are joined and turned the same way at any size, and its edges are exact curves of
+/// its faces' exact surfaces. That leaves how far the frame's skew and rounding, 32 ulps being
+/// ample for the few products and sums behind a point, can move a point: `off`. It must be small
+/// beside the tolerance, for edges to lie on their faces and end at their vertices, and parts that
+/// it moves toward each other must stay farther apart than the checker takes for a meeting. A
+/// frame or a size that is not finite fails.
+fn sound_by_construction(frame: &Frame, sizes: &[f64]) -> bool {
+    let Frame { origin, x, y, z } = *frame;
+    let skew =
+        (x.dot(x) - 1.0).abs() + (y.dot(y) - 1.0).abs() + x.dot(y).abs() + (z - x.cross(y)).norm();
+    let farthest = origin.norm() + 2.0 * sizes.iter().sum::<f64>();
+    let off = (skew + 32.0 * f64::EPSILON) * farthest;
+    off <= 0.1 * tol::LINEAR
+        && sizes
+            .iter()
+            .all(|&s| s - 2.0 * off > check::REACH * tol::LINEAR)
 }
 
 /// The block from the frame's origin out along its axes by `size`; its faces are `start`, `end`,
@@ -40,7 +73,8 @@ pub fn block(frame: &Frame, size: Vec3, feature: &str) -> Result<Brep> {
         return invalid("a block's sizes must be positive");
     }
     let base = Profile::rect(Vec2::new(size.x / 2.0, size.y / 2.0), size.x, size.y);
-    extrude(&base, frame, size.z, feature)
+    let b = extrude_unchecked(&base, frame, size.z, feature)?;
+    finish_primitive(b, frame, &size.to_array())
 }
 
 /// The cylinder about the frame's z axis from its origin up by `height`; its faces are `start`,
@@ -49,12 +83,9 @@ pub fn cylinder(frame: &Frame, radius: f64, height: f64, feature: &str) -> Resul
     if radius <= 0.0 || height <= 0.0 {
         return invalid("a cylinder's radius and height must be positive");
     }
-    extrude(
-        &Profile::circle(Vec2::ZERO, 2.0 * radius),
-        frame,
-        height,
-        feature,
-    )
+    let base = Profile::circle(Vec2::ZERO, 2.0 * radius);
+    let b = extrude_unchecked(&base, frame, height, feature)?;
+    finish_primitive(b, frame, &[radius, height])
 }
 
 /// The ball about the frame's origin, its poles on the frame's z axis; its one face is `skin`.
@@ -80,7 +111,7 @@ pub fn sphere(frame: &Frame, radius: f64, feature: &str) -> Result<Brep> {
             "axis",
         ),
     ]);
-    turned(&half, frame, feature)
+    finish_primitive(turned(&half, frame, feature)?, frame, &[radius])
 }
 
 /// The solid ellipsoid about the frame's origin, its semi-axes `radii.x`, `radii.y` and `radii.z`
@@ -121,7 +152,8 @@ pub fn torus(frame: &Frame, major: f64, minor: f64, feature: &str) -> Result<Bre
     if minor <= 0.0 || major <= minor {
         return invalid("a torus's tube must be positive and clear of its axis");
     }
-    turned(&tube(major, minor), frame, feature)
+    let b = turned(&tube(major, minor), frame, feature)?;
+    finish_primitive(b, frame, &[minor, major - minor])
 }
 
 /// The solid horn torus about the frame's z axis: the tube of radius `radius` about a centre circle
@@ -131,7 +163,7 @@ pub fn horn_torus(frame: &Frame, radius: f64, feature: &str) -> Result<Brep> {
     if radius <= 0.0 {
         return invalid("a horn torus's radius must be positive");
     }
-    turned(&tube(radius, radius), frame, feature)
+    finish(turned(&tube(radius, radius), frame, feature)?)
 }
 
 /// The solid spindle torus about the frame's z axis, its tube's centre circle `major` from the axis
@@ -155,7 +187,7 @@ pub fn spindle_torus(frame: &Frame, major: f64, minor: f64, feature: &str) -> Re
         named(arc, "tube"),
         named(Segment::Line { a: top, b: -top }, "axis"),
     ]);
-    turned(&outline, frame, feature)
+    finish(turned(&outline, frame, feature)?)
 }
 
 /// The meridian disk of a torus: the circle of radius `minor` about (`major`, 0).
@@ -192,13 +224,12 @@ pub fn cone(frame: &Frame, bottom: f64, top: f64, height: f64, feature: &str) ->
         };
         named(line, names[i])
     });
-    turned(&one(sides.collect()), frame, feature)
+    finish(turned(&one(sides.collect()), frame, feature)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::check;
 
     // The checker's search of a solid's faces leaves those that share an edge in `beside`. A ball
     // and a ring torus have one face each, so of them it shows nothing.
