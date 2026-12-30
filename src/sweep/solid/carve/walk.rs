@@ -8676,6 +8676,24 @@ impl Net<'_> {
             let velocity = tw.at(o);
             let travel = tw.omega.norm();
             let spherical = self.flat_parallel(s).is_none();
+            // At exactly one diameter the two end disks touch at
+            // a single point. Every chord parallel to the slide
+            // is then covered, including the longest one. No inner
+            // arc bounds the plane. Prove equality before discarding
+            // that arc: rounding the length can hide a thin lens.
+            let diameter = 2. * t.major;
+            let tangent = travel == 0.
+                && crate::mesh::zero_products(&[
+                    (velocity.x, velocity.x),
+                    (velocity.y, velocity.y),
+                    (velocity.z, velocity.z),
+                    (-diameter, diameter),
+                ])
+                && crate::mesh::zero_products(&[
+                    (velocity.x, t.frame.z.x),
+                    (velocity.y, t.frame.z.y),
+                    (velocity.z, t.frame.z.z),
+                ]);
             if spherical {
                 if travel == 0. || !matches!(self.carve.motion, crate::sweep::Motion::Turn { .. }) {
                     continue;
@@ -8692,7 +8710,7 @@ impl Net<'_> {
                 }
             } else if travel == 0. {
                 if velocity.norm() <= tol::LINEAR
-                    || (velocity.norm() - 2. * t.major).abs() <= tol::LINEAR
+                    || (!tangent && (velocity.norm() - diameter).abs() <= tol::LINEAR)
                 {
                     continue;
                 }
@@ -8764,7 +8782,7 @@ impl Net<'_> {
                             return Err(unsupported("short orbit arc"));
                         }
                         if rate < 0. {
-                            if travel != 0. {
+                            if travel != 0. || tangent {
                                 continue;
                             }
                             let gap = (arm + direction).norm() - t.major;

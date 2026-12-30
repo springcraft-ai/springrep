@@ -14,6 +14,10 @@ STEP export keeps a circular extrusion's profile on the half
 used by the face when its rulings see the circle nearly edge on.
 The half circle is written as an exact rational spline.
 
+The experimental sweep closes the last chord of a ring slid by
+one core diameter. A cylinder tangent to the core can meet the
+ring along an exact meridian where the trims bound its outer half.
+
 The experimental solid sweep keeps the two flat faces and two
 rounded walls of a ring turned fully about a parallel axis when
 the swept tube stays clear of that axis.
