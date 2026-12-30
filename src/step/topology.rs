@@ -191,10 +191,27 @@ fn without_split(mut raw: Raw, splits: &HashMap<usize, [usize; 2]>) -> Raw {
 
 /// Whether the stretch of `c` between the points nearest `a` and `b` is no longer than
 /// [`tol::LINEAR`], where `c` does not close: on a closed curve two coincident ends bound either
-/// none of it or all of it, and the edge is read as all of it.
-fn no_length(c: &Curve, a: Point3, b: Point3) -> bool {
+/// none of it or all of it, and the edge is read as all of it. When `same_vertex` is true (the
+/// edge already names one vertex at both ends), a bounded curve whose ends meet that vertex
+/// within `0.1 * full_len` (well inside `tolerate`'s `MAX_SHARE` budget) is also treated as
+/// closed so tolerant closed B-spline rings are not deleted as zero-length stubs.
+fn no_length(c: &Curve, a: Point3, b: Point3, same_vertex: bool) -> bool {
     let (d0, d1) = c.domain();
-    let closes = d0.is_finite() && d1.is_finite() && c.eval(d0).dist(c.eval(d1)) <= tol::LINEAR;
+    let closes = d0.is_finite() && d1.is_finite() && {
+        let p0 = c.eval(d0);
+        let p1 = c.eval(d1);
+        if p0.dist(p1) <= tol::LINEAR {
+            true
+        } else if same_vertex {
+            let end_gap = p0.dist(a).max(p1.dist(b)).min(p0.dist(b).max(p1.dist(a)));
+            let full_at = |k: usize| c.eval(d0 + (d1 - d0) * k as f64 / 16.0);
+            let full_len: f64 = (0..16).map(|k| full_at(k).dist(full_at(k + 1))).sum();
+            let cap = 0.1 * full_len;
+            full_len > 10.0 * tol::LINEAR && p0.dist(p1) <= cap && end_gap <= cap
+        } else {
+            false
+        }
+    };
     if c.period().is_some() || closes {
         return false;
     }
@@ -278,7 +295,12 @@ fn join_contacts(mut raw: Raw) -> Raw {
         .iter()
         .map(|e| {
             root(&mut parent, e.start) == root(&mut parent, e.end)
-                && no_length(&e.curve, raw.points[e.start], raw.points[e.end])
+                && no_length(
+                    &e.curve,
+                    raw.points[e.start],
+                    raw.points[e.end],
+                    e.start == e.end,
+                )
         })
         .collect();
     if joined {
@@ -2864,6 +2886,200 @@ fn splitting_a_tolerant_edge_keeps_its_pcurve_choices_in_builder() {
     let builder = Builder::new(&raw, &t.ranges, &t.replaced, &t.dropped_pcurves);
     assert_eq!(builder.pcurves[0], vec![(102, tight_pc.clone())]);
     assert_eq!(builder.pcurves[2], vec![(102, tight_pc)]);
+}
+
+#[test]
+fn tolerant_closed_bspline_ring_survives_no_length_while_open_contact_stub_is_dropped() {
+    use crate::geom::BSpline;
+
+    // 1. Tolerant closed square B-spline ring (~40 mm perimeter, 1e-3 mm endpoint gap) with
+    //    `same_vertex == true` must be recognized as closed (`no_length == false`).
+    let ring = Curve::BSpline(
+        BSpline::new(
+            1,
+            vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(10.0, 10.0, 0.0),
+                Point3::new(0.0, 10.0, 0.0),
+                Point3::new(1e-3, 0.0, 0.0),
+            ],
+        )
+        .unwrap(),
+    );
+    let v = Point3::new(0.0, 0.0, 0.0);
+    assert!(!no_length(&ring, v, v, true));
+
+    // 2. Contact-merged stub (`same_vertex == false`) at one end of an open C-curve whose ends
+    //    are 0.02 mm apart must still be treated as zero-length (`no_length == true`).
+    let c_curve = Curve::BSpline(
+        BSpline::new(
+            1,
+            vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(10.0, 10.0, 0.0),
+                Point3::new(0.0, 10.0, 0.0),
+                Point3::new(0.02, 0.0, 0.0),
+            ],
+        )
+        .unwrap(),
+    );
+    assert!(no_length(
+        &c_curve,
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(5e-8, 0.0, 0.0),
+        false
+    ));
+
+    // 3. Tiny sub-micron wiggle (`full_len <= 10 * tol::LINEAR`) must still be dropped.
+    let tiny = Curve::BSpline(
+        BSpline::new(
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(2e-7, 0.0, 0.0),
+                Point3::new(1.5e-7, 0.0, 0.0),
+            ],
+        )
+        .unwrap(),
+    );
+    assert!(no_length(&tiny, v, v, true));
+
+    // 4. End-to-end STEP read: two-tier cylinder (NURBS lower wall z=0..10 + analytic cylinder
+    //    upper wall z=10..20) meeting along a single-vertex closed rational B-spline ring #91 at
+    //    z=10 with a 2e-3 mm endpoint gap. Every face incident to #91 uses it inside a 4-edge loop
+    //    alongside non-null seam edges, so `without_null` would delete #91 and fail the read
+    //    without the tolerant closed-ring check in `no_length`.
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let ring_pts = [
+        (5.0, 0.0),
+        (5.0, 5.0),
+        (0.0, 5.0),
+        (-5.0, 5.0),
+        (-5.0, 0.0),
+        (-5.0, -5.0),
+        (0.0, -5.0),
+        (5.0, -5.0),
+        (5.0, 0.0),
+    ];
+    let mut pts = String::new();
+    let mut rows = Vec::new();
+    let mut id = 300;
+    for &(x, y) in &ring_pts {
+        let mut row = Vec::new();
+        for &z in &[0.0_f64, 10.0_f64] {
+            pts.push_str(&format!(
+                "#{id}=CARTESIAN_POINT('',({x:.6},{y:.6},{z:.6}));
+"
+            ));
+            row.push(format!("#{id}"));
+            id += 1;
+        }
+        rows.push(format!("({})", row.join(",")));
+    }
+    let grid = rows.join(",");
+    let w_row = [1.0, w, 1.0, w, 1.0, w, 1.0, w, 1.0]
+        .iter()
+        .map(|&wi| format!("({wi:.15},{wi:.15})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let step_text = format!(
+        r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('tolerant closed bspline ring'),'2;1');
+FILE_NAME('closed_ring.step','2026-01-01T00:00:00',(''),(''),'','external','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#3=(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.));
+#4=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-2),#1,'tol','');
+#5=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#4))GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2,#3))REPRESENTATION_CONTEXT('3D',''));
+#6=(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('2D',''));
+#10=CARTESIAN_POINT('',(0.,0.,0.));
+#11=CARTESIAN_POINT('',(0.,0.,10.));
+#14=CARTESIAN_POINT('',(0.,0.,20.));
+#12=CARTESIAN_POINT('',(5.,0.,0.));
+#13=CARTESIAN_POINT('',(5.,0.,10.));
+#15=CARTESIAN_POINT('',(5.,0.,20.));
+#20=VERTEX_POINT('',#12);
+#21=VERTEX_POINT('',#13);
+#22=VERTEX_POINT('',#15);
+#30=DIRECTION('',(1.,0.,0.));
+#31=DIRECTION('',(0.,0.,1.));
+#32=DIRECTION('',(0.,0.,-1.));
+#40=AXIS2_PLACEMENT_3D('',#10,#31,#30);
+#42=AXIS2_PLACEMENT_3D('',#10,#32,#30);
+#43=PLANE('',#42);
+#44=AXIS2_PLACEMENT_3D('',#14,#31,#30);
+#45=PLANE('',#44);
+#46=AXIS2_PLACEMENT_3D('',#11,#31,#30);
+#47=CYLINDRICAL_SURFACE('',#46,5.);
+{pts}#41=(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,({grid}),.CYLINDRICAL_SURF.,.T.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(2,2),(0.,0.25,0.5,0.75,1.),(0.,10.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({w_row}))REPRESENTATION_ITEM('')SURFACE());
+#50=CIRCLE('',#40,5.);
+#51=CIRCLE('',#44,5.);
+#60=CARTESIAN_POINT('',(5.,0.,10.));
+#61=CARTESIAN_POINT('',(5.,5.,10.));
+#62=CARTESIAN_POINT('',(0.,5.,10.));
+#63=CARTESIAN_POINT('',(-5.,5.,10.));
+#64=CARTESIAN_POINT('',(-5.,0.,10.));
+#65=CARTESIAN_POINT('',(-5.,-5.,10.));
+#66=CARTESIAN_POINT('',(0.,-5.,10.));
+#67=CARTESIAN_POINT('',(5.,-5.,10.));
+#68=CARTESIAN_POINT('',(5.002,0.,10.));
+#69=(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#60,#61,#62,#63,#64,#65,#66,#67,#68),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,2,2,2,3),(0.,0.25,0.5,0.75,1.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE((1.,{w:.15},1.,{w:.15},1.,{w:.15},1.,{w:.15},1.))REPRESENTATION_ITEM(''));
+#70=CARTESIAN_POINT('',(0.,10.));
+#71=DIRECTION('',(1.,0.));
+#72=VECTOR('',#71,1.);
+#73=LINE('',#70,#72);
+#74=DEFINITIONAL_REPRESENTATION('',(#73),#6);
+#75=PCURVE('',#41,#74);
+#76=SURFACE_CURVE('',#69,(#75),.PCURVE_S1.);
+#77=VECTOR('',#31,1.);
+#78=LINE('',#12,#77);
+#79=LINE('',#13,#77);
+#90=EDGE_CURVE('',#20,#20,#50,.T.);
+#91=EDGE_CURVE('',#21,#21,#76,.T.);
+#92=EDGE_CURVE('',#20,#21,#78,.T.);
+#93=EDGE_CURVE('',#21,#22,#79,.T.);
+#94=EDGE_CURVE('',#22,#22,#51,.T.);
+#100=ORIENTED_EDGE('',*,*,#90,.F.);
+#101=EDGE_LOOP('',(#100));
+#102=FACE_OUTER_BOUND('',#101,.T.);
+#103=ADVANCED_FACE('bot',(#102),#43,.T.);
+#110=ORIENTED_EDGE('',*,*,#94,.T.);
+#111=EDGE_LOOP('',(#110));
+#112=FACE_OUTER_BOUND('',#111,.T.);
+#113=ADVANCED_FACE('top',(#112),#45,.T.);
+#120=ORIENTED_EDGE('',*,*,#90,.T.);
+#121=ORIENTED_EDGE('',*,*,#92,.T.);
+#122=ORIENTED_EDGE('',*,*,#91,.F.);
+#123=ORIENTED_EDGE('',*,*,#92,.F.);
+#124=EDGE_LOOP('',(#120,#121,#122,#123));
+#125=FACE_OUTER_BOUND('',#124,.T.);
+#126=ADVANCED_FACE('side_bot',(#125),#41,.T.);
+#140=ORIENTED_EDGE('',*,*,#91,.T.);
+#141=ORIENTED_EDGE('',*,*,#93,.T.);
+#142=ORIENTED_EDGE('',*,*,#94,.F.);
+#143=ORIENTED_EDGE('',*,*,#93,.F.);
+#144=EDGE_LOOP('',(#140,#141,#142,#143));
+#145=FACE_OUTER_BOUND('',#144,.T.);
+#146=ADVANCED_FACE('side_top',(#145),#47,.T.);
+#130=CLOSED_SHELL('',(#103,#113,#126,#146));
+#131=MANIFOLD_SOLID_BREP('closed_ring_cyl',#130);
+#132=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#131),#5);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    );
+    let brep = super::read_part(step_text.as_bytes(), "ring").expect("read closed-ring cylinder");
+    assert_eq!(brep.face_ids().count(), 4);
+    assert!(check::check(&brep).is_empty());
 }
 
 /// Moves the cap seam of bound `k` of face `f`, just turned, to the other pole. A sphere face

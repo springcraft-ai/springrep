@@ -20,6 +20,14 @@ on the face all but touch. They were refused where the arcs turn away from each 
 contacts meet farther on than the angle between them tells, where a blend ran on most of the way
 round its circle, and, for chamfers, at a slight kink.
 
+STEP contact joining now recognises single-vertex bounded curves whose
+endpoints meet within a small fraction of their full length as closed rings,
+preventing tolerant closed B-spline rings in multi-edge loops from being
+dropped as zero-length stubs.
+
+Edge intersections with an extruded or revolved circle or ellipse now skip
+samples where the edge cannot reach the surface (#1129).
+
 STEP export now preserves midpoint-aligned periodic pcurves on tolerant
 periodic NURBS faces that are kept on their original surface, shifting loops by
 whole periods to stay within one turn instead of dropping their pcurves.

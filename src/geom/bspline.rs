@@ -1663,6 +1663,26 @@ mod tests {
     }
 
     #[test]
+    fn one_sample_clears_a_spline_shorter_than_its_gap_to_an_extruded_circle() {
+        use crate::geom::{Circle, Curve, Extrusion, Surface};
+
+        let ctrl = vec![Vec3::X * 3.0, Vec3::X * 4.0];
+        let c = Curve::BSpline(BSpline::new(1, vec![0., 0., 1., 1.], ctrl).unwrap());
+        let circle = Circle {
+            frame: crate::math::Frame::WORLD,
+            radius: 1.0,
+        };
+        let s = Surface::Extrusion(Box::new(Extrusion {
+            curve: Curve::Circle(circle),
+            dir: Vec3::Z,
+        }));
+        let hits = crate::boolean::csi::curve_surface(&c, c.domain(), &s);
+        assert!(!hits.on_surface && hits.ts.is_empty());
+        let b = c.spline().unwrap();
+        assert_eq!(b.polys.evals.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn a_sweep_that_evaluates_nothing_leaves_the_polynomials_unbuilt() {
         let s = wobbly_ring();
         let (a, b) = s.domain();
