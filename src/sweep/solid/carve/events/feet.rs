@@ -1,3 +1,74 @@
+// Bound the axial coordinate of a polygon in the wall chart. Checking
+// its vertices on the carrier alone misses the bow of each UV chord.
+// Subtract an affine function, whose range on a chord is the hull of
+// its endpoint values, then bound the residual by its control hull.
+impl Wall<'_> {
+    fn axial_polygon(&self, points: &[crate::math::Vec2]) -> Option<Iv> {
+        let n = self.surface;
+        let (k, degree, count, (a, b)) = if self.along_v {
+            (n.knots().1, n.degrees().1, n.counts().1, n.domain().0)
+        } else {
+            (n.knots().0, n.degrees().0, n.counts().0, n.domain().1)
+        };
+        if degree == 0 || points.is_empty() || a >= b {
+            return None;
+        }
+        let first = k
+            .partition_point(|&t| t < self.domain.lo)
+            .saturating_sub(degree + 1);
+        let last = k
+            .partition_point(|&t| t <= self.domain.hi)
+            .min(count)
+            .checked_sub(1)?;
+        let x = |i: usize, j: usize| {
+            n.control_points()[if self.along_v {
+                j * count + i
+            } else {
+                2 * i + j
+            }]
+            .x
+        };
+        // Linear precision: the coefficients of t are the means of
+        // the interior knots of the basis supports (Piegl and Tiller,
+        // The NURBS Book, ch. 2). The two slopes are only proposals.
+        let p = Iv::point;
+        let mean = |i: usize| {
+            k[i + 1..=i + degree]
+                .iter()
+                .fold(p(0.), |s, &t| s.add(p(t)))
+                .div(p(degree as f64))
+        };
+        let rate = (x(last, 0) - x(first, 0)) / (mean(last)?.mid() - mean(first)?.mid());
+        let slope = (x(first, 1) - x(first, 0)) / (b - a);
+        let model = |t: Iv, s: f64| t.scale(rate).add(p(s).scale(slope));
+        let mut residual: Option<Iv> = None;
+        for i in first..=last {
+            let t = mean(i)?;
+            for (j, s) in [a, b].into_iter().enumerate() {
+                let r = p(x(i, j)).sub(model(t, s));
+                if !bounded(r) {
+                    return None;
+                }
+                residual = Some(residual.map_or(r, |h| h.hull(r)));
+            }
+        }
+        let mut span: Option<Iv> = None;
+        for q in points {
+            let (t, s) = if self.along_v { (q.y, q.x) } else { (q.x, q.y) };
+            if !(self.domain.lo <= t && t <= self.domain.hi && a <= s && s <= b) {
+                return None;
+            }
+            let at = model(p(t), s);
+            if !bounded(at) {
+                return None;
+            }
+            span = Some(span.map_or(at, |h| h.hull(at)));
+        }
+        let range = span?.add(residual?);
+        bounded(range).then_some(range)
+    }
+}
+
 impl MatchedWall {
     // Bound the displacement from the comparison cap to any constrained
     // local minimum within LINEAR of its trimming curve. This is a

@@ -798,6 +798,44 @@ fn finite_sections_follow_the_axial_advance_and_the_angular_seam() {
         let base = Frame::new(Vec3::new(shift + 2. * rise, 3., -3.), Vec3::Z, Vec3::X).unwrap();
         let slab = primitive::block(&base, Vec3::new(2. * rise, 6., 6.), "stock").unwrap();
         let cut = boolean::intersection(&tool, &slab).unwrap();
+        let mut checked = 0;
+        for f in cut.face_ids() {
+            let Some(wall) = Wall::of(&cut, f) else {
+                continue;
+            };
+            for &co in &cut.lp(cut.face(f).loops[0]).coedges {
+                let use_ = cut.coedge(co);
+                if !matches!(use_.pcurve, PCurve::Projected { .. }) {
+                    continue;
+                }
+                let Surface::Plane(plane) =
+                    &cut.face(cut.coedge_face(cut.partner(co).unwrap())).surface
+                else {
+                    panic!()
+                };
+                let (a, b) = cut.edge(use_.edge).range;
+                let mut ts = [a, (a + b) * 0.5, b];
+                if use_.reversed {
+                    ts.reverse();
+                }
+                let mut uv = cut.coedge_uvs(co, &ts);
+                let range = wall.axial_polygon(&uv).unwrap();
+                let cap = Iv::point(plane.frame.origin.x).spread(tol::LINEAR);
+                assert!(cap.holds_inside(range));
+                let other = wall.domain.mid();
+                if wall.along_v {
+                    uv[1].y = other;
+                } else {
+                    uv[1].x = other;
+                }
+                assert!(!cap.holds_inside(wall.axial_polygon(&uv).unwrap()));
+                assert!(wall.axial_polygon(&[]).is_none());
+                uv[1].x = f64::NAN;
+                assert!(wall.axial_polygon(&uv).is_none());
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 4);
         super::phase::check_section(&cut, axis, shift + 3. * rise);
         let (ends, r, k, h, corners, errors) = read_band(&cut, axis).unwrap();
         assert_eq!(ends, Iv::new(shift + 2. * rise, shift + 4. * rise));
