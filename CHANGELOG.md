@@ -18,6 +18,11 @@ The experimental sweep closes the last chord of a ring slid by
 one core diameter. A cylinder tangent to the core can meet the
 ring along an exact meridian where the trims bound its outer half.
 
+The experimental sweep can turn a convex polyhedron fully about
+two opposite tips when one edge sets the outer radius throughout
+each interval between vertex heights. Skew edges give exact
+rational arcs in the turned profile.
+
 The experimental solid sweep keeps the two flat faces and two
 rounded walls of a ring turned fully about a parallel axis when
 the swept tube stays clear of that axis.
