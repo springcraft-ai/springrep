@@ -1,4 +1,6 @@
 //! Event discovery for the shared wall tracer and solid builder.
+#[cfg(test)]
+mod cutting;
 use super::build::{Refusal, Report, moved};
 use crate::sweep::solid::funnel::iv::{Iv as I, Iv3 as W};
 use crate::{ctx::Ctx, geom::Surface, math::Vec3 as V, sweep::Motion, tol, topo::Brep};
@@ -1007,6 +1009,21 @@ fn radial_tube(body: &Brep, motion: &Motion) -> Option<(crate::math::Frame, f64,
     Some((frame, lo, hi, t.minor))
 }
 
+fn tube_section(lo: f64, hi: f64, r: f64) -> crate::profile::Profile {
+    use crate::{
+        math::Vec2,
+        profile::{NamedSegment as S, Profile},
+    };
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let p = Vec2::new;
+    Profile::outline(vec![
+        S::line(p(lo, -r), p(hi, -r), "bottom"),
+        S::arc(p(hi, 0.), r, -FRAC_PI_2, PI, "outer"),
+        S::line(p(hi, r), p(lo, r), "top"),
+        S::arc(p(lo, 0.), r, FRAC_PI_2, PI, "inner"),
+    ])
+}
+
 pub(super) fn mapped_ball<'a>(
     body: &'a Brep,
     motion: &Motion,
@@ -1367,18 +1384,8 @@ fn construct(
             return Ok(whole);
         }
         if let Some((frame, lo, hi, r)) = radial_tube(body, motion) {
-            use crate::{
-                math::Vec2,
-                profile::{NamedSegment as S, Profile},
-            };
-            use std::f64::consts::{FRAC_PI_2, PI, TAU};
-            let p = Vec2::new;
-            let section = Profile::outline(vec![
-                S::line(p(lo, -r), p(hi, -r), "bottom"),
-                S::arc(p(hi, 0.), r, -FRAC_PI_2, PI, "outer"),
-                S::line(p(hi, r), p(lo, r), "top"),
-                S::arc(p(lo, 0.), r, FRAC_PI_2, PI, "inner"),
-            ]);
+            use std::f64::consts::TAU;
+            let section = tube_section(lo, hi, r);
             let whole =
                 crate::sweep::revolve(&section, &frame, frame.origin, frame.y, TAU, feature)?;
             stock.hold(&whole, side, report)?;

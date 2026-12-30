@@ -1,0 +1,306 @@
+//! Direct cuts under test. A fixed boundary and a moving boundary
+//! have separate owners; only where both can enter a cell do we
+//! need to look for intersections between them.
+use super::{Brep, Ctx, Motion, V, event_side, radial_tube, tube_section};
+use crate::{
+    Result, check,
+    math::{Frame, Vec2},
+    measure, primitive,
+    profile::{
+        Profile,
+        region::{Op, Region},
+    },
+    sweep::{
+        revolve,
+        solid::carve::{Body, Carve, Class, child, instants, walk::unsupported},
+    },
+    tol,
+};
+use std::f64::consts::{PI, TAU};
+
+#[derive(Default, Debug)]
+struct Boundary {
+    fixed: usize,
+    moving: usize,
+    both: usize,
+    stationary_points: usize,
+    tool_points: usize,
+    result_points: usize,
+    kept: f64,
+    undecided: f64,
+}
+
+// Independent full-motion check for a parallel ring. At a query point
+// the planar distance to the moving centre runs through every value
+// between the difference and sum of the two orbit radii. Choose the
+// value closest to the major radius and realize it by the cosine law.
+// This reads the source ring, without the clipped section or its arcs.
+struct Orbit {
+    hub: V,
+    axis: V,
+    arm: V,
+    major: f64,
+    minor: f64,
+}
+
+impl Orbit {
+    fn of(tool: &Brep, motion: &Motion) -> Option<Self> {
+        let Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = *motion
+        else {
+            return None;
+        };
+        let axis = axis.unit()?;
+        let mut faces = tool.face_ids();
+        let face = tool.face(faces.next()?);
+        let crate::geom::Surface::Torus(t) = &face.surface else {
+            return None;
+        };
+        if faces.next().is_some()
+            || face.reversed
+            || !(to - from).is_finite()
+            || (to - from).abs() < TAU
+            || (t.frame.z != axis && t.frame.z != -axis)
+            || t.major <= t.minor
+        {
+            return None;
+        }
+        let hub = origin + axis * (t.frame.origin - origin).dot(axis);
+        let arm = t.frame.origin - hub;
+        arm.unit()?;
+        Some(Self {
+            hub,
+            axis,
+            arm,
+            major: t.major,
+            minor: t.minor,
+        })
+    }
+
+    fn reach(&self, p: V) -> (f64, V) {
+        let v = p - self.hub;
+        let z = v.dot(self.axis);
+        let planar = v - self.axis * z;
+        let (a, b) = (self.arm.norm(), planar.norm());
+        let s = self.major.clamp((a - b).abs(), a + b);
+        let depth = self.minor - (s - self.major).hypot(z);
+        let direction = planar.unit().unwrap_or_else(|| self.arm.unit().unwrap());
+        let center = if s == (a - b).abs() {
+            direction * a
+        } else if s == a + b {
+            -direction * a
+        } else {
+            let h = (a * a + b * b - s * s) / (2. * b);
+            direction * h + self.axis.cross(direction) * (a * a - h * h).max(0.).sqrt()
+        };
+        let core = center + (planar - center).unit().unwrap_or(direction) * self.major;
+        let wall = core + (v - core).unit().unwrap_or(self.axis) * self.minor;
+        (depth, self.hub + wall)
+    }
+}
+
+impl Boundary {
+    fn wall(
+        &mut self,
+        fixed: &Carve<'_>,
+        orbit: &Orbit,
+        read: &Body<'_>,
+        c: V,
+        r: f64,
+    ) -> Result<()> {
+        let (b, stock) = fixed.exact(c, 0., r);
+        let (d, tool) = orbit.reach(c);
+        let (actual, foot) = read.nearest_within(c, r);
+        let expected = b.min(-d).clamp(-r, r);
+        let measured = actual.clamp(-r, r);
+        let same = 2. * tol::LINEAR;
+        // A ball inside both constraints survives. Outside, reaching
+        // material requires clearing both constraints, possibly farther
+        // than the distance to either of their walls.
+        if ![b, d, actual].into_iter().all(f64::is_finite)
+            || measured > expected + same
+            || (expected >= 0. && measured < expected - same)
+        {
+            return Err(unsupported("wrong side at a cut wall centre"));
+        }
+        if let Some((p, _)) = stock
+            && p.dist(c) <= r
+            && orbit.reach(p).0 < -same
+        {
+            if read.nearest_within(p, r).0.abs() > same {
+                return Err(unsupported("missing stationary wall"));
+            }
+            self.stationary_points += 1;
+        }
+        if tool.dist(c) <= r && fixed.exact(tool, 0., r).0 > same {
+            if orbit.reach(tool).0.abs() > same || read.nearest_within(tool, r).0.abs() > same {
+                return Err(unsupported("missing moving wall"));
+            }
+            self.tool_points += 1;
+        }
+        if let Some((p, _)) = foot
+            && p.dist(c) <= r
+        {
+            let source = fixed.exact(p, 0., r).0.min(-orbit.reach(p).0);
+            if !source.is_finite() || source.abs() > same {
+                return Err(unsupported("cut wall has no exposed source"));
+            }
+            self.result_points += 1;
+        }
+        Ok(())
+    }
+}
+
+// For blank depth B and greatest tool depth D, material survives
+// where min(B,-D)>0. Neither depth needs to be a signed distance
+// to the result. In particular a sharp intersection need not have
+// the distance to either of the two untrimmed walls.
+fn verify(
+    run: &Ctx,
+    blank: &Brep,
+    tool: &Brep,
+    motion: &Motion,
+    result: &Brep,
+) -> Result<Boundary> {
+    run.poll()?;
+    if !check::check_in(run, result)?.is_empty() {
+        return Err(unsupported("invalid cut"));
+    }
+    let fixed = Carve::new(blank, &Motion::Slide(V::ZERO)).ok_or_else(|| unsupported("blank"))?;
+    let moving = Carve::new(tool, motion).ok_or_else(|| unsupported("tool"))?;
+    let orbit = Orbit::of(tool, motion).ok_or_else(|| unsupported("no full ring orbit"))?;
+    let read = Body::of(result).ok_or_else(|| unsupported("cut depth"))?;
+    let depth = fixed.depth_for(event_side(tool)?.min(event_side(blank)?));
+    if depth >= i64::BITS as usize - 1 {
+        return Err(unsupported("cut cell indices"));
+    }
+    let mut out = Boundary::default();
+    let mut pending = vec![(0, [0; 3], vec![(0., 1.)])];
+    while let Some((level, index, within)) = pending.pop() {
+        run.poll()?;
+        let (c, r) = fixed.cell(level, index);
+        let volume = (fixed.size / (1u64 << level) as f64).powi(3);
+        let b = fixed.depth(c, 0.);
+        let mut times = Vec::new();
+        let inside = if b < -r {
+            Some(false)
+        } else {
+            let w = moving.walk(c, r, &within);
+            match w.class {
+                Class::Removed => Some(false),
+                Class::Untouched if b > r => Some(true),
+                Class::Untouched => None,
+                Class::Wall => {
+                    times = instants(&w.runs);
+                    None
+                }
+            }
+        };
+        if let Some(inside) = inside {
+            let d = read.nearest_within(c, r).0;
+            if (if inside { d } else { -d }) < r - tol::LINEAR || !d.is_finite() {
+                return Err(unsupported(
+                    "the cut enters a settled cell on the wrong side",
+                ));
+            }
+            if inside {
+                out.kept += volume;
+            }
+        } else if level == depth {
+            out.wall(&fixed, &orbit, &read, c, r)?;
+            out.undecided += volume;
+            if times.is_empty() {
+                out.fixed += 1;
+            } else if b > r {
+                out.moving += 1;
+            } else {
+                out.both += 1;
+            }
+        } else {
+            // A child only needs the parent's possible contact times.
+            // An empty list carries a proof the whole subtree is clear.
+            pending.extend((0..8).map(|k| (level + 1, child(index, k), times.clone())));
+        }
+    }
+    let slack = tol::LINEAR * measure::area(result);
+    if !(out.kept - slack..=out.kept + out.undecided + slack).contains(&measure::volume(result)) {
+        return Err(unsupported("cut outside its volume bracket"));
+    }
+    Ok(out)
+}
+
+// Blank coordinates are radius and signed altitude from the turn
+// origin. Rotation makes the cut identical on every meridian. Clip
+// the generators before constructing a single face of revolution.
+fn cut(run: &Ctx, blank: &Profile, tool: &Brep, motion: &Motion) -> Result<Brep> {
+    run.poll()?;
+    let Motion::Turn {
+        origin, from, to, ..
+    } = *motion
+    else {
+        return Err(unsupported("not a turn"));
+    };
+    let (frame, lo, hi, r) =
+        radial_tube(tool, motion).ok_or_else(|| unsupported("no radial interval"))?;
+    if !from.is_finite() || !to.is_finite() || frame.origin != origin {
+        return Err(unsupported("section origins differ"));
+    }
+    let stock = Region::of(blank)?;
+    let removed = Region::of(&tube_section(lo, hi, r))?;
+    let profiles = stock.combine(&removed, Op::Cut)?.profiles()?;
+    let [section] = profiles.as_slice() else {
+        return Err(unsupported("separated sections"));
+    };
+    run.poll()?;
+    revolve(section, &frame, origin, frame.y, TAU, "cut")
+}
+
+#[test]
+fn a_turn_trims_the_generators_before_revolution() {
+    let frame = Frame::new(V::new(5., 0., 0.), V::Z, V::X).unwrap();
+    let tool = primitive::torus(&frame, 1., 0.5, "tool").unwrap();
+    let meridian = Frame::new(V::ZERO, -V::Y, V::X).unwrap();
+    let profile = Profile::rect(Vec2::new(5., -1.), 6., 2.);
+    let blank = revolve(&profile, &meridian, V::ZERO, V::Z, TAU, "stock").unwrap();
+    let turn = |to| Motion::Turn {
+        origin: V::ZERO,
+        axis: V::Z,
+        from: 0.,
+        to,
+    };
+    assert!(cut(&Ctx::NONE, &profile, &tool, &turn(TAU.next_down())).is_err());
+    assert!(cut(&Ctx::canceling_at(1), &profile, &tool, &turn(TAU)).is_err());
+    for angle in [TAU, -TAU] {
+        let motion = turn(angle);
+        let part = cut(&Ctx::NONE, &profile, &tool, &motion).unwrap();
+        let bounds = verify(&Ctx::NONE, &blank, &tool, &motion, &part).unwrap();
+        assert!(
+            bounds.fixed > 0 && bounds.moving > 0 && bounds.both > 0,
+            "{bounds:?}"
+        );
+        assert!(bounds.stationary_points > 0 && bounds.tool_points > 0 && bounds.result_points > 0);
+        // The lower half of the stadium removes a rectangle and two
+        // quarter disks. Its two arcs and floor replace a straight rim.
+        let path = TAU * 5.;
+        let volume = PI * (64. - 4.) * 2. - path * (1. + PI / 8.);
+        let area = TAU * (64. - 4. + (8. + 2.) * 2.) + path * (PI / 2. - 1.);
+        assert!((measure::volume(&part) / volume - 1.).abs() < tol::ANGULAR);
+        assert!((measure::area(&part) / area - 1.).abs() < tol::ANGULAR);
+        assert!(part.face_ids().all(|f| matches!(
+            part.face(f).surface,
+            crate::geom::Surface::Cylinder(_)
+                | crate::geom::Surface::Plane(_)
+                | crate::geom::Surface::Torus(_)
+        )));
+        assert!(verify(&Ctx::NONE, &blank, &tool, &motion, &blank).is_err());
+        // A shallow overcut can leave every coarse cell unchanged.
+        let offset = (0.5 * tol::LINEAR).sqrt();
+        let larger = primitive::torus(&frame, 1., 0.5 + offset, "larger").unwrap();
+        let wrong = cut(&Ctx::NONE, &profile, &larger, &motion).unwrap();
+        assert!(verify(&Ctx::NONE, &blank, &tool, &motion, &wrong).is_err());
+    }
+}
