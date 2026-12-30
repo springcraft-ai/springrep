@@ -63,6 +63,10 @@ A rim fillet can now cross a slight inward kink beside a corner round
 barely larger than the fillet. It was refused when the extra sweep
 allowed for trimming would take the blend past a full turn (#1099).
 
+A rim fillet can also cross a slight outward kink beside a small round.
+Where a line grazes the top or bottom circle of a torus, rounding could
+put the touch off the circle and leave three faces at one edge (#1099).
+
 Filleting both edges of a narrow face with a ball too large for two
 rounds side by side no longer overflows the stack or returns a wrong
 solid. Two inside corners become one round, a step's outside round runs

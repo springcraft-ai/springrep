@@ -1761,7 +1761,24 @@ fn line_torus(o: Point3, d: Vec3, t: &Torus, range: (f64, f64), past: f64) -> Hi
         q[i] -= 4.0 * big * big * rho[i];
     }
     let mut knots = vec![t0];
-    knots.extend(stationary_points(&q, t0, t1));
+    let stationary = stationary_points(&q, t0, t1);
+    // In the plane of the top or bottom circle the quartic is (ρ² − R²)².
+    // Its stationary points are on the circle or at the foot. If the foot
+    // grazes the circle too, a point clear of it is cancellation in the
+    // expanded cubic. Take the one touch at the foot as in line_cylinder.
+    let on_circle = |p: Point3| (p.x.hypot(p.y) - big).abs() <= tol::LINEAR;
+    let foot = lo - ld * b;
+    if ld.z.abs() <= tol::ANGULAR
+        && tol::within((foot.z.abs() - small).abs(), 0.0, lo)
+        && on_circle(foot)
+        && stationary.iter().any(|&s| !on_circle(lo + ld * s))
+    {
+        if -b > t0 && -b < t1 {
+            knots.push(-b);
+        }
+    } else {
+        knots.extend(stationary);
+    }
     knots.push(t1);
     // The distance to the nearer of the surface's two sheets, with the quartic's sign: the tube
     // about the circle on the near side of the axis and, where the tube reaches past the axis, its
