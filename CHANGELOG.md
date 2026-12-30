@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+When two planes slide along their shared straight edge, the
+experimental sweep now accepts a transverse displacement within
+both machine precision for the travel and the linear tolerance.
+
 When checking a swept solid, nearby samples in a depth search
 can reuse a list of mesh pieces. Each sample checks that the
 list covers every candidate a fresh search would consider.
