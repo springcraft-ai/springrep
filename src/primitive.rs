@@ -194,3 +194,62 @@ pub fn cone(frame: &Frame, bottom: f64, top: f64, height: f64, feature: &str) ->
     });
     turned(&one(sides.collect()), frame, feature)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check;
+
+    // The checker's search of a solid's faces leaves those that share an edge in `beside`. A ball
+    // and a ring torus have one face each, so of them it shows nothing.
+    fn searched(b: &Brep) -> bool {
+        b.face_ids()
+            .any(|f| !b.memo(f).beside.lock().unwrap().is_empty())
+    }
+
+    #[test]
+    fn a_primitive_taken_as_sound_passes_a_full_check() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut unit = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for _ in 0..60 {
+            let mut size = || match (3.0 * unit()) as u32 {
+                0 => 1.03 * check::REACH * tol::LINEAR,
+                1 => 1e5,
+                _ => 10f64.powf(10.0 * unit() - 5.0),
+            };
+            let (a, b, c) = (size(), size(), size());
+            let mut dir = || Vec3::new(unit() - 0.5, unit() - 0.5, unit() - 0.5);
+            let origin = dir() * 10f64.powf(5.0 * dir().x + 3.0);
+            let f = Frame::new(origin, dir(), dir()).unwrap();
+            for made in [
+                block(&f, Vec3::new(a, b, c), "p"),
+                cylinder(&f, a, b, "p"),
+                sphere(&f, a, "p"),
+                torus(&f, a + b, a, "p"),
+            ] {
+                let mut s = made.unwrap();
+                assert!(!searched(&s), "{f:?} {a} {b} {c}");
+                assert!(check::is_sound_solid(&s));
+                // With new memos nothing is known of it, and the checker looks at everything.
+                for f in s.face_ids() {
+                    s.share_memo(f, Default::default());
+                }
+                let issues = check::check(&s);
+                assert!(issues.is_empty(), "{f:?} {a} {b} {c}: {issues:?}");
+            }
+        }
+        // Sides over the checker's reach that a short axis, or rounding far out, places under it.
+        let short = Frame {
+            z: Vec3::Z * 0.997,
+            ..Frame::WORLD
+        };
+        let far = Frame::WORLD.translated(Vec3::Z * 1e5);
+        let reach = check::REACH * tol::LINEAR;
+        for (f, d) in [(short, 1.001 * reach), (far, reach.next_up())] {
+            assert!(searched(&block(&f, Vec3::new(d, d, d), "p").unwrap()));
+        }
+    }
+}
