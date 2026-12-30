@@ -113,6 +113,7 @@ impl Band {
             }
         }
         let errors = section.interior(&band)?;
+        support.clear_joins(body, radial, heights.spread(crate::tol::LINEAR))?;
         Some((band, errors))
     }
 

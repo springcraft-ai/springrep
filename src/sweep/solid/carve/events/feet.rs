@@ -4,6 +4,16 @@
 // its endpoint values, then bound the residual by its control hull.
 impl Wall<'_> {
     fn axial_polygon(&self, points: &[crate::math::Vec2]) -> Option<Iv> {
+        self.axial_neighborhood(points, 0.)
+    }
+
+    // Include points in the finite chart within `pad` in each
+    // coordinate. Only the affine part needs enlarging: the residual
+    // already covers the whole chart.
+    fn axial_neighborhood(&self, points: &[crate::math::Vec2], pad: f64) -> Option<Iv> {
+        if !pad.is_finite() || pad < 0. {
+            return None;
+        }
         let n = self.surface;
         let (k, degree, count, (a, b)) = if self.along_v {
             (n.knots().1, n.degrees().1, n.counts().1, n.domain().0)
@@ -64,7 +74,10 @@ impl Wall<'_> {
             }
             span = Some(span.map_or(at, |h| h.hull(at)));
         }
-        let range = span?.add(residual?);
+        let mut range = span?.add(residual?);
+        if pad > 0. {
+            range = range.spread(p(rate.abs()).add(p(slope.abs())).scale(pad).hi);
+        }
         bounded(range).then_some(range)
     }
 }
