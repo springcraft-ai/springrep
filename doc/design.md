@@ -1445,9 +1445,12 @@ Each piece ends where its edge does, in one of ten ways:
   either.
 - **Room for the miter.** Beyond the two end sections the contacts bound the extra
   region on the shared face. On a plane they are lines or circles; on a sphere they
-  are circles cut by the two contact planes. Check the face's boundary for crossings
-  of these limits and for loops wholly inside, skipping seams. A rim or hole can
-  interrupt the miter even when both strips fit and the tip lies on the face.
+  are circles cut by the two contact planes. A circle can cross the other contact
+  twice, so the region stops at the plane the two crossings mirror each other in:
+  through the axes of both circles, or through the one axis square to a line. Check
+  the face's boundary for crossings of these limits and for loops wholly inside,
+  skipping seams. A rim or hole can interrupt the miter even when both strips fit
+  and the tip lies on the face.
 - **On a cylindrical wall.** Where the walls are square to a flat face and one or both are
   cylinders, the two wall contacts meet on the upright one radius from the face. The contacts
   on the flat face are lines or circles. Their intersection gives the other end of the crease.

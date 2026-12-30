@@ -16,6 +16,8 @@ use springrep::{
 };
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
+type Blend = fn(&Brep, &[(&str, &str)], f64, &str) -> springrep::Result<Brep>;
+
 fn verify(b: &Brep, volume: f64, area: f64) {
     let issues = check::check(b);
     assert!(issues.is_empty(), "{issues:?}");
@@ -486,6 +488,104 @@ fn two_round_bumps_meet_at_an_inward_corner() {
             out.vertex_ids()
                 .any(|v| out.vertex(v).point.dist(tip) < 1e-7)
         );
+    }
+}
+
+/// A plate 30 wide and 10 deep whose far side, y = 0, has a bump of radius 5 about (0, `c`), and the
+/// area and perimeter of its outline moved in by w.
+fn plate_with_a_bump(c: f64) -> (Brep, impl Fn(f64) -> (f64, f64)) {
+    let v = Vec2::new;
+    let x = (25. - c * c).sqrt();
+    let a = (-c).atan2(x);
+    let profile = Profile::outline(vec![
+        NamedSegment::line(v(-15., -10.), v(15., -10.), "near"),
+        NamedSegment::line(v(15., -10.), v(15., 0.), "right"),
+        NamedSegment::line(v(15., 0.), v(x, 0.), "far"),
+        NamedSegment::arc(v(0., c), 5., a, PI - 2. * a, "bump"),
+        NamedSegment::line(v(-x, 0.), v(-15., 0.), "beyond"),
+        NamedSegment::line(v(-15., 0.), v(-15., -10.), "left"),
+    ]);
+    let section = move |w: f64| {
+        // The arc's part past the far side, which is `h` below its center.
+        let (r, h) = (5. - w, c + w);
+        let half = FRAC_PI_2 + (h / r).asin();
+        let x = (r * r - h * h).sqrt();
+        let (width, depth) = (30. - 2. * w, 10. - 2. * w);
+        (
+            width * depth + r * r * half + h * x,
+            2. * (width + depth + r * half - x),
+        )
+    };
+    let plate = extrude(&profile, &Frame::WORLD, 5., "p").unwrap();
+    (plate, section)
+}
+
+const PLATE_WITH_A_BUMP: [(&str, &str); 6] = [
+    ("p.near", "p.end"),
+    ("p.right", "p.end"),
+    ("p.far", "p.end"),
+    ("p.bump", "p.end"),
+    ("p.beyond", "p.end"),
+    ("p.left", "p.end"),
+];
+
+#[test]
+fn a_round_bump_meets_a_straight_side_at_an_inward_corner() {
+    // The far side's contact meets the bump's twice, once by each corner. At c = -4.9 the corner
+    // turns by 11°, at 4 by 143°.
+    for (c, sizes) in [
+        (-4.9, [0.1, 1., 4.]),
+        (-3., [0.1, 1., 3.9]),
+        (0., [0.1, 1., 2.4]),
+        (1., [0.1, 1., 1.9]),
+        (4., [0.1, 0.3, 0.45]),
+    ] {
+        let (b, section) = plate_with_a_bump(c);
+        for t in sizes {
+            for (round, blend) in [(false, chamfer as Blend), (true, fillet)] {
+                let out = blend(&b, &PLATE_WITH_A_BUMP, t, "f")
+                    .unwrap_or_else(|e| panic!("{c}, {t}, {round}: {e}"));
+                let (volume, area) = blended_prism(5., t, round, &section);
+                verify(&out, volume, area);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bore_by_the_corner_of_a_bump_and_a_straight_side_cuts_the_miter() {
+    // The contacts of a unit blend, y = -1 and a circle of radius 4 about the origin, meet at
+    // (±√15, -1), and the corner is at (5, 0). The region between them stops at x = 0.
+    let (plate, _) = plate_with_a_bump(0.);
+    let tip = 15_f64.sqrt();
+    for (x, y, room) in [
+        (4.3, -0.6, false),
+        (tip, -1.04, false),
+        (tip - 0.04, -1., false),
+        (tip - 0.06, -1.06, true),
+        (0., -1.1, true),
+        (0., 3.9, true),
+    ] {
+        let start = Frame::WORLD.translated(Vec3::new(x, y, -1.));
+        let bore = springrep::primitive::cylinder(&start, 0.05, 10., "bore").unwrap();
+        let b = springrep::boolean::difference(&plate, &bore).unwrap();
+        for blend in [chamfer as Blend, fillet] {
+            let cut = blend(&b, &PLATE_WITH_A_BUMP, 1., "f");
+            if room {
+                // The bore takes its own prism, and swaps two disks for its wall.
+                let whole = blend(&plate, &PLATE_WITH_A_BUMP, 1., "f").unwrap();
+                verify(
+                    &cut.unwrap(),
+                    measure::volume(&whole) - 5. * PI * 0.0025,
+                    measure::area(&whole) + 0.1 * PI * (5. - 0.05),
+                );
+            } else {
+                assert!(
+                    matches!(cut, Err(springrep::Error::Unsupported(why)) if why.contains("rim")),
+                    "{x}, {y}"
+                );
+            }
+        }
     }
 }
 

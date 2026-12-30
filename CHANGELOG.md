@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+A fillet or chamfer of a flat face's rim is mitered where a round bump meets a
+straight side at an inward corner. It was refused as running past the rim or over
+a hole, as two round bumps were, though what cut it lay beyond the point where the
+two contacts cross again, on the far side of the bump's center.
+
 Fillets and chamfers that miter where a cylindrical wall meets another, as along the
 top of a bar run off a disc, no longer refuse because of an end elsewhere on them:
 on a block's rounded upright, a round post or a hole's wall, at a corner that closes with

@@ -7269,20 +7269,28 @@ fn check_miter_footprint(
         let side = signed_distance(&limit, origin).signum();
         limits.push((limit, side));
     }
-    // Two contact circles can cross twice. Keep the crossing on the
-    // corner's side of the line of centers, or on its hemisphere.
+    // A contact circle can cross the other contact twice. Keep the crossing on the
+    // corner's side of the line of centers, of the center's perpendicular to a
+    // straight contact, or on its hemisphere.
     let [i, j] = pair;
-    if let (Path::Ring { circle: x, .. }, Path::Ring { circle: y, .. }) =
-        (sections[i].path, sections[j].path)
-    {
-        let (center, normal) = match shared {
-            Surface::Sphere(ball) => (ball.frame.origin, x.z.cross(y.z)),
-            _ => (x.origin, x.z.cross(y.origin - x.origin)),
-        };
-        if let Some(axis) = normal.unit() {
-            let side = (origin - center).dot(axis).signum();
-            limits.push((plane(center, axis)?, side));
+    let halves = match (shared, sections[i].path, sections[j].path) {
+        (Surface::Sphere(ball), Path::Ring { circle: x, .. }, Path::Ring { circle: y, .. }) => {
+            Some((ball.frame.origin, x.z.cross(y.z)))
         }
+        (_, Path::Ring { circle: x, .. }, Path::Ring { circle: y, .. }) => {
+            Some((x.origin, x.z.cross(y.origin - x.origin)))
+        }
+        (Surface::Plane(_), Path::Ring { circle, .. }, Path::Prism { frame, .. })
+        | (Surface::Plane(_), Path::Prism { frame, .. }, Path::Ring { circle, .. }) => {
+            Some((circle.origin, frame.z))
+        }
+        _ => None,
+    };
+    if let Some((center, normal)) = halves
+        && let Some(axis) = normal.unit()
+    {
+        let side = (origin - center).dot(axis).signum();
+        limits.push((plane(center, axis)?, side));
     }
     let inside = |p: Point3| {
         p.dist(origin) > tol::LINEAR
