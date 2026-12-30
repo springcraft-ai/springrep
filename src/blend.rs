@@ -5094,19 +5094,20 @@ fn circle_meridian(s: &Surface, origin: Point3, axis: Vec3) -> Option<(f64, Poin
     }
 }
 
-/// Whether faces that meet at `p` without a bend, their directions away from the edge `m` and
-/// outward normals `n`, close on one another there as a 0° edge does, the solid between them: a
-/// knife. They leave the edge the same way, facing apart, and the solid lies between where the
-/// trace of face 1 bends in from the line both touch, toward the solid, more than face 0's does:
-/// each trace lies off that line by half its curvature times the square of the distance along it.
-/// Faces that run on into each other, leaving the edge opposite ways, are no knife.
-fn knife(p: Vec2, m: [Vec2; 2], n: [Vec2; 2], trace: &[Trace; 2]) -> bool {
+/// For faces that close on one another at `p` as a 0° edge does, their directions away from the
+/// edge `m` and outward normals `n`: how much more the trace of face 1 bends in from the line both
+/// touch, toward the solid under face 0, than face 0's does. They leave the edge the same way,
+/// facing apart, each trace off that line by half its curvature times the square of the distance
+/// along it, so the solid lies between them, a knife, where this is positive, and all round the gap
+/// between them where it is negative. None for faces that run on into each other, leaving the edge
+/// opposite ways.
+fn closing(p: Vec2, m: [Vec2; 2], n: [Vec2; 2], trace: &[Trace; 2]) -> Option<f64> {
     let inward = -n[0];
     let bends = |t: &Trace| match *t {
         Trace::Line => 0.0,
         Trace::Circle { centre, radius } => (centre - p).dot(inward) / (radius * radius),
     };
-    m[0].dot(m[1]) > 0.0 && n[0].dot(n[1]) < 0.0 && bends(&trace[1]) - bends(&trace[0]) > 0.0
+    (m[0].dot(m[1]) > 0.0 && n[0].dot(n[1]) < 0.0).then(|| bends(&trace[1]) - bends(&trace[0]))
 }
 
 fn section(body: &Brep, pk: &Picked) -> Result<Section> {
@@ -5205,12 +5206,12 @@ fn section(body: &Brep, pk: &Picked) -> Result<Section> {
         }
     }
     let bend = m[0].dot(n[1]);
-    let convex = if bend.abs() > tol::TANGENT {
-        bend < 0.0
-    } else if knife(p, m, n, &trace) {
-        true
-    } else {
-        return invalid("a blend on an edge whose faces meet tangentially");
+    let convex = match closing(p, m, n, &trace) {
+        // The angle is what rounding left of 0°, to either side.
+        Some(apart) if apart != 0.0 && tol::bend_decides(bend, apart) => apart > 0.0,
+        _ if bend.abs() > tol::TANGENT => bend < 0.0,
+        Some(apart) if apart > 0.0 => true,
+        _ => return invalid("a blend on an edge whose faces meet tangentially"),
     };
     Ok(Section {
         path,

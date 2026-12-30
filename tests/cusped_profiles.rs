@@ -9,11 +9,14 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use springrep::{
     Error,
+    blend::{chamfer_edges, fillet_edges},
     boolean::{difference, intersection},
     check,
+    edit::offset,
     math::{Frame, Vec2, Vec3},
     measure,
     mesh::{self, MeshOptions},
+    pick::convex_edges,
     primitive::block,
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
     sweep::{extrude, revolve},
@@ -123,6 +126,14 @@ fn area(segments: &[Segment]) -> f64 {
         _ => unreachable!("only lines and arcs"),
     });
     twice.sum::<f64>() / 2.0
+}
+
+fn length(s: &Segment) -> f64 {
+    match *s {
+        Segment::Line { a, b } => a.dist(b),
+        Segment::Arc { radius, sweep, .. } => radius * sweep.abs(),
+        _ => unreachable!("only lines and arcs"),
+    }
 }
 
 /// A valid solid of the volume given but for what rounding its profile moved, its mesh watertight.
@@ -388,6 +399,41 @@ fn booleans_cut_a_solid_across_its_cusp_and_round_it() {
 }
 
 #[test]
+fn the_edge_at_a_cusp_or_at_the_end_of_a_gap_is_rounded_and_bevelled() {
+    // As at an exact 0° edge: a ball of radius r that touches the line x = -2 and, from outside,
+    // the circle of radius R = 5 takes (R + r) sqrt(R r) - R² a / 2 - r² (π - a) / 2 off the
+    // spandrel, a the turn about the circle's center, acos((R - r) / (R + r)); and a chamfer of d
+    // the triangle d³ / 4 R less the circle's segment on the chord d. A plate with a hole of that
+    // outline gets as much at the hole's edge there.
+    let big = 5.0f64;
+    let ball = |r: f64| {
+        let a = ((big - r) / (big + r)).acos();
+        (big + r) * (big * r).sqrt() - (big * big * a + r * r * (PI - a)) / 2.0
+    };
+    let bevel = |d: f64| {
+        let turn = 2.0 * (d / (2.0 * big)).asin();
+        d.powi(3) / (4.0 * big) - big * big * (turn - turn.sin()) / 2.0
+    };
+    for segments in crossed_spandrels().into_iter().chain([spandrel(0.5, 15)]) {
+        let solid = Profile {
+            loops: vec![closed(&segments)],
+        };
+        let plate = Profile::rect(Vec2::new(-1.0, 2.0), 12.0, 12.0).with_holes([closed(&segments)]);
+        for (profile, sign) in [(solid, -1.0), (plate, 1.0)] {
+            let b = extrude(&profile, &Frame::WORLD, 2.0, "e").unwrap();
+            let (edge, _) = measure::edge_at(&b, Vec3::new(-2.0, 4.0, 1.0)).unwrap();
+            let before = measure::volume(&b);
+            for size in [0.01, 0.1, 0.5] {
+                let round = fillet_edges(&b, &[edge], size, "f").unwrap();
+                near(&round, before + 2.0 * sign * ball(size), "rounded");
+                let flat = chamfer_edges(&b, &[edge], size, "f").unwrap();
+                near(&flat, before + 2.0 * sign * bevel(size), "bevelled");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_cusp_of_rounded_coordinates_turns() {
     // Turned about the y axis moved out to x = -7: at u below the cusp the spandrel runs from 5 to
     // 10 - sqrt(25 - u²) from it, so the volume in a turn is π ∫ (100 - 20 sqrt(25 - u²) - u²) du
@@ -447,4 +493,48 @@ fn cusps_of_rounded_coordinates_touch_at_their_points() {
             assert_eq!((contacts(&b), measure::betti(&b)), (1, [1, 1, 0]));
         }
     }
+}
+
+#[test]
+fn a_cusp_s_edge_is_rounded_as_a_solid_grows_and_a_gap_s_as_it_shrinks() {
+    // Within d of an area A bounded by a loop of length P that turns once lies A + P d + π d². The
+    // points within d of the solid of height h on it are that all the way up, and off either end
+    // by z what lies within sqrt(d² - z²) of the area, which adds up to A d + π P d² / 4 + 2 π d³ / 3.
+    // A plate that far gone from has lost it round the hole, all but d at either end.
+    let (h, d, side) = (2.0, 0.3, 12.0);
+    let mut grown = 0;
+    for bends in CUSPS {
+        for decimals in [5, 6, 15] {
+            for way in [0.0, 0.4, 2.1] {
+                let what = format!("{bends:?} rounded to {decimals} turned {way}");
+                let at = Vec2::new(-14.3, 2.2);
+                let cusp = cusped(bends.map(|b| b / 4.0), 3.0, at, way, decimals);
+                let length: f64 = cusp.iter().map(length).sum();
+                let inside = area(&cusp);
+                let within = |d: f64| inside + length * d + PI * d * d;
+                let profile = Profile {
+                    loops: vec![closed(&cusp)],
+                };
+                let b = extrude(&profile, &Frame::WORLD, h, "e").unwrap();
+                assert_eq!(convex_edges(&b).unwrap().len(), 9, "{what}");
+                let ends = inside * d + PI * length * d * d / 4.0 + 2.0 * PI * d.powi(3) / 3.0;
+                // The union of the slabs, tubes and balls about it is not built for every one.
+                match offset(&b, d, "o") {
+                    Ok(b) => {
+                        near(&b, h * within(d) + 2.0 * ends, &what);
+                        grown += 1;
+                    }
+                    Err(e) => assert!(matches!(e, Error::Unsupported(_)), "{what}: {e}"),
+                }
+
+                let plate = Profile::rect(at, side, side).with_holes([closed(&cusp)]);
+                let b = extrude(&plate, &Frame::WORLD, h, "e").unwrap();
+                // All but the hole's upright edges.
+                assert_eq!(convex_edges(&b).unwrap().len(), 18, "{what}");
+                let left = (h - 2.0 * d) * ((side - 2.0 * d).powi(2) - within(d));
+                near(&offset(&b, -d, "o").expect(&what), left, &what);
+            }
+        }
+    }
+    assert!(grown > 20, "{grown}");
 }

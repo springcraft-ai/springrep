@@ -7,7 +7,8 @@ use crate::{
     boolean,
     ctx::Ctx,
     error::Result,
-    math::Point3,
+    math::{Point3, Vec3},
+    tol,
     topo::{Brep, EdgeId, FaceId},
 };
 
@@ -31,7 +32,8 @@ pub fn faces_named(body: &Brep, name: &str) -> BTreeSet<FaceId> {
 
 /// The edges of `b` where its faces meet convexly, the solid's inside a wedge narrower than a half
 /// turn. A face's material lies left of its coedge seen from outside, along `n × t`; the edge is
-/// convex where the other face's outward normal leans away from that side.
+/// convex where the other face's outward normal leans away from that side. An edge the solid runs
+/// out to in a cusp, its two faces tangent there and back along each other, is convex too.
 pub fn convex_edges(b: &Brep) -> Result<Vec<EdgeId>> {
     convex_edges_in(&Ctx::NONE, b)
 }
@@ -42,7 +44,7 @@ pub(crate) fn convex_edges_in(ctx: &Ctx, b: &Brep) -> Result<Vec<EdgeId>> {
 }
 
 /// The edges of `b` where its faces meet concavely, the solid's inside a wedge wider than a half
-/// turn.
+/// turn, a gap that ends in a cusp included.
 pub(crate) fn concave_edges(b: &Brep) -> Result<Vec<EdgeId>> {
     concave_edges_in(&Ctx::NONE, b)
 }
@@ -60,6 +62,18 @@ fn turned_edges(ctx: &Ctx, b: &Brep, convex: bool) -> Result<Vec<EdgeId>> {
         let n = s.normal(uv.x, uv.y);
         if b.face(f).reversed { -n } else { n }
     };
+    // How a face's surface bends toward `n` along `d`, a unit tangent of it at `p`.
+    let bend = |f: FaceId, p: Point3, d: Vec3, n: Vec3| {
+        let s = &b.face(f).surface;
+        let uv = crate::measure::face_params(b, f, p);
+        let (_, su, sv) = s.d1(uv.x, uv.y);
+        let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let (x, y) = (d.dot(su), d.dot(sv));
+        let (u, v) = (g * x - f * y, e * y - f * x);
+        let (suu, suv, svv) = s.d2(uv.x, uv.y);
+        let bent = suu * (u * u) + suv * (2.0 * u * v) + svv * (v * v);
+        bent.dot(n) / (e * g - f * f).powi(2)
+    };
     let mut out = Vec::new();
     for e in b.edge_ids() {
         ctx.poll()?;
@@ -73,11 +87,20 @@ fn turned_edges(ctx: &Ctx, b: &Brep, convex: bool) -> Result<Vec<EdgeId>> {
         }
         let (p, dp) = c.d1(0.5 * (edge.range.0 + edge.range.1));
         let (n, m) = (outward(f, p), outward(g, p));
-        if n.cross(m).norm() <= 1e-7 {
-            continue;
-        }
         let t = if b.coedge(cf).reversed { -dp } else { dp };
-        if (m.dot(n.cross(t)) < 0.0) == convex {
+        let Some(side) = n.cross(t).unit() else {
+            continue;
+        };
+        let mut turn = m.dot(side);
+        // Where the faces run back along each other the solid, or the gap in it, ends in a cusp:
+        // what angle rounding left there says nothing of which, but how the two bend apart does.
+        if n.dot(m) < 0.0 {
+            let apart = bend(g, p, side, n) - bend(f, p, side, n);
+            if tol::bend_decides(turn, apart) {
+                turn = apart;
+            }
+        }
+        if turn.abs() > 1e-7 && (turn < 0.0) == convex {
             out.push(e);
         }
     }

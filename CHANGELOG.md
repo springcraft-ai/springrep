@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+A solid that comes to a cusp, two of its faces tangent at an edge and running back along each other
+from it, is grown by `offset` with the round about that edge; it was left out without a word, as
+was the round at the end of a gap that closes to a cusp when a solid is shrunk or shelled.
+`convex_edges` gives the edge at a cusp and never the one at the end of such a gap, also where
+rounded coordinates turn the two faces by a hair. That edge is filleted and chamfered at the end of
+a gap as at a cusp, and with rounded coordinates as at exactly 0°, where the fillet was refused as
+touching neither face about as often as not.
+
 A profile whose arc and line, or two arcs, are tangent at a corner is no longer refused as crossing
 itself when its coordinates are rounded to a few decimals. Rounding turns the two by a hair, and at
 a cusp, where they run back along each other, they then cross once more within a micron or so of
