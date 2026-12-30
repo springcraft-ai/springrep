@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Booleans now skip searches for face intersections in grid cells that cannot
+reach the other surface in the region of interest (#1129).
+
 STEP export now fits projected pcurves on locally tolerant curved edges to
 their feet on the face's surface within a budget scaled to the edge's local
 tolerance (rejecting wrong-sheet local minima) instead of exhausting the
