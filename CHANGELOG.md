@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Solid sweeps recognize when a frame following a straight spline
+at varying speed carries a cylinder along its axis. When tracing
+an edge, a trial step past the path can now fail safely if the
+frame becomes undefined.
+
 When checking a swept solid, nearby samples in a depth search
 can reuse a list of mesh pieces. Each sample checks that the
 list covers every candidate a fresh search would consider.

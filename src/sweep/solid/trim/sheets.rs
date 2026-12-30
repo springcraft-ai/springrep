@@ -530,7 +530,7 @@ impl ExactSheet {
         match &self.map {
             SheetMap::Edge { curve } => {
                 let (y, v) = curve.d1(q.y);
-                let (pose, w) = self.motion.rate(q.x);
+                let (pose, w) = self.motion.try_rate(q.x)?;
                 let p = pose.point(y);
                 return Some((p, w.at(p), pose.vector(v)));
             }
