@@ -9,7 +9,7 @@
 
 use springrep::{
     Error, Result,
-    blend::{ChamferOptions, ChamferSize, Corner, Edges, chamfer_with},
+    blend::{ChamferOptions, ChamferSize, Corner, EdgeName, Edges, chamfer_with},
     boolean::{difference, half_space, intersection, union},
     check, codec,
     math::{Frame, Point3, Vec2, Vec3},
@@ -97,6 +97,88 @@ fn a_cube_s_corners_close_at_a_point_or_flat() {
     // Left to the kernel, the corner is the flat one.
     let bytes = |corner| codec::to_bytes(&[bevelled(&cube, &all, 2.0, corner).unwrap()]);
     assert!(bytes(Corner::Either) == bytes(Corner::Flat));
+}
+
+fn half_cylinder(height: f64) -> Brep {
+    use springrep::profile::NamedSegment;
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    let half = Profile::outline(vec![
+        NamedSegment::arc(Vec2::ZERO, 10.0, -FRAC_PI_2, PI, "round"),
+        NamedSegment::line(Vec2::new(0.0, 10.0), Vec2::new(0.0, -10.0), "flat"),
+    ]);
+    extrude(&half, &Frame::WORLD, height, "p").unwrap()
+}
+
+#[test]
+fn three_chamfers_beside_a_round_wall_meet_at_a_point_or_flat() {
+    let body = half_cylinder(10.0);
+    let picks = [[10.0, 0.0, 10.0], [0.0, 0.0, 10.0], [0.0, 10.0, 5.0]]
+        .map(|[x, y, z]| Point3::new(x, y, z));
+    let edges = edges_at(&body, &picks);
+    // At z = 9 + t the rim and straight bevels keep the disc of radius 10 − t from x = t.
+    // The upright bevel joins (0, 9) to (√0.9975, 9.95), a unit chord from (0, 10).
+    // The flat passes through that line at t = 0 and (1, √80) at t = 1.
+    let m = 0.95 / 0.9975_f64.sqrt();
+    for corner in [Corner::Point, Corner::Flat] {
+        let b = bevelled(&body, &edges, 1.0, corner).unwrap();
+        sound(&b);
+        let fall = if corner == Corner::Flat {
+            assert!(has_vertex(&b, Point3::new(1.0, 80f64.sqrt(), 10.0)));
+            9.0 + m - 80f64.sqrt()
+        } else {
+            0.0
+        };
+        let area = |t: f64| {
+            let (r, h) = (10.0 - t, 9.0 - fall * t);
+            // Above y = 0 the line h + mx bounds the slice until it meets the circle at x.
+            // Below it the whole circular segment stays.
+            let x = (((1.0 + m * m) * r * r - h * h).sqrt() - m * h) / (1.0 + m * m);
+            let x = x.max(t);
+            let segment = |a: f64| (r * r * (a / r).acos() - a * (r * r - a * a).sqrt()) / 2.0;
+            segment(t) + segment(x) + (x - t) * (h + m * (x + t) / 2.0)
+        };
+        let n = 8192;
+        let top = (0..n)
+            .map(|i| area((i as f64 + 0.5) / n as f64))
+            .sum::<f64>()
+            / n as f64;
+        close(measure::volume(&b), 9.0 * area(0.0) + top);
+    }
+}
+
+#[test]
+fn a_flat_corner_takes_the_whole_tip_of_unequal_chamfers_on_a_rim() {
+    let names = [
+        ("p.round", "p.end"),
+        ("p.end", "p.flat"),
+        ("p.round", "p.flat"),
+    ]
+    .map(|(a, b)| EdgeName { a, b, exact: true });
+    let b = chamfer_with(
+        &half_cylinder(10.0),
+        Edges::Names(&names),
+        ChamferSize::Two(9.0, 0.1),
+        &ChamferOptions::default().corner(Corner::Flat),
+        "c",
+    )
+    .unwrap();
+    sound(&b);
+    assert_eq!(b.solid_ids().count(), 1);
+}
+
+#[test]
+fn a_flat_corner_on_a_short_round_boss_spares_the_plate() {
+    let plate = boxed([-5.0, -15.0, -5.0], [15.0, 15.0, 0.0], "plate");
+    let body = union(&plate, &half_cylinder(1.0)).unwrap();
+    let picks =
+        [[10.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 10.0, 0.5]].map(|[x, y, z]| Point3::new(x, y, z));
+    let b = bevelled(&body, &edges_at(&body, &picks), 1.0, Corner::Flat).unwrap();
+    sound(&b);
+    close(
+        measure::volume(&intersection(&b, &plate).unwrap()),
+        20.0 * 30.0 * 5.0,
+    );
 }
 
 #[test]
