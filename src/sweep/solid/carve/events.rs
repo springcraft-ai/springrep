@@ -1,6 +1,10 @@
 //! Event discovery for the shared wall tracer and solid builder.
 #[cfg(test)]
 mod cutting;
+#[cfg(test)]
+mod phase;
+#[cfg(test)]
+mod shaft;
 use super::build::{Refusal, Report, moved};
 use crate::sweep::solid::funnel::iv::{Iv as I, Iv3 as W};
 use crate::{ctx::Ctx, geom::Surface, math::Vec3 as V, sweep::Motion, tol, topo::Brep};

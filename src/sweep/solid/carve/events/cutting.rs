@@ -235,7 +235,7 @@ fn verify(
 // removing seams, each full circle in the boundary becomes one node.
 // A disk supplies a node on the axis; only a single axial interval
 // can be closed unambiguously here.
-fn section(blank: &Brep, frame: Frame) -> Option<Region> {
+pub(super) fn section(blank: &Brep, frame: Frame) -> Option<Region> {
     use crate::geom::{Curve, Surface};
     let axis = frame.y;
     let on_axis = |p: V| (p - frame.origin).cross(axis) == V::ZERO;
