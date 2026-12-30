@@ -13,6 +13,44 @@ use crate::sweep::Helix;
 use crate::sweep::solid::motion::Motion;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+#[test]
+fn sliding_rulings_keep_the_cap_subdivision_order() {
+    let s = Surface::Cylinder(crate::geom::Cylinder {
+        frame: Frame::WORLD,
+        radius: 0.4,
+    });
+    let motion = Motion::Slide(Vec3::new(1., 2., 3.));
+    let (lo, hi, side) = (-0.7, 2.2, 0.01);
+    for end in [0., 1.] {
+        let plan = cap_span(&Run::NONE, &s, &motion, end, lo, hi, side).unwrap();
+        assert!(matches!(plan, CapStarts::Rulings { .. }));
+        let mut expected = Vec::new();
+        let mut stack = vec![(lo, hi)];
+        while let Some((a, b)) = stack.pop() {
+            let m = 0.5 * (a + b);
+            if b - a > side {
+                stack.extend([(m, b), (a, m)]);
+            } else {
+                expected.extend(cap_pair(&s, &motion, end, m));
+            }
+        }
+        let mut seen = expected.into_iter();
+        plan.visit(&s, &motion, end, |p| {
+            let q = seen.next().unwrap();
+            assert_eq!(
+                (p.x.to_bits(), p.y.to_bits()),
+                (q.x.to_bits(), q.y.to_bits())
+            );
+            assert!(rate(&s, &motion, p.x, p.y, end).abs() < tol::ANGULAR);
+            Ok(())
+        })
+        .unwrap();
+        assert!(seen.next().is_none());
+    }
+    // The decision at exactly one full step needs the individual bounds.
+    assert!(ruling_depth((0., 1.), Iv::point(1.), 0.5).is_none());
+}
+
 fn turn(origin: Point3, axis: Vec3, from: f64, to: f64) -> Motion {
     Motion::Turn {
         origin,

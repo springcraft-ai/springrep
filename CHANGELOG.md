@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+When a cylinder slides, the experimental sweep can generate
+starting points along its straight grazing lines as it visits
+them. This reduces memory use on long, thin cylinders.
+
 The experimental sweep can follow a torus grazing along a
 whole meridian during a screw motion when two distinct longitude
 roots persist across the trimmed face.

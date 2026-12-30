@@ -45,25 +45,7 @@ impl Net<'_> {
                     continue;
                 };
 
-                regular.push((f, end));
-                for uv in starts {
-                    let y = face.surface.eval(uv.x, uv.y);
-                    if !self.on_face(f, y) {
-                        continue;
-                    }
-                    for s in self.grazes(f) {
-                        let Some(q) = self.inverse(s, end, y, None) else {
-                            continue;
-                        };
-                        if self.sheets[s]
-                            .generator(q)
-                            .is_none_or(|(_, b)| b.dist(y) > tol::LINEAR)
-                        {
-                            continue;
-                        }
-                        candidates.push((Sys::On(s, Con::Tau(end)), q));
-                    }
-                }
+                regular.push((f, end, starts));
             }
         }
         for (s, sh) in self.sheets.iter().enumerate() {
@@ -104,7 +86,9 @@ impl Net<'_> {
             // Diagnostic transversals in each chart. They propose starts;
             // they cannot rule out a component between transversals.
             for end in [0., 1.] {
-                if self.face_of(s).is_some_and(|f| regular.contains(&(f, end)))
+                if self
+                    .face_of(s)
+                    .is_some_and(|f| regular.iter().any(|&(i, t, _)| (i, t) == (f, end)))
                     && matches!(sh.map, SheetMap::Graze { .. })
                 {
                     continue;
@@ -140,40 +124,69 @@ impl Net<'_> {
             self.corner(p, vec![c], &mut todo);
         }
         self.spread(todo, crew)?;
-        for (sys, q) in candidates {
-            self.run.poll()?;
-            let Sys::On(s, _) = sys else { continue };
-            let Some(z) = self.onto(sys, [q, q], &[]) else {
-                continue;
-            };
-            if !self.charted(sys, &z) || self.flanks(sys, &z).is_none() {
-                continue;
-            }
-            let Some((t, _)) = self.sheets[s].instant(z.q[0]) else {
-                continue;
-            };
-            let Sys::On(_, Con::Tau(end) | Con::CapBranch(end, _)) = sys else {
-                continue;
-            };
-            if (t - end).abs() > tol::ANGULAR {
-                continue;
-            }
-            if self
-                .curves
-                .iter()
-                .any(|c| c.sys == sys && self.on_nodes(sys, &c.nodes, z.p).is_some())
-            {
-                continue;
-            }
-            if self.hidden(sys, z.p)?.is_some() {
-                continue;
-            }
-
-            self.seed(sys, z, crew)?;
+        // Cap starts precede the diagnostic transversals. Read them
+        // in subdivision order, retaining only one root at a time.
+        for (f, end, starts) in regular {
+            let surface = self.faces[f].surface.clone();
+            let sheets: Vec<_> = self.grazes(f).collect();
+            starts.visit(&surface, self.carve.motion, end, |uv| {
+                self.run.poll()?;
+                let y = surface.eval(uv.x, uv.y);
+                if self.on_face(f, y) {
+                    for &s in &sheets {
+                        let Some(q) = self.inverse(s, end, y, None) else {
+                            continue;
+                        };
+                        if self.sheets[s]
+                            .generator(q)
+                            .is_none_or(|(_, b)| b.dist(y) > tol::LINEAR)
+                        {
+                            continue;
+                        }
+                        self.chart_start(Sys::On(s, Con::Tau(end)), q, crew)?;
+                    }
+                }
+                Ok(())
+            })?;
         }
-
+        for (sys, q) in candidates {
+            self.chart_start(sys, q, crew)?;
+        }
         self.returning_caps(crew)?;
         self.start_interior(crew)?;
+        Ok(())
+    }
+
+    fn chart_start(&mut self, sys: Sys, q: Vec2, crew: &Crew) -> Result<()> {
+        self.run.poll()?;
+        let Sys::On(s, _) = sys else { return Ok(()) };
+        let Some(z) = self.onto(sys, [q, q], &[]) else {
+            return Ok(());
+        };
+        if !self.charted(sys, &z) || self.flanks(sys, &z).is_none() {
+            return Ok(());
+        }
+        let Some((t, _)) = self.sheets[s].instant(z.q[0]) else {
+            return Ok(());
+        };
+        let Sys::On(_, Con::Tau(end) | Con::CapBranch(end, _)) = sys else {
+            return Ok(());
+        };
+        if (t - end).abs() > tol::ANGULAR {
+            return Ok(());
+        }
+        if self
+            .curves
+            .iter()
+            .any(|c| c.sys == sys && self.on_nodes(sys, &c.nodes, z.p).is_some())
+        {
+            return Ok(());
+        }
+        if self.hidden(sys, z.p)?.is_some() {
+            return Ok(());
+        }
+
+        self.seed(sys, z, crew)?;
         Ok(())
     }
 
