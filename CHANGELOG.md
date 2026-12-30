@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+The two rims that meet at a cusp are filleted and chamfered in one call, which was refused at
+exactly 0°, as they mirror each other on no plane. Those that meet at the end of a gap are refused,
+to whichever side rounded coordinates turn them.
+
+A fillet at the end of a gap whose ball is wider than the gap's mouth no longer leaves a wrong solid
+that `check` passes: between walls at a small angle it could stand out of the mouth past where the
+walls end, and at a cusp leave a sliver in the gap's end instead of the round. It is refused where
+the ball does not come to rest on the mouth's rims.
+
 A solid that comes to a cusp, two of its faces tangent at an edge and running back along each other
 from it, is grown by `offset` with the round about that edge; it was left out without a word, as
 was the round at the end of a gap that closes to a cusp when a solid is shrunk or shelled.

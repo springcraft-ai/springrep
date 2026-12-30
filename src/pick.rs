@@ -56,24 +56,6 @@ pub(crate) fn concave_edges_in(ctx: &Ctx, b: &Brep) -> Result<Vec<EdgeId>> {
 
 /// The edges of `b` whose faces meet at an angle: the convex ones, or the concave ones.
 fn turned_edges(ctx: &Ctx, b: &Brep, convex: bool) -> Result<Vec<EdgeId>> {
-    let outward = |f: FaceId, p: Point3| {
-        let s = &b.face(f).surface;
-        let uv = crate::measure::face_params(b, f, p);
-        let n = s.normal(uv.x, uv.y);
-        if b.face(f).reversed { -n } else { n }
-    };
-    // How a face's surface bends toward `n` along `d`, a unit tangent of it at `p`.
-    let bend = |f: FaceId, p: Point3, d: Vec3, n: Vec3| {
-        let s = &b.face(f).surface;
-        let uv = crate::measure::face_params(b, f, p);
-        let (_, su, sv) = s.d1(uv.x, uv.y);
-        let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
-        let (x, y) = (d.dot(su), d.dot(sv));
-        let (u, v) = (g * x - f * y, e * y - f * x);
-        let (suu, suv, svv) = s.d2(uv.x, uv.y);
-        let bent = suu * (u * u) + suv * (2.0 * u * v) + svv * (v * v);
-        bent.dot(n) / (e * g - f * f).powi(2)
-    };
     let mut out = Vec::new();
     for e in b.edge_ids() {
         ctx.poll()?;
@@ -86,25 +68,54 @@ fn turned_edges(ctx: &Ctx, b: &Brep, convex: bool) -> Result<Vec<EdgeId>> {
             continue;
         }
         let (p, dp) = c.d1(0.5 * (edge.range.0 + edge.range.1));
-        let (n, m) = (outward(f, p), outward(g, p));
+        let (n, m) = (blend::outward(b, f, p), blend::outward(b, g, p));
         let t = if b.coedge(cf).reversed { -dp } else { dp };
         let Some(side) = n.cross(t).unit() else {
             continue;
         };
-        let mut turn = m.dot(side);
-        // Where the faces run back along each other the solid, or the gap in it, ends in a cusp:
-        // what angle rounding left there says nothing of which, but how the two bend apart does.
-        if n.dot(m) < 0.0 {
-            let apart = bend(g, p, side, n) - bend(f, p, side, n);
-            if tol::bend_decides(turn, apart, f64::INFINITY) {
-                turn = apart;
-            }
-        }
-        if turn.abs() > 1e-7 && (turn < 0.0) == convex {
+        let turn = m.dot(side);
+        let bent = cusp(b, [(f, n), (g, m)], p, t).or((turn.abs() > 1e-7).then_some(turn < 0.0));
+        if bent == Some(convex) {
             out.push(e);
         }
     }
     Ok(out)
+}
+
+/// Whether two faces, given with their outward normals at the point `p` of their edge, run back
+/// along each other from it and close on the solid between them, a cusp, or on a gap in it. `along`
+/// is the edge's direction there with the first one's material on its left. None where they meet at
+/// an angle or run on into each other.
+///
+/// What angle rounding left between them says nothing of which it is ([`tol::bend_decides`]), but
+/// how the two bend apart square to the edge does.
+pub(crate) fn cusp(
+    b: &Brep,
+    [(f, n), (g, m)]: [(FaceId, Vec3); 2],
+    p: Point3,
+    along: Vec3,
+) -> Option<bool> {
+    if n.dot(m) >= 0.0 {
+        return None;
+    }
+    let side = n.cross(along).unit()?;
+    // How a face bends toward `n` along `side`, a unit tangent of it at `p`.
+    let bend = |f: FaceId| {
+        let s = &b.face(f).surface;
+        let uv = crate::measure::face_params(b, f, p);
+        let (_, su, sv) = s.d1(uv.x, uv.y);
+        let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let (x, y) = (side.dot(su), side.dot(sv));
+        let (u, v) = (g * x - f * y, e * y - f * x);
+        let (suu, suv, svv) = s.d2(uv.x, uv.y);
+        let bent = suu * (u * u) + suv * (2.0 * u * v) + svv * (v * v);
+        bent.dot(n) / (e * g - f * f).powi(2)
+    };
+    let apart = bend(g) - bend(f);
+    // A solid is thicker than the tolerance somewhere, so its faces, or the ones they run on into,
+    // go on past where these two would meet again.
+    let decides = tol::bend_decides(m.dot(side), apart, f64::INFINITY);
+    (apart != 0.0 && decides).then_some(apart < 0.0)
 }
 
 /// The edges `pair` names, and every edge those run on into tangentially, as a blend of the pair

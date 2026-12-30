@@ -1873,6 +1873,8 @@ fn none_left_sharp(body: &Brep, picked: &[Picked], out: Brep) -> Result<Brep> {
 /// touches the surface of a face where `body` has none, past the face's rim, and ends on a side of
 /// its own tool, a face with no name. Where all of the rim in the ball's reach turns more tightly
 /// than the ball, no ball rides it, and the round is left to run on past it ([`Fallback::Cut`]).
+/// Where such a side shows and nothing of the round, what a fill added is no round at all; a cut's
+/// may be all in another's.
 fn none_past_a_rim(
     body: &Brep,
     picked: &[Picked],
@@ -1897,12 +1899,27 @@ fn none_past_a_rim(
     for pk in picked {
         let rims = rims_beside(body, pk);
         let concave = run::convex(body, pk.coedges[0]) == Some(false);
+        let own = body.edge(pk.edge);
+        // Between walls at less than a quarter turn a ball touches them farther than its radius
+        // from their edge, so a rim nearer that edge can lie wholly behind it.
+        let set_back = |q: Point3| {
+            let near = |c: &Curve| Some(c.eval(rolling::nearest_param(c, q, own.range).ok()?));
+            let edge = own.curve.as_ref().and_then(near);
+            edge.map_or(radius, |p| p.dist(q).max(radius))
+        };
         let round = |f: FaceId| {
             let names = &out.face(f).names;
             pk.pairs
                 .iter()
                 .any(|&p| names.contains(&kind.face_name(feature, p)))
         };
+        if concave && !out.face_ids().any(round) {
+            return Err(Error::Unsupported(format!(
+                "a fillet of the edge between faces {} and {} that leaves no round there",
+                face_label(body, pk.faces[0]),
+                face_label(body, pk.faces[1])
+            )));
+        }
         for id in out.edge_ids() {
             let edge = out.edge(id);
             let (Some(curve), &[a, b]) = (&edge.curve, out.edge_uses(id)) else {
@@ -1934,7 +1951,7 @@ fn none_past_a_rim(
                 let nearest = rims
                     .iter()
                     .filter(|(own, _)| touches(*own))
-                    .filter_map(|(_, rim)| rides_rim(rim, q, radius))
+                    .filter_map(|(_, rim)| rides_rim(rim, q, radius, set_back(q)))
                     .min_by(|a, b| a.0.total_cmp(&b.0));
                 let on_body =
                     || crate::measure::face_at(body, q).is_some_and(|(_, off)| off <= tol::LINEAR);
@@ -1978,9 +1995,9 @@ fn rims_beside<'a>(body: &'a Brep, pk: &Picked) -> Vec<(FaceId, Vec<&'a Edge>)> 
 }
 
 /// How far `q` lies from the edges `rim`, and whether a ball of `radius` whose contact would be
-/// `q`, past them, comes to rest on one: some edge in its reach turns no more tightly about `q`
-/// than the ball does.
-fn rides_rim(rim: &[&Edge], q: Point3, radius: f64) -> Option<(f64, bool)> {
+/// `q`, past them, comes to rest on one: some edge nearer than `reach`, as far as the ball's edge
+/// lies behind `q` and its radius at least, turns no more tightly about `q` than the ball does.
+fn rides_rim(rim: &[&Edge], q: Point3, radius: f64, reach: f64) -> Option<(f64, bool)> {
     let near = rim.iter().filter_map(|edge| {
         let curve = edge.curve.as_ref()?;
         let t = rolling::nearest_param(curve, q, edge.range).ok()?;
@@ -1988,7 +2005,7 @@ fn rides_rim(rim: &[&Edge], q: Point3, radius: f64) -> Option<(f64, bool)> {
         let bend = d2 - d1 * (d2.dot(d1) / d1.dot(d1));
         let tight = bend.dot(q - p) > 0.0 && bend.norm() * (radius - tol::LINEAR) > d1.dot(d1);
         let away = p.dist(q);
-        Some((away, away < radius && !tight))
+        Some((away, away < reach && !tight))
     });
     near.reduce(|a, b| (a.0.min(b.0), a.1 || b.1))
 }
@@ -5056,7 +5073,7 @@ fn redo(ctx: &Ctx, out: &Brep, body: &Brep, earlier: &[Redo]) -> Result<Brep> {
 }
 
 /// A face's outward normal at a point on it.
-fn outward(body: &Brep, f: FaceId, p: Point3) -> Vec3 {
+pub(crate) fn outward(body: &Brep, f: FaceId, p: Point3) -> Vec3 {
     let face = body.face(f);
     let uv = crate::measure::face_params(body, f, p);
     let n = face.surface.normal(uv.x, uv.y);
@@ -5092,22 +5109,6 @@ fn circle_meridian(s: &Surface, origin: Point3, axis: Vec3) -> Option<(f64, Poin
         }
         _ => None,
     }
-}
-
-/// For faces that close on one another at `p` as a 0° edge does, their directions away from the
-/// edge `m` and outward normals `n`: how much more the trace of face 1 bends in from the line both
-/// touch, toward the solid under face 0, than face 0's does. They leave the edge the same way,
-/// facing apart, each trace off that line by half its curvature times the square of the distance
-/// along it, so the solid lies between them, a knife, where this is positive, and all round the gap
-/// between them where it is negative. None for faces that run on into each other, leaving the edge
-/// opposite ways.
-fn closing(p: Vec2, m: [Vec2; 2], n: [Vec2; 2], trace: &[Trace; 2]) -> Option<f64> {
-    let inward = -n[0];
-    let bends = |t: &Trace| match *t {
-        Trace::Line => 0.0,
-        Trace::Circle { centre, radius } => (centre - p).dot(inward) / (radius * radius),
-    };
-    (m[0].dot(m[1]) > 0.0 && n[0].dot(n[1]) < 0.0).then(|| bends(&trace[1]) - bends(&trace[0]))
 }
 
 fn section(body: &Brep, pk: &Picked) -> Result<Section> {
@@ -5205,13 +5206,8 @@ fn section(body: &Brep, pk: &Picked) -> Result<Section> {
             };
         }
     }
-    let bend = m[0].dot(n[1]);
-    let convex = match closing(p, m, n, &trace) {
-        // The angle is what rounding left of 0°, to either side.
-        Some(apart) if apart != 0.0 && tol::bend_decides(bend, apart, f64::INFINITY) => apart > 0.0,
-        _ if bend.abs() > tol::TANGENT => bend < 0.0,
-        Some(apart) if apart > 0.0 => true,
-        _ => return invalid("a blend on an edge whose faces meet tangentially"),
+    let Some(convex) = run::convex(body, pk.coedges[0]) else {
+        return invalid("a blend on an edge whose faces meet tangentially");
     };
     Ok(Section {
         path,

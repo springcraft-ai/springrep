@@ -434,6 +434,151 @@ fn the_edge_at_a_cusp_or_at_the_end_of_a_gap_is_rounded_and_bevelled() {
 }
 
 #[test]
+fn the_rims_that_meet_at_a_cusp_are_rounded_and_bevelled_together() {
+    // Where the blend leaves the spandrel a depth z below its top it is t within both the line
+    // and the circle: t = d - z for a chamfer, and r - sqrt(2 r z - z²) for a round. What is left
+    // there lies between x = t - 2 and the circle of radius 5 + t, from y = 0 up to where the two
+    // meet, sqrt(20 t) below the cusp's level.
+    let left = |t: f64| {
+        let r = 5.0 + t;
+        let strip = |u: f64| 0.5 * (u * (r * r - u * u).sqrt() + r * r * (u / r).asin());
+        let from = (20.0 * t).sqrt();
+        (5.0 - t) * (4.0 - from) - (strip(4.0) - strip(from))
+    };
+    // Simpson's rule, over a parameter in which both t and its root are smooth.
+    let sum = |f: &dyn Fn(f64) -> f64| {
+        let n = 400;
+        let weight = |i: usize| [2.0, 4.0][i % 2] - f64::from(i == 0 || i == n);
+        let at = |i: usize| weight(i) * f(i as f64 / n as f64);
+        (0..=n).map(at).sum::<f64>() / (3 * n) as f64
+    };
+    let (whole, mut rounded) = (left(0.0), 0);
+    for segments in crossed_spandrels().into_iter().chain([spandrel(0.5, 15)]) {
+        let profile = Profile {
+            loops: vec![closed(&segments)],
+        };
+        let b = extrude(&profile, &Frame::WORLD, 2.0, "e").unwrap();
+        let top = |x: f64, y: f64| measure::edge_at(&b, Vec3::new(x, y, 2.0)).unwrap().0;
+        let rims = [
+            top(-2.0, 2.0),
+            top(3.0 - 5.0 * 0.4f64.cos(), 4.0 - 5.0 * 0.4f64.sin()),
+        ];
+        let before = measure::volume(&b);
+        for size in [0.02, 0.1] {
+            let what = format!("{segments:?} {size}");
+            let bevel = |s: f64| 2.0 * size * s * (whole - left(size * s * s));
+            let flat = chamfer_edges(&b, &rims, size, "f").expect(&what);
+            near(&flat, before - sum(&bevel), &what);
+            let round = |s: f64| {
+                let sin = (FRAC_PI_2 * s).sin();
+                FRAC_PI_2 * size * sin * (whole - left(size * (1.0 - sin)))
+            };
+            // Two rounds that a hair turns to one another are not sewn everywhere.
+            match fillet_edges(&b, &rims, size, "f") {
+                Ok(ball) => {
+                    near(&ball, before - sum(&round), &what);
+                    rounded += 1;
+                }
+                Err(e) => assert!(matches!(e, Error::Unsupported(_)), "{what}: {e}"),
+            }
+        }
+    }
+    assert!(rounded > 12, "{rounded}");
+}
+
+#[test]
+fn the_rims_that_meet_at_the_end_of_a_gap_are_not_ended_square_there() {
+    // The two rims of a hole beside its cusp run back along each other, the plate all round the
+    // point they meet at, so they have no miter there. Rounding must not make it a corner toward
+    // the material, where each blend would end on the plane square to its rim.
+    for bends in CUSPS {
+        for decimals in [5, 6, 7, 15] {
+            for way in [0.0, 0.4, 2.1, 4.0] {
+                let what = format!("{bends:?} rounded to {decimals} turned {way}");
+                let at = Vec2::new(-14.3, 2.2);
+                let hole = cusped(bends.map(|b| b / 4.0), 3.0, at, way, decimals);
+                let plate = Profile::rect(at, 12.0, 12.0).with_holes([closed(&hole)]);
+                let b = extrude(&plate, &Frame::WORLD, 2.0, "e").unwrap();
+                let rims = [0, 1].map(|i| {
+                    let p = hole[i].at(0.5);
+                    measure::edge_at(&b, Vec3::new(p.x, p.y, 2.0)).unwrap().0
+                });
+                for size in [0.05, 0.3] {
+                    assert!(fillet_edges(&b, &rims, size, "f").is_err(), "{what}");
+                    assert!(chamfer_edges(&b, &rims, size, "f").is_err(), "{what}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_ball_wider_than_the_mouth_of_a_gap_fills_it_right_or_not_at_all() {
+    // The gap between y = 0 and a wall above it, from their edge at the origin to its mouth at P
+    // and Q. A ball too wide to touch both walls leans on the mouth's rims, and what it fills is
+    // what the two walls and it hold between them.
+    let v = Vec2::new;
+    let line = |a, b| Segment::Line { a, b };
+    let block = |wall: Segment, p: Vec2| {
+        let (q, out) = (wall.end(), [v(3.0, 3.0), v(-3.0, 0.0), v(3.0, -3.0)]);
+        let rest = [(q, out[0]), (out[0], out[1]), (out[1], out[2]), (out[2], p)];
+        let mut outline = vec![wall];
+        outline.extend(rest.map(|(a, b)| line(a, b)));
+        outline.push(line(p, v(0.0, 0.0)));
+        let loops = vec![closed(&outline)];
+        let b = extrude(&Profile { loops }, &Frame::WORLD, 1.0, "e").unwrap();
+        let (edge, _) = measure::edge_at(&b, Vec3::new(0.0, 0.0, 0.5)).unwrap();
+        (b, edge)
+    };
+    let mut made = 0;
+    let mut fills =
+        |(b, edge): &(Brep, _), r: f64, want: f64| match fillet_edges(b, &[*edge], r, "f") {
+            Ok(f) => {
+                near(&f, measure::volume(b) + want, &format!("{r}"));
+                made += 1;
+            }
+            Err(e) => assert!(matches!(e, Error::Unsupported(_)), "{r}: {e}"),
+        };
+    // Flat walls at an angle: the gap less the ball's segment past its mouth.
+    for (p, q, r) in [
+        (v(0.2, 0.0), v(0.2, 0.1), 0.27),
+        (v(0.2, 0.0), v(0.2, 0.1), 0.5),
+        (v(0.9, 0.0), v(0.9, 0.45), 0.5),
+    ] {
+        let turn = 2.0 * (p.dist(q) / (2.0 * r)).asin();
+        let want = p.cross(q) / 2.0 - r * r * (turn - turn.sin()) / 2.0;
+        fills(&block(line(v(0.0, 0.0), q), p), r, want);
+    }
+    // A circle of radius 1 tangent to y = 0 but for a hair: the ball leans on P and touches the
+    // circle. P, the two centers and the origin bound what it fills and a sector of each.
+    let p = v(0.9, 0.0);
+    for a in [0.0, 1e-9, -1e-9, 1e-6, -1e-6, 1e-5, -1e-5, 1e-4, -1e-4] {
+        let center = v(-f64::sin(a), f64::cos(a));
+        let wall = Segment::Arc {
+            center,
+            radius: 1.0,
+            start: a - FRAC_PI_2,
+            sweep: 0.9f64.asin(),
+        };
+        let b = block(wall, p);
+        for r in [0.24, 0.27, 0.3] {
+            // The ball's center, from the triangle of sides r, 1 + r and what lies between P and
+            // the circle's center.
+            let (apart, far) = (center.dist(p), 1.0 + r);
+            let along = (far * far - r * r + apart * apart) / (2.0 * apart);
+            let u = (p - center) * (1.0 / apart);
+            let ball = center + u * along + u.perp() * (far * far - along * along).sqrt();
+            let all = (p.cross(ball) + ball.cross(center)) / 2.0;
+            let angle = |o: Vec2, a: Vec2, b: Vec2| (a - o).cross(b - o).atan2((a - o).dot(b - o));
+            let round = angle(center, v(0.0, 0.0), ball);
+            let own = angle(ball, center, p);
+            fills(&b, r, all - (round + r * r * own) / 2.0);
+        }
+    }
+    assert!(made > 5, "{made}");
+}
+
+#[test]
 fn the_edge_a_hair_of_rounding_leaves_in_a_smooth_join_is_rounded() {
     // Turned about the y axis: a side that runs on into a quarter circle of radius 1, but for a
     // hair a. A ball of radius r rolled along the edge there takes a sliver off the section, r a
