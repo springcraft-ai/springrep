@@ -17,13 +17,12 @@ use crate::{
     Result,
     boolean::face_domain,
     geom::{Curve, FirstForm, Surface},
-    hash::HashMap,
     math::{Vec2, Vec3},
     sweep::solid::trim::brent,
     tol,
     topo::{Brep, CoedgeId, EdgeId, FaceId},
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -374,24 +373,26 @@ fn apart(a: f64, b: f64, speed: f64) -> (usize, impl Fn(usize) -> f64) {
 /// `body` with each edge whose turn changes its kind split where it does; `None` where none is.
 /// An edge whose turn has no bound, by its curve or by a face whose bend has none, is left whole.
 pub(super) fn parted(body: &Brep) -> Result<Option<Brep>> {
-    let mut bends: HashMap<FaceId, Option<Arc<Bend>>> = HashMap::default();
-    let mut cuts: Vec<(EdgeId, Vec<f64>)> = Vec::new();
-    for id in body.edge_ids() {
+    parted_with(body, usize::MAX)
+}
+
+pub(super) fn parted_with(body: &Brep, most: usize) -> Result<Option<Brep>> {
+    let ids: Vec<_> = body.edge_ids().collect();
+    let bends: Vec<_> = body.face_ids().map(|_| OnceLock::new()).collect();
+    let read = |id: EdgeId| -> Result<Vec<f64>> {
         let e = body.edge(id);
         let (Some(curve), [ca, cb]) = (&e.curve, body.edge_uses(id)) else {
-            continue;
+            return Ok(Vec::new());
         };
         let face = |c: &CoedgeId| body.coedge_face(*c);
         let (fa, fb) = (face(ca), face(cb));
         if fa == fb {
-            continue;
-        }
-        for f in [fa, fb] {
-            bends.entry(f).or_insert_with(|| Bend::of_face(body, f));
+            return Ok(Vec::new());
         }
         let side = |f: FaceId| {
             let r = body.face(f);
-            (&r.surface, if r.reversed { -1.0 } else { 1.0 }, &bends[&f])
+            let bend = bends[f.index()].get_or_init(|| Bend::of_face(body, f));
+            (&r.surface, if r.reversed { -1.0 } else { 1.0 }, bend)
         };
         let hinge = Hinge {
             curve,
@@ -399,9 +400,25 @@ pub(super) fn parted(body: &Brep) -> Result<Option<Brep>> {
             faces: [side(fa), side(fb)],
         };
         let range = (e.range.0.min(e.range.1), e.range.0.max(e.range.1));
-        let own = hinge.cuts(range)?;
+        hinge.cuts(range)
+    };
+    // The hinges read the original body. Only after every cut has
+    // been found do we split edges, in the arena's order as before.
+    let mut cuts = Vec::new();
+    let mut keep = |id, own: Vec<f64>| {
         if !own.is_empty() {
             cuts.push((id, own));
+        }
+    };
+    let workers = most.min(ids.len() / super::SHARE);
+    if workers > 1 {
+        let results = crate::threads::map(workers, ids.len(), |i| read(ids[i]));
+        for (id, own) in ids.into_iter().zip(results) {
+            keep(id, own?);
+        }
+    } else {
+        for id in ids {
+            keep(id, read(id)?);
         }
     }
     if cuts.is_empty() {

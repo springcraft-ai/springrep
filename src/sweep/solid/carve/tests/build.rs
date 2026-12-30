@@ -1309,6 +1309,27 @@ fn an_edge_is_split_where_its_turn_changes_kind() {
     assert!(super::super::turn::parted(&cube()).unwrap().is_none());
 }
 
+#[test]
+fn independent_hinges_split_in_the_same_order() {
+    let make = || {
+        let mut body = twisted_block();
+        let mut shift = 0.;
+        while body.edge_ids().count() < 2 * super::super::SHARE {
+            shift += 4.;
+            let mut piece = twisted_block();
+            piece.transform(&crate::math::Transform::translation(Vec3::X * shift));
+            body.append(&piece);
+        }
+        body
+    };
+    let serial = super::super::turn::parted_with(&make(), 1)
+        .unwrap()
+        .unwrap();
+    let spread = super::super::turn::parted(&make()).unwrap().unwrap();
+    assert!(serial.content() == spread.content());
+    assert!(check::check(&spread).is_empty());
+}
+
 /// Where the faces' height and bend are said to keep a point out over a span of the motion, reads
 /// of the depth all through the span find it out; and they do say so beside a graze, over spans a
 /// slope alone would halve again and again.

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+The experimental solid sweep can locate changes in the bend
+between adjacent faces on several edges at once. It splits the
+edges in their original order.
+
 When a spline edge leaves a fold, the first surface knot can
 still lie where the surface is hard to invert. The STEP writer
 then splits the edge again at a regular knot of the curve,
