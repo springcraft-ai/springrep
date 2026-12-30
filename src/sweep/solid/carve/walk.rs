@@ -88,6 +88,16 @@ const LEG: usize = 32;
 pub(super) const READS: usize = 1 << 20;
 /// How near a point solved twice, each to within `tol::LINEAR`, may stand from itself.
 pub(super) const SAME: f64 = 2.0 * tol::LINEAR;
+
+// A direction obtained from a right angle can have a residual
+// transverse component. At time t the displacement missed by the
+// axial flow is t times this residual, largest at the far end.
+// Require both machine precision relative to travel and absolute
+// linear resolution. Contact checks still use the original motion.
+fn along_slide(axis: Vec3, d: Vec3) -> bool {
+    axis.cross(d) == Vec3::ZERO
+        || (d - axis * d.dot(axis)).norm() <= (f64::EPSILON * d.norm()).min(tol::LINEAR)
+}
 /// The widest ball, as a share of the least radius of curvature in it, that the height over a face is
 /// bounded in: at a distance of `t` a level bends by `κ/(1 − κt)`, which has a bound for any share under
 /// one and is no more than `2κ` up to a half. [`bend::WAY`] is told for a half.
@@ -1096,7 +1106,7 @@ impl<'a> Net<'a> {
             if faces[fa].held
                 && faces[fb].held
                 && let (crate::sweep::Motion::Slide(d), Curve::Line(l)) = (carve.motion, curve)
-                && l.dir.cross(*d) == Vec3::ZERO
+                && along_slide(l.dir, *d)
                 && let (Surface::Plane(a), Surface::Plane(b)) =
                     (&faces[fa].surface, &faces[fb].surface)
                 && a.frame.z.cross(b.frame.z).norm() > tol::TANGENT
@@ -1107,7 +1117,7 @@ impl<'a> Net<'a> {
                     };
                     for (along_u, axis) in [(true, p.frame.x), (false, p.frame.y)] {
                         let ahead = d.dot(axis);
-                        if axis.cross(*d) == Vec3::ZERO && ahead.abs() > tol::LINEAR {
+                        if along_slide(axis, *d) && ahead.abs() > tol::LINEAR {
                             faces[f].flow = Some(slid::Flow { along_u, ahead });
                             flows = true;
                             break;

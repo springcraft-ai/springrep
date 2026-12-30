@@ -11,6 +11,10 @@ at varying speed carries a cylinder along its axis. When tracing
 an edge, a trial step past the path can now fail safely if the
 frame becomes undefined.
 
+When two planes slide along their shared straight edge, the
+experimental sweep now accepts a transverse displacement within
+both machine precision for the travel and the linear tolerance.
+
 When checking a swept solid, nearby samples in a depth search
 can reuse a list of mesh pieces. Each sample checks that the
 list covers every candidate a fresh search would consider.

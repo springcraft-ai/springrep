@@ -1199,6 +1199,25 @@ mod event_tests {
     }
 
     #[test]
+    fn a_rounded_direction_preserves_the_common_trim_of_held_planes() {
+        let body = block(&Frame::WORLD, V::new(2., 3., 4.), "bar").unwrap();
+        for (axis, length, transverse) in [(V::X, 2., V::Y), (-V::Z, 4., V::X)] {
+            let d = (axis + transverse * f64::EPSILON) * 5.;
+            let b = sweep(
+                &Ctx::NONE,
+                &body,
+                &Motion::Slide(d),
+                "slide",
+                &mut Report::default(),
+            )
+            .unwrap();
+            assert_eq!(check::check(&b), []);
+            let expected = 24. * (1. + 5. / length);
+            assert!((crate::measure::volume(&b) / expected - 1.).abs() < tol::ANGULAR);
+        }
+    }
+
+    #[test]
     fn a_slide_extends_the_common_trim_of_two_held_planes() {
         let frame = Frame::WORLD.translated(V::new(-2., 3., -1.));
         let body = block(&frame, V::new(2., 3., 4.), "bar").unwrap();
