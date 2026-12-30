@@ -7,6 +7,9 @@ endpoints meet within a small fraction of their full length as closed rings,
 preventing tolerant closed B-spline rings in multi-edge loops from being
 dropped as zero-length stubs.
 
+Edge intersections with an extruded or revolved circle or ellipse now skip
+samples where the edge cannot reach the surface (#1129).
+
 STEP export now preserves midpoint-aligned periodic pcurves on tolerant
 periodic NURBS faces that are kept on their original surface, shifting loops by
 whole periods to stay within one turn instead of dropping their pcurves.
