@@ -718,19 +718,73 @@ fn chords<'a>(tr: &impl Run, samples: &'a [Vec2], ends: &'a mut [Vec2; 2]) -> &'
     }
 }
 
+#[derive(Clone, Debug)]
+struct ChordMids {
+    points: Box<[Vec2]>,
+    heights: OnceLock<TrimHeights>,
+}
+
+/// Heights at which a curved trim and each of its chords may affect a crossing.
+#[derive(Clone, Debug)]
+struct TrimHeights {
+    lo: f64,
+    hi: f64,
+    chords: Box<[(f64, f64)]>,
+}
+
+/// The margins on both chord and query cover rounding and `chord_crossing`'s vertex
+/// test. Keep every chord where the squared distances could overflow or a coordinate isn't finite.
+fn crossing_band(lo: f64, hi: f64, deviation: f64, size: f64) -> (f64, f64) {
+    if size < 1e100 {
+        let pad = 4.0 * deviation + 8e-12 * size;
+        (lo - pad, hi + pad)
+    } else {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+}
+
+impl TrimHeights {
+    fn new(samples: &[Vec2], mids: &[Vec2]) -> Self {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut chords = Vec::with_capacity(mids.len());
+        for (w, &m) in samples.windows(2).zip(mids) {
+            let (a, b) = (w[0], w[1]);
+            let size = 1.0 + a.x.abs() + a.y.abs() + b.x.abs() + b.y.abs() + m.x.abs() + m.y.abs();
+            // The 1-norm bounds the midpoint deviation from above. Outside four
+            // times that distance, trim_crossing takes the chord without splitting.
+            let d = m - (a + b) * 0.5;
+            let dev = d.x.abs() + d.y.abs();
+            let (low, high) = crossing_band(a.y.min(b.y), a.y.max(b.y), dev, size);
+            lo = lo.min(low);
+            hi = hi.max(high);
+            chords.push((low, high));
+        }
+        Self {
+            lo,
+            hi,
+            chords: chords.into_boxed_slice(),
+        }
+    }
+}
+
 /// Where the trim itself passes at the middle of each of its [`chords`]: how far each chord
 /// stands off its arc, which does not turn on the point a winding is asked about.
-fn chord_mids<R: Run>(s: &Surface, tr: &R, samples: &[Vec2]) -> Vec<Vec2> {
+fn chord_mids<R: Run>(s: &Surface, tr: &R, samples: &[Vec2]) -> ChordMids {
     let mut ends = [Vec2::ZERO; 2];
     let pts = chords(tr, samples, &mut ends);
     let n = pts.len() - 1;
-    (0..n)
+    let points = (0..n)
         .map(|i| {
             let ta = tr.param(i as f64 / n as f64);
             let tb = tr.param((i + 1) as f64 / n as f64);
             tr.uv(s, 0.5 * (ta + tb), (pts[i] + pts[i + 1]) * 0.5)
         })
-        .collect()
+        .collect();
+    ChordMids {
+        points,
+        heights: OnceLock::new(),
+    }
 }
 
 /// Whether a loop's sampled parameter-plane polylines form a finite closed chain.
@@ -810,7 +864,7 @@ fn trim_crossing<R: Run>(
     s: &Surface,
     tr: &R,
     samples: &[Vec2],
-    mids: &[Vec2],
+    mids: &ChordMids,
     q: Vec2,
     wn: &mut i64,
 ) -> bool {
@@ -840,9 +894,20 @@ fn trim_crossing<R: Run>(
         };
         half((ta, a), (tm, m)) && half((tm, m), (tb, b))
     }
+    let heights = mids
+        .heights
+        .get_or_init(|| TrimHeights::new(samples, &mids.points));
+    let mids = &mids.points;
+    let (low, high) = crossing_band(q.y, q.y, 0.0, 1.0 + q.x.abs() + q.y.abs());
+    if high < heights.lo || low > heights.hi {
+        return true;
+    }
     let n = samples.len() - 1;
     debug_assert_eq!(n, mids.len());
-    for i in 0..n {
+    for (i, &(lo, hi)) in heights.chords.iter().enumerate() {
+        if high < lo || low > hi {
+            continue;
+        }
         let ta = tr.param(i as f64 / n as f64);
         let tb = tr.param((i + 1) as f64 / n as f64);
         if !rec(
@@ -864,7 +929,7 @@ fn trim_crossing<R: Run>(
 /// The angle the trim sweeps as seen from `q`, exactly: each chord stands in for its arc only once
 /// the arc lies well clear of `q`. `samples` is the trim's [`Trim::steps`]-step polyline, and
 /// `mids` its [`chord_mids`].
-fn trim_angle<R: Run>(s: &Surface, tr: &R, samples: &[Vec2], mids: &[Vec2], q: Vec2) -> f64 {
+fn trim_angle<R: Run>(s: &Surface, tr: &R, samples: &[Vec2], mids: &ChordMids, q: Vec2) -> f64 {
     let mut clear = f64::INFINITY;
     trim_angle_clear(s, tr, samples, mids, q, &mut clear)
 }
@@ -876,7 +941,7 @@ fn trim_angle_clear<R: Run>(
     s: &Surface,
     tr: &R,
     samples: &[Vec2],
-    mids: &[Vec2],
+    mids: &ChordMids,
     q: Vec2,
     clear: &mut f64,
 ) -> f64 {
@@ -909,6 +974,7 @@ fn trim_angle_clear<R: Run>(
     let mut ends = [Vec2::ZERO; 2];
     let pts = chords(tr, samples, &mut ends);
     let n = pts.len() - 1;
+    let mids = &mids.points;
     let mut sum = 0.0;
     for i in 0..n {
         let ta = tr.param(i as f64 / n as f64);
@@ -997,7 +1063,7 @@ pub(crate) struct DomainOf<T, C: Cells> {
     /// Each trim's [`Trim::steps`]-step polyline.
     samples: Vec<Vec<Vec<Vec2>>>,
     /// Each trim's [`chord_mids`], worked out at the first winding asked for.
-    mids: C::Cell<Vec<Vec<Vec<Vec2>>>>,
+    mids: C::Cell<Vec<Vec<ChordMids>>>,
     /// Each loop's sample box grown by its own size each way, worked out at the first
     /// [`Domain::inside_without`] asked for: a function of the samples alone.
     reach: C::Cell<Vec<(Vec2, Vec2)>>,
@@ -1273,7 +1339,7 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
     }
 
     /// Each loop's trims' chord middles.
-    fn mids(&self) -> &Vec<Vec<Vec<Vec2>>> {
+    fn mids(&self) -> &[Vec<ChordMids>] {
         self.mids.get_or_init(|| {
             self.loops
                 .iter()
@@ -1466,7 +1532,7 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
             for (k, tr) in run.iter().enumerate() {
                 let mut ends = [Vec2::ZERO; 2];
                 let pts = chords(tr, &self.samples[l][k], &mut ends);
-                let off = (pts.windows(2).zip(&self.mids()[l][k]))
+                let off = (pts.windows(2).zip(self.mids()[l][k].points.iter()))
                     .map(|(w, m)| m.dist((w[0] + w[1]) * 0.5))
                     .fold(0.0, f64::max);
                 let (mut lo, mut hi) = (pts[0], pts[0]);
@@ -3008,6 +3074,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_crossing_skips_distant_chords_but_keeps_an_arc_below_its_chord() {
+        struct Parabola(std::cell::Cell<usize>);
+        impl Run for Parabola {
+            fn param(&self, f: f64) -> f64 {
+                self.0.set(self.0.get() + 1);
+                4.0 * f - 0.5
+            }
+            fn uv(&self, _: &Surface, t: f64, _: Vec2) -> Vec2 {
+                Vec2::new(t, t * t)
+            }
+            fn within(&self, _: Point3, _: f64) -> bool {
+                unreachable!()
+            }
+            fn straight(&self) -> Option<[Vec2; 2]> {
+                None
+            }
+        }
+        let plane = Surface::Plane(crate::geom::Plane {
+            frame: Frame::WORLD,
+        });
+        let tr = Parabola(std::cell::Cell::new(0));
+        let samples = [-0.5, 0.5, 1.5, 2.5, 3.5].map(|t| tr.uv(&plane, t, Vec2::ZERO));
+        let mids = chord_mids(&plane, &tr, &samples);
+        tr.0.set(0);
+        let mut wn = 0;
+        // The ray crosses at x = 1/4, below every sample.
+        let q = Vec2::new(0.0, 1.0 / 16.0);
+        assert!(trim_crossing(&plane, &tr, &samples, &mids, q, &mut wn));
+        assert_eq!(wn, 1);
+        assert!(tr.0.get() < 2 * mids.points.len());
     }
 
     #[test]

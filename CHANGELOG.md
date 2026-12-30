@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Booleans now skip searches for face intersections in grid cells that cannot
+reach the other surface in the region of interest (#1129).
+
 STEP export now fits projected pcurves on locally tolerant curved edges to
 their feet on the face's surface within a budget scaled to the edge's local
 tolerance (rejecting wrong-sheet local minima) instead of exhausting the
@@ -25,6 +28,9 @@ A fillet whose contacts are opposite ends of a diameter now takes the
 same semicircle whichever face comes first. Rounding the rim of half a
 torus at half the tube radius could leave the wrong solid when the order
 of the operands of the intersection was reversed (#1094).
+
+Booleans on the same faces now reuse traces of revolutions and extrusions
+of lines, circles, ellipses and non-rational B-splines (#1129).
 
 Boolean sewing now extends open revolution and B-spline surfaces polynomially
 when merging adjacent patches and checks that every kept edge of a merged face
@@ -69,6 +75,10 @@ while they are made.
 A rim fillet can now cross a slight inward kink beside a corner round
 barely larger than the fillet. It was refused when the extra sweep
 allowed for trimming would take the blend past a full turn (#1099).
+
+A rim fillet can also cross a slight outward kink beside a small round.
+Where a line grazes the top or bottom circle of a torus, rounding could
+put the touch off the circle and leave three faces at one edge (#1099).
 
 Filleting both edges of a narrow face with a ball too large for two
 rounds side by side no longer overflows the stack or returns a wrong
@@ -161,6 +171,9 @@ cross holes in a rod takes about 60% of the work (#1033).
 Asking whether a point lies inside a face with many holes looks only at the
 loops around it. A drawing of plates full of holes takes about a quarter of the
 time (#1070).
+
+Counting crossings to locate a point in a face now skips curved trims and
+individual chords too far above or below the point to matter (#1129).
 
 A ray that grazes the outer rim of a torus within the tolerance always
 touches it there, so a drawing no longer shows scraps of an edge that lies

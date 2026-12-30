@@ -20,6 +20,7 @@ mod contact;
 pub(crate) mod csi;
 pub(crate) mod domain;
 pub(crate) mod fold;
+mod grid;
 mod hulls;
 mod imprint;
 pub(crate) mod march;
@@ -4613,6 +4614,12 @@ fn seeds_for<'p>(
                 && csi::signed_distance(&b.surface, p).abs() <= tol::LINEAR
         })
         .collect();
+    let n = 8;
+    // A seed can reach a branch outside its own cell. Keep the full sequence unless
+    // every cell of both grids misses the other surface in the region.
+    if out.is_empty() && grid::apart(a, b, region, n + 1) && grid::apart(b, a, region, n + 1) {
+        return out;
+    }
     let reach = 0.25 * region.diagonal();
     // A walk from one grid can cover a seed of the other. Keep the
     // known vertices first, then start on the bounded patch used for
@@ -4632,7 +4639,6 @@ fn seeds_for<'p>(
             Surface::Nurbs(n) => Some(padded(&n.hull_box(), reach)),
             _ => None,
         };
-        let n = 8;
         for i in 0..=n {
             for j in 0..=n {
                 let u = from.lo.x + (from.hi.x - from.lo.x) * (i as f64 + 0.37) / (n as f64 + 1.0);

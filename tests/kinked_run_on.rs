@@ -424,6 +424,23 @@ fn a_fillet_just_smaller_than_the_arc_runs_on_past_a_slight_kink() {
 }
 
 #[test]
+fn a_fillet_just_smaller_than_the_arc_crosses_a_slight_outward_kink() {
+    let (kink, r) = (1.9e-4, 4.95);
+    let plate = line_and_arc(kink);
+    let out = springrep::blend::fillet(&plate, &[("p.end", "p.line")], r, "f").unwrap();
+    assert_eq!(out.solid_ids().count(), 1);
+    assert!(check::check(&out).is_empty());
+
+    // The top contacts meet on y = r and the circle of radius 5 − r.
+    let centre = Point3::new(-5.0 * kink.sin(), 5.0 * kink.cos(), 10.0);
+    assert!(out.vertex_ids().any(|v| {
+        let p = out.vertex(v).point;
+        (p.y - r).hypot(p.z - 10.0) < tol::LINEAR
+            && (p.dist(centre) - (5.0 - r)).abs() < tol::LINEAR
+    }));
+}
+
+#[test]
 fn a_round_refuses_to_leave_the_arc_sharp_past_the_straight_walls_plane() {
     let kink = -6.0_f64.to_radians();
     let plate = line_and_arc(kink);
