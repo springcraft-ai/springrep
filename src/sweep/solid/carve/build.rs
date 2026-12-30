@@ -1270,6 +1270,17 @@ impl Net<'_> {
                     }
                     a
                 }
+                // At the end of a grazing ruling, Par is the angle
+                // of the rim. The barrel's coordinate is height.
+                (
+                    SheetMap::Graze {
+                        surface: Surface::Cylinder(_),
+                        ..
+                    },
+                    Con::Par(_),
+                ) if self.edge_of(s).is_some() && self.held_face(other).is_some() => {
+                    left.y * (sh.lo.y + sh.hi.y - 2.0 * q.y)
+                }
                 (SheetMap::Graze { .. }, Con::Par(v)) => left.y * (sh.lo.y + sh.hi.y - 2.0 * v),
                 (_, Con::Par(_)) => {
                     let e = &self.edges[self.edge_of(sheet)?];

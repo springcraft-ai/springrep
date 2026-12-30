@@ -3160,6 +3160,14 @@ impl<'a> Net<'a> {
                         {
                             !matches!(c, Con::Par(_) | Con::Way(..) | Con::Part(..))
                         }
+                        // A fixed material endpoint under a steady
+                        // twist cannot cross a normal-rate zero.
+                        Con::Par(_)
+                            if self.edge_of(s).is_some()
+                                && self.carve.motion.steady().is_some() =>
+                        {
+                            !matches!(c, Con::Par(_) | Con::Rate(_))
+                        }
                         Con::Par(_) => !matches!(c, Con::Par(_)),
                         // On a reflected rim the two adjacent rates
                         // vanish together at a fixed rim parameter.
@@ -3452,13 +3460,28 @@ impl<'a> Net<'a> {
             || edge.side.is_some()
             || axis.cross(c.frame.z) != Vec3::ZERO
             || axis.cross(l.dir) != Vec3::ZERO
-            || ![*axis, arm, l.origin - *origin, p.frame.origin - *origin]
+            || ![*axis, arm, p.frame.origin - *origin]
                 .into_iter()
                 .all(in_plane)
         {
             return None;
         }
-        let y = l.origin;
+        // The plane contains both axes, so it cuts the cylinder
+        // in two grazing rulings. A line through a rim endpoint
+        // can inherit the rounding of sin(π). Its separation from
+        // the nearer ruling is constant over the entire trim.
+        let y = if in_plane(l.origin - *origin) {
+            l.origin
+        } else {
+            let radial = n.cross(c.frame.z).unit()?;
+            let v = l.origin - c.frame.origin;
+            let side = v.dot(radial).signum();
+            let y = c.frame.origin + c.frame.z * v.dot(c.frame.z) + radial * (side * c.radius);
+            if l.origin.dist(y) > super::super::grazing::FIT {
+                return None;
+            }
+            y
+        };
         let d = self.into(f, e, y).dot(across) * self.faces[f].out * (to - from);
         (d * self.rate(g, 0., y) < 0.).then_some(d)
     }
@@ -3737,6 +3760,28 @@ impl<'a> Net<'a> {
                     && (0.0..=1.0).contains(&tau)
                     && self.con(s, z.q[0], Con::Bend(f))?.0 > 0.0
                 {
+                    // On a circular rim ending on a grazing ruling,
+                    // Par owns the ruling's orbit. The rate root can
+                    // round just inside the rim. Bound the entire
+                    // intervening arc and require the same generator.
+                    if let Curve::Circle(c) = &ed.curve
+                        && !ed.closed
+                        && self.held_by(self.edge_of(s)?).is_some()
+                    {
+                        for (v, t) in ed.verts.into_iter().zip([ed.range.0, ed.range.1]) {
+                            if (z.q[0].y - t).abs() * c.radius <= super::super::grazing::FIT
+                                && self.verts[v].edges.iter().any(|&e| {
+                                    self.edges[e].faces.contains(&f)
+                                        && self.trim_ruling(f, e).is_some()
+                                })
+                                && let Some(g) = self.graze_at(f, tau, y, tol::LINEAR, None)
+                                && self.graze_at(f, tau, self.verts[v].p, tol::LINEAR, None)
+                                    == Some(g)
+                            {
+                                return None;
+                            }
+                        }
+                    }
                     let s = match self.held_by(self.edge_of(s)?) {
                         Some(h) => self.cap_sheet(h, 0.0)?,
                         None => s,
@@ -3791,6 +3836,20 @@ impl<'a> Net<'a> {
                     let [a, b] = ed.faces.map(|f| self.rate(f, tau, y));
                     if self.sweeps(e) && a * b < 0.0 {
                         out.push(self.edge_sheet(e)?);
+                    }
+                    // A radial trim is itself a grazing ruling.
+                    // At the corner its endpoint runs between the
+                    // held plane and the barrel's grazing sheet.
+                    for f in ed.faces {
+                        if self.trim_ruling(f, e).is_some()
+                            && self.verts[self.corner_at(s, on)?]
+                                .edges
+                                .iter()
+                                .any(|&i| self.held_by(i).is_some())
+                            && self.con(s, z.q[0], Con::Bend(f))?.0 > 0.
+                        {
+                            out.push(self.graze_at(f, tau, y, tol::LINEAR, None)?);
+                        }
                     }
                 }
                 if out.is_empty()
