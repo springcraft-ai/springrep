@@ -1011,7 +1011,9 @@ impl<'a> Net<'a> {
                 let ball = |&c: &CoedgeId| {
                     matches!(body.face(body.coedge_face(c)).surface, Surface::Sphere(_))
                 };
-                if body.edge_uses(id).iter().all(ball) {
+                if body.edge_uses(id).iter().all(ball)
+                    || super::events::mapped_ball(body, carve.motion).is_some()
+                {
                     continue;
                 }
                 let [co] = body.edge_uses(id) else {

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+The experimental sweep of an ellipsoid along a line can keep
+the two caps and the wall as exact rational surfaces by mapping
+the corresponding sweep of a ball.
+
 The experimental solid sweep keeps the two flat faces and two
 rounded walls of a ring turned fully about a parallel axis when
 the swept tube stays clear of that axis.

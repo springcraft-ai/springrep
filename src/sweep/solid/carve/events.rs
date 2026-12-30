@@ -1007,6 +1007,20 @@ fn radial_tube(body: &Brep, motion: &Motion) -> Option<(crate::math::Frame, f64,
     Some((frame, lo, hi, t.minor))
 }
 
+pub(super) fn mapped_ball<'a>(
+    body: &'a Brep,
+    motion: &Motion,
+) -> Option<(&'a Brep, V, crate::edit::Affine)> {
+    let Motion::Slide(d) = motion else {
+        return None;
+    };
+    let mut faces = body.face_ids();
+    if !matches!(body.face(faces.next()?).surface, Surface::Nurbs(_)) || faces.next().is_some() {
+        return None;
+    }
+    body.arena_if_init()?.preimage.get()?.ball_slide(*d)
+}
+
 fn construct(
     run: &Ctx,
     body: &Brep,
@@ -1066,6 +1080,56 @@ fn construct(
     };
     let side = event_side(body)?;
     moved(run, body, motion, &mut |stock| {
+        if let Some((ball, q, map)) = mapped_ball(body, motion) {
+            // Place the source equator on the silhouette. Its two
+            // images then bound the caps along a rational knot line.
+            let id = ball.face_ids().next().unwrap();
+            let Surface::Sphere(s) = &ball.face(id).surface else {
+                unreachable!()
+            };
+            let frame = crate::math::Frame::from_axis(s.frame.origin, q)?;
+            use crate::{
+                math::Vec2,
+                profile::{NamedSegment as S, Profile},
+            };
+            use std::f64::consts::{FRAC_PI_2, TAU};
+            let (r, h) = (s.radius, q.norm());
+            let p = Vec2::new;
+            let profile = Profile::outline(vec![
+                S::arc(p(0., 0.), r, -FRAC_PI_2, FRAC_PI_2, "start"),
+                S::line(p(r, 0.), p(r, h), "side"),
+                S::arc(p(0., h), r, 0., FRAC_PI_2, "end"),
+                S::line(p(0., h + r), p(0., -r), "axis"),
+            ]);
+            let section = crate::math::Frame::new(frame.origin, -frame.y, frame.x)?;
+            let swept =
+                crate::sweep::revolve(&profile, &section, frame.origin, frame.z, TAU, feature)?;
+            let whole = crate::edit::affine(&swept, &map)?;
+            // Healing can move a trim, and a near similarity can
+            // be replaced by a different map. Both invalidate the
+            // error bound for this particular affine image.
+            if !whole
+                .arena_if_init()
+                .and_then(|a| a.preimage.get())
+                .is_some_and(|pre| pre.built_by(map))
+            {
+                return Err(super::walk::unsupported("a capsule changed by mapping"));
+            }
+            let want = std::f64::consts::PI
+                * s.radius.powi(2)
+                * (4. * s.radius / 3. + q.norm())
+                * map.det().abs();
+            let got = crate::measure::volume(&whole);
+            if !(got.is_finite()
+                && (got - want).abs() <= tol::LINEAR * crate::measure::area(&whole))
+            {
+                return Err(super::walk::unsupported(&format!(
+                    "mapped tube volume {got} expected {want}"
+                )));
+            }
+            stock.hold(&whole, side, report)?;
+            return Ok(whole);
+        }
         if let Some((frame, lo, hi, r)) = radial_tube(body, motion) {
             use crate::{
                 math::Vec2,
@@ -1160,6 +1224,27 @@ mod event_tests {
     use super::super::tests::cube;
     use super::*;
     use crate::{check, math::Frame, primitive::block};
+
+    #[test]
+    fn an_affine_ball_slide_has_the_volume_of_the_mapped_capsule() {
+        use std::f64::consts::PI;
+        let center = V::new(1., -2., 0.5);
+        let axes = V::new(2., 1.5, 1.);
+        let body =
+            crate::primitive::ellipsoid(&Frame::WORLD.translated(center), axes, "oval").unwrap();
+        for d in [V::new(1., -3., 2.), V::new(-4., 1., 3.)] {
+            let motion = Motion::Slide(d);
+            let b = sweep(&Ctx::NONE, &body, &motion, "slide", &mut Report::default()).unwrap();
+            assert_eq!(check::check(&b), []);
+            let length = V::new(d.x / axes.x, d.y / axes.y, d.z / axes.z).norm();
+            let want = PI * (4. / 3. + length) * axes.x * axes.y * axes.z;
+            let got = crate::measure::volume(&b);
+            assert!(
+                (got / want - 1.).abs() < tol::LINEAR,
+                "{got} expected {want}"
+            );
+        }
+    }
 
     #[test]
     fn full_turn_offsets_the_radial_interval_of_a_circular_core() {
