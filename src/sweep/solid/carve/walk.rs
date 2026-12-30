@@ -1566,6 +1566,30 @@ impl<'a> Net<'a> {
     // sheets directly.
     fn shared_latitude(&self, e: usize) -> bool {
         let edge = &self.edges[e];
+        if let Curve::Line(l) = &edge.curve
+            && let crate::sweep::Motion::Turn { axis, .. } = self.carve.motion
+            && edge.convex
+            && edge.side.is_none()
+        {
+            // A horizontal line has velocity in the plane normal
+            // to the axis. Each plane normal perpendicular to the
+            // line reads only the component along axis × line.
+            // With equal signs the edge contributes no open strip.
+            let n = l.dir;
+            let perpendicular = |v: Vec3| zero_products(&[(n.x, v.x), (n.y, v.y), (n.z, v.z)]);
+            let component = |f: usize| {
+                let face = &self.faces[f];
+                let Surface::Plane(p) = &face.surface else {
+                    return 0.;
+                };
+                if face.held || !perpendicular(p.frame.z) {
+                    return 0.;
+                }
+                p.frame.z.dot(axis.cross(n)) * face.out
+            };
+            let [a, b] = edge.faces.map(component);
+            return perpendicular(*axis) && a * b > 0.;
+        }
         let Curve::Circle(c) = &edge.curve else {
             return false;
         };

@@ -1197,6 +1197,54 @@ fn radial_edges(
     ))
 }
 
+// A line perpendicular to a turn axis sweeps a plane twice
+// near its nearest point to that axis. If both adjacent faces
+// are oblique planes, both normal rates change sign there.
+// Partition on the axial plane through the nearest point.
+fn folded_line(body: &Brep, motion: &Motion) -> Option<(V, V)> {
+    let Motion::Turn {
+        axis,
+        origin,
+        from,
+        to,
+    } = *motion
+    else {
+        return None;
+    };
+    if (to - from).abs() >= std::f64::consts::TAU {
+        return None;
+    }
+    let k = axis.unit()?;
+    body.edge_ids().find_map(|id| {
+        let e = body.edge(id);
+        let crate::geom::Curve::Line(l) = e.curve.as_ref()? else {
+            return None;
+        };
+        let n = l.dir;
+        if !crate::mesh::zero_products(&[(n.x, k.x), (n.y, k.y), (n.z, k.z)]) {
+            return None;
+        }
+        let side = |v| (body.vertex(v).point - origin).dot(n);
+        let (a, b) = (side(e.start), side(e.end));
+        if a.min(b) >= -tol::LINEAR
+            || a.max(b) <= tol::LINEAR
+            || (l.origin - origin).dot(k.cross(n)).abs() <= tol::LINEAR
+        {
+            return None;
+        }
+        let [c, d] = body.edge_uses(id) else {
+            return None;
+        };
+        let oblique = |co| {
+            let face = body.face(body.coedge_face(co));
+            matches!(&face.surface, Surface::Plane(p)
+                if p.frame.z.dot(k).abs() > tol::ANGULAR
+                    && p.frame.z.cross(k).norm() > tol::ANGULAR)
+        };
+        (oblique(*c) && oblique(*d)).then_some((origin, n))
+    })
+}
+
 fn construct(
     run: &Ctx,
     body: &Brep,
@@ -1352,15 +1400,25 @@ fn construct(
         // Cut at its stationary circle before tracing either side.
         // Each part ends at that circle, so the same fold cannot
         // be interior again. Verify the union against the whole.
-        if let Some((_, at, n)) = stock.interior_fold() {
-            // Each original cylinder has at most one stationary
-            // circle. Plane cuts can subdivide a cylinder, but can
-            // only introduce planar carriers. Bound each descent by
-            // the original count even if a trim rounds past the cut.
+        let fold = stock
+            .interior_fold()
+            .map(|(_, at, n)| (at, n))
+            .or_else(|| folded_line(stock.body, motion));
+        if let Some((at, n)) = fold {
+            // A cylinder has at most one stationary circle and a
+            // straight edge one radial minimum. Limit each descent
+            // to the original counts, even if a trim rounds past a
+            // cut or a partition introduces more straight edges.
             let remaining = cuts_left.unwrap_or_else(|| {
                 body.face_ids()
                     .filter(|&f| matches!(body.face(f).surface, Surface::Cylinder(_)))
                     .count()
+                    + body
+                        .edge_ids()
+                        .filter(|&id| {
+                            matches!(body.edge(id).curve, Some(crate::geom::Curve::Line(_)))
+                        })
+                        .count()
             });
             let Some(next) = remaining.checked_sub(1) else {
                 return Err(super::walk::unsupported(
@@ -1510,6 +1568,34 @@ mod event_tests {
                     .count(),
                 1
             );
+        }
+    }
+
+    #[test]
+    fn turning_a_diamond_section_partitions_the_horizontal_edges() {
+        use std::f64::consts::PI;
+        // In a horizontal slice the rectangle is [a,b] × [-1,1],
+        // a=6+|z|, b=10-|z|. A half turn joins the two arcs at
+        // each radius but never wraps. The area is the half annulus
+        // plus the rectangle and the circular segment beyond b.
+        let frame = Frame::new(V::new(6., -1., 0.), V::X + V::Z, V::X - V::Z).unwrap();
+        let d = 8f64.sqrt();
+        let bar = block(&frame, V::new(d, 2., d), "bar").unwrap();
+        // Integral of (b²+1) atan(1/b) - b.
+        let segment =
+            |b: f64| (b * b / 3. + 1.) * b * (1. / b).atan() + ((b * b + 1.).ln() - b * b) / 3.;
+        let volume = 2. * (PI * (16. * 2. + 1.) + 8. + segment(10.) - segment(8.));
+        for to in [PI, -PI] {
+            let turn = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to,
+            };
+            assert!(folded_line(&bar, &turn).is_some());
+            let b = sweep(&Ctx::NONE, &bar, &turn, "turn", &mut Report::default()).unwrap();
+            assert_eq!(check::check(&b), []);
+            assert!((crate::measure::volume(&b) / volume - 1.).abs() < tol::LINEAR);
         }
     }
 
