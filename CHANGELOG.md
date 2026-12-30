@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+STEP contact joining now recognises single-vertex bounded curves whose
+endpoints meet within a small fraction of their full length as closed rings,
+preventing tolerant closed B-spline rings in multi-edge loops from being
+dropped as zero-length stubs.
+
 STEP export now preserves midpoint-aligned periodic pcurves on tolerant
 periodic NURBS faces that are kept on their original surface, shifting loops by
 whole periods to stay within one turn instead of dropping their pcurves.
