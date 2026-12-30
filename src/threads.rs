@@ -1,15 +1,14 @@
 //! Work spread over the machine's threads.
 
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-// Reading the system's CPU limits can cost more than a small job. Keep the first estimate
-// for the process, even if a later change to the limits leaves it too high or too low.
-static OFFERED: LazyLock<usize> =
-    LazyLock::new(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-
-fn thread_count(most: usize) -> usize {
-    if most <= 1 { most } else { most.min(*OFFERED) }
+/// How many threads the machine offers a job that takes at most `most`. For one it isn't asked: the
+/// system's answer can take longer than a small job.
+fn offered(most: usize) -> usize {
+    if most <= 1 {
+        return most;
+    }
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(most))
 }
 
 /// Runs `work` on as many threads as the machine offers, at most `most`, and returns what each run
@@ -21,7 +20,7 @@ fn thread_count(most: usize) -> usize {
 /// thread can be had, as on a WebAssembly host without threads, and the calling thread's run then
 /// does the work alone. A panic in `work` is the caller's, whichever thread it struck.
 pub(crate) fn spread<T: Send>(most: usize, work: impl Fn() -> T + Sync) -> Vec<T> {
-    on(thread_count(most), work)
+    on(offered(most), work)
 }
 
 /// [`spread`] over `threads` threads, the calling thread among them, or over as many of them as
@@ -46,8 +45,9 @@ fn on<T: Send>(threads: usize, work: impl Fn() -> T + Sync) -> Vec<T> {
 /// `lead` on the calling thread, `help` on as many more as the machine offers and can be spawned
 /// beside it. `help` must end once `lead` has, however that ends. A panic in either is the caller's.
 pub(crate) fn beside<T>(help: impl Fn() + Sync, lead: impl FnOnce() -> T) -> T {
+    let offered = std::thread::available_parallelism().map_or(1, |n| n.get());
     std::thread::scope(|scope| {
-        let spawned: Vec<_> = (1..*OFFERED)
+        let spawned: Vec<_> = (1..offered)
             .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, &help).ok())
             .collect();
         let out = lead();
@@ -62,7 +62,7 @@ pub(crate) fn beside<T>(help: impl Fn() + Sync, lead: impl FnOnce() -> T) -> T {
 
 /// `f(0..n)` in order, spread over the machine's threads, at most `threads` of them.
 pub(crate) fn map<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let threads = thread_count(threads.min(n));
+    let threads = offered(threads.min(n));
     if threads <= 1 {
         return (0..n).map(f).collect();
     }
@@ -92,7 +92,7 @@ pub(crate) fn spread_try_chunks<S, T: Send, E: Send>(
     init: impl Fn() -> S + Sync,
     work: impl Fn(&mut S, std::ops::Range<usize>) -> std::result::Result<T, E> + Sync,
 ) -> std::result::Result<Vec<T>, E> {
-    spread_try_chunks_on(thread_count(workers), total, chunk, init, work)
+    spread_try_chunks_on(offered(workers), total, chunk, init, work)
 }
 
 /// [`spread_try_chunks`] over at most `threads` threads directly (without clamping to
