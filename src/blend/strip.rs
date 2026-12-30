@@ -565,6 +565,23 @@ fn crossing(
     // starts from the chord between those, which lies on the crease's own side where a seed off
     // the fit so far, swinging between its points, can fall nearer another curve.
     let taken = std::cell::RefCell::new(vec![(0.0, a), (1.0, b)]);
+    // How far off `a`, on the line across the strip there, the two surfaces cross. Where they part
+    // at a slight angle, that is far more than `a` lies off either: a corner's edge that lies
+    // 1e-8 mm off one of its walls, kinked by 1e-3, puts the crossing 1e-5 mm away. The curve
+    // still starts at `a`, and comes over to the crossing bit by bit, in the band where the two
+    // are one within the tolerance: a jump there would take it across the contact it starts on.
+    let astray = {
+        let q = |u: f64| fa + square * u;
+        let gap = |u: f64| signed_distance(other, lane.point(q(u).x / across, q(u).y / along));
+        nearest_root(gap, 0.0, (-length, length), length)
+            .filter(|u| u.abs() > tol::LINEAR)
+            .filter(|u| {
+                [0.0, 0.5 * u]
+                    .iter()
+                    .all(|&x| gap(x).abs() < 0.5 * tol::LINEAR)
+            })
+            .unwrap_or(0.0)
+    };
     let sample = |s: f64, near: Option<Point3>| -> Point3 {
         if s <= 0.0 {
             last.set(Some(a));
@@ -646,10 +663,12 @@ fn crossing(
             let u = nearest_touch(|u| gap(u).abs(), (u0 - pad, u0 + pad));
             (gap(u).abs() <= tol::LINEAR).then_some(u)
         });
-        let p = found.map(at).unwrap_or_else(|| {
-            lost.set(true);
-            a.lerp(b, s)
-        });
+        let p = found
+            .map(|u| at(u - astray * (1.0 - s)))
+            .unwrap_or_else(|| {
+                lost.set(true);
+                a.lerp(b, s)
+            });
         last.set(Some(p));
         if !lost.get() {
             taken.borrow_mut().push((s, p));

@@ -1481,7 +1481,11 @@ Each piece ends where its edge does, in one of ten ways:
   from the edge to it. Between its ends the crease is held on both surfaces, through points each
   solved on a line across the lower piece's strip laid flat, within the box the two ends are
   corners of: the two surfaces cross a second time through the far end, where they touch, and
-  that second curve lies outside the box. Two rounds that come to the edge within 1.5e-7 of each
+  that second curve lies outside the box. The corner the crease starts at can lie off either
+  surface by what the edge between two leaning walls lies off a wall, 1e-8, and where the surfaces
+  part at a slight angle `θ` they then cross `1e-8/θ` beside it. The crease starts at the corner all
+  the same and comes over to the crossing on its way, in the band where the two are one within the
+  tolerance. Two rounds that come to the edge within 1.5e-7 of each
   other share one corner there, the point between the two, which lies on both surfaces since
   each is tangent to its wall; other blends do so only within the tolerance. On a post 5 by 3
   off the middle of a ball, rounded at 0.5 to 12, the solid holds the volume and area worked by

@@ -377,3 +377,22 @@ fn blends_cross_past_a_kink_beside_a_sharp_corner_of_an_arc() {
         }
     }
 }
+
+#[test]
+fn a_crease_between_leaning_walls_starts_at_the_corner_and_not_beside_it() {
+    // The edge between two such walls lies up to 1e-8 mm off one of them, which puts the point the
+    // two blends cross at 1e-5 mm away. The crease jumped there from its corner, across the
+    // contact it starts on, and the solid was refused.
+    for kink in [-3e-3, 2e-3, 3e-3, 5e-3] {
+        for (name, outline) in kinked(kink) {
+            for (lean, blend) in [
+                (0.05, Chamfer(1.0, 0.5)),
+                (0.05, Fillet(1.0)),
+                (-0.1, Chamfer(1.0, 0.5)),
+                (-0.1, Fillet(1.0)),
+            ] {
+                assert_blends(&format!("{name} kinked by {kink}"), &outline, lean, blend);
+            }
+        }
+    }
+}

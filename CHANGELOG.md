@@ -7,7 +7,9 @@ between an arc and a line or another arc. Blends that cross past a kink have to 
 sewn, and such a corner could only be cut.
 
 Fillets and chamfers meet at a slight inward kink between walls that lean alike. Below
-0.05 rad they were refused as meeting at a glancing angle.
+0.05 rad they were refused as meeting at a glancing angle. Between leaning walls kinked by
+1e-3 to 1e-2 rad, either way, they were refused where the crease between the two
+started beside its corner and not at it.
 
 Fillets and chamfers are built along a rim where an arc meets a line or another arc at
 an outward kink of about 0.05 to 0.5 rad, as round what two discs have in common. They
