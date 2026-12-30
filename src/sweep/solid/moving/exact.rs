@@ -190,10 +190,19 @@ fn solved(
                 let kept = kept.filter(|s| within(s));
                 kept.map(|s| (s.lo, s.hi)).collect()
             };
-            let ends = ([low.x, low.y, span.0], [high.x, high.y, span.1]);
+            let mut ends = ([low.x, low.y, span.0], [high.x, high.y, span.1]);
             let sets = (of(true), of(false));
-            let seam = (along == 0 && spline::closed_rows(form, low.x, high.x))
-                .then_some(spline::Seam::Clamped);
+            let seam = if along == 1
+                && u == [None; 2]
+                && v == [None; 2]
+                && spline::tube(form, low.y, high.y)
+            {
+                (ends.0[1], ends.1[1]) = form.domain().1;
+                Some(spline::Seam::Tube)
+            } else {
+                (along == 0 && spline::closed_rows(form, low.x, high.x))
+                    .then_some(spline::Seam::Clamped)
+            };
             let parts = Boxes::parted(along, rising, sets, ends, (steep, share), [u, v], seam);
             if parts.is_empty() {
                 continue;

@@ -3465,6 +3465,34 @@ impl Net<'_> {
         let map = |q: Vec2| laid.point(lean.from(q));
         let jumps = sh.jumps();
         let slides = |q: Vec2| sh.slides(lean.from(q), jumps?);
+        if let SheetMap::Graze {
+            surface: Surface::Sphere(ball),
+            form: ClosedForm::Great { .. },
+            ..
+        } = &sh.map
+            && drops.is_empty()
+            && laid.whole
+        {
+            let error = (hi.y - lo.y - std::f64::consts::TAU).abs();
+            if error <= tol::ANGULAR && error * ball.radius <= FIT {
+                // The shear adds a function of time alone to the
+                // angle. At fixed time its angular derivative is one.
+                let tangent = |x| sh.d1(lean.from(Vec2::new(x, lo.y))).map(|(_, _, d)| d);
+                return moving::fit::with_seam(
+                    &map,
+                    &many,
+                    lo,
+                    hi,
+                    size,
+                    &care,
+                    drops,
+                    own,
+                    folds,
+                    &slides,
+                    Some(&tangent),
+                );
+            }
+        }
         moving::fit::surface_by(&map, &many, lo, hi, size, &care, drops, own, folds, &slides)
     }
 
