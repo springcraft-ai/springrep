@@ -344,3 +344,22 @@ fn a_blend_round_one_disc_does_not_come_back_through_the_wall_of_another() {
         }
     }
 }
+
+#[test]
+fn blends_between_leaning_walls_meet_past_an_inward_kink_below_the_glancing_angle() {
+    // Their contacts meet next to the corner, though either edge runs on nearly along the other's
+    // wall.
+    for kink in [0.02, 0.04] {
+        for (name, outline) in kinked(kink) {
+            if ["arcs", "waves"].contains(&name) {
+                continue; // An arc's sharp corner beside them is cut and not sewn.
+            }
+            for lean in [0.3, -0.2] {
+                for blend in [Chamfer(0.6, 0.9), Fillet(0.7)] {
+                    let what = format!("{name} kinked by {kink}");
+                    assert_blends(&what, &outline, lean, blend);
+                }
+            }
+        }
+    }
+}

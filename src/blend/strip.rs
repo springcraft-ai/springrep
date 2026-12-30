@@ -1493,6 +1493,17 @@ fn reaches(
 ) -> Result<[f64; 2], String> {
     let mut reach = [0.0; 2];
     for k in 0..2 {
+        // Straight contacts meet r cot(a/2) past the vertex at angle a, next to nothing at a
+        // slight kink, however nearly along the other's wall each edge runs.
+        // Two circular contacts can bend away from their tangents before they meet.
+        let past_turn = |other: usize, end: usize| -> Result<f64, String> {
+            let a = onward(body, picked, i, k)?;
+            let b = onward(body, picked, other, end)?;
+            let r = outlines[i].radius.max(outlines[other].radius);
+            let straight = r * ((1. + a.dot(b)) / a.cross(b).norm().max(super::GLANCING)).max(1.);
+            let round = circular_reach(picked, sections, outlines, (i, k), other);
+            Ok(straight.max(round.unwrap_or(0.)))
+        };
         if let Some(run) = run_to_tip(body, picked, sections, outlines, closes, i, k) {
             reach[k] = run;
             continue;
@@ -1508,18 +1519,8 @@ fn reaches(
                     .map_err(|e| e.to_string())?
                     .1
             }
-            // Straight contacts meet r cot(a/2) past the vertex at angle a.
-            // Two circular contacts can bend away from their tangents before they meet.
-            Close::Kink { other, end, .. } => {
-                let a = onward(body, picked, i, k)?;
-                let b = onward(body, picked, other, end)?;
-                let r = outlines[i].radius.max(outlines[other].radius);
-                let straight =
-                    r * ((1. + a.dot(b)) / a.cross(b).norm().max(super::GLANCING)).max(1.);
-                straight
-                    .max(circular_reach(picked, sections, outlines, (i, k), other).unwrap_or(0.))
-            }
-            Close::Hollow { other, .. } => {
+            Close::Kink { other, end, .. } => past_turn(other, end)?,
+            Close::Hollow { other, end, .. } => {
                 // Past the other piece's wall by all of both sections, at the angle the edge
                 // meets that wall where it ends.
                 let along = onward(body, picked, i, k)?;
@@ -1534,12 +1535,15 @@ fn reaches(
                     .dot(along)
                     .abs();
                 if c < super::GLANCING {
-                    return Err("blends that meet at a corner at a glancing angle".into());
+                    past_turn(other, end)?
+                } else {
+                    let size = outlines[i].radius.max(outlines[other].radius);
+                    1.25 * size * (1.0 + (1.0 - c * c).max(0.0).sqrt()) / c + 0.25 * size
                 }
-                let size = outlines[i].radius.max(outlines[other].radius);
-                1.25 * size * (1.0 + (1.0 - c * c).max(0.0).sqrt()) / c + 0.25 * size
             }
-            Close::Cross { other, end, .. } => {
+            Close::Cross {
+                other, end, mirror, ..
+            } => {
                 // Past the other piece's wall by all of both sections, at the angle the edge
                 // meets that wall.
                 let along = onward(body, picked, i, k)?;
@@ -1547,11 +1551,15 @@ fn reaches(
                     return Err("a corner one of its two blends does not know".into());
                 };
                 let c = wall.1.dot(along).abs();
-                if c < super::GLANCING {
+                if c >= super::GLANCING {
+                    let size = outlines[i].radius.max(outlines[other].radius);
+                    1.25 * size * (1.0 + (1.0 - c * c).max(0.0).sqrt()) / c + 0.25 * size
+                } else if mirror.is_some() {
+                    past_turn(other, end)?
+                } else {
+                    // Not mirror images, they may run on along each other without bound.
                     return Err("blends that meet at a corner at a glancing angle".into());
                 }
-                let size = outlines[i].radius.max(outlines[other].radius);
-                1.25 * size * (1.0 + (1.0 - c * c).max(0.0).sqrt()) / c + 0.25 * size
             }
         };
     }

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Fillets and chamfers meet at a slight inward kink between walls that lean alike. Below
+0.05 rad they were refused as meeting at a glancing angle.
+
 Fillets and chamfers are built along a rim where an arc meets a line or another arc at
 an outward kink of about 0.05 to 0.5 rad, as round what two discs have in common. They
 were refused, as a blend whose section runs on round its circle under the face it ends

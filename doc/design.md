@@ -1486,6 +1486,10 @@ Each piece ends where its edge does, in one of ten ways:
   each is tangent to its wall; other blends do so only within the tolerance. On a post 5 by 3
   off the middle of a ball, rounded at 0.5 to 12, the solid holds the volume and area worked by
   hand to 8e-12, each corner's volume being worked two ways that agree to 1e-10.
+  Each strip runs on past the corner until all of it is past the other's wall, which grows without
+  bound as its edge comes to run along that wall. Below 0.05 rad it runs as far as the contacts
+  need to meet, `r·cot(a/2)` at an angle `a`, where they do meet: between mirror images, and where
+  both come to the edge between their walls at one point.
   Two convex pieces across a concave edge between walls that are not both planes (chamfers of
   the face on top of a cylinder and a block on its side, the rim's cone against the plane along
   the block's side) cross the same way where both come to that edge at one point, found on the
