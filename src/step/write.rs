@@ -496,6 +496,87 @@ pub(super) fn course(b: &Brep, c: CoedgeId, c2: Option<&Curve2>) -> ([Vec2; 2], 
     ([ends[0], ends[1]], [lo, hi])
 }
 
+// A circle projected across its rulings has semiaxes R and
+// R |z·d|. If its radius of curvature at a tip is below the
+// linear tolerance, inverting a point there can switch branches.
+// Keep just the half containing the face, as an exact conic arc.
+// The dividing plane contains the major diameter and the rulings.
+// Its signed distance has no interior minimum on the wrong half
+// that cannot also be reached on a trim along the same ruling.
+fn bounded_circle(b: &Brep, f: FaceId, e: &crate::geom::Extrusion) -> Option<Spline> {
+    let Curve::Circle(c) = &e.curve else {
+        return None;
+    };
+    let d = e.dir.unit()?;
+    let z = c.frame.z;
+    let slope = z.dot(d).abs();
+    if slope <= tol::ANGULAR || c.radius * slope * slope >= tol::LINEAR {
+        return None;
+    }
+    let axis = z.cross(d).unit()?;
+    let normal = d.cross(axis).unit()?;
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &co in b.face(f).loops.iter().flat_map(|&lp| &b.lp(lp).coedges) {
+        let edge = b.edge(b.coedge(co).edge);
+        let curve = edge.curve.as_ref()?;
+        let mut include = |p: Point3| {
+            let h = (p - c.frame.origin).dot(normal);
+            lo = lo.min(h);
+            hi = hi.max(h);
+        };
+        // For a spline it is the curve written over the edge's
+        // own interval that must stay on this side. Its control
+        // polygon bounds every point of that stretch.
+        if let Some(piece) = edge_spline(curve, edge.range) {
+            if piece
+                .weights
+                .as_ref()
+                .is_some_and(|w| w.iter().any(|&x| x <= 0.))
+            {
+                return None;
+            }
+            piece.ctrl.into_iter().for_each(include);
+            continue;
+        }
+        match curve {
+            Curve::BSpline(s) => {
+                s.control_points().iter().copied().for_each(include);
+                continue;
+            }
+            Curve::Intersection(ic) => {
+                ic.approx.control_points().iter().copied().for_each(include);
+                continue;
+            }
+            Curve::Nurbs(_) => return None,
+            _ => {}
+        }
+        let (a, b) = edge.range;
+        for t in curve
+            .extremes(normal, a.min(b), a.max(b))
+            .into_iter()
+            .chain([a, b])
+        {
+            include(curve.eval(t));
+        }
+    }
+    let slack = tol::LINEAR * slope;
+    let side = if lo >= -slack && hi > slack {
+        1.
+    } else if hi <= slack && lo < -slack {
+        -1.
+    } else {
+        return None;
+    };
+    let x = if z.cross(axis).dot(normal) * side > 0. {
+        axis
+    } else {
+        -axis
+    };
+    let start = x.dot(c.frame.y).atan2(x.dot(c.frame.x));
+    Some(conic_spline(&e.curve, (start, start + PI)))
+}
+
 /// How face `f` is written; see [`FaceForm`]. A face is `kept` where a loop does not close within
 /// one turn, where the face spans more than one, and across the join of a NURBS surface whose rows
 /// meet at weights so far from one scale that its turn from there would move by more than a tenth
@@ -512,6 +593,16 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
         kept: false,
         half: None,
     };
+    if let Surface::Extrusion(e) = s
+        && let Some(curve) = bounded_circle(b, f, e)
+    {
+        // Angle is not the rational arc's parameter.
+        for &co in face.loops.iter().flat_map(|&lp| &b.lp(lp).coedges) {
+            form.pcurves.insert(co, None);
+        }
+        form.surface = Some(Rebased::Extrusion { curve, dir: e.dir });
+        return form;
+    }
     if let Surface::Revolution(r) = s
         && let Some(half) = Half::of(b, f, r)
     {

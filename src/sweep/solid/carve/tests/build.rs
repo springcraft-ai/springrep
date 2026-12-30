@@ -2849,6 +2849,44 @@ mod event_tests {
     }
 
     #[test]
+    fn a_nearly_edge_on_circular_profile_keeps_its_half_in_exchange() {
+        let frame = Frame::new(V::new(-2., 0., -3.), V::X, V::Y).unwrap();
+        let body = cylinder(&frame, 1., 4., "drum").unwrap();
+        let blank = block(
+            &Frame::WORLD.translated(V::new(-4., -3., 0.)),
+            V::new(8., 6., 1.),
+            "plate",
+        )
+        .unwrap();
+        for slope in [-1e-5, 1e-5] {
+            let swept = replay(
+                &Ctx::NONE,
+                &body,
+                &Motion::Slide(7. * (V::Z + slope * V::X)),
+            )
+            .unwrap();
+            let cut = crate::boolean::difference(&blank, &swept).unwrap();
+            // At any height the slot is the drum's axial span by
+            // its diameter plus the two halves of a projected disk.
+            let want = 48. - 8. - PI * slope.abs();
+            for with in [true, false] {
+                let text = crate::step::write_with(
+                    &cut,
+                    "slot",
+                    &crate::step::WriteOptions::default().pcurves(with),
+                )
+                .unwrap();
+                assert_eq!(text.matches("SURFACE_OF_LINEAR_EXTRUSION(").count(), 2);
+                assert_eq!(text.matches("RATIONAL_B_SPLINE_CURVE(").count(), 2);
+                let read = crate::step::read(text.as_bytes(), "slot").unwrap();
+                assert!(read.rejected.is_empty(), "{:?}", read.rejected);
+                sound(&read.brep);
+                volume_within(&read.brep, want, tol::LINEAR * want);
+            }
+        }
+    }
+
+    #[test]
     fn a_transverse_drum_has_one_owner_for_its_grazing_end_rim() {
         let frame = Frame::new(5. * V::X, V::Y, V::X).unwrap();
         let body = cylinder(&frame, 1., 0.5, "drum").unwrap();
