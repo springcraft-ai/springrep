@@ -159,10 +159,163 @@ pub(crate) struct Body<'a> {
     chains: Vec<OnceCell<Chains>>,
 }
 
+// On each nonempty knot span evaluate the polar form at the ends of
+// the trimmed interval, with every multiplicity. These are the Bézier
+// controls of the restriction (Piegl and Tiller, The NURBS Book,
+// ch. 5). Enclose the arithmetic as well as the resulting curve.
+fn trim_hull(curve: &Curve, range: (f64, f64)) -> Option<Aabb> {
+    use crate::numeric::iv::{Iv, Iv3};
+    let (a, b) = range;
+    let (p, k, pts, weights) = match curve {
+        Curve::Nurbs(n) if n.period().is_none() => {
+            (n.degree(), n.knots(), n.control_points(), n.weights())
+        }
+        _ => {
+            let s = curve.spline()?;
+            if s.is_periodic() {
+                return None;
+            }
+            (s.degree(), s.knots(), s.control_points(), None)
+        }
+    };
+    if !(k[p] <= a && a < b && b <= k[pts.len()]) {
+        return None;
+    }
+    let mut bb = Aabb::EMPTY;
+    let mut work = Vec::with_capacity(p + 1);
+    let finite = |v: Iv| v.lo.is_finite() && v.hi.is_finite();
+    for i in p..pts.len() {
+        let (l, h) = (a.max(k[i]), b.min(k[i + 1]));
+        if k[i] == k[i + 1] || l > h {
+            continue;
+        }
+        for right in 0..=p {
+            work.clear();
+            // Interpolate homogeneous coordinates until the last
+            // step, then divide each control by its positive weight.
+            for j in i - p..=i {
+                let weight = Iv::point(weights.map_or(1., |w| w[j]));
+                let x = if weights.is_some() {
+                    Iv3::along(pts[j], weight)
+                } else {
+                    Iv3::point(pts[j])
+                };
+                if !x.0.into_iter().all(finite) || !finite(weight) || weight.lo <= 0. {
+                    return None;
+                }
+                work.push((x, weight));
+            }
+            for d in 1..=p {
+                let t = Iv::point(if d <= p - right { l } else { h });
+                for j in (d..=p).rev() {
+                    let x = Iv::point(k[i - p + j]);
+                    let y = Iv::point(k[i + j + 1 - d]);
+                    let (num, den) = (t.sub(x), y.sub(x));
+                    if !finite(num) || !finite(den) {
+                        return None;
+                    }
+                    let w = num.div(den)?.meet(Iv::new(0., 1.))?;
+                    let (x, u) = work[j - 1];
+                    let (y, v) = work[j];
+                    let (dx, dw) = (y.sub(x), v.sub(u));
+                    if !dx.0.into_iter().all(finite) || !finite(dw) {
+                        return None;
+                    }
+                    let (point, weight) = (x.add(dx.scale(w)), u.add(dw.mul(w)));
+                    if !point.0.into_iter().all(finite) || !finite(weight) {
+                        return None;
+                    }
+                    work[j] = (point, weight);
+                }
+            }
+            let (x, w) = work[p];
+            if w.lo <= 0. || !w.hi.is_finite() {
+                return None;
+            }
+            let v = if weights.is_some() {
+                x.scale(w.recip()?).0
+            } else {
+                x.0
+            };
+            let low = Vec3::from_array(v.map(|x| x.lo));
+            let high = Vec3::from_array(v.map(|x| x.hi));
+            if !low.is_finite() || !high.is_finite() {
+                return None;
+            }
+            bb.add(low);
+            bb.add(high);
+        }
+    }
+    (!bb.is_empty()).then_some(bb)
+}
+
+#[test]
+fn a_trim_hull_keeps_the_interior_bow_and_both_knot_spans() {
+    let s = crate::geom::BSpline::new(
+        2,
+        vec![0., 0., 0., 1., 1., 2., 2., 2.],
+        vec![
+            -Vec3::X * 2.,
+            Vec3::Y * 2.,
+            Vec3::ZERO,
+            -Vec3::Y * 2.,
+            Vec3::X * 2.,
+        ],
+    )
+    .unwrap();
+    let s = Curve::BSpline(s);
+    let bb = trim_hull(&s, (0.5, 1.5)).unwrap();
+    assert!(bb.min.x <= -0.5 && bb.max.x >= 0.5);
+    assert!(bb.min.x > -1. && bb.max.x < 1.);
+    assert!(bb.max.y >= 1. && bb.min.y <= -1.);
+    let middle = trim_hull(&s, (0.25, 0.75)).unwrap();
+    assert!(middle.max.y >= 1. && middle.max.y < 2.);
+    assert!(trim_hull(&s, (-tol::LINEAR, 1.)).is_none());
+    assert!(trim_hull(&s, (1., 2. + tol::LINEAR)).is_none());
+}
+
+#[test]
+fn a_trim_hull_uses_the_nonuniform_knots_at_both_cuts() {
+    // (t, t²) has polar form ((a+b)/2, ab).
+    let s = crate::geom::BSpline::new(
+        2,
+        vec![0., 0., 0., 1., 3., 3., 3.],
+        vec![
+            Vec3::ZERO,
+            Vec3::X * 0.5,
+            Vec3::new(2., 3., 0.),
+            Vec3::new(3., 9., 0.),
+        ],
+    )
+    .unwrap();
+    let bb = trim_hull(&Curve::BSpline(s), (0.25, 2.)).unwrap();
+    assert!(bb.min.x <= 0.25 && bb.min.y <= 0.0625);
+    assert!(bb.max.x >= 2. && bb.max.y >= 4.);
+    assert!(bb.min.dist(Vec3::new(0.25, 0.0625, 0.)) < tol::LINEAR);
+    assert!(bb.max.dist(Vec3::new(2., 4., 0.)) < tol::LINEAR);
+}
+
+#[test]
+fn a_trim_hull_divides_by_the_restricted_weight() {
+    for weights in [None, Some(vec![1., 2., 1.])] {
+        let top = if weights.is_some() { 4. / 3. } else { 1. };
+        let curve = Curve::Nurbs(Box::new(
+            crate::geom::NurbsCurve::new(
+                2,
+                vec![0., 0., 0., 1., 1., 1.],
+                vec![Vec3::ZERO, Vec3::new(1., 2., 0.), Vec3::X * 2.],
+                weights,
+            )
+            .unwrap(),
+        ));
+        let bb = trim_hull(&curve, (0.5, 0.75)).unwrap();
+        assert!(bb.min.x <= 1. && bb.min.x >= 1. - tol::LINEAR);
+        assert!(bb.max.y >= top && bb.max.y <= top + tol::LINEAR);
+    }
+}
+
 // Every coordinate on a finite straight ruling lies between its
 // values on the trims, or at the apex if the ruling stops there.
-// For spline trims include the whole positive-weight net, without
-// needing to isolate stationary parameters.
 fn ruling_box(b: &Brep, f: FaceId) -> Option<Aabb> {
     let mut bb = Aabb::EMPTY;
     if let Surface::Cone(c) = &b.face(f).surface {
@@ -187,6 +340,13 @@ fn ruling_box(b: &Brep, f: FaceId) -> Option<Aabb> {
             // Extrapolation of an open spline can leave it.
             if period.is_none() && (a.min(z) < domain.0 || a.max(z) > domain.1) {
                 return None;
+            }
+            let range = (a.min(z), a.max(z));
+            if range != domain
+                && let Some(hull) = trim_hull(c, range)
+            {
+                bb.union(&hull);
+                continue;
             }
             for &p in points {
                 bb.add(p);
