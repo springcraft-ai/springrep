@@ -2225,6 +2225,35 @@ mod event_tests {
     }
 
     #[test]
+    fn a_radial_diameter_bounds_the_turn_of_an_extruded_arc() {
+        use crate::profile::{NamedSegment, Profile};
+        let (d, r, h) = (7., 0.75, 1.25);
+        let profile = Profile::outline(vec![
+            NamedSegment::arc(Vec2::new(d, 0.), r, PI, PI, "round"),
+            NamedSegment::line(Vec2::new(d + r, 0.), Vec2::new(d - r, 0.), "flat"),
+        ]);
+        let body = crate::sweep::extrude(&profile, &Frame::WORLD, h, "half").unwrap();
+        for angle in [2.5, -2.5] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: -1.,
+                to: -1. + angle,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&swept);
+            let section = PI * r * r / 2. + 2. * d * r * angle.abs();
+            let perimeter = PI * r + 2. * r + 2. * d * angle.abs();
+            volume_within(&swept, h * section, tol::LINEAR * section);
+            check_intersections(&swept, &body, &motion, PI * r * r * h / 2.);
+            assert!(
+                (measure::area(&swept) - 2. * section - h * perimeter).abs()
+                    < tol::LINEAR * perimeter
+            );
+        }
+    }
+
+    #[test]
     fn a_half_cylinder_turned_about_a_parallel_axis_keeps_one_half_disk() {
         let center = V::X * 5.;
         let drum = cylinder(&Frame::WORLD.translated(center), 1., 1., "drum").unwrap();

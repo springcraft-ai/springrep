@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+The experimental sweep follows both ends of a half cylinder's
+diameter when the flat face turns about a parallel axis in its plane.
+
 The experimental solid sweep keeps the two flat faces and two
 rounded walls of a ring turned fully about a parallel axis when
 the swept tube stays clear of that axis.
