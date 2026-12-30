@@ -768,6 +768,23 @@ impl<'a> Body<'a> {
     fn holds_near(&self, f: FaceId, uv: Vec2, within: f64) -> bool {
         let dom = self.rays.domain(f);
         if let [only] = dom.images(uv)[..] {
+            // The preceding foot search may already have a disc on
+            // this face with constant nonzero winding. An exterior
+            // disc says nothing about the requested trim proximity.
+            if self
+                .discs
+                .borrow()
+                .get(&f)
+                .and_then(|discs| {
+                    discs
+                        .iter()
+                        .find(|&&(c, r, _)| (only - c).norm() < r)
+                        .map(|x| x.2)
+                })
+                .is_some_and(|w| w != 0)
+            {
+                return true;
+            }
             // The radius the tree gives is no more than the trims leave.
             let chains = self.chains[f.index()].get_or_init(|| dom.chains());
             let (winding, clear) = dom.winding_by(chains, only);
@@ -1333,6 +1350,43 @@ fn converging_depths_match_fresh_searches_across_rims_and_seams() {
             }
         }
     }
+}
+
+#[test]
+fn a_wall_query_keeps_the_trim_band_outside_an_interior_disc() {
+    let solid = crate::primitive::cylinder(&crate::math::Frame::WORLD, 1., 2., "rod").unwrap();
+    let readers = Body::readers(&solid).unwrap();
+    let (fast, full) = (readers().unwrap(), readers().unwrap());
+    let mut covered = 0;
+    for f in solid.face_ids() {
+        let s = &solid.face(f).surface;
+        if !matches!(s, Surface::Plane(_)) {
+            continue;
+        }
+        for j in 0..16 {
+            let (a, b) = (std::f64::consts::TAU * j as f64 / 16.).sin_cos();
+            for k in [0., 0.5, 1., 1. + tol::LINEAR, 1. + 4. * tol::LINEAR] {
+                let uv = Vec2::new(a * k, b * k);
+                fast.within(f, uv);
+                for h in [-tol::LINEAR, 0., tol::LINEAR] {
+                    let q = uv + Vec2::new(h, 0.);
+                    if fast
+                        .discs
+                        .borrow()
+                        .get(&f)
+                        .is_some_and(|ds| ds.iter().any(|&(c, r, w)| w != 0 && q.dist(c) < r))
+                    {
+                        covered += 1;
+                    }
+                    assert_eq!(
+                        fast.holds_near(f, q, tol::LINEAR),
+                        full.holds_near(f, q, tol::LINEAR)
+                    );
+                }
+            }
+        }
+    }
+    assert!(covered > 0);
 }
 
 #[test]
