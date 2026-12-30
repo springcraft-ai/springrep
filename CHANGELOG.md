@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+STEP export now preserves midpoint-aligned periodic pcurves on tolerant
+periodic NURBS faces that are kept on their original surface, shifting loops by
+whole periods to stay within one turn instead of dropping their pcurves.
+
 Booleans now skip searches for face intersections in grid cells that cannot
 reach the other surface in the region of interest (#1129).
 

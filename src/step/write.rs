@@ -496,7 +496,8 @@ pub(super) fn course(b: &Brep, c: CoedgeId, c2: Option<&Curve2>) -> ([Vec2; 2], 
 /// How face `f` is written; see [`FaceForm`]. A face is `kept` where a loop does not close within
 /// one turn, where the face spans more than one, and across the join of a NURBS surface whose rows
 /// meet at weights so far from one scale that its turn from there would move by more than a tenth
-/// of the tolerance ([`turned_net`]).
+/// of the tolerance ([`turned_net`]). Locally tolerant `kept` faces whose loops all close retain
+/// midpoint-aligned pcurves when every shifted loop fits within 1% of the written turn.
 pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
     let face = b.face(f);
     let s = &face.surface;
@@ -540,8 +541,57 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
         }
         return form;
     }
-    let kept = |mut form: FaceForm| {
+    let face_tolerant = face.loops.iter().any(|&lp| {
+        b.lp(lp).coedges.iter().any(|&c| {
+            let e = b.coedge(c).edge;
+            let ed = b.edge(e);
+            b.edge_tolerance(e) > tol::LINEAR
+                || b.vertex_tolerance(ed.start) > tol::LINEAR
+                || b.vertex_tolerance(ed.end) > tol::LINEAR
+        })
+    });
+    let kept = |mut form: FaceForm,
+                loops: &[(Vec<CoedgeId>, [f64; 2], [f64; 2])],
+                shift: &HashMap<CoedgeId, [f64; 2]>,
+                mut fitted: HashMap<CoedgeId, Curve2>| {
         form.kept = true;
+        if face_tolerant && !loops.is_empty() {
+            let mut bys = vec![[0.0; 2]; loops.len()];
+            let mut fits_domain = true;
+            for (k, (_, lo, hi)) in loops.iter().enumerate() {
+                for i in 0..2 {
+                    if let Some((a, b)) = dom[i] {
+                        let period = b - a;
+                        let mid = 0.5 * (lo[i] + hi[i]);
+                        let by = if k == 0 {
+                            -((mid - 0.5 * (a + b)) / period).round() * period
+                        } else {
+                            -((mid - a) / period).floor() * period
+                        };
+                        let uv_slack = 0.01 * period;
+                        if lo[i] + by < a - uv_slack || hi[i] + by > b + uv_slack {
+                            fits_domain = false;
+                            break;
+                        }
+                        bys[k][i] = by;
+                    }
+                }
+                if !fits_domain {
+                    break;
+                }
+            }
+            if fits_domain {
+                for ((cs, _, _), by) in loops.iter().zip(&bys) {
+                    for c in cs {
+                        let own = Vec2::new(shift[c][0] + by[0], shift[c][1] + by[1]);
+                        form.shift.insert(*c, own);
+                        if let Some(c2) = fitted.remove(c) {
+                            form.pcurves.insert(*c, Some(c2.shifted(own)));
+                        }
+                    }
+                }
+            }
+        }
         form
     };
     let of = |v: Vec2| [v.x, v.y];
@@ -596,7 +646,8 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
         if let (Some(a), Some(z)) = (first, prev)
             && whole([z[0] - a[0], z[1] - a[1]]) != [0.0; 2]
         {
-            return kept(form);
+            form.kept = true;
+            return form;
         }
         loops.push((cs, lo, hi));
     }
@@ -615,7 +666,7 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
         let slack = 1e-9 * period;
         let span = hi0[i] - lo0[i];
         if span > period + slack {
-            return kept(form);
+            return kept(form, &loops, &shift, fitted);
         }
         let moved = -((lo0[i] - a) / period).floor() * period;
         place[0][i] = moved;
@@ -646,7 +697,7 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
         _ => None,
     };
     if start != [None, None] && rebased.is_none() {
-        return kept(form);
+        return kept(form, &loops, &shift, fitted);
     }
     form.surface = rebased;
     form.ended = (written[0], written[1]);
@@ -2987,5 +3038,259 @@ mod tests {
             let gap = turned_gap(&n, start);
             assert!(gap < 1e-12, "{start:?}: {gap}");
         }
+    }
+
+    #[test]
+    fn tolerant_periodic_nurbs_kept_face_preserves_midpoint_aligned_pcurves() {
+        use crate::geom::{BSpline, Circle, Line, NurbsSurface};
+        use crate::topo::{CoedgeSpec, PCurve};
+
+        // Periodic rational NURBS cylinder R = 5, H = 10 over u ∈ [0, 1], v ∈ [0, 10].
+        let r = 5.0_f64;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let ring = [
+            (r, 0.0),
+            (r, r),
+            (0.0, r),
+            (-r, r),
+            (-r, 0.0),
+            (-r, -r),
+            (0.0, -r),
+            (r, -r),
+            (r, 0.0),
+        ];
+        let ws_ring = [1.0, w, 1.0, w, 1.0, w, 1.0, w, 1.0];
+        let mut ctrl = Vec::with_capacity(18);
+        let mut ws = Vec::with_capacity(18);
+        for (&(x, y), &wi) in ring.iter().zip(&ws_ring) {
+            for &z in &[0.0, 10.0] {
+                ctrl.push(Point3::new(x, y, z));
+                ws.push(wi);
+            }
+        }
+        let ku = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        let kv = vec![0.0, 0.0, 10.0, 10.0];
+        let surf = NurbsSurface::new((2, 1), (ku, kv), (9, 2), ctrl, Some(ws)).unwrap();
+        assert_eq!(surf.u_period(), Some(1.0));
+
+        let mut b = Brep::new();
+        let v0 = b.add_vertex(Point3::new(r, 0.0, 0.0));
+        let v1 = b.add_vertex(Point3::new(r, 0.0, 10.0));
+        let top_frame = Frame::new(Point3::new(0.0, 0.0, 10.0), Vec3::Z, Vec3::X).unwrap();
+        let c_bot = Curve::Circle(Circle {
+            frame: Frame::WORLD,
+            radius: r,
+        });
+        let c_top = Curve::Circle(Circle {
+            frame: top_frame,
+            radius: r,
+        });
+        let c_seam = Curve::Line(Line {
+            origin: Point3::new(r, 0.0, 0.0),
+            dir: Vec3::Z,
+        });
+        let e_bot = b.add_edge(c_bot, (0.0, std::f64::consts::TAU), v0, v0);
+        let e_top = b.add_edge(c_top, (0.0, std::f64::consts::TAU), v1, v1);
+        let e_seam = b.add_edge(c_seam, (0.0, 10.0), v0, v1);
+        b.set_edge_tolerance(e_top, 1e-3);
+
+        // Give e_top a spline pcurve that overhangs u = 0 by -1e-5 and u = 1 by +1e-5, forcing
+        // `span > period + slack` into `kept(...)`.
+        let pc_top = BSpline::new(
+            1,
+            vec![0.0, 0.0, std::f64::consts::TAU, std::f64::consts::TAU],
+            vec![
+                Point3::new(-1e-5, 10.0, 0.0),
+                Point3::new(1.0 + 1e-5, 10.0, 0.0),
+            ],
+        )
+        .unwrap();
+        let f = b.add_face(Surface::Nurbs(Box::new(surf)), false, []);
+        b.add_loop(
+            f,
+            vec![
+                CoedgeSpec {
+                    edge: e_bot,
+                    reversed: false,
+                    pcurve: PCurve::Affine {
+                        origin: Vec2::new(0.0, 0.0),
+                        dir: Vec2::new(1.0 / std::f64::consts::TAU, 0.0),
+                    },
+                },
+                CoedgeSpec {
+                    edge: e_seam,
+                    reversed: false,
+                    pcurve: PCurve::Affine {
+                        origin: Vec2::new(1.0, 0.0),
+                        dir: Vec2::new(0.0, 1.0),
+                    },
+                },
+                CoedgeSpec {
+                    edge: e_top,
+                    reversed: true,
+                    pcurve: PCurve::Spline { uv: pc_top },
+                },
+                CoedgeSpec {
+                    edge: e_seam,
+                    reversed: true,
+                    pcurve: PCurve::Affine {
+                        origin: Vec2::new(0.0, 0.0),
+                        dir: Vec2::new(0.0, 1.0),
+                    },
+                },
+            ],
+        );
+
+        let form = face_form(&b, f);
+        assert!(
+            form.kept,
+            "expected span > period + slack to take kept path"
+        );
+        assert!(
+            !form.pcurves.is_empty(),
+            "tolerant periodic NURBS kept face must retain shifted pcurves"
+        );
+        // Must center at shift 0 (not +1.0 from floor(-1e-5)!) so u stays near [0, 1] across the
+        // full edge.range (including t = TAU where u = 1 + 1e-5).
+        assert_eq!(form.pcurves.len(), 4);
+        for (&cid, c2) in &form.pcurves {
+            let Some(c2) = c2 else { continue };
+            let sh = form.shift[&cid];
+            assert!(
+                sh.x.abs() <= 1e-9,
+                "outer loop overhanging -1e-5 must stay centered at shift 0, got {sh:?}"
+            );
+            let (t0, t1) = b.edge(b.coedge(cid).edge).range;
+            for uv in c2.track(&[t0, 0.5 * (t0 + t1), t1]) {
+                assert!(
+                    (-0.01..=1.01).contains(&uv.x),
+                    "pcurve u out of domain: {uv:?}"
+                );
+            }
+        }
+
+        // 2. Non-zero period shift (+2 periods, [2 - 1e-5, 3 + 1e-5]) shifts back by -2.0.
+        let pc_top_plus2 = BSpline::new(
+            1,
+            vec![0.0, 0.0, std::f64::consts::TAU, std::f64::consts::TAU],
+            vec![
+                Point3::new(2.0 - 1e-5, 10.0, 0.0),
+                Point3::new(3.0 + 1e-5, 10.0, 0.0),
+            ],
+        )
+        .unwrap();
+        let f2 = b.add_face(b.face(f).surface.clone(), false, []);
+        b.add_loop(
+            f2,
+            vec![
+                CoedgeSpec {
+                    edge: e_bot,
+                    reversed: false,
+                    pcurve: PCurve::Affine {
+                        origin: Vec2::new(2.0, 0.0),
+                        dir: Vec2::new(1.0 / std::f64::consts::TAU, 0.0),
+                    },
+                },
+                CoedgeSpec {
+                    edge: e_seam,
+                    reversed: false,
+                    pcurve: PCurve::Affine {
+                        origin: Vec2::new(3.0, 0.0),
+                        dir: Vec2::new(0.0, 1.0),
+                    },
+                },
+                CoedgeSpec {
+                    edge: e_top,
+                    reversed: true,
+                    pcurve: PCurve::Spline { uv: pc_top_plus2 },
+                },
+                CoedgeSpec {
+                    edge: e_seam,
+                    reversed: true,
+                    pcurve: PCurve::Affine {
+                        origin: Vec2::new(2.0, 0.0),
+                        dir: Vec2::new(0.0, 1.0),
+                    },
+                },
+            ],
+        );
+        let form2 = face_form(&b, f2);
+        assert!(form2.kept);
+        assert_eq!(form2.pcurves.len(), 4);
+        for (&cid, c2) in &form2.pcurves {
+            let Some(c2) = c2 else { continue };
+            let sh = form2.shift[&cid];
+            assert!(
+                (sh.x + 2.0).abs() <= 1e-9,
+                "expected shift -2.0 for +2-period loop, got {sh:?}"
+            );
+            let (t0, t1) = b.edge(b.coedge(cid).edge).range;
+            for uv in c2.track(&[t0, 0.5 * (t0 + t1), t1]) {
+                assert!(
+                    (-0.01..=1.01).contains(&uv.x),
+                    "pcurve u out of domain: {uv:?}"
+                );
+            }
+        }
+
+        // 3. Mid-loop wrap early exit on loop 1 must NOT emit partial pcurves for loop 0.
+        let f3 = b.add_face(b.face(f).surface.clone(), false, []);
+        b.add_loop(
+            f3,
+            vec![
+                CoedgeSpec {
+                    edge: e_bot,
+                    reversed: false,
+                    pcurve: PCurve::Affine {
+                        origin: Vec2::new(0.0, 0.0),
+                        dir: Vec2::new(1.0 / std::f64::consts::TAU, 0.0),
+                    },
+                },
+                CoedgeSpec {
+                    edge: e_seam,
+                    reversed: false,
+                    pcurve: PCurve::Affine {
+                        origin: Vec2::new(1.0, 0.0),
+                        dir: Vec2::new(0.0, 1.0),
+                    },
+                },
+                CoedgeSpec {
+                    edge: e_top,
+                    reversed: true,
+                    pcurve: PCurve::Affine {
+                        origin: Vec2::new(0.0, 10.0),
+                        dir: Vec2::new(1.0 / std::f64::consts::TAU, 0.0),
+                    },
+                },
+                CoedgeSpec {
+                    edge: e_seam,
+                    reversed: true,
+                    pcurve: PCurve::Affine {
+                        origin: Vec2::new(0.0, 0.0),
+                        dir: Vec2::new(0.0, 1.0),
+                    },
+                },
+            ],
+        );
+        // Second loop wraps by one full u-period without returning to its start u.
+        b.add_loop(
+            f3,
+            vec![CoedgeSpec {
+                edge: e_top,
+                reversed: false,
+                pcurve: PCurve::Affine {
+                    origin: Vec2::new(0.0, 5.0),
+                    dir: Vec2::new(1.0 / std::f64::consts::TAU, 0.0),
+                },
+            }],
+        );
+        let form3 = face_form(&b, f3);
+        assert!(form3.kept);
+        assert!(
+            form3.pcurves.is_empty() && form3.shift.is_empty(),
+            "mid-loop wrap exit must not emit partial pcurves for earlier loops"
+        );
     }
 }
