@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+The experimental sweep keeps circular arcs traced by vertices
+during a turn, preserving the angle traveled in either direction.
+
 The experimental sweep follows both ends of a half cylinder's
 diameter when the flat face turns about a parallel axis in its plane.
 

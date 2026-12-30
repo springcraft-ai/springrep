@@ -3047,6 +3047,64 @@ impl Net<'_> {
         Some((curve, angles, span))
     }
 
+    // A fixed material point turns at constant angular speed. Read
+    // its angle from time so that neither a long arc nor a closing
+    // arc loses its lift. On a circular rim the arc length bounds
+    // the displacement from the prescribed endpoint at every time.
+    fn vertex_arc(
+        &self,
+        sys: Sys,
+        nodes: &[Node],
+        ends: [Point3; 2],
+    ) -> Option<(Curve, Vec<f64>, f64)> {
+        let Sys::On(s, Con::Par(v)) = sys else {
+            return None;
+        };
+        let sh = &self.sheets[s];
+        let SheetMap::Edge { curve } = &sh.map else {
+            return None;
+        };
+        let Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = sh.motion
+        else {
+            return None;
+        };
+        let start = nodes.first()?.q[0].x;
+        let delta = (nodes.last()?.q[0].x - start) * (to - from);
+        let k = axis.unit()? * delta.signum();
+        let p = sh.point(Vec2::new(start, v))?;
+        let center = origin + k * k.dot(p - origin);
+        let radius = p.dist(center);
+        let span = delta.abs();
+        if span > 2. * PI || radius * span <= tol::LINEAR {
+            return None;
+        }
+        let arc = Curve::Circle(crate::geom::Circle {
+            frame: Frame::new(center, k, p - center).ok()?,
+            radius,
+        });
+        let mut angles = Vec::with_capacity(nodes.len());
+        for n in nodes {
+            let q = n.q[0];
+            if q.y != v && !matches!(curve, Curve::Circle(c) if (q.y-v).abs()*c.radius <= FIT) {
+                return None;
+            }
+            let a = (q.x - start) * (to - from) * delta.signum();
+            if angles.last().is_some_and(|&prev| a <= prev) || arc.eval(a).dist(n.p) > FIT {
+                return None;
+            }
+            angles.push(a);
+        }
+        if arc.eval(0.).dist(ends[0]) > FIT || arc.eval(span).dist(ends[1]) > FIT {
+            return None;
+        }
+        Some((arc, angles, span))
+    }
+
     // During translation the normal rate on an edge depends only
     // on the edge parameter. An isolated zero travels on a line,
     // as does a fixed vertex. Keep the lift: on a circular edge the
@@ -3151,6 +3209,7 @@ impl Net<'_> {
         }
         let exact = |nodes: &[Node]| {
             self.great_arc(sys, nodes, ends)
+                .or_else(|| self.vertex_arc(sys, nodes, ends))
                 .or_else(|| self.slide_line(sys, nodes, ends))
         };
         if let Some((curve, mut values, span)) = exact(&nodes) {
@@ -3164,8 +3223,17 @@ impl Net<'_> {
                     // of the end. Its rounded midpoint may repeat a
                     // time or an arc length. Keep both contacts and
                     // refine the other intervals instead.
-                    if let (Curve::Line(_), Motion::Slide(d)) = (&curve, self.carve.motion) {
-                        let t = (q.x - nodes[0].q[0].x).abs() * d.norm();
+                    let speed = match (&curve, self.carve.motion, sys) {
+                        (Curve::Line(_), Motion::Slide(d), _) => Some(d.norm()),
+                        (
+                            Curve::Circle(_),
+                            Motion::Turn { from, to, .. },
+                            Sys::On(_, Con::Par(_)),
+                        ) => Some((to - from).abs()),
+                        _ => None,
+                    };
+                    if let Some(speed) = speed {
+                        let t = (q.x - nodes[0].q[0].x).abs() * speed;
                         if !(interval[0] < t && t < interval[1]) {
                             more.push(pair[1]);
                             continue;

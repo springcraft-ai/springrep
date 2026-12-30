@@ -2246,6 +2246,13 @@ mod event_tests {
             let perimeter = PI * r + 2. * r + 2. * d * angle.abs();
             volume_within(&swept, h * section, tol::LINEAR * section);
             check_intersections(&swept, &body, &motion, PI * r * r * h / 2.);
+            for radius in [d - r, d + r] {
+                let rims = swept.edge_ids().filter(|&id| {
+                    matches!(&swept.edge(id).curve, Some(crate::geom::Curve::Circle(c))
+                        if (c.radius - radius).abs() < tol::LINEAR)
+                });
+                assert_eq!(rims.count(), 2);
+            }
             assert!(
                 (measure::area(&swept) - 2. * section - h * perimeter).abs()
                     < tol::LINEAR * perimeter
