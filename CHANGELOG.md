@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+A profile whose arc and line, or two arcs, are tangent at a corner is no longer refused as crossing
+itself when its coordinates are rounded to a few decimals. Rounding turns the two by a hair, and at
+a cusp, where they run back along each other, they then cross once more within a micron or so of
+the corner, though they stay far within the tolerance of one another until there. That counts as
+the corner now, and edges that cross by more than the tolerance are refused as before. Cusps that
+touch at their points come out right as well: rounded, two such holes could be joined the wrong way
+round without a word. A region with a cusp is offset the right way round it, and rounded there.
+
 Measured volume and area can change for solids with torus faces. When an
 edge lies slightly off a ring torus, measurement now accounts for the gap
 as it projects the edge onto the face. This addresses part of #1093.

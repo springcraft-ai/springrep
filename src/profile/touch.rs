@@ -19,7 +19,8 @@ use crate::{
 /// How far from a point a segment may pass and still pass through it.
 pub(super) const REACH: f64 = 2.0 * tol::LINEAR;
 
-/// Arms closer in direction than this are tangent, and told apart by how they bend.
+/// Arms closer in direction than this are tangent, and told apart by how they bend, as are arms
+/// farther apart that bend back over one another at once ([`tol::bend_decides`]).
 const TANGENT: f64 = 1e-8;
 
 /// A segment `(loop, index)` in a profile.
@@ -105,6 +106,11 @@ pub(super) fn arms_at(profile: &Profile, p: Vec2) -> Vec<Arm> {
     out
 }
 
+/// Whether two curvatures are one, so that tangent curves with them run on along each other.
+fn bend_alike(a: f64, b: f64) -> bool {
+    (a - b).abs() <= tol::TANGENT * (1.0 + a.abs().max(b.abs()))
+}
+
 /// `arms` counter-clockwise round their point, from the one after the widest gap between them;
 /// tangent arms by how they bend, the one turning further right first. Refused where two arms
 /// run on along each other, or two of one kind lie side by side, so that loops cross.
@@ -121,17 +127,20 @@ pub(super) fn ordered(mut arms: Vec<Arm>) -> std::result::Result<Vec<Arm>, Fault
         .into_iter()
         .map(|a| ((a.angle - first).rem_euclid(TAU), a))
         .collect();
+    let tangent = |(x, a): &(f64, Arm), (y, b): &(f64, Arm)| {
+        y - x <= TANGENT || !bend_alike(a.bend, b.bend) && tol::bend_decides(y - x, a.bend - b.bend)
+    };
     // Within each run of tangent arms, by how they bend.
     let mut k = 0;
     while k < keyed.len() {
         let mut end = k + 1;
-        while end < keyed.len() && keyed[end].0 - keyed[end - 1].0 <= TANGENT {
+        while end < keyed.len() && tangent(&keyed[end - 1], &keyed[end]) {
             end += 1;
         }
         keyed[k..end].sort_by(|a, b| a.1.bend.total_cmp(&b.1.bend));
         for w in keyed[k..end].windows(2) {
             let (a, b) = (w[0].1, w[1].1);
-            if (a.bend - b.bend).abs() <= tol::TANGENT * (1.0 + a.bend.abs().max(b.bend.abs())) {
+            if bend_alike(a.bend, b.bend) {
                 return Err(Fault);
             }
         }

@@ -1,0 +1,403 @@
+//! Profiles with a cusp: a corner where an arc and a line, or two arcs, are tangent and run back
+//! along each other, so that the material there, or a notch or a hole, ends in a point. They are
+//! given as a drawing gives them, each arc by three points and every coordinate rounded to a few
+//! decimals. Rounding turns the two edges by a hair, and those turned toward each other cross once
+//! more beside the corner, over a depth far within the tolerance. The solids are checked valid and
+//! measured against closed forms; edges that cross by more than the tolerance are still refused.
+
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+use springrep::{
+    Error,
+    boolean::{difference, intersection},
+    check,
+    math::{Frame, Vec2, Vec3},
+    measure,
+    mesh::{self, MeshOptions},
+    primitive::block,
+    profile::{NamedSegment, Profile, ProfileLoop, Segment},
+    sweep::{extrude, revolve},
+    topo::Brep,
+};
+
+/// The pairs of curvatures, for a radius of 1, of the two edges that leave a cusp, the first on the
+/// right: a line and an arc either way round, an arc inside another's circle, and two whose circles
+/// touch from outside.
+const CUSPS: [[f64; 2]; 4] = [[0.0, 1.0], [-1.0, 0.0], [0.4, 1.0], [-0.7, 1.0]];
+
+/// A valid solid of the volume given, its mesh watertight.
+fn assert_solid(b: &Brep, volume: f64, what: &str) {
+    let issues = check::check(b);
+    assert!(issues.is_empty(), "{what}: {issues:?}");
+    assert_eq!(b.solid_ids().count(), 1, "{what}");
+    let v = measure::volume(b);
+    assert!(
+        (v - volume).abs() <= 1e-9 * volume,
+        "{what}: volume {v} vs {volume}"
+    );
+    let m = mesh::tessellate(b, &MeshOptions::new(0.2, 0.3)).unwrap();
+    for s in b.solid_ids() {
+        assert!(mesh::report(b, &m, s).watertight(), "{what}");
+    }
+}
+
+fn turned(p: Vec2, angle: f64) -> Vec2 {
+    let (s, c) = angle.sin_cos();
+    Vec2::new(c * p.x - s * p.y, s * p.x + c * p.y)
+}
+
+/// The point `s` along the curve of curvature `bend` that leaves the origin along x.
+fn along(bend: f64, s: f64) -> Vec2 {
+    if bend == 0.0 {
+        return Vec2::new(s, 0.0);
+    }
+    Vec2::new((bend * s).sin(), 1.0 - (bend * s).cos()) / bend
+}
+
+/// The line through the first and last of three points on one, or the arc through all three.
+fn through([a, m, b]: [Vec2; 3], straight: bool) -> Segment {
+    if straight {
+        return Segment::Line { a, b };
+    }
+    let (p, q) = (m - a, b - a);
+    let (x, y) = (p.dot(p), q.dot(q));
+    let center = a + Vec2::new(q.y * x - p.y * y, p.x * y - q.x * x) / (2.0 * p.cross(q));
+    let angle = |p: Vec2| (p.y - center.y).atan2(p.x - center.x);
+    let turn = angle(b) - angle(a);
+    Segment::Arc {
+        center,
+        radius: a.dist(center),
+        start: angle(a),
+        sweep: if p.cross(q) > 0.0 {
+            turn.rem_euclid(TAU)
+        } else {
+            -(-turn).rem_euclid(TAU)
+        },
+    }
+}
+
+/// What lies between two edges of curvatures `bends` and of length `length` that leave the cusp
+/// `at` in the direction `way`, and the line that joins their ends; every coordinate rounded to
+/// `decimals`.
+fn cusped(bends: [f64; 2], length: f64, at: Vec2, way: f64, decimals: i32) -> Vec<Segment> {
+    let k = 10f64.powi(decimals);
+    let place = |p: Vec2| {
+        let p = at + turned(p, way);
+        Vec2::new((p.x * k).round() / k, (p.y * k).round() / k)
+    };
+    let edge = |bend: f64, s: [f64; 3]| through(s.map(|s| place(along(bend, s))), bend == 0.0);
+    let out = edge(bends[0], [0.0, length / 2.0, length]);
+    let back = edge(bends[1], [length, length / 2.0, 0.0]);
+    let across = Segment::Line {
+        a: out.end(),
+        b: back.start(),
+    };
+    vec![out, across, back]
+}
+
+fn closed(segments: &[Segment]) -> ProfileLoop {
+    let segments = segments
+        .iter()
+        .zip(["out", "across", "back", "on", "up", "to"]);
+    ProfileLoop {
+        segments: segments
+            .map(|(s, name)| NamedSegment::new(s.clone(), name))
+            .collect(),
+    }
+}
+
+/// The area a loop of lines and arcs encloses, by Green's theorem about its first point.
+fn area(segments: &[Segment]) -> f64 {
+    let o = segments[0].start();
+    let twice = segments.iter().map(|s| match *s {
+        Segment::Line { a, b } => (a - o).cross(b - o),
+        Segment::Arc {
+            center: c,
+            radius: r,
+            start,
+            sweep,
+        } => {
+            let (c, end) = (c - o, start + sweep);
+            r * (r * sweep + c.x * (end.sin() - start.sin()) - c.y * (end.cos() - start.cos()))
+        }
+        _ => unreachable!("only lines and arcs"),
+    });
+    twice.sum::<f64>() / 2.0
+}
+
+/// A valid solid of the volume given but for what rounding its profile moved, its mesh watertight.
+fn near(b: &Brep, volume: f64, what: &str) {
+    let own = measure::volume(b);
+    assert!((own - volume).abs() < 1e-4, "{what}: {own} vs {volume}");
+    assert_solid(b, own, what);
+}
+
+/// How deep the circles or the line on which a cusp's two edges lie overlap: nothing where they
+/// are tangent, as they lie clear of each other or inside one another but for rounding.
+fn overlap(cusp: &[Segment], bends: [f64; 2]) -> f64 {
+    let (first, last) = (&cusp[0], &cusp[cusp.len() - 1]);
+    match (first, last) {
+        (Segment::Line { a, b }, Segment::Arc { center, radius, .. })
+        | (Segment::Arc { center, radius, .. }, Segment::Line { a, b }) => {
+            radius - ((*b - *a).cross(*center - *a) / a.dist(*b)).abs()
+        }
+        (
+            Segment::Arc {
+                center: c, radius, ..
+            },
+            Segment::Arc {
+                center: d,
+                radius: s,
+                ..
+            },
+        ) => {
+            if bends[0] * bends[1] < 0.0 {
+                radius + s - c.dist(*d)
+            } else {
+                c.dist(*d) - (radius - s).abs()
+            }
+        }
+        _ => unreachable!("one of the two is an arc"),
+    }
+}
+
+/// Whether the edges turn toward each other where they leave the cusp, so that they cross again.
+fn inverted(cusp: &[Segment]) -> bool {
+    let leaving = |s: &Segment, end: bool| match *s {
+        Segment::Line { a, b } => {
+            if end {
+                a - b
+            } else {
+                b - a
+            }
+        }
+        Segment::Arc { start, sweep, .. } => {
+            let a = if end { start + sweep } else { start };
+            Vec2::new(-a.sin(), a.cos()) * if end { -sweep.signum() } else { sweep.signum() }
+        }
+        _ => unreachable!("only lines and arcs"),
+    };
+    leaving(&cusp[0], false).cross(leaving(&cusp[cusp.len() - 1], true)) < 0.0
+}
+
+#[test]
+fn a_cusp_of_rounded_coordinates_is_a_corner_up_to_the_tolerance() {
+    let h = 2.0;
+    let (mut crossed, mut refused) = (0, 0);
+    for radius in [0.1, 0.7, 4.0, 60.0, 1000.0] {
+        for bends in CUSPS {
+            let bends = bends.map(|b| b / radius);
+            for decimals in 4..=9 {
+                for (at, way) in [
+                    (Vec2::ZERO, 0.0),
+                    (Vec2::new(-14.0, 2.0), 0.4),
+                    (Vec2::new(-14.0, 2.0), FRAC_PI_2),
+                    (Vec2::new(310.7, -205.1), 4.1),
+                ] {
+                    let what = format!("{bends:?} rounded to {decimals} at {at:?} turned {way}");
+                    let mut segments = cusped(bends, 0.9 * radius, at, way, decimals);
+                    let (deep, again) = (overlap(&segments, bends), inverted(&segments));
+                    let volume = h * area(&segments);
+                    for _ in 0..2 {
+                        let profile = Profile {
+                            loops: vec![closed(&segments)],
+                        };
+                        let made = extrude(&profile, &Frame::WORLD, h, "e");
+                        if again && deep > 1e-7 {
+                            assert!(matches!(made, Err(Error::InvalidInput(_))), "{what}");
+                            refused += 1;
+                        } else {
+                            assert_solid(&made.expect(&what), volume, &what);
+                            crossed += usize::from(again && deep > 1e-15);
+                        }
+                        // The other way round.
+                        segments.reverse();
+                        for s in &mut segments {
+                            s.reverse();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Rounding makes both kinds.
+    assert!(crossed > 100 && refused > 4, "{crossed} {refused}");
+}
+
+#[test]
+fn edges_that_cross_beside_their_corner_are_refused_past_the_tolerance() {
+    // A circle of radius r through (0, 0), turned about it so that it reaches `deep` across the
+    // y axis, r (1 - cos a), and crosses it again at y = -2 r sin a.
+    for r in [0.1, 5.0, 1000.0f64] {
+        for (deep, fits) in [
+            (1e-12, true),
+            (0.98e-7, true),
+            (1.02e-7, false),
+            (1e-5, false),
+        ] {
+            let a = 2.0 * (deep / (2.0 * r)).sqrt().asin();
+            let foot = Vec2::new(0.0, -0.8 * r);
+            let arc = Segment::Arc {
+                center: Vec2::new(r * a.cos(), -r * a.sin()),
+                radius: r,
+                start: PI - a,
+                sweep: 0.8,
+            };
+            let line = |a: Vec2, b: Vec2| Segment::Line { a, b };
+            let segments = [arc.clone(), line(arc.end(), foot), line(foot, Vec2::ZERO)];
+            let profile = Profile {
+                loops: vec![closed(&segments)],
+            };
+            let made = extrude(&profile, &Frame::WORLD, r, "e");
+            if fits {
+                let volume = r * area(&segments).abs();
+                assert_solid(&made.unwrap(), volume, &format!("{r} {deep}"));
+            } else {
+                let Err(Error::InvalidInput(m)) = made else {
+                    panic!("{r} {deep}: {made:?}");
+                };
+                assert!(m.starts_with("profile segments"), "{m}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_hole_ends_in_a_cusp_of_rounded_coordinates() {
+    let (side, h) = (30.0, 3.0);
+    for bends in CUSPS {
+        for decimals in 5..=8 {
+            for way in [0.0, 0.4, 2.1] {
+                let hole = cusped(
+                    bends.map(|b| b / 6.0),
+                    5.0,
+                    Vec2::new(1.3, -0.7),
+                    way,
+                    decimals,
+                );
+                let volume = h * (side * side - area(&hole));
+                let plate = Profile::rect(Vec2::ZERO, side, side).with_holes([closed(&hole)]);
+                let b = extrude(&plate, &Frame::WORLD, h, "e").unwrap();
+                let what = format!("{bends:?} rounded to {decimals} turned {way}");
+                assert_solid(&b, volume, &what);
+                assert_eq!(measure::betti(&b), [1, 1, 0], "{what}");
+            }
+        }
+    }
+}
+
+/// Between the line x = -2 and the circle of radius 5 about (3, 4), from y = 0 up to their cusp at
+/// (-2, 4), the arc through a third point on the circle, at `turn` past the cusp, rounded to
+/// `decimals`.
+fn spandrel(turn: f64, decimals: i32) -> Vec<Segment> {
+    let k = 10f64.powi(decimals);
+    let round = |x: f64| (x * k).round() / k;
+    let middle = Vec2::new(round(3.0 - 5.0 * turn.cos()), round(4.0 - 5.0 * turn.sin()));
+    let (foot, near, cusp) = (Vec2::new(-2.0, 0.0), Vec2::ZERO, Vec2::new(-2.0, 4.0));
+    let line = |a, b| Segment::Line { a, b };
+    vec![
+        line(cusp, foot),
+        line(foot, near),
+        through([near, middle, cusp], false),
+    ]
+}
+
+/// The turns and decimals of [`spandrel`] whose line and arc cross beside the cusp by more than
+/// rounding of doubles, and yet within the tolerance.
+fn crossed_spandrels() -> Vec<Vec<Segment>> {
+    let turns = (1..18).map(|i| 0.05 * i as f64);
+    let all = turns.flat_map(|turn| (5..=8).map(move |decimals| spandrel(turn, decimals)));
+    let crossed: Vec<_> = all
+        .filter(|s| inverted(s) && overlap(s, [0.0, 0.2]) > 1e-14)
+        .collect();
+    assert!(crossed.len() > 10, "{}", crossed.len());
+    crossed
+}
+
+#[test]
+fn booleans_cut_a_solid_across_its_cusp_and_round_it() {
+    // Down to `s` below the cusp the spandrel is 5 s less what the circle takes, the strip of the
+    // circle's half between the cusp's level and s below it.
+    let tip = |s: f64| 5.0 * s - 0.5 * (s * (25.0 - s * s).sqrt() + 25.0 * (s / 5.0).asin());
+    let whole = tip(4.0);
+    for segments in crossed_spandrels() {
+        let profile = Profile {
+            loops: vec![closed(&segments)],
+        };
+        let b = extrude(&profile, &Frame::WORLD, 2.0, "e").unwrap();
+        // The rounded arc is off the circle by less than the last decimal kept.
+        near(&b, 2.0 * whole, "whole");
+        for s in [0.05, 1.0, 3.0] {
+            let corner = Frame::new(Vec3::new(-9.0, 4.0 - s, 1.0), Vec3::Z, Vec3::X).unwrap();
+            let over = block(&corner, Vec3::new(20.0, 20.0, 5.0), "t").unwrap();
+            near(&intersection(&b, &over).unwrap(), tip(s), "tip");
+            near(
+                &difference(&b, &over).unwrap(),
+                2.0 * whole - tip(s),
+                "rest",
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cusp_of_rounded_coordinates_turns() {
+    // Turned about the y axis moved out to x = -7: at u below the cusp the spandrel runs from 5 to
+    // 10 - sqrt(25 - u²) from it, so the volume in a turn is π ∫ (100 - 20 sqrt(25 - u²) - u²) du
+    // over 0 ≤ u ≤ 4.
+    let root = 0.5 * (4.0 * 3.0 + 25.0 * 0.8f64.asin());
+    let whole = PI * (400.0 - 20.0 * root - 64.0 / 3.0);
+    for segments in crossed_spandrels() {
+        let profile = Profile {
+            loops: vec![closed(&segments)],
+        };
+        for angle in [1.0, TAU] {
+            let axis = Vec3::new(-7.0, 0.0, 0.0);
+            let b = revolve(&profile, &Frame::WORLD, axis, Vec3::Y, angle, "r").unwrap();
+            let own = measure::volume(&b);
+            let volume = whole * angle / TAU;
+            assert!((own - volume).abs() < 1e-4 * volume, "{own} vs {volume}");
+            assert_solid(&b, own, "turned");
+        }
+    }
+}
+
+#[test]
+fn cusps_of_rounded_coordinates_touch_at_their_points() {
+    // Two cusps at one point, the second turned from the first: as holes, as an outline that
+    // passes through the point twice, and as the upper of the two alone, a hole on the side of a
+    // plate it is tangent to.
+    let h = 1.0;
+    let at = Vec2::new(-14.3, 2.2);
+    let contacts = |b: &Brep| b.edge_ids().filter(|&e| b.edge_uses(e).len() == 4).count();
+    for (first, second) in CUSPS.into_iter().zip([1, 2, 3, 0].map(|k| CUSPS[k])) {
+        for (way, turn) in [(0.0, PI), (0.4, PI), (1.1, FRAC_PI_2), (2.0, 2.0)] {
+            for decimals in 5..=8 {
+                let what = format!("{first:?} {second:?} {way} {turn} rounded to {decimals}");
+                let one = cusped(first.map(|b| b / 4.0), 3.0, at, way, decimals);
+                let two = cusped(second.map(|b| b / 4.0), 3.0, at, way + turn, decimals);
+                let both = area(&one) + area(&two);
+                let plate = Profile::rect(at, 12.0, 12.0).with_holes([closed(&one), closed(&two)]);
+                let b = extrude(&plate, &Frame::WORLD, h, "e").expect(&what);
+                assert_solid(&b, h * (144.0 - both), &what);
+                assert_eq!((contacts(&b), measure::betti(&b)), (1, [1, 2, 0]), "{what}");
+                let eight = Profile {
+                    loops: vec![closed(&[one, two].concat())],
+                };
+                let b = extrude(&eight, &Frame::WORLD, h, "e").expect(&what);
+                assert_solid(&b, h * both, &what);
+                assert_eq!((contacts(&b), measure::betti(&b)), (1, [1, 0, 0]), "{what}");
+            }
+        }
+    }
+    for decimals in 5..=8 {
+        for length in [1.0, 2.0, 2.7, 3.1] {
+            let hole = cusped([0.1, 0.25], length, at, 0.0, decimals);
+            let plate = Profile::rect(at + Vec2::new(0.0, 6.0), 12.0, 12.0);
+            let plate = plate.with_holes([closed(&hole)]);
+            let b = extrude(&plate, &Frame::WORLD, h, "e").unwrap();
+            assert_solid(&b, h * (144.0 - area(&hole)), "on the side");
+            assert_eq!((contacts(&b), measure::betti(&b)), (1, [1, 1, 0]));
+        }
+    }
+}
