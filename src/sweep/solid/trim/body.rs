@@ -1182,17 +1182,19 @@ impl<'a> Body<'a> {
                 hints,
             }
         });
-        let mut near = Vec::new();
-        groups.tree.within(bb, reach, &mut near);
         let mut lo = mesh.middles[j];
         let mut hi = lo;
-        for k in near {
+        let same = groups.tree.all_within(bb, reach, |k| {
             let (face, a, b) = groups.hints[k];
             if face != Some(f) {
-                return None;
+                return false;
             }
             lo = lo.min(a);
             hi = hi.max(b);
+            true
+        });
+        if !same {
+            return None;
         }
         Self::same_lift(&self.b.face(f).surface, p, lo, hi).map(|uv| (f, uv))
     }

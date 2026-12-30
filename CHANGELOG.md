@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+When checking whether nearby mesh pieces share a face, the sweep
+can stop at the first piece that rules out a shared projection.
+
 The sweep can skip a nearest-triangle search when the previous
 triangle bounds the distance tightly enough to establish a single
 projection on a trimmed face.

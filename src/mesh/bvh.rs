@@ -233,8 +233,17 @@ impl Bvh {
     /// Every box within straight-line distance `d` of `q`.
     pub(crate) fn within(&self, q: &Aabb, d: f64, out: &mut Vec<usize>) {
         out.clear();
+        self.all_within(q, d, |i| {
+            out.push(i);
+            true
+        });
+    }
+
+    /// Visit the same boxes in the same order as `within`, stopping
+    /// at the first one that fails `test`.
+    pub(crate) fn all_within(&self, q: &Aabb, d: f64, mut test: impl FnMut(usize) -> bool) -> bool {
         if self.nodes.is_empty() {
-            return;
+            return true;
         }
         // Same depth bound as nearest_to.
         let mut stack = [0usize; usize::BITS as usize];
@@ -252,14 +261,16 @@ impl Bvh {
                     stack[top + 1] = r;
                     top += 2;
                 }
-                Node::Leaf(lo, hi) => out.extend(
-                    self.order[lo..hi]
-                        .iter()
-                        .copied()
-                        .filter(|&i| box_gap(&self.boxes[i], q) <= d),
-                ),
+                Node::Leaf(lo, hi) => {
+                    for &i in &self.order[lo..hi] {
+                        if box_gap(&self.boxes[i], q) <= d && !test(i) {
+                            return false;
+                        }
+                    }
+                }
             }
         }
+        true
     }
 
     /// Every box, widened by `pad` on each side, that the segment `o + t·d` for `t` in `[t0, t1]`
@@ -792,6 +803,29 @@ mod tests {
                 assert_eq!(got.nodes, want.nodes, "{count} boxes on {cells} cells");
             }
         }
+    }
+
+    #[test]
+    fn a_box_at_the_distance_limit_can_end_a_search() {
+        let point = |x| {
+            let p = Vec3::X * x;
+            Aabb { min: p, max: p }
+        };
+        let q = point(0.);
+        let tree = Bvh::of_boxes((-8..=8).map(|i| point(f64::from(i))).collect());
+        let mut hits = Vec::new();
+        tree.within(&q, 3., &mut hits);
+        assert_eq!(hits.len(), 7);
+        for stop in [5, 11] {
+            let mut visited = Vec::new();
+            assert!(!tree.all_within(&q, 3., |i| {
+                visited.push(i);
+                i != stop
+            }));
+            assert_eq!(visited.last(), Some(&stop));
+            assert!(hits.starts_with(&visited));
+        }
+        assert!(tree.all_within(&point(10.), 1., |_| unreachable!()));
     }
 
     #[test]
