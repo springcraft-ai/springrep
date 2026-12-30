@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Fillets and chamfers are built along a rim where an arc meets a line or another arc at
+an outward kink of about 0.05 to 0.5 rad, as round what two discs have in common. They
+were refused, as a blend whose section runs on round its circle under the face it ends
+on, or came back through the wall they leave by and took a bite out of the solid that
+`check` passes.
+
 A fillet or chamfer along a rim that kinks slightly toward its material, between
 walls that lean out, takes the whole corner. Past the end of the rim a wedge as deep as
 the blend and up to a few hundredths of a mm wide was left standing, in a solid that

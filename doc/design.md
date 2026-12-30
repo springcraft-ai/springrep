@@ -1527,7 +1527,10 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   edge runs on past the vertex through the other's wall into air (a tower's rim where a square side
   meets a leaning cut), each run past the vertex and clear of that wall. Cutting both leaves the
   crease where their blend surfaces meet, as no material lies past either wall to lose; sewing joins
-  them at the crease, above.
+  them at the crease, above. A blend round an arc turns away from a wall it leaves at a small
+  angle, and a hollow wall bends back across a straight blend: run on until the wall's tangent
+  plane is clear of it, either can come back through that wall. Where one would, the two end at
+  their own edges' ends, as at a slighter kink toward their material.
 - **On another face.** A piece whose edge runs into exactly one other face ends square on it when
   that face is a plane square to the edge; otherwise it runs past and is trimmed by that face's
   plane, cylinder or cone, keeping the side its edge lies on. A straight convex piece whose edge

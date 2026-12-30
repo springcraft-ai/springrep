@@ -259,6 +259,18 @@ fn assert_blends(what: &str, outline: &[Segment], lean: f64, blend: Blend) {
     );
 }
 
+/// Asserts that `blend` all round both ends of the upright [`plate`] at `at` builds one face to
+/// each wall at either end, and takes what its sections do.
+fn assert_blends_both_ends(what: &str, outline: &[Segment], blend: Blend, at: &Frame) {
+    let body = plate(outline, 0.0, at);
+    assert_holds(
+        &format!("{what}, both ends, {blend:?}"),
+        blended(&body, outline, &["p.end", "p.start"], blend),
+        body.face_count() + 2 * outline.len(),
+        2.0 * left(outline, 0.0, blend) - HEIGHT * moved_in(outline, 0.0),
+    );
+}
+
 #[test]
 fn nothing_is_left_standing_past_a_slight_outward_kink_between_walls_that_lean_out() {
     // The edge between the walls runs on past the end of either rim, by up to 0.02 mm here. A
@@ -273,6 +285,61 @@ fn nothing_is_left_standing_past_a_slight_outward_kink_between_walls_that_lean_o
                     0.3,
                     blend,
                 );
+            }
+        }
+    }
+}
+
+/// The outline of what two discs of radius `a` and `b`, no larger, have in common, where they
+/// overlap so that its two corners are kinked out by `k`.
+fn lens(a: f64, b: f64, k: f64) -> Vec<Segment> {
+    let d = (a * a + b * b - 2.0 * a * b * k.cos()).sqrt();
+    let x = (d * d + a * a - b * b) / (2.0 * d);
+    let y = (a * a - x * x).sqrt();
+    [(0.0, a, -y.atan2(x)), (d, b, y.atan2(x - d))]
+        .map(|(x, radius, start)| Segment::Arc {
+            center: Vec2::new(x, 0.0),
+            radius,
+            start,
+            sweep: if start < 0.0 {
+                -2.0 * start
+            } else {
+                TAU - 2.0 * start
+            },
+        })
+        .to_vec()
+}
+
+#[test]
+fn blends_beside_an_arc_stop_at_an_outward_kink_past_the_glancing_angle() {
+    // A blend round an arc turns away from the wall of the side it meets, and run on past the
+    // vertex it never comes clear of it, or a hollow one bends back across a straight blend: each
+    // ends at its own rim's end.
+    for kink in [0.06, 0.1, 0.3] {
+        for (name, outline) in kinked(-kink) {
+            let what = format!("{name} kinked out by {kink}");
+            assert_blends(&what, &outline, 0.0, Chamfer(1.0, 1.0));
+            assert_blends(&what, &outline, 0.0, Fillet(1.0));
+            assert_blends(&what, &outline, 0.3, Chamfer(0.4, 1.5));
+        }
+    }
+}
+
+#[test]
+fn a_blend_round_one_disc_does_not_come_back_through_the_wall_of_another() {
+    // Run on past the corner until the plane of the other's wall there is clear of it, the blend
+    // of the smaller disc came round into the plate again: refused, or a gouge the checker passes
+    // where the last two are kinked by 0.1 and by 0.3.
+    for (a, b, size) in [
+        (6.0, 6.0, 0.5),
+        (3.0, 2.5, 0.5),
+        (10.0, 4.0, 0.1),
+        (30.0, 7.0, 1.0),
+    ] {
+        for kink in [0.03, 0.08, 0.1, 0.3, 0.8] {
+            for blend in [Chamfer(size, 0.6 * size), Fillet(size)] {
+                let what = format!("discs of {a} and {b} kinked by {kink}");
+                assert_blends_both_ends(&what, &lens(a, b, kink), blend, &Frame::WORLD);
             }
         }
     }

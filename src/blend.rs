@@ -2740,7 +2740,7 @@ fn blend_settled(
                     && let edge = body.edge(picked[b].edge)
                     && (edge.start == far || edge.end == far)
                     && by_vertex.get(&far).is_some_and(|at| at.len() == 2)
-                    && let Ok(tb) = through(body, &picked[b], &outlines[b], v)
+                    && let Ok(tb) = through(body, &picked[b], &sections[b], &outlines[b], v)
                 {
                     ends[a][ea] = End::Trim(clip);
                     beyonds[a][ea] = Ok(run::Beyond {
@@ -2758,8 +2758,8 @@ fn blend_settled(
                 }
                 if into_air
                     && let (Ok(ti), Ok(tj)) = (
-                        through(body, &picked[*i], &outlines[*i], v),
-                        through(body, &picked[*j], &outlines[*j], v),
+                        through(body, &picked[*i], &sections[*i], &outlines[*i], v),
+                        through(body, &picked[*j], &sections[*j], &outlines[*j], v),
                     )
                 {
                     ends[*i][ei] = ti;
@@ -7497,8 +7497,9 @@ fn kink_between(
 }
 
 /// An end that runs on through the one other face at `v` into the air past it and stops square to
-/// its edge, clear of that face: the piece crosses the face rather than lying on it.
-fn through(body: &Brep, pk: &Picked, o: &Outline, v: VertexId) -> Result<End> {
+/// its edge, clear of that face: the piece crosses the face rather than lying on it. Refused where
+/// it would come back through that face ([`leaves_for_good`]).
+fn through(body: &Brep, pk: &Picked, s: &Section, o: &Outline, v: VertexId) -> Result<End> {
     let End::Trim(wall) = free_end(body, pk, o, v)? else {
         return Ok(End::Exact);
     };
@@ -7506,10 +7507,66 @@ fn through(body: &Brep, pk: &Picked, o: &Outline, v: VertexId) -> Result<End> {
     let onward = -leaving(body, pk.edge, v)
         .ok_or_else(|| Error::Numerical("an edge with no tangent".into()))?;
     let past = overrun(o, &wall, at, onward)?;
+    if !leaves_for_good(s, o, &wall, end_index(body, pk.edge, v), (at, onward, past)) {
+        return Err(Error::Unsupported(
+            "a blend that comes back through the face it runs on through".into(),
+        ));
+    }
     Ok(End::Trim(Clip::Plane {
         origin: at + onward * past,
         keep: -onward,
     }))
+}
+
+/// Whether end `k` of a piece, run on `past` the vertex `at` along `onward` through the face
+/// `wall` lies on, comes out through it once and is clear of it where it stops. A piece along an
+/// arc turns away from a face it leaves at a small angle, and a round face may bend back across a
+/// straight one: either would then cut the body beyond that face.
+fn leaves_for_good(
+    s: &Section,
+    o: &Outline,
+    wall: &Clip,
+    k: usize,
+    (at, onward, past): (Point3, Vec3, f64),
+) -> bool {
+    const STEPS: usize = 64;
+    let turn = match s.path {
+        Path::Prism { .. } => 0.0,
+        Path::Ring {
+            circle, t0, span, ..
+        } => {
+            let stop = Clip::Plane {
+                origin: at + onward * past,
+                keep: -onward,
+            };
+            match ring_turn(&circle, (t0, span), k, &o.profile, &stop, 0.0) {
+                Some([need, ..]) => need,
+                None => return false,
+            }
+        }
+    };
+    cap_points(o).into_iter().all(|q| {
+        let mut out = false;
+        for i in 1..=STEPS {
+            let f = i as f64 / STEPS as f64;
+            let p = match s.path {
+                Path::Prism { .. } => s.path.place(q, k == 1) + onward * (past * f),
+                Path::Ring { .. } => ring_point(s, k, turn * f, q),
+            };
+            if (p - at).dot(onward) > past {
+                break;
+            }
+            let beyond = match *wall {
+                Clip::Plane { origin, keep } => (p - origin).dot(keep) < -tol::LINEAR,
+                Clip::About { .. } => clip_takes(wall, p),
+            };
+            if out && !beyond {
+                return false;
+            }
+            out = beyond;
+        }
+        out
+    })
 }
 
 /// Whether convex blends `i` and `j`, sharing one face at a vertex of exactly three faces, each run
