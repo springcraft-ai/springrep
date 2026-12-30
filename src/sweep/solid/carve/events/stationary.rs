@@ -163,6 +163,157 @@ impl Band {
     }
 }
 
+impl Band {
+    // Height where the radial and stationary contacts coincide on
+    // an end of the finite motion. Lift theta about pi; `turn` adds
+    // whole turns to theta-x/rise+flank. The rate here is that of
+    // the actual motion, independent of any comparison winding.
+    // This identifies a candidate; other placements may cover it.
+    fn switch_height(
+        &self,
+        heights: Iv,
+        path: [[f64; 2]; 2],
+        right: bool,
+        turn: i32,
+        finish: bool,
+    ) -> Option<Iv> {
+        let p = Iv::point;
+        let [[a, b], [u, v]] = path;
+        if self.taper != 0.
+            || !(self.rise > 0. && a < b && v < u)
+            || ![heights, self.along, self.across].into_iter().all(finite)
+            || !path.iter().flatten().all(|x| x.is_finite())
+        {
+            return None;
+        }
+        let n = p(b).sub(p(a)).div(p(u).sub(p(v)))?;
+        let s = if right { 1. } else { -1. };
+        let [c, slope] = self.flanks[usize::from(!right)];
+        let m = p(s * slope);
+        let tip = p(self.base).add(p(self.across.hi));
+        let rise = p(self.rise);
+        let period = Iv::new(TAU.next_down(), TAU.next_up());
+        let target = p(if finish { b } else { a })
+            .sub(period.scale(f64::from(turn) + 0.5))
+            .scale(s);
+        let domain = heights.sub(p(self.h)).scale(s);
+        if !(m.lo > 0. && tip.lo > domain.mag() && finite(n) && finite(target)) {
+            return None;
+        }
+        // On the tip d²+h²=tip², so d'=-h/d. The signed spin
+        // derivative is -1/d-K'/rise. Prove that every possible
+        // crossing is descending before bisecting the unique one.
+        let at = |h: Iv| {
+            let d = tip.sqr().sub(h.sqr()).sqrt()?;
+            let beta = h.div(tip.sqr())?.add(m.mul(d).div(tip)?);
+            if beta.lo <= 0. {
+                return None;
+            }
+            let k = p(self.b).sub(d).div(rise)?.sub(n).div(beta)?;
+            let db = tip.sqr().recip()?.sub(m.mul(h).div(d.mul(tip))?);
+            let dk = h.div(d)?.div(rise)?.sub(k.mul(db)).div(beta)?;
+            let f = p(s * c)
+                .add(m.scale(self.across.hi))
+                .sub(angle(d, h)?)
+                .sub(k.div(rise)?)
+                .sub(target);
+            let df = d.recip()?.neg().sub(dk.div(rise)?);
+            [f, df, k, d]
+                .into_iter()
+                .all(finite)
+                .then_some((f, df, k, d))
+        };
+        let (mut l, mut r) = (domain.lo, domain.hi);
+        if at(p(l))?.0.lo <= 0. || at(p(r))?.0.hi >= 0. {
+            return None;
+        }
+        let mut stack = vec![domain];
+        for _ in 0..super::super::MOST {
+            let Some(h) = stack.pop() else { break };
+            if let Some((f, df, _, _)) = at(h)
+                && (!f.holds_zero() || df.hi < 0.)
+            {
+                continue;
+            }
+            let mid = h.mid();
+            if !(h.lo < mid && mid < h.hi) {
+                return None;
+            }
+            stack.extend([Iv::new(h.lo, mid), Iv::new(mid, h.hi)]);
+        }
+        if !stack.is_empty() {
+            return None;
+        }
+        for _ in 0..f64::MANTISSA_DIGITS {
+            let range = Iv::new(l, r);
+            let mid = range.mid();
+            let f = at(p(mid))?.0;
+            if let Some((_, df, k, d)) = at(range)
+                && df.hi < 0.
+            {
+                let root = range.meet(p(mid).sub(f.div(df)?))?;
+                let (_, _, x, y) = at(root)?;
+                let width = |t: Iv| p(t.hi).sub(p(t.lo));
+                let z = root.scale(s).add(p(self.h));
+                let size = width(x).sqr().add(width(y).sqr()).add(width(z).sqr());
+                if size.hi <= p(crate::tol::LINEAR).sqr().lo
+                    && k.hi < 0.
+                    && d.lo > 0.
+                    && self.along.holds_inside(x.scale(s))
+                    && heights.holds_inside(z)
+                {
+                    return Some(z);
+                }
+                (l, r) = (root.lo, root.hi);
+            } else if f.lo > 0. {
+                l = mid;
+            } else if f.hi < 0. {
+                r = mid;
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+#[test]
+fn a_radial_switch_can_land_on_either_motion_end() {
+    let mut band = Band {
+        turns: 0,
+        b: 20.,
+        h: 1.,
+        along: Iv::new(-10., 10.),
+        across: Iv::new(-1.25, 1.25),
+        base: 5.,
+        taper: 0.,
+        rise: 1.,
+        flanks: [[-1.1, 0.375], [1.1, -0.375]],
+    };
+    let heights = Iv::new(0.5, 1.5);
+    // At shaft height the radial offset is 1.25, theta=pi and
+    // the signed axial position is (13.75-15)/0.375.
+    let shift = 1.25 * 0.375 - 1.1 - (13.75 - 15.) / 0.375;
+    let a = TAU / 2. + shift;
+    let b = TAU / 2. - shift;
+    let start = [[a, a + 15.], [1., 0.]];
+    let end = [[b - 15., b], [1., 0.]];
+    for (path, right, finish) in [(start, true, false), (end, false, true)] {
+        let root = band.switch_height(heights, path, right, 0, finish).unwrap();
+        assert!(root.holds_inside(Iv::point(1.)));
+        assert!(
+            band.switch_height(heights, path, right, 1, finish)
+                .is_none()
+        );
+        assert!(
+            band.switch_height(heights, path, right, 0, !finish)
+                .is_none()
+        );
+    }
+    band.along = Iv::new(-1., 1.);
+    assert!(band.switch_height(heights, start, true, 0, false).is_none());
+}
+
 #[test]
 fn the_radial_endpoint_gives_way_to_one_stationary_contact() {
     let mut band = Band {
