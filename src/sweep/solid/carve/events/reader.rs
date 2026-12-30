@@ -171,11 +171,68 @@ pub(super) struct SectionErrors {
     pub(super) cylinder: f64,
 }
 
+// Close the two short gaps from the projected end to its adjacent
+// rails in the same chart. If the whole path stays in the end collar,
+// replacing it by the straight join preserves winding at every query
+// outside that collar. This covers these domain samples only.
+fn end_collars(body: &Brep, f: FaceId, ends: Iv, samples: &[Vec<crate::math::Vec2>]) -> Option<()> {
+    let face = body.face(f);
+    let [lp] = face.loops[..] else { return None };
+    let ids = &body.lp(lp).coedges;
+    if ids.len() != 4
+        || samples.len() != ids.len()
+        || Iv::point(ends.hi).sub(Iv::point(ends.lo)).lo <= 2. * tol::LINEAR
+    {
+        return None;
+    }
+    let mut seen = [false; 2];
+    for (j, &id) in ids.iter().enumerate() {
+        if !matches!(body.coedge(id).pcurve, PCurve::Projected { .. }) {
+            continue;
+        }
+        let before = (j + 3) % 4;
+        let after = (j + 1) % 4;
+        if ![before, after]
+            .into_iter()
+            .all(|i| matches!(body.coedge(ids[i]).pcurve, PCurve::Affine { .. }))
+        {
+            return None;
+        }
+        let mate = body.coedge_face(body.partner(id)?);
+        let Surface::Plane(p) = &body.face(mate).surface else {
+            return None;
+        };
+        let x = p.frame.origin.x;
+        let index = [ends.lo, ends.hi].iter().position(|&v| v == x)?;
+        if seen[index] || samples[j].len() < 2 {
+            return None;
+        }
+        seen[index] = true;
+        let mut path = vec![*samples[before].last()?];
+        path.extend_from_slice(&samples[j]);
+        path.push(*samples[after].first()?);
+        let range = match &face.surface {
+            Surface::Nurbs(_) => Wall::of(body, f)?.axial_polygon(&path)?,
+            Surface::Cylinder(c) if c.frame.z == Vec3::X && c.frame.origin.x == 0. => {
+                if path.iter().any(|q| !q.x.is_finite() || !q.y.is_finite()) {
+                    return None;
+                }
+                path.iter()
+                    .fold(Iv::point(x), |a, q| a.hull(Iv::point(q.y)))
+            }
+            _ => return None,
+        };
+        if range.sub(Iv::point(x)).mag() > tol::LINEAR {
+            return None;
+        }
+    }
+    seen.into_iter().all(|v| v).then_some(())
+}
+
 // Identify the four oriented longitudinal sides independently from the
 // two plane ends. Side i joins corner i to i+1 in the section, and
 // the material lies to the left of that traversal looking down +x.
-// This checks adjacency and the rail enclosures; projected plane
-// intersections still require their own finite-domain check.
+// Check adjacency, rail enclosures and the two end polygons.
 fn ring(
     body: &Brep,
     axis: Vec3,
@@ -331,6 +388,11 @@ fn ring(
         return None;
     }
     for (i, face) in labels.into_iter().enumerate() {
+        let domain = crate::boolean::face_domain(body, face?);
+        let [samples] = domain.samples() else {
+            return None;
+        };
+        end_collars(body, face?, ends, samples)?;
         let mut seen = [false; 4];
         for &id in &body.lp(body.face(face?).loops[0]).coedges {
             let co = body.coedge(id);
@@ -810,6 +872,56 @@ fn finite_sections_follow_the_axial_advance_and_the_angular_seam() {
         let base = Frame::new(Vec3::new(shift + 2. * rise, 3., -3.), Vec3::Z, Vec3::X).unwrap();
         let slab = primitive::block(&base, Vec3::new(2. * rise, 6., 6.), "stock").unwrap();
         let cut = boolean::intersection(&tool, &slab).unwrap();
+        let mut checked = 0;
+        for f in cut.face_ids() {
+            let Some(wall) = Wall::of(&cut, f) else {
+                continue;
+            };
+            let domain = crate::boolean::face_domain(&cut, f);
+            let mut samples = domain.samples()[0].clone();
+            end_collars(&cut, f, wall.ends, &samples).unwrap();
+            for (i, &co) in cut.lp(cut.face(f).loops[0]).coedges.iter().enumerate() {
+                let use_ = cut.coedge(co);
+                if !matches!(use_.pcurve, PCurve::Projected { .. }) {
+                    continue;
+                }
+                let Surface::Plane(plane) =
+                    &cut.face(cut.coedge_face(cut.partner(co).unwrap())).surface
+                else {
+                    panic!()
+                };
+                let (a, b) = cut.edge(use_.edge).range;
+                let mut ts = [a, (a + b) * 0.5, b];
+                if use_.reversed {
+                    ts.reverse();
+                }
+                let mut uv = cut.coedge_uvs(co, &ts);
+                let range = wall.axial_polygon(&uv).unwrap();
+                let cap = Iv::point(plane.frame.origin.x).spread(tol::LINEAR);
+                assert!(cap.holds_inside(range));
+                let other = wall.domain.mid();
+                let rail = &mut samples[(i + 1) % 4][0];
+                let original = *rail;
+                if wall.along_v {
+                    rail.y = other
+                } else {
+                    rail.x = other
+                }
+                assert!(end_collars(&cut, f, wall.ends, &samples).is_none());
+                samples[(i + 1) % 4][0] = original;
+                if wall.along_v {
+                    uv[1].y = other;
+                } else {
+                    uv[1].x = other;
+                }
+                assert!(!cap.holds_inside(wall.axial_polygon(&uv).unwrap()));
+                assert!(wall.axial_polygon(&[]).is_none());
+                uv[1].x = f64::NAN;
+                assert!(wall.axial_polygon(&uv).is_none());
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 4);
         super::phase::check_section(&cut, axis, shift + 3. * rise);
         let (ends, r, k, h, corners, errors) = read_band(&cut, axis).unwrap();
         assert_eq!(ends, Iv::new(shift + 2. * rise, shift + 4. * rise));
