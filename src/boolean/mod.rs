@@ -2686,7 +2686,10 @@ impl<'a> Work<'a> {
                 let given = self.cuts.get(&(fa, fb)).cloned();
                 let found = match given {
                     Some((curves, points)) => Ok(Ssi::Curves { curves, points }),
-                    None => ssi::intersect_in(ctx, Some(faces), sa, sb, &region, &mut seeds),
+                    None => match ssi::outer_meridian(da, db) {
+                        Some(contact) => Ok(contact),
+                        None => ssi::intersect_in(ctx, Some(faces), sa, sb, &region, &mut seeds),
+                    },
                 };
                 match found {
                     Ok(r) => r,

@@ -2402,6 +2402,17 @@ mod event_tests {
         }
     }
 
+    #[test]
+    fn a_slide_of_one_core_diameter_closes_the_last_chord() {
+        let (body, _) = super::super::hard::case("ring slid by two slides");
+        for way in [V::X, -V::Y] {
+            let motion = Motion::Slide(way * 4.);
+            let result = replay(&Ctx::new(), &body, &motion).unwrap();
+            assert_eq!(check::check(&result), []);
+            check_ring_slide(&result, &body, &motion, 4.);
+        }
+    }
+
     fn check_ring_slide(b: &Brep, body: &Brep, motion: &Motion, length: f64) {
         use crate::numeric::integrate;
         let (major, r) = (2., 0.5);
