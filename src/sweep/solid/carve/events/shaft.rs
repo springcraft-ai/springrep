@@ -394,7 +394,7 @@ impl<'a> Wall<'a> {
 // through any shaft turn. The slope is a proposal only: convexity of
 // r-slope*x bounds it on each positive-weight control hull and each
 // planar cap by the values along its boundary.
-struct Support {
+pub(super) struct Support {
     y: f64,
     z: f64,
     slope: f64,
@@ -402,7 +402,7 @@ struct Support {
 }
 
 impl Support {
-    fn of(body: &Brep, axis: Vec3, slope: f64) -> Option<Self> {
+    pub(super) fn of(body: &Brep, axis: Vec3, slope: f64) -> Option<Self> {
         if axis.x != 0. || ![axis.y, axis.z, slope].into_iter().all(f64::is_finite) {
             return None;
         }
@@ -463,7 +463,7 @@ impl Support {
 
     // Undo any table turn: x²+y² and height stay fixed. At a given
     // shaft coordinate this bounds both images of y in the blank.
-    fn gap(&self, along: Iv, radii: Iv, height: Iv) -> Option<f64> {
+    pub(super) fn gap(&self, along: Iv, radii: Iv, height: Iv) -> Option<f64> {
         if ![along, radii, height].into_iter().all(bounded) || radii.lo < 0. {
             return None;
         }
