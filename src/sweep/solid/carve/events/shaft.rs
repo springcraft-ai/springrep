@@ -12,6 +12,7 @@ use crate::{
 };
 
 include!("spiral.rs");
+include!("reader.rs");
 
 fn bounded(v: Iv) -> bool {
     v.lo.is_finite() && v.hi.is_finite() && v.lo <= v.hi
