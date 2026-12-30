@@ -28,7 +28,7 @@ pub(crate) type At = (usize, usize);
 
 /// One arm at a point: a segment leaving it (`out`) or arriving at it, at fraction `s` along the
 /// segment, with the direction it leaves the point in and its curvature as it leaves, positive
-/// where it turns left.
+/// where it turns left, and how far from the point it gets.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Arm {
     pub at: At,
@@ -36,6 +36,7 @@ pub(super) struct Arm {
     pub s: f64,
     angle: f64,
     bend: f64,
+    run: f64,
 }
 
 /// The arms at a point do not only touch: two segments cross there, or run on along each other.
@@ -67,12 +68,16 @@ fn arm(segment: &Segment, at: At, s: f64, out: bool) -> Arm {
     // derivative as it is, so the curvature's sign follows the travel.
     let d = if placed.forward == out { d1 } else { -d1 };
     let speed = d.norm();
+    let end = if placed.forward == out { t1 } else { t0 };
+    let far = |to: f64| placed.curve.eval(to).dist(placed.curve.eval(t));
     Arm {
         at,
         out,
         s,
         angle: d.y.atan2(d.x),
         bend: d.cross(d2) / (speed * speed * speed),
+        // Half the way for one that comes back to the point.
+        run: far(end).max(far((t + end) / 2.0)),
     }
 }
 
@@ -128,7 +133,9 @@ pub(super) fn ordered(mut arms: Vec<Arm>) -> std::result::Result<Vec<Arm>, Fault
         .map(|a| ((a.angle - first).rem_euclid(TAU), a))
         .collect();
     let tangent = |(x, a): &(f64, Arm), (y, b): &(f64, Arm)| {
-        y - x <= TANGENT || !bend_alike(a.bend, b.bend) && tol::bend_decides(y - x, a.bend - b.bend)
+        let run = a.run.min(b.run);
+        y - x <= TANGENT
+            || !bend_alike(a.bend, b.bend) && tol::bend_decides(y - x, a.bend - b.bend, run)
     };
     // Within each run of tangent arms, by how they bend.
     let mut k = 0;

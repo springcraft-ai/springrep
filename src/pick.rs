@@ -96,7 +96,7 @@ fn turned_edges(ctx: &Ctx, b: &Brep, convex: bool) -> Result<Vec<EdgeId>> {
         // what angle rounding left there says nothing of which, but how the two bend apart does.
         if n.dot(m) < 0.0 {
             let apart = bend(g, p, side, n) - bend(f, p, side, n);
-            if tol::bend_decides(turn, apart) {
+            if tol::bend_decides(turn, apart, f64::INFINITY) {
                 turn = apart;
             }
         }

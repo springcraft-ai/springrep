@@ -159,8 +159,8 @@ twice. At each point where two segments meet off a vertex they share, the arms o
 through it, each segment leaving the point or arriving at it, are taken counter-clockwise round
 it by the direction they leave in, and tangent arms by their curvature as they leave, the one
 turning further right first; so too arms a hair apart that their curvatures bring back over each
-other within the tolerance (`tol::bend_decides`), as rounded coordinates leave the two at a cusp.
-The loops only touch there when arms that leave and arms that arrive
+other within the tolerance, and from there on farther apart than they overlapped
+(`tol::bend_decides`), as rounded coordinates leave the two at a cusp. The loops only touch there when arms that leave and arms that arrive
 come by turns; two of one kind side by side are a crossing, and two tangent arms of one curvature
 run along each other, and both are refused. Where a line touches a curve, the point found within
 the tolerance is first moved, by Newton's method, to where the curve runs exactly along the line,

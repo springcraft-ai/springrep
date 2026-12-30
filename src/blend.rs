@@ -5208,7 +5208,7 @@ fn section(body: &Brep, pk: &Picked) -> Result<Section> {
     let bend = m[0].dot(n[1]);
     let convex = match closing(p, m, n, &trace) {
         // The angle is what rounding left of 0°, to either side.
-        Some(apart) if apart != 0.0 && tol::bend_decides(bend, apart) => apart > 0.0,
+        Some(apart) if apart != 0.0 && tol::bend_decides(bend, apart, f64::INFINITY) => apart > 0.0,
         _ if bend.abs() > tol::TANGENT => bend < 0.0,
         Some(apart) if apart > 0.0 => true,
         _ => return invalid("a blend on an edge whose faces meet tangentially"),

@@ -1015,7 +1015,7 @@ fn turn_at(g: &Geom, h: &Geom) -> (f64, bool) {
     let (u, v) = (g.tangent(1.0), h.tangent(0.0));
     let (turn, bend) = (u.cross(v), -bend(g) - bend(h));
     let back = u.dot(v) < 0.0;
-    if back && tol::bend_decides(turn, bend) {
+    if back && tol::bend_decides(turn, bend, g.len().min(h.len())) {
         (bend, back)
     } else {
         (turn, back)

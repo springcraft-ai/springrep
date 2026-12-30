@@ -29,8 +29,13 @@ pub fn param(speed: f64) -> f64 {
 /// `2 turn / bend` further on, and until there they overlap by at most `turn² / 2 bend`. Where that
 /// is within [`LINEAR`], as two circles that overlap by no more touch, the curves lie to the sides
 /// they bend to, and the angle is what rounding left of a tangency.
-pub(crate) fn bend_decides(turn: f64, bend: f64) -> bool {
-    turn * turn <= 2.0 * bend.abs() * LINEAR
+///
+/// That is so where both go on for `run` beyond the point far enough to come apart by more than
+/// they overlapped, `1 + √2` times the `turn / bend` at which they overlap most. Two that end
+/// before, as the sides of a sliver between them do, lie to the sides the angle says.
+pub(crate) fn bend_decides(turn: f64, bend: f64, run: f64) -> bool {
+    let (turn, bend) = (turn.abs(), bend.abs());
+    turn * turn <= 2.0 * bend * LINEAR && (1.0 + std::f64::consts::SQRT_2) * turn <= bend * run
 }
 
 /// The distance within which two entities whose local tolerances are `a` and `b` coincide: the
