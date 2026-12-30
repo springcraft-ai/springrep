@@ -667,7 +667,9 @@ pub(super) struct Net<'a> {
     periodic: Vec<(usize, usize)>,
     pub run: &'a Run,
     pub carve: &'a Carve<'a>,
-    pub sheets: Vec<ExactSheet>,
+    // Workers have independent searches but read the same sheets.
+    // Copy only when a net changes a chart or adds an assembly sheet.
+    pub sheets: Arc<Vec<ExactSheet>>,
     /// The edges between two faces held in their own surfaces, which slide along themselves: those
     /// that run on into each other between the same two together, as they pass the same places.
     slid: Vec<Vec<usize>>,
@@ -879,14 +881,32 @@ type Eqs = (Vec<(usize, usize)>, Vec<(usize, Con)>);
 /// The sheet a label names, and its parameters there.
 pub(super) type Place = (usize, Vec2);
 
+#[test]
+fn workers_share_the_sheets_until_assembly_changes_them() {
+    use crate::sweep::solid::{Motion, moving::all_sheets};
+    let body = super::tests::cube();
+    let motion = Motion::Slide(Vec3::X);
+    let carve = Carve::new(&body, &motion).unwrap();
+    let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+    let mut lead = Net::new(&Run::NONE, &carve, &body, sheets, carve.size).unwrap();
+    let worker = Net::new(&Run::NONE, &carve, &body, lead.sheets.clone(), carve.size).unwrap();
+    assert!(Arc::ptr_eq(&lead.sheets, &worker.sheets));
+    let n = worker.sheets.len();
+    lead.assembly_sheet(0, lead.sheets[0].clone());
+    assert_eq!(worker.sheets.len(), n);
+    assert_eq!(lead.sheets.len(), n + 1);
+    assert!(!Arc::ptr_eq(&lead.sheets, &worker.sheets));
+}
+
 impl<'a> Net<'a> {
     pub(super) fn new(
         run: &'a Run,
         carve: &'a Carve<'a>,
         body: &Brep,
-        mut sheets: Vec<ExactSheet>,
+        sheets: impl Into<Arc<Vec<ExactSheet>>>,
         side: f64,
     ) -> Result<Net<'a>> {
+        let mut sheets = sheets.into();
         let mut faces: Vec<FaceRec> = Vec::new();
         for id in body.face_ids() {
             let f = body.face(id);
@@ -948,7 +968,10 @@ impl<'a> Net<'a> {
             };
             f.bend = Bend::of(&more.surface, (more.lo, more.hi)).map(Arc::new);
             f.flow = Some(more.flow);
-            for s in sheets.iter_mut().filter(|s| s.owner == Owner::Face(f.id)) {
+            for s in Arc::make_mut(&mut sheets)
+                .iter_mut()
+                .filter(|s| s.owner == Owner::Face(f.id))
+            {
                 (s.lo, s.hi) = (more.lo, more.hi);
                 if let SheetMap::Cap { surface: s, .. } = &mut s.map {
                     *s = more.surface.clone();
@@ -1375,7 +1398,7 @@ impl<'a> Net<'a> {
                 && let SheetMap::Cap {
                     surface: Surface::Sphere(ball),
                     ..
-                } = &mut self.sheets[s].map
+                } = &mut Arc::make_mut(&mut self.sheets)[s].map
             {
                 ball.frame = frame;
                 continue;
@@ -1445,7 +1468,7 @@ impl<'a> Net<'a> {
             if let SheetMap::Cap {
                 surface: Surface::Sphere(ball),
                 ..
-            } = &mut self.sheets[s].map
+            } = &mut Arc::make_mut(&mut self.sheets)[s].map
             {
                 ball.frame = frame;
             }
@@ -1457,7 +1480,7 @@ impl<'a> Net<'a> {
     pub(super) fn assembly_sheet(&mut self, home: usize, sh: ExactSheet) {
         let s = self.sheets.len();
         self.periodic.push((home, s));
-        self.sheets.push(sh);
+        Arc::make_mut(&mut self.sheets).push(sh);
         self.at.of.push(Feature::None);
         self.charts.push(None);
     }
@@ -8825,7 +8848,7 @@ impl Net<'_> {
                 });
             }
 
-            self.sheets.push(sh);
+            Arc::make_mut(&mut self.sheets).push(sh);
             self.at.of.push(Feature::Face(f));
             self.charts.push(None);
             self.curves = mapped;

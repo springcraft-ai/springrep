@@ -297,13 +297,17 @@ impl Net<'_> {
             }
             moved = true;
             let rooms: std::sync::Arc<[Room]> = made.into();
-            for (_, sh) in sheets.iter_mut().enumerate().filter(|(s, _)| of_face(*s)) {
+            for (_, sh) in std::sync::Arc::make_mut(&mut sheets)
+                .iter_mut()
+                .enumerate()
+                .filter(|(s, _)| of_face(*s))
+            {
                 if let SheetMap::Graze { over: Some(o), .. } = &mut sh.map {
                     o.rooms = rooms.clone();
                 }
             }
         }
-        moved.then_some(sheets)
+        moved.then(|| std::sync::Arc::unwrap_or_clone(sheets))
     }
 
     /// The curves followed, but for the rooms' sides, over the instants and the places of the face `f`.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Workers tracing a solid sweep share the contact sheets and their
+spline control nets until a chart changes.
+
 The experimental solid sweep keeps the two flat faces and two
 rounded walls of a ring turned fully about a parallel axis when
 the swept tube stays clear of that axis.

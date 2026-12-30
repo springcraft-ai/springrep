@@ -51,7 +51,7 @@ fn a_spherical_caps_pole_clears_both_the_trim_and_the_grazing_circle() {
         moved(&Ctx::NONE, &body, &motion, &mut |stock| {
             let net = stock.net(0.1)?;
             let mut caps = 0;
-            for sheet in &net.sheets {
+            for sheet in net.sheets.iter() {
                 if let SheetMap::Cap {
                     surface: Surface::Sphere(b),
                     tau,
