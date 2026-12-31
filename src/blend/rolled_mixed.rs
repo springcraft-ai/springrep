@@ -20,8 +20,9 @@
 //!   walls meet at an edge that bends the other way from the chain's, each wall a plane, a
 //!   cylinder, or a spline surface or a spline stood along a line: each run stops on the other's
 //!   wall, cut by that wall's own surface (a spline's by the solid made beside it, [`beside`],
-//!   the surface carried on past its edges where the run passes them, [`carried_on`]), and what
-//!   both share past both walls is joined to the first. A rod's foot round crosses so where the rod stands through
+//!   the surface carried on past its edges where the run passes them, [`carried_on`]), though no
+//!   farther back than it stands farthest behind that wall, as a run that bends can come out in
+//!   front of it again, and what both share past both walls is joined to the first. A rod's foot round crosses so where the rod stands through
 //!   a plane wall into a cylindrical deck above it.
 //!   Adding material, that is an eave's corner, under a house's convex corner; taking it away it is
 //!   the same turned inside out, a rim round over a concave corner of its walls. Where one run's
@@ -1002,19 +1003,32 @@ pub(super) fn blend(
                         _ => {
                             let trim = |x: &Brep| clip_at_wall(x, f, p, -side);
                             let cut = trim(&piece).map_err(|e| refused("its piece", v, e))?;
-                            // A spline's wall, run on behind the corner, can cut a run past the
-                            // other run's end, where nothing the two share puts it back: a
-                            // straight run, or one whose wall meets it at so slight a kink that
-                            // it stays within the run's strip that far. The run is then cut only
-                            // half as far back.
+                            // A wall run on behind the corner can cut a run past the other
+                            // run's end, where nothing the two share puts it back: a spline's a
+                            // straight run, or any whose wall meets the run at so slight a kink
+                            // that it stays within the run's strip that far. A flat or a round
+                            // wall cuts one that comes out in front of it again, about twice as
+                            // far on as it stands farthest behind. The run is then cut only half
+                            // as far back.
                             let back = leaving(body, picked[i].edge, v).expect("checked above");
-                            let end = plans[run_index(j)].2.run;
-                            let beyond = |x: &Brep| {
-                                let off = |w| (x.vertex(w).point - p).dot(back);
-                                x.vertex_ids().filter(|&w| off(w) > end).count()
+                            let mut end = plans[run_index(j)].2.run;
+                            let keep = outward(body, f, p) * -side;
+                            if !spline(f)
+                                && let Some(turn) =
+                                    farthest_behind(body, picked, members, f, p, keep)
+                            {
+                                let off = (turn - p).dot(back);
+                                if off > tol::LINEAR {
+                                    end = end.min(2.0 * off);
+                                }
+                            }
+                            let beyond = |x: &Brep| -> Vec<Point3> {
+                                let points = x.vertex_ids().map(|w| x.vertex(w).point);
+                                points.filter(|&w| (w - p).dot(back) > end).collect()
                             };
-                            let here = spline(f);
-                            if here && beyond(&cut) != beyond(&piece) {
+                            let (had, has) = (beyond(&piece), beyond(&cut));
+                            let kept = |w: &Point3| has.iter().any(|h| h.dist(*w) <= tol::LINEAR);
+                            if had.len() != has.len() || !had.iter().all(kept) {
                                 let o = p + back * (0.5 * end);
                                 clip(&piece, o, -back)
                                     .and_then(|near| trim(&near))
@@ -1373,6 +1387,39 @@ pub(super) fn blend(
         return unsupported(&format!("whose round shows the end of a run at {}", at(p)));
     }
     Ok(Some(out))
+}
+
+/// Where the edges `picked` of a run, its `members`, stand farthest behind wall `f`, a plane or a
+/// cylinder through `p`, on the side `keep` points to there.
+fn farthest_behind(
+    body: &Brep,
+    picked: &[Picked],
+    members: &[usize],
+    f: FaceId,
+    p: Point3,
+    keep: Vec3,
+) -> Option<Point3> {
+    let behind = |q: Point3| match &body.face(f).surface {
+        Surface::Cylinder(c) => {
+            let out = |q: Point3| {
+                let d = q - c.frame.origin;
+                d - c.frame.z * d.dot(c.frame.z)
+            };
+            (out(q).norm() - c.radius) * out(p).dot(keep).signum()
+        }
+        _ => (q - p).dot(keep),
+    };
+    members
+        .iter()
+        .filter_map(|&m| {
+            let x = body.edge(picked[m].edge);
+            let (a, b) = x.range;
+            let curve = x.curve.as_ref()?;
+            (0..=32)
+                .map(|k| curve.eval(a + (b - a) * k as f64 / 32.0))
+                .max_by(|&q, &r| behind(q).total_cmp(&behind(r)))
+        })
+        .max_by(|&q, &r| behind(q).total_cmp(&behind(r)))
 }
 
 /// The centre of the circle through `a`, `b` and `c`, or none where they lie on a line.

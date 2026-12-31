@@ -526,6 +526,24 @@ fn assert_floor_filled(
 }
 
 #[test]
+fn a_fill_that_comes_back_across_the_next_one_s_wall_keeps_its_tip() {
+    // Where a pocket's walls turn away from it and lean differently, each fill is rolled as a solid
+    // of its own and trimmed at the other's wall. An arc's that bends back in front of a flat wall,
+    // or a line's that comes out of a round one, was trimmed there again and lost its tip in the
+    // far corner: up to 0.6 % of the whole fill, which `check` passes.
+    let bent = [
+        (Line(10.7), Arc(4.7, 0.78), 0.28, 0.29, 0.83),
+        (Line(6.9), Arc(6.4, 0.54), 0.16, 0.05, 0.58),
+        (Line(5.6), Arc(9.5, -0.91), 0.18, -0.1, 1.2),
+    ];
+    for (first, second, kink, lean, radius) in bent {
+        let outline = outline(&[(0.0, first), (kink, second)], 6.0);
+        let what = format!("kinked by {kink}, leaning {lean}");
+        assert_floor_filled(&what, &outline, (0, lean), radius);
+    }
+}
+
+#[test]
 fn fills_along_a_floor_end_in_corners_of_walls_that_lean_differently() {
     // Every corner closes round the fills, so each runs on into the wall past its end.
     for kink in [0.15, 0.3, 0.6] {

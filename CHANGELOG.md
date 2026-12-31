@@ -10,8 +10,12 @@ material on the plate that `check` passes, and at most slighter corners the fill
 was refused. Chamfers that fill such a corner beside a straight side are built too.
 Where the walls lean differently, a pocket's floor is filled in more cases, a fillet
 that would leave an end of one of its pieces standing is refused, and one along edges
-with a sharp corner no longer lacks its tip. A round along edges that turn slightly no
+with a sharp corner no longer lacks its tip, there or in the far corner of an arc that
+bends back across the next side's wall. A round along edges that turn slightly no
 longer cuts a shallow groove past the turn.
+
+The rim of a straight side and a spline is rounded where the spline comes back across the
+line of the side carried on. It was refused, as the round was cut there short of the rim.
 
 A fillet can follow the foot of a chamfer from a straight wall onto a round
 wall when both supports change together. An inside fillet can taper out
