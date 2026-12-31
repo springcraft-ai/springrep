@@ -16,6 +16,7 @@
 
 pub(crate) mod arrange;
 pub(crate) mod classify;
+mod clearance;
 mod contact;
 pub(crate) mod csi;
 pub(crate) mod domain;
@@ -2825,7 +2826,10 @@ impl<'a> Work<'a> {
                 let given = self.cuts.get(&(fa, fb)).cloned();
                 let found = match given {
                     Some((curves, points)) => Ok(Ssi::Curves { curves, points }),
-                    None => ssi::intersect_in(ctx, Some(faces), sa, sb, &region, &mut seeds),
+                    None => match ssi::outer_meridian(da, db) {
+                        Some(contact) => Ok(contact),
+                        None => ssi::intersect_in(ctx, Some(faces), sa, sb, &region, &mut seeds),
+                    },
                 };
                 match found {
                     Ok(r) => r,
@@ -2837,6 +2841,16 @@ impl<'a> Work<'a> {
                         curves: Vec::new(),
                         points: Vec::new(),
                     },
+                    // The carriers can meet beyond the trims. Check the
+                    // entire face here, outside the surface trace cache.
+                    Err(Error::Numerical(_))
+                        if on_edges.is_empty()
+                            && given_touch.is_empty()
+                            && given_points.is_empty()
+                            && clearance::apart(ctx, da, db)? =>
+                    {
+                        continue;
+                    }
                     Err(e) => return Err(self.at_faces(e, &[fa, fb])),
                 }
             };
@@ -4489,6 +4503,38 @@ impl<'a> Work<'a> {
             .or_else(|| classify::touching(&dom.surface, other, p))
             .or_else(|| classify::contains(other, p))
             .or_else(|| {
+                // The widest scan-line chord need not run near the
+                // tangent locus. A trim normal gives another interior
+                // point. Require both points in the same face interior
+                // and the second to admit a local contact decision.
+                if self.coincident.iter().any(|&(a, b)| a == fi || b == fi) {
+                    return None;
+                }
+                let unique = |x: Point3| {
+                    let mut partner = None;
+                    for (i, (face, _)) in other.iter().enumerate() {
+                        match face.locate(x) {
+                            Where::Outside => {}
+                            Where::Inside(_) if partner.is_none() => partner = Some(i),
+                            _ => return None,
+                        }
+                    }
+                    partner
+                };
+                let g = unique(p)?;
+                let q = dom.interior_point_from_boundary()?;
+                if q == uv || dom.winding(q) == 0 {
+                    return None;
+                }
+                let x = dom.surface.eval(q.x, q.y);
+                if unique(x)? != g {
+                    return None;
+                }
+                let side = classify::touching(&dom.surface, other, x)?;
+
+                Some(side)
+            })
+            .or_else(|| {
                 // A sliver beside a certified parallel may be entirely
                 // in the contact band. Read the bending at the contact
                 // itself, where the normals agree, and check that the
@@ -4520,7 +4566,31 @@ impl<'a> Work<'a> {
                     matches!(ring.locate(q), Where::Inside(_))
                         && classify::touching(&dom.surface, other, q) == Some(false)
                 });
-                (contact && !ring.reversed && classify::outside_tube(n, t)).then_some(false)
+                if contact && !ring.reversed && classify::outside_tube(n, t) {
+                    return Some(false);
+                }
+                // For a piece bounded entirely by crossings with a
+                // single ring, the usual interior sample can be closer
+                // than the generic rounding guard. Resolve that same
+                // sample directly only away from tangency and seams.
+                let crossing = |tr: &Trim| {
+                    self.pieces.get(tr.piece).is_some_and(|piece| {
+                        matches!(self.bases[piece.base].kind,
+                            BaseKind::Cut {fa, fb, tangent:false} if fa==fi || fb==fi)
+                    })
+                };
+                if ring.reversed || dom.loops.is_empty() || !dom.trims().all(crossing) {
+                    return None;
+                }
+                let Where::Inside(w) = ring.locate(p) else {
+                    return None;
+                };
+                let sine = dom.outward(uv).cross(ring.outward(w)).norm();
+                if sine > tol::TANGENT {
+                    clearance::tube_side(n, uv, t)
+                } else {
+                    None
+                }
             });
         match inside {
             Some(true) => Ok(Class::In),
