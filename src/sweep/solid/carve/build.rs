@@ -1793,11 +1793,15 @@ impl Net<'_> {
                 surface: Surface::Sphere(_),
                 ..
             } | SheetMap::Graze {
-                // For a turn the grazing generator is independent of
-                // time, whether parametrized by height or longitude.
-                form: ClosedForm::Ruling { .. }
-                    | ClosedForm::Across { .. }
-                    | ClosedForm::Linear { .. },
+                // On a tilted plane the grazing line goes through
+                // the axis. The point there has every time as a
+                // preimage, even when the plane is a flat end cap.
+                form: ClosedForm::Line { .. },
+                surface: Surface::Plane(_),
+                still: None,
+                ..
+            } | SheetMap::Graze {
+                form: ClosedForm::Ruling { .. } | ClosedForm::Across { .. },
                 surface: Surface::Cylinder(_) | Surface::Cone(_),
                 ..
             }
