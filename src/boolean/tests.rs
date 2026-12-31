@@ -786,6 +786,29 @@ fn the_operations_keep_the_pieces_they_should() {
 }
 
 #[test]
+fn reflected_generators_need_a_varying_angular_shift() {
+    use crate::geom::{Circle, Revolution};
+    let revolved = |y| {
+        let frame = Frame::new(Vec3::new(5., y, 0.), Vec3::Y, Vec3::X).unwrap();
+        Surface::Revolution(Box::new(Revolution {
+            curve: crate::geom::Curve::Circle(Circle { frame, radius: 1. }),
+            axis: Vec3::Z,
+            origin: Vec3::ZERO,
+        }))
+    };
+    let (a, b) = (revolved(2.), revolved(-2.));
+    // At a fixed height the two points have the same radius. The
+    // longitude difference changes with the radial coordinate 5 + cos v.
+    for v in [0., PI / 2., PI] {
+        let shift = 2. * 2_f64.atan2(5. + v.cos());
+        assert!(a.eval(0., v).dist(b.eval(shift, v)) < 1e-12);
+    }
+    assert!(sew::compatible_generators(&a, &a));
+    assert!(!sew::compatible_generators(&a, &b));
+    assert!(!sew::compatible_generators(&b, &a));
+}
+
+#[test]
 fn coaxial_surfaces_in_opposite_frames_share_parameters_affinely() {
     let a = Surface::Cylinder(Cylinder {
         frame: Frame::WORLD,
