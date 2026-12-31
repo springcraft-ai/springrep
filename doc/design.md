@@ -1306,7 +1306,9 @@ material over a concave upright, two rounds run past it to their common crease; 
 `corner_other: Sweep` the ball turns around the upright instead. Kinked toward their material,
 each piece ends on its own section at the vertex, or past it where the edge between leaning
 walls runs on past that section, and the two cut one after the other, so the solid loses the
-larger cut where they overlap. An edge two
+larger cut where they overlap. Two fills whose walls close round them end so too: one run on
+behind the other's wall would stand in front of it where that wall bends back, as a bump's does
+from the straight side of a boss. An edge two
 pairs pick is blended once, its face named for both. An exact pair takes only the edges where faces
 carrying the two names themselves meet, not every face on their surfaces: where a boss's underside
 lies on the block's top plane, the pair of the boss's side and the underside picks the convex edge
@@ -1518,6 +1520,13 @@ Each piece ends where its edge does, in one of eleven ways:
   well, at any angle, whether each runs through the other's wall into air or ends at its own
   edge's end. So a sharp corner where an arc meets a line does not keep the rest of its rim from
   being sewn.
+  Two fills across a concave edge between such walls, at the foot of a boss's straight side and of
+  a bump beside it, cross the same way: kinked by 5e-8 to 0.9 rad and filled at 0.2 and 1, the
+  solid holds the volume its sections give to 1e-9. Where walls that lean differently bring the
+  two to that edge at different points, a straight fill and a circular one are rolled a run at a
+  time ([`blend/rolled_mixed.rs`](../src/blend/rolled_mixed.rs)), each run on no farther past the
+  corner than the plane halving it. A face of the result that is neither the blend's nor on the
+  body is then an end of a run left standing, and refuses the fillet.
 
 Where every piece ends square on its own section, on one plane (another face's, or a miter's
 mirror) or at such a corner, no tool is made and nothing is cut: each piece's section is swept a
