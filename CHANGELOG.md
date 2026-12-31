@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+A cut along a flat wall that touches it, as a quarter round along the wall's
+edge does, is made where the wall runs into a round at a slight kink, as a line
+and an arc do whose ends were rounded to a few decimals. At kinks of about 1e-7
+to 1e-3 rad it was often refused, as were a union and an intersection, with an
+edge that "would be used by 1 faces". The cut's round and the wall's touch there
+but for a small fraction of the tolerance, and their intersection was taken to
+cross itself at that point, where its two branches pass each other up to a few
+tenths of a micron apart. A boolean refused with them crossing is now tried again
+with them passing each other.
+
+A spline's bounding box now takes in an extreme that falls on one of its knots,
+as the crown of a symmetric spline through a point there does: rounding could
+leave the whole bulge out, and a boolean then found nothing that met it.
+
+## 2.7.0
+
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to
 start immediately after a degenerate edge and orders `SEAM_CURVE` pcurves
 consistently forward then reversed, preventing multi-segment meridian seams on
@@ -137,20 +153,6 @@ and face memos on untouched geometry—including unmoved loops and edges on face
 adjacent to a collapse—and validates only the modified neighborhood when the
 input solid is already known sound, while eliminating quadratic scans over
 untouched faces and edges during slabbing, collapse, and corner splits (#1116).
-
-A cut along a flat wall that touches it, as a quarter round along the wall's
-edge does, is made where the wall runs into a round at a slight kink, as a line
-and an arc do whose ends were rounded to a few decimals. At kinks of about 1e-7
-to 1e-3 rad it was often refused, as were a union and an intersection, with an
-edge that "would be used by 1 faces". The cut's round and the wall's touch there
-but for a small fraction of the tolerance, and their intersection was taken to
-cross itself at that point, where its two branches pass each other up to a few
-tenths of a micron apart. A boolean refused with them crossing is now tried again
-with them passing each other.
-
-A spline's bounding box now takes in an extreme that falls on one of its knots,
-as the crown of a symmetric spline through a point there does: rounding could
-leave the whole bulge out, and a boolean then found nothing that met it.
 
 Boolean vertex pooling and edge deduplication now keep distinct vertices and
 edges of the same input shell separate—and never collapse separated tolerant
@@ -369,6 +371,15 @@ the curve where the patches cross at a shallow angle (#1021).
 
 Drawing outlines and evaluating surface derivatives on NURBS and other curved
 faces is faster (#1070).
+
+`draw::scene` and `draw::hidden_lines` draw the outline of a cylinder or cone
+that runs along the face's seam. A boolean can leave the seam a rounding away
+from where the face's angle starts, and an outline exactly there counted as off
+the face: a bolt seen from the front had one side of its shank missing.
+
+`draw::scene` and `draw::hidden_lines` draw the outlines of a torus whose tube
+reaches its axis or passes it, as they do a ring torus's. They drew none, so a
+dome turned from an arc centred just off its axis had no outline at all.
 
 Drawings find where lines, circles and ellipses cross from their equations,
 not from their chords. A short stretch of an edge that a curved edge just
