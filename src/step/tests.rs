@@ -7019,8 +7019,8 @@ fn bowed_seam() -> Brep {
         })
         .collect();
     let ctrl = fit.apply(&data).into_iter().map(rail::point).collect();
-    let seam = BSpline::new(degree, fit.knots, ctrl).unwrap();
-    b.recurve_edge(e, Curve::BSpline(seam), (0., 1.));
+    let seam = crate::geom::NurbsCurve::new(degree, fit.knots, ctrl, None).unwrap();
+    b.recurve_edge(e, Curve::Nurbs(Box::new(seam)), (0., 1.));
     for (c, uv) in uses.into_iter().zip(trims) {
         b.set_pcurve(c, PCurve::Spline { uv });
     }
