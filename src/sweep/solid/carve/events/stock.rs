@@ -8,6 +8,7 @@ struct PlacedStock<'a> {
     inner: Band,
     outer: Band,
     displacement: [Iv; 2],
+    volume_gap: f64,
 }
 
 impl Band {
@@ -109,7 +110,10 @@ impl<'a> PlacedStock<'a> {
             turns: placed.winding,
             ..band
         };
-        let displacement = placed.displacement(&comparison, heights, errors)?;
+        let Transfer {
+            travel: displacement,
+            volume_gap,
+        } = placed.displacement(&comparison, heights, errors)?;
         if displacement.iter().any(|d| d.hi > crate::tol::LINEAR) {
             return None;
         }
@@ -121,6 +125,7 @@ impl<'a> PlacedStock<'a> {
             inner,
             outer,
             displacement,
+            volume_gap,
         })
     }
 
@@ -211,6 +216,7 @@ fn placed_turns_bound_the_cut_on_both_sides_of_first_touch() {
     );
     let stock = PlacedStock::read(&disk, &tool, &motion, &shifts).unwrap();
     assert!(stock.displacement.iter().all(|d| d.hi < crate::tol::LINEAR));
+    assert!(stock.volume_gap < TAU * stock.radius * stock.radius * crate::tol::LINEAR);
     let p = Iv::point;
     let test = |r, phi| stock.removed(p(r), p(1.), p(phi));
     // Half a shaft turn puts the centre of the outermost arc

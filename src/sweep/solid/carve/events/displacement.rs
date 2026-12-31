@@ -1,7 +1,12 @@
+struct Transfer {
+    travel: [Iv; 2],
+    volume_gap: f64,
+}
+
 impl Placement {
     // Conditional on the input section sandwich, compare cut and
     // retained sets within a cylindrical blank, at the same height.
-    fn displacement(&self, band: &Band, heights: Iv, source: [f64; 2]) -> Option<[Iv; 2]> {
+    fn displacement(&self, band: &Band, heights: Iv, source: [f64; 2]) -> Option<Transfer> {
         let [rad, angle] = self.margins(band, source[0], source[1])?;
         if band.turns != self.winding {
             return None;
@@ -44,7 +49,23 @@ impl Placement {
         let spin = floor.recip()?.add(p(m)).mul(shift).add(flank);
         let turn = shift.div(ymin)?.add(spin.div(n)?);
         let retained = dy.add(radius.mul(turn));
-        (finite(removed) && finite(retained) && dy.hi < ymin.lo).then_some([removed, retained])
+        // Compare the angular measures of the wider cut at rho and
+        // the narrower cut at rho+dy. Up to the last dy of the rim
+        // the same x is admissible: Y increases by at least dy and
+        // at most shift. Each lift of the narrow cut is connected
+        // (continuous intervals over the connected range of x).
+        // Expanding both ends by turn therefore costs at most
+        // 2*n*turn in angle. In the area integral, substituting
+        // rho+dy only increases the radial weight on that narrow
+        // cut. Charge the outermost strip at a full turn.
+        let strip = p(TAU.next_up()).mul(radius).mul(dy);
+        let phase = radius.sqr().sub(ymin.sqr()).mul(n).mul(turn);
+        let gap = strip.add(phase).mul(p(heights.hi).sub(p(heights.lo)));
+        (finite(removed) && finite(retained) && dy.hi < ymin.lo && finite(gap) && gap.hi >= 0.)
+            .then_some(Transfer {
+                travel: [removed, retained],
+                volume_gap: gap.hi,
+            })
     }
 }
 
@@ -75,9 +96,15 @@ fn both_sides_of_a_placed_cut_move_with_the_source_bounds() {
         .unwrap();
     // At shaft height, the two first-touch radii differ by 2e.
     // Each displacement bound must include that difference.
-    for (small, large) in exact.into_iter().zip(padded) {
+    for (small, large) in exact.travel.into_iter().zip(padded.travel) {
         assert!(small.hi < e && large.hi >= 2. * e);
     }
+    // Between radii 15 and 16 the shaft reaches every height:
+    // hypot(20-15,2.5) < 6.25. With angular padding alone each
+    // of the n disjoint arcs widens by 4e/n between the bounds.
+    let wider = placed.displacement(&band, heights, [0., e]).unwrap();
+    let known = 4. * e * (16. * 16. - 15. * 15.) / 2. * 5.;
+    assert!(exact.volume_gap < known && wider.volume_gap >= known);
     assert!(placed.displacement(&band, heights, [0., TAU]).is_none());
     let short = Placement::compare(16., path, &shifts[1..]).unwrap();
     assert!(short.displacement(&band, heights, [0., 0.]).is_none());
