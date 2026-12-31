@@ -18,6 +18,21 @@ by the tilted plane: the hole's wall is trimmed, and the hole notches the side. 
 refused as an invalid result. Several sides can cut holes together, and with `draft` a
 side can lean out below the neutral plane and into a hole above it.
 
+Booleans build solids that touch at a corner or a tip resting on a face: a ball less a box
+inside it with a corner on the ball, a ball and a box outside it that meets it at a corner, a
+cylinder less a cone whose apex is on its wall. They were refused with "share no edge but
+meet: the solid passes through itself", though the solids only touch there. The point is now
+held in the face it lies in, as where two balls touch.
+
+`revolve` builds a profile turned whole round a cavity on the axis that touches an end face at
+one point, as with the tip of a cone or a ball. It was refused with the same message. A cavity on
+the axis that the outline itself goes round is now a void shell of the solid; it was in the
+outer shell.
+
+STEP import gives back such a contact, which a file does not write: a solid whose corner or
+tip rests on one of its own faces is read as touching itself there, and `check` passes it. It
+was listed in `Import::crossed` as passing through itself.
+
 ## 2.7.0
 
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to
