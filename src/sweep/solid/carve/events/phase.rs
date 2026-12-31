@@ -20,6 +20,7 @@ include!("angular.rs");
 include!("contact_root.rs");
 include!("cap_contact.rs");
 include!("stationary.rs");
+include!("face_extrema.rs");
 include!("placement.rs");
 include!("displacement.rs");
 include!("stock.rs");
