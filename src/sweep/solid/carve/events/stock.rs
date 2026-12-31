@@ -220,6 +220,21 @@ fn placed_turns_bound_the_cut_on_both_sides_of_first_touch() {
     let window = Iv::new(seam - TAU, seam);
     let r = first + crate::tol::LINEAR;
     let arcs = stock.arcs(r, 1., window).unwrap();
+    assert!(arcs.fronts(r, window).is_none());
+    let clear = window.add(p(TAU / 30.));
+    let mid = first + 0.5;
+    let mut placed = stock.arcs(mid, 1., clear).unwrap();
+    let ends = placed.fronts(mid, clear).unwrap();
+    assert_eq!(ends.len(), shifts.len());
+    for [left, right] in ends {
+        assert!(left.hi < right.lo);
+        assert_eq!(test(mid, 0.5 * (left.hi + right.lo)), Some(true));
+    }
+    let original = placed.removed[0];
+    placed.removed[0].lo = original.mid();
+    assert!(placed.fronts(mid, clear).is_none());
+    placed.removed.remove(0);
+    assert!(placed.fronts(mid, clear).is_none());
     // The first cut crosses the window seam. Its two pieces must
     // each have witnesses, leaving a gap at every half pitch.
     assert_eq!(arcs.removed.len(), shifts.len() + 1);
