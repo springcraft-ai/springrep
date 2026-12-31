@@ -4,7 +4,13 @@ impl Wall<'_> {
     // interval, including spans on either side of a repeated knot.
     // Equal knots imply identical basis functions, so the largest
     // control difference bounds every corresponding pair.
-    fn shared_rail(&self, b: &Brep, id: crate::topo::CoedgeId, limit: f64) -> Option<(bool, f64)> {
+    fn shared_rail(
+        &self,
+        b: &Brep,
+        id: crate::topo::CoedgeId,
+        tr: &crate::boolean::domain::Trim,
+        limit: f64,
+    ) -> Option<(bool, f64)> {
         let co = b.coedge(id);
         let PCurve::Affine { origin, dir } = &co.pcurve else {
             return None;
@@ -29,6 +35,19 @@ impl Wall<'_> {
             return None;
         }
         let (l, h) = edge.range;
+        // The transverse coordinate is constant even if the
+        // winding subdivides the rail. Its entire chord chain can
+        // be contracted to its endpoints on this same line.
+        let (vertices, t) = affine_rail(tr, &co.pcurve)?;
+        if t.lo < self.domain.lo
+            || t.hi > self.domain.hi
+            || vertices.iter().any(|q| {
+                let (a, c) = if self.along_v { (q.y, q.x) } else { (q.x, q.y) };
+                c != across || !(self.domain.lo..=self.domain.hi).contains(&a)
+            })
+        {
+            return None;
+        }
         if !(self.domain.lo <= l && l < h && h <= self.domain.hi) {
             return None;
         }
@@ -101,13 +120,76 @@ impl Wall<'_> {
     }
 }
 
-// On a cylindrical side an affine pcurve gives an affine angular
-// discrepancy. Match one lift for the entire axial interval. Linear
-// interpolation between the two boundary angles then has the same
-// bound. This checks only the longitudinal images, not the cap arcs.
+// Every chord used by the live or frozen winding starts with these
+// endpoints. Subsequent vertices use the same affine map, evaluated
+// at successive averages of the first two parameters.
+fn affine_rail(
+    tr: &crate::boolean::domain::Trim,
+    curve: &PCurve,
+) -> Option<([crate::math::Vec2; 2], Iv)> {
+    use crate::boolean::domain::{Run, UvMap};
+    if tr.map != UvMap::of(curve) {
+        return None;
+    }
+    let ends = tr.straight()?;
+    let t = Iv::point(tr.param(0.)).hull(Iv::point(tr.param(1.)));
+    // Rounded averaging is monotone. Require that averaging each
+    // endpoint with itself preserves it (including at extreme scale).
+    (bounded(t) && [t.lo, t.hi].into_iter().all(|v| (v + v) * 0.5 == v)).then_some((ends, t))
+}
+
+// At fixed axial position y, the angular discrepancy from a
+// helical rail is affine in both chart coordinates. Its extrema on
+// any chord occur at vertices. Include the actual end vertices and
+// roundoff in both multiply-adds at all possible subdivision points.
+fn cylinder_chords(
+    origin: crate::math::Vec2,
+    dir: crate::math::Vec2,
+    ends: [crate::math::Vec2; 2],
+    t: Iv,
+    rise: f64,
+    offset: Iv,
+) -> Option<f64> {
+    let p = Iv::point;
+    let error = |a: f64, b: f64| {
+        let product = t.scale(b);
+        let rounding = |x: Iv| p(x.mag()).scale(f64::EPSILON).add(p(f64::MIN_POSITIVE));
+        rounding(product).add(rounding(product.add(p(a))))
+    };
+    let pad = error(origin.x, dir.x).add(error(origin.y, dir.y).div(p(rise))?);
+    let residual = |x: Iv, y: Iv| Some(y.div(p(rise))?.sub(x).sub(offset));
+    let mut bound = 0_f64;
+    for (q, v) in ends.into_iter().zip([t.lo, t.hi]) {
+        let vertex = residual(p(q.x), p(q.y))?;
+        let along = residual(
+            p(origin.x).add(p(v).scale(dir.x)),
+            p(origin.y).add(p(v).scale(dir.y)),
+        )?;
+        let reach = p(along.mag()).add(pad);
+        if !bounded(vertex) || !bounded(along) || !bounded(reach) {
+            return None;
+        }
+        bound = bound.max(vertex.mag()).max(reach.hi);
+    }
+    Some(bound)
+}
+
+#[test]
+fn a_winding_chord_keeps_its_lift_even_at_a_rounded_endpoint() {
+    use crate::math::Vec2;
+    let a = Vec2::new(1., 0.);
+    let b = Vec2::new(1., 2.);
+    let bound = |q| cylinder_chords(a, b, [q, a + b], Iv::new(0., 1.), 2., Iv::point(-1.)).unwrap();
+    assert!(bound(a) < tol::ANGULAR);
+    assert!(bound(Vec2::new(1. + std::f64::consts::TAU, 0.)) >= std::f64::consts::TAU);
+}
+
+// Match one lift for the entire axial interval. Linear interpolation
+// between the two boundary angles then has the same bound.
 fn cylinder_rail(
     body: &Brep,
     id: crate::topo::CoedgeId,
+    tr: &crate::boolean::domain::Trim,
     model: &Spiral,
     ends: Iv,
     corner: [f64; 2],
@@ -147,7 +229,13 @@ fn cylinder_rail(
     };
     let lift = (at(val(ends.lo))?.mid() / tau.mid()).round();
     let shift = tau.scale(lift);
-    let mut worst = 0_f64;
+    let (vertices, t) = affine_rail(tr, &co.pcurve)?;
+    let deviation = cylinder_chords(*origin, *dir, vertices, t, model.rise, val(w).add(shift))?;
+    let chord = val(radial.mag()).add(val(deviation).scale(c.radius));
+    if !bounded(chord) {
+        return None;
+    }
+    let mut worst = chord.hi;
     for (t, x) in [(l, ends.lo), (h, ends.hi)] {
         let axial = along(val(t)).sub(val(x));
         let angle = at(val(x))?.sub(shift);
@@ -248,6 +336,15 @@ fn ring(
     let mut section = SectionErrors::default();
     let errors = &mut section.boundary;
     let mut cylinders = Vec::new();
+    let trims = |f| {
+        let domain = crate::boolean::face_domain(body, f);
+        let [samples] = domain.samples() else {
+            return None;
+        };
+        end_collars(body, f, ends, samples)?;
+        let [run]: [_; 1] = domain.loops.try_into().ok()?;
+        <[_; 4]>::try_from(run).ok()
+    };
     if body.face_ids().count() != 6 || body.edge_ids().count() != 12 {
         return None;
     }
@@ -285,10 +382,10 @@ fn ring(
                 }
                 errors[i] = matched.reach;
                 section.rail = section.rail.max(matched.errors[0]);
-                for &id in &body.lp(lp).coedges {
+                for (&id, tr) in body.lp(lp).coedges.iter().zip(trims(f)?) {
                     let co = body.coedge(id);
                     if matches!(co.pcurve, PCurve::Affine { .. }) {
-                        let (high, gap) = wall.shared_rail(body, id, tol::LINEAR)?;
+                        let (high, gap) = wall.shared_rail(body, id, &tr, tol::LINEAR)?;
                         section.edge = section.edge.max(gap);
                         let first = high == rev;
                         let j = (i + usize::from(!first)) % 4;
@@ -333,7 +430,7 @@ fn ring(
         let mut side = None;
         let mut rails = 0;
         let mut lift = None;
-        for &id in &body.lp(face.loops[0]).coedges {
+        for (&id, tr) in body.lp(face.loops[0]).coedges.iter().zip(trims(f)?) {
             let co = body.coedge(id);
             if !matches!(co.pcurve, PCurve::Affine { .. }) {
                 continue;
@@ -345,7 +442,7 @@ fn ring(
             {
                 return None;
             }
-            let (gap, turns) = cylinder_rail(body, id, &sh, ends, corners[j])?;
+            let (gap, turns) = cylinder_rail(body, id, &tr, &sh, ends, corners[j])?;
             section.cylinder = section.cylinder.max(gap);
             if lift.replace(turns).is_some_and(|n| n != turns) {
                 return None;
@@ -388,11 +485,6 @@ fn ring(
         return None;
     }
     for (i, face) in labels.into_iter().enumerate() {
-        let domain = crate::boolean::face_domain(body, face?);
-        let [samples] = domain.samples() else {
-            return None;
-        };
-        end_collars(body, face?, ends, samples)?;
         let mut seen = [false; 4];
         for &id in &body.lp(body.face(face?).loops[0]).coedges {
             let co = body.coedge(id);
