@@ -20,6 +20,71 @@ struct TipContact {
     images: Vec<TipImage>,
 }
 
+// For each placed start, find the unique placed finish within
+// LINEAR in arc length. The signed difference is positive for an
+// overlap. This pairs proposed ends only; other turns may bury them.
+fn placed_joins(rho: f64, start: Iv, finish: Iv, shifts: &[f64]) -> Option<Vec<(usize, Iv)>> {
+    let p = Iv::point;
+    let n = shifts.len();
+    if !(rho > 0.
+        && rho.is_finite()
+        && finite(start)
+        && finite(finish)
+        && n > 0
+        && n.checked_mul(n)? <= super::super::MOST)
+    {
+        return None;
+    }
+    let period = Iv::new(TAU.next_down(), TAU.next_up());
+    let room = p(crate::tol::LINEAR).div(p(rho))?;
+    if !finite(room) || room.hi >= period.lo / 2. {
+        return None;
+    }
+    let mut paired = vec![false; n];
+    let mut result = Vec::with_capacity(n);
+    for &a in shifts {
+        let mut hit = None;
+        for (i, &b) in shifts.iter().enumerate() {
+            let gap = finish.sub(start).add(p(b).sub(p(a)));
+            let lifts = gap.neg().spread(room.hi).div(period)?;
+            if !finite(lifts) || lifts.mag() >= 2_f64.powi(f64::MANTISSA_DIGITS as i32) {
+                return None;
+            }
+            let k = lifts.lo.ceil();
+            if k > lifts.hi.floor() {
+                continue;
+            }
+            let difference = gap.add(period.scale(k));
+            if k != lifts.hi.floor() || difference.mag() > room.lo || hit.is_some() || paired[i] {
+                return None;
+            }
+            hit = Some((i, difference));
+        }
+        let pair = hit?;
+        paired[pair.0] = true;
+        result.push(pair);
+    }
+    Some(result)
+}
+
+#[test]
+fn an_angular_join_can_wrap_and_must_have_one_partner() {
+    let p = Iv::point;
+    let shifts = [0., -TAU / 3., -2. * TAU / 3.];
+    let distance = crate::tol::LINEAR / 2.;
+    for sign in [-1., 1.] {
+        let end = p(TAU / 3. + sign * distance);
+        let pairs = placed_joins(1., Iv::ZERO, end, &shifts).unwrap();
+        for (i, (j, gap)) in pairs.into_iter().enumerate() {
+            assert_eq!(j, (i + 1) % 3);
+            assert!(gap.scale(sign).lo > 0.);
+        }
+        assert!(placed_joins(1., Iv::ZERO, end, &shifts[..2]).is_none());
+        assert!(placed_joins(3., Iv::ZERO, end, &shifts).is_none());
+    }
+    assert!(placed_joins(1., Iv::ZERO, Iv::ZERO, &[0., 0.]).is_none());
+}
+
 impl Band {
     // Candidates on the near side of a cylindrical tool. Compute
     // the unwrapped shaft angle first, then clip every integer lift
@@ -54,8 +119,7 @@ impl Band {
         if y.lo <= 0. || d.lo <= 0. {
             return None;
         }
-        let [offset, slope] = self.flanks[usize::from(!right)];
-        let ratio = p(v).sub(p(u)).div(p(b).sub(p(a)))?;
+        let slope = self.flanks[usize::from(!right)][1];
         let x = match event {
             TipEvent::Tangent => Iv::ZERO,
             TipEvent::Switch => {
@@ -69,15 +133,92 @@ impl Band {
                 x
             }
         };
-        if !self.along.holds_inside(x) {
+        let theta = Iv::new(TAU.next_down(), TAU.next_up())
+            .scale(0.5)
+            .sub(angle(d, h)?);
+        self.tip_images(x, y, theta, right, path)
+    }
+
+    // Unlike a disk cut on the near side, this transition uses
+    // positive shaft coordinates and a section below the shaft.
+    fn face_tip(&self, rho: f64, near: f64, path: [[f64; 2]; 2]) -> Option<(Iv, TipContact)> {
+        let p = Iv::point;
+        let [[a, b], [u, v]] = path;
+        let n = p(b).sub(p(a)).div(p(u).sub(p(v)))?;
+        let [t, h] = self.face_switch(rho, near, n)?;
+        self.face_limit(rho, t.neg(), h, true, path)
+    }
+
+    // Parameterize the tip by transverse distance, including the
+    // first touch at zero. Height is poorly conditioned as an input
+    // there. The two flanks still have distinct angles at that level.
+    fn face_radial(
+        &self,
+        rho: f64,
+        t: f64,
+        right: bool,
+        path: [[f64; 2]; 2],
+    ) -> Option<(Iv, TipContact)> {
+        let p = Iv::point;
+        let tip = p(self.base).add(p(self.across.hi));
+        if !(t >= 0. && t < tip.lo) {
             return None;
         }
+        let h = tip.sqr().sub(p(t).sqr()).sqrt()?;
+        self.face_limit(rho, p(if right { -t } else { t }), h, right, path)
+    }
+
+    fn face_limit(
+        &self,
+        rho: f64,
+        q: Iv,
+        h: Iv,
+        right: bool,
+        path: [[f64; 2]; 2],
+    ) -> Option<(Iv, TipContact)> {
+        let p = Iv::point;
+        let y = p(self.b).add(q);
+        let z = p(self.h).sub(h);
+        if !(self.taper == 0.
+            && self.rise > 0.
+            && rho > y.hi
+            && y.lo > 0.
+            && h.lo > 0.
+            && finite(z)
+            && finite(self.across)
+            && finite(self.along)
+            && path.into_iter().flatten().all(f64::is_finite))
+        {
+            return None;
+        }
+        let x = p(rho).sqr().sub(y.sqr()).sqrt()?;
+        if x.lo <= 0. {
+            return None;
+        }
+        let theta = angle(q, h.neg())?;
+        let contact = self.tip_images(x, y, theta, right, path)?;
+        Some((z, contact))
+    }
+
+    fn tip_images(
+        &self,
+        x: Iv,
+        y: Iv,
+        theta: Iv,
+        right: bool,
+        path: [[f64; 2]; 2],
+    ) -> Option<TipContact> {
+        let p = Iv::point;
+        let [[a, b], [u, v]] = path;
+        if !(a < b && v < u && self.along.holds_inside(x)) {
+            return None;
+        }
+        let [offset, slope] = self.flanks[usize::from(!right)];
+        let ratio = p(v).sub(p(u)).div(p(b).sub(p(a)))?;
         let radius = x.sqr().add(y.sqr()).sqrt()?;
         let alpha = angle(x, y)?;
         let period = Iv::new(TAU.next_down(), TAU.next_up());
-        let base = period
-            .scale(0.5)
-            .sub(angle(d, h)?)
+        let base = theta
             .sub(x.div(p(self.rise))?)
             .add(p(offset))
             .add(p(slope).scale(self.across.hi));
