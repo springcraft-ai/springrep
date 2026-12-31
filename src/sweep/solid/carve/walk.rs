@@ -3906,6 +3906,17 @@ impl<'a> Net<'a> {
                     let (own, _) = self.domain_of_strip(a);
                     let (lo, hi) = self.domain_of_strip(b);
                     let (lo, hi) = (lo + d, hi + d);
+                    // A second parallel generator can arrive at this
+                    // point strictly inside its strip. On a slide the
+                    // incident edge can still bound that strip from
+                    // the outside. Let exposure decide the open path;
+                    // only coincident borders need a single owner.
+                    if matches!(self.carve.motion, crate::sweep::Motion::Slide(_))
+                        && lo.y < y
+                        && y < hi.y
+                    {
+                        continue;
+                    }
                     if lo.x < own.x + tau
                         && own.x + tau < hi.x
                         && ((y == own.y) != (y == lo.y)

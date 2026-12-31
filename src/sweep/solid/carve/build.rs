@@ -500,6 +500,7 @@ impl Net<'_> {
 
     pub(super) fn common_charts(&mut self) {
         let rise = match self.carve.motion {
+            Motion::Slide(d) => return self.sliding_strips(*d),
             Motion::Turn { .. } => 0.0,
             Motion::Screw { screw, from, to } => screw.rise * (to - from),
             _ => return,
@@ -674,6 +675,76 @@ impl Net<'_> {
             if self.charts[s].is_none() {
                 homes.entry(c.radius.to_bits()).or_default().push(s);
             }
+        }
+    }
+
+    // A straight edge translated across a parallel edge can cover
+    // the same plane for a whole interval. In coordinates (time,
+    // distance along the edge) their domains are two rectangles.
+    // Share the chart so only the outside of their union is traced.
+    fn sliding_strips(&mut self, d: Vec3) {
+        let strip = |s| {
+            let e = &self.edges[self.edge_of(s)?];
+            let Curve::Line(line) = &e.curve else {
+                return None;
+            };
+            // Both normals must be constant along the generator.
+            if !e.faces.iter().all(|&f| match &self.faces[f].surface {
+                Surface::Plane(_) => true,
+                Surface::Cylinder(c) => line.dir.cross(c.frame.z) == Vec3::ZERO,
+                _ => false,
+            }) {
+                return None;
+            }
+            let sh = &self.sheets[s];
+            let q = (sh.lo + sh.hi) * 0.5;
+            self.local(s, q).then_some((line, self.outward(s, q)?))
+        };
+        let mut homes = Vec::new();
+        let mut charts = Vec::new();
+        for (s, sh) in self.sheets.iter().enumerate() {
+            let Some((line, out)) = strip(s) else {
+                continue;
+            };
+            let n = d.cross(line.dir);
+            if n.norm2() == 0. {
+                continue;
+            }
+            let found = homes.iter().find_map(|&h| {
+                let (m, normal) = strip(h)?;
+                if (line.dir != m.dir && line.dir != -m.dir) || out.dot(normal) <= 0. {
+                    return None;
+                }
+                let delta = line.origin - m.origin;
+                let axis = d.cross(m.dir);
+                let dt = delta.cross(m.dir).dot(axis) / axis.norm2();
+                let dy = (delta - d * dt).dot(m.dir) / m.dir.norm2();
+                let scale = if line.dir == m.dir { 1. } else { -1. };
+                let other = &self.sheets[h];
+                let [lo, hi] = [sh.lo.y, sh.hi.y].map(|y| dy + scale * y);
+                if dt.abs() >= 1. || hi.max(lo).min(other.hi.y) <= hi.min(lo).max(other.lo.y) {
+                    return None;
+                }
+                // The translation is identical and each generator
+                // affine. The two endpoint errors bound the gap over
+                // the whole strip, including rounded source trims.
+                for y in [sh.lo.y, sh.hi.y] {
+                    let p = sh.point(Vec2::new(0., y))?;
+                    let r = other.point(Vec2::new(dt, dy + scale * y))?;
+                    if p.dist(r) > FIT {
+                        return None;
+                    }
+                }
+                Some((h, Vec2::new(dt, dy), scale))
+            });
+            if let Some(chart) = found {
+                charts.push((s, chart));
+            } else {
+                homes.push(s);
+            }
+        }
+        for (s, chart) in charts {
+            self.charts[s] = Some(chart);
         }
     }
 
@@ -888,6 +959,27 @@ impl Net<'_> {
             let x = if x.dot(b.p - a.p) < 0.0 { -x } else { x };
             // Left of `x` as the sheet's parameters run.
             let left = u.cross(v).cross(x);
+            // At a vertex the held face can extend on both sides of
+            // the path. Orient its trim by the adjoining swept edge.
+            // If the edge leaves towards the outside of the plane,
+            // the join is reentrant and the plane extends out of the
+            // edge sheet. Otherwise it extends into that sheet.
+            if let Sys::On(_, Con::Par(_)) = sys
+                && matches!(sh.motion, Motion::Slide(_))
+                && matches!(self.faces[f].surface, Surface::Plane(_))
+                && let Some(e) = self.edge_of(other)
+                && matches!(self.edges[e].curve, Curve::Line(_))
+                && let Some(q) = self.inverse(other, tau, y, None)
+            {
+                let ed = &self.edges[e];
+                let t = q.y;
+                let (_, tangent) = ed.curve.d1(t);
+                let leaves = tangent.dot(self.normal(f, y)) * (ed.range.0 + ed.range.1 - 2. * t);
+                let d = left.dot(self.outward(other, q)?) * leaves;
+                if d != 0. {
+                    return Some(d > 0.);
+                }
+            }
             let f = self.covers(f, y).unwrap_or(f);
             let d = left.dot(sh.motion.rate(tau).0.vector(self.inward(f, y)));
             return (d != 0.0).then_some(d > 0.0);
