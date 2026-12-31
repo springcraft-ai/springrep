@@ -308,6 +308,21 @@ fn skips_in_patch(
     };
     let tr = tr * sign;
     let len = p.dist(r);
+    // Two regular ends can straddle a pair of folds on the same
+    // patch. The two end tangents then point the same way. Check
+    // the oriented section at the middle of the parameter chords:
+    // if it runs back against the step, ask for a shorter step.
+    // The chord is only a predictor, never a new intersection.
+    if len > tol::LINEAR
+        && let (Surface::Nurbs(x), Surface::Nurbs(y)) = (a, b)
+        && [x, y]
+            .iter()
+            .all(|n| n.u_period().is_none() && n.v_period().is_none())
+        && let Some(mid) = tangent(a, b, ((uv.0 + ruv.0) * 0.5, (uv.1 + ruv.1) * 0.5))
+        && (mid * sign).dot(r - p) < 0.
+    {
+        return true;
+    }
     let rates = |s: &Surface, at: Vec2, dir: Vec3| {
         let (_, su, sv) = s.d1(at.x, at.y);
         solve2(
@@ -1552,6 +1567,72 @@ mod tests {
         math::{Frame, Vec2},
         profile::{PointsInterp, Profile},
     };
+
+    #[test]
+    fn a_regular_step_cannot_span_two_turns_of_a_spline_section() {
+        // A cubic x = u^3 - u/2, z = h u, extruded along y.
+        // In the plane y=0 both end velocities have positive x,
+        // but between u = ±sqrt(1/6) the section runs backwards.
+        let patch = |x: [f64; 4]| {
+            let h = tol::LINEAR.sqrt();
+            let points = x
+                .into_iter()
+                .zip([-1., -1. / 3., 1. / 3., 1.])
+                .flat_map(|(x, u)| [-1., 1.].map(move |y| Vec3::new(x, y, h * u)))
+                .collect();
+            Surface::Nurbs(Box::new(
+                crate::geom::NurbsSurface::new(
+                    (3, 1),
+                    (
+                        vec![-1., -1., -1., -1., 1., 1., 1., 1.],
+                        vec![-1., -1., 1., 1.],
+                    ),
+                    (4, 2),
+                    points,
+                    None,
+                )
+                .unwrap(),
+            ))
+        };
+        let plane = Surface::Nurbs(Box::new(
+            crate::geom::NurbsSurface::new(
+                (1, 1),
+                (vec![-1., -1., 1., 1.], vec![-1., -1., 1., 1.]),
+                (2, 2),
+                [-1., 1.]
+                    .into_iter()
+                    .flat_map(|x| [-1., 1.].map(move |z| Vec3::new(x, 0., z)))
+                    .collect(),
+                None,
+            )
+            .unwrap(),
+        ));
+        for (x, turn) in [
+            ([-0.5, 7. / 6., -7. / 6., 0.5], true),
+            ([-0.5, -1. / 6., 1. / 6., 0.5], false),
+        ] {
+            let s = patch(x);
+            for swap in [false, true] {
+                let (a, b) = if swap { (&plane, &s) } else { (&s, &plane) };
+                let end = |u| {
+                    let p = s.eval(u, 0.);
+                    let (v, w) = (Vec2::new(u, 0.), Vec2::new(p.x, p.z));
+                    (p, if swap { (w, v) } else { (v, w) })
+                };
+                for u in [-1., 1.] {
+                    let (p, uv) = end(u);
+                    let (r, ruv) = end(-u);
+                    let t = tangent(a, b, uv).unwrap();
+                    let sign = t.dot(r - p).signum();
+                    assert!(t.dot(tangent(a, b, ruv).unwrap()) > MAX_TURN.cos());
+                    assert_eq!(
+                        skips_in_patch(a, b, (p, uv, t * sign), (r, ruv, sign), false),
+                        turn
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_walk_stops_at_a_slit_but_passes_a_seam() {
