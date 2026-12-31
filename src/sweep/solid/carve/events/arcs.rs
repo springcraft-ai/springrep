@@ -141,22 +141,7 @@ impl PlacedStock<'_> {
         let (r, h) = (rho.mid(), z.mid());
         let dx = p(rho.sub(p(r)).mag());
         let reach = dx.sqr().add(z.sub(p(h)).sqr()).sqrt()?;
-        let envelope = |band: &Band, outside: bool| {
-            let m = band.flanks[0][1].abs().max(band.flanks[1][1].abs());
-            let phase = dx
-                .div(p(band.rise))?
-                .add(reach.mul(floor.recip()?.add(p(m))));
-            let mut padded = band.offset([reach.hi, phase.hi], outside)?;
-            padded.along = if outside {
-                band.along.spread(dx.hi)
-            } else {
-                Iv {
-                    lo: p(band.along.lo).add(dx).hi,
-                    hi: p(band.along.hi).sub(dx).lo,
-                }
-            };
-            finite(padded.along).then_some(padded)
-        };
+        let envelope = |band: &Band, outside: bool| band.cell_bound(dx, reach, floor, outside);
         let inner = envelope(&self.inner, false)?;
         let outer = envelope(&self.outer, true)?;
         self.section_arcs(
@@ -167,7 +152,43 @@ impl PlacedStock<'_> {
             reach.hi.max(crate::tol::LINEAR / 10.),
         )
     }
+}
 
+impl Band {
+    // At fixed table angle the axial displacement is bounded by
+    // dx. Taper contributes to the change of radial offset but
+    // does not change the polar angle around the shaft.
+    fn cell_bound(&self, dx: Iv, reach: Iv, floor: Iv, outside: bool) -> Option<Self> {
+        let band = self;
+        let p = Iv::point;
+        let offset = if self.taper == 0. {
+            reach
+        } else {
+            reach.add(dx.scale(self.taper.abs()))
+        };
+        let m = band.flanks[0][1].abs().max(band.flanks[1][1].abs());
+        let phase = dx
+            .div(p(band.rise))?
+            .add(reach.mul(floor.recip()?.add(p(m))));
+        let phase = if self.taper == 0. {
+            phase
+        } else {
+            phase.add(dx.scale(self.taper.abs()).scale(m))
+        };
+        let mut padded = band.offset([offset.hi, phase.hi], outside)?;
+        padded.along = if outside {
+            band.along.spread(dx.hi)
+        } else {
+            Iv {
+                lo: p(band.along.lo).add(dx).hi,
+                hi: p(band.along.hi).sub(dx).lo,
+            }
+        };
+        finite(padded.along).then_some(padded)
+    }
+}
+
+impl PlacedStock<'_> {
     // The angular intervals give lower and upper bounds on the
     // removed fraction throughout the meridian rectangle. Integrate
     // rho d(rho) dz exactly and enclose the uncertain end of a turn.
@@ -175,16 +196,7 @@ impl PlacedStock<'_> {
         let p = Iv::point;
         let period = Iv::new(TAU.next_down(), TAU.next_up());
         let arcs = self.cell_arcs(rho, z, Iv::new(0., period.hi))?;
-        let length = |spans: &[Iv], end: f64| {
-            spans.iter().fold(Iv::ZERO, |sum, a| {
-                sum.add(p(a.hi.min(end)).sub(p(a.lo.min(end))))
-            })
-        };
-        let mut angle = period.sub(Iv {
-            lo: length(&arcs.removed, period.lo).lo,
-            hi: length(&arcs.possible, period.hi).hi,
-        });
-        angle.lo = angle.lo.max(0.);
+        let angle = arcs.retained_angle(period);
         let volume = p(rho.hi)
             .sqr()
             .sub(p(rho.lo).sqr())
@@ -192,5 +204,22 @@ impl PlacedStock<'_> {
             .mul(p(z.hi).sub(p(z.lo)))
             .mul(angle);
         finite(volume).then_some(volume)
+    }
+}
+
+impl Arcs {
+    fn retained_angle(&self, period: Iv) -> Iv {
+        let p = Iv::point;
+        let length = |spans: &[Iv], end: f64| {
+            spans.iter().fold(Iv::ZERO, |sum, a| {
+                sum.add(p(a.hi.min(end)).sub(p(a.lo.min(end))))
+            })
+        };
+        let mut angle = period.sub(Iv {
+            lo: length(&self.removed, period.lo).lo,
+            hi: length(&self.possible, period.hi).hi,
+        });
+        angle.lo = angle.lo.max(0.);
+        angle
     }
 }

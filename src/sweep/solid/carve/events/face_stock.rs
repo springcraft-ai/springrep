@@ -4,6 +4,7 @@
 struct FaceStock<'a> {
     radii: Iv,
     heights: Iv,
+    caps: [[Iv; 2]; 2],
     path: [[f64; 2]; 2],
     shifts: &'a [f64],
     inner: Band,
@@ -88,6 +89,12 @@ fn an_annulus_can_meet_only_the_outer_part_of_a_thread() {
     assert!(face.cut(21.5, -6., full).unwrap().possible.is_empty());
     assert!(!face.cut(21.5, -5.249, full).unwrap().removed.is_empty());
     assert!(face.cut(20., -6., full).is_none());
+    let whole = face.radii;
+    let bottom = Iv::new(0., 0.5);
+    let volume = face.slice_volume(whole, bottom).unwrap();
+    let exact = TAU * 0.5 * (21.75 * 21.75 - 21.5 * 21.5) * (6. - 5.249) * 0.5;
+    assert!(volume.holds_inside(Iv::point(exact)));
+    assert!(face.slice_volume(whole, Iv::new(-1., 1.)).is_none());
     assert!(FaceStock::read(&ring, &tool, &motion, &[]).is_none());
 }
 
@@ -111,7 +118,7 @@ fn annular_bounds_follow_both_signs_of_a_tilted_top() {
             &["floor", "rim", "top", "bore"],
         );
         let blank = revolve(&shape, &frame, V::ZERO, V::Z, TAU, "ring").unwrap();
-        let (stock, z) = Annulus::read(&blank, 5.).unwrap();
+        let (stock, z, _) = Annulus::read(&blank, 5.).unwrap();
         assert_eq!(stock.radii, Iv::new(2., 8.));
         assert!(encloses(z, Iv::new(-1., 2.)));
         for (near, exact) in stock.near.into_iter().zip([5. - a, 5. - b]) {
@@ -122,7 +129,7 @@ fn annular_bounds_follow_both_signs_of_a_tilted_top() {
 }
 
 impl Annulus {
-    fn read(blank: &crate::topo::Brep, h: f64) -> Option<(Self, Iv)> {
+    fn read(blank: &crate::topo::Brep, h: f64) -> Option<(Self, Iv, [[Iv; 2]; 2])> {
         use crate::{
             geom::Surface,
             math::{Frame, Vec3 as V},
@@ -164,7 +171,7 @@ impl Annulus {
         if Iv::new(l, r) != radii || !levels.iter().flatten().copied().all(finite) {
             return None;
         }
-        let (floor, top) = if first[0].hi < second[0].lo {
+        let (mut floor, mut top) = if first[0].hi < second[0].lo {
             (first, second)
         } else {
             (second, first)
@@ -174,6 +181,7 @@ impl Annulus {
         }
         let mut heights = floor[0].hull(floor[1]).hull(top[0]).hull(top[1]);
         let mut near = top.map(|z| p(h).sub(z).lo);
+        let mut ends = [Vec::new(), Vec::new()];
         for v in points {
             let i = if v.x == radii.lo {
                 0
@@ -184,14 +192,100 @@ impl Annulus {
             };
             heights = heights.hull(p(v.y));
             near[i] = near[i].min(p(h).sub(p(v.y)).lo);
+            ends[i].push(v.y);
+        }
+        for (i, end) in ends.iter().enumerate() {
+            let [a, b] = end[..] else { return None };
+            floor[i] = floor[i].hull(p(a.min(b)));
+            top[i] = top[i].hull(p(a.max(b)));
+            if floor[i].hi >= top[i].lo {
+                return None;
+            }
         }
         let far = p(h).sub(heights).hi;
-        (near[0] > 0. && near[1] > 0. && far.is_finite())
-            .then_some((Self { radii, near, far }, heights))
+        (near[0] > 0. && near[1] > 0. && far.is_finite()).then_some((
+            Self { radii, near, far },
+            heights,
+            [floor, top],
+        ))
     }
 }
 
 impl<'a> FaceStock<'a> {
+    // The heights are affine in radius at each fixed fraction of
+    // the thickness. Enclose the four corners and integrate the
+    // weight rho*(top-floor) exactly as a quadratic in radius.
+    fn slice_volume(&self, rho: Iv, fraction: Iv) -> Option<Iv> {
+        self.slice(rho, fraction).map(|(_, volume)| volume)
+    }
+
+    fn slice(&self, rho: Iv, fraction: Iv) -> Option<(Arcs, Iv)> {
+        let p = Iv::point;
+        if !finite(rho)
+            || !finite(fraction)
+            || !encloses(self.radii, rho)
+            || !encloses(Iv::new(0., 1.), fraction)
+        {
+            return None;
+        }
+        let at = |r: f64| -> Option<(Iv, Iv)> {
+            let t = p(r)
+                .sub(p(self.radii.lo))
+                .div(p(self.radii.hi).sub(p(self.radii.lo)))?;
+            let [floor, top] = self.caps.map(|[l, h]| l.add(t.mul(h.sub(l))));
+            let depth = top.sub(floor);
+            (depth.lo > 0.).then_some((floor.add(depth.mul(fraction)), depth))
+        };
+        let (a, da) = at(rho.lo)?;
+        let (b, db) = at(rho.hi)?;
+        let z = a.hull(b).meet(self.heights)?;
+        let l = p(rho.lo);
+        let h = p(rho.hi);
+        let weight = l
+            .scale(2.)
+            .add(h)
+            .mul(da)
+            .add(h.scale(2.).add(l).mul(db))
+            .mul(h.sub(l))
+            .mul(p(fraction.hi).sub(p(fraction.lo)))
+            .div(p(6.))?;
+        let period = Iv::new(TAU.next_down(), TAU.next_up());
+        // The annulus may straddle the shaft's table radius.
+        // Here the vertical separation alone bounds the polar
+        // denominator over the entire straight displacement.
+        let floor = p(self.outer.h).sub(z);
+        if floor.lo <= 0. {
+            return None;
+        }
+        let tip = p(self.outer.base)
+            .add(self.outer.across)
+            .add(self.outer.along.scale(self.outer.taper));
+        let arcs = if floor.lo > tip.hi {
+            Arcs {
+                removed: Vec::new(),
+                possible: Vec::new(),
+            }
+        } else {
+            let r = rho.mid();
+            let h = z.mid();
+            let dx = p(rho.sub(p(r)).mag());
+            let reach = dx.sqr().add(z.sub(p(h)).sqr()).sqrt()?;
+            let inner = self.inner.cell_bound(dx, reach, floor, false)?;
+            let outer = self.outer.cell_bound(dx, reach, floor, true)?;
+            Arcs::placed(
+                r,
+                h,
+                Iv::new(0., period.hi),
+                [&inner, &outer],
+                reach.hi.max(crate::tol::LINEAR / 10.),
+                self.path,
+                self.shifts,
+            )?
+        };
+        let volume = arcs.retained_angle(period).mul(weight);
+        finite(volume).then_some((arcs, volume))
+    }
+
     fn read(
         blank: &crate::topo::Brep,
         tool: &crate::topo::Brep,
@@ -214,7 +308,7 @@ impl<'a> FaceStock<'a> {
         }
         let p = Iv::point;
         let ratio = p(b).sub(p(a)).div(p(u).sub(p(v)))?;
-        let (stock, heights) = Annulus::read(blank, origin.z)?;
+        let (stock, heights, caps) = Annulus::read(blank, origin.z)?;
         let radii = stock.radii;
         let (band, errors) = Band::away_from_ends(tool, origin, radii, heights)?;
         let inner = band.offset(errors, false)?;
@@ -226,6 +320,7 @@ impl<'a> FaceStock<'a> {
         Some(Self {
             radii,
             heights,
+            caps,
             path,
             shifts,
             inner,
