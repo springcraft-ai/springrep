@@ -257,6 +257,15 @@ fn a_ray_counts_only_the_sheet_inside_the_trim() {
             })
             .collect();
         let dom = Domain::new(Surface::Nurbs(Box::new(n.clone())), false, vec![trims]);
+        // A space point midway between the sheets lies within tolerance
+        // of both. Only one image is in the face, even when the initial
+        // projection chose the other one.
+        let outside = Vec2::new(if lo < 0. { 0.5 } else { -0.5 }, 0.5);
+        let p = Vec3::new(0.25, 0.5, 0.);
+        assert!(dom.inside_point(p, outside).is_none());
+        let inside = dom.inside_projection(p, outside).unwrap();
+        assert!(inside.x > lo && inside.x < hi);
+        assert!(n.eval(inside.x, inside.y).dist(p) <= tol::LINEAR);
         for x in [0.125, 0.25, 0.5, 0.75] {
             for d in [Vec3::Z, -Vec3::Z] {
                 let p = Vec3::new(x, 0.5, 0.) - d;
