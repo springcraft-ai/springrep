@@ -2870,7 +2870,7 @@ exposed region. Some motions determine a whole section directly. For example, a 
 of a circular tube about a parallel axis carries its core over an annulus. Where the offset
 stays clear of the axis, the result has two plane faces and two half-torus walls.
 
-### Carving
+### Independent occupancy check
 
 The [independent check](../src/sweep/solid/carve/witness.rs) starts afresh from the body
 and motion. At a point `p` it asks how deep the body ever holds it:
