@@ -1549,6 +1549,24 @@ fn fit_branches(
         }
         let fit =
             IntersectionCurve::fit_near(&br.points, Some(&br.uvs), a.clone(), b.clone(), br.closed)
+                // Near a fold the forward pass can discard a different
+                // member of a tight cluster from either end. Try the same
+                // samples and parameter images in reverse, keeping all
+                // other branches and crossings.
+                .or_else(|error| {
+                    let ring = matches!(
+                        (a, b),
+                        (Surface::Torus(t), Surface::Nurbs(_))
+                            | (Surface::Nurbs(_), Surface::Torus(t)) if t.major > t.minor
+                    );
+                    if !ring || !matches!(error, Error::Numerical(_)) {
+                        return Err(error);
+                    }
+                    let pts: Vec<_> = br.points.iter().copied().rev().collect();
+                    let uv: Vec<_> = br.uvs.iter().copied().rev().collect();
+                    IntersectionCurve::fit_near(&pts, Some(&uv), a.clone(), b.clone(), br.closed)
+                        .map_err(|_| error)
+                })
                 .map_err(|e| (i, e))?;
         let range = fit.approx.domain();
         out.push(SsiCurve {
