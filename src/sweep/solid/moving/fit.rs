@@ -328,8 +328,12 @@ pub(in crate::sweep::solid) fn with_seam(
         if worst <= SHEET_FIT {
             return Ok(Surface::Nurbs(Box::new(s)));
         }
+        let before = (xs.len(), ys.len());
         xs = refine(&xs, &bad_x);
         ys = refine(&ys, &bad_y);
+        if before == (xs.len(), ys.len()) {
+            break;
+        }
         if xs.len() > MOST || ys.len() > 1025 || xs.len() * ys.len() > 1 << 18 {
             break;
         }
@@ -553,8 +557,9 @@ fn carried_net(
                 return Ok(Surface::Nurbs(Box::new(s)));
             }
         }
+        let before = xs.len();
         xs = refine(&xs, &bad);
-        if xs.len() > MOST {
+        if xs.len() == before || xs.len() > MOST {
             break;
         }
     }
@@ -563,13 +568,17 @@ fn carried_net(
     ))
 }
 
+fn spacing(lines: &[f64]) -> f64 {
+    1e-9 * (lines[lines.len() - 1] - lines[0])
+}
+
 /// The increasing `lines` with a line at each of `sites` inside them: the nearest inner line moved
 /// there where it is within a quarter of a spacing, else one more line. A site within rounding of
 /// a line already there, one placed for another site or a bound, is taken to be on it: two lines
 /// that close would make a span of no width, over which the sheet's polynomials run wild.
 fn through(mut lines: Vec<f64>, sites: impl Iterator<Item = f64>) -> Vec<f64> {
     let (lo, hi) = (lines[0], lines[lines.len() - 1]);
-    let same = 1e-9 * (hi - lo);
+    let same = spacing(&lines);
     for x in sites {
         if x.is_nan()
             || x <= lo + same
@@ -597,6 +606,14 @@ fn through(mut lines: Vec<f64>, sites: impl Iterator<Item = f64>) -> Vec<f64> {
 /// `sites` with each interval whose middle strays more than [`SHEET_FIT`] halved, and then each
 /// interval more than twice as long as a neighbour halved, so the spacing changes gradually.
 fn refine(sites: &[f64], bad: &[f64]) -> Vec<f64> {
+    // A neighbour of a bad span may already be at the spacing limit of
+    // `through`. Check both rounded halves. The caller still checks the
+    // fit and refuses if neither direction can be refined any further.
+    let same = spacing(sites);
+    let split = |a: f64, b: f64| {
+        let mid = 0.5 * (a + b);
+        (mid - a > same && b - mid > same).then_some(mid)
+    };
     // An interpolant's error over an interval moves with the lines of the intervals beside it as
     // well: one halved alone can leave its neighbor, just within the fit, strayed past it, and
     // the stray creep along one interval a pass. Its neighbors are halved with it.
@@ -605,8 +622,10 @@ fn refine(sites: &[f64], bad: &[f64]) -> Vec<f64> {
         .collect();
     let mut out = vec![sites[0]];
     for i in 0..bad.len() {
-        if halve[i] {
-            out.push(0.5 * (sites[i] + sites[i + 1]));
+        if halve[i]
+            && let Some(mid) = split(sites[i], sites[i + 1])
+        {
+            out.push(mid);
         }
         out.push(sites[i + 1]);
     }
@@ -617,11 +636,14 @@ fn refine(sites: &[f64], bad: &[f64]) -> Vec<f64> {
                 (i > 0 && w[i] > 2.0 * w[i - 1]) || (i + 1 < w.len() && w[i] > 2.0 * w[i + 1])
             })
             .collect();
-        if long.is_empty() {
-            return out;
-        }
+        let before = out.len();
         for &i in long.iter().rev() {
-            out.insert(i + 1, 0.5 * (out[i] + out[i + 1]));
+            if let Some(mid) = split(out[i], out[i + 1]) {
+                out.insert(i + 1, mid);
+            }
+        }
+        if out.len() == before {
+            return out;
         }
     }
 }
@@ -863,6 +885,14 @@ mod tests {
                 assert!(s.d1(x, y).2.dist(Vec3::Y * x) < crate::tol::ANGULAR);
             }
         }
+    }
+
+    #[test]
+    fn refining_beside_a_close_site_keeps_the_grids_minimum_spacing() {
+        let lines = through(vec![0., 0.5, 1.], [1. - 1.5e-9].into_iter());
+        let finer = refine(&lines, &[0., 2. * SHEET_FIT, 0.]);
+        assert!(finer.contains(&((lines[1] + lines[2]) / 2.)));
+        assert!(finer.windows(2).all(|w| w[1] - w[0] > spacing(&lines)));
     }
 
     // Two values of one place, found apart and a rounding from each other, are one site: the grid
