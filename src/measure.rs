@@ -1180,6 +1180,27 @@ fn uv_rate(su: Vec3, sv: Vec3, dp: Vec3) -> Vec2 {
     .unwrap_or(Vec2::ZERO)
 }
 
+// The trim of a ring torus is projected by two polar angles. A
+// fitted edge can miss the tube by its fit error; using the tube
+// radius for the angular rate then accumulates an error proportional
+// to that miss divided by the minor radius. Differentiate each angle
+// at the space point itself, before projecting onto the tube.
+fn torus_rate(t: &crate::geom::Torus, p: Point3, dp: Vec3) -> Option<Vec2> {
+    let q = t.frame.to_local(p);
+    let (dx, dy, dz) = (dp.dot(t.frame.x), dp.dot(t.frame.y), dp.dot(t.frame.z));
+    let rho = q.x.hypot(q.y);
+    let r = rho - t.major;
+    let tube2 = r * r + q.z * q.z;
+    if rho == 0. || tube2 == 0. {
+        return None;
+    }
+    let dr = (q.x * dx + q.y * dy) / rho;
+    Some(Vec2::new(
+        (q.x * dy - q.y * dx) / (rho * rho),
+        (r * dz - q.z * dr) / tube2,
+    ))
+}
+
 /// How fast the foot `uv` on a spline of a point `p` of a curve moves as the point moves at `dp`:
 /// the derivative of the foot by the implicit function theorem on its condition `S_u·(S − p) =
 /// S_v·(S − p) = 0`, `H·(u′, v′) = (S_u·dp, S_v·dp)` with `H` the Hessian of half the squared
@@ -1434,6 +1455,12 @@ fn coedge_integral<const K: usize>(
             PCurve::Projected { .. } => {
                 let curve = edge.curve.as_ref().expect("projected pcurves have curves");
                 let (p, dp) = curve.d1(t);
+                if let Surface::Torus(ring) = surface
+                    && ring.major > ring.minor
+                    && let Some(rate) = torus_rate(ring, p, dp)
+                {
+                    return (surface.project_near(p, hint(t)), rate);
+                }
                 match surface {
                     Surface::Nurbs(n) if !to_pole => {
                         // The hint is the coedge's own image from its table, which the walk
@@ -4004,6 +4031,21 @@ mod tests {
         profile::{NamedSegment, Profile, ProfileLoop, Segment},
         sweep::extrude,
     };
+
+    #[test]
+    fn a_normal_offset_preserves_both_torus_angles() {
+        let ring = crate::geom::Torus {
+            frame: Frame::WORLD,
+            major: 2.,
+            minor: 0.125,
+        };
+        // At the outer equator, unit longitude and latitude rates
+        // have speeds R+r and r on a concentric tube of radius r.
+        let r = ring.minor + crate::tol::LINEAR;
+        let p = Vec3::X * (ring.major + r);
+        let dp = Vec3::Y * p.x + Vec3::Z * (p.x - ring.major);
+        assert_eq!(torus_rate(&ring, p, dp), Some(Vec2::new(1., 1.)));
+    }
 
     // A flat spline whose parameters run unevenly along x and y, each by a cubic spline through
     // the Greville abscissae of uneven knots warped by a cubic: its points are those of the plane,
