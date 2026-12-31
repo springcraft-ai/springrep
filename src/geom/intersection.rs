@@ -1075,6 +1075,46 @@ impl IntersectionCurve {
         // offsets in the long spans next to them. Put interior points
         // on the section itself. For a correction larger than the
         // tolerance, require a forward turn between the neighbours.
+        // In a dense trace a transverse step can be longer than
+        // either adjacent chord. For a cylinder cut also test the
+        // turn between the first samples distinct from this one.
+        // Require the entire cluster to advance along the corrected
+        // tangent and every crossing to retain its orientation.
+        let cluster = |i: usize, p: Point3, uv: UvPair| {
+            if cylinder.is_none() || i == 0 || i == last {
+                return false;
+            }
+            let distinct = |&j: &usize| points[i].dist(points[j]) > tol::LINEAR;
+            let (Some(l), Some(r)) = ((0..i).rev().find(distinct), (i + 1..=last).find(distinct))
+            else {
+                return false;
+            };
+            // One tolerance to the last indistinct point and at
+            // most one more step of that size to the bracket. Keep
+            // both points in the ball with that bracket as diameter.
+            if (l + 1 == i && i + 1 == r)
+                || points[l].dist(points[l + 1]) > tol::LINEAR
+                || points[r].dist(points[r - 1]) > tol::LINEAR
+                || (points[i] - points[l]).dot(points[r] - points[i]) <= 0.
+                || (p - points[l]).dot(points[r] - p) <= 0.
+            {
+                return false;
+            }
+            let q = node(p, Some(uv));
+            let h = heading(&q);
+            let direction = h.dot(points[r] - points[l]);
+            h.norm() > tol::TANGENT
+                && h.dot(p - points[l]) * direction > 0.
+                && h.dot(points[r] - p) * direction > 0.
+                && points[l..=r]
+                    .windows(2)
+                    .all(|w| h.dot(w[1] - w[0]) * direction > 0.)
+                && (l..=r).all(|j| {
+                    let t = heading(&node(points[j], uvs.map(|u| u[j])));
+                    t.norm() > tol::TANGENT && h.dot(t) > 0.
+                })
+                && on_both(p, Some(q.uv))
+        };
         if section.is_some() || cylinder.is_some() {
             for (i, n) in nodes.iter_mut().enumerate() {
                 if (closed || (i != 0 && i != last))
@@ -1082,7 +1122,8 @@ impl IntersectionCurve {
                     && (p.dist(n.p) <= tol::LINEAR
                         || (p - points[(i + last) % points.len()])
                             .dot(points[(i + 1) % points.len()] - p)
-                            > 0.)
+                            > 0.
+                        || cluster(i, p, n.uv))
                 {
                     *n = node(p, Some(n.uv));
                 }
@@ -1898,6 +1939,55 @@ mod tests {
                 assert!(ctrl.iter().all(|p| p.y.hypot(p.z) <= tol::LINEAR));
             }
             pts.reverse();
+        }
+    }
+
+    #[test]
+    fn dense_samples_keep_the_straight_arm_of_a_cylinder_saddle() {
+        use crate::geom::NurbsSurface;
+
+        // Substitution of z=a*x*y in y²+(z+R)²=R² gives
+        // y((1+a²x²)y+2Rax)=0. The arm through both ends is y=0.
+        let a = 0.125;
+        let point = |x: f64, y: f64| Vec3::new(x, y, a * x * y);
+        let net = [-1., 1.]
+            .into_iter()
+            .flat_map(|x| [-1., 1.].map(move |y| point(x, y)))
+            .collect();
+        let k = vec![-1., -1., 1., 1.];
+        let patch = Surface::Nurbs(Box::new(
+            NurbsSurface::new((1, 1), (k.clone(), k), (2, 2), net, None).unwrap(),
+        ));
+        let cylinder = Surface::Cylinder(Cylinder {
+            frame: Frame {
+                origin: -Vec3::Z * 10.,
+                x: Vec3::Y,
+                y: Vec3::Z,
+                z: Vec3::X,
+            },
+            radius: 10.,
+        });
+        // At x=h the crossing sine is about twice TANGENT. The
+        // displaced samples lie on the patch and within LINEAR of
+        // the cylinder, closer together than the correction.
+        let h = 2. * tol::TANGENT / a;
+        let dx = tol::LINEAR / 2.;
+        let dy = tol::LINEAR + dx / 2.;
+        let mut points = vec![point(h * 0.5, 0.), point(h - dx * 16., 0.)];
+        points.extend((-12..=12).map(|i| point(h + dx * f64::from(i), dy)));
+        points.extend([point(h + dx * 16., 0.), point(h * 1.5, 0.)]);
+        for _ in 0..2 {
+            points.reverse();
+            for (s, t) in [(&patch, &cylinder), (&cylinder, &patch)] {
+                let fit = IntersectionCurve::fit(&points, s.clone(), t.clone(), false).unwrap();
+                // The convex hull bounds the entire curve.
+                assert!(
+                    fit.approx
+                        .control_points()
+                        .iter()
+                        .all(|p| p.y.hypot(p.z) < tol::LINEAR)
+                );
+            }
         }
     }
 
