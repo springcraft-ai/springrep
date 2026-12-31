@@ -405,6 +405,12 @@ struct Node {
     uv: UvPair,
 }
 
+// The parameter midpoint follows the shorter arc without a period shift.
+fn short_chord(s: &Surface, delta: Vec2) -> bool {
+    let short = |d: f64, period: Option<f64>| period.is_none_or(|p| d.abs() < 0.5 * p);
+    short(delta.x, s.u_period()) && short(delta.y, s.v_period())
+}
+
 // Near a fold, projecting the spatial midpoint from either end can
 // reach the other side of the patch. Start on the patch between the
 // two known parameter pairs and take a section normal to the chord.
@@ -422,8 +428,7 @@ fn patch_midpoint(a: &Surface, b: &Surface, left: &Node, right: &Node) -> Option
     let order = |(u, v): UvPair| if first { (u, v) } else { (v, u) };
     let (u0, v0) = order(left.uv);
     let (u1, v1) = order(right.uv);
-    let short = |d: f64, period: Option<f64>| period.is_none_or(|p| d.abs() < 0.5 * p);
-    if !short(v1.x - v0.x, other.u_period()) || !short(v1.y - v0.y, other.v_period()) {
+    if !short_chord(other, v1 - v0) {
         return None;
     }
     if let Surface::Torus(t) = other
@@ -1154,7 +1159,34 @@ impl IntersectionCurve {
             }
             nodes = out;
         }
-        for _ in 0..16 {
+        // A shallow ring section can need local splits all the
+        // way down to the spacing at which distinct merges nodes.
+        // Allow one check after that many bisections. Bound the
+        // number of nodes processed by the geometric sum for the
+        // original rounds with every span split.
+        const ROUNDS: usize = 16;
+        let ring = splines && (matches!(a, Surface::Torus(_)) || matches!(b, Surface::Torus(_)));
+        let rounds = if ring {
+            let longest = nodes
+                .iter()
+                .zip(nodes.iter().cycle().skip(1))
+                .take(nodes.len().saturating_sub(usize::from(!closed)))
+                .map(|(a, b)| a.p.dist(b.p))
+                .fold(0., f64::max);
+            let depth = (longest / tol::LINEAR)
+                .log2()
+                .ceil()
+                .min(f64::MANTISSA_DIGITS as f64);
+            ROUNDS.max(1 + depth as usize)
+        } else {
+            ROUNDS
+        };
+        let mut budget = nodes.len().saturating_mul((1 << ROUNDS) - 1);
+        for _ in 0..rounds {
+            if nodes.len() > budget {
+                break;
+            }
+            budget -= nodes.len();
             nodes = forward(distinct(nodes, closed)?, closed)?;
             let pts: Vec<Point3> = nodes.iter().map(|n| n.p).collect();
             let params = chord_params(&pts, closed).map_err(numerical)?;
@@ -1393,15 +1425,22 @@ impl IntersectionCurve {
                 // Project from the regular end to stay on this arm of the fold.
                 let endpoint = |n: &Node| regular(n.uv).then(|| heading(n));
                 let (h0, h1) = (endpoint(n0), endpoint(n1));
-                // A nonperiodic patch contains the whole parameter chord.
-                // Predict from its midpoint on each patch so that changing
-                // the walk direction gives the same two starting images.
+                // Predict from the midpoint of each parameter chord so that
+                // reversing the walk gives the same two starting images.
+                // On a ring use it only when both angular differences
+                // already give the shorter arc, without a period shift.
+                let local = |s: &Surface, delta: Vec2| {
+                    if matches!(s, Surface::Torus(_)) {
+                        short_chord(s, delta)
+                    } else {
+                        s.u_period().is_none() && s.v_period().is_none()
+                    }
+                };
                 let near = if splines
                     && h0.is_some()
                     && h1.is_some()
-                    && [&a, &b]
-                        .iter()
-                        .all(|s| s.u_period().is_none() && s.v_period().is_none())
+                    && local(&a, n1.uv.0 - n0.uv.0)
+                    && local(&b, n1.uv.1 - n0.uv.1)
                 {
                     ((n0.uv.0 + n1.uv.0) * 0.5, (n0.uv.1 + n1.uv.1) * 0.5)
                 } else if h0.is_none() {
@@ -1423,8 +1462,18 @@ impl IntersectionCurve {
                     (n0.p.lerp(n1.p, 0.5), Some(n1.p - n0.p)),
                     (m, None),
                 ];
-                // From the neighbour's parameters first; from scratch where those settle on the
-                // other branch of a lens.
+                // At the end of a shallow contact the intersection
+                // of the tangent planes can be farther away than
+                // either neighbour. A split there turns back and
+                // `forward` drops it, leaving the same span to split.
+                // Try the chord within the contact band instead.
+                let forward_split = |n: &Node| (n.p - n0.p).dot(n1.p - n.p) > 0.;
+                let short_contact = ring
+                    && [n0, n1]
+                        .into_iter()
+                        .any(|n| across(n).is_some_and(|d| d > n0.p.dist(n1.p)));
+                let follows = |n: &Node| along(n) && (!short_contact || forward_split(n));
+                // Try without a hint if the first projection settled on the other branch.
                 let q = [Some(near), None]
                     .into_iter()
                     .flat_map(|hint| tries.iter().map(move |&(x, dir)| (x, dir, hint)))
@@ -1432,13 +1481,21 @@ impl IntersectionCurve {
                         refine_to(&a, &b, x, hint, dir.map(|d| d.unit_or_zero()), splines)
                     })
                     .map(|(p, uv)| Node { p, uv })
-                    .find(along)
+                    .find(follows)
                     .or_else(|| {
                         cross_roots(&a, &b, m, d.unit_or_zero(), n0.uv, n0.p.dist(n1.p))
                             .into_iter()
                             .map(|(p, uv)| Node { p, uv })
                             .filter(|n| on_both(n.p, Some(n.uv)))
-                            .find(along)
+                            .find(follows)
+                    })
+                    .or_else(|| {
+                        if !short_contact {
+                            return None;
+                        }
+                        between(n0.p.lerp(n1.p, 0.5), Some(near))
+                            .filter(forward_split)
+                            .filter(along)
                     })
                     .or_else(|| {
                         let middle = between(m, Some(near));
