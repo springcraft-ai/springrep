@@ -8,6 +8,11 @@ take 0.4. `check` searched each arc's round against every other's, and fitted th
 curves their whole tori meet in, where the rounds themselves lie far apart. Checking
 such a solid by itself is faster likewise.
 
+An empty intersection or difference with many spline faces is faster, for example of
+a spring that is clear of its sleeve. The boolean examines each vertex of an empty
+result, and it projected each vertex onto each spline face. With this change, it does
+this only for a vertex that is in the box of the face or in the solid.
+
 ## 2.7.0
 
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to
