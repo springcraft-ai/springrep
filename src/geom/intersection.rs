@@ -1354,7 +1354,22 @@ impl IntersectionCurve {
                 // Project from the regular end to stay on this arm of the fold.
                 let endpoint = |n: &Node| regular(n.uv).then(|| heading(n));
                 let (h0, h1) = (endpoint(n0), endpoint(n1));
-                let near = if h0.is_none() { n1.uv } else { n0.uv };
+                // A nonperiodic patch contains the whole parameter chord.
+                // Predict from its midpoint on each patch so that changing
+                // the walk direction gives the same two starting images.
+                let near = if splines
+                    && h0.is_some()
+                    && h1.is_some()
+                    && [&a, &b]
+                        .iter()
+                        .all(|s| s.u_period().is_none() && s.v_period().is_none())
+                {
+                    ((n0.uv.0 + n1.uv.0) * 0.5, (n0.uv.1 + n1.uv.1) * 0.5)
+                } else if h0.is_none() {
+                    n1.uv
+                } else {
+                    n0.uv
+                };
                 // Where the surfaces are nearly tangent, two branches bound a thin lens between
                 // them, and a point off the curve by little is near both; the other branch runs
                 // the other way, so a point heading against its neighbours is on it.
