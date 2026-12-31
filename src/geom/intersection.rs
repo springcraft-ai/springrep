@@ -1162,10 +1162,11 @@ impl IntersectionCurve {
         // A shallow ring section can need local splits all the
         // way down to the spacing at which distinct merges nodes.
         // A correction can move into the next span, so measure
-        // the run by the whole polyline. Allow one check after
-        // that many bisections. Bound the number of nodes
-        // processed by the geometric sum for the original
-        // rounds with every span split.
+        // the run by the whole polyline. Holding the tangents
+        // can disturb a span that needed no earlier splits.
+        // Count its bisections from that change of interpolant.
+        // Bound the total nodes processed by the geometric sum
+        // for the original rounds with every span split.
         const ROUNDS: usize = 16;
         let ring = splines && (matches!(a, Surface::Torus(_)) || matches!(b, Surface::Torus(_)));
         let rounds = if ring {
@@ -1179,7 +1180,11 @@ impl IntersectionCurve {
                 .log2()
                 .ceil()
                 .min(f64::MANTISSA_DIGITS as f64);
-            ROUNDS.max(1 + depth as usize)
+            if !closed && joins.is_empty() {
+                ROUNDS + 1 + depth as usize
+            } else {
+                ROUNDS.max(1 + depth as usize)
+            }
         } else {
             ROUNDS
         };
