@@ -236,6 +236,10 @@ fn verify(
 // A disk supplies a node on the axis; only a single axial interval
 // can be closed unambiguously here.
 pub(super) fn section(blank: &Brep, frame: Frame) -> Option<Region> {
+    meridian(blank, frame).map(|points| Region::polygon(&points))
+}
+
+pub(super) fn meridian(blank: &Brep, frame: Frame) -> Option<Vec<Vec2>> {
     use crate::geom::{Curve, Surface};
     let axis = frame.y;
     let on_axis = |p: V| (p - frame.origin).cross(axis) == V::ZERO;
@@ -354,7 +358,7 @@ pub(super) fn section(blank: &Brep, frame: Frame) -> Option<Region> {
         }
         next = links.swap_remove(i).1;
     }
-    (links.is_empty() && points.len() >= 3).then(|| Region::polygon(&points))
+    (links.is_empty() && points.len() >= 3).then_some(points)
 }
 
 // Clip both sets of generators before building any faces. Verify the

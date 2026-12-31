@@ -127,7 +127,6 @@ impl PlacedStock<'_> {
         [inner, outer]: [&Band; 2],
         precision: f64,
     ) -> Option<Arcs> {
-        let p = Iv::point;
         if !(rho > 0.
             && rho <= self.radius
             && z >= self.heights.lo
@@ -137,12 +136,38 @@ impl PlacedStock<'_> {
         {
             return None;
         }
+        Arcs::placed(
+            rho,
+            z,
+            window,
+            [inner, outer],
+            precision,
+            self.path,
+            self.shifts,
+        )
+    }
+}
+
+impl Arcs {
+    fn placed(
+        rho: f64,
+        z: f64,
+        window: Iv,
+        [inner, outer]: [&Band; 2],
+        precision: f64,
+        path: [[f64; 2]; 2],
+        shifts: &[f64],
+    ) -> Option<Self> {
+        if shifts.is_empty() || !finite(window) || window.lo >= window.hi {
+            return None;
+        }
+        let p = Iv::point;
         let period = Iv::new(TAU.next_down(), TAU.next_up());
         let mut budget = super::super::MOST;
         let mut place = |spans: Vec<Iv>, inner: bool| -> Option<Vec<Iv>> {
             let mut result = Vec::new();
             for arc in spans {
-                for &shift in self.shifts {
+                for &shift in shifts {
                     let turns = window.sub(arc).sub(p(shift)).div(period)?;
                     if !finite(turns) || turns.mag() >= 2_f64.powi(f64::MANTISSA_DIGITS as i32) {
                         return None;
@@ -174,8 +199,7 @@ impl PlacedStock<'_> {
             }
             Some(result)
         };
-        let project =
-            |band: &Band| band.projected(rho, z, self.path, precision, super::super::MOST);
+        let project = |band: &Band| band.projected(rho, z, path, precision, super::super::MOST);
         let possible = place(project(outer)?.outside_bound, false)?;
         let removed = place(project(inner)?.inside, true)?;
         if !removed
@@ -186,7 +210,9 @@ impl PlacedStock<'_> {
         }
         Some(Arcs { removed, possible })
     }
+}
 
+impl PlacedStock<'_> {
     // At the same table azimuth and time, changes in shaft x are
     // bounded by the change in disk radius. In the shaft cross
     // section the displacement is at most the meridian box reach.
@@ -218,22 +244,7 @@ impl PlacedStock<'_> {
         let (r, h) = (rho.mid(), z.mid());
         let dx = p(rho.sub(p(r)).mag());
         let reach = dx.sqr().add(z.sub(p(h)).sqr()).sqrt()?;
-        let envelope = |band: &Band, outside: bool| {
-            let m = band.flanks[0][1].abs().max(band.flanks[1][1].abs());
-            let phase = dx
-                .div(p(band.rise))?
-                .add(reach.mul(floor.recip()?.add(p(m))));
-            let mut padded = band.offset([reach.hi, phase.hi], outside)?;
-            padded.along = if outside {
-                band.along.spread(dx.hi)
-            } else {
-                Iv {
-                    lo: p(band.along.lo).add(dx).hi,
-                    hi: p(band.along.hi).sub(dx).lo,
-                }
-            };
-            finite(padded.along).then_some(padded)
-        };
+        let envelope = |band: &Band, outside: bool| band.cell_bound(dx, reach, floor, outside);
         let inner = envelope(&self.inner, false)?;
         let outer = envelope(&self.outer, true)?;
         self.section_arcs(
@@ -244,7 +255,43 @@ impl PlacedStock<'_> {
             reach.hi.max(crate::tol::LINEAR / 10.),
         )
     }
+}
 
+impl Band {
+    // At fixed table angle the axial displacement is bounded by
+    // dx. Taper contributes to the change of radial offset but
+    // does not change the polar angle around the shaft.
+    fn cell_bound(&self, dx: Iv, reach: Iv, floor: Iv, outside: bool) -> Option<Self> {
+        let band = self;
+        let p = Iv::point;
+        let offset = if self.taper == 0. {
+            reach
+        } else {
+            reach.add(dx.scale(self.taper.abs()))
+        };
+        let m = band.flanks[0][1].abs().max(band.flanks[1][1].abs());
+        let phase = dx
+            .div(p(band.rise))?
+            .add(reach.mul(floor.recip()?.add(p(m))));
+        let phase = if self.taper == 0. {
+            phase
+        } else {
+            phase.add(dx.scale(self.taper.abs()).scale(m))
+        };
+        let mut padded = band.offset([offset.hi, phase.hi], outside)?;
+        padded.along = if outside {
+            band.along.spread(dx.hi)
+        } else {
+            Iv {
+                lo: p(band.along.lo).add(dx).hi,
+                hi: p(band.along.hi).sub(dx).lo,
+            }
+        };
+        finite(padded.along).then_some(padded)
+    }
+}
+
+impl PlacedStock<'_> {
     // The angular intervals give lower and upper bounds on the
     // removed fraction throughout the meridian rectangle. Integrate
     // rho d(rho) dz exactly and enclose the uncertain end of a turn.
@@ -252,16 +299,7 @@ impl PlacedStock<'_> {
         let p = Iv::point;
         let period = Iv::new(TAU.next_down(), TAU.next_up());
         let arcs = self.cell_arcs(rho, z, Iv::new(0., period.hi))?;
-        let length = |spans: &[Iv], end: f64| {
-            spans.iter().fold(Iv::ZERO, |sum, a| {
-                sum.add(p(a.hi.min(end)).sub(p(a.lo.min(end))))
-            })
-        };
-        let mut angle = period.sub(Iv {
-            lo: length(&arcs.removed, period.lo).lo,
-            hi: length(&arcs.possible, period.hi).hi,
-        });
-        angle.lo = angle.lo.max(0.);
+        let angle = arcs.retained_angle(period);
         let volume = p(rho.hi)
             .sqr()
             .sub(p(rho.lo).sqr())
@@ -269,5 +307,22 @@ impl PlacedStock<'_> {
             .mul(p(z.hi).sub(p(z.lo)))
             .mul(angle);
         finite(volume).then_some(volume)
+    }
+}
+
+impl Arcs {
+    fn retained_angle(&self, period: Iv) -> Iv {
+        let p = Iv::point;
+        let length = |spans: &[Iv], end: f64| {
+            spans.iter().fold(Iv::ZERO, |sum, a| {
+                sum.add(p(a.hi.min(end)).sub(p(a.lo.min(end))))
+            })
+        };
+        let mut angle = period.sub(Iv {
+            lo: length(&self.removed, period.lo).lo,
+            hi: length(&self.possible, period.hi).hi,
+        });
+        angle.lo = angle.lo.max(0.);
+        angle
     }
 }
