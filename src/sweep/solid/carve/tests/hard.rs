@@ -1097,8 +1097,8 @@ mod carved_hard_cases {
     fn built(name: &str, faces: usize, volume: f64) {
         let (body, motion) = case(name);
         let mut rep = Report::default();
-        // Slides one after another are one, which [`crate::sweep::solid`] builds without a carve; it
-        // may try long to do without one for the others.
+        // Exercise the public reduction of consecutive slides to one
+        // translation. For other motions collect the event report here.
         let b = match motion.slides() {
             Some(_) => crate::sweep::solid(&body, &motion, "sw"),
             None => events::sweep(&Ctx::NONE, &body, &motion, "sw", &mut rep),
