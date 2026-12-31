@@ -301,6 +301,12 @@ fn a_radial_switch_can_land_on_either_motion_end() {
     for (path, right, finish) in [(start, true, false), (end, false, true)] {
         let root = band.switch_height(heights, path, right, 0, finish).unwrap();
         assert!(root.holds_inside(Iv::point(1.)));
+        let near = Iv::point(1.).spread(crate::tol::LINEAR.sqrt());
+        let seams = band.end_crossings(16., near, path, right, finish).unwrap();
+        assert_eq!(seams.stationary, if right { 1 } else { -1 });
+        assert_eq!(seams.pair, 0);
+        assert!(seams.switch.holds_inside(Iv::point(1.)));
+        assert!(band.end_crossings(15., near, path, right, finish).is_none());
         assert!(
             band.switch_height(heights, path, right, 1, finish)
                 .is_none()
