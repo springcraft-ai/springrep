@@ -7,6 +7,7 @@ struct FaceStock<'a> {
     caps: [[Iv; 2]; 2],
     path: [[f64; 2]; 2],
     shifts: &'a [f64],
+    band: Band,
     inner: Band,
     outer: Band,
     lower: LowerEnd,
@@ -84,6 +85,8 @@ fn an_annulus_can_meet_only_the_outer_part_of_a_thread() {
     )
     .unwrap();
     let face = FaceStock::read(&ring, &tool, &motion, &shifts).unwrap();
+    // This shallow cut ends at the cap before reaching the switch.
+    assert!(face.upper_tip::<9>().is_none());
     assert_eq!(face.lower, LowerEnd::Decreasing);
     let full = Iv::new(0., TAU);
     assert!(face.cut(21.5, -6., full).unwrap().possible.is_empty());
@@ -360,10 +363,54 @@ impl<'a> FaceStock<'a> {
             caps,
             path,
             shifts,
+            band,
             inner,
             outer,
             lower,
         })
+    }
+
+    // Candidate patches from first touch to the stationary transition.
+    // Parameterize by transverse travel to stay regular at first touch.
+    // A clipped row, or more than one finite image, needs another chart.
+    fn upper_tip<const N: usize>(&self) -> Option<([usize; 2], Vec<crate::geom::NurbsSurface>)> {
+        let p = Iv::point;
+        let band = &self.band;
+        let [[a, b], [u, v]] = self.path;
+        // For turns starting at zero the two advances are exact.
+        // Avoid widening them before the interval division.
+        let ratio = if a == 0. && u == 0. {
+            p(b).div(p(-v))?
+        } else {
+            p(b).sub(p(a)).div(p(u).sub(p(v)))?
+        };
+        let near = p(band.h).sub(p(self.heights.hi)).lo;
+        let site = |s: f64, t: f64| {
+            let rho = self.radii.lo + (self.radii.hi - self.radii.lo) * s;
+            let (z, contact) = if t == 1. {
+                band.face_tip(rho, near, self.path)?
+            } else {
+                let [stop, _] = band.face_switch(rho, near, ratio)?;
+                band.face_radial(rho, stop.mid() * t, true, self.path)?
+            };
+            let [image] = contact.images.as_slice() else {
+                return None;
+            };
+            let f = p(rho)
+                .sub(p(self.radii.lo))
+                .div(p(self.radii.hi).sub(p(self.radii.lo)))?;
+            let [floor, top] = self.caps.map(|[l, h]| l.add(h.sub(l).mul(f)));
+            if z.lo <= floor.hi || z.hi >= top.lo {
+                return None;
+            }
+            let kind = if t == 0. {
+                Crossing::FirstTouch
+            } else {
+                Crossing::Angular { right: true }
+            };
+            self.image_row(rho, z, image, kind)
+        };
+        fit_contacts::<N, _>(self.shifts.len(), 1, site)
     }
 
     // Order by the angle relative to the unwrapped flank, so a
