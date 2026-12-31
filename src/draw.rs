@@ -3362,6 +3362,57 @@ mod tests {
         assert_eq!(turns(0.4, 2.0), None);
     }
 
+    fn threaded_bar() -> Brep {
+        use crate::sweep::{Helix, helix};
+
+        let profile = crate::profile::Profile::rect(Vec2::new(2.7, 0.0), 0.64, 0.4);
+        let frame = Frame::new(Vec3::Z * 0.5, -Vec3::Y, Vec3::X).unwrap();
+        let screw = Helix {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            rise: 1.0 / TAU,
+            sign: 1.0,
+        };
+        let groove = helix(&profile, &frame, &screw, 2.0 * TAU, "groove").unwrap();
+        let bar = primitive::cylinder(&Frame::WORLD, 3.0, 3.0, "bar").unwrap();
+        crate::boolean::difference(&bar, &groove).unwrap()
+    }
+
+    #[test]
+    fn a_thread_is_visible_past_a_sleeve_in_the_same_brep() {
+        let mut bar = threaded_bar();
+        let frame = Frame::WORLD.translated(Vec3::Z);
+        let outer = primitive::cylinder(&frame, 5.0, 1.3, "outer").unwrap();
+        let bore = primitive::cylinder(&Frame::WORLD, 3.0 + 1e-6, 3.0, "bore").unwrap();
+        let sleeve = crate::boolean::difference(&outer, &bore).unwrap();
+        bar.append(&sleeve);
+        let pieces = scene(&[&bar], -Vec3::Z, 0.01, false).unwrap();
+
+        let t = 1.75 * TAU;
+        let crest = Vec3::new(0.0, -3.0, 0.5 + 0.2 + 1.75);
+        assert!(pieces.iter().any(|p| {
+            p.body == 0
+                && p.visible
+                && p.curve.as_ref().is_some_and(|(c, a, b)| {
+                    *a <= t && t <= *b && c.eval(t).dist(crest) <= tol::LINEAR
+                })
+        }));
+    }
+
+    #[test]
+    fn an_axial_view_does_not_search_between_turns_of_a_thread() {
+        let mut body = threaded_bar();
+        let axis = Vec3::new(1.0, 2.0, 0.0).unit().unwrap();
+        let pose = Transform::rotation(Vec3::ZERO, axis, 0.73)
+            .then(&Transform::translation(Vec3::new(7.1, -3.3, 1.9)));
+        body.transform(&pose);
+        let ctx = Ctx::canceling_at(u64::MAX);
+        let pieces = scene_in(&ctx, &[&body], pose.vector(Vec3::Z), 0.01, false).unwrap();
+        assert_eq!(pieces.len(), 14);
+        assert_eq!(pieces.iter().filter(|p| p.visible).count(), 6);
+        assert!(ctx.polls() < 2_000, "{} polls", ctx.polls());
+    }
+
     #[test]
     fn a_strokes_search_for_its_own_crossings_can_be_canceled() {
         // Seen from the side, the post's rim lies on itself.
