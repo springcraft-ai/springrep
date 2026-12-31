@@ -96,12 +96,29 @@ fn an_annulus_can_meet_only_the_outer_part_of_a_thread() {
     for image in contact.images {
         let states = face.flank_images(21.5, height, image.angle, false).unwrap();
         assert_eq!(states, vec![Exposure::Exposed; shifts.len()]);
+        let row = face
+            .image_row(21.5, height, &image, Crossing::Angular { right: false })
+            .unwrap();
+        assert_eq!(row.len(), shifts.len());
+        let mut shifted = shifts.clone();
+        shifted.rotate_left(1);
+        let rotated = FaceStock::read(&ring, &tool, &motion, &shifted).unwrap();
+        let next = rotated
+            .image_row(21.5, height, &image, Crossing::Angular { right: false })
+            .unwrap();
+        for (i, q) in row.iter().enumerate() {
+            assert_eq!(*q, next[(i + 1) % next.len()]);
+        }
     }
     for right in [false, true] {
         let (height, contact) = band.face_radial(21.5, 0., right, face.path).unwrap();
         assert!(!contact.images.is_empty());
         for image in contact.images {
             face.first_touch(21.5, height, image.angle).unwrap();
+            assert!(
+                face.image_row(21.5, height, &image, Crossing::FirstTouch)
+                    .is_some()
+            );
             assert!(
                 face.first_touch(21.5, height, image.angle.add(Iv::point(TAU / 30.)))
                     .is_none()
@@ -347,6 +364,71 @@ impl<'a> FaceStock<'a> {
             outer,
             lower,
         })
+    }
+
+    // Order by the angle relative to the unwrapped flank, so a
+    // change of shaft turn can change which placement owns a slot.
+    // Check each actual displacement from the proposed slot. Keep
+    // the actual position, never a rotated copy of a fitted tooth.
+    fn image_row(
+        &self,
+        rho: f64,
+        height: Iv,
+        image: &TipImage,
+        crossing: Crossing,
+    ) -> Option<Vec<crate::math::Vec3>> {
+        let p = Iv::point;
+        let [[a, b], [u, v]] = self.path;
+        if !image.interior || !Iv::new(a, b).holds_inside(image.spin) {
+            return None;
+        }
+        match crossing {
+            Crossing::FirstTouch => self.first_touch(rho, height, image.angle)?,
+            Crossing::Angular { right } => {
+                if self
+                    .flank_images(rho, height, image.angle, right)?
+                    .contains(&Exposure::Buried)
+                {
+                    return None;
+                }
+            }
+        }
+        let count = i32::try_from(self.shifts.len()).ok()?;
+        let period = Iv::new(TAU.next_down(), TAU.next_up());
+        let pitch = period.div(p(f64::from(count)))?;
+        let turn = p(v)
+            .sub(p(u))
+            .div(p(b).sub(p(a)))?
+            .mul(period.scale(f64::from(image.turn)));
+        let limit = p(crate::tol::LINEAR / 10.);
+        let z = height.mid().clamp(self.heights.lo, self.heights.hi);
+        let mut row = vec![None; self.shifts.len()];
+        for &shift in self.shifts {
+            let offset = turn.add(p(shift)).sub(p(self.shifts[0]));
+            let index = offset.div(pitch)?;
+            let k = index.mid().round();
+            if !finite(index)
+                || k < i32::MIN as f64
+                || k > i32::MAX as f64
+                || index.sub(p(k)).mag() >= 0.5
+            {
+                return None;
+            }
+            let slot = (k as i32).rem_euclid(count) as usize;
+            let world = image.angle.add(p(shift));
+            let (s, c) = world.mid().sin_cos();
+            let q = crate::math::Vec3::new(rho * c, rho * s, z);
+            let dx = world.cos().scale(rho).sub(p(q.x));
+            let dy = world.sin().scale(rho).sub(p(q.y));
+            let dz = height.sub(p(z));
+            let cost = p(dx.sqr().add(dy.sqr()).add(dz.sqr()).hi)
+                .sqrt()?
+                .add(p(offset.sub(pitch.scale(k)).mag()).scale(rho));
+            if !finite(cost) || cost.hi > limit.lo || row[slot].replace(q).is_some() {
+                return None;
+            }
+        }
+        row.into_iter().collect()
     }
 
     // Pay the entire displacement to the chosen section before

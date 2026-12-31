@@ -20,6 +20,11 @@ impl Band {
     // end at Y>b can meet a motion stop without an interior witness.
     // It is handled separately and cannot block this root search.
     fn face_stationary(&self, rho: f64, z: f64, path: [[f64; 2]; 2]) -> Option<[Iv; 3]> {
+        let (alpha, image) = self.stationary_image(rho, z, path)?;
+        Some([alpha, image.spin, image.angle])
+    }
+
+    fn stationary_image(&self, rho: f64, z: f64, path: [[f64; 2]; 2]) -> Option<(Iv, TipImage)> {
         let p = Iv::point;
         if !(self.taper == 0.
             && self.b > 0.
@@ -41,7 +46,21 @@ impl Band {
             .filter(|e| e.right && e.owners[3])
             .collect::<Vec<_>>();
         let (alpha, spin, world, radial) = self.contact_root(rho, z, path, &candidates)?;
-        (!radial && alpha.lo > 0. && alpha.hi < stop.lo).then_some([alpha, spin, world])
+        let turn = candidates.first()?.turn;
+        let time = Iv::new(path[0][0], path[0][1]);
+        (!radial
+            && alpha.lo > 0.
+            && alpha.hi < stop.lo
+            && candidates.iter().all(|e| e.turn == turn))
+        .then_some((
+            alpha,
+            TipImage {
+                turn: i32::try_from(turn).ok()?,
+                spin,
+                angle: world,
+                interior: time.holds_inside(spin),
+            },
+        ))
     }
 
     // On the cylindrical tip put q=-t, Y=b-t, x²=rho²-Y²,
@@ -105,7 +124,14 @@ impl Band {
             let width = |q: Iv| p(q.hi).sub(p(q.lo)).sqr();
             let size = width(x).add(width(y)).add(width(sep));
             if span.holds_inside(root) && size.hi <= p(crate::tol::LINEAR / 10.).sqr().lo {
-                return Some([next, sep]);
+                // The shaft spin also changes the table angle. Bound
+                // its image before stopping; a full lift adds a constant.
+                let spin = angle(next.neg(), sep.neg())?.sub(x.div(p(self.rise))?);
+                let world = angle(x, y)?.sub(spin.div(ratio)?);
+                let travel = width(world).mul(rr).add(width(sep));
+                if travel.hi <= p(crate::tol::LINEAR / 10.).sqr().lo {
+                    return Some([next, sep]);
+                }
             }
             span = next;
         }
