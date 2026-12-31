@@ -1164,7 +1164,7 @@ fn trace_from(
     b: &Surface,
     region: &Aabb,
     seeds: &[Point3],
-    prior: Option<&[Branch]>,
+    prior: Option<(&[Branch], &[Point3])>,
 ) -> Result<(Vec<SsiCurve>, Vec<Point3>)> {
     let seeded: Vec<(Point3, Option<UvPair>)> = seeds.iter().map(|&p| (p, None)).collect();
     let (mut branches, mut crossings) =
@@ -1180,7 +1180,20 @@ fn trace_from(
         ctx.poll()?;
         match fit_branches(a, b, &branches) {
             Ok(out) => {
-                if let Some(previous) = prior {
+                if let Some((previous, junctions)) = prior {
+                    // Passing near a junction on a single arm does
+                    // not preserve the crossing of two branches.
+                    for &p in junctions {
+                        ctx.poll()?;
+                        if !crossings
+                            .iter()
+                            .any(|&q| same_crossing(a, b, p, q, max_step(region)))
+                        {
+                            return Err(Error::Numerical(
+                                "retrace missed an intersection crossing".into(),
+                            ));
+                        }
+                    }
                     // A fold may send the two walks along different
                     // arms. Require all samples of the earlier trace,
                     // including seeds it counted as already seen.
@@ -1254,7 +1267,7 @@ fn trace_from(
                     // where the spline folds, and conversely. Walk
                     // the same seeds once on the other surface.
                     if prior.is_none() && matches!(e, Error::Numerical(_)) && ring_patch(a, b) {
-                        return trace_from(ctx, b, a, region, seeds, Some(&branches));
+                        return trace_from(ctx, b, a, region, seeds, Some((&branches, &crossings)));
                     }
                     return Err(e);
                 }
