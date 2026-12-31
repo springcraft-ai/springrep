@@ -4307,38 +4307,57 @@ impl NurbsSurface {
         let patches = self.patches();
         let gap = |k: usize| box_gap2(&patches[k].bbox, p);
         near.sort_by(|&a, &b| gap(a).total_cmp(&gap(b)));
-        let mut bound = Bound {
-            s: self,
-            p,
-            best,
-            margin,
-            enough: within.unwrap_or(f64::NEG_INFINITY),
-            looked: 0,
-            kinks: self
-                .kept
-                .kinks
-                .get_or_init(|| [self.kinks(true), self.kinks(false)]),
-        };
-        for k in near {
-            if bound.best.0 <= bound.enough {
-                break;
-            }
-            if gap(k).sqrt() <= bound.reach() {
-                let bz = &self.beziers()[k];
-                let nets = self.bound_nets(k);
-                // The squared distance's bound first, before the rest is worked out.
-                let qq = nets.at(&nets.qq, p);
-                let m = bound.reach();
-                let far =
-                    qq.c.iter()
-                        .zip(&nets.qq[4].c)
-                        .all(|(a, w)| a - m * m * w > 0.0);
-                if !far {
-                    bound.piece(Piece::of(bz, &nets, qq, p), 0);
+        let search = |check_boxes: bool| {
+            let mut skipped = 0;
+            let mut bound = Bound {
+                s: self,
+                p,
+                best,
+                margin,
+                enough: within.unwrap_or(f64::NEG_INFINITY),
+                looked: 0,
+                kinks: self
+                    .kept
+                    .kinks
+                    .get_or_init(|| [self.kinks(true), self.kinks(false)]),
+            };
+            for &k in &near {
+                if bound.best.0 <= bound.enough {
+                    break;
+                }
+                if gap(k).sqrt() <= bound.reach() {
+                    let bz = &self.beziers()[k];
+                    // The restricted Bézier hull can be much tighter than
+                    // the knot span's hull. Use the same rejection as piece
+                    // before forming the distance and gradient polynomials.
+                    if check_boxes && box_gap2(&bz.bbox(), p).sqrt() > bound.reach() {
+                        skipped += 1;
+                        continue;
+                    }
+                    let nets = self.bound_nets(k);
+                    // The squared distance's bound first, before the rest is worked out.
+                    let qq = nets.at(&nets.qq, p);
+                    let m = bound.reach();
+                    let far =
+                        qq.c.iter()
+                            .zip(&nets.qq[4].c)
+                            .all(|(a, w)| a - m * m * w > 0.0);
+                    if !far {
+                        bound.piece(Piece::of(bz, &nets, qq, p), 0);
+                    }
                 }
             }
+            (bound.best, bound.looked, skipped)
+        };
+        let (answer, looked, skipped) = search(patches.len() > BOUND_KEPT);
+        // A rejected box would have counted once if the distance
+        // polynomial had not already excluded it. When even that upper
+        // bound can affect subdivision, count in the original order.
+        if skipped > 0 && looked + skipped >= BOUND_BUDGET {
+            search(false).0
+        } else {
+            answer
         }
-        bound.best
     }
 
     /// The point-independent polynomials of patch `k` of [`NurbsSurface::beziers`].
