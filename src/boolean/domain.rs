@@ -1668,7 +1668,7 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
         if off > tol::LINEAR {
             return Where::Outside;
         }
-        self.inside_point(p, uv)
+        self.inside_projection(p, uv)
             .map_or(Where::Outside, Where::Inside)
     }
 
@@ -1721,6 +1721,36 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
             return None;
         }
         self.inside_point(p, uv).map(|inside| (inside, false))
+    }
+
+    /// Find a foot inside the trims when only the space point is known.
+    /// A ray root already identifies its sheet and must keep that image.
+    pub(crate) fn inside_projection(&self, p: Point3, uv: Vec2) -> Option<Vec2> {
+        if let Some(inside) = self.inside_point(p, uv) {
+            return Some(inside);
+        }
+        // A fitted sheet can cover a point more than once without a
+        // parameter period. The first foot may lie outside the trims.
+        if let Surface::Nurbs(s) = &self.surface {
+            let mut near = Vec::new();
+            s.patch_tree()
+                .within(&Aabb { min: p, max: p }, tol::LINEAR, &mut near);
+            near.sort_unstable();
+            for k in near {
+                let patch = &s.patches()[k];
+                let q = s.project_near(p, (patch.lo + patch.hi) * 0.5);
+                if q.x >= patch.lo.x
+                    && q.x <= patch.hi.x
+                    && q.y >= patch.lo.y
+                    && q.y <= patch.hi.y
+                    && s.eval(q.x, q.y).dist(p) <= tol::LINEAR
+                    && let Some(inside) = self.inside_image(q)
+                {
+                    return Some(inside);
+                }
+            }
+        }
+        None
     }
 
     /// The image the loops enclose of `p`, a point of the surface that projects to `uv`: of `uv`
