@@ -104,7 +104,6 @@ impl Brep {
         }
     }
 
-    #[cfg(test)]
     /// The body with the seam of band `f` about the axis of `frame` turned by `angle`, and nothing
     /// else moved, where a hole or a notch keeps [`Brep::turn_seams`] from turning it. Each end of
     /// each stretch of the seam slides along the circle about the axis it lies on, off one edge of
@@ -219,7 +218,6 @@ impl Brep {
         crate::check::check(&out).is_empty().then_some(out)
     }
 
-    #[cfg(test)]
     /// The stretches of the seam of band `f` that run across the turns about the axis of `frame`:
     /// the edges both of whose uses are the face's, other than whole circles about the axis (a
     /// torus's other seam).

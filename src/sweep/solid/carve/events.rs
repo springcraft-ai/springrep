@@ -1306,6 +1306,81 @@ fn folded_line(body: &Brep, motion: &Motion) -> Option<(V, V)> {
     })
 }
 
+// A notch can interrupt the seam of a cylinder. Each stretch must
+// move by the same angle, without crossing a vertex. Place it in the
+// widest gap between the neighbouring vertices and grazing rulings
+// so that a grazing path does not also appear as a vertex trajectory.
+fn slide_seams(run: &Ctx, body: &Brep, d: V) -> crate::Result<Option<Brep>> {
+    let mut changed = None;
+    for f in body.face_ids() {
+        run.poll()?;
+        let source = changed.as_ref().unwrap_or(body);
+        let Surface::Cylinder(c) = &source.face(f).surface else {
+            continue;
+        };
+        let frame = &c.frame;
+        let seams = source.seams_along(f, frame);
+        if seams.len() < 2 {
+            continue;
+        }
+        let Some(graze) = frame.z.cross(d).unit() else {
+            continue;
+        };
+        let radial = |v| source.vertex(v).point - frame.origin;
+        let y = frame.z.cross(radial(source.edge(seams[0]).start));
+        let x = y.cross(frame.z);
+        let angle = |p: V| p.dot(y).atan2(p.dot(x));
+        // The same interval applies only to stretches of one ruling.
+        if !seams.iter().all(|&e| {
+            let edge = source.edge(e);
+            matches!(&edge.curve, Some(crate::geom::Curve::Line(_)))
+                && [edge.start, edge.end]
+                    .into_iter()
+                    .all(|v| angle(radial(v)).abs() * c.radius <= super::super::grazing::FIT)
+        }) {
+            continue;
+        }
+        let mut lo = -std::f64::consts::PI;
+        let mut hi = -lo;
+        for &lp in &source.face(f).loops {
+            for &co in &source.lp(lp).coedges {
+                let v = source.coedge_start(co);
+                if seams.iter().any(|&e| {
+                    let edge = source.edge(e);
+                    edge.start == v || edge.end == v
+                }) {
+                    continue;
+                }
+                let a = angle(radial(v));
+                if a < 0. {
+                    lo = lo.max(a);
+                } else {
+                    hi = hi.min(a);
+                }
+            }
+        }
+        let mut cuts = vec![lo, hi];
+        cuts.extend(
+            [graze, -graze]
+                .map(angle)
+                .into_iter()
+                .filter(|&a| lo < a && a < hi),
+        );
+        if cuts.len() == 2 {
+            continue;
+        }
+        cuts.sort_by(f64::total_cmp);
+        let gap = cuts
+            .windows(2)
+            .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
+            .expect("the two ends of the interval");
+        if let Some(next) = source.slid_seam(f, frame, (gap[0] + gap[1]) * 0.5) {
+            changed = Some(next);
+        }
+    }
+    Ok(changed)
+}
+
 fn construct(
     run: &Ctx,
     body: &Brep,
@@ -1498,6 +1573,13 @@ fn construct(
             let whole = super::joined::join(run, part(&a)?, part(&b)?)?;
             stock.hold(&whole, side, report)?;
             return Ok(whole);
+        }
+        if let Motion::Slide(d) = motion
+            && let Some(placed) = slide_seams(run, body, *d)?
+        {
+            return moved(run, &placed, motion, &mut |source| {
+                source.build_from_events((stock, side), feature, &events, &pairs, side, report)
+            });
         }
         stock
             .build_from_events((stock, side), feature, &events, &pairs, side, report)
