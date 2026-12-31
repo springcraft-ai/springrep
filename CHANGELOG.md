@@ -2,16 +2,10 @@
 
 ## Unreleased
 
-A smooth loft whose sections are not all round in the same places, as from a
-square through a circle to a square, carries its sections' points from one to
-the next. It carried the arcs' weights as well, which dip between sections that
-are unevenly spaced. Such a loft was often refused, for a weight that is not
-positive, and one that was built had sides that strayed between the sections
-from where the sections' points lead, with a slight crease down the middle of a
-wide arc's side. The same holds beside arcs of different angles, with end
-conditions, along a path and to an apex, where it holds for round sections
-alone too. Ruled lofts, and other sides that are straight or turn by one angle
-in every section, are as they were.
+STEP export now trims stored 2-D spline pcurves to their edge's parameter
+range when any uncovered endpoint shortfall lies within the edge's tolerance,
+and projects and fits a new full-range pcurve when a stored spline pcurve falls
+further short instead of writing an under-covering pcurve or omitting it.
 
 Fillets at the foot of a boss or along a pocket's floor meet where a straight side
 and an arc, or two arcs, close round them in an inward corner: at any angle where
@@ -66,6 +60,17 @@ on the face all but touch. They were refused where the arcs turn away from each 
 contacts meet farther on than the angle between them tells, where a blend ran on most of the way
 round its circle, and, for chamfers, at a slight kink.
 
+A smooth loft whose sections are not all round in the same places, as from a
+square through a circle to a square, carries its sections' points from one to
+the next. It carried the arcs' weights as well, which dip between sections that
+are unevenly spaced. Such a loft was often refused, for a weight that is not
+positive, and one that was built had sides that strayed between the sections
+from where the sections' points lead, with a slight crease down the middle of a
+wide arc's side. The same holds beside arcs of different angles, with end
+conditions, along a path and to an apex, where it holds for round sections
+alone too. Ruled lofts, and other sides that are straight or turn by one angle
+in every section, are as they were.
+
 STEP contact joining now recognises single-vertex bounded curves whose
 endpoints meet within a small fraction of their full length as closed rings,
 preventing tolerant closed B-spline rings in multi-edge loops from being
@@ -83,6 +88,9 @@ reach the other surface in the region of interest (#1129).
 
 The union, the intersection and the difference now make a correct solid if
 there is a thin lens between two curved walls (#1143).
+
+If a cap touches the end of a curved wall, the intersection and the
+difference keep the two edges of the thin lens (#1149).
 
 STEP export now fits projected pcurves on locally tolerant curved edges to
 their feet on the face's surface within a budget scaled to the edge's local
