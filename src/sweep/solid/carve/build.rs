@@ -453,8 +453,7 @@ impl FitBorder {
 include!("corner_fit.rs");
 include!("smooth_vertex.rs");
 
-// A polyhedron's translated edges and the intersections of its moving
-// planes are straight. Keep the fitted parameter, including after a
+// Keep the fitted parameter of a straight trace, including after a
 // corner adjustment, only if the line agrees over the whole interval.
 fn straight_fit(curve: &Curve, length: f64) -> Option<Curve> {
     let Curve::BSpline(s) = curve else {
@@ -4600,7 +4599,8 @@ impl<'a> Stock<'a> {
             &|| Some(()),
             &|net, (), c| net.edge(&curves[c], curves[c].ends.map(|v| corners[v].p)),
         )?;
-        let straight = matches!(self.carve.motion, Motion::Slide(_))
+        let slide = matches!(self.carve.motion, Motion::Slide(_));
+        let polyhedron = slide
             && net
                 .faces
                 .iter()
@@ -4609,6 +4609,38 @@ impl<'a> Stock<'a> {
         let mut pieces = Vec::new();
         for (c, made) in net.curves.iter_mut().zip(made) {
             let (mut curve, nodes, length) = made?;
+            // At fixed time a straight source edge stays straight.
+            // A translating cylinder grazes along rulings and the
+            // isolated intersections of a grazing great circle with
+            // a material circle travel with the translation.
+            let straight = polyhedron
+                || match c.sys {
+                    Sys::On(s, Con::Tau(_)) => {
+                        matches!(
+                            net.sheets[s].map,
+                            SheetMap::Edge {
+                                curve: Curve::Line(_)
+                            }
+                        ) || slide
+                            && matches!(
+                                net.sheets[s].map,
+                                SheetMap::Graze {
+                                    surface: Surface::Cylinder(_),
+                                    ..
+                                }
+                            )
+                    }
+                    Sys::On(s, Con::Side(e)) => match net.sheets[s].map {
+                        SheetMap::Cap { .. } => matches!(net.edges[e].curve, Curve::Line(_)),
+                        SheetMap::Graze {
+                            surface: Surface::Sphere(_),
+                            ..
+                        } => matches!((&self.carve.motion, &net.edges[e].curve),
+                            (Motion::Slide(d), Curve::Circle(r)) if d.cross(r.frame.z) != Vec3::ZERO),
+                        _ => false,
+                    },
+                    _ => false,
+                };
             if straight && let Some(line) = straight_fit(&curve, length) {
                 curve = line;
             }
