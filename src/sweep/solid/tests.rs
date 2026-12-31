@@ -72,6 +72,10 @@ fn a_cube_slid_aslant_adds_the_prism_of_its_shadow() {
     let b = solid(&cube, &Motion::Slide(d), "sw").unwrap();
     assert!(check::check(&b).is_empty());
     assert!(
+        b.edge_ids()
+            .all(|e| matches!(b.edge(e).curve, Some(crate::geom::Curve::Line(_))))
+    );
+    assert!(
         rel(measure::volume(&b), 7.0) < 1e-12,
         "{}",
         measure::volume(&b)
