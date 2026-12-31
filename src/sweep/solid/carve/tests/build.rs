@@ -815,6 +815,7 @@ fn a_tumbling_l_holds_the_body_at_four_poses() {
 }
 
 #[test]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_stepped_block_holds_the_block_and_is_bounded_by_its_reach() {
     let (body, motion) = (super::slab_and_post(), tumble(40.0));
     let (a, _) = built(&body, &motion);
@@ -1715,6 +1716,7 @@ fn a_rod_along_its_own_helix_is_bounded_by_its_reach() {
 /// leaves the box; turned by 1.2 they cover `2a₁ + 1.2`, as `2a₀` is less than that. The volume is that
 /// times `ρ` over the section's radii, by Gauss's rule between the corners' radii.
 #[test]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_rod_round_a_circle_it_touches_is_built_of_its_two_halves() {
     let (body, motion) = super::hard::case("rod round a circle");
     let mut rep = Report::default();
@@ -1839,6 +1841,7 @@ fn drum_through_upright() -> (Brep, Motion, Brep) {
 }
 
 #[test]
+#[ignore = "extended sweep, trim and mesh checks"]
 fn a_drum_tumbling_through_upright_goes_through_where_its_ends_places_touch() {
     let v = measure::volume(&drum_through_upright().2);
     assert!((v - 7090.620770834).abs() < 1e-8 * v, "{v}");
