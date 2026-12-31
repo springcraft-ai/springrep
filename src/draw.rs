@@ -103,11 +103,48 @@ struct Stroke {
     faces: Vec<FaceId>,
     source: Source,
     kind: Kind,
+    projected_circle: Option<(Point3, f64)>,
     /// Where the outlines of an edge's faces end on it.
     met: Vec<f64>,
 }
 
 impl Stroke {
+    // The visibility ray starts beside the helix. If it can start in a second
+    // cylindrical wall, its end face can hide only part of a turn.
+    fn near_cylinder(&self, b: &Brep, d: Vec3, advance: f64) -> bool {
+        let (StrokeCurve::Kernel(Curve::Nurbs(_)), Some((center, radius))) =
+            (&self.curve, self.projected_circle)
+        else {
+            return false;
+        };
+        b.face_ids().any(|f| {
+            let wall = b.face(f);
+            let Surface::Cylinder(c) = &wall.surface else {
+                return false;
+            };
+            let distance = d.cross(center - c.frame.origin).norm();
+            let reach = advance + tol::LINEAR;
+            c.frame.z.cross(d).norm() <= tol::ANGULAR
+                && (radius - c.radius).abs() <= distance + reach
+                && distance <= radius + c.radius + reach
+                // A transverse hole can divide the same wall into two faces.
+                && !self.faces.iter().any(|&g| {
+                    let own = b.face(g);
+                    own.reversed == wall.reversed && own.surface == wall.surface
+                })
+        })
+    }
+
+    fn concentric_with(&self, other: &Stroke, d: Vec3) -> bool {
+        let Some(((a, r), (b, s))) = self.projected_circle.zip(other.projected_circle) else {
+            return false;
+        };
+        // At an intersection, the sine between the radii is at most the center
+        // distance divided by the shorter radius. Each curve uses a quarter of each tolerance.
+        let shortest = r.min(s) - tol::LINEAR * 0.25;
+        d.cross(a - b).norm() <= 0.5 * tol::LINEAR.min(shortest * tol::TANGENT)
+    }
+
     fn holds(&self, t: f64) -> bool {
         let (lo, hi) = (self.t0.min(self.t1), self.t0.max(self.t1));
         t >= lo - 1e-12 && t <= hi + 1e-12
@@ -658,7 +695,7 @@ fn collect_cuts(
             for &t in crossed.iter() {
                 push_cut(a, &ends, t, own);
             }
-        } else {
+        } else if !a.concentric_with(b, view.z) {
             chords.get(i).meeting(chords.get(j), near_chords);
             for &(k, l) in &*near_chords {
                 ctx.poll()?;
@@ -786,6 +823,10 @@ fn collect_cuts(
     Ok(())
 }
 
+fn ray_advance(scale: f64) -> f64 {
+    100.0 * (1e-9 * scale)
+}
+
 fn classify_stroke(
     ctx: &Ctx,
     sc: &SceneContext<'_>,
@@ -802,8 +843,7 @@ fn classify_stroke(
     } else {
         sc.scale
     };
-    let eps = 1e-9 * body_scale;
-    let advance = 100.0 * eps;
+    let advance = ray_advance(body_scale);
     let d_local = if pi.is_identity {
         sc.d
     } else {
@@ -1348,8 +1388,14 @@ fn draw_bodies_with_workers(
     let mut ss = merge_body_strokes(body_results);
 
     let mut boxes: Vec<Option<Box2>> = Vec::with_capacity(ss.strokes.len());
-    for (s, projected) in ss.strokes.iter().zip(&ss.flats) {
+    // A second shell can hide part of a turn. Keep the cuts between coincident
+    // strokes for visibility. One Brep can contain two solids.
+    let single_shell = matches!(bodies, [b] if b.shell_ids().count() == 1 && !proto_has_sheets[0]);
+    for (s, projected) in ss.strokes.iter_mut().zip(&ss.flats) {
         ctx.poll()?;
+        if !single_shell || s.near_cylinder(bodies[s.body], d, ray_advance(scale)) {
+            s.projected_circle = None;
+        }
         boxes.push(stroke_box(
             s,
             projected,
@@ -1527,6 +1573,7 @@ fn face_outlines(
                         faces: vec![f],
                         source: Source::Outline(f),
                         kind: Kind::Outline,
+                        projected_circle: None,
                         met: Vec::new(),
                     }),
                     None => start = Some(t),
@@ -1542,6 +1589,7 @@ fn face_outlines(
                 faces: vec![f],
                 source: Source::Outline(f),
                 kind: Kind::Outline,
+                projected_circle: None,
                 met: Vec::new(),
             });
         }
@@ -1601,6 +1649,7 @@ fn strokes(
             curve: StrokeCurve::Kernel(c.clone()),
             t0,
             t1,
+            projected_circle: projected_circle(b, &faces, c, d),
             faces,
             source: Source::Edge(e),
             kind: match (is_smooth, grazed) {
@@ -2420,6 +2469,65 @@ fn oblique_torus_outlines(t: &Torus, d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
     out
 }
 
+/// A point on the axis and the radius of a circle in the view plane.
+fn projected_circle(
+    body: &Brep,
+    faces: &[FaceId],
+    curve: &Curve,
+    d: Vec3,
+) -> Option<(Point3, f64)> {
+    match curve {
+        Curve::Circle(c) if c.frame.z.cross(d) == Vec3::ZERO => Some((c.frame.origin, c.radius)),
+        Curve::Nurbs(n) if n.weights().is_none() => faces.iter().find_map(|&f| {
+            let (center, axis) = match &body.face(f).surface {
+                Surface::Cylinder(c) => (c.frame.origin, c.frame.z),
+                Surface::Nurbs(s) => {
+                    let m = s.swept()?.motion;
+                    (m.origin, m.axis)
+                }
+                _ => return None,
+            };
+            let radius = d.cross(n.control_points()[0] - center).norm();
+            (axis.cross(d).norm() <= tol::ANGULAR && follows_circle(n, center, radius, d))
+                .then_some((center, radius))
+        }),
+        _ => None,
+    }
+}
+
+/// The parameter must give one radian of turn for each unit, in either direction.
+/// Other parameterizations keep the general search.
+fn follows_circle(n: &crate::geom::NurbsCurve, center: Point3, radius: f64, d: Vec3) -> bool {
+    let (p, knots, points) = (n.degree(), n.knots(), n.control_points());
+    let radial = |q: Point3| d.cross(q - center);
+    if radius <= tol::LINEAR {
+        return false;
+    }
+    let sign = radial(points[0]).dot(points[1] - points[0]).signum();
+    (p..points.len()).all(|i| {
+        let h = knots[i + 1] - knots[i];
+        if h == 0.0 {
+            return true;
+        }
+        if knots[i + 1 - p] != knots[i] || knots[i + p] != knots[i + 1] {
+            return false;
+        }
+        let span = &points[i - p..=i];
+        // On the unit interval, circular motion gives P′ = ±h(d × P) in projection.
+        // The control points of the difference bound the radial drift and the error in velocity.
+        let start = (radial(span[0]).norm() - radius).abs();
+        let min_speed = h * (radius - tol::LINEAR * 0.25);
+        let limit = (tol::LINEAR * 0.25 - start).min(min_speed * tol::TANGENT * 0.25);
+        span.iter().enumerate().all(|(j, &q)| {
+            // Degree elevation of P′ gives weights j and p − j for the two steps.
+            let velocity = (q - span[j.saturating_sub(1)]) * j as f64
+                + (span[(j + 1).min(p)] - q) * (p - j) as f64;
+            let error = velocity - radial(q) * (sign * h);
+            d.cross(error).norm() <= limit
+        })
+    })
+}
+
 /// The parameters where the projection of `s` crosses itself, on the strand farther from the viewer
 /// there: only that one can pass behind the other.
 ///
@@ -2441,6 +2549,7 @@ fn behind_itself(
             | StrokeCurve::TorusOutline(_),
             _,
         ) => return Ok(Vec::new()),
+        _ if s.projected_circle.is_some() => return Ok(Vec::new()),
         (_, Some((spline, shift))) => own_crossings(ctx, spline)?
             .into_iter()
             .map(|(a, b)| (a + shift, b + shift))
@@ -3454,6 +3563,7 @@ mod tests {
                 faces: Vec::new(),
                 source: Source::Edge(edge),
                 kind: Kind::Sharp,
+                projected_circle: None,
                 met: Vec::new(),
             };
             let spline = projected_spline(curve, range, &view);
@@ -3586,6 +3696,7 @@ mod tests {
             faces: Vec::new(),
             source: Source::Edge(block.edge_ids().next().unwrap()),
             kind: Kind::Sharp,
+            projected_circle: None,
             met: Vec::new(),
         };
         let flat = |p: Point3| Vec2::new(p.x, p.y);
@@ -3629,6 +3740,7 @@ mod tests {
                     faces: Vec::new(),
                     source: Source::Edge(edge),
                     kind: Kind::Sharp,
+                    projected_circle: None,
                     met: Vec::new(),
                 };
                 let qs = [flat_raw(curve.eval(t0)), flat_raw(curve.eval(t1))];
@@ -3735,6 +3847,7 @@ mod tests {
                 faces: Vec::new(),
                 source: Source::Edge(edge),
                 kind: Kind::Sharp,
+                projected_circle: None,
                 met: Vec::new(),
             };
             let qs = [flat_fn(curve.eval(range.0)), flat_fn(curve.eval(range.1))];
@@ -4592,6 +4705,7 @@ mod tests {
                 faces: Vec::new(),
                 source: Source::Edge(edge),
                 kind: Kind::Sharp,
+                projected_circle: None,
                 met: Vec::new(),
             })
             .collect();
@@ -4853,6 +4967,7 @@ mod tests {
             faces: Vec::new(),
             source: Source::Edge(edge),
             kind: Kind::Sharp,
+            projected_circle: None,
             met: Vec::new(),
         };
         let circle = make(
@@ -4968,6 +5083,7 @@ mod tests {
                     faces: Vec::new(),
                     source: Source::Edge(edge),
                     kind: Kind::Sharp,
+                    projected_circle: None,
                     met: Vec::new(),
                 });
             }
@@ -5052,6 +5168,7 @@ mod tests {
             faces: Vec::new(),
             source: Source::Edge(edge),
             kind: Kind::Sharp,
+            projected_circle: None,
             met: Vec::new(),
         };
         let view = Frame::WORLD;
