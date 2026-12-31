@@ -5695,18 +5695,9 @@ fn spline_edge_ends(text: &str) -> Vec<([Point3; 2], [Point3; 2])> {
     out
 }
 
-/// A ring at a 65° lean pushed straight down into a block: below that lean the outline of the
-/// ring seen from above cusps and crosses itself, and the hole it leaves in the block's top is
-/// bounded by two edges along that one closed curve, each from one of its crossings to the
-/// other. The curve passes through each of the edges' vertices twice, so a reader taking each
-/// edge from where its first vertex lies on the whole curve to where its second does can take the
-/// wrong stretch: the file measured 1906.93 for the solid's 1907.0021. Each spline edge is now
-/// written over its own range, ending on its vertices, and the file reads back as the solid
-/// springrep built, against springrep's own measure of it, within two parts in 10⁸: the built
-/// solid is measured along its pcurves, fitted to its edges within the tolerance, the read one
-/// along its edges projected onto its faces.
+// The hole left by a tilted ring has crossing branches in its projected outline.
 #[test]
-fn edges_along_a_curve_that_crosses_itself_are_written_over_their_own_ranges() {
+fn a_tilted_ring_cut_round_trips() {
     let stock = block("block", [-8.0, -8.0, -8.0], [8.0, 8.0, 0.0]);
     let lean = 65f64.to_radians();
     let axis = Vec3::new(lean.sin(), 0.0, lean.cos());
@@ -5716,26 +5707,30 @@ fn edges_along_a_curve_that_crosses_itself_are_written_over_their_own_ranges() {
     let swept = crate::sweep::solid(&ring, &motion, "push").unwrap();
     let b = boolean::difference(&stock, &swept).unwrap();
     assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
-    let (volume, area) = (measure::volume(&b), measure::area(&b));
+    round_trip(&b);
+}
 
-    // Within its range the edge's curve is the solid's, and it passes through a vertex of its own
-    // again beyond the range: the edges of the hole in the top are such.
-    let crossing = b.edge_ids().any(|e| {
-        let edge = b.edge(e);
-        let Some(curve @ Curve::BSpline(_)) = &edge.curve else {
-            return false;
-        };
-        let (a, z) = curve.domain();
-        let (t0, t1) = edge.range;
-        let start = b.vertex(edge.start).point;
-        (0..=4000).any(|i| {
-            let t = a + (z - a) * i as f64 / 4000.0;
-            let beyond = (t - t0).abs().min((t - t1).abs()) > 0.1 && (t < t0 || t > t1);
-            beyond && curve.eval(t).dist(start) < 1e-3
-        })
-    });
-    assert!(crossing, "an edge's curve passes through its vertex again");
-
+// The first span of this quadratic is the original straight edge. Beyond
+// the trim the spline passes through the start vertex again, transversely.
+// A reader projecting that vertex onto the entire curve has two choices.
+#[test]
+fn edges_along_a_curve_that_crosses_itself_are_written_over_their_own_ranges() {
+    let mut b = block("box", [0.; 3], [2., 3., 4.]);
+    let e = b.edge_ids().next().unwrap();
+    let edge = b.edge(e);
+    let a = b.vertex(edge.start).point;
+    let z = b.vertex(edge.end).point;
+    let across = (z - a).any_perpendicular();
+    let spline = crate::geom::BSpline::new(
+        2,
+        vec![0., 0., 0., 1., 1., 2., 2., 2.],
+        vec![a, a.lerp(z, 0.5), z, a + across, a - (z - a) - across * 2.],
+    )
+    .unwrap();
+    assert!(spline.eval(1.5).dist(a) < crate::tol::LINEAR);
+    b.recurve_edge(e, Curve::BSpline(spline), (0., 1.));
+    assert!(check::check(&b).is_empty());
+    let (volume, area) = (24., 52.);
     let bare = write_with(&b, "part", &WriteOptions::default().pcurves(false)).unwrap();
     let ends = spline_edge_ends(&bare);
     assert!(!ends.is_empty());
@@ -6063,6 +6058,15 @@ fn a_spline_face_is_written_on_its_surface_cut_to_the_face() {
     assert!(!folds.is_empty());
     assert!(folds.iter().all(|&(_, spans)| spans > 1), "{folds:?}");
     let bare = write_with(&b, "part", &WriteOptions::default().pcurves(false)).unwrap();
+    // The new vertex at a fold cut must end one spline and start the next.
+    let ends = spline_edge_ends(&bare);
+    assert!(!ends.is_empty());
+    for ([s, t], [first, last]) in ends {
+        assert!(
+            s.dist(first) <= crate::tol::LINEAR && t.dist(last) <= crate::tol::LINEAR,
+            "{s:?} {t:?} {first:?} {last:?}"
+        );
+    }
     for text in [bare, write(&b, "part").unwrap()] {
         let back = read(text.as_bytes(), "imp").unwrap().brep;
         assert!(check::check(&back).is_empty(), "{:?}", check::check(&back));
@@ -6940,39 +6944,92 @@ fn quadratic_splines_whose_kind_implies_their_knots_pass_through_their_closed_fo
     assert!(quasi.eval(0.5, 0.5).dist(Vec3::new(1.0, 1.0, 1.0)) < 1e-14);
 }
 
+/// Bow the seam of a loft out into the first knot span and back. Both
+/// coedges follow the same space curve, a period apart, so together they
+/// span more than one turn. The two rims and the solid remain unchanged.
+fn bowed_seam() -> Brep {
+    use crate::{
+        geom::BSpline,
+        loft::{Section, loft, rail},
+        topo::PCurve,
+    };
+    let sections = [0., 6.].map(|z| Section {
+        profile: cam(Vec2::ZERO, 8. + z / 3., 0.),
+        frame: Frame::WORLD.translated(Vec3::Z * z),
+    });
+    let mut b = loft(&sections, false, "cam").unwrap();
+    let e = b
+        .edge_ids()
+        .find(|&e| {
+            let uses = b.edge_uses(e);
+            b.coedge_face(uses[0]) == b.coedge_face(uses[1])
+        })
+        .unwrap();
+    let uses = b.edge_uses(e).to_vec();
+    let surface = &b.face(b.coedge_face(uses[0])).surface;
+    let Surface::Nurbs(n) = surface else {
+        unreachable!()
+    };
+    let (a, z) = b.edge(e).range;
+    let ends = b.coedge_uvs(uses[0], &[a, z]);
+    let along_u = (ends[0].x - ends[1].x).abs() > (ends[0].y - ends[1].y).abs();
+    let (u, v) = n.knots();
+    let (p, q) = n.degrees();
+    let (knots, dir, degree) = if along_u {
+        (v, Vec2::new(0., 1.), p + 2 * q)
+    } else {
+        (u, Vec2::new(1., 0.), 2 * p + q)
+    };
+    let width = knots
+        .windows(2)
+        .map(|k| k[1] - k[0])
+        .filter(|&w| w > 0.)
+        .fold(f64::INFINITY, f64::min);
+    let mut trims = Vec::new();
+    for &c in &uses {
+        let ends = b.coedge_uvs(c, &[a, z]);
+        let pts = [ends[0], (ends[0] + ends[1]) * 0.5 + dir * width, ends[1]];
+        trims.push(
+            BSpline::new(
+                2,
+                vec![0., 0., 0., 1., 1., 1.],
+                pts.map(|p| Vec3::new(p.x, p.y, 0.)).to_vec(),
+            )
+            .unwrap(),
+        );
+    }
+    // On a single polynomial patch composition with the quadratic
+    // parameter curve has degree at most twice the circumferential
+    // degree plus the degree along the seam.
+    let ts: Vec<_> = (0..=degree).map(|i| i as f64 / degree as f64).collect();
+    let fit = rail::bezier_fit(&ts, degree).unwrap();
+    let data: Vec<_> = ts
+        .iter()
+        .map(|&t| {
+            let uv = trims[0].eval(t);
+            let (mut x, mut y) = (uv.x, uv.y);
+            let ((u0, u1), (v0, v1)) = n.domain();
+            if along_u && y > v1 {
+                y -= v1 - v0;
+            }
+            if !along_u && x > u1 {
+                x -= u1 - u0;
+            }
+            rail::hom(n.eval(x, y), 1.)
+        })
+        .collect();
+    let ctrl = fit.apply(&data).into_iter().map(rail::point).collect();
+    let seam = BSpline::new(degree, fit.knots, ctrl).unwrap();
+    b.recurve_edge(e, Curve::BSpline(seam), (0., 1.));
+    for (c, uv) in uses.into_iter().zip(trims) {
+        b.set_pcurve(c, PCurve::Spline { uv });
+    }
+    b
+}
+
 #[test]
 fn a_face_round_more_than_a_turn_of_its_surface_is_written_as_two_within_one_each() {
-    // A torus tumbled about two lines at once: turned a quarter as far as it rolls about the
-    // upright line through (2, 0, 0), and rolled back about the line through (0, ½, ½) along x,
-    // over ±75°. The side of the swept tube is one face round the tube, cut open along an aslant
-    // seam where an end cap meets it, and spans more than a turn of the tube's closed direction:
-    // no one turn of the surface, as STEP writes it, holds it. It is written as two pieces cut
-    // along a parameter line where each lies within a turn, and reads back as the same solid with
-    // and without pcurves.
-    use crate::sweep::{Motion, solid};
-    let roll = 75f64.to_radians();
-    let motion = Motion::Then(
-        Box::new(Motion::Turn {
-            origin: Vec3::new(2.0, 0.0, 0.0),
-            axis: Vec3::Z,
-            from: -0.25 * roll,
-            to: 0.25 * roll,
-        }),
-        Box::new(Motion::Turn {
-            origin: Vec3::new(0.0, 0.5, 0.5),
-            axis: Vec3::X,
-            from: roll,
-            to: -roll,
-        }),
-    );
-    let ring = crate::primitive::torus(
-        &Frame::WORLD.translated(Vec3::new(3.0, 0.0, 2.0)),
-        1.0,
-        0.5,
-        "ring",
-    )
-    .unwrap();
-    let b = solid(&ring, &motion, "tumble").unwrap();
+    let b = bowed_seam();
     assert!(check::check(&b).is_empty());
     let (pieces, of) = super::turns::within_turns(&b).expect("a face cut");
     assert!(pieces.face_count() > b.face_count());
@@ -7002,35 +7059,8 @@ fn a_face_round_more_than_a_turn_of_its_surface_is_written_as_two_within_one_eac
 
 #[test]
 fn a_solid_cut_for_writing_then_renamed_writes_its_new_names() {
-    use crate::sweep::{Motion, solid};
     use crate::topo::FaceName;
-
-    let build = || {
-        let roll = 75f64.to_radians();
-        let motion = Motion::Then(
-            Box::new(Motion::Turn {
-                origin: Vec3::new(2.0, 0.0, 0.0),
-                axis: Vec3::Z,
-                from: -0.25 * roll,
-                to: 0.25 * roll,
-            }),
-            Box::new(Motion::Turn {
-                origin: Vec3::new(0.0, 0.5, 0.5),
-                axis: Vec3::X,
-                from: roll,
-                to: -roll,
-            }),
-        );
-        let ring = crate::primitive::torus(
-            &Frame::WORLD.translated(Vec3::new(3.0, 0.0, 2.0)),
-            1.0,
-            0.5,
-            "ring",
-        )
-        .unwrap();
-        solid(&ring, &motion, "tumble").unwrap()
-    };
-
+    let build = bowed_seam;
     let rename = |b: &mut Brep| {
         b.rename_faces(|n| [FaceName::new(format!("renamed_{}", n.feature), &n.face)]);
     };
