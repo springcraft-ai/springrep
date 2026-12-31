@@ -301,6 +301,38 @@ fn a_radial_switch_can_land_on_either_motion_end() {
     for (path, right, finish) in [(start, true, false), (end, false, true)] {
         let root = band.switch_height(heights, path, right, 0, finish).unwrap();
         assert!(root.holds_inside(Iv::point(1.)));
+        let contact = band
+            .tip_contact(root, path, right, TipEvent::Switch)
+            .unwrap();
+        let k = (13.75_f64 - 15.) / 0.375;
+        assert!(contact.radius.holds_inside(Iv::point(k.hypot(13.75))));
+        let image = contact.images.iter().find(|im| im.turn == 0).unwrap();
+        assert!(!image.interior);
+        assert!(encloses(image.spin, Iv::point(if finish { b } else { a })));
+        assert_eq!(contact.images.iter().filter(|im| im.interior).count(), 2);
+        let point = band
+            .tip_contact(
+                Iv::point(1.),
+                [[0., TAU], [0., -TAU / 15.]],
+                right,
+                TipEvent::Tangent,
+            )
+            .unwrap();
+        assert!(point.radius.holds_inside(Iv::point(13.75)));
+        let [image] = point.images.as_slice() else {
+            panic!()
+        };
+        let phase = if right {
+            1.1 - 1.25 * 0.375
+        } else {
+            1.25 * 0.375 - 1.1
+        };
+        assert!(image.interior && image.turn == 0);
+        assert!(
+            image
+                .angle
+                .holds_inside(Iv::point(TAU / 4. - (TAU / 2. - phase) / 15.))
+        );
         assert!(
             band.switch_height(heights, path, right, 1, finish)
                 .is_none()
@@ -312,6 +344,10 @@ fn a_radial_switch_can_land_on_either_motion_end() {
     }
     band.along = Iv::new(-1., 1.);
     assert!(band.switch_height(heights, start, true, 0, false).is_none());
+    assert!(
+        band.tip_contact(Iv::point(1.), start, true, TipEvent::Switch)
+            .is_none()
+    );
 }
 
 #[test]
