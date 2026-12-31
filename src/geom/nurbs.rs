@@ -4211,7 +4211,7 @@ impl NurbsSurface {
         point.then_some(free)
     }
 
-    fn wrapped(&self, uv: Vec2) -> Vec2 {
+    pub(crate) fn wrapped(&self, uv: Vec2) -> Vec2 {
         Vec2::new(
             self.bu.wrap(uv.x, self.u_period),
             self.bv.wrap(uv.y, self.v_period),
