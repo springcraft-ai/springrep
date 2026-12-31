@@ -889,6 +889,53 @@ fn tumble() -> Motion {
     )
 }
 
+#[test]
+#[ignore = "extended solid sweep regression"]
+fn a_ray_reaches_the_fold_of_a_tumbling_ring_beyond_its_mesh() {
+    use crate::rays::{Rays, Side};
+    let center = Vec3::new(3., 0., 1.5);
+    let ring = crate::primitive::torus(&Frame::WORLD.translated(center), 1., 0.22, "ring").unwrap();
+    let turn = |origin, axis, to| {
+        Box::new(Motion::Turn {
+            origin,
+            axis,
+            from: 0.,
+            to,
+        })
+    };
+    let motion = Motion::Then(turn(Vec3::ZERO, Vec3::Z, 1.), turn(Vec3::Z, Vec3::X, 0.7));
+    let swept = solid(&ring, &motion, "sw").unwrap();
+    let rays = Rays::new(&swept).unwrap();
+    // From each point the first ray enters through a patch beyond
+    // the interval covered by the triangles of its face.
+    for p in [
+        Vec3::new(2.9119644421440314, 1.369500053588776, 1.8988866973184628),
+        Vec3::new(2.535162391122895, 1.143641643726312, 1.670300496218462),
+    ] {
+        // Distance to the core circle changes by at most the speed
+        // of the inverse image. Undoing the tilt costs 0.7 |p−Z|;
+        // the upright turn costs at most |p−Z| + 1. Every instant
+        // is within half a sample interval of one of these poses.
+        let speed = 1.7 * p.dist(Vec3::Z) + 1.;
+        let n = 1024;
+        let gap = (0..=n)
+            .map(|k| {
+                let q = motion.rate(k as f64 / n as f64).0.inverse().point(p) - center;
+                (q.x.hypot(q.y) - 1.).hypot(q.z) - 0.22
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(gap.abs() > speed / (2. * n as f64));
+        assert_eq!(
+            rays.side(p),
+            if gap < 0. {
+                Side::Inside
+            } else {
+                Side::Outside
+            }
+        );
+    }
+}
+
 /// That `b` is bounded where the body moved by `motion` never holds a point, `inside(q)` being how
 /// deep the body placed as it starts holds `q` (positive inside). The test reads that over the
 /// motion by itself, densely and then by golden section about the deepest few samples. Every face
