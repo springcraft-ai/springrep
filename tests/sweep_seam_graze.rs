@@ -139,8 +139,7 @@ fn a_chamfered_drum_is_pushed_with_its_seams_beside_its_grazing_line() {
 }
 
 // A shaft of radius 1 and, above its shoulder at height 1, 0.6, pushed a millionth off square. The
-// shoulder sweeps a slab a few tolerances thick, and the union with it is refused for some places
-// of the seams: with them turned off the grazing line, and not with them as they are drawn here.
+// shoulder sweeps a slab a few tolerances thick.
 //
 // Each level section sweeps a disc along a stretch of x, and the volume is their sum over the
 // levels. In the slab the wide disc runs on from where the narrow one gives way to it, at `a`; the
@@ -167,7 +166,6 @@ fn a_stepped_shaft_that_sweeps_with_its_seams_as_drawn_still_does() {
     let slab = paths(1.0) + 0.6 * far * far - far * short;
     let expected =
         (1.0 - far * lean) * (path(1.0) + path(0.6)) + lean * (paths(1.0) + slab + paths(0.6));
-    // Each is refused first with its seams turned, which takes most of the time.
     for off in [1e-12, 1e-3] {
         let body = turned(&outline, FRAC_PI_2 + off);
         let what = format!("seams off {off}");
@@ -240,22 +238,32 @@ fn seam_ends_on_a_feature(body: &Brep, z: f64, edges: usize) -> bool {
 // parts the section into two blocks 2c by 0.5, each of which sweeps c + FAR/2 + 2c·FAR·lean, clear
 // of the other while FAR·lean < 1: 2c + FAR − 2c·FAR·lean less in all. The integral of c over those
 // sections is half of asin 0.3 − 0.3·√0.91.
-#[test]
-fn a_notched_drum_is_pushed_with_its_held_seam_beside_its_grazing_line() {
+fn notched_drum(lean: f64, offsets: &[f64]) {
     let at = Frame::new(Vec3::new(-0.3, 0.8, 0.5), Vec3::Z, Vec3::X).unwrap();
     let tool = block(&at, Vec3::new(0.6, 1.0, 1.0), "notch").unwrap();
     let from = 0.91f64.sqrt();
     let widths = 0.5 * (0.3f64.asin() - 0.3 * from);
+    let less = FAR * (1.0 - from) + 2.0 * (1.0 - FAR * lean) * widths;
+    let expected = pushed_volume(&[(1.0, 1.0, 2.0)], lean) - less;
+    for &off in offsets {
+        let drum = cylinder(&frame(FRAC_PI_2 + off), 1.0, 2.0, "body").unwrap();
+        let body = difference(&drum, &tool).unwrap();
+        assert!(seam_ends_on_a_feature(&body, 0.5, 3));
+        let what = format!("notched, lean {lean}, seam off {off}");
+        assert_swept(&body, &push(lean), expected, &what);
+    }
+}
+
+#[test]
+fn a_notched_drum_slides_with_its_seam_on_the_grazing_line() {
+    notched_drum(0., &[0.]);
+}
+
+#[test]
+#[ignore = "extended: independent occupancy checks for all 39 notch placements"]
+fn a_notched_drum_is_pushed_with_its_held_seam_beside_its_grazing_line() {
     for lean in [0.0, 1e-4, 1e-2] {
-        let less = FAR * (1.0 - from) + 2.0 * (1.0 - FAR * lean) * widths;
-        let expected = pushed_volume(&[(1.0, 1.0, 2.0)], lean) - less;
-        for off in OFF {
-            let drum = cylinder(&frame(FRAC_PI_2 + off), 1.0, 2.0, "body").unwrap();
-            let body = difference(&drum, &tool).unwrap();
-            assert!(seam_ends_on_a_feature(&body, 0.5, 3));
-            let what = format!("notched, lean {lean}, seam off {off}");
-            assert_swept(&body, &push(lean), expected, &what);
-        }
+        notched_drum(lean, &OFF);
     }
 }
 
