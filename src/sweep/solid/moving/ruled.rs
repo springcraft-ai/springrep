@@ -83,6 +83,36 @@ impl Ruled {
     }
 }
 
+/// Whether every circle across the rulings has two simple grazing
+/// points. For a steady twist the transverse coefficient A describes
+/// one fixed segment. Separate that segment from the disk of radius
+/// |all| by the normal towards its closest point. Checking both ends
+/// suffices even if rounding perturbs the choice of normal.
+pub(super) fn paired(s: &Surface, motion: &Motion, range: (f64, f64)) -> bool {
+    let Some(own) = Ruled::of(s) else {
+        return false;
+    };
+    let Some(twist) = motion.steady() else {
+        return false;
+    };
+    let r = own.read((Jet3::constant(twist.omega), Jet3::constant(twist.v)));
+    let (a, d) = (r.a0.value(), r.a1.value());
+    let [p, q] = [range.0, range.1].map(|v| a + d * (v + own.base));
+    let way = q - p;
+    let closest = if way.dot(way) > 0.0 {
+        p + way * (-p.dot(way) / way.dot(way)).clamp(0.0, 1.0)
+    } else {
+        p
+    };
+    let Some(n) = closest.unit() else {
+        return false;
+    };
+    let scale = twist.v.norm()
+        + twist.omega.norm()
+            * (own.frame.origin.norm() + own.base.abs() + range.0.abs().max(range.1.abs()));
+    p.dot(n).min(q.dot(n)) > r.all.value().abs() + tol::ANGULAR * scale
+}
+
 /// The two factors of the rate of `s` at its body point `b` under the body twist `tw`, where it is a
 /// product ([`apart`]): how far along its ruling the point stands from the circle that grazes, and the
 /// cosine of the angle its way out makes with `ω × z`, zero on the two rulings that do. Of a torus,

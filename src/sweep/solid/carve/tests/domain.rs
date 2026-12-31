@@ -117,6 +117,6 @@ pub(super) fn has_none(b: &Brep) {
 #[test]
 fn a_carved_slotted_rods_edges_run_inside_its_surfaces() {
     let (body, motion) = super::hard::case("slotted rod");
-    let swept = super::super::sized::sweep(&crate::ctx::Ctx::NONE, &body, &motion, "sw").unwrap();
+    let swept = super::super::sweep(&crate::ctx::Ctx::NONE, &body, &motion, "sw").unwrap();
     has_none(&swept);
 }

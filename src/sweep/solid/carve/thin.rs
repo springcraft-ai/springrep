@@ -33,11 +33,11 @@
 //! come to an end.
 
 use super::build::{ASIDE, Half, Region};
-use super::walk::{Net, Node, SAME, Sys, Vertex, WallCurve, lengths, unsupported};
+use super::walk::{Con, Net, Node, SAME, Sys, Vertex, WallCurve, lengths, unsupported};
 use crate::{
     Result,
     boolean::sew::PieceGeom,
-    geom::FirstForm,
+    geom::{Curve, FirstForm},
     math::{Point3, Vec2, Vec3},
     sweep::solid::grazing::FIT,
     tol,
@@ -67,26 +67,34 @@ struct Way<'x> {
 }
 
 impl Way<'_> {
-    fn long(&self) -> f64 {
-        self.piece.range.1
+    // A circle is parameterised by angle. The gap, distances along
+    // both curves and the extent of a corner adjustment use length.
+    fn speed(&self) -> f64 {
+        match self.piece.curve.as_deref() {
+            Some(Curve::Circle(c)) => c.radius,
+            _ => 1.,
+        }
     }
 
-    fn t(&self, s: f64) -> f64 {
+    fn long(&self) -> f64 {
+        self.piece.range.1 * self.speed()
+    }
+
+    fn distance_from_start(&self, s: f64) -> f64 {
         if self.first { s } else { self.long() - s }
     }
 
     fn point(&self, s: f64) -> Point3 {
-        self.piece
-            .curve
-            .as_ref()
-            .map_or(Point3::ZERO, |c| c.eval(self.t(s)))
+        self.piece.curve.as_ref().map_or(Point3::ZERO, |c| {
+            c.eval(self.distance_from_start(s) / self.speed())
+        })
     }
 
     /// How far along the point nearest `p` lies, of those no farther along than `most`.
     fn foot(&self, p: Point3, most: f64) -> f64 {
-        let (a, b) = (self.t(0.0), self.t(most));
+        let [a, b] = [0., most].map(|s| self.distance_from_start(s) / self.speed());
         let at = |c: &std::rc::Rc<crate::geom::Curve>| c.project(p, a.min(b), a.max(b));
-        self.t(self.piece.curve.as_ref().map_or(a, at))
+        self.distance_from_start(self.piece.curve.as_ref().map_or(a, at) * self.speed())
     }
 
     fn off(&self, p: Point3) -> f64 {
@@ -122,6 +130,17 @@ fn bent(along: f64, point: &dyn Fn(f64) -> Point3, other: &Way) -> bool {
     along > SAME && other.off(point(0.5 * along)) < BENT * tol::LINEAR
 }
 
+// A closed edge can be close to the other curve at its returning
+// end. Only the two stretches leaving this corner can be joined.
+// Test the halfway gap on those stretches in both directions.
+fn bent_together(ways: [Way; 2], along: [f64; 2]) -> bool {
+    (0..2).all(|i| {
+        let other = ways[1 - i];
+        let p = ways[i].point(0.5 * along[i]);
+        along[i] > SAME && other.point(other.foot(p, along[1 - i])).dist(p) < BENT * tol::LINEAR
+    })
+}
+
 /// [`Net::along_half`], `at` the half's points on its sheet.
 fn along_line(half: &Half, at: &[Point3], share: f64) -> (usize, Vec2) {
     let whole: f64 = at.windows(2).map(|w| w[0].dist(w[1])).sum();
@@ -153,6 +172,8 @@ impl Net<'_> {
         let mut moved: Vec<usize> = Vec::new();
         while let Some(tip) = self.narrow(on)? {
             self.run.poll()?;
+            // Diagnostic: a folded sheet may leave the tolerance tube between
+            // two close boundaries. Probe sections before removing the tip.
             let corner = self.zipped(tip, on)?;
             if !moved.contains(&corner) {
                 moved.push(corner);
@@ -212,7 +233,7 @@ impl Net<'_> {
             together(y.long(), &|s| y.point(s), &x),
         ];
         let whole = [0, 1].map(|k| along[k] >= ways[k].long());
-        if !(whole[0] || whole[1] || bent(along[0], &|s| x.point(s), &y)) {
+        if !(whole[0] || whole[1] || bent_together(ways, along)) {
             return Ok(None);
         }
         // The wall lies to the left of the ring: between the two just where the way back is to the left
@@ -221,10 +242,10 @@ impl Net<'_> {
             let half = &on.halves[of[k]];
             let s = 0.5 * along[0].min(along[1]);
             let c = half.curve;
-            let Some((_, z)) = self.node_at(c, ways[k].t(s), on)? else {
+            let Some((_, z)) = self.node_at(c, ways[k].distance_from_start(s), on)? else {
                 return Ok(None);
             };
-            let share = ways[k].t(s) / ways[k].long();
+            let share = ways[k].distance_from_start(s) / ways[k].long();
             let share = if half.forward { share } else { 1.0 - share };
             let Some(q) = self.placed(half, &z, self.along_half(half, share).1)? else {
                 return Ok(None);
@@ -275,7 +296,13 @@ impl Net<'_> {
     /// the corner there.
     fn zipped(&mut self, tip: Tip, on: &mut Built) -> Result<usize> {
         // The one that runs along the other all its length; where neither does, the second is cut.
-        let long = tip.halves.map(|h| on.pieces[on.halves[h].curve].range.1);
+        let long = tip.halves.map(|h| {
+            Way {
+                piece: &on.pieces[on.halves[h].curve],
+                first: true,
+            }
+            .long()
+        });
         let short = match tip.whole {
             [true, true] => usize::from(long[1] <= long[0]),
             [true, false] => 0,
@@ -362,9 +389,37 @@ impl Net<'_> {
                         .into_iter()
                         .find(|&(h, _)| both_ways(on.halves[h].curve));
                     let own = own.filter(|&(_, q)| off(q).is_some_and(|d| d <= ASIDE));
+                    // At the end of a motion the cap boundary is a parameter
+                    // line of the grazing sheet. A second branch can return
+                    // there from across a fold. Between their times, find
+                    // the closest point along the section at fixed time.
+                    let section = [g, h].into_iter().any(|k| {
+                        matches!(self.curves[on.halves[k].curve].sys,
+                            Sys::On(sheet,super::walk::Con::Tau(_)) if sheet==s)
+                    });
+                    let middle = || {
+                        let mut place = q;
+                        for _ in 0..STEPS {
+                            let (x, _, v) = self.sheets[s].d1(place)?;
+                            if x.dist(p) <= ASIDE {
+                                return Some(place);
+                            }
+                            let next = place.y + (p - x).dot(v) / v.dot(v);
+                            if !next.is_finite() || next == place.y {
+                                return None;
+                            }
+                            if !(from.y.min(to.y)..=from.y.max(to.y)).contains(&next) {
+                                return None;
+                            }
+                            place.y = next;
+                        }
+                        None
+                    };
+                    let mid = if section { middle() } else { None };
                     let q = match off(from).zip(off(to)) {
                         _ if own.is_some() => own.map(|o| o.1),
                         None => None,
+                        Some((a, b)) if a.max(b) > FIT && mid.is_some() => mid,
                         // Where the corner is one curve's own, the place that has it.
                         Some((a, b)) if a.min(b) <= FIT => Some(if a < b { from } else { to }),
                         // Steps that keep across a fold may all but stand still: then the nearest.
@@ -406,7 +461,11 @@ impl Net<'_> {
         on: &mut Built,
     ) -> Result<(usize, usize)> {
         let c = on.halves[h].curve;
-        let long = on.pieces[c].range.1;
+        let long = Way {
+            piece: &on.pieces[c],
+            first,
+        }
+        .long();
         let t = if first { s } else { long - s };
         let (i, z) = self.node_at(c, t, on)?.ok_or_else(|| {
             unsupported(&format!(
@@ -542,7 +601,9 @@ impl Net<'_> {
             }
         }
         let own = &self.curves[c];
-        let made = self.edge(own, own.ends.map(|v| self.corners[v].p))?;
+        let mut times = vec![];
+        let made =
+            self.edge_with_parameters(own, own.ends.map(|v| self.corners[v].p), &mut times)?;
         on.pieces[c] = self.curves[c].drawn(made);
         for x in self.uses(c, on) {
             let nodes = &self.curves[c].nodes;
@@ -551,13 +612,21 @@ impl Net<'_> {
             let half = &on.halves[x];
             let at = self.laid(half);
             let mut pts = Vec::with_capacity(nodes.len());
-            for (z, s) in nodes.iter().zip(&along) {
+            assert_eq!(nodes.len(), times.len());
+            assert!(times.windows(2).all(|w| w[0] <= w[1]));
+            for ((z, s), &t) in nodes.iter().zip(&along).zip(&times) {
                 let share = if half.forward {
                     s / whole
                 } else {
                     1.0 - s / whole
                 };
-                let q = self.placed(half, z, along_line(half, &at, share).1)?;
+                let seed = along_line(half, &at, share).1;
+                let q = if half.side.is_none() {
+                    let p = on.pieces[c].curve.as_ref().unwrap().eval(t);
+                    self.foot(half.sheet, p, seed)?
+                } else {
+                    self.placed(half, z, seed)?
+                };
                 pts.push(q.ok_or_else(|| {
                     unsupported(&format!(
                         "the curve {} is not on {} where a face beside it is narrower than the tolerance",
@@ -574,7 +643,7 @@ impl Net<'_> {
         Ok(())
     }
 
-    /// The point of curve `c` at the parameter `t` of its edge, as near as the edge is known, and the step
+    /// The point of curve `c` at distance `t` along its edge, as near as the edge is known, and the step
     /// of its points it is on.
     fn node_at(&self, c: usize, t: f64, on: &Built) -> Result<Option<(usize, Node)>> {
         let WallCurve { sys, nodes, .. } = &self.curves[c];
@@ -582,6 +651,26 @@ impl Net<'_> {
         let Some(curve) = &edge.curve else {
             return Ok(None);
         };
+        // On an exact arc either the lifted rim angle or the time
+        // along a vertex orbit is affine in arc length. Chords would
+        // put a cut near the far end on the wrong step.
+        if let Curve::Circle(circle) = curve.as_ref() {
+            let coordinate = |n: &Node| match sys {
+                Sys::On(_, Con::Tau(_)) => n.q[0].y,
+                _ => n.q[0].x,
+            };
+            let a = coordinate(&nodes[0]);
+            let b = coordinate(nodes.last().unwrap());
+            let at = a + (b - a) * (t / (edge.range.1 * circle.radius));
+            for (i, w) in nodes.windows(2).enumerate() {
+                let (x, y) = (coordinate(&w[0]), coordinate(&w[1]));
+                if at >= x.min(y) && at <= x.max(y) && x != y {
+                    let q = w[0].q[0].lerp(w[1].q[0], (at - x) / (y - x));
+                    return Ok(self.node(*sys, [q, q]).map(|z| (i, z)));
+                }
+            }
+            return Ok(None);
+        }
         let mut from = 0.0;
         for (i, w) in nodes.windows(2).enumerate() {
             let step = w[0].p.dist(w[1].p);
@@ -644,10 +733,10 @@ impl Net<'_> {
     /// The place of `z`, a point of the curve of `half`, in its sheet's parameters, looked for from
     /// `near`: its own where the sheet is one of the curve's, else the foot of the point on it.
     fn placed(&self, half: &Half, z: &Node, near: Vec2) -> Result<Option<Vec2>> {
-        let sys: Sys = self.curves[half.curve].sys;
+        let curve = &self.curves[half.curve];
         match half.side {
             Some(side) => Ok(self
-                .on_side(sys, side, half.sheet, z, Some(near))
+                .on_side(curve, side, half.sheet, z, Some(near))
                 .map(|q| self.beside(half.sheet, q, near))),
             None => self.foot(half.sheet, z.p, near),
         }
@@ -675,7 +764,7 @@ impl Net<'_> {
     /// The place on sheet `s` nearest `p`, by Gauss and Newton's steps from `q`, each halved until it
     /// brings it nearer; `None` where that is farther than the tolerance. A step is finite, so halving
     /// comes to one that moves no parameter, or to nothing, before it has run through a double's exponents.
-    fn foot(&self, s: usize, p: Point3, mut q: Vec2) -> Result<Option<Vec2>> {
+    pub(super) fn foot(&self, s: usize, p: Point3, mut q: Vec2) -> Result<Option<Vec2>> {
         let sh = &self.sheets[s];
         let Some((mut at, mut u, mut v)) = sh.d1(q) else {
             return Ok(None);
@@ -744,6 +833,55 @@ mod tests {
         let [axis, own] = [&axis, &own].map(|piece| Way { piece, first: true });
         let along = together(own.long(), &|s| own.point(s), &axis);
         (along, bent(along, &|s| own.point(s), &axis))
+    }
+
+    #[test]
+    fn an_arc_is_cut_by_distance_from_either_end() {
+        use crate::{geom::Circle, math::Frame};
+        use std::f64::consts::PI;
+        let rim = PieceGeom {
+            curve: Some(Rc::new(Curve::Circle(Circle {
+                frame: Frame::WORLD,
+                radius: 2.,
+            }))),
+            range: (0., PI),
+            v0: 0,
+            v1: 1,
+            tol: tol::LINEAR,
+        };
+        for first in [true, false] {
+            let way = Way { piece: &rim, first };
+            let top = Vec3::Y * 2.;
+            assert!(way.point(PI).dist(top) <= FIT);
+            assert!((way.foot(top, way.long()) - PI).abs() <= FIT);
+        }
+    }
+
+    #[test]
+    fn a_closed_rim_meets_a_tangent_only_on_its_departing_side() {
+        use crate::{geom::Circle, math::Frame};
+        let line = piece(0., 0., 1.);
+        // Unit circle centred on +y, starting at the origin along +x.
+        let frame = Frame::new(Vec3::Y, Vec3::Z, -Vec3::Y).unwrap();
+        let rim = PieceGeom {
+            curve: Some(Rc::new(Curve::Circle(Circle { frame, radius: 1. }))),
+            range: (0., std::f64::consts::TAU),
+            v0: 0,
+            v1: 0,
+            tol: tol::LINEAR,
+        };
+        let x = Way {
+            piece: &line,
+            first: true,
+        };
+        for first in [true, false] {
+            let y = Way { piece: &rim, first };
+            let a = together(x.long(), &|s| x.point(s), &y);
+            let b = together(y.long(), &|s| y.point(s), &x);
+            assert!(bent(a, &|s| x.point(s), &y));
+            assert_eq!(bent_together([x, y], [a, b]), first);
+            assert_eq!(bent_together([y, x], [b, a]), first);
+        }
     }
 
     #[test]

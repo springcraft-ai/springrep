@@ -7,11 +7,8 @@ use std::f64::consts::{PI, TAU};
 use super::motion::Motion;
 use crate::{
     Error, Result,
-    geom::{
-        Circle, Cone, Curve, Cylinder, Extrusion, Line, NurbsCurve, Plane, Revolution, Sphere,
-        Surface, Torus,
-    },
-    loft::rail::{Rail, point},
+    geom::{Circle, Cone, Curve, Cylinder, Extrusion, Plane, Revolution, Sphere, Surface, Torus},
+    loft::rail::Rail,
     math::{Frame, Point3, Transform, Vec2, Vec3},
     sweep::helix::{self, Helix},
     tol,
@@ -37,40 +34,24 @@ pub(super) enum Steady {
     },
 }
 
-/// The face a curve sweeps: its surface, and where on it the curve lies at each step of the
-/// motion. The point the motion carries the curve's point at `t` to after `s`, `s` from 0 to
-/// `span`, is at `origin + s·along + t·across` in the surface's parameters, or where `exact` puts
-/// it. `affine` says the curve's copies are parameter lines on which `t` runs affinely, and
-/// `along_affine` the same of the paths and `s`.
+/// Where `affine` holds, the surface parameters at travel `s` and curve
+/// parameter `t` are `origin + s·along + t·across`.
 pub(super) struct Sheet {
     pub surface: Surface,
-    pub span: f64,
     pub origin: Vec2,
     pub along: Vec2,
     pub across: Vec2,
     pub affine: bool,
-    pub along_affine: bool,
-    pub exact: Option<Box<dyn Fn(f64, f64) -> Vec2>>,
 }
 
 impl Sheet {
-    pub(super) fn uv(&self, s: f64, t: f64) -> Vec2 {
-        match &self.exact {
-            Some(f) => f(s, t),
-            None => self.origin + self.along * s + self.across * t,
-        }
-    }
-
-    fn affine(surface: Surface, span: f64, along: Vec2, across: Vec2, origin: Vec2) -> Sheet {
+    fn affine(surface: Surface, along: Vec2, across: Vec2, origin: Vec2) -> Sheet {
         Sheet {
             surface,
-            span,
             origin,
             along,
             across,
             affine: true,
-            along_affine: true,
-            exact: None,
         }
     }
 }
@@ -141,7 +122,6 @@ fn turned(
                 origin: o,
                 axis,
             })),
-            span,
             Vec2::new(1.0, 0.0),
             Vec2::new(0.0, 1.0),
             Vec2::ZERO,
@@ -153,19 +133,12 @@ fn turned(
     if lies_square_to(curve, range, axis) {
         let at = curve.eval(range.0);
         let plane = Frame::new(o + axis * height(at), axis, axis.any_perpendicular())?;
-        let c = curve.clone();
         return Ok(Sheet {
             surface: Surface::Plane(Plane { frame: plane }),
-            span,
             origin: Vec2::ZERO,
             along: Vec2::ZERO,
             across: Vec2::ZERO,
             affine: false,
-            along_affine: false,
-            exact: Some(Box::new(move |s, t| {
-                let q = plane.to_local(Transform::rotation(o, axis, s).point(c.eval(t)));
-                Vec2::new(q.x, q.y)
-            })),
         });
     }
     let still = Helix {
@@ -175,7 +148,7 @@ fn turned(
         sign: 1.0,
     };
     if !matches!(curve, Curve::Line(_))
-        && let Some(sheet) = coaxial(curve, range, &still, span)?
+        && let Some(sheet) = coaxial(curve, range, &still)?
     {
         return Ok(sheet);
     }
@@ -206,7 +179,6 @@ fn turned(
                 let surface = Surface::Cylinder(Cylinder { frame, radius: rho });
                 return Ok(Sheet::affine(
                     surface,
-                    span,
                     Vec2::new(1.0, 0.0),
                     Vec2::new(0.0, dh),
                     Vec2::new(0.0, h),
@@ -234,7 +206,6 @@ fn turned(
             };
             Ok(Sheet::affine(
                 Surface::Cone(cone),
-                span,
                 Vec2::new(1.0, 0.0),
                 Vec2::new(0.0, 1.0),
                 Vec2::new(0.0, -at),
@@ -244,7 +215,7 @@ fn turned(
             let in_plane = c.frame.z.dot(axis).abs() <= tol::ANGULAR
                 && (c.frame.origin - o).dot(c.frame.z).abs() <= tol::LINEAR;
             if !in_plane {
-                return Ok(match spherical(c, (range, piece), o, axis, span)? {
+                return Ok(match spherical(c, (range, piece), o, axis)? {
                     Some(sheet) => sheet,
                     None => revolution(),
                 });
@@ -269,7 +240,6 @@ fn turned(
                 });
                 return Ok(Sheet::affine(
                     surface,
-                    span,
                     Vec2::new(1.0, 0.0),
                     Vec2::new(0.0, sign),
                     Vec2::new(0.0, phi0),
@@ -295,7 +265,6 @@ fn turned(
             };
             Ok(Sheet::affine(
                 surface,
-                span,
                 Vec2::new(1.0, 0.0),
                 Vec2::new(0.0, flip * sign),
                 Vec2::new(u0, flip * (phi0 - at)),
@@ -317,7 +286,6 @@ fn spherical(
     (range, piece): ((f64, f64), (f64, f64)),
     o: Point3,
     axis: Vec3,
-    span: f64,
 ) -> Result<Option<Sheet>> {
     let n = c.frame.z;
     let b = n.dot(axis);
@@ -349,16 +317,10 @@ fn spherical(
     }
     Ok(Some(Sheet {
         surface: Surface::Sphere(Sphere { frame, radius }),
-        span,
         origin: Vec2::ZERO,
         along: Vec2::new(1.0, 0.0),
         across: Vec2::ZERO,
         affine: false,
-        along_affine: true,
-        exact: Some(Box::new(move |s, t| {
-            let (lon, lat, _) = reading(t);
-            Vec2::new(lon + s, lat)
-        })),
     }))
 }
 
@@ -431,97 +393,12 @@ impl Steady {
         self.pose(0.0)
     }
 
-    pub(super) fn pose1(&self) -> Transform {
-        self.pose(1.0)
-    }
-
-    /// How fast the point at `x` moves where the motion starts, per unit of `τ`.
-    pub(super) fn velocity(&self, x: Point3) -> Vec3 {
-        match self {
-            Steady::Slide { by } => *by,
-            Steady::Turn {
-                origin,
-                axis,
-                angle,
-                ..
-            } => axis.cross(x - *origin) * *angle,
-            Steady::Screw { screw, angle, .. } => {
-                (screw.axis.cross(x - screw.origin) * screw.sign + screw.axis * screw.rise) * *angle
-            }
-        }
-    }
-
-    /// Where the paths are cut, in the motion's own parameter: their ends, and each whole turn of
-    /// a screw between them.
-    pub(super) fn stops(&self) -> Vec<f64> {
-        let span = self.span();
-        let mut out = vec![0.0];
-        if let Steady::Screw { .. } = self {
-            let mut s = TAU;
-            while s < span - tol::ANGULAR {
-                out.push(s);
-                s += TAU;
-            }
-        }
-        out.push(span);
-        out
-    }
-
-    /// The line the motion holds still: a turn's axis.
-    pub(super) fn held(&self) -> Option<(Point3, Vec3)> {
-        match self {
-            Steady::Turn { origin, axis, .. } => Some((*origin, *axis)),
-            _ => None,
-        }
-    }
-
-    /// Whether the motion holds the body's point `p` still: a point on a turn's axis.
-    pub(super) fn holds(&self, p: Point3) -> bool {
-        match self {
-            Steady::Turn { origin, axis, .. } => (p - *origin).cross(*axis).norm() <= tol::LINEAR,
-            _ => false,
-        }
-    }
-
     /// The span of the motion's own parameter on its paths and sheets: the slide's length, or the
     /// angle turned.
     pub(super) fn span(&self) -> f64 {
         match self {
             Steady::Slide { by } => by.norm(),
             Steady::Turn { angle, .. } | Steady::Screw { angle, .. } => *angle,
-        }
-    }
-
-    /// The path of the point at `p` where the motion starts, over `[0, span]`.
-    pub(super) fn path(&self, p: Point3) -> Result<Curve> {
-        match self {
-            Steady::Slide { by } => Ok(Curve::Line(Line {
-                origin: p,
-                dir: by
-                    .unit()
-                    .ok_or_else(|| Error::InvalidInput("a slide of no length".into()))?,
-            })),
-            Steady::Turn { origin, axis, .. } => {
-                let foot = *origin + *axis * (p - *origin).dot(*axis);
-                Ok(Curve::Circle(Circle {
-                    frame: Frame::new(foot, *axis, p - foot)?,
-                    radius: p.dist(foot),
-                }))
-            }
-            // Turns of one screw add, so the path from where the motion starts is the screw's own
-            // from turn 0.
-            Steady::Screw { screw, angle, .. } => {
-                let q = p - screw.origin;
-                let radius = (q - screw.axis * q.dot(screw.axis)).norm();
-                let nodes = helix::nodes(*angle, radius);
-                let column = helix::column(screw, p, &nodes);
-                Ok(Curve::Nurbs(Box::new(NurbsCurve::new(
-                    helix::DEGREE,
-                    helix::knots(&nodes),
-                    column,
-                    None,
-                )?)))
-            }
         }
     }
 
@@ -545,13 +422,10 @@ impl Steady {
                         let frame = Frame::new(l.origin, l.dir.cross(dir), l.dir)?;
                         return Ok(Sheet {
                             surface: Surface::Plane(Plane { frame }),
-                            span,
                             origin: Vec2::ZERO,
                             along: Vec2::new(dir.dot(frame.x), dir.dot(frame.y)),
                             across: Vec2::new(1.0, 0.0),
                             affine: true,
-                            along_affine: true,
-                            exact: None,
                         });
                     }
                     Curve::Circle(c) if c.frame.z.cross(dir).norm() <= tol::ANGULAR => {
@@ -562,13 +436,10 @@ impl Steady {
                                 frame,
                                 radius: c.radius,
                             }),
-                            span,
                             origin: Vec2::ZERO,
                             along: Vec2::new(0.0, 1.0),
                             across: Vec2::new(turn, 0.0),
                             affine: true,
-                            along_affine: true,
-                            exact: None,
                         });
                     }
                     _ => {}
@@ -577,19 +448,12 @@ impl Steady {
                 if let Some(normal) = plane_along(curve, range, dir) {
                     let at = curve.eval(range.0);
                     let plane = Frame::new(at, normal, dir)?;
-                    let c = curve.clone();
                     return Ok(Sheet {
                         surface: Surface::Plane(Plane { frame: plane }),
-                        span,
                         origin: Vec2::ZERO,
                         along: Vec2::new(1.0, 0.0),
                         across: Vec2::ZERO,
                         affine: false,
-                        along_affine: true,
-                        exact: Some(Box::new(move |s, t| {
-                            let q = plane.to_local(c.eval(t) + dir * s);
-                            Vec2::new(q.x, q.y)
-                        })),
                     });
                 }
                 Ok(Sheet {
@@ -597,13 +461,10 @@ impl Steady {
                         curve: curve.clone(),
                         dir,
                     })),
-                    span,
                     origin: Vec2::ZERO,
                     along: Vec2::new(0.0, 1.0),
                     across: Vec2::new(1.0, 0.0),
                     affine: true,
-                    along_affine: true,
-                    exact: None,
                 })
             }
             Steady::Turn { origin, axis, .. } => {
@@ -617,7 +478,7 @@ impl Steady {
 /// What `curve` sweeps under `screw` through `angle` where it lies at one distance from the
 /// screw's axis, as an edge cut by a cylinder about it does: a strip of that cylinder, its angle the
 /// curve's own plus the turn and its height the curve's own plus the rise.
-fn coaxial(curve: &Curve, range: (f64, f64), screw: &Helix, angle: f64) -> Result<Option<Sheet>> {
+fn coaxial(curve: &Curve, range: (f64, f64), screw: &Helix) -> Result<Option<Sheet>> {
     let (o, axis) = (screw.origin, screw.axis);
     let radial = |p: Point3| {
         let q = p - o;
@@ -632,20 +493,13 @@ fn coaxial(curve: &Curve, range: (f64, f64), screw: &Helix, angle: f64) -> Resul
     // Angles from the curve's middle, which no curve within a half turn either side of it
     // carries across the reading's jump.
     let frame = Frame::new(o, axis, radial(at(16)))?;
-    let c = curve.clone();
     let (sign, rise) = (screw.sign, screw.rise);
     Ok(Some(Sheet {
         surface: Surface::Cylinder(Cylinder { frame, radius }),
-        span: angle,
         origin: Vec2::ZERO,
         along: Vec2::new(sign, rise),
         across: Vec2::ZERO,
         affine: false,
-        along_affine: true,
-        exact: Some(Box::new(move |s, t| {
-            let q = frame.to_local(c.eval(t));
-            Vec2::new(q.y.atan2(q.x) + sign * s, q.z + rise * s)
-        })),
     }))
 }
 
@@ -668,56 +522,26 @@ fn screwed(curve: &Curve, range: (f64, f64), screw: &Helix, angle: f64) -> Resul
                     frame,
                     radius: out.norm(),
                 }),
-                angle,
                 Vec2::new(screw.sign, screw.rise),
                 Vec2::new(0.0, l.dir.dot(screw.axis)),
                 Vec2::new(0.0, height),
             ));
         }
     }
-    if let Some(sheet) = coaxial(curve, range, screw, angle)? {
+    if let Some(sheet) = coaxial(curve, range, screw)? {
         return Ok(sheet);
     }
     let rail = Rail::of_curve(curve, range.0, range.1)?;
     let surface = Surface::Nurbs(Box::new(helix::sheet(&rail, screw, angle)?));
-    let w: Vec<f64> = rail.pw.iter().map(|h| h[3]).collect();
     let width = range.1 - range.0;
     // A spline's rail runs with its own parameter; a conic's rational parameter does not run with
     // its angle, so a point's is found on the rail.
     let conic = matches!(curve, Curve::Circle(_) | Curve::Ellipse(_));
-    let exact: Option<Box<dyn Fn(f64, f64) -> Vec2>> = if conic {
-        let (ctrl, w) = (rail.pw.iter().map(|&h| point(h)).collect(), Some(w));
-        let on = Curve::Nurbs(Box::new(NurbsCurve::new(
-            rail.degree,
-            rail.knots.clone(),
-            ctrl,
-            w,
-        )?));
-        let c = curve.clone();
-        let closed = rail.start().dist(rail.end()) <= tol::LINEAR;
-        // Round a whole conic its two ends are one point: the reading nearer the angle's share of
-        // the range is the one along the rail.
-        Some(Box::new(move |s, t| {
-            let v = on.project(c.eval(t), 0.0, 1.0);
-            let share = (t - range.0) / width;
-            let v = if closed && (v - share).abs() > 0.5 {
-                v + (share - v).signum()
-            } else {
-                v
-            };
-            Vec2::new(s, v)
-        }))
-    } else {
-        None
-    };
     Ok(Sheet {
         surface,
-        span: angle,
         origin: Vec2::new(0.0, -range.0 / width),
         along: Vec2::new(1.0, 0.0),
         across: Vec2::new(0.0, 1.0 / width),
         affine: !conic,
-        along_affine: true,
-        exact,
     })
 }

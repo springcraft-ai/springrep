@@ -142,7 +142,7 @@ impl<'a> Carve<'a> {
                     continue;
                 }
                 sides += 1;
-                if x.top.f - self.read(c, t, Some(3.0 * r)) > tol::LINEAR {
+                if x.top.f - self.exact(c, t, 3.0 * r).0 > tol::LINEAR {
                     return false;
                 }
             }

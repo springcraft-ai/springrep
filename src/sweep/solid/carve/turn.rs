@@ -15,8 +15,7 @@ use super::{
 };
 use crate::{
     Result,
-    boolean::face_domain,
-    geom::{Curve, FirstForm, Surface},
+    geom::{Curve, Surface},
     hash::HashMap,
     math::{Vec2, Vec3},
     sweep::solid::trim::brent,
@@ -307,59 +306,6 @@ pub(super) fn corners(
         }
     }
     Some(out)
-}
-
-/// Whether `body` is found not to be convex: concave at a knot of an edge, or halfway between two,
-/// or bent inward at one of the points within a face its domain gives, by more than the tolerance
-/// over the shortest stretch two surfaces are told apart over. A body that is concave at none of
-/// them alone goes unfound.
-pub(super) fn concave(body: &Brep) -> bool {
-    let out = |f: FaceId| if body.face(f).reversed { -1.0 } else { 1.0 };
-    let edge = |id: EdgeId| {
-        let e = body.edge(id);
-        let (Some(curve), [ca, cb]) = (&e.curve, body.edge_uses(id)) else {
-            return false;
-        };
-        let side = |c: &CoedgeId| {
-            let f = body.coedge_face(*c);
-            (&body.face(f).surface, out(f), &None)
-        };
-        let hinge = Hinge {
-            curve,
-            dir: if body.coedge(*ca).reversed { -1.0 } else { 1.0 },
-            faces: [side(ca), side(cb)],
-        };
-        let (a, b) = (e.range.0.min(e.range.1), e.range.0.max(e.range.1));
-        let mut at = vec![a];
-        at.extend(curve.breakpoints(a, b));
-        at.push(b);
-        at.windows(2)
-            .flat_map(|w| [w[0], 0.5 * (w[0] + w[1]), w[1]])
-            .any(|t| hinge.turn(t) < -tol::ANGULAR)
-    };
-    // The greater root of the two fundamental forms' pencil, more than zero toward the outside
-    // (do Carmo, "Differential Geometry of Curves and Surfaces", 1976, section 3.3).
-    let inward = |f: FaceId, uv: Vec2| {
-        let s = &body.face(f).surface;
-        let n = s.normal(uv.x, uv.y) * out(f);
-        let (_, u, v) = s.d1(uv.x, uv.y);
-        let first = FirstForm::of(u, v);
-        let (l, m, k) = {
-            let second = s.d2(uv.x, uv.y);
-            (second.0.dot(n), second.1.dot(n), second.2.dot(n))
-        };
-        let area = first.det();
-        let mean = 0.5 * (first.uu * k + first.vv * l - 2.0 * first.uv * m) / area;
-        let gauss = (l * k - m * m) / area;
-        mean + (mean * mean - gauss).max(0.0).sqrt() > 2.0 * tol::LINEAR / tol::RESOLVED.powi(2)
-    };
-    body.edge_ids().any(edge)
-        || body.face_ids().any(|f| {
-            !matches!(body.face(f).surface, Surface::Plane(_))
-                && (face_domain(body, f).interior_points())
-                    .into_iter()
-                    .any(|uv| inward(f, uv))
-        })
 }
 
 /// The parameters from `a` to `b` of a curve no faster than `speed` that part it evenly, two of them

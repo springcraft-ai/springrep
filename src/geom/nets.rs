@@ -78,26 +78,6 @@ pub(crate) fn partial(b: &Bezier, i: usize, j: usize) -> (usize, usize, Vec<Vec3
     (rows, cols, net)
 }
 
-/// A tensor Bézier net at `(s, t)` of its unit square (de Casteljau).
-pub(crate) fn at(rows: usize, cols: usize, net: &[Vec3], s: f64, t: f64) -> Vec3 {
-    if rows == 0 || cols == 0 {
-        return Vec3::ZERO;
-    }
-    let reduce = |mut level: Vec<Vec3>, x: f64| {
-        while level.len() > 1 {
-            level = level
-                .windows(2)
-                .map(|p| p[0] * (1.0 - x) + p[1] * x)
-                .collect();
-        }
-        level[0]
-    };
-    let along: Vec<Vec3> = (0..rows)
-        .map(|r| reduce(net[r * cols..(r + 1) * cols].to_vec(), t))
-        .collect();
-    reduce(along, s)
-}
-
 /// A tensor Bézier net raised in degree to `rows × cols` points.
 pub(crate) fn elevate(
     rows: usize,
