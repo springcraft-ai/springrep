@@ -157,6 +157,15 @@ fn a_cylinder_slid_aslant_adds_the_prism_of_its_shadow() {
     let drum = cylinder(&Frame::WORLD, r, h, "drum").unwrap();
     let b = solid(&drum, &Motion::Slide(d), "sw").unwrap();
     assert!(check::check(&b).is_empty());
+    // The rims stay circular. The grazing rulings and the paths of
+    // their endpoints are straight.
+    use crate::geom::Curve;
+    for e in b.edge_ids() {
+        assert!(matches!(
+            b.edge(e).curve,
+            Some(Curve::Line(_) | Curve::Circle(_))
+        ));
+    }
     let u = d.unit().unwrap();
     let shadow = PI * r * r * u.z.abs() + 2.0 * r * h * u.cross(Vec3::Z).norm();
     let want = PI * r * r * h + d.norm() * shadow;
