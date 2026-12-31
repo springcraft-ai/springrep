@@ -1435,7 +1435,9 @@ in volume (a notch's chamfer) and 4.9e-11 and 1.4e-10 (the notch's round).
 Each piece ends where its edge does, in one of eleven ways:
 
 - **On a neighbour's section.** Pieces whose edges continue each other tangentially share their end
-  section exactly. They are glued into one tool along it without a boolean: the two blend surfaces
+  section exactly. Both faces can change at once, as at the foot of a chamfer passing from a flat
+  wall onto a cylinder, if the edges are both convex or both concave and the sections match.
+  The pieces are glued into one tool along that section without a boolean: the two blend surfaces
   touch tangentially there, which intersection cannot resolve.
 - **On a miter.** Two pieces on one face whose other faces are planes mirrored across the plane
   between them, where that mirror also takes the shared face onto itself: a plane square to it (a
@@ -1553,7 +1555,9 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   their own edges' ends, as at a slighter kink toward their material.
 - **On another face.** A piece whose edge runs into exactly one other face ends square on it when
   that face is a plane square to the edge; otherwise it runs past and is trimmed by that face's
-  plane, cylinder or cone, keeping the side its edge lies on. A straight convex piece whose edge
+  plane, cylinder or cone, keeping the side its edge lies on. An inside round can taper out between
+  two cylinders if exactly one is tangent to a support. That cylinder trims the round.
+  A straight convex piece whose edge
   runs into a corner of several other planes, every edge there convex (an octahedron's apex, or a
   corner earlier chamfers have cut), runs past it and is trimmed by each of those planes: the body
   there is the region inside all of them. The tools cut such a piece; chamfering a solid's edges
@@ -1765,6 +1769,9 @@ across several segments, leaving a crescent of one where it touches a section ar
 loses the corner the blend takes: along its boundary on each side, its edges are dropped up to the
 one the contact ends on, which is cut back; where the face turns past a half turn at the vertex, its
 first edge (a line, circle or ellipse) runs on past the vertex instead, and the face gains the area.
+For an inside round the first edge can also be an intersection curve. A short continuation in
+the outgoing direction is fitted on both surfaces using the old knots and the new contact.
+The fit must reach both the contact and the far vertex.
 Where the chain run on along its end edges' curves refuses (a curve carried on past its range can
 curl too sharply, within the reach of the trim, for the sections to fit), the fillet is made again
 running on straight along the tangent at each end, the ends cut, as it was made before it followed
@@ -2292,17 +2299,20 @@ walls' slabs reach it as the moved walls would.
 
 ### Shrinking a solid, and round shells
 
-`edit::offset` with a negative `d` shrinks a solid: the points of it at least `|d|` from its
-outside ([`rounded.rs`](../src/edit/rounded.rs)). It moves every face in by `|d|` and rounds each
-concave edge at `|d|`, the round being the cylinder of radius `|d|` about the edge itself; the
-convex edges stay sharp. Where a face beside a concave edge closes on the way (a neck narrower than
-`2|d|`), or a cone's apex is a concave point, it builds the set: a point inside the solid within
-`|d|` of its outside has its foot inside a face, on a concave edge or at a concave corner (a convex
-edge's inward normals all lie nearer one of its faces), so the shrunk solid is the solid less the
-union of each face's slab moved in, a tube about each concave edge and a ball at each corner of
-them (Rossignac and Requicha 1986). Every piece holds only points within `|d|` of the outside, so
-a piece more than needed loses nothing. Where the shrink cuts the solid in two, the difference
-keeps every piece as a solid of its own.
+`edit::offset` with a negative `d` shrinks a solid: the points of it at least `|d|` from its outside
+([`rounded.rs`](../src/edit/rounded.rs)). It moves every face in by `|d|` and rounds each concave
+edge at `|d|`, the round being the cylinder of radius `|d|` about the edge itself; the convex edges
+stay sharp. A moved face can be narrower than its round reaches, as the riser of a step lower than
+`|d|` is. A ball that rode its rim would leave the edge, so there, and where a solid grows, the
+fillet runs the face on past the rim and the face beyond cuts the round off (`RimOther::Extend`,
+above). Where a face beside a concave edge closes on the way (a neck narrower than `2|d|`), or a
+cone's apex is a concave point, it builds the set: a point inside the solid within `|d|` of its
+outside has its foot inside a face, on a concave edge or at a concave corner (a convex edge's inward
+normals all lie nearer one of its faces), so the shrunk solid is the solid less the union of each
+face's slab moved in, a tube about each concave edge and a ball at each corner of them (Rossignac
+and Requicha 1986). Every piece holds only points within `|d|` of the outside, so a piece more than
+needed loses nothing. Where the shrink cuts the solid in two, the difference keeps every piece as a
+solid of its own.
 
 `edit::shell_rounded` hollows a solid as `edit::shell` does, its wall every point within the
 thickness of the faces other than the open ones. An inward wall's cavity is the solid shrunk with

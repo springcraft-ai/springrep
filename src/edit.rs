@@ -696,9 +696,9 @@ fn moved_and_rounded_by(
     let mut by: HashMap<FaceId, f64> = s.face_ids().map(|f| (f, distance)).collect();
     let mut shallow = Vec::new();
     for f in s.face_ids() {
-        // Once the base reaches a post's top rim, a fillet on the moved
-        // stock can shift its centre out to reach the base. Leave this to
-        // `grown`: the slab of the base clips the tube about the original rim.
+        // Once the base reaches a post's top rim, the wall left on the moved
+        // stock is too low to end the round about it. Leave this to `grown`:
+        // the slab of the base clips the tube about the original rim.
         if matches!(s.face(f).surface, Surface::Cylinder(_))
             && !s.face(f).reversed
             && offset_drilled::short_post(s, f, distance)

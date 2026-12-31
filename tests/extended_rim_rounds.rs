@@ -9,6 +9,7 @@
 //! `r·g − ½(r²·acos((r − g)/r) − (r − g)·√(r² − (r − g)²))`. Turned about an axis, the volume is
 //! `π∮x² dz` round the meridian, as in `turned_rim_rides.rs`.
 
+use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use springrep::{
@@ -140,6 +141,69 @@ fn a_cutting_round_stops_at_the_slab_a_low_step_stands_on() {
         .count();
     assert_eq!(below, 0);
     assert_eq!(out.face_count(), body.face_count());
+}
+
+#[test]
+fn the_face_past_a_rim_keeps_its_name_where_a_round_ends_on_it() {
+    // The ledge and the low step of the two tests above: a round that fills up to the ledge's
+    // front, one that cuts down to the slab's top. The face the round ends on is made anew, by
+    // its own name, and nothing of what ran the narrow face on is left on any face.
+    let ledge = union(
+        &boxed([0.0; 3], [10.0, 30.0, 4.0], "ledge"),
+        &boxed([2.0, 5.0, 4.0], [6.0, 25.0, 10.0], "wall"),
+    )
+    .unwrap();
+    let slab = union(
+        &boxed([0.0; 3], [12.0, 30.0, 6.0], "slab"),
+        &boxed([0.0, 5.0, 6.0], [8.0, 25.0, 8.0], "step"),
+    )
+    .unwrap();
+    for (body, edge) in [
+        (&ledge, Point3::new(2.0, 15.0, 4.0)),
+        (&slab, Point3::new(8.0, 15.0, 8.0)),
+    ] {
+        let names = |b: &Brep| -> BTreeSet<String> {
+            b.face_ids()
+                .flat_map(|f| b.face(f).names.iter().map(|n| n.to_string()))
+                .collect()
+        };
+        let out = extended(body, edge, 3.0);
+        // The low step's front is all under the round, which takes its place.
+        let gone: Vec<String> = names(body).difference(&names(&out)).cloned().collect();
+        let front = "step.u_max".to_string();
+        assert!(gone.is_empty() || gone == [front], "{gone:?}");
+        let new: Vec<String> = names(&out).difference(&names(body)).cloned().collect();
+        assert_eq!(new, ["f.round_0"]);
+        assert!(out.face_ids().all(|f| !out.face(f).names.is_empty()));
+    }
+}
+
+#[test]
+fn a_rim_just_short_of_where_the_ball_touches_the_face_ends_the_plain_round() {
+    // A step's front `h` lower than the radius, its top falling away from it by `h` in 1. For the
+    // smaller `h` the front and the round part by less than the tolerance over so much. The round
+    // fills the spandrel less a wedge along the front, `h³/6` to the leading order. It is 1 wide
+    // and 8 long, so its axis within the tolerance of the plain round's moves no more than that.
+    for h in [1e-6, 1e-5, 1e-4, 4e-4, 5e-4, 1e-3, 1e-2] {
+        let pts = [
+            (0.0, 0.0),
+            (18.0, 0.0),
+            (18.0, 8.0),
+            (8.0, 8.0),
+            (8.0, 9.0 - h),
+            (0.0, 9.0 - 9.0 * h),
+        ]
+        .map(|(x, y)| Vec2::new(x, y));
+        let names = ["below", "side", "low", "front", "high", "back"];
+        let body = extrude(&Profile::polygon(&pts, &names), &Frame::WORLD, 8.0, "s").unwrap();
+        let out = extended(&body, Point3::new(8.0, 8.0, 4.0), 1.0);
+        let added = measure::volume(&out) - measure::volume(&body);
+        let want = 8.0 * (1.0 - PI / 4.0 - h.powi(3) / 6.0);
+        assert!(
+            (added - want).abs() <= 8.0 * 1e-7,
+            "h = {h}: {added} against {want}"
+        );
+    }
 }
 
 #[test]
@@ -527,6 +591,44 @@ fn another_round_past_the_face_beyond_a_rim_is_refused() {
     assert!(off <= 1e-9);
     let second = fillet_edges(&first, &[e], 3.0, "g").unwrap();
     assert!(check::check(&second).is_empty());
+}
+
+#[test]
+fn a_round_whose_toe_alone_runs_in_past_the_face_beyond_a_rim_is_refused() {
+    // Two steps lower than the radius, `apart` from front to front. The lower one's front is run
+    // on in a box about its rim, which ten away holds the toe of the upper one's round and not its
+    // edge; twelve away it holds nothing of it, and both rounds are cut off at their steps' tops.
+    let steps = |apart: f64| {
+        let low = boxed([0.0; 3], [30.0, 8.0, 9.0], "low");
+        let mid = boxed([0.0, 0.0, 9.0], [23.0, 8.0, 9.5], "mid");
+        let high = boxed([0.0, 0.0, 9.5], [23.0 - apart, 8.0, 10.0], "high");
+        let body = union(&union(&low, &mid).unwrap(), &high).unwrap();
+        let feet = [(23.0, 9.0), (23.0 - apart, 9.5)].map(|(x, z)| {
+            let (e, off) = measure::edge_at(&body, Point3::new(x, 4.0, z)).unwrap();
+            assert!(off <= 1e-9);
+            e
+        });
+        let out = fillet_with(
+            &body,
+            Edges::Ids(&feet),
+            Radius::Constant(1.0),
+            &extend(),
+            "f",
+        );
+        (body, out)
+    };
+    let (_, near) = steps(10.0);
+    assert!(
+        matches!(&near, Err(Error::Unsupported(why)) if why.contains("another round")),
+        "{near:?}"
+    );
+    let (body, far) = steps(12.0);
+    let far = far.unwrap();
+    assert!(check::check(&far).is_empty());
+    close(
+        measure::volume(&far) - measure::volume(&body),
+        2.0 * 8.0 * cut_section(1.0, 0.5),
+    );
 }
 
 #[test]
