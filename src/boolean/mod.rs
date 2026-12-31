@@ -220,13 +220,16 @@ pub(crate) fn boolean_known(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, known: &Known
 
 /// [`boolean_with`] before redundant vertices are dissolved.
 fn combined(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep> {
+    let attempt = |a: &Brep, b: &Brep, apart: bool| {
+        combined_as(ctx, a, b, op, facts, apart).and_then(|out| not_lost(a, b, op, out))
+    };
     // Facts name `b`'s own faces and edges, which a snapped copy would renumber.
     if !facts.facts.on_face.is_empty() || !facts.cuts.is_empty() {
-        return combined_as(ctx, a, b, op, facts).and_then(|out| not_lost(a, b, op, out));
+        return attempt(a, b, false);
     }
     let snapped = snap::snapped(a, b, snap::Reach::Exact);
     let used = snapped.as_ref().unwrap_or(b);
-    let first = combined_as(ctx, a, used, op, facts).and_then(|out| not_lost(a, used, op, out));
+    let first = attempt(a, used, false);
     // A boolean that was canceled is not retried.
     let Err(err) = first else {
         return first;
@@ -238,7 +241,7 @@ fn combined(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep
         let (left, right) = (reseamed(a, b), reseamed(b, a));
         if left.is_some() || right.is_some() {
             let (a, b) = (left.as_ref().unwrap_or(a), right.as_ref().unwrap_or(b));
-            match combined_as(ctx, a, b, op, facts).and_then(|out| not_lost(a, b, op, out)) {
+            match attempt(a, b, false) {
                 Err(Error::Canceled) => return Err(Error::Canceled),
                 Ok(out) => return Ok(out),
                 Err(_) => {}
@@ -247,12 +250,17 @@ fn combined(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep
     }
     // Shapes a hair off each other that the boolean could not place, retried with them on one
     // surface: the answer then differs from the exact one by at most the gap times their area.
-    match snap::snapped(a, b, snap::Reach::Grazing) {
-        Some(wide) => combined_as(ctx, a, &wide, op, facts)
-            .and_then(|out| not_lost(a, &wide, op, out))
-            .map_err(crate::error::unless_canceled(err)),
-        None => Err(err),
+    if let Some(wide) = snap::snapped(a, b, snap::Reach::Grazing) {
+        match attempt(a, &wide, false) {
+            Err(Error::Canceled) => return Err(Error::Canceled),
+            Ok(out) => return Ok(out),
+            Err(_) => {}
+        }
     }
+    // Two branches of an intersection that cross to within the tolerance, taken to cross, miss a
+    // vertex on one of them where they pass each other: retried with them where they are. That
+    // leaves edges far closer to each other than the tolerance, so it comes last.
+    attempt(a, used, true).map_err(crate::error::unless_canceled(err))
 }
 
 /// Near the two branch points of crossing cylinders a seam can
@@ -361,7 +369,8 @@ fn not_lost(a: &Brep, b: &Brep, op: Op, out: Brep) -> Result<Brep> {
     ))
 }
 
-fn combined_as(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep> {
+/// One attempt at the boolean; `apart` as [`Work::apart`].
+fn combined_as(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known, apart: bool) -> Result<Brep> {
     ctx.poll()?;
     let (ba, bb) = (SolidBoxes::new(a), SolidBoxes::new(b));
     if let Some(out) = without_coincident(ctx, a, &ba, b, &bb, op, facts)? {
@@ -374,7 +383,7 @@ fn combined_as(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<B
     };
     let (na, nb) = (near(&ba, &bb), near(&bb, &ba));
     if na.iter().chain(&nb).all(|&n| n) {
-        return combine(ctx, a, b, op, facts);
+        return combine(ctx, a, b, op, facts, apart);
     }
     let pick = |boxes: &SolidBoxes, n: &[bool], want: bool| -> Vec<SolidId> {
         boxes
@@ -391,7 +400,8 @@ fn combined_as(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<B
         Brep::new()
     } else {
         let (sa, sb) = (copy_solids(a, &near_a), copy_solids(b, &near_b));
-        combine(ctx, &sa.0, &sb.0, op, &follow(facts, Some(&sa), Some(&sb)))?
+        let facts = follow(facts, Some(&sa), Some(&sb));
+        combine(ctx, &sa.0, &sb.0, op, &facts, apart)?
     };
     match op {
         Op::Union => {
@@ -720,10 +730,13 @@ fn copy_shells<'a>(x: &Brep, groups: impl IntoIterator<Item = (&'a [ShellId], us
     (out, edges, face_ids, verts)
 }
 
-fn combine(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep> {
+/// The boolean of `a` and `b`, solids that all come near one of the other's; `apart` as
+/// [`Work::apart`].
+fn combine(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known, apart: bool) -> Result<Brep> {
     ctx.poll()?;
     let mut w = Work::new([a, b]);
     w.ctx = ctx;
+    w.apart = apart;
     if w.many_pairs() {
         w.find_near();
     }
@@ -847,6 +860,11 @@ struct Work<'a> {
     meetings: HashMap<usize, Vec<(usize, usize, f64)>>,
     /// Which faces and edges of the two inputs come near each other; every pair where unknown.
     near: Option<near::Near>,
+    /// Whether two branches of a face pair's intersection that cross to within the tolerance are
+    /// taken where they are, passing each other ([`ssi::passing`]).
+    apart: bool,
+    /// Whether there are any such branches, where `apart` asks.
+    parted: bool,
 }
 
 /// How many face pairs, or edge pairs, with overlapping boxes make [`near::Near`] worth building.
@@ -1248,6 +1266,8 @@ impl<'a> Work<'a> {
             unplaced: HashMap::default(),
             meetings: HashMap::default(),
             near: None,
+            apart: false,
+            parted: false,
         };
         for &side in sides {
             let (vs, es) = breps[side].tolerant();
@@ -1672,6 +1692,9 @@ impl<'a> Work<'a> {
     fn finish(mut self, op: Op, facts: &Known) -> Result<Brep> {
         self.take_facts(facts)?;
         self.meet()?;
+        if self.apart && !self.parted {
+            return Err(Error::Numerical("no two branches pass each other".into()));
+        }
         self.ctx.poll()?;
         self.split_curves();
         self.imprint_on_faces();
@@ -2892,8 +2915,16 @@ impl<'a> Work<'a> {
                 let given = self.cuts.get(&(fa, fb)).cloned();
                 let found = match given {
                     Some((curves, points)) => Ok(Ssi::Curves { curves, points }),
-                    None => ssi::intersect_in(ctx, Some(faces), sa, sb, &region, &mut seeds)
-                        .map(|r| ssi::through(r, sa, sb, &region, known.copied())),
+                    None => ssi::intersect_in(ctx, Some(faces), sa, sb, &region, &mut seeds).map(
+                        |found| {
+                            let parted = self
+                                .apart
+                                .then(|| ssi::passing(&found, sa, sb, &region))
+                                .flatten();
+                            self.parted |= parted.is_some();
+                            parted.unwrap_or(found)
+                        },
+                    ),
                 };
                 match found {
                     Ok(r) => r,
@@ -3184,17 +3215,9 @@ impl<'a> Work<'a> {
                 }
                 out.push((t, vi, d));
                 // A curve that crosses itself, as where a plane cuts a swept sheet trimmed where
-                // it runs into itself, passes such a vertex twice, as does a loop at its corner,
-                // and one drawn in to a waist narrower than the vertex reaches. The second place
-                // may be where a closed curve starts and ends, from either side of it.
+                // it runs into itself, passes such a vertex twice, as does a loop at its corner.
                 let gap = 1e-3 * (base.range.1 - base.range.0);
-                let mut seam: Option<(f64, f64)> = None;
-                // Round a closed curve, what lies within the gap of one end lies past the other.
-                let round = if base.closed && !corner { gap } else { 0.0 };
-                let (start, end) = (t - base.range.0, base.range.1 - t);
-                let after = base.range.0 + (round - end).max(0.0);
-                let before = base.range.1 - (round - start).max(0.0);
-                for (lo, hi) in [(after, t - gap), (t + gap, before)] {
+                for (lo, hi) in [(base.range.0, t - gap), (t + gap, base.range.1)] {
                     if hi - lo <= gap {
                         continue;
                     }
@@ -3205,18 +3228,7 @@ impl<'a> Work<'a> {
                         hi - t2 > 0.5 * gap || (corner && hi == base.range.1 && base.v1.is_none());
                     if d2 <= within && from && to {
                         out.push((t2, vi, d2));
-                    } else if d2 <= within
-                        && base.closed
-                        && (t2 - base.range.0).min(base.range.1 - t2) <= 0.5 * gap
-                        && seam.is_none_or(|x| d2 < x.1)
-                    {
-                        seam = Some((t2, d2));
                     }
-                }
-                if let Some((t2, d2)) = seam
-                    && start.min(end) > 2.0 * gap
-                {
-                    out.push((t2, vi, d2));
                 }
             }
         }

@@ -145,8 +145,8 @@ to 1e-3 rad it was often refused, as were a union and an intersection, with an
 edge that "would be used by 1 faces". The cut's round and the wall's touch there
 but for a small fraction of the tolerance, and their intersection was taken to
 cross itself at that point, where its two branches pass each other up to a few
-tenths of a micron apart. A corner of the solids that lies on one of them now
-says so.
+tenths of a micron apart. A boolean refused with them crossing is now tried again
+with them passing each other.
 
 A spline's bounding box now takes in an extreme that falls on one of its knots,
 as the crown of a symmetric spline through a point there does: rounding could

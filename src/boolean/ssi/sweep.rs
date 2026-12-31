@@ -108,20 +108,18 @@ fn at(f: &dyn Family, theta: f64, sheet: f64, corr: f64) -> Point3 {
     mid + dir * (sheet * (h2 - corr).max(0.0).sqrt())
 }
 
-/// The meeting point at `θ`, `s` of the way along an arc in [0, 1], with the squared half chords
-/// `corrs` of the nodes at its two ends taken out where the chord is as short as theirs, and less
-/// in proportion as it grows: a node's margin within the tolerance but not zero leaves a chord
-/// there that the branches must close, and taking the same amount out all along moves a point near
-/// the arc's middle along its member by about `corr / 2√h2`, off the other surface by as much as
-/// the margin itself. Where the members at a node miss, its `corr` is less than zero, and taken
-/// out it opens the chords beside the node, which the two branches would otherwise run along
-/// together until the members meet.
-fn at_closed(f: &dyn Family, theta: f64, sheet: f64, corrs: [f64; 2], s: f64) -> Point3 {
+/// The meeting point at `θ` with the squared half chords `corrs` of the arc's nodes taken out
+/// where the chord is as short as theirs, and less in proportion as it grows: a node's margin
+/// within the tolerance but not zero leaves a chord there that the branches must close, and taking
+/// the same amount out all along moves a point near the arc's middle along its member by about
+/// `corr / 2√h2`, off the other surface by as much as the margin itself.
+fn at_closed(f: &dyn Family, theta: f64, sheet: f64, corrs: [f64; 2]) -> Point3 {
     let h2 = f.chord(theta).2;
-    let [c0, c1] = corrs.map(|c| c * (c.abs() / h2.max(c.abs()).max(f64::MIN_POSITIVE)));
-    // Each at its own end in full and at the other not at all, level at both.
-    let w = s * s * (3.0 - 2.0 * s);
-    at(f, theta, sheet, c0 + (c1 - c0) * w)
+    let corr = corrs
+        .iter()
+        .map(|&c| if h2 > c { c * (c / h2) } else { c })
+        .fold(0.0, f64::max);
+    at(f, theta, sheet, corr)
 }
 
 struct Out {
@@ -234,7 +232,7 @@ impl Out {
         {
             let m = 0.5 * (t0 + t1);
             for sheet in [1.0, -1.0] {
-                self.points.push(at_closed(f, m, sheet, [h0, h0], 0.0));
+                self.points.push(at_closed(f, m, sheet, [h0, h0]));
             }
             self.arc(f, (t0, m), (k0, End::Split(h0)), (a, b))?;
             return self.arc(f, (m, t1), (End::Split(h0), k1), (a, b));
@@ -255,7 +253,7 @@ impl Out {
             }
         }
         for sheet in [1.0, -1.0] {
-            let sample = |s: f64| at_closed(f, theta(s), sheet, [c0, c1], s);
+            let sample = |s: f64| at_closed(f, theta(s), sheet, [c0, c1]);
             self.fit(&sample, (0.0, 1.0), false, a, b)?;
         }
         Ok(())
@@ -322,6 +320,7 @@ fn solve(
             let node = |e: f64| -> i8 {
                 let m = margin(f, e);
                 let snapped = node_snap(m);
+                // At a margin of nothing they touch, and no member turns tangent beside the end.
                 if snapped != 0 || !apart || m == 0.0 {
                     return snapped;
                 }
@@ -415,15 +414,9 @@ impl Family for GeneratorsCylinder {
         let h = self.axis - a1 * self.axis.dot(a1);
         let hh = h.norm2();
         let t0 = -g.dot(h) / hh;
-        // `r² − d²`, `d = δ + R·cos θ` the generator's distance from the other's axis, each factor
-        // from its value at the end of θ where it can be next to nothing and what θ adds to it:
-        // near an end where the surfaces all but touch the cosine rounds away how the chord grows,
-        // which has a root taken of it.
-        let (r, own) = (self.other.radius, self.radius);
-        let (sin, cos) = (0.5 * theta).sin_cos();
-        let near = r - (self.delta + own) + 2.0 * own * sin * sin;
-        let far = r + (self.delta - own) + 2.0 * own * cos * cos;
-        (base + self.axis * t0, self.axis, near * far / hh)
+        let d = (self.delta + self.radius * theta.cos()).abs();
+        let r = self.other.radius;
+        (base + self.axis * t0, self.axis, (r - d) * (r + d) / hh)
     }
 
     fn member(&self, _: f64) -> Option<Curve> {
@@ -655,8 +648,8 @@ fn generators_cylinder(b: &Cylinder, other: &Cylinder) -> Option<GeneratorsCylin
 /// cylinders whose axes are not parallel, a cylinder and a sphere off its axis, and a torus against
 /// a plane or a sphere off its axis. `None` for any other pair, or one these do not decide.
 /// The intersection of `a` and `b`, of whose branches only the stretches through `region` are
-/// fitted. Two branches that all but cross end on the point between them, or with `apart` pass
-/// it where the surfaces put them.
+/// fitted. Two branches that cross to within the tolerance end on the point where they do, or
+/// with `apart` pass each other where they are.
 pub(super) fn intersect(a: &Surface, b: &Surface, region: &Aabb, apart: bool) -> Option<Ssi> {
     let run = |f: &dyn Family, other: &Surface| solve(f, other, a, b, region, apart).ok();
     match (a, b) {
@@ -973,65 +966,6 @@ mod tests {
             assert!(p.dist(node).min(q.dist(node)) <= 1e-12);
             for e in [p, q] {
                 assert!(pts.iter().any(|x| x.dist(e) <= 1e-12));
-            }
-        }
-    }
-
-    #[test]
-    fn cylinders_that_all_but_touch_have_branches_that_cross_or_pass_as_asked() {
-        // r 1 about the upright through (0, 1), and r R about the line along x at y = R + g, z = 0,
-        // R 3 and 1. At g = 0 they touch at the origin, where two branches cross. For g > 0 the
-        // second starts g inside the first and the branches pass the origin at (±√(2g − g²), g, 0);
-        // for g < 0 it starts |g| outside, and they pass at (0, 0, ±√(2R|g| − g²)): 1e-5 mm off or
-        // more for |g| = 5e-11, where the margin is far within the tolerance. Asked to cross they
-        // do, at the origin alone: there each keeps to its own line, at 30° or more from any of
-        // those points, rather than run along with the other up to them.
-        let all = Aabb {
-            min: Vec3::new(-9.0, -9.0, -9.0),
-            max: Vec3::new(9.0, 9.0, 9.0),
-        };
-        let small = cyl([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 1.0);
-        let gaps = [0.0, 5e-11, -5e-11, 1e-12, -1e-12];
-        for (r, g) in gaps.iter().flat_map(|&g| [(3.0, g), (1.0, g)]) {
-            let big = cyl([0.0, r + g, 0.0], [1.0, 0.0, 0.0], r);
-            let tip = if g < 0.0 {
-                Vec3::new(0.0, 0.0, (-2.0 * r * g - g * g).sqrt())
-            } else {
-                Vec3::new((2.0 * g - g * g).sqrt(), g, 0.0)
-            };
-            let other = Vec3::new(-tip.x, tip.y, -tip.z);
-            for (a, b) in [(&small, &big), (&big, &small)] {
-                for apart in [false, true] {
-                    let Some(Ssi::Curves { curves, points }) = intersect(a, b, &all, apart) else {
-                        panic!("no closed form");
-                    };
-                    let off = |p: Vec3| {
-                        let each = curves
-                            .iter()
-                            .map(|c| curve_distance(&c.curve, c.range, p).0);
-                        each.fold(f64::INFINITY, f64::min)
-                    };
-                    for c in &curves {
-                        for i in 0..=256 {
-                            let t = c.range.0 + (c.range.1 - c.range.0) * i as f64 / 256.0;
-                            let p = c.curve.eval(t);
-                            for s in [a, b] {
-                                assert!(signed_distance(s, p).abs() <= tol::LINEAR, "{g} {p:?}");
-                            }
-                        }
-                    }
-                    let crosses = points.iter().any(|p| p.norm() <= 1e-10);
-                    assert_eq!(crosses, g == 0.0 || !apart, "{r} {g} {apart}");
-                    if crosses {
-                        assert!(off(Vec3::ZERO) <= 1e-10, "{g}");
-                        for p in [tip, other] {
-                            assert!(off(p) >= 0.49 * p.norm() - tol::LINEAR, "{g} {}", off(p));
-                        }
-                    } else {
-                        assert!(off(tip).max(off(other)) <= tol::LINEAR, "{g}");
-                        assert!(off(Vec3::ZERO) >= tip.norm() - tol::LINEAR, "{g}");
-                    }
-                }
             }
         }
     }

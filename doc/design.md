@@ -973,16 +973,13 @@ hit is placed on the nearer branch, or on either. So where a curve crosses the e
 hit than `LINEAR` over the sine between them, within which it is not known where it does,
 `place_hits` looks for a crossing as far to the hit's other side too, and each at which its curve is
 not split at a vertex already becomes one. Nearer, as where a blend's round leaves its wall at an
-edge and its curves run off along it, the crossing says nothing of a dip. A closed curve that passes
-one vertex twice, as both ends of a waist narrower than the vertex reaches, is split there twice,
-also where one of the two is where it starts and ends.
+edge and its curves run off along it, the crossing says nothing of a dip.
 
 So the order differs from Jackson's in four places: edge–face meetings are found before edge–edge
 ones but placed after face–face (a grazing meeting is placed where the face pair's curve crosses the
 edge, which is better conditioned); vertex–edge incidence is read by distance when curves are split,
-not before; vertex–face incidence is read only for face pairs that are traced, or whose branches all
-but cross (below); and coincident edges are merged last, as pieces. What face–face takes from the
-steps below it:
+not before; vertex–face incidence is read only for face pairs that are traced; and coincident edges
+are merged last, as pieces. What face–face takes from the steps below it:
 
 - **A vertex on both surfaces where they touch is that touch.** A known vertex (an input's, or one
   an earlier step pooled) that lies on both surfaces, where their normals are parallel within
@@ -1041,10 +1038,7 @@ number never overrides what topology or a closed form already decided (Sugihara 
 1. **Facts.** What the inputs' topology or the operation states: an edge lying on a face (found by
    `pierce` or handed over as a [`Facts`](../src/topo/facts.rs) entry) bounds the face pair's
    contact along it, and a pair's curve that runs along such an edge all the way is dropped,
-   whichever layer below produced it. A known vertex on both surfaces near a point where their
-   branches cross to within the tolerance says whether they do: off the crossing branches and on
-   them as they pass each other, it is a point of the intersection, and they pass
-   (`ssi::through`, [Analytic contact](#analytic-contact)).
+   whichever layer below produced it.
 2. **Exact classification.** A pair with a closed form ([Analytic contact](#analytic-contact))
    decides crossing, touching at a point, tangency along a curve or coincidence from distances in
    closed form. It never asks for seeds, so nothing numeric below runs for it.
@@ -1246,23 +1240,21 @@ asymptote, and each is given the parameter in which it starts and ends at unit s
 parameter is close to arc length and the first derivative is continuous across the double knots.
 The fitted curve remains only where a middle weight would not be positive.
 
-A node's margin less than zero, where the members there just miss, is taken out in the same way,
-which opens the chords beside the node: left at nothing until the members meet, the two branches
-would run along one line up to there. And a margin far within half `LINEAR` still parts the branches
-by far more than itself, as the gap between the surfaces grows as the square of the distance: two
-cylinders of radius r and R that touch but for a margin `m` have branches that pass `√(2rm)` or
-`√(2Rm)` to either side of the point between them. A round of 1 mm that leaves its wall at a kink of
-1e-5 rad runs 5e-11 mm past a cylinder tangent to the wall, and their branches pass 2e-5 mm apart.
-Bent onto a node between them they are within the tolerance of both surfaces all the same, and where
-nothing else meets there either will do. But the edge where the wall and the round meet crosses one
-of the branches there, at a vertex the bent one misses, and a curve not split at the vertex leaves
-the wall's new edge used by one face. No distance tells the two apart: cylinders that do touch,
-turned and moved off the origin, have margins as large by rounding. A vertex does. So `ssi::through`
-asks, once a pair has nodes, whether a known vertex on both surfaces is off every branch by more
-than `LINEAR`, so that none would be split there, and where one is, works the pair out again with
-nodes only where the branches' nearest points are within half `LINEAR` of them (two cylinders of one
-radius then as any other two, not as two ellipses). It keeps that where such a vertex is on a branch
-and less than half as far from it as before.
+A margin far within half `LINEAR` still parts the branches by far more than itself, as the gap
+between the surfaces grows as the square of the distance: two cylinders of radius r and R that touch
+but for a margin `m` have branches that pass `√(2rm)` or `√(2Rm)` to either side of the point between
+them. A round of 1 mm that leaves its wall at a kink of 1e-5 rad runs 5e-11 mm past a cylinder
+tangent to the wall, and their branches pass 2e-5 mm apart. Bent onto a node between them they are
+within the tolerance of both surfaces all the same, and most often that is the better answer, as no
+two edges then run closer together than the tolerance. But the edge where the wall and the round
+meet crosses one of the branches there, at a vertex the bent one can miss, and a curve not split at
+the vertex leaves the wall's new edge used by one face. No distance tells the two apart beforehand:
+cylinders that do touch, turned and moved off the origin, have margins as large by rounding. So the
+boolean takes the branches to cross, and where that is refused however else it is tried again (seams
+turned, grazing shapes snapped onto one surface) makes one more attempt with `Work::apart`: there a
+node stays only where the branches' nearest points are within half `LINEAR` of it (`ssi::passing`),
+two cylinders of one radius being then as any other two, not two ellipses. An attempt that parts no
+branches ends once the faces are intersected.
 
 A spline surface swept by a steady motion keeps, in a private field, the curve it was swept from
 and the motion ([`geom/steady.rs`](../src/geom/steady.rs)): a line and how fast a point turns about
