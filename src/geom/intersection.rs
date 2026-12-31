@@ -964,8 +964,20 @@ impl IntersectionCurve {
         // the trace is held by the boundary or by the walk. Moving the
         // fit toward the intersection of the extended tangent planes
         // can pull it off the patch or across the contact band.
-        let splines = if let (Surface::Nurbs(x), Surface::Nurbs(y)) = (&a, &b) {
-            let at_side = |s: &super::NurbsSurface, uv: Vec2, p: Point3| {
+        // Near the crown of a ring a cut can be close to both
+        // surfaces yet many tolerances from either intersection.
+        let check_across = match (&a, &b) {
+            (Surface::Nurbs(_), Surface::Nurbs(_)) => true,
+            (Surface::Nurbs(_), Surface::Torus(t)) | (Surface::Torus(t), Surface::Nurbs(_)) => {
+                t.major > t.minor
+            }
+            _ => false,
+        };
+        let splines = check_across && {
+            let at_side = |surface: &Surface, uv: Vec2, p: Point3| {
+                let Surface::Nurbs(s) = surface else {
+                    return false;
+                };
                 let ((u0, u1), (v0, v1)) = s.domain();
                 (s.u_period().is_none()
                     && [u0, u1]
@@ -993,11 +1005,9 @@ impl IntersectionCurve {
                 }
                 let p = points[i];
                 let end = !closed && (i == 0 || i + 1 == points.len());
-                (end && (at_side(x, u, p) || at_side(y, v, p)))
+                (end && (at_side(&a, u, p) || at_side(&b, v, p)))
                     || p.dist(*start.get_or_insert(p)).powi(2) >= tol::LINEAR * tol::RESOLVED
             })
-        } else {
-            false
         };
         let across = |n: &Node| {
             let foot = |s: &Surface, w: Vec2| (s.eval(w.x, w.y), s.normal(w.x, w.y));
@@ -1982,6 +1992,42 @@ mod tests {
                             assert!(y.c.iter().zip(z.c).all(|(u, v)| u.hypot(v) <= tol::LINEAR));
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shallow_ring_section_follows_each_circle() {
+        use crate::geom::{NurbsSurface, Torus};
+        let ring = Surface::Torus(Torus {
+            frame: Frame::WORLD,
+            major: 2.,
+            minor: 1.,
+        });
+        // At height z the radii are 2 ± sqrt(1 − z²).
+        let z = (1. - 1e-6_f64).sqrt();
+        let k = vec![0., 0., 1., 1.];
+        let net = [1.5, 2.5]
+            .into_iter()
+            .flat_map(|x| [0., 1.].map(move |y| Vec3::new(x, y, z)))
+            .collect();
+        let plane = Surface::Nurbs(Box::new(
+            NurbsSurface::new((1, 1), (k.clone(), k), (2, 2), net, None).unwrap(),
+        ));
+        for r in [1.999_f64, 2.001] {
+            let points = [0.1, 0.3, 0.5, 0.7, 0.9].map(|y| Vec3::new((r * r - y * y).sqrt(), y, z));
+            for (a, b) in [(&ring, &plane), (&plane, &ring)] {
+                let c = IntersectionCurve::fit(&points, a.clone(), b.clone(), false)
+                    .unwrap()
+                    .approx;
+                let (lo, hi) = c.domain();
+                for i in 0..=1024 {
+                    let p = c.eval(lo + (hi - lo) * f64::from(i) / 1024.);
+                    assert!(
+                        (p.x.hypot(p.y) - r).hypot(p.z - z) <= tol::LINEAR,
+                        "{p:?} at radius {r}"
+                    );
                 }
             }
         }
