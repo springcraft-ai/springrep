@@ -4285,6 +4285,73 @@ impl<'a> Work<'a> {
         Ok((regions, made, intact))
     }
 
+    // Two bounded spline surfaces may share only part of each, so neither
+    // whole face lies on the other carrier. After splitting, look for the
+    // same rim on opposite sides. A ray from the shared patch cannot
+    // decide which side of it holds material.
+    fn shared_patches(
+        &self,
+        frags: &[Vec<Vec<Vec<Trim>>>],
+    ) -> Result<HashMap<(usize, usize), usize>> {
+        let mut rims = HashMap::default();
+        let mut partners = HashMap::default();
+        for (fi, pieces) in frags.iter().enumerate() {
+            let face = &self.faces[fi];
+            if pieces.len() < 2 || !matches!(face.dom.surface, Surface::Nurbs(_)) {
+                continue;
+            }
+            self.ctx.poll()?;
+            for (k, loops) in pieces.iter().enumerate() {
+                let [rim] = loops.as_slice() else { continue };
+                // Opposed faces run around their common patch in opposite
+                // directions. Compare the uses in the first body's sense.
+                let mut key: Vec<_> = rim
+                    .iter()
+                    .map(|tr| (tr.piece, tr.forward ^ (face.side != 0)))
+                    .collect();
+                key.sort_unstable();
+                if key.is_empty() || key.windows(2).any(|p| p[0].0 == p[1].0) {
+                    continue;
+                }
+                let Some((g, j)) = rims.insert(key, (fi, k)) else {
+                    continue;
+                };
+                let other = &self.faces[g];
+                if face.side == other.side || self.coincident.contains(&(g, fi)) {
+                    continue;
+                }
+                let piece = |i: usize, n: usize| {
+                    let d = &self.faces[i].dom;
+                    Domain::sampled(
+                        d.surface.clone(),
+                        d.reversed,
+                        frags[i][n].clone(),
+                        &self.sampler,
+                    )
+                };
+                let (a, b) = (piece(fi, k), piece(g, j));
+                let opposed = |a: &Domain, b: &Domain| {
+                    let Some(uv) = a.interior_point() else {
+                        return false;
+                    };
+                    let Where::Inside(q) = b.locate(a.surface.eval(uv.x, uv.y)) else {
+                        return false;
+                    };
+                    a.outward(uv).dot(b.outward(q)) < 0.
+                };
+                if opposed(&a, &b)
+                    && opposed(&b, &a)
+                    && imprint::lies_on(self.ctx, &a, &b.surface)?
+                    && imprint::lies_on(self.ctx, &b, &a.surface)?
+                {
+                    partners.insert((fi, k), g);
+                    partners.insert((g, j), fi);
+                }
+            }
+        }
+        Ok(partners)
+    }
+
     /// Step 4: each piece of face classified and kept or dropped.
     fn select(
         &self,
@@ -4306,6 +4373,7 @@ impl<'a> Work<'a> {
             bb
         });
         let mut kept: Vec<OutFace> = Vec::new();
+        let shared = self.shared_patches(&frags)?;
         let groups = self.clear_groups();
         let mut group_class: HashMap<usize, Class> = HashMap::default();
         for (fi, pieces) in self
@@ -4325,11 +4393,15 @@ impl<'a> Work<'a> {
             } else {
                 group.and_then(|g| group_class.get(&g).copied())
             };
-            for loops in pieces {
+            for (k, loops) in pieces.into_iter().enumerate() {
                 // A face apart from the other solid, or clear of it, is on one side of it whole,
                 // and no contact, slit or tangent meeting the checks below look for can involve
                 // it: kept or dropped without a domain.
-                if let Some(class) = known {
+                let contact = shared.get(&(fi, k)).map(|&partner| Class::On {
+                    same: false,
+                    partner,
+                });
+                if let Some(class) = contact.or(known) {
                     let Some((flip, _)) = choose(op, face.side, class) else {
                         continue;
                     };
