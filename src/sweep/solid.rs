@@ -20,9 +20,28 @@ pub use motion::Motion;
 
 use crate::{Error, Result, ctx::Ctx, error::invalid, topo::Brep};
 
-/// The solid `body` passes through as `motion` carries it, `τ` from 0 to 1: the union of
-/// `M(τ)·body`. The faces the body's faces are cut from keep their names; each face a curve sweeps
-/// is `feature.side`.
+/// Builds the union of all positions of `body` under `motion`, including both endpoints.
+/// Faces cut from the body's faces keep their names. A face swept by a curve is `feature.side`.
+///
+/// Supply one solid without internal voids. The sweep checks the assembled boundary
+/// against the motion independently. Very short edges can make that check expensive.
+/// The operation returns an error if it cannot construct or verify the solid.
+///
+/// Sliding a ball makes a capsule. Its two ends together have the volume of the ball:
+///
+/// ```
+/// use springrep::{math::{Frame, Vec3}, measure, primitive, sweep::{self, Motion}};
+/// use std::f64::consts::PI;
+///
+/// # fn main() -> springrep::Result<()> {
+/// let ball = primitive::sphere(&Frame::WORLD, 1.5, "ball")?;
+/// let travel = Vec3::new(3., -2., 4.);
+/// let capsule = sweep::solid(&ball, &Motion::Slide(travel), "travel")?;
+/// let expected = measure::volume(&ball) + PI * 1.5_f64.powi(2) * travel.norm();
+/// assert!((measure::volume(&capsule) / expected - 1.).abs() < 1e-9);
+/// # Ok(())
+/// # }
+/// ```
 pub fn solid(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
     twins::solid(&Ctx::NONE, body, motion, feature)
 }
