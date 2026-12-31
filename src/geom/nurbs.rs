@@ -6698,28 +6698,39 @@ pub(crate) mod tests {
             [d, uv.x, uv.y].map(f64::to_bits)
         };
         let expected = points.map(|p| read(&fresh, turn.point(p)));
-        let barrier = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
-            for (i, p) in points.into_iter().enumerate() {
-                let (surface, sync) = (&moved, &barrier);
-                scope.spawn(move || {
-                    let nets = surface.bound_nets(i);
-                    sync.wait();
-                    let check = BoundNets::of(&surface.beziers()[i]);
-                    let bits = |n: &BoundNets| {
-                        n.grad()
-                            .iter()
-                            .flatten()
-                            .chain(&n.qq)
-                            .chain([&n.w])
-                            .flat_map(|net| net.c.iter().map(|x| x.to_bits()))
-                            .collect::<Vec<_>>()
-                    };
-                    assert_eq!(bits(&nets), bits(&check));
-                    assert_eq!(read(surface, turn.point(p)), expected[i]);
-                });
+        let verify = |i: usize, nets: &BoundNets| {
+            let check = BoundNets::of(&moved.beziers()[i]);
+            let bits = |n: &BoundNets| {
+                n.grad()
+                    .iter()
+                    .flatten()
+                    .chain(&n.qq)
+                    .chain([&n.w])
+                    .flat_map(|net| net.c.iter().map(|x| x.to_bits()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bits(nets), bits(&check));
+            assert_eq!(read(&moved, turn.point(points[i])), expected[i]);
+        };
+        if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                for i in 0..2 {
+                    let (surface, sync, verify) = (&moved, &barrier, &verify);
+                    scope.spawn(move || {
+                        let nets = surface.bound_nets(i);
+                        sync.wait();
+                        verify(i, &nets);
+                    });
+                }
+            });
+        } else {
+            // Hold both readers across eviction even without worker threads.
+            let readers = [0, 1].map(|i| moved.bound_nets(i));
+            for (i, nets) in readers.iter().enumerate() {
+                verify(i, nets);
             }
-        });
+        }
         assert!(Arc::ptr_eq(&held, &original.bound_nets(0)));
         assert_ne!(held.centre, moved.bound_nets(0).centre);
         for (i, p) in points.into_iter().enumerate() {
