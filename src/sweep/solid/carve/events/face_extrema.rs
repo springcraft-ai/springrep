@@ -15,6 +15,35 @@ enum LowerEnd {
 }
 
 impl Band {
+    // On the upper cylindrical flank below the shaft, seek an
+    // interior maximum with x>0 and 0<Y<b. The opposite radial
+    // end at Y>b can meet a motion stop without an interior witness.
+    // It is handled separately and cannot block this root search.
+    fn face_stationary(&self, rho: f64, z: f64, path: [[f64; 2]; 2]) -> Option<[Iv; 3]> {
+        let p = Iv::point;
+        if !(self.taper == 0.
+            && self.b > 0.
+            && rho > self.b
+            && z < self.h
+            && path[0][1] > path[0][0]
+            && path[1][0] > path[1][1])
+        {
+            return None;
+        }
+        let x = p(rho).sqr().sub(p(self.b).sqr()).sqrt()?;
+        let stop = angle(x, p(self.b))?;
+        let chart = Iv::new(0., stop.hi);
+        let projected =
+            self.projected_in(chart, rho, z, path, crate::tol::ANGULAR, super::super::MOST)?;
+        let candidates = projected
+            .ends
+            .iter()
+            .filter(|e| e.right && e.owners[3])
+            .collect::<Vec<_>>();
+        let (alpha, spin, world, radial) = self.contact_root(rho, z, path, &candidates)?;
+        (!radial && alpha.lo > 0. && alpha.hi < stop.lo).then_some([alpha, spin, world])
+    }
+
     // On the cylindrical tip put q=-t, Y=b-t, x²=rho²-Y²,
     // a²=T²-t². The upper phase derivative in q there is
     // F=(N-Y/rise)/x + m*t/T - a/T². As the section widens,
@@ -273,6 +302,41 @@ fn the_upper_flank_leaves_the_tip_at_a_stationary_contact() {
     assert!(band.face_switch(25., 2., Iv::point(20.)).is_none());
     band.along.hi = 24.;
     assert!(band.face_switch(25., 2., ratio).is_none());
+}
+
+#[test]
+fn a_radial_stop_does_not_block_the_opposite_stationary_contact() {
+    // At height -4 the radius-six tip reaches q=sqrt(20).
+    // Set the flank intercept so this point meets a time stop.
+    let q = 20_f64.sqrt();
+    let x = (25_f64.powi(2) - (10. + q).powi(2)).sqrt();
+    let intercept = x - (-4_f64).atan2(q) - 3. * TAU + 2. * 0.25;
+    let band = Band {
+        turns: 0,
+        b: 10.,
+        h: 0.,
+        along: Iv::new(0., 26.),
+        across: Iv::new(-1., 2.),
+        base: 4.,
+        taper: 0.,
+        rise: 1.,
+        flanks: [[-1., 4. / 15.], [intercept, -0.25]],
+    };
+    let path = [[0., TAU], [0., -TAU / 7.]];
+    let (_, radial) = band.face_radial(25., q, false, path).unwrap();
+    let [start, finish] = radial.images.as_slice() else {
+        panic!()
+    };
+    assert!(!start.interior && !finish.interior);
+    assert_eq!((start.turn, finish.turn), (3, 4));
+    // At q=-3, Y=N=7, x=24, r=5. The phase derivative is
+    // zero strictly inside the flank, at radial offset one.
+    let spin = (-4_f64).atan2(-3.) - 24. - 1. + 4. / 15. + 5. * TAU;
+    let phi = 7_f64.atan2(24.) - spin / 7.;
+    let [alpha, time, world] = band.face_stationary(25., -4., path).unwrap();
+    assert!(alpha.holds_inside(Iv::point(7_f64.atan2(24.))));
+    assert!(time.holds_inside(Iv::point(spin)) && world.holds_inside(Iv::point(phi)));
+    assert!(band.face_stationary(25., -7., path).is_none());
 }
 
 #[test]
