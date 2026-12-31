@@ -11,6 +11,38 @@ enum Crossing {
     Angular { right: bool },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Exposure {
+    Exposed,
+    Buried,
+}
+
+#[test]
+fn a_flank_between_two_witnesses_can_still_be_unresolved() {
+    let p = Iv::point;
+    let window = Iv::new(-1., 1.);
+    let step = crate::tol::ANGULAR;
+    let mut arcs = Arcs {
+        removed: vec![Iv::new(-0.5, -step / 2.), Iv::new(step / 2., 0.5)],
+        possible: vec![Iv::new(-0.5, 0.5)],
+    };
+    for right in [true, false] {
+        assert_eq!(arcs.flank(window, p(0.), step, right), None);
+        let end = p(if right { 0.5 } else { -0.5 });
+        assert_eq!(
+            arcs.flank(window, end, step, right),
+            Some(Exposure::Exposed)
+        );
+        assert_eq!(arcs.flank(window, end, step, !right), None);
+    }
+    arcs.removed.clone_from(&arcs.possible);
+    assert_eq!(
+        arcs.flank(window, p(0.), step, true),
+        Some(Exposure::Buried)
+    );
+    assert_eq!(arcs.flank(Iv::new(-step, step), p(0.), step, true), None);
+}
+
 impl PlacedStock<'_> {
     // Bound a change of cutter occupancy within LINEAR of every
     // placed image of this contact. Keep the union of all finite turns
@@ -58,8 +90,9 @@ impl PlacedStock<'_> {
             }
             Crossing::Angular { right } => {
                 let arcs = self.arcs(r, h, window)?;
-                let step = p(if right { delta } else { -delta });
-                probe(angle.sub(step), &arcs, true) && probe(angle.add(step), &arcs, false)
+                self.shifts.iter().all(|&shift| {
+                    arcs.flank(window, angle.add(p(shift)), delta, right) == Some(Exposure::Exposed)
+                })
             }
         };
         hit.then_some(())
@@ -67,6 +100,30 @@ impl PlacedStock<'_> {
 }
 
 impl Arcs {
+    // Compare one placed image with the union of all finite cuts.
+    // The two probes bracket a change, without counting roots between
+    // them. Burial needs a single witnessed span covering the interval.
+    fn flank(&self, window: Iv, image: Iv, delta: f64, right: bool) -> Option<Exposure> {
+        if !(finite(window) && finite(image) && delta > 0. && delta.is_finite()) {
+            return None;
+        }
+        let step = Iv::point(if right { delta } else { -delta });
+        let inside = image.sub(step);
+        let outside = image.add(step);
+        let strip = inside.hull(outside);
+        if !window.holds_inside(strip) {
+            return None;
+        }
+        let cut = self.removed.iter().find(|q| q.holds_inside(inside))?;
+        if cut.holds_inside(strip) {
+            Some(Exposure::Buried)
+        } else if self.possible.iter().all(|q| q.meet(outside).is_none()) {
+            Some(Exposure::Exposed)
+        } else {
+            None
+        }
+    }
+
     // Bracket both ends of every cut, in increasing azimuth. The
     // window must start and end in clear material. Each possible
     // component must contain exactly one witnessed component with

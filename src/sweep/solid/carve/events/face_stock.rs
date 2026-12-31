@@ -88,6 +88,26 @@ fn an_annulus_can_meet_only_the_outer_part_of_a_thread() {
     let full = Iv::new(0., TAU);
     assert!(face.cut(21.5, -6., full).unwrap().possible.is_empty());
     assert!(!face.cut(21.5, -5.249, full).unwrap().removed.is_empty());
+    let (band, _) = Band::away_from_ends(&tool, axis, face.radii, face.heights).unwrap();
+    let sep = axis.z + 5.249;
+    let t = (6.25_f64.powi(2) - sep * sep).sqrt();
+    let (height, contact) = band.face_radial(21.5, t, false, face.path).unwrap();
+    assert!(!contact.images.is_empty());
+    for image in contact.images {
+        let states = face.flank_images(21.5, height, image.angle, false).unwrap();
+        assert_eq!(states, vec![Exposure::Exposed; shifts.len()]);
+    }
+    for right in [false, true] {
+        let (height, contact) = band.face_radial(21.5, 0., right, face.path).unwrap();
+        assert!(!contact.images.is_empty());
+        for image in contact.images {
+            face.first_touch(21.5, height, image.angle).unwrap();
+            assert!(
+                face.first_touch(21.5, height, image.angle.add(Iv::point(TAU / 30.)))
+                    .is_none()
+            );
+        }
+    }
     assert!(face.cut(20., -6., full).is_none());
     let whole = face.radii;
     let bottom = Iv::new(0., 0.5);
@@ -327,6 +347,63 @@ impl<'a> FaceStock<'a> {
             outer,
             lower,
         })
+    }
+
+    // Pay the entire displacement to the chosen section before
+    // bracketing a change in cutter occupancy. The caps are separate.
+    fn probe_window(&self, rho: f64, height: Iv, angle: Iv) -> Option<(f64, f64, Iv)> {
+        let p = Iv::point;
+        if !finite(angle) || !finite(height) || !rho.is_finite() || rho <= 0. {
+            return None;
+        }
+        let z = height.mid().clamp(self.heights.lo, self.heights.hi);
+        let room = p(crate::tol::LINEAR).sub(p(height.sub(p(z)).mag())).lo;
+        if room <= 0. {
+            return None;
+        }
+        let mut bounds = p(*self.shifts.first()?);
+        for &shift in self.shifts {
+            bounds = bounds.hull(p(shift));
+        }
+        let delta = p(room).div(p(rho))?.lo;
+        let window = angle.add(bounds).spread(delta).spread(delta);
+        Some((z, room, window))
+    }
+
+    // At coalescing radial roots an angular probe can miss the cut.
+    // Test above and below the proposed contact at fixed azimuth.
+    fn first_touch(&self, rho: f64, height: Iv, angle: Iv) -> Option<()> {
+        let p = Iv::point;
+        let (z, room, window) = self.probe_window(rho, height, angle)?;
+        let low = p(z).sub(p(room)).hi;
+        let high = p(z).add(p(room)).lo;
+        if !(low < z && z < high) {
+            return None;
+        }
+        let before = self.cut(rho, low, window)?;
+        let after = self.cut(rho, high, window)?;
+        self.shifts
+            .iter()
+            .all(|&shift| {
+                let a = angle.add(p(shift));
+                window.holds_inside(a)
+                    && before.possible.iter().all(|q| q.meet(a).is_none())
+                    && after.removed.iter().any(|q| q.holds_inside(a))
+            })
+            .then_some(())
+    }
+
+    // A proposed flank can be buried by another placement. Keep
+    // each verdict in placement order, including across the seam.
+    fn flank_images(&self, rho: f64, height: Iv, angle: Iv, right: bool) -> Option<Vec<Exposure>> {
+        let p = Iv::point;
+        let (z, room, window) = self.probe_window(rho, height, angle)?;
+        let delta = p(room).div(p(rho))?.lo;
+        let arcs = self.cut(rho, z, window)?;
+        self.shifts
+            .iter()
+            .map(|&shift| arcs.flank(window, angle.add(p(shift)), delta, right))
+            .collect()
     }
 
     fn cut(&self, rho: f64, z: f64, window: Iv) -> Option<Arcs> {
