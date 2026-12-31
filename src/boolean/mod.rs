@@ -4028,7 +4028,7 @@ impl<'a> Work<'a> {
         let at = tr.point(tm);
         let near = s.project(at);
         let mid = dom
-            .inside_point(at, near)
+            .inside_projection(at, near)
             .unwrap_or_else(|| dom.shift_point_into(at, near));
         let end = |to: f64| tr.image_from(s, (tm, mid), to);
         // Each end at its vertex's place, where the face's boundary trims end too. Where the cut
