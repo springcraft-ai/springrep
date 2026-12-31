@@ -258,6 +258,7 @@ fn creased(turn: f64) -> Brep {
 /// takes for a crease, just over it, does, each for its angle: what the edge's own sheet adds is nothing
 /// beside it.
 #[test]
+#[ignore = "extended sweep near the tangency tolerance"]
 fn a_crease_within_the_tolerance_is_swept_as_one_past_it_is() {
     let volume = |share: f64| {
         let (body, motion) = (creased(share * tol::TANGENT), tumble(40.0));

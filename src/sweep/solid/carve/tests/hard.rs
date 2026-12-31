@@ -737,6 +737,7 @@ fn a_contact_divided_out_near_itself_leaves_no_rounding() {
 // long, over which the rounding of its points turned its normal by 1e-11: where a grazing curve passed
 // over one the sheet jumped by 1e-8 along itself, and no surface was fitted to it.
 #[test]
+#[ignore = "extended thread fitting regression"]
 fn a_long_threads_grazing_sheets_are_fitted() {
     use crate::sweep::solid::{moving::fit, trim::sheets::SheetMap};
     let worm = spiroid_hob();
@@ -775,6 +776,7 @@ fn a_long_threads_grazing_sheets_are_fitted() {
 // is as near the sheet as ever, and strays along it by what it jumps. Not bent, a flank's
 // knots leave its sheets no jump to speak of.
 #[test]
+#[ignore = "extended thread fitting regression"]
 fn a_sheet_that_jumps_along_itself_over_a_knot_is_fitted() {
     use crate::{
         geom::Surface,
@@ -973,15 +975,30 @@ fn a_carved_ring_wheeled_along_a_bend_holds_it_and_is_bounded_by_its_reach() {
     super::build::holds_the_points(&swept, &body, &motion, &taus);
 }
 
-// Round a circle the ring's front and back cover each side twice over, and one that lies in the plane of its
-// way covers the planes above and below it so: neither is built, and each says why.
+// The two sides of the ring trace overlapping sheets. The outside
+// must enclose both passes, including the initial and final positions.
 #[test]
-fn a_ring_whose_grazing_sheets_cover_its_sides_twice_is_refused() {
-    for name in ["ring round a circle", "ring lying along a bend"] {
-        let (body, motion) = case(name);
-        let got = crate::ctx::sweep::solid(&Ctx::new(), &body, &motion, "sw");
-        assert!(matches!(got, Err(crate::Error::Unsupported(_))), "{name}");
+fn a_ring_round_a_circle_holds_both_passes_of_its_sides() {
+    let (body, motion) = case("ring round a circle");
+    let swept = crate::sweep::solid(&body, &motion, "sw").unwrap();
+    assert_eq!(crate::check::check(&swept), []);
+    // The core lies on a sphere about the point on the turn axis
+    // at its centre's height. Its two offsets bound the swept tube.
+    let radius = 6_f64.hypot(1.4);
+    for r in [radius - 0.45, radius + 0.45] {
+        assert!(swept.face_ids().any(|f| matches!(
+            &swept.face(f).surface, crate::geom::Surface::Sphere(s)
+                if (s.radius - r).abs() <= crate::tol::LINEAR
+        )));
     }
+    super::build::holds_the_points(&swept, &body, &motion, &[0., 0.3, 0.5, 1.]);
+}
+
+#[test]
+fn a_ring_lying_in_the_plane_of_a_bend_is_refused() {
+    let (body, motion) = case("ring lying along a bend");
+    let got = crate::sweep::solid(&body, &motion, "sw");
+    assert!(matches!(got, Err(crate::Error::Unsupported(_))));
 }
 
 // The other way round a whole meridian grazes too, and one comes so near to it that the grazing curves

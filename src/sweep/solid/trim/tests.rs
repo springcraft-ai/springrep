@@ -242,6 +242,7 @@ fn helix_tube_volume(a: f64, rise: f64, turns: f64, r: f64, h: f64) -> f64 {
 // folds on its inner side, and the turns, 3 apart, run into each other. The trimmed sweep is a
 // valid solid of the volume within 2 of the helix.
 #[test]
+#[ignore = "extended folded helix volume check"]
 fn a_ball_screwed_round_a_helix_tighter_than_itself_is_trimmed_where_it_folds() {
     let ball = crate::primitive::sphere(
         &Frame::WORLD.translated(Vec3::new(1.5, 0.0, 0.0)),

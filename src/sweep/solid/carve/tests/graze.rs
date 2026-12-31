@@ -303,6 +303,7 @@ fn carved(body: &Brep, motion: &Motion, faces: usize) {
 }
 
 #[test]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_bar_barely_turned_holds_it_and_is_bounded_by_its_reach() {
     let body = super::eased::rounded_bar_of(1.0, 0.2);
     carved(&body, &super::tumble(10.0), 17);

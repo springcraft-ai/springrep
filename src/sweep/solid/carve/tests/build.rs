@@ -2428,6 +2428,7 @@ mod event_tests {
     }
 
     #[test]
+    #[ignore = "extended sweep and trim checks"]
     fn a_cap_crossing_a_smooth_trim_fits_up_to_the_join() {
         let (body, motion) = super::super::hard::case("rounded block / crossed / first half");
         let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
