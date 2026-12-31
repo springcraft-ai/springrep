@@ -12,11 +12,13 @@ use crate::{
 // Enclose a polynomial spline's value at a native parameter by
 // de Boor's algorithm (A Practical Guide to Splines, ch. X). Work
 // only on the active net. A denominator containing zero gives no
-// answer, as does a point needing extension or a periodic shift.
+// answer, as does a point needing extension. Use the same native
+// parameter as `NurbsSurface::eval` on a periodic patch.
 fn enclosed(n: &NurbsSurface, q: Vec2) -> Option<Iv3> {
-    if n.weights().is_some() || n.u_period().is_some() || n.v_period().is_some() {
+    if n.weights().is_some() {
         return None;
     }
+    let q = n.wrapped(q);
     let span = |k: &[f64], x: f64, degree: usize, count: usize| {
         (k[degree] <= x && x < k[count]).then(|| k.partition_point(|&s| s <= x) - 1)
     };
@@ -279,6 +281,39 @@ pub(super) fn apart(ctx: &Ctx, a: &Domain, b: &Domain) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+#[test]
+fn a_periodic_patch_keeps_the_side_of_the_tube_across_the_seam() {
+    use crate::math::{Frame, Vec3};
+    let t = Torus {
+        frame: Frame::WORLD,
+        major: 2.,
+        minor: 1.,
+    };
+    // The section closes in v. At v = 1/4 the height is zero
+    // and x = 2 + 2u crosses the outer equator at u = 1/2.
+    let pts = [2., 4.]
+        .into_iter()
+        .flat_map(|x| {
+            [(0., -0.5), (0., 0.5), (1., 0.), (0., -0.5)].map(|(y, z)| Vec3::new(x, y, z))
+        })
+        .collect();
+    let n = NurbsSurface::new(
+        (1, 1),
+        (vec![0., 0., 1., 1.], vec![0., 0., 0.5, 0.75, 1., 1.]),
+        (2, 4),
+        pts,
+        None,
+    )
+    .unwrap();
+    let delta = crate::tol::LINEAR * 1e-4;
+    for v in [-0.75, 0.25, 1.25] {
+        let side = |u| tube_side(&n, Vec2::new(u, v), &t);
+        assert_eq!(side(0.5 - delta), Some(true));
+        assert_eq!(side(0.5), None);
+        assert_eq!(side(0.5 + delta), Some(false));
+    }
 }
 
 #[test]
