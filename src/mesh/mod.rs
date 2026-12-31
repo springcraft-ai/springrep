@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use cdt::BOX;
 use predicates::orient;
+pub(crate) use predicates::zero_products;
 
 use crate::{
     Error, Result,
