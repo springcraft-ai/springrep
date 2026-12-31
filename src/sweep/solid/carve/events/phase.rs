@@ -24,6 +24,7 @@ include!("placement.rs");
 include!("displacement.rs");
 include!("stock.rs");
 include!("arcs.rs");
+include!("sectors.rs");
 
 struct Band {
     turns: i32,

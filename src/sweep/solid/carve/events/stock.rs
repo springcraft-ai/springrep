@@ -258,6 +258,16 @@ fn placed_turns_bound_the_cut_on_both_sides_of_first_touch() {
     let radial = p(first + 0.5).spread(pad);
     let cuts = stock.cell_arcs(radial, height, window).unwrap();
     let volume = stock.retained_volume(radial, height).unwrap();
+    let probes = SectorCheck::new(&disk, &tool, &motion, &shifts).unwrap();
+    let uncut = crate::rays::Rays::new(&disk).unwrap();
+    let inside = p(first - 1.).spread(pad);
+    assert_eq!(probes.cell(inside, height, &uncut), Some([1, 0]));
+    assert!(probes.cell(radial, height, &uncut).is_none());
+    assert!(!cuts.removed.is_empty());
+    for &span in &cuts.removed {
+        assert!(probes.sample(radial, height, span, true).is_some());
+        assert!(probes.sample(radial, height, span, false).is_none());
+    }
     assert!(volume.lo > 0. && volume.hi < TAU * radial.mid() * 4. * pad * pad);
     for r in [radial.lo, radial.hi] {
         for z in [height.lo, height.hi] {
