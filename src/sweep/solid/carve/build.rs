@@ -453,6 +453,27 @@ impl FitBorder {
 include!("corner_fit.rs");
 include!("smooth_vertex.rs");
 
+// A polyhedron's translated edges and the intersections of its moving
+// planes are straight. Keep the fitted parameter, including after a
+// corner adjustment, only if the line agrees over the whole interval.
+fn straight_fit(curve: &Curve, length: f64) -> Option<Curve> {
+    let Curve::BSpline(s) = curve else {
+        return None;
+    };
+    let origin = s.control_points()[0];
+    let dir = (*s.control_points().last()? - origin).unit()?;
+    let line = Curve::Line(crate::geom::Line { origin, dir });
+    // In the same basis the line's controls are its values at the
+    // Greville abscissae. The difference lies in the convex hull of
+    // the control differences, since the basis is a partition of unity.
+    let p = s.degree();
+    let agrees = s.control_points().iter().enumerate().all(|(i, q)| {
+        let t = s.knots()[i + 1..=i + p].iter().sum::<f64>() / p as f64;
+        line.eval(t).dist(*q) <= FIT
+    });
+    (agrees && line.eval(length).dist(*s.control_points().last()?) <= FIT).then_some(line)
+}
+
 impl WallCurve {
     /// The edge of what [`Net::edge`] made of it, whose points it takes.
     pub(super) fn drawn(&mut self, (curve, nodes, length): (Curve, Vec<Node>, f64)) -> PieceGeom {
@@ -4579,9 +4600,19 @@ impl<'a> Stock<'a> {
             &|| Some(()),
             &|net, (), c| net.edge(&curves[c], curves[c].ends.map(|v| corners[v].p)),
         )?;
+        let straight = matches!(self.carve.motion, Motion::Slide(_))
+            && net
+                .faces
+                .iter()
+                .all(|f| matches!(f.surface, Surface::Plane(_)))
+            && net.edges.iter().all(|e| matches!(e.curve, Curve::Line(_)));
         let mut pieces = Vec::new();
         for (c, made) in net.curves.iter_mut().zip(made) {
-            pieces.push(c.drawn(made?));
+            let (mut curve, nodes, length) = made?;
+            if straight && let Some(line) = straight_fit(&curve, length) {
+                curve = line;
+            }
+            pieces.push(c.drawn((curve, nodes, length)));
         }
         let found = net.halves().and_then(|mut halves| {
             net.periodic_strips(&mut halves)?;
