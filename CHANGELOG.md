@@ -8,6 +8,16 @@ over the tolerance apart where the lobe turns back, and the cut was dropped: the
 intersection came back as the whole sphere and the union as the whole torus, without an
 error, or the boolean was refused.
 
+`offset_faces` widens a hole until it breaks out through a side or into another hole,
+which leaves a notch or one opening. It was refused as a face moved past the face it
+meets. The hole may be blind, and may be anywhere in the part, but all of the part must
+lie on one side of each plane it opens in: a hole widened under a boss is still refused.
+
+`draft` and `draft_faces` tilt a side into a hole beside it. The result is the part cut
+by the tilted plane: the hole's wall is trimmed, and the hole notches the side. It was
+refused as an invalid result. Several sides can cut holes together, and with `draft` a
+side can lean out below the neutral plane and into a hole above it.
+
 ## 2.7.0
 
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to

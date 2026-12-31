@@ -2215,6 +2215,17 @@ pair of opposite faces, the edge laid either way), up to four corners at once, f
 and the first that moves on from a little past the event is kept. An event that needs more ends
 the move with the error it gave.
 
+A side drafted into a hole beside it is one that needs more: the plane trims the hole's wall, and
+the hole notches the side. Such a draft of planes is cut out instead
+([`sliced.rs`](../src/edit/tweak/sliced.rs)). For each face that turns inward about its hinge, the
+solid's pieces past the new plane that the face is on are taken away. That is the moved solid where
+the faces round it only shrink to meet it. One that would have to grow, as a floor at the foot of a
+wall drawn back, has material beyond the face's old plane beside the edge they share, so a piece
+that reaches past that plane, or holds another face in it, is refused. The pieces are taken from the
+solid as given, so the order of the faces does not matter. A face that runs across the neutral plane
+turns inward on one side only: the solid is split at that plane, each side drafted, and the two
+joined at the section both keep.
+
 ### Growing a solid
 
 `edit::offset` grows a solid by a distance `d`: every point within `d` of it. It first moves every
@@ -2400,6 +2411,13 @@ For a single planar end moving inward, a hole in a perpendicular plane does not 
 move either. The reach check leaves out inner loops whose edges are all convex, keeping the
 outer boundary and the feet of bosses. The slab cuts the actual solid, so the bore trims the
 moved end and can split it in two.
+
+A hole widened until it breaks out through a side, or into another hole, carries its rim off the
+face it opens in or over that face's other loops. Where all of the solid lies on the inner side of
+that face's plane, no material there runs on past the slab's side, so the slab takes just what the
+widened hole does and the reach check leaves such a rim out. Elsewhere (a hole widened under a boss
+on the face) the slab would leave a cave, and the move is refused. So is one that leaves none of the
+widened wall, the solid all within the hole.
 
 ### Faces taken out
 
