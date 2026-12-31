@@ -213,6 +213,7 @@ pub(crate) fn roots(c: &Curve, range: (f64, f64), s: &NurbsSurface) -> Option<Ve
     search(c, range, s, &|_| true, false)
 }
 
+#[cfg(test)]
 /// [`roots`] over the patches of `s` that `keep` holds.
 pub(crate) fn roots_in(
     c: &Curve,
@@ -853,6 +854,7 @@ fn search(
     Some(kept)
 }
 
+#[cfg(test)]
 /// Where two curves pass within the tolerance of each other.
 #[derive(Debug)]
 pub(crate) enum Meet {
@@ -864,6 +866,7 @@ pub(crate) enum Meet {
     Unread,
 }
 
+#[cfg(test)]
 /// A stretch of a curve within the tolerance of another: where the two come nearest, and the
 /// stretch's two ends, each to within the tolerance.
 #[derive(Clone, Copy, Debug)]
@@ -872,6 +875,7 @@ pub(crate) struct Met {
     pub ends: (Point3, Point3),
 }
 
+#[cfg(test)]
 /// Where `c1` over `r1` and `c2` over `r2` pass within the tolerance of each other: the stretches
 /// of the two are halved, the longer first, while their boxes are within the tolerance of each
 /// other, down to a quarter of the tolerance, where the two meet if their middles are within the

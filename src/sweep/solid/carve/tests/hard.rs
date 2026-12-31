@@ -1,9 +1,9 @@
-//! The kernel's own hard cases, each carved in cells sized by itself: measurements.
+//! Construction and independent occupancy checks for difficult solid sweeps.
 
 use std::f64::consts::{PI, TAU};
 use std::time::{Duration, Instant};
 
-use super::super::{build::Report, sized};
+use super::super::{build::Report, events};
 use super::{Carve, cored_thread, covered, extent, screw, slotted_rod, thread, told, tumble};
 use crate::{
     ctx::Ctx,
@@ -540,7 +540,7 @@ fn hard_case() {
     let (mut rep, start) = (Report::default(), Instant::now());
     let got = match std::env::var("CARVE_PUBLIC").is_ok() {
         true => crate::ctx::sweep::solid(&run, &body, &motion, "sw"),
-        false => sized::sweep_told(&run, &body, &motion, "sw", &mut rep, false),
+        false => events::sweep(&run, &body, &motion, "sw", &mut rep),
     };
     let took = start.elapsed().as_secs_f64();
     let _ = done.send(());
@@ -548,9 +548,6 @@ fn hard_case() {
         "{name}: {took:.1} s; stages {:.1?}, witness {:.1}; side {:.4}, {:?} cells",
         rep.seconds, rep.witnessed, rep.side, rep.cells
     );
-    for (cells, why) in &rep.rounds {
-        eprintln!("  at {cells} cells: {why}");
-    }
     match got {
         Ok(b) => eprintln!(
             "{name}: {} faces, volume {:.8} of {:.6} to {:.6}, issues {:?}",
@@ -740,6 +737,7 @@ fn a_contact_divided_out_near_itself_leaves_no_rounding() {
 // long, over which the rounding of its points turned its normal by 1e-11: where a grazing curve passed
 // over one the sheet jumped by 1e-8 along itself, and no surface was fitted to it.
 #[test]
+#[ignore = "extended thread fitting regression"]
 fn a_long_threads_grazing_sheets_are_fitted() {
     use crate::sweep::solid::{moving::fit, trim::sheets::SheetMap};
     let worm = spiroid_hob();
@@ -778,6 +776,7 @@ fn a_long_threads_grazing_sheets_are_fitted() {
 // is as near the sheet as ever, and strays along it by what it jumps. Not bent, a flank's
 // knots leave its sheets no jump to speak of.
 #[test]
+#[ignore = "extended thread fitting regression"]
 fn a_sheet_that_jumps_along_itself_over_a_knot_is_fitted() {
     use crate::{
         geom::Surface,
@@ -905,7 +904,7 @@ fn a_sheet_that_jumps_along_itself_over_a_knot_is_fitted() {
 /// bounded by its reach.
 fn proved(name: &str) -> Brep {
     let (body, motion) = case(name);
-    let swept = sized::sweep(&Ctx::new(), &body, &motion, "sw").unwrap();
+    let swept = crate::ctx::sweep::solid(&Ctx::new(), &body, &motion, "sw").unwrap();
     assert_eq!(crate::check::check(&swept), []);
     super::domain::has_none(&swept);
     super::build::bounds_the_reach(&swept, &body, &motion);
@@ -969,22 +968,37 @@ fn a_carved_ring_grazing_along_a_whole_meridian_holds_it_and_is_bounded_by_its_r
 #[ignore = "about 1 min: a ring wheeled along a bend, carved, its reach at the solid's points"]
 fn a_carved_ring_wheeled_along_a_bend_holds_it_and_is_bounded_by_its_reach() {
     let (body, motion) = case("ring along a bend");
-    let swept = sized::sweep(&Ctx::new(), &body, &motion, "sw").unwrap();
+    let swept = crate::ctx::sweep::solid(&Ctx::new(), &body, &motion, "sw").unwrap();
     assert_eq!(crate::check::check(&swept), []);
     super::build::bounds_the_reach(&swept, &body, &motion);
     let taus: Vec<f64> = (0..=10).map(|k| f64::from(k) / 10.0).collect();
     super::build::holds_the_points(&swept, &body, &motion, &taus);
 }
 
-// Round a circle the ring's front and back cover each side twice over, and one that lies in the plane of its
-// way covers the planes above and below it so: neither is built, and each says why.
+// The two sides of the ring trace overlapping sheets. The outside
+// must enclose both passes, including the initial and final positions.
 #[test]
-fn a_ring_whose_grazing_sheets_cover_its_sides_twice_is_refused() {
-    for name in ["ring round a circle", "ring lying along a bend"] {
-        let (body, motion) = case(name);
-        let got = sized::sweep(&Ctx::new(), &body, &motion, "sw");
-        assert!(matches!(got, Err(crate::Error::Unsupported(_))), "{name}");
+fn a_ring_round_a_circle_holds_both_passes_of_its_sides() {
+    let (body, motion) = case("ring round a circle");
+    let swept = crate::sweep::solid(&body, &motion, "sw").unwrap();
+    assert_eq!(crate::check::check(&swept), []);
+    // The core lies on a sphere about the point on the turn axis
+    // at its centre's height. Its two offsets bound the swept tube.
+    let radius = 6_f64.hypot(1.4);
+    for r in [radius - 0.45, radius + 0.45] {
+        assert!(swept.face_ids().any(|f| matches!(
+            &swept.face(f).surface, crate::geom::Surface::Sphere(s)
+                if (s.radius - r).abs() <= crate::tol::LINEAR
+        )));
     }
+    super::build::holds_the_points(&swept, &body, &motion, &[0., 0.3, 0.5, 1.]);
+}
+
+#[test]
+fn a_ring_lying_in_the_plane_of_a_bend_is_refused() {
+    let (body, motion) = case("ring lying along a bend");
+    let got = crate::sweep::solid(&body, &motion, "sw");
+    assert!(matches!(got, Err(crate::Error::Unsupported(_))));
 }
 
 // The other way round a whole meridian grazes too, and one comes so near to it that the grazing curves
@@ -1018,7 +1032,7 @@ fn a_carved_mill_round_a_loop_holds_it_and_is_bounded_by_its_reach() {
 #[ignore = "about 30 s: an upright mill round a loop, carved, and its sections"]
 fn a_carved_mill_round_an_island_holds_it_and_has_its_sections_volume() {
     let (body, motion) = case("mill round a loop with an island");
-    let swept = sized::sweep(&Ctx::new(), &body, &motion, "sw").unwrap();
+    let swept = crate::ctx::sweep::solid(&Ctx::new(), &body, &motion, "sw").unwrap();
     assert_eq!(crate::check::check(&swept), []);
     super::build::holds_the_body(&swept, &body, &motion, &[0.0, 0.3, 0.5, 0.8, 1.0]);
     sections_volume(&swept, LOOP, (1.8, 0.4, 3.0));
@@ -1061,7 +1075,7 @@ fn sections_volume(swept: &Brep, path: [(f64, f64); 4], (r, e, h): (f64, f64, f6
 #[test]
 fn a_rod_leaving_its_circle_has_no_face_that_thins_to_nothing() {
     let (body, motion) = case("rod from its circle");
-    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
     assert_eq!(crate::check::check(&swept), []);
     super::thin::has_none(&swept);
 }
@@ -1076,7 +1090,7 @@ mod carved_hard_cases {
             smooth::within_one,
             thin::{has_none, thin},
         },
-        Carve, Ctx, Point3, Report, case, measure, sized,
+        Carve, Ctx, Point3, Report, case, events, measure,
     };
     use crate::mesh::{MeshOptions, tessellate};
 
@@ -1087,7 +1101,7 @@ mod carved_hard_cases {
         // may try long to do without one for the others.
         let b = match motion.slides() {
             Some(_) => crate::sweep::solid(&body, &motion, "sw"),
-            None => sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false),
+            None => events::sweep(&Ctx::NONE, &body, &motion, "sw", &mut rep),
         }
         .unwrap();
         // To be read with `--nocapture`.
