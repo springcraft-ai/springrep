@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Booleans of a torus and a sphere across its tube and tangent to it, so that the two cross
+in a figure of eight, no longer lose that cut. The two sides of each lobe could end just
+over the tolerance apart where the lobe turns back, and the cut was dropped: the
+intersection came back as the whole sphere and the union as the whole torus, without an
+error, or the boolean was refused.
+
 ## 2.7.0
 
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to

@@ -1194,7 +1194,11 @@ itself lies on the other surface, a circle of contact: a ball rolling in a tube)
 half `LINEAR` of zero at θ = 0 or π with the members crossing either side is a node where two
 branches cross, which both end on; anywhere else the arcs of `θ` where members cross end where a
 member turns tangent, found by bisecting the margin. Each arc's two meetings are then one closed
-loop, or two branches between nodes. Where a node's margin is not exactly zero, the squared half
+loop, or two branches between nodes, or between a node and a turn. A turn is found to rounding, and
+its square root is some 1e-7 mm: over the tolerance, so branches ending on a turn have the squared
+half chord left there taken out, as a node's is, and end on the member's middle. Left in, neither
+branch reached the turn's vertex, both were dropped as loose ends, and a sphere across a torus's
+tube tangent to it came back whole. Where a node's margin is not exactly zero, the squared half
 chord there is taken out where the chord is as short, and in proportion to the node's over the
 chord's where it is longer, so both branches end on the node; that moves no point off the other
 surface by more than the node's margin, and points away from the node by far less. A node's margin
