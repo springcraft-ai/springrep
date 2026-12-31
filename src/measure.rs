@@ -271,13 +271,15 @@ fn face_sum<const K: usize>(
     let mut total = [0.0; K];
     let (tables, holds) = (pcurve_tables(b, f), face_side_holds(b, f));
     for ((&lp, tables), holds) in b.face(f).loops.iter().zip(tables).zip(holds) {
-        for ((&co, table), held) in b.lp(lp).coedges.iter().zip(tables).zip(holds) {
+        for (index, ((&co, table), held)) in
+            b.lp(lp).coedges.iter().zip(tables).zip(holds).enumerate()
+        {
             if halted() {
                 return total;
             }
             let held = held.as_deref();
             let v = coedge_integral(
-                b, co, table, inner, inner_v, polar, tol, rel, held, halted, hands,
+                b, co, index, table, inner, inner_v, polar, tol, rel, held, halted, hands,
             );
             for i in 0..K {
                 total[i] += v[i];
@@ -1406,6 +1408,7 @@ fn held_integral<const K: usize>(
 fn coedge_integral<const K: usize>(
     b: &Brep,
     co: CoedgeId,
+    index: usize,
     table: &[Vec2],
     inner: &(dyn Fn(f64, f64) -> [f64; K] + Sync),
     inner_v: bool,
@@ -1757,6 +1760,34 @@ fn coedge_integral<const K: usize>(
                     }
                 }
             };
+            // Splitting a spline at a fold can leave one space curve
+            // ending exactly on the new vertex and the other a rounding
+            // error away. If their parameter curves already meet, a
+            // projection on just one side would open the closed path.
+            if matches!(coedge.pcurve, PCurve::Spline { .. })
+                && matches!(surface, Surface::Nurbs(_))
+            {
+                let ring = &b.lp(coedge.lp).coedges;
+                let start = (t == t0) != coedge.reversed;
+                let adjacent = if start {
+                    index + ring.len() - 1
+                } else {
+                    index + 1
+                };
+                let other = b.coedge(ring[adjacent % ring.len()]);
+                let next = b.edge(other.edge);
+                let (end, vertex) = if start != other.reversed {
+                    (next.range.1, next.end)
+                } else {
+                    (next.range.0, next.start)
+                };
+                if vertex == v
+                    && let PCurve::Spline { uv } = &other.pcurve
+                    && spline_uv(uv, end) == at
+                {
+                    return None;
+                }
+            }
             let foot = surface.project_near(q, at);
             let near = 1e-6 * (1.0 + at.x.abs().max(at.y.abs()));
             let d = foot - at;
@@ -2180,7 +2211,8 @@ pub(crate) fn loop_area(b: &Brep, lp: LoopId) -> f64 {
     b.lp(lp)
         .coedges
         .iter()
-        .map(|&co| {
+        .enumerate()
+        .map(|(index, &co)| {
             let table = pcurve_table(b, co);
             let inner = |_, to| [to - corner.x];
             let held = side_holds(b, co, &table);
@@ -2188,6 +2220,7 @@ pub(crate) fn loop_area(b: &Brep, lp: LoopId) -> f64 {
             coedge_integral(
                 b,
                 co,
+                index,
                 &table,
                 &inner,
                 false,
@@ -4493,6 +4526,7 @@ mod tests {
             let [got] = coedge_integral(
                 &body,
                 co,
+                0,
                 &table,
                 &|_, _| [1.],
                 false,
@@ -4506,6 +4540,49 @@ mod tests {
             let want = if reversed { a - b } else { b - a };
             assert!((got - want).abs() < 1e-10, "{got} vs {want}");
         }
+        // Now both trims meet at (a,0). Only the return curve
+        // reaches the space vertex exactly. The closed path has
+        // integral of dv zero even though that vertex projects away
+        // from the common trim endpoint.
+        // The restricted parabola's first control moves by b²−a²,
+        // bounding the displacement everywhere on the return curve.
+        let returning = BSpline::new(
+            2,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![
+                body.vertex(start).point,
+                Vec3::new((a + 1.) * 0.5, a, 0.),
+                body.vertex(end).point,
+            ],
+        )
+        .unwrap();
+        let back = body.add_edge(Curve::BSpline(returning), (0., 1.), start, end);
+        let trim = |edge, reversed, t| CoedgeSpec {
+            edge,
+            reversed,
+            pcurve: PCurve::Spline {
+                uv: BSpline::new(1, vec![t, t, 1., 1.], vec![Vec3::X * a, Vec3::X]).unwrap(),
+            },
+        };
+        let lp = body.add_loop(face, vec![trim(edge, false, a), trim(back, true, 0.)]);
+        let mut sum = 0.;
+        for (index, &co) in body.lp(lp).coedges.iter().enumerate() {
+            sum += coedge_integral(
+                &body,
+                co,
+                index,
+                &pcurve_table(&body, co),
+                &|_, _| [1.],
+                false,
+                None,
+                [1e-12],
+                EXACT,
+                None,
+                &|| false,
+                None,
+            )[0];
+        }
+        assert!(sum.abs() < 1e-10, "{sum}");
     }
 
     #[test]
@@ -4564,6 +4641,7 @@ mod tests {
             let got = coedge_integral(
                 &b,
                 co,
+                0,
                 &table,
                 &|_, u| [u],
                 false,
