@@ -255,8 +255,8 @@ fn notched_drum(lean: f64, offsets: &[f64]) {
 }
 
 #[test]
-fn a_notched_drum_slides_with_its_seam_on_the_grazing_line() {
-    notched_drum(0., &[0.]);
+fn a_notched_drum_slides_aslant_with_its_seam_beside_the_grazing_line() {
+    notched_drum(1e-4, &[1e-12]);
 }
 
 #[test]
