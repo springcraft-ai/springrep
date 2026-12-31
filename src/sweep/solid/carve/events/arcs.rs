@@ -5,6 +5,48 @@ struct Arcs {
     possible: Vec<Iv>,
 }
 
+impl Arcs {
+    // Bracket both ends of every cut, in increasing azimuth. The
+    // window must start and end in clear material. Each possible
+    // component must contain exactly one witnessed component with
+    // positive length. This confines all remaining uncertainty to
+    // the returned strips; it does not count roots within a strip.
+    fn fronts(&self, rho: f64, window: Iv) -> Option<Vec<[Iv; 2]>> {
+        if !rho.is_finite()
+            || rho <= 0.
+            || !finite(window)
+            || window.lo >= window.hi
+            || self.possible.len() != self.removed.len()
+        {
+            return None;
+        }
+        let mut last = window.lo;
+        self.possible
+            .iter()
+            .zip(&self.removed)
+            .map(|(&outer, &inner)| {
+                if !finite(outer)
+                    || !finite(inner)
+                    || outer.lo <= last
+                    || outer.hi >= window.hi
+                    || inner.lo >= inner.hi
+                    || !encloses(outer, inner)
+                {
+                    return None;
+                }
+                last = outer.hi;
+                let ends = [Iv::new(outer.lo, inner.lo), Iv::new(inner.hi, outer.hi)];
+                // Arc length bounds every chord distance in the strip.
+                ends.iter()
+                    .all(|e| {
+                        Iv::point(e.hi).sub(Iv::point(e.lo)).scale(rho).hi <= crate::tol::LINEAR
+                    })
+                    .then_some(ends)
+            })
+            .collect()
+    }
+}
+
 impl PlacedStock<'_> {
     fn arcs(&self, rho: f64, z: f64, window: Iv) -> Option<Arcs> {
         self.section_arcs(

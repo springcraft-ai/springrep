@@ -8,6 +8,7 @@ struct PlacedStock<'a> {
     inner: Band,
     outer: Band,
     displacement: [Iv; 2],
+    volume_gap: f64,
 }
 
 impl Band {
@@ -109,7 +110,10 @@ impl<'a> PlacedStock<'a> {
             turns: placed.winding,
             ..band
         };
-        let displacement = placed.displacement(&comparison, heights, errors)?;
+        let Transfer {
+            travel: displacement,
+            volume_gap,
+        } = placed.displacement(&comparison, heights, errors)?;
         if displacement.iter().any(|d| d.hi > crate::tol::LINEAR) {
             return None;
         }
@@ -121,6 +125,7 @@ impl<'a> PlacedStock<'a> {
             inner,
             outer,
             displacement,
+            volume_gap,
         })
     }
 
@@ -211,6 +216,7 @@ fn placed_turns_bound_the_cut_on_both_sides_of_first_touch() {
     );
     let stock = PlacedStock::read(&disk, &tool, &motion, &shifts).unwrap();
     assert!(stock.displacement.iter().all(|d| d.hi < crate::tol::LINEAR));
+    assert!(stock.volume_gap < TAU * stock.radius * stock.radius * crate::tol::LINEAR);
     let p = Iv::point;
     let test = |r, phi| stock.removed(p(r), p(1.), p(phi));
     // Half a shaft turn puts the centre of the outermost arc
@@ -220,6 +226,21 @@ fn placed_turns_bound_the_cut_on_both_sides_of_first_touch() {
     let window = Iv::new(seam - TAU, seam);
     let r = first + crate::tol::LINEAR;
     let arcs = stock.arcs(r, 1., window).unwrap();
+    assert!(arcs.fronts(r, window).is_none());
+    let clear = window.add(p(TAU / 30.));
+    let mid = first + 0.5;
+    let mut placed = stock.arcs(mid, 1., clear).unwrap();
+    let ends = placed.fronts(mid, clear).unwrap();
+    assert_eq!(ends.len(), shifts.len());
+    for [left, right] in ends {
+        assert!(left.hi < right.lo);
+        assert_eq!(test(mid, 0.5 * (left.hi + right.lo)), Some(true));
+    }
+    let original = placed.removed[0];
+    placed.removed[0].lo = original.mid();
+    assert!(placed.fronts(mid, clear).is_none());
+    placed.removed.remove(0);
+    assert!(placed.fronts(mid, clear).is_none());
     // The first cut crosses the window seam. Its two pieces must
     // each have witnesses, leaving a gap at every half pitch.
     assert_eq!(arcs.removed.len(), shifts.len() + 1);
@@ -258,6 +279,16 @@ fn placed_turns_bound_the_cut_on_both_sides_of_first_touch() {
     let radial = p(first + 0.5).spread(pad);
     let cuts = stock.cell_arcs(radial, height, window).unwrap();
     let volume = stock.retained_volume(radial, height).unwrap();
+    let probes = SectorCheck::new(&disk, &tool, &motion, &shifts).unwrap();
+    let uncut = crate::rays::Rays::new(&disk).unwrap();
+    let inside = p(first - 1.).spread(pad);
+    assert_eq!(probes.cell(inside, height, &uncut), Some([1, 0]));
+    assert!(probes.cell(radial, height, &uncut).is_none());
+    assert!(!cuts.removed.is_empty());
+    for &span in &cuts.removed {
+        assert!(probes.sample(radial, height, span, true).is_some());
+        assert!(probes.sample(radial, height, span, false).is_none());
+    }
     assert!(volume.lo > 0. && volume.hi < TAU * radial.mid() * 4. * pad * pad);
     for r in [radial.lo, radial.hi] {
         for z in [height.lo, height.hi] {
