@@ -938,26 +938,6 @@ fn check_uses(faces: &[OutFace], pieces: &[PieceGeom], partners: &HashMap<Use, U
 /// outer.
 pub(super) type SolidPlan = (Vec<Vec<usize>>, usize);
 
-/// The solid one closed sheet of `faces` bounds, each face kept as it is: neighbours on one
-/// surface stay apart, as a face cut along a curve another operation needs as an edge.
-pub(crate) fn assemble_as_cut(
-    faces: Vec<OutFace>,
-    pool: &[Point3],
-    vtol: &[f64],
-    pieces: &[PieceGeom],
-) -> Result<Brep> {
-    let plan: Vec<SolidPlan> = vec![(vec![(0..faces.len()).collect()], 1)];
-    let (b, _) = build(&faces, &plan, pool, vtol, pieces, true);
-    let issues = check::check(&b);
-    if issues.is_empty() {
-        Ok(b)
-    } else {
-        Err(Error::InvalidResult(
-            issues.into_iter().map(|i| i.to_string()).collect(),
-        ))
-    }
-}
-
 /// An arena holding `faces`, grouped into solids of sheets, with each face use's coedge. With
 /// `share`, a solid's sheets share the vertices and edges where they touch; without, each sheet
 /// has its own, as a trial of each sheet alone needs.
@@ -1036,6 +1016,7 @@ pub(super) fn build(
 /// The average thickness below which a separate sheet of a result holds no material.
 const THIN: f64 = 10.0 * tol::LINEAR;
 
+#[cfg(test)]
 /// The result solid from its faces. `vtol` is each pool vertex's local tolerance.
 pub(crate) fn assemble(
     faces: Vec<OutFace>,
@@ -1068,25 +1049,6 @@ pub(crate) fn assemble_sampled(
     sampler: &Sampler,
 ) -> Result<Brep> {
     assemble_checked(ctx, faces, pool, vtol, pieces, false, sampler)
-}
-
-/// As [`assemble`], for a caller that builds the solid another way where this one is refused: an
-/// invalid result is refused at the first pair of faces found passing through each other.
-pub(crate) fn assemble_or_refuse(
-    faces: Vec<OutFace>,
-    pool: &[Point3],
-    vtol: &[f64],
-    pieces: &[PieceGeom],
-) -> Result<Brep> {
-    assemble_checked(
-        &Ctx::NONE,
-        faces,
-        pool,
-        vtol,
-        pieces,
-        true,
-        &Sampler::default(),
-    )
 }
 
 fn assemble_checked(

@@ -293,6 +293,7 @@ impl Motion {
         Ok(())
     }
 
+    #[cfg(test)]
     /// The motion as seen where `t` carries all of space: what it moves by there is `t`, after the
     /// motion, after `t` undone.
     fn carried(&self, t: &Transform) -> Motion {
@@ -331,6 +332,7 @@ impl Motion {
         }
     }
 
+    #[cfg(test)]
     /// The stretch of the motion from `a` to `b`, as a motion of its own over the whole of its
     /// parameter, and where the body is to be placed first.
     pub(crate) fn part(&self, a: f64, b: f64) -> (Transform, Motion) {
@@ -632,6 +634,7 @@ impl Motion {
             .map(Motion::Slide)
     }
 
+    #[cfg(test)]
     /// The direction of a line the motion turns about, read from the motion as it is written:
     /// the axis of its first turn or screw, or the `up` of its first frame along a path that is
     /// no line. `None` for a motion that turns nowhere, of slides
@@ -649,6 +652,7 @@ impl Motion {
         }
     }
 
+    #[cfg(test)]
     /// How fast the motion turns the body about the unit vector `k`, in radians over the whole
     /// motion, where that is the same at every instant and read from the motion as it is
     /// written: the sum of its turns' and screws' angles, each signed by its axis against `k`. For

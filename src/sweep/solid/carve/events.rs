@@ -1,5 +1,5 @@
 //! Event discovery for the shared wall tracer and solid builder.
-use super::build::{Refusal, Report, moved};
+use super::build::{Report, moved};
 use crate::sweep::solid::funnel::iv::{Iv as I, Iv3 as W};
 use crate::{ctx::Ctx, geom::Surface, math::Vec3 as V, sweep::Motion, tol, topo::Brep};
 use std::array::from_fn;
@@ -888,7 +888,6 @@ fn circular_turn(body: &Brep, motion: &Motion) -> Option<Motion> {
 }
 
 /// Discover contacts, build their exposed boundary and verify it against a fresh carve.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn sweep(
     run: &Ctx,
     body: &Brep,
@@ -1391,9 +1390,7 @@ fn construct(
             let filled = super::joined::join(run, body.clone(), plug)?;
             let step = event_side(&filled)?;
             return moved(run, &filled, motion, &mut |source| {
-                source
-                    .build_from_events((stock, side), feature, &events, &pairs, step, report)
-                    .map_err(Refusal::error)
+                source.build_from_events((stock, side), feature, &events, &pairs, step, report)
             });
         }
         // The two sides of a folded ruling cover one plane twice.
@@ -1442,7 +1439,6 @@ fn construct(
         }
         stock
             .build_from_events((stock, side), feature, &events, &pairs, side, report)
-            .map_err(Refusal::error)
             .map_err(|error| {
                 // Only a whole sphere is known to contain the inside
                 // of the bend. Keep the tracer's specific refusal too.

@@ -51,7 +51,7 @@ use super::bend::{self, Bend};
 use super::shared::Crew;
 use super::slid;
 use super::turn;
-use super::{Carve, Fine, Kind, Leaves, Outcome, WallPoint, beside, tracks::Track};
+use super::{Carve, Kind, WallPoint, tracks::Track};
 
 use crate::{
     Error, Result,
@@ -455,8 +455,6 @@ impl Vertex {
 #[derive(Clone)]
 pub(super) enum Job {
     Walk(Sys, Node, Vec3),
-    /// A curve followed before in steps twice as long, to be held against the body again.
-    Again(Sys, Vec<Node>),
     /// [`Net::risen`].
     Rise(Sys, Node, Vec3),
     /// The curves that leave a corner, by its place and its contacts.
@@ -466,7 +464,7 @@ pub(super) enum Job {
     Part(Sys, Pinch, Node),
 
     /// A curve to look for, beside those followed already.
-    Near(Near, Arc<[(Sys, Vec<Node>)]>),
+    Near(Near),
 }
 
 /// Two wall points of neighboring cells on two sheets: a curve passes within `reach` of `mid`.
@@ -477,34 +475,14 @@ pub(super) struct Near {
     pub contacts: [Contact; 2],
 }
 
-/// Two neighboring cells on two sheets, by their places among the carve's.
-struct Pair {
-    cells: [usize; 2],
-    sheets: [usize; 2],
-    near: Near,
-}
-
-/// Two neighboring cells on two sheets with no curve found between them.
-pub(super) struct Unmet {
-    /// Their places among the carve's.
-    pub cells: [usize; 2],
-    /// [`Near::reach`].
-    pub reach: f64,
-    /// Whether no curve followed by then looks to be why ([`Net::wedged`], [`Net::linked`]): this
-    /// says only what to try next where the curves close into no regions.
-    pub lone: bool,
-}
-
 /// What comes of a [`Job`].
 pub(super) enum Found {
     /// A curve followed: its nodes and where it stopped, where there is one.
     Curve(Option<(Vec<Node>, Stop)>),
-    /// [`Net::again`].
-    Again(Option<Vec<Node>>),
     /// [`Net::leaving`].
     Leaving(Vec<(Slot, Job)>),
     /// [`Net::curve_near`].
-    Near(Option<(Sys, Node)>, bool),
+    Near(Option<(Sys, Node)>),
 }
 
 pub(super) type Followed = Result<Found>;
@@ -3480,6 +3458,7 @@ impl<'a> Net<'a> {
         }
     }
 
+    #[cfg(test)]
     /// A region is drawn in the home chart, whose finite strip need
     /// not cover it all. A mate must own the place in its own finite
     /// parameters and carry it to the same point on the wall.
@@ -7096,81 +7075,10 @@ impl<'a> Net<'a> {
             Job::Rise(sys, z, way) => self.risen(sys, z, way, crew).map(Found::Curve),
             Job::Unfold(sys, z, i) => self.unfolded(sys, z, i, crew).map(Found::Curve),
             Job::Part(sys, m, w) => self.parting(sys, m, w, crew).map(Found::Curve),
-            Job::Again(sys, nodes) => self.again(sys, &nodes, crew).map(Found::Again),
+
             Job::Leaving(p, contacts) => Ok(Found::Leaving(self.leaving(p, &contacts))),
-            Job::Near(near, curves) => self.curve_near(&near, &curves),
+            Job::Near(near) => self.curve_near(&near),
         }
-    }
-
-    /// The curve of `sys` through `nodes`, with its points halfway between each two put in, where these
-    /// are on the wall as they are: the body holds none of them, and no border of the sheets has
-    /// another sign at one than at the node before it. What a walk in steps half as long would tell.
-    fn again(&self, sys: Sys, nodes: &[Node], crew: &Crew) -> Result<Option<Vec<Node>>> {
-        let borders = self.borders_of(sys);
-        let mut all = vec![nodes[0]];
-        for w in nodes.windows(2) {
-            let Some(m) = self.halfway(sys, &w[0], &w[1]) else {
-                return Ok(None);
-            };
-            all.extend([m, w[1]]);
-        }
-        let mut last: Option<Vec<f64>> = None;
-        for z in &all[1..all.len() - 1] {
-            let Some(own) = self.values(sys, &borders, z) else {
-                return Ok(None);
-            };
-            if let Some(last) = &last
-                && own.iter().zip(last).any(|(a, b)| a * b < 0.0)
-            {
-                return Ok(None);
-            }
-            last = Some(own);
-        }
-        let new = all.iter().skip(1).step_by(2).map(|z| z.p).collect();
-        Ok((crew.first_held(self, sys, new)?).is_none().then_some(all))
-    }
-
-    /// Takes the curves of `kept`, followed in steps twice as long, that hold in steps half as long
-    /// too, and follows all else that leaves their corners.
-    fn follow_kept(&mut self, kept: &[(WallCurve, [Vertex; 2])], crew: &Crew) -> Result<()> {
-        let orders: Vec<usize> = (kept.iter())
-            .map(|(c, _)| crew.order(Job::Again(c.sys, c.nodes.clone())))
-            .collect();
-        let mut todo = Vec::new();
-        for ((c, ends), i) in kept.iter().zip(orders) {
-            self.run.poll()?;
-            let Found::Again(Some(nodes)) = (crew.ask(self, i)).ok_or_else(thread_lost)?? else {
-                continue;
-            };
-            let at = [0, 1].map(|i| self.corner(ends[i].p, ends[i].contacts.clone(), &mut todo));
-            if !ends[0].contacts.is_empty() {
-                let n = nodes.len();
-                for (v, z, next) in [(at[0], 0, 1), (at[1], n - 1, n - 2)] {
-                    let way = self.way_from(c.sys, &nodes[z], nodes[next].p - nodes[z].p);
-                    let by = self.contacts(c.sys, &nodes[z]).unwrap_or_default();
-                    self.corners[v].slots.push(Slot {
-                        sys: c.sys,
-                        way,
-                        by,
-                    });
-                }
-            }
-            self.curves.push(WallCurve {
-                sys: c.sys,
-                nodes,
-                ends: at,
-                beside: c.beside.clone(),
-                eased: [None; 2],
-            });
-        }
-        self.spread(todo, crew)
-    }
-
-    /// The curves followed, each with its corners.
-    pub(super) fn kept(&self) -> Vec<(WallCurve, [Vertex; 2])> {
-        (self.curves.iter())
-            .map(|c| (c.clone(), c.ends.map(|v| self.corners[v].clone())))
-            .collect()
     }
 
     /// Follows every curve through each corner in `todo`, and through the corners they reach.
@@ -7929,22 +7837,13 @@ impl<'a> Net<'a> {
             .unwrap_or_default()
     }
 
-    /// Whether a curve of `sys` already followed passes within `within` of `p`.
-    pub(super) fn followed(&self, sys: Option<Sys>, p: Point3, within: f64) -> bool {
-        let asked = |c: &&WallCurve| sys.is_none_or(|s| s == c.sys);
-        (self.curves.iter().filter(asked)).any(|c| passes(&c.nodes, p, within))
-    }
-
-    /// A curve on the wall near where a pair of neighboring cells' wall points on two sheets says one
-    /// must pass, a point of it, and whether one of `curves`, followed already, is one that may.
-    fn curve_near(&self, near: &Near, curves: &[(Sys, Vec<Node>)]) -> Followed {
+    fn curve_near(&self, near: &Near) -> Followed {
         let Near {
             mid,
             reach,
             ref contacts,
         } = *near;
         let slack = reach / self.carve.speed(mid).max(f64::MIN_POSITIVE);
-        let mut known = false;
         for (sys, q) in self.candidates(contacts, reach, slack) {
             let Some(z) = self.onto(sys, q, &[]).filter(|z| z.p.dist(mid) <= reach) else {
                 continue;
@@ -7952,65 +7851,11 @@ impl<'a> Net<'a> {
             if self.one_contact(sys, &z) || !self.charted(sys, &z) {
                 continue;
             }
-            // A curve is no farther from the chord of one of its steps than that is long.
-            if (curves.iter()).any(|(s, nodes)| *s == sys && passes(nodes, z.p, self.side)) {
-                known = true;
-                continue;
-            }
             if self.flanks(sys, &z).is_some() && self.hidden(sys, z.p)?.is_none() {
-                return Ok(Found::Near(Some((sys, z)), known));
+                return Ok(Found::Near(Some((sys, z))));
             }
         }
-        Ok(Found::Near(None, known))
-    }
-
-    /// Whether curves followed already that pass within reach of `near` join the one sheet to the other,
-    /// by the sheets between: a part of the wall narrower than the cells may lie between two neighbors,
-    /// which then share no curve of their own. Nearness alone, and no proof ([`Unmet::lone`]).
-    fn linked(&self, [a, b]: [usize; 2], near: &Near) -> bool {
-        let mut by: Vec<&[usize]> = (self.curves.iter())
-            .filter(|c| passes(&c.nodes, near.mid, near.reach))
-            .map(|c| &c.beside[..])
-            .collect();
-        let mut met = vec![a];
-        loop {
-            let n = by.len();
-            by.retain(|of| {
-                let on = of.iter().any(|&s| met.contains(&self.home(s)));
-                if on {
-                    met.extend(of.iter().map(|&s| self.home(s)));
-                }
-                !on
-            });
-            if by.len() == n {
-                return met.contains(&b);
-            }
-        }
-    }
-
-    /// Whether two wall points of neighboring cells, on two sheets, are the two sides of a wedge whose
-    /// edge is followed already. Cells of any size touch both sides of a thin wedge farther from its
-    /// edge than `reach`: that far off as the walls' two tangent planes meet, to the first order. No proof
-    /// ([`Unmet::lone`]).
-    fn wedged(&self, walls: &[Option<WallPoint>; 2], reach: f64) -> bool {
-        let side = |w: &Option<WallPoint>| {
-            let w = w.as_ref()?;
-            let (s, q) = self.place(w)?;
-            let (_, u, v) = self.sheets[s].d1(q)?;
-            Some((s, w.p, u.cross(v).unit()?))
-        };
-        let [Some((a, p, m)), Some((b, q, n))] = walls.each_ref().map(side) else {
-            return false;
-        };
-        // From halfway between them, the nearest point of the line both planes hold.
-        let (mid, c) = (p.lerp(q, 0.5), m.dot(n));
-        let (d, e) = (m.dot(p - mid), n.dot(q - mid));
-        let far = ((d * d - 2.0 * c * d * e + e * e) / (1.0 - c * c)).sqrt();
-        far.is_finite()
-            && self
-                .curves
-                .iter()
-                .any(|x| self.joins(x, [a, b]) && passes(&x.nodes, mid, reach + far))
+        Ok(Found::Near(None))
     }
 
     /// Follows the curve of `sys` through `z`, and all that hang on it; whether it could be followed.
@@ -8184,165 +8029,6 @@ impl<'a> Net<'a> {
         found.into_iter().map(|x| (x.0, x.1)).collect()
     }
 
-    /// Follows the wall's curves from the carve's neighboring cells whose labels name different
-    /// sheets. Returns how many pairs of cells were tried, and those between which no curve was found:
-    /// each is held against the regions the curves close ([`Net::parted_by_regions`]). `kept` are the
-    /// curves followed from cells twice as wide, and `tracks` what is read of the edges narrower than
-    /// the cells.
-    pub(super) fn follow(
-        &mut self,
-        (out, walls): (&Outcome, &[Option<WallPoint>]),
-        tracks: &[Track],
-        kept: &[(WallCurve, [Vertex; 2])],
-        crew: &Crew,
-    ) -> Result<(usize, Vec<Unmet>)> {
-        let pairs = self.neighbors(out, walls);
-        let walls_of = |k: usize| pairs[k].cells.map(|i| walls[i]);
-        self.follow_kept(kept, crew)?;
-        let (mut tried, mut open) = (0, Vec::new());
-        // The pairs are looked at in their order, twice as many at a time as before while none finds
-        // a curve: one found passes near others after it, which are then looked at again.
-        let (mut from, mut many) = (0, 1);
-        while from < pairs.len() {
-            self.run.poll()?;
-            let asked: Vec<usize> = (from..pairs.len())
-                .filter(|&k| !self.met(&pairs[k]))
-                .take(many)
-                .collect();
-            let Some(&last) = asked.last() else { break };
-            let curves: Arc<[(Sys, Vec<Node>)]> =
-                (self.curves.iter().map(|c| (c.sys, c.nodes.clone()))).collect();
-            let order = |&k: &usize| crew.order(Job::Near(pairs[k].near, curves.clone()));
-            let orders: Vec<usize> = asked.iter().map(order).collect();
-            (from, many) = (last + 1, 2 * many);
-            for (k, i) in asked.into_iter().zip(orders) {
-                tried += 1;
-                let Found::Near(found, known) = (crew.ask(self, i)).ok_or_else(thread_lost)??
-                else {
-                    continue;
-                };
-                let mut followed = false;
-                if let Some((sys, z)) = found {
-                    crew.drop_orders();
-                    followed = self.seed(sys, z, crew)?;
-                    (from, many) = (k + 1, 1);
-                }
-                if !followed {
-                    open.push(Unmet {
-                        cells: pairs[k].cells,
-                        reach: pairs[k].near.reach,
-                        lone: !known
-                            && !self.wedged(&walls_of(k), pairs[k].near.reach)
-                            && !self.linked(pairs[k].sheets, &pairs[k].near),
-                    });
-                }
-                if found.is_some() {
-                    break;
-                }
-            }
-        }
-        self.follow_tracks(tracks, crew)?;
-        self.cut_at_corners()?;
-        self.drop_hidden();
-        Ok((tried, open))
-    }
-
-    /// The pairs of neighboring cells whose labels name different sheets.
-    fn neighbors(&self, out: &Outcome, walls: &[Option<WallPoint>]) -> Vec<Pair> {
-        let cells = out.fine.iter().enumerate();
-        let at: Leaves = cells.map(|(i, f)| ((f.level, f.ijk), i)).collect();
-        let place = |w: &Option<WallPoint>| self.place(w.as_ref()?);
-        let places: Vec<Option<Place>> = walls.iter().map(place).collect();
-        let mut pairs: Vec<[usize; 2]> = Vec::new();
-        for (i, f) in out.fine.iter().enumerate() {
-            let Some(pi) = places[i] else { continue };
-            pairs.extend(
-                beside(&at, f)
-                    .into_iter()
-                    .filter(|&j| places[j].is_some_and(|pj| pi.0 != pj.0))
-                    .map(|j| [i, j]),
-            );
-        }
-        let r = |f: &Fine| self.carve.cell(f.level, f.ijk).1;
-        (pairs.iter())
-            .filter_map(|&[i, j]| {
-                let (wi, wj) = (walls[i].as_ref()?, walls[j].as_ref()?);
-                Some(Pair {
-                    cells: [i, j],
-                    sheets: [places[i]?.0, places[j]?.0],
-                    near: Near {
-                        mid: wi.p.lerp(wj.p, 0.5),
-                        reach: reach_of(r(&out.fine[i]), r(&out.fine[j])),
-                        contacts: [wi, wj].map(|w| Contact {
-                            tau: w.tau,
-                            y: w.foot,
-                        }),
-                    },
-                })
-            })
-            .collect()
-    }
-
-    /// Wall points name the shared chart, while a curve records the
-    /// particular generators it was followed on.
-    fn joins(&self, curve: &WallCurve, sheets: [usize; 2]) -> bool {
-        sheets
-            .into_iter()
-            .all(|s| curve.beside.iter().any(|&b| self.home(b) == s))
-    }
-
-    /// Whether a curve followed already between the sheets of `pair` passes near it, or a corner,
-    /// where more than two sheets meet and any two of them may neighbor each other.
-    fn met(&self, pair: &Pair) -> bool {
-        let Near { mid, reach, .. } = pair.near;
-        self.corners.iter().any(|v| v.p.dist(mid) <= reach)
-            || self
-                .curves
-                .iter()
-                .any(|c| self.joins(c, pair.sheets) && passes(&c.nodes, mid, reach))
-    }
-
-    /// Follows no curve of the title `lost`, nor any that is joined to it: what [`Net::follow`] would
-    /// have come to had it missed them, its unmet pairs in `open`.
-    #[cfg(test)]
-    pub(super) fn lose(
-        &mut self,
-        lost: &str,
-        (out, walls): (&Outcome, &[Option<WallPoint>]),
-        open: &mut Vec<Unmet>,
-    ) {
-        let mut ends: Vec<usize> = Vec::new();
-        let mut gone = vec![false; self.curves.len()];
-        loop {
-            let n = gone.iter().filter(|&&g| g).count();
-            for (g, c) in gone.iter_mut().zip(&self.curves) {
-                let joined = c.ends.iter().any(|v| ends.contains(v));
-                let first = ends.is_empty() && self.title(c.sys) == lost;
-                if !*g && (joined || first) {
-                    *g = true;
-                    ends.extend(c.ends);
-                }
-            }
-            if gone.iter().filter(|&&g| g).count() == n {
-                break;
-            }
-        }
-        let mut k = 0..;
-        self.curves.retain(|_| !gone[k.next().unwrap()]);
-        // A corner of no curve left is none, and its place is kept for the others' numbers.
-        for v in ends {
-            self.corners[v].p = Point3::new(f64::INFINITY, 0.0, 0.0);
-        }
-        *open = (self.neighbors(out, walls).into_iter())
-            .filter(|p| !self.met(p))
-            .map(|p| Unmet {
-                cells: p.cells,
-                reach: p.near.reach,
-                lone: true,
-            })
-            .collect();
-    }
-
     pub(super) fn sheet_title(&self, s: usize) -> String {
         match (&self.sheets[s].map, self.edge_of(s), self.face_of(s)) {
             (SheetMap::Cap { .. }, _, Some(f)) if self.faces[f].held => format!("held f{f}"),
@@ -8360,14 +8046,6 @@ impl<'a> Net<'a> {
             Sys::On(s, c) => format!("{} at {c:?}", self.sheet_title(s)),
         }
     }
-}
-
-/// How far from the middle of the wall points of two cells that touch the curve between their sheets is
-/// looked for, `a` and `b` their half diagonals. Their centers are no farther apart than the two
-/// together, and each wall point is within its own of its center: so this is the most the two points may
-/// be apart.
-pub(super) fn reach_of(a: f64, b: f64) -> f64 {
-    2.0 * (a + b)
 }
 
 impl WallCurve {

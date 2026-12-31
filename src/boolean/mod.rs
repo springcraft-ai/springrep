@@ -194,6 +194,7 @@ pub(crate) struct Touching {
 #[derive(Clone, Debug)]
 pub(crate) enum Touched {
     Along(Curve, (f64, f64)),
+    #[cfg(test)]
     At(Point3),
 }
 
@@ -1935,6 +1936,7 @@ impl<'a> Work<'a> {
                         .or_default()
                         .push((Rc::new(curve.clone()), *r));
                 }
+                #[cfg(test)]
                 &Touched::At(p) => {
                     let (ua, ub) = (sa.project(p), sb.project(p));
                     let na = sa.normal(ua.x, ua.y);

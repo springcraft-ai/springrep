@@ -1,24 +1,6 @@
-//! The solid a carve's wall bounds: each region its curves cut from an exact sheet a face on the
-//! surface fitted to the sheet over the sheet's own parameters, each curve an edge fitted once
-//! through exact points and shared by the two faces beside it, each corner a vertex solved on all
-//! the sheets that meet there (see [`super::walk`]).
-//!
-//! What tells that no curve was missed. Two neighboring cells whose labels name two sheets have a
-//! curve between them, or are the two sides of a wedge or a sliver thinner than they. A pair is met
-//! where a curve followed between the same two sheets, or a corner, is within its reach, four half
-//! diagonals of a cell; for any other a curve is looked for from its own two contacts. Where none is
-//! found the pair is not taken on trust, however near other curves pass: it is held against the regions
-//! the curves close, each gone on over from the pair's point toward where the other sheet comes
-//! ([`Net::parted_by_regions`]). A region that a missed curve should have ended goes on over it into the
-//! body, or to places its sheet does not bound, and a place that far past the curve shows it. If that
-//! were left out, or were wrong, the solid that could pass is one whose face runs on past an edge into
-//! the sweep, or lacks a pocket or a boss whose curves all hang together and on no other, for else a ring
-//! would not close; and of these only one the witness does not see, no cell's center or wall point
-//! lying where the two differ.
-//!
-//! Left unproved, in one sentence: that no curve is missed which, all its length, runs within a met
-//! pair's reach of a corner or of another curve between the same two sheets, or past which no way gone
-//! from the pairs of cells beside it comes to a place more than [`SAME`] deep in the body.
+//! Assemble the exposed boundary from traced contacts. Each curve is fitted
+//! once for both adjacent regions. A separate search against the original
+//! motion checks the sewn solid, including its volume bracket.
 
 use std::{
     cell::OnceCell,
@@ -30,15 +12,12 @@ use std::{
 };
 
 use super::{
-    Carve, Fine, Label, MOST, Outcome, WallPoint, shared,
+    Carve, Fine, Label, MOST, shared,
     thin::Built,
     tracks::Track,
     turn,
-    walk::{
-        Con, Contact, HALVINGS, Net, Node, SAME, Sys, Unmet, Vertex, WallCurve, lengths, reach_of,
-        unsupported,
-    },
-    witness::{Witness, witness},
+    walk::{Con, Contact, Net, Node, SAME, Sys, WallCurve, lengths, unsupported},
+    witness::Witness,
 };
 use crate::{
     Error, Result,
@@ -47,7 +26,7 @@ use crate::{
         sew::{self, OutFace, PieceGeom},
     },
     ctx::Ctx as Run,
-    geom::{BSpline, Curve, Cylinder, Extrusion, FirstForm, Revolution, Surface},
+    geom::{BSpline, Curve, Cylinder, Extrusion, Revolution, Surface},
     hash::HashMap,
     math::{Frame, Point3, Vec2, Vec3},
     measure,
@@ -226,17 +205,15 @@ pub(super) struct Report {
     pub(super) side: f64,
     /// The wall cells left, and those proved inside or outside.
     pub(super) cells: (usize, usize),
-    /// Seconds: the carve and its labels, the cells parted further, the curves, the surfaces' and curves' fits, the assembly.
-    pub(super) seconds: [f64; 5],
+    /// Seconds: tracing, fitting, assembly.
+    pub(super) seconds: [f64; 3],
     /// The volume the carve proves inside, and that of the cells that hold the wall.
     pub(super) removed: f64,
     pub(super) wall: f64,
-    /// Why each round of cells but the last led to no solid, with how many wall cells it had.
-    pub(super) rounds: Vec<(usize, String)>,
-    pub(super) search: Search,
     pub(super) corners: Corners,
-    pub(super) labels: Placed,
+    pub(super) unresolved: usize,
     /// The two corners each curve ends at.
+    #[cfg(test)]
     pub(super) ends: Vec<[usize; 2]>,
     /// The names of the faces' sheets and of the curves' equations, in the order found.
     pub(super) faces: Vec<String>,
@@ -246,9 +223,6 @@ pub(super) struct Report {
     /// How the solid stands against the carve, and the seconds that took.
     pub(super) witness: Witness,
     pub(super) witnessed: f64,
-    /// The title of a curve to leave out with all joined to it, as if none of them had been found.
-    #[cfg(test)]
-    pub(super) lose: Option<String>,
     /// Of each face of the solid, the sheets it is of, and of each the first of the charts of the one
     /// grazing set it is a chart of: itself, where it is of none.
     #[cfg(test)]
@@ -258,6 +232,7 @@ pub(super) struct Report {
 /// Where the corners stand.
 #[derive(Default)]
 pub(super) struct Corners {
+    #[cfg(test)]
     pub(super) count: usize,
     /// The fewest curve ends at one, leaving out a closed curve's own vertex, where a grazing
     /// sheet's own crossing runs out, and a vertex of the body where only two of its edges meet:
@@ -265,23 +240,6 @@ pub(super) struct Corners {
     pub(super) least_ends: usize,
     /// The farthest one's point on any of its sheets lies from it.
     pub(super) apart: f64,
-}
-
-impl Report {
-    /// Tells of the carve `out`: its cells, and the bracket they prove on the sweep's volume.
-    fn carved(&mut self, out: &Outcome) {
-        (self.side, self.removed, self.wall) = (out.side, out.removed_volume, out.wall_volume);
-        self.cells = (out.fine.len(), out.settled.len());
-    }
-}
-
-/// Where the labels lie among the faces' regions.
-#[derive(Default)]
-pub(super) struct Placed {
-    /// Those in a region of their own sheet, and those in none, farther from every curve than a
-    /// cell's reach.
-    pub(super) inside: usize,
-    pub(super) astray: usize,
 }
 
 /// One way along a curve in a sheet's parameters, the wall on its left.
@@ -295,20 +253,6 @@ pub(super) struct Half {
     pub pts: Vec<Vec2>,
 }
 
-/// How the curves were looked for.
-#[derive(Default)]
-pub(super) struct Search {
-    /// Pairs of neighboring cells of two sheets no followed curve passed near when they were
-    /// come to, and how many of them led to none.
-    pub(super) tried: usize,
-    pub(super) open: usize,
-    /// How many times the reach was read at a point.
-    pub(super) reaches: usize,
-    /// Interior contact boxes left undecided, including time endpoints.
-    pub(super) unresolved: usize,
-}
-
-/// The sides of a ring: each of its points with the next, the last with the first.
 fn ring_sides(ring: &[Vec2]) -> impl Iterator<Item = (Vec2, Vec2)> {
     let next = ring.iter().skip(1).chain(ring.first());
     ring.iter().copied().zip(next.copied())
@@ -347,8 +291,6 @@ fn sides(s: usize, halves: &[Half]) -> Vec<[Vec2; 2]> {
 /// Of a corner of a ring, the ways from it to the points of the half that leaves it and of the one that
 /// comes to it, nearer and nearer: see [`Net::fans`].
 type Fan = [Vec<Vec2>; 2];
-
-type Assembly<'a> = (Brep, Net<'a>, HashMap<FaceId, Vec<usize>>);
 
 /// Whether the way `d` out of a corner runs into the wall: round from the way out along the ring to the
 /// way back, however near the corner the two are read. Not known of a corner without its ways.
@@ -423,25 +365,6 @@ pub(super) struct Region {
     sheet: usize,
     pub rings: Vec<Vec<usize>>,
     pub lines: Vec<Vec<Vec2>>,
-}
-
-impl Region {
-    fn has(&self, q: Vec2) -> bool {
-        holds(&self.lines[0], q) && !self.lines[1..].iter().any(|l| holds(l, q))
-    }
-
-    /// Whether the straight way from `a` to `b` crosses one of its rings.
-    fn crossed(&self, a: Vec2, b: Vec2) -> bool {
-        let d = b - a;
-        self.lines.iter().any(|line| {
-            ring_sides(line).any(|(p, q)| {
-                let (p, q) = (p - a, q - a);
-                // Whether the ends of each stand on two sides of the other's line.
-                let parted = |x: f64, y: f64| (x > 0.0) != (y > 0.0);
-                parted(d.cross(p), d.cross(q)) && parted((q - p).cross(-p), (q - p).cross(d - p))
-            })
-        })
-    }
 }
 
 /// Consecutive chords of the fitted region, with the range of heights
@@ -811,201 +734,6 @@ impl Net<'_> {
             _ => return None,
         };
         Some(sh.motion.rate(tau).0.vector(n))
-    }
-
-    /// Whether the wall points `walls`, of neighboring cells on two sheets with no curve found between
-    /// them, are told apart by `regions`: whether each region, gone on over from its own point toward
-    /// the other sheet, comes to an end or stays on the wall.
-    ///
-    /// A curve that parts the two sheets within `reach` of the points and was missed is on the ring of
-    /// no region. The region of either point then goes on over it, to places of its sheet that the
-    /// body holds, or that are none of what the sheet may bound. So from each point two ways are gone
-    /// in its sheet's parameters, `reach` long at the least: toward the other point, and toward the
-    /// line the two walls' tangent planes meet in, past it by as much as it is off. Where the way
-    /// crosses a ring the region ends on a curve that was followed, before it comes to another; where
-    /// it does not, its end is a place of the region, and must be on the wall. On a correct wall every
-    /// place of a region is, however the way was chosen: so this refuses no such wall, be the two
-    /// points the sides of a thin wedge, or of a sliver narrower than the cells. A way is at least as long
-    /// as the missed curve may be off, and no more than twice that, for past the curve it is to end in
-    /// what lies beside it: one longer may come out of the body again, or cross another curve first,
-    /// and say nothing. The ring along a bend, half of whose ways are cut to that, comes out the same
-    /// at once, twice and 16 times.
-    ///
-    /// A point the body holds is no wall point, as a slide misled by a missed top may end at one: its
-    /// pair says nothing, and the witness counts it. What is left unproved the module's words say.
-    ///
-    /// Each wall point comes with [`Net::stands`]' answer.
-    fn parted_by_regions(
-        &self,
-        walls: [(&WallPoint, Stands); 2],
-        reach: f64,
-        (curves, halves, regions): (&[WallCurve], &[Half], &[Region]),
-    ) -> Result<bool> {
-        let read = |w: &WallPoint| {
-            let (s, q) = self.place(w)?;
-            let (_, u, v) = self.sheets[s].d1(q)?;
-            Some((s, q, [u, v], u.cross(v).unit()?))
-        };
-        if walls.iter().any(|w| w.1 == Stands::Held) {
-            return Ok(true);
-        }
-        for [(x, stands), (y, _)] in [walls, [walls[1], walls[0]]] {
-            // On a curve that was followed its region ends at the point itself.
-            if stands == Stands::OnCurve {
-                continue;
-            }
-            let Some((s, q, [u, v], n)) = read(x) else {
-                return Ok(false);
-            };
-            let bowed;
-            let (r, q) = match self.region_at(s, q, regions) {
-                Some((r, q)) => (&regions[r], q),
-                None => match self.bowed_at(s, q, (curves, halves, regions)) {
-                    Some((r, q)) => {
-                        bowed = r;
-                        (&bowed, q)
-                    }
-                    None => return Ok(false),
-                },
-            };
-            let d = y.p - x.p;
-            // In the plane of the one, square to the line both hold: as far as the other plane is.
-            let line = read(y).map_or(Vec3::ZERO, |(.., o)| {
-                let m = o - n * n.dot(o);
-                m * (d.dot(o) / m.dot(m))
-            });
-            for (way, far) in [(d - n * n.dot(d), 1.0), (line, 2.0)] {
-                let long = way.norm() * far;
-                let Some(way) = way.unit().filter(|_| long.is_finite()) else {
-                    continue;
-                };
-                let way = way * long.clamp(reach, 2.0 * reach);
-                let form = FirstForm::of(u, v);
-                let to = q + form.raised(u.dot(way), v.dot(way)) / form.det();
-                if r.crossed(q, to) {
-                    continue;
-                }
-                let Some(at) = self.region_point(s, to) else {
-                    return Ok(false);
-                };
-                if self.buried(at)?.is_some() {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    /// Where the wall point `w` stands, by the body and the curves followed.
-    fn stands(&self, w: &WallPoint, curves: &[WallCurve]) -> Result<Stands> {
-        Ok(if self.buried(w.p)?.is_some() {
-            Stands::Held
-        } else if (curves.iter()).any(|c| self.on_nodes(c.sys, &c.nodes, w.p).is_some()) {
-            Stands::OnCurve
-        } else {
-            Stands::Clear
-        })
-    }
-
-    /// The region of sheet `s` that holds its place `q`, and the place, by whole periods, it holds it at.
-    fn region_at(&self, s: usize, q: Vec2, regions: &[Region]) -> Option<(usize, Vec2)> {
-        (regions.iter().enumerate())
-            .filter(|(_, r)| r.sheet == s)
-            .find_map(|(k, r)| {
-                let mut places = self.images(s, q, &r.lines[0]).into_iter();
-                Some((k, places.find(|&q| r.has(q))?))
-            })
-    }
-
-    /// [`Net::region_at`] of a place no region holds by its chords, but one does by its curves: beside
-    /// the place its ring is drawn through more of its curve's points. A step's curve bows out from its
-    /// chord, by more than the tolerance, and a place between the two is as good as any.
-    fn bowed_at(
-        &self,
-        s: usize,
-        q: Vec2,
-        (curves, halves, regions): (&[WallCurve], &[Half], &[Region]),
-    ) -> Option<(Region, Vec2)> {
-        (regions.iter().filter(|r| r.sheet == s)).find_map(|r| {
-            let mut places = self.images(s, q, &r.lines[0]).into_iter();
-            places.find_map(|q| {
-                let r = self.bowed(r, q, (curves, halves))?;
-                r.has(q).then_some((r, q))
-            })
-        })
-    }
-
-    /// Region `r` with exact points of its curve put in on the step of its rings nearest `q`, each
-    /// abreast of `q` on the chord nearest it by then, until one lies within [`SAME`] of its chord.
-    fn bowed(
-        &self,
-        r: &Region,
-        q: Vec2,
-        (curves, halves): (&[WallCurve], &[Half]),
-    ) -> Option<Region> {
-        let (_, u, v) = self.sheets[r.sheet].d1(q)?;
-        let long = |d: Vec2| u * d.x + v * d.y;
-        // Of a chord, how far it is from `q`, and the share of it that is abreast.
-        let off = |a: Vec2, b: Vec2| {
-            let (d, e) = (long(b - a), long(q - a));
-            let share = (e.dot(d) / d.dot(d)).clamp(0.0, 1.0);
-            ((e - d * share).norm(), share)
-        };
-        let mut near: Option<(f64, [usize; 4])> = None;
-        for (i, ring) in r.rings.iter().enumerate() {
-            let mut at = 0;
-            for &h in ring {
-                for (k, w) in halves[h].pts.windows(2).enumerate() {
-                    let d = off(w[0], w[1]).0;
-                    if near.is_none_or(|n| d < n.0) {
-                        near = Some((d, [i, at, h, k]));
-                    }
-                    at += 1;
-                }
-            }
-        }
-        let [i, mut at, h, k] = near?.1;
-        let (half, mut out) = (&halves[h], r.clone());
-        let c = &curves[half.curve];
-        let node = |k: usize| {
-            let last = half.pts.len() - 1;
-            c.nodes[if half.forward { k } else { last - k }]
-        };
-        let mut ends = [k, k + 1].map(|k| (half.pts[k], node(k)));
-        for _ in 0..HALVINGS {
-            let [(a, y), (b, z)] = ends;
-            let share = off(a, b).1;
-            if share <= 0.0 || share >= 1.0 {
-                break;
-            }
-            let on = a.lerp(b, share);
-            let q = [0, 1].map(|i| y.q[i].lerp(z.q[i], share));
-            let m = self.onto(c.sys, q, &[])?;
-            let sides = (0..2).filter(|&x| {
-                !matches!(c.sys, Sys::Cross(..))
-                    || c.beside[x] == r.sheet
-                    || self.angular_strip(r.sheet) == Some(self.home(c.beside[x]))
-            });
-            let own = sides
-                .filter_map(|x| self.on_side(c, x, r.sheet, &m, Some(on)))
-                .map(|p| self.beside(r.sheet, p, on))
-                .min_by(|a, b| {
-                    let far = |p: &Vec2| long(*p - on).norm();
-                    far(a).total_cmp(&far(b))
-                })?;
-            at += 1;
-            out.lines[i].insert(at, own);
-            if off(a, own).0 <= off(own, b).0 {
-                ends[1] = (own, m);
-                at -= 1;
-            } else {
-                ends[0] = (own, m);
-            }
-            if long(own - on).norm() <= SAME {
-                break;
-            }
-        }
-        Some(out)
     }
 
     /// The parameters of `z` on one side of the curve, sought from `near`.
@@ -4066,29 +3794,6 @@ impl Net<'_> {
     }
 }
 
-/// The volume `body` sweeps as `motion` carries it, its topology told by a carve in cells no larger
-/// than `sizes.0`, parted further down to `sizes.1` only where their labels differ or are missing
-/// ([`Carve::refine`]), and its geometry by the exact sheets; `rep` is told what was found.
-///
-/// Nothing smaller than the cells is promised: a pocket, a hole's opening or a sliver that fits
-/// in cells without a wall point or a center of its own may be missing. Everywhere else the solid
-/// is held against the carve ([`super::witness`]), and one that disagrees with it is refused,
-/// naming the place, as is all that is out of the method's reach ([`Error::Unsupported`]).
-#[cfg(test)]
-pub(crate) fn sweep_between(
-    body: &Brep,
-    motion: &Motion,
-    sizes: (f64, f64),
-    name: &str,
-    rep: &mut Report,
-) -> Result<Brep> {
-    moved(&Run::NONE, body, motion, &mut |stock| {
-        let cut = stock.cut(sizes, rep)?.ok_or_else(too_many)?;
-        let plan = stock.plan(&cut, &[], rep).map_err(Refusal::error)?;
-        stock.build(plan, &cut, name, rep).map_err(Refusal::error)
-    })
-}
-
 /// What `make` makes of `body` made ready to be built as `motion` carries it.
 pub(super) fn moved<T>(
     run: &Run,
@@ -4114,41 +3819,6 @@ pub(super) fn moved<T>(
     })
 }
 
-impl Stock<'_> {
-    /// The same with more of its sheets parted ([`moving::parted_sheets`]), where any are.
-    pub(super) fn parted(&self) -> Result<Option<Self>> {
-        let sheets = moving::parted_sheets(self.body, self.carve.motion)?;
-        Ok(sheets.map(|sheets| Stock {
-            sheets,
-            ..self.clone()
-        }))
-    }
-}
-
-/// Why no solid came of a carve.
-pub(super) enum Refusal {
-    /// Its curves and faces do not account for all its cells say: smaller cells may.
-    Cells(Error),
-    /// The solid built of them disagrees with some of its cells: smaller cells everywhere may tell
-    /// what it lacks.
-    Solid(Error),
-    /// Something else, which the cells' size may or may not have to do with.
-    Shape(Error),
-}
-
-impl Refusal {
-    pub(super) fn error(self) -> Error {
-        let (Refusal::Cells(e) | Refusal::Solid(e) | Refusal::Shape(e)) = self;
-        e
-    }
-}
-
-impl From<Error> for Refusal {
-    fn from(e: Error) -> Refusal {
-        Refusal::Shape(e)
-    }
-}
-
 /// A body moving, its carve and its exact sheets.
 #[derive(Clone)]
 pub(super) struct Stock<'a> {
@@ -4158,19 +3828,6 @@ pub(super) struct Stock<'a> {
     pub sheets: Vec<ExactSheet>,
     /// What is read of the edges narrower than the cells are sized for.
     pub tracks: Vec<Track>,
-}
-
-/// A carve's cells and their labels.
-pub(super) struct Cut {
-    out: Outcome,
-    labels: Vec<Label>,
-}
-
-impl Cut {
-    /// How many wall cells it is parted into.
-    pub(super) fn cells(&self) -> usize {
-        self.out.fine.len()
-    }
 }
 
 /// How far a surface's second parameter leans on its first, `(x, y + l·x)` for the sheet's own `(x, y)`.
@@ -4249,17 +3906,6 @@ impl Lean {
     fn from(self, q: Vec2) -> Vec2 {
         Vec2::new(q.x, q.y - self.0 * q.x)
     }
-}
-
-/// Where a wall point stands ([`Net::stands`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Stands {
-    /// The body holds it, so it is on no wall.
-    Held,
-    /// On a curve that was followed.
-    OnCurve,
-    /// On the wall and off every curve.
-    Clear,
 }
 
 /// A region's sheet, laid out over the box of the region's parameters for a surface to be fitted to
@@ -4649,117 +4295,12 @@ fn on_own_face(sh: &ExactSheet, q: Vec2) -> bool {
 /// drawing is then within `tol::LINEAR` of it.
 pub(super) const ASIDE: f64 = tol::LINEAR - SPLINE_FIT;
 
-/// The curves, corners and regions a carve's labels lead to.
+/// Regions closed by the traced curves and their shared corners.
 pub(super) struct Plan<'a> {
     net: Net<'a>,
     pieces: Vec<PieceGeom>,
     halves: Vec<Half>,
     regions: Vec<Region>,
-    /// The curves as they were followed.
-    kept: Vec<(WallCurve, [Vertex; 2])>,
-}
-
-/// A region's ring: for each curve round it, its corners and the sheets it parts.
-type Ring = Vec<[Vec<usize>; 2]>;
-
-/// What a plan is made of, whatever order it was found in: see [`Plan::shape`].
-#[derive(PartialEq)]
-pub(super) struct Made {
-    /// Each curve's corners and the two sheets it parts.
-    curves: Vec<[Vec<usize>; 2]>,
-    /// Each region's sheet, and the curves round each of its rings.
-    regions: Vec<(usize, Vec<Ring>)>,
-}
-
-impl Plan<'_> {
-    /// How many curves run twice along one region's outer ring, seams aside: before the regions are
-    /// parted there, and after.
-    #[cfg(test)]
-    pub(super) fn creases(mut self) -> Result<[usize; 2]> {
-        let count = |net: &Net, halves: &[Half], regions: &[Region]| {
-            let twice = |r: &Region| {
-                let of = |i: usize| halves[r.rings[0][i]].curve;
-                (0..r.rings[0].len())
-                    .filter(|&i| !net.is_seam(of(i)) && (0..i).any(|j| of(j) == of(i)))
-                    .count()
-            };
-            regions.iter().map(twice).sum()
-        };
-        let before = count(&self.net, &self.halves, &self.regions);
-        (self.net).part_creased(&mut self.halves, &mut self.pieces, &mut self.regions)?;
-        Ok([before, count(&self.net, &self.halves, &self.regions)])
-    }
-
-    /// The curves, as they were followed, for a plan from cells half as wide.
-    pub(super) fn kept(self) -> Vec<(WallCurve, [Vertex; 2])> {
-        self.kept
-    }
-
-    /// The sheets with the rooms about their poles as the curves ask for ([`Net::roomed`]).
-    pub(super) fn roomed(&self) -> Option<Vec<ExactSheet>> {
-        self.net.roomed()
-    }
-
-    /// The corners where curves meet; a closed curve's own vertex, wherever it was come to first,
-    /// is none.
-    pub(super) fn corners(&self) -> Vec<Point3> {
-        let mut used = vec![false; self.net.corners.len()];
-        for c in &self.net.curves {
-            for v in c.ends {
-                used[v] = true;
-            }
-        }
-        (self.net.corners.iter())
-            .zip(used)
-            .filter_map(|(v, used)| (used && !v.contacts.is_empty()).then_some(v.p))
-            .collect()
-    }
-
-    /// The curves by their ends among `corners` and the sheets they part, and the regions by their
-    /// sheets and the curves of each ring, sorted. `None` where a curve ends at none of `corners`.
-    pub(super) fn made(&self, corners: &[Point3]) -> Option<Made> {
-        let mut keys = Vec::new();
-        for c in &self.net.curves {
-            let mut ends = Vec::new();
-            for v in c.ends {
-                let v = &self.net.corners[v];
-                if !v.contacts.is_empty() {
-                    ends.push(corners.iter().position(|p| p.dist(v.p) <= SAME)?);
-                }
-            }
-            ends.sort_unstable();
-            let mut beside = c.beside.clone();
-            beside.sort_unstable();
-            keys.push([ends, beside]);
-        }
-        let mut regions: Vec<_> = (self.regions.iter())
-            .map(|r| {
-                let mut rings: Vec<Vec<_>> = (r.rings.iter())
-                    .map(|ring| {
-                        let mut ring: Vec<_> = (ring.iter())
-                            .filter(|&&h| !self.net.is_seam(self.halves[h].curve))
-                            .map(|&h| keys[self.halves[h].curve].clone())
-                            .collect();
-                        ring.sort_unstable();
-                        ring
-                    })
-                    .collect();
-                rings.sort_unstable();
-                (r.sheet, rings)
-            })
-            .collect();
-        regions.sort_unstable();
-        let mut k = 0;
-        keys.retain(|_| {
-            k += 1;
-            !self.net.is_seam(k - 1)
-        });
-        keys.sort_unstable();
-        Some(Made {
-            curves: keys,
-            regions,
-        })
-    }
 }
 
 /// The label of `f`, a wall cell of half diagonal `r`: a slide that settles where the reach jumps
@@ -4783,32 +4324,6 @@ fn lap(clock: &mut Instant) -> f64 {
 }
 
 impl<'a> Stock<'a> {
-    /// What the walls of the sweep are known to do that is not built, whatever the cells: `None` where
-    /// there is no such thing.
-    pub(super) fn known(&self) -> Option<String> {
-        if let Some((f, ..)) = self.folded() {
-            return Some(format!(
-                "the rulings of {f:?} that graze are folded all along the motion on a circle of it, and bound the solid twice"
-            ));
-        }
-        // A rigid motion moves no point of a box farther than one of its corners.
-        let b = crate::measure::bbox(self.body);
-        let [start, end] = [0.0, 1.0].map(|t| self.carve.pose(t));
-        let back = (0..8).all(|k| {
-            let of = |bit: usize, a: f64, b: f64| if k & bit == 0 { a } else { b };
-            let p = Point3::new(
-                of(1, b.min.x, b.max.x),
-                of(2, b.min.y, b.max.y),
-                of(4, b.min.z, b.max.z),
-            );
-            start.point(p).dist(end.point(p)) <= tol::LINEAR
-        });
-        back.then(|| {
-            "the motion ends where it starts, and the first and last places of each face are one"
-                .into()
-        })
-    }
-
     /// A face whose rulings that graze are folded all along the motion on a circle inside it, with a
     /// point of that circle's plane and its normal, on the body.
     pub(super) fn folded(&self) -> Option<(FaceId, Point3, Vec3)> {
@@ -4879,194 +4394,16 @@ impl<'a> Stock<'a> {
         None
     }
 
-    /// The carve in cells no larger than `coarse`, parted down to `finest` where their labels
-    /// differ or are missing; `None` where that comes to [`MOST`] wall cells or more.
-    pub(super) fn cut(
-        &self,
-        (coarse, finest): (f64, f64),
-        rep: &mut Report,
-    ) -> Result<Option<Cut>> {
-        let mut clock = Instant::now();
-        let made = shared::carve_labeled(
-            self.run,
-            (self.body, self.carve.motion),
-            self.carve,
-            (coarse, MOST),
-            &label,
-        )?;
-        rep.seconds[0] += lap(&mut clock);
-        let Some((out, labels)) = made else {
-            return Ok(None);
-        };
-        self.part(Cut { out, labels }, finest, rep)
-    }
-
-    /// `cut` parted further, down to `finest`, where its labels differ or are missing;
-    /// `None` as for [`Stock::cut`].
-    pub(super) fn part(&self, cut: Cut, finest: f64, rep: &mut Report) -> Result<Option<Cut>> {
-        if finest >= cut.out.side {
-            return Ok(Some(cut));
-        }
-        let mut clock = Instant::now();
-        let net = self.net(finest)?;
-        let Cut { out, labels } = cut;
-        let of = (self.body, self.carve.motion);
-        let name = |net: &Net, l: Label| {
-            let name = |w: WallPoint| (w.kind, w.part, net.place(&w).map(|x| x.0));
-            (l, l.wall.map(name))
-        };
-        let named = shared::each(&net, of, labels.len(), &|| Some(()), &|net, (), i| {
-            name(net, labels[i])
-        })?;
-        let parted = self
-            .carve
-            .refine(out, named, (finest, MOST), &mut |cells| {
-                shared::each(&net, of, cells.len(), &|| Some(()), &|net, (), i| {
-                    let made = |f: &Fine, r: f64| name(net, label(net.carve, f, r));
-                    net.carve.parted(&cells[i], &made)
-                })
-            })?;
-        rep.seconds[1] += lap(&mut clock);
-        let Some((out, named)) = parted else {
-            return Ok(None);
-        };
-        let labels = named.into_iter().map(|x| x.0).collect();
-        Ok(Some(Cut { out, labels }))
-    }
-
     pub(super) fn net(&self, side: f64) -> Result<Net<'a>> {
         Net::new(self.run, self.carve, self.body, self.sheets.clone(), side)
     }
 
-    /// Follows the wall's curves from the labels of `cut`, and closes them into regions that hold
-    /// every label; `before` are those a plan from cells twice as wide followed.
-    pub(super) fn plan(
-        &self,
-        cut: &Cut,
-        before: &[(WallCurve, [Vertex; 2])],
-        rep: &mut Report,
-    ) -> std::result::Result<Plan<'a>, Refusal> {
-        let Cut { out, labels } = cut;
-        let mut clock = Instant::now();
-        let mut net = self.net(out.side)?;
-        let carve = self.carve;
-        rep.carved(out);
-        rep.corners.apart = 0.0;
-        let walls: Vec<Option<WallPoint>> = labels.iter().map(|l| l.wall).collect();
-        let of = (self.body, self.carve.motion);
-        let followed: Result<_> = shared::crewed(&mut net, of, |net, crew| {
-            net.follow((out, &walls), &self.tracks, before, crew)
-        });
-        rep.search.reaches = net.reaches.get();
-        rep.search.unresolved = net.unresolved;
-        rep.curves = net.curves.iter().map(|c| net.title(c.sys)).collect();
-        rep.ends = net.curves.iter().map(|c| c.ends).collect();
-        rep.corners.count = net.corners.len();
-        rep.seconds[2] += lap(&mut clock);
-        let (tried, mut open) = followed?;
+    fn close_curves(&self, mut net: Net<'a>, rep: &mut Report) -> Result<Plan<'a>> {
+        net.align_smooth_vertices()?;
         #[cfg(test)]
-        if let Some(lost) = &rep.lose {
-            net.lose(lost, (out, &walls), &mut open);
-        }
-        let kept = net.kept();
-        (rep.search.tried, rep.search.open) = (tried, open.len());
-        let gap = |net: &Net, open: &[Unmet]| {
-            let of = |i: usize| walls[i].and_then(|w| Some((net.place(&w)?.0, w.p)));
-            let (Some((a, p)), Some((b, q))) = (of(open[0].cells[0]), of(open[0].cells[1])) else {
-                return Refusal::Cells(unsupported("a wall point on no sheet"));
-            };
-            Refusal::Cells(unsupported(&format!(
-                "{} pairs of neighboring cells on two sheets have no curve found between them, the first {} at {p:?} and {} at {q:?}; a smaller resolution may tell them apart",
-                open.len(),
-                net.sheet_title(a),
-                net.sheet_title(b)
-            )))
-        };
-        let Plan {
-            net,
-            pieces,
-            halves,
-            regions,
-            ..
-        } = self.close_curves(net, rep, |net, e| {
-            if e != Error::Canceled && open.iter().any(|u| u.lone) {
-                open.retain(|u| u.lone);
-                return gap(net, &open);
-            }
-            Refusal::from(e)
-        })?;
-        (rep.labels.inside, rep.labels.astray) = (0, 0);
-        let mut astray = None;
-        for (w, f) in walls.iter().zip(&out.fine) {
-            let Some(w) = w else { continue };
-            // Beside a curve a wall point may be read as of the sheet across it: as near as the curve
-            // is looked for between two cells as wide. Any other that lies in no region is refused.
-            let r = carve.cell(f.level, f.ijk).1;
-            let reach = reach_of(r, r);
-            let Some((s, q)) = net.place(w) else { continue };
-            if net.region_at(s, q, &regions).is_some() {
-                rep.labels.inside += 1;
-            } else if !net.followed(None, w.p, reach) {
-                rep.labels.astray += 1;
-                astray.get_or_insert((s, q, w.p));
-            }
-        }
-        let curves = &net.curves;
-        // Two that no curve was found between must be told apart by the regions; else one is missing.
-        // A cell has many neighbors, and where its wall point stands is told once for all of them.
-        let cells: BTreeSet<usize> = open.iter().flat_map(|u| u.cells).collect();
-        let cells = Vec::from_iter(cells);
-        let stood = shared::each(&net, of, cells.len(), &|| Some(()), &|net, (), k| {
-            (walls[cells[k]].as_ref())
-                .map(|w| Ok((w, net.stands(w, curves)?)))
-                .transpose()
-        })?;
-        let stood: Vec<_> = stood.into_iter().collect::<Result<_>>()?;
-        let told = shared::each(&net, of, open.len(), &|| Some(()), &|net, (), k| {
-            let at = |i: usize| cells.binary_search(&i).ok().and_then(|k| stood[k]);
-            match open[k].cells.map(at) {
-                [Some(a), Some(b)] => {
-                    net.parted_by_regions([a, b], open[k].reach, (curves, &halves, &regions))
-                }
-                _ => Ok(false),
-            }
-        })?;
-        let mut lacking = Vec::new();
-        for (u, told) in open.into_iter().zip(told) {
-            if !told? {
-                lacking.push(u);
-            }
-        }
-        open = lacking;
-        rep.search.open = open.len();
-        if !open.is_empty() {
-            return Err(gap(&net, &open));
-        }
-        if let Some((s, q, p)) = astray {
-            return Err(Refusal::Cells(unsupported(&format!(
-                "{} wall points of the carve lie in no face found, the first on {} at {q:?}, {p:?}; a smaller resolution may tell them apart",
-                rep.labels.astray,
-                net.sheet_title(s)
-            ))));
-        }
-        rep.seconds[3] += lap(&mut clock);
-        Ok(Plan {
-            net,
-            pieces,
-            halves,
-            regions,
-            kept,
-        })
-    }
-
-    fn close_curves(
-        &self,
-        mut net: Net<'a>,
-        rep: &mut Report,
-        on_error: impl FnOnce(&Net, Error) -> Refusal,
-    ) -> std::result::Result<Plan<'a>, Refusal> {
-        if let Err(e) = net.align_smooth_vertices() {
-            return Err(on_error(&net, e));
+        {
+            rep.corners.count = net.corners.len();
+            rep.ends = net.curves.iter().map(|c| c.ends).collect();
         }
         let mut ends = vec![0; net.corners.len()];
         for e in net.curves.iter().flat_map(|c| c.ends) {
@@ -5133,7 +4470,7 @@ impl<'a> Stock<'a> {
             let regions = net.regions(&mut halves, &mut pieces)?;
             Ok((halves, regions))
         });
-        let (halves, regions) = found.map_err(|e| on_error(&net, e))?;
+        let (halves, regions) = found?;
         rep.faces = regions
             .iter()
             .map(|r| format!("{} rings {}", net.sheet_title(r.sheet), r.rings.len()))
@@ -5144,7 +4481,6 @@ impl<'a> Stock<'a> {
             pieces,
             halves,
             regions,
-            kept: vec![],
         })
     }
 
@@ -5178,34 +4514,7 @@ impl<'a> Stock<'a> {
         Ok(())
     }
 
-    /// The solid of `plan`, held against `cut`, the carve it was made from.
-    pub(super) fn build(
-        &self,
-        plan: Plan<'a>,
-        cut: &Cut,
-        name: &str,
-        rep: &mut Report,
-    ) -> std::result::Result<Brep, Refusal> {
-        let (solid, net, drawn) = self.assemble(plan, name, rep)?;
-        let mut clock = Instant::now();
-        rep.witness = witness(
-            &net,
-            (self.body, self.carve.motion),
-            (&cut.out, &cut.labels),
-            (&self.tracks, &solid),
-            Some(&drawn),
-        )?;
-        rep.witnessed += lap(&mut clock);
-        rep.witness.verdict().map_err(Refusal::Solid)?;
-        Ok(solid)
-    }
-
-    fn assemble(
-        &self,
-        plan: Plan<'a>,
-        name: &str,
-        rep: &mut Report,
-    ) -> std::result::Result<Assembly<'a>, Refusal> {
+    fn assemble(&self, plan: Plan<'a>, name: &str, rep: &mut Report) -> Result<Brep> {
         let Plan {
             mut net,
             mut pieces,
@@ -5227,9 +4536,10 @@ impl<'a> Stock<'a> {
             net.solid(&halves, &regions, &pieces, 2.0 * self.carve.rho, name)?;
         through_saddles(&net, &mut faces, &mut pieces)?;
 
-        rep.seconds[3] += lap(&mut clock);
+        rep.seconds[1] += lap(&mut clock);
         let vtol = vec![tol::LINEAR; pool.len()];
         let mut solid = sew::assemble_in(self.run, faces, &pool, &vtol, &pieces)?;
+        #[cfg(test)]
         let mut drawn: HashMap<FaceId, Vec<usize>> = HashMap::default();
         let ids: Vec<FaceId> = solid.face_ids().collect();
         for id in ids {
@@ -5254,6 +4564,7 @@ impl<'a> Stock<'a> {
                     names.insert(FaceName::new(name, FaceName::SIDE));
                 }
             }
+            #[cfg(test)]
             drawn.insert(id, on);
             solid.set_face_names(id, names);
         }
@@ -5264,8 +4575,8 @@ impl<'a> Stock<'a> {
                 .map(|(&f, on)| (f, on.iter().map(|&s| [s, first(s)]).collect()))
                 .collect();
         }
-        rep.seconds[4] += lap(&mut clock);
-        Ok((solid, net, drawn))
+        rep.seconds[2] += lap(&mut clock);
+        Ok(solid)
     }
 }
 
@@ -5281,7 +4592,7 @@ impl<'a> Stock<'a> {
         pairs: &[[(f64, Point3); 2]],
         side: f64,
         rep: &mut Report,
-    ) -> std::result::Result<Brep, Refusal> {
+    ) -> Result<Brep> {
         let mut clock = Instant::now();
         let solid = {
             let traced = |stock: &Stock<'a>| -> Result<Net<'a>> {
@@ -5302,15 +4613,15 @@ impl<'a> Stock<'a> {
             if moved.is_some() {
                 net = traced(stock)?;
             }
-            rep.search.unresolved = net.unresolved;
+            rep.unresolved = net.unresolved;
             net.plane_owners()?;
             net.union_orbits()?;
             net.ensure_exposed()?;
-            rep.seconds[2] = lap(&mut clock);
+            rep.seconds[0] = lap(&mut clock);
             rep.curves = net.curves.iter().map(|c| net.title(c.sys)).collect();
-            let plan = stock.close_curves(net, rep, |_, e| Refusal::from(e))?;
-            rep.seconds[3] += lap(&mut clock);
-            stock.assemble(plan, name, rep)?.0
+            let plan = stock.close_curves(net, rep)?;
+            rep.seconds[1] += lap(&mut clock);
+            stock.assemble(plan, name, rep)?
         };
         original.hold(&solid, witness_side, rep)?;
 

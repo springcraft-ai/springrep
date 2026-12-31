@@ -26,17 +26,6 @@ use crate::{
     topo::Brep,
 };
 
-pub(in crate::sweep::solid) fn from_events(body: &Brep, motion: &Motion) -> Brep {
-    super::events::sweep(
-        &crate::ctx::Ctx::NONE,
-        body,
-        motion,
-        "sw",
-        &mut super::build::Report::default(),
-    )
-    .unwrap()
-}
-
 /// What the environment variable `name` says, where it says such a thing.
 fn told<T: std::str::FromStr>(name: &str) -> Option<T> {
     std::env::var(name).ok()?.parse().ok()

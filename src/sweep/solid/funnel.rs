@@ -104,15 +104,6 @@ pub(crate) struct Sheet {
     pub steepest: bool,
 }
 
-impl Sheet {
-    /// How far the point `p` of the chart and τ lies outside the box, by the coordinate it is
-    /// furthest out in: zero in the box.
-    pub(crate) fn beyond(&self, p: [f64; 3]) -> f64 {
-        let nearest = |k: usize| p[k].clamp(self.lo[k], self.hi[k]);
-        (0..3).fold(0.0, |most, k| (p[k] - nearest(k)).abs().max(most))
-    }
-}
-
 /// The funnel of a face over a span of the motion, as boxes of the prism: every zero of `f` in
 /// the prism lies in a [`Sheet`].
 #[derive(Clone, Debug, Default)]

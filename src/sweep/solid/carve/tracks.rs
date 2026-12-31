@@ -15,13 +15,17 @@
 //! What may still go unseen of these is what shows for less than a cell's side along its track and
 //! hangs on no curve found. A seam is not read: the edges at its ends are, where they are narrow.
 
+#[cfg(test)]
+use super::{Kind, shared};
 use super::{
-    Kind, WallPoint,
+    WallPoint,
     build::Stock,
-    shared::{self, Crew},
+    shared::Crew,
     walk::{Contact, Found, Job, Near, Net, SAME},
 };
-use crate::{Error, Result, math::Point3, measure, sweep::solid::trim::Part, topo::Brep};
+#[cfg(test)]
+use crate::sweep::solid::trim::Part;
+use crate::{Error, Result, math::Point3, measure, topo::Brep};
 
 /// A point of a narrow edge at an instant.
 #[derive(Clone, Copy)]
@@ -54,6 +58,7 @@ pub(super) fn spans(body: &Brep) -> Vec<f64> {
 }
 
 impl Stock<'_> {
+    #[cfg(test)]
     /// The points read of the edges that span less than `under`, at instants in which none moves
     /// farther than `step`.
     pub(super) fn read_tracks(&self, under: f64, step: f64) -> Result<Vec<Track>> {
@@ -115,13 +120,6 @@ impl Stock<'_> {
         }
         Ok(out)
     }
-
-    /// How many wall cells a carve that comes to `cells` in cells for the size `of` comes to, about, for
-    /// `size`: a surface's cells grow as the square of how much smaller they are.
-    pub(super) fn cells_at(&self, (cells, of): (usize, f64), size: f64) -> f64 {
-        let level = |size: f64| self.carve.depth_for(size) as f64;
-        cells as f64 * (2.0 * (level(size) - level(of))).exp2()
-    }
 }
 
 impl Net<'_> {
@@ -152,8 +150,8 @@ impl Net<'_> {
                 reach,
                 contacts: [own; 2],
             };
-            let job = Job::Near(near, Vec::new().into());
-            if let Found::Near(Some((sys, z)), _) = self.follow_one(job, crew)? {
+            let job = Job::Near(near);
+            if let Found::Near(Some((sys, z))) = self.follow_one(job, crew)? {
                 let before = (self.curves.clone(), self.corners.clone());
                 match self.seed(sys, z, crew) {
                     Err(Error::Canceled) => return Err(Error::Canceled),

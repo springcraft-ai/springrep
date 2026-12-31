@@ -18,8 +18,7 @@ pub use curve::{Circle, Curve, Ellipse, Line};
 pub use intersection::{IntersectionCurve, UvPair};
 pub(crate) use intersection::{QUARTERS, SHORT_BRANCH};
 pub(crate) use intersection::{
-    creases, distance_to, refine_across, refine_across_near, refine_on_contour, refine_onto_both,
-    refine_onto_both_near, roots_across, roots_across_near,
+    creases, distance_to, refine_across, refine_on_contour, refine_onto_both, refine_onto_both_near,
 };
 pub(crate) use nurbs::Bezier;
 pub(crate) use nurbs::MAX_DEGREE as MAX_NURBS_DEGREE;

@@ -52,6 +52,7 @@ impl Known<'_> {
     }
 }
 
+#[cfg(test)]
 /// The surface through `map` over the rectangle from `lo` to `hi`, whose points are `size` across,
 /// held to the map where `care` says it matters, asked of the box half as wide as its second argument
 /// either way about its first, and a spline one through it exactly at each of

@@ -320,6 +320,7 @@ fn without_spikes(lp: Vec<Trim>, g: &Graph, held: &dyn Fn(usize) -> bool) -> Vec
     out
 }
 
+#[cfg(test)]
 /// The pieces of a face with `boundary` loops cut by `cuts` (each given in one direction), each as
 /// its loops, outer first. A cut `slit` names may end where nothing else does: a contact, where
 /// another solid touches the face along a curve. The face's loop then runs along it and back, or

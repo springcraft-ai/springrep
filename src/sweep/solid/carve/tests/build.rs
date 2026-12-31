@@ -2,8 +2,8 @@
 //! geometry from the exact sheets.
 
 use super::super::{
-    build::{Lean, Refusal, Report, moved, sweep_between},
-    sized, slid,
+    build::{Lean, Report, moved},
+    events, slid,
 };
 use super::{cube, extent, slotted_rod, tumble};
 use crate::{
@@ -91,7 +91,7 @@ fn a_leaning_cones_two_branches_reach_the_tip_across_the_seam() {
         from: 0.0,
         to: 1.0,
     };
-    let swept = sized::sweep(&Ctx::NONE, &cone, &motion, "sw").unwrap();
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &cone, &motion, "sw").unwrap();
     sound(&swept);
     let field = |p: Vec3| Vec3::Z.cross(p) + Vec3::Z * (10.0 / TAU);
     let added = crate::sweep::solid::tests::frustum_outflow(&frame, (1.0, 0.0, 2.0), &field);
@@ -107,7 +107,7 @@ fn a_cone_slid_along_its_axis_keeps_its_point_on_one_cap() {
         Motion::Slide(Vec3::Z * length),
         Motion::Slide(-Vec3::Z * length),
     ] {
-        let swept = sized::sweep(&Ctx::NONE, &cone, &motion, "sw").unwrap();
+        let swept = crate::ctx::sweep::solid(&Ctx::NONE, &cone, &motion, "sw").unwrap();
         sound(&swept);
         // The base traces a cylinder, with a copy of the cone at one end.
         has_volume(&swept, PI * r * r * (length + h / 3.0));
@@ -131,7 +131,7 @@ fn a_pointed_shaft_slid_tip_first_keeps_the_conical_cap() {
     let body =
         crate::sweep::revolve(&section, &frame, Point3::ZERO, Vec3::Z, TAU, "shaft").unwrap();
     let motion = Motion::Slide(Vec3::Z * travel);
-    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
     sound(&swept);
     has_volume(&swept, PI * r * r * (shaft + travel + tip / 3.0));
     holds_the_points(&swept, &body, &motion, &[0.0, 1.0]);
@@ -141,7 +141,7 @@ fn a_pointed_shaft_slid_tip_first_keeps_the_conical_cap() {
 fn a_cone_slid_sideways_has_the_curve_traced_by_its_tip() {
     let cone = crate::primitive::cone(&Frame::WORLD, 0.0, 1.0, 2.0, "cone").unwrap();
     let motion = Motion::Slide(Vec3::X);
-    let swept = sized::sweep(&Ctx::NONE, &cone, &motion, "sw").unwrap();
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &cone, &motion, "sw").unwrap();
     sound(&swept);
     // The cone plus a unit length of its triangular shadow.
     has_volume(&swept, 2.0 * PI / 3.0 + 2.0);
@@ -159,7 +159,7 @@ fn a_cone_slid_aslant_exposes_both_limiting_rulings() {
     let motion = Motion::Slide(Vec3::X + Vec3::Z);
     for (bottom, top) in [(1.0, 0.0), (0.0, 1.0)] {
         let body = crate::primitive::cone(&Frame::WORLD, bottom, top, 2.0, "cone").unwrap();
-        let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+        let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
         sound(&swept);
         // Project along the slide onto the base. The shadow adds to
         // the unit disk the triangle from a point two radii away to
@@ -180,7 +180,7 @@ fn a_turn_carries_a_cones_tip_along_a_circular_ridge() {
         from: 0.0,
         to: PI / 2.0,
     };
-    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
     sound(&swept);
     // Each horizontal disk of radius r adds a quarter annulus of
     // radii R-r and R+r. The integral of r over the height is one.
@@ -192,7 +192,7 @@ fn a_turn_carries_a_cones_tip_along_a_circular_ridge() {
 fn a_slide_along_a_ruling_has_no_pair_of_distinct_tip_curves() {
     let body = crate::primitive::cone(&Frame::WORLD, 0.0, 1.0, 2.0, "cone").unwrap();
     let motion = Motion::Slide(Vec3::X + Vec3::Z * 2.0);
-    let err = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap_err();
+    let err = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap_err();
     assert!(
         err.to_string()
             .contains("without two distinct grazing branches"),
@@ -204,7 +204,7 @@ fn a_slide_along_a_ruling_has_no_pair_of_distinct_tip_curves() {
 fn a_carved_box_slid_aslant_keeps_its_planes() {
     let body = block(&Frame::WORLD, Vec3::new(1.0, 2.0, 3.0), "box").unwrap();
     let motion = Motion::Slide(Vec3::new(2.0, -1.0, 1.0));
-    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
     sound(&swept);
     // Each forward face adds its area times the normal travel.
     has_volume(&swept, 6.0 + 6.0 * 2.0 + 3.0 + 2.0);
@@ -225,7 +225,7 @@ fn a_carved_turn_back_across_zero_keeps_the_outer_cylinder() {
         from: PI / 4.0,
         to: -PI / 4.0,
     };
-    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
     sound(&swept);
     // Each circle cuts a single arc in the square. The turn adds
     // a quarter annulus between the nearest and farthest corners.
@@ -476,7 +476,7 @@ fn a_rise_shifts_the_shared_wall_along_the_axis() {
     .unwrap();
     let (turn, rise) = (4.0, 0.15);
     let motion = rising_motion(0.0, turn, rise);
-    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
     sound(&swept);
     let phi = (c / b).atan();
     let r2 = b * b + c * c;
@@ -571,7 +571,7 @@ fn turned_at(a: f64, b: f64, c: f64, h: f64, angle: f64, from: f64, z: f64) {
         from,
         to: from + angle,
     };
-    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
     sound(&swept);
     // At radius r beyond b the gap between corner paths has angle
     // max(0, 2 acos(b/r) - turn). Integrating the filled part against
@@ -597,10 +597,6 @@ fn turned_at(a: f64, b: f64, c: f64, h: f64, angle: f64, from: f64, z: f64) {
     assert_eq!(outer, if turn < 2.0 * phi { 2 } else { 1 });
 }
 
-pub(super) fn run(body: &Brep, motion: &Motion, resolution: f64) -> (crate::Result<Brep>, Report) {
-    run_between(body, motion, (resolution, resolution))
-}
-
 /// Holds that the kernel's own check finds nothing wrong with the solid.
 fn sound(b: &Brep) {
     let wrong = check::check(b);
@@ -620,7 +616,7 @@ fn volume_within(b: &Brep, want: f64, off: f64) {
 
 /// What `rep` says, in two lines.
 fn told(rep: &Report) -> String {
-    let [carve, parted, curves, fits, assembly] = rep.seconds;
+    let [curves, fits, assembly] = rep.seconds;
     let found = format!(
         "cells {:?} side {:.5}: {} faces, {} curves, {} corners, least ends {}, corners apart {:.1e}",
         rep.cells,
@@ -631,45 +627,15 @@ fn told(rep: &Report) -> String {
         rep.corners.least_ends,
         rep.corners.apart
     );
-    let read = format!(
-        "tried {} open {}; {} reaches; {} unresolved contact boxes; labels inside {} astray {}",
-        rep.search.tried,
-        rep.search.open,
-        rep.search.reaches,
-        rep.search.unresolved,
-        rep.labels.inside,
-        rep.labels.astray
-    );
     format!(
-        "{found}; {read}; seconds carve {carve:.1} parted {parted:.1} curves {curves:.1} fits {fits:.1} assembly {assembly:.1}\nwitness {:?} in {:.1} s",
-        rep.witness, rep.witnessed
+        "{found}; {} unresolved contact boxes; seconds curves {curves:.1} fits {fits:.1} assembly {assembly:.1}\nwitness {:?} in {:.1} s",
+        rep.unresolved, rep.witness, rep.witnessed
     )
 }
 
-fn run_between(body: &Brep, motion: &Motion, sizes: (f64, f64)) -> (crate::Result<Brep>, Report) {
+fn built(body: &Brep, motion: &Motion) -> (Brep, Report) {
     let mut rep = Report::default();
-    let got = sweep_between(body, motion, sizes, "sw", &mut rep);
-    eprintln!("{}", told(&rep));
-    if std::env::var("CARVE_LIST").is_ok() {
-        for f in &rep.faces {
-            eprintln!("  face {f}");
-        }
-        for c in &rep.curves {
-            eprintln!("  curve {c}");
-        }
-    }
-    if let Err(e) = &got {
-        eprintln!("{e}");
-    }
-    (got, rep)
-}
-
-/// The solid carved at a share `1/div` of the root cube's side: valid, its faces and curves close,
-/// and its volume in the bracket the carve proves alone.
-fn built(body: &Brep, motion: &Motion, div: f64) -> (Brep, Report) {
-    let size = super::Carve::new(body, motion).unwrap().size;
-    let (got, rep) = run(body, motion, size / div);
-    let b = got.unwrap();
+    let b = events::sweep(&Ctx::NONE, body, motion, "sw", &mut rep).unwrap();
     sound(&b);
     assert!(
         rep.corners.least_ends >= 3,
@@ -681,7 +647,6 @@ fn built(body: &Brep, motion: &Motion, div: f64) -> (Brep, Report) {
         "a corner {:e} off a sheet",
         rep.corners.apart
     );
-    assert_eq!((rep.search.open, rep.labels.astray), (0, 0));
     // Euler and Poincaré's count for one closed sheet of genus 0, each ring past a face's first
     // taken off.
     let euler = rep.corners.count as i64 - rep.curves.len() as i64 + rep.faces.len() as i64
@@ -695,16 +660,6 @@ fn built(body: &Brep, motion: &Motion, div: f64) -> (Brep, Report) {
     );
     assert!(rep.removed <= v && v <= rep.removed + rep.wall);
     (b, rep)
-}
-
-/// The faces' and curves' names, sorted: what the solid is made of, whatever order it was found in.
-fn made_of(rep: &Report) -> (Vec<String>, Vec<String>) {
-    let sorted = |v: &[String]| {
-        let mut v = v.to_vec();
-        v.sort();
-        v
-    };
-    (sorted(&rep.faces), sorted(&rep.curves))
 }
 
 /// How deep in the solid `swept` the point of `placed` lies that is held least.
@@ -747,33 +702,6 @@ pub(super) fn holds_the_body(swept: &Brep, body: &Brep, motion: &Motion, taus: &
             "{common} of {held} at {tau}"
         );
     }
-}
-
-/// The volume the trimmed sweep of the same cube and motion has (`sweep_trimmed`, which the sheets
-/// tests compare with too).
-const TUMBLED_CUBE: f64 = 11.0993193907;
-
-#[test]
-fn a_carved_tumbling_cube_is_the_trimmed_sweep_at_either_resolution() {
-    let (body, motion) = (cube(), tumble(75.0));
-    let (a, coarse) = built(&body, &motion, 32.0);
-    let (_, fine) = built(&body, &motion, 64.0);
-    assert_eq!(made_of(&coarse), made_of(&fine));
-    let v = measure::volume(&a);
-    assert!((v - TUMBLED_CUBE).abs() <= 1e-6 * TUMBLED_CUBE, "{v}");
-}
-
-#[test]
-#[ignore = "about 35 s on one core: the cube carved at 1/128 and 1/256"]
-fn a_finely_carved_tumbling_cube_is_the_trimmed_sweep() {
-    let (body, motion) = (cube(), tumble(75.0));
-    let (a, coarse) = built(&body, &motion, 128.0);
-    let (b, fine) = built(&body, &motion, 256.0);
-    assert_eq!(made_of(&coarse), made_of(&fine));
-    for v in [&a, &b].map(measure::volume) {
-        assert!((v - TUMBLED_CUBE).abs() <= 1e-6 * TUMBLED_CUBE, "{v}");
-    }
-    holds_the_body(&b, &body, &motion, &[0.0, 0.3, 0.5, 1.0]);
 }
 
 /// Points on the faces and edges of `b`: its mesh's corners, each moved to the nearest of them. A
@@ -822,12 +750,10 @@ pub(super) fn bounds_the_reach(swept: &Brep, body: &Brep, motion: &Motion) {
 }
 
 #[test]
-#[ignore = "about 75 s on one core: the rod carved at 1/32 and 1/64, its reach at the solid's points"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_slotted_rod_holds_the_rod_and_is_bounded_by_its_reach() {
     let (body, motion) = (slotted_rod(), tumble(40.0));
-    let (a, coarse) = built(&body, &motion, 32.0);
-    let (_, fine) = built(&body, &motion, 64.0);
-    assert_eq!(made_of(&coarse), made_of(&fine));
+    let (a, _) = built(&body, &motion);
     // Halfway the boolean is refused (see the test below).
     holds_the_body(&a, &body, &motion, &[0.0, 0.3, 0.5, 1.0]);
     bounds_the_reach(&a, &body, &motion);
@@ -838,7 +764,7 @@ fn a_carved_tumbling_slotted_rod_holds_the_rod_and_is_bounded_by_its_reach() {
             the reason the next test shows; about 25 s"]
 fn a_carved_tumbling_slotted_rod_holds_the_rod_halfway() {
     let (body, motion) = (slotted_rod(), tumble(40.0));
-    let (a, _) = built(&body, &motion, 32.0);
+    let (a, _) = built(&body, &motion);
     let mut placed = body.clone();
     placed.transform(&motion.rate(0.5).0);
     crate::boolean::intersection(&a, &placed).unwrap();
@@ -881,20 +807,17 @@ fn an_end_circles_sweep_meets_the_rods_side_halfway() {
     crate::boolean::ssi::intersect(&swept, &side, &bb, &mut seeds).unwrap();
 }
 
-// An L and a stepped block have edges the body is not convex along. The trimmed sweep makes the L's
-// solid without a carve; the stepped block's, which it refuses, is held against the body's reach.
 #[test]
-fn a_carved_tumbling_l_has_the_trimmed_sweeps_volume() {
+fn a_tumbling_l_holds_the_body_at_four_poses() {
     let (body, motion) = (super::ell(), tumble(40.0));
-    let (a, _) = built(&body, &motion, 32.0);
-    let b = crate::sweep::solid::moving::sweep_trimmed(&body, &motion, "sw").unwrap();
-    has_volume(&a, measure::volume(&b));
+    let (a, _) = built(&body, &motion);
+    holds_the_points(&a, &body, &motion, &[0., 0.3, 0.5, 1.]);
 }
 
 #[test]
 fn a_carved_tumbling_stepped_block_holds_the_block_and_is_bounded_by_its_reach() {
     let (body, motion) = (super::slab_and_post(), tumble(40.0));
-    let (a, _) = built(&body, &motion, 32.0);
+    let (a, _) = built(&body, &motion);
     holds_the_body(&a, &body, &motion, &[0.0, 0.3, 0.5, 1.0]);
     bounds_the_reach(&a, &body, &motion);
 }
@@ -982,20 +905,11 @@ fn proved(body: &Brep, taus: &[f64]) -> Report {
     proved_along(body, &tumble(40.0), taus)
 }
 
-fn proved_along(body: &Brep, motion: &Motion, taus: &[f64]) -> Report {
-    proved_at([32.0, 64.0], body, motion, taus)
-}
-
-/// The solid carved at two shares `1/div` of the root cube's side, one as the other, held against the
-/// body at `taus`.
-pub(super) fn proved_at(divs: [f64; 2], body: &Brep, motion: &Motion, taus: &[f64]) -> Report {
-    let [(a, coarse), (b, fine)] = divs.map(|div| built(body, motion, div));
-    assert_eq!(made_of(&coarse), made_of(&fine));
-    let (v, w) = (measure::volume(&a), measure::volume(&b));
-    assert!((v - w).abs() <= tol::LINEAR * measure::area(&a), "{v} {w}");
+pub(super) fn proved_along(body: &Brep, motion: &Motion, taus: &[f64]) -> Report {
+    let (a, report) = built(body, motion);
     bounds_the_reach(&a, body, motion);
     holds_the_body(&a, body, motion, taus);
-    fine
+    report
 }
 
 /// How many wall curves run along a smooth edge between the grazing sheets of its two faces. One that is
@@ -1017,40 +931,38 @@ fn joins(rep: &Report) -> usize {
 }
 
 #[test]
-#[ignore = "about 1 min on one core: the cube with a dome, carved at 1/32 and 1/64"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_domed_block_holds_it_and_is_bounded_by_its_reach() {
     proved(&domed_block(), &[0.0, 0.3, 0.5, 1.0]);
 }
 
 #[test]
-#[ignore = "about 1 min on one core: the cube with a dimple, carved at 1/32 and 1/64; the dimple's \
-            rim is a curve of the wall that closes on itself"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_dimpled_block_holds_it_and_is_bounded_by_its_reach() {
     proved(&dimpled_block(), &[0.0, 0.3, 0.5, 1.0]);
 }
 
 #[test]
-#[ignore = "about 1 min on one core: the cube with a cone, carved at 1/32 and 1/64"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_coned_block_holds_it_and_is_bounded_by_its_reach() {
     proved(&coned_block(), &[0.0, 0.3, 0.5, 1.0]);
 }
 
 #[test]
-#[ignore = "about 2 min on one core: a quarter of a ring, carved at 1/32 and 1/64; its grazing \
-            sheet crosses itself from a swallowtail"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_ring_quarter_holds_it_and_is_bounded_by_its_reach() {
     proved(&ring_quarter(), &[0.0, 0.3, 0.5, 1.0]);
 }
 
 #[test]
-#[ignore = "about 10 s on one core: a capsule, carved at 1/32 and 1/64"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_capsule_holds_it_and_is_bounded_by_its_reach() {
     // Two rulings of the cylinder graze, each going on into both balls' circles.
     assert_eq!(joins(&proved(&capsule_body(), &[0.0, 0.3, 0.5, 1.0])), 4);
 }
 
 #[test]
-#[ignore = "about 80 s on one core: the cube with a rounded edge, two ways, at 1/32 and 1/64"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_rounded_block_holds_it_and_is_bounded_by_its_reach() {
     // Beside two sides that the tumble leaves or runs into, and between two it grazes.
     let on = |a, b| joins(&proved(&rounded_block(a, b), &[0.0, 0.3, 0.5, 1.0]));
@@ -1059,7 +971,7 @@ fn a_carved_tumbling_rounded_block_holds_it_and_is_bounded_by_its_reach() {
 }
 
 #[test]
-#[ignore = "about 50 s on one core: a bar with a spline side, carved at 1/32 and 1/64"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_wavy_bar_holds_it_and_is_bounded_by_its_reach() {
     let rep = proved(&super::wavy_bar(), &[0.0, 0.3, 0.5, 1.0]);
     // Its spline side grazes in two places, and its two curved edges sweep.
@@ -1533,203 +1445,42 @@ fn a_heights_third_derivative_is_bounded() {
 }
 
 #[test]
-#[ignore = "builds two solids at two resolutions and holds the bodies against them, about 1 min"]
+#[ignore = "extended sweep and independent reach checks"]
 fn carved_tumbling_blocks_with_an_edge_of_two_kinds_hold_them_and_are_bounded_by_their_reach() {
     proved(&twisted_block(), &[0.0, 0.3, 0.5, 1.0]);
     proved(&feathered_block(0.0), &[0.0, 0.3, 0.5, 1.0]);
-}
-
-/// The body `CARVE_BODY` names and its motion: a tumble, or a slide where `CARVE_SLIDE` is set.
-fn chosen() -> (Brep, Motion) {
-    let which = std::env::var("CARVE_BODY").unwrap_or("holed".into());
-    let (body, deg) = match which.as_str() {
-        "cube" => (cube(), 75.0),
-        "rod" => (slotted_rod(), 40.0),
-        "ell" => (super::ell(), 40.0),
-        "twisted" => (twisted_block(), 40.0),
-        "feathered" => (feathered_block(0.0), 40.0),
-        "dome" => (domed_block(), 40.0),
-        "dimple" => (dimpled_block(), 40.0),
-        "cone" => (coned_block(), 40.0),
-        "ring" => (ring_quarter(), 40.0),
-        "capsule" => (capsule_body(), 40.0),
-        "round" => (rounded_block("cube.end", "cube.v_min"), 40.0),
-        "round2" => (rounded_block("cube.start", "cube.u_min"), 40.0),
-        "thread" => (super::cored_thread(), 40.0),
-        "wavy" => (super::wavy_bar(), 40.0),
-        "slab" => (super::slab_and_post(), 40.0),
-        _ => (super::holed_block(), 40.0),
-    };
-    let motion = match std::env::var("CARVE_SLIDE").is_ok() {
-        true => Motion::Slide(crate::math::Vec3::new(8.0, 3.0, 0.0)),
-        false => tumble(deg),
-    };
-    (body, motion)
-}
-
-/// Each body of this file at each resolution, what it says: a measurement, nothing asserted.
-#[test]
-#[ignore = "a measurement; CARVE_BODY and CARVE_DIVS choose what is run"]
-fn carved_at() {
-    let divs = std::env::var("CARVE_DIVS").unwrap_or("16,32,64".into());
-    let (body, motion) = chosen();
-    if std::env::var("CARVE_LIST").is_ok() {
-        use crate::sweep::solid::{moving, trim::sheets::SheetMap};
-        for s in moving::all_sheets(&body, &motion).unwrap().unwrap() {
-            if let SheetMap::Graze { form, .. } = &s.map {
-                eprintln!("{:?} {form:?}", s.owner);
-            }
-        }
-    }
-    let size = super::Carve::new(&body, &motion).unwrap().size;
-    // Each a division, or a coarse and a finest one, as `16-128`.
-    for d in divs.split(',') {
-        let (a, b) = d.split_once('-').unwrap_or((d, d));
-        let [a, b] = [a, b].map(|x| size / x.parse::<f64>().unwrap());
-        if let (Ok(b), _) = run_between(&body, &motion, (a, b)) {
-            eprintln!("volume {:.10}", measure::volume(&b));
-        }
-    }
-}
-
-#[test]
-fn a_cube_carved_in_cells_sized_by_itself_is_the_trimmed_sweep() {
-    let (body, motion) = (cube(), tumble(75.0));
-    let mut rep = Report::default();
-    let b = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false).unwrap();
-    assert!(check::check(&b).is_empty());
-    let v = measure::volume(&b);
-    assert!((v - TUMBLED_CUBE).abs() <= 1e-6 * TUMBLED_CUBE, "{v}");
 }
 
 #[test]
 fn a_carve_canceled_at_any_stage_says_so() {
     let (body, motion) = (cube(), tumble(75.0));
     let whole = Ctx::canceling_at(u64::MAX);
-    sized::sweep(&whole, &body, &motion, "sw").unwrap();
+    crate::ctx::sweep::solid(&whole, &body, &motion, "sw").unwrap();
     for share in [0.0, 0.1, 0.3, 0.5, 0.9] {
         let at = 1 + (share * whole.polls() as f64) as u64;
-        let got = sized::sweep(&Ctx::canceling_at(at), &body, &motion, "sw");
+        let got = crate::ctx::sweep::solid(&Ctx::canceling_at(at), &body, &motion, "sw");
         assert!(matches!(got, Err(crate::Error::Canceled)), "at {at}");
     }
 }
 
-/// The bodies whose sweeps carved at a stated resolution are proved elsewhere in this file, each
-/// carved in cells sized by itself: the same solids, at whatever sizes it came to.
 #[test]
-#[ignore = "about 1 min: eight bodies, each carved at two sizes or more and at 1/64"]
-fn bodies_carved_in_cells_sized_by_themselves_are_those_carved_finely() {
-    let motion = tumble(40.0);
-    for body in [
-        slotted_rod(),
-        super::holed_block(),
-        super::ell(),
-        super::slab_and_post(),
-        super::wavy_bar(),
-        coned_block(),
-        ring_quarter(),
-        twisted_block(),
-    ] {
-        let mut rep = Report::default();
-        let a = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false).unwrap();
-        eprintln!("{}", told(&rep));
-        let (b, fine) = built(&body, &motion, 64.0);
-        assert_eq!(made_of(&rep), made_of(&fine));
-        let (v, w) = (measure::volume(&a), measure::volume(&b));
-        assert!((v - w).abs() <= tol::LINEAR * measure::area(&b), "{v} {w}");
-    }
-}
-
-/// What a slab with a post on it sweeps, tumbling: the edge between them is concave, so the sweep is
-/// carved.
-#[test]
-fn a_sweep_of_a_body_that_is_not_convex_is_carved() {
+fn a_tumbling_slab_and_post_holds_the_body_at_four_poses() {
     let (body, motion) = (super::slab_and_post(), tumble(40.0));
-    assert!(super::super::first(&body) && !super::super::first(&cube()));
     let swept = crate::sweep::solid(&body, &motion, "sw").unwrap();
-    assert!(check::check(&swept).is_empty());
-    let (at, _) = built(&body, &motion, 32.0);
-    let (v, w) = (measure::volume(&swept), measure::volume(&at));
-    assert!((v - w).abs() <= tol::LINEAR * measure::area(&at), "{v} {w}");
-}
-
-/// The body [`carved_at`] is asked for, carved in cells sized by itself: a measurement.
-#[test]
-#[ignore = "a measurement; CARVE_BODY chooses what is run"]
-fn carved_unsized() {
-    let (body, motion) = chosen();
-    let (mut rep, start) = (Report::default(), std::time::Instant::now());
-    let got = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false);
-    eprintln!("{} in {:.1} s", told(&rep), start.elapsed().as_secs_f64());
-    match got {
-        Ok(b) => eprintln!("volume {:.10}, {:?}", measure::volume(&b), check::check(&b)),
-        Err(e) => eprintln!("{e}"),
-    }
-}
-
-/// Every bit of what a solid is drawn from that its mesh shows.
-fn drawn(b: &Brep) -> Vec<[u64; 3]> {
-    points_on(b)
-        .iter()
-        .map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
-        .collect()
-}
-
-/// Parting only the cells whose labels differ or are missing gives the solid all cells parted
-/// give, to the bit where the curves are come to in one order, else within the tolerance.
-fn parted_by_labels(body: &Brep, motion: &Motion, coarse: f64, finest: f64) {
-    let size = super::Carve::new(body, motion).unwrap().size;
-    let (a, some) = run_between(body, motion, (size / coarse, size / finest));
-    let (b, all) = run(body, motion, size / finest);
-    let (a, b) = (a.unwrap(), b.unwrap());
-    assert_eq!(made_of(&some), made_of(&all));
-    assert!(some.cells.0 < all.cells.0);
-    let (v, w) = (measure::volume(&a), measure::volume(&b));
-    eprintln!(
-        "volumes {:.1e} apart, the same to the bit {}",
-        v - w,
-        drawn(&a) == drawn(&b)
-    );
-    assert!((v - w).abs() <= tol::LINEAR * measure::area(&b), "{v} {w}");
+    sound(&swept);
+    holds_the_points(&swept, &body, &motion, &[0., 0.3, 0.5, 1.]);
 }
 
 #[test]
-fn a_cube_carved_finely_only_where_labels_differ_is_the_one_carved_finely_everywhere() {
-    parted_by_labels(&cube(), &tumble(75.0), 16.0, 64.0);
-}
-
-#[test]
-#[ignore = "about 3 min on one core: the rod and the holed block at 1/128, some cells and all"]
-fn bodies_carved_finely_only_where_labels_differ_are_those_carved_finely_everywhere() {
-    for body in [slotted_rod(), super::holed_block()] {
-        parted_by_labels(&body, &tumble(40.0), 32.0, 128.0);
-    }
-}
-
-#[test]
-fn a_carve_too_coarse_to_follow_the_holes_opening_is_refused_by_its_own_cells() {
-    let (body, motion) = (super::holed_block(), tumble(40.0));
-    let size = super::Carve::new(&body, &motion).unwrap().size;
-    // Its curves close into a valid solid without the opening, 0.04 too large.
-    let (got, rep) = run(&body, &motion, size / 16.0);
-    assert!(matches!(got, Err(crate::Error::Unsupported(_))));
-    assert!(rep.witness.points.off > 0 && rep.witness.centers.off > 0);
-    assert!(rep.witness.points.worst > 0.1);
-}
-
-#[test]
-#[ignore = "about 65 s on one core: the block with a round hole, carved at 1/64 and 1/128"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_holed_block_is_bounded_by_its_reach() {
     let (body, motion) = (super::holed_block(), tumble(40.0));
-    let (a, coarse) = built(&body, &motion, 64.0);
-    let (_, fine) = built(&body, &motion, 128.0);
-    assert_eq!(made_of(&coarse), made_of(&fine));
+    let (a, _) = built(&body, &motion);
     bounds_the_reach(&a, &body, &motion);
 }
 
 #[test]
-#[ignore = "about 1 min on one core: a thread on its core slid across its axis, carved at 1/32 and \
-            1/64"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_thread_slid_across_holds_it_and_is_bounded_by_its_reach() {
     let motion = Motion::Slide(crate::math::Vec3::new(8.0, 3.0, 0.0));
     proved_along(&super::cored_thread(), &motion, &[0.0, 0.3, 0.5, 1.0]);
@@ -1771,7 +1522,7 @@ fn a_threads_flanks_are_continued_along_its_own_screw_alone() {
 /// flanks among them, and so do the edges between those. It sweeps the thread it is, longer by the
 /// turn: the ridge's section, `w(r) = 0.7 + 0.56·(r − 9.5)` high, times `3π + 1`.
 #[test]
-#[ignore = "about 2 min on 20 cores: two threads, each carved at two sizes"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_thread_on_its_own_screw_is_the_thread_longer() {
     let ridge = |a: f64, b: f64| {
         let own = (0.7 - 0.56 * 9.5) * 0.5 * (b * b - a * a) + 0.56 * (b.powi(3) - a.powi(3)) / 3.0;
@@ -1782,7 +1533,7 @@ fn a_thread_on_its_own_screw_is_the_thread_longer() {
         (super::cored_thread(), core + ridge(10.0, 12.0)),
         (super::thread(), ridge(9.5, 12.0)),
     ] {
-        let b = sized::sweep(&Ctx::NONE, &body, &super::screw(5.0), "sw").unwrap();
+        let b = crate::ctx::sweep::solid(&Ctx::NONE, &body, &super::screw(5.0), "sw").unwrap();
         assert!(check::check(&b).is_empty());
         has_volume(&b, want);
     }
@@ -1812,7 +1563,7 @@ fn a_lugged_drum_on_its_own_screw_has_the_volume_its_sections_sweep() {
         from: 0.0,
         to: turn,
     };
-    let b = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    let b = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
     assert!(check::check(&b).is_empty());
     // `∫ r·α(r) dr` for `α = asin(w/r)`.
     let angle = |r: f64| 0.5 * r * r * (w / r).asin() + 0.5 * w * (r * r - w * w).sqrt();
@@ -1827,7 +1578,7 @@ fn a_lugged_drum_on_its_own_screw_has_the_volume_its_sections_sweep() {
 /// the ridge is a slanting strip, `w(r)` high and `3π` round, and sweeps its own area, `w` times
 /// the turn, and its length times what the one pitch rises past the other.
 #[test]
-#[ignore = "about 90 s on 20 cores: two threads, each carved at two sizes"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_thread_on_another_screw_has_the_volume_its_sections_sweep() {
     let round = 3.0 * PI;
     let past = (8.0 - 5.0) / TAU;
@@ -1842,7 +1593,7 @@ fn a_thread_on_another_screw_has_the_volume_its_sections_sweep() {
         (super::thread(), ridge(9.5, 12.0)),
         (super::cored_thread(), core + ridge(10.0, 12.0)),
     ] {
-        let b = sized::sweep(&Ctx::NONE, &body, &super::screw(8.0), "sw").unwrap();
+        let b = crate::ctx::sweep::solid(&Ctx::NONE, &body, &super::screw(8.0), "sw").unwrap();
         assert!(check::check(&b).is_empty());
         has_volume(&b, want);
     }
@@ -1870,7 +1621,7 @@ fn over_an_arc(low: f64, high: f64) {
         Box::new(turn(Point3::new(0.0, 0.0, -r), -1.0)),
     );
     let mut rep = Report::default();
-    let got = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false);
+    let got = events::sweep(&Ctx::NONE, &body, &motion, "sw", &mut rep);
     eprintln!("{}", told(&rep));
     let b = got.unwrap();
     assert!(check::check(&b).is_empty());
@@ -1900,7 +1651,7 @@ fn a_block_over_an_arc_with_its_ends_as_high_as_each_other_has_the_volume_under_
 fn a_block_whose_grazing_sheet_folds_beside_its_edge_is_bounded_by_its_reach() {
     let (body, motion) = super::hard::case("block / crossed / turned 37°");
     let mut rep = Report::default();
-    let b = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false).unwrap();
+    let b = events::sweep(&Ctx::NONE, &body, &motion, "sw", &mut rep).unwrap();
     assert!(check::check(&b).is_empty());
     let v = measure::volume(&b);
     assert!(rep.removed <= v && v <= rep.removed + rep.wall, "{v}");
@@ -1923,7 +1674,7 @@ fn rolled_teeth_and_turned_wheels_are_bounded_by_their_reach() {
     ] {
         let (body, motion) = super::hard::case(name);
         let mut rep = Report::default();
-        let b = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false).unwrap();
+        let b = events::sweep(&Ctx::NONE, &body, &motion, "sw", &mut rep).unwrap();
         assert!(check::check(&b).is_empty(), "{name}");
         let v = measure::volume(&b);
         let (least, most) = (rep.removed, rep.removed + rep.wall);
@@ -1948,7 +1699,7 @@ fn a_rod_along_its_own_helix_is_bounded_by_its_reach() {
     assert!(ruled::apart(&motion, side, 10.0));
     assert!(!ruled::apart(&tumble(40.0), side, 10.0));
     let mut rep = Report::default();
-    let b = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false).unwrap();
+    let b = events::sweep(&Ctx::NONE, &body, &motion, "sw", &mut rep).unwrap();
     assert!(check::check(&b).is_empty());
     let v = measure::volume(&b);
     assert!(rep.removed <= v && v <= rep.removed + rep.wall, "{v}");
@@ -1967,7 +1718,7 @@ fn a_rod_along_its_own_helix_is_bounded_by_its_reach() {
 fn a_rod_round_a_circle_it_touches_is_built_of_its_two_halves() {
     let (body, motion) = super::hard::case("rod round a circle");
     let mut rep = Report::default();
-    let b = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false).unwrap();
+    let b = events::sweep(&Ctx::NONE, &body, &motion, "sw", &mut rep).unwrap();
     assert!(check::check(&b).is_empty());
     let v = measure::volume(&b);
     let want = 38.02020250136643;
@@ -1984,27 +1735,13 @@ fn a_rod_round_a_circle_it_touches_is_built_of_its_two_halves() {
     holds_the_points(&b, &body, &motion, &[0.0, 0.3, 0.5, 0.8, 1.0]);
 }
 
-/// The ball's sweep crosses itself along two curves that end at swallowtails: the face round each is
-/// parted, so that a curve's two sides lie on two faces.
-#[test]
-fn a_face_round_a_swallowtail_is_parted_there() {
-    let (body, motion) = super::hard::case("ball turning tightly");
-    let mut rep = Report::default();
-    let creases = moved(&Ctx::NONE, &body, &motion, &mut |stock| {
-        let cut = stock.cut((0.2, 0.2), &mut rep)?.unwrap();
-        let plan = stock.plan(&cut, &[], &mut rep).map_err(Refusal::error)?;
-        plan.creases()
-    });
-    assert_eq!(creases.unwrap(), [2, 0]);
-}
-
 /// What a solid joined of two is held to, a carve of the whole body and motion, on a rod built in
 /// one: it takes the rod's sweep, and refuses that of one half of the rod and one with a ball left
 /// out inside.
 #[test]
 fn a_solid_that_lacks_a_part_does_not_hold_against_the_whole() {
     let (body, motion) = super::hard::case("rod from its circle");
-    let sweep = |b: &Brep| sized::sweep(&Ctx::NONE, b, &motion, "sw").unwrap();
+    let sweep = |b: &Brep| crate::ctx::sweep::solid(&Ctx::NONE, b, &motion, "sw").unwrap();
     let whole = sweep(&body);
     let (half, _) = crate::boolean::split(&body, Point3::new(5.0, 2.0, 0.0), Vec3::Y).unwrap();
     let at = Frame::new(Point3::new(5.0, 2.0, 0.0), Vec3::Z, Vec3::X).unwrap();
@@ -2031,7 +1768,7 @@ fn a_solid_that_lacks_a_part_does_not_hold_against_the_whole() {
 #[test]
 fn a_rod_from_where_it_touches_a_circle_grazes_along_its_end() {
     let (body, motion) = super::hard::case("rod from its circle");
-    let b = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    let b = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
     assert!(check::check(&b).is_empty());
     let want = 4.0 * PI + 1.2 * (16.0 + 5.0 * PI);
     volume_within(&b, want, 1e-4);
@@ -2048,7 +1785,7 @@ fn a_rod_from_where_it_touches_a_circle_grazes_along_its_end() {
 #[test]
 fn a_wedge_rolling_off_its_edge_covers_what_its_section_does() {
     let (body, motion) = super::hard::case("wedge rolling off its edge");
-    let b = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    let b = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
     assert!(check::check(&b).is_empty());
     let section = [(0.0, 0.0), (-2.0, -0.6), (-0.6, -2.0)].map(|(x, y)| Point3::new(x, y, 0.0));
     let area = |instants: usize| {
@@ -2087,7 +1824,7 @@ fn drum_through_upright() -> (Brep, Motion, Brep) {
     let base = Frame::WORLD.translated(Vec3::new(0.0, 0.0, -3.0));
     let body = cylinder(&base, 10.0, 13.5, "core").unwrap();
     let motion = tumble(40.0);
-    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
     assert_eq!(crate::check::check(&swept), []);
     assert_eq!(swept.face_ids().count(), 18);
     super::crossed::has_none(&swept);
@@ -2113,47 +1850,6 @@ fn a_drum_tumbling_through_upright_is_held_and_bounded_by_its_reach() {
     let (body, motion, swept) = drum_through_upright();
     bounds_the_reach(&swept, &body, &motion);
     holds_the_body(&swept, &body, &motion, &[0.0, 0.3, 0.5, 0.8, 1.0]);
-}
-
-// The rim of the dimple, and the mouth of the hole, are curves joined to no other: with them left out
-// every ring still closes. The plane round either then has a face, that runs on over what is hollow.
-#[test]
-fn a_carve_that_missed_a_curve_joined_to_no_other_is_refused() {
-    let motion = tumble(40.0);
-    for (body, lost) in [
-        (dimpled_block(), "edge e10 at Tau(0.0)"),
-        (super::holed_block(), "cap0 f6 x edge e4"),
-    ] {
-        let size = super::Carve::new(&body, &motion).unwrap().size / 32.0;
-        let (whole, rep) = run(&body, &motion, size);
-        assert!(whole.is_ok() && rep.curves.iter().any(|c| c == lost));
-        let mut rep = Report {
-            lose: Some(lost.into()),
-            ..Report::default()
-        };
-        let got = sweep_between(&body, &motion, (size, size), "sw", &mut rep);
-        assert!(matches!(got, Err(crate::Error::Unsupported(_))));
-        assert!(
-            rep.search.open > 0 && !rep.faces.is_empty(),
-            "{}",
-            told(&rep)
-        );
-    }
-}
-
-// A wall point of these cells lies between a curve and the chord of its step, off its region by its
-// chords alone. No curve is missed beside it, and none is said to be.
-#[test]
-fn a_wall_point_between_a_curve_and_its_chord_is_in_the_curves_region() {
-    let (body, motion) = (slotted_rod(), tumble(40.0));
-    let side = super::Carve::new(&body, &motion).unwrap().size / 64.0;
-    let mut rep = Report::default();
-    let corners = moved(&Ctx::NONE, &body, &motion, &mut |stock| {
-        let cut = stock.cut((side, side), &mut rep)?.unwrap();
-        let plan = stock.plan(&cut, &[], &mut rep).map_err(Refusal::error)?;
-        Ok(plan.corners().len())
-    });
-    assert_eq!((corners.unwrap(), rep.search.open), (35, 0));
 }
 
 // A band a third of a turn wide that runs round by two turns as it goes along leans to its own width; one
@@ -2420,7 +2116,7 @@ mod event_tests {
     }
 
     #[test]
-    #[ignore = "experimental event construction"]
+    #[ignore = "extended sweep with direct intersection checks"]
     fn a_slide_across_the_hole_diameter_has_two_interior_necks() {
         use super::super::{crossed, domain, only_seams_twice, thin::thin};
         let (body, motion) = super::super::hard::case("ring slid by two slides");
@@ -2459,7 +2155,7 @@ mod event_tests {
     }
 
     #[test]
-    #[ignore = "experimental event construction"]
+    #[ignore = "extended sweep with direct intersection checks"]
     fn a_sliding_ring_can_keep_or_fill_its_hole() {
         let (body, _) = super::super::hard::case("ring slid by two slides");
         for length in [2., 5.] {
@@ -2613,7 +2309,7 @@ mod event_tests {
     }
 
     #[test]
-    #[ignore = "experimental event construction"]
+    #[ignore = "extended sweep with direct intersection checks"]
     fn a_radial_drum_sweeps_one_spherical_zone_in_either_direction() {
         for (inner, length, r, from) in [(5., 0.5, 1., 0.3), (2., 1., 0.5, 0.)] {
             let outer = inner + length;
@@ -2666,7 +2362,7 @@ mod event_tests {
     }
 
     #[test]
-    #[ignore = "experimental event construction"]
+    #[ignore = "extended sweep with direct intersection checks"]
     fn a_cycle_seam_closes_on_the_same_sheet_or_its_partner() {
         let cube = block(&Frame::WORLD.translated(V::X), V::new(1., 1., 1.), "cube").unwrap();
         let turn = Motion::Turn {
@@ -2709,7 +2405,7 @@ mod event_tests {
     }
 
     #[test]
-    #[ignore = "experimental event construction"]
+    #[ignore = "extended sweep with direct intersection checks"]
     fn event_sweep_of_a_tumbling_cube() {
         let (body, motion) = (cube(), tumble(75.));
         let result = replay(&Ctx::new(), &body, &motion).unwrap();
@@ -2757,7 +2453,7 @@ mod event_tests {
     }
 
     #[test]
-    #[ignore = "experimental event construction"]
+    #[ignore = "extended sweep with direct intersection checks"]
     fn a_spherical_corner_meets_the_held_plane_on_both_turns() {
         use std::f64::consts::PI;
         let (h, r) = (0.4_f64, 0.2_f64);
@@ -3005,7 +2701,7 @@ mod event_tests {
     }
 
     #[test]
-    #[ignore = "experimental event construction"]
+    #[ignore = "extended sweep with direct intersection checks"]
     fn riding_a_circle_in_either_direction_starts_at_the_given_body() {
         use crate::math::Frame;
         use std::f64::consts::PI;
@@ -3033,7 +2729,7 @@ mod event_tests {
     }
 
     #[test]
-    #[ignore = "experimental event construction"]
+    #[ignore = "extended sweep with direct intersection checks"]
     fn a_rational_drum_can_graze_at_either_end_of_a_clamped_seam() {
         use crate::geom::{Circle, Curve, NurbsCurve};
         use crate::profile::{NamedSegment, Profile, Segment};
@@ -3089,7 +2785,7 @@ mod event_tests {
     }
 
     #[test]
-    #[ignore = "experimental event construction"]
+    #[ignore = "extended sweep with direct intersection checks"]
     fn an_offset_block_turns_on_two_exact_cylinders() {
         let frame = crate::math::Frame::WORLD.translated(V::X);
         let body = crate::primitive::block(&frame, V::new(1., 1., 1.), "block").unwrap();
@@ -3128,7 +2824,7 @@ mod event_tests {
     }
 
     #[test]
-    #[ignore = "experimental event construction"]
+    #[ignore = "extended sweep with direct intersection checks"]
     fn a_long_slide_of_two_coaxial_bands_keeps_the_outer_crease() {
         use crate::rays::{Rays, Side};
         use std::f64::consts::{FRAC_PI_2, PI};

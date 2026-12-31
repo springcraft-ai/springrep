@@ -1,6 +1,5 @@
-//! A carve and its labels on the machine's threads, each with a carve of its own of the same body
-//! and motion, so that none shares state. The cells come out in one order however many threads
-//! there are, so what is built from them does not depend on that.
+//! Trace contacts in parallel with independent search state. Consume results
+//! in the order requested so scheduling does not change the boundary.
 
 use std::sync::{
     Condvar, Mutex, MutexGuard, PoisonError,
@@ -8,11 +7,16 @@ use std::sync::{
 };
 
 use super::{
-    Carve, Cells, Fine, Label, Outcome, Room, SHARE,
+    Carve,
     walk::{Followed, Job, Net, Sys},
 };
-use crate::{Error, Result, ctx::Ctx as Run, math::Point3, sweep::Motion, threads, topo::Brep};
+#[cfg(test)]
+use super::{Cells, Fine, Label, Outcome, Room, SHARE};
+#[cfg(test)]
+use crate::ctx::Ctx as Run;
+use crate::{Error, Result, math::Point3, sweep::Motion, threads, topo::Brep};
 
+#[cfg(test)]
 /// `make` of each of `0..n`, in order, each thread with a carve and a net of its own of the same
 /// body and motion as `net`, which is the calling thread's, and what `own` gives it. No thread is
 /// put to work for fewer than [`SHARE`] of them.
@@ -300,6 +304,7 @@ pub(super) fn crewed<T>(
     })
 }
 
+#[cfg(test)]
 /// Carves `body` moved by `motion` down to cells no larger than `resolution`, the stated resolution:
 /// nothing smaller than it is promised to be told apart. The finest wall cells are in the order of
 /// their places, with `label` of each; `carve` is that carve, for the calling thread's own part. `None`
