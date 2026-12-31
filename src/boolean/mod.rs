@@ -3670,6 +3670,64 @@ impl<'a> Work<'a> {
         changed
     }
 
+    // A trace can continue past its starting point onto another image
+    // of a folded sheet. Match the two traversals monotonically, cutting
+    // at every knot of either spline before comparing cubic controls.
+    fn repeated_cut(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (&self.pieces[a], &self.pieces[b]);
+        let base = &self.bases[a.base];
+        let Some(Curve::Intersection(ic)) = base.curve.as_deref() else {
+            return false;
+        };
+        let c = &ic.approx;
+        if !matches!(base.kind, BaseKind::Cut { tangent: false, .. })
+            || c.degree() > 3
+            || base.closed
+            || a.v0 == a.v1
+            || a.v0 != b.v0
+            || a.range.1 >= b.range.0
+        {
+            return false;
+        }
+        let mut work = vec![(a.range, b.range)];
+        while let Some(((x, y), (u, v))) = work.pop() {
+            let (p, q) = (c.eval(x) - c.eval(u), c.eval(y) - c.eval(v));
+            if p.norm() > tol::LINEAR || q.norm() > tol::LINEAR {
+                return false;
+            }
+            let knots = c.breakpoints(x, y);
+            let other = c.breakpoints(u, v);
+            if knots.is_empty() && other.is_empty() {
+                // For the cubic difference on [0,1], its value and
+                // derivative at the middle determine the two remaining
+                // controls by the Bernstein basis at 1/2.
+                let [m, d, _] = c.eval_ders((x + y) * 0.5, 1);
+                let [n, e, _] = c.eval_ders((u + v) * 0.5, 1);
+                let sum = ((m - n) * 8. - p - q) / 3.;
+                let diff = (d * (y - x) - e * (v - u)) * (4. / 3.) + p - q;
+                if ((sum + diff) * 0.5).norm() <= tol::LINEAR
+                    && ((sum - diff) * 0.5).norm() <= tol::LINEAR
+                {
+                    continue;
+                }
+            }
+            let curve = base.curve.as_ref().unwrap();
+            let (t, s) = if other.len() > knots.len() {
+                let s = other[other.len() / 2];
+                (curve.project(c.eval(s), x, y), s)
+            } else {
+                let t = knots.get(knots.len() / 2).copied().unwrap_or((x + y) * 0.5);
+                (t, curve.project(c.eval(t), u, v))
+            };
+            if !(x < t && t < y && u < s && s < v) {
+                return false;
+            }
+            work.push(((x, t), (u, s)));
+            work.push(((t, y), (s, v)));
+        }
+        true
+    }
+
     /// Step 2b: pieces that run along each other become one, the lowest-ranked.
     fn dedup(&mut self) {
         let n = self.pieces.len();
@@ -3712,7 +3770,7 @@ impl<'a> Work<'a> {
         let compatible = |a: usize, b: usize| -> bool {
             let (ba, bb) = (self.pieces[a].base, self.pieces[b].base);
             if ba == bb {
-                return false;
+                return self.repeated_cut(a.min(b), a.max(b));
             }
             match (self.bases[ba].kind, self.bases[bb].kind) {
                 (BaseKind::Edge(sa), BaseKind::Edge(sb)) if sa == sb => exact_coincident(a, b),
