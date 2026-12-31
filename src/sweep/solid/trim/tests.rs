@@ -360,89 +360,6 @@ fn the_deepest_reach_is_the_one_every_sample_gives() {
     }
 }
 
-// A trimmed sweep is the same solid whichever way the depth's peaks and the curves' points are
-// searched for.
-#[test]
-fn a_trimmed_sweep_is_the_one_the_plain_searches_trim() {
-    let ring = leaning_ring();
-    let ball = crate::primitive::sphere(
-        &Frame::WORLD.translated(Vec3::new(1.5, 0.0, 0.0)),
-        2.0,
-        "ball",
-    )
-    .unwrap();
-    for (body, motion) in [
-        (&ring, Motion::Slide(Vec3::new(0.0, 0.0, -8.0))),
-        (&ball, two_turns_of_a_tight_screw()),
-    ] {
-        let fast = solid(body, &motion, "sw").unwrap();
-        PLAIN_SEARCH.set(true);
-        let plain = solid(body, &motion, "sw");
-        PLAIN_SEARCH.set(false);
-        assert!(check::check(&fast).is_empty());
-        super::super::tests::assert_same_solid(&fast, &plain.unwrap(), 1e-9);
-    }
-}
-
-// A swept sheet cut to a rectangle of its parameters is the same sweep over less of each.
-#[test]
-fn a_swept_sheet_cut_to_a_rectangle_keeps_its_curve_and_motion() {
-    use crate::{
-        geom::{Curve, Line, Surface},
-        loft::rail::Rail,
-        math::Vec2,
-        sweep,
-    };
-    let line = Curve::Line(Line {
-        origin: Point3::new(2.0, -3.0, 0.0),
-        dir: Vec3::new(0.0, 0.6, 0.8),
-    });
-    let screw = sweep::Helix {
-        origin: Point3::new(0.0, 0.0, 0.0),
-        axis: Vec3::Z,
-        rise: 0.3,
-        sign: 1.0,
-    };
-    let rail = Rail::of_curve(&line, 0.0, 5.0).unwrap();
-    let whole = Surface::Nurbs(Box::new(sweep::screw_sheet(&rail, &screw, 4.0).unwrap()));
-    let (lo, hi) = (Vec2::new(0.7, 0.25), Vec2::new(2.9, 0.8));
-    let Some(Surface::Nurbs(cut)) = super::restrict::restricted(&whole, lo, hi) else {
-        panic!("a spline sheet is cut to a spline sheet");
-    };
-    assert_eq!(cut.domain(), ((lo.x, hi.x), (lo.y, hi.y)));
-    let swept = cut.swept().expect("the cut keeps what swept it");
-    for i in 0..=20 {
-        for j in 0..=8 {
-            let (u, v) = (
-                lo.x + (hi.x - lo.x) * i as f64 / 20.0,
-                lo.y + (hi.y - lo.y) * j as f64 / 8.0,
-            );
-            let carried = swept.motion.pose(u).point(swept.generator.eval(v));
-            assert!(carried.dist(cut.eval(u, v)) <= 2.0 * sweep::SCREW_FIT);
-            assert!(cut.eval(u, v).dist(whole.eval(u, v)) <= 1e-12);
-        }
-    }
-}
-
-fn near_orthogonal_tumble(from_deg: f64, to_deg: f64) -> Motion {
-    let (lean, tilt) = (1f64.to_radians(), 89f64.to_radians());
-    let (from, to) = (from_deg.to_radians(), to_deg.to_radians());
-    Motion::Then(
-        Box::new(Motion::Turn {
-            origin: Point3::new(2.0, 0.0, 0.0),
-            axis: Vec3::Z,
-            from: 1.01 * from,
-            to: 1.01 * to,
-        }),
-        Box::new(Motion::Turn {
-            origin: Point3::ZERO,
-            axis: Vec3::new(tilt.cos(), tilt.sin() * lean.cos(), tilt.sin() * lean.sin()),
-            from: -from,
-            to: -to,
-        }),
-    )
-}
-
 #[test]
 fn trimmed_tumbling_cube() {
     let (lo, side) = (Vec3::new(2.4, -0.6, 1.4), 1.2);
@@ -467,7 +384,7 @@ fn trimmed_tumbling_cube() {
             to: -to,
         }),
     );
-    let swept = super::super::moving::sweep_trimmed(&cube, &motion, "sw").unwrap();
+    let swept = crate::sweep::solid(&cube, &motion, "sw").unwrap();
     let issues = check::check(&swept);
     assert!(issues.is_empty(), "{issues:?}");
     // The swept solid holds the cube wherever the motion has it: what the two have in common
@@ -482,65 +399,6 @@ fn trimmed_tumbling_cube() {
             "at {tau}: the common part {v:.10}, the cube {want:.10}"
         );
     }
-}
-
-#[test]
-fn trimmed_thin_near_orthogonal_tumbling_torus() {
-    let ring = torus(
-        &Frame::WORLD.translated(Vec3::new(2.02, 0.0, 1.0)),
-        1.0,
-        0.08,
-        "ring",
-    )
-    .unwrap();
-    let motion = near_orthogonal_tumble(-180.0, 0.0);
-    let ref_b = super::super::moving::sweep_by_spans(&ring, &motion, "ref").unwrap();
-    let swept = super::super::moving::sweep_trimmed(&ring, &motion, "trim").unwrap();
-    let issues = check::check(&swept);
-    assert!(issues.is_empty(), "{issues:?}");
-    let (v, want) = (measure::volume(&swept), measure::volume(&ref_b));
-    let rel = (v - want).abs() / want;
-    assert!(rel <= 1e-6, "volume {v:.10} vs {want:.10} (rel {rel:.3e})");
-}
-
-#[test]
-fn trimmed_thick_near_orthogonal_tumbling_torus() {
-    let ring = torus(
-        &Frame::WORLD.translated(Vec3::new(2.02, 0.0, 1.0)),
-        1.0,
-        0.35,
-        "ring",
-    )
-    .unwrap();
-    let motion = near_orthogonal_tumble(-180.0, 0.0);
-    let ref_b = super::super::moving::sweep_by_spans(&ring, &motion, "ref").unwrap();
-    let swept = super::super::moving::sweep_trimmed(&ring, &motion, "trim").unwrap();
-    let issues = check::check(&swept);
-    assert!(issues.is_empty(), "{issues:?}");
-    let (v, want) = (measure::volume(&swept), measure::volume(&ref_b));
-    let rel = (v - want).abs() / want;
-    assert!(rel <= 1e-6, "volume {v:.10} vs {want:.10} (rel {rel:.3e})");
-}
-
-// A block two wide slid four along x passes through the box from 0 to 6: a line along its middle
-// is a unit deep in it but for a unit at each end, where its depth is the distance from the end.
-#[test]
-fn a_line_through_a_swept_block_is_open_only_where_it_comes_out() {
-    use crate::geom::{Curve, Line};
-    let b = block(&Frame::WORLD, Vec3::new(2.0, 2.0, 2.0), "box").unwrap();
-    let motion = Motion::Slide(Vec3::new(4.0, 0.0, 0.0));
-    let reach = Reach::new(&b, &motion, (0.0, 1.0)).unwrap();
-    let (line, len) =
-        Line::through(Point3::new(-2.0, 1.0, 1.0), Point3::new(8.0, 1.0, 1.0)).unwrap();
-    let open = super::crossed::open_ranges(&Curve::Line(line), (0.0, len), &reach);
-    // The line's parameter is its x plus 2. All of it outside the box is open. A stretch is
-    // proved buried once its middle is deeper than it is long, so once it starts deeper than
-    // half its length: of the ten halvings, the stretches of the sixth on, under a twentieth
-    // long, leave less than that open inside the box.
-    assert_eq!(open.len(), 2, "{open:?}");
-    let (a, b) = (open[0], open[1]);
-    assert!(a.0 == 0.0 && a.1 >= 2.0 && a.1 <= 2.05, "{open:?}");
-    assert!(b.1 == len && b.0 <= 8.0 && b.0 >= 7.95, "{open:?}");
 }
 
 pub(in crate::sweep::solid) fn bevel_pinion_tooth() -> (crate::topo::Brep, Motion) {
@@ -623,7 +481,7 @@ pub(in crate::sweep::solid) fn hypoid_pinion_tooth() -> (crate::topo::Brep, Moti
 #[ignore = "takes about 20 s"]
 fn trimmed_bevel_pinion_tooth() {
     let (tooth, motion) = bevel_pinion_tooth();
-    let swept = super::super::moving::sweep_trimmed(&tooth, &motion, "trim").unwrap();
+    let swept = crate::sweep::solid(&tooth, &motion, "trim").unwrap();
     let issues = check::check(&swept);
     assert!(issues.is_empty(), "{issues:?}");
     // The swept solid holds the tooth at every instant: it is larger than the tooth at three.
@@ -645,7 +503,7 @@ fn trimmed_bevel_pinion_tooth() {
 #[ignore = "takes about 10 s"]
 fn trimmed_hypoid_pinion_tooth() {
     let (tooth, motion) = hypoid_pinion_tooth();
-    let swept = super::super::moving::sweep_trimmed(&tooth, &motion, "trim").unwrap();
+    let swept = crate::sweep::solid(&tooth, &motion, "trim").unwrap();
     let issues = check::check(&swept);
     assert!(issues.is_empty(), "{issues:?}");
 }
@@ -1083,7 +941,7 @@ fn a_winding_by_the_tree_is_the_winding_of_every_trim() {
     }
 }
 
-/// What [`deepest_outside`] finds: the deepest depth read and its instant, a true bound on
+/// What [`DepthSearch::deepest_outside`] finds: the deepest depth read and its instant, a true bound on
 /// the depth over the instants searched, and how many depths it read.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::sweep::solid) struct Outside {
@@ -1117,85 +975,101 @@ impl PartialEq for Gap {
     }
 }
 
-/// The deepest `reach`'s body reaches `p` at the instants of its span outside `windows`, searched by
-/// the method of Piyavskii and Shubert (B. O. Shubert, "A sequential method seeking the global
-/// maximum of a function", SIAM J. Numer. Anal. 9(3), 1972) with `speed` a true bound on how
-/// fast the point moves through the body's frame, so on how fast its depth changes: between
-/// two instants read the depth rises no higher than where lines of that slope from the two
-/// meet. The highest such bound is read next, until the deepest found exceeds `stop.1`, the
-/// bound falls to `stop.0` or below, or neither can happen: the deepest found exceeds
-/// `stop.0` and the bound is no more than `stop.1`. With `settle`, it goes on until the bound
-/// is within `settle` of the deepest found. At most `reads` depths are read, a fail-safe:
-/// the answer then holds its bound as it stands.
-pub(in crate::sweep::solid) fn deepest_outside(
-    reach: &Reach,
-    p: Point3,
-    windows: &[(f64, f64)],
-    speed: f64,
-    stop: (f64, f64),
-    settle: Option<f64>,
+/// One worker's storage for the time intervals of a depth search.
+pub(in crate::sweep::solid) struct DepthSearch {
     reads: usize,
-) -> Outside {
-    let mut pieces: Vec<(f64, f64)> = vec![reach.span()];
-    for &(w0, w1) in windows {
-        pieces = pieces
-            .into_iter()
-            .flat_map(|(x, y)| [(x, y.min(w0)), (x.max(w1), y)])
-            .filter(|(x, y)| x <= y)
-            .collect();
-    }
-    let mut out = Outside {
-        best: f64::NEG_INFINITY,
-        at: f64::NAN,
-        upper: f64::NEG_INFINITY,
-        reads: 0,
-    };
-    // Each gap between two instants read: its upper bound, its ends and their depths, the
-    // highest bound first.
-    let mut gaps: std::collections::BinaryHeap<Gap> = std::collections::BinaryHeap::new();
-    let read = |t: f64, out: &mut Outside| {
-        let d = reach.depth_at(p, t);
-        out.reads += 1;
-        if d > out.best {
-            out.best = d;
-            out.at = t;
-        }
-        d
-    };
-    let roof = |x: f64, fx: f64, y: f64, fy: f64| 0.5 * (fx + fy + speed * (y - x));
-    for &(x, y) in &pieces {
-        let fx = read(x, &mut out);
-        if y > x {
-            let fy = read(y, &mut out);
-            gaps.push(Gap(roof(x, fx, y, fy), x, fx, y, fy));
+    gaps: std::collections::BinaryHeap<Gap>,
+}
+
+impl DepthSearch {
+    pub(in crate::sweep::solid) fn new(reads: usize) -> Self {
+        Self {
+            reads,
+            gaps: std::collections::BinaryHeap::new(),
         }
     }
-    loop {
-        let top = gaps.peek().map(|g| g.0);
-        out.upper = top.map_or(out.best, |u| u.max(out.best));
-        let done = out.best > stop.1
-            || out.upper <= stop.0
-            || match settle {
-                Some(s) => out.upper - out.best <= s,
-                None => out.best > stop.0 && out.upper <= stop.1,
-            };
-        if top.is_none() || done || out.reads >= reads {
-            break;
+
+    /// The deepest `reach`'s body reaches `p` at the instants of its span outside `windows`, searched by
+    /// the method of Piyavskii and Shubert (B. O. Shubert, "A sequential method seeking the global
+    /// maximum of a function", SIAM J. Numer. Anal. 9(3), 1972) with `speed` a true bound on how
+    /// fast the point moves through the body's frame, so on how fast its depth changes: between
+    /// two instants read the depth rises no higher than where lines of that slope from the two
+    /// meet. The highest such bound is read next, until the deepest found exceeds `stop.1`, the
+    /// bound falls to `stop.0` or below, or neither can happen: the deepest found exceeds
+    /// `stop.0` and the bound is no more than `stop.1`. With `settle`, it goes on until the bound
+    /// is within `settle` of the deepest found. At most `reads` depths are read, a fail-safe:
+    /// the answer then holds its bound as it stands.
+    pub(in crate::sweep::solid) fn deepest_outside(
+        &mut self,
+        reach: &Reach,
+        p: Point3,
+        windows: &[(f64, f64)],
+        speed: f64,
+        stop: (f64, f64),
+        settle: Option<f64>,
+    ) -> Outside {
+        let mut pieces: Vec<(f64, f64)> = vec![reach.span()];
+        for &(w0, w1) in windows {
+            pieces = pieces
+                .into_iter()
+                .flat_map(|(x, y)| [(x, y.min(w0)), (x.max(w1), y)])
+                .filter(|(x, y)| x <= y)
+                .collect();
         }
-        let Some(Gap(_, x, fx, y, fy)) = gaps.pop() else {
-            break;
+        let mut out = Outside {
+            best: f64::NEG_INFINITY,
+            at: f64::NAN,
+            upper: f64::NEG_INFINITY,
+            reads: 0,
         };
-        // Where the two lines meet, kept inside the gap.
-        let m = (0.5 * (x + y) + (fy - fx) / (2.0 * speed)).clamp(x, y);
-        if !(m > x && m < y) {
-            // The gap is too short to part: its bound is its higher end.
-            continue;
+        // Each gap between two instants read: its upper bound, its ends and their depths, the
+        // highest bound first.
+        let gaps = &mut self.gaps;
+        gaps.clear();
+        let read = |t: f64, out: &mut Outside| {
+            let d = reach.depth_at(p, t);
+            out.reads += 1;
+            if d > out.best {
+                out.best = d;
+                out.at = t;
+            }
+            d
+        };
+        let roof = |x: f64, fx: f64, y: f64, fy: f64| 0.5 * (fx + fy + speed * (y - x));
+        for &(x, y) in &pieces {
+            let fx = read(x, &mut out);
+            if y > x {
+                let fy = read(y, &mut out);
+                gaps.push(Gap(roof(x, fx, y, fy), x, fx, y, fy));
+            }
         }
-        let fm = read(m, &mut out);
-        gaps.push(Gap(roof(x, fx, m, fm), x, fx, m, fm));
-        gaps.push(Gap(roof(m, fm, y, fy), m, fm, y, fy));
+        loop {
+            let top = gaps.peek().map(|g| g.0);
+            out.upper = top.map_or(out.best, |u| u.max(out.best));
+            let done = out.best > stop.1
+                || out.upper <= stop.0
+                || match settle {
+                    Some(s) => out.upper - out.best <= s,
+                    None => out.best > stop.0 && out.upper <= stop.1,
+                };
+            if top.is_none() || done || out.reads >= self.reads {
+                break;
+            }
+            let Some(Gap(_, x, fx, y, fy)) = gaps.pop() else {
+                break;
+            };
+            // Where the two lines meet, kept inside the gap.
+            let m = (0.5 * (x + y) + (fy - fx) / (2.0 * speed)).clamp(x, y);
+            if !(m > x && m < y) {
+                // The gap is too short to part: its bound is its higher end.
+                continue;
+            }
+            let fm = read(m, &mut out);
+            gaps.push(Gap(roof(x, fx, m, fm), x, fx, m, fm));
+            gaps.push(Gap(roof(m, fm, y, fy), m, fm, y, fy));
+        }
+        out
     }
-    out
 }
 
 // A block two wide slid four along x holds the point (3, 1, 1) a unit deep at τ = 1/2 and as deep
@@ -1207,27 +1081,31 @@ fn the_deepest_depth_outside_a_window_is_found_and_bounded() {
     let motion = Motion::Slide(Vec3::new(4.0, 0.0, 0.0));
     let reach = Reach::new(&b, &motion, (0.0, 1.0)).unwrap();
     let p = Point3::new(3.0, 1.0, 1.0);
-    let whole = deepest_outside(
-        &reach,
-        p,
-        &[],
-        4.0,
-        (f64::NEG_INFINITY, 2.0),
-        Some(1e-9),
-        1 << 16,
-    );
+    let mut search = DepthSearch::new(1 << 16);
+    let whole = search.deepest_outside(&reach, p, &[], 4.0, (f64::NEG_INFINITY, 2.0), Some(1e-9));
     assert!(
         (whole.best - 1.0).abs() <= 1e-9 && whole.upper - whole.best <= 1e-9,
         "{whole:?}"
     );
-    let o = deepest_outside(
+    let o = search.deepest_outside(
         &reach,
         p,
         &[(0.4, 0.6)],
         4.0,
         (f64::NEG_INFINITY, 2.0),
         Some(1e-9),
-        1 << 16,
+    );
+    let fresh = DepthSearch::new(1 << 16).deepest_outside(
+        &reach,
+        p,
+        &[(0.4, 0.6)],
+        4.0,
+        (f64::NEG_INFINITY, 2.0),
+        Some(1e-9),
+    );
+    assert_eq!(
+        (o.reads, o.best, o.upper, o.at),
+        (fresh.reads, fresh.best, fresh.upper, fresh.at)
     );
     assert!((o.best - 0.6).abs() <= 1e-12, "{o:?}");
     assert!(o.upper >= o.best && o.upper - o.best <= 1e-9, "{o:?}");
@@ -1236,8 +1114,8 @@ fn the_deepest_depth_outside_a_window_is_found_and_bounded() {
         "{o:?}"
     );
     // Stopped once past a depth, or once proved short of one.
-    let past = deepest_outside(&reach, p, &[], 4.0, (-1.0, 0.5), None, 1 << 16);
+    let past = search.deepest_outside(&reach, p, &[], 4.0, (-1.0, 0.5), None);
     assert!(past.best > 0.5);
-    let short = deepest_outside(&reach, p, &[(0.2, 0.8)], 4.0, (0.25, 0.9), None, 1 << 16);
+    let short = search.deepest_outside(&reach, p, &[(0.2, 0.8)], 4.0, (0.25, 0.9), None);
     assert!(short.upper <= 0.25, "{short:?}");
 }

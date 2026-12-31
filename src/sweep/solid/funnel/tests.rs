@@ -451,6 +451,36 @@ fn circle_param(angle: f64) -> f64 {
     0.5 * (lo + hi)
 }
 
+// A unit circle centred at (3,0) turns about the origin. Its two
+// stationary radii, 2 and 4, fall exactly at double knots. Neither
+// ruling may be lost when the spans on its two sides are bounded.
+#[test]
+fn a_turn_keeps_both_grazing_rulings_at_repeated_knots() {
+    let (points, weights, knots) = circle9();
+    let mut ctrl = Vec::new();
+    let mut w = Vec::new();
+    for (&(x, y), &weight) in points.iter().zip(&weights) {
+        for z in [0., 2.] {
+            ctrl.push(Point3::new(3. - y, x, z));
+            w.push(weight);
+        }
+    }
+    let surface =
+        NurbsSurface::new((2, 1), (knots, vec![0., 0., 2., 2.]), (9, 2), ctrl, Some(w)).unwrap();
+    let s = Surface::Nurbs(Box::new(surface));
+    let m = turn(Point3::ZERO, Vec3::Z, 0., 0.8);
+    let uv = (Vec2::ZERO, Vec2::new(1., 2.));
+    let (_, f) = solve_either(&Run::NONE, &s, uv, &m, (0., 1.), false).unwrap();
+    for (u, radius) in [(0.25, 2.), (0.75, 4.)] {
+        for v in [0., 1., 2.] {
+            assert_eq!(s.eval(u, v), Point3::new(radius, 0., v));
+            for t in [0., 0.5, 1.] {
+                assert!(holds(&f, u, v, t), "{u} {v} {t}");
+            }
+        }
+    }
+}
+
 // The same ring as a rational B-spline, a nine-point circle revolved on another (L. Piegl and
 // W. Tiller, *The NURBS Book*, 2nd ed., 1997, sec. 8.5): the funnel of the spline is the
 // torus's, read through the circle's parameter.

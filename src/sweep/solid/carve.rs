@@ -29,7 +29,6 @@ use super::motion::{BackBounds, Motion, Stretch, Twist};
 use super::trim::{Body, Foot, Part, Shape};
 use crate::{
     Result,
-    hash::{HashMap, HashSet},
     math::{Aabb, Point3, Transform, Vec3},
     measure,
     mesh::bvh::on_segment,
@@ -38,6 +37,78 @@ use crate::{
     topo::Brep,
 };
 use climb::Live;
+
+// Rank by the upper bound, resolving ties at the last position as
+// max_by does. Removing a gap moves the last one into its place, so
+// that bound must move in the ordering too.
+#[derive(Default)]
+struct DepthGaps {
+    gaps: Vec<(f64, f64, f64, f64)>,
+    order: std::collections::BTreeSet<(i64, usize)>,
+}
+
+impl DepthGaps {
+    fn roof(g: &(f64, f64, f64, f64), pace: &Pace) -> f64 {
+        0.5 * (g.1 + g.3 + pace.over(g.0, g.2) * (g.2 - g.0))
+    }
+
+    fn key(bound: f64) -> i64 {
+        // Signed integer order of f64::total_cmp: reverse the
+        // magnitude bits of negative values, retaining the sign.
+        let bits = bound.to_bits() as i64;
+        if bits < 0 { bits ^ i64::MAX } else { bits }
+    }
+
+    fn push(&mut self, gap: (f64, f64, f64, f64), pace: &Pace) {
+        self.order
+            .insert((Self::key(Self::roof(&gap, pace)), self.gaps.len()));
+        self.gaps.push(gap);
+    }
+
+    fn pop_above(&mut self, bound: f64, pace: &Pace) -> Option<(f64, f64, f64, f64)> {
+        let &(_, i) = self.order.last()?;
+        (Self::roof(&self.gaps[i], pace) > bound).then_some(())?;
+        self.order.pop_last();
+        let gap = self.gaps.swap_remove(i);
+        if let Some(moved) = self.gaps.get(i) {
+            let key = Self::key(Self::roof(moved, pace));
+            self.order.remove(&(key, self.gaps.len()));
+            self.order.insert((key, i));
+        }
+        Some(gap)
+    }
+}
+
+#[test]
+fn depth_gaps_keep_the_scan_order_through_ties_and_removals() {
+    let pace = Pace {
+        most: 1.,
+        runs: Vec::new(),
+    };
+    let mut scan = vec![];
+    let mut gaps = DepthGaps::default();
+    for value in [0., 1., -3., 1., 0., -4., -3., 1.] {
+        let t = scan.len() as f64;
+        let gap = (t, value, t + 1., value);
+        gaps.push(gap, &pace);
+        scan.push(gap);
+    }
+    for bound in [1.5, 0., -3., f64::NEG_INFINITY] {
+        loop {
+            let roof = |i: usize| DepthGaps::roof(&scan[i], &pace);
+            let top = (0..scan.len())
+                .max_by(|&i, &j| roof(i).total_cmp(&roof(j)))
+                .filter(|&i| roof(i) > bound);
+            assert_eq!(
+                gaps.pop_above(bound, &pace),
+                top.map(|i| scan.swap_remove(i))
+            );
+            if top.is_none() {
+                break;
+            }
+        }
+    }
+}
 
 /// The most Newton's steps the slide of a cell's center onto the wall takes. It is a choice, and it is
 /// reached: a slide along a crease of the depth nears the wall by a share with each step. A cell whose
@@ -146,20 +217,6 @@ pub(crate) struct Fine {
     pub ijk: [i64; 3],
     pub center: Point3,
     pub runs: Vec<Run>,
-}
-
-/// A wall cell's label, with the name made of it, where it has one.
-pub(crate) type Named<N> = (Label, Option<N>);
-
-/// What a round of [`Carve::refine`] parts its cells into, one for each.
-type Round<N> = Result<Vec<Parted<N>>>;
-
-/// What a wall cell is parted into: the cells proved inside the sweep (`true`) or outside, by place,
-/// and the wall cells with their labels and names; and the depths read to tell.
-pub(crate) struct Parted<N> {
-    settled: Vec<([i64; 3], bool)>,
-    wall: Vec<(Fine, Label, Option<N>)>,
-    reads: usize,
 }
 
 /// Cells to walk: each by its place at its level and the instants its parent's runs hold.
@@ -314,7 +371,15 @@ impl<'a> Carve<'a> {
     }
 
     fn with(body: &'a Brep, motion: &'a Motion, shape: Shape<'a>) -> Option<Carve<'a>> {
-        let parts = Body::of(body)?;
+        // A body read by its mesh reads its parts from that mesh, which is not made twice.
+        let shared = match &shape {
+            Shape::Meshed(m) => m.sibling(body),
+            _ => None,
+        };
+        let parts = match shared {
+            Some(parts) => parts,
+            None => Body::of(body)?,
+        };
         let steady = motion.steady().map(|tw| (tw, motion.rate(0.0).0.inverse()));
         let bounds = motion.back_bounds();
         if steady.is_none() && bounds.is_none() {
@@ -393,15 +458,6 @@ impl<'a> Carve<'a> {
         self.reads.set(self.reads.get() + 1);
         self.parts
             .nearest_within(self.pose(tau).inverse().point(p), radius)
-    }
-
-    /// The depth read for labels: exact within `radius` of zero where `radius` is given, else the
-    /// carve's own.
-    fn read(&self, p: Point3, tau: f64, radius: Option<f64>) -> f64 {
-        match radius {
-            Some(r) => self.exact(p, tau, r).0,
-            None => self.depth(p, tau),
-        }
     }
 
     /// No less than the speed of `M(τ)⁻¹·p` along `τ`, so of its depth, at any instant of the motion.
@@ -715,11 +771,16 @@ impl<'a> Carve<'a> {
     /// the body's frame: where the depth has one top there, the top found is within a quarter of
     /// `tol::LINEAR` of it, even at a corner of the depth, so a slide that asks for `tol::LINEAR`
     /// is not held off by the search's own error.
-    fn top(&self, p: Point3, s: f64, x0: f64, x1: f64, exact: Option<f64>) -> (f64, f64) {
+    fn top(&self, p: Point3, s: f64, x0: f64, x1: f64, radius: f64) -> (f64, f64) {
+        let mut depths = self.parts.depths(radius);
+        let mut read = |t| {
+            self.reads.set(self.reads.get() + 1);
+            depths(self.pose(t).inverse().point(p))
+        };
         let g = 0.5 * (5f64.sqrt() - 1.0);
         let tol_tau = self.close(s);
         let (mut a, mut b) = (x0, x1);
-        let (fa, fb) = (self.read(p, a, exact), self.read(p, b, exact));
+        let (fa, fb) = (read(a), read(b));
         let mut best = if fa >= fb { (fa, a) } else { (fb, b) };
         let keep = |f: f64, x: f64, best: &mut (f64, f64)| {
             if f > best.0 {
@@ -731,7 +792,7 @@ impl<'a> Carve<'a> {
         }
         let mut u = b - g * (b - a);
         let mut v = a + g * (b - a);
-        let (mut fu, mut fv) = (self.read(p, u, exact), self.read(p, v, exact));
+        let (mut fu, mut fv) = (read(u), read(v));
         keep(fu, u, &mut best);
         keep(fv, v, &mut best);
         // The bracket stops shrinking where its points meet in rounding: so far and no farther.
@@ -741,160 +802,18 @@ impl<'a> Carve<'a> {
                 v = u;
                 fv = fu;
                 u = b - g * (b - a);
-                fu = self.read(p, u, exact);
+                fu = read(u);
                 keep(fu, u, &mut best);
             } else {
                 a = u;
                 u = v;
                 fu = fv;
                 v = a + g * (b - a);
-                fv = self.read(p, v, exact);
+                fv = read(v);
                 keep(fv, v, &mut best);
             }
         }
         best
-    }
-
-    /// Parts the wall cells of `out` further, below the stated resolution but no smaller than
-    /// `finest`: only those with no wall point, and those a neighbor of which, of whatever size,
-    /// is named otherwise. The rest are left as they are: their 26 neighbors say with them that
-    /// one sheet forms the wall there. `named` are the cells' labels and names, and the new ones
-    /// are returned; the cells that remain keep their order, the new ones after them. `None` where a
-    /// round might leave `most` or more.
-    ///
-    /// The cells are parted in rounds, `part` parting each round's as [`Carve::parted`] does.
-    /// Whether two cells part each other changes only with one of them, so a round looks about the
-    /// cells the one before made and no others.
-    pub(crate) fn refine<N: Copy + PartialEq>(
-        &self,
-        out: Outcome,
-        named: Vec<Named<N>>,
-        (finest, most): (f64, usize),
-        part: &mut dyn FnMut(&[Fine]) -> Round<N>,
-    ) -> Result<Option<(Outcome, Vec<Named<N>>)>> {
-        let last = ((self.size / finest).log2().ceil().max(0.0)) as usize;
-        let mut out = out;
-        let mut cells: Vec<Option<(Fine, Label, Option<N>)>> = std::mem::take(&mut out.fine)
-            .into_iter()
-            .zip(named)
-            .map(|(f, (l, n))| Some((f, l, n)))
-            .collect();
-        let mut at = Leaves::default();
-        // The cells that have been parted.
-        let mut above: HashSet<(usize, [i64; 3])> = HashSet::default();
-        for (i, c) in cells.iter().enumerate() {
-            let Some((f, ..)) = c else { continue };
-            at.insert((f.level, f.ijk), i);
-            for up in 1..=f.level {
-                let over = (f.level - up, f.ijk.map(|x| x >> up));
-                if !above.insert(over) {
-                    break;
-                }
-            }
-        }
-        let mut fresh = 0..cells.len();
-        loop {
-            let mut go: Vec<usize> = Vec::new();
-            for i in fresh {
-                let Some((f, _, name)) = &cells[i] else {
-                    continue;
-                };
-                let Some(name) = name else {
-                    go.push(i);
-                    continue;
-                };
-                for j in touching(&at, &above, f) {
-                    if let Some((_, _, Some(other))) = &cells[j]
-                        && name != other
-                    {
-                        go.extend([i, j]);
-                    }
-                }
-            }
-            go.sort_unstable();
-            go.dedup();
-            go.retain(|&i| cells[i].as_ref().is_some_and(|c| c.0.level < last));
-            if go.is_empty() {
-                break;
-            }
-            if at.len() + 7 * go.len() >= most {
-                return Ok(None);
-            }
-            let gone: Vec<Fine> = (go.iter())
-                .filter_map(|&i| cells[i].take().map(|c| c.0))
-                .collect();
-            for f in &gone {
-                at.remove(&(f.level, f.ijk));
-                above.insert((f.level, f.ijk));
-                out.wall_volume -= (self.size / (1u64 << f.level) as f64).powi(3);
-            }
-            let first = cells.len();
-            for (f, p) in gone.iter().zip(part(&gone)?) {
-                let level = f.level + 1;
-                let volume = (self.size / (1u64 << level) as f64).powi(3);
-                if out.levels.len() <= level {
-                    out.levels.resize(level + 1, Level::default());
-                }
-                let counts = &mut out.levels[level];
-                counts.reads += p.reads;
-                counts.count(Class::Wall, p.wall.len());
-                out.wall_volume += volume * p.wall.len() as f64;
-                for (ijk, removed) in p.settled {
-                    if removed {
-                        counts.count(Class::Removed, 1);
-                        out.removed_volume += volume;
-                    } else {
-                        counts.count(Class::Untouched, 1);
-                    }
-                    out.settled.push((level, ijk, removed));
-                }
-                for (f, l, n) in p.wall {
-                    at.insert((level, f.ijk), cells.len());
-                    cells.push(Some((f, l, n)));
-                }
-            }
-            fresh = first..cells.len();
-        }
-        out.side = self.size / (1u64 << last) as f64;
-        out.radius = out.side * 3f64.sqrt() * 0.5;
-        let mut named = Vec::new();
-        for (f, l, n) in cells.into_iter().flatten() {
-            out.fine.push(f);
-            named.push((l, n));
-        }
-        Ok(Some((out, named)))
-    }
-
-    /// The eight cells `f` is parted into, each wall cell of them with what `name` makes of it.
-    pub(crate) fn parted<N>(&self, f: &Fine, name: &dyn Fn(&Fine, f64) -> Named<N>) -> Parted<N> {
-        let mut out = Parted {
-            settled: Vec::new(),
-            wall: Vec::new(),
-            reads: 0,
-        };
-        let level = f.level + 1;
-        let kept = instants(&f.runs);
-        for k in 0..8 {
-            let ijk = child(f.ijk, k);
-            let (center, r) = self.cell(level, ijk);
-            let before = self.reads();
-            let w = self.walk(center, r, &kept);
-            out.reads += self.reads() - before;
-            if w.class != Class::Wall {
-                out.settled.push((ijk, w.class == Class::Removed));
-                continue;
-            }
-            let runs = w.runs;
-            let f = Fine {
-                level,
-                ijk,
-                center,
-                runs,
-            };
-            let (l, n) = name(&f, r);
-            out.wall.push((f, l, n));
-        }
-        out
     }
 
     /// The reach at the center of a wall cell of half diagonal `r`, where it is less than zero, to
@@ -902,24 +821,28 @@ impl<'a> Carve<'a> {
     /// `r` of the body, by the method of Piyavskii and Shubert (see [`Carve::settle`]), the gap
     /// between two reads that may rise highest read next, until none can rise more than that over
     /// the most read, or that reaches `enough`.
-    pub(crate) fn deepest(&self, cell: &Fine, r: f64, enough: f64) -> Result<f64> {
+    pub(crate) fn deepest(
+        &self,
+        run: &crate::ctx::Ctx,
+        cell: &Fine,
+        r: f64,
+        enough: f64,
+    ) -> Result<f64> {
         let (c, pace) = (cell.center, self.pace(cell.center));
         let read = |t: f64| self.exact(c, t, 3.0 * r).0;
         let mut best = f64::NEG_INFINITY;
-        let mut gaps = Vec::new();
+        let mut gaps = DepthGaps::default();
         for run in &cell.runs {
             let (fa, fb) = (read(run.a), read(run.b));
             best = best.max(fa).max(fb);
-            gaps.push((run.a, fa, run.b, fb));
+            gaps.push((run.a, fa, run.b, fb), &pace);
         }
         let mut reads = 0;
-        let roof = |g: &(f64, f64, f64, f64)| 0.5 * (g.1 + g.3 + pace.over(g.0, g.2) * (g.2 - g.0));
         while best < enough {
-            let top = (0..gaps.len()).max_by(|&i, &j| roof(&gaps[i]).total_cmp(&roof(&gaps[j])));
-            let Some(top) = top.filter(|&k| roof(&gaps[k]) > best + tol::LINEAR) else {
+            run.poll()?;
+            let Some((x, fx, y, fy)) = gaps.pop_above(best + tol::LINEAR, &pace) else {
                 break;
             };
-            let (x, fx, y, fy) = gaps.swap_remove(top);
             let s = pace.over(x, y);
             let m = (0.5 * (x + y) + (fy - fx) / (2.0 * s)).clamp(x, y);
             if !(m > x && m < y) {
@@ -933,7 +856,8 @@ impl<'a> Carve<'a> {
             }
             let fm = read(m);
             best = best.max(fm);
-            gaps.extend([(x, fx, m, fm), (m, fm, y, fy)]);
+            gaps.push((x, fx, m, fm), &pace);
+            gaps.push((m, fm, y, fy), &pace);
         }
         Ok(best)
     }
@@ -947,13 +871,15 @@ impl<'a> Carve<'a> {
     /// ([`climb::turns`]). A read whose slope is not told, `radius` off the body or more, or beside an
     /// edge, is a top where it is no less than those beside it, as is an end the depth falls from into
     /// the run.
-    fn peaks(&self, c: Point3, run: &Run, radius: f64) -> Vec<Peak> {
-        let reads: Vec<(f64, f64, Option<f64>)> = (run.reads.iter())
-            .map(|&(t, f)| (t, f, self.at(c, t, radius).slope))
-            .collect();
+    fn peaks(&self, c: Point3, run: &Run, radius: f64) -> (Vec<Peak>, Vec<climb::At>) {
+        // Keep the readings made for the slopes. The depths used to
+        // bracket the peaks still come from the original cell walk.
+        let reads = &run.reads;
+        let samples: Vec<_> = reads.iter().map(|&(t, _)| self.at(c, t, radius)).collect();
         let n = reads.len();
         let between: Vec<bool> = (reads.windows(2))
-            .map(|w| climb::turns((w[0].1, w[0].2), (w[1].1, w[1].2)))
+            .zip(samples.windows(2))
+            .map(|(w, p)| climb::turns((w[0].1, p[0].slope), (w[1].1, p[1].slope)))
             .collect();
         let mut out: Vec<Peak> = Vec::new();
         // The read that ends the last top's bracket.
@@ -974,7 +900,8 @@ impl<'a> Carve<'a> {
             past = y;
         };
         for k in 0..n {
-            let (t, f, slope) = reads[k];
+            let (t, f) = reads[k];
+            let slope = samples[k].slope;
             let (before, after) = (k > 0 && between[k - 1], k + 1 < n && between[k]);
             let most = (k == 0 || reads[k - 1].1 < f) && (k + 1 == n || reads[k + 1].1 <= f);
             // An end the depth falls from into the run.
@@ -991,11 +918,11 @@ impl<'a> Carve<'a> {
                 push((x, y), (t, f), bracket);
             }
             if after {
-                let (u, g, _) = reads[k + 1];
+                let (u, g) = reads[k + 1];
                 push((k, k + 1), if f >= g { (t, f) } else { (u, g) }, (t, u));
             }
         }
-        out
+        (out, samples)
     }
 
     /// The tops of a finest wall cell of half diagonal `r`: of its center's depth over each run,
@@ -1010,14 +937,23 @@ impl<'a> Carve<'a> {
         let mut out = Vec::new();
         for run in &cell.runs {
             let s = pace.over(run.a, run.b);
-            for peak in self.peaks(cell.center, run, 3.0 * r) {
+            let radius = 3.0 * r;
+            let (peaks, samples) = self.peaks(cell.center, run, radius);
+            for peak in peaks {
                 let (x0, x1) = peak.bracket;
                 let rise = s * (peak.from - x0).max(x1 - peak.from);
                 if peak.most + rise < most - 2.0 * r {
                     continue;
                 }
                 let ends = (run.a, run.b);
-                let top = self.climb(cell.center, s, peak.from, peak.bracket, ends, 3.0 * r);
+                let top = self.climb(
+                    cell.center,
+                    s,
+                    (peak.from, &samples),
+                    peak.bracket,
+                    ends,
+                    radius,
+                );
                 out.push(Live {
                     bracket: peak.bracket,
                     share: peak.share,
@@ -1283,91 +1219,26 @@ fn child(ijk: [i64; 3], k: i64) -> [i64; 3] {
     ]
 }
 
-/// Wall cells that are parted no further, by level and place.
-pub(crate) type Leaves = HashMap<(usize, [i64; 3]), usize>;
-
-/// The cells of `at` that touch `f`, of whatever size, those that lie within one of `above` found
-/// through it. One may come up more than once.
-fn touching(at: &Leaves, above: &HashSet<(usize, [i64; 3])>, f: &Fine) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut within = Vec::new();
-    for k in (0..27).filter(|&k| k != 13) {
-        let n = [
-            f.ijk[0] + k / 9 - 1,
-            f.ijk[1] + (k / 3) % 3 - 1,
-            f.ijk[2] + k % 3 - 1,
-        ];
-        if above.contains(&(f.level, n)) {
-            within.push((f.level, n));
-            continue;
-        }
-        let found = (0..=f.level).find_map(|up| at.get(&(f.level - up, n.map(|x| x >> up))));
-        out.extend(found);
-    }
-    while let Some((level, ijk)) = within.pop() {
-        for k in 0..8 {
-            let (level, ijk) = (level + 1, child(ijk, k));
-            // A smaller cell touches `f` where it is no more than one of its own size off it.
-            let deep = level - f.level;
-            let near =
-                |i: usize| ijk[i] >= (f.ijk[i] << deep) - 1 && ijk[i] <= (f.ijk[i] + 1) << deep;
-            if !(0..3).all(near) {
-                continue;
-            }
-            match at.get(&(level, ijk)) {
-                Some(&j) => out.push(j),
-                None if above.contains(&(level, ijk)) => within.push((level, ijk)),
-                None => {}
-            }
-        }
-    }
-    out
-}
-
-/// The cells of `at` that touch `f` and are no smaller than it: of its own size, one of each two
-/// that touch, so that going over every cell each pair comes up once; of a larger, maybe more
-/// than once.
-pub(crate) fn beside(at: &Leaves, f: &Fine) -> Vec<usize> {
-    let mut out = Vec::new();
-    for k in (0..27).filter(|&k| k != 13) {
-        let n = [
-            f.ijk[0] + k / 9 - 1,
-            f.ijk[1] + (k / 3) % 3 - 1,
-            f.ijk[2] + k % 3 - 1,
-        ];
-        for up in 0..=f.level {
-            let Some(&j) = at.get(&(f.level - up, n.map(|x| x >> up))) else {
-                continue;
-            };
-            if (up > 0 || k > 13) && !out.contains(&j) {
-                out.push(j);
-            }
-            break;
-        }
-    }
-    out
-}
-
 mod bend;
 pub(crate) use bend::Bend;
 mod build;
 mod climb;
+mod events;
 mod joined;
 mod rim;
 mod shared;
-mod sized;
-pub(super) use sized::{sweep, tried};
 mod slid;
 mod thin;
 mod tracks;
 mod turn;
 
-/// Whether a sweep of `body` along a motion whose velocity on it changes is to be carved before it
-/// is built by uniting what each face sweeps: whether its depth has no closed form and it is
-/// found not to be convex. What the two faces of a concave edge sweep then run into each other,
-/// and so does what a face curving inward sweeps with the rest, all along the motion.
-pub(super) fn first(body: &Brep) -> bool {
-    matches!(Shape::of(body), Some(Shape::Meshed(_))) && turn::concave(body)
+pub(super) fn sweep(
+    run: &crate::ctx::Ctx,
+    body: &Brep,
+    motion: &Motion,
+    feature: &str,
+) -> crate::Result<Brep> {
+    events::sweep(run, body, motion, feature, &mut build::Report::default())
 }
 
 #[cfg(test)]

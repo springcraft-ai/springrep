@@ -3,7 +3,7 @@
 use super::super::{
     Carve,
     build::Report,
-    sized,
+    events,
     walk::{Con, Net, Sys},
 };
 use crate::{
@@ -293,7 +293,7 @@ fn a_keel_whose_curvature_jumps_is_carved() {
 /// The body carved: of so many faces, valid, bounded by the body's reach, and holding the body.
 fn carved(body: &Brep, motion: &Motion, faces: usize) {
     let mut rep = Report::default();
-    let swept = sized::sweep_told(&Run::new(), body, motion, "sw", &mut rep, false).unwrap();
+    let swept = events::sweep(&Run::new(), body, motion, "sw", &mut rep).unwrap();
     assert_eq!(crate::check::check(&swept), []);
     let v = measure::volume(&swept);
     assert!(rep.removed <= v && v <= rep.removed + rep.wall, "{v}");
