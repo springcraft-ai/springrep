@@ -924,6 +924,23 @@ pub(crate) fn intersect_in(
             {
                 march::trace(ctx, second, first, region, &remaining)?
             }
+            // Near tangency the walk follows the gap contour on the
+            // first surface. A fold of the patch can turn that walk
+            // back; a seam on the ring can split it. Retry from all
+            // the same seeds on the other surface. An empty walk
+            // cannot account for the branch that failed to fit.
+            Err(error @ crate::Error::Numerical(_))
+                if matches!((first, second),
+                    (Surface::Torus(t), Surface::Nurbs(_)) |
+                    (Surface::Nurbs(_), Surface::Torus(t)) if t.major > t.minor) =>
+            {
+                ctx.poll()?;
+                let retraced = march::trace(ctx, second, first, region, &remaining)?;
+                if retraced.0.is_empty() {
+                    return Err(error);
+                }
+                retraced
+            }
             result => result?,
         };
         curves.retain(|c| !sides.iter().any(|side| common_side::covers(side, c)));
