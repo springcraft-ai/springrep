@@ -522,6 +522,20 @@ fn on_branch(
     line: &[Point3],
     within: f64,
 ) -> bool {
+    branch_match(a, b, p, uv, line, within, false)
+}
+
+// A chord is enough to avoid walking the same seed twice when
+// refinement stalls. Replacing a trace needs positive evidence.
+fn branch_match(
+    a: &Surface,
+    b: &Surface,
+    p: Point3,
+    uv: UvPair,
+    line: &[Point3],
+    within: f64,
+    require_fit: bool,
+) -> bool {
     line.windows(2).any(|w| {
         let d = w[1] - w[0];
         let l2 = d.norm2();
@@ -541,10 +555,10 @@ fn on_branch(
             return false;
         }
         if l2 <= 0.0 {
-            return true;
+            return !require_fit || p.dist(foot) <= tol::LINEAR;
         }
         let Some(q) = refine_across(a, b, foot, d * (1.0 / l2.sqrt())) else {
-            return true;
+            return !require_fit || p.dist(foot) <= tol::LINEAR;
         };
         p.dist(q) <= 10.0 * tol::LINEAR || joined(a, b, p, q, Some(uv))
     })
@@ -1118,6 +1132,18 @@ fn on_both(a: &Surface, b: &Surface, p: Point3, hint: Option<UvPair>) -> Option<
     (near(a, uv.0) && near(b, uv.1)).then_some((p, uv))
 }
 
+fn ring_patch(a: &Surface, b: &Surface) -> bool {
+    matches!(
+        (a, b),
+        (Surface::Torus(t), Surface::Nurbs(_))
+            | (Surface::Nurbs(_), Surface::Torus(t)) if t.major > t.minor
+    )
+}
+
+fn max_step(region: &Aabb) -> f64 {
+    (region.diagonal() / 40.).max(1e-6)
+}
+
 /// Every branch of `a ∩ b` through the seeds, within `region`, and the points where branches
 /// cross because the surfaces touch there.
 ///
@@ -1128,6 +1154,17 @@ pub(crate) fn trace(
     b: &Surface,
     region: &Aabb,
     seeds: &[Point3],
+) -> Result<(Vec<SsiCurve>, Vec<Point3>)> {
+    trace_from(ctx, a, b, region, seeds, None)
+}
+
+fn trace_from(
+    ctx: &Ctx,
+    a: &Surface,
+    b: &Surface,
+    region: &Aabb,
+    seeds: &[Point3],
+    prior: Option<&[Branch]>,
 ) -> Result<(Vec<SsiCurve>, Vec<Point3>)> {
     let seeded: Vec<(Point3, Option<UvPair>)> = seeds.iter().map(|&p| (p, None)).collect();
     let (mut branches, mut crossings) =
@@ -1142,7 +1179,44 @@ pub(crate) fn trace(
     loop {
         ctx.poll()?;
         match fit_branches(a, b, &branches) {
-            Ok(out) => return Ok((out, crossings)),
+            Ok(out) => {
+                if let Some(previous) = prior {
+                    // A fold may send the two walks along different
+                    // arms. Require all samples of the earlier trace,
+                    // including seeds it counted as already seen.
+                    let within = 0.25 * max_step(region);
+                    let covers = |p, (u, v)| {
+                        branches
+                            .iter()
+                            .any(|r| branch_match(a, b, p, (v, u), &r.points, within, true))
+                    };
+                    for r in previous {
+                        ctx.poll()?;
+                        if !r.points.iter().zip(&r.uvs).all(|(&p, &uv)| covers(p, uv)) {
+                            return Err(Error::Numerical(
+                                "retrace missed an intersection branch".into(),
+                            ));
+                        }
+                    }
+                    for &s in seeds {
+                        ctx.poll()?;
+                        if let Some((p, uv)) =
+                            refine_onto_both_near(b, a, s, None).or_else(|| on_both(b, a, s, None))
+                            && inside(region, p)
+                            && tangent(b, a, uv).is_some()
+                            && previous
+                                .iter()
+                                .any(|r| on_branch(b, a, p, uv, &r.points, within))
+                            && !covers(p, uv)
+                        {
+                            return Err(Error::Numerical(
+                                "retrace missed an intersection seed".into(),
+                            ));
+                        }
+                    }
+                }
+                return Ok((out, crossings));
+            }
             Err((i, e)) => {
                 let bad = std::mem::take(&mut branches[i].ends);
                 // A walk that leaves a known point of both surfaces and comes back to it within
@@ -1175,6 +1249,12 @@ pub(crate) fn trace(
                             None,
                         )?;
                         continue;
+                    }
+                    // The gap contour on the ring can be regular
+                    // where the spline folds, and conversely. Walk
+                    // the same seeds once on the other surface.
+                    if prior.is_none() && matches!(e, Error::Numerical(_)) && ring_patch(a, b) {
+                        return trace_from(ctx, b, a, region, seeds, Some(&branches));
                     }
                     return Err(e);
                 }
@@ -1251,7 +1331,7 @@ fn walk_branches(
     leave: Leave,
 ) -> Result<(Vec<Branch>, Vec<Point3>)> {
     let same_surface = kind == Walk::Sheets;
-    let h_max = (region.diagonal() / 40.0).max(1e-6);
+    let h_max = max_step(region);
     let mut seed_pts: Vec<Point3> = seeds.iter().map(|s| s.0).collect();
     seed_pts.extend_from_slice(known);
     let min_sep = if same_surface { sheet_min_sep(a) } else { 0.0 };
@@ -1545,6 +1625,17 @@ fn fit_branches(
         }
         let fit =
             IntersectionCurve::fit_near(&br.points, Some(&br.uvs), a.clone(), b.clone(), br.closed)
+                .or_else(|error| {
+                    // The forward pass can drop a different member
+                    // of a tight cluster from the other end.
+                    if !ring_patch(a, b) || !matches!(error, Error::Numerical(_)) {
+                        return Err(error);
+                    }
+                    let pts: Vec<_> = br.points.iter().copied().rev().collect();
+                    let uv: Vec<_> = br.uvs.iter().copied().rev().collect();
+                    IntersectionCurve::fit_near(&pts, Some(&uv), a.clone(), b.clone(), br.closed)
+                        .map_err(|_| error)
+                })
                 .map_err(|e| (i, e))?;
         let range = fit.approx.domain();
         out.push(SsiCurve {
@@ -1567,6 +1658,26 @@ mod tests {
         math::{Frame, Vec2},
         profile::{PointsInterp, Profile},
     };
+
+    #[test]
+    fn a_chord_across_a_ring_does_not_account_for_the_inner_circle() {
+        let ring = Surface::Torus(Torus {
+            frame: Frame::WORLD,
+            major: 2.,
+            minor: 1.,
+        });
+        let plane = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        let p = Vec3::Y;
+        let uv = params(&ring, &plane, p);
+        // The foot of p on the outer diameter is one unit away,
+        // at the origin, with no unique projection on the ring.
+        let diameter = [-Vec3::X * 3., Vec3::X * 3.];
+        assert!(!branch_match(&ring, &plane, p, uv, &diameter, 2., true));
+        let inner = [Vec3::new(-0.6, 0.8, 0.), Vec3::new(0.6, 0.8, 0.)];
+        assert!(branch_match(&ring, &plane, p, uv, &inner, 2., true));
+    }
 
     #[test]
     fn a_regular_step_cannot_span_two_turns_of_a_spline_section() {
