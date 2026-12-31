@@ -1,4 +1,123 @@
+struct ContactPair {
+    // Radial first, stationary second. Keep both times even where
+    // the world angles cannot be ordered.
+    alpha: [Iv; 2],
+    spin: [Iv; 2],
+    image: [Iv; 2],
+    radial_lead: Iv,
+}
+
+#[test]
+fn two_separate_contacts_exchange_the_outer_angle() {
+    let band = Band {
+        turns: 0,
+        b: 7.,
+        h: 0.,
+        along: Iv::new(-4., 4.),
+        across: Iv::new(-0.5, 1.),
+        base: 2.,
+        taper: 0.,
+        rise: 1.,
+        flanks: [[-0.125, 0.], [0.125, 0.]],
+    };
+    // On the near arc Y >= 4 the right angle is
+    // alpha - (pi - x - 1/8)/n. Its derivative is 1 - Y/n.
+    // The positive-x stationary point and the negative-x trim
+    // endpoint are both local maxima.
+    for n in [4.6_f64, 4.9] {
+        let path = [[0., TAU], [0., -TAU / n]];
+        let x = (25. - n * n).sqrt();
+        let angle_at = |s: f64| (s / 5.).acos() - (TAU / 2. - s - 0.125) / n;
+        let window = Iv::new(0.5, 1.5);
+        let propose = |s: f64, radial: bool| AngularEnd {
+            right: true,
+            range: window,
+            alpha: Iv::point((s / 5.).acos()).spread(crate::tol::ANGULAR),
+            turn: 0,
+            shaft: Iv::new(0., TAU),
+            owners: [false, radial, false, !radial],
+        };
+        let r = propose(-3., true);
+        let s = propose(x, false);
+        let pair = band.contact_pair(5., 0., path, &[&s, &r], window).unwrap();
+        assert_eq!(pair.radial_lead.lo > 0., angle_at(-3.) > angle_at(x));
+        assert!(!pair.radial_lead.holds_zero());
+        assert!(pair.alpha[0].lo > pair.alpha[1].hi);
+        assert!(pair.spin[0].lo > pair.spin[1].hi);
+        for (image, at) in pair.image.into_iter().zip([-3., x]) {
+            assert!((image.mid() - angle_at(at)).abs() < crate::tol::ANGULAR);
+        }
+        let mixed = AngularEnd {
+            owners: [false, true, false, true],
+            ..r
+        };
+        for group in [
+            &[&mixed, &s][..],
+            &[&s],
+            &[&r, &s, &AngularEnd { turn: 1, ..s }],
+        ] {
+            assert!(band.contact_pair(5., 0., path, group, window).is_none());
+        }
+        assert!(
+            band.contact_pair(5., 0., path, &[&r, &s], window.spread(TAU))
+                .is_none()
+        );
+    }
+}
+
 impl Band {
+    // Compare two competing extrema in the same angular window.
+    // Neither the projection nor this comparison proves exposure
+    // against other components or the uncertainty in the tool.
+    fn contact_pair(
+        &self,
+        rho: f64,
+        z: f64,
+        path: [[f64; 2]; 2],
+        candidates: &[&AngularEnd],
+        window: Iv,
+    ) -> Option<ContactPair> {
+        let right = candidates.first()?.right;
+        let mut groups = [Vec::new(), Vec::new()];
+        for &e in candidates {
+            if e.right != right {
+                return None;
+            }
+            let i = match e.owners {
+                [false, true, false, false] => 0,
+                [false, false, false, true] => 1,
+                _ => return None,
+            };
+            groups[i].push(e);
+        }
+        let period = Iv::new(TAU.next_down(), TAU.next_up());
+        let solve = |group: &[&AngularEnd]| {
+            let (alpha, spin, world, _) = self.contact_root(rho, z, path, group)?;
+            let turns = window.sub(world).div(period)?;
+            let k = turns.lo.ceil();
+            if !finite(turns)
+                || k != turns.hi.floor()
+                || k.abs() >= 2_f64.powi(f64::MANTISSA_DIGITS as i32)
+            {
+                return None;
+            }
+            let image = world.add(period.scale(k));
+            image.meet(window)?;
+            Some((alpha, spin, image))
+        };
+        let (a, t, x) = solve(&groups[0])?;
+        let (b, u, y) = solve(&groups[1])?;
+        if a.meet(b).is_some() {
+            return None;
+        }
+        Some(ContactPair {
+            alpha: [a, b],
+            spin: [t, u],
+            image: [x, y],
+            radial_lead: if right { x.sub(y) } else { y.sub(x) },
+        })
+    }
+
     // A cluster is only a proposal. Require strict monotonicity on
     // its entire hull and strict Newton inclusion for existence
     // (Moore, Kearfott and Cloud, Introduction to Interval Analysis).
