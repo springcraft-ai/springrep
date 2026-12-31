@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 use crate::{
     boolean::{
         classify::DIRECTIONS,
-        csi::{line_extrusion_uv, line_nurbs_uv, ray_meetings},
+        csi::{line_extrusion_uv, numeric_line_hits, ray_meetings},
         domain::{Domain, Frozen, Where},
         face_domain,
     },
@@ -298,7 +298,7 @@ impl Seeds {
                 face_of[k] = Some(*f);
             }
         }
-        let cells = m
+        let mut cells: Vec<_> = m
             .triangles
             .iter()
             .zip(face_of)
@@ -312,6 +312,22 @@ impl Seeds {
         for &q in &m.positions {
             reach.add(q);
         }
+        let mut boxes = tree.boxes().to_vec();
+        for f in b.face_ids() {
+            if let Surface::Nurbs(ns) = &b.face(f).surface {
+                for piece in ns.beziers().iter() {
+                    let bb = piece.bbox();
+                    reach.union(&bb);
+                    boxes.push(bb);
+                    cells.push((f, Cell::Box(bb)));
+                }
+            }
+        }
+        let tree = if boxes.len() == tree.boxes().len() {
+            tree
+        } else {
+            Bvh::of_boxes(boxes)
+        };
         Ok(Arc::new(Seeds {
             cells,
             tree,
@@ -956,8 +972,50 @@ impl<'a> Rays<'a> {
                 });
             };
             if let Surface::Nurbs(ns) = s {
-                for (t, uv_hint) in line_nurbs_uv(o, d, s, ns, span) {
-                    record(t, uv_hint);
+                if let Some(roots) = crate::boolean::csi::spline_parameters(o, d, s, ns, span) {
+                    let dom = self.domain(f);
+                    let mut previous: Option<f64> = None;
+                    for (t, uv) in roots {
+                        if t < t0 - ON || t > t1 + ON {
+                            continue;
+                        }
+                        let q = o + d * t;
+                        // A height root beside a pole may have projected
+                        // to the pole itself. Keep the patch's own foot
+                        // when it fits, otherwise search within tolerance
+                        // before testing the face's finite domain.
+                        let at = ns.eval(uv.x, uv.y);
+                        let (mut uv, mut off) = (uv, at.dist(q));
+                        if off > tol::LINEAR
+                            && (ns.line_is_point(false, uv.y) || ns.line_is_point(true, uv.x))
+                            && let Some(on) = ns.onto(q, uv, at)
+                        {
+                            uv = on;
+                            off = ns.eval(on.x, on.y).dist(q);
+                        }
+                        let edge = dom.on_boundary(q);
+                        let inside = dom.inside_point(q, uv);
+
+                        if off > dom.widest() || (!edge && (inside.is_none() || off > tol::LINEAR))
+                        {
+                            continue;
+                        }
+                        if previous.is_some_and(|x| (x - t).abs() <= 1e-3 * tol::LINEAR) {
+                            continue;
+                        }
+                        previous = Some(t);
+                        hits.push(Hit {
+                            t: t.clamp(t0, t1),
+                            point: q,
+                            face: f,
+                            normal: dom.outward(inside.unwrap_or(uv)),
+                            on_edge: edge,
+                        });
+                    }
+                    continue;
+                }
+                for t in numeric_line_hits(o, d, s, span) {
+                    record(t, None);
                 }
             } else if let Surface::Extrusion(ext) = s {
                 for (t, uv_hint) in line_extrusion_uv(o, d, ext, span) {
