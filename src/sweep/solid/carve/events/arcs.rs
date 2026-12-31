@@ -24,7 +24,6 @@ impl PlacedStock<'_> {
         [inner, outer]: [&Band; 2],
         precision: f64,
     ) -> Option<Arcs> {
-        let p = Iv::point;
         if !(rho > 0.
             && rho <= self.radius
             && z >= self.heights.lo
@@ -34,12 +33,38 @@ impl PlacedStock<'_> {
         {
             return None;
         }
+        Arcs::placed(
+            rho,
+            z,
+            window,
+            [inner, outer],
+            precision,
+            self.path,
+            self.shifts,
+        )
+    }
+}
+
+impl Arcs {
+    fn placed(
+        rho: f64,
+        z: f64,
+        window: Iv,
+        [inner, outer]: [&Band; 2],
+        precision: f64,
+        path: [[f64; 2]; 2],
+        shifts: &[f64],
+    ) -> Option<Self> {
+        if shifts.is_empty() || !finite(window) || window.lo >= window.hi {
+            return None;
+        }
+        let p = Iv::point;
         let period = Iv::new(TAU.next_down(), TAU.next_up());
         let mut budget = super::super::MOST;
         let mut place = |spans: Vec<Iv>, inner: bool| -> Option<Vec<Iv>> {
             let mut result = Vec::new();
             for arc in spans {
-                for &shift in self.shifts {
+                for &shift in shifts {
                     let turns = window.sub(arc).sub(p(shift)).div(period)?;
                     if !finite(turns) || turns.mag() >= 2_f64.powi(f64::MANTISSA_DIGITS as i32) {
                         return None;
@@ -71,8 +96,7 @@ impl PlacedStock<'_> {
             }
             Some(result)
         };
-        let project =
-            |band: &Band| band.projected(rho, z, self.path, precision, super::super::MOST);
+        let project = |band: &Band| band.projected(rho, z, path, precision, super::super::MOST);
         let possible = place(project(outer)?.outside_bound, false)?;
         let removed = place(project(inner)?.inside, true)?;
         if !removed
@@ -83,7 +107,9 @@ impl PlacedStock<'_> {
         }
         Some(Arcs { removed, possible })
     }
+}
 
+impl PlacedStock<'_> {
     // At the same table azimuth and time, changes in shaft x are
     // bounded by the change in disk radius. In the shaft cross
     // section the displacement is at most the meridian box reach.
