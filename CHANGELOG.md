@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+A smooth loft whose sections are not all round in the same places, as from a
+square through a circle to a square, carries its sections' points from one to
+the next. It carried the arcs' weights as well, which dip between sections that
+are unevenly spaced. Such a loft was often refused, for a weight that is not
+positive, and one that was built had sides that strayed between the sections
+from where the sections' points lead, with a slight crease down the middle of a
+wide arc's side. The same holds beside arcs of different angles, with end
+conditions, along a path and to an apex, where it holds for round sections
+alone too. Ruled lofts, and other sides that are straight or turn by one angle
+in every section, are as they were.
+
 Fillets at the foot of a boss or along a pocket's floor meet where a straight side
 and an arc, or two arcs, close round them in an inward corner: at any angle where
 the walls are upright, and at most angles where they lean alike. A straight side's
