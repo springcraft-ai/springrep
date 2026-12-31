@@ -33,11 +33,11 @@
 //! come to an end.
 
 use super::build::{ASIDE, Half, Region};
-use super::walk::{Net, Node, SAME, Sys, Vertex, WallCurve, lengths, unsupported};
+use super::walk::{Con, Net, Node, SAME, Sys, Vertex, WallCurve, lengths, unsupported};
 use crate::{
     Result,
     boolean::sew::PieceGeom,
-    geom::FirstForm,
+    geom::{Curve, FirstForm},
     math::{Point3, Vec2, Vec3},
     sweep::solid::grazing::FIT,
     tol,
@@ -67,26 +67,34 @@ struct Way<'x> {
 }
 
 impl Way<'_> {
-    fn long(&self) -> f64 {
-        self.piece.range.1
+    // A circle is parameterised by angle. The gap, distances along
+    // both curves and the extent of a corner adjustment use length.
+    fn speed(&self) -> f64 {
+        match self.piece.curve.as_deref() {
+            Some(Curve::Circle(c)) => c.radius,
+            _ => 1.,
+        }
     }
 
-    fn t(&self, s: f64) -> f64 {
+    fn long(&self) -> f64 {
+        self.piece.range.1 * self.speed()
+    }
+
+    fn distance_from_start(&self, s: f64) -> f64 {
         if self.first { s } else { self.long() - s }
     }
 
     fn point(&self, s: f64) -> Point3 {
-        self.piece
-            .curve
-            .as_ref()
-            .map_or(Point3::ZERO, |c| c.eval(self.t(s)))
+        self.piece.curve.as_ref().map_or(Point3::ZERO, |c| {
+            c.eval(self.distance_from_start(s) / self.speed())
+        })
     }
 
     /// How far along the point nearest `p` lies, of those no farther along than `most`.
     fn foot(&self, p: Point3, most: f64) -> f64 {
-        let (a, b) = (self.t(0.0), self.t(most));
+        let [a, b] = [0., most].map(|s| self.distance_from_start(s) / self.speed());
         let at = |c: &std::rc::Rc<crate::geom::Curve>| c.project(p, a.min(b), a.max(b));
-        self.t(self.piece.curve.as_ref().map_or(a, at))
+        self.distance_from_start(self.piece.curve.as_ref().map_or(a, at) * self.speed())
     }
 
     fn off(&self, p: Point3) -> f64 {
@@ -234,10 +242,10 @@ impl Net<'_> {
             let half = &on.halves[of[k]];
             let s = 0.5 * along[0].min(along[1]);
             let c = half.curve;
-            let Some((_, z)) = self.node_at(c, ways[k].t(s), on)? else {
+            let Some((_, z)) = self.node_at(c, ways[k].distance_from_start(s), on)? else {
                 return Ok(None);
             };
-            let share = ways[k].t(s) / ways[k].long();
+            let share = ways[k].distance_from_start(s) / ways[k].long();
             let share = if half.forward { share } else { 1.0 - share };
             let Some(q) = self.placed(half, &z, self.along_half(half, share).1)? else {
                 return Ok(None);
@@ -288,7 +296,13 @@ impl Net<'_> {
     /// the corner there.
     fn zipped(&mut self, tip: Tip, on: &mut Built) -> Result<usize> {
         // The one that runs along the other all its length; where neither does, the second is cut.
-        let long = tip.halves.map(|h| on.pieces[on.halves[h].curve].range.1);
+        let long = tip.halves.map(|h| {
+            Way {
+                piece: &on.pieces[on.halves[h].curve],
+                first: true,
+            }
+            .long()
+        });
         let short = match tip.whole {
             [true, true] => usize::from(long[1] <= long[0]),
             [true, false] => 0,
@@ -447,7 +461,11 @@ impl Net<'_> {
         on: &mut Built,
     ) -> Result<(usize, usize)> {
         let c = on.halves[h].curve;
-        let long = on.pieces[c].range.1;
+        let long = Way {
+            piece: &on.pieces[c],
+            first,
+        }
+        .long();
         let t = if first { s } else { long - s };
         let (i, z) = self.node_at(c, t, on)?.ok_or_else(|| {
             unsupported(&format!(
@@ -625,7 +643,7 @@ impl Net<'_> {
         Ok(())
     }
 
-    /// The point of curve `c` at the parameter `t` of its edge, as near as the edge is known, and the step
+    /// The point of curve `c` at distance `t` along its edge, as near as the edge is known, and the step
     /// of its points it is on.
     fn node_at(&self, c: usize, t: f64, on: &Built) -> Result<Option<(usize, Node)>> {
         let WallCurve { sys, nodes, .. } = &self.curves[c];
@@ -633,6 +651,26 @@ impl Net<'_> {
         let Some(curve) = &edge.curve else {
             return Ok(None);
         };
+        // On an exact arc either the lifted rim angle or the time
+        // along a vertex orbit is affine in arc length. Chords would
+        // put a cut near the far end on the wrong step.
+        if let Curve::Circle(circle) = curve.as_ref() {
+            let coordinate = |n: &Node| match sys {
+                Sys::On(_, Con::Tau(_)) => n.q[0].y,
+                _ => n.q[0].x,
+            };
+            let a = coordinate(&nodes[0]);
+            let b = coordinate(nodes.last().unwrap());
+            let at = a + (b - a) * (t / (edge.range.1 * circle.radius));
+            for (i, w) in nodes.windows(2).enumerate() {
+                let (x, y) = (coordinate(&w[0]), coordinate(&w[1]));
+                if at >= x.min(y) && at <= x.max(y) && x != y {
+                    let q = w[0].q[0].lerp(w[1].q[0], (at - x) / (y - x));
+                    return Ok(self.node(*sys, [q, q]).map(|z| (i, z)));
+                }
+            }
+            return Ok(None);
+        }
         let mut from = 0.0;
         for (i, w) in nodes.windows(2).enumerate() {
             let step = w[0].p.dist(w[1].p);
@@ -795,6 +833,28 @@ mod tests {
         let [axis, own] = [&axis, &own].map(|piece| Way { piece, first: true });
         let along = together(own.long(), &|s| own.point(s), &axis);
         (along, bent(along, &|s| own.point(s), &axis))
+    }
+
+    #[test]
+    fn an_arc_is_cut_by_distance_from_either_end() {
+        use crate::{geom::Circle, math::Frame};
+        use std::f64::consts::PI;
+        let rim = PieceGeom {
+            curve: Some(Rc::new(Curve::Circle(Circle {
+                frame: Frame::WORLD,
+                radius: 2.,
+            }))),
+            range: (0., PI),
+            v0: 0,
+            v1: 1,
+            tol: tol::LINEAR,
+        };
+        for first in [true, false] {
+            let way = Way { piece: &rim, first };
+            let top = Vec3::Y * 2.;
+            assert!(way.point(PI).dist(top) <= FIT);
+            assert!((way.foot(top, way.long()) - PI).abs() <= FIT);
+        }
     }
 
     #[test]

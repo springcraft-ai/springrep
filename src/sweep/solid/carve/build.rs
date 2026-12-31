@@ -2745,7 +2745,7 @@ impl Net<'_> {
     // At fixed time the grazing set on a moving sphere is the great
     // circle normal to the centre velocity. Its second coordinate is
     // already a lifted angle. Keep the lift, including long arcs.
-    fn great_arc(
+    fn fixed_time_arc(
         &self,
         sys: Sys,
         nodes: &[Node],
@@ -2755,13 +2755,18 @@ impl Net<'_> {
             return None;
         };
         let sh = &self.sheets[s];
-        let SheetMap::Graze {
-            surface: Surface::Sphere(ball),
-            form: ClosedForm::Great { .. },
-            ..
-        } = &sh.map
-        else {
-            return None;
+        // At a fixed instant both the great circle of a sphere and
+        // a sliding circular rim retain their material angle.
+        let (origin, radius) = match &sh.map {
+            SheetMap::Graze {
+                surface: Surface::Sphere(ball),
+                form: ClosedForm::Great { .. },
+                ..
+            } => (ball.frame.origin, ball.radius),
+            SheetMap::Edge {
+                curve: Curve::Circle(c),
+            } if matches!(sh.motion, Motion::Slide(_)) => (c.frame.origin, c.radius),
+            _ => return None,
         };
         let start = nodes.first()?.q[0].y;
         let delta = nodes.last()?.q[0].y - start;
@@ -2771,7 +2776,7 @@ impl Net<'_> {
         let mut span = delta.abs();
         if ends[0] == ends[1] {
             let error = (span - 2. * PI).abs();
-            if error > tol::ANGULAR || error * ball.radius > FIT {
+            if error > tol::ANGULAR || error * radius > FIT {
                 return None;
             }
             span = 2. * PI;
@@ -2779,14 +2784,11 @@ impl Net<'_> {
         if span == 0. || span > 2. * PI {
             return None;
         }
-        let center = sh.motion.rate(t).0.point(ball.frame.origin);
+        let center = sh.motion.rate(t).0.point(origin);
         let (p, _, v) = sh.d1(Vec2::new(t, start))?;
         let radial = p - center;
         let frame = Frame::new(center, radial.cross(v) * delta.signum(), radial).ok()?;
-        let curve = Curve::Circle(crate::geom::Circle {
-            frame,
-            radius: ball.radius,
-        });
+        let curve = Curve::Circle(crate::geom::Circle { frame, radius });
         let mut angles = Vec::with_capacity(nodes.len());
         for (i, n) in nodes.iter().enumerate() {
             let a = if i + 1 == nodes.len() {
@@ -2966,7 +2968,7 @@ impl Net<'_> {
             return Err(unsupported("a curve with no distinct contact samples"));
         }
         let exact = |nodes: &[Node]| {
-            self.great_arc(sys, nodes, ends)
+            self.fixed_time_arc(sys, nodes, ends)
                 .or_else(|| self.vertex_arc(sys, nodes, ends))
                 .or_else(|| self.slide_line(sys, nodes, ends))
         };
@@ -3016,6 +3018,22 @@ impl Net<'_> {
             nodes.last_mut().unwrap().p = ends[1];
             return Ok((curve, nodes, span));
         }
+        // Where thinning moved the end of a circular rim, the edge
+        // must bend to its new corner. Keep the radial error of the
+        // fit to the displacement of one angular tolerance at the rim.
+        let fit = match sys {
+            Sys::On(s, Con::Tau(_)) if c.eased.iter().any(Option::is_some) => {
+                match &self.sheets[s].map {
+                    SheetMap::Edge {
+                        curve: Curve::Circle(r),
+                    } if matches!(self.carve.motion, Motion::Slide(_)) => {
+                        FIT.min(r.radius * tol::ANGULAR)
+                    }
+                    _ => FIT,
+                }
+            }
+            _ => FIT,
+        };
         let mut steps: Vec<Step> = nodes[1..].iter().map(|_| Step::default()).collect();
         let off = [ends[0] - nodes[0].p, ends[1] - nodes[nodes.len() - 1].p];
         // Each round halves a span at least, and one as short as a corner is wide is not halved: a
@@ -3054,7 +3072,7 @@ impl Net<'_> {
                 // contacts run into one the curve's points crowd to that end of the step.
                 let holds = |p: &Node| {
                     let p = moved(p.p, spline.project(p.p, ts[k], ts[k + 1]));
-                    spline.eval(spline.project(p, ts[k], ts[k + 1])).dist(p) <= FIT
+                    spline.eval(spline.project(p, ts[k], ts[k + 1])).dist(p) <= fit
                 };
                 let quarter = |k: usize, a: &Node, b: &Node| {
                     (*step.quarters[k].get_or_init(|| self.halfway(sys, a, b)))
