@@ -16,6 +16,7 @@ use springrep::{
     check, edit,
     math::{Frame, Vec2, Vec3},
     measure,
+    mesh::{self, MeshOptions},
     profile::{NamedSegment, Profile, Segment},
     sweep::extrude,
     topo::Brep,
@@ -125,6 +126,9 @@ fn moved_in(outline: &[Segment], x: f64) -> f64 {
             for _ in 0..50 {
                 let ((da, na), (db, nb)) = (inside(a, p), inside(b, p));
                 let (ra, rb) = (x - da, x - db);
+                if ra.abs().max(rb.abs()) < 1e-12 {
+                    break; // Across the slightest kinks, `turn` is next to nothing here.
+                }
                 let turn = na.cross(nb);
                 p = p + Vec2::new(ra * nb.y - rb * na.y, rb * na.x - ra * nb.x) * (1.0 / turn);
             }
@@ -213,11 +217,18 @@ fn left(outline: &[Segment], lean: f64, blend: Blend) -> f64 {
     blended + integral(|h| moved_in(outline, -h * lean.tan()), deep, HEIGHT)
 }
 
-/// Asserts that `out` is sound, has `faces` faces and holds `volume`.
+/// Asserts that `out` is sound, meshes, has `faces` faces and holds `volume`.
 fn assert_holds(what: &str, out: springrep::Result<Brep>, faces: usize, volume: f64) {
     let out = out.unwrap_or_else(|e| panic!("{what}: {e}"));
     assert!(check::check(&out).is_empty(), "{what}");
     assert_eq!(out.face_count(), faces, "{what}");
+    let solid = out.solid_ids().next().unwrap();
+    for within in [0.1, 0.01] {
+        let mesh = mesh::tessellate(&out, &MeshOptions::within(within))
+            .unwrap_or_else(|e| panic!("{what}, meshed within {within}: {e}"));
+        let report = mesh::report(&out, &mesh, solid);
+        assert!(report.watertight(), "{what}, meshed within {within}");
+    }
     let got = measure::volume(&out);
     assert!(
         (got - volume).abs() <= 2e-9 * volume,
@@ -432,6 +443,62 @@ fn blends_between_leaning_walls_end_halfway_round_the_slightest_kinks() {
                     assert_blends(&what, &outline, lean, blend);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn chamfers_of_a_line_and_an_arc_mesh_across_the_slightest_kinks() {
+    // The bevels' two edges on the top cross twice, about 2·r·k apart beside an arc of radius r, and
+    // are one within the tolerance between. A crease that ended halfway between the crossings left
+    // each bevel's edge running on through the other's, which `check` passes and meshing refuses.
+    for kink in [1e-7, 3e-7, 1e-6, 3e-6, 1e-5, 3e-5, 1e-4] {
+        for k in [kink, -kink] {
+            for (radius, sweep) in [(10.0, 0.5), (10.0, -0.5), (3.0, 1.2), (60.0, 0.12)] {
+                let arc = Arc(radius, sweep);
+                let outline = outline(&[(0.0, Line(10.0)), (k, arc), (k, Line(8.0))]);
+                let what = format!("an arc of {radius} by {sweep} kinked by {k:e}");
+                for (a, b) in [(0.5, 0.5), (1.5, 0.4)] {
+                    assert_blends(&what, &outline, 0.0, Chamfer(a, b));
+                    // Kinked inward, the two end on the plane halfway round and not on a crease; and
+                    // beside the largest arc the crossing below is lost in rounding.
+                    if k > 0.0 || radius > 10.0 {
+                        continue;
+                    }
+                    // The first of the two crossings, of the line `a` in from the first side and
+                    // the circle `a` in from the arc.
+                    let corner = outline[1].start();
+                    let center = corner + unit(FRAC_PI_2 * sweep.signum() - k) * radius;
+                    let (ring, off) = (radius - a * sweep.signum(), (a - center.y).abs());
+                    let past = ((ring - off) * (ring + off)).sqrt();
+                    let x = center.x + past.copysign(corner.x - center.x);
+                    let body = plate(&outline, 0.0, &Frame::WORLD);
+                    let out = blended(&body, &outline, &["p.end"], Chamfer(a, b)).unwrap();
+                    let end = Vec3::new(x, a, HEIGHT);
+                    let near = |v| out.vertex(v).point.dist(end);
+                    let miss = out.vertex_ids().map(near).fold(f64::MAX, f64::min);
+                    assert!(
+                        miss <= 1e-7,
+                        "{what}, {a} by {b}: the crease ends {miss} off"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wide_chamfers_beside_a_small_hollow_arc_meet_where_their_edges_first_cross() {
+    // So wide a bevel's section parts from its neighbor's halfway round the kink, and the two meet
+    // on a crease. Their edges on the top still cross twice, 1.5e-3 apart here, and are one within
+    // the tolerance between.
+    for k in [5.5e-4, 6.3e-4, -6.3e-4] {
+        for sides in [
+            [(0.0, Line(14.0)), (k, Arc(0.4, -0.8)), (-0.4, Line(14.0))],
+            [(0.0, Line(14.0)), (-0.4, Arc(0.4, -0.8)), (k, Line(14.0))],
+        ] {
+            let what = format!("an arc of 0.4 kinked by {k:e}");
+            assert_blends(&what, &outline(&sides), 0.0, Chamfer(3.0, 0.4));
         }
     }
 }

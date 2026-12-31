@@ -14,6 +14,11 @@ two blends cross often cannot be told: they now end on the plane halfway round, 
 their sections are one within the tolerance. The fillets that were built there between
 leaning walls took up to ten seconds.
 
+Chamfers of a line and an arc mesh across the slightest kinks, from 1e-7 to 1e-4 rad, on
+a rim and along a pocket's floor. Some failed with "face boundaries cross" though `check`
+passed them: the crease between the two bevels ended halfway between the two points where
+their edges cross, up to 1e-3 mm off, and not at the first of them.
+
 Fillets and chamfers are built along a rim where an arc meets a line or another arc at
 an outward kink of about 0.05 to 0.5 rad, as round what two discs have in common. They
 were refused, as a blend whose section runs on round its circle under the face it ends

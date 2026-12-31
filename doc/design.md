@@ -1467,6 +1467,10 @@ Each piece ends where its edge does, in one of eleven ways:
 - **On a cylindrical wall.** Where the walls are square to a flat face and one or both are
   cylinders, the two wall contacts meet on the upright one radius from the face. The contacts
   on the flat face are lines or circles. Their intersection gives the other end of the crease.
+  A line and a circle kinked by `θ` cross twice, some `2rθ` apart, and lie within the tolerance
+  of each other between: a search for where they meet finds the point halfway, past which each
+  contact would run on through the other. The crossing is worked out from the corner instead,
+  which both rims pass through, as the one that grows out of it as the setback grows from none.
   Sweep each strip past the upright just as far as its contact runs to that intersection, a
   chamfer's as well: past an inward corner between bumps the contacts turn away from each other
   and meet farther on than lines at the corner's angle would, and a ring swept much farther than
