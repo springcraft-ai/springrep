@@ -449,8 +449,7 @@ fn an_offset_reports_offsetting_and_ends_done_once() {
     assert_eq!(stopped.progress().stage, Stage::Offsetting);
 }
 
-/// A whole turn joins two half turns by a Boolean, giving cancellation
-/// points inside the sweep and its union without a costly oblique sweep.
+/// A whole turn exercises both contact tracing and the occupancy check.
 fn whole_turn() -> (Brep, Motion) {
     let cube = primitive::block(&at(2.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0), "cube").unwrap();
     let motion = Motion::Turn {

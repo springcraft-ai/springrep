@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+`sweep::solid` now traces contacts between moving faces, edges and vertices
+to build the boundary of a sweep. It checks the result independently against
+the body's motion and returns an error if that check fails.
+
+The same motion can now produce a different split into faces and edges.
+For example, a turned cylinder can keep spherical zones and a sliding
+ellipsoid can keep rational surfaces. Some previously analytic faces and
+edges are fitted with splines. Some sweeps take longer, particularly when
+a short edge forces the independent check to use very small cells.
+
+Ray queries on solids with both analytic and spline faces now search the
+full spline patches. A ray could miss a fold beyond the triangles used to
+start the search.
+
+Spline bounds include corners at knots and both extrema of a cubic
+span. Boolean operations measure loop winding relative to a nearby
+point and keep distinct parameter charts on coincident surfaces of
+revolution when the angle between their generators varies.
+
+STEP export trims spline edges to their own ranges after splitting
+them at folds. A nearly edge-on circular extrusion can be written
+with the exact half circle its face occupies.
+
 ## 2.7.0
 
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to

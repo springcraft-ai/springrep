@@ -4,7 +4,6 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use super::{Brep, Coedge, CoedgeId, EdgeId, FaceId, Loop, LoopId, PCurve, VertexId};
 use crate::{
-    check,
     geom::{Curve, Surface},
     hash::HashSet,
     math::{Frame, Transform, Vec2},
@@ -56,35 +55,6 @@ impl Brep {
             let x = self.edge(e);
             !edges.contains(&e) && (vertices.contains(&x.start) || vertices.contains(&x.end))
         })
-    }
-
-    /// The bands about the axis of `frame` whose seams turn with face `f`'s: `f`, and each band
-    /// joined to one of them at a circle its seam ends on, as a chamfer is to its drum. `None`
-    /// where an edge or a hole fixes the angle of any.
-    pub(crate) fn turning_stack(&self, f: FaceId, frame: &Frame) -> Option<Vec<FaceId>> {
-        let mut stack = vec![f];
-        let mut next = 0;
-        while let Some(&f) = stack.get(next) {
-            next += 1;
-            for &lp in &self.face(f).loops {
-                for &c in &self.lp(lp).coedges {
-                    for &d in self.edge_uses(self.coedge(c).edge) {
-                        let g = self.coedge_face(d);
-                        if self.lp(self.coedge(d).lp).coedges.len() == 1 || stack.contains(&g) {
-                            continue;
-                        }
-                        let own = self.face(g).surface.band_frame()?;
-                        if own.z.cross(frame.z).norm() > tol::ANGULAR
-                            || frame.z.cross(own.origin - frame.origin).norm() > tol::LINEAR
-                        {
-                            return None;
-                        }
-                        stack.push(g);
-                    }
-                }
-            }
-        }
-        self.stack_turns_freely(&stack, frame).then_some(stack)
     }
 
     /// Turn the seam of a full band about its axis, leaving the surface in its own frame.
@@ -245,7 +215,7 @@ impl Brep {
         }
         // With no vertex between the two places, a hole that reaches between them crosses the new
         // one.
-        check::check(&out).is_empty().then_some(out)
+        crate::check::check(&out).is_empty().then_some(out)
     }
 
     /// The stretches of the seam of band `f` that run across the turns about the axis of `frame`:

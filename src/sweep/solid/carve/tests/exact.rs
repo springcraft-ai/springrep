@@ -115,9 +115,10 @@ fn inverse(sh: &ExactSheet, tau: f64, y: Point3) -> Option<Vec2> {
                     let d = sh.face_uv(Vec2::new(tau, 1.0))? - a;
                     (uv - a).dot(d) / d.dot(d)
                 }
-                ClosedForm::Linear { .. } | ClosedForm::Circle | ClosedForm::Parallel { .. } => {
-                    uv.x
-                }
+                ClosedForm::Oval
+                | ClosedForm::Linear { .. }
+                | ClosedForm::Circle
+                | ClosedForm::Parallel { .. } => uv.x,
                 ClosedForm::Round(_) | ClosedForm::Solved(_) => return None,
                 // The others go by the angle or the length along the axis.
                 _ => uv.y,
@@ -211,6 +212,7 @@ fn name(sh: &ExactSheet) -> String {
         }
         (Owner::Face(f), SheetMap::Graze { surface, form, .. }) => {
             let b = match form {
+                ClosedForm::Great { .. } => "great circle".into(),
                 ClosedForm::Circle => "circle".into(),
                 ClosedForm::Round(_) => "round".into(),
                 ClosedForm::Line { .. } => "line".into(),
@@ -218,6 +220,7 @@ fn name(sh: &ExactSheet) -> String {
                 ClosedForm::Meridian { half } => format!("meridian {half}"),
                 ClosedForm::Parallel { half } => format!("parallel {half}"),
 
+                ClosedForm::Oval => "oval".into(),
                 ClosedForm::Linear { .. } => "linear".into(),
                 ClosedForm::Across { minus } => format!("across {minus}"),
                 ClosedForm::Ruling { minus } => format!("ruling {minus}"),

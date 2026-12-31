@@ -60,6 +60,62 @@ use crate::{
 
 type V3 = [D2; 3];
 
+// At fixed tube angle v the normal rate is
+// (W cos v − R m sin v)·e(u) + (W·z) sin v. Even where
+// a complete meridian grazes, this can have two distinct
+// longitude roots throughout the finite face. Keep both;
+// the trims decide which stretches contribute.
+pub(super) fn across(t: &Torus, motion: &Motion, range: (f64, f64)) -> bool {
+    use crate::numeric::iv::Iv;
+    let Some(tw) = motion.steady() else {
+        return false;
+    };
+    let f = &t.frame;
+    let w = tw.at(f.origin);
+    let m = tw.omega.cross(f.z) * t.major;
+    let scale = tw.v.norm() + tw.omega.norm() * (f.origin.norm() + t.major + t.minor);
+    let margin = tol::ANGULAR * scale;
+    // Use this chart only near a possible common zero of a and b:
+    // the radial there is perpendicular to W in the core plane.
+    let Some(radial) = f.z.cross(w).unit() else {
+        return false;
+    };
+    if (w.dot(f.z).abs() - m.dot(radial).abs()).abs() > margin
+        || range.1 - range.0 >= TAU
+        || t.major <= t.minor
+    {
+        return false;
+    }
+    // The test above only selects candidates. Enclose even the
+    // coefficients of the harmonic with the funnel's twist bounds.
+    let Some((omega, vel)) = funnel::twist2(motion, D2::var(0., 1.)) else {
+        return false;
+    };
+    let turn = cross(&omega, &fixed(f.origin));
+    let w = std::array::from_fn(|i| turn[i].add(vel[i]));
+    let m = cross(&omega, &fixed(f.z));
+    let [x, y] = [f.x, f.y].map(|e| (dot(&w, &fixed(e)).v, dot(&m, &fixed(e)).v.scale(t.major)));
+    let z = dot(&w, &fixed(f.z)).v;
+    let mut todo = vec![Iv::new(range.0, range.1).spread(tol::LINEAR / t.minor)];
+    while let Some(v) = todo.pop() {
+        let (s, c) = (v.sin(), v.cos());
+        let coeff = |(a, b)| c.mul(a).sub(s.mul(b));
+        let r = coeff(x).sqr().add(coeff(y).sqr());
+        let constant = s.mul(z);
+        if r.lo > constant.spread(margin).sqr().hi {
+            continue;
+        }
+        if r.hi <= constant.sqr().lo
+            || v.rad() <= tol::ANGULAR
+            || !(v.lo < v.mid() && v.mid() < v.hi)
+        {
+            return false;
+        }
+        todo.extend([Iv::new(v.lo, v.mid()), Iv::new(v.mid(), v.hi)]);
+    }
+    true
+}
+
 fn dot(a: &V3, b: &V3) -> D2 {
     a[0].mul(b[0]).add(a[1].mul(b[1])).add(a[2].mul(b[2]))
 }
@@ -158,7 +214,13 @@ pub(super) fn meridians(torus: &Torus, vs: (f64, f64), motion: &Motion) -> Optio
     if !clear {
         // Where `m` is nothing the parallels cover their planes twice.
         let turning = m.max(fast / torus.major);
-        if nothing(&|t| read(t).map(|(_, m)| dot(&m, &m)), turning * turning) != Some(false) {
+        let flat = motion.steady().is_some_and(|tw| {
+            let z = torus.frame.z;
+            tw.omega.cross(z).norm() == 0. && tw.v.dot(z) == 0.
+        });
+        if !flat
+            && nothing(&|t| read(t).map(|(_, m)| dot(&m, &m)), turning * turning) != Some(false)
+        {
             return None;
         }
         out.extend([false, true].map(|half| ClosedForm::Parallel { half }));
