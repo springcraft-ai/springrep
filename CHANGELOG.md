@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+A fillet or chamfer runs on where both of its edge's faces give way at one vertex
+to planes or cylinders tangent to them, as along the top of a block whose end has
+its edges rounded, down the crease between two of the rounds. A smaller fillet
+already did where each round touched two flat faces and nothing else. Where the
+rounds close with a ball at another corner of the end, or where the two faces
+fall away or rise along the edge, the blend was refused as ending where more than
+one other face meets it. Where the crease in turn runs on into another edge, as
+where one wall levels out before the other, the fillet stopped there, leaving a
+wrong solid that `check` passes.
+
 ## 2.7.0
 
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to
