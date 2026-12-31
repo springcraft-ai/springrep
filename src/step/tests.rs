@@ -5695,18 +5695,9 @@ fn spline_edge_ends(text: &str) -> Vec<([Point3; 2], [Point3; 2])> {
     out
 }
 
-/// A ring at a 65° lean pushed straight down into a block: below that lean the outline of the
-/// ring seen from above cusps and crosses itself, and the hole it leaves in the block's top is
-/// bounded by two edges along that one closed curve, each from one of its crossings to the
-/// other. The curve passes through each of the edges' vertices twice, so a reader taking each
-/// edge from where its first vertex lies on the whole curve to where its second does can take the
-/// wrong stretch: the file measured 1906.93 for the solid's 1907.0021. Each spline edge is now
-/// written over its own range, ending on its vertices, and the file reads back as the solid
-/// springrep built, against springrep's own measure of it, within two parts in 10⁸: the built
-/// solid is measured along its pcurves, fitted to its edges within the tolerance, the read one
-/// along its edges projected onto its faces.
+// The hole left by a tilted ring has crossing branches in its projected outline.
 #[test]
-fn edges_along_a_curve_that_crosses_itself_are_written_over_their_own_ranges() {
+fn a_tilted_ring_cut_round_trips() {
     let stock = block("block", [-8.0, -8.0, -8.0], [8.0, 8.0, 0.0]);
     let lean = 65f64.to_radians();
     let axis = Vec3::new(lean.sin(), 0.0, lean.cos());
@@ -5716,26 +5707,30 @@ fn edges_along_a_curve_that_crosses_itself_are_written_over_their_own_ranges() {
     let swept = crate::sweep::solid(&ring, &motion, "push").unwrap();
     let b = boolean::difference(&stock, &swept).unwrap();
     assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
-    let (volume, area) = (measure::volume(&b), measure::area(&b));
+    round_trip(&b);
+}
 
-    // Within its range the edge's curve is the solid's, and it passes through a vertex of its own
-    // again beyond the range: the edges of the hole in the top are such.
-    let crossing = b.edge_ids().any(|e| {
-        let edge = b.edge(e);
-        let Some(curve @ Curve::BSpline(_)) = &edge.curve else {
-            return false;
-        };
-        let (a, z) = curve.domain();
-        let (t0, t1) = edge.range;
-        let start = b.vertex(edge.start).point;
-        (0..=4000).any(|i| {
-            let t = a + (z - a) * i as f64 / 4000.0;
-            let beyond = (t - t0).abs().min((t - t1).abs()) > 0.1 && (t < t0 || t > t1);
-            beyond && curve.eval(t).dist(start) < 1e-3
-        })
-    });
-    assert!(crossing, "an edge's curve passes through its vertex again");
-
+// The first span of this quadratic is the original straight edge. Beyond
+// the trim the spline passes through the start vertex again, transversely.
+// A reader projecting that vertex onto the entire curve has two choices.
+#[test]
+fn edges_along_a_curve_that_crosses_itself_are_written_over_their_own_ranges() {
+    let mut b = block("box", [0.; 3], [2., 3., 4.]);
+    let e = b.edge_ids().next().unwrap();
+    let edge = b.edge(e);
+    let a = b.vertex(edge.start).point;
+    let z = b.vertex(edge.end).point;
+    let across = (z - a).any_perpendicular();
+    let spline = crate::geom::BSpline::new(
+        2,
+        vec![0., 0., 0., 1., 1., 2., 2., 2.],
+        vec![a, a.lerp(z, 0.5), z, a + across, a - (z - a) - across * 2.],
+    )
+    .unwrap();
+    assert!(spline.eval(1.5).dist(a) < crate::tol::LINEAR);
+    b.recurve_edge(e, Curve::BSpline(spline), (0., 1.));
+    assert!(check::check(&b).is_empty());
+    let (volume, area) = (24., 52.);
     let bare = write_with(&b, "part", &WriteOptions::default().pcurves(false)).unwrap();
     let ends = spline_edge_ends(&bare);
     assert!(!ends.is_empty());

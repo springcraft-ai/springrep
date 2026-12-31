@@ -293,6 +293,28 @@ pub(crate) fn extended(
     pw: &[Hom],
     delta: f64,
 ) -> (Vec<f64>, Vec<Hom>) {
+    let ends = (knots[degree] - delta, knots[pw.len()] + delta);
+    continued(degree, knots, pw, ends, -delta)
+}
+
+/// Continue just the ends requested, using the polar form of the
+/// end spans (Ramshaw, "Blossoms are polar forms", 1989).
+pub(crate) fn extended_to(
+    degree: usize,
+    knots: &[f64],
+    pw: &[Hom],
+    (from, to): (f64, f64),
+) -> (Vec<f64>, Vec<Hom>) {
+    continued(degree, knots, pw, (from, to), from - knots[degree])
+}
+
+fn continued(
+    degree: usize,
+    knots: &[f64],
+    pw: &[Hom],
+    (from, to): (f64, f64),
+    left: f64,
+) -> (Vec<f64>, Vec<Hom>) {
     let p = degree;
     let mut r = Rail {
         degree,
@@ -308,7 +330,7 @@ pub(crate) fn extended(
     if last > a {
         r.insert_to(last, p);
     }
-    let lo = -delta / (first - a);
+    let lo = left / (first - a);
     let head: Vec<Hom> = (0..=p)
         .map(|i| {
             let ts: Vec<f64> = (0..p).map(|k| if k < p - i { lo } else { 1.0 }).collect();
@@ -316,7 +338,7 @@ pub(crate) fn extended(
         })
         .collect();
     let n = r.pw.len();
-    let hi = (b + delta - last) / (b - last);
+    let hi = (to - last) / (b - last);
     let tail: Vec<Hom> = (0..=p)
         .map(|i| {
             let ts: Vec<f64> = (0..p).map(|k| if k < p - i { 0.0 } else { hi }).collect();
@@ -325,22 +347,22 @@ pub(crate) fn extended(
         .collect();
     if n == p + 1 {
         // One span: both ends continue the same polynomial.
-        let up = (b + delta - a) / (b - a);
+        let up = (to - a) / (b - a);
         let ts =
             |i: usize| -> Vec<f64> { (0..p).map(|k| if k < p - i { lo } else { up }).collect() };
         let pw = (0..=p).map(|i| blossom(&r.pw, &ts(i))).collect();
-        let mut knots = vec![a - delta; p + 1];
-        knots.extend(std::iter::repeat_n(b + delta, p + 1));
+        let mut knots = vec![from; p + 1];
+        knots.extend(std::iter::repeat_n(to, p + 1));
         return (knots, pw);
     }
     r.pw[..=p].copy_from_slice(&head);
     r.pw[n - 1 - p..].copy_from_slice(&tail);
     let m = r.knots.len();
     for k in &mut r.knots[..=p] {
-        *k = a - delta;
+        *k = from;
     }
     for k in &mut r.knots[m - 1 - p..] {
-        *k = b + delta;
+        *k = to;
     }
     (r.knots, r.pw)
 }

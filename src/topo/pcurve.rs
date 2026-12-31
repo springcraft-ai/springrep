@@ -80,6 +80,7 @@ pub(crate) const LEAST: usize = 32;
 /// brings the point nearer, and a place not near enough by then is none, and nothing is drawn through it.
 const STEPS: usize = 64;
 
+#[cfg(test)]
 /// The cubic B-spline in `t` through `pts`, parameter-plane points of `s` along `curve` from
 /// `range.0` to `range.1`, each at the parameter of `curve` its point is nearest, so that `s` at
 /// the spline's point lies within [`SPLINE_FIT`] of `curve` all along. Each span whose middle

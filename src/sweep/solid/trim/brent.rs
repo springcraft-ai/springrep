@@ -67,6 +67,7 @@ pub(in crate::sweep::solid) fn root(
     b
 }
 
+#[cfg(test)]
 /// A peak of `f` over `[a, b]`, climbed from `x` in it, where `f` is `fx`: the highest value
 /// found and where, the peak bracketed within `4·(2ε|x| + tol)`. A step to the top of the
 /// parabola through the best three points where it lands inside the bracket and is under half the

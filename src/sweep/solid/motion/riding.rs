@@ -161,6 +161,53 @@ pub(super) fn body_twist(
     Some(drawn(&riding(path, up, range.0)?, f.omega, f.speed))
 }
 
+// The riding frame of a planar cubic turns only about its fixed
+// up axis. One polynomial span gives divided differences of its
+// first two derivatives even when the two instants coincide.
+pub(super) fn since(motion: &Motion, tau: Jet, from: f64) -> Option<(Jet3, Jet3)> {
+    let Motion::Along { path, range, up } = motion else {
+        return None;
+    };
+    let Curve::BSpline(b) = path else { return None };
+    let points = b.control_points();
+    if b.degree() != 3
+        || points.len() != 4
+        || b.is_periodic()
+        || !points[1..].iter().all(|p| {
+            let q = points[0];
+            crate::mesh::zero_products(&[
+                (p.x, up.x),
+                (p.y, up.y),
+                (p.z, up.z),
+                (-q.x, up.x),
+                (-q.y, up.y),
+                (-q.z, up.z),
+            ])
+        })
+    {
+        return None;
+    }
+    let start = riding(path, *up, range.0)?;
+    let dt = range.1 - range.0;
+    let [_, v, a, j, ..] = spline(b, range.0 + from * dt)?;
+    let k = Jet3::constant;
+    let h = tau - Jet::constant(from);
+    let da = k(j).times(dt);
+    let dv = (k(a) + da.scale(h * 0.5)).times(dt);
+    let now = k(v) + dv.scale(h);
+    let acc = k(a) + da.scale(h);
+    // Speed is dt |v|. Rationalize the difference of square
+    // roots. For the angular rate dt (v × a)·z / |v|² use the
+    // divided difference of a quotient with the same denominator.
+    let square = now.dot(now);
+    let ds = dv.dot(now + k(v));
+    let speed = ds * (square.sqrt() + Jet::constant(v.norm())).recip() * dt;
+    let z = start.axes[2];
+    let cross = (dv.cross(acc) + k(v).cross(da)).dot(k(z));
+    let rate = (cross - ds * (v.cross(a).dot(z) / v.norm2())) * square.recip() * dt;
+    Some(drawn(&start, k(Vec3::Z).scale(rate), speed))
+}
+
 /// A run of instants of a path motion: the most its frame turns by and its origin goes by a unit
 /// of `τ` there, and a ball the origin stays in.
 #[derive(Clone, Copy, Debug)]

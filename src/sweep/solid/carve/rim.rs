@@ -123,6 +123,18 @@ struct Drawn {
 }
 
 impl Drawn {
+    // The two contacts of a crease can straddle the angular cut at
+    // different steps. Interpolate each on its own continuous lift.
+    fn partner(a: Vec2, mut b: Vec2, t: f64, period: Option<f64>) -> Vec2 {
+        if let Some(p) = period {
+            let d = b.y - a.y;
+            if d.abs() > 0.5 * p {
+                b.y -= p * (d / p).round();
+            }
+        }
+        a.lerp(b, t)
+    }
+
     /// How far the sides of `rims` keep off all they should; no more than told where that is under
     /// `least`.
     fn clear(&self, rims: &[Rim], least: f64) -> f64 {
@@ -141,7 +153,8 @@ impl Drawn {
                     for (t, corner) in rims.iter().flat_map(|r| r.crossed(w[0], w[1])) {
                         far = far.min(corner);
                         for (_, o) in contacts.iter().enumerate().filter(|o| o.0 != i) {
-                            far = far.min(off(o[k].lerp(o[k + 1], t)));
+                            let period = rims.first().and_then(|r| r.period);
+                            far = far.min(off(Self::partner(o[k], o[k + 1], t, period)));
                         }
                     }
                 }
@@ -165,7 +178,8 @@ impl Drawn {
                         continue;
                     }
                     for (_, o) in contacts.iter().enumerate().filter(|o| o.0 != i) {
-                        far = far.min(to(o[k].lerp(o[k + 1], a / (a - b)).y).abs());
+                        let q = Self::partner(o[k], o[k + 1], a / (a - b), Some(period));
+                        far = far.min(to(q.y).abs());
                     }
                 }
             }
@@ -254,6 +268,10 @@ impl Net<'_> {
             let Some(rooms) = of.filter_map(|s| self.over(s)).map(|o| &o.rooms).next() else {
                 continue;
             };
+            // With only pole tiles the original midplanes minimise the
+            // largest coordinate distance to the assigned pole. Keep the
+            // antipodal seam unless smaller rooms compete for that space.
+
             let drawn = self.over_face(f);
             let mut rims: Vec<Rim> = rooms.iter().filter(|r| !r.tile).map(Rim::of).collect();
             for k in 0..rims.len() {
@@ -279,13 +297,17 @@ impl Net<'_> {
             }
             moved = true;
             let rooms: std::sync::Arc<[Room]> = made.into();
-            for (_, sh) in sheets.iter_mut().enumerate().filter(|(s, _)| of_face(*s)) {
+            for (_, sh) in std::sync::Arc::make_mut(&mut sheets)
+                .iter_mut()
+                .enumerate()
+                .filter(|(s, _)| of_face(*s))
+            {
                 if let SheetMap::Graze { over: Some(o), .. } = &mut sh.map {
                     o.rooms = rooms.clone();
                 }
             }
         }
-        moved.then_some(sheets)
+        moved.then(|| std::sync::Arc::unwrap_or_clone(sheets))
     }
 
     /// The curves followed, but for the rooms' sides, over the instants and the places of the face `f`.
@@ -410,6 +432,22 @@ mod tests {
             ways: vec![vec![way((0.55, 1.15), (0.65, 1.15))]],
         };
         near(corner.clear(&rims, 0.0), 0.25);
+    }
+
+    #[test]
+    fn a_creases_second_contact_keeps_its_turn_across_the_cut() {
+        let p = std::f64::consts::TAU;
+        let half = 0.5 * p;
+        let way = |a, b| vec![Vec2::new(0.2, a), Vec2::new(0.3, b)];
+        for end in [half + 0.1, -half + 0.1] {
+            let drawn = Drawn {
+                ends: vec![],
+                ways: vec![vec![way(-0.2, 0.2), way(half - 0.1, end)]],
+            };
+            // At the crossing of zero the other contact is opposite it.
+            near(drawn.clear_of(0., p, &[]), half);
+            near(drawn.clear_of(half, p, &[]), half);
+        }
     }
 
     // Round the face from a pole at 1, with an end at 2 and one at 5: midway between those is the widest,

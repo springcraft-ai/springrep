@@ -651,6 +651,7 @@ fn crossing_directions(a: &Surface, b: &Surface, c: Point3) -> Vec<Vec3> {
 enum Walk {
     Traced,
     RetryAtFold,
+    #[cfg(test)]
     Seeded,
     Sheets,
 }
@@ -665,6 +666,7 @@ impl Walk {
 /// past where its caller has any use for the curve.
 pub(crate) type Leave<'a> = Option<&'a dyn Fn(Point3, UvPair) -> bool>;
 
+#[cfg(test)]
 /// A walked branch of `a ∩ b` prior to curve fitting.
 pub(crate) struct WalkedBranch {
     pub points: Vec<Point3>,
@@ -1180,6 +1182,7 @@ pub(crate) fn trace(
     }
 }
 
+#[cfg(test)]
 /// Walks every branch of `a ∩ b` through `seeds` within `region`, returning raw walked polylines
 /// and `(ua, ub)` pairs before curve fitting.
 #[allow(clippy::too_many_arguments)]
@@ -1195,6 +1198,7 @@ pub(crate) fn walk_seeded(
     walk_seeded_within(ctx, a, b, region, seeds, known, same_surface, None)
 }
 
+#[cfg(test)]
 /// [`walk_seeded`], each walk stopped at the first point `leave` holds of. A caller with a seed
 /// wherever the curve comes back to where it has a use for it loses nothing by that.
 #[allow(clippy::too_many_arguments)]

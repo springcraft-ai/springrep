@@ -8,7 +8,7 @@ use super::super::trim::sheets::{
 };
 use super::charmap::{CharMap, ClosedForm};
 use super::{
-    Ctx, Face, Span,
+    Ctx, Face,
     funnel::{self, Charted},
     held, pole, ruled, stills, whole,
 };
@@ -30,12 +30,13 @@ pub(in crate::sweep::solid) fn all_sheets(
     body: &Brep,
     motion: &Motion,
 ) -> Result<Option<Vec<ExactSheet>>> {
-    sheets(body, motion, true, false)
+    sheets(body, motion, false)
 }
 
 /// [`all_sheets`], those too parted at the knots of their faces ([`spline::breaks`]) that are graphs along
 /// one parameter of the whole face; `None` where that parts none. Whole, such a sheet has fewer sides, and
 /// is fitted where what its derivatives jump at a knot is little.
+#[cfg(test)]
 pub(in crate::sweep::solid) fn parted_sheets(
     body: &Brep,
     motion: &Motion,
@@ -44,7 +45,7 @@ pub(in crate::sweep::solid) fn parted_sheets(
         let of = s.solved();
         of.is_some_and(|(b, _)| !b.steep && b.sides().next().is_some())
     };
-    Ok(sheets(body, motion, true, true)?.filter(|s| s.iter().any(parted)))
+    Ok(sheets(body, motion, true)?.filter(|s| s.iter().any(parted)))
 }
 
 /// The grazing sheets of a spline face, or an extrusion's, solved in the boxes of its funnel; `None`
@@ -65,7 +66,7 @@ fn solved(
     parted: bool,
 ) -> Result<Option<Vec<ExactSheet>>> {
     let ruled = match &face.surface {
-        Surface::Extrusion(_) => true,
+        Surface::Extrusion(_) | Surface::Cone(_) | Surface::Cylinder(_) => true,
         Surface::Nurbs(_) => false,
         _ => return Ok(None),
     };
@@ -73,6 +74,30 @@ fn solved(
     let charted = funnel::charted(&Run::NONE, &face.surface, uv, motion, span);
     let (steep, funnel) = match charted {
         Ok(Charted::Along(1, _)) if ruled => return Ok(None),
+        // Where the angular derivative is nonzero at every zero,
+        // the two harmonic branches already describe the graph.
+        // Splitting their boxes at longitude zero creates a spurious end.
+        Ok(Charted::Along(0, _))
+            if matches!(face.surface, Surface::Cone(_) | Surface::Cylinder(_)) =>
+        {
+            return Ok(Some(
+                [false, true]
+                    .map(|minus| ExactSheet {
+                        owner: Owner::Face(face.id),
+                        map: SheetMap::Graze {
+                            surface: face.surface.clone(),
+                            out: face.out,
+                            form: ClosedForm::Across { minus },
+                            still: None,
+                            over: None,
+                        },
+                        lo: Vec2::new(span.0, uv.0.y),
+                        hi: Vec2::new(span.1, uv.1.y),
+                        motion: motion.clone(),
+                    })
+                    .to_vec(),
+            ));
+        }
         Ok(Charted::Along(_, funnel)) => (false, funnel),
         Ok(Charted::Steepest(funnel)) => (true, funnel),
         Err(Error::Unsupported(_)) if ruled => return Ok(None),
@@ -102,6 +127,41 @@ fn solved(
             motion: motion.clone(),
         }
     };
+    if matches!(face.surface, Surface::Cone(_) | Surface::Cylinder(_)) {
+        let ends = ([uv.0.x, uv.0.y, span.0], [uv.1.x, uv.1.y, span.1]);
+        // The seam of a face that goes the whole way round is no end of its grazing set.
+        let turn = spline::whole_turn(&face.surface, uv.0.x, uv.1.x);
+        for along in 0..3 {
+            for rising in [false, true] {
+                let of = |own| {
+                    funnel
+                        .sheets
+                        .iter()
+                        .filter(|s| (s.along, s.rising, s.steepest) == (along, rising, own))
+                        .map(|s| (s.lo, s.hi))
+                        .collect()
+                };
+                if steep && along < 2 {
+                    if let Some(b) = Boxes::branch(along, rising, of(true), ends, share, turn) {
+                        out.push(sheet(face.surface.clone(), b));
+                    }
+                    continue;
+                }
+                let parts = Boxes::parted(
+                    along,
+                    rising,
+                    (of(true), of(false)),
+                    ends,
+                    (steep, share),
+                    [[None; 2]; 2],
+                    turn.map(spline::Seam::Periodic),
+                );
+                out.extend(parts.into_iter().map(|b| sheet(face.surface.clone(), b)));
+            }
+        }
+
+        return Ok(Some(out));
+    }
     let form = funnel::spline_form(&face.surface, uv);
     let form = match (&face.surface, &form) {
         (_, Some(s)) => s,
@@ -131,9 +191,20 @@ fn solved(
                 let kept = kept.filter(|s| within(s));
                 kept.map(|s| (s.lo, s.hi)).collect()
             };
-            let ends = ([low.x, low.y, span.0], [high.x, high.y, span.1]);
+            let mut ends = ([low.x, low.y, span.0], [high.x, high.y, span.1]);
             let sets = (of(true), of(false));
-            let parts = Boxes::parted(along, rising, sets, ends, (steep, share), [u, v]);
+            let seam = if along == 1
+                && u == [None; 2]
+                && v == [None; 2]
+                && spline::tube(form, low.y, high.y)
+            {
+                (ends.0[1], ends.1[1]) = form.domain().1;
+                Some(spline::Seam::Tube)
+            } else {
+                (along == 0 && spline::closed_rows(form, low.x, high.x))
+                    .then_some(spline::Seam::Clamped)
+            };
+            let parts = Boxes::parted(along, rising, sets, ends, (steep, share), [u, v], seam);
             if parts.is_empty() {
                 continue;
             }
@@ -153,6 +224,22 @@ fn solved(
 /// circles as before.
 fn round(face: &Face, motion: &Motion) -> Result<Option<Vec<pole::Chart>>> {
     let (lo, hi) = (face.dom.lo, face.dom.hi);
+    if ruled::paired(&face.surface, motion, (lo.y, hi.y))
+        || matches!(&face.surface,Surface::Torus(t) if whole::across(t,motion,(lo.y,hi.y)))
+    {
+        return Ok(Some(
+            [false, true]
+                .into_iter()
+                .map(|minus| {
+                    (
+                        ClosedForm::Across { minus },
+                        None,
+                        (Vec2::new(0.0, lo.y), Vec2::new(1.0, hi.y)),
+                    )
+                })
+                .collect(),
+        ));
+    }
     match &face.surface {
         s @ Surface::Torus(_) => pole::charts(s, face.out, (lo.x, hi.x), motion),
         s @ Surface::Cylinder(_) => match pole::charts(s, face.out, (lo.y, hi.y), motion) {
@@ -163,26 +250,15 @@ fn round(face: &Face, motion: &Motion) -> Result<Option<Vec<pole::Chart>>> {
     }
 }
 
-fn sheets(
-    body: &Brep,
-    motion: &Motion,
-    all: bool,
-    parted: bool,
-) -> Result<Option<Vec<ExactSheet>>> {
+fn sheets(body: &Brep, motion: &Motion, parted: bool) -> Result<Option<Vec<ExactSheet>>> {
     let sampled = stills(body, motion);
-    if !all && !sampled.is_empty() {
-        return Ok(None);
-    }
-    let span = Span {
-        at: (0.0, 1.0),
-        held: (false, false),
-    };
-    let ctx = Ctx::uncut(body, motion, span);
+    let span = (0.0, 1.0);
+    let ctx = Ctx::new(body, motion);
     let mut out = Vec::new();
     for f in 0..ctx.faces.len() {
         let face = &ctx.faces[f];
         for tau in [0.0, 1.0] {
-            if all && face.still && tau == 1.0 {
+            if face.still && tau == 1.0 {
                 continue;
             }
             out.push(ExactSheet {
@@ -200,25 +276,52 @@ fn sheets(
         if face.still {
             continue;
         }
-        let still = match all
-            .then(|| motion.stands(&face.surface, ctx.size))
-            .flatten()
+        if let Surface::Revolution(r) = &face.surface
+            && let Curve::Ellipse(e) = &r.curve
+            && r.origin == e.frame.origin
+            && r.axis == e.frame.y
+            && let Some(tw) = motion.steady()
+            && face.dom.lo.y >= -std::f64::consts::FRAC_PI_2 - crate::tol::ANGULAR
+            && face.dom.hi.y <= std::f64::consts::FRAC_PI_2 + crate::tol::ANGULAR
         {
+            // One root per longitude if the axial speed dominates
+            // the sine coefficient even at its largest magnitude.
+            let h = (e.major - e.minor * e.minor / e.major).abs() * tw.omega.cross(r.axis).norm();
+            if tw.at(r.origin).dot(r.axis).abs()
+                > h + crate::tol::ANGULAR
+                    * (tw.v.norm() + tw.omega.norm() * (r.origin.norm() + e.major))
+            {
+                out.push(ExactSheet {
+                    owner: Owner::Face(face.id),
+                    map: SheetMap::Graze {
+                        surface: face.surface.clone(),
+                        out: face.out,
+                        form: ClosedForm::Oval,
+                        still: None,
+                        over: None,
+                    },
+                    lo: Vec2::new(0., face.dom.lo.x),
+                    hi: Vec2::new(1., face.dom.hi.x),
+                    motion: motion.clone(),
+                });
+                continue;
+            }
+        }
+        let still = match motion.stands(&face.surface, ctx.size) {
             // One held at an end of the motion, or more than once, is not read.
             Some(at) => match at[..] {
                 [] => None,
-                [t] if t > 0.0 && t < 1.0 => Some(t),
+                [t] if (t > 0.0 && t < 1.0) || matches!(face.surface, Surface::Plane(_)) => Some(t),
                 _ => return Ok(None),
             },
-            None if all
-                && (!matches!(face.surface, Surface::Nurbs(_) | Surface::Extrusion(_))
-                    || (sampled.iter()).any(|&t| held(body, motion, ctx.size, face.id, t))) =>
+            None if (!matches!(face.surface, Surface::Nurbs(_) | Surface::Extrusion(_))
+                || (sampled.iter()).any(|&t| held(body, motion, ctx.size, face.id, t))) =>
             {
                 return Ok(None);
             }
             None => None,
         };
-        if let Some(tau) = still {
+        if let Some(tau) = still.filter(|&t| t > 0. && t < 1.) {
             out.push(ExactSheet {
                 owner: Owner::Face(face.id),
                 map: SheetMap::Cap {
@@ -231,11 +334,13 @@ fn sheets(
                 motion: motion.clone(),
             });
         }
-        if all && let Some(solved) = solved(face, motion, span.at, parted)? {
+        if !matches!(face.surface, Surface::Cone(_) | Surface::Cylinder(_))
+            && let Some(solved) = solved(face, motion, span, parted)?
+        {
             out.extend(solved);
             continue;
         }
-        if all && still.is_none() && ruled::apart(motion, &face.surface, ctx.size) {
+        if still.is_none() && ruled::apart(motion, &face.surface, ctx.size) {
             let (lo, hi) = (face.dom.lo, face.dom.hi);
             for (form, range) in [
                 (ClosedForm::Circle, (lo.x, hi.x)),
@@ -251,15 +356,14 @@ fn sheets(
                         still,
                         over: None,
                     },
-                    lo: Vec2::new(span.at.0, range.0),
-                    hi: Vec2::new(span.at.1, range.1),
+                    lo: Vec2::new(span.0, range.0),
+                    hi: Vec2::new(span.1, range.1),
                     motion: motion.clone(),
                 });
             }
             continue;
         }
-        if all
-            && still.is_none()
+        if still.is_none()
             && let Surface::Torus(t) = &face.surface
             && let Some(forms) = whole::meridians(t, (face.dom.lo.y, face.dom.hi.y), motion)
         {
@@ -273,14 +377,13 @@ fn sheets(
                     still,
                     over: None,
                 },
-                lo: Vec2::new(span.at.0, range.0),
-                hi: Vec2::new(span.at.1, range.1),
+                lo: Vec2::new(span.0, range.0),
+                hi: Vec2::new(span.1, range.1),
                 motion: motion.clone(),
             }));
             continue;
         }
-        if all
-            && still.is_none()
+        if still.is_none()
             && let Some(charts) = round(face, motion)?
         {
             out.extend(charts.into_iter().map(|(form, over, (lo, hi))| ExactSheet {
@@ -298,13 +401,37 @@ fn sheets(
             }));
             continue;
         }
+        if still.is_none()
+            && matches!(face.surface, Surface::Cone(_) | Surface::Cylinder(_))
+            && let Some(charts) = solved(face, motion, span, parted)?
+        {
+            out.extend(charts);
+            continue;
+        }
+        if still.is_none()
+            && let Surface::Sphere(ball) = &face.surface
+        {
+            let (pole, first) =
+                funnel::great_frame(motion, ball.frame.origin, span).ok_or_else(|| {
+                    Error::Unsupported("a sphere whose velocity has no regular frame".into())
+                })?;
+            out.push(ExactSheet {
+                owner: Owner::Face(face.id),
+                map: SheetMap::Graze {
+                    surface: face.surface.clone(),
+                    out: face.out,
+                    form: ClosedForm::Great { pole, first },
+                    still,
+                    over: None,
+                },
+                lo: Vec2::new(span.0, 0.),
+                hi: Vec2::new(span.1, std::f64::consts::TAU),
+                motion: motion.clone(),
+            });
+            continue;
+        }
         for map in CharMap::of(&ctx, f, still)? {
-            if map.held_ends() {
-                return Ok(None);
-            }
-            let Some(form) = map.closed_form() else {
-                continue;
-            };
+            let form = map.closed_form();
             let range = match form {
                 // The line's place `x` runs from its point nearest the face's middle, so no point
                 // of the face lies farther along it than the farthest corner of the face's box.
@@ -327,16 +454,13 @@ fn sheets(
                     still,
                     over: None,
                 },
-                lo: Vec2::new(span.at.0, range.0),
-                hi: Vec2::new(span.at.1, range.1),
+                lo: Vec2::new(span.0, range.0),
+                hi: Vec2::new(span.1, range.1),
                 motion: motion.clone(),
             });
         }
     }
     for edge in &ctx.edges {
-        if !all && !matches!(edge.curve, Curve::Line(_) | Curve::Circle(_)) {
-            continue;
-        }
         let (t0, t1) = (
             edge.range.0.min(edge.range.1),
             edge.range.0.max(edge.range.1),
@@ -346,8 +470,8 @@ fn sheets(
             map: SheetMap::Edge {
                 curve: edge.curve.clone(),
             },
-            lo: Vec2::new(span.at.0, t0),
-            hi: Vec2::new(span.at.1, t1),
+            lo: Vec2::new(span.0, t0),
+            hi: Vec2::new(span.1, t1),
             motion: motion.clone(),
         });
     }
