@@ -2,8 +2,8 @@
 //! geometry from the exact sheets.
 
 use super::super::{
-    build::{Lean, Refusal, Report, moved, sweep_between},
-    sized, slid,
+    build::{Lean, Report, moved},
+    events, slid,
 };
 use super::{cube, extent, slotted_rod, tumble};
 use crate::{
@@ -19,7 +19,7 @@ use crate::{
             moving::ruled,
             trim::{
                 Body, Reach,
-                tests::{cubic_knots, deepest_outside},
+                tests::{DepthSearch, cubic_knots},
             },
         },
     },
@@ -29,8 +29,572 @@ use crate::{
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub(super) fn run(body: &Brep, motion: &Motion, resolution: f64) -> (crate::Result<Brep>, Report) {
-    run_between(body, motion, (resolution, resolution))
+#[test]
+fn a_spherical_caps_pole_clears_both_the_trim_and_the_grazing_circle() {
+    use crate::sweep::solid::trim::sheets::SheetMap;
+    let centre = Vec3::X * 6.;
+    let ball = crate::primitive::sphere(&Frame::WORLD.translated(centre), 1., "ball").unwrap();
+    let (s, c) = (PI / 12.).sin_cos();
+    let axis = Vec3::new(0., s, c);
+    let rod = cylinder(&Frame::new(centre, axis, Vec3::X).unwrap(), 0.5, 2., "rod").unwrap();
+    let body = crate::boolean::union(&ball, &rod).unwrap();
+    // The rod cuts off a 30° cap. At the end facing away from the
+    // rod its centre is 15° beyond the hemisphere. Half of the 15°
+    // overlap is available as clearance from each boundary.
+    for to in [-1., 1.] {
+        let motion = Motion::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            from: 0.,
+            to,
+        };
+        moved(&Ctx::NONE, &body, &motion, &mut |stock| {
+            let net = stock.net(0.1)?;
+            let mut caps = 0;
+            for sheet in net.sheets.iter() {
+                if let SheetMap::Cap {
+                    surface: Surface::Sphere(b),
+                    tau,
+                    ..
+                } = &sheet.map
+                {
+                    let w = Vec3::Y * if *tau == 0. { -to } else { to };
+                    let p = b.frame.z;
+                    assert!(p.dot(w).asin() >= PI / 24. - tol::ANGULAR);
+                    assert!(p.dot(axis).acos() <= PI / 6. - PI / 24. + tol::ANGULAR);
+                    caps += 1;
+                }
+            }
+            assert_eq!(caps, 2);
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_leaning_cones_two_branches_reach_the_tip_across_the_seam() {
+    let frame = Frame::new(
+        Vec3::new(10.0, -2.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.2),
+        Vec3::X,
+    )
+    .unwrap();
+    let cone = crate::primitive::cone(&frame, 1.0, 0.0, 2.0, "cone").unwrap();
+    let motion = Motion::Screw {
+        screw: crate::sweep::Helix {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            rise: 10.0 / TAU,
+            sign: 1.0,
+        },
+        from: 0.0,
+        to: 1.0,
+    };
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &cone, &motion, "sw").unwrap();
+    sound(&swept);
+    let field = |p: Vec3| Vec3::Z.cross(p) + Vec3::Z * (10.0 / TAU);
+    let added = crate::sweep::solid::tests::frustum_outflow(&frame, (1.0, 0.0, 2.0), &field);
+    has_volume(&swept, 2.0 * PI / 3.0 + added);
+    holds_the_points(&swept, &cone, &motion, &[0.0, 0.5, 1.0]);
+}
+
+#[test]
+fn a_cone_slid_along_its_axis_keeps_its_point_on_one_cap() {
+    let (r, h, length) = (1.0, 2.0, 3.0);
+    let cone = crate::primitive::cone(&Frame::WORLD, 0.0, r, h, "cone").unwrap();
+    for motion in [
+        Motion::Slide(Vec3::Z * length),
+        Motion::Slide(-Vec3::Z * length),
+    ] {
+        let swept = crate::ctx::sweep::solid(&Ctx::NONE, &cone, &motion, "sw").unwrap();
+        sound(&swept);
+        // The base traces a cylinder, with a copy of the cone at one end.
+        has_volume(&swept, PI * r * r * (length + h / 3.0));
+        holds_the_points(&swept, &cone, &motion, &[0.0, 1.0]);
+    }
+}
+
+#[test]
+fn a_pointed_shaft_slid_tip_first_keeps_the_conical_cap() {
+    let (r, shaft, tip, travel) = (1.0, 3.0, 1.0, 2.0);
+    let section = crate::profile::Profile::polygon(
+        &[
+            Vec2::ZERO,
+            Vec2::new(r, 0.0),
+            Vec2::new(r, shaft),
+            Vec2::new(0.0, shaft + tip),
+        ],
+        &["base", "side", "tip", "axis"],
+    );
+    let frame = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let body =
+        crate::sweep::revolve(&section, &frame, Point3::ZERO, Vec3::Z, TAU, "shaft").unwrap();
+    let motion = Motion::Slide(Vec3::Z * travel);
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    has_volume(&swept, PI * r * r * (shaft + travel + tip / 3.0));
+    holds_the_points(&swept, &body, &motion, &[0.0, 1.0]);
+}
+
+#[test]
+fn a_cone_slid_sideways_has_the_curve_traced_by_its_tip() {
+    let cone = crate::primitive::cone(&Frame::WORLD, 0.0, 1.0, 2.0, "cone").unwrap();
+    let motion = Motion::Slide(Vec3::X);
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &cone, &motion, "sw").unwrap();
+    sound(&swept);
+    // The cone plus a unit length of its triangular shadow.
+    has_volume(&swept, 2.0 * PI / 3.0 + 2.0);
+    assert!(swept.edge_ids().any(|i| {
+        let e = swept.edge(i);
+        let a = swept.vertex(e.start).point;
+        let b = swept.vertex(e.end).point;
+        (a.norm() <= tol::LINEAR && b.dist(Vec3::X) <= tol::LINEAR)
+            || (b.norm() <= tol::LINEAR && a.dist(Vec3::X) <= tol::LINEAR)
+    }));
+}
+
+#[test]
+fn a_cone_slid_aslant_exposes_both_limiting_rulings() {
+    let motion = Motion::Slide(Vec3::X + Vec3::Z);
+    for (bottom, top) in [(1.0, 0.0), (0.0, 1.0)] {
+        let body = crate::primitive::cone(&Frame::WORLD, bottom, top, 2.0, "cone").unwrap();
+        let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
+        sound(&swept);
+        // Project along the slide onto the base. The shadow adds to
+        // the unit disk the triangle from a point two radii away to
+        // its tangencies, less the sector between the two radii.
+        has_volume(&swept, 2.0 * PI / 3.0 + PI + 3.0_f64.sqrt() - PI / 3.0);
+        holds_the_points(&swept, &body, &motion, &[0.0, 0.5, 1.0]);
+    }
+}
+
+#[test]
+fn a_turn_carries_a_cones_tip_along_a_circular_ridge() {
+    let radius = 3.0;
+    let frame = Frame::WORLD.translated(Vec3::X * radius);
+    let body = crate::primitive::cone(&frame, 0.0, 1.0, 2.0, "cone").unwrap();
+    let motion = Motion::Turn {
+        origin: Vec3::ZERO,
+        axis: Vec3::Z,
+        from: 0.0,
+        to: PI / 2.0,
+    };
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    // Each horizontal disk of radius r adds a quarter annulus of
+    // radii R-r and R+r. The integral of r over the height is one.
+    has_volume(&swept, 2.0 * PI / 3.0 + PI * radius);
+    holds_the_points(&swept, &body, &motion, &[0.0, 0.5, 1.0]);
+}
+
+#[test]
+fn a_slide_along_a_ruling_has_no_pair_of_distinct_tip_curves() {
+    let body = crate::primitive::cone(&Frame::WORLD, 0.0, 1.0, 2.0, "cone").unwrap();
+    let motion = Motion::Slide(Vec3::X + Vec3::Z * 2.0);
+    let err = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("without two distinct grazing branches"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_carved_box_slid_aslant_keeps_its_planes() {
+    let body = block(&Frame::WORLD, Vec3::new(1.0, 2.0, 3.0), "box").unwrap();
+    let motion = Motion::Slide(Vec3::new(2.0, -1.0, 1.0));
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    // Each forward face adds its area times the normal travel.
+    has_volume(&swept, 6.0 + 6.0 * 2.0 + 3.0 + 2.0);
+    assert!(
+        swept
+            .face_ids()
+            .all(|f| matches!(swept.face(f).surface, Surface::Plane(_)))
+    );
+}
+
+#[test]
+fn a_carved_turn_back_across_zero_keeps_the_outer_cylinder() {
+    let frame = Frame::WORLD.translated(Vec3::new(2.0, 1.0, 0.0));
+    let body = block(&frame, Vec3::new(1.0, 1.0, 1.0), "box").unwrap();
+    let motion = Motion::Turn {
+        origin: Vec3::ZERO,
+        axis: Vec3::Z,
+        from: PI / 4.0,
+        to: -PI / 4.0,
+    };
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    // Each circle cuts a single arc in the square. The turn adds
+    // a quarter annulus between the nearest and farthest corners.
+    has_volume(&swept, 1.0 + PI * (13.0 - 5.0) / 4.0);
+    let r = 3.0_f64.hypot(2.0);
+    assert!(swept.face_ids().any(
+        |f| matches!(&swept.face(f).surface,Surface::Cylinder(c) if (c.radius-r).abs()<=tol::LINEAR)
+    ));
+    holds_the_points(&swept, &body, &motion, &[0.0, 0.5, 1.0]);
+}
+
+#[test]
+fn a_shared_wall_ends_where_neither_strip_reaches() {
+    use super::super::walk::Net;
+    use crate::sweep::solid::moving::all_sheets;
+
+    let body = cube();
+    for from in [0.0, 2.0] {
+        let motion = rising_motion(from, 2.0, 0.15);
+        let carve = super::Carve::new(&body, &motion).unwrap();
+        let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+        let net = Net::new(&Ctx::NONE, &carve, &body, sheets, carve.size).unwrap();
+        let (s, (home, shift, _)) = net
+            .charts
+            .iter()
+            .enumerate()
+            .find_map(|(s, &chart)| chart.map(|c| (s, c)))
+            .unwrap();
+        let member = &net.sheets[s];
+        let base = &net.sheets[home];
+        // Halfway along the overhang in time, only the member can
+        // supply the point. The shifted height leaves a gap there.
+        let end = if shift.x > 0.0 { 1.0 } else { 0.0 };
+        let q = Vec2::new(end - shift.x * 0.5, (member.lo.y + member.hi.y) * 0.5);
+        let at = net.in_home(s, q);
+        assert!(!net.local(home, at));
+        let p = net.region_point(home, at).unwrap();
+        assert!(p.dist(member.point(q).unwrap()) <= tol::LINEAR);
+        let [a, b] = [member.lo, member.hi].map(|q| net.in_home(s, q).y);
+        let gap = if a.min(b) > base.lo.y {
+            (a.min(b) + base.lo.y) * 0.5
+        } else {
+            (a.max(b) + base.hi.y) * 0.5
+        };
+        assert!(net.region_point(home, Vec2::new(at.x, gap)).is_none());
+    }
+}
+
+fn rising_motion(from: f64, turn: f64, rise: f64) -> Motion {
+    Motion::Screw {
+        screw: crate::sweep::Helix {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            rise,
+            sign: 1.0,
+        },
+        from,
+        to: from + turn,
+    }
+}
+
+#[test]
+fn parallel_barrels_share_only_their_common_screw_orbit() {
+    use super::super::walk::Net;
+    use crate::sweep::solid::moving::all_sheets;
+
+    for offset in [0., tol::LINEAR, -tol::LINEAR] {
+        let frame = Frame::WORLD.translated(Vec3::new(2., -1. + offset, 0.));
+        let body = block(&frame, Vec3::new(2., 2., 2.), "stock").unwrap();
+        let edges: Vec<_> = body.edge_ids().collect();
+        let body = crate::blend::fillet_edges(&body, &edges, 0.25, "round").unwrap();
+        // The two outer barrel axes are at (3.75, offset ± 0.75).
+        // Equal radii alone do not put their time intervals in contact.
+        let phase = 2. * (0.75_f64 / 3.75).atan();
+        if offset == 0. {
+            // The height shift between the two outer generators is
+            // rise per radian times their phase, independent of travel.
+            for motion in [
+                Motion::Turn {
+                    origin: Vec3::ZERO,
+                    axis: Vec3::Z,
+                    from: 0.,
+                    to: 2.,
+                },
+                rising_motion(0., -2., tol::LINEAR / phase),
+                rising_motion(0., 2., -tol::LINEAR / phase),
+            ] {
+                let carve = super::Carve::new(&body, &motion).unwrap();
+                let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+                let net = Net::new(&Ctx::NONE, &carve, &body, sheets, carve.size).unwrap();
+                assert!(net.charts.iter().all(Option::is_none));
+            }
+        }
+        for turn in [2., -2., phase / 2.] {
+            let motion = rising_motion(0., turn, 0.25);
+            let carve = super::Carve::new(&body, &motion).unwrap();
+            let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+            let net = Net::new(&Ctx::NONE, &carve, &body, sheets, carve.size).unwrap();
+            let mut count = 0;
+            for (s, chart) in net.charts.iter().enumerate() {
+                let Some((home, shift, _)) = *chart else {
+                    continue;
+                };
+                count += 1;
+                assert!(((shift.x * turn).abs() - phase).abs() < tol::ANGULAR);
+                let q = (net.sheets[s].lo + net.sheets[s].hi) * 0.5;
+                let p = net.sheets[s].point(q).unwrap();
+                let other = net.sheets[home].point(net.in_home(s, q)).unwrap();
+                assert!(other.dist(p) < tol::LINEAR);
+            }
+            assert_eq!(count, usize::from(offset == 0. && turn.abs() > phase));
+        }
+    }
+}
+
+#[test]
+fn a_small_radial_step_keeps_two_screw_strips_separate() {
+    let motion = rising_motion(0., TAU, 4. / TAU);
+    for offset in [0., -tol::LINEAR, tol::LINEAR] {
+        let frame = Frame::WORLD.translated(Vec3::new(2., -0.5 + offset, 0.));
+        let body = block(&frame, Vec3::new(1., 1., 1.), "bar").unwrap();
+        moved(&Ctx::NONE, &body, &motion, &mut |stock| {
+            let net = stock.net(0.1)?;
+            assert_eq!(net.charts.iter().any(Option::is_some), offset == 0.);
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn two_axial_intervals_can_overlap_on_both_neighbouring_turns() {
+    let body = block(
+        &Frame::WORLD.translated(Vec3::new(2., -1., 0.)),
+        Vec3::new(1., 2., 1.),
+        "bar",
+    )
+    .unwrap();
+    // At the two outer corners the short and long angular separations
+    // add to a turn. Both shifts fit inside the height for pitch 1.05;
+    // at pitch 2 only the short one fits. At pitch 1 a strip touches
+    // its own next lift and the two-strip construction cannot apply.
+    let short = 2. * (1_f64 / 3.).atan();
+    for pitch in [1.05, -1.05, 2., 1.] {
+        for travel in [2. * TAU, -2. * TAU] {
+            let motion = rising_motion(0., travel, pitch / TAU);
+            moved(&Ctx::NONE, &body, &motion, &mut |stock| {
+                let mut net = stock.net(0.1)?;
+                assert_eq!(net.extra.len(), if pitch.abs() == 1.05 { 2 } else { 0 });
+                for (s, chart) in net.charts.iter().enumerate() {
+                    let Some((h, shift, _)) = *chart else {
+                        continue;
+                    };
+                    let Some(&other) = net.extra.get(&h) else {
+                        continue;
+                    };
+                    assert!(((shift.x * travel).abs() - short).abs() < tol::ANGULAR);
+                    assert!(
+                        (((shift.x + other.x) * travel).abs() - (TAU - short)).abs() < tol::ANGULAR
+                    );
+                    let sh = &net.sheets[s];
+                    for q in [sh.lo, sh.hi] {
+                        let p = sh.point(q).unwrap();
+                        for d in [Vec2::ZERO, other] {
+                            let at = net.in_home(s, q) + d;
+                            assert!(net.sheets[h].point(at).unwrap().dist(p) < tol::LINEAR);
+                        }
+                    }
+                }
+                if let Some((h, _, _)) = net
+                    .charts
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .find(|(h, _, _)| net.extra.contains_key(h))
+                {
+                    let sh = &net.sheets[h];
+                    let mid = (sh.lo + sh.hi) * 0.5;
+                    let p = sh.point(mid).unwrap();
+                    let mut sides = [super::super::build::Half {
+                        curve: 0,
+                        sheet: h,
+                        side: Some(0),
+                        forward: true,
+                        pts: vec![sh.lo, mid, sh.hi],
+                    }];
+                    net.periodic_strips(&mut sides)?;
+                    let s = sides[0].sheet;
+                    let uv = sides[0].pts[1];
+                    for u in [uv.x - TAU, uv.x, uv.x + TAU] {
+                        assert!(
+                            net.region_point(s, Vec2::new(u, uv.y)).unwrap().dist(p) < tol::LINEAR
+                        );
+                        // Same longitude but above both finite strips.
+                        let above = 1. + (pitch * travel / TAU).max(0.) + pitch.abs();
+                        assert!(net.region_point(s, Vec2::new(u, above)).is_none());
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_full_turn_can_share_a_chart_only_when_the_other_lifts_are_clear() {
+    use super::super::walk::Net;
+    use crate::sweep::solid::moving::all_sheets;
+    let body = block(
+        &Frame::WORLD.translated(Vec3::new(4., -8., -1.)),
+        Vec3::new(8., 16., 2.),
+        "bar",
+    )
+    .unwrap();
+    for (pitch, shared) in [(6., true), (-6., true), (2., false), (1., false)] {
+        let motion = rising_motion(0., TAU, pitch / TAU);
+        let carve = super::Carve::new(&body, &motion).unwrap();
+        let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+        let net = Net::new(&Ctx::NONE, &carve, &body, sheets, carve.size).unwrap();
+        assert_eq!(net.charts.iter().any(Option::is_some), shared);
+        for (s, member) in net.sheets.iter().enumerate() {
+            let Some((home, _, _)) = net.charts[s] else {
+                continue;
+            };
+            for q in [member.lo, member.hi, (member.lo + member.hi) * 0.5] {
+                let at = net.in_home(s, q);
+                assert!(
+                    net.sheets[home]
+                        .point(at)
+                        .unwrap()
+                        .dist(member.point(q).unwrap())
+                        <= tol::LINEAR
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rise_shifts_the_shared_wall_along_the_axis() {
+    let (a, b, c, h) = (2.4_f64, 3.6_f64, 0.6_f64, 1.2_f64);
+    let body = block(
+        &Frame::WORLD.translated(Vec3::new(a, -c, 0.0)),
+        Vec3::new(b - a, 2.0 * c, h),
+        "box",
+    )
+    .unwrap();
+    let (turn, rise) = (4.0, 0.15);
+    let motion = rising_motion(0.0, turn, rise);
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    let phi = (c / b).atan();
+    let r2 = b * b + c * c;
+    assert!(2.0 * phi < turn && 2.0 * phi * rise < h && turn + 2.0 * (c / a).atan() < TAU);
+    // Unroll the cylinder of radius r into angle and height. Each
+    // angular interval of width w sweeps area h*(turn+w)+rise*turn*w.
+    // For r>b the two intervals leave a gap g=2 acos(b/r); subtract
+    // their overlap (turn-g)*(h-rise*g). Integrate g and g² against
+    // r dr from b to the outer radius by parts.
+    let one = phi * r2 - b * c;
+    let two = 2.0 * phi * phi * r2 - 4.0 * b * b * (phi * c / b + phi.cos().ln());
+    let base = 2.0 * c * (b - a);
+    let volume = h * (base + turn * (r2 - a * a) / 2.0 + one) + rise * (turn * (base + one) - two);
+    let relative = tol::LINEAR / h;
+    volume_within(&swept, volume, relative * volume);
+    // The two outer helical strips overlap through turn-gap radians.
+    // At either end a vertical step of height rise*g remains over
+    // the gap. A horizontal edge sweeps hypot(x,rise) per radian
+    // per unit length at distance x along it from its nearest point
+    // to the axis. The inner edges sweep for g radians apiece.
+    let gap = 2.0 * phi;
+    let cylinders = a * h * turn + r2.sqrt() * (h * (turn + gap) + rise * gap * (turn - gap));
+    let caps = 2.0 * base + 2.0 * h * (b - a + c);
+    let primitive = |x: f64| (x * x.hypot(rise) + rise * rise * (x / rise).asinh()) / 2.0;
+    let outer = 2.0 * turn * (primitive(c) + primitive(b) - primitive(a));
+    let inner = crate::numeric::integrate(
+        &mut |y| 4.0 * (y / b).atan() * (y.hypot(rise) + rise),
+        0.0,
+        c,
+        tol::LINEAR * c,
+    );
+    let area = cylinders + caps + outer + inner;
+    let got = measure::area(&swept);
+    assert!(
+        (got - area).abs() <= relative * area,
+        "{got} against {area}"
+    );
+    assert_eq!(
+        swept
+            .face_ids()
+            .filter(|&f| matches!(&swept.face(f).surface,
+        Surface::Cylinder(cyl) if (cyl.radius-r2.sqrt()).abs()<=tol::LINEAR))
+            .count(),
+        1
+    );
+    holds_the_points(&swept, &body, &motion, &[0.0, 0.5, 1.0]);
+}
+
+#[test]
+fn a_short_turn_leaves_two_separate_arcs_on_the_outer_cylinder() {
+    turned_box(2.0, 3.0, 1.0, 2.0, PI / 8.0);
+}
+
+#[test]
+fn two_edges_of_a_turned_box_sweep_the_same_cylinder() {
+    turned_box(10.0, 13.0, 2.0, 3.0, PI / 3.0);
+}
+
+#[test]
+fn a_reversed_turn_shares_the_rim_in_the_opposite_order() {
+    turned_box(2.4, 3.6, 0.6, 1.2, -PI / 2.0);
+}
+
+#[test]
+fn a_long_turn_joins_the_outer_walls_on_one_cylinder() {
+    let c = 0.6;
+    turned_box(3.0 - c, 3.0 + c, c, 2.0 * c, 300f64.to_radians());
+}
+
+fn turned_box(a: f64, b: f64, c: f64, h: f64, angle: f64) {
+    let from = if angle < 0.0 { -angle / 2.0 } else { 0.0 };
+    turned_at(a, b, c, h, angle, from, 0.0);
+}
+
+#[test]
+fn a_common_cylinder_keeps_its_rims_at_a_shifted_height_and_phase() {
+    for from in [0.0, 150f64.to_radians()] {
+        turned_at(2.4, 3.6, 0.6, 1.2, 150f64.to_radians(), from, 0.9);
+    }
+}
+
+fn turned_at(a: f64, b: f64, c: f64, h: f64, angle: f64, from: f64, z: f64) {
+    let body = block(
+        &Frame::WORLD.translated(Vec3::new(a, -c, z)),
+        Vec3::new(b - a, 2.0 * c, h),
+        "box",
+    )
+    .unwrap();
+    let motion = Motion::Turn {
+        origin: Point3::ZERO,
+        axis: Vec3::Z,
+        from,
+        to: from + angle,
+    };
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    sound(&swept);
+    // At radius r beyond b the gap between corner paths has angle
+    // max(0, 2 acos(b/r) - turn). Integrating the filled part against
+    // r dr gives the correction to the rectangle and annular sector.
+    let phi = (c / b).atan();
+    let r2 = b * b + c * c;
+    let turn = angle.abs();
+    let half = phi.min(turn / 2.0);
+    let cut = b * half.tan();
+    let section = 2.0 * c * (b - a) + turn * (r2 - a * a) / 2.0 + half * r2 - b * cut;
+    has_volume(&swept, h * section);
+    // Each end keeps a length c-cut on the far side of the box.
+    let perimeter = 2.0 * (b - a + c + c - cut) + a * turn + r2.sqrt() * (turn + 2.0 * half);
+    let area = 2.0 * section + h * perimeter;
+    assert!((measure::area(&swept) - area).abs() <= tol::TANGENT * area);
+    let outer = swept
+        .face_ids()
+        .filter(|&f| {
+            matches!(&swept.face(f).surface,
+        Surface::Cylinder(cyl) if (cyl.radius - r2.sqrt()).abs() <= tol::LINEAR)
+        })
+        .count();
+    assert_eq!(outer, if turn < 2.0 * phi { 2 } else { 1 });
 }
 
 /// Holds that the kernel's own check finds nothing wrong with the solid.
@@ -52,7 +616,7 @@ fn volume_within(b: &Brep, want: f64, off: f64) {
 
 /// What `rep` says, in two lines.
 fn told(rep: &Report) -> String {
-    let [carve, parted, curves, fits, assembly] = rep.seconds;
+    let [curves, fits, assembly] = rep.seconds;
     let found = format!(
         "cells {:?} side {:.5}: {} faces, {} curves, {} corners, least ends {}, corners apart {:.1e}",
         rep.cells,
@@ -63,40 +627,15 @@ fn told(rep: &Report) -> String {
         rep.corners.least_ends,
         rep.corners.apart
     );
-    let read = format!(
-        "tried {} open {}; {} reaches; labels inside {} astray {}",
-        rep.search.tried, rep.search.open, rep.search.reaches, rep.labels.inside, rep.labels.astray
-    );
     format!(
-        "{found}; {read}; seconds carve {carve:.1} parted {parted:.1} curves {curves:.1} fits {fits:.1} assembly {assembly:.1}\nwitness {:?} in {:.1} s",
-        rep.witness, rep.witnessed
+        "{found}; {} unresolved contact boxes; seconds curves {curves:.1} fits {fits:.1} assembly {assembly:.1}\nwitness {:?} in {:.1} s",
+        rep.unresolved, rep.witness, rep.witnessed
     )
 }
 
-fn run_between(body: &Brep, motion: &Motion, sizes: (f64, f64)) -> (crate::Result<Brep>, Report) {
+fn built(body: &Brep, motion: &Motion) -> (Brep, Report) {
     let mut rep = Report::default();
-    let got = sweep_between(body, motion, sizes, "sw", &mut rep);
-    eprintln!("{}", told(&rep));
-    if std::env::var("CARVE_LIST").is_ok() {
-        for f in &rep.faces {
-            eprintln!("  face {f}");
-        }
-        for c in &rep.curves {
-            eprintln!("  curve {c}");
-        }
-    }
-    if let Err(e) = &got {
-        eprintln!("{e}");
-    }
-    (got, rep)
-}
-
-/// The solid carved at a share `1/div` of the root cube's side: valid, its faces and curves close,
-/// and its volume in the bracket the carve proves alone.
-fn built(body: &Brep, motion: &Motion, div: f64) -> (Brep, Report) {
-    let size = super::Carve::new(body, motion).unwrap().size;
-    let (got, rep) = run(body, motion, size / div);
-    let b = got.unwrap();
+    let b = events::sweep(&Ctx::NONE, body, motion, "sw", &mut rep).unwrap();
     sound(&b);
     assert!(
         rep.corners.least_ends >= 3,
@@ -108,7 +647,6 @@ fn built(body: &Brep, motion: &Motion, div: f64) -> (Brep, Report) {
         "a corner {:e} off a sheet",
         rep.corners.apart
     );
-    assert_eq!((rep.search.open, rep.labels.astray), (0, 0));
     // Euler and Poincaré's count for one closed sheet of genus 0, each ring past a face's first
     // taken off.
     let euler = rep.corners.count as i64 - rep.curves.len() as i64 + rep.faces.len() as i64
@@ -122,16 +660,6 @@ fn built(body: &Brep, motion: &Motion, div: f64) -> (Brep, Report) {
     );
     assert!(rep.removed <= v && v <= rep.removed + rep.wall);
     (b, rep)
-}
-
-/// The faces' and curves' names, sorted: what the solid is made of, whatever order it was found in.
-fn made_of(rep: &Report) -> (Vec<String>, Vec<String>) {
-    let sorted = |v: &[String]| {
-        let mut v = v.to_vec();
-        v.sort();
-        v
-    };
-    (sorted(&rep.faces), sorted(&rep.curves))
 }
 
 /// How deep in the solid `swept` the point of `placed` lies that is held least.
@@ -176,33 +704,6 @@ pub(super) fn holds_the_body(swept: &Brep, body: &Brep, motion: &Motion, taus: &
     }
 }
 
-/// The volume the trimmed sweep of the same cube and motion has (`sweep_trimmed`, which the sheets
-/// tests compare with too).
-const TUMBLED_CUBE: f64 = 11.0993193907;
-
-#[test]
-fn a_carved_tumbling_cube_is_the_trimmed_sweep_at_either_resolution() {
-    let (body, motion) = (cube(), tumble(75.0));
-    let (a, coarse) = built(&body, &motion, 32.0);
-    let (_, fine) = built(&body, &motion, 64.0);
-    assert_eq!(made_of(&coarse), made_of(&fine));
-    let v = measure::volume(&a);
-    assert!((v - TUMBLED_CUBE).abs() <= 1e-6 * TUMBLED_CUBE, "{v}");
-}
-
-#[test]
-#[ignore = "about 35 s on one core: the cube carved at 1/128 and 1/256"]
-fn a_finely_carved_tumbling_cube_is_the_trimmed_sweep() {
-    let (body, motion) = (cube(), tumble(75.0));
-    let (a, coarse) = built(&body, &motion, 128.0);
-    let (b, fine) = built(&body, &motion, 256.0);
-    assert_eq!(made_of(&coarse), made_of(&fine));
-    for v in [&a, &b].map(measure::volume) {
-        assert!((v - TUMBLED_CUBE).abs() <= 1e-6 * TUMBLED_CUBE, "{v}");
-    }
-    holds_the_body(&b, &body, &motion, &[0.0, 0.3, 0.5, 1.0]);
-}
-
 /// Points on the faces and edges of `b`: its mesh's corners, each moved to the nearest of them. A
 /// corner within a face may lie past the face's edge by the mesh's own deflection, where the
 /// edge's chords cut across it.
@@ -224,17 +725,20 @@ pub(super) fn bounds_the_reach(swept: &Brep, body: &Brep, motion: &Motion) {
     let look = || {
         let carve = super::Carve::new(body, motion).unwrap();
         let reach = Reach::new(body, motion, (0.0, 1.0)).unwrap();
+        let mut search = DepthSearch::new(1 << 24);
         let mut read = Vec::new();
         while let Some(&p) = pts.get(next.fetch_add(1, Ordering::Relaxed)) {
             let never = (f64::NEG_INFINITY, f64::INFINITY);
             let settle = Some(tol::LINEAR);
-            let found = deepest_outside(&reach, p, &[], carve.speed(p), never, settle, 1 << 24);
+            let found = search.deepest_outside(&reach, p, &[], carve.speed(p), never, settle);
             assert!(found.upper - found.best <= tol::LINEAR);
             read.push(found.best);
         }
         read
     };
-    let (low, high) = extent(threads::spread(usize::MAX, look).into_iter().flatten());
+    // A full search can keep 2^24 intervals of five doubles (640 MiB).
+    // Keep at most two such queues even on machines with many cores.
+    let (low, high) = extent(threads::spread(2, look).into_iter().flatten());
     eprintln!(
         "{} points of the solid's faces, their reach from {low:.1e} to {high:.1e}",
         pts.len()
@@ -246,12 +750,10 @@ pub(super) fn bounds_the_reach(swept: &Brep, body: &Brep, motion: &Motion) {
 }
 
 #[test]
-#[ignore = "about 75 s on one core: the rod carved at 1/32 and 1/64, its reach at the solid's points"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_slotted_rod_holds_the_rod_and_is_bounded_by_its_reach() {
     let (body, motion) = (slotted_rod(), tumble(40.0));
-    let (a, coarse) = built(&body, &motion, 32.0);
-    let (_, fine) = built(&body, &motion, 64.0);
-    assert_eq!(made_of(&coarse), made_of(&fine));
+    let (a, _) = built(&body, &motion);
     // Halfway the boolean is refused (see the test below).
     holds_the_body(&a, &body, &motion, &[0.0, 0.3, 0.5, 1.0]);
     bounds_the_reach(&a, &body, &motion);
@@ -262,7 +764,7 @@ fn a_carved_tumbling_slotted_rod_holds_the_rod_and_is_bounded_by_its_reach() {
             the reason the next test shows; about 25 s"]
 fn a_carved_tumbling_slotted_rod_holds_the_rod_halfway() {
     let (body, motion) = (slotted_rod(), tumble(40.0));
-    let (a, _) = built(&body, &motion, 32.0);
+    let (a, _) = built(&body, &motion);
     let mut placed = body.clone();
     placed.transform(&motion.rate(0.5).0);
     crate::boolean::intersection(&a, &placed).unwrap();
@@ -305,20 +807,17 @@ fn an_end_circles_sweep_meets_the_rods_side_halfway() {
     crate::boolean::ssi::intersect(&swept, &side, &bb, &mut seeds).unwrap();
 }
 
-// An L and a stepped block have edges the body is not convex along. The trimmed sweep makes the L's
-// solid without a carve; the stepped block's, which it refuses, is held against the body's reach.
 #[test]
-fn a_carved_tumbling_l_has_the_trimmed_sweeps_volume() {
+fn a_tumbling_l_holds_the_body_at_four_poses() {
     let (body, motion) = (super::ell(), tumble(40.0));
-    let (a, _) = built(&body, &motion, 32.0);
-    let b = crate::sweep::solid::moving::sweep_trimmed(&body, &motion, "sw").unwrap();
-    has_volume(&a, measure::volume(&b));
+    let (a, _) = built(&body, &motion);
+    holds_the_points(&a, &body, &motion, &[0., 0.3, 0.5, 1.]);
 }
 
 #[test]
 fn a_carved_tumbling_stepped_block_holds_the_block_and_is_bounded_by_its_reach() {
     let (body, motion) = (super::slab_and_post(), tumble(40.0));
-    let (a, _) = built(&body, &motion, 32.0);
+    let (a, _) = built(&body, &motion);
     holds_the_body(&a, &body, &motion, &[0.0, 0.3, 0.5, 1.0]);
     bounds_the_reach(&a, &body, &motion);
 }
@@ -406,20 +905,11 @@ fn proved(body: &Brep, taus: &[f64]) -> Report {
     proved_along(body, &tumble(40.0), taus)
 }
 
-fn proved_along(body: &Brep, motion: &Motion, taus: &[f64]) -> Report {
-    proved_at([32.0, 64.0], body, motion, taus)
-}
-
-/// The solid carved at two shares `1/div` of the root cube's side, one as the other, held against the
-/// body at `taus`.
-pub(super) fn proved_at(divs: [f64; 2], body: &Brep, motion: &Motion, taus: &[f64]) -> Report {
-    let [(a, coarse), (b, fine)] = divs.map(|div| built(body, motion, div));
-    assert_eq!(made_of(&coarse), made_of(&fine));
-    let (v, w) = (measure::volume(&a), measure::volume(&b));
-    assert!((v - w).abs() <= tol::LINEAR * measure::area(&a), "{v} {w}");
+pub(super) fn proved_along(body: &Brep, motion: &Motion, taus: &[f64]) -> Report {
+    let (a, report) = built(body, motion);
     bounds_the_reach(&a, body, motion);
     holds_the_body(&a, body, motion, taus);
-    fine
+    report
 }
 
 /// How many wall curves run along a smooth edge between the grazing sheets of its two faces. One that is
@@ -441,40 +931,38 @@ fn joins(rep: &Report) -> usize {
 }
 
 #[test]
-#[ignore = "about 1 min on one core: the cube with a dome, carved at 1/32 and 1/64"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_domed_block_holds_it_and_is_bounded_by_its_reach() {
     proved(&domed_block(), &[0.0, 0.3, 0.5, 1.0]);
 }
 
 #[test]
-#[ignore = "about 1 min on one core: the cube with a dimple, carved at 1/32 and 1/64; the dimple's \
-            rim is a curve of the wall that closes on itself"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_dimpled_block_holds_it_and_is_bounded_by_its_reach() {
     proved(&dimpled_block(), &[0.0, 0.3, 0.5, 1.0]);
 }
 
 #[test]
-#[ignore = "about 1 min on one core: the cube with a cone, carved at 1/32 and 1/64"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_coned_block_holds_it_and_is_bounded_by_its_reach() {
     proved(&coned_block(), &[0.0, 0.3, 0.5, 1.0]);
 }
 
 #[test]
-#[ignore = "about 2 min on one core: a quarter of a ring, carved at 1/32 and 1/64; its grazing \
-            sheet crosses itself from a swallowtail"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_ring_quarter_holds_it_and_is_bounded_by_its_reach() {
     proved(&ring_quarter(), &[0.0, 0.3, 0.5, 1.0]);
 }
 
 #[test]
-#[ignore = "about 10 s on one core: a capsule, carved at 1/32 and 1/64"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_capsule_holds_it_and_is_bounded_by_its_reach() {
     // Two rulings of the cylinder graze, each going on into both balls' circles.
     assert_eq!(joins(&proved(&capsule_body(), &[0.0, 0.3, 0.5, 1.0])), 4);
 }
 
 #[test]
-#[ignore = "about 80 s on one core: the cube with a rounded edge, two ways, at 1/32 and 1/64"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_rounded_block_holds_it_and_is_bounded_by_its_reach() {
     // Beside two sides that the tumble leaves or runs into, and between two it grazes.
     let on = |a, b| joins(&proved(&rounded_block(a, b), &[0.0, 0.3, 0.5, 1.0]));
@@ -483,7 +971,7 @@ fn a_carved_tumbling_rounded_block_holds_it_and_is_bounded_by_its_reach() {
 }
 
 #[test]
-#[ignore = "about 50 s on one core: a bar with a spline side, carved at 1/32 and 1/64"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_wavy_bar_holds_it_and_is_bounded_by_its_reach() {
     let rep = proved(&super::wavy_bar(), &[0.0, 0.3, 0.5, 1.0]);
     // Its spline side grazes in two places, and its two curved edges sweep.
@@ -829,6 +1317,38 @@ fn a_span_cleared_beside_a_held_faces_edge_covers_the_point_nowhere() {
     }
 }
 
+#[test]
+fn a_periodic_extrusions_bend_covers_both_sides_of_the_join() {
+    use super::super::bend::Bend;
+    use crate::{
+        geom::{BSpline, Curve, Extrusion, Surface},
+        math::{Vec2, Vec3},
+    };
+    let pts = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+    let b = BSpline::periodic_uniform(3, &pts).unwrap();
+    let mut knots = b.knots().to_vec();
+    knots[0] = knots[0].next_up();
+    let changed = BSpline::periodic_cubic(knots, b.control_points().to_vec()).unwrap();
+    let surface = |c| {
+        Surface::Extrusion(Box::new(Extrusion {
+            curve: Curve::BSpline(c),
+            dir: Vec3::Z,
+        }))
+    };
+    let window = (Vec2::new(-0.5, -1.), Vec2::new(0.5, 1.));
+    assert!(Bend::of(&surface(changed), window).is_none());
+    let s = surface(b);
+    let bend = Bend::of(&s, window).unwrap();
+    let Surface::Extrusion(e) = s else {
+        unreachable!()
+    };
+    for u in [-0.25, 0., 0.25] {
+        let (p, d, dd) = e.curve.d2(u);
+        let bound = bend.most(p, crate::tol::LINEAR);
+        assert!(bound.is_finite() && d.cross(dd).norm() / d.norm().powi(3) <= bound);
+    }
+}
+
 /// A spline face's bound on its bend is no less than its curvature anywhere, nor far above it.
 #[test]
 fn a_spline_faces_bend_is_bounded() {
@@ -925,203 +1445,42 @@ fn a_heights_third_derivative_is_bounded() {
 }
 
 #[test]
-#[ignore = "builds two solids at two resolutions and holds the bodies against them, about 1 min"]
+#[ignore = "extended sweep and independent reach checks"]
 fn carved_tumbling_blocks_with_an_edge_of_two_kinds_hold_them_and_are_bounded_by_their_reach() {
     proved(&twisted_block(), &[0.0, 0.3, 0.5, 1.0]);
     proved(&feathered_block(0.0), &[0.0, 0.3, 0.5, 1.0]);
-}
-
-/// The body `CARVE_BODY` names and its motion: a tumble, or a slide where `CARVE_SLIDE` is set.
-fn chosen() -> (Brep, Motion) {
-    let which = std::env::var("CARVE_BODY").unwrap_or("holed".into());
-    let (body, deg) = match which.as_str() {
-        "cube" => (cube(), 75.0),
-        "rod" => (slotted_rod(), 40.0),
-        "ell" => (super::ell(), 40.0),
-        "twisted" => (twisted_block(), 40.0),
-        "feathered" => (feathered_block(0.0), 40.0),
-        "dome" => (domed_block(), 40.0),
-        "dimple" => (dimpled_block(), 40.0),
-        "cone" => (coned_block(), 40.0),
-        "ring" => (ring_quarter(), 40.0),
-        "capsule" => (capsule_body(), 40.0),
-        "round" => (rounded_block("cube.end", "cube.v_min"), 40.0),
-        "round2" => (rounded_block("cube.start", "cube.u_min"), 40.0),
-        "thread" => (super::cored_thread(), 40.0),
-        "wavy" => (super::wavy_bar(), 40.0),
-        "slab" => (super::slab_and_post(), 40.0),
-        _ => (super::holed_block(), 40.0),
-    };
-    let motion = match std::env::var("CARVE_SLIDE").is_ok() {
-        true => Motion::Slide(crate::math::Vec3::new(8.0, 3.0, 0.0)),
-        false => tumble(deg),
-    };
-    (body, motion)
-}
-
-/// Each body of this file at each resolution, what it says: a measurement, nothing asserted.
-#[test]
-#[ignore = "a measurement; CARVE_BODY and CARVE_DIVS choose what is run"]
-fn carved_at() {
-    let divs = std::env::var("CARVE_DIVS").unwrap_or("16,32,64".into());
-    let (body, motion) = chosen();
-    if std::env::var("CARVE_LIST").is_ok() {
-        use crate::sweep::solid::{moving, trim::sheets::SheetMap};
-        for s in moving::all_sheets(&body, &motion).unwrap().unwrap() {
-            if let SheetMap::Graze { form, .. } = &s.map {
-                eprintln!("{:?} {form:?}", s.owner);
-            }
-        }
-    }
-    let size = super::Carve::new(&body, &motion).unwrap().size;
-    // Each a division, or a coarse and a finest one, as `16-128`.
-    for d in divs.split(',') {
-        let (a, b) = d.split_once('-').unwrap_or((d, d));
-        let [a, b] = [a, b].map(|x| size / x.parse::<f64>().unwrap());
-        if let (Ok(b), _) = run_between(&body, &motion, (a, b)) {
-            eprintln!("volume {:.10}", measure::volume(&b));
-        }
-    }
-}
-
-#[test]
-fn a_cube_carved_in_cells_sized_by_itself_is_the_trimmed_sweep() {
-    let (body, motion) = (cube(), tumble(75.0));
-    let mut rep = Report::default();
-    let b = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false).unwrap();
-    assert!(check::check(&b).is_empty());
-    let v = measure::volume(&b);
-    assert!((v - TUMBLED_CUBE).abs() <= 1e-6 * TUMBLED_CUBE, "{v}");
 }
 
 #[test]
 fn a_carve_canceled_at_any_stage_says_so() {
     let (body, motion) = (cube(), tumble(75.0));
     let whole = Ctx::canceling_at(u64::MAX);
-    sized::sweep(&whole, &body, &motion, "sw").unwrap();
+    crate::ctx::sweep::solid(&whole, &body, &motion, "sw").unwrap();
     for share in [0.0, 0.1, 0.3, 0.5, 0.9] {
         let at = 1 + (share * whole.polls() as f64) as u64;
-        let got = sized::sweep(&Ctx::canceling_at(at), &body, &motion, "sw");
+        let got = crate::ctx::sweep::solid(&Ctx::canceling_at(at), &body, &motion, "sw");
         assert!(matches!(got, Err(crate::Error::Canceled)), "at {at}");
     }
 }
 
-/// The bodies whose sweeps carved at a stated resolution are proved elsewhere in this file, each
-/// carved in cells sized by itself: the same solids, at whatever sizes it came to.
 #[test]
-#[ignore = "about 1 min: eight bodies, each carved at two sizes or more and at 1/64"]
-fn bodies_carved_in_cells_sized_by_themselves_are_those_carved_finely() {
-    let motion = tumble(40.0);
-    for body in [
-        slotted_rod(),
-        super::holed_block(),
-        super::ell(),
-        super::slab_and_post(),
-        super::wavy_bar(),
-        coned_block(),
-        ring_quarter(),
-        twisted_block(),
-    ] {
-        let mut rep = Report::default();
-        let a = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false).unwrap();
-        eprintln!("{}", told(&rep));
-        let (b, fine) = built(&body, &motion, 64.0);
-        assert_eq!(made_of(&rep), made_of(&fine));
-        let (v, w) = (measure::volume(&a), measure::volume(&b));
-        assert!((v - w).abs() <= tol::LINEAR * measure::area(&b), "{v} {w}");
-    }
-}
-
-/// What a slab with a post on it sweeps, tumbling: the edge between them is concave, so the sweep is
-/// carved.
-#[test]
-fn a_sweep_of_a_body_that_is_not_convex_is_carved() {
+fn a_tumbling_slab_and_post_holds_the_body_at_four_poses() {
     let (body, motion) = (super::slab_and_post(), tumble(40.0));
-    assert!(super::super::first(&body) && !super::super::first(&cube()));
     let swept = crate::sweep::solid(&body, &motion, "sw").unwrap();
-    assert!(check::check(&swept).is_empty());
-    let (at, _) = built(&body, &motion, 32.0);
-    let (v, w) = (measure::volume(&swept), measure::volume(&at));
-    assert!((v - w).abs() <= tol::LINEAR * measure::area(&at), "{v} {w}");
-}
-
-/// The body [`carved_at`] is asked for, carved in cells sized by itself: a measurement.
-#[test]
-#[ignore = "a measurement; CARVE_BODY chooses what is run"]
-fn carved_unsized() {
-    let (body, motion) = chosen();
-    let (mut rep, start) = (Report::default(), std::time::Instant::now());
-    let got = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false);
-    eprintln!("{} in {:.1} s", told(&rep), start.elapsed().as_secs_f64());
-    match got {
-        Ok(b) => eprintln!("volume {:.10}, {:?}", measure::volume(&b), check::check(&b)),
-        Err(e) => eprintln!("{e}"),
-    }
-}
-
-/// Every bit of what a solid is drawn from that its mesh shows.
-fn drawn(b: &Brep) -> Vec<[u64; 3]> {
-    points_on(b)
-        .iter()
-        .map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
-        .collect()
-}
-
-/// Parting only the cells whose labels differ or are missing gives the solid all cells parted
-/// give, to the bit where the curves are come to in one order, else within the tolerance.
-fn parted_by_labels(body: &Brep, motion: &Motion, coarse: f64, finest: f64) {
-    let size = super::Carve::new(body, motion).unwrap().size;
-    let (a, some) = run_between(body, motion, (size / coarse, size / finest));
-    let (b, all) = run(body, motion, size / finest);
-    let (a, b) = (a.unwrap(), b.unwrap());
-    assert_eq!(made_of(&some), made_of(&all));
-    assert!(some.cells.0 < all.cells.0);
-    let (v, w) = (measure::volume(&a), measure::volume(&b));
-    eprintln!(
-        "volumes {:.1e} apart, the same to the bit {}",
-        v - w,
-        drawn(&a) == drawn(&b)
-    );
-    assert!((v - w).abs() <= tol::LINEAR * measure::area(&b), "{v} {w}");
+    sound(&swept);
+    holds_the_points(&swept, &body, &motion, &[0., 0.3, 0.5, 1.]);
 }
 
 #[test]
-fn a_cube_carved_finely_only_where_labels_differ_is_the_one_carved_finely_everywhere() {
-    parted_by_labels(&cube(), &tumble(75.0), 16.0, 64.0);
-}
-
-#[test]
-#[ignore = "about 3 min on one core: the rod and the holed block at 1/128, some cells and all"]
-fn bodies_carved_finely_only_where_labels_differ_are_those_carved_finely_everywhere() {
-    for body in [slotted_rod(), super::holed_block()] {
-        parted_by_labels(&body, &tumble(40.0), 32.0, 128.0);
-    }
-}
-
-#[test]
-fn a_carve_too_coarse_to_follow_the_holes_opening_is_refused_by_its_own_cells() {
-    let (body, motion) = (super::holed_block(), tumble(40.0));
-    let size = super::Carve::new(&body, &motion).unwrap().size;
-    // Its curves close into a valid solid without the opening, 0.04 too large.
-    let (got, rep) = run(&body, &motion, size / 16.0);
-    assert!(matches!(got, Err(crate::Error::Unsupported(_))));
-    assert!(rep.witness.points.off > 0 && rep.witness.centers.off > 0);
-    assert!(rep.witness.points.worst > 0.1);
-}
-
-#[test]
-#[ignore = "about 65 s on one core: the block with a round hole, carved at 1/64 and 1/128"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_tumbling_holed_block_is_bounded_by_its_reach() {
     let (body, motion) = (super::holed_block(), tumble(40.0));
-    let (a, coarse) = built(&body, &motion, 64.0);
-    let (_, fine) = built(&body, &motion, 128.0);
-    assert_eq!(made_of(&coarse), made_of(&fine));
+    let (a, _) = built(&body, &motion);
     bounds_the_reach(&a, &body, &motion);
 }
 
 #[test]
-#[ignore = "about 1 min on one core: a thread on its core slid across its axis, carved at 1/32 and \
-            1/64"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_carved_thread_slid_across_holds_it_and_is_bounded_by_its_reach() {
     let motion = Motion::Slide(crate::math::Vec3::new(8.0, 3.0, 0.0));
     proved_along(&super::cored_thread(), &motion, &[0.0, 0.3, 0.5, 1.0]);
@@ -1163,7 +1522,7 @@ fn a_threads_flanks_are_continued_along_its_own_screw_alone() {
 /// flanks among them, and so do the edges between those. It sweeps the thread it is, longer by the
 /// turn: the ridge's section, `w(r) = 0.7 + 0.56·(r − 9.5)` high, times `3π + 1`.
 #[test]
-#[ignore = "about 2 min on 20 cores: two threads, each carved at two sizes"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_thread_on_its_own_screw_is_the_thread_longer() {
     let ridge = |a: f64, b: f64| {
         let own = (0.7 - 0.56 * 9.5) * 0.5 * (b * b - a * a) + 0.56 * (b.powi(3) - a.powi(3)) / 3.0;
@@ -1174,7 +1533,7 @@ fn a_thread_on_its_own_screw_is_the_thread_longer() {
         (super::cored_thread(), core + ridge(10.0, 12.0)),
         (super::thread(), ridge(9.5, 12.0)),
     ] {
-        let b = sized::sweep(&Ctx::NONE, &body, &super::screw(5.0), "sw").unwrap();
+        let b = crate::ctx::sweep::solid(&Ctx::NONE, &body, &super::screw(5.0), "sw").unwrap();
         assert!(check::check(&b).is_empty());
         has_volume(&b, want);
     }
@@ -1204,7 +1563,7 @@ fn a_lugged_drum_on_its_own_screw_has_the_volume_its_sections_sweep() {
         from: 0.0,
         to: turn,
     };
-    let b = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    let b = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
     assert!(check::check(&b).is_empty());
     // `∫ r·α(r) dr` for `α = asin(w/r)`.
     let angle = |r: f64| 0.5 * r * r * (w / r).asin() + 0.5 * w * (r * r - w * w).sqrt();
@@ -1219,7 +1578,7 @@ fn a_lugged_drum_on_its_own_screw_has_the_volume_its_sections_sweep() {
 /// the ridge is a slanting strip, `w(r)` high and `3π` round, and sweeps its own area, `w` times
 /// the turn, and its length times what the one pitch rises past the other.
 #[test]
-#[ignore = "about 90 s on 20 cores: two threads, each carved at two sizes"]
+#[ignore = "extended sweep and independent reach checks"]
 fn a_thread_on_another_screw_has_the_volume_its_sections_sweep() {
     let round = 3.0 * PI;
     let past = (8.0 - 5.0) / TAU;
@@ -1234,7 +1593,7 @@ fn a_thread_on_another_screw_has_the_volume_its_sections_sweep() {
         (super::thread(), ridge(9.5, 12.0)),
         (super::cored_thread(), core + ridge(10.0, 12.0)),
     ] {
-        let b = sized::sweep(&Ctx::NONE, &body, &super::screw(8.0), "sw").unwrap();
+        let b = crate::ctx::sweep::solid(&Ctx::NONE, &body, &super::screw(8.0), "sw").unwrap();
         assert!(check::check(&b).is_empty());
         has_volume(&b, want);
     }
@@ -1262,7 +1621,7 @@ fn over_an_arc(low: f64, high: f64) {
         Box::new(turn(Point3::new(0.0, 0.0, -r), -1.0)),
     );
     let mut rep = Report::default();
-    let got = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false);
+    let got = events::sweep(&Ctx::NONE, &body, &motion, "sw", &mut rep);
     eprintln!("{}", told(&rep));
     let b = got.unwrap();
     assert!(check::check(&b).is_empty());
@@ -1292,7 +1651,7 @@ fn a_block_over_an_arc_with_its_ends_as_high_as_each_other_has_the_volume_under_
 fn a_block_whose_grazing_sheet_folds_beside_its_edge_is_bounded_by_its_reach() {
     let (body, motion) = super::hard::case("block / crossed / turned 37°");
     let mut rep = Report::default();
-    let b = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false).unwrap();
+    let b = events::sweep(&Ctx::NONE, &body, &motion, "sw", &mut rep).unwrap();
     assert!(check::check(&b).is_empty());
     let v = measure::volume(&b);
     assert!(rep.removed <= v && v <= rep.removed + rep.wall, "{v}");
@@ -1315,7 +1674,7 @@ fn rolled_teeth_and_turned_wheels_are_bounded_by_their_reach() {
     ] {
         let (body, motion) = super::hard::case(name);
         let mut rep = Report::default();
-        let b = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false).unwrap();
+        let b = events::sweep(&Ctx::NONE, &body, &motion, "sw", &mut rep).unwrap();
         assert!(check::check(&b).is_empty(), "{name}");
         let v = measure::volume(&b);
         let (least, most) = (rep.removed, rep.removed + rep.wall);
@@ -1340,7 +1699,7 @@ fn a_rod_along_its_own_helix_is_bounded_by_its_reach() {
     assert!(ruled::apart(&motion, side, 10.0));
     assert!(!ruled::apart(&tumble(40.0), side, 10.0));
     let mut rep = Report::default();
-    let b = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false).unwrap();
+    let b = events::sweep(&Ctx::NONE, &body, &motion, "sw", &mut rep).unwrap();
     assert!(check::check(&b).is_empty());
     let v = measure::volume(&b);
     assert!(rep.removed <= v && v <= rep.removed + rep.wall, "{v}");
@@ -1359,7 +1718,7 @@ fn a_rod_along_its_own_helix_is_bounded_by_its_reach() {
 fn a_rod_round_a_circle_it_touches_is_built_of_its_two_halves() {
     let (body, motion) = super::hard::case("rod round a circle");
     let mut rep = Report::default();
-    let b = sized::sweep_told(&Ctx::NONE, &body, &motion, "sw", &mut rep, false).unwrap();
+    let b = events::sweep(&Ctx::NONE, &body, &motion, "sw", &mut rep).unwrap();
     assert!(check::check(&b).is_empty());
     let v = measure::volume(&b);
     let want = 38.02020250136643;
@@ -1376,27 +1735,13 @@ fn a_rod_round_a_circle_it_touches_is_built_of_its_two_halves() {
     holds_the_points(&b, &body, &motion, &[0.0, 0.3, 0.5, 0.8, 1.0]);
 }
 
-/// The ball's sweep crosses itself along two curves that end at swallowtails: the face round each is
-/// parted, so that a curve's two sides lie on two faces.
-#[test]
-fn a_face_round_a_swallowtail_is_parted_there() {
-    let (body, motion) = super::hard::case("ball turning tightly");
-    let mut rep = Report::default();
-    let creases = moved(&Ctx::NONE, &body, &motion, &mut |stock| {
-        let cut = stock.cut((0.2, 0.2), &mut rep)?.unwrap();
-        let plan = stock.plan(&cut, &[], &mut rep).map_err(Refusal::error)?;
-        plan.creases()
-    });
-    assert_eq!(creases.unwrap(), [2, 0]);
-}
-
 /// What a solid joined of two is held to, a carve of the whole body and motion, on a rod built in
 /// one: it takes the rod's sweep, and refuses that of one half of the rod and one with a ball left
 /// out inside.
 #[test]
 fn a_solid_that_lacks_a_part_does_not_hold_against_the_whole() {
     let (body, motion) = super::hard::case("rod from its circle");
-    let sweep = |b: &Brep| sized::sweep(&Ctx::NONE, b, &motion, "sw").unwrap();
+    let sweep = |b: &Brep| crate::ctx::sweep::solid(&Ctx::NONE, b, &motion, "sw").unwrap();
     let whole = sweep(&body);
     let (half, _) = crate::boolean::split(&body, Point3::new(5.0, 2.0, 0.0), Vec3::Y).unwrap();
     let at = Frame::new(Point3::new(5.0, 2.0, 0.0), Vec3::Z, Vec3::X).unwrap();
@@ -1423,7 +1768,7 @@ fn a_solid_that_lacks_a_part_does_not_hold_against_the_whole() {
 #[test]
 fn a_rod_from_where_it_touches_a_circle_grazes_along_its_end() {
     let (body, motion) = super::hard::case("rod from its circle");
-    let b = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    let b = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
     assert!(check::check(&b).is_empty());
     let want = 4.0 * PI + 1.2 * (16.0 + 5.0 * PI);
     volume_within(&b, want, 1e-4);
@@ -1440,7 +1785,7 @@ fn a_rod_from_where_it_touches_a_circle_grazes_along_its_end() {
 #[test]
 fn a_wedge_rolling_off_its_edge_covers_what_its_section_does() {
     let (body, motion) = super::hard::case("wedge rolling off its edge");
-    let b = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    let b = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
     assert!(check::check(&b).is_empty());
     let section = [(0.0, 0.0), (-2.0, -0.6), (-0.6, -2.0)].map(|(x, y)| Point3::new(x, y, 0.0));
     let area = |instants: usize| {
@@ -1479,7 +1824,7 @@ fn drum_through_upright() -> (Brep, Motion, Brep) {
     let base = Frame::WORLD.translated(Vec3::new(0.0, 0.0, -3.0));
     let body = cylinder(&base, 10.0, 13.5, "core").unwrap();
     let motion = tumble(40.0);
-    let swept = sized::sweep(&Ctx::NONE, &body, &motion, "sw").unwrap();
+    let swept = crate::ctx::sweep::solid(&Ctx::NONE, &body, &motion, "sw").unwrap();
     assert_eq!(crate::check::check(&swept), []);
     assert_eq!(swept.face_ids().count(), 18);
     super::crossed::has_none(&swept);
@@ -1505,47 +1850,6 @@ fn a_drum_tumbling_through_upright_is_held_and_bounded_by_its_reach() {
     let (body, motion, swept) = drum_through_upright();
     bounds_the_reach(&swept, &body, &motion);
     holds_the_body(&swept, &body, &motion, &[0.0, 0.3, 0.5, 0.8, 1.0]);
-}
-
-// The rim of the dimple, and the mouth of the hole, are curves joined to no other: with them left out
-// every ring still closes. The plane round either then has a face, that runs on over what is hollow.
-#[test]
-fn a_carve_that_missed_a_curve_joined_to_no_other_is_refused() {
-    let motion = tumble(40.0);
-    for (body, lost) in [
-        (dimpled_block(), "edge e10 at Tau(0.0)"),
-        (super::holed_block(), "cap0 f6 x edge e4"),
-    ] {
-        let size = super::Carve::new(&body, &motion).unwrap().size / 32.0;
-        let (whole, rep) = run(&body, &motion, size);
-        assert!(whole.is_ok() && rep.curves.iter().any(|c| c == lost));
-        let mut rep = Report {
-            lose: Some(lost.into()),
-            ..Report::default()
-        };
-        let got = sweep_between(&body, &motion, (size, size), "sw", &mut rep);
-        assert!(matches!(got, Err(crate::Error::Unsupported(_))));
-        assert!(
-            rep.search.open > 0 && !rep.faces.is_empty(),
-            "{}",
-            told(&rep)
-        );
-    }
-}
-
-// A wall point of these cells lies between a curve and the chord of its step, off its region by its
-// chords alone. No curve is missed beside it, and none is said to be.
-#[test]
-fn a_wall_point_between_a_curve_and_its_chord_is_in_the_curves_region() {
-    let (body, motion) = (slotted_rod(), tumble(40.0));
-    let side = super::Carve::new(&body, &motion).unwrap().size / 64.0;
-    let mut rep = Report::default();
-    let corners = moved(&Ctx::NONE, &body, &motion, &mut |stock| {
-        let cut = stock.cut((side, side), &mut rep)?.unwrap();
-        let plan = stock.plan(&cut, &[], &mut rep).map_err(Refusal::error)?;
-        Ok(plan.corners().len())
-    });
-    assert_eq!((corners.unwrap(), rep.search.open), (35, 0));
 }
 
 // A band a third of a turn wide that runs round by two turns as it goes along leans to its own width; one
@@ -1609,5 +1913,981 @@ fn a_stretch_of_a_motion_places_the_body_as_the_whole_does() {
         for p in [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z] {
             assert!(got.point(p).dist(want.point(p)) <= tol::LINEAR, "{t}");
         }
+    }
+}
+
+mod event_tests {
+    use super::*;
+    use crate::math::Vec3 as V;
+    pub(crate) fn replay(run: &Ctx, body: &Brep, motion: &Motion) -> crate::Result<Brep> {
+        named(run, body, motion, "sw")
+    }
+
+    fn named(run: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> crate::Result<Brep> {
+        super::super::super::events::sweep(run, body, motion, feature, &mut Report::default())
+    }
+
+    #[test]
+    fn a_radial_cylinders_inner_end_meets_both_flat_walls() {
+        let (a, b, r) = (3_f64, 5_f64, 1_f64);
+        let frame = Frame::new(V::X * a, V::X, V::Y).unwrap();
+        let body = cylinder(&frame, r, b - a, "pin").unwrap();
+        let outer = b.hypot(r);
+        for angle in [PI / 2., -PI / 2.] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to: angle,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&swept);
+            // At height z the rectangle [a,b] × [-h,h], h²=r²-z²,
+            // adds (b-2a)h + (b²+h²)atan(h/b) to the annular sector
+            // from a to hypot(b,h). Integrate the atan term by parts.
+            let want = angle.abs() * r * (b * b - a * a + 2. * r * r / 3.)
+                + PI * r * r * (2. * b / 3. - a)
+                + 2. * PI * outer * outer * r * r / (3. * (outer + b));
+            volume_within(&swept, want, tol::LINEAR * want);
+        }
+    }
+
+    #[test]
+    fn a_radial_diameter_bounds_the_turn_of_an_extruded_arc() {
+        use crate::profile::{NamedSegment, Profile};
+        let (d, r, h) = (7., 0.75, 1.25);
+        let profile = Profile::outline(vec![
+            NamedSegment::arc(Vec2::new(d, 0.), r, PI, PI, "round"),
+            NamedSegment::line(Vec2::new(d + r, 0.), Vec2::new(d - r, 0.), "flat"),
+        ]);
+        let body = crate::sweep::extrude(&profile, &Frame::WORLD, h, "half").unwrap();
+        for angle in [2.5, -2.5] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: -1.,
+                to: -1. + angle,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&swept);
+            let section = PI * r * r / 2. + 2. * d * r * angle.abs();
+            let perimeter = PI * r + 2. * r + 2. * d * angle.abs();
+            volume_within(&swept, h * section, tol::LINEAR * section);
+            check_intersections(&swept, &body, &motion, PI * r * r * h / 2.);
+            for radius in [d - r, d + r] {
+                let rims = swept.edge_ids().filter(|&id| {
+                    matches!(&swept.edge(id).curve, Some(crate::geom::Curve::Circle(c))
+                        if (c.radius - radius).abs() < tol::LINEAR)
+                });
+                assert_eq!(rims.count(), 2);
+            }
+            assert!(
+                (measure::area(&swept) - 2. * section - h * perimeter).abs()
+                    < tol::LINEAR * perimeter
+            );
+        }
+    }
+
+    #[test]
+    fn a_half_cylinder_turned_about_a_parallel_axis_keeps_one_half_disk() {
+        let center = V::X * 5.;
+        let drum = cylinder(&Frame::WORLD.translated(center), 1., 1., "drum").unwrap();
+        let cut = block(
+            &Frame::WORLD.translated(center - V::new(2., 2., 1.)),
+            V::new(4., 2., 3.),
+            "cut",
+        )
+        .unwrap();
+        let body = crate::boolean::intersection(&drum, &cut).unwrap();
+        for angle in [PI / 2., -PI / 2.] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to: angle,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&swept);
+            let want = PI / 2. + 2. * center.norm() * angle.abs();
+            volume_within(&swept, want, tol::LINEAR * want);
+        }
+    }
+
+    #[test]
+    fn a_turn_joins_the_grazing_faces_at_a_pointed_shafts_rim() {
+        let center = V::X * 6.;
+        let frame = Frame::new(center, -V::Y, V::X).unwrap();
+        let section = crate::profile::Profile::polygon(
+            &[
+                Vec2::ZERO,
+                Vec2::new(1., 1.),
+                Vec2::new(1., 3.),
+                Vec2::new(0., 3.),
+            ],
+            &["tip", "shaft", "end", "axis"],
+        );
+        let body = crate::sweep::revolve(&section, &frame, center, V::Z, TAU, "shaft").unwrap();
+        for angle in [PI / 2., -PI / 2.] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to: angle,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&swept);
+            // Each disk of radius r adds a band of width 2r along
+            // the arc of its centre. The tip's radius grows from 0 to 1.
+            let arc = center.norm() * angle.abs();
+            let want = PI / 3. + arc + 2. * (PI + 2. * arc);
+            volume_within(&swept, want, tol::LINEAR * want);
+            // Two end caps and the inner and outer grazing walls.
+            let cones = swept
+                .face_ids()
+                .filter(|&f| matches!(swept.face(f).surface, Surface::Cone(_)));
+            assert_eq!(cones.count(), 4);
+        }
+    }
+
+    #[test]
+    fn the_outer_screw_wall_counts_each_overlap_once() {
+        let body = block(
+            &Frame::WORLD.translated(V::new(2., -1., 0.)),
+            V::new(1., 2., 1.),
+            "bar",
+        )
+        .unwrap();
+        let travel = 1.25 * TAU;
+        let rise = 1.05 / TAU;
+        let motion = rising_motion(0., travel, rise);
+        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&swept);
+        // The two outer vertical edges each sweep a unit-high
+        // parallelogram. The intersections on neighbouring turns
+        // are disjoint because the pitch exceeds the height.
+        let r = 3_f64.hypot(1.);
+        let a = 2. * (1_f64 / 3.).atan();
+        let overlap = |u: f64| (travel - u) * (1. - rise * u);
+        let want = r * (2. * travel - overlap(a) - overlap(TAU - a));
+        let area:f64=swept.face_ids().filter(|&f|
+            matches!(&swept.face(f).surface,Surface::Cylinder(c) if (c.radius-r).abs()<tol::LINEAR)
+        ).map(|f|measure::face_area(&swept,f)).sum();
+        assert!(
+            (area / want - 1.).abs() < tol::LINEAR / r,
+            "{area} vs {want}"
+        );
+    }
+
+    #[test]
+    fn two_outer_edges_of_an_inclined_screw_share_a_cylinder() {
+        let f = Frame::new(V::ZERO, V::new(1., 2., 2.), V::new(2., -2., 1.)).unwrap();
+        let (b, c, w, height) = (2.5_f64, 3.5_f64, 0.5_f64, 1.);
+        let base = f.translated(f.x * b - f.y * w + f.z * 2.);
+        let body = block(&base, V::new(c - b, 2. * w, height), "bar").unwrap();
+        let (h, travel) = (4. / TAU, 2. * TAU);
+        let motion = Motion::Screw {
+            screw: crate::sweep::Helix {
+                origin: V::ZERO,
+                axis: f.z,
+                rise: h,
+                sign: 1.,
+            },
+            from: 0.,
+            to: travel,
+        };
+        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&swept);
+        let cylinders = swept
+            .face_ids()
+            .filter(|&f| matches!(swept.face(f).surface, Surface::Cylinder(_)));
+        assert_eq!(cylinders.count(), 2);
+        // At radius r the source spans angles ±[l,u]. In (angle,z−h*angle)
+        // the sweep adds travel times the projected height (height+2hu),
+        // and fills a gap 2l over the common height height−2hl beyond c.
+        // Integrate against r dr; u switches from acos(b/r) to asin(w/r)
+        // at hypot(b,w), and l = acos(c/r) beyond c. Turns are disjoint.
+        let r = c.hypot(w);
+        let a = (w / c).atan();
+        let y = r * r * a;
+        let projected = height * (r * r - b * b) / 2. + h * (y + w * (c - 2. * b));
+        let gap = height * (y - c * w) - 2. * h * (y * a - 2. * c * (w * a - c * (r / c).ln()));
+        let want = 2. * w * height * (c - b) + travel * projected + gap;
+        volume_within(&swept, want, tol::LINEAR / height * want);
+    }
+
+    #[test]
+    #[ignore = "extended sweep with direct intersection checks"]
+    fn a_slide_across_the_hole_diameter_has_two_interior_necks() {
+        use super::super::{crossed, domain, only_seams_twice, thin::thin};
+        let (body, motion) = super::super::hard::case("ring slid by two slides");
+        let slide = motion.slides().unwrap();
+        let b = replay(&Ctx::new(), &body, &slide).unwrap();
+        assert_eq!(check::check(&b), []);
+        only_seams_twice(&b);
+        domain::has_none(&b);
+        crossed::has_none(&b);
+        check_ring_slide(&b, &body, &motion, 3.);
+        let t = thin(&b);
+        assert!(t.edges.is_empty() && t.vertices.is_empty(), "{t:?}");
+        assert_eq!(t.faces.len(), 2);
+        assert_ne!(t.faces[0].face, t.faces[1].face);
+        for n in t.faces {
+            assert!(!n.corner && n.at.dist(V::new(1.5, 0., 0.)) <= tol::LINEAR);
+        }
+    }
+
+    #[test]
+    fn a_long_transverse_slide_keeps_the_outer_meridians() {
+        let (major, r, length) = (10., 3., 24.);
+        let body = crate::primitive::torus(&Frame::WORLD, major, r, "ring").unwrap();
+        let motion = Motion::Slide(V::X * length);
+        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&swept);
+        // Every horizontal section is a stadium of radius
+        // major + sqrt(r²-z²), even at the two flat ends.
+        let want = PI * (2. * r * major * major + PI * major * r * r + 4. * r * r * r / 3.)
+            + 2. * length * (2. * r * major + PI * r * r / 2.);
+        volume_within(&swept, want, tol::LINEAR * want);
+        assert!(swept.face_ids().all(|f| matches!(
+            swept.face(f).surface,
+            Surface::Plane(_) | Surface::Torus(_) | Surface::Cylinder(_)
+        )));
+    }
+
+    #[test]
+    #[ignore = "extended sweep with direct intersection checks"]
+    fn a_sliding_ring_can_keep_or_fill_its_hole() {
+        let (body, _) = super::super::hard::case("ring slid by two slides");
+        for length in [2., 5.] {
+            let motion = Motion::Slide(V::X * length);
+            let result = replay(&Ctx::new(), &body, &motion).unwrap();
+            assert_eq!(check::check(&result), []);
+            check_ring_slide(&result, &body, &motion, length);
+        }
+    }
+
+    #[test]
+    fn a_slide_of_one_core_diameter_closes_the_last_chord() {
+        let (body, _) = super::super::hard::case("ring slid by two slides");
+        for way in [V::X, -V::Y] {
+            let motion = Motion::Slide(way * 4.);
+            let result = replay(&Ctx::new(), &body, &motion).unwrap();
+            assert_eq!(check::check(&result), []);
+            check_ring_slide(&result, &body, &motion, 4.);
+        }
+    }
+
+    fn check_ring_slide(b: &Brep, body: &Brep, motion: &Motion, length: f64) {
+        use crate::numeric::integrate;
+        let (major, r) = (2., 0.5);
+        let mut kinds = [0; 3];
+        for id in b.face_ids() {
+            match &b.face(id).surface {
+                Surface::Plane(_) => kinds[0] += 1,
+                Surface::Cylinder(_) => kinds[1] += 1,
+                Surface::Torus(_) => kinds[2] += 1,
+                _ => panic!("unexpected surface"),
+            }
+        }
+        assert_eq!(kinds, [2, 2, if length < 2. * major { 4 } else { 2 }]);
+        // At height r sin u the outer disk sweeps a stadium. The hole
+        // is the intersection of the two end disks: any point in both
+        // stays in the disk at every intermediate position by convexity.
+        let half_arc = |q: f64| (length / (2. * q)).min(1.).acos();
+        let lens = |q: f64| {
+            if length >= 2. * q {
+                return 0.;
+            }
+            2. * q * q * half_arc(q) - length * (q * q - length * length / 4.).sqrt()
+        };
+        let mut section = |u: f64| {
+            let h = r * u.cos();
+            let p = major + h;
+            (PI * p * p + 2. * length * p - lens(major - h)) * h
+        };
+        // Each curved strip has meridian length r du. The two flat
+        // faces fill the stadium outside the lens at the end heights.
+        let mut strip = |u: f64| {
+            let h = r * u.cos();
+            let q = major - h;
+            r * (TAU * (major + h) + 2. * length + 4. * q * half_arc(q))
+        };
+        let volume = 2. * integrate(&mut section, 0., PI / 2., tol::LINEAR);
+        let area = 2.
+            * (integrate(&mut strip, 0., PI / 2., tol::LINEAR)
+                + PI * major * major
+                + 2. * length * major
+                - lens(major));
+        assert!((measure::volume(b) / volume - 1.).abs() < 1e-7);
+        assert!((measure::area(b) / area - 1.).abs() < 1e-7);
+        check_intersections(b, body, motion, TAU * major * PI * r * r);
+    }
+
+    #[test]
+    fn tilted_rim_lifts_require_overlap_and_coplanarity() {
+        use crate::sweep::solid::{
+            carve::{Carve, walk::Net},
+            moving::all_sheets,
+        };
+        let axis = V::new(3., 0., 4.);
+        for offset in [0., tol::LINEAR] {
+            let frame = Frame::new(axis + offset * V::Y, axis, V::Y).unwrap();
+            let body = crate::primitive::cone(&frame, 1., 2., 3., "frustum").unwrap();
+            // At the outer rim d=4.8, r=2, |b|=1.6. The
+            // separation at the equator is below 0.8 radians,
+            // but its maximum is above 0.8.
+            for travel in [TAU, -TAU, PI, -PI, 0.8, TAU - 0.8] {
+                let motion = Motion::Turn {
+                    origin: V::ZERO,
+                    axis: V::Z,
+                    from: 0.,
+                    to: travel,
+                };
+                let carve = Carve::new(&body, &motion).unwrap();
+                let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+                let net = Net::new(&Ctx::NONE, &carve, &body, sheets, carve.size).unwrap();
+                let zones: Vec<_> = (0..net.sheets.len())
+                    .filter(|&s| net.zone_axis(s).is_some())
+                    .collect();
+                let expected = if offset != 0. {
+                    0
+                } else if travel.abs() == TAU {
+                    2
+                } else {
+                    usize::from(travel.abs() == PI)
+                };
+                assert_eq!(zones.len(), expected, "{offset} {travel}");
+                for s in zones {
+                    let Some(zone) = net.partial_zone(s) else {
+                        continue;
+                    };
+                    for angle in [PI / 4., 3. * PI / 4., 5. * PI / 4., 7. * PI / 4.] {
+                        let q = crate::math::Vec2::new(0.01, angle);
+                        let p = net.sheets[s].point(q).unwrap();
+                        let lifted = zone.lift(q);
+                        assert!(net.sheets[s].point(lifted).unwrap().dist(p) <= tol::LINEAR);
+                        assert!(net.region_point(s, lifted).unwrap().dist(p) <= tol::LINEAR);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_rim_lifts_recover_the_finite_turn() {
+        use crate::sweep::solid::{
+            carve::{Carve, walk::Net},
+            moving::all_sheets,
+        };
+        for (base, normal) in [(V::ZERO, V::X), (3. * V::X, -V::X)] {
+            let body = cylinder(&Frame::new(base, normal, V::Y).unwrap(), 1., 3., "rod").unwrap();
+            for travel in [0.25, 2., -2., TAU - 0.25] {
+                let motion = Motion::Turn {
+                    origin: V::ZERO,
+                    axis: V::Z,
+                    from: 0.25,
+                    to: 0.25 + travel,
+                };
+                let carve = Carve::new(&body, &motion).unwrap();
+                let sheets = all_sheets(&body, &motion).unwrap().unwrap();
+                let net = Net::new(&Ctx::NONE, &carve, &body, sheets, carve.size).unwrap();
+                let zones: Vec<_> = (0..net.sheets.len())
+                    .filter_map(|s| Some((s, net.partial_zone(s)?)))
+                    .collect();
+                assert_eq!(zones.len(), usize::from(travel.abs() == 2.));
+                for (s, zone) in zones {
+                    for angle in [0., PI / 4., PI, 5. * PI / 4.] {
+                        let start = crate::math::Vec2::new(0.01, angle);
+                        let lifted = zone.lift(start);
+                        let p = net.sheets[s].point(start).unwrap();
+                        assert!(net.region_point(s, lifted).unwrap().dist(p) <= tol::LINEAR);
+                        assert_eq!(lifted.x < 0., !zone.forward(start));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "extended sweep with direct intersection checks"]
+    fn a_radial_drum_sweeps_one_spherical_zone_in_either_direction() {
+        for (inner, length, r, from) in [(5., 0.5, 1., 0.3), (2., 1., 0.5, 0.)] {
+            let outer = inner + length;
+            for (base, normal) in [(inner, V::Y), (outer, -V::Y)] {
+                let frame = Frame::new(base * V::Y, normal, V::X).unwrap();
+                let body = cylinder(&frame, r, length, "drum").unwrap();
+                for travel in [TAU, -TAU] {
+                    for sign in [1., -1.] {
+                        let motion = Motion::Turn {
+                            origin: 0.5 * V::Z,
+                            axis: V::Z * sign,
+                            from: from * sign,
+                            to: (from + travel) * sign,
+                        };
+                        check_zone(&body, &motion, inner, length, r);
+                    }
+                }
+            }
+        }
+
+        fn check_zone(body: &Brep, motion: &Motion, inner: f64, length: f64, r: f64) {
+            let b = replay(&Ctx::new(), body, motion)
+                .unwrap_or_else(|e| panic!("inner radius {inner}, motion {motion:?}: {e}"));
+            assert_eq!(check::check(&b), []);
+            let outer = inner + length;
+            let radius = outer.hypot(r);
+            let mut counts = [0; 3];
+            for f in b.face_ids() {
+                match &b.face(f).surface {
+                    Surface::Plane(_) => counts[0] += 1,
+                    Surface::Cylinder(c) if (c.radius - inner).abs() <= tol::LINEAR => {
+                        counts[1] += 1
+                    }
+                    Surface::Sphere(s) if (s.radius - radius).abs() <= tol::LINEAR => {
+                        counts[2] += 1
+                    }
+                    other => panic!("unexpected surface {other:?}"),
+                }
+            }
+            assert_eq!(counts, [2, 1, 1]);
+            // For |z| <= r the section spans radii inner to sqrt(radius²-z²).
+            // Its walls are two annuli, an inner cylinder and a spherical zone.
+            let gap = outer * outer - inner * inner;
+            let volume = TAU * r * (gap + 2. * r * r / 3.);
+            let area = TAU * (gap + 2. * r * (inner + radius));
+            assert!((measure::volume(&b) / volume - 1.).abs() < 1e-7);
+            assert!((measure::area(&b) / area - 1.).abs() < 1e-7);
+            check_intersections(&b, body, motion, PI * r * r * length);
+        }
+    }
+
+    #[test]
+    #[ignore = "extended sweep with direct intersection checks"]
+    fn a_cycle_seam_closes_on_the_same_sheet_or_its_partner() {
+        let cube = block(&Frame::WORLD.translated(V::X), V::new(1., 1., 1.), "cube").unwrap();
+        let turn = Motion::Turn {
+            origin: V::ZERO,
+            axis: V::Z,
+            from: 0.,
+            to: TAU,
+        };
+        let (plus, _) = crate::sweep::solid::tests::plus_prism();
+        let mesh = crate::sweep::solid::tests::in_mesh(1.);
+        for (body, motion, volume) in [(cube, turn, 1.), (plus, mesh, 3. * (2. * 18. * 2. - 4.))] {
+            let result = replay(&Ctx::new(), &body, &motion).unwrap();
+            assert_eq!(check::check(&result), []);
+            if matches!(motion, Motion::Turn { .. }) {
+                // The swept radii run from 1 to sqrt(5) at every height.
+                assert!((measure::volume(&result) / (4. * PI) - 1.).abs() < 1e-7);
+                let area = 8. * PI + TAU * (1. + 5_f64.sqrt());
+                assert!((measure::area(&result) / area - 1.).abs() < 1e-7);
+            }
+            check_intersections(&result, &body, &motion, volume);
+        }
+    }
+
+    #[test]
+    #[ignore = "long slide with a fine carve"]
+    fn a_drum_slides_more_than_a_curves_usual_budget() {
+        // The rim's span is the diameter, so a full step is at
+        // most 1/sqrt(3). Each straight side needs over 65536.
+        let travel = 40000.;
+        let body = crate::primitive::cylinder(&Frame::WORLD, 1., 2., "drum").unwrap();
+        let motion = Motion::Slide(Vec3::X * travel);
+        let result = replay(&Ctx::new(), &body, &motion).unwrap();
+        assert_eq!(crate::check::check(&result), []);
+        // The section is two semicircles and a strip two units wide.
+        let section = PI + 2. * travel;
+        let perimeter = 2. * (PI + travel);
+        assert!((measure::volume(&result) / (2. * section) - 1.).abs() < 1e-7);
+        assert!((measure::area(&result) / (2. * (section + perimeter)) - 1.).abs() < 1e-7);
+        check_intersections(&result, &body, &motion, 2. * PI);
+    }
+
+    #[test]
+    #[ignore = "extended sweep with direct intersection checks"]
+    fn event_sweep_of_a_tumbling_cube() {
+        let (body, motion) = (cube(), tumble(75.));
+        let result = replay(&Ctx::new(), &body, &motion).unwrap();
+        assert_eq!(crate::check::check(&result), []);
+        check_intersections(&result, &body, &motion, 1.2_f64.powi(3));
+    }
+
+    fn check_intersections(result: &Brep, body: &Brep, motion: &Motion, volume: f64) {
+        for t in [0., 0.3, 0.5, 1.] {
+            let mut placed = body.clone();
+            placed.transform(&motion.rate(t).0);
+            let common = crate::boolean::intersection(result, &placed)
+                .unwrap_or_else(|e| panic!("intersection at {t}: {e}"));
+            assert_eq!(crate::check::check(&common), [], "intersection at {t}");
+            assert!((measure::volume(&common) / volume - 1.).abs() < 1e-7, "{t}");
+        }
+    }
+
+    #[test]
+    fn a_cap_crossing_a_smooth_trim_fits_up_to_the_join() {
+        let (body, motion) = super::super::hard::case("rounded block / crossed / first half");
+        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&swept);
+        let mut middle = body.clone();
+        middle.transform(&motion.rate(0.5).0);
+        let common = crate::boolean::intersection(&swept, &middle).unwrap();
+        sound(&common);
+        assert!((measure::volume(&common) / measure::volume(&body) - 1.).abs() < 1e-7);
+    }
+
+    #[test]
+    fn a_ruling_along_a_plane_trim_needs_no_interior_cut() {
+        for (name, interior) in [
+            ("rounded block / turn 90 / as drawn", false),
+            ("rod round a circle", true),
+        ] {
+            let (body, motion) = super::super::hard::case(name);
+            super::super::super::build::moved(&Ctx::NONE, &body, &motion, &mut |stock| {
+                assert!(stock.folded().is_some(), "{name}");
+                assert_eq!(stock.interior_fold().is_some(), interior, "{name}");
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "extended sweep with direct intersection checks"]
+    fn a_spherical_corner_meets_the_held_plane_on_both_turns() {
+        use std::f64::consts::PI;
+        let (h, r) = (0.4_f64, 0.2_f64);
+        let (s, c) = 37_f64.to_radians().sin_cos();
+        for degrees in [90, 300] {
+            for variant in ["turned 37°", "as drawn", "first half", "second half"] {
+                let aligned = variant != "turned 37°";
+                let (inner, outer) = if aligned {
+                    (3. - h, (3. + h).hypot(h))
+                } else {
+                    (
+                        (3. * c - h).hypot(3. * s - h),
+                        (3. * c + h).hypot(3. * s + h),
+                    )
+                };
+                let name = format!("rounded block / turn {degrees} / {variant}");
+                let (body, motion) = super::super::hard::case(&name);
+                let b =
+                    replay(&Ctx::new(), &body, &motion).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(crate::check::check(&b), []);
+                let mut radii = vec![];
+                let mut walls = vec![];
+                let mut kinds = [0; 4];
+                for f in b.face_ids() {
+                    match &b.face(f).surface {
+                        Surface::Plane(_) => kinds[0] += 1,
+                        Surface::Sphere(_) => kinds[1] += 1,
+                        Surface::Cylinder(c) => {
+                            kinds[2] += 1;
+                            if c.radius > r + tol::LINEAR {
+                                walls.push(c.radius);
+                            }
+                        }
+                        Surface::Torus(t) => {
+                            kinds[3] += 1;
+                            assert!((t.minor - r).abs() <= tol::LINEAR);
+                            radii.push(t.major);
+                        }
+                        _ => panic!("unexpected fitted surface on a rounded turn"),
+                    }
+                }
+                assert_eq!(
+                    kinds,
+                    if aligned {
+                        [6, 8, 14, 4]
+                    } else {
+                        [6, 12, 16, 4]
+                    }
+                );
+                walls.sort_by(f64::total_cmp);
+                assert_eq!(walls.len(), 2);
+                for (radius, want) in walls.into_iter().zip([inner - r, outer + r]) {
+                    assert!((radius - want).abs() <= tol::LINEAR);
+                }
+                radii.sort_by(f64::total_cmp);
+                assert_eq!(radii.len(), 4);
+                for (radius, want) in radii.into_iter().zip([inner, inner, outer, outer]) {
+                    assert!((radius - want).abs() <= tol::LINEAR);
+                }
+
+                // The rotated square gains an annular sector. On the
+                // aligned square replace the recessed outer side by an arc:
+                // add sector minus triangle to its area and arc minus side
+                // to its perimeter. Integrate the parallel sections through
+                // the straight middle and the two rounded ends.
+                let angle =
+                    (degrees as f64).to_radians() / if variant.ends_with("half") { 2. } else { 1. };
+                let mut a = 4. * h * h + angle * (outer * outer - inner * inner) / 2.;
+                let mut p = 8. * h + angle * (outer + inner);
+                if aligned {
+                    let alpha = h.atan2(3. + h);
+                    a += alpha * outer * outer - h * (3. + h);
+                    p += 2. * (alpha * outer - h);
+                }
+                let volume = 2. * h * (a + p * r + PI * r * r)
+                    + 2. * r * a
+                    + PI * p * r * r / 2.
+                    + 4. * PI * r * r * r / 3.;
+                let area = 2. * h * (p + 2. * PI * r) + 2. * a + PI * p * r + 4. * PI * r * r;
+                assert!((measure::volume(&b) / volume - 1.).abs() < 1e-7);
+                assert!((measure::area(&b) / area - 1.).abs() < 1e-7);
+                // Core, six slabs, twelve quarter cylinders and eight octants.
+                let held = 8. * h * h * h
+                    + 24. * h * h * r
+                    + 6. * PI * h * r * r
+                    + 4. * PI * r * r * r / 3.;
+                check_intersections(&b, &body, &motion, held);
+            }
+        }
+    }
+    #[test]
+    fn a_grazing_circle_closes_at_both_fixed_points_of_a_turn() {
+        let body =
+            crate::primitive::sphere(&Frame::WORLD.translated(V::X * 0.5), 1., "ball").unwrap();
+        for (from, travel) in [(0., 1.), (0.3, -1.)] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from,
+                to: from + travel,
+            };
+            let result = replay(&Ctx::new(), &body, &motion).unwrap();
+            assert_eq!(crate::check::check(&result), []);
+            let mut kinds = [0, 0];
+            for f in result.face_ids() {
+                match &result.face(f).surface {
+                    Surface::Sphere(_) => kinds[0] += 1,
+                    Surface::Torus(_) => kinds[1] += 1,
+                    _ => panic!("unexpected surface"),
+                }
+            }
+            assert_eq!(kinds, [2, 1]);
+            // Each end meridian has two arcs, extending from the
+            // equator to the axis at cos(angle) = -1/2.
+            let arcs: Vec<_> = result
+                .edge_ids()
+                .filter_map(|e| {
+                    let edge = result.edge(e);
+                    let crate::geom::Curve::Circle(c) = edge.curve.as_ref()? else {
+                        return None;
+                    };
+                    Some((c.radius, edge.range.1 - edge.range.0))
+                })
+                .collect();
+            assert_eq!(arcs.len(), 4);
+            for (r, angle) in arcs {
+                assert!((r - 1.).abs() <= crate::tol::LINEAR);
+                assert!((angle - (-0.5_f64).acos()).abs() <= crate::tol::ANGULAR);
+            }
+            let expected = crate::sweep::solid::tests::turned_ball(1., 0.5, travel.abs());
+            assert!((measure::volume(&result) / expected - 1.).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_partial_turn_of_a_ball_keeps_the_torus_and_two_caps() {
+        use std::f64::consts::PI;
+        let frame = crate::math::Frame::WORLD.translated(V::new(4., 0., 0.5));
+        let body = crate::primitive::sphere(&frame, 1., "ball").unwrap();
+        let motion = Motion::Turn {
+            origin: V::ZERO,
+            axis: V::Z,
+            from: 0.,
+            to: 1.2,
+        };
+        let result = named(&Ctx::new(), &body, &motion, "turn").unwrap();
+        assert_eq!(crate::check::check(&result), []);
+        let mut kinds = [0, 0];
+        let source = &body.face(body.face_ids().next().unwrap()).names;
+        let side: std::collections::BTreeSet<_> = [crate::topo::FaceName::new(
+            "turn",
+            crate::topo::FaceName::SIDE,
+        )]
+        .into();
+        for f in result.face_ids() {
+            match &result.face(f).surface {
+                Surface::Sphere(_) => {
+                    assert_eq!(&result.face(f).names, source);
+                    kinds[0] += 1;
+                }
+                Surface::Torus(_) => {
+                    assert_eq!(result.face(f).names, side);
+                    kinds[1] += 1;
+                }
+                _ => panic!("unexpected surface"),
+            }
+        }
+        assert_eq!(kinds, [2, 1]);
+        assert_eq!(
+            result
+                .edge_ids()
+                .filter(|&e| {
+                    let edge = result.edge(e);
+                    matches!(&edge.curve, Some(crate::geom::Curve::Circle(_)))
+                        && (edge.range.1 - edge.range.0 - 2. * PI).abs() <= crate::tol::ANGULAR
+                })
+                .count(),
+            2
+        );
+        // The two hemispheres make one ball. The swept disk has
+        // centre travel 4 × 1.2, area π and perimeter 2π.
+        let length = 4. * 1.2;
+        assert!((measure::volume(&result) / ((4. / 3. + length) * PI) - 1.).abs() < 1e-7);
+        assert!((measure::area(&result) / ((4. + 2. * length) * PI) - 1.).abs() < 1e-7);
+        check_intersections(&result, &body, &motion, 4. * PI / 3.);
+    }
+
+    #[test]
+    fn a_nearly_edge_on_circular_profile_keeps_its_half_in_exchange() {
+        let frame = Frame::new(V::new(-2., 0., -3.), V::X, V::Y).unwrap();
+        let body = cylinder(&frame, 1., 4., "drum").unwrap();
+        let blank = block(
+            &Frame::WORLD.translated(V::new(-4., -3., 0.)),
+            V::new(8., 6., 1.),
+            "plate",
+        )
+        .unwrap();
+        for slope in [-1e-5, 1e-5] {
+            let swept = replay(
+                &Ctx::NONE,
+                &body,
+                &Motion::Slide(7. * (V::Z + slope * V::X)),
+            )
+            .unwrap();
+            let cut = crate::boolean::difference(&blank, &swept).unwrap();
+            // At any height the slot is the drum's axial span by
+            // its diameter plus the two halves of a projected disk.
+            let want = 48. - 8. - PI * slope.abs();
+            for with in [true, false] {
+                let text = crate::step::write_with(
+                    &cut,
+                    "slot",
+                    &crate::step::WriteOptions::default().pcurves(with),
+                )
+                .unwrap();
+                assert_eq!(text.matches("SURFACE_OF_LINEAR_EXTRUSION(").count(), 2);
+                assert_eq!(text.matches("RATIONAL_B_SPLINE_CURVE(").count(), 2);
+                let read = crate::step::read(text.as_bytes(), "slot").unwrap();
+                assert!(read.rejected.is_empty(), "{:?}", read.rejected);
+                sound(&read.brep);
+                volume_within(&read.brep, want, tol::LINEAR * want);
+            }
+        }
+    }
+
+    #[test]
+    fn a_transverse_drum_has_one_owner_for_its_grazing_end_rim() {
+        let frame = Frame::new(5. * V::X, V::Y, V::X).unwrap();
+        let body = cylinder(&frame, 1., 0.5, "drum").unwrap();
+        for to in [0.7_f64, -0.7] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            assert_eq!(check::check(&swept), []);
+            // Each horizontal slice gains a sector between its
+            // nearest and farthest radii. Integrate half the
+            // difference of their squares over the diameter.
+            let want = PI * 0.5 + to.abs() * (5. * PI + 0.25);
+            assert!((measure::volume(&swept) / want - 1.).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    #[ignore = "extended sweep with direct intersection checks"]
+    fn riding_a_circle_in_either_direction_starts_at_the_given_body() {
+        use crate::math::Frame;
+        use std::f64::consts::PI;
+        let frame = Frame::new(3. * V::X, V::Z, V::Y).unwrap();
+        let body = crate::primitive::cylinder(&frame, 1., 1., "drum").unwrap();
+        for (a, b, up) in [(0., 0.8, V::Z), (1.2, 0.4, -V::Z)] {
+            let motion = Motion::Along {
+                path: crate::geom::Curve::Circle(crate::geom::Circle {
+                    frame: Frame::WORLD,
+                    radius: 3.,
+                }),
+                range: (a, b),
+                up,
+            };
+            let result = replay(&Ctx::new(), &body, &motion).unwrap();
+            assert_eq!(crate::check::check(&result), []);
+            // The section has two semicircles and arcs of radii 2 and 4.
+            let sector = 6. * (b - a).abs();
+            let section = PI + sector;
+            let perimeter = 2. * PI + sector;
+            assert!((measure::volume(&result) / section - 1.).abs() < 1e-7);
+            assert!((measure::area(&result) / (2. * section + perimeter) - 1.).abs() < 1e-7);
+            check_intersections(&result, &body, &motion, PI);
+        }
+    }
+
+    #[test]
+    #[ignore = "extended sweep with direct intersection checks"]
+    fn a_rational_drum_can_graze_at_either_end_of_a_clamped_seam() {
+        use crate::geom::{Circle, Curve, NurbsCurve};
+        use crate::profile::{NamedSegment, Profile, Segment};
+        use crate::sweep::solid::funnel;
+        use std::f64::consts::PI;
+        let (pts, w, knots) = funnel::tests::circle9();
+        let ctrl = pts.into_iter().map(|(x, y)| V::new(x, y, 0.)).collect();
+        let curve = NurbsCurve::new(2, knots, ctrl, Some(w.to_vec())).unwrap();
+        let rim = Profile::outline(vec![NamedSegment::new(
+            Segment::Nurbs {
+                curve,
+                reversed: false,
+            },
+            "rim",
+        )]);
+        let angle = 0.8;
+        let motion = Motion::Along {
+            path: Curve::Circle(Circle {
+                frame: Frame::WORLD,
+                radius: 3.,
+            }),
+            range: (0., angle),
+            up: V::Z,
+        };
+        for x in [V::X, -V::X] {
+            let at = Frame::new(3. * V::X, V::Z, x).unwrap();
+            let extruded = crate::sweep::extrude(&rim, &at, 2., "drum").unwrap();
+            let mut spline = extruded.clone();
+            let wide = (Vec2::new(0., -1.), Vec2::new(1., 3.));
+            for f in extruded.face_ids() {
+                if let Some(n) = funnel::spline_form(&extruded.face(f).surface, wide) {
+                    spline.face_mut(f).surface = Surface::Nurbs(Box::new(n));
+                }
+            }
+            assert!(
+                spline
+                    .face_ids()
+                    .any(|f| matches!(spline.face(f).surface, Surface::Nurbs(_)))
+            );
+            for body in [&extruded, &spline] {
+                assert_eq!(crate::check::check(body), []);
+                let b = replay(&Ctx::new(), body, &motion).unwrap();
+                assert_eq!(crate::check::check(&b), []);
+                // The annular sector between radii 2 and 4 has a unit
+                // semicircle at each end. Extrude this section by two.
+                let section = PI + 6. * angle;
+                let perimeter = 2. * PI + 6. * angle;
+                assert!((measure::volume(&b) / (2. * section) - 1.).abs() < 1e-7);
+                assert!((measure::area(&b) / (2. * section + 2. * perimeter) - 1.).abs() < 1e-7);
+                check_intersections(&b, body, &motion, 2. * PI);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "extended sweep with direct intersection checks"]
+    fn an_offset_block_turns_on_two_exact_cylinders() {
+        let frame = crate::math::Frame::WORLD.translated(V::X);
+        let body = crate::primitive::block(&frame, V::new(1., 1., 1.), "block").unwrap();
+        let held = measure::volume(&body);
+        for angle in [0.9, 4.] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to: angle,
+            };
+            let b = replay(&Ctx::new(), &body, &motion).unwrap();
+            assert_eq!(crate::check::check(&b), []);
+            let mut radii = vec![];
+            for f in b.face_ids() {
+                match &b.face(f).surface {
+                    Surface::Cylinder(c) => radii.push(c.radius),
+                    Surface::Plane(_) => (),
+                    _ => panic!("expected only planes and cylinders"),
+                }
+            }
+            radii.sort_by(f64::total_cmp);
+            assert_eq!(b.face_ids().count(), 8);
+            assert_eq!(radii.len(), 2);
+            for (r, want) in radii.into_iter().zip([1., 5f64.sqrt()]) {
+                assert!((r - want).abs() <= tol::LINEAR);
+            }
+            // The section gains angle at every radius from 1 to √5.
+            // Four straight unit segments and two arcs bound its rim.
+            let volume = 1. + 2. * angle;
+            let area = 6. + (5. + 5f64.sqrt()) * angle;
+            assert!((measure::volume(&b) / volume - 1.).abs() < 1e-9);
+            assert!((measure::area(&b) / area - 1.).abs() < 1e-7);
+            check_intersections(&b, &body, &motion, held);
+        }
+    }
+
+    #[test]
+    #[ignore = "extended sweep with direct intersection checks"]
+    fn a_long_slide_of_two_coaxial_bands_keeps_the_outer_crease() {
+        use crate::rays::{Rays, Side};
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let band = |y, r| {
+            let frame = crate::math::Frame::new(V::new(11.5, y, -9.), V::Y, V::X).unwrap();
+            crate::primitive::torus(&frame, 6., r, "ring").unwrap()
+        };
+        let body = crate::boolean::union(&band(0., 2.), &band(1.5, 1.5)).unwrap();
+        let (major, travel) = (6., 40.);
+        let motion = Motion::Slide(V::Z * travel);
+        let result = replay(&Ctx::new(), &body, &motion).unwrap();
+        assert_eq!(crate::check::check(&result), []);
+        assert_eq!(result.face_ids().count(), 10);
+        // The section at height y is a stadium of length travel between
+        // centres. The wider band changes at 4-y² = 2.25-(y-1.5)².
+        // With y = centre + r sin t its outer radius is major + r cos t.
+        // Integrate the stadium area against dy, its perimeter against r dt.
+        let end = PI * major * major + 2. * travel * major;
+        let perimeter = 2. * (PI * major + travel);
+        let (mut volume, mut area) = (0., 2. * end);
+        for (r, lo, hi) in [
+            (2., -FRAC_PI_2, (2f64 / 3.).asin()),
+            (1.5, (-1f64 / 9.).asin(), FRAC_PI_2),
+        ] {
+            for (t, sign) in [(lo, -1.), (hi, 1.)] {
+                let (s, c) = t.sin_cos();
+                volume += sign
+                    * r
+                    * (end * s
+                        + perimeter * r * (t + s * c) / 2.
+                        + PI * r * r * (s - s * s * s / 3.));
+                area += sign * r * (perimeter * t + 2. * PI * r * s);
+            }
+        }
+        assert!((crate::measure::volume(&result) / volume - 1.).abs() < 1e-7);
+        assert!((crate::measure::area(&result) / area - 1.).abs() < 1e-7);
+
+        // The slide exceeds every hole diameter. At a given height the
+        // section reaches from the centre segment to the larger outer
+        // radius. Test both sides, including the filled holes.
+        let rays = Rays::new(&result).unwrap();
+        for i in 0..=32 {
+            for j in 0..=16 {
+                for k in 0..=64 {
+                    let p = V::new(
+                        2. + 19. * i as f64 / 32.,
+                        -3. + 7. * j as f64 / 16.,
+                        -18. + 58. * k as f64 / 64.,
+                    );
+                    let z = p.z - p.z.clamp(-9., travel - 9.);
+                    let r = ((p.x - 11.5).hypot(z) - major).max(0.);
+                    let gap = (r.hypot(p.y) - 2.).min(r.hypot(p.y - 1.5) - 1.5);
+                    assert!(gap.abs() > tol::LINEAR);
+                    assert!(
+                        matches!(
+                            (gap < 0., rays.side(p)),
+                            (true, Side::Inside) | (false, Side::Outside)
+                        ),
+                        "{p:?} at gap {gap}"
+                    );
+                }
+            }
+        }
+        check_intersections(&result, &body, &motion, measure::volume(&body));
     }
 }

@@ -58,45 +58,6 @@ pub(crate) fn refine_across(a: &Surface, b: &Surface, p: Point3, across: Vec3) -
     refine(a, b, p, None, Some(across)).map(|r| r.0)
 }
 
-/// [`refine_across`] from `hints`, the parameters of a point near `p` on each surface, with no
-/// fallback to a start from no parameters, which can settle on another branch.
-pub(crate) fn refine_across_near(
-    a: &Surface,
-    b: &Surface,
-    p: Point3,
-    across: Vec3,
-    hints: UvPair,
-) -> Option<Point3> {
-    refine(a, b, p, Some(hints), Some(across)).map(|r| r.0)
-}
-
-/// [`cross_roots`] from `x`'s own parameters on each surface: every point of both surfaces on the
-/// line through `x` across the curve `dir`, out to `reach` either way.
-pub(crate) fn roots_across(
-    a: &Surface,
-    b: &Surface,
-    x: Point3,
-    dir: Vec3,
-    reach: f64,
-) -> Vec<Point3> {
-    roots_across_near(a, b, x, dir, (a.project(x), b.project(x)), reach)
-}
-
-/// [`roots_across`] from parameters near `x`'s on each surface.
-pub(crate) fn roots_across_near(
-    a: &Surface,
-    b: &Surface,
-    x: Point3,
-    dir: Vec3,
-    hints: UvPair,
-    reach: f64,
-) -> Vec<Point3> {
-    cross_roots(a, b, x, dir, hints, reach)
-        .into_iter()
-        .map(|r| r.0)
-        .collect()
-}
-
 /// The points on both surfaces along the line through `x` across the curve: square to `dir` in
 /// `a`'s tangent plane, out to `reach` either way, nearest first. Where the surfaces cross at a
 /// tiny angle a Newton step's error is the gap's over that angle, and the steps wander; the gap

@@ -3,7 +3,7 @@
 
 use super::{
     Carve,
-    build::{proved_at, run, topped_block},
+    build::{proved_along, topped_block},
     corner, tumble, wavy_bar_of,
 };
 use crate::{
@@ -261,8 +261,7 @@ fn creased(turn: f64) -> Brep {
 fn a_crease_within_the_tolerance_is_swept_as_one_past_it_is() {
     let volume = |share: f64| {
         let (body, motion) = (creased(share * tol::TANGENT), tumble(40.0));
-        let side = Carve::new(&body, &motion).unwrap().size / 64.0;
-        measure::volume(&run(&body, &motion, side).0.unwrap())
+        measure::volume(&crate::sweep::solid(&body, &motion, "sw").unwrap())
     };
     let flat = volume(0.0);
     let [under, over] = [0.9, 1.1].map(|share| (volume(share) - flat) / share);
@@ -326,11 +325,11 @@ fn a_splines_corners_are_found_with_their_mean_ways() {
 #[test]
 #[ignore = "about 12 s: a bar with a rounded spline edge, carved at 1/64 and 1/128"]
 fn a_carved_bar_with_a_rounded_spline_edge_holds_it_and_is_bounded_by_its_reach() {
-    proved_at([64.0, 128.0], &rounded_bar(), &tumble(40.0), &TAUS);
+    proved_along(&rounded_bar(), &tumble(40.0), &TAUS);
 }
 
 #[test]
 #[ignore = "about 1 s: a vault on an elliptic wall, carved at 1/32 and 1/64"]
 fn a_carved_vault_on_an_ellipse_holds_it_and_is_bounded_by_its_reach() {
-    proved_at([32.0, 64.0], &vault(), &tumble(40.0), &TAUS);
+    proved_along(&vault(), &tumble(40.0), &TAUS);
 }
