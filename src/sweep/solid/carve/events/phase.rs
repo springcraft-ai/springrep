@@ -26,6 +26,8 @@ include!("site.rs");
 include!("rows.rs");
 include!("flanks.rs");
 include!("rim.rs");
+include!("face_extrema.rs");
+include!("face_stock.rs");
 include!("placement.rs");
 include!("displacement.rs");
 include!("stock.rs");

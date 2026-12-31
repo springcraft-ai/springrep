@@ -48,6 +48,32 @@ impl Band {
     }
 }
 
+fn shaft_motion(motion: &crate::sweep::Motion) -> Option<(crate::math::Vec3, [[f64; 2]; 2])> {
+    use crate::{math::Vec3 as V, sweep::Motion};
+    let Motion::Then(first, second) = motion else {
+        return None;
+    };
+    let Motion::Turn {
+        origin,
+        axis,
+        from,
+        to,
+    } = **first
+    else {
+        return None;
+    };
+    let Motion::Turn {
+        origin: center,
+        axis: table,
+        from: u,
+        to: v,
+    } = **second
+    else {
+        return None;
+    };
+    (axis == V::X && table == V::Z && center == V::ZERO).then_some((origin, [[from, to], [u, v]]))
+}
+
 impl<'a> PlacedStock<'a> {
     fn read(
         blank: &crate::topo::Brep,
@@ -58,35 +84,9 @@ impl<'a> PlacedStock<'a> {
         use crate::{
             geom::Surface,
             math::{Frame, Vec3 as V},
-            sweep::Motion,
         };
-        let Motion::Then(first, second) = motion else {
-            return None;
-        };
-        let Motion::Turn {
-            origin,
-            axis,
-            from,
-            to,
-        } = **first
-        else {
-            return None;
-        };
-        let Motion::Turn {
-            origin: center,
-            axis: table,
-            from: u,
-            to: v,
-        } = **second
-        else {
-            return None;
-        };
-        if axis != V::X
-            || table != V::Z
-            || center != V::ZERO
-            || !crate::check::check(blank).is_empty()
-            || !crate::check::check(tool).is_empty()
-        {
+        let (origin, path) = shaft_motion(motion)?;
+        if !crate::check::check(blank).is_empty() || !crate::check::check(tool).is_empty() {
             return None;
         }
         super::cutting::section(blank, Frame::new(V::ZERO, -V::Y, V::X).ok()?)?;
@@ -102,7 +102,6 @@ impl<'a> PlacedStock<'a> {
         let radius = radius?;
         let [l, h] = levels[..] else { return None };
         let heights = Iv::new(l, h);
-        let path = [[from, to], [u, v]];
         let placed = Placement::compare(radius, path, shifts)?;
         let (band, errors) = Band::away_from_ends(tool, origin, Iv::new(0., radius), heights)?;
         let inner = band.offset(errors, false)?;

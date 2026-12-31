@@ -36,11 +36,27 @@ impl Band {
         z: f64,
         angles: [[f64; 2]; 2],
         tol: f64,
+        budget: usize,
+    ) -> Option<Angular> {
+        self.projected_in(Iv::new(0., TAU.next_up()), rho, z, angles, tol, budget)
+    }
+
+    // Only bounds material in this chart. A search for one owner
+    // may restrict alpha; exposure still needs the entire turn.
+    fn projected_in(
+        &self,
+        chart: Iv,
+        rho: f64,
+        z: f64,
+        angles: [[f64; 2]; 2],
+        tol: f64,
         mut budget: usize,
     ) -> Option<Angular> {
         let val = Iv::point;
         let [[a, b], [u, v]] = angles;
-        if !(rho > 0.
+        if !(finite(chart)
+            && chart.lo < chart.hi
+            && rho > 0.
             && tol > 0.
             && a != b
             && u != v
@@ -59,7 +75,7 @@ impl Band {
         let mut inside = Vec::new();
         let mut outside_bound = Vec::new();
         let mut ends = Vec::new();
-        let mut todo = std::collections::VecDeque::from([Iv::new(0., period.hi)]);
+        let mut todo = std::collections::VecDeque::from([chart]);
         while let Some(alpha) = todo.pop_front() {
             budget = budget.checked_sub(1)?;
             let m = alpha.mid();
