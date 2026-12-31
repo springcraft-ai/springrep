@@ -2786,310 +2786,78 @@ over the body as `τ` runs.
 
 ### Finding the curves
 
-On each face `g(u, v) = n(u, v)·V(S(u, v))`, the normal taken outward. A face on which `g`
-vanishes at every sample (a plane along a slide, a cylinder turned about its own axis) is still:
-it moves within its own surface and sweeps nothing new; it is not in `W`. Otherwise the roots of
-`g` along each edge of the face, bracketed by samples and pinned by bisection, are where its curves
-meet the face's boundary; a root on a seam is two places on the boundary, a period apart.
+The [source sheets](../src/sweep/solid/moving/exact.rs) are the faces at the ends of the
+motion, the paths of the edges and the surfaces swept by the characteristic curves. A face
+held in its own surface throughout contributes one copy. Where it stands still for an instant
+inside the motion it may contribute another cap there.
 
-A rigid velocity is `ω × p + v`, so on most surfaces `g` is simple in one parameter
-([`contour.rs`](../src/sweep/solid/contour.rs)): affine in both on a plane; affine in `v` on a
-cylinder, cone or extrusion, whose normal is the same all along `v`, so the curve is
-`v = −n(u)/d(u)`; and `a(u) cos v + b(u) sin v` on a sphere or torus, so it is the two angles
-`atan2(b, a) ± π/2` (on a sphere one of them, a great circle). Where both coefficients vanish at
-one `u`, the whole line `u = const` is a curve (a ball's meridian under a turn about its polar
-axis, a generator of a cylinder under a slide). On a linear form, `n` and `d` are read from `g` a
-quarter and three quarters of the way across the face's window in `v`, not at its ends: inside the
-window `g` is the face's own however the face ends. (While a cone's normal at its apex took its sign
-from the radius there, which rounds to either sign, a cone turned about a line through it read `g`
-turned over at its apex, lost its grazing circle and was cut along its two grazing rulings alone;
-the normal at a pole is now the limit from the faces' side, as under Geometry.) Each solution's
-points are exact. A branch is
-clipped to the face by the face's winding number along it, each run inside the face ends at the
-root the branch passes through there, and runs that cross inside the face (a whole line across
-another branch) end at a vertex there. The winding number is read at even steps along the branch
-and, closing in from both sides, beside each root the branch passes through, so a run is found
-however little of the branch's parameter it spans: far from a screw's axis a leaning cylinder
-grazes nearly along two rulings, each curve crossing the face within a thousandth of a radian. A
-root that no curve ends at is refused: the face would be taken whole for one side. A run stops
-where the face's boundary is first within the tolerance; a branch that runs into an apex beside a
-seam is that near the seam well short of the apex, so an end with no root, where the run stopped
-away from every pole, is first looked for at the face's poles, along the branch a little past
-where the run stopped, and is the pole where the branch passes through it. The run's points are fitted with a cubic B-spline at
-chord-length parameters, points added in each span that strays from them by more than a tenth of
-`LINEAR`; points on one line or one circle within rounding are that line or circle exactly.
-
-On other surfaces (revolutions of other curves, B-splines, ruled surfaces) each curve is traced
-across the face from a root, a predictor step along the curve and Newton steps on `g` back onto it,
-until it reaches another root, and the traced points are fitted the same way. A curve that comes
-round to its start through a seam is a periodic spline.
-
-Under a turn, a point of an edge on the axis is held still. Each edge is cut where it touches the
-axis, so each such point is a vertex. Where the axis pierces a face, `V` vanishes and changes sign
-across the point, so `g` vanishes there and a characteristic curve passes through it; the curve is
-cut there, and its two halves sweep apart from a pole at the point.
-
-A turn of a whole turn or more ends where it starts, so its two ends would be one face; it is built
-as the union of the sweeps of its two halves. Turns about one line compose, so the second half's
-sweep is the first's turned half a turn, and only the first is swept.
-
-The faces are split along the curves by the booleans' arrangement
-([`arrange.rs`](../src/boolean/arrange.rs)), each piece is in `W` or not by the sign of `g` at a
-point inside it, and the pieces are joined by [`sew`](../src/boolean/sew.rs) into the result, which
-merges neighbours on one surface and runs the checker.
-
-### The swept surfaces
-
-What a curve of the boundary of `W` sweeps is a face bounded by the curve at the start, the curve
-at the end, and the paths of its two ends. It is exact where the motion has a closed form:
-
-- a slide sweeps an extrusion of the curve: a plane where the curve is a line or lies in a plane
-  that holds the slide (a drum's rim pushed across its axis, whose end face slides within its own
-  plane: an extrusion there would turn singular where the rim runs along the slide), a cylinder
-  where it is a circle square to the slide;
-- a turn sweeps a plane where the curve lies square to the axis; a cylinder, cone, sphere or torus
-  where the curve is a line or a circle in a plane through the axis; the rational B-spline whose
-  columns follow its control points' circles, within `SCREW_FIT`, where it is a line askew to the
-  axis; else the revolution of the curve;
-- a screw sweeps the rational B-spline whose columns follow the helices of the curve's control
-  points, as [`helix`](../src/sweep/helix.rs) builds a screwed face, within its `SCREW_FIT`; a
-  line along the screw's axis sweeps the exact cylinder.
-
-A B-spline sheet keeps the curve and the motion that swept it, so that two sheets of one sweep, and
-a sheet and a cone or cylinder of the same sweep, meet in closed form along the motion's orbits
-(see [Analytic contact](#analytic-contact)).
-
-Under a turn or a screw, a curve that stays at one distance from the axis sweeps a strip of the
-cylinder about the axis at that distance. The path of a vertex under a screw is a helix, cut at each
-whole turn, so that no edge of the result runs more than once round the axis.
-
-Every piece of one curve (an edge cut at several roots) sweeps a face on the one surface the whole
-curve sweeps, so faces that two parts of the sweep share are one surface to the booleans that unite
-the parts. A swept face folds where the motion runs along its curve, the velocity crossed with
-the curve's direction turning over; past the fold the envelope lies inside the solid, and such a
-sweep's faces are trimmed (see [Folds](#folds)).
-
-A characteristic curve is fitted only where no closed form exists, so a case whose curves are lines
-and circles under a slide, turn or screw is exact throughout.
-
-The faces are joined by construction: each curve of the boundary of `W` has its piece of the cap
-at the start on one side and its piece at the end on the other, and the paths of its ends are
-shared with the swept faces of its neighbours. The direction each face runs is fixed by those caps,
-so no face's side has to be guessed. A vertex the motion holds still, on a turn's axis, has no
-path: it is a pole of the swept faces beside it.
+Write the rigid velocity as `ω × p + v`. On a face `S(u, v)` the normal component is affine
+along a ruling of a cylinder, cone or extrusion. On a torus it has the form
+`a(u) cos v + b(u) sin v`. These give [closed forms](../src/sweep/solid/moving/charmap.rs)
+for the characteristic curves. Where both coefficients vanish a whole meridian grazes.
+Where a closed form does not serve, the [funnel](../src/sweep/solid/funnel.rs) bounds the
+normal component and its derivatives on boxes in `(u, v, τ)`. A coordinate along which the
+rate is strictly monotone can be solved for in terms of the other two. The resulting charts
+keep the map to the original face and instant.
 
 ### Overlaps
 
-The product is a solid only where the sweep does not run into itself. It does where a turn carries
-a plane past the line it grazes along: the plane where it starts and where it ends cross beyond
-that line, and the envelope between them lies inside the solid. It does where a concave edge of `W`
-sweeps a sheet into the body, and where a long turn or screw brings the body back over where it
-was. The checker finds each of these as faces that meet without sharing an edge. The whole
-product's refusal is asked only whether it is one, so its faces are sewn by
-`sew::assemble_or_refuse`, whose check (`check::check_to_first`) ends the search for such faces
-at the first pair found that does not merely touch; a product with no such pair is searched to the
-end, as any result is. Then the sweep is
-built in parts: the body at the start, its faces cut along their curves, united one by one with
-the solid each piece of face in `W` sweeps on its own (its two ends and the faces its boundary
-sweeps). Each part starts on a face of the body and grazes it along its curves there; the boolean
-is told so (each such edge lies on the other's face), as a blend tells it of a round's tangent
-edges.
+A contact records a body point `y` and an instant `τ`. Two contacts at one world point
+`p` satisfy `M(τ)·y = p = M(s)·x`. Keeping both instants distinguishes a sheet crossing
+itself from neighboring pieces of one surface. A candidate is hidden if the body contains
+`p` in its interior at another instant.
 
-The longer the motion, the more of what one part sweeps the others' sweeps overlap, and a union of
-the parts can be refused where those of a shorter motion are not: a leaning bar turned 280° about a
-line beside it, the union with what its far side sweeps refused over the whole turn, its half and
-its quarter, and not over its eighth. A slide, a turn or a screw is a one-parameter group of motions, so the sweep over its second
-half is the first half's moved on by half the motion. Where the parts are refused, the sweep is the
-union of the first half's sweep and that copy, as for a whole turn, halved at most three times.
-
-The checker pairs only faces that share no edge, and never a face with itself, so it cannot see a
-swept face that passes through itself or through a swept face beside it: a body screwed about a
-line close by turns back through what it swept. Those are found before the faces are sewn
-([`orbit.rs`](../src/sweep/solid/orbit.rs)). A steady motion carries each point along its orbit, a
-line, a circle or a helix, and an orbit is named by two lengths the motion keeps: the place in the
-plane square to a slide; the distance from the axis and the height along it for a turn; the
-distance and `z − c·θ` for a screw of rise `c`, read again a whole turn on. Two points of the swept
-curves on one orbit, less than the motion's span apart along it, are one point of two sheets, or
-of one sheet twice. So the curves are drawn in the plane of the two lengths, and the sheets cross
-where two drawings cross, or one crosses itself, at points that close along their orbit. The
-drawings are sampled, and each crossing of their chords is confirmed on the curves by Newton's
-method: two curves that leave a shared end along one line, as a grazing curve and the edge it ends
-on do, have chords that cross beside it, and the steps run to the end.
-
-A swept face can also pass through an end of the sweep: the body's faces left where it starts, or
-those carried outward where it ends. It shares an edge with the ends beside its curve, and may
-cross any of them along a curve that meets no edge at all. So the paths of points along each swept
-curve are intersected with each end's surface, and a meeting inside the face is a crossing: a drum
-lying nearly across a screw's axis carries a sliver of its far end outward and then turns through
-where the sliver went.
-
-A product with either kind of crossing is invalid, and is built in parts or refused as any other
-overlap is; without these tests it was a solid that bounded the overlap twice. The parts' unions
-cannot always be built: every piece of one curve sweeps a face on the one surface the whole curve
-sweeps, and where faces of two parts lie on two sheets of it that cross, overlaying them on its
-parameters misses the crossing, so the boolean refuses them. A drum screwed about a line far past
-its end does this: its far end nearly slides in its own plane, and the sheets the two halves of
-its rim sweep cross along an orbit. Where the parts are refused so, the product's faces are
-trimmed to what the moving body never reaches into, as where a face folds (see [Folds](#folds)).
-
-A body that is itself a union, as a ball on a stem, may instead be swept a piece at a time,
-since the sweep of a union is the union of the sweeps.
-
-The unions look for where each edge meets each face's surface by the signed distance to the
-surface along the edge ([`csi::Tracker`](../src/boolean/csi.rs)). A turn's sheets are surfaces of
-revolution, and the point of one nearest a point lies in the half-plane through the point and the
-axis, among the curve's samples there and Newton's steps from each sampled least distance. The
-samples and their places in that half-plane (`geom::Meridian`) are the same for every point, so
-they are worked out once for an edge, and `Surface::project_on` projects each point from them: a
-seed turned to the point's angle lies as far from the point as its place in the half-plane lies
-from the point's, so only the seeds within rounding of the nearest there are placed on the surface
-and compared, and the seed chosen is the one `Surface::project` chooses. A projection is not
-continued from the last point's: a curve that lies in no half-plane through the axis has an image
-there that turns back on itself, the surface's two sheets meet along that fold, and no step is
-short enough to say the last foot's sheet is still the nearer.
+The [event search](../src/sweep/solid/carve/events.rs) and
+[tracer](../src/sweep/solid/carve/walk.rs) start at contacts such as the ends of vertex
+paths, changes of sign of a face's rate and meetings of three sheets. They also look for
+components inside charts and at radial extrema. A curve between events has one free
+parameter. After a step along its tangent, Newton iteration brings the point back to the
+contact equations (Allgower and Georg 1990). At a chart boundary or another contact the
+extra equation fixes the end. The tracer tries the incident curves there and follows those
+on the exposed boundary.
 
 ### Folds
 
-Where a swept face folds, the faces built as above bound more than the solid: past the fold, and
-where the folded sheet runs through its neighbours and the caps, they lie inside it. They are
-trimmed to what the moving body never reaches into, each in its own parameter plane
-([`trim`](../src/sweep/solid/trim.rs); Peternell, Pottmann, Steiner and Zhao 2005; Seong, Elber and
-Kim 2006). A point `p` lies inside the swept solid where the body at some `τ` holds it, which is
-read along its inverted trajectory `M(τ)⁻¹·p` through the body's own frame (Ilies and Shapiro 1999;
-Erdim and Ilies 2008): the deepest the body holds it over the motion, `max_τ d(M(τ)⁻¹·p)`, with `d`
-the depth inside the body. A point of a face of the sweep is reached where that is more than a
-hair (`1e-10` of the body's size): on the true boundary the body touches the point and never holds
-it. For a body of revolution (every face a plane square to one axis, or a cylinder, cone, sphere or
-torus about it) `d` is read in its meridian section, the distance from the outline of segments and
-arcs, its sign from the side of the nearest piece or, at a corner, from the outline's winding. The
-depth along the path is sampled finely enough that no point moves more than a fiftieth of the
-body's size between samples, and each peak that could top the others is climbed by Brent's search
-(Brent 1973), which steps to the top of a parabola where the depth is smooth and by golden section
-where it has a corner. The depth is a distance, so it changes no faster than the point moves, and
-under a slide, a turn or a screw the point's speed through the body's frame is the same all along
-its path: a sample is read only where that bound lets it be the highest or beside a peak that
-could be.
+On a grazing sheet the velocity can run along the characteristic curve. The sheet then loses
+rank. To tell which side can bound the sweep, hold the world point fixed and follow it in
+the body's frame. Its height over the face has zero first derivative at contact. A negative
+second derivative puts it inside the body nearby, provided it stays on the face. At a fold
+the second derivative too vanishes. The tracer checks where the path leaves the face over an
+edge and where distinct contacts on the sheet coalesce. Where a ruling covers a plane twice,
+the body can be split at its stationary circle; the joined result is checked against the
+whole body.
 
-- Each edge is cut where the body begins to reach into it, by bisection between samples.
-- Each face's plane is searched on a grid as the edges' planes are (marching squares), each grid
-  line whose ends are reached differently cut by bisection; each curve found is cut where it leaves
-  the face, at the vertex on the face's boundary there, and a closed one gets two vertices.
-- The curves are made exact where the grid is coarse, each point moved across the curve onto it by
-  Brent's root finder on the depth; each curve is cut at every vertex of the others that lies on it.
-- Each curve is where two faces cross, so it has a partner between the same two vertices on another
-  face, or on the same face where a sheet runs through itself. The two share one piece, fitted
-  through one curve's exact points; each face's pcurve is the spline through its own points in its
-  plane.
-- Each region of each plane between its boundary and its curves that the body does not reach is a
-  face, and the faces are sewn once. A face cut from a spline sheet, or from a swept sheet whose
-  curve is a spline, lies on the sheet cut down to the face's box of parameters, the parameters
-  kept (knot insertion, Piegl and Tiller 1997, ch. 5): on the whole sheet a point of it has a
-  second foot across the fold or the self-crossing, which a projection may land on.
+Two equal and opposite turns about parallel axes carry the body along a circular arc
+without rotating it. A plane's offset then varies as a sinusoid plus a constant. If the
+offset changes but returns to its starting value in less than one turn, its extremum is
+halfway along the arc. Splitting there separates the coincident end caps. The same event
+search constructs each part, and the occupancy check tests their union over the full arc.
 
-Where a curve's face folds, the sheet folds along the sweep of the place on the curve where the
-motion runs along it (the velocity crossed with the curve's direction turns over, pinned by
-bisection), and a curve across the cap there reaches the cap's edge at that place, tangent to the
-fold. The reach is poorly conditioned there: on the cap side its depth rises only with a power of
-the distance from the curve. So where the curve lies on the body to rounding at the fold, the cut
-of the edge is moved to the fold, and a curve on a sheet whose partner is a cap is found as the
-sign change of the body's own depth at that end of the motion, `d(M(τₑ)⁻¹·p)`, which is smooth; the
-cap's pcurve is then the curve projected onto the cap.
+### The swept surfaces
 
-Where the faces are trimmed because two sheets cross, not because a face folds, the reach is poorly
-conditioned at a vertex where the sheets part, too: its depth rises only with the square of the
-distance from the vertex, so the hair is reached about `1e-5` of the body's size off it. There a
-cut of an edge that close to its end, where the body already reaches past rounding into the
-stretch between, is the end itself; and a curve is cut at a vertex of another that it is settled
-within `1e-4` of the size of, as where the sheets cross at a shallow angle the depth rises slowly
-across the curve and is read a few hairs short where the body only touches. A folded sweep keeps
-its edges' cuts where they are found, and cuts a curve at a vertex settled within `1e-6` of the
-size. Where two swept
-sheets cross, both lie along the motion's orbits, so their curve is an arc of one orbit: where the
-curve's points lie on the path of the end the motion reaches first, it is that path, the other
-end's small gap from it spread along it, as a fitted curve's are. Where nothing folds, a curve
-where a swept sheet crosses an end of the sweep is found on the sheet as the sign change of the
-body's own depth at that end, as at a fold's cap: the reach over a long motion reads the whole
-motion for each point, and a screw of four turns took minutes a curve.
-
-Only the sheets of slides, turns and screws are trimmed so far, and only bodies of revolution have
-a depth.
-
-### Motions whose `W` moves
-
-Under a frame along a curve or two motions at once ([`moving`](../src/sweep/solid/moving.rs)), `W(τ)`
-slides over the body, its curves appear, vanish and pass through vertices as `τ` runs. Rather than
-follow them from event to event, the boundary is found in planes of two parameters, where every
-event is a crossing of curves:
-
-- **An edge's plane** is `(τ, t)`, `t` the edge's parameter, carried to `M(τ)·e(t)`. In it, the
-  curves where a face beside the edge grazes, `g(τ, e(t)) = 0`, are found on a grid as marching
-  squares finds a contour (Lorensen and Cline 1987, in two dimensions), each crossing of a grid
-  line pinned by bisection and a saddle on the zero set made a vertex. The plane's sides are the
-  edge cut where the span starts and ends, and the paths of its two vertices, cut wherever a curve
-  reaches them. Where just one face beside the edge moves outward, the region is a swept face of
-  the result.
-- **A face's plane** is `(τ, x)`, `x` the place along its grazing curve: on a plane face the line
-  `A x + B y + C = 0` by the place from its point nearest the face's middle, on a cylinder, cone,
-  extrusion or torus the curve's `u`. Where a cylinder's or cone's curves run nearly along its
-  rulings it is their `v`, and at each `v` the rate is `a cos u + b sin u + c`, zero at `u =
-  atan2(b, a) ± acos(−c / √(a² + b²))`: two curves. Its regions are bounded by the curves of the edges' planes carried
-  over, and the face's grazing curves where the span starts and ends; where the curve lies on the
-  face, the region is a swept face. It faces the way the face does, or the other way where the
-  curve's point drifts toward the side the face moves outward on (the outer side of a turn).
-
-A curve shared by two planes is one piece of the result, so the faces join by construction. The
-planes' regions are traced as the faces of a planar graph, each a loop with its inside on its
-left. Each plane's surface is the one map fitted once: a plane or an extrusion where the points lie
-on one, else the quintic B-spline interpolating a grid of them at the plane's own parameters
-(de Boor 1978),
-refined until it lies within a hundredth of `LINEAR` of the points between, so the plane's
-straight sides are exact parameter lines of it. Every other side is a curve whose points in the
-plane are known exactly, and its pcurve is the spline through them at the parameters of the edge's
-curve nearest their images, with points added where the surface over it strays from the curve by
-more than a quarter of `LINEAR`, each moved from the spline's by the least change that meets the
-curve (damped Gauss–Newton steps, Nocedal and Wright 2006, ch. 10), and kept on the plane's line
-where all its points lie on one. Projected instead, the curve's points land anywhere along a
-direction in which the map nearly drops rank, as where a grazing curve moves a thousandth as fast
-as the body. The caps are the body cut at the span's ends as for a steady motion.
-
-Where a face moves within its own surface for an instant (the sides of a key carried round an
-inflexion of its path), the side it carries outward turns over at once; the motion is cut there
-and each span's end reads the rate of change of the velocity instead. Where the boundary runs into
-itself, the span is the union of the body at its start with what each face sweeps where it moves
-outward (a point the body reaches is in it at the start, or was crossed by such a face), and
-where one of those runs into itself too, the union of the sweeps over its halves. A swept face
-whose map turns over inside it, past a cusp of the envelope, sends the span straight to that
-union. A torus grazes along two curves of `u`, `v = atan2(−a, b)` and half a turn on; at a place
-where both coefficients vanish it grazes along a whole meridian and its curves' `v` turns once
-round about the place, which is refused, as a sphere is. Two faces meeting smoothly along an edge
-graze along one curve there, which is one piece of both their planes. A region still far thinner
-in its plane than it is long is refused rather than fitted across.
+The [builder](../src/sweep/solid/carve/build.rs) orders curve ends around each corner and
+closes rings in sheet parameters, keeping track of turns across periodic seams. Both sides
+of an edge share its space curve. Where possible the builder keeps planes, cylinders,
+cones, spheres, tori, extrusions and revolutions. Otherwise it fits the surface over the
+exposed region. Some motions determine a whole section directly. For example, a full turn
+of a circular tube about a parallel axis carries its core over an annulus. Where the offset
+stays clear of the axis, the result has two plane faces and two half-torus walls.
 
 ### Carving
 
-Where the constructions above refuse a sweep, and before what each face sweeps is united where the
-body is found not to be convex and its velocity changes, the sweep is carved
-([`carve.rs`](../src/sweep/solid/carve.rs)); such a body's sweep is refused where
-the carve takes it and fails, and built from its faces where the carve does not take it.
-An octree parts the box the body passes through into
-cells that lie wholly inside the sweep, wholly outside, or on its wall, by how deep the body comes
-to hold each cell's center (Ilieş and Shapiro 1999; Sullivan, Erdim, Perry and Frisken 2012), and
-each wall cell is labeled by the face or edge of the body that forms the wall there. The labels say
-which sheets meet; the curves where they do are followed on the exact sheets by Newton's method,
-from corner to corner, the faces are fitted to the sheets within them, and the solid sewn from
-those is held against every cell: its boundary keeps out of the cells inside and outside, and
-each wall cell's center is as deep in it as in the sweep.
+The [independent check](../src/sweep/solid/carve/witness.rs) starts afresh from the body
+and motion. At a point `p` it asks how deep the body ever holds it:
+`D(p) = max over τ of depth(M(τ)⁻¹·p)` (Ilies and Shapiro 1999). Rigid motion preserves
+distances, so `D` changes by at most the distance between two points. A cell of half diagonal
+`r` with center depth greater than `r` is wholly inside; one below `−r` is wholly outside.
+The others are subdivided, with target side the least edge span divided by `2√3`.
+The check compares the solid against settled cells, wall-cell centers and points on the wall.
+Its volume must lie between the volume proved inside and that plus the volume of the wall
+cells, allowing the linear tolerance times the solid's area.
 
-The cells are sized by the body ([`sized.rs`](../src/sweep/solid/carve/sized.rs)): at first no
-larger than the narrowest thing its edges span over `√3`, parted further only where labels
-differ, and a solid is taken when cells of half that size lead to the same corners, curves and
-faces. No ball of radius a quarter of that narrowest thing then lies in the solid and outside the
-sweep, or the other way round. A pocket or a slit narrower than that, away from every cell's center
-and wall point, may go unseen.
-
-Refused are a body with a face that slides in its own curved surface throughout the motion, or in
-its own surface of any kind for an instant of it; one with a face, other than a ball's, that comes
-to a point; and a sweep one of whose faces would run round a pole or a whole period of its sheet.
+This check can miss a feature inside a wall cell that changes none of the tested distances
+or wall points. It does not prove that every component was found. A very short edge can
+also demand more cells than the check can handle. A failed check refuses the sweep.
 
 ## Sewing
 
