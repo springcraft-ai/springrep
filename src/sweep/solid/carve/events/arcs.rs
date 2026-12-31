@@ -154,28 +154,57 @@ impl PlacedStock<'_> {
     }
 }
 
+// Bound the change along a straight displacement of length <= reach
+// whose axial component is <= dx in magnitude. Split the axial rate
+// a into (a-k) charged against dx, and k combined with the transverse
+// rate b by Cauchy-Schwarz. Any k in [0,a] gives a bound, so rounding
+// in the proposed minimizer cannot invalidate it.
+fn cell_change(dx: Iv, reach: Iv, a: f64, b: f64) -> Option<f64> {
+    let p = Iv::point;
+    if !(dx.lo >= 0. && reach.lo >= 0. && a >= 0. && b >= 0.) {
+        return None;
+    }
+    let k = if dx.hi < reach.hi {
+        let ratio = dx.hi / reach.hi;
+        a.min(b * ratio / (1. - ratio * ratio).sqrt())
+    } else {
+        a
+    };
+    let norm = p(k).sqr().add(p(b).sqr());
+    let rate = p(norm.hi).sqrt()?;
+    let change = dx.mul(p(a).sub(p(k))).add(reach.mul(rate));
+    finite(change).then_some(change.hi)
+}
+
+#[test]
+fn a_cell_limits_axial_travel_even_on_a_steep_flank() {
+    let p = Iv::point;
+    // A displacement of length five along (4,3) attains 25.
+    // With the first coordinate capped at three, (3,4) attains 24.
+    for (dx, expected) in [(5., 25.), (3., 24.), (0., 15.)] {
+        let bound = cell_change(p(dx), p(5.), 4., 3.).unwrap();
+        assert!(bound >= expected && bound - expected < crate::tol::LINEAR);
+    }
+}
+
 impl Band {
-    // At fixed table angle the axial displacement is bounded by
-    // dx. Taper contributes to the change of radial offset but
-    // does not change the polar angle around the shaft.
     fn cell_bound(&self, dx: Iv, reach: Iv, floor: Iv, outside: bool) -> Option<Self> {
         let band = self;
         let p = Iv::point;
-        let offset = if self.taper == 0. {
-            reach
-        } else {
-            reach.add(dx.scale(self.taper.abs()))
-        };
-        let m = band.flanks[0][1].abs().max(band.flanks[1][1].abs());
-        let phase = dx
-            .div(p(band.rise))?
-            .add(reach.mul(floor.recip()?.add(p(m))));
-        let phase = if self.taper == 0. {
-            phase
-        } else {
-            phase.add(dx.scale(self.taper.abs()).scale(m))
-        };
-        let mut padded = band.offset([offset.hi, phase.hi], outside)?;
+        // In shaft coordinates the gradients of r and theta are
+        // orthogonal with lengths 1 and 1/r. Each flank tests
+        // x/rise - theta - m*(r-base-taper*x) against its intercept.
+        if floor.lo <= 0. {
+            return None;
+        }
+        let offset = cell_change(dx, reach, self.taper.abs(), 1.)?;
+        let mut phase = 0_f64;
+        for [_, m] in self.flanks {
+            let axial = p(self.rise).recip()?.add(p(m).scale(self.taper));
+            let transverse = floor.recip()?.sqr().add(p(m).sqr()).sqrt()?;
+            phase = phase.max(cell_change(dx, reach, axial.mag(), transverse.hi)?);
+        }
+        let mut padded = band.offset([offset, phase], outside)?;
         padded.along = if outside {
             band.along.spread(dx.hi)
         } else {

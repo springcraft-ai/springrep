@@ -15,6 +15,74 @@ enum LowerEnd {
 }
 
 impl Band {
+    // On the cylindrical tip put q=-t, Y=b-t, x²=rho²-Y²,
+    // a²=T²-t². The upper phase derivative in q there is
+    // F=(N-Y/rise)/x + m*t/T - a/T². As the section widens,
+    // F'=(rho²/rise-N*Y)/x³ + m/T + t/(a*T²).
+    // A change from negative to positive moves the maximum off
+    // the radial end when face_extrema has proved descending zeros.
+    // This concerns the uncut flank; time limits and adjacent
+    // periods can still hide it.
+    fn face_switch(&self, rho: f64, near: f64, ratio: Iv) -> Option<[Iv; 2]> {
+        let p = Iv::point;
+        let tip = p(self.base).add(p(self.across.hi));
+        let m = self.flanks[0][1];
+        if !(self.taper == 0.
+            && self.rise > 0.
+            && ratio.lo > 0.
+            && m > 0.
+            && rho > self.b
+            && self.b > tip.hi
+            && tip.lo > near
+            && near > 0.
+            && finite(ratio)
+            && finite(self.along))
+        {
+            return None;
+        }
+        let rr = p(rho).sqr();
+        let tt = tip.sqr();
+        let height = |t: Iv| tt.sub(t.sqr()).sqrt();
+        let mut span = Iv::new(0., tt.sub(p(near).sqr()).sqrt()?.lo);
+        let at = |t: Iv| {
+            let y = p(self.b).sub(t);
+            let x = rr.sub(y.sqr()).sqrt()?;
+            let a = height(t)?;
+            let f = ratio
+                .sub(y.div(p(self.rise))?)
+                .div(x)?
+                .add(t.scale(m).div(tip)?)
+                .sub(a.div(tt)?);
+            Some((x, y, a, f))
+        };
+        if !(at(p(0.))?.3.hi < 0. && at(p(span.hi))?.3.lo > 0.) {
+            return None;
+        }
+        for _ in 0..f64::MANTISSA_DIGITS {
+            let (x, y, a, _) = at(span)?;
+            let slope = rr
+                .div(p(self.rise))?
+                .sub(ratio.mul(y))
+                .div(x.sqr().mul(x))?
+                .add(p(m).div(tip)?)
+                .add(span.div(a.mul(tt))?);
+            if slope.lo <= 0. || !finite(slope) || !self.along.holds_inside(x) {
+                return None;
+            }
+            let mid = p(span.mid());
+            let root = mid.sub(at(mid)?.3.div(slope)?);
+            let next = span.meet(root)?;
+            let (x, y, sep, _) = at(next)?;
+            let width = |q: Iv| p(q.hi).sub(p(q.lo)).sqr();
+            let size = width(x).add(width(y)).add(width(sep));
+            if span.holds_inside(root) && size.hi <= p(crate::tol::LINEAR / 10.).sqr().lo {
+                return Some([next, sep]);
+            }
+            span = next;
+        }
+        None
+    }
+
     // Count candidates on the unclipped phase curves. The finite
     // motion can impose additional ends and another period can hide
     // the result. No derivative of the source fit is inferred here.
@@ -155,6 +223,29 @@ impl Band {
         }
         None
     }
+}
+
+#[test]
+fn the_upper_flank_leaves_the_tip_at_a_stationary_contact() {
+    let mut band = Band {
+        turns: 0,
+        b: 10.,
+        h: 0.,
+        along: Iv::new(0., 25.),
+        across: Iv::new(-1., 1.),
+        base: 4.,
+        taper: 0.,
+        rise: 1.,
+        flanks: [[-1., 4. / 15.], [1., -0.25]],
+    };
+    // t=3, a=4, Y=N=7, x=24. The remaining terms are both 4/25.
+    let ratio = Iv::point(7.);
+    let [t, a] = band.face_switch(25., 2., ratio).unwrap();
+    assert!(t.holds_inside(Iv::point(3.)) && a.holds_inside(Iv::point(4.)));
+    assert!(band.face_switch(25., 4.5, ratio).is_none());
+    assert!(band.face_switch(25., 2., Iv::point(20.)).is_none());
+    band.along.hi = 24.;
+    assert!(band.face_switch(25., 2., ratio).is_none());
 }
 
 #[test]
