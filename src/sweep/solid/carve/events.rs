@@ -1462,8 +1462,16 @@ fn construct(
                 S::line(p(0., h + r), p(0., -r), "axis"),
             ]);
             let section = crate::math::Frame::new(frame.origin, -frame.y, frame.x)?;
-            let swept =
+            let mut swept =
                 crate::sweep::revolve(&profile, &section, frame.origin, frame.z, TAU, feature)?;
+            // Both hemispheres come from the one face of the input
+            // ellipsoid. Its names may have changed since mapping.
+            let source = &body.face(body.face_ids().next().unwrap()).names;
+            for f in swept.face_ids().collect::<Vec<_>>() {
+                if matches!(swept.face(f).surface, Surface::Sphere(_)) {
+                    swept.set_face_names(f, source.clone());
+                }
+            }
             let whole = crate::edit::affine(&swept, &map)?;
             // Healing can move a trim, and a near similarity can
             // be replaced by a different map. Both invalidate the
@@ -1510,10 +1518,10 @@ fn construct(
             use std::f64::consts::{FRAC_PI_2, PI, TAU};
             let p = Vec2::new;
             let section = Profile::outline(vec![
-                S::line(p(lo, -r), p(hi, -r), "bottom"),
-                S::arc(p(hi, 0.), r, -FRAC_PI_2, PI, "outer"),
-                S::line(p(hi, r), p(lo, r), "top"),
-                S::arc(p(lo, 0.), r, FRAC_PI_2, PI, "inner"),
+                S::line(p(lo, -r), p(hi, -r), "side"),
+                S::arc(p(hi, 0.), r, -FRAC_PI_2, PI, "side"),
+                S::line(p(hi, r), p(lo, r), "side"),
+                S::arc(p(lo, 0.), r, FRAC_PI_2, PI, "side"),
             ]);
             let whole =
                 crate::sweep::revolve(&section, &frame, frame.origin, frame.y, TAU, feature)?;
@@ -1705,12 +1713,18 @@ mod event_tests {
         use std::f64::consts::PI;
         let center = V::new(1., -2., 0.5);
         let axes = V::new(2., 1.5, 1.);
-        let body =
+        let mut body =
             crate::primitive::ellipsoid(&Frame::WORLD.translated(center), axes, "oval").unwrap();
+        let face = body.face_ids().next().unwrap();
+        body.set_face_names(face, [crate::topo::FaceName::new("tool", "skin")].into());
         for d in [V::new(1., -3., 2.), V::new(-4., 1., 3.)] {
             let motion = Motion::Slide(d);
             let b = sweep(&Ctx::NONE, &body, &motion, "slide", &mut Report::default()).unwrap();
             assert_eq!(check::check(&b), []);
+            assert_eq!(
+                b.name_counts(),
+                [("tool.skin".into(), 2), ("slide.side".into(), 1)].into()
+            );
             let length = V::new(d.x / axes.x, d.y / axes.y, d.z / axes.z).norm();
             let want = PI * (4. / 3. + length) * axes.x * axes.y * axes.z;
             let got = crate::measure::volume(&b);
@@ -1851,6 +1865,7 @@ mod event_tests {
             )
             .unwrap();
             assert_eq!(check::check(&b), []);
+            assert_eq!(b.name_counts(), [("turn.side".into(), 4)].into());
             // Pappus applied to the section and to its perimeter.
             let path = TAU * d.max(4.);
             let length = 2. * d.min(4.);
