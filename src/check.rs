@@ -503,8 +503,9 @@ fn depth(b: &Brep, fa: FaceId, fb: FaceId) -> f64 {
 }
 
 /// The vertices of either of two faces that lie inside the other, each with the face it lies in
-/// and its place there in the face's parameters, where the two meet at those points alone and touch there, as a cone's tip rests on a wall;
-/// empty where they meet anywhere else. The faces are searched as two that share the vertices
+/// and its place there in the face's parameters, where the two meet at those points alone and
+/// touch there, as a cone's tip rests on a wall; empty where they meet anywhere else. The faces
+/// are searched as two that share the vertices
 /// are: then no edge of either may meet the other, nor a curve of their surfaces' intersection
 /// run inside both. The faces round such a vertex are a fan that leaves the other face to one side
 /// of it, all of it, as two that follow each other round it share an edge.
