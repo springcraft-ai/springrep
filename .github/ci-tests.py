@@ -21,8 +21,9 @@ import time
 # single-thread seconds. Total weight balances shards; max test weight launches the
 # longest work first inside a shard. Unlisted suites default to (1, 1).
 SUITES = {
+    "sweep_seam_graze": (75, 20),
     "crowned_bar_rounds": (74, 38),
-    "tumbling": (68, 20),
+    "tumbling": (68, 43),
     "wheelhouse_eaves": (55, 28),
     "sweeps": (51, 50),
     "crossed_rim_rounds": (32, 14),
@@ -41,32 +42,17 @@ SUITES = {
 # Slowest unit tests in src/lib.rs in approximate single-thread seconds so library
 # shards balance evenly and launch their longest tests first without collisions.
 LIB_TESTS = {
-    "step::tests::a_face_round_more_than_a_turn_of_its_surface_is_written_as_two_within_one_each": 30.0,
     "blend::prism::tests::a_top_loop_whose_corners_are_tighter_than_the_ball_is_rounded_outright_as_the_general_fillet_rounds_it": 16.0,
-    "sweep::solid::moving::tests::no_moving_candidate_face_holds_a_fold_inside_it": 14.0,
-    "sweep::solid::tests::a_leaning_v_wheel_turned_a_whole_turn_cuts_a_rod_as_its_near_part_does": 14.0,
-    "sweep::solid::trim::tests::trimmed_thin_near_orthogonal_tumbling_torus": 14.0,
-    "sweep::solid::trim::tests::a_trimmed_sweep_is_the_one_the_plain_searches_trim": 14.0,
-    "sweep::solid::trim::tests::trimmed_thick_near_orthogonal_tumbling_torus": 13.0,
     "edit::offset_convex::tests::an_elliptic_cylinder_s_pipe_rounds_are_named_by_its_rims": 12.0,
-    "sweep::solid::trim::tests::a_ball_screwed_round_a_helix_tighter_than_itself_is_trimmed_where_it_folds": 11.0,
-    "sweep::solid::tests::a_tumbling_cube_is_bounded_where_the_cube_never_holds_a_point": 11.0,
     "sheet::tests::a_rounded_thicken_follows_bowed_loft_walls": 11.0,
     "ctx::tests::an_operation_canceled_part_way_then_run_again_gives_what_it_gives_alone": 11.0,
-    "step::tests::a_solid_cut_for_writing_then_renamed_writes_its_new_names": 10.0,
-    "sweep::solid::trim::tests::trimmed_tumbling_cube": 10.0,
-    "sweep::solid::tests::a_ring_whose_fold_bends_near_where_the_motion_starts_is_bounded_where_it_never_holds_a_point": 10.0,
     "ctx::tests::an_offset_canceled_at_any_poll_is_canceled_or_the_plain_offset": 9.0,
-    "sweep::solid::tests::a_sweep_built_on_orbits_is_the_one_built_on_traces": 9.0,
-    "sweep::solid::tests::a_tumbled_cone_is_bounded_where_it_never_holds_a_point": 9.0,
-    "sweep::solid::tests::a_tumbled_cone_drawn_along_its_seam_is_bounded_where_it_never_holds_a_point": 8.0,
     "blend::rolling::tests::a_round_whose_edge_curls_past_its_end_runs_on_straight_as_before": 8.0,
     "blend::rolled_mixed::tests::a_leaning_rod_s_foot_round_crosses_from_a_plane_wall_onto_a_cylindrical_deck": 8.0,
     "step::twin_tests::a_read_canceled_at_any_poll_is_canceled_or_the_plain_read": 8.0,
-    "sweep::solid::tests::a_cylinder_tumbled_from_along_its_seam_is_bounded_where_it_never_holds_a_point": 7.0,
-    "sweep::solid::tests::a_ring_whose_folds_cross_its_seam_round_the_tube_is_bounded_where_it_never_holds_a_point": 7.0,
-    "sweep::solid::tests::a_tumbling_torus_keeps_its_pcurves_on_its_sheets": 7.0,
-    "step::tests::edges_along_a_curve_that_crosses_itself_are_written_over_their_own_ranges": 4.0,
+    "ctx::tests::a_solid_sweep_canceled_at_any_poll_is_canceled_or_the_plain_sweep": 4.0,
+    "step::tests::a_tilted_ring_cut_round_trips": 2.0,
+    "sweep::solid::carve::tests::hard::a_contact_divided_out_near_itself_leaves_no_rounding": 2.0,
 }
 DEFAULT_LIB_WEIGHT = 0.08
 

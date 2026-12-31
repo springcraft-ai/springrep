@@ -53,6 +53,10 @@ use crate::{
     tol,
 };
 
+include!("cap_span.rs");
+include!("great.rs");
+include!("contact_order.rs");
+
 /// The coordinates a box of the prism is in, besides `τ`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Chart {
@@ -100,15 +104,6 @@ pub(crate) struct Sheet {
     pub steepest: bool,
 }
 
-impl Sheet {
-    /// How far the point `p` of the chart and τ lies outside the box, by the coordinate it is
-    /// furthest out in: zero in the box.
-    pub(crate) fn beyond(&self, p: [f64; 3]) -> f64 {
-        let nearest = |k: usize| p[k].clamp(self.lo[k], self.hi[k]);
-        (0..3).fold(0.0, |most, k| (p[k] - nearest(k)).abs().max(most))
-    }
-}
-
 /// The funnel of a face over a span of the motion, as boxes of the prism: every zero of `f` in
 /// the prism lies in a [`Sheet`].
 #[derive(Clone, Debug, Default)]
@@ -154,6 +149,16 @@ pub(crate) fn bounded(motion: &Motion, span: (f64, f64)) -> bool {
 /// extrusion of a spline curve: the curve's net along `u`, and along `v` the line of degree one
 /// from `v₀` to `v₁`.
 pub(crate) fn spline_form(surface: &Surface, uv: (Vec2, Vec2)) -> Option<NurbsSurface> {
+    extrusion_form(surface, uv, false)
+}
+
+// A curvature bound may use the entire periodic net, including its
+// seam. Funnel cells instead need the lifts of the face's own trims.
+pub(super) fn extrusion_form(
+    surface: &Surface,
+    uv: (Vec2, Vec2),
+    whole: bool,
+) -> Option<NurbsSurface> {
     let Surface::Extrusion(e) = surface else {
         return None;
     };
@@ -165,7 +170,7 @@ pub(crate) fn spline_form(surface: &Surface, uv: (Vec2, Vec2)) -> Option<NurbsSu
                 n.control_points().to_vec(),
                 n.weights().map(<[f64]>::to_vec),
             ),
-            Curve::BSpline(b) if !b.is_periodic() => (
+            Curve::BSpline(b) if !b.is_periodic() || whole => (
                 b.degree(),
                 b.knots().to_vec(),
                 b.control_points().to_vec(),
@@ -886,6 +891,48 @@ fn mag(n: &Net) -> f64 {
 fn mag_d(n: &Net, across_u: bool) -> f64 {
     let (lo, hi) = n.derivative_range(across_u);
     lo.abs().max(hi.abs())
+}
+
+/// Check the oriented tangent planes across a clamped v seam. On
+/// each common u span the ends of W·N' are polynomial normals with
+/// positive scale. Bound tan of their angle by the cross product
+/// over a strictly positive lower bound on the dot product.
+pub(super) fn aligned_ends(s: &NurbsSurface) -> bool {
+    let (lo, hi) = s.domain().1;
+    let pieces = s.beziers();
+    let end = |p: &crate::geom::Bezier, last: bool| {
+        Some(Nets::of(p)?.a.map(|n| {
+            let j = if last { n.cols - 1 } else { 0 };
+            Net {
+                rows: n.rows,
+                cols: 1,
+                c: (0..n.rows).map(|i| n.at(i, j)).collect(),
+            }
+        }))
+    };
+    let mut count = 0;
+    for a in pieces.iter().filter(|p| p.lo.y == lo) {
+        let Some(b) = pieces
+            .iter()
+            .find(|p| p.hi.y == hi && p.lo.x == a.lo.x && p.hi.x == a.hi.x)
+        else {
+            return false;
+        };
+        let (Some(x), Some(y)) = (end(a, false), end(b, true)) else {
+            return false;
+        };
+        let dot = x[0]
+            .times(&y[0])
+            .plus(&x[1].times(&y[1]))
+            .plus(&x[2].times(&y[2]));
+        let least = dot.range().0;
+        let [i, j, k] = cross_nets(&x, &y).each_ref().map(mag);
+        if !(least > 0. && i.hypot(j).hypot(k) <= tol::ANGULAR * least) {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
 }
 
 impl Nets {
@@ -1797,6 +1844,21 @@ fn zeros(
             if whole { u } else { u.clamp(us.0, us.1) },
             p[1].clamp(span.0, span.1),
         );
+        let mut tau = tau;
+        if inside {
+            for end in [span.0, span.1] {
+                if tau == end || tight[1].lo > end || tight[1].hi < end {
+                    continue;
+                }
+                let (at, _) = rate(tight[0], Iv::new(end, end));
+                if (tau - end).abs() <= f64::EPSILON * full[1]
+                    && tight[1].hi - tight[1].lo <= 1e-12 * full[1]
+                    && at.iter().all(|x| x.lo <= 0. && x.hi >= 0.)
+                {
+                    tau = end;
+                }
+            }
+        }
         // Round a whole turn `u` and `u + 2π` are one meridian.
         let apart = |a: f64, b: f64| {
             let d = (a - b).abs();
