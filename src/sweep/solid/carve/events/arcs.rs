@@ -5,6 +5,67 @@ struct Arcs {
     possible: Vec<Iv>,
 }
 
+#[derive(Clone, Copy)]
+enum Crossing {
+    FirstTouch,
+    Angular { right: bool },
+}
+
+impl PlacedStock<'_> {
+    // Bound a change of cutter occupancy within LINEAR of every
+    // placed image of this contact. Keep the union of all finite turns
+    // on one real interval so a different placement can bury it.
+    // This brackets a crossing; it does not count the roots inside.
+    fn exposed(&self, rho: f64, z: f64, angle: Iv, crossing: Crossing) -> Option<()> {
+        let p = Iv::point;
+        if !finite(angle) || !rho.is_finite() || rho <= 0. || !z.is_finite() {
+            return None;
+        }
+        let r = rho.min(self.radius);
+        let h = z.clamp(self.heights.lo, self.heights.hi);
+        let room = p(crate::tol::LINEAR)
+            .sub(p(p(rho).sub(p(r)).mag()))
+            .sub(p(p(z).sub(p(h)).mag()))
+            .lo;
+        if room <= 0. {
+            return None;
+        }
+        let mut bounds = p(*self.shifts.first()?);
+        for &shift in self.shifts {
+            bounds = bounds.hull(p(shift));
+        }
+        let delta = p(room).div(p(r))?.lo;
+        let window = angle.add(bounds).spread(delta).spread(delta);
+        let probe = |a: Iv, arcs: &Arcs, inside: bool| {
+            self.shifts.iter().all(|&shift| {
+                let image = a.add(p(shift));
+                window.holds_inside(image)
+                    && if inside {
+                        arcs.removed.iter().any(|arc| arc.holds_inside(image))
+                    } else {
+                        arcs.possible.iter().all(|arc| arc.meet(image).is_none())
+                    }
+            })
+        };
+        let hit = match crossing {
+            Crossing::FirstTouch => {
+                let low = p(r).sub(p(room)).hi;
+                let high = p(r).add(p(room)).lo;
+                low < r
+                    && high > r
+                    && probe(angle, &self.arcs(low, h, window)?, false)
+                    && probe(angle, &self.arcs(high, h, window)?, true)
+            }
+            Crossing::Angular { right } => {
+                let arcs = self.arcs(r, h, window)?;
+                let step = p(if right { delta } else { -delta });
+                probe(angle.sub(step), &arcs, true) && probe(angle.add(step), &arcs, false)
+            }
+        };
+        hit.then_some(())
+    }
+}
+
 impl Arcs {
     // Bracket both ends of every cut, in increasing azimuth. The
     // window must start and end in clear material. Each possible

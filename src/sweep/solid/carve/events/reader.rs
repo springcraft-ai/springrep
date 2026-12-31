@@ -376,6 +376,7 @@ fn ring(
                     return None;
                 }
                 let matched = wall.candidate(axis, base, slope, rise, corners, tol::LINEAR)?;
+                matched.section_direction(ends, corners)?;
                 let (i, rev) = (matched.index, matched.reversed);
                 if labels[i].replace(f).is_some() {
                     return None;
@@ -485,8 +486,13 @@ fn ring(
         return None;
     }
     for (i, face) in labels.into_iter().enumerate() {
-        let mut seen = [false; 4];
-        for &id in &body.lp(body.face(face?).loops[0]).coedges {
+        let mut order = [None; 4];
+        for (position, &id) in body
+            .lp(body.face(face?).loops[0])
+            .coedges
+            .iter()
+            .enumerate()
+        {
             let co = body.coedge(id);
             let other = body.coedge(body.partner(id)?);
             if other.reversed == co.reversed {
@@ -504,10 +510,16 @@ fn ring(
             } else {
                 2 + caps.iter().position(|&x| x == Some(mate))?
             };
-            if seen[j] {
+            if order[j].replace(position).is_some() {
                 return None;
             }
-            seen[j] = true;
+        }
+        // Follow the first rail backwards to the low end, then
+        // the second forwards to the high end. This fixes the
+        // succession of the four sides through their shared edges.
+        let start = order[0]?;
+        if order != [0, 2, 1, 3].map(|offset| Some((start + offset) % 4)) {
+            return None;
         }
     }
     Some(section)

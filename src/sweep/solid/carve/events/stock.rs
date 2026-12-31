@@ -5,6 +5,7 @@ struct PlacedStock<'a> {
     path: [[f64; 2]; 2],
     shifts: &'a [f64],
     radius: f64,
+    band: Band,
     inner: Band,
     outer: Band,
     displacement: [Iv; 2],
@@ -122,6 +123,7 @@ impl<'a> PlacedStock<'a> {
             path,
             shifts,
             radius,
+            band,
             inner,
             outer,
             displacement,
@@ -222,6 +224,50 @@ fn placed_turns_bound_the_cut_on_both_sides_of_first_touch() {
     // Half a shaft turn puts the centre of the outermost arc
     // directly below the shaft. No pose reaches a smaller radius.
     let first = 20. - 6.25;
+    // Propose the contact on the inferred band; compare the
+    // resulting points to the original profile independently.
+    let touch = stock.band.b - (stock.band.base + stock.band.across.hi);
+    assert!(stock.spacing::<1>().is_none());
+    let spacing = stock.spacing::<9>().unwrap();
+    assert!(spacing.into_iter().all(usize::is_power_of_two));
+    assert!(stock.flanks::<4>([super::super::MOST, 1]).is_none());
+    assert!(stock.rim_candidate::<4>([0, 1]).is_none());
+    let sectors = stock.flanks::<4>([1, 1]).unwrap();
+    assert_eq!(sectors.len(), shifts.len());
+    for sector in sectors {
+        for pair in sector.as_chunks::<2>().0 {
+            for t in [0., 1. / 3., 2. / 3., 1.] {
+                let q = pair[0].eval(0., t);
+                assert!(
+                    ((20. - q.x.hypot(q.y)).hypot(q.z - 1.) - 6.25).abs()
+                        < crate::tol::LINEAR / 10.
+                );
+                assert!(pair[0].eval(1., t).dist(pair[1].eval(0., t)) < crate::tol::LINEAR / 10.);
+            }
+        }
+    }
+    assert!(stock.flank_rows(1., true, &[0., 0.5, 0.5, 1.]).is_none());
+    for right in [true, false] {
+        let [radial, stationary] = stock.flank_rows(1., right, &[0., 0.5, 1.]).unwrap();
+        assert_eq!(radial[2], stationary[0]);
+        for point in &stationary[2] {
+            assert!((point.x.hypot(point.y) - 16.).abs() < crate::tol::LINEAR / 10.);
+        }
+        let row = stock
+            .contact_row(touch, 1., right, Site::Tip(TipEvent::Tangent))
+            .unwrap();
+        assert_eq!(row.len(), shifts.len());
+        let phase = 1.1 - 1.25 * 0.375;
+        let centre = TAU / 4. - TAU / 30.;
+        for (j, pt) in row.iter().enumerate() {
+            let turn =
+                centre + TAU * j as f64 / 15. + if right { phase / 15. } else { -phase / 15. };
+            assert!(
+                pt.dist(V::new(first * turn.cos(), first * turn.sin(), 1.))
+                    < crate::tol::LINEAR / 10.
+            );
+        }
+    }
     let seam = TAU / 4. - TAU / 30.;
     let window = Iv::new(seam - TAU, seam);
     let r = first + crate::tol::LINEAR;
@@ -229,8 +275,35 @@ fn placed_turns_bound_the_cut_on_both_sides_of_first_touch() {
     assert!(arcs.fronts(r, window).is_none());
     let clear = window.add(p(TAU / 30.));
     let mid = first + 0.5;
+    stock
+        .exposed(first, 1., p(seam), Crossing::FirstTouch)
+        .unwrap();
+    assert!(
+        stock
+            .exposed(first, 1., p(seam + TAU / 30.), Crossing::FirstTouch)
+            .is_none()
+    );
+    assert!(
+        stock
+            .exposed(mid, 1., p(seam), Crossing::FirstTouch)
+            .is_none()
+    );
     let mut placed = stock.arcs(mid, 1., clear).unwrap();
     let ends = placed.fronts(mid, clear).unwrap();
+    let [left, right] = *ends
+        .iter()
+        .find(|[l, h]| l.hi < seam && h.lo > seam)
+        .unwrap();
+    for (angle, right) in [(left, false), (right, true)] {
+        stock
+            .exposed(mid, 1., angle, Crossing::Angular { right })
+            .unwrap();
+        assert!(
+            stock
+                .exposed(mid, 1., angle, Crossing::Angular { right: !right })
+                .is_none()
+        );
+    }
     assert_eq!(ends.len(), shifts.len());
     for [left, right] in ends {
         assert!(left.hi < right.lo);
@@ -284,6 +357,14 @@ fn placed_turns_bound_the_cut_on_both_sides_of_first_touch() {
     let inside = p(first - 1.).spread(pad);
     assert_eq!(probes.cell(inside, height, &uncut), Some([1, 0]));
     assert!(probes.cell(radial, height, &uncut).is_none());
+    let candidate = stock.rim_candidate::<9>(spacing).unwrap();
+    // Per sector: two radial and two stationary flanks, the root
+    // torus and the remaining rim. The two end planes are shared.
+    assert_eq!(candidate.face_ids().count(), 6 * shifts.len() + 2);
+    let result = crate::rays::Rays::new(&candidate).unwrap();
+    assert_eq!(probes.cell(inside, height, &result), Some([1, 0]));
+    let [kept, removed] = probes.cell(radial, height, &result).unwrap();
+    assert!(kept >= shifts.len() && removed >= shifts.len());
     assert!(!cuts.removed.is_empty());
     for &span in &cuts.removed {
         assert!(probes.sample(radial, height, span, true).is_some());

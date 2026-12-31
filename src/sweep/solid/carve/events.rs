@@ -2,6 +2,8 @@
 #[cfg(test)]
 mod cutting;
 #[cfg(test)]
+mod grid;
+#[cfg(test)]
 mod phase;
 #[cfg(test)]
 mod shaft;

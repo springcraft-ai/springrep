@@ -301,6 +301,12 @@ fn a_radial_switch_can_land_on_either_motion_end() {
     for (path, right, finish) in [(start, true, false), (end, false, true)] {
         let root = band.switch_height(heights, path, right, 0, finish).unwrap();
         assert!(root.holds_inside(Iv::point(1.)));
+        let near = Iv::point(1.).spread(crate::tol::LINEAR.sqrt());
+        let seams = band.end_crossings(16., near, path, right, finish).unwrap();
+        assert_eq!(seams.stationary, if right { 1 } else { -1 });
+        assert_eq!(seams.pair, 0);
+        assert!(seams.switch.holds_inside(Iv::point(1.)));
+        assert!(band.end_crossings(15., near, path, right, finish).is_none());
         let contact = band
             .tip_contact(root, path, right, TipEvent::Switch)
             .unwrap();
@@ -328,6 +334,46 @@ fn a_radial_switch_can_land_on_either_motion_end() {
             1.25 * 0.375 - 1.1
         };
         assert!(image.interior && image.turn == 0);
+        let cycle = [[0., TAU], [0., -TAU / 15.]];
+        let tangent = || Site::Tip(TipEvent::Tangent);
+        let (_, angle) = band.site(cycle, right, 1., 13.75, tangent()).unwrap();
+        assert_eq!(angle, image.angle);
+        assert!(band.site(path, right, 1., 13.75, tangent()).is_none());
+        assert!(
+            band.site(cycle, right, 1., 13.75 + crate::tol::LINEAR, tangent())
+                .is_none()
+        );
+        let switch = Site::Tip(TipEvent::Switch);
+        assert!(
+            band.site(cycle, right, 1., k.hypot(13.75), switch)
+                .is_some()
+        );
+        // Half the switch's axial distance lies on the radial branch.
+        let x = if right { k / 2. } else { -k / 2. };
+        let rho = x.hypot(13.75);
+        let alpha = 13.75_f64.atan2(x);
+        let regular = |radial| Site::Regular { alpha, radial };
+        let (_, world) = band.site(cycle, right, 1., rho, regular(true)).unwrap();
+        let phi = alpha - (TAU / 2. - x - phase) / 15.;
+        assert!(world.holds_inside(Iv::point(phi)));
+        if right {
+            // Start in the preceding material interval. Its clipped
+            // radial end has the same alpha as the later flank.
+            let a = TAU / 2. - x - TAU;
+            let path = [[a, a + TAU], cycle[1]];
+            let projected = band
+                .projected(rho, 1., path, crate::tol::LINEAR / 10., super::super::MOST)
+                .unwrap();
+            assert!(
+                projected
+                    .ends
+                    .iter()
+                    .any(|e| e.right && e.owners[2] && encloses(e.alpha, Iv::point(alpha)))
+            );
+            let (spin, _) = band.site(path, true, 1., rho, regular(true)).unwrap();
+            assert!(spin.holds_inside(Iv::point(TAU / 2. - x - phase)));
+        }
+        assert!(band.site(cycle, right, 1., rho, regular(false)).is_none());
         assert!(
             image
                 .angle

@@ -85,11 +85,47 @@ impl Section {
         {
             return None;
         }
+        band.section_window(radial.hi, phase.hi)?;
         Some([radial.hi, phase.hi])
     }
 }
 
 impl Band {
+    // Work in (phase, radial offset) at fixed x. Seek a common
+    // interior ray and a cut outside all four sides, including
+    // their connectors to the shared edges. An angular width less
+    // than a turn at each radius alone does not give such a cut.
+    //
+    // The radial sides stay below and above the middle level, the
+    // flanks left and right of the ray. Each corner connector stays
+    // in both adjacent half planes. Contract it to the corresponding
+    // vertex while moving each side linearly to its comparison side.
+    // This preserves one positive winding about the middle point.
+    // The same homotopy avoids every point strictly inside the inner
+    // band or outside the outer one: each swept strip is confined by
+    // the corresponding affine inequality with the error added.
+    fn section_window(&self, radial: f64, phase: f64) -> Option<Iv> {
+        let p = Iv::point;
+        let offsets = self.across.spread(radial);
+        let [left, right] = self
+            .flanks
+            .map(|[a, b]| p(a).add(offsets.scale(b)).spread(phase));
+        let width = right.sub(left);
+        let mid = p(self.across.mid());
+        if !(radial >= 0.
+            && phase >= 0.
+            && finite(left)
+            && finite(right)
+            && width.lo > 0.
+            && width.hi < TAU.next_down()
+            && p(self.across.lo).spread(radial).hi < mid.lo
+            && p(self.across.hi).spread(radial).lo > mid.hi)
+        {
+            return None;
+        }
+        Some(Iv::new(left.hi, right.lo))
+    }
+
     // The stock stays in these radial and height intervals through
     // every table turn. Require clearance from both finite end collars
     // before applying the fixed-x comparison. Support::gap includes
@@ -179,4 +215,28 @@ impl Band {
             Section { errors, rounding },
         ))
     }
+}
+
+#[test]
+fn one_section_ray_must_clear_all_corner_joins() {
+    let mut band = Band {
+        turns: 0,
+        b: 10.,
+        h: 0.,
+        along: Iv::new(0., 1.),
+        base: 3.,
+        rise: 1.,
+        taper: 0.,
+        across: Iv::new(-1., 1.),
+        flanks: [[-1., 0.5], [1., 0.5]],
+    };
+    let e = crate::tol::LINEAR;
+    let ray = band.section_window(e, e).unwrap();
+    assert!(ray.holds_inside(Iv::point(0.)));
+    assert!(band.section_window(1., e).is_none());
+    // Each fixed-radius section is still two radians wide.
+    band.flanks = [[-1., 1.], [1., 1.]];
+    assert!(band.section_window(e, e).is_none());
+    band.flanks = [[-TAU / 2., 0.], [TAU / 2., 0.]];
+    assert!(band.section_window(e, e).is_none());
 }

@@ -18,6 +18,100 @@ struct MatchedWall {
     errors: [f64; 2],
 }
 
+impl MatchedWall {
+    // At fixed x, use (w,d) = (x/rise - theta, r - base - slope*x).
+    // Require the actual side to turn strictly about the comparison
+    // quadrilateral's centre, including either limit at a knot.
+    // The short joins between different charts are separate.
+    fn section_direction(&self, ends: Iv, corners: [[f64; 2]; 4]) -> Option<()> {
+        let s = &self.model;
+        let p = Iv::point;
+        let [error, speed] = self.errors.map(p);
+        let rise = p(s.rise);
+        let advance = rise.scale(s.rate).sub(speed);
+        let [[d, w], [f, v]] = s.rails;
+        let dw = p(v).sub(p(w));
+        let dd = p(f).sub(p(d));
+        let r = p(s.base)
+            .add(ends.spread(error.hi).scale(s.slope))
+            .add(Iv::new(d, f));
+        let lower = r.sub(error);
+        if !(advance.lo > 0. && lower.lo > 0. && rise.lo > 0.) {
+            return None;
+        }
+        // u runs from rail to rail, t along the screw. At fixed x,
+        // t' = -X_u/X_t. The error in X_u is at most the sum of
+        // the two rail errors. Hence |rise*(rate*t'+dw)| <= e.
+        let time = rise.scale(dw.mag()).add(error.scale(2.)).div(advance)?;
+        let e = error.scale(2.).add(time.mul(speed));
+        let dr = e.scale(s.slope.abs()).add(e);
+        let tangent = e.add(e.mul(r).div(rise)?).add(error.scale(dw.mag()));
+        // Compare the transverse velocity with (dd,-dw*radius).
+        // The rotation of the radial frame is at most error/lower
+        // by integration of the angular gradient along the gap.
+        let rotate = p(dd.mag())
+            .add(dr)
+            .add(r.add(error).scale(dw.mag()))
+            .add(tangent)
+            .mul(error)
+            .div(lower)?;
+        let radial = dr.add(rotate);
+        let angular = tangent.add(rotate).div(lower)?;
+        let pos_d = error.add(error.scale(s.slope.abs()));
+        let pos_w = error.div(rise)?.add(error.div(lower)?);
+        let centre = |i: usize| {
+            corners
+                .iter()
+                .fold(Iv::ZERO, |a, c| a.add(p(c[i])))
+                .scale(0.25)
+        };
+        let (a, b) = (centre(0), centre(1));
+        let (x, y) = (p(w).sub(b), p(d).sub(a));
+        let det = x.mul(dd).sub(y.mul(dw));
+        let oriented = if self.reversed { det.scale(-1.) } else { det };
+        // The comparison determinant is constant along a segment.
+        let loss = pos_w
+            .scale(dd.mag())
+            .add(pos_d.scale(dw.mag()))
+            .add(radial.mul(p(x.hull(p(v).sub(b)).mag()).add(pos_w)))
+            .add(angular.mul(p(y.hull(p(f).sub(a)).mag()).add(pos_d)));
+        (bounded(oriented) && bounded(loss) && oriented.lo > loss.hi).then_some(())
+    }
+}
+
+#[test]
+fn a_section_turns_about_its_centre_on_either_chart_orientation() {
+    let corners = [[-1., 2.], [-1., 4.], [1., 3.5], [1., 2.5]];
+    let ends = Iv::new(-1., 1.);
+    for i in 0..4 {
+        let mut side = MatchedWall {
+            index: i,
+            reversed: false,
+            reach: 0.,
+            errors: [tol::LINEAR; 2],
+            model: Spiral {
+                axis: Vec3::ZERO,
+                base: 4.,
+                slope: 0.25,
+                rise: 2.,
+                rails: [corners[i], corners[(i + 1) % 4]],
+                start: 0.,
+                rate: 0.5,
+            },
+        };
+        side.section_direction(ends, corners).unwrap();
+        side.model.rails.swap(0, 1);
+        assert!(side.section_direction(ends, corners).is_none());
+        side.reversed = true;
+        side.section_direction(ends, corners).unwrap();
+        side.errors[1] = 1.;
+        assert!(side.section_direction(ends, corners).is_none());
+        side.errors = [0., 0.];
+        side.model.rails = [[-1., 3.], [1., 3.]];
+        assert!(side.section_direction(ends, corners).is_none());
+    }
+}
+
 impl Wall<'_> {
     // On each knot span interpolate the difference at eight Chebyshev
     // roots. The spline contributes no eighth derivative. The norm of
