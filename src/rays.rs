@@ -275,6 +275,7 @@ impl Seeds {
             boxes.push(bb);
             cells.push((f, Cell::Tri(tri)));
         }
+        Self::add_patch_boxes(b, &mut cells, &mut boxes, &mut reach);
         let deflection = options.linear;
         Ok(Arc::new(Seeds {
             cells,
@@ -313,16 +314,7 @@ impl Seeds {
             reach.add(q);
         }
         let mut boxes = tree.boxes().to_vec();
-        for f in b.face_ids() {
-            if let Surface::Nurbs(ns) = &b.face(f).surface {
-                for piece in ns.beziers().iter() {
-                    let bb = piece.bbox();
-                    reach.union(&bb);
-                    boxes.push(bb);
-                    cells.push((f, Cell::Box(bb)));
-                }
-            }
-        }
+        Self::add_patch_boxes(b, &mut cells, &mut boxes, &mut reach);
         let tree = if boxes.len() == tree.boxes().len() {
             tree
         } else {
@@ -337,6 +329,27 @@ impl Seeds {
             reach,
             convex: OnceLock::new(),
         }))
+    }
+
+    // A folded patch can leave the mesh's deflection band. Its Bézier
+    // hull still bounds every crossing, including on a solid where
+    // other faces have exact boxes and only some faces were meshed.
+    fn add_patch_boxes(
+        b: &Brep,
+        cells: &mut Vec<(FaceId, Cell)>,
+        boxes: &mut Vec<Aabb>,
+        reach: &mut Aabb,
+    ) {
+        for f in b.face_ids() {
+            if let Surface::Nurbs(ns) = &b.face(f).surface {
+                for piece in ns.beziers().iter() {
+                    let bb = piece.bbox();
+                    reach.union(&bb);
+                    boxes.push(bb);
+                    cells.push((f, Cell::Box(bb)));
+                }
+            }
+        }
     }
 }
 
@@ -2048,6 +2061,14 @@ mod tests {
         let has_box = hybrid_cells.iter().any(|(_, c)| matches!(c, Cell::Box(_)));
         let has_tri = hybrid_cells.iter().any(|(_, c)| matches!(c, Cell::Tri(_)));
         assert!(has_box && has_tri, "expected hybrid box+tri seeds");
+        for f in mixed.face_ids() {
+            if let Surface::Nurbs(s) = &mixed.face(f).surface {
+                let boxes = hybrid_cells
+                    .iter()
+                    .filter(|(id, c)| *id == f && matches!(c, Cell::Box(_)));
+                assert_eq!(boxes.count(), s.beziers().len());
+            }
+        }
         assert!(
             hybrid_cells.len() < meshed.seeds().cells.len(),
             "expected fewer hybrid cells ({}) than meshed ({})",
