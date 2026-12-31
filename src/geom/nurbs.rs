@@ -1155,41 +1155,35 @@ fn bernstein_val_der(len: usize, x: f64, val: &mut [f64; M], der: &mut [f64; M])
     }
 }
 
-/// The matrix that turns a polynomial's values at `0, 1/n, …, 1` into its Bézier coefficients.
-fn bernstein_from_values(n: usize) -> Vec<Vec<f64>> {
-    let binomial = |k: usize| (0..k).fold(1.0, |b, i| b * (n - i) as f64 / (i + 1) as f64);
-    let size = n + 1;
-    // Each row: the Bernstein functions at one node, then that row of the identity.
-    let mut m: Vec<Vec<f64>> = (0..size)
-        .map(|j| {
-            let s = j as f64 / n.max(1) as f64;
-            let mut row: Vec<f64> = (0..size)
-                .map(|k| binomial(k) * s.powi(k as i32) * (1.0 - s).powi((n - k) as i32))
-                .collect();
-            row.extend((0..size).map(|k| if k == j { 1.0 } else { 0.0 }));
-            row
-        })
-        .collect();
-    for col in 0..size {
-        let pivot = (col..size)
-            .max_by(|&a, &b| m[a][col].abs().total_cmp(&m[b][col].abs()))
-            .expect("a row is left");
-        m.swap(col, pivot);
-        let by = m[col].clone();
-        for (row, values) in m.iter_mut().enumerate() {
-            let f = if row == col {
-                continue;
-            } else {
-                values[col] / by[col]
-            };
-            for (x, p) in values.iter_mut().zip(&by) {
-                *x -= f * p;
-            }
+// The blossom of the span at p-k copies of a and k copies of b
+// is control k of its restriction to [a,b] (Farin, Curves and Surfaces
+// for CAGD). Keep the span fixed even when b is a repeated knot.
+fn restrict_span(basis: &Basis, span: usize, a: f64, b: f64, points: &mut [[f64; 4]]) {
+    let p = basis.degree;
+    let u = &basis.knots;
+    debug_assert!(u[span] <= a && a < b && b <= u[span + 1]);
+    let mut result = [[0.; 4]; M];
+    let mut work = [[0.; 4]; M];
+    let step = |row: &mut [[f64; 4]], r: usize, t: f64| {
+        for j in (r..=p).rev() {
+            let i = span - p + j;
+            let q = (t - u[i]) / (u[i + p + 1 - r] - u[i]);
+            row[j] = std::array::from_fn(|c| (1. - q) * row[j - 1][c] + q * row[j][c]);
         }
+    };
+    // Visit controls from last to first. Each takes one more copy of a
+    // than the previous one: keep that row and finish with b on a copy.
+    for n in 0..=p {
+        if n > 0 {
+            step(points, n, a);
+        }
+        work[n..=p].copy_from_slice(&points[n..]);
+        for r in n + 1..=p {
+            step(&mut work, r, b);
+        }
+        result[p - n] = work[p];
     }
-    (0..size)
-        .map(|i| (0..size).map(|k| m[i][size + k] / m[i][i]).collect())
-        .collect()
+    points.copy_from_slice(&result[..=p]);
 }
 
 /// Inserts knot `t` once into a curve of homogeneous control points (Boehm's algorithm).
@@ -1786,9 +1780,10 @@ pub struct IsoLine<'a> {
     /// Where the span polynomials evaluate the surface: the held parameter's span, its local
     /// parameter about the span's nearer end, that end, and the span's width.
     held: Option<(usize, f64, usize, f64)>,
-    /// For each free span and end used so far, the span polynomial with the held parameter put
-    /// in: the homogeneous point's series and its held derivative's, by power of the free one.
-    series: RefCell<Vec<(usize, usize, IsoSeries)>>,
+    /// The last free span used at each end and its polynomial with the held parameter put in.
+    /// A rule visits both ends of a span before moving to the next. Retaining earlier spans
+    /// would make each lookup cost more as the rule advances.
+    series: RefCell<[(usize, IsoSeries); 2]>,
     /// The free span the span polynomials last evaluated the line on, `usize::MAX` before the
     /// first: a rule along the line takes its points span by span.
     last_span: Cell<usize>,
@@ -1838,14 +1833,11 @@ impl IsoLine<'_> {
         let x = (t - free.knots[i]) / h;
         let (x, end) = if x > 0.5 { (x - 1.0, 1) } else { (x, 0) };
         let mut cache = self.series.borrow_mut();
-        let k = match cache.iter().position(|c| c.0 == i && c.1 == end) {
-            Some(k) => k,
-            None => {
-                cache.push((i, end, self.collapse(i, end)));
-                cache.len() - 1
-            }
-        };
-        let c = &cache[k].2;
+        let (span, c) = &mut cache[end];
+        if *span != i {
+            self.collapse(i, end, c);
+            *span = i;
+        }
         let p = c.len() - 1;
         let (mut a0, mut a1, mut a2) = (c[p][0], c[p][1], [0.0; 4]);
         for k in (0..p).rev() {
@@ -1867,7 +1859,7 @@ impl IsoLine<'_> {
     }
 
     /// The span polynomial over free span `i` about its end `end`, the held parameter put in.
-    fn collapse(&self, i: usize, end: usize) -> IsoSeries {
+    fn collapse(&self, i: usize, end: usize, out: &mut IsoSeries) {
         let s = self.surface;
         let (hi, hx, he, hw) = self.held.expect("a polynomial iso line");
         let (pu, pv) = (s.bu.degree, s.bv.degree);
@@ -1884,19 +1876,18 @@ impl IsoLine<'_> {
                 c[f * (pv + 1) + g]
             }
         };
-        (0..=pf)
-            .map(|f| {
-                let (mut val, mut der) = (at(f, ph), [0.0; 4]);
-                for g in (0..ph).rev() {
-                    let next = at(f, g);
-                    for j in 0..4 {
-                        der[j] = der[j] * hx + val[j];
-                        val[j] = val[j] * hx + next[j];
-                    }
+        out.clear();
+        out.extend((0..=pf).map(|f| {
+            let (mut val, mut der) = (at(f, ph), [0.0; 4]);
+            for g in (0..ph).rev() {
+                let next = at(f, g);
+                for j in 0..4 {
+                    der[j] = der[j] * hx + val[j];
+                    val[j] = val[j] * hx + next[j];
                 }
-                [val, der.map(|d| d / hw)]
-            })
-            .collect()
+            }
+            [val, der.map(|d| d / hw)]
+        }));
     }
 
     #[inline(always)]
@@ -2607,7 +2598,7 @@ impl NurbsSurface {
                 origin: Vec3::ZERO,
                 rows: Vec::new(),
                 held: Some((i, x, end, w)),
-                series: RefCell::new(Vec::new()),
+                series: RefCell::new(std::array::from_fn(|_| (usize::MAX, Vec::new()))),
                 last_span: Cell::new(usize::MAX),
             };
         }
@@ -2655,7 +2646,7 @@ impl NurbsSurface {
             origin,
             rows,
             held: None,
-            series: RefCell::new(Vec::new()),
+            series: RefCell::new(std::array::from_fn(|_| (usize::MAX, Vec::new()))),
             last_span: Cell::new(usize::MAX),
         }
     }
@@ -3113,51 +3104,32 @@ impl NurbsSurface {
             .get_or_init(|| Bvh::of_boxes(self.patches().iter().map(|q| q.bbox).collect()))
     }
 
-    /// Each of [`NurbsSurface::patches`] as a Bézier patch. A patch lies within one span of each
-    /// parameter, where the surface is a polynomial in homogeneous coordinates, so its values at a
-    /// grid of points fix its Bézier control points.
+    /// Each patch in its own spans, including both one-sided end values.
     pub(crate) fn beziers(&self) -> &[Bezier] {
         self.kept.beziers.get_or_init(|| {
-            let (pu, pv) = (self.bu.degree, self.bv.degree);
-            let (mu, mv) = (bernstein_from_values(pu), bernstein_from_values(pv));
+            let (pu, pv) = self.degrees();
+            let points = self.weighted();
             self.patches()
                 .iter()
                 .map(|patch| {
-                    // Values a hair inside the patch's far sides, on its own spans' polynomial.
-                    let node = |lo: f64, hi: f64, j: usize, n: usize| {
-                        lo + (hi - lo) * (j as f64 / n.max(1) as f64).min(1.0 - 1e-12)
-                    };
-                    let values: Vec<Vec<[f64; 4]>> = (0..=pu)
-                        .map(|i| {
-                            let u = node(patch.lo.x, patch.hi.x, i, pu);
-                            (0..=pv)
-                                .map(|j| self.homogeneous(u, node(patch.lo.y, patch.hi.y, j, pv)))
-                                .collect()
-                        })
-                        .collect();
-                    // Along v in each row, then along u in each column.
-                    let across: Vec<Vec<[f64; 4]>> = values
-                        .iter()
-                        .map(|row| {
-                            (0..=pv)
-                                .map(|k| {
-                                    std::array::from_fn(|c| {
-                                        (0..=pv).map(|j| mv[k][j] * row[j][c]).sum()
-                                    })
-                                })
-                                .collect()
-                        })
-                        .collect();
+                    let (a, b) = (patch.lo, patch.hi);
+                    let i = self.bu.span(a.x);
+                    let j = self.bv.span(a.y);
                     let mut net = Vec::with_capacity((pu + 1) * (pv + 1));
-                    for weights in &mu {
-                        for col in 0..=pv {
-                            net.push(std::array::from_fn(|c| {
-                                weights
-                                    .iter()
-                                    .zip(&across)
-                                    .map(|(w, row)| w * row[col][c])
-                                    .sum()
-                            }));
+                    for row in i - pu..=i {
+                        let end = row * self.bv.n + j;
+                        let start = net.len();
+                        net.extend_from_slice(&points[end - pv..=end]);
+                        restrict_span(&self.bv, j, a.y, b.y, &mut net[start..]);
+                    }
+                    let mut column = [[0.; 4]; M];
+                    for c in 0..=pv {
+                        for (x, row) in column.iter_mut().zip(net.chunks_exact(pv + 1)) {
+                            *x = row[c];
+                        }
+                        restrict_span(&self.bu, i, a.x, b.x, &mut column[..=pu]);
+                        for (x, row) in column.iter().zip(net.chunks_exact_mut(pv + 1)) {
+                            row[c] = *x;
                         }
                     }
                     Bezier {
@@ -5333,6 +5305,45 @@ pub(crate) mod tests {
             .collect();
         let q = fold(rows, s);
         Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3])
+    }
+
+    #[test]
+    fn restricting_a_span_matches_each_blossom_to_the_bit() {
+        for p in 1..=MAX_DEGREE {
+            let mut knots = vec![0.; p + 1];
+            knots.push(0.2);
+            knots.extend(std::iter::repeat_n(0.7, p));
+            knots.extend(std::iter::repeat_n(1., p + 1));
+            let basis = Basis::new(p, knots.clone(), knots.len() - p - 1).unwrap();
+            let controls: Vec<_> = (0..=p)
+                .map(|j| {
+                    let x = j as f64 / p as f64;
+                    [x, x * x, 1. - 2. * x, 1. + x]
+                })
+                .collect();
+            for (span, a, b) in [
+                (p, 0., 0.2),
+                (p + 1, 0.2, 0.7),
+                (p + 1, 0.31, 0.56),
+                (2 * p + 1, 0.7, 1.),
+            ] {
+                let mut got = controls.clone();
+                restrict_span(&basis, span, a, b, &mut got);
+                for (k, value) in got.iter().enumerate() {
+                    let mut row = controls.clone();
+                    for r in 1..=p {
+                        let t = if r <= p - k { a } else { b };
+                        for j in (r..=p).rev() {
+                            let i = span - p + j;
+                            let q = (t - knots[i]) / (knots[i + p + 1 - r] - knots[i]);
+                            row[j] =
+                                std::array::from_fn(|c| (1. - q) * row[j - 1][c] + q * row[j][c]);
+                        }
+                    }
+                    assert_eq!(value.map(f64::to_bits), row[p].map(f64::to_bits));
+                }
+            }
+        }
     }
 
     #[test]
