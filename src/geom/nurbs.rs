@@ -1959,7 +1959,7 @@ struct Kept {
     /// A rigid copy must move their original coefficients.
     measured: OnceLock<Vec<AtomicBool>>,
     /// What projection's bounded search needs of each Bézier patch, by patch.
-    bound_nets: OnceLock<Vec<OnceLock<Arc<BoundNets>>>>,
+    bound_nets: OnceLock<BoundTable>,
     /// Each control point times its weight, and the weight: `(x·w, y·w, z·w, w)`.
     weighted: OnceLock<Box<[[f64; 4]]>>,
     /// [`NurbsSurface::kinks`] along u and along v.
@@ -4334,19 +4334,13 @@ impl NurbsSurface {
         bound.best
     }
 
-    /// [`BoundNets`] of patch `k` of [`NurbsSurface::beziers`], worked out on first use and kept
-    /// where the surface has few enough patches for that to be cheap.
+    /// The point-independent polynomials of patch `k` of [`NurbsSurface::beziers`].
     fn bound_nets(&self, k: usize) -> Arc<BoundNets> {
-        let all = self
-            .kept
+        let patches = self.beziers();
+        self.kept
             .bound_nets
-            .get_or_init(|| (0..self.beziers().len()).map(|_| OnceLock::new()).collect());
-        if all.len() > BOUND_KEPT {
-            return Arc::new(BoundNets::of(&self.beziers()[k]));
-        }
-        all[k]
-            .get_or_init(|| Arc::new(BoundNets::of(&self.beziers()[k])))
-            .clone()
+            .get_or_init(|| BoundTable::new(patches.len()))
+            .get(k, &patches[k])
     }
 
     /// The values of u, or of v, along whose lines the surface may kink or end: the ends of its
@@ -4523,8 +4517,52 @@ const BOUND_DEPTH: usize = 64;
 /// settled by their corners.
 const BOUND_BUDGET: usize = 1 << 14;
 
-/// The most Bézier patches a surface keeps [`BoundNets`] for.
+/// The most Bézier patches a surface keeps all visited bounds for.
 const BOUND_KEPT: usize = 1 << 16;
+
+type BoundSlot = Mutex<Option<(usize, Arc<BoundNets>)>>;
+
+/// A large surface keeps a fixed number of patches. Consecutive projections can
+/// revisit a neighbourhood without retaining the whole surface's
+/// distance and gradient polynomials.
+#[derive(Debug)]
+enum BoundTable {
+    Full(Vec<OnceLock<Arc<BoundNets>>>),
+    Recent(Vec<BoundSlot>),
+}
+
+impl BoundTable {
+    fn new(count: usize) -> Self {
+        if count <= BOUND_KEPT {
+            Self::Full((0..count).map(|_| OnceLock::new()).collect())
+        } else {
+            // Beyond the full table budget, retain one row of a square
+            // of that many patches for successive nearby projections.
+            Self::Recent((0..BOUND_KEPT.isqrt()).map(|_| Mutex::default()).collect())
+        }
+    }
+
+    fn get(&self, k: usize, patch: &Bezier) -> Arc<BoundNets> {
+        let build = || Arc::new(BoundNets::of(patch));
+        match self {
+            Self::Full(all) => all[k].get_or_init(build).clone(),
+            Self::Recent(slots) => {
+                // Mix the row into the column so a stride equal to
+                // the table width need not evict its own neighbours.
+                let i = (k ^ (k / slots.len())) % slots.len();
+                let mut entry = slots[i].lock().unwrap();
+                if let Some((index, nets)) = &*entry
+                    && *index == k
+                {
+                    return nets.clone();
+                }
+                let nets = build();
+                *entry = Some((k, nets.clone()));
+                nets
+            }
+        }
+    }
+}
 
 /// What [`NurbsSurface::bounded`] needs of a Bézier patch that does not depend on the point: with
 /// `X` the homogeneous coordinates about the patch's own `centre` and `W` the weight,
@@ -6578,6 +6616,89 @@ pub(crate) mod tests {
             .expect("the flank is that near");
         assert!(s.eval(uv.x, uv.y).dist(p) <= want + 0.01);
         assert_eq!(s.point_within(p, want - 0.01), None);
+    }
+
+    #[test]
+    fn evicted_patch_bounds_keep_each_readers_coefficients() {
+        assert!(matches!(BoundTable::new(BOUND_KEPT), BoundTable::Full(_)));
+        let table = BoundTable::new(BOUND_KEPT + 2);
+        let width = BOUND_KEPT.isqrt();
+        assert!(matches!(&table,BoundTable::Recent(slots) if slots.len()==width));
+        let s = hairpin();
+        let patches = s.beziers()[0].halves(true);
+        let first = &patches[0];
+        let other = &patches[1];
+        let held = table.get(0, first);
+        assert!(Arc::ptr_eq(&held, &table.get(0, first)));
+        let next = table.get(width + 1, other);
+        let again = table.get(0, first);
+        assert!(!Arc::ptr_eq(&held, &again));
+        for (read, patch) in [(held, first), (next, other), (again, first)] {
+            let fresh = BoundNets::of(patch);
+            let bits = |n: &Net| n.c.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(read.centre, fresh.centre);
+            for (a, b) in read
+                .qq
+                .iter()
+                .chain(read.grad().iter().flatten())
+                .zip(fresh.qq.iter().chain(fresh.grad().iter().flatten()))
+            {
+                assert_eq!(bits(a), bits(b));
+            }
+        }
+    }
+
+    #[test]
+    fn patch_readers_keep_their_own_bounds_after_a_move_and_eviction() {
+        let original = bump(2., 1e4);
+        let reference = bump(2., 1e4);
+        let turn = Transform::rotation(Vec3::Y, Vec3::new(2., -1., 1.), 0.73);
+        let one_slot = |s: &NurbsSurface| {
+            // Force every pair of distinct patches to contend for one slot.
+            s.kept
+                .bound_nets
+                .set(BoundTable::Recent(vec![Mutex::default()]))
+                .unwrap();
+        };
+        one_slot(&original);
+        let held = original.bound_nets(0);
+        let moved = original.transformed(&turn);
+        one_slot(&moved);
+        let fresh = reference.transformed(&turn);
+        let points = [Vec3::new(4., 6.6, 5. / 3.), Vec3::new(8., 5.4, 5. / 3.)];
+        let read = |s: &NurbsSurface, p: Vec3| {
+            let (d, uv) = s.bounded_to(p, (s.eval(0., 0.).dist(p), Vec2::ZERO), None);
+            [d, uv.x, uv.y].map(f64::to_bits)
+        };
+        let expected = points.map(|p| read(&fresh, turn.point(p)));
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (i, p) in points.into_iter().enumerate() {
+                let (surface, sync) = (&moved, &barrier);
+                scope.spawn(move || {
+                    let nets = surface.bound_nets(i);
+                    sync.wait();
+                    let check = BoundNets::of(&surface.beziers()[i]);
+                    let bits = |n: &BoundNets| {
+                        n.grad()
+                            .iter()
+                            .flatten()
+                            .chain(&n.qq)
+                            .chain([&n.w])
+                            .flat_map(|net| net.c.iter().map(|x| x.to_bits()))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(bits(&nets), bits(&check));
+                    assert_eq!(read(surface, turn.point(p)), expected[i]);
+                });
+            }
+        });
+        assert!(Arc::ptr_eq(&held, &original.bound_nets(0)));
+        assert_ne!(held.centre, moved.bound_nets(0).centre);
+        for (i, p) in points.into_iter().enumerate() {
+            assert_eq!(read(&moved, turn.point(p)), expected[i]);
+            assert_eq!(read(&original, p), read(&reference, p));
+        }
     }
 
     #[test]
