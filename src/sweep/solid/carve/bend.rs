@@ -22,12 +22,12 @@ use std::{
 use crate::{
     codec::{Codec, Writer},
     geom::{
-        Bezier, NurbsSurface, Surface,
+        Bezier, Curve, NurbsSurface, Surface,
         bernstein::{Net, halves},
     },
     math::{Aabb, Point3, Vec2, Vec3},
     mesh::bvh::Bvh,
-    sweep::solid::funnel::spline_form,
+    sweep::solid::funnel::extrusion_form,
     tol,
     topo::{Brep, FaceId},
 };
@@ -596,7 +596,27 @@ impl Bend {
     /// a surface that is no spline, or one with a crease there. What the surface does farther out is not
     /// asked: a spline run on past its face may go anywhere.
     pub(super) fn of(surface: &Surface, uv: (Vec2, Vec2)) -> Option<Bend> {
-        let own = spline_form(surface, uv);
+        let own = extrusion_form(surface, uv, true);
+        if let Surface::Extrusion(e) = surface
+            && let Curve::BSpline(b) = &e.curve
+            && let Some(period) = b.period()
+        {
+            // The curve constructor permits small differences between
+            // translated knots. Require exact repeats for this bound:
+            // the repeated controls then give the same polynomial
+            // continuation as the wrapped curve. Pieces checks the
+            // normals on either side of the join.
+            let knots = b.knots();
+            let step = b.control_points().len() - b.degree();
+            if own.as_ref()?.u_period() != Some(period)
+                || !knots
+                    .iter()
+                    .zip(&knots[step..])
+                    .all(|(&a, &z)| crate::mesh::zero_products(&[(a, 1.), (period, 1.), (-z, 1.)]))
+            {
+                return None;
+            }
+        }
         let n: &NurbsSurface = match (&own, surface) {
             (Some(n), _) => n,
             (None, Surface::Nurbs(n)) => n,

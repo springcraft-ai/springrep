@@ -1107,6 +1107,7 @@ fn derivatives(s: &NurbsSurface, lo: Vec2, hi: Vec2) -> Option<([Iv; 3], [Iv; 3]
     ))
 }
 
+#[cfg(test)]
 /// Whether parameters `a` and `b` of `s` are one place on it as far as the tolerance tells: the
 /// straight way between them in the parameters stays within the tolerance of one point, its
 /// length there bounded by the derivative along it over their box (the mean value theorem on

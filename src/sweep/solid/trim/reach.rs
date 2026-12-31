@@ -19,8 +19,6 @@ pub(crate) struct Reach<'a> {
     span: (f64, f64),
     taus: Vec<f64>,
     backs: Vec<Transform>,
-    /// The body's pose undone at the two ends of the span.
-    ends: [Transform; 2],
     /// How fast each point of the body's frame moves there, where the motion is steady.
     twist: Option<Twist>,
     /// Where it is not: the most the body's turning rate, its shift's rate and its pose's
@@ -96,7 +94,7 @@ impl<'a> Reach<'a> {
             span,
             taus,
             backs,
-            ends: [span.0, span.1].map(|t| motion.rate(t).0.inverse()),
+
             twist: motion.steady(),
             rates,
             size,
@@ -286,24 +284,9 @@ impl<'a> Reach<'a> {
         self.deepest_past(p, None).0
     }
 
-    /// Where along the motion the body reaches `p` deepest.
-    pub(crate) fn deepest_place(&self, p: Point3) -> f64 {
-        self.deepest_past(p, None).1
-    }
-
-    /// How deep the body lies at `p` where the motion starts (`end` false) or stops.
-    pub(crate) fn depth_at_end(&self, p: Point3, end: bool) -> f64 {
-        self.section.depth(self.ends[end as usize].point(p))
-    }
-
     /// The motion's span of `τ`.
     pub(crate) fn span(&self) -> (f64, f64) {
         self.span
-    }
-
-    /// Whether the body reaches deeper than `d` at `p`, at some instant.
-    pub(crate) fn deeper_than(&self, p: Point3, d: f64) -> bool {
-        self.deepest_past(p, Some(d)).0 > d
     }
 
     /// Whether the body reaches into `p`: whether `p` lies inside the swept solid.

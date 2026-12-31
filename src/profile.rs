@@ -440,7 +440,16 @@ impl Segment {
                 sweep,
             } => PlacedSegment {
                 curve: Curve::Ellipse(Ellipse {
-                    frame: circle_frame(*center, *rotation),
+                    // Keep both sketch axes exactly when the minor
+                    // axis can also be the axis of a revolution.
+                    frame: if *rotation == 0. {
+                        Frame {
+                            origin: at(*center),
+                            ..*frame
+                        }
+                    } else {
+                        circle_frame(*center, *rotation)
+                    },
                     major: *major,
                     minor: *minor,
                 }),

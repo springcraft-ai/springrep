@@ -18,6 +18,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
 
 use crate::{
     boolean::domain::Chains,
@@ -26,7 +27,7 @@ use crate::{
     math::{Aabb, Point3, Vec2, Vec3},
     mesh::{
         self,
-        bvh::{Bvh, on_segment, on_triangle},
+        bvh::{Bvh, box_gap, on_segment, on_triangle},
     },
     rays::Rays,
     tol,
@@ -87,13 +88,12 @@ impl Piece {
 }
 
 /// The pieces of each face and of each edge by themselves, which stand together among a body's.
+/// They are the mesh's alone, and every reader of it searches the same ones.
 struct Runs {
     /// Over each one's box.
     tops: Bvh,
     /// Each one's first piece, and a tree over its pieces from there on.
     own: Vec<(usize, Bvh)>,
-    /// Each one's piece nearest the last point asked of, where the next is looked for first.
-    last: Vec<Cell<usize>>,
 }
 
 impl Runs {
@@ -110,38 +110,99 @@ impl Runs {
         }
         Runs {
             tops: Bvh::of_boxes(tops),
-            last: own.iter().map(|_| Cell::new(0)).collect(),
             own,
         }
     }
 }
 
-/// A solid, ready to say how deep it holds each point.
-pub(crate) struct Body<'a> {
-    b: &'a Brep,
+/// The pieces of one solid and their search tree, shared by its depth readers.
+struct SearchMesh {
+    groups: OnceLock<Groups>,
     pieces: Vec<Piece>,
     /// The parameters each chord runs over on its edge, by piece past the triangles.
     spans: Vec<(f64, f64)>,
     /// Over each piece's box, in the pieces' order.
     tree: Bvh,
-    /// The piece nearest the last point asked of, where the next is looked for first.
-    last: Cell<usize>,
-    /// Its faces' and edges' own pieces, found when first asked.
-    runs: OnceCell<Runs>,
     /// The middle of each triangle in its face's parameters, by piece, the triangles the first: as it
     /// was meshed, not found on the surface, which may pass through its points a second time
     /// outside the face.
     middles: Vec<Vec2>,
     /// The most the mesh stands off the faces.
     deflection: f64,
-    rays: Rays<'a>,
-    /// Whether the mesh's triangles close: each side of one is a side of just one other.
+    /// Each triangle side belongs to exactly two triangles.
     closed: bool,
+    /// Its faces' and edges' own pieces, found when a reader first asks for them.
+    runs: OnceLock<Runs>,
+}
+
+/// Each group's spatial box encloses all its pieces. Alongside it
+/// are the face and bounds of their hints, or no face for chords.
+struct Groups {
+    tree: Bvh,
+    hints: Vec<(Option<FaceId>, Vec2, Vec2)>,
+}
+
+/// A solid, ready to say how deep it holds each point.
+pub(crate) struct Body<'a> {
+    b: &'a Brep,
+    mesh: Arc<SearchMesh>,
+    /// The piece nearest the last point asked of, where the next is looked for first.
+    last: Cell<usize>,
+    /// Of each of the mesh's runs ([`Runs`]), its piece nearest the last point this reader asked
+    /// of, where the next is looked for first.
+    last_runs: OnceCell<Vec<Cell<usize>>>,
+    rays: Rays<'a>,
     /// The last discs of each face's parameters found clear of its loops: the middle, the
     /// radius, and whether the face holds them.
     discs: RefCell<HashMap<FaceId, VecDeque<Disc>>>,
     /// By face index, the face's trims in a tree, made when its first winding is asked.
     chains: Vec<OnceCell<Chains>>,
+}
+
+#[test]
+fn depth_readers_share_the_mesh_and_search_it_independently() {
+    let b = crate::primitive::block(&crate::math::Frame::WORLD, Vec3::new(2.0, 2.0, 2.0), "box")
+        .unwrap();
+    let read = Body::readers(&b).unwrap();
+    let (a, b) = (read().unwrap(), read().unwrap());
+    assert!(Arc::ptr_eq(&a.mesh, &b.mesh));
+    let gap = a.mesh.deflection.min(0.5);
+    let low = Point3::new(1.0, 1.0, gap);
+    let high = Point3::new(1.0, 1.0, 2.0 + gap);
+    assert!((a.depth(low) - gap).abs() <= tol::LINEAR);
+    let last = a.last.get();
+    assert!((b.depth(high) + gap).abs() <= tol::LINEAR);
+    assert_eq!(a.last.get(), last);
+    assert_ne!(b.last.get(), last);
+    assert!((a.depth(high) + gap).abs() <= tol::LINEAR);
+    assert!((b.depth(low) - gap).abs() <= tol::LINEAR);
+}
+
+// The runs of the mesh are found once, by the first reader that asks, and every reader finds the same
+// pieces near a point through them with hints of its own; a sibling reads the same mesh, of its own
+// solid alone.
+#[test]
+fn depth_readers_share_the_runs_and_keep_their_own_hints() {
+    let frame = crate::math::Frame::WORLD;
+    let b = crate::primitive::block(&frame, Vec3::new(2.0, 2.0, 2.0), "box").unwrap();
+    let elsewhere = crate::primitive::block(&frame, Vec3::new(2.0, 2.0, 2.0), "box").unwrap();
+    let read = Body::readers(&b).unwrap();
+    let (a, c) = (read().unwrap(), read().unwrap());
+    let reach = |d: f64| d + 1.0;
+    let p = Point3::new(1.0, 1.0, 2.5);
+    let near = a.meshed_near(p, a.coarse(p), &reach).near;
+    assert!(!near.is_empty());
+    assert!(c.mesh.runs.get().is_some());
+    assert!(c.last_runs.get().is_none());
+    assert_eq!(c.meshed_near(p, c.coarse(p), &reach).near, near);
+    let q = Point3::new(-0.5, 1.0, 1.0);
+    let other = a.meshed_near(q, a.coarse(q), &reach).near;
+    assert_eq!(c.meshed_near(q, c.coarse(q), &reach).near, other);
+    let s = a.sibling(&b).unwrap();
+    assert!(Arc::ptr_eq(&s.mesh, &a.mesh));
+    assert!(s.last_runs.get().is_none());
+    assert_eq!(s.meshed_near(p, s.coarse(p), &reach).near, near);
+    assert!(a.sibling(&elsewhere).is_none());
 }
 
 /// What of a body's mesh is near a point ([`Body::meshed_near`]): the nearest pieces with
@@ -246,6 +307,17 @@ impl<'a> Body<'a> {
     /// `b` meshed, where it can be and rays can be cast at it; else `None`.
     pub(crate) fn of(b: &'a Brep) -> Option<Body<'a>> {
         let rays = Rays::new(b).ok()?;
+        Some(Self::read(b, rays, Self::mesh(b)?))
+    }
+
+    /// Mesh `b` once for a group of searches. Each reader starts with
+    /// its own rays, trim searches and hints for the next point.
+    pub(crate) fn readers(b: &'a Brep) -> Option<impl Fn() -> Option<Body<'a>> + Sync> {
+        let mesh = Self::mesh(b)?;
+        Some(move || Some(Self::read(b, Rays::new(b).ok()?, Arc::clone(&mesh))))
+    }
+
+    fn mesh(b: &Brep) -> Option<Arc<SearchMesh>> {
         let seed = mesh::seed_mesh(b).ok()?;
         let (m, options) = (&seed.mesh, &seed.options);
         let (mut pieces, mut middles) = (Vec::new(), Vec::new());
@@ -282,27 +354,44 @@ impl<'a> Body<'a> {
                 bb
             })
             .collect();
-        let faces = b.face_ids().map(|f| f.index() + 1).max().unwrap_or(0);
-        Some(Body {
-            b,
-            chains: (0..faces).map(|_| OnceCell::new()).collect(),
+        Some(Arc::new(SearchMesh {
+            groups: OnceLock::new(),
             middles,
             spans,
             closed: closes(&pieces),
             pieces,
             tree: Bvh::of_boxes(boxes),
-            runs: OnceCell::new(),
-            last: Cell::new(0),
             deflection: options.linear,
+            runs: OnceLock::new(),
+        }))
+    }
+
+    /// Another reader of the mesh of `b`, where this one reads `b`: with rays, trim searches and
+    /// hints of its own, as [`Body::of`] would make it, but for the mesh, which is the same.
+    pub(crate) fn sibling(&self, b: &'a Brep) -> Option<Body<'a>> {
+        if !std::ptr::eq(self.b, b) {
+            return None;
+        }
+        Some(Self::read(b, Rays::new(b).ok()?, Arc::clone(&self.mesh)))
+    }
+
+    fn read(b: &'a Brep, rays: Rays<'a>, mesh: Arc<SearchMesh>) -> Self {
+        let faces = b.face_ids().map(|f| f.index() + 1).max().unwrap_or(0);
+        Body {
+            b,
+            mesh,
             rays,
+            chains: (0..faces).map(|_| OnceCell::new()).collect(),
+            last_runs: OnceCell::new(),
+            last: Cell::new(0),
             discs: RefCell::default(),
-        })
+        }
     }
 
     /// Whether the mesh's triangles close, so that [`Body::meshed`] is asked.
     #[cfg(test)]
     pub(crate) fn closed(&self) -> bool {
-        self.closed
+        self.mesh.closed
     }
 
     /// How deep `p` lies in the solid, more than zero inside and less outside: no farther from
@@ -313,7 +402,7 @@ impl<'a> Body<'a> {
         let mut bb = Aabb::EMPTY;
         bb.add(p);
         let coarse = self.coarse(p);
-        let delta = self.deflection;
+        let delta = self.mesh.deflection;
         let (size, apart, behind) = if coarse >= 3.0 * delta {
             (coarse - delta, coarse - delta, None)
         } else {
@@ -331,7 +420,7 @@ impl<'a> Body<'a> {
     pub(crate) fn coarse(&self, p: Point3) -> f64 {
         let near = Cell::new((f64::INFINITY, 0));
         let away = |j: usize| {
-            let d = p.dist(self.pieces[j].nearest(p));
+            let d = p.dist(self.mesh.pieces[j].nearest(p));
             if d < near.get().0 {
                 near.set((d, j));
             }
@@ -339,14 +428,14 @@ impl<'a> Body<'a> {
         };
         // The piece nearest the last point is seldom far from this one's: nothing farther is looked at.
         let first = away(self.last.get());
-        let d = self.tree.nearest_to(p, first, away);
+        let d = self.mesh.tree.nearest_to(p, first, away);
         self.last.set(near.get().1);
         d
     }
 
     /// The most the mesh stands off the faces.
     pub(crate) fn deflection(&self) -> f64 {
-        self.deflection
+        self.mesh.deflection
     }
 
     /// The parameter of a foot of `p` on the edge `e`, that near its chord `j`, `gap` from `p`, and how
@@ -364,13 +453,13 @@ impl<'a> Body<'a> {
         if let (
             Curve::BSpline(_) | Curve::Intersection(_) | Curve::Nurbs(_),
             Piece::Chord(_, [a, b]),
-        ) = (c, &self.pieces[j])
+        ) = (c, &self.mesh.pieces[j])
         {
-            let (d, (t0, t1)) = (*b - *a, self.spans[j - self.middles.len()]);
+            let (d, (t0, t1)) = (*b - *a, self.mesh.spans[j - self.mesh.middles.len()]);
             let share = ((p - *a).dot(d) / d.norm2()).clamp(0.0, 1.0);
             let share = if share.is_nan() { 0.0 } else { share };
             let foot = far(c.foot_from(p, t0 + (t1 - t0) * share, range));
-            if foot.1 <= gap + self.deflection {
+            if foot.1 <= gap + self.mesh.deflection {
                 return Some(foot);
             }
         }
@@ -388,8 +477,8 @@ impl<'a> Body<'a> {
         if behind.is_some() {
             return behind;
         }
-        if self.closed
-            && apart > self.deflection
+        if self.mesh.closed
+            && apart > self.mesh.deflection
             && let Some(inside) = self.meshed(p)
         {
             return Some(inside);
@@ -413,10 +502,10 @@ impl<'a> Body<'a> {
         let mut along = Vec::new();
         'ways: for way in WAYS {
             let d = Vec3::new(way[0], way[1], way[2]);
-            self.tree.along_line(&bb, d, &mut along);
+            self.mesh.tree.along_line(&bb, d, &mut along);
             let mut crossings = 0;
             for &j in &along {
-                let Piece::Tri(_, t) = &self.pieces[j] else {
+                let Piece::Tri(_, t) = &self.mesh.pieces[j] else {
                     continue;
                 };
                 match crossing(p, d, t) {
@@ -486,9 +575,9 @@ impl<'a> Body<'a> {
         let mut bb = Aabb::EMPTY;
         bb.add(p);
         let most = self.reached(coarse, reach);
-        let runs = self
-            .runs
-            .get_or_init(|| Runs::of(&self.pieces, self.tree.boxes()));
+        let runs =
+            (self.mesh.runs).get_or_init(|| Runs::of(&self.mesh.pieces, self.mesh.tree.boxes()));
+        let last = (self.last_runs).get_or_init(|| runs.own.iter().map(|_| Cell::new(0)).collect());
         let mut some = Vec::new();
         runs.tops.within(&bb, most, &mut some);
         let mut near: Vec<(f64, usize, usize)> = (some.into_iter())
@@ -497,15 +586,15 @@ impl<'a> Body<'a> {
                 let mut best = (f64::INFINITY, 0, k);
                 let mut away = |j: usize| {
                     let j = first + j;
-                    let d = p.dist(self.pieces[j].nearest(p));
+                    let d = p.dist(self.mesh.pieces[j].nearest(p));
                     if d < best.0 || d == best.0 && j < best.1 {
                         best = (d, j, k);
                     }
                     d
                 };
-                let from = away(runs.last[k].get()).min(most);
+                let from = away(last[k].get()).min(most);
                 tree.nearest_to(p, from, away);
-                runs.last[k].set(best.1 - first);
+                last[k].set(best.1 - first);
                 best
             })
             .filter(|x| x.0 <= most)
@@ -517,7 +606,7 @@ impl<'a> Body<'a> {
     /// How far from a point the mesh is `coarse` from a piece may be whose face or edge is within
     /// `reach(d)` of it, `d` that of the faces.
     fn reached(&self, coarse: f64, reach: &dyn Fn(f64) -> f64) -> f64 {
-        reach(coarse + self.deflection) + self.deflection
+        reach(coarse + self.mesh.deflection) + self.mesh.deflection
     }
 
     /// The two edges `of` tells among `near` that the mesh has nearest the point `p` it is about, with
@@ -529,7 +618,7 @@ impl<'a> Body<'a> {
         of: &dyn Fn(EdgeId) -> bool,
     ) -> Vec<(EdgeId, f64)> {
         (near.near.iter())
-            .filter_map(|x| match self.pieces[x.1].part() {
+            .filter_map(|x| match self.mesh.pieces[x.1].part() {
                 Part::Edge(e) if of(e) => Some((e, self.on_run(p, e, x)?.1)),
                 _ => None,
             })
@@ -546,14 +635,14 @@ impl<'a> Body<'a> {
         &(gap, j, k): &(f64, usize, usize),
     ) -> Option<(f64, f64)> {
         let mut best = self.on_chord(p, j, e, gap)?;
-        let (first, tree) = &self.runs.get()?.own[k];
+        let (first, tree) = &self.mesh.runs.get()?.own[k];
         let mut bb = Aabb::EMPTY;
         bb.add(p);
         let mut others = Vec::new();
-        tree.within(&bb, best.1 + self.deflection, &mut others);
+        tree.within(&bb, best.1 + self.mesh.deflection, &mut others);
         for i in others.into_iter().map(|i| first + i).filter(|&i| i != j) {
-            let gap = p.dist(self.pieces[i].nearest(p));
-            if gap - self.deflection < best.1
+            let gap = p.dist(self.mesh.pieces[i].nearest(p));
+            if gap - self.mesh.deflection < best.1
                 && let Some(x) = self.on_chord(p, i, e, gap)
                 && x.1 < best.1
             {
@@ -570,16 +659,16 @@ impl<'a> Body<'a> {
         Meshed { near }: Meshed,
         reach: &dyn Fn(f64) -> f64,
     ) -> Around {
-        let delta = self.deflection;
+        let delta = self.mesh.deflection;
         let mut all: Vec<(Part, f64, Vec2)> = Vec::new();
         let mut aside = Vec::new();
         for x in near {
             let (gap, j, _) = x;
-            let part = self.pieces[j].part();
-            match &self.pieces[j] {
+            let part = self.mesh.pieces[j].part();
+            match &self.mesh.pieces[j] {
                 Piece::Tri(f, _) => {
                     let s = &self.b.face(*f).surface;
-                    let hint = self.middles[j];
+                    let hint = self.mesh.middles[j];
                     // From the face's nearest piece Newton's method comes to its nearest foot, no
                     // farther than the piece and the deflection; else that is searched for.
                     let quick = match s {
@@ -615,15 +704,23 @@ impl<'a> Body<'a> {
     /// is the piece's own; else the surface's nearest foot is searched for.
     fn foot_by(&self, p: Point3, j: usize, f: FaceId, gap: f64) -> Vec2 {
         let s = &self.b.face(f).surface;
-        let hint = self.middles[j];
+        let hint = self.mesh.middles[j];
         let quick = match s {
             Surface::Nurbs(n) => n.foot_from(p, hint),
             Surface::Extrusion(e) => extrusion_near(e, p, hint.x),
             _ => None,
         };
-        quick
-            .filter(|uv| p.dist(s.eval(uv.x, uv.y)) <= gap + self.deflection)
-            .unwrap_or_else(|| s.project_near(p, hint))
+        let uv = quick
+            .filter(|uv| p.dist(s.eval(uv.x, uv.y)) <= gap + self.mesh.deflection)
+            .unwrap_or_else(|| s.project_near(p, hint));
+        if matches!(s, Surface::Revolution(_))
+            && !self.within(f, uv)
+            && let Some(local) = s.meridian_foot(p, hint)
+            && p.dist(s.eval(local.x, local.y)) <= gap + self.mesh.deflection
+        {
+            return local;
+        }
+        uv
     }
 
     /// Every face and edge whose distance from `p` is within `within` of the nearest's, with its
@@ -637,19 +734,19 @@ impl<'a> Body<'a> {
         let coarse = self.coarse(p);
         // The nearest first: a piece whose face or edge has a point found that is nearer than any the
         // piece stands for is not asked.
-        let near = self.by_distance(p, &bb, coarse + 2.0 * self.deflection + within);
+        let near = self.by_distance(p, &bb, coarse + 2.0 * self.mesh.deflection + within);
         // Each with its distance and a piece of it.
         let mut all: Vec<(Part, f64, usize)> = Vec::new();
         for (gap, j) in near {
-            let part = self.pieces[j].part();
+            let part = self.mesh.pieces[j].part();
             let known = all.iter().position(|x| x.0 == part);
-            if known.is_some_and(|k| all[k].1 <= gap - self.deflection) {
+            if known.is_some_and(|k| all[k].1 <= gap - self.mesh.deflection) {
                 continue;
             }
-            let d = match self.pieces[j] {
+            let d = match self.mesh.pieces[j] {
                 Piece::Tri(f, _) => {
                     let s = &self.b.face(f).surface;
-                    let uv = s.project_near(p, self.middles[j]);
+                    let uv = s.project_near(p, self.mesh.middles[j]);
                     (self.holds_near(f, uv, within)).then(|| p.dist(s.eval(uv.x, uv.y)))
                 }
                 Piece::Chord(e, _) => self.on_chord(p, j, e, gap).map(|x| x.1),
@@ -677,6 +774,10 @@ impl<'a> Body<'a> {
             if winding != 0 || clear > within {
                 return winding != 0;
             }
+        } else if within >= 0. {
+            // With multiple images within_clear returns zero clearance
+            // on either side, so the proximity test always accepts.
+            return true;
         }
         let (inside, clear) = self.within_clear(f, uv);
         inside || clear <= within
@@ -702,10 +803,132 @@ impl<'a> Body<'a> {
 
     /// [`Body::nearest_within`], with the way the distance rises too.
     pub(crate) fn foot_within(&self, p: Point3, radius: f64) -> (f64, Option<Foot>) {
+        self.foot_at_distance(p, radius, self.coarse(p))
+    }
+
+    /// Depths for one converging search. Once successive points are within a mesh
+    /// deflection, collect the pieces near a box of that half-width. These choices
+    /// affect only how often the box can be used.
+    pub(crate) fn depths(&self, radius: f64) -> impl FnMut(Point3) -> f64 + '_ {
+        let delta = self.mesh.deflection;
+        let mut previous = None;
+        let mut local = None;
+        move |p: Point3| {
+            if let Some(ref region) = local
+                && let Some(near) = self.local_foot(p, region)
+            {
+                return self.signed_near(p, near).0;
+            }
+            let coarse = self.coarse(p);
+            if local.is_none()
+                && previous.replace(p).is_some_and(|q| p.dist(q) <= delta)
+                && coarse < radius
+            {
+                let pad = Vec3::new(delta, delta, delta);
+                let area = Aabb {
+                    min: p - pad,
+                    max: p + pad,
+                };
+                let upper = (coarse + delta).min(radius);
+                let mut pieces = Vec::new();
+                self.mesh
+                    .tree
+                    .within(&area, upper + 2. * delta, &mut pieces);
+                local = Some(Region {
+                    area,
+                    upper,
+                    seed: self.last.get(),
+                    image: self.hints(&pieces),
+                    pieces,
+                });
+            }
+            self.foot_at_distance(p, radius, coarse).0
+        }
+    }
+
+    /// Check the upper bound afresh against a real piece. Then `coarse <= upper <= radius`,
+    /// so the exact search applies and every box it could visit lies within
+    /// `upper + 2δ` of the region. Use the same point cutoffs and tie order as a fresh search.
+    fn local_foot(&self, p: Point3, region: &Region) -> Option<Near> {
+        let Region {
+            area,
+            upper,
+            seed,
+            pieces,
+            image,
+        } = region;
+        if !(area.min.x <= p.x
+            && p.x <= area.max.x
+            && area.min.y <= p.y
+            && p.y <= area.max.y
+            && area.min.z <= p.z
+            && p.z <= area.max.z)
+        {
+            return None;
+        }
+        let distance = |j: usize| p.dist(self.mesh.pieces[j].nearest(p));
+        let mut coarse = distance(*seed);
+        if coarse > *upper {
+            return None;
+        }
+        if let Some((f, lo, hi)) = *image
+            && let Some(uv) = Self::same_lift(&self.b.face(f).surface, p, lo, hi)
+            && let Some(near) = self.image_foot(p, f, uv, f64::INFINITY)
+        {
+            return Some(near);
+        }
+        let point = Aabb { min: p, max: p };
+        let gap = |j: usize| box_gap(&self.mesh.tree.boxes()[j], &point);
+        for &j in pieces {
+            if j != *seed && gap(j) <= coarse {
+                coarse = coarse.min(distance(j));
+            }
+        }
+        let reach = coarse + 2. * self.mesh.deflection;
+        let found: Vec<_> = pieces
+            .iter()
+            .copied()
+            .filter(|&j| gap(j) <= reach)
+            .collect();
+        Some(self.foot_from_pieces(p, coarse, found))
+    }
+
+    // In the independent witness no part names are prescribed. The
+    // list of near parts is nonempty precisely when one candidate
+    // succeeds: its least distance always survives the final filter.
+    // A piece skipped by near_parts already has an accepted sibling.
+    pub(crate) fn wall_distance(&self, p: Point3, radius: f64, within: f64) -> (f64, bool) {
+        let coarse = self.coarse(p);
+        let first = self.last.get();
+        let d = self.foot_at_distance(p, radius, coarse).0.abs();
         let mut bb = Aabb::EMPTY;
         bb.add(p);
-        let coarse = self.coarse(p);
-        let delta = self.deflection;
+        let mut pieces = Vec::new();
+        self.mesh.tree.within(
+            &bb,
+            coarse + 2. * self.mesh.deflection + within,
+            &mut pieces,
+        );
+        if let Some(i) = pieces.iter().position(|&j| j == first) {
+            pieces.swap(0, i)
+        }
+        let named = pieces.into_iter().any(|j| match self.mesh.pieces[j] {
+            Piece::Tri(f, _) => {
+                let s = &self.b.face(f).surface;
+                let uv = s.project_near(p, self.mesh.middles[j]);
+                self.holds_near(f, uv, within) && p.dist(s.eval(uv.x, uv.y)).is_finite()
+            }
+            Piece::Chord(e, _) => {
+                let gap = p.dist(self.mesh.pieces[j].nearest(p));
+                self.on_chord(p, j, e, gap).is_some_and(|x| x.1.is_finite())
+            }
+        });
+        (d, named)
+    }
+    fn foot_at_distance(&self, p: Point3, radius: f64, coarse: f64) -> (f64, Option<Foot>) {
+        let mut bb = Aabb::EMPTY;
+        bb.add(p);
+        let delta = self.mesh.deflection;
         let near = if coarse - delta > radius {
             Near {
                 d: coarse - delta,
@@ -716,6 +939,10 @@ impl<'a> Body<'a> {
         } else {
             self.exact_foot(p, &bb, coarse)
         };
+        self.signed_near(p, near)
+    }
+
+    fn signed_near(&self, p: Point3, near: Near) -> (f64, Option<Foot>) {
         // On the faces there is no side to ask.
         let side = (near.d > 0.0).then(|| self.side(p, near.d, near.behind));
         let d = match side.flatten() {
@@ -739,18 +966,18 @@ impl<'a> Body<'a> {
     /// trims, and every edge's.
     #[cfg(test)]
     pub(super) fn nearest_of_all(&self, p: Point3) -> f64 {
-        let away = |j: usize| p.dist(self.pieces[j].nearest(p));
-        let coarse = (0..self.pieces.len())
+        let away = |j: usize| p.dist(self.mesh.pieces[j].nearest(p));
+        let coarse = (0..self.mesh.pieces.len())
             .map(away)
             .fold(f64::INFINITY, f64::min);
         let mut best = f64::INFINITY;
-        for j in 0..self.pieces.len() {
-            if away(j) > coarse + 2.0 * self.deflection {
+        for j in 0..self.mesh.pieces.len() {
+            if away(j) > coarse + 2.0 * self.mesh.deflection {
                 continue;
             }
-            if let Piece::Tri(f, _) = &self.pieces[j] {
+            if let Piece::Tri(f, _) = &self.mesh.pieces[j] {
                 let s = &self.b.face(*f).surface;
-                let uv = s.project_near(p, self.middles[j]);
+                let uv = s.project_near(p, self.mesh.middles[j]);
                 let dom = self.rays.domain(*f);
                 if dom.inside_image(uv).is_some() {
                     best = best.min(p.dist(s.eval(uv.x, uv.y)));
@@ -771,12 +998,14 @@ impl<'a> Body<'a> {
         let mut bb = Aabb::EMPTY;
         bb.add(p);
         let mut near = Vec::new();
-        self.tree.within(&bb, within + self.deflection, &mut near);
+        self.mesh
+            .tree
+            .within(&bb, within + self.mesh.deflection, &mut near);
         near.sort_unstable();
         let mut asked: Vec<EdgeId> = Vec::new();
         let mut best: Option<(EdgeId, f64)> = None;
         for j in near {
-            let Piece::Chord(e, _) = &self.pieces[j] else {
+            let Piece::Chord(e, _) = &self.mesh.pieces[j] else {
                 continue;
             };
             if asked.contains(e) {
@@ -841,48 +1070,200 @@ impl<'a> Body<'a> {
     /// nearest first, and of those as far the first.
     fn by_distance(&self, p: Point3, bb: &Aabb, reach: f64) -> Vec<(f64, usize)> {
         let mut found = Vec::new();
-        self.tree.within(bb, reach, &mut found);
-        found.sort_unstable();
-        let far = |j: usize| (p.dist(self.pieces[j].nearest(p)), j);
+        self.mesh.tree.within(bb, reach, &mut found);
+        self.ordered(p, found)
+    }
+
+    fn ordered(&self, p: Point3, found: Vec<usize>) -> Vec<(f64, usize)> {
+        let far = |j: usize| (p.dist(self.mesh.pieces[j].nearest(p)), j);
         let mut out: Vec<_> = found.into_iter().map(far).collect();
-        out.sort_by(|x, y| x.0.total_cmp(&y.0));
+        // The piece index breaks ties just as a stable distance sort
+        // of the pieces in mesh order would.
+        out.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
         out
     }
 
     /// [`Body::exact`], with the nearest point found and its part.
     fn exact_foot(&self, p: Point3, bb: &Aabb, coarse: f64) -> Near {
+        let reach = coarse + 2.0 * self.mesh.deflection;
+        if let Some((f, uv)) = self.common_image(p, bb, reach) {
+            return self
+                .image_foot(p, f, uv, f64::INFINITY)
+                .unwrap_or_else(|| self.mesh_bound(coarse));
+        }
+        let mut found = Vec::new();
+        self.mesh.tree.within(bb, reach, &mut found);
+        self.foot_from_pieces(p, coarse, found)
+    }
+
+    fn foot_from_pieces(&self, p: Point3, coarse: f64, found: Vec<usize>) -> Near {
+        if let Some((f, uv)) = self.one_image(p, &found) {
+            return self
+                .image_foot(p, f, uv, f64::INFINITY)
+                .unwrap_or_else(|| self.mesh_bound(coarse));
+        }
+        self.ordered_foot(p, coarse, found)
+    }
+
+    // The same test as one_image on a superset. Every box within reach
+    // belongs to a group within reach, and we require one actual hit.
+    fn common_image(&self, p: Point3, bb: &Aabb, reach: f64) -> Option<(FaceId, Vec2)> {
+        let mesh = &self.mesh;
+        let j = self.last.get();
+        let Piece::Tri(f, _) = mesh.pieces[j] else {
+            return None;
+        };
+        if box_gap(&mesh.tree.boxes()[j], bb) > reach {
+            return None;
+        }
+        let groups = mesh.groups.get_or_init(|| {
+            let mut ids = HashMap::default();
+            let mut hints = Vec::new();
+            let mut boxes = Vec::new();
+            for (k, piece) in mesh.pieces.iter().enumerate() {
+                let (face, hint, u, v) = match piece {
+                    Piece::Tri(g, _) => {
+                        let t = &self.b.face(*g).surface;
+                        let h = mesh.middles[k];
+                        // Quadrants keep hints together well inside a
+                        // half period. Only the actual extrema decide.
+                        let quadrant = |x: f64, period: Option<f64>| {
+                            period.map_or(0, |t| (4. * x / t).floor() as i64)
+                        };
+                        (
+                            Some(*g),
+                            h,
+                            quadrant(h.x, t.u_period()),
+                            quadrant(h.y, t.v_period()),
+                        )
+                    }
+                    Piece::Chord(e, _) => (None, Vec2::ZERO, e.index() as i64, 0),
+                };
+                let id = *ids.entry((face, u, v)).or_insert_with(|| {
+                    boxes.push(Aabb::EMPTY);
+                    hints.push((face, hint, hint));
+                    hints.len() - 1
+                });
+                boxes[id].union(&mesh.tree.boxes()[k]);
+                hints[id].1 = hints[id].1.min(hint);
+                hints[id].2 = hints[id].2.max(hint);
+            }
+            Groups {
+                tree: Bvh::of_boxes(boxes),
+                hints,
+            }
+        });
+        let mut near = Vec::new();
+        groups.tree.within(bb, reach, &mut near);
+        let mut lo = mesh.middles[j];
+        let mut hi = lo;
+        for k in near {
+            let (face, a, b) = groups.hints[k];
+            if face != Some(f) {
+                return None;
+            }
+            lo = lo.min(a);
+            hi = hi.max(b);
+        }
+        Self::same_lift(&self.b.face(f).surface, p, lo, hi).map(|uv| (f, uv))
+    }
+
+    // The first triangle in distance order supplies a foot before any
+    // distance cutoff. If every candidate gives that very same image,
+    // every later triangle would be skipped as a duplicate. Any one
+    // then suffices, including when the trim rejects the image.
+    fn one_image(&self, p: Point3, found: &[usize]) -> Option<(FaceId, Vec2)> {
+        let (f, lo, hi) = self.hints(found)?;
+        Self::same_lift(&self.b.face(f).surface, p, lo, hi).map(|uv| (f, uv))
+    }
+
+    fn hints(&self, found: &[usize]) -> Option<(FaceId, Vec2, Vec2)> {
+        let &j = found.first()?;
+        let Piece::Tri(f, _) = self.mesh.pieces[j] else {
+            return None;
+        };
+        let mut lo = self.mesh.middles[j];
+        let mut hi = lo;
+        for &i in &found[1..] {
+            if !matches!(self.mesh.pieces[i], Piece::Tri(g, _) if g == f) {
+                return None;
+            }
+            let h = self.mesh.middles[i];
+            lo = Vec2::new(lo.x.min(h.x), lo.y.min(h.y));
+            hi = Vec2::new(hi.x.max(h.x), hi.y.max(h.y));
+        }
+        Some((f, lo, hi))
+    }
+
+    fn same_lift(s: &Surface, p: Point3, lo: Vec2, hi: Vec2) -> Option<Vec2> {
+        let (raw, su) = s.shared_projection(p)?;
+        // Away from a pole, each period shift is monotone in its
+        // hint coordinate. At a pole the longitude can be arbitrary.
+        if su.norm() <= tol::LINEAR {
+            return None;
+        }
+        let a = s.toward(raw, lo, su);
+        let b = s.toward(raw, hi, su);
+        (a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits()).then_some(a)
+    }
+
+    fn image_foot(&self, p: Point3, f: FaceId, uv: Vec2, best: f64) -> Option<Near> {
+        let face = self.b.face(f);
+        let s = &face.surface;
+        let q = s.eval(uv.x, uv.y);
+        let d = p.dist(q);
+        if d < best && self.within(f, uv) {
+            let n = s.normal(uv.x, uv.y);
+            let n = if face.reversed { -n } else { n };
+            let along = (p - q).dot(n);
+            let clear = !held_back(s, uv);
+            Some(Near {
+                d,
+                foot: Some((q, Part::Face(f))),
+                behind: (along != 0.0 && clear).then_some(along < 0.0),
+                out: clear.then_some(n),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn ordered_foot(&self, p: Point3, coarse: f64, found: Vec<usize>) -> Near {
         let mut foot = None;
         // Nearest piece first: a face or an edge is no nearer than its piece, less the
         // deflection, so once a foot is found the pieces past it by that much are not asked.
-        let near = self.by_distance(p, bb, coarse + 2.0 * self.deflection);
+        let near = self.ordered(p, found);
         let mut best = f64::INFINITY;
         let (mut behind, mut out) = (None, None);
         // The feet already weighed on each face.
         let mut feet: Vec<(FaceId, Vec2)> = Vec::new();
+        // Triangles of one face often follow each other. Only the raw
+        // projection is shared: each triangle has its own parameter hint.
+        let mut last = None;
         for &(gap, j) in &near {
-            if gap - self.deflection >= best {
+            if gap - self.mesh.deflection >= best {
                 break;
             }
-            match &self.pieces[j] {
+            match &self.mesh.pieces[j] {
                 Piece::Tri(f, _) => {
                     let s = &self.b.face(*f).surface;
-                    let uv = self.foot_by(p, j, *f, gap);
+                    let hint = self.mesh.middles[j];
+                    let uv = if let Some((id, uv, su)) = last
+                        && id == *f
+                    {
+                        s.toward(uv, hint, su)
+                    } else if let Some((uv, su)) = s.shared_projection(p) {
+                        last = Some((*f, uv, su));
+                        s.toward(uv, hint, su)
+                    } else {
+                        self.foot_by(p, j, *f, gap)
+                    };
                     if feet.iter().any(|&(g, w)| g == *f && w == uv) {
                         continue;
                     }
                     feet.push((*f, uv));
-                    let q = s.eval(uv.x, uv.y);
-                    let d = p.dist(q);
-                    if d < best && self.within(*f, uv) {
-                        best = d;
-                        foot = Some((q, Part::Face(*f)));
-                        let face = self.b.face(*f);
-                        let n = s.normal(uv.x, uv.y);
-                        let n = if face.reversed { -n } else { n };
-                        let along = (p - q).dot(n);
-                        let clear = !held_back(s, uv);
-                        behind = (along != 0.0 && clear).then_some(along < 0.0);
-                        out = clear.then_some(n);
+                    if let Some(hit) = self.image_foot(p, *f, uv, best) {
+                        (best, foot, behind, out) = (hit.d, hit.foot, hit.behind, hit.out);
                     }
                 }
                 Piece::Chord(e, _) => {
@@ -907,11 +1288,137 @@ impl<'a> Body<'a> {
                 out,
             }
         } else {
-            Near {
-                d: (coarse - self.deflection).max(0.0),
-                behind: None,
-                foot: None,
-                out: None,
+            self.mesh_bound(coarse)
+        }
+    }
+
+    fn mesh_bound(&self, coarse: f64) -> Near {
+        Near {
+            d: (coarse - self.mesh.deflection).max(0.0),
+            behind: None,
+            foot: None,
+            out: None,
+        }
+    }
+}
+
+/// A superset of the candidates for nearby depth readings in one search.
+struct Region {
+    area: Aabb,
+    upper: f64,
+    seed: usize,
+    pieces: Vec<usize>,
+    image: Option<(FaceId, Vec2, Vec2)>,
+}
+
+#[test]
+fn converging_depths_match_fresh_searches_across_rims_and_seams() {
+    use crate::{math::Frame, primitive};
+    let cylinder = primitive::cylinder(&Frame::WORLD, 1., 1., "cylinder").unwrap();
+    let readers = Body::readers(&cylinder).unwrap();
+    let (body, reference) = (readers().unwrap(), readers().unwrap());
+    let d = body.deflection();
+    for x in [-1., 1.] {
+        for z in [0., 0.5, 1.] {
+            for radius in [d, 4. * d] {
+                let mut read = body.depths(radius);
+                for i in [0., 0.5, -0.5, 1., -1., 2., -4., 0.25, -0.25, 0.] {
+                    let p = Vec3::new(x + i * d, i * d, z - i * d);
+                    assert_eq!(
+                        read(p).to_bits(),
+                        reference.nearest_within(p, radius).0.to_bits(),
+                        "{p:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_single_image_gives_the_same_foot_as_all_triangles_in_order() {
+    let ring = crate::primitive::torus(&crate::math::Frame::WORLD, 3., 1., "ring").unwrap();
+    let body = Body::of(&ring).unwrap();
+    let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+    let read = |n: Near| {
+        (
+            n.d.to_bits(),
+            n.behind,
+            n.foot.map(|(p, f)| (bits(p), f)),
+            n.out.map(bits),
+        )
+    };
+    let mut single = 0;
+    let mut grouped = 0;
+    for i in 0..16 {
+        for j in 0..16 {
+            let (s, c) = (i as f64 * std::f64::consts::TAU / 16.).sin_cos();
+            let (z, r) = (j as f64 * std::f64::consts::TAU / 16.).sin_cos();
+            for d in [0.95, 1.05] {
+                let p = Vec3::new(c * (3. + d * r), s * (3. + d * r), d * z);
+                let coarse = body.coarse(p);
+                let mut bb = Aabb::EMPTY;
+                bb.add(p);
+                let mut found = Vec::new();
+                body.mesh
+                    .tree
+                    .within(&bb, coarse + 2. * body.mesh.deflection, &mut found);
+                single += usize::from(body.one_image(p, &found).is_some());
+                if let Some(hit) = body.common_image(p, &bb, coarse + 2. * body.mesh.deflection) {
+                    assert!(found.contains(&body.last.get()));
+                    assert_eq!(Some(hit), body.one_image(p, &found));
+                    grouped += 1;
+                }
+                assert_eq!(
+                    read(body.exact_foot(p, &bb, coarse)),
+                    read(body.ordered_foot(p, coarse, found))
+                );
+            }
+        }
+    }
+    assert!(single > 0 && single < 512);
+    assert!(grouped > 0);
+}
+
+#[test]
+fn projected_feet_match_the_ordered_search_at_poles_rims_and_corners() {
+    use crate::{math::Frame, primitive};
+    let bits = |v: Vec3| v.to_array().map(f64::to_bits);
+    let read = |n: Near| {
+        (
+            n.d.to_bits(),
+            n.behind,
+            n.foot.map(|(p, f)| (bits(p), f)),
+            n.out.map(bits),
+        )
+    };
+    let frame = &Frame::WORLD;
+    for solid in [
+        primitive::sphere(frame, 1., "sphere").unwrap(),
+        primitive::cylinder(frame, 1., 1., "cylinder").unwrap(),
+        primitive::block(frame, Vec3::new(1., 1., 1.), "block").unwrap(),
+    ] {
+        let readers = Body::readers(&solid).unwrap();
+        let (body, reference) = (readers().unwrap(), readers().unwrap());
+        let e = tol::LINEAR;
+        let coords = [-1., -e, 0., e, 0.5, 1. - e, 1., 1. + e];
+        for x in coords {
+            for y in coords {
+                for z in coords {
+                    let p = Vec3::new(x, y, z);
+                    let coarse = body.coarse(p);
+                    let mut bb = Aabb::EMPTY;
+                    bb.add(p);
+                    let mut found = Vec::new();
+                    body.mesh
+                        .tree
+                        .within(&bb, coarse + 2. * body.mesh.deflection, &mut found);
+                    assert_eq!(
+                        read(body.exact_foot(p, &bb, coarse)),
+                        read(reference.ordered_foot(p, coarse, found)),
+                        "{p:?}"
+                    );
+                }
             }
         }
     }

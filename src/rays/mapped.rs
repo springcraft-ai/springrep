@@ -87,6 +87,48 @@ fn frobenius(a: &[[f64; 3]; 3]) -> f64 {
 }
 
 impl Preimage {
+    // A regular ball stays regular at its parameter poles under
+    // a certified invertible map. Only a whole ball qualifies.
+    fn ball(&self) -> Option<&crate::geom::Sphere> {
+        let mut faces = self.source.face_ids();
+        let face = self.source.face(faces.next()?);
+        let Surface::Sphere(s) = &face.surface else {
+            return None;
+        };
+        (faces.next().is_none()
+            && !face.reversed
+            && self.source.solid_ids().count() == 1
+            && face.shell.is_some()
+            && self.source.shell_ids().count() == 1)
+            .then_some(s)
+    }
+
+    // A(x + t q) = A(x) + t M q. Charge the inverse residual
+    // over the whole slide and rounding of both affine images.
+    pub(crate) fn ball_slide(&self, d: Vec3) -> Option<(&Brep, Vec3, Affine)> {
+        let s = self.ball()?;
+        let q = Affine {
+            m: self.back,
+            t: Vec3::ZERO,
+        }
+        .vector(d);
+        let size = s.frame.origin.norm() + s.radius;
+        let residual =
+            (self.forward.vector(q) - d).norm() + 10. * ROUND * (self.norm * q.norm() + d.norm());
+        // The source capsule reaches at most L. Its frame and
+        // meridian rounding are stretched by M; the image itself
+        // has the single-map construction bound of `of`.
+        let reach = size + q.norm();
+        let source = BUILT * (reach + 1.);
+        let image = BUILT * (self.norm * (reach + source) + self.forward.t.norm() + 1.);
+        let error = self.built.0 * size + self.built.1 + self.norm * source + image + residual;
+        (error < crate::tol::LINEAR && q.is_finite()).then_some((&self.source, q, self.forward))
+    }
+
+    pub(crate) fn built_by(&self, map: Affine) -> bool {
+        self.forward == map
+    }
+
     /// What an image of `b` by `a` keeps of where it came from: `b` and `a`, or, where `b` is
     /// itself an image, its source and the two maps composed. `None` where the composed map is not
     /// certified invertible (see [`Preimage::certified`]).
@@ -897,6 +939,43 @@ mod tests {
                 (got - want).abs() <= 1e-3 * crate::tol::LINEAR,
                 "{got} against {want}"
             );
+        }
+    }
+
+    #[test]
+    fn a_ray_leaves_a_stretched_ball_beside_either_pole_with_either_seed() {
+        let ball = primitive::sphere(&Frame::WORLD, 1., "ball").unwrap();
+        let stretch = Affine {
+            m: [[2., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            t: Vec3::ZERO,
+        };
+        let image = affine(&ball, &stretch).unwrap();
+        let failing = affine(&ball, &stretch).unwrap();
+        assert!(
+            failing
+                .arena()
+                .rays
+                .set(Err(Error::Numerical("no mesh".into())))
+                .is_ok()
+        );
+        for body in [&image, &failing] {
+            let rays = Rays::new(body).unwrap();
+            for sign in [-1., 1.] {
+                let z = 1. - crate::tol::LINEAR / 2.;
+                let origin = Vec3::Z * (sign * z);
+                for x in [-4., 4.] {
+                    let dir = Vec3::new(x, 0., sign).unit().unwrap();
+                    // (x/2)² + z² = 1. Rationalize the positive
+                    // quadratic root to avoid cancellation near z=1.
+                    let a = dir.x * dir.x / 4. + dir.z * dir.z;
+                    let b = z * dir.z.abs();
+                    let c = (1. - z) * (1. + z);
+                    let want = c / (b + (b * b + a * c).sqrt());
+                    let hits = rays.cast(origin, dir, (0., 1.)).unwrap();
+                    assert_eq!(hits.len(), 1, "{hits:?}");
+                    assert!((hits[0].t - want).abs() <= 1e-3 * crate::tol::LINEAR);
+                }
+            }
         }
     }
 
