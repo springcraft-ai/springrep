@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+STEP export now trims stored 2-D spline pcurves to their edge's parameter
+range when any uncovered endpoint shortfall lies within the edge's tolerance,
+and projects and fits a new full-range pcurve when a stored spline pcurve falls
+further short instead of writing an under-covering pcurve or omitting it.
+
+Fillets at the foot of a boss or along a pocket's floor meet where a straight side
+and an arc, or two arcs, close round them in an inward corner: at any angle where
+the walls are upright, and at most angles where they lean alike. A straight side's
+fillet could come out again beyond an arc that bends back across it, a bar of
+material on the plate that `check` passes, and at most slighter corners the fillet
+was refused. Chamfers that fill such a corner beside a straight side are built too.
+Where the walls lean differently, a pocket's floor is filled in more cases, a fillet
+that would leave an end of one of its pieces standing is refused, and one along edges
+with a sharp corner no longer lacks its tip, there or in the far corner of an arc that
+bends back across the next side's wall. A round along edges that turn slightly no
+longer cuts a shallow groove past the turn.
+
+The rim of a straight side and a spline is rounded where the spline comes back across the
+line of the side carried on. It was refused, as the round was cut there short of the rim.
+
 A rim with a slight kink is filleted and chamfered where it also has a sharp corner
 between an arc and a line or another arc. Blends that cross past a kink have to be
 sewn, and such a corner could only be cut.
@@ -29,21 +49,6 @@ A fillet or chamfer along a rim that kinks slightly toward its material, between
 walls that lean out, takes the whole corner. Past the end of the rim a wedge as deep as
 the blend and up to a few hundredths of a mm wide was left standing, in a solid that
 `check` passes.
-
-Fillets at the foot of a boss or along a pocket's floor meet where a straight side
-and an arc, or two arcs, close round them in an inward corner: at any angle where
-the walls are upright, and at most angles where they lean alike. A straight side's
-fillet could come out again beyond an arc that bends back across it, a bar of
-material on the plate that `check` passes, and at most slighter corners the fillet
-was refused. Chamfers that fill such a corner beside a straight side are built too.
-Where the walls lean differently, a pocket's floor is filled in more cases, a fillet
-that would leave an end of one of its pieces standing is refused, and one along edges
-with a sharp corner no longer lacks its tip, there or in the far corner of an arc that
-bends back across the next side's wall. A round along edges that turn slightly no
-longer cuts a shallow groove past the turn.
-
-The rim of a straight side and a spline is rounded where the spline comes back across the
-line of the side carried on. It was refused, as the round was cut there short of the rim.
 
 A fillet can follow the foot of a chamfer from a straight wall onto a round
 wall when both supports change together. An inside fillet can taper out
@@ -100,6 +105,9 @@ reach the other surface in the region of interest (#1129).
 
 The union, the intersection and the difference now make a correct solid if
 there is a thin lens between two curved walls (#1143).
+
+If a cap touches the end of a curved wall, the intersection and the
+difference keep the two edges of the thin lens (#1149).
 
 STEP export now fits projected pcurves on locally tolerant curved edges to
 their feet on the face's surface within a budget scaled to the edge's local
