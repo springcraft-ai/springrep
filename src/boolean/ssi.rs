@@ -11,6 +11,7 @@
 use std::f64::consts::TAU;
 
 use super::{
+    csi,
     domain::{Cells, DomainOf, Run},
     march,
 };
@@ -54,6 +55,19 @@ pub(crate) enum Ssi {
         curves: Vec<SsiCurve>,
         points: Vec<Point3>,
     },
+}
+
+/// What [`closed_form`] gives of the pairs whose branches are evaluated along a sweeping family
+/// and fitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fitted {
+    Nothing,
+    /// The branches, two of them crossing where the surfaces touch to within the tolerance.
+    Crossing,
+    /// The branches, two of them crossing only where they come as near each other as the fit
+    /// holds. Surfaces that touch to within the tolerance can have theirs pass each other a few
+    /// tenths of a micron apart.
+    Apart,
 }
 
 fn none() -> Ssi {
@@ -717,6 +731,7 @@ fn cylinder_cylinder(
     a: &crate::geom::Cylinder,
     b: &crate::geom::Cylinder,
     region: &Aabb,
+    fitted: Fitted,
 ) -> Option<Ssi> {
     let (a1, a2) = (a.frame.z, b.frame.z);
     if parallel(a1, a2) {
@@ -750,7 +765,7 @@ fn cylinder_cylinder(
             points: Vec::new(),
         });
     }
-    if (a.radius - b.radius).abs() <= tol::LINEAR {
+    if fitted != Fitted::Apart && (a.radius - b.radius).abs() <= tol::LINEAR {
         let (s, t) = closest(a.frame.origin, a1, b.frame.origin, a2)?;
         let (p, q) = (a.frame.origin + a1 * s, b.frame.origin + a2 * t);
         // About the axes' midpoint with the mean radius, the ellipses lie within half the radii's
@@ -789,10 +804,7 @@ pub(crate) fn intersect_in(
     if same_domain(a, b) {
         return Ok(Ssi::Coincident);
     }
-    if let Some(r) = closed_form(a, b, region, true) {
-        return Ok(r);
-    }
-    if let Some(r) = closed_form(b, a, region, true) {
+    if let Some(r) = closed_either_way(a, b, region, Fitted::Crossing) {
         return Ok(r);
     }
     if let Some(r) = apex::intersect(a, b) {
@@ -851,7 +863,60 @@ pub(crate) fn intersect_closed(a: &Surface, b: &Surface, region: &Aabb) -> Optio
     if same_domain(a, b) {
         return Some(Ssi::Coincident);
     }
-    closed_form(a, b, region, false).or_else(|| closed_form(b, a, region, false))
+    closed_either_way(a, b, region, Fitted::Nothing)
+}
+
+/// `found`, the intersection of `a` and `b` within `region`, as the points `known` to lie on both
+/// have it. Two surfaces that touch to within the tolerance have two branches cross where they
+/// touch, but a hair's gap or overlap there parts the branches by the root of it: a round that
+/// leaves its wall at a kink of 1e-5 rad runs 5e-11 mm past the cylinder tangent to that wall, and
+/// their branches pass 2e-5 mm apart. An edge that crosses one there crosses it at a vertex that is
+/// off the branches as they cross and on them as they pass, and that says which they do. A vertex
+/// within the tolerance of a branch as they cross splits it as well as it would the other.
+pub(crate) fn through(
+    found: Ssi,
+    a: &Surface,
+    b: &Surface,
+    region: &Aabb,
+    known: impl Iterator<Item = Point3>,
+) -> Ssi {
+    let Ssi::Curves { curves, points } = &found else {
+        return found;
+    };
+    if curves.is_empty() || points.is_empty() {
+        return found;
+    }
+    let off = |cs: &[SsiCurve], p: Point3| {
+        let each = cs
+            .iter()
+            .map(|c| csi::curve_distance(&c.curve, c.range, p).0);
+        each.fold(f64::INFINITY, f64::min)
+    };
+    let missed: Vec<(Point3, f64)> = known
+        .filter(|&p| {
+            (0..3).all(|k| p[k] >= region.min[k] && p[k] <= region.max[k])
+                && csi::signed_distance(a, p).abs() <= tol::LINEAR
+                && csi::signed_distance(b, p).abs() <= tol::LINEAR
+        })
+        .map(|p| (p, off(curves, p)))
+        .filter(|&(_, d)| d > tol::LINEAR)
+        .collect();
+    if missed.is_empty() {
+        return found;
+    }
+    let Some(Ssi::Curves { curves, points }) = closed_either_way(a, b, region, Fitted::Apart)
+    else {
+        return found;
+    };
+    let held = missed.iter().any(|&(p, d)| {
+        let apart = off(&curves, p);
+        apart <= tol::LINEAR && apart < 0.5 * d
+    });
+    if held {
+        Ssi::Curves { curves, points }
+    } else {
+        found
+    }
 }
 
 /// Whether moving along `dir` leaves `s` unchanged.
@@ -993,7 +1058,7 @@ fn swept(a: &Surface, b: &Surface, region: &Aabb) -> Option<Ssi> {
             if !translation_invariant(b, e.dir) {
                 return None;
             }
-            let hits = super::csi::curve_surface(&e.curve, e.curve.domain(), b);
+            let hits = csi::curve_surface(&e.curve, e.curve.domain(), b);
             if hits.on_surface {
                 return Some(Ssi::Coincident);
             }
@@ -1016,7 +1081,7 @@ fn swept(a: &Surface, b: &Surface, region: &Aabb) -> Option<Ssi> {
             if !rotation_invariant(b, axis) {
                 return None;
             }
-            let hits = super::csi::curve_surface(&r.curve, r.curve.domain(), b);
+            let hits = csi::curve_surface(&r.curve, r.curve.domain(), b);
             if hits.on_surface {
                 return Some(Ssi::Coincident);
             }
@@ -1245,9 +1310,19 @@ fn plane_through_revolution_axis(r: &crate::geom::Revolution, p: &Frame) -> Opti
     })
 }
 
-/// With `fitted`, the pairs whose branches are evaluated along a sweeping family and fitted too.
-fn closed_form(a: &Surface, b: &Surface, region: &Aabb, fitted: bool) -> Option<Ssi> {
-    let sweep = |a: &Surface, b: &Surface| fitted.then(|| sweep::intersect(a, b, region)).flatten();
+/// [`closed_form`] of the pair as given, or the other way round.
+fn closed_either_way(a: &Surface, b: &Surface, region: &Aabb, fitted: Fitted) -> Option<Ssi> {
+    closed_form(a, b, region, fitted).or_else(|| closed_form(b, a, region, fitted))
+}
+
+/// The intersection of `a` and `b` in closed form, and as `fitted` says of the pairs whose branches
+/// are evaluated along a sweeping family.
+fn closed_form(a: &Surface, b: &Surface, region: &Aabb, fitted: Fitted) -> Option<Ssi> {
+    let sweep = |a: &Surface, b: &Surface| match fitted {
+        Fitted::Nothing => None,
+        Fitted::Crossing => sweep::intersect(a, b, region, false),
+        Fitted::Apart => sweep::intersect(a, b, region, true),
+    };
     if let Some(r) = swept(a, b, region) {
         return Some(r);
     }
@@ -1299,7 +1374,7 @@ fn closed_form(a: &Surface, b: &Surface, region: &Aabb, fitted: bool) -> Option<
             return conic::plane_cone(p, c, region);
         }
         (Surface::Cylinder(x), Surface::Cylinder(y)) => {
-            return cylinder_cylinder(x, y, region).or_else(|| sweep(a, b));
+            return cylinder_cylinder(x, y, region, fitted).or_else(|| sweep(a, b));
         }
         (Surface::Torus(_), Surface::Torus(_)) => {
             if let Some(r) = tori::intersect(a, b) {
@@ -1416,7 +1491,8 @@ mod tests {
         });
         for (cx, count) in [(-1.0, 2), (0.0, 1)] {
             let s = revolved(circle(cx));
-            let Some(Ssi::Curves { curves, .. }) = closed_form(&plane, &s, &Aabb::EMPTY, false)
+            let Some(Ssi::Curves { curves, .. }) =
+                closed_form(&plane, &s, &Aabb::EMPTY, Fitted::Nothing)
             else {
                 panic!("a plane through the axis meets the surface in closed form");
             };
@@ -1518,7 +1594,7 @@ mod tests {
                 let t = c.range.0 + (c.range.1 - c.range.0) * i as f64 / 16.0;
                 let p = c.curve.eval(t);
                 for s in [a, b] {
-                    let d = super::super::csi::signed_distance(s, p).abs();
+                    let d = super::csi::signed_distance(s, p).abs();
                     assert!(d < 1e-9, "{} off {} by {d}", c.curve.kind(), s.kind());
                 }
             }
@@ -1764,7 +1840,7 @@ mod tests {
                     .curve
                     .eval(c.range.0 + (c.range.1 - c.range.0) * i as f64 / 32.0);
                 for s in [&a, &b] {
-                    assert!(super::super::csi::signed_distance(s, p).abs() <= tol::LINEAR);
+                    assert!(super::csi::signed_distance(s, p).abs() <= tol::LINEAR);
                 }
             }
         }
@@ -1995,5 +2071,62 @@ mod tests {
             .collect();
         let s = crate::geom::NurbsSurface::new((2, 2), (knots.clone(), knots), (4, 4), ctrl, None);
         assert!(against_level(&Surface::Nurbs(Box::new(s.unwrap())), true).1);
+    }
+
+    #[test]
+    fn a_point_on_two_cylinders_that_all_but_touch_says_whether_their_branches_cross() {
+        // r 1 about the upright through (0, 1) and r R about the line along x at y = R + g, z = 0
+        // both reach y ≈ 0 at the origin. For g = 5e-11 they touch there to within the tolerance,
+        // so their branches cross there, but they run through (±√(2g − g²), g, 0), 1e-5 mm to
+        // either side and nowhere nearer. A point known to be there parts them; one on the branches
+        // as they cross, one off the surfaces or none leaves them, and so does one that the
+        // branches are as far from either way, as where g = 0 and they do cross.
+        let all = Aabb {
+            min: Vec3::new(-9.0, -9.0, -9.0),
+            max: Vec3::new(9.0, 9.0, 9.0),
+        };
+        for big in [1.0, 3.0] {
+            let pair = |g: f64| {
+                let cylinder = |o: Vec3, z: Vec3, radius: f64| {
+                    let frame = Frame::from_axis(o, z).unwrap();
+                    Surface::Cylinder(Cylinder { frame, radius })
+                };
+                (
+                    cylinder(Vec3::Y, Vec3::Z, 1.0),
+                    cylinder(Vec3::new(0.0, big + g, 0.0), Vec3::X, big),
+                )
+            };
+            let g: f64 = 5e-11;
+            let tip = (2.0 * g - g * g).sqrt();
+            let far = Vec3::new(1.0, 1.0, (big * big - (big + g - 1.0).powi(2)).sqrt());
+            for (g, known, parts) in [
+                (g, vec![], false),
+                (g, vec![Vec3::ZERO], false),
+                (g, vec![Vec3::new(tip, 1e-3, 0.0)], false),
+                (g, vec![far], false),
+                (g, vec![far, Vec3::new(tip, g, 0.0)], true),
+                (g, vec![Vec3::new(-tip, g, 0.0)], true),
+                (0.0, vec![Vec3::new(2e-7, 0.0, 0.0)], false),
+            ] {
+                let (a, b) = pair(g);
+                let found = closed_either_way(&a, &b, &all, Fitted::Crossing).unwrap();
+                let got = through(found, &a, &b, &all, known.iter().copied());
+                let Ssi::Curves { curves, points } = got else {
+                    panic!("{big} {g} {known:?}");
+                };
+                let crosses = points.iter().any(|p| p.norm() <= 1e-7);
+                assert_eq!(crosses, !parts, "{big} {g} {known:?}");
+                if g == 0.0 {
+                    continue;
+                }
+                for x in [-tip, tip] {
+                    let off = |c: &SsiCurve| {
+                        csi::curve_distance(&c.curve, c.range, Vec3::new(x, g, 0.0)).0
+                    };
+                    let off = curves.iter().map(off).fold(f64::INFINITY, f64::min);
+                    assert_eq!(off <= tol::LINEAR, parts, "{big} {g} {known:?}: {off}");
+                }
+            }
+        }
     }
 }

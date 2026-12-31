@@ -138,6 +138,20 @@ adjacent to a collapse—and validates only the modified neighborhood when the
 input solid is already known sound, while eliminating quadratic scans over
 untouched faces and edges during slabbing, collapse, and corner splits (#1116).
 
+A cut along a flat wall that touches it, as a quarter round along the wall's
+edge does, is made where the wall runs into a round at a slight kink, as a line
+and an arc do whose ends were rounded to a few decimals. At kinks of about 1e-7
+to 1e-3 rad it was often refused, as were a union and an intersection, with an
+edge that "would be used by 1 faces". The cut's round and the wall's touch there
+but for a small fraction of the tolerance, and their intersection was taken to
+cross itself at that point, where its two branches pass each other up to a few
+tenths of a micron apart. A corner of the solids that lies on one of them now
+says so.
+
+A spline's bounding box now takes in an extreme that falls on one of its knots,
+as the crown of a symmetric spline through a point there does: rounding could
+leave the whole bulge out, and a boolean then found nothing that met it.
+
 Boolean vertex pooling and edge deduplication now keep distinct vertices and
 edges of the same input shell separate—and never collapse separated tolerant
 shells of one input body across expanded tolerances—while continuing to share

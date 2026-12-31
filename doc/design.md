@@ -964,11 +964,25 @@ the union of two half turns, gave 1e-7 to 4e-6 mm). Left as two pieces between o
 they bound a region no wider than that, whose sides the face split orders by rounding, so the result
 depended on the platform's floating point.
 
+Such a dip can also have a branch of the curve at each of its ends, or one closed branch at both. An
+upright round leaves its wall at a kink of −1e-5 rad and so first bulges past the plane of the wall
+by 5e-11 mm, crossing it where the round starts and again 2e-5 mm on for a radius of 1 mm. A
+cylinder tangent to the wall meets the round in two branches, one through each of those points, and
+the line it touches the wall along, an edge of its solid, meets the round once, between the two. The
+hit is placed on the nearer branch, or on either. So where a curve crosses the edge farther from the
+hit than `LINEAR` over the sine between them, within which it is not known where it does,
+`place_hits` looks for a crossing as far to the hit's other side too, and each at which its curve is
+not split at a vertex already becomes one. Nearer, as where a blend's round leaves its wall at an
+edge and its curves run off along it, the crossing says nothing of a dip. A closed curve that passes
+one vertex twice, as both ends of a waist narrower than the vertex reaches, is split there twice,
+also where one of the two is where it starts and ends.
+
 So the order differs from Jackson's in four places: edge–face meetings are found before edge–edge
 ones but placed after face–face (a grazing meeting is placed where the face pair's curve crosses the
 edge, which is better conditioned); vertex–edge incidence is read by distance when curves are split,
-not before; vertex–face incidence is read only for face pairs that are traced; and coincident edges
-are merged last, as pieces. What face–face takes from the steps below it:
+not before; vertex–face incidence is read only for face pairs that are traced, or whose branches all
+but cross (below); and coincident edges are merged last, as pieces. What face–face takes from the
+steps below it:
 
 - **A vertex on both surfaces where they touch is that touch.** A known vertex (an input's, or one
   an earlier step pooled) that lies on both surfaces, where their normals are parallel within
@@ -1027,7 +1041,10 @@ number never overrides what topology or a closed form already decided (Sugihara 
 1. **Facts.** What the inputs' topology or the operation states: an edge lying on a face (found by
    `pierce` or handed over as a [`Facts`](../src/topo/facts.rs) entry) bounds the face pair's
    contact along it, and a pair's curve that runs along such an edge all the way is dropped,
-   whichever layer below produced it.
+   whichever layer below produced it. A known vertex on both surfaces near a point where their
+   branches cross to within the tolerance says whether they do: off the crossing branches and on
+   them as they pass each other, it is a point of the intersection, and they pass
+   (`ssi::through`, [Analytic contact](#analytic-contact)).
 2. **Exact classification.** A pair with a closed form ([Analytic contact](#analytic-contact))
    decides crossing, touching at a point, tangency along a curve or coincidence from distances in
    closed form. It never asks for seeds, so nothing numeric below runs for it.
@@ -1228,6 +1245,24 @@ The pieces are cut where one would bend through more than a quarter turn or run 
 asymptote, and each is given the parameter in which it starts and ends at unit speed, so the
 parameter is close to arc length and the first derivative is continuous across the double knots.
 The fitted curve remains only where a middle weight would not be positive.
+
+A node's margin less than zero, where the members there just miss, is taken out in the same way,
+which opens the chords beside the node: left at nothing until the members meet, the two branches
+would run along one line up to there. And a margin far within half `LINEAR` still parts the branches
+by far more than itself, as the gap between the surfaces grows as the square of the distance: two
+cylinders of radius r and R that touch but for a margin `m` have branches that pass `√(2rm)` or
+`√(2Rm)` to either side of the point between them. A round of 1 mm that leaves its wall at a kink of
+1e-5 rad runs 5e-11 mm past a cylinder tangent to the wall, and their branches pass 2e-5 mm apart.
+Bent onto a node between them they are within the tolerance of both surfaces all the same, and where
+nothing else meets there either will do. But the edge where the wall and the round meet crosses one
+of the branches there, at a vertex the bent one misses, and a curve not split at the vertex leaves
+the wall's new edge used by one face. No distance tells the two apart: cylinders that do touch,
+turned and moved off the origin, have margins as large by rounding. A vertex does. So `ssi::through`
+asks, once a pair has nodes, whether a known vertex on both surfaces is off every branch by more
+than `LINEAR`, so that none would be split there, and where one is, works the pair out again with
+nodes only where the branches' nearest points are within half `LINEAR` of them (two cylinders of one
+radius then as any other two, not as two ellipses). It keeps that where such a vertex is on a branch
+and less than half as far from it as before.
 
 A spline surface swept by a steady motion keeps, in a private field, the curve it was swept from
 and the motion ([`geom/steady.rs`](../src/geom/steady.rs)): a line and how fast a point turns about
@@ -3400,6 +3435,10 @@ everywhere, but its triangles must follow the turn, and the normal can turn away
 two ends that face the same way). A chord no longer than the linear deflection is never split for
 its turn alone, so a hair-wide circle keeps its samples well apart. A knot within 1e-9 of the edge's
 parameter range of either end is not a sample point, so rounding cannot crowd samples onto a vertex.
+Nor is a point within reach of a vertex at the edge's end that holds more than `LINEAR`: the edge is
+known no closer than that there, and two that leave the vertex less than a nanometre apart, as at
+the waist where two branches of an intersection pass each other, change sides within it by the
+wobble of their fits.
 Edges that join one pair of vertices with one chord each get a sample at their middle: four faces
 would otherwise use that one segment (two short arcs where two holes' circles cross on a face).
 Chords of one face that cross in its parameter plane, as two edges leaving a point at a hair's angle
