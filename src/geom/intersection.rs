@@ -2013,6 +2013,66 @@ mod tests {
     }
 
     #[test]
+    fn two_shallow_sections_can_leave_the_same_tangent_point() {
+        use crate::geom::{NurbsSurface, Torus};
+        let ring = Surface::Torus(Torus {
+            frame: Frame::WORLD,
+            major: 2.,
+            minor: 1.,
+        });
+        // Tangent at (2+c,0,s) on the inner side of the crown.
+        let c = -1e-7_f64;
+        let s = (1. - c * c).sqrt();
+        let point = |x, y| Vec3::new(x, y, (1. - c * (x - 2.)) / s);
+        let net = [1., 3.]
+            .into_iter()
+            .flat_map(|x| [-1., 1.5].map(|y| point(x, y)))
+            .collect();
+        let k = vec![0., 0., 1., 1.];
+        let plane = Surface::Nurbs(Box::new(
+            NurbsSurface::new((1, 1), (k.clone(), k), (2, 2), net, None).unwrap(),
+        ));
+        for sign in [-1., 1.] {
+            // At azimuth u and radius 2+h the plane gives
+            // s z = 1 + d − c h cos(u). Solve h² + z² = 1.
+            let section = |u: f64| {
+                let d = 2. * c * (1. - u.cos());
+                let a = (c * u.sin()).powi(2);
+                let root = (-a - d * (2. + d)).sqrt();
+                let h = ((1. + d) * c * u.cos() + sign * s * root) / (1. - a);
+                point((2. + h) * u.cos(), (2. + h) * u.sin())
+            };
+            // The walk can lie within tolerance of both surfaces yet
+            // miss the branch by twice that much. Keep both ends fixed.
+            for shift in [0., 2. * tol::LINEAR] {
+                let pts = [0., 0.25, 0.5, 0.75, 1.].map(|f| {
+                    let u = 0.75 * f;
+                    let p = section(u);
+                    if f == 0. || f == 1. {
+                        return p;
+                    }
+                    let q = point(p.x + shift * u.cos(), p.y + shift * u.sin());
+                    let uv = ring.project(q);
+                    assert!(q.dist(ring.eval(uv.x, uv.y)) <= tol::LINEAR);
+                    q
+                });
+                for (a, b) in [(&plane, &ring), (&ring, &plane)] {
+                    let uv = pts.map(|p| (a.project(p), b.project(p)));
+                    let fit =
+                        IntersectionCurve::fit_near(&pts, Some(&uv), a.clone(), b.clone(), false)
+                            .unwrap()
+                            .approx;
+                    let (lo, hi) = fit.domain();
+                    for i in 0..=1024 {
+                        let p = fit.eval(lo + (hi - lo) * f64::from(i) / 1024.);
+                        assert!(p.dist(section(p.y.atan2(p.x))) <= tol::LINEAR, "{p:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_shallow_ring_section_follows_each_circle() {
         use crate::geom::{NurbsSurface, Torus};
         let ring = Surface::Torus(Torus {
