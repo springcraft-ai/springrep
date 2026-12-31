@@ -1122,19 +1122,21 @@ impl IntersectionCurve {
         }
         // A shallow ring section can need local splits all the
         // way down to the spacing at which distinct merges nodes.
-        // Allow one check after that many bisections. Bound the
-        // number of nodes processed by the geometric sum for the
-        // original rounds with every span split.
+        // A correction can move into the next span, so measure
+        // the run by the whole polyline. Allow one check after
+        // that many bisections. Bound the number of nodes
+        // processed by the geometric sum for the original
+        // rounds with every span split.
         const ROUNDS: usize = 16;
         let ring = splines && (matches!(a, Surface::Torus(_)) || matches!(b, Surface::Torus(_)));
         let rounds = if ring {
-            let longest = nodes
+            let length = nodes
                 .iter()
                 .zip(nodes.iter().cycle().skip(1))
                 .take(nodes.len().saturating_sub(usize::from(!closed)))
                 .map(|(a, b)| a.p.dist(b.p))
-                .fold(0., f64::max);
-            let depth = (longest / tol::LINEAR)
+                .sum::<f64>();
+            let depth = (length / tol::LINEAR)
                 .log2()
                 .ceil()
                 .min(f64::MANTISSA_DIGITS as f64);
@@ -1143,7 +1145,7 @@ impl IntersectionCurve {
             ROUNDS
         };
         let mut budget = nodes.len().saturating_mul((1 << ROUNDS) - 1);
-        for _ in 0..rounds {
+        for round in 0..rounds {
             if nodes.len() > budget {
                 break;
             }
@@ -1242,6 +1244,32 @@ impl IntersectionCurve {
                 })
             };
             let last = pts.len() - 1;
+            // At a shallow fold a cluster of short spans can swing
+            // the interpolant in its neighbours. If ordinary splitting
+            // has stalled, hold a common derivative on both sides of
+            // each interior node. Use the bisector of the chords where
+            // the normals give no forward tangent. Keep the original
+            // checks on every span and leave crease joins alone.
+            if ring && round >= ROUNDS && !closed && joins.is_empty() {
+                for j in 1..last {
+                    let left = (pts[j] - pts[j - 1]).unit_or_zero();
+                    let right = (pts[j + 1] - pts[j]).unit_or_zero();
+                    let mut dir = heading(&nodes[j]);
+                    if dir.dot(left + right) < 0. {
+                        dir = -dir;
+                    }
+                    if dir.norm() <= tol::TANGENT
+                        || !regular(nodes[j].uv)
+                        || dir.dot(left) <= 0.
+                        || dir.dot(right) <= 0.
+                    {
+                        dir = left + right;
+                    }
+                    let t = dir.unit_or_zero();
+                    let d = t * speed(&[j - 1, j, j + 1], j, t);
+                    joined.push((j, d, d));
+                }
+            }
             let approx = if closed {
                 BSpline::interpolate_periodic(&pts)
             } else {
@@ -1423,10 +1451,10 @@ impl IntersectionCurve {
                     (n0.p.lerp(n1.p, 0.5), Some(n1.p - n0.p)),
                     (m, None),
                 ];
-                // At the end of a shallow contact the intersection
-                // of the tangent planes can be farther away than
-                // either neighbour. A split there turns back and
-                // `forward` drops it, leaving the same span to split.
+                // At a shallow contact the tangent planes at an end
+                // can meet farther away than the chord length.
+                // A split there turns back and `forward` drops it,
+                // leaving the same span to split.
                 // Try the chord within the contact band instead.
                 let forward_split = |n: &Node| (n.p - n0.p).dot(n1.p - n.p) > 0.;
                 let short_contact = ring
