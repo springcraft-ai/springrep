@@ -1793,7 +1793,11 @@ impl Net<'_> {
                 surface: Surface::Sphere(_),
                 ..
             } | SheetMap::Graze {
-                form: ClosedForm::Ruling { .. } | ClosedForm::Across { .. },
+                // For a turn the grazing generator is independent of
+                // time, whether parametrized by height or longitude.
+                form: ClosedForm::Ruling { .. }
+                    | ClosedForm::Across { .. }
+                    | ClosedForm::Linear { .. },
                 surface: Surface::Cylinder(_) | Surface::Cone(_),
                 ..
             }

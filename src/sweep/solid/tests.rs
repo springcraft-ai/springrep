@@ -1385,7 +1385,7 @@ fn a_rod_across_the_axis_turned_partway() {
 // whole turn about the z axis, which passes outside it. Its inner cylinder grazes the turn along a
 // curve that crosses the cylinder's seam where the turn runs along the seam, so the seam's swept
 // face leaves the cylinder there at no angle and comes back into it along a second curve through
-// that point; the sweep is built in parts, whose union must find that curve. A turn keeps each
+// that point. A turn keeps each
 // point's distance from the axis, so the rod of radius 5 about it loses to the whole wheel's sweep
 // what it loses to the sweep of the wheel's part within 5.5 of the axis, which grazes nowhere near.
 #[test]
@@ -1598,8 +1598,7 @@ fn turned_block_volume(frame: &Frame, size: Vec3, angle: f64) -> f64 {
     integral(&mut heights, 40, &area)
 }
 
-// A block that leans, no side of it square to a line through the axis, turned about the z axis:
-// it is built in parts, and a part's sheet meets a corner the parts before it left on an end.
+// A block that leans, no side of it square to a line through the axis, turned about the z axis.
 #[test]
 #[ignore = "extended solid sweep regression"]
 fn a_leaning_block_turned_about_a_line_beside_it() {
@@ -1744,8 +1743,8 @@ fn a_leaning_drum_or_cone_screwed_far_from_the_axis_is_cut_along_its_steep_curve
 
 // A cone screwed about a line that grazes it turns back through what it swept: the sheets its rim
 // and its grazing curves sweep pass through themselves and each other, though they share edges.
-// Sewn as they stand they bound the overlap twice, 6% more than the solid, so the product is
-// refused; trimmed to what the cone never reaches into, they bound the swept solid. A point is in
+// Sewn as they stand they bound the overlap twice, 6% more than the solid.
+// Trimmed to what the cone never reaches into, they bound the swept solid. A point is in
 // it where, at some instant, it lies between the cone's base and apex planes and within its side.
 #[test]
 fn a_cone_screwed_back_through_its_own_sweep_is_trimmed() {
@@ -1774,7 +1773,7 @@ fn a_cone_screwed_back_through_its_own_sweep_is_trimmed() {
     });
 }
 
-// A leaning block screwed far from the axis is built in parts. What its top sweeps stands on the
+// A leaning block is screwed far from the axis. What its top sweeps stands on the
 // block, and the sheet one top edge sweeps leaves the block's side at the top corner, a third of a
 // degree off the corner's own path: their intersection runs out of the sheet there, so the two
 // meet at the corner alone, and the parts share no volume.
@@ -1823,10 +1822,10 @@ fn a_grazing_curve_beside_a_cones_seam_runs_on_to_the_apex() {
 
 // A drum lying nearly across a screw's axis carries a sliver of its far end outward, and the rest
 // of the drum then turns through where the sliver went: the faces the sliver's edges sweep pass
-// through an end of the sweep, though they cross no swept face. The product is refused, and
-// built in parts no face of the solid lies inside the drum anywhere along the way.
+// through an end of the sweep, though they cross no swept face. No face of the solid
+// may lie inside the drum anywhere along the way.
 #[test]
-fn a_drums_sliver_swept_under_the_drum_is_no_product() {
+fn a_drums_sliver_swept_under_the_drum_leaves_no_interior_wall() {
     let frame = Frame::new(Vec3::new(3.0, 1.0, -1.0), Vec3::new(1.0, 0.0, 0.2), Vec3::X).unwrap();
     let (r, h, rise) = (1.0, 3.0, 2.0 / (2.0 * PI));
     let body = cylinder(&frame, r, h, "drum").unwrap();
@@ -1874,9 +1873,7 @@ fn a_path_that_ends_shallow_on_its_own_cap_does_not_pass_through_it() {
 
 // A leaning bar whose end, a 3 × 4 rectangle turned 5° in its plane, faces down and toward the z
 // axis, turned from −140° to 140° about the axis through the curved block of radii 8 to 12, heights
-// −1 to 1 and angles 0° to 60°. In parts, the union of the piece its far side sweeps with the rest
-// is refused over the whole turn, and over its half and its quarter; the sweep is the union of the
-// sweeps over the eighths of the turn, each the first turned on.
+// −1 to 1 and angles 0° to 60°.
 //
 // The bar's corners lie within 40° of the x axis, and the polar angles of a convex body clear of
 // the axis lie between its corners', so every circle about the axis the bar meets at the start is
@@ -2260,11 +2257,10 @@ fn a_cone_turned_partway_about_a_line_through_it_sweeps_each_circle_on() {
 
 // A drum's end disc screwed about the z axis: the sheet its rim sweeps crosses itself, the rim
 // turned a fifth of a radian on passing back through the rim where it started. The start body's rim
-// lies on the sheet's first turn, where the sheet's later turn passes through it, so the end disc's
-// piece meets the start there on a sheet the rim does not lie on. The union of the two is the
-// first two less what they share.
+// lies on the sheet's first turn, where the sheet's later turn passes through it.
 #[test]
-fn a_drum_end_screwed_on_unites_with_its_start_where_its_sheet_crosses_the_rim() {
+#[ignore = "extended solid sweep regression"]
+fn a_drum_screwed_four_turns_closes_where_its_sheet_crosses_the_rim() {
     let end = Frame::new(Vec3::new(4.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
     let mill = cylinder(&end, 1.2, 8.0, "mill").unwrap();
     let motion = Motion::Screw {
