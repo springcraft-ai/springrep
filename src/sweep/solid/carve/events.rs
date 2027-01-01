@@ -890,7 +890,7 @@ pub(super) fn sweep(
     // Once the outer orbits cover every direction, the angular
     // chart closes. Trace one period, retaining the requested
     // motion for the independent occupancy check.
-    if let Some(period) = covered_turn(body, motion) {
+    if let Some(period) = covered_turn(run, body, motion)? {
         let side = event_side(body)?;
         let (events, pairs) = contacts(run, body, &period)?;
         return moved(run, body, motion, &mut |stock| {
@@ -1039,21 +1039,7 @@ pub(super) fn mapped_ball<'a>(
     body.arena_if_init()?.preimage.get()?.ball_slide(*d)
 }
 
-// A transverse slice of a radial cylinder is a rectangle. Its
-// nearest point is on the centre line, its farthest on a rim.
-// At height z the latter has squared radius h² + r² - z², so
-// the rim sweeps a sphere. If the axis crosses the rectangle
-// the inner radius is zero: splitting there would create a cap
-// whose interior touches the axis throughout the turn.
-fn radial_drum(
-    body: &Brep,
-    motion: &Motion,
-) -> Option<(crate::math::Frame, crate::profile::Profile)> {
-    use crate::{
-        math::{Frame, Vec2},
-        profile::{NamedSegment as S, Profile},
-        sweep::solid::grazing::FIT,
-    };
+fn covered_turn(run: &Ctx, body: &Brep, motion: &Motion) -> crate::Result<Option<Motion>> {
     use std::f64::consts::{PI, TAU};
     let Motion::Turn {
         origin,
@@ -1062,90 +1048,52 @@ fn radial_drum(
         to,
     } = *motion
     else {
-        return None;
+        return Ok(None);
     };
     let travel = (to - from).abs();
-    if travel < PI || body.face_ids().count() != 3 {
-        return None;
+    let end = from + TAU.copysign(to - from);
+    if travel >= TAU || (end - from).abs() != TAU || body.shell_ids().count() != 1 {
+        return Ok(None);
     }
-    let k = axis.unit()?;
-    let mut barrel = None;
-    let mut ends = vec![];
-    for f in body.face_ids() {
-        let face = body.face(f);
-        match &face.surface {
-            Surface::Cylinder(c) if !face.reversed => barrel = Some(c),
-            Surface::Plane(p) if face.loops.len() == 1 => ends.push(p.frame),
-            _ => return None,
-        }
-    }
-    let [a, b] = ends[..] else { return None };
-    let c = barrel?;
-    let z = c.frame.z;
-    let r = c.radius;
-    let radial = (z - k * z.dot(k)).unit()?;
-    let o = c.frame.origin;
-    let hub = origin + k * (o - origin).dot(k);
-    let level = |end: Frame| {
-        let n = end.z;
-        let height = n.dot(end.origin - o) / n.dot(z);
-        let center = o + z * height;
-        let arm = (center - hub).dot(radial);
-        // Bound the offset of the end centre, the tilt of its
-        // cutting plane across the disk and the rotation of the
-        // disk into the ideal transverse frame.
-        let tilt = n.cross(z).norm();
-        let error = center.dist(hub + radial * arm) + r * (tilt / n.dot(z).abs() + z.dist(radial));
-        (tilt <= tol::ANGULAR && error <= FIT).then_some(arm)
-    };
-    let (x, y) = (level(a)?, level(b)?);
-    let far = x.abs().max(y.abs());
-    let near = if x * y <= 0. {
-        0.
-    } else {
-        x.abs().min(y.abs())
-    };
-    // With opposite equal arms each rectangle repeats after π.
-    if travel < TAU && (x + y).abs() > FIT
-        || far - near <= tol::LINEAR
-        || (near > 0. && near <= tol::LINEAR)
+    // If a half turn exchanges complete rims, every remaining
+    // placement up to one revolution is a rigid image of a
+    // placement already visited, with the same displacement bound.
+    let covered = if travel >= PI
+        && body.face_ids().count() == 3
+        && body.face_ids().all(|f| {
+            matches!(
+                body.face(f).surface,
+                Surface::Plane(_) | Surface::Cylinder(_)
+            )
+        })
+        && body
+            .face_ids()
+            .any(|f| matches!(body.face(f).surface, Surface::Cylinder(_)))
     {
-        return None;
-    }
-    let angle = r.atan2(far);
-    let p = Vec2::new;
-    let outline = Profile::outline(vec![
-        S::line(p(near, -r), p(far, -r), "side"),
-        S::arc(Vec2::ZERO, far.hypot(r), -angle, 2. * angle, "side"),
-        S::line(p(far, r), p(near, r), "side"),
-        S::line(p(near, r), p(near, -r), "side"),
-    ]);
-    Some((Frame::new(hub, radial.cross(k), radial).ok()?, outline))
+        let side = event_side(body)?;
+        moved(run, body, motion, &mut |stock| {
+            Ok(stock.net(side)?.exchanged_rims(PI / travel).is_some())
+        })?
+    } else {
+        covered_radii(body, origin, axis, travel).is_some()
+    };
+    Ok(covered.then_some(Motion::Turn {
+        origin,
+        axis,
+        from,
+        to: end,
+    }))
 }
 
 // On an axial extrusion, coverage by the extreme vertex orbits
 // extends to every height. Require a complete radius behind each
 // such vertex so that no interior angular gap can survive.
-fn covered_turn(body: &Brep, motion: &Motion) -> Option<Motion> {
+fn covered_radii(body: &Brep, origin: V, axis: V, travel: f64) -> Option<()> {
     use crate::{
         math::{Frame, Vec2},
         sweep::solid::grazing::FIT,
     };
     use std::f64::consts::TAU;
-    let Motion::Turn {
-        origin,
-        axis,
-        from,
-        to,
-    } = *motion
-    else {
-        return None;
-    };
-    let travel = (to - from).abs();
-    let end = from + TAU.copysign(to - from);
-    if travel >= TAU || (end - from).abs() != TAU || body.shell_ids().count() != 1 {
-        return None;
-    }
     let k = axis.unit()?;
     let frame = Frame::from_axis(origin, k).ok()?;
     let flat = |p: V| Vec2::new(p.dot(frame.x), p.dot(frame.y));
@@ -1243,12 +1191,7 @@ fn covered_turn(body: &Brep, motion: &Motion) -> Option<Motion> {
     }) {
         return None;
     }
-    Some(Motion::Turn {
-        origin,
-        axis,
-        from,
-        to: end,
-    })
+    Some(())
 }
 
 // Between successive vertex heights a convex polyhedron's sections
@@ -1643,9 +1586,7 @@ fn construct(
             stock.hold(&whole, side, report)?;
             return Ok(whole);
         }
-        if let Some((frame, section)) =
-            radial_edges(body, motion).or_else(|| radial_drum(body, motion))
-        {
+        if let Some((frame, section)) = radial_edges(body, motion) {
             let whole = crate::sweep::revolve(
                 &section,
                 &frame,
