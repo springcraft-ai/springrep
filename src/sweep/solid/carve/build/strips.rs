@@ -87,6 +87,10 @@ impl Net<'_> {
                     && angle.abs() < 2. * PI
                     && self.edge_of(s).is_some()
                     && self.edge_of(h).is_some()
+                    // Never convert a group containing a longer
+                    // member: it may own several lifts at a height.
+                    && (self.extra.contains_key(&h)
+                        || !self.charts[..s].iter().flatten().any(|x| x.0 == h))
                     && [(sh, l.dir), (other, m.dir)]
                         .into_iter()
                         .all(|(strip, dir)| {
