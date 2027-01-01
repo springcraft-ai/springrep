@@ -357,6 +357,9 @@ impl Net<'_> {
             }
         }
         for (sys, q) in candidates {
+            if self.inner_time_cut(sys) {
+                continue;
+            }
             if let Some((w, ways)) =
                 (self.touches(sys).into_iter()).find(|(w, _)| w.p.dist(p) <= SAME)
             {
