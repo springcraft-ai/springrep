@@ -927,11 +927,10 @@ impl Net<'_> {
         // The time on a held face locates its chart. A cap at the
         // same time can meet that plane outside the finite face,
         // where the face only arrives at another instant.
-        if self.held_face(a).is_some() == self.held_face(b).is_some()
-            && self
-                .contacts(sys, z)
-                .is_none_or(|c| self.same(z.p, &c[0], &c[1]))
-        {
+        if self.contacts(sys, z).is_none_or(|c| {
+            self.held_face(a).is_some() == self.held_face(b).is_some()
+                && self.same(z.p, &c[0], &c[1])
+        }) {
             return true;
         }
         // A held face touches a place all the while it covers it: another feature's contact there

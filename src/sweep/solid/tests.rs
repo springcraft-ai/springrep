@@ -603,7 +603,19 @@ fn a_turned_notch_meets_the_end_cap_at_another_instant() {
         hi,
         tol::LINEAR,
     );
-    let want = 1. + hi * hi * (0.3 + (w / h).atan()) - (w - 0.28) * loss;
+    let turn = 0.6 + 2. * (w / h).atan();
+    let section = w * h + hi * hi * turn / 2.;
+    let want = section - (w - 0.28) * loss;
+    // The missing end area reappears at the floor of the notch.
+    // In the notched slices, replace the end of the side and part
+    // of the outer arc by two arcs at lo and mid and two straights.
+    let perimeter = 2. * (w + h) + hi * turn;
+    let removed = h - z + 2. * hi * (w / h).atan();
+    let added = lo * ((w / lo).asin() - (x / lo).asin()) + h - (lo * lo - x * x).sqrt()
+        + 2. * mid * (x / h).atan()
+        + w
+        - x;
+    let area = 2. * section + 2. * w * perimeter + (w - 0.28) * (added - removed);
     for to in [0.6, -0.6] {
         let motion = Motion::Turn {
             origin: Vec3::ZERO,
@@ -614,6 +626,7 @@ fn a_turned_notch_meets_the_end_cap_at_another_instant() {
         let swept = solid(&body, &motion, "sw").unwrap();
         assert_eq!(check::check(&swept), []);
         assert!(rel(measure::volume(&swept), want) < 1e-9);
+        assert!(rel(measure::area(&swept), area) < 1e-9);
     }
 }
 
