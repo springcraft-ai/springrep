@@ -173,6 +173,36 @@ fn a_block_with_a_step_far_lower_than_a_cell_has_the_volume_under_its_arc() {
     );
 }
 
+fn cut_corner(w: f64) -> Brep {
+    prism(&[
+        (2.4, -0.6),
+        (3.6, -0.6),
+        (3.6, 0.6 - w),
+        (3.6 - w, 0.6),
+        (2.4, 0.6),
+    ])
+}
+
+#[test]
+fn the_cut_tip_meets_the_adjacent_side_at_two_distinct_times() {
+    let (w, motion) = (1e-6, tumble(40.));
+    let body = cut_corner(w);
+    let (_, pairs) = events::contacts(&Ctx::NONE, &body, &motion).unwrap();
+    // On each cap a tip meets the straight edge past the bevel.
+    // Check the finite segment and both placements in world space.
+    for z in [1.4, 2.6] {
+        let tip = Point3::new(3.6 - w, 0.6, z);
+        assert!(pairs.iter().any(|&[(t, p), (s, q)]| {
+            p.dist(tip) <= tol::LINEAR
+                && t < s
+                && (q.x - 3.6).abs() <= tol::LINEAR
+                && (q.z - z).abs() <= tol::LINEAR
+                && (-0.6..0.6 - w).contains(&q.y)
+                && motion.rate(t).0.point(p).dist(motion.rate(s).0.point(q)) <= tol::LINEAR
+        }));
+    }
+}
+
 /// A step, a corner cut off and a side that all but runs on, each by a millionth, tumbling: what each
 /// sweeps differs from what the body without it does by no more than that over its boundary.
 #[test]
@@ -190,13 +220,6 @@ fn bodies_with_a_sliver_sweep_what_they_do_without_it() {
             (2.4, 0.6),
         ]
     };
-    let cut = [
-        (2.4, -0.6),
-        (3.6, -0.6),
-        (3.6, 0.6 - w),
-        (3.6 - w, 0.6),
-        (2.4, 0.6),
-    ];
     let plain = prism(&[
         (2.4, -0.6),
         (3.6, -0.6),
@@ -208,7 +231,7 @@ fn bodies_with_a_sliver_sweep_what_they_do_without_it() {
     let [cube, plain] = [cube(), plain].map(|b| measure::volume(&swept(&b, &motion).0));
     for (body, want) in [
         (stepped(w), cube),
-        (prism(&cut), cube),
+        (cut_corner(w), cube),
         (prism(&ell(3.0 + w)), plain),
     ] {
         let (b, _) = swept(&body, &motion);
