@@ -393,9 +393,7 @@ impl Net<'_> {
         match &sh.map {
             // The face passes the place at some instant: whether it does is told by the reach.
             SheetMap::Cap { .. } if self.held_face(s).is_some() => true,
-            SheetMap::Cap { tau, .. } if self.cycle.is_some() && (*tau == 0. || *tau == 1.) => {
-                false
-            }
+            SheetMap::Cap { tau, .. } if self.cycles_at(y) && (*tau == 0. || *tau == 1.) => false,
             SheetMap::Cap { tau: end, .. } => {
                 let Some(f) = self.face_of(s) else {
                     return false;
@@ -667,7 +665,7 @@ impl Net<'_> {
                     if !ed.closed && (z.q[0].y < ed.range.0 || z.q[0].y > ed.range.1) {
                         return None;
                     }
-                    if self.cycle.is_some() && (end == 0. || end == 1.) {
+                    if self.cycles_at(y) && (end == 0. || end == 1.) {
                         // Only the two time strips meet at a closed seam.
                         if end != 0. || !self.local(s, z.q[0]) {
                             return None;
@@ -756,6 +754,8 @@ impl Net<'_> {
                         && self.con(s, z.q[0], Con::Bend(f))?.0 > 0.0 =>
                 {
                     if let Some(map) = &self.cycle
+                        && self.cycles_at(y)
+                        && map[f] != usize::MAX
                         && (end == 0. || end == 1.)
                     {
                         let g = if end == 0. {

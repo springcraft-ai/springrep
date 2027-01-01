@@ -1,4 +1,4 @@
-//! Ownership of opposite circular rims under a transverse turn.
+//! Ownership and intersections of circular rims under a turn.
 
 use super::*;
 use crate::sweep::{Motion, solid::grazing::FIT};
@@ -11,6 +11,126 @@ struct End {
 }
 
 impl Net<'_> {
+    // Radius is invariant under the turn. A complete cylindrical
+    // wall lies in the convex hull of its end circles. Bound all
+    // such walls by one coaxial cylinder and require every straight
+    // trim to stay outside it. Only held planes can span both sets.
+    pub(super) fn inner_rims(&self) -> Option<(Point3, Vec3, f64)> {
+        let Motion::Turn { origin, axis, .. } = *self.carve.motion else {
+            return None;
+        };
+        let k = axis.unit()?;
+        let mut radius = 0_f64;
+        for e in &self.edges {
+            match &e.curve {
+                Curve::Line(_) if !e.closed => {}
+                Curve::Circle(c) if e.closed && c.frame.z.cross(k).norm() <= tol::ANGULAR => {
+                    radius = radius.max((c.frame.origin - origin).cross(k).norm() + c.radius);
+                }
+                _ => return None,
+            }
+        }
+        if radius == 0. {
+            return None;
+        }
+        radius += SAME;
+        for f in &self.faces {
+            match &f.surface {
+                Surface::Plane(_) if f.held => {}
+                Surface::Plane(plane) => {
+                    let n = plane.frame.z;
+                    let radial = (n - k * n.dot(k)).unit()?;
+                    let side = (plane.frame.origin - origin).dot(n).signum();
+                    for &i in &f.edges {
+                        let edge = &self.edges[i];
+                        if edge.closed
+                            || edge.verts.iter().any(|&v| {
+                                (self.verts[v].p - origin).dot(radial) * side <= radius + SAME
+                            })
+                        {
+                            return None;
+                        }
+                    }
+                }
+                Surface::Cylinder(c)
+                    if f.out < 0.
+                        && f.edges.len() == 2
+                        && c.frame.z.cross(k).norm() <= tol::ANGULAR
+                        && f.edges.iter().all(|&i| self.edges[i].closed) => {}
+                _ => return None,
+            }
+        }
+        for edge in self.edges.iter().filter(|e| !e.closed) {
+            let [a, b] = edge.verts.map(|v| (self.verts[v].p - origin).cross(k));
+            let d = b - a;
+            let t = if d.norm2() == 0. {
+                0.
+            } else {
+                (-a.dot(d) / d.norm2()).clamp(0., 1.)
+            };
+            if (a + d * t).norm() <= radius + SAME {
+                return None;
+            }
+        }
+        Some((origin, k, radius))
+    }
+
+    // The two end positions of a bore rim can enclose a lens too
+    // narrow for the chart transversals. Its corners lie on the
+    // perpendicular bisector of the two centers. Verify each lift
+    // on the finite trim before offering it to the tracer.
+    pub(super) fn bore_crossings(&mut self, todo: &mut Vec<usize>) -> Result<()> {
+        let Motion::Turn { axis, from, to, .. } = *self.carve.motion else {
+            return Ok(());
+        };
+        if (to - from).abs() >= std::f64::consts::PI {
+            return Ok(());
+        }
+        let Some(k) = axis.unit() else { return Ok(()) };
+        let (a, b) = (self.carve.pose(0.), self.carve.pose(1.));
+        for e in 0..self.edges.len() {
+            let ed = &self.edges[e];
+            let Curve::Circle(c) = &ed.curve else {
+                continue;
+            };
+            if !ed.closed
+                || c.frame.z.cross(k).norm() > tol::ANGULAR
+                || !ed.faces.iter().any(|&g| {
+                    self.faces[g].out < 0. && matches!(self.faces[g].surface, Surface::Cylinder(_))
+                })
+            {
+                continue;
+            }
+            let (u, v) = (a.point(c.frame.origin), b.point(c.frame.origin));
+            let d = u.dist(v) * 0.5;
+            if d <= tol::LINEAR || d >= c.radius - tol::LINEAR {
+                continue;
+            }
+            let Some(side) = k.cross(v - u).unit() else {
+                continue;
+            };
+            let w = side * ((c.radius - d) * (c.radius + d)).sqrt();
+            let mid = u + (v - u) * 0.5;
+            for p in [mid + w, mid - w] {
+                let y = a.inverse().point(p);
+                let x = b.inverse().point(p);
+                let edge = &self.edges[e];
+                let on = |q| {
+                    let t = edge.curve.project(q, edge.range.0, edge.range.1);
+                    edge.curve.eval(t).dist(q) <= FIT
+                };
+                if on(y) && on(x) && self.event_exposed(p, y)? {
+                    self.corner(
+                        p,
+                        vec![Contact { tau: 0., y }, Contact { tau: 1., y: x }],
+                        todo,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn ring_diameter(&self) -> Option<(Point3, Vec3, f64, f64)> {
         let [f] = &self.faces[..] else { return None };
         let Surface::Torus(r) = &f.surface else {
