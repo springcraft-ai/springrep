@@ -111,7 +111,7 @@ fn out_of(b: &Brep, motion: &Motion, w: f64) -> f64 {
 /// its top comes to: `z(c)`, the arc's height, is greatest at the `c` nearest the arc's top of those that
 /// bring the one half of the section over `x`, or the other. Its bottom comes lowest at the ends.
 #[test]
-#[ignore = "verification at the shortest edge span exceeds the routine cell budget"]
+#[ignore = "tracing the turn at the shortest edge span exceeds the step limit"]
 fn a_block_with_a_step_far_lower_than_a_cell_has_the_volume_under_its_arc() {
     let (w, r, low, high) = (1e-5, 2.0, 0.8f64, 0.7f64);
     let points = [
@@ -176,7 +176,7 @@ fn a_block_with_a_step_far_lower_than_a_cell_has_the_volume_under_its_arc() {
 /// A step, a corner cut off and a side that all but runs on, each by a millionth, tumbling: what each
 /// sweeps differs from what the body without it does by no more than that over its boundary.
 #[test]
-#[ignore = "verification at the shortest edge span exceeds the routine cell budget"]
+#[ignore = "tracing the turn at the shortest edge span exceeds the step limit"]
 fn bodies_with_a_sliver_sweep_what_they_do_without_it() {
     let (w, motion) = (1e-6, tumble(40.0));
     let ell = |m: f64| {
