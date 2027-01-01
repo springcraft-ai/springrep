@@ -123,17 +123,18 @@ impl Net<'_> {
                 let delta = l.origin - m.origin - c.frame.z * (phase * rise);
                 let shift = Vec2::new(phase, delta.dot(m.dir) / m.dir.dot(m.dir));
                 let scale = l.dir.dot(m.dir) / m.dir.dot(m.dir);
-                // A full turn needs containment. For partial turns
-                // both rims must agree: the shorter strip could be
-                // the sole owner of some longitudes.
+                // Each rim must coincide with the corresponding rim
+                // or lie strictly inside the longer strip. In the
+                // latter case keep the two corner neighbourhoods
+                // disjoint even after fitting both rims. Only a full
+                // turn supplies all longitudes at the extra heights.
                 if cycle {
                     let ends = [sh.lo.y, sh.hi.y].map(|y| shift.y + scale * y);
                     let low = (ends[0].min(ends[1]) - other.lo.y) * m.dir.norm();
-                    let high = (ends[0].max(ends[1]) - other.hi.y) * m.dir.norm();
-                    if low < -FIT
-                        || high > FIT
-                        || (!self.full_cycle() && (low > FIT || high < -FIT))
-                    {
+                    let high = (other.hi.y - ends[0].max(ends[1])) * m.dir.norm();
+                    let fits =
+                        |gap: f64| gap.abs() <= FIT || (self.full_cycle() && gap > SAME + 2. * FIT);
+                    if !fits(low) || !fits(high) {
                         continue;
                     }
                 }
