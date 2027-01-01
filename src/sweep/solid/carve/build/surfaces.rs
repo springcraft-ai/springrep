@@ -304,7 +304,9 @@ impl Net<'_> {
                 |v: Vec3| crate::mesh::zero_products(&[(d.x, v.x), (d.y, v.y), (d.z, v.z)]);
             let exact = [arm, k, n].into_iter().all(in_plane);
             if radial.dot(n) != 0.
-                && (exact || partial_zone && super::super::walk::rounded_pivot(arm, k, n))
+                && (exact
+                    || (partial_zone || k.dot(n).abs() <= crate::sweep::solid::motion::ROUNDED)
+                        && super::super::walk::rounded_pivot(arm, k, n))
                 && radial.norm() > c.radius * k.dot(n).abs()
             {
                 let distance = radial.norm();

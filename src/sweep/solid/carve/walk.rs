@@ -51,6 +51,7 @@ mod crossings;
 mod equations;
 mod exposure;
 mod parameters;
+mod rims;
 mod singular;
 
 use std::collections::VecDeque;
@@ -1775,6 +1776,7 @@ impl Net<'_> {
             !matches!(c.beside.as_slice(), &[a,b] if matches!(c.sys,Sys::On(_, Con::Tau(_)))
                 && home(a)==home(b) && self.extra.get(&a).is_some_and(|p|p.y==0.))
         });
+        self.overlapping_rims();
         self.periodic_vertices();
         Ok(())
     }
@@ -2766,6 +2768,9 @@ impl Net<'_> {
         if self.full_cycle() {
             return Some((0..self.faces.len()).collect());
         }
+        if let Some(map) = self.returning_rims() {
+            return Some(map);
+        }
         if self.edges.is_empty()
             || !self
                 .faces
@@ -3250,8 +3255,7 @@ impl Net<'_> {
         let in_plane = |v: Vec3| zero_products(&[(d.x, v.x), (d.y, v.y), (d.z, v.z)]);
         match &self.faces[g].surface {
             Surface::Cylinder(b)
-                if (travel < std::f64::consts::TAU
-                    && k.dot(n).abs() <= ROUNDED
+                if (k.dot(n).abs() <= ROUNDED
                     && b.frame.z.cross(n) == Vec3::ZERO
                     && rounded_pivot(arm, k, n)
                     && rounded_pivot(b.frame.origin - origin, k, n)
