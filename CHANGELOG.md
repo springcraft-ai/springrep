@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+Measured volume and area can change for solids with torus faces. When an
+edge lies slightly off a ring torus, measurement now accounts for the gap
+as it projects the edge onto the face. This addresses part of #1093.
+
+Ray queries on solids with both analytic and spline faces now search the
+full spline patches. A ray could miss a fold beyond the triangles used to
+start the search.
+
+Spline bounds include corners at knots and both extrema of a cubic
+span. Boolean operations measure loop winding relative to a nearby
+point and keep distinct parameter charts on coincident surfaces of
+revolution when the angle between their generators varies.
+
+STEP export trims spline edges to their own ranges after splitting
+them at folds. A nearly edge-on circular extrusion can be written
+with the exact half circle its face occupies.
+
 Booleans of a torus and a sphere across its tube and tangent to it, so that the two cross
 in a figure of eight, no longer lose that cut. The two sides of each lobe could end just
 over the tolerance apart where the lobe turns back, and the cut was dropped: the
@@ -44,6 +61,20 @@ and knots. Each curve where a boolean crosses two faces holds both their surface
 piece of an edge its whole curve, so cutting a wall of many turns took memory as the square
 of the turns: `section_area` along the axis of a disc twisted 64 times about a path 10 mm long
 peaked at 3.1 GB, and at 128 turns ran out. It now peaks at 0.1 GB, and grows with the turns.
+An empty intersection or difference with many spline faces is faster, for example of
+a spring that is clear of its sleeve. The boolean examines each vertex of an empty
+result, and it projected each vertex onto each spline face. With this change, it does
+this only for a vertex that is in the box of the face or in the solid.
+
+A fillet or chamfer runs on where both of its edge's faces give way at one vertex
+to planes or cylinders tangent to them, as along the top of a block whose end has
+its edges rounded, down the crease between two of the rounds. A smaller fillet
+already did where each round touched two flat faces and nothing else. Where the
+rounds close with a ball at another corner of the end, or where the two faces
+fall away or rise along the edge, the blend was refused as ending where more than
+one other face meets it. Where the crease in turn runs on into another edge, as
+where one wall levels out before the other, the fillet stopped there, leaving a
+wrong solid that `check` passes.
 
 ## 2.7.0
 
