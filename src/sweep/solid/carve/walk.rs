@@ -510,6 +510,27 @@ fn inner_touch(d: Vec3, k: Vec3, r: f64, t: f64) -> bool {
         ])
 }
 
+// For intersecting axes, arm = axial*n + height*k. Taking the
+// dot product with the transverse arm eliminates height. Reconstruct
+// the entire vector: a small scalar triple product alone says little
+// about the intersection when the axes are nearly parallel.
+//
+// Allow only rounding in this identity. Translating the generator
+// onto the common plane moves every point by the residual. Comparing
+// two rotated copies costs at most twice that displacement.
+pub(super) fn rounded_pivot(arm: Vec3, k: Vec3, n: Vec3) -> bool {
+    use crate::sweep::solid::grazing::FIT;
+    let radial = arm - k * k.dot(arm);
+    let projection = radial.dot(n);
+    if projection == 0. {
+        // The generator's origin may already lie on the turn axis.
+        return radial == Vec3::ZERO;
+    }
+    let axial = radial.norm2() / projection;
+    let gap = (radial - (n - k * k.dot(n)) * axial).norm();
+    gap <= ROUNDED * arm.norm() && 2. * gap <= FIT
+}
+
 #[test]
 fn the_inner_equators_must_touch_exactly() {
     let d = Vec3::new(3., 0., 0.);
@@ -3005,9 +3026,12 @@ impl Net<'_> {
             Surface::Cone(b)
                 if b.frame.z.cross(n) == Vec3::ZERO
                     && d != Vec3::ZERO
-                    && [k, n, arm, b.frame.origin - origin]
+                    && ([k, n, arm, b.frame.origin - origin]
                         .into_iter()
-                        .all(in_plane) => {}
+                        .all(in_plane)
+                        || (travel != std::f64::consts::TAU
+                            && rounded_pivot(arm, k, n)
+                            && rounded_pivot(b.frame.origin - origin, k, n))) => {}
             _ => return None,
         }
         // Choose the half facing the rim center's velocity. At offset u
