@@ -7,6 +7,23 @@ the cone's apex lies. It was refused as ending near the apex, however far off
 that was, where the cone narrows ahead of the edge, as along the uprights of a
 slot through a disc whose rim is chamfered, and at a shallow cone inside or out.
 
+Measured volume and area can change for solids with torus faces. When an
+edge lies slightly off a ring torus, measurement now accounts for the gap
+as it projects the edge onto the face. This addresses part of #1093.
+
+Ray queries on solids with both analytic and spline faces now search the
+full spline patches. A ray could miss a fold beyond the triangles used to
+start the search.
+
+Spline bounds include corners at knots and both extrema of a cubic
+span. Boolean operations measure loop winding relative to a nearby
+point and keep distinct parameter charts on coincident surfaces of
+revolution when the angle between their generators varies.
+
+STEP export trims spline edges to their own ranges after splitting
+them at folds. A nearly edge-on circular extrusion can be written
+with the exact half circle its face occupies.
+
 Booleans of a torus and a sphere across its tube and tangent to it, so that the two cross
 in a figure of eight, no longer lose that cut. The two sides of each lobe could end just
 over the tolerance apart where the lobe turns back, and the cut was dropped: the
@@ -43,6 +60,11 @@ knob, is 3 to 35 times faster from 16 arcs up: 72 arcs took about seven seconds 
 take 0.4. `check` searched each arc's round against every other's, and fitted the
 curves their whole tori meet in, where the rounds themselves lie far apart. Checking
 such a solid by itself is faster likewise.
+
+An empty intersection or difference with many spline faces is faster, for example of
+a spring that is clear of its sleeve. The boolean examines each vertex of an empty
+result, and it projected each vertex onto each spline face. With this change, it does
+this only for a vertex that is in the box of the face or in the solid.
 
 A fillet or chamfer runs on where both of its edge's faces give way at one vertex
 to planes or cylinders tangent to them, as along the top of a block whose end has
