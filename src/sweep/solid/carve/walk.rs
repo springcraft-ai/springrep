@@ -1810,6 +1810,12 @@ impl Net<'_> {
     // vertex event. Only seed a complete orbit; the finite contact
     // test still applies at every point followed from this seed.
     fn circular_rims(&mut self, crew: &Crew) -> Result<()> {
+        // When every support and trim stays put, the complete
+        // cap loops already contain these rims. Seeding them as
+        // dividing curves would refit an unchanged boundary.
+        if self.whole_caps {
+            return Ok(());
+        }
         let crate::sweep::Motion::Turn { from, to, .. } = *self.carve.motion else {
             return Ok(());
         };
