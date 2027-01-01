@@ -160,6 +160,12 @@ impl Chart {
             (Steady::Screw { .. }, _) => true,
             _ => false,
         };
+        // Normalising the motion axis can spoil exact parallelism
+        // with the source line. Check the whole finite ruling before
+        // selecting a cylinder in that case.
+        if !simple && let Some(made) = Self::axial_ruling(sh, range.0, range.1) {
+            return Some(made);
+        }
         let curve = curve.transformed(&steady.pose0());
         if simple {
             let sheet = steady.sheet(&curve, range, range).ok()?;
@@ -1860,6 +1866,15 @@ impl Chart {
         };
         let screw = matches!(sh.motion, Motion::Screw { .. });
         let bounded = match &sh.map {
+            SheetMap::Edge {
+                curve: Curve::Line(l),
+            } if !screw
+                && l.dir.cross(axis) == Vec3::ZERO
+                && l.dir.cross(axis.unit()?).norm()
+                    <= crate::sweep::solid::motion::ROUNDED * l.dir.norm() =>
+            {
+                true
+            }
             SheetMap::Graze {
                 form: ClosedForm::Line { .. },
                 surface: Surface::Plane(p),
@@ -1895,7 +1910,7 @@ impl Chart {
             time,
             across: Vec2::new(0., along.dot(axis)),
         };
-        // Under steady motion the plane's grazing line is fixed in body
+        // Under steady motion the edge or grazing line is fixed in body
         // coordinates. At time zero its difference from the axial line
         // is affine, so the endpoint errors bound the whole generator.
         // The same screw carries both lines at every subsequent instant.
