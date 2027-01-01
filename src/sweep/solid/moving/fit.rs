@@ -219,7 +219,7 @@ pub(in crate::sweep::solid) fn with_seam(
         } else {
             let grid = grid(&|q| known.get(q), &xs, &ys)?;
             if align {
-                corner_folds(grid, &xs, &ys, folds)?
+                boundary_folds(grid, &xs, &ys, folds)?
             } else {
                 grid
             }
@@ -709,7 +709,7 @@ fn flat(pts: &[Point3], exact: f64) -> Option<Surface> {
 /// the longer one. The nonnegative basis sums to one: moving each control
 /// by at most the fit moves the surface by at most the fit, including at
 /// the interpolation sites. The midpoint and fold checks follow as usual.
-fn corner_folds(s: NurbsSurface, xs: &[f64], ys: &[f64], folds: &[Vec2]) -> Result<NurbsSurface> {
+fn boundary_folds(s: NurbsSurface, xs: &[f64], ys: &[f64], folds: &[Vec2]) -> Result<NurbsSurface> {
     let (m, n) = s.counts();
     // Each corner must have its own two neighbours.
     if folds.is_empty() || m < 4 || n < 4 {
@@ -728,12 +728,42 @@ fn corner_folds(s: NurbsSurface, xs: &[f64], ys: &[f64], folds: &[Vec2]) -> Resu
     let points = s.control_points();
     let mut changed = None;
     for &q in folds {
-        let (Some((i, a)), Some((j, b))) = (end(xs, q.x, m), end(ys, q.y, n)) else {
-            continue;
-        };
         if fold(&s, q).is_none_or(|(_, off)| off <= SHEET_FIT) {
             continue;
         }
+        let ends = (end(xs, q.x, m), end(ys, q.y, n));
+        let (Some((i, a)), Some((j, b))) = ends else {
+            // Inside a clamped side the boundary tangent is fixed.
+            // Make the transverse derivative parallel to it by moving
+            // the next row. The active basis functions sum to one, so
+            // a common displacement changes that row by exactly as
+            // much at q and bounds the change everywhere on the sheet.
+            let (du, dv) = s.degrees();
+            let (u, v) = s.knots();
+            let (_, x, y) = s.d1(q.x, q.y);
+            let (i, a, d, knots, at, along, across, stride, step) = match ends {
+                (Some((i, a)), None) => (i, a, du, u, local_basis(dv, v, q.y), y, x, n, 1),
+                (None, Some((j, b))) => (j, b, dv, v, local_basis(du, u, q.x), x, y, 1, n),
+                _ => continue,
+            };
+            let Some(dir) = along.unit() else { continue };
+            let span = if i == 0 {
+                knots[d + 1] - knots[d]
+            } else {
+                knots[i] - knots[i + 1]
+            };
+            let shift = (dir * dir.dot(across) - across) * (span / d as f64);
+            if shift.norm() <= SHEET_FIT {
+                for j in at.0..at.0 + at.1.len() {
+                    let k = a * stride + j * step;
+                    let p = points[k] + shift;
+                    if p.dist(points[k]) <= SHEET_FIT {
+                        changed.get_or_insert_with(|| points.to_vec())[k] = p;
+                    }
+                }
+            }
+            continue;
+        };
         let p = points[i * n + j];
         let (mut u, mut v) = (a * n + j, i * n + b);
         if points[u].dist(p) < points[v].dist(p) {
@@ -970,7 +1000,7 @@ mod tests {
         let tip = Vec2::ZERO;
         let first = grid(&map, &xs, &ys).unwrap();
         assert!(fold(&first, tip).unwrap().1 > SHEET_FIT);
-        let held = corner_folds(first, &xs, &ys, &[tip]).unwrap();
+        let held = boundary_folds(first, &xs, &ys, &[tip]).unwrap();
         assert!(fold(&held, tip).unwrap().1 <= SHEET_FIT);
         let fit = surface_by(
             &map,
@@ -1009,11 +1039,48 @@ mod tests {
         let map = |p: Vec2| Point3::new(p.x + p.y, p.x * (p.x + drift), 0.);
         let s = grid(&map, &xs, &ys).unwrap();
         assert!(fold(&s, q).unwrap().1 > SHEET_FIT);
-        let held = corner_folds(s, &xs, &ys, &[q]).unwrap();
+        let held = boundary_folds(s, &xs, &ys, &[q]).unwrap();
         assert!(fold(&held, q).unwrap().1 <= SHEET_FIT);
         for x in xs {
             for y in ys {
                 assert!(held.eval(x, y).dist(map(Vec2::new(x, y))) <= SHEET_FIT);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fold_inside_a_clamped_side_keeps_the_boundary_curve() {
+        let short = [0., 0.01, 0.02, 0.03];
+        let long = [0., 1., 2., 3., 4., 5., 6.];
+        let drift = SHEET_FIT / (2. * short[3]);
+        for swap in [false, true] {
+            let xy = |x, y| {
+                if swap {
+                    Vec2::new(y, x)
+                } else {
+                    Vec2::new(x, y)
+                }
+            };
+            let (xs, ys) = if swap {
+                (&long[..], &short[..])
+            } else {
+                (&short[..], &long[..])
+            };
+            for x in [short[0], short[3]] {
+                let map = |p: Vec2| {
+                    let q = xy(p.x, p.y);
+                    let u = q.x - x;
+                    Point3::new(u + q.y, u * (u + drift), 0.)
+                };
+                let q = xy(x, 2.5);
+                let s = grid(&map, xs, ys).unwrap();
+                assert!(fold(&s, q).unwrap().1 > SHEET_FIT);
+                let held = boundary_folds(s.clone(), xs, ys, &[q]).unwrap();
+                assert!(fold(&held, q).unwrap().1 <= SHEET_FIT);
+                for y in long {
+                    let at = xy(x, y);
+                    assert_eq!(s.eval(at.x, at.y), held.eval(at.x, at.y));
+                }
             }
         }
     }
