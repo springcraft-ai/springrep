@@ -569,6 +569,30 @@ impl Net<'_> {
                 along(r.frame.y),
                 (r.minor * angle, [0., r.minor, 0., -r.minor]),
             ]
+        } else if let (
+            SheetMap::Cap {
+                surface: Surface::Torus(r),
+                tau: t,
+                ..
+            },
+            SheetMap::Cap { tau: u, .. },
+        ) = (&self.sheets[a].map, &self.sheets[b].map)
+            && t != u
+            && self.face_of(a) == self.face_of(b)
+            && let Some((_, k, _, _)) = self.ring_diameter()
+        {
+            // Equal distance to the centre fixes cos(v). Opposite
+            // signs of sin(v) put the crossing inside an intermediate
+            // pose. On the exposed branch equate v and the two
+            // transverse coordinates; the axial sign stays fixed.
+            let dv = qa.y - qb.y;
+            let period = std::f64::consts::TAU;
+            let angle = dv - period * (dv / period).round();
+            [
+                along(r.frame.z),
+                along(k.cross(r.frame.z)),
+                (r.minor * angle, [0., r.minor, 0., -r.minor]),
+            ]
         } else if let crate::sweep::Motion::Slide(delta) = self.carve.motion
             && let (
                 SheetMap::Cap {
