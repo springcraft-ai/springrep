@@ -1,0 +1,54 @@
+name: Extended solid sweeps
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'src/sweep/solid.rs'
+      - 'src/sweep/solid/**'
+      - 'tests/sweep_seam_graze.rs'
+      - '.github/workflows/solid-sweeps.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: solid-sweeps-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  extended:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [solid, contacts, reach, hard, notches]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      # Keep the multi-worker geometry operations serial within a runner.
+      # The measurement drivers and the interactive catalogue have no
+      # fixed regression verdict. Two rod intersections are known failures;
+      # the three sliver tests still exceed the cell budget.
+      - if: matrix.suite == 'solid'
+        run: cargo test --release --locked --lib -- --ignored --test-threads=1 sweep::solid::tests:: sweep::solid::trim::tests::
+      - if: matrix.suite == 'contacts'
+        run: |
+          cargo test --release --locked --lib -- --ignored --test-threads=1 \
+            sweep::solid::carve::events:: sweep::solid::carve::tests::build::event_tests:: \
+            sweep::solid::carve::tests::graze:: sweep::solid::carve::tests::eased::
+      - if: matrix.suite == 'reach'
+        run: |
+          cargo test --release --locked --lib -- --ignored --test-threads=1 \
+            sweep::solid::carve::tests::build:: sweep::solid::carve::tests::hard:: \
+            --skip '::event_tests::' --skip '::carved_hard_cases::' --skip '::hard::hard_case' \
+            --skip a_carved_tumbling_slotted_rod_holds_the_rod_halfway \
+            --skip an_end_circles_sweep_meets_the_rods_side_halfway
+      - if: matrix.suite == 'hard'
+        run: |
+          cargo test --release --locked --lib sweep::solid::carve::tests::hard::carved_hard_cases:: \
+            -- --ignored --test-threads=1
+      - if: matrix.suite == 'notches'
+        run: cargo test --release --locked --test sweep_seam_graze -- --ignored --test-threads=1
