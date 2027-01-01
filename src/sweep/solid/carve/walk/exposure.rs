@@ -3,6 +3,64 @@
 use super::*;
 
 impl Net<'_> {
+    // At a point on the axis a plane through it can touch the
+    // point throughout the turn. Until the first other support,
+    // the body fills one half of a ball about the point. Two
+    // placements pi apart fill complementary halves. Bound the
+    // offset and tilt over the entire ball before using this depth.
+    pub(in super::super) fn axis_depth(&self, p: Point3, radius: f64) -> Option<f64> {
+        use crate::sweep::solid::{Motion, grazing::FIT};
+        let Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = *self.carve.motion
+        else {
+            return None;
+        };
+        if (to - from).abs() < std::f64::consts::PI {
+            return None;
+        }
+        let k = axis.unit()?;
+        let center = origin + k * (p - origin).dot(k);
+        let off = p.dist(center);
+        if off > tol::LINEAR {
+            return None;
+        }
+        let mut plane = None;
+        let mut room = radius;
+        for (i, face) in self.faces.iter().enumerate() {
+            let gap = match &face.surface {
+                Surface::Plane(f) => {
+                    let n = f.frame.z;
+                    let h = (center - f.frame.origin).dot(n);
+                    let scale = center.norm() + origin.norm() + f.frame.origin.norm();
+                    if h.abs() <= FIT.min(ROUNDED * scale)
+                        && n.dot(k).abs() <= ROUNDED
+                        && self.on_face(i, center)
+                    {
+                        if plane.is_some() {
+                            return None;
+                        }
+                        plane = Some((h.abs(), n.dot(k).abs()));
+                        continue;
+                    }
+                    h.abs()
+                }
+                Surface::Cylinder(c) => {
+                    ((center - c.frame.origin).cross(c.frame.z).norm() - c.radius).abs()
+                }
+                Surface::Sphere(b) => (center.dist(b.frame.origin) - b.radius).abs(),
+                _ => return None,
+            };
+            room = room.min(gap);
+        }
+        let (height, tilt) = plane?;
+        let depth = room - off - tol::LINEAR;
+        (depth > SAME && height + room * tilt <= FIT).then_some(depth)
+    }
+
     // Opposite rotations translate every point along congruent arcs.
     // A nonconstant plane offset returning to its initial value in
     // less than one turn attains that value only at the two ends.
