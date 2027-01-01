@@ -575,7 +575,7 @@ impl Net<'_> {
             let lo = (c.radius - round).max(0.).to_bits();
             let hi = (c.radius + round).to_bits();
             for &h in homes.range(lo..=hi).flat_map(|(_, ids)| ids) {
-                if self.extra.contains_key(&h) {
+                if self.extra.contains_key(&h) && angle.abs() >= 2. * PI {
                     continue;
                 }
                 let other = &self.sheets[h];
@@ -586,7 +586,21 @@ impl Net<'_> {
                     continue;
                 }
                 let phase = c.frame.x.dot(d.frame.y).atan2(c.frame.x.dot(d.frame.x)) / angle;
-                if phase.abs() >= 1.0 {
+                // For travel shorter than a turn the start phases
+                // lie in one period, but a chain of overlapping
+                // strips can go all the way round. A strip shorter
+                // than one pitch owns at most one lift at a height.
+                let periodic = rise != 0.
+                    && angle.abs() < 2. * PI
+                    && self.edge_of(s).is_some()
+                    && self.edge_of(h).is_some()
+                    && [(sh, l.dir), (other, m.dir)]
+                        .into_iter()
+                        .all(|(strip, dir)| {
+                            (strip.hi.y - strip.lo.y) * dir.norm() + SAME
+                                < rise.abs() * 2. * PI / angle.abs()
+                        });
+                if !periodic && (phase.abs() >= 1.0 || self.extra.contains_key(&h)) {
                     continue;
                 }
                 // At the same angle the home strip has travelled
@@ -623,7 +637,13 @@ impl Net<'_> {
                     continue;
                 }
                 let mut extra = None;
-                if (1.0 + phase.abs()) * angle.abs() >= 2.0 * PI {
+                if periodic {
+                    let dt = 2. * PI / angle.abs();
+                    extra = Some(Vec2::new(
+                        dt,
+                        -dt * rise * c.frame.z.dot(m.dir) / m.dir.dot(m.dir),
+                    ));
+                } else if (1.0 + phase.abs()) * angle.abs() >= 2.0 * PI {
                     // In the unrolled chart, one turn shifts the
                     // generator height by minus the pitch. When all
                     // strips together occupy less than one pitch, no
@@ -1864,16 +1884,19 @@ impl Net<'_> {
         pieces: &mut Vec<PieceGeom>,
     ) -> Result<Vec<usize>> {
         let mut fixed = vec![];
-        // At a tangency with the axis the two sides of a circular
-        // generator meet only at the fixed point. Each side ends
-        // along the whole time interval there, in opposite senses.
+        // Where a circular generator meets the axis, each side
+        // ends along the whole time interval at one fixed point.
+        // A secant has two such points. Pair the time lifts at
+        // each separately, just as at a tangency.
         if let Some(e) = self.edge_of(s)
-            && let Some(p) = self.fixed_rim(e)
+            && matches!(self.edges[e].curve, Curve::Circle(_))
+            && let Motion::Turn { origin, axis, .. } = *self.carve.motion
+            && let Some(k) = axis.unit()
         {
             let mut links = vec![];
             for a in halves.iter().filter(|a| a.sheet == s) {
                 let v = self.ends(a)[1];
-                if self.corners[v].p.dist(p) > FIT {
+                if (self.corners[v].p - origin).cross(k).norm() > FIT {
                     continue;
                 }
                 let from = *a.pts.last().unwrap();
