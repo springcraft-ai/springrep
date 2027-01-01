@@ -268,11 +268,27 @@ fn a_box_a_millionth_thin_slid_any_way_has_the_volume_its_sides_sweep() {
         let covers = |d, result: &Brep| hull(&body, d).unwrap().covers(&Ctx::NONE, result);
         assert!(covers(way, &b));
         assert!(!covers(way, &body));
+        let mut shifted = b.clone();
+        shifted.transform(&crate::math::Transform::translation(Vec3::X * thin));
+        assert!(!covers(way, &shifted));
+        let canceled = Ctx::new();
+        canceled.cancel();
+        assert!(!hull(&body, way).unwrap().covers(&canceled, &b));
         for d in [Vec3::X, Vec3::Y, Vec3::Z] {
             assert!(!covers(way + d * thin, &b));
             assert!(!covers(way - d * thin, &b));
         }
         let want = l * w * h + w * h * way.x + l * h * way.y + l * w * way.z;
+        // The six end faces retain their areas. Each of the three
+        // edge directions adds two strips of width |unit × way|.
+        let skin = 2.
+            * (l * w
+                + w * h
+                + h * l
+                + l * way.y.hypot(way.z)
+                + w * way.z.hypot(way.x)
+                + h * way.x.hypot(way.y));
+        assert!((measure::area(&b) / skin - 1.).abs() < 1e-7);
         let v = measure::volume(&b);
         assert!(
             (v - want).abs() <= tol::LINEAR * measure::area(&b),
