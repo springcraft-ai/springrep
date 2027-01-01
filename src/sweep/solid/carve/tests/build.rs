@@ -2835,9 +2835,6 @@ mod event_tests {
         // quadrants. In the fourth the two end planes leave a
         // chord at distance 0.5. The farther surviving tip at
         // (0.3, 0.5) replaces its middle 0.6 by a circular arc.
-        let q = 0.3_f64.hypot(0.5);
-        let angle = 2. * 0.3_f64.atan2(0.5);
-        let missing = PI * radius * radius / 4. - 0.25 - (q * q * angle - 0.3) / 2.;
         // A middle cut splits the corner into two intervals on one
         // ruling. Both ledges add area. For a top cut the one ledge
         // replaces the missing piece of the lid.
@@ -2856,20 +2853,13 @@ mod event_tests {
         shared.transform(&t);
         let inclined = crate::math::Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., -1.13);
         split.transform(&inclined);
-        for (input, axis, to, height, ledges) in [
-            (&body, t.vector(V::Z), PI / 2., 0.4, 0.),
-            (&body, t.vector(V::Z), -PI / 2., 0.4, 0.),
-            (&shared, t.vector(V::Z), PI / 2., 0.4, 0.),
-            (&split, inclined.vector(V::Z), PI / 2., 0.95, 2.),
-        ] {
+        let check = |input: &Brep, turn: Motion, tip: f64, height: f64, ledges: f64| {
+            let q = tip.hypot(0.5);
+            let angle = 2. * tip.atan2(0.5);
+            let missing = PI * radius * radius / 4. - 0.25 - (q * q * angle - tip) / 2.;
             let volume = PI - height * missing;
-            let skin = area + height * (0.4 + q * angle - PI * radius / 2.) + ledges * missing;
-            let turn = Motion::Turn {
-                origin: V::ZERO,
-                axis,
-                from: 0.,
-                to,
-            };
+            let skin =
+                area + height * (1. - 2. * tip + q * angle - PI * radius / 2.) + ledges * missing;
             let part = replay(&Ctx::NONE, input, &turn).unwrap();
             sound(&part);
             assert_eq!(
@@ -2881,7 +2871,43 @@ mod event_tests {
             assert!((measure::volume(&part) / volume - 1.).abs() < tol::ANGULAR);
             assert!((measure::area(&part) / skin - 1.).abs() < tol::ANGULAR);
             check_intersections(&part, input, &turn, measure::volume(input));
-        }
+        };
+        let quarter = |axis, to| Motion::Turn {
+            origin: V::ZERO,
+            axis,
+            from: 0.,
+            to,
+        };
+        check(&body, quarter(t.vector(V::Z), PI / 2.), 0.3, 0.4, 0.);
+        check(&body, quarter(t.vector(V::Z), -PI / 2.), 0.3, 0.4, 0.);
+        check(&shared, quarter(t.vector(V::Z), PI / 2.), 0.3, 0.4, 0.);
+        check(
+            &split,
+            quarter(inclined.vector(V::Z), PI / 2.),
+            0.3,
+            0.95,
+            2.,
+        );
+
+        // With nearly equal tips a trace can run past the farther
+        // corner before its orbit cuts the end plane.
+        let tip = 0.24001;
+        let tool = block(
+            &Frame::WORLD.translated(V::new(0.24, tip, 1.38)),
+            V::new(1., 1., 0.95),
+            "near",
+        )
+        .unwrap();
+        let mut near = crate::boolean::difference(&stock, &tool).unwrap();
+        let origin = V::new(-1., 2., 0.7);
+        near.transform(&t.then(&crate::math::Transform::translation(origin)));
+        let turn = Motion::Turn {
+            origin,
+            axis: t.vector(V::Z),
+            from: 0.17,
+            to: 0.17 - PI / 2.,
+        };
+        check(&near, turn, tip, 0.62, 0.);
     }
 
     #[test]
