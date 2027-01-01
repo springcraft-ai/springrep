@@ -342,6 +342,31 @@ fn parallel_barrels_share_only_their_common_screw_orbit() {
 }
 
 #[test]
+fn equal_orbit_radii_do_not_hide_a_difference_in_height() {
+    let base = Frame::new(Vec3::X * 2., Vec3::X, Vec3::Y).unwrap();
+    for step in [0., tol::LINEAR, -tol::LINEAR] {
+        let corners =
+            [(-1., 0.), (1., 0.), (1., 1. + step), (-1., 1.)].map(|(y, z)| Vec2::new(y, z));
+        let section = crate::profile::Profile::polygon(&corners, &["base", "right", "top", "left"]);
+        let body = crate::sweep::extrude(&section, &base, 1., "bar").unwrap();
+        for to in [TAU, -TAU] {
+            let turn = Motion::Turn {
+                origin: Vec3::ZERO,
+                axis: Vec3::Z,
+                from: 0.,
+                to,
+            };
+            moved(&Ctx::NONE, &body, &turn, &mut |stock| {
+                let net = stock.net(0.1)?;
+                assert_eq!(net.charts.iter().any(Option::is_some), step == 0.);
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[test]
 fn a_small_radial_step_keeps_two_screw_strips_separate() {
     let motion = rising_motion(0., TAU, 4. / TAU);
     for offset in [0., -tol::LINEAR, tol::LINEAR] {

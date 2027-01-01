@@ -501,10 +501,11 @@ impl Net<'_> {
             let Some((c, angle, line)) = Self::axial(&sh) else {
                 return Err(unsupported("missing axial strip"));
             };
-            let Motion::Screw { screw, from, to } = sh.motion else {
-                return Err(unsupported("missing strip pitch"));
+            let rise = match sh.motion {
+                Motion::Screw { screw, from, to } => screw.rise * (to - from),
+                Motion::Turn { .. } => 0.,
+                _ => return Err(unsupported("missing strip pitch")),
             };
-            let rise = screw.rise * (to - from);
             let height = (line.origin - c.frame.origin).dot(c.frame.z);
             let scale = line.dir.dot(c.frame.z);
             let q = (sh.lo + sh.hi) * 0.5;

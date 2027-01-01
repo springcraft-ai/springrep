@@ -3,6 +3,9 @@
 use super::*;
 
 impl Net<'_> {
+    pub(super) fn orbit_strip(&self, s: usize) -> bool {
+        self.extra.get(&s).is_some_and(|p| p.y == 0.)
+    }
     /// Of a grazing sheet of a face whose rate is a product ([`FaceRec::apart`]) on both sides of where its
     /// curves cross, which factor is zero on it, as [`Con::Part`] says.
     pub(super) fn factor(&self, s: usize) -> Option<bool> {
@@ -127,7 +130,7 @@ impl Net<'_> {
             let y = self.in_home(a, Vec2::new(0.0, t)).y;
             for (b, d) in self.copies(a) {
                 let (lo, hi) = self.domain_of_strip(b);
-                if lo.y + d.y <= y && y <= hi.y + d.y {
+                if self.orbit_strip(a) || lo.y + d.y <= y && y <= hi.y + d.y {
                     rims.push((a, b, y, d));
                 }
             }
@@ -263,6 +266,9 @@ impl Net<'_> {
                     }
                     Con::Par(_) if self.edge_of(s).is_some() => {
                         for (a, b, _, d) in self.rims(s, on) {
+                            if self.full_cycle() && self.orbit_strip(a) {
+                                continue;
+                            }
                             let start = self.domain_of_strip(a).0.x;
                             let (lo, hi) = self.domain_of_strip(b);
                             for t in [lo.x + d.x - start, hi.x + d.x - start] {
@@ -413,8 +419,21 @@ impl Net<'_> {
             // Each finite strip is shorter, so only the lift nearest
             // its mid-height can own the point. Verify it in space.
             let sh = &self.sheets[h];
-            let crate::sweep::Motion::Screw { screw, from, to } = sh.motion else {
-                return None;
+            use crate::sweep::Motion;
+            let (axis, origin, rise, angle) = match sh.motion {
+                Motion::Screw { screw, from, to } => (
+                    screw.axis.unit()?,
+                    screw.origin,
+                    screw.rise * (to - from),
+                    screw.sign * (to - from),
+                ),
+                Motion::Turn {
+                    origin,
+                    axis,
+                    from,
+                    to,
+                } => (axis.unit()?, origin, 0., to - from),
+                _ => return None,
             };
             let SheetMap::Edge {
                 curve: Curve::Line(line),
@@ -422,14 +441,18 @@ impl Net<'_> {
             else {
                 return None;
             };
-            let axis = screw.axis.unit()?;
-            let rise = screw.rise * (to - from);
-            let t = q.x / (screw.sign * (to - from));
-            let v = (q.y - (line.origin - screw.origin).dot(axis) - rise * t) / line.dir.dot(axis);
+            let t = q.x / angle;
+            let v = (q.y - (line.origin - origin).dot(axis) - rise * t) / line.dir.dot(axis);
             let period = *self.extra.get(&h)?;
             return self.members.get(&h)?.iter().find_map(|&m| {
                 let (lo, hi) = self.domain_of_strip(m);
-                let turns = (((lo.y + hi.y) * 0.5 - v) / period.y).round();
+                // With zero pitch the finite time interval distinguishes
+                // the lifts, including either end of a complete turn.
+                let turns = if period.y == 0. {
+                    (((lo.x + hi.x) * 0.5 - t) / period.x).round()
+                } else {
+                    (((lo.y + hi.y) * 0.5 - v) / period.y).round()
+                };
                 let (_, shift, scale) = self.charts[m].unwrap_or((m, Vec2::ZERO, 1.));
                 let at = Vec2::new(t, v) + period * turns - shift;
                 let at = Vec2::new(at.x, at.y / scale);
@@ -849,6 +872,12 @@ impl Net<'_> {
                     return None;
                 }
                 for (a, b, y, d) in self.rims(s, on) {
+                    if self.full_cycle() && self.orbit_strip(a) {
+                        if self.home(a) != a {
+                            return None;
+                        }
+                        continue;
+                    }
                     let (own, _) = self.domain_of_strip(a);
                     let (lo, hi) = self.domain_of_strip(b);
                     let (lo, hi) = (lo + d, hi + d);
