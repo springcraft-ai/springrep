@@ -2686,6 +2686,16 @@ A contact records a body point `y` and an instant `τ`. Two contacts at one worl
 itself from neighboring pieces of one surface. A candidate is hidden if the body contains
 `p` in its interior at another instant.
 
+For two successive rotations, a vertex can meet a nearby straight edge
+at almost the same instant. In the edge's frame the vertex is at
+`q(τ,s) = M(s)⁻¹ M(τ)·y`. Since `q(s,s) = y`, the displacement is
+`τ−s` times the average of `∂q/∂τ` between the two instants. Bounding
+that average rules out lines the vertex cannot reach. For the remaining
+lines the interval Newton step uses `τ−s` and `s` as coordinates. This
+lets the search bound the derivative at fixed time difference directly,
+without subtracting nearly equal velocities. The inclusion test still
+uses the original time box and the contact must lie on the finite edge.
+
 The [event search](../src/sweep/solid/carve/events.rs) and
 [tracer](../src/sweep/solid/carve/walk.rs) start at contacts such as the ends of vertex
 paths, changes of sign of a face's rate and meetings of three sheets. They also look for
@@ -2722,6 +2732,17 @@ outer radius. Projecting both ends onto a common section and back costs
 twice the largest corner displacement. The total must fit within `FIT`.
 In both cases the tracer follows the source sheets around the chart and
 the independent check uses the original travel.
+
+Just short of a half turn the two exchanged rims still trace the same
+sphere, but leave gaps near its poles. At a given height along the turn
+axis, let `w` be the half chord of either disk and `h` the distance from
+its center to the axis. The chord endpoints start `2 atan(w/h)` apart
+in longitude. When the travel `θ` exceeds this separation at the widest
+chord, each rim covers one interval at every height. The two intervals
+start half a turn apart, so they overlap only for `w ≥ h tan((π−θ)/2)`.
+The tracer splits the time cuts at the cap crossings and removes only
+arcs contained in that overlap. The remaining arcs bound one spherical
+chart, with the two rims' zero longitudes separated by `π`.
 
 ### Folds
 
