@@ -1963,6 +1963,47 @@ mod event_tests {
     }
 
     #[test]
+    #[ignore = "extended spherical trim and intersection checks"]
+    fn turning_a_notched_ball_shortens_the_cut_at_each_latitude() {
+        use crate::numeric::integrate;
+        let (r, a, travel) = (0.6_f64, 0.18_f64, 0.6);
+        let ball = crate::primitive::sphere(&Frame::WORLD, r, "ball").unwrap();
+        let tool = block(
+            &Frame::WORLD.translated(V::new(a, a, a)),
+            V::new(1., 1., 0.95),
+            "cut",
+        )
+        .unwrap();
+        let body = crate::boolean::difference(&ball, &tool).unwrap();
+        // In a slice at y the missing wedge narrows by the travel.
+        // Its two straight sides meet on the bisector at `corner`.
+        let half = (PI / 2. - travel) / 2.;
+        let corner = a / half.sin();
+        let top = (r * r - corner * corner).sqrt();
+        let width = |y: f64| (r * r - y * y - a * a).sqrt() - corner * half.cos();
+        let angle = |y: f64| half - (a / (r * r - y * y).sqrt()).asin();
+        let mut section = |y: f64| angle(y) * (r * r - y * y) - a * width(y);
+        let volume = 4. * PI * r.powi(3) / 3. - integrate(&mut section, a, top, tol::LINEAR);
+        // Replace the missing spherical strip by the flat sides
+        // and the floor at the first cut latitude.
+        let mut change = |y| width(y) - r * angle(y);
+        let area = 4. * PI * r * r + section(a) + 2. * integrate(&mut change, a, top, tol::LINEAR);
+        for to in [-travel, travel] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Y,
+                from: 0.,
+                to,
+            };
+            let result = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&result);
+            assert!((measure::volume(&result) / volume - 1.).abs() < 1e-7);
+            assert!((measure::area(&result) / area - 1.).abs() < 1e-7);
+            check_intersections(&result, &body, &motion, measure::volume(&body));
+        }
+    }
+
+    #[test]
     #[ignore = "extended turns of a blind-drilled cylinder"]
     fn a_turn_leaves_only_the_common_lens_of_the_blind_holes() {
         let (r, h, b, depth) = (0.6, 1.5, 0.1, 0.4);
