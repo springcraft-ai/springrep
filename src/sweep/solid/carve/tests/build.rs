@@ -2041,6 +2041,38 @@ mod event_tests {
     }
 
     #[test]
+    fn a_plane_through_the_turn_axis_needs_both_half_balls() {
+        let rod = cylinder(&Frame::WORLD, 1., 2., "rod").unwrap();
+        let point = V::X * 0.75;
+        for (to, offset, inside) in [
+            (PI, 0., true),
+            (-TAU, 0., true),
+            (PI - tol::ANGULAR, 0., false),
+            (TAU, -tol::LINEAR, false),
+        ] {
+            let motion = Motion::Turn {
+                origin: V::Z * offset,
+                axis: V::X,
+                from: 0.,
+                to,
+            };
+            moved(&Ctx::NONE, &rod, &motion, &mut |stock| {
+                let net = stock.net(0.5)?;
+                // The side is a quarter unit from this point. A
+                // point on the rim has no such interior margin.
+                let depth = net.axis_depth(point, 0.5);
+                assert_eq!(depth.is_some(), inside);
+                if let Some(d) = depth {
+                    assert!((0.25 - tol::LINEAR..=0.25).contains(&d));
+                }
+                assert!(net.axis_depth(V::X, 0.5).is_none());
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn a_radial_cylinders_inner_end_meets_both_flat_walls() {
         let (a, b, r) = (3_f64, 5_f64, 1_f64);
         let frame = Frame::new(V::X * a, V::X, V::Y).unwrap();
