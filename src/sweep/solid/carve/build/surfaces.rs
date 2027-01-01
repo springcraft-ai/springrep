@@ -342,10 +342,24 @@ impl Net<'_> {
             } = sh.motion
             && from != to
             && let Some(k) = axis.unit()
-            && c.frame.z.dot(k) == 0.
         {
             let axial = (c.frame.origin - origin).dot(c.frame.z);
-            if axial + sh.lo.y > tol::LINEAR || axial + sh.hi.y < -tol::LINEAR {
+            let slope = c.frame.z.dot(k).abs();
+            // A fixed ruling may end on the turn axis. Rotation
+            // preserves height along k, so the height variation
+            // over the entire swept line is its span times slope.
+            let fixed = matches!(
+                sh.map,
+                SheetMap::Graze {
+                    form: ClosedForm::Ruling { .. },
+                    ..
+                }
+            ) && slope <= crate::sweep::solid::motion::ROUNDED
+                && (sh.hi.y - sh.lo.y) * slope <= FIT
+                && (axial + sh.lo.y >= -FIT || axial + sh.hi.y <= FIT);
+            if fixed
+                || slope == 0. && (axial + sh.lo.y > tol::LINEAR || axial + sh.hi.y < -tol::LINEAR)
+            {
                 let q = sh.lo.lerp(sh.hi, 0.5);
                 let (p, u, v) = sh
                     .d1(q)

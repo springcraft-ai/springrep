@@ -391,6 +391,16 @@ pub(super) struct RimLift {
 }
 
 impl RimLift {
+    // On a transverse cylinder the two end planes meet at this
+    // distance along the end disk, measured from its centre.
+    fn chord(&self) -> Option<f64> {
+        if self.travel >= std::f64::consts::PI || self.tilt.abs() > ROUNDED * self.radius {
+            return None;
+        }
+        let d = self.distance * (0.5 * self.travel).tan();
+        (d > tol::LINEAR && self.radius - d > tol::LINEAR).then_some(d)
+    }
+
     pub(super) fn forward(&self, q: Vec2) -> bool {
         (q.y - self.base).cos() > 0.
     }
@@ -1706,6 +1716,7 @@ impl Net<'_> {
         let mut todo = vec![];
         self.orbit_seeds(&mut todo)?;
         self.start_triples(&mut todo)?;
+        self.rim_crossings(&mut todo)?;
         for &(tau, y) in events {
             let p = self.carve.pose(tau).point(y);
             if self.event_exposed(p, y)? {
@@ -2938,6 +2949,84 @@ impl Net<'_> {
         })
     }
 
+    // At each end of the chord both rims meet. Seed both contacts
+    // there so the cap crossing and the four finite rim arcs leave
+    // the same two vertices, even if a hole cuts the chord.
+    fn rim_crossings(&mut self, todo: &mut Vec<usize>) -> Result<()> {
+        use crate::sweep::solid::grazing::FIT;
+        for s in 0..self.sheets.len() {
+            let Some(zone) = self.partial_zone(s) else {
+                continue;
+            };
+            let Some(d) = zone.chord() else { continue };
+            let Some((_, g)) = self.zone_border(s) else {
+                continue;
+            };
+            if !matches!(self.faces[g].surface, Surface::Cylinder(_)) {
+                continue;
+            }
+            let angle = (d / zone.radius).acos();
+            for a in [zone.base - angle, zone.base + angle] {
+                let other = zone.reflect(Vec2::new(0., a));
+                let edge = &self.edges[self.edge_of(s).unwrap()].curve;
+                let y = edge.eval(a);
+                let x = edge.eval(other.y);
+                let p = self.carve.pose(0.).point(y);
+                if self.carve.pose(1.).point(x).dist(p) > FIT {
+                    return Err(unsupported(
+                        "the two rim positions disagree at the cap chord",
+                    ));
+                }
+                if self.event_exposed(p, y)? {
+                    self.corner(
+                        p,
+                        vec![Contact { tau: 0., y }, Contact { tau: 1., y: x }],
+                        todo,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // After splitting the rim at the chord and latitude extrema,
+    // the arcs between them are interior to the spherical sheet:
+    // their reflected lift lies strictly inside the motion. Require
+    // the entire arc to stay in one such angular interval.
+    fn covered_rim(&self, c: &WallCurve) -> bool {
+        use crate::sweep::solid::grazing::FIT;
+        if !c.beside.is_empty() {
+            return false;
+        }
+        let Sys::On(s, Con::Tau(end)) = c.sys else {
+            return false;
+        };
+        let Some(zone) = self.partial_zone(s) else {
+            return false;
+        };
+        let Some(d) = zone.chord() else { return false };
+        let Some((_, g)) = self.zone_border(s) else {
+            return false;
+        };
+        if !matches!(self.faces[g].surface, Surface::Cylinder(_)) {
+            return false;
+        }
+        let Some((_, mid)) = self.middle(c.sys, &c.nodes) else {
+            return false;
+        };
+        let t = zone.reflect(mid.q[0]).x;
+        if !(t > 0. && t < 1.) {
+            return false;
+        }
+        let half = 0.5 * (d / zone.radius).asin();
+        let sign = (mid.q[0].y - zone.base).sin().signum();
+        let center = zone.base + sign * (std::f64::consts::FRAC_PI_2 + (2. * end - 1.) * half);
+        c.nodes.iter().all(|n| {
+            let (sin, cos) = (n.q[0].y - center).sin_cos();
+            (sin.atan2(cos).abs() - half) * zone.radius <= FIT
+        })
+    }
+
     fn rim_axis(&self, s: usize) -> Option<(Vec3, Vec3, f64)> {
         let crate::sweep::Motion::Turn {
             origin,
@@ -2981,8 +3070,20 @@ impl Net<'_> {
                 return None;
             }
             let separation = 2. * c.radius.atan2(((d - b) * (d + b)).sqrt());
-            if travel.min(std::f64::consts::TAU - travel) <= separation {
+            if std::f64::consts::TAU - travel <= separation {
                 return None;
+            }
+            // For a transverse cylinder we can split at both ends
+            // of the chord instead. Exclude tangency to the rim and
+            // a chord indistinguishable from the diameter.
+            if travel <= separation {
+                let offset = d * (travel * 0.5).tan();
+                if !matches!(self.faces[g].surface, Surface::Cylinder(_))
+                    || offset <= tol::LINEAR
+                    || c.radius - offset <= tol::LINEAR
+                {
+                    return None;
+                }
             }
             // The outward sphere radius is r*u + h*n, with u
             // the radial unit vector of the rim. Resolve it into
@@ -3019,10 +3120,17 @@ impl Net<'_> {
         let in_plane = |v: Vec3| zero_products(&[(d.x, v.x), (d.y, v.y), (d.z, v.z)]);
         match &self.faces[g].surface {
             Surface::Cylinder(b)
-                if radial.cross(n) == Vec3::ZERO
-                    && k.dot(n) == 0.
+                if (travel < std::f64::consts::TAU
+                    && k.dot(n).abs() <= ROUNDED
                     && b.frame.z.cross(n) == Vec3::ZERO
-                    && (b.frame.origin - c.frame.origin).cross(n) == Vec3::ZERO => {}
+                    && rounded_pivot(arm, k, n)
+                    && rounded_pivot(b.frame.origin - origin, k, n)
+                    && 2. * self.carve.size * k.dot(n).abs()
+                        <= crate::sweep::solid::grazing::FIT)
+                    || radial.cross(n) == Vec3::ZERO
+                        && k.dot(n) == 0.
+                        && b.frame.z.cross(n) == Vec3::ZERO
+                        && (b.frame.origin - c.frame.origin).cross(n) == Vec3::ZERO => {}
             Surface::Cone(b)
                 if b.frame.z.cross(n) == Vec3::ZERO
                     && d != Vec3::ZERO

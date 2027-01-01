@@ -615,7 +615,11 @@ impl Net<'_> {
                     }) || self.runs_under(&self.corners[c.ends[end]].contacts, c, z)
                 })
         };
-        let keep: Vec<bool> = self.curves.iter().map(|c| !hidden(c)).collect();
+        let keep: Vec<bool> = self
+            .curves
+            .iter()
+            .map(|c| !hidden(c) && !self.covered_rim(c))
+            .collect();
         let mut keep = keep.into_iter();
         self.curves.retain(|_| keep.next().unwrap_or(true));
     }

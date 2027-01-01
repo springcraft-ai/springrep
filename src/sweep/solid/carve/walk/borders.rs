@@ -670,6 +670,7 @@ impl Net<'_> {
                     let r = ed.faces.map(|f| self.rate(f, end, y));
                     if let Some(zone) = self.partial_zone(s)
                         && zone.forward(z.q[0]) != (end == 1.)
+                        && (0.0..=1.0).contains(&zone.reflect(z.q[0]).x)
                     {
                         return None;
                     }
