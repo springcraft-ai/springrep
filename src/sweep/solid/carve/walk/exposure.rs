@@ -3,6 +3,82 @@
 use super::*;
 
 impl Net<'_> {
+    // Distance to any point of the axis is invariant under a turn.
+    // If the entire generating edge lies outside the open ball
+    // containing a held polygon, only its farthest vertices can
+    // meet the edge. Their paths already have their own Par curves.
+    pub(super) fn beyond_polygon(&self, sys: Sys) -> bool {
+        use crate::sweep::solid::grazing::FIT;
+        let Sys::Cross(a, b) = sys else { return false };
+        let Some(h) = self.held_face(a).or_else(|| self.held_face(b)) else {
+            return false;
+        };
+        let Some(e) = self.edge_of(a).or_else(|| self.edge_of(b)) else {
+            return false;
+        };
+        let crate::sweep::Motion::Turn { origin, axis, .. } = *self.carve.motion else {
+            return false;
+        };
+        let Some(k) = axis.unit() else { return false };
+        let Surface::Plane(p) = &self.faces[h].surface else {
+            return false;
+        };
+        let project = |q: Point3| origin + k * k.dot(q - origin);
+        let edge = &self.edges[e];
+        let (center, radius) = match &edge.curve {
+            Curve::Line(_) => {
+                let center = project(p.frame.origin);
+                let t = edge.curve.project(center, edge.range.0, edge.range.1);
+                (center, center.dist(edge.curve.eval(t)))
+            }
+            Curve::Circle(c) => {
+                let center = project(c.frame.origin);
+                let d = center - c.frame.origin;
+                (
+                    center,
+                    d.dot(c.frame.z).hypot(d.cross(c.frame.z).norm() - c.radius),
+                )
+            }
+            _ => return false,
+        };
+        // Rounding can put a vertex just outside the ball. Check
+        // both ends of each side after removing FIT/2 at each end.
+        // By convexity the rest of that side is strictly inside.
+        // A point outside in the face is at most another FIT/2 from
+        // the boundary along a radial ray in the plane when the
+        // centre lies in it. For an offset centre use the radius of
+        // the ball's section by the plane instead.
+        let d = (center - p.frame.origin).dot(p.frame.z);
+        let foot = center - p.frame.z * d;
+        if radius <= d.abs() {
+            return false;
+        }
+        let limit = ((radius - d.abs()) * (radius + d.abs())).sqrt();
+        let round = ROUNDED * radius.max(self.carve.size);
+        let within = |v: Point3| v.dist(foot) + round < limit;
+        self.faces
+            .iter()
+            .filter(|f| f.held && f.home == self.faces[h].home)
+            .all(|f| {
+                !f.edges.is_empty()
+                    && f.edges.iter().all(|&j| {
+                        let ed = &self.edges[j];
+                        if !matches!(ed.curve, Curve::Line(_)) {
+                            return false;
+                        }
+                        let [x, y] = [ed.range.0, ed.range.1].map(|t| ed.curve.eval(t));
+                        let length = x.dist(y);
+                        let inset = |a: Point3, b: Point3| {
+                            within(a)
+                                || (length > FIT
+                                    && a.dist(foot) <= limit + FIT / 2.
+                                    && within(a.lerp(b, FIT / (2. * length))))
+                        };
+                        inset(x, y) && inset(y, x)
+                    })
+            })
+    }
+
     /// Whether the body holds `p` deeper than `tol::LINEAR` at some instant, and the instant it is
     /// found to, by the method of Piyavskii and Shubert (see [`Carve::settle`]): a depth over it is
     /// found, or the bound between two instants read is brought under [`SAME`] everywhere. Between

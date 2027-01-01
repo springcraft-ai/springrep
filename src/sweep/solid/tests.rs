@@ -578,6 +578,45 @@ fn an_axis_through_a_box_end_is_shared_by_both_caps_in_inclined_frames() {
     }
 }
 
+#[test]
+fn a_turned_notch_meets_the_end_cap_at_another_instant() {
+    use crate::tol;
+    let (w, h, x, z) = (0.5_f64, 2_f64, 0.3_f64, 1.6_f64);
+    let corner = Frame::WORLD.translated(Vec3::new(-w, -w, 0.));
+    let body = block(&corner, Vec3::new(2. * w, 2. * w, h), "box").unwrap();
+    let cut = Frame::WORLD.translated(Vec3::new(x, 0.28, z));
+    let notch = block(&cut, Vec3::new(1., 1., 1.), "cut").unwrap();
+    let body = crate::boolean::difference(&body, &notch).unwrap();
+    // In each notched section the turn closes every interior angular
+    // gap (at most 2 atan(w/h)). At radius r the last positive angle
+    // falls from asin(w/r) to asin(x/r) once the side ends at (w,z).
+    // Beyond (x,h) only the opposite arm remains, ending at -acos(h/r).
+    let (lo, mid, hi) = (w.hypot(z), x.hypot(h), w.hypot(h));
+    let loss = crate::numeric::integrate(
+        &mut |r| r * ((w / r).asin() - (x / r).asin()),
+        lo,
+        mid,
+        tol::LINEAR,
+    ) + crate::numeric::integrate(
+        &mut |r| r * ((w / r).asin() + (h / r).acos()),
+        mid,
+        hi,
+        tol::LINEAR,
+    );
+    let want = 1. + hi * hi * (0.3 + (w / h).atan()) - (w - 0.28) * loss;
+    for to in [0.6, -0.6] {
+        let motion = Motion::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Y,
+            from: 0.,
+            to,
+        };
+        let swept = solid(&body, &motion, "sw").unwrap();
+        assert_eq!(check::check(&swept), []);
+        assert!(rel(measure::volume(&swept), want) < 1e-9);
+    }
+}
+
 /// The right-hand screw about the z axis that rises `lead` a turn.
 fn screw_z(lead: f64) -> crate::sweep::Helix {
     crate::sweep::Helix {
