@@ -2850,10 +2850,17 @@ and motion. At a point `p` it asks how deep the body ever holds it:
 `D(p) = max over τ of depth(M(τ)⁻¹·p)` (Ilies and Shapiro 1999). Rigid motion preserves
 distances, so `D` changes by at most the distance between two points. A cell of half diagonal
 `r` with center depth greater than `r` is wholly inside; one below `−r` is wholly outside.
-The others are subdivided, with target side the least edge span divided by `2√3`.
+The others are subdivided until two cell diagonals fit across the lower median edge
+span. Near a shorter edge the same rule applies to that edge's own span. If the edge
+enters a cell, the center comes within `r` of the body, so that instant is among the
+intervals the cell kept. At each depth sample the check takes the center back into the
+body frame. It expands the test radius by the edge tolerance and the distance the
+center can travel to the midpoint between samples, bounded by the inverse speed.
+Only if all these balls miss the edge's box can the cell stop refining for that edge.
+
 The check compares the solid against settled cells, wall-cell centers and points on the wall.
 Its volume must lie between the volume proved inside and that plus the volume of the wall
-cells, allowing the linear tolerance times the solid's area.
+cells, counted at their own levels, allowing the linear tolerance times the solid's area.
 
 This check can miss a feature inside a wall cell that changes none of the tested distances
 or wall points. It does not prove that every component was found. A very short edge can
