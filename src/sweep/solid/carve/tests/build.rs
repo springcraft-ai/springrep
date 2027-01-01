@@ -2590,7 +2590,8 @@ mod event_tests {
         // angular intervals merge since travel > 2 atan(l/b).
         // Integrate the gap 2 acos(q/u) with area element u du.
         let gap = |q: f64| (q * q + l * l) * l.atan2(q) - q * l;
-        let both = |f: &mut dyn FnMut(f64) -> f64| 2. * integrate(f, 0., PI / 2., tol::LINEAR);
+        let both =
+            |mut f: &mut dyn FnMut(f64) -> f64| 2. * integrate(&mut f, 0., PI / 2., tol::LINEAR);
         let volume = PI * r * r * (h + l)
             + both(&mut |t| {
                 let w = r * t.cos();
