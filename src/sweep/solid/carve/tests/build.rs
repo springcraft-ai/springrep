@@ -2572,6 +2572,60 @@ mod event_tests {
     }
 
     #[test]
+    fn opposite_rims_leave_a_gap_short_of_half_a_turn() {
+        use crate::numeric::integrate;
+        let (h, r, gap) = (2.0_f64, 1.0_f64, 0.1_f64);
+        let radius = h.hypot(r);
+        let slope = (gap / 2.).tan();
+        // At height r cos(t) the section has half-width w. Each of
+        // the two gaps at radius u has angle gap - 2 asin(w/u).
+        // Integrate u times this angle from w/sin(gap/2) to the
+        // outside corner, then subtract both polar ends of the zone.
+        let end = (h * slope / r).asin();
+        let missing = integrate(
+            &mut |t| {
+                let w = r * t.sin();
+                w * ((h * h + w * w) * (gap - 2. * (w / h).atan()) - 2. * w * (h - w / slope))
+            },
+            0.,
+            end,
+            tol::ANGULAR,
+        );
+        let volume = TAU * r * (h * h + 2. * r * r / 3.) - 2. * missing;
+        // Four exposed cylinder strips replace the missing sphere
+        // at each end. Each flat disk also loses two sectors.
+        let change = integrate(
+            &mut |t| {
+                let w = r * t.sin();
+                4. * r * (h - w / slope) - 2. * radius * w * (gap - 2. * (w / h).atan())
+            },
+            0.,
+            end,
+            tol::ANGULAR,
+        );
+        let area = TAU * (h * h + 2. * r * radius) - 2. * gap * h * h + 2. * change;
+        let pivot = V::new(-1., 3., 0.5);
+        let frame = Frame::WORLD.translated(pivot - h * V::Z);
+        let rod = cylinder(&frame, r, 2. * h, "rod").unwrap();
+        for to in [PI - gap, gap - PI] {
+            let motion = Motion::Turn {
+                origin: pivot + 0.5 * V::X,
+                axis: V::X,
+                from: 0.,
+                to,
+            };
+            let result = replay(&Ctx::NONE, &rod, &motion).unwrap();
+            sound(&result);
+            assert!((measure::volume(&result) / volume - 1.).abs() < tol::ANGULAR);
+            assert!((measure::area(&result) / area - 1.).abs() < tol::ANGULAR);
+            assert!(result.face_ids().all(|f| matches!(
+                result.face(f).surface,
+                Surface::Sphere(_) | Surface::Cylinder(_) | Surface::Plane(_)
+            )));
+        }
+    }
+
+    #[test]
     fn a_short_turn_of_a_cylinder_leaves_two_end_segments() {
         let (r, h, travel) = (0.6, 1.5, 0.6);
         let body = cylinder(&Frame::WORLD, r, h, "rod").unwrap();
