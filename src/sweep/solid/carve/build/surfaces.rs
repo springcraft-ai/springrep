@@ -292,13 +292,20 @@ impl Net<'_> {
             let d = k.cross(n);
             let in_plane =
                 |v: Vec3| crate::mesh::zero_products(&[(d.x, v.x), (d.y, v.y), (d.z, v.z)]);
+            let exact = [arm, k, n].into_iter().all(in_plane);
             if radial.dot(n) != 0.
-                && [arm, k, n].into_iter().all(in_plane)
+                && (exact || partial_zone && super::super::walk::rounded_pivot(arm, k, n))
                 && radial.norm() > c.radius * k.dot(n).abs()
             {
                 let distance = radial.norm();
                 let axial = radial.norm2() / radial.dot(n);
-                let hub = c.frame.origin - n * axial;
+                let hub = if exact {
+                    c.frame.origin - n * axial
+                } else {
+                    // Keep the sphere centred on the turn axis even
+                    // when the rim axis misses it by rounding.
+                    c.frame.origin - radial - k * (axial * n.dot(k))
+                };
                 let frame = Frame::new(hub, k, sh.motion.rate(0.).0.vector(radial))?;
                 let tangent = k.cross(radial) / distance;
                 let project = |a: Vec3| {

@@ -231,6 +231,9 @@ impl Net<'_> {
         {
             let n = c.frame.z;
             let d = axis.cross(n);
+            if d != Vec3::ZERO && rounded_pivot(c.frame.origin - origin, axis.unit()?, n) {
+                return None;
+            }
             if d != Vec3::ZERO
                 && [axis, n]
                     .into_iter()
