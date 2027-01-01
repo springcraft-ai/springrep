@@ -18,6 +18,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
+use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 use crate::{
@@ -424,19 +425,31 @@ impl<'a> Body<'a> {
 
     /// The distance of the mesh from `p`.
     pub(crate) fn coarse(&self, p: Point3) -> f64 {
-        let near = Cell::new((f64::INFINITY, 0));
-        let away = |j: usize| {
+        self.coarse_until(p, |_| None::<()>)
+            .continue_value()
+            .unwrap()
+    }
+
+    fn coarse_until<T>(
+        &self,
+        p: Point3,
+        mut stop: impl FnMut(f64) -> Option<T>,
+    ) -> ControlFlow<T, f64> {
+        let mut best = f64::INFINITY;
+        let mut away = |j: usize| {
             let d = p.dist(self.mesh.pieces[j].nearest(p));
-            if d < near.get().0 {
-                near.set((d, j));
+            if d < best {
+                best = d;
+                self.last.set(j);
+                if let Some(hit) = stop(d) {
+                    return ControlFlow::Break(hit);
+                }
             }
-            d
+            ControlFlow::Continue(d)
         };
         // The piece nearest the last point is seldom far from this one's: nothing farther is looked at.
-        let first = away(self.last.get());
-        let d = self.mesh.tree.nearest_to(p, first, away);
-        self.last.set(near.get().1);
-        d
+        let first = away(self.last.get())?;
+        self.mesh.tree.nearest_until(p, first, away)
     }
 
     /// The most the mesh stands off the faces.
@@ -809,7 +822,26 @@ impl<'a> Body<'a> {
 
     /// [`Body::nearest_within`], with the way the distance rises too.
     pub(crate) fn foot_within(&self, p: Point3, radius: f64) -> (f64, Option<Foot>) {
-        self.foot_at_distance(p, radius, self.coarse(p))
+        // The first piece close enough puts the true mesh distance m
+        // within the exact search's cutoff. Its distance d bounds m,
+        // so d + 2δ includes every candidate of that search. If all
+        // give one image and the face accepts it, no closer piece can
+        // change the foot. Otherwise finish the same search for m.
+        let delta = self.mesh.deflection;
+        let mut tried = false;
+        let result = self.coarse_until(p, |d| {
+            if tried || d - delta > radius {
+                return None;
+            }
+            tried = true;
+            let bb = Aabb { min: p, max: p };
+            let (f, uv) = self.common_image(p, &bb, d + 2. * delta)?;
+            self.image_foot(p, f, uv, f64::INFINITY)
+        });
+        match result {
+            ControlFlow::Break(near) => self.signed_near(p, near),
+            ControlFlow::Continue(coarse) => self.foot_at_distance(p, radius, coarse),
+        }
     }
 
     /// Depths for one converging search. Once successive points are within a mesh
@@ -1159,17 +1191,18 @@ impl<'a> Body<'a> {
                 hints,
             }
         });
-        let mut near = Vec::new();
-        groups.tree.within(bb, reach, &mut near);
         let mut lo = mesh.middles[j];
         let mut hi = lo;
-        for k in near {
+        if groups.tree.any_within_point(p, reach, |k| {
             let (face, a, b) = groups.hints[k];
             if face != Some(f) {
-                return None;
+                return true;
             }
             lo = lo.min(a);
             hi = hi.max(b);
+            false
+        }) {
+            return None;
         }
         Self::same_lift(&self.b.face(f).surface, p, lo, hi).map(|uv| (f, uv))
     }
@@ -1345,7 +1378,14 @@ fn converging_depths_match_fresh_searches_across_rims_and_seams() {
 fn a_single_image_gives_the_same_foot_as_all_triangles_in_order() {
     let ring = crate::primitive::torus(&crate::math::Frame::WORLD, 3., 1., "ring").unwrap();
     let body = Body::of(&ring).unwrap();
+    let search = body.sibling(&ring).unwrap();
     let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+    let signed = |(d, foot): (f64, Option<Foot>)| {
+        (
+            d.to_bits(),
+            foot.map(|f| (bits(f.at), f.part, f.up.map(bits))),
+        )
+    };
     let read = |n: Near| {
         (
             n.d.to_bits(),
@@ -1363,6 +1403,16 @@ fn a_single_image_gives_the_same_foot_as_all_triangles_in_order() {
             for d in [0.95, 1.05] {
                 let p = Vec3::new(c * (3. + d * r), s * (3. + d * r), d * z);
                 let coarse = body.coarse(p);
+                // With the previous point's hint, then at and just below
+                // the cutoff between exact projection and the mesh bound.
+                let cutoff = coarse - body.deflection();
+                for radius in [f64::INFINITY, cutoff, cutoff.next_down()] {
+                    assert_eq!(
+                        signed(search.foot_within(p, radius)),
+                        signed(body.foot_at_distance(p, radius, coarse)),
+                        "{p:?} radius {radius}"
+                    );
+                }
                 let mut bb = Aabb::EMPTY;
                 bb.add(p);
                 let mut found = Vec::new();
