@@ -11,6 +11,121 @@ struct End {
 }
 
 impl Net<'_> {
+    // A cut in a held sphere leaves a latitude arc on the plane
+    // of the cut. Require the rest of that latitude to be inside
+    // the sphere face. The part still cut away after the turn is
+    // then the intersection of the successive arcs.
+    pub(super) fn latitude_charts(&mut self) -> Result<()> {
+        let Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = *self.carve.motion
+        else {
+            return Ok(());
+        };
+        let Some(k) = axis.unit() else { return Ok(()) };
+        let lost = || unsupported("unresolved extent of a held spherical rim");
+        for own in &self.slid {
+            let e = own[0];
+            let ed = &self.edges[e];
+            let Some(f) = ed
+                .faces
+                .into_iter()
+                .find(|&f| matches!(self.faces[f].surface, Surface::Sphere(_)))
+            else {
+                continue;
+            };
+            if self.whole_caps {
+                continue;
+            }
+            let Surface::Sphere(ball) = &self.faces[f].surface else {
+                continue;
+            };
+            let Curve::Circle(c) = &ed.curve else {
+                return Err(lost());
+            };
+            let o = ball.frame.origin;
+            let travel = to - from;
+            let width = ed.range.1 - ed.range.0;
+            if own.len() != 1
+                || ed.closed
+                || self.faces[f].flow.is_some()
+                || self.faces[f].out < 0.
+                || width + travel.abs() >= std::f64::consts::TAU
+                || (width - travel.abs()) * c.radius <= tol::LINEAR
+                || 2. * (o - origin).cross(k).norm() > FIT
+            {
+                return Err(lost());
+            }
+            // Between successive extrema a circular trim's height
+            // is monotone. Only the shared endpoints may reach the
+            // latitude. Reject an unresolved tangent or another cut.
+            for &j in &self.faces[f].edges {
+                if j == e {
+                    continue;
+                }
+                let other = &self.edges[j];
+                if !matches!(other.curve, Curve::Circle(_)) {
+                    return Err(lost());
+                }
+                let (a, b) = other.range;
+                let height = |u| (other.curve.eval(u) - c.frame.origin).dot(k);
+                let sign = height((a + b) * 0.5).signum();
+                for (v, t) in other.verts.into_iter().zip([a, b]) {
+                    if ed.verts.contains(&v) {
+                        let inward = other.curve.d1(t).1 * if t == a { 1. } else { -1. };
+                        if height(t).abs() > FIT
+                            || inward.dot(k) * sign <= tol::ANGULAR * inward.norm()
+                        {
+                            return Err(lost());
+                        }
+                    } else if height(t) * sign <= tol::LINEAR {
+                        return Err(lost());
+                    }
+                }
+                if other
+                    .curve
+                    .extremes(k, a, b)
+                    .into_iter()
+                    .any(|t| height(t) * sign <= tol::LINEAR)
+                {
+                    return Err(lost());
+                }
+            }
+            let mid = ed.curve.eval((ed.range.0 + ed.range.1) * 0.5);
+            if !self.on_face(f, c.frame.origin * 2. - mid)
+                || !self.on_face(f, o + k * ball.radius)
+                || !self.on_face(f, o - k * ball.radius)
+            {
+                return Err(lost());
+            }
+            // Place the chart seam opposite the middle of the
+            // swept interval so neither end needs a period shift.
+            let middle = self
+                .carve
+                .pose(0.)
+                .inverse()
+                .point(self.carve.pose(0.5).point(mid));
+            let frame = Frame::new(o, k, o - middle)?;
+            let s = self.cap_sheet(f, 0.).ok_or_else(lost)?;
+            let SheetMap::Cap {
+                surface: Surface::Sphere(b),
+                ..
+            } = &mut Arc::make_mut(&mut self.sheets)[s].map
+            else {
+                return Err(lost());
+            };
+            b.frame = frame;
+            self.faces[f].flow = Some(slid::Flow {
+                along_u: true,
+                ahead: travel,
+            });
+        }
+        Ok(())
+    }
+
     // Require two complete end discs. A hole or a cut in the side
     // can expose a part of the shorter arm through the longer one.
     fn opposite_rims(&self, g: usize) -> Option<[End; 2]> {
