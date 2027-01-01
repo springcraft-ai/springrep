@@ -3229,7 +3229,13 @@ impl<'a> Net<'a> {
     // second time, one full turn away and one pitch lower.
     fn copies(&self, s: usize) -> impl Iterator<Item = (usize, Vec2)> + '_ {
         self.mates(s).flat_map(move |b| {
-            std::iter::once((b, Vec2::ZERO)).chain(self.extra.get(&s).map(|&d| (b, d)))
+            // Start phases in a common chart differ by at most one
+            // period. For a partial turn either neighbour can meet
+            // this strip; the next copies are a full turn away.
+            let extra = self.extra.get(&s).copied();
+            std::iter::once((b, Vec2::ZERO))
+                .chain(extra.map(|d| (b, d)))
+                .chain(extra.filter(|d| d.x.abs() > 1.).map(|d| (b, -d)))
         })
     }
 
@@ -8326,12 +8332,20 @@ impl Net<'_> {
                         continue;
                     };
                     for dir in [way, -way] {
-                        if self
-                            .curves
-                            .iter()
-                            .any(|c| c.sys == trim && c.ends.contains(&ends[i]))
-                        {
-                            break;
+                        // A rim crossing the axis can leave the same
+                        // fixed point both ways at one cap time. Only
+                        // the outgoing tangent already traced is taken.
+                        if self.curves.iter().any(|c| {
+                            c.sys == trim
+                                && c.ends.iter().enumerate().any(|(j, &v)| {
+                                    if v != ends[i] {
+                                        return false;
+                                    }
+                                    let near = if j == 0 { 1 } else { c.nodes.len() - 2 };
+                                    (c.nodes[near].p - y).dot(dir) > 0.
+                                })
+                        }) {
+                            continue;
                         }
                         let (points, stop) = self.walk(trim, z, dir, true, crew)?;
                         self.keep(ends[i], trim, points, stop, &mut todo);

@@ -573,6 +573,28 @@ fn a_screw_keeps_the_wall_when_a_plane_grazes_on_its_trim() {
     }
 }
 
+#[test]
+fn a_screw_joins_the_corner_orbits_around_the_axis() {
+    let body = block(
+        &Frame::WORLD.translated(Vec3::new(-0.5, -0.5, 0.)),
+        Vec3::new(1., 1., 2.),
+        "bar",
+    )
+    .unwrap();
+    let motion = Motion::Screw {
+        screw: screw_z(2. * PI),
+        from: 0.,
+        to: 2.,
+    };
+    let b = solid(&body, &motion, "sw").unwrap();
+    assert_eq!(check::check(&b), []);
+    // From either end to mid-height the section is a square
+    // turned through z radians. Its area 1 + z - tan(z/2)
+    // reaches π/2 at a quarter turn and stays there to z=2.
+    let want = 3. * PI - PI * PI / 4. - 2. * std::f64::consts::LN_2;
+    assert!(rel(measure::volume(&b), want) < 1e-7);
+}
+
 // A ball screwed along a helix no tighter than itself sweeps the tube about its centre's helix,
 // π r² times the helix's length θ√(R² + c²), and a ball at each end.
 #[test]
@@ -1457,6 +1479,24 @@ fn a_tumbled_cone_is_bounded_where_it_never_holds_a_point() {
         let q = p - base;
         let side = (r0 - slope * q.z - q.x.hypot(q.y)) / slope.hypot(1.0);
         side.min(q.z).min(h - q.z)
+    });
+}
+
+#[test]
+fn a_cone_turned_about_a_diameter_keeps_both_sides_of_its_rim() {
+    let (r0, r1, h) = (0.6, 0.3, 1.5);
+    let body = crate::primitive::cone(&Frame::WORLD, r0, r1, h, "cone").unwrap();
+    let motion = Motion::Turn {
+        origin: Vec3::ZERO,
+        axis: Vec3::Y,
+        from: 0.,
+        to: 0.6,
+    };
+    let b = solid(&body, &motion, "sw").unwrap();
+    let slope = (r0 - r1) / h;
+    bounded_where_never_held(&b, &motion, &|p| {
+        let side = (r0 - slope * p.z - p.x.hypot(p.y)) / slope.hypot(1.);
+        side.min(p.z).min(h - p.z)
     });
 }
 
