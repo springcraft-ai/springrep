@@ -1026,18 +1026,7 @@ impl Net<'_> {
                 surface: Surface::Cylinder(cylinder),
                 ..
             } => (q.x - p.x).abs() * cylinder.radius <= FIT,
-            // At fixed time both a material line and a plane's
-            // characteristic are affine in the second coordinate.
-            SheetMap::Edge {
-                curve: Curve::Line(_),
-            }
-            | SheetMap::Graze {
-                surface: Surface::Plane(_),
-                form: ClosedForm::Line { .. },
-                still: None,
-                ..
-            } => p.x == q.x,
-            _ => false,
+            map => p.x == q.x && straight_generator(map),
         };
         if ruling && let Some(line) = straight_fit(&made.0, made.2) {
             made.0 = line;
