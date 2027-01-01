@@ -623,24 +623,57 @@ fn a_screw_keeps_the_wall_when_a_plane_grazes_on_its_trim() {
 
 #[test]
 fn a_screw_joins_the_corner_orbits_around_the_axis() {
-    let body = block(
+    check_corner_orbits(0., 2.);
+}
+
+#[test]
+#[ignore = "extended sweep in an inclined frame"]
+fn inclined_corner_orbits_share_the_cylinder_in_both_directions() {
+    for travel in [2., -2.] {
+        check_corner_orbits(-1.13, travel);
+    }
+}
+
+fn check_corner_orbits(angle: f64, travel: f64) {
+    use std::f64::consts::LN_2;
+    let mut body = block(
         &Frame::WORLD.translated(Vec3::new(-0.5, -0.5, 0.)),
         Vec3::new(1., 1., 2.),
         "bar",
     )
     .unwrap();
+    let t = crate::math::Transform::rotation(Vec3::ZERO, Vec3::new(1., 2., 2.) / 3., angle);
+    let mut screw = screw_z(2. * PI);
+    if angle != 0. {
+        body.transform(&t);
+        screw.axis = t.vector(Vec3::Z);
+    }
     let motion = Motion::Screw {
-        screw: screw_z(2. * PI),
+        screw,
         from: 0.,
-        to: 2.,
+        to: travel,
     };
     let b = solid(&body, &motion, "sw").unwrap();
     assert_eq!(check::check(&b), []);
     // From either end to mid-height the section is a square
     // turned through z radians. Its area 1 + z - tan(z/2)
     // reaches π/2 at a quarter turn and stays there to z=2.
-    let want = 3. * PI - PI * PI / 4. - 2. * std::f64::consts::LN_2;
+    let want = 3. * PI - PI * PI / 4. - 2. * LN_2;
     assert!(rel(measure::volume(&b), want) < 1e-7);
+    // In each quadrant of either half the two straight parts run
+    // from x = tan(z/2)/2 to 1/2 along the square's sides. One is
+    // fixed; the other sweeps a helicoid with area element
+    // hypot(1,x) dx dz. The corner arc spans min(z,π/2) radians.
+    let flat = PI / 4. - LN_2 / 2.;
+    let twisted = crate::numeric::integrate(
+        &mut |x| 2. * (2. * x).atan() * x.hypot(1.),
+        0.,
+        0.5,
+        crate::tol::LINEAR,
+    );
+    let arcs = (PI - PI * PI / 8.) / 2_f64.sqrt();
+    let area = 2. + 8. * (flat + twisted + arcs);
+    assert!(rel(measure::area(&b), area) < 1e-7);
 }
 
 // A ball screwed along a helix no tighter than itself sweeps the tube about its centre's helix,
