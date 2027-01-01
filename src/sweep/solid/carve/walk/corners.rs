@@ -673,7 +673,10 @@ impl Net<'_> {
                     let (z, next) = (&c.nodes[i], &c.nodes[j]);
                     self.tangent(c.sys, z).is_some_and(|(_, x)| {
                         let way = if x.dot(next.p - z.p) < 0.0 { -x } else { x };
-                        self.goes_in(&self.corners[c.ends[end]].contacts, c.sys, z, way)
+                        // A cut made after tracing creates a new departure.
+                        // Apply the same held-plane test as at a walk start.
+                        self.enters_rim(c.sys, z.p, way)
+                            || self.goes_in(&self.corners[c.ends[end]].contacts, c.sys, z, way)
                     }) || self.runs_under(&self.corners[c.ends[end]].contacts, c, z)
                 })
         };
