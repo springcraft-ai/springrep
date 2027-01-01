@@ -7,7 +7,7 @@ impl Net<'_> {
     // A nonconstant plane offset returning to its initial value in
     // less than one turn attains that value only at the two ends.
     // Trace both finite caps, then give them a common chart.
-    pub(super) fn returning_caps(&mut self) {
+    pub(super) fn merge_coplanar_caps(&mut self) {
         use crate::sweep::solid::{Motion, grazing::FIT};
         let Motion::Then(a, b) = self.carve.motion else {
             return;
