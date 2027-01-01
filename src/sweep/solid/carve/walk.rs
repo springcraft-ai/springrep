@@ -165,7 +165,7 @@ pub(super) struct FaceRec {
     /// families that cross. The rate and its slopes are zero where they do, and each factor, which
     /// [`Con::Part`] reads, is solved for alone.
     pub apart: bool,
-    /// The two extreme parallels and both slide meridians are
+    /// The two extreme parallels and both grazing meridians are
     /// uncut even though the rest of the torus has trims.
     clear_orbits: bool,
     /// Of such a face whose grazing circle is one at every instant and that lies on one side of it,
@@ -1419,7 +1419,7 @@ impl<'a> Net<'a> {
         }
         net.turn_poles(body);
         for f in 0..net.faces.len() {
-            net.faces[f].clear_orbits = net.clear_slide_orbits(body, f);
+            net.faces[f].clear_orbits = net.clear_ring_orbits(body, f);
         }
         net.latitude_charts()?;
         net.common_charts(None);
@@ -2345,25 +2345,41 @@ fn second_contact(sh: &ExactSheet, q: Vec2, at: f64, n: Vec3) -> Option<(f64, Ve
 
 include!("discovery.rs");
 impl Net<'_> {
-    // For a level slide, the meridians meet both extreme parallels.
+    // For level motion, the meridians meet both extreme parallels.
     // This connected set lies on the face if one point belongs to it
     // and no trim reaches it. Separate every trim from the two support
     // planes and the meridian plane, including its edge tolerance.
-    fn clear_slide_orbits(&self, body: &Brep, f: usize) -> bool {
+    fn clear_ring_orbits(&self, body: &Brep, f: usize) -> bool {
+        use crate::sweep::{Motion, solid::moving::level_turn};
         let face = &self.faces[f];
-        let (Surface::Torus(t), crate::sweep::Motion::Slide(d)) =
-            (&face.surface, self.carve.motion)
-        else {
+        let Surface::Torus(t) = &face.surface else {
             return false;
         };
-        if face.edges.is_empty() || face.out < 0. || !level_slide(t, *d) {
+        if face.edges.is_empty() || face.out < 0. {
             return false;
         }
         let k = t.frame.z;
-        let Some(n) = (*d - k * d.dot(k)).unit() else {
+        let o = t.frame.origin;
+        // In body coordinates the centre velocity is constant per
+        // radian. Keep the whole tube clear of the axis so neither
+        // meridian changes radial sense.
+        let d = match *self.carve.motion {
+            Motion::Slide(d) if level_slide(t, d) => d,
+            Motion::Turn { origin, .. } => {
+                let Some(axis) = level_turn(t, self.carve.motion) else {
+                    return false;
+                };
+                let v = axis.cross(o - origin);
+                if v.norm() <= t.major + t.minor + SAME {
+                    return false;
+                }
+                v
+            }
+            _ => return false,
+        };
+        let Some(n) = (d - k * d.dot(k)).unit() else {
             return false;
         };
-        let o = t.frame.origin;
         let pole = o + t.frame.x * t.major + k * t.minor;
         self.on_face(f, pole)
             && face.edges.iter().all(|&e| {

@@ -2770,6 +2770,36 @@ mod event_tests {
             assert_eq!(counts, [2, 4]);
             check_intersections(&result, &ring, &motion, measure::volume(&ring));
         }
+
+        // The notch lies on one side of the radial plane:
+        // y >= 0.12 > (0.2/2.5) x throughout the cut. Its reflection
+        // survives on the same orbit. A full turn therefore has the
+        // uncut stadium section, centred at distance d from the axis.
+        let ring = crate::primitive::torus(&Frame::WORLD, major, minor, "ring").unwrap();
+        let tool = block(
+            &Frame::WORLD.translated(V::new(1.12, 0.12, 0.08)),
+            V::new(1., 1., 0.95),
+            "notch",
+        )
+        .unwrap();
+        let mut cut = crate::boolean::difference(&ring, &tool).unwrap();
+        let offset = V::new(-2.5, -0.2, 0.25);
+        cut.transform(&crate::math::Transform::translation(offset).then(&t));
+        let motion = Motion::Turn {
+            origin: V::ZERO,
+            axis: t.vector(V::Z),
+            from: 0.,
+            to: TAU,
+        };
+        let result = replay(&Ctx::NONE, &cut, &motion).unwrap();
+        sound(&result);
+        let path = TAU * offset.cross(V::Z).norm();
+        let volume = path * (4. * major * minor + PI * minor * minor);
+        let area = path * (4. * major + TAU * minor);
+        assert!((measure::volume(&result) / volume - 1.).abs() < tol::ANGULAR);
+        assert!((measure::area(&result) / area - 1.).abs() < tol::ANGULAR);
+        assert_eq!(result.face_ids().count(), 4);
+        check_intersections(&result, &cut, &motion, measure::volume(&cut));
     }
 
     #[test]
