@@ -38,7 +38,7 @@ impl Net<'_> {
         from: bool,
         crew: &Crew,
     ) -> Result<(Vec<Node>, Stop)> {
-        if self.folded_contact(sys) {
+        if self.folded_contact(sys) || (from && self.enters_rim(sys, start.p, way)) {
             return Ok((vec![start], Stop::None));
         }
         if let Sys::On(s, Con::Part(f, ruling)) = sys
@@ -81,7 +81,8 @@ impl Net<'_> {
             Some((_, x)) if x.dot(way) < 0.0 => -1.0,
             _ => 1.0,
         };
-        let borders = self.borders_of(sys);
+        let mut borders = self.borders_of(sys);
+        self.axial_borders(sys, way, &mut borders);
         let vals = (self.values(sys, &borders, &start))
             .ok_or_else(|| self.lost(sys, &start, "no value of a border"))?;
         let mut at = Walked {
@@ -123,7 +124,9 @@ impl Net<'_> {
             if let Some((i, _)) = crew.first_held(self, sys, places)? {
                 let (good, bad, n) = at.pending[i];
                 at.nodes.truncate(n);
-                let third = self.triple(sys, good, bad)?;
+                let third = self
+                    .triple(sys, good, bad)?
+                    .or_else(|| self.rim_vertex(sys, good, bad));
                 if third.is_none() && n == 1 && from && self.sunk(sys, &start, &bad)? {
                     return Ok((at.nodes, Stop::None));
                 }
@@ -351,6 +354,11 @@ impl Net<'_> {
                         // Wrong from the start on: no sheet of the wall that way.
                         return Ok(Step::None);
                     }
+                    continue;
+                }
+                if let Con::Side(e) = c
+                    && self.past_segment(sys, i, e, z.p, n.p)
+                {
                     continue;
                 }
                 let w = match self.crossed(sys, (z, vals[k]), (n, v[k]), (i, c)) {
