@@ -108,6 +108,17 @@ fn along_slide(axis: Vec3, d: Vec3) -> bool {
     axis.cross(d) == Vec3::ZERO
         || (d - axis * d.dot(axis)).norm() <= (f64::EPSILON * d.norm()).min(tol::LINEAR)
 }
+
+// Compare rotation about the unit axis k with rotation by the
+// same angle about the nearer of the two oriented rim normals.
+// The center moves by at most twice its offset. For the arm,
+// the relative rotation moves a unit vector by at most twice
+// the chord between the axes (the bound at a half turn).
+fn rim_drift(c: &crate::geom::Circle, origin: Point3, k: Vec3) -> f64 {
+    let chord = (k - c.frame.z).norm().min((k + c.frame.z).norm());
+    let offset = (c.frame.origin - origin).cross(k).norm();
+    2. * (offset + c.radius * chord)
+}
 /// The widest ball, as a share of the least radius of curvature in it, that the height over a face is
 /// bounded in: at a distance of `t` a level bends by `κ/(1 − κt)`, which has a bound for any share under
 /// one and is no more than `2κ` up to a half. [`bend::WAY`] is told for a half.
@@ -1209,7 +1220,6 @@ impl<'a> Net<'a> {
                 // Bound the displacement of the entire rim relative
                 // to rotation about its own normal, at every angle.
                 let chord = (k - c.frame.z).norm().min((k + c.frame.z).norm());
-                let offset = (c.frame.origin - *origin).cross(k).norm();
                 flows = [fa, fb]
                     .into_iter()
                     .any(|f| matches!(faces[f].surface, Surface::Plane(_)))
@@ -1220,7 +1230,7 @@ impl<'a> Net<'a> {
                         )
                     })
                     && chord <= tol::ANGULAR
-                    && 2. * (offset + c.radius * chord) <= crate::sweep::solid::grazing::FIT;
+                    && rim_drift(c, *origin, k) <= crate::sweep::solid::grazing::FIT;
             }
             if faces[fa].held && faces[fb].held && !flows && !whole_caps {
                 return Err(unsupported(
