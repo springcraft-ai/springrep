@@ -887,6 +887,18 @@ pub(super) fn sweep(
     } else {
         motion
     };
+    // Once the outer orbits cover every direction, the angular
+    // chart closes. Trace one period, retaining the requested
+    // motion for the independent occupancy check.
+    if let Some(period) = covered_turn(body, motion) {
+        let side = event_side(body)?;
+        let (events, pairs) = contacts(run, body, &period)?;
+        return moved(run, body, motion, &mut |stock| {
+            moved(run, body, &period, &mut |source| {
+                source.build_from_events((stock, side), feature, &events, &pairs, side, report)
+            })
+        });
+    }
     // Exercise the contact tracer alone on the ordinary solid tests:
     // SPRINGREP_TRACE_ONLY=1 cargo test --release --lib sweep::solid::tests
     #[cfg(test)]
@@ -1111,18 +1123,13 @@ fn radial_drum(
     Some((Frame::new(hub, radial.cross(k), radial).ok()?, outline))
 }
 
-// For a straight extrusion along the turn axis the same radial
-// events occur at every height. A full turn fills the connected
-// interval from the closest point of the section to its farthest
-// corner. Even a partial turn fills a disk if complete radii from
-// the axis sweep through every direction.
-fn radial_prism(
-    body: &Brep,
-    motion: &Motion,
-) -> Option<(crate::math::Frame, crate::profile::Profile)> {
+// On an axial extrusion, coverage by the extreme vertex orbits
+// extends to every height. Require a complete radius behind each
+// such vertex so that no interior angular gap can survive.
+fn covered_turn(body: &Brep, motion: &Motion) -> Option<Motion> {
     use crate::{
         math::{Frame, Vec2},
-        profile::Profile,
+        sweep::solid::grazing::FIT,
     };
     use std::f64::consts::TAU;
     let Motion::Turn {
@@ -1134,6 +1141,11 @@ fn radial_prism(
     else {
         return None;
     };
+    let travel = (to - from).abs();
+    let end = from + TAU.copysign(to - from);
+    if travel >= TAU || (end - from).abs() != TAU || body.shell_ids().count() != 1 {
+        return None;
+    }
     let k = axis.unit()?;
     let frame = Frame::from_axis(origin, k).ok()?;
     let flat = |p: V| Vec2::new(p.dot(frame.x), p.dot(frame.y));
@@ -1199,68 +1211,44 @@ fn radial_prism(
         let dist = (body.vertex(end).point - origin).dist(opposite);
         error = error.max(p.dist(q)).max(dist);
     }
-    if error > tol::LINEAR {
+    if 2. * error > FIT {
         return None;
     }
     let points: Vec<_> = top.into_iter().map(flat).collect();
     let far = points.iter().map(|p| p.norm()).fold(0., f64::max);
-    let mut near = f64::INFINITY;
-    let mut inside = false;
-    let mut signs = (false, false);
+    // The axis must lie strictly on the interior side of every
+    // directed trim, with clearance for the projected endpoints.
+    let orientation = points[0].cross(points[1]).signum();
     for i in 0..n {
         let (a, b) = (points[i], points[(i + 1) % n]);
         let d = b - a;
-        if d.norm() <= tol::LINEAR {
-            return None;
-        }
-        let foot = (-a.dot(d) / d.dot(d)).clamp(0., 1.);
-        near = near.min((a + d * foot).norm());
-        if (a.y > 0.) != (b.y > 0.) && a.x > a.y * d.x / d.y {
-            inside = !inside;
-        }
-        signs.0 |= a.cross(b) > 0.;
-        signs.1 |= a.cross(b) < 0.;
-    }
-    if inside {
-        near = 0.;
-    }
-    let travel = (to - from).abs();
-    if travel < TAU {
-        // The axis is in the polygon's kernel iff all directed
-        // sides put it on the same side. Only then is each ray
-        // to a corner wholly in the section.
-        if !inside || signs == (true, true) {
-            return None;
-        }
-        // At exactly closing travel the two azimuths can round
-        // apart. Bound the distance to the swept radius by the
-        // radial shortfall plus the uncovered arc at the outer rim.
-        let mut angles: Vec<_> = points
-            .iter()
-            .filter(|p| far - p.norm() + error <= tol::LINEAR)
-            .map(|p| (p.y.atan2(p.x), far - p.norm()))
-            .collect();
-        angles.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let &(angle, miss) = angles.first()?;
-        angles.push((angle + TAU, miss));
-        if angles.windows(2).any(|w| {
-            let gap = (w[1].0 - w[0].0 - travel).max(0.);
-            error + w[0].1.max(w[1].1) + far * gap > tol::LINEAR
-        }) {
+        if d.norm() <= tol::LINEAR || orientation * a.cross(b) <= tol::LINEAR * d.norm() {
             return None;
         }
     }
-    if far - near <= tol::LINEAR || (near > 0. && near <= tol::LINEAR) {
+    // Project to the common section and back, paying the panel
+    // displacement twice. Between consecutive starts, charge the
+    // radial shortfall and any uncovered arc at the outer radius.
+    let mut angles: Vec<_> = points
+        .iter()
+        .filter(|p| far - p.norm() + 2. * error <= FIT)
+        .map(|p| (p.y.atan2(p.x), far - p.norm()))
+        .collect();
+    angles.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let &(angle, miss) = angles.first()?;
+    angles.push((angle + TAU, miss));
+    if angles.windows(2).any(|w| {
+        let gap = (w[1].0 - w[0].0 - travel).max(0.);
+        2. * error + w[0].1.max(w[1].1) + far * gap > FIT
+    }) {
         return None;
     }
-    let p = Vec2::new;
-    Some((
-        Frame::new(origin, frame.x.cross(k), frame.x).ok()?,
-        Profile::polygon(
-            &[p(near, lo), p(far, lo), p(far, hi), p(near, hi)],
-            &["side"; 4],
-        ),
-    ))
+    Some(Motion::Turn {
+        origin,
+        axis,
+        from,
+        to: end,
+    })
 }
 
 // Between successive vertex heights a convex polyhedron's sections
@@ -1655,13 +1643,10 @@ fn construct(
             stock.hold(&whole, side, report)?;
             return Ok(whole);
         }
-        let prism = radial_prism(body, motion);
-        let has_caps = prism.is_some();
-        if let Some((frame, section)) = prism
-            .or_else(|| radial_edges(body, motion))
-            .or_else(|| radial_drum(body, motion))
+        if let Some((frame, section)) =
+            radial_edges(body, motion).or_else(|| radial_drum(body, motion))
         {
-            let mut whole = crate::sweep::revolve(
+            let whole = crate::sweep::revolve(
                 &section,
                 &frame,
                 frame.origin,
@@ -1669,20 +1654,6 @@ fn construct(
                 std::f64::consts::TAU,
                 feature,
             )?;
-            if has_caps {
-                for id in whole.face_ids() {
-                    let Surface::Plane(end) = &whole.face(id).surface else {
-                        continue;
-                    };
-                    if let Some(source) = body.face_ids().find(|&f| {
-                        matches!(&body.face(f).surface, Surface::Plane(p)
-                            if p.frame.z.cross(frame.y).norm() <= tol::ANGULAR
-                            && (p.frame.origin-end.frame.origin).dot(frame.y).abs() <= tol::LINEAR)
-                    }) {
-                        whole.set_face_names(id, body.face(source).names.clone());
-                    }
-                }
-            }
             stock.hold(&whole, side, report)?;
             return Ok(whole);
         }
