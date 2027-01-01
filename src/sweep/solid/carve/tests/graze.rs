@@ -19,7 +19,7 @@ use crate::{
         Motion,
         solid::{
             funnel::{self, Charted},
-            moving::{all_sheets, parted_sheets},
+            moving::{all_sheets, unparted_sheets},
             trim::tests::cubic_knots,
         },
     },
@@ -284,8 +284,8 @@ fn a_keel_whose_curvature_jumps_is_carved() {
         Box::new(turn),
         Box::new(Motion::Slide(Vec3::new(8.0, 2.0, 1.0))),
     );
-    let whole = all_sheets(&body, &motion).unwrap().unwrap().len();
-    let parted = parted_sheets(&body, &motion).unwrap().unwrap().len();
+    let whole = unparted_sheets(&body, &motion).unwrap().unwrap().len();
+    let parted = all_sheets(&body, &motion).unwrap().unwrap().len();
     assert!(parted > whole, "{whole} {parted}");
     carved(&body, &motion, 13);
 }

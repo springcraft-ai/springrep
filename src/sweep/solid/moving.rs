@@ -5,7 +5,7 @@ pub(super) use charmap::{ClosedForm, closed_uv, surface_jet};
 mod exact;
 pub(super) use exact::all_sheets;
 #[cfg(test)]
-pub(super) use exact::parted_sheets;
+pub(super) use exact::unparted_sheets;
 pub(in crate::sweep::solid) mod fit;
 mod pole;
 pub(super) use pole::{Pole, place};

@@ -354,7 +354,8 @@ impl Local {
 /// each where the surface's of one order more does. A fit of cubics comes nearer such a line with the
 /// square of its spans where the graph's second derivatives jump there, and no faster than its spans
 /// where it has a crease, not with their fourth power: so it ends at every such knot where the surface's
-/// third derivatives jump, if `own` says so. Where it is only the `steep` part, it also ends at a knot
+/// second derivatives jump, if `own` says so. For a whole graph keep smaller jumps in the graph's
+/// second derivatives inside one chart. A `steep` part ends at third derivative jumps too, and at a knot
 /// of the other parameter where the surface's second do, across which the coordinate the rate is
 /// steepest along may change.
 pub(crate) fn breaks(
@@ -369,7 +370,7 @@ pub(crate) fn breaks(
             .collect();
         inner.dedup();
         inner.retain(|&t| match k == along {
-            true => own && parts(surface, k == 1, t, 3),
+            true => own && parts(surface, k == 1, t, if steep { 3 } else { 2 }),
             false => steep && parts(surface, k == 1, t, 2),
         });
         inner
