@@ -1,0 +1,490 @@
+//! Finite axial contacts when the outermost rulings tile a turn.
+//! The top and bottom of a ruling can differ from its neighbours.
+//! Trace them separately; only their common height is an internal cut.
+
+use super::*;
+use crate::sweep::{Motion, solid::grazing::FIT};
+
+pub(super) struct Outer {
+    axis: Vec3,
+    strips: Vec<usize>,
+}
+
+impl Net<'_> {
+    // On a planar boundary the greatest radius occurs at a vertex.
+    // Require a closed sequence of equally spaced outer generators,
+    // allowing several disjoint intervals on one generator. Check the
+    // ends of every interval: the transverse displacement is affine.
+    pub(super) fn outer_strips(&self) -> Option<Outer> {
+        let Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = *self.carve.motion
+        else {
+            return None;
+        };
+        let k = axis.unit()?;
+        let travel = (to - from).abs();
+        if self.cycle.is_some()
+            || travel >= std::f64::consts::PI
+            || self.charts.iter().any(Option::is_some)
+            || !self
+                .edges
+                .iter()
+                .any(|e| !e.convex && e.faces.iter().any(|&f| self.faces[f].held))
+            || !self.faces.iter().all(|f| {
+                matches!(&f.surface,Surface::Plane(p)
+                if p.frame.z.dot(k).abs()<=ROUNDED || p.frame.z.cross(k).norm()<=ROUNDED)
+            })
+        {
+            return None;
+        }
+        let arm = |p: Point3| (p - origin).cross(k);
+        let radius = self
+            .verts
+            .iter()
+            .map(|v| arm(v.p).norm())
+            .fold(0., f64::max);
+        if radius <= SAME || self.carve.size * ROUNDED > FIT {
+            return None;
+        }
+        let mut strips = Vec::new();
+        let mut starts = Vec::<Vec3>::new();
+        for (i, e) in self.edges.iter().enumerate() {
+            let Curve::Line(l) = &e.curve else {
+                return None;
+            };
+            if l.dir.cross(k).norm() > ROUNDED * l.dir.norm() {
+                if l.dir.dot(k).abs() > ROUNDED * l.dir.norm() {
+                    return None;
+                }
+                continue;
+            }
+            let [a, b] = e.verts.map(|v| arm(self.verts[v].p));
+            if a.dist(b) > FIT {
+                return None;
+            }
+            if radius - a.norm() > FIT {
+                continue;
+            }
+            if !e.convex || radius - b.norm() > FIT {
+                return None;
+            }
+            let s = self.edge_sheet(i)?;
+            strips.push(s);
+            let sh = &self.sheets[s];
+            let start = arm(sh.point(sh.lo)?);
+            if !starts.iter().any(|p| p.dist(start) <= FIT) {
+                starts.push(start)
+            }
+        }
+        if strips.is_empty()
+            || (starts.len() as f64 * travel - std::f64::consts::TAU).abs() * radius > FIT
+        {
+            return None;
+        }
+        for &s in &strips {
+            let sh = &self.sheets[s];
+            let end = arm(sh.point(sh.hi)?);
+            if starts.iter().filter(|p| p.dist(end) <= FIT).count() != 1 {
+                return None;
+            }
+        }
+        Some(Outer { axis: k, strips })
+    }
+
+    // If distance along the departure is u and time advances into the
+    // interval by lambda*u, the body derivative is w-lambda*v. Strict
+    // inward derivatives give an open initial interval. On the held
+    // plane this enters the face, or passes under a reentrant lip.
+    pub(super) fn enters_rim(&self, sys: Sys, p: Point3, way: Vec3) -> bool {
+        let Some(outer) = &self.outer else {
+            return false;
+        };
+        let (h, t, cross) = match sys {
+            Sys::On(s, Con::Tau(t)) if matches!(t, 0. | 1.) => {
+                let Some(e) = self.edge_of(s) else {
+                    return false;
+                };
+                let Some(f) = self.edges[e]
+                    .faces
+                    .into_iter()
+                    .find(|&f| self.faces[f].held)
+                else {
+                    return false;
+                };
+                (f, 1. - t, false)
+            }
+            Sys::Cross(a, b) => {
+                let (h, s) = if let Some(h) = self.held_face(a) {
+                    (h, b)
+                } else if let Some(h) = self.held_face(b) {
+                    (h, a)
+                } else {
+                    return false;
+                };
+                let SheetMap::Cap { tau, .. } = self.sheets[s].map else {
+                    return false;
+                };
+                if self.held_face(s).is_some() || !matches!(tau, 0. | 1.) {
+                    return false;
+                }
+                (h, 1. - tau, true)
+            }
+            _ => return false,
+        };
+        let Surface::Plane(held) = &self.faces[h].surface else {
+            return false;
+        };
+        if held.frame.z.cross(outer.axis).norm() > ROUNDED {
+            return false;
+        }
+        let pose = self.carve.pose(t);
+        let y = pose.inverse().point(p);
+        let (fs, es) = self.parts(y, SAME);
+        let common = match es.as_slice() {
+            [e] if fs.len() == 2 => self.on_edge(*e, y),
+            [a, b, c] if fs.len() == 3 => self.edges[*a].verts.iter().any(|i| {
+                self.edges[*b].verts.contains(i)
+                    && self.edges[*c].verts.contains(i)
+                    && self.verts[*i].p.dist(y) <= FIT
+                    && self.verts[*i].edges.len() == 3
+            }),
+            _ => false,
+        };
+        if !common || cross && !fs.contains(&h) {
+            return false;
+        }
+        let mut reflex = false;
+        for e in es {
+            let edge = &self.edges[e];
+            if edge.side.is_some() {
+                return false;
+            }
+            if !edge.convex {
+                if reflex || !edge.faces.contains(&h) {
+                    return false;
+                }
+                reflex = true;
+            }
+        }
+        if cross && !reflex {
+            return false;
+        }
+        let v = self.carve.motion.body_twist(t).at(y) * (1. - 2. * t);
+        let w = pose.inverse().vector(way);
+        let mut low = 0_f64;
+        let mut high = f64::INFINITY;
+        for g in fs {
+            let Surface::Plane(plane) = &self.faces[g].surface else {
+                return false;
+            };
+            let n = self.normal(g, y);
+            if (y - plane.frame.origin).dot(n).abs() > FIT {
+                return false;
+            }
+            if g == h {
+                continue;
+            }
+            let d = n.dot(w) + tol::TANGENT * w.norm();
+            let r = n.dot(v) - tol::TANGENT * v.norm();
+            if r > 0. {
+                low = low.max(d / r)
+            } else if r < 0. {
+                high = high.min(d / r)
+            } else if d >= 0. {
+                return false;
+            }
+        }
+        high > low
+    }
+
+    fn axial_support(&self, s: usize, k: Vec3) -> bool {
+        match &self.sheets[s].map {
+            SheetMap::Cap {
+                surface: Surface::Plane(p),
+                ..
+            } => p.frame.z.dot(k).abs() <= ROUNDED,
+            SheetMap::Edge {
+                curve: Curve::Line(l),
+            } => l.dir.cross(k).norm() <= ROUNDED * l.dir.norm(),
+            _ => false,
+        }
+    }
+
+    // Along an axial intersection the time and transverse coordinates
+    // are constant. Only height limits can end the open generator.
+    pub(super) fn axial_borders(&self, sys: Sys, way: Vec3, borders: &mut Vec<(usize, Con, f64)>) {
+        let (Some(outer), Sys::Cross(a, b)) = (&self.outer, sys) else {
+            return;
+        };
+        let k = outer.axis;
+        if way.cross(k).norm() <= tol::ANGULAR
+            && self.axial_support(a, k)
+            && self.axial_support(b, k)
+        {
+            borders.retain(|&(_,c,_)|match c{
+                Con::Tau(_)=>false,
+                Con::Side(e)=>!matches!(&self.edges[e].curve,Curve::Line(l) if l.dir.cross(k).norm()<=ROUNDED*l.dir.norm()),
+                _=>true,
+            });
+        }
+    }
+
+    // A plane-plane step is straight. Projection onto a trim line
+    // can miss its finite segment even when the supports coincide.
+    pub(super) fn past_segment(&self, sys: Sys, i: usize, e: usize, p: Point3, q: Point3) -> bool {
+        let Sys::Cross(a, b) = sys else { return false };
+        if self.outer.is_none()
+            || ![a, b].into_iter().all(|s| {
+                matches!(
+                    self.sheets[s].map,
+                    SheetMap::Cap {
+                        surface: Surface::Plane(_),
+                        ..
+                    }
+                )
+            })
+        {
+            return false;
+        }
+        let SheetMap::Cap { tau, .. } = self.sheets[[a, b][i]].map else {
+            return false;
+        };
+        let ed = &self.edges[e];
+        let Curve::Line(l) = &ed.curve else {
+            return false;
+        };
+        let Some(d) = l.dir.unit() else { return false };
+        let pose = self.carve.pose(tau).inverse();
+        let [x, y] = [p, q].map(|p| (pose.point(p) - l.origin).dot(d));
+        x.max(y) < ed.range.0 * l.dir.norm() - SAME || x.min(y) > ed.range.1 * l.dir.norm() + SAME
+    }
+
+    // A straight crossing can enter the stock exactly at a vertex
+    // of the held polygon, without a regular third sheet to solve.
+    pub(super) fn rim_vertex(&self, sys: Sys, good: Node, bad: Node) -> Option<(Node, Contact)> {
+        self.outer.as_ref()?;
+        let Sys::Cross(a, b) = sys else { return None };
+        let h = self.held_face(a).or_else(|| self.held_face(b))?;
+        if ![a, b].into_iter().all(|s| {
+            matches!(
+                self.sheets[s].map,
+                SheetMap::Cap {
+                    surface: Surface::Plane(_),
+                    ..
+                }
+            )
+        }) {
+            return None;
+        }
+        let d = bad.p - good.p;
+        let mut hit = None;
+        for tau in [0., 1.] {
+            for vertex in &self.verts {
+                if !vertex
+                    .edges
+                    .iter()
+                    .any(|&e| self.edges[e].faces.contains(&h))
+                {
+                    continue;
+                }
+                let p = self.carve.pose(tau).point(vertex.p);
+                let u = (p - good.p).dot(d) / d.norm2();
+                if !(0. ..=1.).contains(&u) || (good.p + d * u).dist(p) > FIT {
+                    continue;
+                }
+                let q = std::array::from_fn(|i| good.q[i].lerp(bad.q[i], u));
+                let w = self.onto(sys, q, &[])?;
+                if w.p.dist(p) > FIT || hit.is_some() {
+                    return None;
+                }
+                hit = Some((w, Contact { tau, y: vertex.p }))
+            }
+        }
+        hit
+    }
+
+    // A finite time cut can land inside the opposite cap. If that
+    // cap continues one incident plane, the other flank lies behind
+    // it and the strip moves out across it. Check both endpoints and
+    // exclude every trim from the open interval before using the cap.
+    fn continues_in(&self, s: usize, end: f64, cap: usize, points: [Point3; 2], k: Vec3) -> bool {
+        let Some(e) = self.edge_of(s) else {
+            return false;
+        };
+        let ed = &self.edges[e];
+        let SheetMap::Cap {
+            tau,
+            surface: Surface::Plane(plane),
+            ..
+        } = &self.sheets[cap].map
+        else {
+            return false;
+        };
+        let Some(f) = self.face_of(cap) else {
+            return false;
+        };
+        if !ed.convex
+            || !self.axial_support(s, k)
+            || *tau != 1. - end
+            || !self.axial_support(cap, k)
+        {
+            return false;
+        }
+        let pose = self.carve.pose(end);
+        let other = self.carve.pose(*tau);
+        let [a, b] = points.map(|p| other.inverse().point(p));
+        let mid = (a + b) * 0.5;
+        let n = other.vector(self.normal(f, mid));
+        if !self.on_face(f, mid)
+            || !points.iter().all(|&p| {
+                let y = pose.inverse().point(p);
+                let u = ed.curve.project(y, ed.range.0, ed.range.1);
+                ed.curve.eval(u).dist(y) <= FIT
+                    && (other.inverse().point(p) - plane.frame.origin)
+                        .dot(plane.frame.z)
+                        .abs()
+                        <= FIT
+            })
+        {
+            return false;
+        }
+        let z = (b - a).dot(k);
+        for &j in &self.faces[f].edges {
+            let edge = &self.edges[j];
+            let [u, v] = [edge.range.0, edge.range.1].map(|t| edge.curve.eval(t));
+            let [x, y] = [u, v].map(|p| (p - a).dot(k) * z.signum());
+            if x.max(y) <= FIT || x.min(y) >= z.abs() - FIT {
+                continue;
+            }
+            if (v - u).cross(k).norm() > FIT || (u - a).cross(k).norm() <= SAME {
+                return false;
+            }
+        }
+        let y = pose.inverse().point(other.point(mid));
+        let v = pose.vector(self.carve.motion.body_twist(end).at(y)) * (1. - 2. * end);
+        let ns = ed.faces.map(|g| pose.vector(self.normal(g, y)));
+        ns.into_iter().any(|m| m.dist(n) <= tol::ANGULAR)
+            && n.dot(v) > tol::TANGENT * v.norm()
+            && ns.into_iter().any(|m| m.dot(v) < -tol::TANGENT * v.norm())
+    }
+
+    // Group only straight segments on axial supports. A strip has
+    // constant radius and an axial plane cuts it in generators.
+    fn axial_segment(&self, cv: &WallCurve, k: Vec3) -> bool {
+        let [a, b] = cv.ends.map(|i| self.corners[i].p);
+        if a.dist(b) <= SAME
+            || (b - a).cross(k).norm() > FIT
+            || !cv.nodes.iter().all(|z| (z.p - a).cross(k).norm() <= FIT)
+        {
+            return false;
+        }
+        match cv.sys {
+            Sys::On(s, Con::Tau(0. | 1.)) => self.axial_support(s, k),
+            Sys::Cross(i, j) => self.axial_support(i, k) && self.axial_support(j, k),
+            _ => false,
+        }
+    }
+
+    pub(super) fn join_outer_strips(&mut self) -> Result<()> {
+        let Some(Outer { axis: k, strips }) = self.outer.take() else {
+            return Ok(());
+        };
+        self.common_charts(Some(&strips));
+        let home = self.home(strips[0]);
+        if !strips.iter().all(|&s| self.home(s) == home) {
+            return Err(unsupported("outer strips lack a common finite generator"));
+        }
+        let mut groups = HashMap::<[usize; 2], Vec<usize>>::default();
+        for (i, cv) in self.curves.iter().enumerate() {
+            if self.axial_segment(cv, k) {
+                let mut ends = cv.ends;
+                ends.sort_unstable();
+                groups.entry(ends).or_default().push(i);
+            }
+        }
+        let mut remove = vec![false; self.curves.len()];
+        for (ends, ids) in groups {
+            self.run.poll()?;
+            let points = ends.map(|i| self.corners[i].p);
+            // Both ends of the segment must be on one finite
+            // generator at each time. The interval between them
+            // then has the outer cylinder on both sides of the cut.
+            let covered = |t| {
+                strips.iter().any(|&s| {
+                    let Some(e) = self.edge_of(s) else {
+                        return false;
+                    };
+                    let ed = &self.edges[e];
+                    points.into_iter().all(|p| {
+                        let y = self.carve.pose(t).inverse().point(p);
+                        let u = ed.curve.project(y, ed.range.0, ed.range.1);
+                        ed.curve.eval(u).dist(y) <= FIT
+                    })
+                })
+            };
+            match (covered(0.), covered(1.)) {
+                (true, true) => {
+                    for i in ids {
+                        remove[i] = true
+                    }
+                    continue;
+                }
+                (true, false) | (false, true) => continue,
+                _ => {}
+            }
+            let mut pair = None;
+            for &i in &ids {
+                let Sys::On(s, Con::Tau(t)) = self.curves[i].sys else {
+                    continue;
+                };
+                for &j in &ids {
+                    let Sys::Cross(a, b) = self.curves[j].sys else {
+                        continue;
+                    };
+                    for cap in [a, b] {
+                        if self.continues_in(s, t, cap, points, k) {
+                            if pair.is_some_and(|old| old != (i, s, cap)) {
+                                return Err(unsupported("ambiguous axial cap continuation"));
+                            }
+                            pair = Some((i, s, cap));
+                        }
+                    }
+                }
+            }
+            let Some((cut, s, cap)) = pair else { continue };
+            // The same crossing may have been followed from either
+            // end. Keep its two original parameter lifts if available.
+            let traced = ids.iter().copied().find(|&i| {
+                matches!(self.curves[i].sys,
+                Sys::Cross(a,b) if [a,b].contains(&s)&&[a,b].contains(&cap))
+            });
+            let keep = traced.unwrap_or(cut);
+            for i in ids {
+                remove[i] = i != keep
+            }
+            let cv = &mut self.curves[keep];
+            if let Sys::Cross(a, b) = cv.sys {
+                cv.beside = vec![a, b];
+            } else {
+                let SheetMap::Cap { tau, surface, .. } = &self.sheets[cap].map else {
+                    unreachable!()
+                };
+                cv.sys = Sys::Cross(cap, s);
+                cv.beside = vec![cap, s];
+                for z in &mut cv.nodes {
+                    z.q = [
+                        surface.project(self.carve.pose(*tau).inverse().point(z.p)),
+                        z.q[0],
+                    ];
+                }
+            }
+        }
+        let mut skip = remove.into_iter();
+        self.curves.retain(|_| !skip.next().unwrap());
+        Ok(())
+    }
+}

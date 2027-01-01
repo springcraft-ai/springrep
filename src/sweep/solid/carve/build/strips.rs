@@ -11,7 +11,7 @@ impl Net<'_> {
         self.charts[s].map_or(q, |(_, shift, scale)| shift + Vec2::new(q.x, q.y * scale))
     }
 
-    pub(in super::super) fn common_charts(&mut self) {
+    pub(in super::super) fn common_charts(&mut self, outer: Option<&[usize]>) {
         let rise = match self.carve.motion {
             Motion::Slide(d) => return self.sliding_strips(*d),
             Motion::Turn { .. } => 0.0,
@@ -63,13 +63,13 @@ impl Net<'_> {
             .enumerate()
             .filter_map(|(s, sh)| Some((s, sh, Self::axial(sh)?)))
             .collect();
-        if self.full_cycle() {
+        if self.full_cycle() || outer.is_some() {
             strips.sort_by_cached_key(|(_, sh, (_, _, l))| {
                 std::cmp::Reverse(((sh.hi.y - sh.lo.y) * l.dir.norm()).to_bits())
             });
         }
         for (s, sh, (c, angle, l)) in strips {
-            if !strip(self, s) {
+            if outer.is_some_and(|group| !group.contains(&s)) || !strip(self, s) {
                 continue;
             }
             // Equal radii can round apart in an inclined frame. Search
@@ -95,7 +95,7 @@ impl Net<'_> {
                 // strips can go all the way round. A strip shorter
                 // than one pitch owns at most one lift at a height.
                 let cycle = matches!(self.carve.motion, Motion::Turn { .. })
-                    && self.cycle.is_some()
+                    && (self.cycle.is_some() || outer.is_some())
                     && angle.abs() <= 2. * PI
                     && self.edge_of(s).is_some()
                     && self.edge_of(h).is_some();
@@ -126,14 +126,17 @@ impl Net<'_> {
                 // Each rim must coincide with the corresponding rim
                 // or lie strictly inside the longer strip. In the
                 // latter case keep the two corner neighbourhoods
-                // disjoint even after fitting both rims. Only a full
-                // turn supplies all longitudes at the extra heights.
+                // disjoint even after fitting both rims. A partial
+                // turn with unequal heights shares only after tracing:
+                // the separate strips retain their finite time cuts.
                 if cycle {
                     let ends = [sh.lo.y, sh.hi.y].map(|y| shift.y + scale * y);
                     let low = (ends[0].min(ends[1]) - other.lo.y) * m.dir.norm();
                     let high = (other.hi.y - ends[0].max(ends[1])) * m.dir.norm();
-                    let fits =
-                        |gap: f64| gap.abs() <= FIT || (self.full_cycle() && gap > SAME + 2. * FIT);
+                    let fits = |gap: f64| {
+                        gap.abs() <= FIT
+                            || ((self.full_cycle() || outer.is_some()) && gap > SAME + 2. * FIT)
+                    };
                     if !fits(low) || !fits(high) {
                         continue;
                     }

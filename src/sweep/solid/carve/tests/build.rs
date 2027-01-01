@@ -2830,6 +2830,30 @@ mod event_tests {
             Surface::Plane(_) | Surface::Cylinder(_)
         )));
         check_intersections(&swept, &body, &motion, measure::volume(&body));
+
+        // With a quarter turn three outer corners cover three
+        // quadrants. In the fourth the two end planes leave a
+        // chord at distance 0.5. The farther surviving tip at
+        // (0.3, 0.5) replaces its middle 0.6 by a circular arc.
+        let q = 0.3_f64.hypot(0.5);
+        let angle = 2. * 0.3_f64.atan2(0.5);
+        let missing = PI * radius * radius / 4. - 0.25 - (q * q * angle - 0.3) / 2.;
+        let volume = PI - 0.4 * missing;
+        // The exposed step replaces the missing piece of the lid.
+        let skin = area + 0.4 * (0.4 + q * angle - PI * radius / 2.);
+        for to in [PI / 2., -PI / 2.] {
+            let turn = Motion::Turn {
+                origin: V::ZERO,
+                axis: t.vector(V::Z),
+                from: 0.,
+                to,
+            };
+            let part = replay(&Ctx::NONE, &body, &turn).unwrap();
+            sound(&part);
+            assert!((measure::volume(&part) / volume - 1.).abs() < tol::ANGULAR);
+            assert!((measure::area(&part) / skin - 1.).abs() < tol::ANGULAR);
+            check_intersections(&part, &body, &turn, measure::volume(&body));
+        }
     }
 
     #[test]
