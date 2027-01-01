@@ -521,16 +521,19 @@ fn a_rod_turned_about_a_line_through_its_end_sweeps_its_rim_on_a_sphere() {
 // 2c(b − a) + θ(b² + c² − a²)/2 + φ(b² + c²) − bc.
 #[test]
 fn a_turned_box_joins_the_two_outer_arcs() {
-    let (a, b, c, h, angle) = (10.0, 13.0, 2.0, 3.0, PI / 3.0);
-    let corner = Frame::WORLD.translated(Vec3::new(a, -c, 0.0));
-    let cube = block(&corner, Vec3::new(b - a, 2.0 * c, h), "box").unwrap();
-    let swept = solid(&cube, &about_z(angle), "sw").unwrap();
-    assert!(check::check(&swept).is_empty());
-    let phi = (c / b).atan();
-    let r2 = b * b + c * c;
-    let want = h * (2.0 * c * (b - a) + angle * (r2 - a * a) / 2.0 + phi * r2 - b * c);
-    let got = measure::volume(&swept);
-    assert!(rel(got, want) < 1e-9, "{got} {want}");
+    // At a = 0 the axis cuts the end face between two straight
+    // trims. Both caps end on this same segment of the axis.
+    for (a, b, c, h, angle) in [(10.0, 13.0, 2.0, 3.0, PI / 3.0), (0.0, 2.0, 0.5, 1.0, 0.6)] {
+        let corner = Frame::WORLD.translated(Vec3::new(a, -c, 0.0));
+        let cube = block(&corner, Vec3::new(b - a, 2.0 * c, h), "box").unwrap();
+        let swept = solid(&cube, &about_z(angle), "sw").unwrap();
+        assert!(check::check(&swept).is_empty());
+        let phi = (c / b).atan();
+        let r2 = b * b + c * c;
+        let want = h * (2.0 * c * (b - a) + angle * (r2 - a * a) / 2.0 + phi * r2 - b * c);
+        let got = measure::volume(&swept);
+        assert!(rel(got, want) < 1e-9, "{got} {want}");
+    }
 }
 
 /// The right-hand screw about the z axis that rises `lead` a turn.
