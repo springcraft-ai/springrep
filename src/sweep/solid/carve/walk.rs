@@ -1722,6 +1722,76 @@ impl Net<'_> {
         ((c.frame.origin - y).norm2() == c.radius * c.radius).then_some(y)
     }
 
+    // Intersect the axis with the finite trims of a coplanar face.
+    // Leave coincidences, tangencies and shared vertices to the
+    // existing border events: none is a simple crossing.
+    fn axial_crossings(&self, f: usize, origin: Point3, k: Vec3) -> Option<Vec<(f64, usize)>> {
+        let face = &self.faces[f];
+        let Surface::Plane(plane) = &face.surface else {
+            return None;
+        };
+        let n = plane.frame.z;
+        if k.dot(n) != 0. || (plane.frame.origin - origin).dot(n) != 0. {
+            return None;
+        }
+        let across = n.cross(k);
+        let mut hits = Vec::new();
+        for &e in &face.edges {
+            let edge = &self.edges[e];
+            if !edge.closed
+                && edge
+                    .verts
+                    .iter()
+                    .any(|&v| (self.verts[v].p - origin).cross(k).norm() <= tol::LINEAR)
+            {
+                return None;
+            }
+            match &edge.curve {
+                Curve::Line(line) => {
+                    let (a, b) = edge.range;
+                    let [u, v] = [a, b].map(|t| (line.origin + line.dir * t - origin).dot(across));
+                    if u.abs().min(v.abs()) <= tol::LINEAR {
+                        return None;
+                    }
+                    if u.signum() != v.signum() {
+                        let t = a + (b - a) * u / (u - v);
+                        hits.push((k.dot(line.origin + line.dir * t - origin), e));
+                    }
+                }
+                Curve::Circle(c) => {
+                    let d = c.frame.origin - origin;
+                    let center = d.dot(k);
+                    let h2 = c.radius * c.radius - (d - k * center).norm2();
+                    if h2 < 0. {
+                        continue;
+                    }
+                    if h2 <= tol::LINEAR * tol::LINEAR {
+                        return None;
+                    }
+                    for t in [center - h2.sqrt(), center + h2.sqrt()] {
+                        if self.on_edge(e, origin + k * t) {
+                            hits.push((t, e));
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // The intervals alternate outside and inside, starting
+        // outside the bounded face. Check against its own domain.
+        if !hits.len().is_multiple_of(2)
+            || hits.windows(2).enumerate().any(|(i, w)| {
+                w[1].0 - w[0].0 <= tol::LINEAR
+                    || self.on_face(f, origin + k * (0.5 * (w[0].0 + w[1].0)))
+                        != i.is_multiple_of(2)
+            })
+        {
+            return None;
+        }
+        Some(hits)
+    }
+
     // The intersection of a planar face containing the turn axis
     // with its other end is the axis itself. At an interior point
     // the material fills a half-plane in transverse section, hence
@@ -1741,89 +1811,70 @@ impl Net<'_> {
             return Ok(());
         }
         for f in 0..self.faces.len() {
-            let face = &self.faces[f];
-            let Surface::Plane(plane) = &face.surface else {
+            let Some(hits) = self.axial_crossings(f, origin, k) else {
                 continue;
             };
-            let &[e] = face.edges.as_slice() else {
+            let (Some(a), Some(b)) = (self.cap_sheet(f, 0.), self.cap_sheet(f, 1.)) else {
                 continue;
             };
-            let Curve::Circle(c) = &self.edges[e].curve else {
-                continue;
-            };
-            if !self.edges[e].closed
-                || k.dot(plane.frame.z) != 0.
-                || (plane.frame.origin - origin).dot(plane.frame.z) != 0.
-            {
-                continue;
-            }
-            let center = origin + k * k.dot(c.frame.origin - origin);
-            let h2 = c.radius * c.radius - (center - c.frame.origin).norm2();
-            if h2 <= tol::LINEAR * tol::LINEAR {
-                continue;
-            }
-            let (Some(a), Some(b), Some(s)) = (
-                self.cap_sheet(f, 0.),
-                self.cap_sheet(f, 1.),
-                self.edge_sheet(e),
-            ) else {
-                continue;
-            };
-            let sys = Sys::Cross(a, b);
-            let mut ends = [0; 2];
-            let mut nodes = vec![];
-            for (i, y) in [center - k * h2.sqrt(), center + k * h2.sqrt()]
-                .into_iter()
-                .enumerate()
-            {
-                let mut todo = vec![];
-                ends[i] = self.corner(y, vec![Contact { tau: 0., y }], &mut todo);
-                let (Some(u), Some(v)) =
-                    (self.inverse(a, 0., y, None), self.inverse(b, 1., y, None))
-                else {
-                    return Err(unsupported("fixed cap chord"));
-                };
-                nodes.push(Node { p: y, q: [u, v] });
-                // The material contact is one throughout, but its two
-                // time lifts start different trims of the rim.
-                for t in [0., 1.] {
-                    let trim = Sys::On(s, Con::Tau(t));
-                    let Some(q) = self.inverse(s, t, y, None) else {
-                        continue;
+            for pair in hits.chunks_exact(2) {
+                let sys = Sys::Cross(a, b);
+                let mut ends = [0; 2];
+                let mut nodes = vec![];
+                for (i, &(t, e)) in pair.iter().enumerate() {
+                    let y = origin + k * t;
+                    let s = self
+                        .edge_sheet(e)
+                        .ok_or_else(|| unsupported("no sheet at fixed cap chord"))?;
+                    let mut todo = vec![];
+                    ends[i] = self.corner(y, vec![Contact { tau: 0., y }], &mut todo);
+                    let (Some(u), Some(v)) =
+                        (self.inverse(a, 0., y, None), self.inverse(b, 1., y, None))
+                    else {
+                        return Err(unsupported("fixed cap chord"));
                     };
-                    let z = Node { p: y, q: [q, q] };
-                    let Some((_, way)) = self.tangent(trim, &z) else {
-                        continue;
-                    };
-                    for dir in [way, -way] {
-                        // A rim crossing the axis can leave the same
-                        // fixed point both ways at one cap time. Only
-                        // the outgoing tangent already traced is taken.
-                        if self.curves.iter().any(|c| {
-                            c.sys == trim
-                                && c.ends.iter().enumerate().any(|(j, &v)| {
-                                    if v != ends[i] {
-                                        return false;
-                                    }
-                                    let near = if j == 0 { 1 } else { c.nodes.len() - 2 };
-                                    (c.nodes[near].p - y).dot(dir) > 0.
-                                })
-                        }) {
+                    nodes.push(Node { p: y, q: [u, v] });
+                    // The material contact is one throughout, but its two
+                    // time lifts start different trims of the rim.
+                    for t in [0., 1.] {
+                        let trim = Sys::On(s, Con::Tau(t));
+                        let Some(q) = self.inverse(s, t, y, None) else {
                             continue;
+                        };
+                        let z = Node { p: y, q: [q, q] };
+                        let Some((_, way)) = self.tangent(trim, &z) else {
+                            continue;
+                        };
+                        for dir in [way, -way] {
+                            // A rim crossing the axis can leave the same
+                            // fixed point both ways at one cap time. Only
+                            // the outgoing tangent already traced is taken.
+                            if self.curves.iter().any(|c| {
+                                c.sys == trim
+                                    && c.ends.iter().enumerate().any(|(j, &v)| {
+                                        if v != ends[i] {
+                                            return false;
+                                        }
+                                        let near = if j == 0 { 1 } else { c.nodes.len() - 2 };
+                                        (c.nodes[near].p - y).dot(dir) > 0.
+                                    })
+                            }) {
+                                continue;
+                            }
+                            let (points, stop) = self.walk(trim, z, dir, true, crew)?;
+                            self.keep(ends[i], trim, points, stop, &mut todo);
                         }
-                        let (points, stop) = self.walk(trim, z, dir, true, crew)?;
-                        self.keep(ends[i], trim, points, stop, &mut todo);
                     }
+                    self.spread(todo, crew)?;
                 }
-                self.spread(todo, crew)?;
+                self.curves.push(WallCurve {
+                    sys,
+                    ends,
+                    nodes,
+                    beside: vec![a, b],
+                    eased: [None; 2],
+                });
             }
-            self.curves.push(WallCurve {
-                sys,
-                ends,
-                nodes,
-                beside: vec![a, b],
-                eased: [None; 2],
-            });
         }
         Ok(())
     }
