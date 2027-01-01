@@ -23,7 +23,7 @@ impl Net<'_> {
                     .vector((r - c.frame.z * r.dot(c.frame.z)).unit()? * *out),
             );
         }
-        if self.plane_owner(s)
+        if (self.plane_owner(s) || self.angular_strip(s).is_some())
             && let SheetMap::Cap {
                 surface: Surface::Sphere(ball),
                 out,
@@ -513,6 +513,78 @@ impl Net<'_> {
             }
         }
         Ok(out)
+    }
+
+    // The two rims have opposite zero longitudes. Use the turn
+    // direction as north, so that time increases longitude on
+    // both. Only the traced arcs become trims: the gap near each
+    // pole remains open until the actual half turn.
+    pub(super) fn spherical_strips(&mut self, halves: &mut [Half]) -> Result<()> {
+        let Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = *self.carve.motion
+        else {
+            return Ok(());
+        };
+        let Some(([a, b], _, _, _)) = (0..self.sheets.len()).find_map(|s| self.paired_zone(s))
+        else {
+            return Ok(());
+        };
+        let lost = || unsupported("unresolved opposite spherical strips");
+        let k = axis.unit().ok_or_else(lost)? * (to - from).signum();
+        let mut sh = self.sheets[a].clone();
+        let SheetMap::Edge {
+            curve: Curve::Circle(c),
+        } = &sh.map
+        else {
+            return Err(lost());
+        };
+        let hub = origin + k * (c.frame.origin - origin).dot(k);
+        let arm = c.frame.origin - hub;
+        let frame = Frame::new(hub, k, arm)?;
+        let radius = arm.norm().hypot(c.radius);
+        let sphere = Surface::Sphere(crate::geom::Sphere { frame, radius });
+        let mut bounds: Option<(Vec2, Vec2)> = None;
+        for half in halves.iter_mut().filter(|h| [a, b].contains(&h.sheet)) {
+            let source = &self.sheets[half.sheet];
+            let SheetMap::Edge {
+                curve: Curve::Circle(r),
+            } = &source.map
+            else {
+                return Err(lost());
+            };
+            let radial = (r.frame.origin - hub).unit().ok_or_else(lost)?;
+            let offset = if half.sheet == a { 0. } else { PI };
+            for q in &mut half.pts {
+                let v = r.frame.x * (r.radius * q.y.cos()) + r.frame.y * (r.radius * q.y.sin());
+                let angle = v.dot(k.cross(radial)).atan2(arm.norm()) + offset;
+                let uv = Vec2::new((to - from).abs() * q.x + angle, (v.dot(k) / radius).asin());
+                let p = self.carve.pose(0.).point(sphere.eval(uv.x, uv.y));
+                if source.point(*q).is_none_or(|x| x.dist(p) > FIT) {
+                    return Err(lost());
+                }
+                *q = uv;
+                let (lo, hi) = bounds.get_or_insert((*q, *q));
+                *lo = Vec2::new(lo.x.min(q.x), lo.y.min(q.y));
+                *hi = Vec2::new(hi.x.max(q.x), hi.y.max(q.y));
+            }
+            if r.frame.z.dot(radial) < 0. {
+                half.pts.reverse();
+                half.forward = !half.forward;
+            }
+            half.sheet = self.sheets.len();
+        }
+        (sh.lo, sh.hi) = bounds.ok_or_else(lost)?;
+        sh.map = SheetMap::Cap {
+            surface: sphere,
+            tau: 0.,
+            out: 1.,
+        };
+        self.assembly_sheet(a, sh);
+        Ok(())
     }
 
     // Two overlapping lifts cover a whole longitude. Change from

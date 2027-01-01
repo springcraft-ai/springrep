@@ -236,6 +236,68 @@ impl Net<'_> {
                 .any(|(g, f)| f.id == face && self.opposite_rims(g).is_some())
     }
 
+    // Opposite equal arms trace one sphere. At a fixed height the
+    // two points of either rim are separated by 2 atan(w / arm),
+    // where w is the half chord at that height. Require their own
+    // arcs to overlap. Across the remaining gap to the opposite
+    // arm they meet at w = arm tan((pi - travel) / 2).
+    pub(in super::super) fn paired_zone(
+        &self,
+        s: usize,
+    ) -> Option<([usize; 2], usize, RimLift, f64)> {
+        use std::f64::consts::PI;
+        if self.faces.len() != 3 || self.edge_of(s).is_none() {
+            return None;
+        }
+        let zone = self.partial_zone(s)?;
+        if zone.travel >= PI || zone.travel <= 2. * zone.radius.atan2(zone.distance) {
+            return None;
+        }
+        let d = zone.distance * ((PI - zone.travel) * 0.5).tan();
+        if d <= tol::LINEAR || zone.radius - d <= tol::LINEAR {
+            return None;
+        }
+        let (_, g) = self.zone_border(s)?;
+        let [a, b] = self.opposite_rims(g)?;
+        self.exchanged_rims(PI / zone.travel)?;
+        Some(([a.sheet, b.sheet], g, zone, d))
+    }
+
+    // Coincident rim spheres have no transverse crossing. The
+    // cylinder at either time limit reaches the sphere only at its
+    // own two rims, already traced as time cuts.
+    pub(super) fn shared_zone_crossing(&self, sys: Sys) -> bool {
+        let Sys::Cross(a, b) = sys else { return false };
+        [(a, b), (b, a)].into_iter().any(|(s, t)| {
+            self.paired_zone(s).is_some_and(|(pair, g, _, _)| {
+                pair.contains(&t)
+                    || (self.face_of(t) == Some(g)
+                        && matches!(self.sheets[t].map, SheetMap::Cap { .. }))
+            })
+        })
+    }
+
+    // After splitting at the cap crossings only the portions
+    // between the chords are inside the opposite spherical strip.
+    // Bound the whole arc in a single angular interval.
+    pub(super) fn covered_zone_cut(&self, cv: &WallCurve) -> bool {
+        use std::f64::consts::PI;
+        let Sys::On(s, Con::Tau(_)) = cv.sys else {
+            return false;
+        };
+        let Some((_, _, zone, d)) = self.paired_zone(s) else {
+            return false;
+        };
+        let Some((_, mid)) = self.middle(cv.sys, &cv.nodes) else {
+            return false;
+        };
+        let center = zone.base + PI * ((mid.q[0].y - zone.base) / PI).round();
+        let width = (d / zone.radius).acos();
+        cv.nodes
+            .iter()
+            .all(|n| ((n.q[0].y - center).abs() - width) * zone.radius <= FIT)
+    }
+
     // At each height along the axis, a complete turn of either
     // arm fills a disk. Its squared radius is arm² + r² − height².
     // Only the longer arm owns the outer sphere and the radial
