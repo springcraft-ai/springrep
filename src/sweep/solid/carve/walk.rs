@@ -88,7 +88,7 @@ const NEWTON: usize = 64;
 /// The most halvings of a bracket, a step or a ball: a fail-safe; a double halved so often is spent.
 pub(super) const HALVINGS: usize = 64;
 /// The step budget of one curve, apart from the length of a sliding ruling.
-const STEPS: usize = 1 << 16;
+pub(super) const STEPS: usize = 1 << 16;
 /// The places on a curve asked together whether the body holds them: a matter of cost alone, as any
 /// past the first it holds are asked in vain.
 const LEG: usize = 32;
