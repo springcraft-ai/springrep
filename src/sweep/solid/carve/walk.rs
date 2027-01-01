@@ -142,7 +142,7 @@ pub(super) struct FaceRec {
     /// Of a held face, the first of those held in the same surface with the solid on the same
     /// side: what any of them covers lies on that one's sheet. Of any other, itself.
     pub home: usize,
-    /// How the motion runs over a continued spline or a held plane's parameters.
+    /// How the motion runs over a continued spline, plane or spherical latitude.
     pub flow: Option<slid::Flow>,
     /// Of any other, the instant the motion holds it in its own surface for that instant alone,
     /// where it does. Its rate along its normal is then `τ` less that instant times another, which
@@ -1214,7 +1214,10 @@ impl<'a> Net<'a> {
                     .into_iter()
                     .any(|f| matches!(faces[f].surface, Surface::Plane(_)))
                     && [fa, fb].into_iter().any(|f| {
-                        matches!(faces[f].surface, Surface::Cylinder(_) | Surface::Cone(_))
+                        matches!(
+                            faces[f].surface,
+                            Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_)
+                        )
                     })
                     && chord <= tol::ANGULAR
                     && 2. * (offset + c.radius * chord) <= crate::sweep::solid::grazing::FIT;
@@ -1386,6 +1389,7 @@ impl<'a> Net<'a> {
             net.edges[e].on_circle = net.edges[e].faces.map(|f| net.on_circle(f, e));
         }
         net.turn_poles(body);
+        net.latitude_charts()?;
         net.common_charts();
         for (s, chart) in net.charts.iter().enumerate() {
             if let Some((h, _, _)) = *chart {

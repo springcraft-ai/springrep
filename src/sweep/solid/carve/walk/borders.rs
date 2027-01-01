@@ -309,6 +309,11 @@ impl Net<'_> {
         let lo = ends.clone().fold(f64::INFINITY, f64::min);
         let hi = ends.fold(f64::NEG_INFINITY, f64::max);
         let ahead = flow.ahead;
+        if matches!(self.faces[self.held_face(s)?].surface, Surface::Sphere(_)) {
+            // The complement is already covered by the sphere.
+            // Only longitudes in every placement remain a trim.
+            return Some((lo + ahead.max(0.), hi + ahead.min(0.), flow.along_u));
+        }
         Some((lo + ahead.min(0.0), hi + ahead.max(0.0), flow.along_u))
     }
 
@@ -635,6 +640,13 @@ impl Net<'_> {
         let mut out = Vec::new();
         if let Con::Side(e) = on {
             // An edge that slides along itself, between the two faces that do.
+            if matches!(self.faces[self.held_face(s)?].surface, Surface::Sphere(_))
+                && ![0., 1.]
+                    .into_iter()
+                    .all(|t| self.on_edge(e, self.carve.pose(t).inverse().point(z.p)))
+            {
+                return None;
+            }
             self.slid_contact(sys, y)?;
             let g = self.other(e, self.held_face(s)?);
             return Some(vec![s, self.cap_sheet(g, 0.0)?]);
