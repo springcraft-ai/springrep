@@ -1500,9 +1500,10 @@ impl<'a> Stock<'a> {
         rep: &mut Report,
     ) -> Result<Brep> {
         let mut clock = Instant::now();
+        let slide_step = super::witness::hull::slide_step(self.body, self.carve.motion, side);
         let solid = {
             let traced = |stock: &Stock<'a>| -> Result<Net<'a>> {
-                let mut net = stock.net(side)?;
+                let mut net = stock.net(slide_step.unwrap_or(side))?;
                 shared::crewed(&mut net, (stock.body, stock.carve.motion), |net, crew| {
                     net.start_events(events, pairs, crew)?;
                     net.finish_events(&stock.tracks, crew)
@@ -1535,6 +1536,14 @@ impl<'a> Stock<'a> {
                 stock.assemble(plan, name, rep)?
             }
         };
+        if slide_step.is_some()
+            && !matches!(original.carve.motion,Motion::Slide(d)
+                if super::witness::hull::covers(original.body, *d, &solid))
+        {
+            return Err(unsupported(
+                "the endpoint hull does not confirm the traced slide",
+            ));
+        }
         original.hold(&solid, witness_side, rep)?;
 
         Ok(solid)
