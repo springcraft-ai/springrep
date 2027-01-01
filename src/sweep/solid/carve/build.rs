@@ -1509,6 +1509,45 @@ impl<'a> Stock<'a> {
 }
 
 impl<'a> Stock<'a> {
+    /// Reuse the held cap's entire chart seam, with its original pole
+    /// parameters and names. The changed domain must get a fresh memo.
+    fn sew_cap(&self, id: FaceId, chart: usize) -> Result<Brep> {
+        let body = self.body;
+        let face = body.face(id);
+        let mut trims = crate::boolean::face_domain(body, id)
+            .loops
+            .swap_remove(chart);
+        let mut pieces = Vec::new();
+        let mut ids = HashMap::default();
+        for (trim, &co) in trims.iter_mut().zip(&body.lp(face.loops[chart]).coedges) {
+            let e = body.coedge(co).edge;
+            trim.piece = *ids.entry(e).or_insert_with(|| {
+                let edge = body.edge(e);
+                pieces.push(PieceGeom {
+                    curve: trim.curve.clone(),
+                    range: edge.range,
+                    v0: edge.start.index(),
+                    v1: edge.end.index(),
+                    tol: body.edge_tolerance(e),
+                });
+                pieces.len() - 1
+            });
+        }
+        let out = OutFace {
+            surface: face.surface.clone(),
+            reversed: face.reversed,
+            names: face.names.clone(),
+            loops: vec![trims],
+            memo: None,
+            side: None,
+        };
+        let (pool, vtol): (Vec<_>, Vec<_>) = body
+            .vertex_ids()
+            .map(|v| (body.vertex(v).point, body.vertex_tolerance(v)))
+            .unzip();
+        sew::assemble_in(self.run, vec![out], &pool, &vtol, &pieces)
+    }
+
     // The sheets may come from a body with the same sweep, but
     // the independent occupancy check always uses the original
     // stock and its own edge span.
@@ -1556,6 +1595,10 @@ impl<'a> Stock<'a> {
                 // No contact divides any cap. Keep the complete
                 // incident loops and names, including chart seams.
                 stock.body.clone()
+            } else if net.curves.is_empty()
+                && let Some((id, chart)) = net.covered_cap
+            {
+                stock.sew_cap(id, chart)?
             } else {
                 net.ensure_exposed()?;
                 rep.curves = net.curves.iter().map(|c| net.title(c.sys)).collect();

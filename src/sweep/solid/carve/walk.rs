@@ -48,6 +48,7 @@ mod advance;
 mod axial;
 mod borders;
 mod corners;
+mod coverage;
 mod crossings;
 mod equations;
 mod exposure;
@@ -725,6 +726,8 @@ pub(super) struct Net<'a> {
     pub faces: Vec<FaceRec>,
     /// Every cap is held, including its finite boundary.
     pub(super) whole_caps: bool,
+    /// A held face and the loop of chart seams left after the turn covers its cuts.
+    pub(super) covered_cap: Option<(FaceId, usize)>,
     pub edges: Vec<EdgeRec>,
     /// The face each seam lies in, or one of the two faces held in one surface that an edge parts.
     seams: HashMap<EdgeId, usize>,
@@ -1054,6 +1057,7 @@ impl<'a> Net<'a> {
         }
         let vids: Vec<_> = body.vertex_ids().collect();
         let whole_caps = faces.iter().all(|f| f.held) && Self::keeps_trims(body, carve.motion);
+        let covered_cap = Self::covered_cap(body, carve, &faces);
         let supports = if body
             .edge_ids()
             .all(|e| matches!(body.edge(e).curve.as_ref(), Some(Curve::Line(_))))
@@ -1242,7 +1246,12 @@ impl<'a> Net<'a> {
                     && chord <= tol::ANGULAR
                     && rim_drift(c, *origin, k) <= crate::sweep::solid::grazing::FIT;
             }
-            if faces[fa].held && faces[fb].held && !flows && !whole_caps {
+            if faces[fa].held
+                && faces[fb].held
+                && !flows
+                && !whole_caps
+                && !covered_cap.is_some_and(|(id, _)| faces[fa].id == id || faces[fb].id == id)
+            {
                 return Err(unsupported(
                     "an edge that slides along itself, between two faces held in their own surfaces",
                 ));
@@ -1395,6 +1404,7 @@ impl<'a> Net<'a> {
             unresolved: 0,
             faces,
             whole_caps,
+            covered_cap,
             edges,
             seams,
             rooms: vec![Default::default(); verts.len()],
@@ -1421,7 +1431,9 @@ impl<'a> Net<'a> {
         for f in 0..net.faces.len() {
             net.faces[f].clear_orbits = net.clear_ring_orbits(body, f);
         }
-        net.latitude_charts()?;
+        if net.covered_cap.is_none() {
+            net.latitude_charts()?;
+        }
         net.common_charts(None);
         net.outer = net.outer_strips();
         for (s, chart) in net.charts.iter().enumerate() {
