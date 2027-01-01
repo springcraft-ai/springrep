@@ -2871,6 +2871,18 @@ body frame. It expands the test radius by the edge tolerance and the distance th
 center can travel to the midpoint between samples, bounded by the inverse speed.
 Only if all these balls miss the edge's box can the cell stop refining for that edge.
 
+For a straight slide of a convex polyhedron, a single long edge can exhaust the
+trace step budget at the shortest span. In that case the tracer can use the median
+span if an [independent hull check](../src/sweep/solid/carve/witness/hull.rs)
+confirms the whole slide. Every intermediate copy is a convex combination of the
+two end copies. Conversely, a convex combination of points from the two ends
+belongs to the copy at the corresponding time. The check requires convex planar
+faces and a single supporting shell on both solids. It matches every result vertex
+to an endpoint vertex within `FIT`, and every endpoint vertex to a result vertex
+within `FIT` or strictly inside all the oriented boundary triangles' planes.
+This covers the short edges over the whole motion. The background occupancy and
+volume checks still run on the original body. If the hull check fails, the sweep refuses.
+
 The check compares the solid against settled cells, wall-cell centers and points on the wall.
 Its volume must lie between the volume proved inside and that plus the volume of the wall
 cells, counted at their own levels, allowing the linear tolerance times the solid's area.

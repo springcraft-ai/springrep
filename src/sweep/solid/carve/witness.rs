@@ -266,8 +266,9 @@ fn chunk(
 }
 // Use the lower median span for the background grid: splitting off
 // a short trim should refine its neighbourhood, not every wall.
-// Each shorter edge still requires two cell diagonals across its
-// span everywhere it travels. Construction uses the original step.
+// Within the requested depth each shorter edge needs two cell
+// diagonals across its span everywhere it travels. A verified
+// convex slide can request just the background depth (see hull).
 struct Resolution {
     background: usize,
     edges: Vec<(usize, Aabb, f64)>,
