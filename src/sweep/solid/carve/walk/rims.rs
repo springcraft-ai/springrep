@@ -190,7 +190,14 @@ impl Net<'_> {
         let Motion::Turn { from, to, .. } = *self.carve.motion else {
             return None;
         };
-        if (to - from).abs() != std::f64::consts::PI || self.edges.is_empty() {
+        if (to - from).abs() != std::f64::consts::PI {
+            return None;
+        }
+        self.exchanged_rims(1.)
+    }
+
+    pub(in super::super) fn exchanged_rims(&self, tau: f64) -> Option<Vec<usize>> {
+        if self.edges.is_empty() {
             return None;
         }
         let mut map = vec![usize::MAX; self.faces.len()];
@@ -200,7 +207,7 @@ impl Net<'_> {
             };
             let [a, b] = self.opposite_rims(g)?;
             let (u, v) = (a.center, b.center);
-            let (start, end) = (self.carve.pose(0.), self.carve.pose(1.));
+            let (start, end) = (self.carve.pose(0.), self.carve.pose(tau));
             let chord = start.vector(c.frame.z).dist(-end.vector(c.frame.z));
             if start
                 .point(u)
