@@ -45,6 +45,7 @@
 
 use crate::mesh::zero_products;
 mod advance;
+mod axial;
 mod borders;
 mod corners;
 mod crossings;
@@ -695,6 +696,8 @@ pub(super) struct Net<'a> {
     pub(super) cycle: Option<Vec<usize>>,
     // A permutation of the outer boundary need not extend to the bore rims.
     cycle_core: Option<(Point3, Vec3, f64)>,
+    // Axial strips whose angles return even where their heights do not.
+    outer: Option<axial::Outer>,
     pub charts: Vec<Option<(usize, Vec2, f64)>>,
     members: HashMap<usize, Vec<usize>>,
     pub(super) extra: HashMap<usize, Vec2>,
@@ -1372,6 +1375,7 @@ impl<'a> Net<'a> {
         let mut net = Net {
             cycle: None,
             cycle_core: None,
+            outer: None,
             charts: vec![None; sheets.len()],
             members: HashMap::default(),
             extra: HashMap::default(),
@@ -1411,7 +1415,8 @@ impl<'a> Net<'a> {
         }
         net.turn_poles(body);
         net.latitude_charts()?;
-        net.common_charts();
+        net.common_charts(None);
+        net.outer = net.outer_strips();
         for (s, chart) in net.charts.iter().enumerate() {
             if let Some((h, _, _)) = *chart {
                 net.members.entry(h).or_insert_with(|| vec![h]).push(s);
@@ -1892,6 +1897,7 @@ impl Net<'_> {
             !matches!(c.beside.as_slice(), &[a,b] if matches!(c.sys,Sys::On(_, Con::Tau(_)))
                 && home(a)==home(b) && self.extra.get(&a).is_some_and(|p|p.y==0.))
         });
+        self.join_outer_strips()?;
         self.overlapping_rims();
         self.folded_planes()?;
         self.merge_coplanar_caps();
