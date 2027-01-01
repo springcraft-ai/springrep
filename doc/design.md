@@ -1269,7 +1269,7 @@ boolean takes the branches to cross, and where that is refused however else it i
 turned, grazing shapes snapped onto one surface) makes one more attempt with `Work::apart`: there a
 node stays only where the branches' nearest points are within half `LINEAR` of it (`ssi::passing`),
 two cylinders of one radius being then as any other two, not two ellipses. An attempt that parts no
-branches ends once the faces are intersected.
+branches, and in which no edge dips between two, ends once the faces are intersected.
 
 A spline surface swept by a steady motion keeps, in a private field, the curve it was swept from
 and the motion ([`geom/steady.rs`](../src/geom/steady.rs)): a line and how fast a point turns about
