@@ -985,7 +985,24 @@ impl Net<'_> {
             eased: [None; 2],
         });
         let own = &self.curves[c];
-        let made = self.edge(own, own.ends.map(|v| self.corners[v].p))?;
+        let mut made = self.edge(own, own.ends.map(|v| self.corners[v].p))?;
+        // A constant-longitude cut of a cylinder follows a ruling.
+        // Bound any drift by the arc length in the lifted chart,
+        // then check the fitted parameter over the entire seam.
+        let ruling = match &self.sheets[s].map {
+            SheetMap::Cap {
+                surface: Surface::Cylinder(cylinder),
+                ..
+            } => (q.x - p.x).abs() * cylinder.radius <= FIT,
+            // In a material strip the first coordinate is time.
+            SheetMap::Edge {
+                curve: Curve::Line(_),
+            } => p.x == q.x,
+            _ => false,
+        };
+        if ruling && let Some(line) = straight_fit(&made.0, made.2) {
+            made.0 = line;
+        }
         pieces.push(self.curves[c].drawn(made));
         let across: Vec<Vec2> = self.curves[c].nodes.iter().map(|n| n.q[0]).collect();
         let back = across.iter().rev().copied().collect();
