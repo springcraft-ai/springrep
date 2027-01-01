@@ -460,6 +460,23 @@ impl FitBorder {
 include!("corner_fit.rs");
 include!("smooth_vertex.rs");
 
+// At fixed time the material line and the planar characteristic
+// are both affine in the second parameter. The cut can occur as
+// a traced time boundary or as a seam added when closing a ring.
+fn straight_generator(map: &SheetMap) -> bool {
+    matches!(
+        map,
+        SheetMap::Edge {
+            curve: Curve::Line(_),
+        } | SheetMap::Graze {
+            surface: Surface::Plane(_),
+            form: ClosedForm::Line { .. },
+            still: None,
+            ..
+        }
+    )
+}
+
 // Keep the fitted parameter of a straight trace, including after a
 // corner adjustment, only if the line agrees over the whole interval.
 fn straight_fit(curve: &Curve, length: f64) -> Option<Curve> {
@@ -1324,19 +1341,15 @@ impl<'a> Stock<'a> {
             let straight = polyhedron
                 || match c.sys {
                     Sys::On(s, Con::Tau(_)) => {
-                        matches!(
-                            net.sheets[s].map,
-                            SheetMap::Edge {
-                                curve: Curve::Line(_)
-                            }
-                        ) || slide
-                            && matches!(
-                                net.sheets[s].map,
-                                SheetMap::Graze {
-                                    surface: Surface::Cylinder(_),
-                                    ..
-                                }
-                            )
+                        straight_generator(&net.sheets[s].map)
+                            || slide
+                                && matches!(
+                                    net.sheets[s].map,
+                                    SheetMap::Graze {
+                                        surface: Surface::Cylinder(_),
+                                        ..
+                                    }
+                                )
                     }
                     Sys::On(s, Con::Side(e)) => match net.sheets[s].map {
                         SheetMap::Cap { .. } => matches!(net.edges[e].curve, Curve::Line(_)),
