@@ -87,7 +87,7 @@ impl Net<'_> {
             // the surviving half's side. Keep its original time lift.
             // Distinct grazing strips put the partner first instead.
             Sys::On(s, Con::Tau(end))
-                if self.cycle.is_some()
+                if self.cycles_at(z.p)
                     && (s != sheet
                         || (side == 1
                             && (self.edge_of(s).is_some()
@@ -268,7 +268,7 @@ impl Net<'_> {
             let d = left.dot(sh.motion.rate(tau).0.vector(self.inward(f, y)));
             return (d != 0.0).then_some(d > 0.0);
         }
-        if self.cycle.is_some()
+        if self.cycles_at(z.p)
             && let Sys::On(s, Con::Tau(end)) = sys
             && (sheet != s || (side == 1 && other == s))
             && matches!(

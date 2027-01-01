@@ -31,7 +31,7 @@ impl Net<'_> {
                     continue;
                 };
                 if let Some(end) = at_end
-                    && (self.cycle.is_none() || (self.held_by(e).is_none() && end == 0.))
+                    && (!self.cycles_at(c.y) || (self.held_by(e).is_none() && end == 0.))
                 {
                     out.push((Sys::On(s, Con::Tau(end)), [q, q]));
                 }
@@ -102,7 +102,7 @@ impl Net<'_> {
                             }
                         }
                         if let Some(end) = at_end
-                            && (self.cycle.is_none() || end == 0.)
+                            && (!self.cycles_at(c.y) || end == 0.)
                         {
                             for sys in self.end_curves(s, end) {
                                 out.push((sys, [q, q]));
@@ -111,7 +111,7 @@ impl Net<'_> {
                     }
                 }
                 if let Some(end) = at_end
-                    .filter(|_| self.cycle.is_none())
+                    .filter(|_| !self.cycles_at(c.y))
                     .or(self.faces[f].held.then_some(0.0))
                     && let Some(s) = self.cap_sheet(f, end)
                     && let Some(q) = self.inverse(s, c.tau, c.y, None)
@@ -146,7 +146,8 @@ impl Net<'_> {
         }
         for i in 0..through.len() {
             for j in i + 1..through.len() {
-                if self.cycle.is_some() && (contacts[i].tau - contacts[j].tau).abs() == 1. {
+                if self.cycles_at(contacts[i].y) && (contacts[i].tau - contacts[j].tau).abs() == 1.
+                {
                     continue;
                 }
                 for &(a, qa) in &through[i] {
@@ -173,7 +174,7 @@ impl Net<'_> {
         mut contacts: Vec<Contact>,
         todo: &mut Vec<usize>,
     ) -> usize {
-        if self.cycle.is_some() {
+        if self.cycles_at(p) {
             for i in 0..contacts.len() {
                 let t = contacts[i].tau;
                 if (t == 0. || t == 1.) && !contacts.iter().any(|c| c.tau == 1. - t) {
