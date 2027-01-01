@@ -2334,6 +2334,14 @@ mod event_tests {
     #[ignore = "extended sweep with direct intersection checks"]
     fn a_level_slide_keeps_the_inner_arcs_in_an_inclined_frame() {
         use crate::math::Transform;
+        let ring = crate::primitive::torus(&Frame::WORLD, 1., 0.35, "ring").unwrap();
+        let tool = block(
+            &Frame::WORLD.translated(V::new(1.12, 0.12, 0.08)),
+            V::new(1., 1., 0.95),
+            "notch",
+        )
+        .unwrap();
+        let cut = crate::boolean::difference(&ring, &tool).unwrap();
         for t in [
             Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., -1.13),
             Transform::translation(V::X * 4.5),
@@ -2345,13 +2353,26 @@ mod event_tests {
                 0.37,
             )),
         ] {
-            let mut body = crate::primitive::torus(&Frame::WORLD, 1., 0.35, "ring").unwrap();
+            let mut body = ring.clone();
             body.transform(&t);
             let d = t.vector(V::new(0.6, 0.3, 0.));
             let motion = Motion::Slide(d);
             let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
             sound(&swept);
             check_ring_slide(&swept, &body, &motion, d.norm());
+            // In the notch, x exceeds the major radius. Moving back
+            // along the slide decreases both coordinates until the
+            // point exits the notch, still in the annulus. Only the
+            // final notch survives, on the forward cap.
+            let mut input = cut.clone();
+            input.transform(&t);
+            let part = replay(&Ctx::NONE, &input, &motion).unwrap();
+            sound(&part);
+            let volume = measure::volume(&swept) - measure::volume(&body) + measure::volume(&input);
+            let area = measure::area(&swept) - measure::area(&body) + measure::area(&input);
+            assert!((measure::volume(&part) / volume - 1.).abs() < 1e-7);
+            assert!((measure::area(&part) / area - 1.).abs() < 1e-7);
+            check_intersections(&part, &input, &motion, measure::volume(&input));
         }
     }
 
