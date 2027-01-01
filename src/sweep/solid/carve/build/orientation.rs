@@ -174,6 +174,48 @@ impl Net<'_> {
         if x.dot(b.p - a.p) < 0.0 {
             r = r.map(|r| -r);
         }
+        // A folded ruling uses one plane on both sides of the
+        // stationary circle. Its inner arc faces out radially,
+        // the rims face in, and the time cuts face into the turn.
+        if self.plane_owner(sheet)
+            && let Sys::On(_, on) = sys
+            && matches!(
+                self.faces[self.face_of(sheet)?].surface,
+                Surface::Cylinder(_)
+            )
+            && let Motion::Turn {
+                axis,
+                origin,
+                from,
+                to,
+            } = *self.carve.motion
+        {
+            let k = axis.unit()?;
+            let radial = z.p - origin - k * (z.p - origin).dot(k);
+            let inward = match on {
+                Con::Tau(t) => k.cross(radial) * ((0.5 - t) * (to - from)),
+                Con::Par(_) => radial,
+                _ => -radial,
+            };
+            let dot = k.cross(b.p - a.p).dot(inward);
+            return (dot != 0.).then_some(dot > 0.);
+        }
+        if self.plane_owner(other)
+            && let Sys::On(s, Con::Par(_)) = sys
+            && matches!(
+                self.sheets[s].map,
+                SheetMap::Graze {
+                    form: ClosedForm::Circle,
+                    ..
+                }
+            )
+            && let Motion::Turn { axis, origin, .. } = *self.carve.motion
+        {
+            let (_, _, v) = self.sheets[s].d1(z.q[0])?;
+            let k = axis.unit()?;
+            let dot = (z.p - origin).cross(k).dot(v.cross(k)) * r[0].x;
+            return (dot != 0.).then_some(dot < 0.);
+        }
         if self.plane_owner(sheet)
             && let Sys::On(s, _) = sys
         {

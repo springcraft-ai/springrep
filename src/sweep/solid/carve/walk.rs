@@ -50,6 +50,7 @@ mod corners;
 mod crossings;
 mod equations;
 mod exposure;
+mod folds;
 mod parameters;
 mod rims;
 mod singular;
@@ -1892,6 +1893,7 @@ impl Net<'_> {
                 && home(a)==home(b) && self.extra.get(&a).is_some_and(|p|p.y==0.))
         });
         self.overlapping_rims();
+        self.folded_planes()?;
         self.merge_coplanar_caps();
         self.periodic_vertices();
         Ok(())
@@ -2397,9 +2399,12 @@ impl Net<'_> {
                 surface: Surface::Plane(_) | Surface::Sphere(_),
                 ..
             }
-        ) && self
-            .face_of(s)
-            .is_some_and(|f| matches!(self.faces[f].surface, Surface::Torus(_)))
+        ) && self.face_of(s).is_some_and(|f| {
+            matches!(
+                self.faces[f].surface,
+                Surface::Torus(_) | Surface::Cylinder(_)
+            )
+        })
     }
     // For a complete circular generator in an invariant plane, the two
     // sheets over each orbit form one interval if travel exceeds the
