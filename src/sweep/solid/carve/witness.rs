@@ -455,17 +455,7 @@ pub(super) fn streamed(
     let depth = carve.depth_for(net.side);
     let mut out = carve.empty(depth);
     let mut side = out.side;
-    let mut resolution = Resolution::new(of.0, carve, depth);
-    // Only an independent check of the entire continuous slide can
-    // discharge the short edge tracks. Keep the background carve,
-    // including all of its wall, depth and volume checks.
-    if !resolution.edges.is_empty()
-        && hull::slide_step(of.0, of.1, net.side).is_some()
-        && let Motion::Slide(d) = of.1
-        && hull::covers(of.0, *d, solid)
-    {
-        resolution.edges.clear();
-    }
+    let resolution = Resolution::new(of.0, carve, depth);
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let capacity = (super::MOST - 1) / workers;
     if capacity < super::SHARE {
