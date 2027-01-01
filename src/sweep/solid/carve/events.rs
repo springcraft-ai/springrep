@@ -895,6 +895,28 @@ pub(super) fn sweep(
     feature: &str,
     report: &mut Report,
 ) -> crate::Result<Brep> {
+    run.poll()?;
+    // The path point, tangent and projected up all turn by the
+    // same angle. The initial frame cancels in the relative pose.
+    let turn;
+    let motion = if let Motion::Along {
+        path: crate::geom::Curve::Circle(c),
+        range: (a, b),
+        up,
+    } = motion
+        && c.frame.z.cross(*up) == V::ZERO
+        && up.norm() > 0.
+    {
+        turn = Motion::Turn {
+            origin: c.frame.origin,
+            axis: c.frame.z,
+            from: 0.,
+            to: b - a,
+        };
+        &turn
+    } else {
+        motion
+    };
     // Exercise the contact tracer alone on the ordinary solid tests:
     // SPRINGREP_TRACE_ONLY=1 cargo test --release --lib sweep::solid::tests
     #[cfg(test)]
@@ -902,7 +924,9 @@ pub(super) fn sweep(
         let side = event_side(body)?;
         let (events, pairs) = contacts(run, body, motion)?;
         return moved(run, body, motion, &mut |stock| {
-            stock.build_from_events((stock, side), feature, &events, &pairs, side, report)
+            stock
+                .build_from_events((stock, side), feature, &events, &pairs, side, report)
+                .map_err(|err| explain(body, motion, stock.carve.span, err))
         });
     }
     // Opposite turns translate the body on an arc. A plane's offset
@@ -1037,45 +1061,6 @@ fn event_side(body: &Brep) -> crate::Result<f64> {
         ));
     }
     Ok(side)
-}
-
-// A closed boundary on surfaces of revolution about the turn axis
-// stays put: the velocity is tangent on each face and runs along
-// each circular rim. Seams between two uses of one face are only
-// chart cuts. Check the supports and the rims, not sampled speeds.
-pub(super) fn fixed_boundary(body: &Brep, motion: &Motion) -> bool {
-    let Motion::Turn { origin, axis, .. } = *motion else {
-        return false;
-    };
-    let Some(k) = axis.unit() else { return false };
-    let bounds = crate::measure::bbox(body);
-    // For rotations through the same angle, unit quaternions differ
-    // by at most the distance between the axes' unit vectors. Acting
-    // on a point costs at most twice that times its distance from
-    // the pivot. Moving the pivot costs at most twice its offset.
-    let aligned = |z: V, pivot: V| {
-        let gap = (k - z).norm().min((k + z).norm());
-        let reach = pivot.dist(bounds.center()) + bounds.diagonal() / 2.;
-        gap <= tol::ANGULAR && 2. * ((pivot - origin).cross(k).norm() + gap * reach) <= tol::LINEAR
-    };
-    let coaxial = |f: &crate::math::Frame| aligned(f.z, f.origin);
-    body.face_ids().all(|id| match &body.face(id).surface {
-        Surface::Plane(p) => aligned(p.frame.z, origin),
-        Surface::Sphere(s) => aligned(k, s.frame.origin),
-        Surface::Cylinder(c) => coaxial(&c.frame),
-        Surface::Cone(c) => coaxial(&c.frame),
-        Surface::Torus(t) => coaxial(&t.frame),
-        _ => false,
-    }) && body.edge_ids().all(|id| {
-        let edge = body.edge(id);
-        match &edge.curve {
-            None => aligned(k, body.vertex(edge.start).point),
-            Some(c) => {
-                matches!(body.edge_uses(id), [a,b] if body.coedge_face(*a) == body.coedge_face(*b))
-                    || matches!(c, crate::geom::Curve::Circle(c) if coaxial(&c.frame))
-            }
-        }
-    })
 }
 
 // A tube is the union of equal balls on its core. A complete turn
@@ -1703,34 +1688,9 @@ fn construct(
     run.poll()?;
     let circle = circular_turn(body, motion);
     let motion = circle.as_ref().unwrap_or(motion);
-    // The path point, tangent and projected up all turn by the
-    // same angle. The initial frame cancels in the relative pose.
-    let turn;
-    let motion = if let Motion::Along {
-        path: crate::geom::Curve::Circle(c),
-        range: (a, b),
-        up,
-    } = motion
-        && c.frame.z.cross(*up) == V::ZERO
-        && up.norm() > 0.
-    {
-        turn = Motion::Turn {
-            origin: c.frame.origin,
-            axis: c.frame.z,
-            from: 0.,
-            to: b - a,
-        };
-        &turn
-    } else {
-        motion
-    };
     let (events, pairs) = contacts(run, body, motion)?;
     let side = event_side(body)?;
     moved(run, body, motion, &mut |stock| {
-        if fixed_boundary(stock.body, motion) {
-            stock.hold(body, side, report)?;
-            return Ok(body.clone());
-        }
         if let Some((ball, q, map)) = mapped_ball(body, motion) {
             // Place the source equator on the silhouette. Its two
             // images then bound the caps along a rational knot line.
@@ -1901,26 +1861,24 @@ fn construct(
         }
         stock
             .build_from_events((stock, side), feature, &events, &pairs, side, report)
-            .map_err(|error| {
-                // Only a whole sphere is known to contain the inside
-                // of the bend. Keep the tracer's specific refusal too.
-                if let crate::Error::Unsupported(why) = &error
-                    && let Some(f) = body.face_ids().next()
-                    && body.face_ids().nth(1).is_none()
-                    && !body.face(f).reversed
-                    && super::super::moving::tight_center(
-                        &body.face(f).surface,
-                        motion,
-                        stock.carve.span,
-                    )
-                {
-                    return crate::Error::Unsupported(format!(
-                        "{why}; the ball's center turns tighter than its radius"
-                    ));
-                }
-                error
-            })
+            .map_err(|err| explain(body, motion, stock.carve.span, err))
     })
+}
+
+fn explain(body: &Brep, motion: &Motion, span: (f64, f64), error: crate::Error) -> crate::Error {
+    // Only a whole sphere is known to contain the inside
+    // of the bend. Keep the tracer's specific refusal too.
+    if let crate::Error::Unsupported(why) = &error
+        && let Some(f) = body.face_ids().next()
+        && body.face_ids().nth(1).is_none()
+        && !body.face(f).reversed
+        && super::super::moving::tight_center(&body.face(f).surface, motion, span)
+    {
+        return crate::Error::Unsupported(format!(
+            "{why}; the ball's center turns tighter than its radius"
+        ));
+    }
+    error
 }
 
 #[cfg(test)]
