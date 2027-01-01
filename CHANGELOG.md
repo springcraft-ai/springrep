@@ -32,8 +32,9 @@ the body's motion and returns an error if that check fails.
 The same motion can now produce a different split into faces and edges.
 For example, a turned cylinder can keep spherical zones and a sliding
 ellipsoid can keep rational surfaces. Some previously analytic faces and
-edges are fitted with splines. Some sweeps take longer, particularly when
-a short edge forces the independent check to use very small cells.
+edges are fitted with splines. The independent check refines cells near
+the paths of short edges. Some sweeps still take longer, particularly
+when a small feature travels a long way.
 
 Chamfers on all three edges of a corner beside a cylinder are closed flat where one's
 bevel, run on past the corner, would take the whole of another's edge, as on a disc less
