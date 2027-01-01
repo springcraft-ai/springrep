@@ -17,6 +17,11 @@ where the angle reaches unequally far across them, as where the walls do not sta
 square. Such a corner was built to a point without a word, and is refused where no flat
 closes it.
 
+A fillet or chamfer along a straight edge that ends on a cone is built wherever
+the cone's apex lies. It was refused as ending near the apex, however far off
+that was, where the cone narrows ahead of the edge, as along the uprights of a
+slot through a disc whose rim is chamfered, and at a shallow cone inside or out.
+
 Measured volume and area can change for solids with torus faces. When an
 edge lies slightly off a ring torus, measurement now accounts for the gap
 as it projects the edge onto the face. This addresses part of #1093.
@@ -39,6 +44,12 @@ in a figure of eight, no longer lose that cut. The two sides of each lobe could 
 over the tolerance apart where the lobe turns back, and the cut was dropped: the
 intersection came back as the whole sphere and the union as the whole torus, without an
 error, or the boolean was refused.
+
+Booleans no longer drop a curve where two faces cross because it ends at no vertex, which could
+give a wrong solid without an error. Where rounding alone parted the end from its vertex, or
+from the end of the next such curve, the two are joined there, and the vertex takes the gap, at
+most 1e-5 mm, as its tolerance. Where the curve ends inside both faces with nothing that near, or
+with two vertices that near, the boolean is refused.
 
 `offset_faces` widens a hole until it breaks out through a side or into another hole,
 which leaves a notch or one opening. It was refused as a face moved past the face it
@@ -71,6 +82,25 @@ take 0.4. `check` searched each arc's round against every other's, and fitted th
 curves their whole tori meet in, where the rounds themselves lie far apart. Checking
 such a solid by itself is faster likewise.
 
+A cut along a flat wall that touches it, as a quarter round along the wall's
+edge does, is made where the wall runs into a round at a slight kink, as a line
+and an arc do whose ends were rounded to a few decimals. At kinks of about 1e-7
+to 1e-3 rad it was often refused, as were a union and an intersection, with an
+edge that "would be used by 1 faces". The cut's round and the wall's touch there
+but for a small fraction of the tolerance, and their intersection was taken to
+cross itself at that point, where its two branches pass each other up to a few
+tenths of a micron apart. A boolean refused with them crossing is now tried again
+with them passing each other.
+
+A spline's bounding box now takes in an extreme that falls on one of its knots,
+as the crown of a symmetric spline through a point there does: rounding could
+leave the whole bulge out, and a boolean then found nothing that met it.
+
+Copies of a spline surface or of a rational spline curve share its control points, weights
+and knots. Each curve where a boolean crosses two faces holds both their surfaces, and each
+piece of an edge its whole curve, so cutting a wall of many turns took memory as the square
+of the turns: `section_area` along the axis of a disc twisted 64 times about a path 10 mm long
+peaked at 3.1 GB, and at 128 turns ran out. It now peaks at 0.1 GB, and grows with the turns.
 An empty intersection or difference with many spline faces is faster, for example of
 a spring that is clear of its sleeve. The boolean examines each vertex of an empty
 result, and it projected each vertex onto each spline face. With this change, it does
@@ -85,6 +115,12 @@ fall away or rise along the edge, the blend was refused as ending where more tha
 one other face meets it. Where the crease in turn runs on into another edge, as
 where one wall levels out before the other, the fillet stopped there, leaving a
 wrong solid that `check` passes.
+
+A plane cuts every turn of a closely twisted sweep. Where two of the loops it cuts from a wall
+ran nearer each other than a 160th of the diagonal of the box searched for them, one was dropped
+as the other traced again, without an error: along the axis of a disc twisted 128 times about a
+path 10 mm long, `section_area` gave half the area and `split` two unequal halves. Booleans of
+other surfaces that meet in closed loops so near each other lost them likewise.
 
 ## 2.7.0
 
