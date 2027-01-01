@@ -210,6 +210,32 @@ fn about_z(angle: f64) -> Motion {
     }
 }
 
+#[test]
+fn a_turn_along_the_entire_boundary_preserves_the_solid() {
+    use crate::{math::Transform, primitive::cone};
+    let pivot = Vec3::new(3., -2., 1.);
+    let frame = Frame::WORLD.translated(pivot);
+    for angle in [0., 0.37] {
+        let t = Transform::rotation(Vec3::ZERO, Vec3::new(1., 2., 2.) / 3., angle);
+        let turn = Motion::Turn {
+            origin: t.point(pivot - Vec3::Z),
+            axis: -t.vector(Vec3::Z),
+            from: 0.2,
+            to: -0.4,
+        };
+        for mut body in [
+            cylinder(&frame, 1., 4., "drum").unwrap(),
+            cone(&frame, 1., 0.5, 4., "taper").unwrap(),
+            cone(&frame, 1., 0., 4., "point").unwrap(),
+        ] {
+            body.transform(&t);
+            let swept = solid(&body, &turn, "sw").unwrap();
+            assert_eq!(check::check(&swept), []);
+            assert_same_solid(&body, &swept, 1e-12);
+        }
+    }
+}
+
 // Where each circle about the axis meets the body in one arc, a turn through θ adds to the body θ
 // times the moment about the axis of its shadow on a half-plane through the axis, ∫ρ dA (Pappus).
 // A ball of radius r whose centre is R from the axis casts a disc: πr²R.
@@ -318,7 +344,52 @@ fn a_cube_turned_about_a_line_beside_it() {
     }
 }
 
-// The same cube turned a whole turn fills the ring between radii 1 and √5: 4π.
+#[test]
+fn overlapping_corner_orbits_fill_the_same_section_after_rotation() {
+    use crate::math::Transform;
+    let pivot = Vec3::new(-2., 3., 1.);
+    for angle in [0., 0.37, -1.13] {
+        let t = Transform::rotation(Vec3::ZERO, Vec3::new(1., 2., 2.) / 3., angle);
+        // The square's four corner radii cover the disk after a
+        // quarter turn. The offset rectangle covers radii 3 to √17
+        // after a whole turn, with the minimum inside a side.
+        for (origin, size, travel, area) in [
+            (
+                Vec3::new(-0.5, -0.5, 0.),
+                Vec3::new(1., 1., 2.),
+                2.,
+                PI / 2.,
+            ),
+            (
+                Vec3::new(3., -1., 0.),
+                Vec3::new(1., 2., 1.),
+                -2. * PI,
+                8. * PI,
+            ),
+        ] {
+            let mut body = block(&Frame::WORLD.translated(pivot + origin), size, "base").unwrap();
+            body.transform(&t);
+            let motion = Motion::Turn {
+                origin: t.point(pivot),
+                axis: t.vector(Vec3::Z),
+                from: 0.,
+                to: travel,
+            };
+            let b = solid(&body, &motion, "sw").unwrap();
+            assert_eq!(check::check(&b), []);
+            assert!(rel(measure::volume(&b), area * size.z) < 1e-10);
+            assert_eq!(
+                b.name_counts()
+                    .keys()
+                    .filter(|s| s.starts_with("base."))
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
+// The unit cube turned a whole turn fills the ring between radii 1 and √5: 4π.
 #[test]
 fn a_cube_turned_a_whole_turn_is_a_ring() {
     let cube = block(
@@ -466,6 +537,39 @@ fn screw_z(lead: f64) -> crate::sweep::Helix {
         axis: Vec3::Z,
         rise: lead / (2.0 * PI),
         sign: 1.0,
+    }
+}
+
+// Each screw orbit meets the box in one interval: at fixed radius
+// the quadrant makes both planar coordinates monotone, and height
+// is monotone too. The outward flux per radian is 1 through an end,
+// 2·4.5 across y and 2·|y+½| across x. At y=0 or −1 the grazing
+// line coincides with a trim. Check clear trims on both sides too.
+#[test]
+fn a_screw_keeps_the_wall_when_a_plane_grazes_on_its_trim() {
+    use crate::math::Transform;
+    for angle in [0., 0.37, -1.13] {
+        let t = Transform::rotation(Vec3::ZERO, Vec3::new(1., 2., 2.) / 3., angle);
+        for (y, travel) in [(0., 0.6), (0., -0.6), (-1., 0.6), (0.5, 0.6), (-1.5, 0.6)] {
+            let mut body = block(
+                &Frame::WORLD.translated(Vec3::new(4., y, 0.)),
+                Vec3::new(1., 1., 2.),
+                "bar",
+            )
+            .unwrap();
+            body.transform(&t);
+            let mut screw = screw_z(2. * PI);
+            screw.axis = t.vector(Vec3::Z);
+            let motion = Motion::Screw {
+                screw,
+                from: 0.,
+                to: travel,
+            };
+            let b = solid(&body, &motion, "sw").unwrap();
+            assert_eq!(check::check(&b), []);
+            let want = 2. + travel.abs() * (10. + 2. * (y + 0.5).abs());
+            assert!(rel(measure::volume(&b), want) < 1e-8);
+        }
     }
 }
 
@@ -1446,6 +1550,41 @@ fn a_ring_whose_folds_cross_its_seam_round_the_tube_is_bounded_where_it_never_ho
 #[ignore = "extended solid sweep regression"]
 fn a_ring_whose_fold_bends_near_where_the_motion_starts_is_bounded_where_it_never_holds_a_point() {
     ring_after_its_graze_is_bounded_where_it_never_holds_a_point(52.0);
+}
+
+// At height z the rod cuts a rectangle with half-width √(r²−z²).
+// The farthest corner reaches radius √(h²+r²−z²), where h is
+// the longer arm. A full turn fills that disk. For equal arms
+// the section repeats after half a turn.
+#[test]
+fn turning_a_rod_across_its_axis_fills_a_spherical_zone() {
+    use crate::math::Transform;
+    for angle in [0., 0.37, -1.13] {
+        let t = Transform::rotation(Vec3::ZERO, Vec3::new(1., 2., 2.) / 3., angle);
+        for (left, travel) in [(2., PI), (2., 2. * PI), (1., -2. * PI)] {
+            let (r, h) = (1., 2.);
+            let mut rod = cylinder(
+                &Frame::WORLD.translated(-left * Vec3::Z),
+                r,
+                h + left,
+                "rod",
+            )
+            .unwrap();
+            rod.transform(&t);
+            let turn = Motion::Turn {
+                origin: Vec3::ZERO,
+                axis: t.vector(Vec3::X),
+                from: 0.,
+                to: travel,
+            };
+            let b = solid(&rod, &turn, "sw").unwrap();
+            assert_eq!(check::check(&b), []);
+            let want = 2. * PI * r * (h * h + 2. * r * r / 3.);
+            let area = 2. * PI * h * h + 4. * PI * r * h.hypot(r);
+            assert!(rel(measure::volume(&b), want) < 1e-9);
+            assert!(rel(measure::area(&b), area) < 1e-9);
+        }
+    }
 }
 
 // A rod of radius r along x from −m to l crosses the z axis, which pierces its side where its

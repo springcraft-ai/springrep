@@ -60,6 +60,15 @@ use crate::{
 
 type V3 = [D2; 3];
 
+// Tilting the core plane onto the plane normal to the turn axis
+// displaces each core point by at most the radius times the chord
+// between unit normals. Offsetting by a ball and taking the union
+// of rigid images preserve that bound.
+pub(in crate::sweep::solid) fn parallel_core(t: &Torus, k: Vec3) -> bool {
+    let gap = (k - t.frame.z).norm().min((k + t.frame.z).norm());
+    gap <= tol::ANGULAR && t.major * gap <= tol::LINEAR
+}
+
 // At fixed tube angle v the normal rate is
 // (W cos v − R m sin v)·e(u) + (W·z) sin v. Even where
 // a complete meridian grazes, this can have two distinct
@@ -214,10 +223,11 @@ pub(super) fn meridians(torus: &Torus, vs: (f64, f64), motion: &Motion) -> Optio
     if !clear {
         // Where `m` is nothing the parallels cover their planes twice.
         let turning = m.max(fast / torus.major);
-        let flat = motion.steady().is_some_and(|tw| {
-            let z = torus.frame.z;
-            tw.omega.cross(z).norm() == 0. && tw.v.dot(z) == 0.
-        });
+        let flat = matches!(motion, Motion::Turn {axis, ..} if axis.unit().is_some_and(|k| parallel_core(torus, k)))
+            || motion.steady().is_some_and(|tw| {
+                let z = torus.frame.z;
+                tw.omega.cross(z).norm() == 0. && tw.v.dot(z) == 0.
+            });
         if !flat
             && nothing(&|t| read(t).map(|(_, m)| dot(&m, &m)), turning * turning) != Some(false)
         {
