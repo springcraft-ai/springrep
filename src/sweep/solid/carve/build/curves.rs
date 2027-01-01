@@ -53,7 +53,9 @@ impl Net<'_> {
             } => (ball.frame.origin, ball.radius),
             SheetMap::Edge {
                 curve: Curve::Circle(c),
-            } if matches!(sh.motion, Motion::Slide(_)) => (c.frame.origin, c.radius),
+            } if matches!(sh.motion, Motion::Slide(_) | Motion::Turn { .. }) => {
+                (c.frame.origin, c.radius)
+            }
             _ => return None,
         };
         let start = nodes.first()?.q[0].y;
@@ -124,6 +126,16 @@ impl Net<'_> {
         let start = nodes.first()?.q[0].x;
         let v = match on {
             Con::Par(v) => v,
+            // On a circular section of the cylinder, the ruling
+            // factor has two isolated roots fixed in body coordinates.
+            // Check the lift along the entire trace below.
+            Con::Part(f, true)
+                if matches!((curve,&self.faces[f].surface),
+                (Curve::Circle(r),Surface::Cylinder(c)) if r.frame.z.cross(c.frame.z)==Vec3::ZERO
+                && axis.cross(c.frame.z).norm()>tol::ANGULAR) =>
+            {
+                nodes.first()?.q[0].y
+            }
             Con::Rate(f) => {
                 // A turn has constant velocity in body coordinates.
                 // On a straight trim of a plane the normal rate is
