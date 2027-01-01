@@ -414,6 +414,46 @@ impl Net<'_> {
         }
     }
 
+    // Two tips on the same cylinder may reach the cap at different
+    // times. One ends there, while the other crosses in the interior
+    // of its strip. The latter trace already has both parameter lifts.
+    // Check the finite end of its mate at both heights: the difference
+    // along the common generator is affine between them.
+    fn crosses_mate(
+        &self,
+        cv: &WallCurve,
+        side: usize,
+        s: usize,
+        cap: usize,
+        points: [Point3; 2],
+        k: Vec3,
+    ) -> bool {
+        let SheetMap::Cap { tau, .. } = self.sheets[cap].map else {
+            return false;
+        };
+        if self.edge_of(s).is_none() || !matches!(tau, 0. | 1.) {
+            return false;
+        }
+        self.mates(s).any(|m| {
+            if !self.continues_in(m, 1. - tau, cap, points, k) {
+                return false;
+            }
+            let sh = &self.sheets[m];
+            let (shift, scale) = self.charts[m].map_or((0., 1.), |(_, d, r)| (d.y, r));
+            [&cv.nodes[0], &cv.nodes[cv.nodes.len() - 1]]
+                .into_iter()
+                .all(|z| {
+                    let q = z.q[side];
+                    let y = ((self.in_home(s, q).y - shift) / scale).clamp(sh.lo.y, sh.hi.y);
+                    q.x > 0.
+                        && q.x < 1.
+                        && sh
+                            .point(Vec2::new(1. - tau, y))
+                            .is_some_and(|p| p.dist(z.p) <= FIT)
+                })
+        })
+    }
+
     pub(super) fn join_outer_strips(&mut self) -> Result<()> {
         let Some(Outer { axis: k, strips }) = self.outer.take() else {
             return Ok(());
@@ -486,6 +526,20 @@ impl Net<'_> {
                     }
                 }
             }
+            if pair.is_none() {
+                for &i in &ids {
+                    let cv = &self.curves[i];
+                    let Sys::Cross(a, b) = cv.sys else { continue };
+                    for (side, (s, cap)) in [(a, b), (b, a)].into_iter().enumerate() {
+                        if self.crosses_mate(cv, side, s, cap, points, k) {
+                            if pair.is_some_and(|(_, g, f)| (g, f) != (s, cap)) {
+                                return Err(unsupported("ambiguous shared axial crossing"));
+                            }
+                            pair = Some((i, s, cap));
+                        }
+                    }
+                }
+            }
             let Some((cut, s, cap)) = pair else { continue };
             // The same crossing may have been followed from either
             // end. Keep its two original parameter lifts if available.
@@ -493,7 +547,11 @@ impl Net<'_> {
                 matches!(self.curves[i].sys,
                 Sys::Cross(a,b) if [a,b].contains(&s)&&[a,b].contains(&cap))
             });
-            let keep = traced.unwrap_or(cut);
+            let keep = if matches!(self.curves[cut].sys, Sys::Cross(..)) {
+                cut
+            } else {
+                traced.unwrap_or(cut)
+            };
             for i in ids {
                 remove[i] = i != keep
             }
