@@ -5,7 +5,7 @@ use super::*;
 impl Net<'_> {
     /// The face of edge `e` the motion holds in its own surface, if one is: the edge moves in that
     /// surface, so its path is no sheet of its own, but it bounds what the face covers.
-    pub(super) fn held_by(&self, e: usize) -> Option<usize> {
+    pub(in super::super) fn held_by(&self, e: usize) -> Option<usize> {
         let mut beside = self.edges[e].faces.iter().copied();
         beside.find(|&f| self.faces[f].held)
     }

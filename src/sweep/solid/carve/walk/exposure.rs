@@ -333,13 +333,42 @@ impl Net<'_> {
     /// the two either answer may come: a bound asked under the very depth told apart would never
     /// be reached at a point just that deep, as a search for where a curve goes under ends on.
     pub(in super::super) fn buried(&self, p: Point3) -> Result<Option<(f64, f64)>> {
-        let next = if self.fixed_support(p) || self.slide_clear(p) {
+        let next = if self.fixed_support(p) || self.slide_clear(p) || self.clear_disk(p) {
             None
         } else {
             self.pruned_buried(p)?
         };
 
         Ok(next)
+    }
+
+    // Inside a coaxial open cylinder missed by every non-horizontal
+    // plane, each horizontal face covers a whole section or none of
+    // it: its trims also lie on the other planes. A section outside
+    // the body at the axis is therefore outside throughout. A nearby
+    // horizontal boundary at the axis bounds depth across the disk.
+    fn clear_disk(&self, p: Point3) -> bool {
+        let crate::sweep::Motion::Turn { origin, axis, .. } = *self.carve.motion else {
+            return false;
+        };
+        let Some(k) = axis.unit() else { return false };
+        let center = origin + k * (p - origin).dot(k);
+        let r = p.dist(center);
+        if r <= SAME
+            || !self.faces.iter().all(|f| {
+                let Surface::Plane(pl) = &f.surface else {
+                    return false;
+                };
+                let n = pl.frame.z;
+                n.cross(k) == Vec3::ZERO
+                    || n.dot(k) == 0.
+                        && n.dot(center - pl.frame.origin).abs()
+                            >= r - crate::sweep::solid::grazing::FIT
+            })
+        {
+            return false;
+        }
+        self.carve.exact(center, 0., tol::LINEAR).0 <= crate::sweep::solid::grazing::FIT
     }
     // Every turn about a line parallel to n preserves n·p, whatever the
     // line's offset. So does their composition. The maximum over the
@@ -669,6 +698,20 @@ impl Net<'_> {
         let (fa, fb) = (self.within(h, p, a), self.within(h, p, b));
         if let Some(&x) = [(a, fa), (b, fb)].iter().find(|x| x.1 > tol::LINEAR) {
             return Ok(Some(x));
+        }
+        // Signed distance to the nearest trim is 1-Lipschitz in
+        // this plane. Bound the entire orbit from its fixed centre.
+        if let crate::sweep::Motion::Turn { origin, axis, .. } = *self.carve.motion
+            && let Surface::Plane(pl) = &self.faces[h].surface
+            && let Some(k) = axis.unit()
+            && pl.frame.z.cross(k) == Vec3::ZERO
+        {
+            let center = origin + k * (p - origin).dot(k);
+            if (center - pl.frame.origin).dot(k).abs() <= crate::sweep::solid::grazing::FIT
+                && self.within(h, center, a) + p.dist(center) <= crate::sweep::solid::grazing::FIT
+            {
+                return Ok(None);
+            }
         }
         let mut gaps = vec![(a, fa, b, fb)];
         let mut reads = 0;

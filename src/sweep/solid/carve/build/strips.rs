@@ -11,6 +11,45 @@ impl Net<'_> {
         self.charts[s].map_or(q, |(_, shift, scale)| shift + Vec2::new(q.x, q.y * scale))
     }
 
+    // The original chart of a grazing line spans the face's box.
+    // To compare finite strips we need the actual ends. Two strict
+    // crossings of straight trims, both on held faces, bound one
+    // interval. A vertex hit or any additional crossing is ambiguous.
+    fn plane_interval(&self, s: usize) -> Option<[f64; 2]> {
+        let f = self.face_of(s)?;
+        let sh = &self.sheets[s];
+        let Surface::Plane(_) = self.faces[f].surface else {
+            return None;
+        };
+        let (c, _, l) = Self::axial(sh)?;
+        let mut ends = Vec::new();
+        for &e in &self.faces[f].edges {
+            let ed = &self.edges[e];
+            let Curve::Line(_) = ed.curve else {
+                return None;
+            };
+            let [a, b] = [ed.range.0, ed.range.1].map(|v| ed.curve.eval(v) - l.origin);
+            let (x, y) = (a.dot(c.frame.y), b.dot(c.frame.y));
+            if x.abs().min(y.abs()) <= SAME {
+                return None;
+            }
+            if x.signum() == y.signum() {
+                continue;
+            }
+            self.held_by(e)?;
+            let arm = a + (b - a) * (x / (x - y));
+            let t = arm.dot(l.dir) / l.dir.norm2();
+            if !(sh.lo.y..=sh.hi.y).contains(&t)
+                || sh.generator(Vec2::new(0., t))?.1.dist(l.origin + arm) > FIT
+            {
+                return None;
+            }
+            ends.push(t);
+        }
+        let [a, b] = ends[..] else { return None };
+        ((a - b).abs() * l.dir.norm() > SAME).then_some([a.min(b), a.max(b)])
+    }
+
     pub(in super::super) fn common_charts(&mut self, outer: Option<&[usize]>) {
         let rise = match self.carve.motion {
             Motion::Slide(d) => return self.sliding_strips(*d),
@@ -18,10 +57,27 @@ impl Net<'_> {
             Motion::Screw { screw, from, to } => screw.rise * (to - from),
             _ => return,
         };
+        let mut planar = BTreeSet::new();
+        if outer.is_none() && matches!(self.carve.motion, Motion::Turn { .. }) && !self.full_cycle()
+        {
+            for s in 0..self.sheets.len() {
+                if let Some([lo, hi]) = self.plane_interval(s)
+                    && self.local(s, Vec2::new(0.5, (lo + hi) * 0.5))
+                {
+                    let sh = &mut std::sync::Arc::make_mut(&mut self.sheets)[s];
+                    sh.lo.y = lo;
+                    sh.hi.y = hi;
+                    planar.insert(s);
+                }
+            }
+        }
         // Along a line parallel to the axis the velocity and the two
         // plane normals are constant in body coordinates. One local
         // test therefore covers the entire open strip.
         let strip = |net: &Self, s: usize| {
+            if planar.contains(&s) {
+                return true;
+            }
             if let Some(f) = net.face_of(s) {
                 let sh = &net.sheets[s];
                 let Surface::Cylinder(c) = &net.faces[f].surface else {
@@ -54,16 +110,16 @@ impl Net<'_> {
                 && net.local(s, (sh.lo + sh.hi) * 0.5)
         };
         let mut homes = std::collections::BTreeMap::<u64, Vec<usize>>::new();
-        // A complete turn sweeps every longitude of each axial
-        // strip. Visit the longest generators first so a shorter
-        // one can use a chart that spans its entire height.
+        // Several partial strips can together cover a full turn.
+        // Visit the longest generators first so a shorter one can
+        // use a chart that spans its entire height.
         let mut strips: Vec<_> = self
             .sheets
             .iter()
             .enumerate()
             .filter_map(|(s, sh)| Some((s, sh, Self::axial(sh)?)))
             .collect();
-        if self.full_cycle() || outer.is_some() {
+        if matches!(self.carve.motion, Motion::Turn { .. }) {
             strips.sort_by_cached_key(|(_, sh, (_, _, l))| {
                 std::cmp::Reverse(((sh.hi.y - sh.lo.y) * l.dir.norm()).to_bits())
             });
@@ -86,7 +142,9 @@ impl Net<'_> {
                 let Some((d, _, m)) = Self::axial(other) else {
                     continue;
                 };
-                if !Self::compatible_strips(sh, other, &c.frame, l.origin, m.origin) {
+                if planar.contains(&s) != planar.contains(&h)
+                    || !Self::compatible_strips(sh, other, &c.frame, l.origin, m.origin)
+                {
                     continue;
                 }
                 let phase = c.frame.x.dot(d.frame.y).atan2(c.frame.x.dot(d.frame.x)) / angle;
@@ -96,10 +154,9 @@ impl Net<'_> {
                 // less than one period in time, even if its height
                 // exceeds the pitch. Its time interval selects the lift.
                 let cycle = matches!(self.carve.motion, Motion::Turn { .. })
-                    && (self.cycle.is_some() || outer.is_some())
                     && angle.abs() <= 2. * PI
-                    && self.edge_of(s).is_some()
-                    && self.edge_of(h).is_some();
+                    && (planar.contains(&s)
+                        || self.edge_of(s).is_some() && self.edge_of(h).is_some());
                 let periodic = cycle
                     || rise != 0.
                         && angle.abs() < 2. * PI
@@ -117,17 +174,17 @@ impl Net<'_> {
                 // Each rim must coincide with the corresponding rim
                 // or lie strictly inside the longer strip. In the
                 // latter case keep the two corner neighbourhoods
-                // disjoint even after fitting both rims. A partial
-                // turn with unequal heights shares only after tracing:
-                // the separate strips retain their finite time cuts.
+                // disjoint even after fitting both rims. The shared
+                // chart retains each member's finite time and height
+                // cuts, including across the angular seam.
                 if cycle {
                     let ends = [sh.lo.y, sh.hi.y].map(|y| shift.y + scale * y);
                     let low = (ends[0].min(ends[1]) - other.lo.y) * m.dir.norm();
                     let high = (other.hi.y - ends[0].max(ends[1])) * m.dir.norm();
-                    let fits = |gap: f64| {
-                        gap.abs() <= FIT
-                            || ((self.full_cycle() || outer.is_some()) && gap > SAME + 2. * FIT)
-                    };
+                    if planar.contains(&s) && (low.abs() > FIT || high.abs() > FIT) {
+                        continue;
+                    }
+                    let fits = |gap: f64| gap.abs() <= FIT || gap > SAME + 2. * FIT;
                     if !fits(low) || !fits(high) {
                         continue;
                     }
@@ -136,7 +193,8 @@ impl Net<'_> {
                 // the same grazing surface. Splitting only the cylinder
                 // there would start a crossing between tangent neighbours.
                 // Keep their own charts unless the end orbits are distinct.
-                if self.face_of(s).is_some()
+                if !planar.contains(&s)
+                    && self.face_of(s).is_some()
                     && [sh.lo.y, sh.hi.y].into_iter().any(|y| {
                         let at = shift.y + scale * y;
                         [other.lo.y, other.hi.y]
