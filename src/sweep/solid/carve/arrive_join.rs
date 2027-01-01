@@ -407,7 +407,7 @@ impl Net<'_> {
                     let (_, a, b) = self.sheets[sheets[i]].d1(w.q[i] + d * x)?;
                     Some(a * d.x + b * d.y)
                 };
-                gap = gap + (delta(1 - k)? - delta(k)?) * weight;
+                gap += (delta(1 - k)? - delta(k)?) * weight;
             }
             let (p, a, b) = cap.d1(q[1 - k])?;
             let (r, c, d) = graze.d1(q[k])?;
