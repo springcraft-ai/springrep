@@ -618,7 +618,7 @@ impl Net<'_> {
         let keep: Vec<bool> = self
             .curves
             .iter()
-            .map(|c| !hidden(c) && !self.covered_rim(c))
+            .map(|c| !hidden(c) && !self.covered_rim(c) && !self.beyond_polygon(c.sys))
             .collect();
         let mut keep = keep.into_iter();
         self.curves.retain(|_| keep.next().unwrap_or(true));
@@ -924,9 +924,13 @@ impl Net<'_> {
                 }
             }
         }
-        if self
-            .contacts(sys, z)
-            .is_none_or(|c| self.same(z.p, &c[0], &c[1]))
+        // The time on a held face locates its chart. A cap at the
+        // same time can meet that plane outside the finite face,
+        // where the face only arrives at another instant.
+        if self.held_face(a).is_some() == self.held_face(b).is_some()
+            && self
+                .contacts(sys, z)
+                .is_none_or(|c| self.same(z.p, &c[0], &c[1]))
         {
             return true;
         }

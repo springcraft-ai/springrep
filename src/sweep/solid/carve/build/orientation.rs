@@ -220,7 +220,7 @@ impl Net<'_> {
             // the join is reentrant and the plane extends out of the
             // edge sheet. Otherwise it extends into that sheet.
             if let Sys::On(_, Con::Par(_)) = sys
-                && matches!(sh.motion, Motion::Slide(_))
+                && matches!(sh.motion, Motion::Slide(_) | Motion::Turn { .. })
                 && matches!(self.faces[f].surface, Surface::Plane(_))
                 && let Some(e) = self.edge_of(other)
                 && matches!(self.edges[e].curve, Curve::Line(_))
