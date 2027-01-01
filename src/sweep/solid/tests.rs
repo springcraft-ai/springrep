@@ -1583,6 +1583,37 @@ fn a_cone_turned_about_a_diameter_keeps_both_sides_of_its_rim() {
     assert!(rel(got, want) < 1e-7, "{got} {want}");
 }
 
+#[test]
+#[ignore = "extended solid sweep regression"]
+fn a_turned_cones_outer_rim_keeps_its_spherical_zone_in_inclined_frames() {
+    let body = crate::primitive::cone(&Frame::WORLD, 0.6, 0.3, 1.5, "cone").unwrap();
+    let turned = |body: &Brep, axis, to| {
+        let motion = Motion::Turn {
+            origin: Vec3::ZERO,
+            axis,
+            from: 0.,
+            to,
+        };
+        let b = solid(body, &motion, "sw").unwrap();
+        assert_eq!(check::check(&b), []);
+        // The rim has radius 0.3 and its centre is 1.5 from the pivot.
+        assert!(b.face_ids().any(|f| matches!(&b.face(f).surface,
+            crate::geom::Surface::Sphere(s) if s.frame.origin.norm() <= crate::tol::LINEAR
+                && (s.radius - 1.5_f64.hypot(0.3)).abs() <= crate::tol::LINEAR)));
+        measure::area_and_volume(&b)
+    };
+    let (area, volume) = turned(&body, Vec3::Y, 0.6);
+    for angle in [0.37, -1.13] {
+        let t = crate::math::Transform::rotation(Vec3::ZERO, Vec3::new(1., 2., 2.) / 3., angle);
+        let mut placed = body.clone();
+        placed.transform(&t);
+        for to in [-0.6, 0.6] {
+            let (a, v) = turned(&placed, t.vector(Vec3::Y), to);
+            assert!(rel(a, area) < 1e-8 && rel(v, volume) < 1e-8);
+        }
+    }
+}
+
 // The cone above as drawn, its seam along the line the tumble starts grazing along, which is
 // turned off it: the crossing of its lower rim's sweep with its lower end is walked from where a
 // piece passes through a face, and is found from the pinch too. It is cut along once.
