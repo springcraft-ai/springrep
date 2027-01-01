@@ -99,13 +99,13 @@ impl Net<'_> {
     // its angle from time so that neither a long arc nor a closing
     // arc loses its lift. On a circular rim the arc length bounds
     // the displacement from the prescribed endpoint at every time.
-    fn vertex_arc(
+    fn orbit_arc(
         &self,
         sys: Sys,
         nodes: &[Node],
         ends: [Point3; 2],
     ) -> Option<(Curve, Vec<f64>, f64)> {
-        let Sys::On(s, Con::Par(v)) = sys else {
+        let Sys::On(s, on) = sys else {
             return None;
         };
         let sh = &self.sheets[s];
@@ -122,6 +122,30 @@ impl Net<'_> {
             return None;
         };
         let start = nodes.first()?.q[0].x;
+        let v = match on {
+            Con::Par(v) => v,
+            Con::Rate(f) => {
+                // A turn has constant velocity in body coordinates.
+                // On a straight trim of a plane the normal rate is
+                // affine in the line parameter. Its isolated root
+                // therefore travels on a single circle.
+                let (Curve::Line(l), Surface::Plane(plane)) = (curve, &self.faces[f].surface)
+                else {
+                    return None;
+                };
+                let across = plane.frame.z.cross(axis.unit()?);
+                let slope = across.dot(l.dir);
+                if slope.abs() <= tol::ANGULAR * l.dir.norm() {
+                    return None;
+                }
+                let root = across.dot(origin - l.origin) / slope;
+                if !(sh.lo.y..=sh.hi.y).contains(&root) {
+                    return None;
+                }
+                root
+            }
+            _ => return None,
+        };
         let delta = (nodes.last()?.q[0].x - start) * (to - from);
         let k = axis.unit()? * delta.signum();
         let p = sh.point(Vec2::new(start, v))?;
@@ -138,7 +162,10 @@ impl Net<'_> {
         let mut angles = Vec::with_capacity(nodes.len());
         for n in nodes {
             let q = n.q[0];
-            if q.y != v && !matches!(curve, Curve::Circle(c) if (q.y-v).abs()*c.radius <= FIT) {
+            if q.y != v
+                && !matches!(curve, Curve::Circle(c) if (q.y-v).abs()*c.radius <= FIT)
+                && !matches!((on, curve), (Con::Rate(_), Curve::Line(l)) if (q.y-v).abs()*l.dir.norm() <= FIT)
+            {
                 return None;
             }
             let a = (q.x - start) * (to - from) * delta.signum();
@@ -257,7 +284,7 @@ impl Net<'_> {
         }
         let exact = |nodes: &[Node]| {
             self.fixed_time_arc(sys, nodes, ends)
-                .or_else(|| self.vertex_arc(sys, nodes, ends))
+                .or_else(|| self.orbit_arc(sys, nodes, ends))
                 .or_else(|| self.slide_line(sys, nodes, ends))
         };
         if let Some((curve, mut values, span)) = exact(&nodes) {
@@ -276,7 +303,7 @@ impl Net<'_> {
                         (
                             Curve::Circle(_),
                             Motion::Turn { from, to, .. },
-                            Sys::On(_, Con::Par(_)),
+                            Sys::On(_, Con::Par(_) | Con::Rate(_)),
                         ) => Some((to - from).abs()),
                         _ => None,
                     };
