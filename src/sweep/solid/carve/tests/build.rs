@@ -779,29 +779,27 @@ pub(super) fn bounds_the_reach(swept: &Brep, body: &Brep, motion: &Motion) {
 fn a_carved_tumbling_slotted_rod_holds_the_rod_and_is_bounded_by_its_reach() {
     let (body, motion) = (slotted_rod(), tumble(40.0));
     let (a, _) = built(&body, &motion);
-    // Halfway the boolean is refused (see the test below).
     holds_the_body(&a, &body, &motion, &[0.0, 0.3, 0.5, 1.0]);
     bounds_the_reach(&a, &body, &motion);
 }
 
 #[test]
-#[ignore = "fails: the boolean of the swept rod with the rod placed at 0.45 to 0.51 is refused for \
-            the reason the next test shows; about 25 s"]
+#[ignore = "extended sweep with a direct intersection check"]
 fn a_carved_tumbling_slotted_rod_holds_the_rod_halfway() {
     let (body, motion) = (slotted_rod(), tumble(40.0));
     let (a, _) = built(&body, &motion);
     let mut placed = body.clone();
     placed.transform(&motion.rate(0.5).0);
-    crate::boolean::intersection(&a, &placed).unwrap();
+    let common = crate::boolean::intersection(&a, &placed).unwrap();
+    assert_eq!(check::check(&common), []);
+    assert!((measure::volume(&common) / measure::volume(&body) - 1.).abs() < 1e-7);
 }
 
-/// The surface the rod's end circle sweeps, over the box of the face of the solid the boolean is
-/// refused on, against the rod's own side where it stands halfway. The circle itself is one branch
-/// of their meeting; near parameters (0.5, 0.32) the march leaves it for another, and the curve's
-/// fit finds no point between the two. That place lies outside the face, which is regular but at
-/// two of its corners, where the circle crosses its own sweep.
+/// The swept end circle meets the rod's side halfway along the motion.
+/// Near parameters (0.5, 0.32) the march used to leave the circular
+/// branch for another one, preventing the intersection curve from fitting.
 #[test]
-#[ignore = "fails: an intersection point of the two surfaces does not converge; under a second"]
+#[ignore = "extended intersection of a fitted sweep and a cylinder"]
 fn an_end_circles_sweep_meets_the_rods_side_halfway() {
     use crate::geom::{Circle, Curve, Cylinder, Surface};
     use crate::math::{Aabb, Frame, Vec2, Vec3};
@@ -829,7 +827,17 @@ fn an_end_circles_sweep_meets_the_rods_side_halfway() {
             .map(|k| map(Vec2::new(0.5, 0.1 * f64::from(k))))
             .collect()
     };
-    crate::boolean::ssi::intersect(&swept, &side, &bb, &mut seeds).unwrap();
+    let hit = crate::boolean::ssi::intersect(&swept, &side, &bb, &mut seeds).unwrap();
+    let crate::boolean::ssi::Ssi::Curves { curves, .. } = hit else {
+        panic!("the swept end and the cylinder are distinct surfaces");
+    };
+    // At half travel both rotations are the identity. Check the
+    // interior of the circular branch between the supplied seeds.
+    let p = circle.eval(PI / 2.);
+    assert!(curves.iter().any(|c| {
+        let t = c.curve.project(p, c.range.0, c.range.1);
+        c.curve.eval(t).dist(p) <= tol::LINEAR
+    }));
 }
 
 #[test]
