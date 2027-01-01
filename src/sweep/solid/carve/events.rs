@@ -1630,8 +1630,14 @@ fn construct(
         // Cut at its stationary circle before tracing either side.
         // Each part ends at that circle, so the same fold cannot
         // be interior again. Verify the union against the whole.
-        let fold = stock
-            .interior_fold()
+        let interior = stock.interior_fold();
+        if let Some((face, ..)) = interior
+            && matches!(motion, Motion::Turn { from, to, .. } if (to - from).abs() == std::f64::consts::TAU)
+            && stock.net(side)?.owns_fold(face)
+        {
+            return stock.build_from_events((stock, side), feature, &events, &pairs, side, report);
+        }
+        let fold = interior
             .map(|(_, at, n)| (at, n))
             .or_else(|| folded_line(stock.body, motion));
         if let Some((at, n)) = fold {
