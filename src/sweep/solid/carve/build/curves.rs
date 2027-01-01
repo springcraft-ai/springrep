@@ -140,6 +140,11 @@ impl Net<'_> {
                 form: ClosedForm::Meridian { .. },
                 ..
             } if moving::level_turn(r, &sh.motion).is_some() => None,
+            SheetMap::Graze {
+                surface: Surface::Cylinder(_),
+                form: ClosedForm::Circle,
+                ..
+            } => None,
             _ => return None,
         };
         let Motion::Turn {

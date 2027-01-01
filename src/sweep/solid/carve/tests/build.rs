@@ -2572,6 +2572,56 @@ mod event_tests {
     }
 
     #[test]
+    #[ignore = "extended transverse turn with direct intersection checks"]
+    fn a_short_rim_returns_to_the_barrel_across_a_fold() {
+        use crate::numeric::integrate;
+        let (b, r, h, l, travel) = (2_f64, 0.6, 1.1, 0.4_f64, 0.6);
+        let mut rod = cylinder(
+            &Frame::WORLD.translated(V::new(b, 0.7, -l)),
+            r,
+            h + l,
+            "rod",
+        )
+        .unwrap();
+        let frame = crate::math::Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., 0.37);
+        rod.transform(&frame);
+        // Slice at y = 0.7 + r sin(t). At the far wall q = b + r cos(t)
+        // each radius u from q to hypot(q,l) visits both arms. Their
+        // angular intervals merge since travel > 2 atan(l/b).
+        // Integrate the gap 2 acos(q/u) with area element u du.
+        let gap = |q: f64| (q * q + l * l) * l.atan2(q) - q * l;
+        let both = |f: &mut dyn FnMut(f64) -> f64| 2. * integrate(f, 0., PI / 2., tol::LINEAR);
+        let volume = PI * r * r * (h + l)
+            + both(&mut |t| {
+                let w = r * t.cos();
+                w * (travel * (4. * b * w + h * h) / 2. + gap(b + w))
+            });
+        // The short rim contributes only the gap at its radius.
+        // At either axial extremum the same section has zero width.
+        let area = TAU * r * (r + h)
+            + travel * h * h
+            + 2. * gap(b)
+            + both(&mut |t| {
+                let c = t.cos();
+                let q = b + r * c;
+                r * (travel * (b - r * c + q.hypot(h * c)) + 2. * l.atan2(q) * q.hypot(l * c))
+            });
+        for to in [travel, -travel] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: frame.vector(V::Y),
+                from: 0.,
+                to,
+            };
+            let result = replay(&Ctx::NONE, &rod, &motion).unwrap();
+            sound(&result);
+            assert!((measure::volume(&result) / volume - 1.).abs() < 1e-7);
+            assert!((measure::area(&result) / area - 1.).abs() < 1e-7);
+            check_intersections(&result, &rod, &motion, measure::volume(&rod));
+        }
+    }
+
+    #[test]
     fn opposite_rims_leave_a_gap_short_of_half_a_turn() {
         use crate::numeric::integrate;
         let (h, r, gap) = (2.0_f64, 1.0_f64, 0.1_f64);
