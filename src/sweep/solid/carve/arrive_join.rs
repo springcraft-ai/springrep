@@ -161,7 +161,10 @@ impl Net<'_> {
                     return Some((w, path));
                 }
                 let q = std::array::from_fn(|k| z.q[k].lerp(w.q[k], 0.5));
-                let mid = self.onto(sys, q, &[(i, Con::Tau((t + end) * 0.5))])?;
+                // Use the same displacement from the join as the
+                // fitter. Subtracting positions here can put the last
+                // trace samples off the branch the fitter follows.
+                let mid = self.across_mid(sys, [a, b], i, (t + end) * 0.5, &w, q)?;
                 let cs = self.contacts(sys, &mid)?;
                 if (cs[i].tau - end) * (cs[i].tau - t) >= 0.
                     || mid.p.dist(w.p) >= z.p.dist(w.p)

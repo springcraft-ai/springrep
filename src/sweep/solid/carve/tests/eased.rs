@@ -330,6 +330,23 @@ fn a_carved_bar_with_a_rounded_spline_edge_holds_it_and_is_bounded_by_its_reach(
 }
 
 #[test]
+#[ignore = "extended solid sweep regression"]
+fn a_tangent_cap_join_survives_rounding_of_the_turn_and_fillet() {
+    let sweep = |angle, radius| {
+        let body = rounded_bar_of(1., radius);
+        let swept = crate::sweep::solid(&body, &tumble(angle), "sw").unwrap();
+        assert!(crate::check::check(&swept).is_empty());
+        measure::area_and_volume(&swept)
+    };
+    let (area, volume) = sweep(40., 0.3);
+    for (angle, radius) in [(40_f64.next_up(), 0.3), (40., 0.3_f64.next_up())] {
+        let (a, v) = sweep(angle, radius);
+        assert!((a / area - 1.).abs() < 1e-8);
+        assert!((v / volume - 1.).abs() < 1e-8);
+    }
+}
+
+#[test]
 #[ignore = "about 1 s: a vault on an elliptic wall, carved at 1/32 and 1/64"]
 fn a_carved_vault_on_an_ellipse_holds_it_and_is_bounded_by_its_reach() {
     proved_along(&vault(), &tumble(40.0), &TAUS);
