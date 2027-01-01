@@ -2335,6 +2335,20 @@ mod event_tests {
                 + integrate(&mut missing, 0.34_f64.sqrt(), 0.6, tol::LINEAR));
         let full = PI * 1.5 * (0.36 + 0.18 + 0.09) / 3. + 1.5 * 0.9 * 4.5 * 2.;
         volume_within(&swept, full - deficit, tol::LINEAR);
+        // The uncut sweep has the same outer radius and height. The
+        // witness must still see the missing cut near the final pose.
+        let filled = replay(&Ctx::NONE, &cone, &motion).unwrap();
+        let short = super::super::super::tracks::spans(&body)
+            .map(|(_, span)| span)
+            .fold(f64::INFINITY, f64::min);
+        let err = moved(&Ctx::NONE, &body, &motion, &mut |stock| {
+            stock.hold(&filled, short / (2. * 3f64.sqrt()), &mut Report::default())
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("disagrees with the carve"),
+            "{err}"
+        );
     }
 
     #[test]
