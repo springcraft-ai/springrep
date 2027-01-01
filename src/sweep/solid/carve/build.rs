@@ -1477,7 +1477,9 @@ impl<'a> Stock<'a> {
             let mut names = BTreeSet::new();
             for &s in &on {
                 let sh = &net.sheets[s];
-                if let (Owner::Face(f), SheetMap::Cap { .. }) = (sh.owner, &sh.map) {
+                if let (Owner::Face(f), SheetMap::Cap { .. }) = (sh.owner, &sh.map)
+                    && !(net.full_cycle() && net.plane_owner(s))
+                {
                     names.extend(self.body.face(f).names.iter().cloned());
                 } else {
                     names.insert(FaceName::new(name, FaceName::SIDE));
@@ -1904,13 +1906,15 @@ impl Chart {
             return None;
         };
         let tw = sh.motion.steady()?;
-        let axis = t.frame.z;
+        let aligned = moving::level_turn(t, &sh.motion);
+        let axis = aligned.unwrap_or(t.frame.z);
         // Use the same level test as the traced meridians. The
         // cylinder's time coordinate below projects out precisely
         // the axial displacement bounded by level_slide.
-        if tw.omega.cross(axis) != Vec3::ZERO
-            || (tw.v.dot(axis) != 0.
-                && !matches!(sh.motion, Motion::Slide(d) if moving::level_slide(t, d)))
+        if aligned.is_none()
+            && (tw.omega.cross(axis) != Vec3::ZERO
+                || (tw.v.dot(axis) != 0.
+                    && !matches!(sh.motion, Motion::Slide(d) if moving::level_slide(t, d))))
         {
             return None;
         }

@@ -2423,7 +2423,9 @@ impl Net<'_> {
             let o = t.frame.origin;
             let velocity = tw.at(o);
             let travel = tw.omega.norm();
-            let spherical = self.flat_parallel(s).is_none();
+            let aligned = crate::sweep::solid::moving::level_turn(t, self.carve.motion);
+            let closed = self.full_cycle() && aligned.is_some();
+            let spherical = !closed && self.flat_parallel(s).is_none();
             // At exactly one diameter the two end disks touch at
             // a single point. Every chord parallel to the slide
             // is then covered, including the longest one. No inner
@@ -2454,6 +2456,14 @@ impl Net<'_> {
                 }
                 let width = 2. * (t.major.atan2(d) + (t.minor / d.hypot(t.major)).asin());
                 if width + tol::ANGULAR >= travel.min(TAU - travel) {
+                    continue;
+                }
+            } else if closed {
+                // Each extremum of distance to the turn axis
+                // traces a full circle. The two intervening arcs
+                // cover the same annulus, with no end cap.
+                let d = velocity.norm() / travel;
+                if (d - t.major).abs() <= t.minor + tol::LINEAR || 2. * d <= tol::LINEAR {
                     continue;
                 }
             } else if travel == 0. {
@@ -2497,6 +2507,9 @@ impl Net<'_> {
                 self.faces[f].surface.project(y).y
             } else {
                 let mut frame = t.frame;
+                if closed && let Some(k) = aligned {
+                    frame = crate::math::Frame::new(o, k, frame.x)?;
+                }
                 frame.origin = o + frame.z * (t.minor * sign);
                 sh.map = SheetMap::Cap {
                     surface: Surface::Plane(crate::geom::Plane { frame }),
@@ -2513,6 +2526,9 @@ impl Net<'_> {
             for mut cv in self.curves.clone() {
                 match cv.sys {
                     Sys::On(a, Con::Tau(end)) if a == s => {
+                        if closed {
+                            continue;
+                        }
                         // A first harmonic on the circle has only two rate
                         // zeros. Between them the cap is on the outer rim
                         // when it faces away from the travel. On the other
