@@ -192,7 +192,7 @@ impl Net<'_> {
             _ => return None,
         };
         let axis = axis.unit()?;
-        let line = match &sh.map {
+        let mut line = match &sh.map {
             SheetMap::Edge {
                 curve: Curve::Line(line),
             } => line.clone(),
@@ -211,7 +211,17 @@ impl Net<'_> {
             _ => return None,
         };
         if line.dir.cross(axis) != Vec3::ZERO {
-            return None;
+            // A rigid placement can round the edge and axis in
+            // different directions. The transverse drift is linear
+            // in the edge parameter, and the motion preserves it.
+            let aligned = axis * line.dir.dot(axis);
+            let drift = line.dir.dist(aligned);
+            if drift > crate::sweep::solid::motion::ROUNDED * line.dir.norm()
+                || drift * sh.lo.y.abs().max(sh.hi.y.abs()) > FIT
+            {
+                return None;
+            }
+            line.dir = aligned;
         }
         let d = line.origin - origin;
         let radius = d.cross(axis).norm();
