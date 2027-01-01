@@ -158,6 +158,16 @@ pub(crate) struct Section {
 const SAMPLES: usize = 512;
 
 impl Section {
+    /// A turn about the section axis leaves both meridian coordinates
+    /// unchanged. Subtract that rotation from a unit angular velocity
+    /// about `axis` through `pivot`. The remaining speed is bounded by
+    /// the axis chord times the distance to the pivot (constant through
+    /// the turn), plus the pivot's distance to the section axis.
+    pub(crate) fn turn_speed(&self, p: Point3, pivot: Point3, axis: Vec3) -> f64 {
+        let chord = (axis - self.axis).norm().min((axis + self.axis).norm());
+        chord * p.dist(pivot) + (pivot - self.origin).cross(self.axis).norm()
+    }
+
     /// The section of `body` where every face is a plane square to one axis, or a cylinder, cone,
     /// sphere or torus about it; else `None`.
     pub(crate) fn of(body: &Brep) -> Option<Section> {
