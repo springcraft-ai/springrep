@@ -53,6 +53,17 @@ impl Net<'_> {
             } => (ball.frame.origin, ball.radius),
             SheetMap::Graze {
                 surface: Surface::Torus(r),
+                form: ClosedForm::Meridian { .. },
+                ..
+            } if moving::level_turn(r, &sh.motion).is_some() => {
+                // At tube angle zero the generator lies on the
+                // outer equator, one tube radius beyond the core.
+                let (_, equator) = sh.generator(Vec2::new(t, 0.))?;
+                let radial = (equator - r.frame.origin).unit()?;
+                (r.frame.origin + radial * r.major, r.minor)
+            }
+            SheetMap::Graze {
+                surface: Surface::Torus(r),
                 form: ClosedForm::Parallel { half },
                 ..
             } if moving::diameter_turn(r, &sh.motion).is_some() => (
@@ -119,8 +130,17 @@ impl Net<'_> {
             return None;
         };
         let sh = &self.sheets[s];
-        let SheetMap::Edge { curve } = &sh.map else {
-            return None;
+        let curve = match &sh.map {
+            SheetMap::Edge { curve } => Some(curve),
+            // The twist of a turn is constant in body coordinates.
+            // A fixed angle on the grazing meridian therefore names
+            // one material point for the entire orbit.
+            SheetMap::Graze {
+                surface: Surface::Torus(r),
+                form: ClosedForm::Meridian { .. },
+                ..
+            } if moving::level_turn(r, &sh.motion).is_some() => None,
+            _ => return None,
         };
         let Motion::Turn {
             origin,
@@ -139,7 +159,7 @@ impl Net<'_> {
             // Check the lift along the entire trace below.
             Con::Part(f, true)
                 if matches!((curve,&self.faces[f].surface),
-                (Curve::Circle(r),Surface::Cylinder(c)) if r.frame.z.cross(c.frame.z)==Vec3::ZERO
+                (Some(Curve::Circle(r)),Surface::Cylinder(c)) if r.frame.z.cross(c.frame.z)==Vec3::ZERO
                 && axis.cross(c.frame.z).norm()>tol::ANGULAR) =>
             {
                 nodes.first()?.q[0].y
@@ -149,7 +169,7 @@ impl Net<'_> {
                 // On a straight trim of a plane the normal rate is
                 // affine in the line parameter. Its isolated root
                 // therefore travels on a single circle.
-                let (Curve::Line(l), Surface::Plane(plane)) = (curve, &self.faces[f].surface)
+                let (Curve::Line(l), Surface::Plane(plane)) = (curve?, &self.faces[f].surface)
                 else {
                     return None;
                 };
@@ -183,8 +203,8 @@ impl Net<'_> {
         for n in nodes {
             let q = n.q[0];
             if q.y != v
-                && !matches!(curve, Curve::Circle(c) if (q.y-v).abs()*c.radius <= FIT)
-                && !matches!((on, curve), (Con::Rate(_), Curve::Line(l)) if (q.y-v).abs()*l.dir.norm() <= FIT)
+                && !matches!(curve, Some(Curve::Circle(c)) if (q.y-v).abs()*c.radius <= FIT)
+                && !matches!((on, curve), (Con::Rate(_), Some(Curve::Line(l))) if (q.y-v).abs()*l.dir.norm() <= FIT)
             {
                 return None;
             }
