@@ -468,9 +468,10 @@ impl Net<'_> {
             let period = *self.extra.get(&h)?;
             return self.members.get(&h)?.iter().find_map(|&m| {
                 let (lo, hi) = self.domain_of_strip(m);
-                // With zero pitch the finite time interval distinguishes
-                // the lifts, including either end of a complete turn.
-                let turns = if period.y == 0. {
+                // A partial turn has at most one lift in the member's
+                // unit time interval. For longer screws use the height
+                // interval, which must then be shorter than one pitch.
+                let turns = if period.y == 0. || period.x.abs() > 1. {
                     (((lo.x + hi.x) * 0.5 - t) / period.x).round()
                 } else {
                     (((lo.y + hi.y) * 0.5 - v) / period.y).round()
