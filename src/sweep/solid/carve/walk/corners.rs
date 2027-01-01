@@ -189,6 +189,9 @@ impl Net<'_> {
         for i in 0..contacts.len() {
             let c = contacts[i];
             for &s in self.members.values().flatten() {
+                if self.full_cycle() && self.orbit_strip(s) {
+                    continue;
+                }
                 let sh = &self.sheets[s];
                 let Some(q) = self.inverse(s, c.tau, c.y, None) else {
                     continue;

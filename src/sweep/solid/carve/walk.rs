@@ -1715,6 +1715,26 @@ impl Net<'_> {
     ) -> Result<()> {
         let mut todo = vec![];
         self.orbit_seeds(&mut todo)?;
+        // A complete orbit can have no change of owner to seed it.
+        // Start both rims of the representative finite strip.
+        if self.full_cycle() {
+            for i in 0..self.verts.len() {
+                let v = &self.verts[i];
+                if !v
+                    .edges
+                    .iter()
+                    .filter_map(|&e| self.edge_sheet(e))
+                    .any(|s| self.orbit_strip(s) && self.home(s) == s)
+                {
+                    continue;
+                }
+                let y = v.p;
+                let p = self.carve.pose(0.).point(y);
+                if self.event_exposed(p, y)? {
+                    self.corner(p, vec![Contact { tau: 0., y }], &mut todo);
+                }
+            }
+        }
         self.start_triples(&mut todo)?;
         self.rim_crossings(&mut todo)?;
         for &(tau, y) in events {
@@ -1748,6 +1768,13 @@ impl Net<'_> {
         self.fixed_rims();
         self.cut_at_corners()?;
         self.drop_hidden();
+        // A time cut between two parts of the same angular chart
+        // lies inside the strip. Keep every cut with a distinct neighbour.
+        let home = |s: usize| self.charts[s].map_or(s, |(h, _, _)| h);
+        self.curves.retain(|c| {
+            !matches!(c.beside.as_slice(), &[a,b] if matches!(c.sys,Sys::On(_, Con::Tau(_)))
+                && home(a)==home(b) && self.extra.get(&a).is_some_and(|p|p.y==0.))
+        });
         self.periodic_vertices();
         Ok(())
     }
@@ -2747,14 +2774,14 @@ impl Net<'_> {
         // For two fixed-axis turns A and B, if B has one full turn
         // then B(t+1)A(t+1)=B(t)A(t)S, with S the fixed travel of A.
         // The boundary permutation below must realize S on the body.
-        let Motion::Then(inner, outer) = m else {
-            return None;
-        };
-        let (Motion::Turn { .. }, Motion::Turn { from, to, .. }) = (&**inner, &**outer) else {
-            return None;
-        };
-        if (to - from).abs() != std::f64::consts::TAU {
-            return None;
+        // For a single turn the travel itself must permute the boundary.
+        match m {
+            Motion::Turn { .. } => {}
+            Motion::Then(inner, outer)
+                if matches!((&**inner, &**outer),
+                (Motion::Turn { .. }, Motion::Turn { from, to, .. })
+                if (to-from).abs() == std::f64::consts::TAU) => {}
+            _ => return None,
         }
         let (a, b) = (self.carve.pose(0.), self.carve.pose(1.));
         let mut perm = vec![];
