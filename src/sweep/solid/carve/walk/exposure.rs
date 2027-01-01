@@ -135,11 +135,17 @@ impl Net<'_> {
         // the ball's section by the plane instead.
         let d = (center - p.frame.origin).dot(p.frame.z);
         let foot = center - p.frame.z * d;
-        if radius <= d.abs() {
+        // Near tangency a small error in either length can change
+        // the section radius by much more. Shrink the ball and
+        // increase the plane offset before taking the square root.
+        let round = ROUNDED
+            * (origin.norm() + center.norm() + p.frame.origin.norm() + radius + self.carve.size);
+        let radius = radius - round;
+        let offset = d.abs() + round;
+        if radius <= offset {
             return false;
         }
-        let limit = ((radius - d.abs()) * (radius + d.abs())).sqrt();
-        let round = ROUNDED * radius.max(self.carve.size);
+        let limit = ((radius - offset) * (radius + offset)).sqrt();
         let within = |v: Point3| v.dist(foot) + round < limit;
         self.faces
             .iter()
@@ -156,7 +162,7 @@ impl Net<'_> {
                         let inset = |a: Point3, b: Point3| {
                             within(a)
                                 || (length > FIT
-                                    && a.dist(foot) <= limit + FIT / 2.
+                                    && a.dist(foot) + round <= limit + FIT / 2.
                                     && within(a.lerp(b, FIT / (2. * length))))
                         };
                         inset(x, y) && inset(y, x)
