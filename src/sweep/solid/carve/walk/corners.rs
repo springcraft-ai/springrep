@@ -357,7 +357,7 @@ impl Net<'_> {
             }
         }
         for (sys, q) in candidates {
-            if self.inner_time_cut(sys) {
+            if self.inner_time_cut(sys) || self.shared_zone_crossing(sys) {
                 continue;
             }
             if let Some((w, ways)) =
@@ -679,6 +679,7 @@ impl Net<'_> {
             .map(|c| {
                 !hidden(c)
                     && !self.covered_rim(c)
+                    && !self.covered_zone_cut(c)
                     && !self.covered_vertex(c)
                     && !self.beyond_polygon(c.sys)
                     && !self.beyond_cap(c)
