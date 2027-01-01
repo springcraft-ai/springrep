@@ -1519,12 +1519,18 @@ impl<'a> Stock<'a> {
             rep.unresolved = net.unresolved;
             net.plane_owners()?;
             net.union_orbits()?;
-            net.ensure_exposed()?;
             rep.seconds[0] = lap(&mut clock);
-            rep.curves = net.curves.iter().map(|c| net.title(c.sys)).collect();
-            let plan = stock.close_curves(net, rep)?;
-            rep.seconds[1] += lap(&mut clock);
-            stock.assemble(plan, name, rep)?
+            if net.curves.is_empty() && net.whole_caps {
+                // No contact divides any cap. Keep the complete
+                // incident loops and names, including chart seams.
+                stock.body.clone()
+            } else {
+                net.ensure_exposed()?;
+                rep.curves = net.curves.iter().map(|c| net.title(c.sys)).collect();
+                let plan = stock.close_curves(net, rep)?;
+                rep.seconds[1] += lap(&mut clock);
+                stock.assemble(plan, name, rep)?
+            }
         };
         original.hold(&solid, witness_side, rep)?;
 

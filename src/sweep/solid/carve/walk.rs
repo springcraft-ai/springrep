@@ -671,6 +671,8 @@ pub(super) struct Net<'a> {
     pub unresolved: usize,
     supports: Vec<(Vec3, f64)>,
     pub faces: Vec<FaceRec>,
+    /// Every cap is held, including its finite boundary.
+    pub(super) whole_caps: bool,
     pub edges: Vec<EdgeRec>,
     /// The face each seam lies in, or one of the two faces held in one surface that an edge parts.
     seams: HashMap<EdgeId, usize>,
@@ -896,7 +898,6 @@ impl<'a> Net<'a> {
         side: f64,
     ) -> Result<Net<'a>> {
         let mut sheets = sheets.into();
-        let fixed = super::events::fixed_boundary(body, carve.motion);
         let mut faces: Vec<FaceRec> = Vec::new();
         for id in body.face_ids() {
             let f = body.face(id);
@@ -999,6 +1000,7 @@ impl<'a> Net<'a> {
             }
         }
         let vids: Vec<_> = body.vertex_ids().collect();
+        let whole_caps = faces.iter().all(|f| f.held) && Self::keeps_trims(body, carve.motion);
         let supports = if body
             .edge_ids()
             .all(|e| matches!(body.edge(e).curve.as_ref(), Some(Curve::Line(_))))
@@ -1048,7 +1050,7 @@ impl<'a> Net<'a> {
                         })
                 };
                 if body.edge_uses(id).iter().all(ball)
-                    || fixed
+                    || whole_caps
                     || super::events::mapped_ball(body, carve.motion).is_some()
                 {
                     continue;
@@ -1164,7 +1166,7 @@ impl<'a> Net<'a> {
                     }
                 }
             }
-            if faces[fa].held && faces[fb].held && !flows && !fixed {
+            if faces[fa].held && faces[fb].held && !flows && !whole_caps {
                 return Err(unsupported(
                     "an edge that slides along itself, between two faces held in their own surfaces",
                 ));
@@ -1314,6 +1316,7 @@ impl<'a> Net<'a> {
             reaches: std::cell::Cell::new(0),
             unresolved: 0,
             faces,
+            whole_caps,
             edges,
             seams,
             rooms: vec![Default::default(); verts.len()],
@@ -1337,6 +1340,45 @@ impl<'a> Net<'a> {
             }
         }
         Ok(net)
+    }
+
+    // Motion::keeps has checked each held support. Also bound its
+    // displacement over the actual extent of the cap and test its
+    // physical trims. A spherical pole or a seam is only a chart cut.
+    fn keeps_trims(body: &Brep, motion: &crate::sweep::Motion) -> bool {
+        let crate::sweep::Motion::Turn { origin, axis, .. } = *motion else {
+            return false;
+        };
+        let Some(k) = axis.unit() else { return false };
+        let bounds = crate::measure::bbox(body);
+        // At equal angles the quaternion difference is bounded by
+        // the chord between the axes. Acting on a point costs twice
+        // that times its reach, plus twice the transverse pivot shift.
+        let aligned = |z: Vec3, pivot: Point3| {
+            let gap = (k - z).norm().min((k + z).norm());
+            let reach = pivot.dist(bounds.center()) + bounds.diagonal() / 2.;
+            gap <= tol::ANGULAR
+                && 2. * ((pivot - origin).cross(k).norm() + gap * reach) <= tol::LINEAR
+        };
+        let coaxial = |f: &Frame| aligned(f.z, f.origin);
+        body.face_ids().all(|id| match &body.face(id).surface {
+            Surface::Plane(p) => aligned(p.frame.z, origin),
+            Surface::Sphere(s) => aligned(k, s.frame.origin),
+            Surface::Cylinder(c) => coaxial(&c.frame),
+            Surface::Cone(c) => coaxial(&c.frame),
+            Surface::Torus(t) => coaxial(&t.frame),
+            _ => false,
+        }) && body.edge_ids().all(|id| {
+            let edge = body.edge(id);
+            match &edge.curve {
+                None => body.edge_uses(id).iter().all(|&c| matches!(body.face(body.coedge_face(c)).surface, Surface::Sphere(_)))
+                    || aligned(k, body.vertex(edge.start).point),
+                Some(c) => {
+                    matches!(body.edge_uses(id), [a,b] if body.coedge_face(*a) == body.coedge_face(*b))
+                        || matches!(c, Curve::Circle(c) if coaxial(&c.frame))
+                }
+            }
+        })
     }
 
     /// Finds each sheet's face or edge, and each face's and edge's sheets.
