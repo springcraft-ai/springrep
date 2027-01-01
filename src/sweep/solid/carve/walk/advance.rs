@@ -55,10 +55,7 @@ impl Net<'_> {
             // diameter twice the distance to the turn axis.
             return Ok((vec![start], Stop::None));
         }
-        if let Sys::On(s, Con::Part(f, _)) = sys
-            && self.edge_of(s).is_none()
-            && !(self.face_of(s) == Some(f) && self.ruling_fold(f).is_some())
-        {
+        if matches!(sys, Sys::On(s, Con::Part(..)) if self.edge_of(s).is_none()) {
             return Err(self.lost(
                 sys,
                 &start,

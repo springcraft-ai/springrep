@@ -234,6 +234,14 @@ impl Net<'_> {
     // owns the line; the two tangent surfaces give no second curve.
     pub(super) fn folded_contact(&self, sys: Sys) -> bool {
         match sys {
+            // The circle and ruling meet at a fixed material point.
+            // Fold::plane adds its full orbit once, with the two time
+            // cuts as endpoints. The bend vanishes all along it.
+            Sys::On(s, Con::Part(f, ruling)) => {
+                self.face_of(s) == Some(f)
+                    && self.factor(s) == Some(!ruling)
+                    && self.ruling_fold(f).is_some()
+            }
             Sys::On(s, Con::Tau(t)) if t == 0. || t == 1. => self.covered_fold_cut(s, t),
             Sys::Cross(a, b) => [(a, b), (b, a)].into_iter().any(|(s, t)| {
                 matches!(self.sheets[s].map, SheetMap::Cap { .. })
