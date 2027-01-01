@@ -1705,6 +1705,44 @@ mod event_tests {
     use super::*;
     use crate::{check, math::Frame, primitive::block};
 
+    #[test]
+    fn an_angular_chart_closes_only_after_the_last_gap() {
+        use std::f64::consts::PI;
+        let rectangle = block(
+            &Frame::WORLD.translated(V::new(-1., -0.5, 0.)),
+            V::new(2., 1., 2.),
+            "bar",
+        )
+        .unwrap();
+        let rod = crate::primitive::cylinder(&Frame::WORLD.translated(-2. * V::Z), 1., 4., "rod")
+            .unwrap();
+        // The longer gap between rectangle corners subtends the
+        // long side. The two end disks of the rod exchange at pi.
+        for (body, axis, angle, radius) in [
+            (&rectangle, V::Z, 2. * 2_f64.atan(), 1_f64.hypot(0.5)),
+            (&rod, V::X, PI, 2_f64.hypot(1.)),
+        ] {
+            for sign in [-1., 1.] {
+                let closes = |origin, travel| {
+                    let motion = Motion::Turn {
+                        origin,
+                        axis,
+                        from: 0.,
+                        to: sign * travel,
+                    };
+                    covered_turn(&Ctx::NONE, body, &motion).unwrap().is_some()
+                };
+                let gap = tol::LINEAR / radius;
+                assert!(!closes(V::ZERO, angle - gap));
+                assert!(closes(V::ZERO, angle));
+                assert!(closes(V::ZERO, angle + gap));
+                // Moving the pivot breaks equality of the extreme
+                // radii or separates the two disk centers.
+                assert!(!closes(V::new(tol::LINEAR, 0., tol::LINEAR), angle));
+            }
+        }
+    }
+
     fn oblate(a: f64, c: f64) -> Brep {
         use crate::{
             math::Vec2,
