@@ -2915,6 +2915,17 @@ body frame. It expands the test radius by the edge tolerance and the distance th
 center can travel to the midpoint between samples, bounded by the inverse speed.
 Only if all these balls miss the edge's box can the cell stop refining for that edge.
 
+Zero depth at every placement can also occur inside the sweep. For example,
+when a turn axis lies in an end disk, the disk touches points on the axis
+throughout the turn. At an interior point of the disk, the input fills a
+half ball up to the nearest other supporting surface. Two placements half
+a turn apart fill complementary halves. The check requires a point on the
+finite face and bounds the plane offset plus the effect of its tilt over
+the ball by `FIT`. It caps the radius at the cell half diagonal, subtracts
+the sample's distance from the axis and the linear tolerance, and checks
+the result's signed depth against that remaining radius. A shorter turn
+or a point on the rim gives no such interior bound.
+
 For a straight slide of a convex polyhedron, a single long edge can exhaust the
 trace step budget at the shortest span. In that case the tracer can use the median
 span if an [independent hull check](../src/sweep/solid/carve/witness/hull.rs)
