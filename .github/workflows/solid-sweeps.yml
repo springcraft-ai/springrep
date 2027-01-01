@@ -41,6 +41,11 @@ jobs:
           cargo test --release --locked --lib -- --ignored --test-threads=1 \
             sweep::solid::carve::events:: sweep::solid::carve::tests::build::event_tests:: \
             sweep::solid::carve::tests::graze:: sweep::solid::carve::tests::eased::
+      - name: Run active solid regressions without shortcuts
+        if: matrix.suite == 'contacts'
+        env:
+          SPRINGREP_TRACE_ONLY: '1'
+        run: cargo test --release --locked --lib sweep::solid::tests:: -- --test-threads=1
       - if: matrix.suite == 'reach'
         run: |
           cargo test --release --locked --lib -- --ignored --test-threads=1 \
