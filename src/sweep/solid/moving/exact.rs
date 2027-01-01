@@ -30,22 +30,16 @@ pub(in crate::sweep::solid) fn all_sheets(
     body: &Brep,
     motion: &Motion,
 ) -> Result<Option<Vec<ExactSheet>>> {
-    sheets(body, motion, false)
+    sheets(body, motion, true)
 }
 
-/// [`all_sheets`], those too parted at the knots of their faces ([`spline::breaks`]) that are graphs along
-/// one parameter of the whole face; `None` where that parts none. Whole, such a sheet has fewer sides, and
-/// is fitted where what its derivatives jump at a knot is little.
+/// Count the charts without splitting whole graphs at curvature jumps.
 #[cfg(test)]
-pub(in crate::sweep::solid) fn parted_sheets(
+pub(in crate::sweep::solid) fn unparted_sheets(
     body: &Brep,
     motion: &Motion,
 ) -> Result<Option<Vec<ExactSheet>>> {
-    let parted = |s: &ExactSheet| {
-        let of = s.solved();
-        of.is_some_and(|(b, _)| !b.steep && b.sides().next().is_some())
-    };
-    Ok(sheets(body, motion, true)?.filter(|s| s.iter().any(parted)))
+    sheets(body, motion, false)
 }
 
 /// The grazing sheets of a spline face, or an extrusion's, solved in the boxes of its funnel; `None`
