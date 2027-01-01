@@ -1385,6 +1385,7 @@ impl<'a> Stock<'a> {
             }
         }
         let found = net.halves().and_then(|mut halves| {
+            net.spherical_strips(&mut halves)?;
             net.periodic_strips(&mut halves)?;
             let regions = net.regions(&mut halves, &mut pieces)?;
             Ok((halves, regions))
