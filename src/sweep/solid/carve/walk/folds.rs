@@ -229,10 +229,27 @@ impl Fold {
 }
 
 impl Net<'_> {
+    // The plane of an extremal ruling touches the cylinder at
+    // either end along precisely that ruling. Its time cut already
+    // owns the line; the two tangent surfaces give no second curve.
+    pub(super) fn folded_contact(&self, sys: Sys) -> bool {
+        match sys {
+            Sys::On(s, Con::Tau(t)) if t == 0. || t == 1. => self.covered_fold_cut(s, t),
+            Sys::Cross(a, b) => [(a, b), (b, a)].into_iter().any(|(s, t)| {
+                matches!(self.sheets[s].map, SheetMap::Cap { .. })
+                    && self.factor(t) == Some(true)
+                    && self.face_of(s).is_some_and(|g| {
+                        self.face_of(t) == Some(g) && self.ruling_fold(g).is_some()
+                    })
+            }),
+            _ => false,
+        }
+    }
+
     // At the opposite time limit the near half of the short rim
     // enters material immediately. The far half re-enters at the
     // reflected point before the turn ends, by the gap bound below.
-    pub(super) fn covered_fold_cut(&self, s: usize, t: f64) -> bool {
+    fn covered_fold_cut(&self, s: usize, t: f64) -> bool {
         self.edge_of(s).is_some_and(|e| {
             self.edges[e].faces.iter().any(|&g| {
                 self.ruling_fold(g)
