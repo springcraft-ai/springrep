@@ -11,6 +11,39 @@ pub(super) struct Outer {
 }
 
 impl Net<'_> {
+    // A gap in a rim leaves a time cut from which the ordinary
+    // walk starts. Only add a seed when the finite strips at this
+    // height cover the whole period. Test in the home chart, where
+    // the representative strip already spans time zero to one.
+    pub(super) fn wrapped_rim(&self, edge: usize, vertex: usize) -> bool {
+        let Some(s) = self.edge_sheet(edge) else {
+            return false;
+        };
+        if !self.orbit_strip(s) || self.home(s) != s {
+            return false;
+        }
+        if self.full_cycle() {
+            return true;
+        }
+        let ed = &self.edges[edge];
+        let y = if ed.verts[0] == vertex {
+            ed.range.0
+        } else {
+            ed.range.1
+        };
+        let period = self.extra[&s].x.abs();
+        let mut starts = vec![0.];
+        for b in self.mates(s) {
+            let (lo, hi) = self.domain_of_strip(b);
+            if lo.y <= y && y <= hi.y {
+                starts.push(lo.x.rem_euclid(period));
+            }
+        }
+        starts.sort_by(f64::total_cmp);
+        starts.push(period);
+        starts.windows(2).all(|w| w[1] - w[0] <= 1.)
+    }
+
     // A contact may have two names: the two trims at a split rim, or
     // two generators of one cylinder crossing a cap at different times.
     // Compare only traces between the same corners on the same sheets.
