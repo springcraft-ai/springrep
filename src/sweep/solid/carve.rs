@@ -562,10 +562,11 @@ impl<'a> Carve<'a> {
         }
     }
 
-    // Only the depth walk can discount rotation along a parallel.
-    // Locating a material trim still needs the full point speed.
-    fn depth_speed(&self, c: Point3, span: (f64, f64)) -> f64 {
-        let speed = self.speed_over(c, span);
+    // A parallel of a revolved section has constant depth. Bound the
+    // remaining motion throughout the ball used by the label, including
+    // the walk from the centre to the wall. It must fit both the surface
+    // fit and the displacement at which a climb stops.
+    fn level_turn(&self, c: Point3, radius: f64) -> bool {
         if let Shape::Revolved(section) = &self.shape
             && let Motion::Turn {
                 origin,
@@ -575,12 +576,10 @@ impl<'a> Carve<'a> {
             } = *self.motion
             && let Some(k) = axis.unit()
         {
-            let drift = section.turn_speed(c, origin, k) * (to - from).abs() * RAISED;
-            if drift <= super::grazing::FIT {
-                return speed.min(drift);
-            }
+            let drift = section.turn_speed(c, radius, origin, k) * (to - from).abs() * RAISED;
+            return drift <= super::grazing::FIT.min(self.close(1.));
         }
-        speed
+        false
     }
 
     /// The cell of center `c` and half diagonal `r`, searched over the instants of `within`, which
@@ -600,7 +599,7 @@ impl<'a> Carve<'a> {
         let eta = 0.5 * r;
         let mut runs: Vec<Run> = Vec::new();
         for &(a, b) in within {
-            let s = self.depth_speed(c, (a, b));
+            let s = self.speed_over(c, (a, b));
             let bend = (self.steady.is_none())
                 .then(|| self.path(c, (a, b)).map(|d| d[1]))
                 .flatten();
@@ -909,7 +908,16 @@ impl<'a> Carve<'a> {
     fn peaks(&self, c: Point3, run: &Run, radius: f64) -> (Vec<Peak>, Vec<climb::At>) {
         // Keep the readings made for the slopes. The depths used to
         // bracket the peaks still come from the original cell walk.
-        let reads = &run.reads;
+        // The cell walk and trim refinement retain every read. Where
+        // all depths agree to climb precision, bracket the whole run
+        // once instead of climbing each rounding fluctuation separately.
+        let ends;
+        let reads = if run.reads.len() > 2 && self.level_turn(c, radius) {
+            ends = [run.reads[0], *run.reads.last().unwrap()];
+            &ends[..]
+        } else {
+            &run.reads[..]
+        };
         let samples: Vec<_> = reads.iter().map(|&(t, _)| self.at(c, t, radius)).collect();
         let n = reads.len();
         let between: Vec<bool> = (reads.windows(2))
