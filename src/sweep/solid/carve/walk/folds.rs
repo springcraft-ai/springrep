@@ -229,6 +229,18 @@ impl Fold {
 }
 
 impl Net<'_> {
+    // At the opposite time limit the near half of the short rim
+    // enters material immediately. The far half re-enters at the
+    // reflected point before the turn ends, by the gap bound below.
+    pub(super) fn covered_fold_cut(&self, s: usize, t: f64) -> bool {
+        self.edge_of(s).is_some_and(|e| {
+            self.edges[e].faces.iter().any(|&g| {
+                self.ruling_fold(g)
+                    .is_some_and(|fold| fold.rim == s && t != fold.end)
+            })
+        })
+    }
+
     pub(super) fn folded_planes(&mut self) -> Result<()> {
         let Some((g, fold)) =
             (0..self.faces.len()).find_map(|g| self.ruling_fold(g).map(|f| (g, f)))
