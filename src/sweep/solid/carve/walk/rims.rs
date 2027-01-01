@@ -11,6 +11,58 @@ struct End {
 }
 
 impl Net<'_> {
+    // Intersect a circle with the plane through o normal to the unit
+    // vector n. The projected height is x cos u + y sin u - z.
+    pub(in super::super) fn section_angles(
+        c: &crate::geom::Circle,
+        o: Point3,
+        n: Vec3,
+        margin: f64,
+    ) -> Option<[f64; 2]> {
+        let x = c.frame.x.dot(n) * c.radius;
+        let y = c.frame.y.dot(n) * c.radius;
+        let z = (o - c.frame.origin).dot(n);
+        let r = x.hypot(y);
+        if r <= z.abs() + margin {
+            return None;
+        }
+        let angle = (z / r).acos();
+        let base = y.atan2(x);
+        Some([base - angle, base + angle])
+    }
+
+    // A notch can lie mostly on the hidden hemisphere. Its mean
+    // direction then puts the opposite pole on the exposed cap.
+    // Propose a pole from just the arcs on the exposed side, weighting
+    // their midpoints by length. The caller checks face membership.
+    pub(super) fn clipped_pole(&self, f: usize, o: Point3, w: Vec3) -> Option<Vec3> {
+        let mut sum = Vec3::ZERO;
+        for &e in &self.faces[f].edges {
+            let ed = &self.edges[e];
+            let Curve::Circle(c) = &ed.curve else {
+                return None;
+            };
+            let (a, b) = ed.range;
+            let mut cuts = vec![a, b];
+            if let Some(angles) = Self::section_angles(c, o, w, 0.) {
+                for angle in angles {
+                    let t = a + (angle - a).rem_euclid(std::f64::consts::TAU);
+                    if a < t && t < b {
+                        cuts.push(t);
+                    }
+                }
+            }
+            cuts.sort_by(f64::total_cmp);
+            for pair in cuts.windows(2) {
+                let v = ed.curve.eval((pair[0] + pair[1]) * 0.5) - o;
+                if v.dot(w) > 0. {
+                    sum += v * ((pair[1] - pair[0]) * c.radius);
+                }
+            }
+        }
+        sum.unit()
+    }
+
     // Radius is invariant under the turn. A complete cylindrical
     // wall lies in the convex hull of its end circles. Bound all
     // such walls by one coaxial cylinder and require every straight

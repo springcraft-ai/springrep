@@ -180,18 +180,9 @@ impl Net<'_> {
                 };
                 let o = ball.frame.origin;
                 let n = axis.unit()?.cross(o - origin).unit()?;
-                let x = c.frame.x.dot(n) * c.radius;
-                let y = c.frame.y.dot(n) * c.radius;
-                let z = (o - c.frame.origin).dot(n);
-                let r = x.hypot(y);
-                if r <= z.abs() + SAME {
-                    return None;
-                }
                 let t = nodes.first()?.q[0].y;
-                let angle = (z / r).acos();
-                let base = y.atan2(x);
                 let period = 2. * PI;
-                let root = [base - angle, base + angle]
+                let root = Self::section_angles(c, o, n, SAME)?
                     .map(|a| a + period * ((t - a) / period).round())
                     .into_iter()
                     .min_by(|a, b| (t - a).abs().total_cmp(&(t - b).abs()))?;
