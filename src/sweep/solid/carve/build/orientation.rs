@@ -547,7 +547,7 @@ impl Net<'_> {
         let curve = &self.curves[c];
         matches!(curve.sys, Sys::On(_, Con::Line { .. }))
             || (self.cycle.is_some()
-                && matches!(self.carve.motion,Motion::Turn{from,to,..} if (to-from).abs()==std::f64::consts::TAU)
+                && self.full_cycle()
                 && matches!(curve.sys, Sys::On(s,Con::Tau(0.)) if curve.beside.as_slice()==[s,s]))
     }
 

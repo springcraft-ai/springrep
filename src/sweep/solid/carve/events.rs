@@ -857,36 +857,6 @@ fn arc_remote(run: &Ctx, body: &Brep, a: Turn) -> crate::Result<Vec<[(f64, V); 2
     Ok(roots)
 }
 
-// A translated whole sphere is determined by its centre alone. For
-// circular travel the displacement is R(t)d-d, where d is the
-// starting radius vector. Rotation about centre-d has that same
-// displacement at the centre at every instant.
-fn circular_turn(body: &Brep, motion: &Motion) -> Option<Motion> {
-    let Motion::Translate {
-        path: crate::geom::Curve::Circle(c),
-        range: (a, b),
-    } = motion
-    else {
-        return None;
-    };
-    let mut faces = body.face_ids();
-    let face = body.face(faces.next()?);
-    let Surface::Sphere(ball) = &face.surface else {
-        return None;
-    };
-    if faces.next().is_some() || face.reversed {
-        return None;
-    }
-    let (sin, cos) = a.sin_cos();
-    let d = (c.frame.x * cos + c.frame.y * sin) * c.radius;
-    Some(Motion::Turn {
-        origin: ball.frame.origin - d,
-        axis: c.frame.z,
-        from: 0.,
-        to: b - a,
-    })
-}
-
 /// Discover contacts, build their exposed boundary and verify it against a fresh carve.
 pub(super) fn sweep(
     run: &Ctx,
@@ -1686,8 +1656,6 @@ fn construct(
     cuts_left: Option<usize>,
 ) -> crate::Result<Brep> {
     run.poll()?;
-    let circle = circular_turn(body, motion);
-    let motion = circle.as_ref().unwrap_or(motion);
     let (events, pairs) = contacts(run, body, motion)?;
     let side = event_side(body)?;
     moved(run, body, motion, &mut |stock| {
@@ -2498,33 +2466,6 @@ mod event_tests {
             assert!((crate::measure::volume(&result) - want).abs() < 1e-9 * want);
             assert!(report.removed <= want && want <= report.removed + report.wall);
             assert!(report.witness.centers.all > 0);
-        }
-    }
-
-    #[test]
-    fn circular_translation_preserves_the_whole_spheres_centre() {
-        let centre = V::new(1., 2., 3.);
-        let ball = crate::primitive::sphere(&Frame::WORLD.translated(centre), 1., "ball").unwrap();
-        for range in [(0.3, 1.2), (1.2, 0.3)] {
-            let motion = Motion::Translate {
-                path: crate::geom::Curve::Circle(crate::geom::Circle {
-                    frame: Frame::new(V::X, V::Y, V::X).unwrap(),
-                    radius: 5.,
-                }),
-                range,
-            };
-            assert!(circular_turn(&cube(), &motion).is_none());
-            let turn = circular_turn(&ball, &motion).unwrap();
-            for t in [0., 0.3, 0.5, 1.] {
-                assert!(
-                    motion
-                        .rate(t)
-                        .0
-                        .point(centre)
-                        .dist(turn.rate(t).0.point(centre))
-                        <= tol::LINEAR
-                );
-            }
         }
     }
 

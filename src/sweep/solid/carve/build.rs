@@ -1596,6 +1596,41 @@ impl Chart {
     // positive travel the velocity crossed with the outward radial
     // direction points down the axis, reversing the meridian angle.
     fn great_turn(sh: &ExactSheet) -> Option<(Surface, Self)> {
+        // At path angle theta, reflecting the circle's first vector
+        // as in `great_frame` gives cos(theta) along the radius and
+        // sign(travel) sin(theta) along the axis. The characteristic
+        // parameter subtracts from theta in this meridian.
+        if let Motion::Translate {
+            path: Curve::Circle(c),
+            range: (a, b),
+        } = &sh.motion
+            && let SheetMap::Graze {
+                surface: Surface::Sphere(ball),
+                form: ClosedForm::Great { pole, first },
+                ..
+            } = &sh.map
+            && *pole == c.frame.z
+            && *first == c.frame.x
+            && c.radius > ball.radius + tol::LINEAR
+            && a != b
+        {
+            let (sin, cos) = a.sin_cos();
+            let ray = c.frame.x * cos + c.frame.y * sin;
+            let frame = Frame::new(ball.frame.origin - ray * c.radius, c.frame.z, ray).ok()?;
+            let travel = b - a;
+            return Some((
+                Surface::Torus(crate::geom::Torus {
+                    frame,
+                    major: c.radius,
+                    minor: ball.radius,
+                }),
+                Self::Generator {
+                    origin: Vec2::new(0., travel.signum() * a),
+                    time: Vec2::new(travel, travel.abs()),
+                    across: Vec2::new(0., -travel.signum()),
+                },
+            ));
+        }
         let Motion::Turn {
             origin,
             axis,
@@ -2233,6 +2268,37 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn a_translated_spheres_grazing_circle_turns_on_a_torus() {
+        let center = Vec3::new(1., 2., 3.);
+        let ball = crate::primitive::sphere(&Frame::WORLD.translated(center), 1., "ball").unwrap();
+        for range in [(0.3, 1.2), (1.2, 0.3)] {
+            let motion = Motion::Translate {
+                path: Curve::Circle(crate::geom::Circle {
+                    frame: Frame::new(Vec3::X, Vec3::Y, Vec3::X).unwrap(),
+                    radius: 5.,
+                }),
+                range,
+            };
+            let sheets = moving::all_sheets(&ball, &motion).unwrap().unwrap();
+            let (sh, (surface, chart)) = sheets
+                .iter()
+                .find_map(|sh| Some((sh, Chart::great_turn(sh)?)))
+                .unwrap();
+            assert!(matches!(surface, Surface::Torus(_)));
+            for t in [0., 0.3, 0.5, 1.] {
+                let at = motion.rate(t).0.point(center);
+                for angle in [0., 1., 3., 5.] {
+                    let q = Vec2::new(t, angle);
+                    let uv = chart.to(q);
+                    let p = surface.eval(uv.x, uv.y);
+                    assert!(p.dist(sh.point(q).unwrap()) <= FIT);
+                    assert!((p.dist(at) - 1.).abs() <= FIT);
+                }
+            }
+        }
     }
 
     #[test]
