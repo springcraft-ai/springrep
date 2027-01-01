@@ -863,7 +863,8 @@ struct Work<'a> {
     /// Whether two branches of a face pair's intersection that cross to within the tolerance are
     /// taken where they are, passing each other ([`ssi::passing`]).
     apart: bool,
-    /// Whether there are any such branches, where `apart` asks.
+    /// Whether `apart` changes anything: there are such branches, or an edge that crosses a curve
+    /// at the ends of a dip.
     parted: bool,
 }
 
@@ -1693,7 +1694,9 @@ impl<'a> Work<'a> {
         self.take_facts(facts)?;
         self.meet()?;
         if self.apart && !self.parted {
-            return Err(Error::Numerical("no two branches pass each other".into()));
+            return Err(Error::Numerical(
+                "no two branches pass each other, and no edge dips".into(),
+            ));
         }
         self.ctx.poll()?;
         self.split_curves();
@@ -2290,27 +2293,29 @@ impl<'a> Work<'a> {
             // along the same one. With none there the edge only runs along the curve, as past a
             // touching point, and the hit is the meeting. A crossing known no closer than its
             // distance from the hit is no end of a dip: a curve that runs along the edge there
-            // crosses it anywhere.
-            let ends_dip = |x: Point3, sine: f64| x.dist(h.p) * sine > tol::LINEAR;
-            let mut ends = Vec::new();
-            for (q, tq, sine, ci) in met {
-                if !ends_dip(q, sine) {
-                    continue;
+            // crosses it anywhere. Branches taken to cross meet the edge at the hit alone.
+            if self.apart {
+                let ends_dip = |x: Point3, sine: f64| x.dist(h.p) * sine > tol::LINEAR;
+                let mut ends = Vec::new();
+                for (q, tq, sine, ci) in met {
+                    if !ends_dip(q, sine) {
+                        continue;
+                    }
+                    let across = self.bases[h.base].curve.as_ref().and_then(|curve| {
+                        let (lo, hi) = self.bases[h.base].range;
+                        let t = (2.0 * h.t - tq).clamp(lo, hi);
+                        let p = curve.eval(t);
+                        self.crossing(ci, Hit { p, t, ..h }, own)
+                    });
+                    let both = std::iter::once((q, tq, sine)).chain(across);
+                    ends.extend(both.map(|(x, t, sine)| (x, t, sine, ci)));
                 }
-                let across = self.bases[h.base].curve.as_ref().and_then(|curve| {
-                    let (lo, hi) = self.bases[h.base].range;
-                    let t = (2.0 * h.t - tq).clamp(lo, hi);
-                    let p = curve.eval(t);
-                    self.crossing(ci, Hit { p, t, ..h }, own)
-                });
-                let both = std::iter::once((q, tq, sine)).chain(across);
-                ends.extend(both.map(|(x, t, sine)| (x, t, sine, ci)));
-            }
-            if ends.iter().any(|x| x.1 < h.t) && ends.iter().any(|x| x.1 > h.t) {
-                let ends = ends
-                    .into_iter()
-                    .filter(|&(x, _, sine, ci)| ends_dip(x, sine) && !self.cut_at(ci, v, x));
-                crossed.extend(ends.map(|(x, _, sine, ci)| (x, sine, ci, h)));
+                if ends.iter().any(|x| x.1 < h.t) && ends.iter().any(|x| x.1 > h.t) {
+                    let ends = ends
+                        .into_iter()
+                        .filter(|&(x, _, sine, ci)| ends_dip(x, sine) && !self.cut_at(ci, v, x));
+                    crossed.extend(ends.map(|(x, _, sine, ci)| (x, sine, ci, h)));
+                }
             }
             placed.push((h, v));
         }
@@ -2320,6 +2325,7 @@ impl<'a> Work<'a> {
                 let v = self.vertex(p);
                 let own = edge_faces.get(&h.base).map_or(&[][..], Vec::as_slice);
                 self.known_along(v, sine, h.face, own);
+                self.parted = true;
             }
         }
         for (h, v) in placed {

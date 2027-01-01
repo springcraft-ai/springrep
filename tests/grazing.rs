@@ -620,14 +620,26 @@ fn a_groove_tangent_to_a_wall_runs_on_round_the_corner_past_a_slight_kink() {
     }
 }
 
-/// The block of [`round_beside_a_wall`] and a rod of radius `big` that touches its wall where the
-/// round leaves it, from the round's side, its axis parallel to the wall and `angle` off square to
-/// the round's; and the volume the two share.
+/// [`rod_through_a_wall`] with the block so high that the rod leaves it through its sides alone.
 fn rod_along_a_wall(inward: bool, r: f64, big: f64, k: f64, angle: f64) -> (Brep, Brep, f64) {
     let (rise, run) = angle.sin_cos();
-    // High enough for the rod to leave the block through its sides alone.
     let reach = (r + 3.0).max(3.6);
     let half = (reach * rise.abs() + big) / run + 1.0;
+    rod_through_a_wall(inward, r, big, k, angle, half)
+}
+
+/// The block of [`round_beside_a_wall`], twice `half` high, and a rod of radius `big` that touches
+/// its wall halfway up where the round leaves it, from the round's side, its axis parallel to the
+/// wall and `angle` off square to the round's; and the volume the two share.
+fn rod_through_a_wall(
+    inward: bool,
+    r: f64,
+    big: f64,
+    k: f64,
+    angle: f64,
+    half: f64,
+) -> (Brep, Brep, f64) {
+    let (rise, run) = angle.sin_cos();
     let block = round_beside_a_wall(inward, r, k, 2.0 * half);
     let axis = Vec3::new(run, 0.0, rise);
     let middle = Vec3::new(0.0, if inward { -big } else { big }, half);
@@ -638,14 +650,27 @@ fn rod_along_a_wall(inward: bool, r: f64, big: f64, k: f64, angle: f64) -> (Brep
     // the side. Over y = t² and y = 2·big − t² the roots at the rod's two ends are smooth.
     let (sin, cos) = k.sin_cos();
     let slice = |t: f64, y: f64| {
-        let high = 2.0 * (big * big - (big - y).powi(2)).max(0.0).sqrt() / run;
-        let round = (r * r - (r * cos - y).max(0.0).powi(2)).max(0.0).sqrt();
-        let long = if inward {
-            3.0 + r - round
+        let up = (big * big - (big - y).powi(2)).max(0.0).sqrt() / run;
+        let round = (r * r - (r * cos - y).max(0.0).powi(2)).max(0.0).sqrt() - r * sin;
+        let (x0, x1) = if inward {
+            (round, r - r * sin + 3.0)
         } else {
-            3.6 - r * sin + round
+            (-3.6, round)
         };
-        long * high * 2.0 * t
+        // Where the rod's upper and lower sides pass the block's top or bottom, they stop there:
+        // the integral along x of a side's height between the two is that of a parabola.
+        let slope = rise / run;
+        let side = |x: f64, up: f64| {
+            let z = half + x * slope + up;
+            let top = z.clamp(0.0, 2.0 * half);
+            top * (z - 0.5 * top) / slope
+        };
+        let area = if slope == 0.0 {
+            2.0 * up.min(half) * (x1 - x0)
+        } else {
+            side(x1, up) - side(x0, up) - side(x1, -up) + side(x0, -up)
+        };
+        area * 2.0 * t
     };
     let near = |t: f64| slice(t, t * t);
     let far = |t: f64| slice(t, 2.0 * big - t * t);
@@ -688,6 +713,32 @@ fn a_rod_at_an_angle_to_the_round_cuts_it_past_a_slight_kink() {
                         "inward {inward}, round {r}, rod {big}, kink {k}, at {angle} degrees"
                     );
                     assert_share(&block, &rod, shared, turns, &what);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_steep_rod_shares_its_part_of_a_block_past_a_slight_kink() {
+    // The rod leaves the block, 8 high, through its top and bottom. Its line dips through the round,
+    // and the branches are taken to cross within the dip: with vertices at the dip's two ends as
+    // well, the faces round the block's corner above did not pair off.
+    for (r, big) in [(3.0, 1.5), (3.0, 3.0)] {
+        for angle in [45.0, 55.0, 60.0, 65.0, 70.0, -60.0] {
+            for k in [1e-6, 1.5e-6, 2e-6, 3e-6] {
+                let (block, rod, shared) =
+                    rod_through_a_wall(false, r, big, k, f64::to_radians(angle), 4.0);
+                let all = measure::volume(&block) + measure::volume(&rod);
+                for got in [intersection(&block, &rod), intersection(&rod, &block)] {
+                    let what = format!("round {r}, rod {big}, kink {k}, at {angle} degrees");
+                    let got = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert!(check::check(&got).is_empty(), "{what}");
+                    let volume = measure::volume(&got);
+                    assert!(
+                        (volume - shared).abs() < 1e-9 * all,
+                        "{what}: {volume} against {shared}"
+                    );
                 }
             }
         }

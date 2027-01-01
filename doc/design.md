@@ -969,11 +969,13 @@ upright round leaves its wall at a kink of −1e-5 rad and so first bulges past 
 by 5e-11 mm, crossing it where the round starts and again 2e-5 mm on for a radius of 1 mm. A
 cylinder tangent to the wall meets the round in two branches, one through each of those points, and
 the line it touches the wall along, an edge of its solid, meets the round once, between the two. The
-hit is placed on the nearer branch, or on either. So where a curve crosses the edge farther from the
-hit than `LINEAR` over the sine between them, within which it is not known where it does,
-`place_hits` looks for a crossing as far to the hit's other side too, and each at which its curve is
-not split at a vertex already becomes one. Nearer, as where a blend's round leaves its wall at an
-edge and its curves run off along it, the crossing says nothing of a dip.
+hit is placed on the nearer branch, or on either. So where the branches are taken to pass each other
+(`Work::apart`) and a curve crosses the edge farther from the hit than `LINEAR` over the sine between
+them, within which it is not known where it does, `place_hits` looks for a crossing as far to the
+hit's other side too, and each at which its curve is not split at a vertex already becomes one.
+Nearer, as where a blend's round leaves its wall at an edge and its curves run off along it, the
+crossing says nothing of a dip. Branches taken to cross meet the edge at the hit alone: with vertices
+at the ends of the dip as well, the faces round a corner of a steep rod's cut did not pair off.
 
 So the order differs from Jackson's in four places: edge–face meetings are found before edge–edge
 ones but placed after face–face (a grazing meeting is placed where the face pair's curve crosses the
