@@ -227,6 +227,9 @@ fn a_turn_along_the_entire_boundary_preserves_the_solid() {
             cylinder(&frame, 1., 4., "drum").unwrap(),
             cone(&frame, 1., 0.5, 4., "taper").unwrap(),
             cone(&frame, 1., 0., 4., "point").unwrap(),
+            // The poles of this chart travel in circles about the
+            // turn axis, although the whole surface stays put.
+            sphere(&Frame::new(pivot, Vec3::Y, Vec3::X).unwrap(), 0.6, "ball").unwrap(),
         ] {
             body.transform(&t);
             let swept = solid(&body, &turn, "sw").unwrap();
