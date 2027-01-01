@@ -26,6 +26,9 @@ impl Net<'_> {
             return true;
         }
         let ed = &self.edges[edge];
+        let Curve::Line(line) = &ed.curve else {
+            return false;
+        };
         let y = if ed.verts[0] == vertex {
             ed.range.0
         } else {
@@ -35,7 +38,10 @@ impl Net<'_> {
         let mut starts = vec![0.];
         for b in self.mates(s) {
             let (lo, hi) = self.domain_of_strip(b);
-            if lo.y <= y && y <= hi.y {
+            // Use the same physical endpoint agreement as common_charts.
+            // In an inclined frame equal heights can project a few ulps
+            // apart. Distinct ends were required to be over SAME apart.
+            if (lo.y - y).max(y - hi.y) * line.dir.norm() <= FIT {
                 starts.push(lo.x.rem_euclid(period));
             }
         }
