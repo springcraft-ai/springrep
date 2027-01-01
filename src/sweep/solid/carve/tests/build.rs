@@ -2009,6 +2009,19 @@ mod event_tests {
             assert!((measure::area(&result) / area - 1.).abs() < 1e-7);
             check_intersections(&result, &body, &motion, measure::volume(&body));
         }
+        // The entire cut lies strictly inside one quadrant. At least
+        // one endpoint of a quarter turn supplies each missing point.
+        let motion = Motion::Turn {
+            origin: V::ZERO,
+            axis: V::Z,
+            from: 0.,
+            to: PI / 2.,
+        };
+        let whole = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&whole);
+        assert!((measure::volume(&whole) / (4. * PI * r.powi(3) / 3.) - 1.).abs() < 1e-7);
+        assert!((measure::area(&whole) / (4. * PI * r * r) - 1.).abs() < 1e-7);
+        check_intersections(&whole, &body, &motion, measure::volume(&body));
     }
 
     #[test]
@@ -2419,6 +2432,19 @@ mod event_tests {
         )
         .unwrap();
         let cut = crate::boolean::difference(&ring, &tool).unwrap();
+        // The cut misses the other three quadrants, so this turn
+        // restores every circular section of the original tube.
+        let turn = Motion::Turn {
+            origin: V::ZERO,
+            axis: V::Z,
+            from: 0.,
+            to: -PI / 2.,
+        };
+        let whole = replay(&Ctx::NONE, &cut, &turn).unwrap();
+        sound(&whole);
+        assert!((measure::volume(&whole) / (TAU * PI * 0.35 * 0.35) - 1.).abs() < 1e-7);
+        assert!((measure::area(&whole) / (TAU * TAU * 0.35) - 1.).abs() < 1e-7);
+        check_intersections(&whole, &cut, &turn, measure::volume(&cut));
         for t in [
             Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., -1.13),
             Transform::translation(V::X * 4.5),
