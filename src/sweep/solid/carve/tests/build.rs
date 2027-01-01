@@ -2665,12 +2665,13 @@ mod event_tests {
     #[test]
     #[ignore = "extended sweep with direct intersection checks"]
     fn a_radial_drum_sweeps_one_spherical_zone_in_either_direction() {
-        // When the inner disk contains the axis, the two flat
-        // faces are disks and the inner cylindrical wall disappears.
+        // When the axis meets the rod its two flat faces are disks.
+        // A shorter arm on the other side adds no outer wall.
         let pivot = V::new(-1., 3., 0.5);
-        for (angle, to) in [(0., TAU), (-1.13, -TAU)] {
+        for (angle, to, start) in [(0., TAU, 0.), (-1.13, -TAU, 0.), (0.37, TAU, -1.)] {
             let t = crate::math::Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., angle);
-            let mut rod = cylinder(&Frame::WORLD.translated(pivot), 1., 2., "rod").unwrap();
+            let frame = Frame::WORLD.translated(pivot + V::Z * start);
+            let mut rod = cylinder(&frame, 1., 2. - start, "rod").unwrap();
             rod.transform(&t);
             let motion = Motion::Turn {
                 origin: t.point(pivot + 0.5 * V::X),
@@ -2678,7 +2679,7 @@ mod event_tests {
                 from: 0.,
                 to,
             };
-            check_zone(&rod, &motion, 0., 2., 1.);
+            check_zone(&rod, &motion, start, 2. - start, 1.);
         }
         for (inner, length, r, from) in [(5., 0.5, 1., 0.3), (2., 1., 0.5, 0.)] {
             let outer = inner + length;
@@ -2699,11 +2700,12 @@ mod event_tests {
             }
         }
 
-        fn check_zone(body: &Brep, motion: &Motion, inner: f64, length: f64, r: f64) {
+        fn check_zone(body: &Brep, motion: &Motion, start: f64, length: f64, r: f64) {
+            let inner = start.max(0.);
             let b = replay(&Ctx::new(), body, motion)
                 .unwrap_or_else(|e| panic!("inner radius {inner}, motion {motion:?}: {e}"));
             assert_eq!(check::check(&b), []);
-            let outer = inner + length;
+            let outer = start + length;
             let radius = outer.hypot(r);
             let mut counts = [0; 3];
             for f in b.face_ids() {
