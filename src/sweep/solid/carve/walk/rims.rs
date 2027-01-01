@@ -11,6 +11,18 @@ struct End {
 }
 
 impl Net<'_> {
+    pub(super) fn ring_diameter(&self) -> Option<(Point3, Vec3, f64, f64)> {
+        let [f] = &self.faces[..] else { return None };
+        let Surface::Torus(r) = &f.surface else {
+            return None;
+        };
+        if f.out <= 0. || !f.edges.is_empty() {
+            return None;
+        }
+        let k = diameter_turn(r, self.carve.motion)?;
+        Some((r.frame.origin, k, r.major + r.minor, r.major - r.minor))
+    }
+
     // A cut in a held sphere leaves a latitude arc on the plane
     // of the cut. Require the rest of that latitude to be inside
     // the sphere face. The part still cut away after the turn is

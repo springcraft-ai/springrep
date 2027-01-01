@@ -51,6 +51,14 @@ impl Net<'_> {
                 form: ClosedForm::Great { .. },
                 ..
             } => (ball.frame.origin, ball.radius),
+            SheetMap::Graze {
+                surface: Surface::Torus(r),
+                form: ClosedForm::Parallel { half },
+                ..
+            } if moving::diameter_turn(r, &sh.motion).is_some() => (
+                r.frame.origin,
+                r.major + if *half { -r.minor } else { r.minor },
+            ),
             SheetMap::Edge {
                 curve: Curve::Circle(c),
             } if matches!(sh.motion, Motion::Slide(_) | Motion::Turn { .. }) => {
