@@ -33,7 +33,9 @@ jobs:
       # fixed regression verdict. Two rod intersections are known failures;
       # the three sliver tests still exceed the cell budget.
       - if: matrix.suite == 'solid'
-        run: cargo test --release --locked --lib -- --ignored --test-threads=1 sweep::solid::tests:: sweep::solid::trim::tests::
+        run: |
+          cargo test --release --locked --lib -- --ignored --test-threads=1 \
+            sweep::solid::tests:: sweep::solid::trim::tests::
       - if: matrix.suite == 'contacts'
         run: |
           cargo test --release --locked --lib -- --ignored --test-threads=1 \
