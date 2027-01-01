@@ -54,8 +54,26 @@ pub(crate) fn concave_edges_in(ctx: &Ctx, b: &Brep) -> Result<Vec<EdgeId>> {
     turned_edges(ctx, b, false)
 }
 
+/// The edges of `b` its solid runs out to in a cusp, or with `convex` false those a gap in it does.
+pub(crate) fn cusps_in(ctx: &Ctx, b: &Brep, convex: bool) -> Result<Vec<EdgeId>> {
+    edges_where(ctx, b, |cusp, _| cusp == Some(convex))
+}
+
 /// The edges of `b` whose faces meet at an angle: the convex ones, or the concave ones.
 fn turned_edges(ctx: &Ctx, b: &Brep, convex: bool) -> Result<Vec<EdgeId>> {
+    edges_where(ctx, b, |cusp, turn| {
+        cusp.or((turn.abs() > 1e-7).then_some(turn < 0.0)) == Some(convex)
+    })
+}
+
+/// The edges of `b` between two faces that `take` takes: given whether the faces close on the
+/// solid in a [`cusp`] or on a gap, and how far the second face's normal leans toward the first
+/// one's material.
+fn edges_where(
+    ctx: &Ctx,
+    b: &Brep,
+    take: impl Fn(Option<bool>, f64) -> bool,
+) -> Result<Vec<EdgeId>> {
     let mut out = Vec::new();
     for e in b.edge_ids() {
         ctx.poll()?;
@@ -73,9 +91,7 @@ fn turned_edges(ctx: &Ctx, b: &Brep, convex: bool) -> Result<Vec<EdgeId>> {
         let Some(side) = n.cross(t).unit() else {
             continue;
         };
-        let turn = m.dot(side);
-        let bent = cusp(b, [(f, n), (g, m)], p, t).or((turn.abs() > 1e-7).then_some(turn < 0.0));
-        if bent == Some(convex) {
+        if take(cusp(b, [(f, n), (g, m)], p, t), m.dot(side)) {
             out.push(e);
         }
     }

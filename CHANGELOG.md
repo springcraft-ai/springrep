@@ -2,31 +2,28 @@
 
 ## Unreleased
 
-The two rims that meet at a cusp are filleted and chamfered in one call, which was refused at
-exactly 0°, as they mirror each other on no plane. Those that meet at the end of a gap are refused,
-to whichever side rounded coordinates turn them.
+A profile can have a cusp, a corner where an arc and a line, an ellipse and a line or two arcs are
+tangent and run back along each other, when its coordinates are rounded to a few decimals. Rounding
+turns the two by a hair, so that they can cross once more beside the corner. The profile was then
+refused as crossing itself, or cut there, which gave solids that did not mesh. Two that cross by no
+more than the tolerance now meet at the corner alone, and two holes whose cusps touch are joined the
+right way round. `Region::offset` and `Region::fillet` take such a corner the right way round too.
 
-A fillet at the end of a gap whose ball is wider than the gap's mouth no longer leaves a wrong solid
-that `check` passes: between walls at a small angle it could stand out of the mouth past where the
-walls end, and at a cusp leave a sliver in the gap's end instead of the round. It is refused where
-the ball does not come to rest on the mouth's rims.
+`offset` grows a solid with the round about its edge at a cusp, and shrinks one with the round at the
+end of a gap that closes to a cusp, as `shell` does. Both were left out without a word. A solid also
+grows over such a gap, which was mostly refused. `convex_edges` gives the edge at a cusp, and no
+longer at times the one at the end of a gap.
 
-A solid that comes to a cusp, two of its faces tangent at an edge and running back along each other
-from it, is grown by `offset` with the round about that edge; it was left out without a word, as
-was the round at the end of a gap that closes to a cusp when a solid is shrunk or shelled.
-`convex_edges` gives the edge at a cusp and never the one at the end of such a gap, also where
-rounded coordinates turn the two faces by a hair. That edge is filleted and chamfered at the end of
-a gap as at a cusp, and with rounded coordinates as at exactly 0°, where the fillet was refused as
-touching neither face about as often as not.
+The edge at a cusp or at the end of a gap is filleted and chamfered, and so are the two rims that
+meet at a cusp, which were refused. The two that meet at the end of a gap are refused, also where
+rounding turns them so that each ended square at the corner.
 
-A profile whose arc and line, or two arcs, are tangent at a corner is no longer refused as crossing
-itself when its coordinates are rounded to a few decimals. Rounding turns the two by a hair, and at
-a cusp, where they run back along each other, they then cross once more within a micron or so of
-the corner, though they stay far within the tolerance of one another until there. That counts as
-the corner now, and edges that cross by more than the tolerance are refused as before. Cusps that
-touch at their points come out right as well: rounded, two such holes could be joined the wrong way
-round without a word. A region with a cusp is offset the right way round it, and rounded there. The
-corner where a line is tangent to an ellipse is taken the same way.
+A fillet at the end of a gap whose ball is wider than the gap's mouth is refused where the ball does
+not come to rest on the mouth's rims. Between walls at a small angle it stood out of the mouth, past
+where the walls end, and `check` passed it.
+
+A face that narrows to a tip thinner than the tolerance is meshed. It was refused as a boundary that
+does not close.
 
 Measured volume and area can change for solids with torus faces. When an
 edge lies slightly off a ring torus, measurement now accounts for the gap

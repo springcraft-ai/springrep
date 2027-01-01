@@ -18,9 +18,12 @@ use springrep::{
     mesh::{self, MeshOptions},
     pick::convex_edges,
     primitive::block,
-    profile::{NamedSegment, Profile, ProfileLoop, Segment},
+    profile::{
+        NamedSegment, Names, Profile, ProfileLoop, Segment,
+        region::{Geom, Loop, Region, Seg},
+    },
     sweep::{extrude, revolve},
-    topo::Brep,
+    topo::{Brep, CoedgeId},
 };
 
 /// The pairs of curvatures, for a radius of 1, of the two edges that leave a cusp, the first on the
@@ -717,4 +720,115 @@ fn a_cusp_s_edge_is_rounded_as_a_solid_grows_and_a_gap_s_as_it_shrinks() {
         }
     }
     assert!(grown > 12, "{grown}");
+}
+
+/// The area of `outline` moved in by `w` on every side.
+fn inset(outline: &[Segment], w: f64) -> f64 {
+    let seg = |s: &Segment| {
+        let geom = match *s {
+            Segment::Line { a, b } => Geom::Line { a, b },
+            Segment::Arc {
+                center: c,
+                radius: r,
+                start: a0,
+                sweep,
+            } => Geom::Arc { c, r, a0, sweep },
+            _ => unreachable!("only lines and arcs"),
+        };
+        Seg {
+            geom,
+            names: Names::new(),
+        }
+    };
+    let whole = Region {
+        loops: vec![Loop {
+            segs: outline.iter().map(seg).collect(),
+        }],
+    };
+    let left = whole.offset(-w).unwrap();
+    let back = left.segs().map(|s| match s.geom {
+        Geom::Line { a, b } => Segment::Line { a, b },
+        Geom::Arc { c, r, a0, sweep } => Segment::Arc {
+            center: c,
+            radius: r,
+            start: a0,
+            sweep,
+        },
+    });
+    area(&back.collect::<Vec<_>>())
+}
+
+#[test]
+fn a_plate_grows_over_a_gap_that_ends_in_a_cusp() {
+    // Within w of a square of side s lies s² + 4 s w + π w², less what is left of the hole. Grown by
+    // d the plate is that all the way up for w = d, and off either end by z for w = sqrt(d² - z²).
+    let (h, side, mut made) = (2.0, 12.0, 0);
+    for bends in CUSPS {
+        for decimals in [5, 6, 15] {
+            for (way, d) in [(0.0, 0.03), (0.4, 0.1), (2.1, 0.02)] {
+                let what = format!("{bends:?} rounded to {decimals} turned {way} grown by {d}");
+                let at = Vec2::new(-14.3, 2.2);
+                let hole = cusped(bends.map(|b| b / 4.0), 3.0, at, way, decimals);
+                let plate = Profile::rect(at, side, side).with_holes([closed(&hole)]);
+                let b = extrude(&plate, &Frame::WORLD, h, "e").unwrap();
+                let within = |w: f64| side * side + 4.0 * side * w + PI * w * w - inset(&hole, w);
+                // Simpson's rule over the turn from the end's level up.
+                let n = 200;
+                let caps: f64 = (0..n)
+                    .map(|i| {
+                        let w = d * (FRAC_PI_2 * f64::from(i) / f64::from(n)).cos();
+                        let weight = [2.0, 4.0][i as usize % 2] - f64::from(i == 0);
+                        weight * within(w) * w * FRAC_PI_2 / f64::from(3 * n)
+                    })
+                    .sum();
+                // The union of the slabs and tubes about it is not built for every one.
+                match offset(&b, d, "o") {
+                    Ok(b) => {
+                        near(&b, h * within(d) + 2.0 * caps, &what);
+                        made += 1;
+                    }
+                    Err(e) => assert!(
+                        matches!(e, Error::Unsupported(_) | Error::InvalidResult(_)),
+                        "{what}: {e}"
+                    ),
+                }
+            }
+        }
+    }
+    assert!(made > 24, "{made}");
+}
+
+#[test]
+fn a_solid_grown_at_a_cusp_is_meshed_though_its_ends_narrow_to_nothing() {
+    // The two rounds beside an end of the solid meet where its sides come within the tolerance of
+    // one another, some microns short of the cusp. The end's own face runs on between them to the
+    // cusp, no wider than that, its boundary out along an edge and straight back.
+    let mut narrowed = 0;
+    for bends in CUSPS {
+        for decimals in [6, 8] {
+            for way in [0.3, 2.3, 4.3] {
+                let what = format!("{bends:?} rounded to {decimals} turned {way}");
+                let at = Vec2::new(258.5, 248.6);
+                let cusp = cusped(bends.map(|b| b / 4.0), 2.0, at, way, decimals);
+                let profile = Profile {
+                    loops: vec![closed(&cusp)],
+                };
+                let b = extrude(&profile, &Frame::WORLD, 1.5, "e").unwrap();
+                let Ok(b) = offset(&b, 0.01, "o") else {
+                    continue;
+                };
+                let edge = |c: &CoedgeId| b.coedge(*c).edge;
+                let mut loops = b.face_ids().flat_map(|f| b.face(f).loops.clone());
+                if loops.any(|l| {
+                    let run = &b.lp(l).coedges;
+                    let next = run.iter().cycle().skip(1);
+                    run.len() > 2 && run.iter().zip(next).any(|(c, d)| edge(c) == edge(d))
+                }) {
+                    narrowed += 1;
+                }
+                assert_solid(&b, measure::volume(&b), &what);
+            }
+        }
+    }
+    assert!(narrowed > 6, "{narrowed}");
 }
