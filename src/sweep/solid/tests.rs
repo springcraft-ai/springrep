@@ -357,7 +357,7 @@ fn overlapping_corner_orbits_fill_the_same_section_after_rotation() {
             (
                 Vec3::new(-0.5, -0.5, 0.),
                 Vec3::new(1., 1., 2.),
-                2.,
+                PI / 2.,
                 PI / 2.,
             ),
             (
