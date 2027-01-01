@@ -513,17 +513,38 @@ impl Net<'_> {
         self.slid.iter().any(|own| {
             // Two endpoints on a circular trim may straddle its
             // missing arc. Bound the unwrapped interval instead.
-            if let crate::sweep::Motion::Turn { from, to, .. } = *self.carve.motion
-                && matches!(self.edges[own[0]].curve, Curve::Circle(_))
+            if let crate::sweep::Motion::Turn {
+                origin,
+                axis,
+                from,
+                to,
+            } = *self.carve.motion
+                && own
+                    .iter()
+                    .any(|&e| matches!(self.edges[e].curve, Curve::Circle(_)))
             {
+                let Some(k) = axis.unit() else { return false };
                 let q = self.carve.pose((x + y) * 0.5).inverse().point(p);
                 let half = (y - x).abs() * (to - from).abs() / 2.;
                 return own.iter().any(|&e| {
                     let ed = &self.edges[e];
+                    let Curve::Circle(c) = &ed.curve else {
+                        return false;
+                    };
                     let (lo, hi) = ed.range;
                     let t = ed.curve.project(q, lo, hi);
-                    (ed.closed || (t - half >= lo && t + half <= hi))
-                        && ed.curve.eval(t).dist(q) <= tol::LINEAR
+                    // Transport the midpoint error rigidly. Charge
+                    // this trim's own drift, even in a chain of
+                    // several trims between the same held faces.
+                    let gap = if t - half >= lo && t + half <= hi {
+                        0.
+                    } else if ed.closed {
+                        (std::f64::consts::TAU - (hi - lo)).max(0.) * c.radius
+                    } else {
+                        return false;
+                    };
+                    let miss = ed.curve.eval(t).dist(q);
+                    miss <= tol::LINEAR && miss + rim_drift(c, origin, k) + gap <= SAME
                 });
             }
             [x, y].into_iter().all(|t| {
