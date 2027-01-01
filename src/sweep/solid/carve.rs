@@ -212,7 +212,7 @@ pub(crate) struct Walk {
     pub witness: f64,
 }
 
-/// A cell at the finest level that holds a piece of the wall.
+/// A leaf cell that may hold a piece of the wall.
 pub(crate) struct Fine {
     pub level: usize,
     pub ijk: [i64; 3],
@@ -245,7 +245,7 @@ impl Level {
     }
 }
 
-/// The carve: counts by level, the volumes it proves, and its finest wall cells.
+/// The carve: counts by level, the volumes it proves, and its wall leaves.
 pub(crate) struct Outcome {
     pub levels: Vec<Level>,
     /// The cells' side at the finest level.

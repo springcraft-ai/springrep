@@ -9,8 +9,9 @@ the body's motion and returns an error if that check fails.
 The same motion can now produce a different split into faces and edges.
 For example, a turned cylinder can keep spherical zones and a sliding
 ellipsoid can keep rational surfaces. Some previously analytic faces and
-edges are fitted with splines. Some sweeps take longer, particularly when
-a short edge forces the independent check to use very small cells.
+edges are fitted with splines. The independent check refines cells near
+the paths of short edges. Some sweeps still take longer, particularly
+when a small feature travels a long way.
 
 Ray queries on solids with both analytic and spline faces now search the
 full spline patches. A ray could miss a fold beyond the triangles used to
