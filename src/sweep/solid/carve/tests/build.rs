@@ -2645,6 +2645,47 @@ mod event_tests {
     }
 
     #[test]
+    #[ignore = "extended quarter turn with direct intersection checks"]
+    fn the_outer_square_returns_while_the_drill_leaves_a_lens() {
+        let stock = block(
+            &Frame::WORLD.translated(V::new(-0.5, -0.5, 0.)),
+            V::new(1., 1., 2.),
+            "stock",
+        )
+        .unwrap();
+        let (r, depth) = (0.1, 0.4);
+        let offset = V::new(0.1, 0.08, 0.);
+        let drill = cylinder(
+            &Frame::WORLD.translated(offset + V::Z * (2. - depth)),
+            r,
+            1.,
+            "drill",
+        )
+        .unwrap();
+        let mut body = crate::boolean::difference(&stock, &drill).unwrap();
+        let t = crate::math::Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., 0.37);
+        body.transform(&t);
+        let motion = Motion::Turn {
+            origin: V::ZERO,
+            axis: t.vector(V::Z),
+            from: 0.,
+            to: PI / 2.,
+        };
+        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&swept);
+        // Every corner sweeps one quadrant. Inside the inscribed
+        // disk, only points covered by the drill at both ends are
+        // missing: the drill cuts one arc shorter than pi on each
+        // orbit. Its floor replaces the missing part of the lid.
+        let angle = 2. * (offset.norm() / (2_f64.sqrt() * r)).acos();
+        let volume = PI - depth * r * r * (angle - angle.sin());
+        let area = PI * (1. + 2. * 2_f64.sqrt()) + 2. * r * angle * depth;
+        assert!((measure::volume(&swept) / volume - 1.).abs() < 1e-7);
+        assert!((measure::area(&swept) / area - 1.).abs() < 1e-7);
+        check_intersections(&swept, &body, &motion, measure::volume(&body));
+    }
+
+    #[test]
     #[ignore = "extended full turn with direct intersection checks"]
     fn a_shortened_corner_shares_the_full_height_of_an_opposite_orbit() {
         let stock = block(
