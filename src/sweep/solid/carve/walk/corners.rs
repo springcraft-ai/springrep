@@ -358,7 +358,10 @@ impl Net<'_> {
             }
         }
         for (sys, q) in candidates {
-            if self.inner_time_cut(sys) || self.shared_zone_crossing(sys) {
+            if self.inner_time_cut(sys)
+                || self.shared_zone_crossing(sys)
+                || self.folded_contact(sys)
+            {
                 continue;
             }
             if let Some((w, ways)) =

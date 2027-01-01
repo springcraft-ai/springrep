@@ -433,12 +433,9 @@ impl Net<'_> {
     // its poles but never bounds an exposed spherical patch.
     // Decide this before trying to walk away from either pole.
     pub(super) fn inner_time_cut(&self, sys: Sys) -> bool {
-        let Sys::On(s, Con::Tau(t)) = sys else {
+        let Sys::On(s, Con::Tau(_)) = sys else {
             return false;
         };
-        if (t == 0. || t == 1.) && self.covered_fold_cut(s, t) {
-            return true;
-        }
         self.full_cycle()
             && self.edge_of(s).is_some()
             && self
