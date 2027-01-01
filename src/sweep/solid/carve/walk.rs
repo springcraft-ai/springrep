@@ -2341,7 +2341,11 @@ impl Net<'_> {
         };
         let tw = self.carve.motion.steady()?;
         let z = t.frame.z;
+        // Use the same bounded alignment as the meridian walls.
+        // A rounded cross product in an inclined frame must not
+        // turn a return to the cap circle into a sheet crossing.
         (tw.omega.cross(z).norm() == 0. && tw.v.dot(z) == 0.
+            || crate::sweep::solid::moving::level_turn(t, self.carve.motion).is_some()
             || matches!(self.carve.motion, crate::sweep::Motion::Slide(d) if level_slide(t, *d)))
         .then(|| self.face_of(s))?
     }
@@ -2518,7 +2522,7 @@ impl Net<'_> {
                 self.faces[f].surface.project(y).y
             } else {
                 let mut frame = t.frame;
-                if closed && let Some(k) = aligned {
+                if let Some(k) = aligned {
                     frame = crate::math::Frame::new(o, k, frame.x)?;
                 }
                 frame.origin = o + frame.z * (t.minor * sign);

@@ -2645,6 +2645,52 @@ mod event_tests {
     }
 
     #[test]
+    #[ignore = "extended inclined turns with direct intersection checks"]
+    fn a_partial_turn_of_an_offset_ring_keeps_both_parallel_planes() {
+        let (major, minor, travel) = (1., 0.35, PI / 2.);
+        let center = V::new(2., 0.7, -0.4);
+        let d = center.cross(V::Z).norm();
+        let mut ring =
+            crate::primitive::torus(&Frame::WORLD.translated(center), major, minor, "ring")
+                .unwrap();
+        let t = crate::math::Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., 0.37);
+        ring.transform(&t);
+        // On each orbit the core points start at most 2 asin(R/d)
+        // apart, so their arcs cover the same set as the moving disk.
+        // Its area A and perimeter P give the area A + Pw + πw² at
+        // offset w. Integrate with w² = minor² - z², then differentiate
+        // in minor for the surface area. The two ends stay separate.
+        assert!(d > major + minor && travel > 2. * (major / d).asin());
+        assert!(TAU - travel > 2. * ((major + minor) / d).asin());
+        let a = 2. * major * d * travel + PI * major * major;
+        let p = 2. * d * travel + TAU * major;
+        let volume = 2. * minor * a + PI * minor * minor * (p / 2. + 4. * minor / 3.);
+        let area = 2. * a + PI * minor * (p + 4. * minor);
+        for to in [travel, -travel] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: t.vector(V::Z),
+                from: 0.,
+                to,
+            };
+            let result = replay(&Ctx::NONE, &ring, &motion).unwrap();
+            sound(&result);
+            assert!((measure::volume(&result) / volume - 1.).abs() < 1e-7);
+            assert!((measure::area(&result) / area - 1.).abs() < 1e-7);
+            let mut counts = [0, 0];
+            for f in result.face_ids() {
+                match result.face(f).surface {
+                    Surface::Plane(_) => counts[0] += 1,
+                    Surface::Torus(_) => counts[1] += 1,
+                    _ => panic!("unexpected wall"),
+                }
+            }
+            assert_eq!(counts, [2, 4]);
+            check_intersections(&result, &ring, &motion, measure::volume(&ring));
+        }
+    }
+
+    #[test]
     #[ignore = "extended quarter turn with direct intersection checks"]
     fn the_outer_square_returns_while_the_drill_leaves_a_lens() {
         let stock = block(
