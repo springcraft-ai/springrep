@@ -130,6 +130,30 @@ impl Net<'_> {
                     winding.push(Winding { ring, line, turn });
                 }
             }
+            // A held sphere with only interior holes has no outer
+            // trim in space. Close its chart at both occupied poles.
+            if winding.is_empty()
+                && !rings.is_empty()
+                && rings.iter().all(|r| area(&r.1) < 0.)
+                && let Some(f) = self.held_face(s)
+                && self.faces[f].flow.is_some()
+                && matches!(self.faces[f].surface, Surface::Sphere(_))
+            {
+                for sign in [-1., 1.] {
+                    let from = Vec2::new(0., sign * std::f64::consts::FRAC_PI_2);
+                    let turn = Vec2::new(-sign * std::f64::consts::TAU, 0.);
+                    let p = self.sheets[s]
+                        .point(from)
+                        .ok_or_else(|| unsupported("undefined sphere pole"))?;
+                    let k = self.corner(p, Vec::new(), &mut Vec::new());
+                    self.pole_arc(s, k, from, turn, halves, pieces);
+                    winding.push(Winding {
+                        ring: vec![halves.len() - 1],
+                        line: vec![from],
+                        turn,
+                    });
+                }
+            }
             for (a, b) in self.facing(s, winding, halves, pieces)? {
                 let ring = self.across(s, a, b, &mut rings, halves, pieces)?;
                 rings.push(ring);
