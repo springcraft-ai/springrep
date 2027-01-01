@@ -60,6 +60,34 @@ use crate::{
 
 type V3 = [D2; 3];
 
+// Tilting the axis into the core plane moves a placement by at
+// most twice the outer radius times the chord of the tilt. The
+// two end caps meet on separate branches while every tube angle
+// has |r sin(v) tan(travel/2)| < R + r cos(v).
+pub(in crate::sweep::solid) fn diameter_turn(t: &Torus, motion: &Motion) -> Option<Vec3> {
+    use crate::sweep::solid::{grazing::FIT, motion::ROUNDED};
+    let Motion::Turn {
+        origin,
+        axis,
+        from,
+        to,
+    } = *motion
+    else {
+        return None;
+    };
+    let k = axis.unit()?;
+    let travel = (to - from).abs();
+    let tilt = k.dot(t.frame.z);
+    let flat = (k - t.frame.z * tilt).unit()?;
+    (origin == t.frame.origin
+        && tilt.abs() <= ROUNDED
+        && 2. * (t.major + t.minor) * (flat - k).norm() <= FIT
+        && travel < PI
+        && t.major * (travel / 2.).cos() > t.minor + tol::LINEAR
+        && motion.steady()?.at(origin) == Vec3::ZERO)
+        .then_some(k)
+}
+
 // Projecting a slide onto the core plane moves every placement by
 // at most the discarded axial component. Require rounding scale as
 // well, and stay below the first change of topology: at every height
@@ -185,6 +213,14 @@ fn nothing(f: &dyn Fn(D2) -> Option<D2>, scale: f64) -> Option<bool> {
 /// see the module's words.
 /// `None` where that is not so, or not proved.
 pub(super) fn meridians(torus: &Torus, vs: (f64, f64), motion: &Motion) -> Option<Vec<ClosedForm>> {
+    if diameter_turn(torus, motion).is_some() && vs.1 - vs.0 >= TAU - tol::ANGULAR {
+        return Some(vec![
+            ClosedForm::Meridian { half: false },
+            ClosedForm::Meridian { half: true },
+            ClosedForm::Parallel { half: false },
+            ClosedForm::Parallel { half: true },
+        ]);
+    }
     let (o, z) = (fixed(torus.frame.origin), fixed(torus.frame.z));
     // `W` and `m`.
     let read = |tau: D2| -> Option<(V3, V3)> {
@@ -257,6 +293,11 @@ pub(super) fn parallels(t: &Torus, (omega, vel): (Jet3, Jet3)) -> (Jet, Jet) {
     let k = Jet3::constant;
     let w = omega.cross(k(t.frame.origin)) + vel;
     let m = omega.cross(k(t.frame.z));
+    // With a fixed centre the rate is proportional to
+    // sin(v) times the radial direction dotted with m.
+    if w.value() == Vec3::ZERO && m.value() != Vec3::ZERO {
+        return (Jet::constant(0.), Jet::constant(1.));
+    }
     (w.dot(w), m.dot(w) * t.major)
 }
 
@@ -266,6 +307,11 @@ pub(super) fn parallels(t: &Torus, (omega, vel): (Jet3, Jet3)) -> (Jet, Jet) {
 pub(super) fn factors(t: &Torus, tw: (Jet3, Jet3), b: Jet3) -> (Jet, Jet) {
     let k = Jet3::constant;
     let w = tw.0.cross(k(t.frame.origin)) + tw.1;
+    let w = if w.value() == Vec3::ZERO {
+        tw.0.cross(k(t.frame.z))
+    } else {
+        w
+    };
     let (d, z) = (b - k(t.frame.origin), k(t.frame.z));
     let h = d.dot(z);
     let across = d - z.scale(h);

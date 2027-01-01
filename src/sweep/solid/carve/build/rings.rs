@@ -613,6 +613,10 @@ impl Net<'_> {
                 surface: Surface::Sphere(_),
                 ..
             } | SheetMap::Graze {
+                surface: Surface::Torus(_),
+                form: ClosedForm::Parallel { .. },
+                ..
+            } | SheetMap::Graze {
                 // On a tilted plane the grazing line goes through
                 // the axis. The point there has every time as a
                 // preimage, even when the plane is a flat end cap.
@@ -645,14 +649,18 @@ impl Net<'_> {
                 .iter()
                 .filter(|h| h.sheet == s && self.ends(h)[0] == v)
                 .filter(|h| {
-                    // A cylinder ruling through the pivot sweeps a
-                    // sector on each side. Pair the two radial edges
-                    // of the same sector across its collapsed orbit.
+                    // A ruling or equator through the pivot sweeps a
+                    // sector on each side. Pair edges on the same
+                    // side of the collapsed orbit.
                     if !matches!(
                         sh.map,
                         SheetMap::Graze {
                             surface: Surface::Cylinder(_),
                             form: ClosedForm::Ruling { .. },
+                            ..
+                        } | SheetMap::Graze {
+                            surface: Surface::Torus(_),
+                            form: ClosedForm::Parallel { .. },
                             ..
                         }
                     ) {
