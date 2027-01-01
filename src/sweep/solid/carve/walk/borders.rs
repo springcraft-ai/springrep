@@ -327,18 +327,37 @@ impl Net<'_> {
         let Sys::On(s, Con::Side(e)) = sys else {
             return None;
         };
-        let ahead = self.faces[self.held_face(s)?].flow?.ahead;
-        let at = self.along_flow(s, y)?;
         let own = self.slid_with(e)?;
-        let passed = own.iter().flat_map(|&e| self.edges[e].verts).map(|v| {
-            let end = self.along_flow(s, self.verts[v].p);
-            end.map_or(0.0, |end| ((at - end) / ahead).clamp(0.0, 1.0))
-        });
         let p = self.carve.pose(0.0).point(y);
         let on = |tau: f64| {
             let y = self.carve.pose(tau).inverse().point(p);
             (own.iter().any(|&e| self.on_edge(e, y))).then_some(Contact { tau, y })
         };
+        if let crate::sweep::Motion::Turn { axis, from, to, .. } = *self.carve.motion
+            && let Curve::Circle(c) = &self.edges[e].curve
+        {
+            // Test the first passage of each finite endpoint in
+            // the direction of travel, including a wrap at zero.
+            let k = axis.unit()? * (to - from).signum();
+            let b = y - c.frame.origin;
+            return on(0.).or_else(|| on(1.)).or_else(|| {
+                own.iter().flat_map(|&e| self.edges[e].verts).find_map(|v| {
+                    let a = self.verts[v].p - c.frame.origin;
+                    let t = k
+                        .dot(a.cross(b))
+                        .atan2(a.dot(b))
+                        .rem_euclid(std::f64::consts::TAU)
+                        / (to - from).abs();
+                    if t <= 1. { on(t) } else { None }
+                })
+            });
+        }
+        let ahead = self.faces[self.held_face(s)?].flow?.ahead;
+        let at = self.along_flow(s, y)?;
+        let passed = own.iter().flat_map(|&e| self.edges[e].verts).map(|v| {
+            let end = self.along_flow(s, self.verts[v].p);
+            end.map_or(0.0, |end| ((at - end) / ahead).clamp(0.0, 1.0))
+        });
         [0.0, 1.0].into_iter().chain(passed).find_map(on)
     }
 

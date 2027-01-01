@@ -1931,6 +1931,43 @@ mod event_tests {
     }
 
     #[test]
+    #[ignore = "extended turns of a blind-drilled cylinder"]
+    fn a_turn_leaves_only_the_common_lens_of_the_blind_holes() {
+        let (r, h, b, depth) = (0.6, 1.5, 0.1, 0.4);
+        let offset = V::new(0.08, 0.07, 0.);
+        let rod = cylinder(&Frame::WORLD, r, h, "rod").unwrap();
+        let tool = cylinder(
+            &Frame::WORLD.translated(offset + V::Z * (h - depth)),
+            b,
+            h,
+            "drill",
+        )
+        .unwrap();
+        let body = crate::boolean::difference(&rod, &tool).unwrap();
+        // The drill misses the axis. Every point in both end disks
+        // of a quarter turn lies in the positive quadrant relative
+        // to their centre directions. Its distance to the moving
+        // centre is greatest at an end. Opposite disks are disjoint.
+        let alpha = (offset.norm() / (2_f64.sqrt() * b)).acos();
+        for to in [PI / 2., -TAU] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            assert_eq!(check::check(&swept), []);
+            let angle = if to.abs() == TAU { 0. } else { 2. * alpha };
+            let lens = b * b * (angle - angle.sin());
+            let volume = PI * r * r * h - depth * lens;
+            let area = TAU * r * (r + h) + 2. * b * angle * depth;
+            assert!((measure::volume(&swept) / volume - 1.).abs() < 1e-7);
+            assert!((measure::area(&swept) / area - 1.).abs() < 1e-7);
+        }
+    }
+
+    #[test]
     fn a_radial_cylinders_inner_end_meets_both_flat_walls() {
         let (a, b, r) = (3_f64, 5_f64, 1_f64);
         let frame = Frame::new(V::X * a, V::X, V::Y).unwrap();
