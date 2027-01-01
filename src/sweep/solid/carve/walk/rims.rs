@@ -195,11 +195,24 @@ impl Net<'_> {
         Some((r.frame.origin, k, r.major + r.minor, r.major - r.minor))
     }
 
+    // At a pole the projected longitude is arbitrary and can
+    // miss the trim. A collapsed edge records the pole directly,
+    // even though it is omitted from the net's feature edges.
+    pub(super) fn on_sphere(&self, body: &Brep, f: usize, q: Point3) -> bool {
+        self.on_face(f, q)
+            || body.face(self.faces[f].id).loops.iter().any(|&lp| {
+                body.lp(lp).coedges.iter().any(|&co| {
+                    let e = body.edge(body.coedge(co).edge);
+                    e.curve.is_none() && body.vertex(e.start).point.dist(q) <= tol::LINEAR
+                })
+            })
+    }
+
     // A cut in a held sphere leaves a latitude arc on the plane
     // of the cut. Require the rest of that latitude to be inside
     // the sphere face. The part still cut away after the turn is
     // then the intersection of the successive arcs.
-    pub(super) fn latitude_charts(&mut self) -> Result<()> {
+    pub(super) fn latitude_charts(&mut self, body: &Brep) -> Result<()> {
         let Motion::Turn {
             origin,
             axis,
@@ -280,8 +293,8 @@ impl Net<'_> {
             }
             let mid = ed.curve.eval((ed.range.0 + ed.range.1) * 0.5);
             if !self.on_face(f, c.frame.origin * 2. - mid)
-                || !self.on_face(f, o + k * ball.radius)
-                || !self.on_face(f, o - k * ball.radius)
+                || !self.on_sphere(body, f, o + k * ball.radius)
+                || !self.on_sphere(body, f, o - k * ball.radius)
             {
                 return Err(lost());
             }

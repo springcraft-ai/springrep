@@ -1996,10 +1996,12 @@ mod event_tests {
         // and the floor at the first cut latitude.
         let mut change = |y| width(y) - r * angle(y);
         let area = 4. * PI * r * r + section(a) + 2. * integrate(&mut change, a, top, tol::LINEAR);
-        for to in [-travel, travel] {
+        // Interchanging y and z preserves the cut and reverses the
+        // turn. The z axis meets the chart's collapsed pole edges.
+        for (axis, to) in [(V::Y, -travel), (V::Y, travel), (V::Z, travel)] {
             let motion = Motion::Turn {
                 origin: V::ZERO,
-                axis: V::Y,
+                axis,
                 from: 0.,
                 to,
             };
