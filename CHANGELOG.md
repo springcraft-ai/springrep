@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+A fillet or chamfer along a straight edge that ends on a cone is built wherever
+the cone's apex lies. It was refused as ending near the apex, however far off
+that was, where the cone narrows ahead of the edge, as along the uprights of a
+slot through a disc whose rim is chamfered, and at a shallow cone inside or out.
+
 Measured volume and area can change for solids with torus faces. When an
 edge lies slightly off a ring torus, measurement now accounts for the gap
 as it projects the edge onto the face. This addresses part of #1093.
@@ -70,6 +75,11 @@ A spline's bounding box now takes in an extreme that falls on one of its knots,
 as the crown of a symmetric spline through a point there does: rounding could
 leave the whole bulge out, and a boolean then found nothing that met it.
 
+Copies of a spline surface or of a rational spline curve share its control points, weights
+and knots. Each curve where a boolean crosses two faces holds both their surfaces, and each
+piece of an edge its whole curve, so cutting a wall of many turns took memory as the square
+of the turns: `section_area` along the axis of a disc twisted 64 times about a path 10 mm long
+peaked at 3.1 GB, and at 128 turns ran out. It now peaks at 0.1 GB, and grows with the turns.
 An empty intersection or difference with many spline faces is faster, for example of
 a spring that is clear of its sleeve. The boolean examines each vertex of an empty
 result, and it projected each vertex onto each spline face. With this change, it does
