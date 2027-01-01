@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+A fillet or chamfer along a straight edge that ends on a cone is built wherever
+the cone's apex lies. It was refused as ending near the apex, however far off
+that was, where the cone narrows ahead of the edge, as along the uprights of a
+slot through a disc whose rim is chamfered, and at a shallow cone inside or out.
+
 Booleans of a torus and a sphere across its tube and tangent to it, so that the two cross
 in a figure of eight, no longer lose that cut. The two sides of each lobe could end just
 over the tolerance apart where the lobe turns back, and the cut was dropped: the
