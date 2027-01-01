@@ -229,16 +229,25 @@ impl Mul for Jet {
     type Output = Jet;
     fn mul(self, o: Jet) -> Jet {
         let mut c = [0.0; N];
-        for (&ca, row) in self.c.iter().zip(&PRODUCT) {
-            if ca == 0.0 {
-                continue;
-            }
-            for (&cb, &k) in o.c.iter().zip(row) {
-                if k < N {
-                    c[k] += ca * cb;
+        // Give the compiler a constant row of PRODUCT at a time.
+        // The columns are in degree order, so the first discarded
+        // term ends the row. Keep the original accumulation order.
+        macro_rules! rows {
+            ($($i:literal),*) => {$(
+                let a = self.c[$i];
+                if a != 0. {
+                    for (&b, &k) in o.c.iter().zip(&PRODUCT[$i]) {
+                        if k == N {
+                            break;
+                        }
+                        c[k] += a * b;
+                    }
                 }
-            }
+            )*};
         }
+        rows!(
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+        );
         Jet { c }
     }
 }
@@ -349,6 +358,17 @@ impl Neg for Jet3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_monomial_contributes_through_degree_three() {
+        // The coefficient of x^i y^j z^k in the square of the
+        // all-ones series counts the decompositions of each power.
+        let a = Jet { c: [1.; N] };
+        let square = a * a;
+        for (value, [i, j, k]) in square.c.into_iter().zip(POWERS) {
+            assert_eq!(value, f64::from((i + 1) * (j + 1) * (k + 1)));
+        }
+    }
 
     // f(x, y, z) = sin(x)·cos(y)·sqrt(z) / (1 + x·z), against its derivatives in closed form at a
     // point: the value, a first, a second and a third mixed derivative.
