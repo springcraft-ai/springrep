@@ -902,7 +902,7 @@ pub(super) fn sweep(
     // Exercise the contact tracer alone on the ordinary solid tests:
     // SPRINGREP_TRACE_ONLY=1 cargo test --release --lib sweep::solid::tests
     #[cfg(test)]
-    if option_env!("SPRINGREP_TRACE_ONLY") == Some("1") {
+    if std::env::var("SPRINGREP_TRACE_ONLY").as_deref() == Ok("1") {
         let side = event_side(body)?;
         let (events, pairs) = contacts(run, body, motion)?;
         return moved(run, body, motion, &mut |stock| {
