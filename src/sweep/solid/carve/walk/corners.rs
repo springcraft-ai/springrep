@@ -618,7 +618,13 @@ impl Net<'_> {
         let keep: Vec<bool> = self
             .curves
             .iter()
-            .map(|c| !hidden(c) && !self.covered_rim(c) && !self.beyond_polygon(c.sys))
+            .map(|c| {
+                !hidden(c)
+                    && !self.covered_rim(c)
+                    && !self.covered_vertex(c)
+                    && !self.beyond_polygon(c.sys)
+                    && !self.beyond_cap(c)
+            })
             .collect();
         let mut keep = keep.into_iter();
         self.curves.retain(|_| keep.next().unwrap_or(true));

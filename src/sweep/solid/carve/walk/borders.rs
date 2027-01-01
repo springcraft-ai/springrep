@@ -388,9 +388,10 @@ impl Net<'_> {
                     && a * b < 0.0
                     && self.zone_axis(s).is_none_or(|axis| {
                         e.curve.d1(q.y).1.dot(axis) > 0.
-                            || self
-                                .partial_zone(s)
-                                .is_some_and(|zone| zone.reflect(q).x < 0.)
+                            || self.partial_zone(s).is_some_and(|zone| {
+                                let other = zone.reflect(q);
+                                other.x < 0. || !e.closed && !self.on_edge(k, e.curve.eval(other.y))
+                            })
                     })
             }
         }
@@ -671,6 +672,7 @@ impl Net<'_> {
                     if let Some(zone) = self.partial_zone(s)
                         && zone.forward(z.q[0]) != (end == 1.)
                         && (0.0..=1.0).contains(&zone.reflect(z.q[0]).x)
+                        && (ed.closed || self.on_edge(e, ed.curve.eval(zone.reflect(z.q[0]).y)))
                     {
                         return None;
                     }

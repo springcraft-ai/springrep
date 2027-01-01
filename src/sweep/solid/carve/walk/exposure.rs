@@ -3,6 +3,91 @@
 use super::*;
 
 impl Net<'_> {
+    // Pull a point of the end cap back through the turn. In the
+    // transverse plane its coordinates start at x<0, z>0 and obey
+    // dx/da=z, dz/da=-x. In less than pi the point can enter x>0
+    // only once. There its least z is at the opposite end. If even
+    // that is above the held polygon, the point cannot reach it.
+    pub(super) fn beyond_cap(&self, c: &WallCurve) -> bool {
+        use crate::sweep::solid::grazing::FIT;
+        let Sys::Cross(a, b) = c.sys else {
+            return false;
+        };
+        let (h, s) = if let Some(h) = self.held_face(a) {
+            (h, b)
+        } else if let Some(h) = self.held_face(b) {
+            (h, a)
+        } else {
+            return false;
+        };
+        let SheetMap::Cap {
+            surface: Surface::Plane(p),
+            tau,
+            ..
+        } = &self.sheets[s].map
+        else {
+            return false;
+        };
+        let crate::sweep::Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = *self.carve.motion
+        else {
+            return false;
+        };
+        let Some(k) = axis.unit() else { return false };
+        let travel = (to - from).abs();
+        let Surface::Plane(held) = &self.faces[h].surface else {
+            return false;
+        };
+        if !matches!(*tau, 0. | 1.)
+            || self.held_face(s).is_some()
+            || travel >= std::f64::consts::PI
+            || held.frame.z.cross(k).norm() > ROUNDED
+        {
+            return false;
+        }
+        let Some(tangent) = k.cross(p.frame.z).unit() else {
+            return false;
+        };
+        let z = tangent.cross(k) * (p.frame.origin - origin).dot(p.frame.z).signum();
+        let x = k.cross(z) * ((to - from).signum() * (2. * tau - 1.));
+        let end = self.carve.pose(*tau).inverse();
+        let other = self.carve.pose(1. - tau).inverse();
+        // Both endpoint tests are affine along the intersection
+        // line. Inset each end by FIT so a genuine endpoint contact
+        // is allowed without discarding a resolved interval.
+        let [a, b] = c.ends.map(|i| self.corners[i].p);
+        let length = a.dist(b);
+        if length <= 2. * FIT
+            || ![a, b].into_iter().all(|q| {
+                let v = end.point(q) - origin;
+                v.dot(x) < -tol::LINEAR && v.dot(z) > tol::LINEAR
+            })
+        {
+            return false;
+        }
+        let top = |a: Point3, b| (other.point(a.lerp(b, FIT / length)) - origin).dot(z);
+        let limit = top(a, b).min(top(b, a))
+            - ROUNDED * (a.norm() + b.norm() + origin.norm() + self.carve.size);
+        self.faces
+            .iter()
+            .filter(|f| f.held && f.home == self.faces[h].home)
+            .all(|f| {
+                !f.edges.is_empty()
+                    && f.edges.iter().all(|&j| {
+                        let ed = &self.edges[j];
+                        matches!(ed.curve, Curve::Line(_))
+                            && [ed.range.0, ed.range.1].into_iter().all(|t| {
+                                let v = ed.curve.eval(t) - origin;
+                                v.dot(x) > tol::LINEAR && v.dot(z) < limit
+                            })
+                    })
+            })
+    }
+
     // Distance to any point of the axis is invariant under a turn.
     // If the entire generating edge lies outside the open ball
     // containing a held polygon, only its farthest vertices can
