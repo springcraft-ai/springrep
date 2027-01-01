@@ -53,6 +53,11 @@ A spline's bounding box now takes in an extreme that falls on one of its knots,
 as the crown of a symmetric spline through a point there does: rounding could
 leave the whole bulge out, and a boolean then found nothing that met it.
 
+An empty intersection or difference with many spline faces is faster, for example of
+a spring that is clear of its sleeve. The boolean examines each vertex of an empty
+result, and it projected each vertex onto each spline face. With this change, it does
+this only for a vertex that is in the box of the face or in the solid.
+
 A fillet or chamfer runs on where both of its edge's faces give way at one vertex
 to planes or cylinders tangent to them, as along the top of a block whose end has
 its edges rounded, down the crease between two of the rounds. A smaller fillet
