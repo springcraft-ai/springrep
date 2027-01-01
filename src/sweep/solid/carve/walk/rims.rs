@@ -351,9 +351,10 @@ impl Net<'_> {
     pub(in super::super) fn owns_fold(&self, face: FaceId) -> bool {
         self.faces.iter().enumerate().any(|(g, f)| {
             f.id == face
-                && self
-                    .opposite_rims(g)
-                    .is_some_and(|[a, _]| self.full_cycle() || self.paired_zone(a.sheet).is_some())
+                && (self.ruling_fold(g).is_some()
+                    || self.opposite_rims(g).is_some_and(|[a, _]| {
+                        self.full_cycle() || self.paired_zone(a.sheet).is_some()
+                    }))
         })
     }
 
