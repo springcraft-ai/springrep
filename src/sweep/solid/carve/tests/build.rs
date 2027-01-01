@@ -2297,7 +2297,10 @@ mod event_tests {
                 let zones: Vec<_> = (0..net.sheets.len())
                     .filter_map(|s| Some((s, net.partial_zone(s)?)))
                     .collect();
-                assert_eq!(zones.len(), usize::from(travel.abs() == 2.));
+                assert_eq!(
+                    zones.len(),
+                    usize::from(travel.abs() == 2. || travel == 0.25)
+                );
                 for (s, zone) in zones {
                     for angle in [0., PI / 4., PI, 5. * PI / 4.] {
                         let start = crate::math::Vec2::new(0.01, angle);
@@ -2308,6 +2311,51 @@ mod event_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_short_turn_of_a_cylinder_leaves_two_end_segments() {
+        use crate::numeric::integrate;
+        let (r, h, travel) = (0.6_f64, 1.5_f64, 0.6_f64);
+        let body = cylinder(&Frame::WORLD, r, h, "rod").unwrap();
+        // At y = r sin(t) the half-width of the rectangular section
+        // is w. Beyond radius h the two corners leave an angular gap
+        // of 2 atan(w/h) at the outer radius. The end planes meet at
+        // distance d from their centres, leaving w-d on each plane
+        // wherever the turn does not close the gap.
+        let d = h * (0.5 * travel).tan();
+        let split = (d / r).acos();
+        let both = |mut f: &mut dyn FnMut(f64) -> f64| {
+            2. * (integrate(&mut f, 0., split, tol::LINEAR)
+                + integrate(&mut f, split, PI / 2., tol::LINEAR))
+        };
+        let volume = both(&mut |t| {
+            let w = r * t.cos();
+            let x = w.min(d);
+            // Integrate the smaller of the gap and travel over
+            // the annulus, with radius squared h² + x².
+            let gap = (h * h + x * x) * (x / h).atan() - h * x + 0.5 * travel * (w * w - x * x);
+            w * (2. * h * w + 0.5 * travel * (h * h + w * w) + gap)
+        });
+        let area = PI * r * (r + 2. * h)
+            + travel * h * h
+            + both(&mut |t| {
+                let w = r * t.cos();
+                let arc = travel + travel.min(2. * (w / h).atan());
+                w * (h.hypot(r) * arc + 2. * (w - d).max(0.))
+            });
+        for to in [travel, -travel] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Y,
+                from: 0.,
+                to,
+            };
+            let result = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&result);
+            assert!((measure::volume(&result) / volume - 1.).abs() < 1e-7);
+            assert!((measure::area(&result) / area - 1.).abs() < 1e-7);
         }
     }
 
