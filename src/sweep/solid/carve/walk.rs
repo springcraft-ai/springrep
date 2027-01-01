@@ -1854,6 +1854,7 @@ impl Net<'_> {
                 && home(a)==home(b) && self.extra.get(&a).is_some_and(|p|p.y==0.))
         });
         self.overlapping_rims();
+        self.returning_caps();
         self.periodic_vertices();
         Ok(())
     }
