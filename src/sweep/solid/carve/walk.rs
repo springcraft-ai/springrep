@@ -1848,7 +1848,7 @@ impl Net<'_> {
             let (Some(a), Some(b)) = (self.cap_sheet(f, 0.), self.cap_sheet(f, 1.)) else {
                 continue;
             };
-            for pair in hits.chunks_exact(2) {
+            for pair in hits.as_chunks::<2>().0 {
                 let sys = Sys::Cross(a, b);
                 let mut ends = [0; 2];
                 let mut nodes = vec![];
