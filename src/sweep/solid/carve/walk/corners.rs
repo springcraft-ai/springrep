@@ -307,6 +307,30 @@ impl Net<'_> {
         let slack = SAME / self.carve.speed(p).max(f64::MIN_POSITIVE);
         let mut done: Vec<Sys> = Vec::new();
         let mut candidates = self.candidates(contacts, tol::LINEAR, slack);
+        // At a pole the material time is indeterminate. Both
+        // equator lifts and the cap crossing still depart there.
+        let mut pole = None;
+        if let Some((o, k, _, _)) = self.ring_diameter()
+            && 2. * (p - o).cross(k).norm() <= crate::sweep::solid::grazing::FIT
+            && let Some((a, b)) = self.cap_sheet(0, 0.).zip(self.cap_sheet(0, 1.))
+            && let Some((u, v)) = self
+                .inverse(a, 0., p, None)
+                .zip(self.inverse(b, 1., p, None))
+        {
+            pole = Some(Sys::Cross(a, b));
+            candidates.push((Sys::Cross(a, b), [u, v]));
+            for s in self.grazes(0).filter(|&s| self.factor(s) == Some(false)) {
+                for t in [0., 1.] {
+                    if let Some(q) = self.inverse(s, t, p, None)
+                        && self.sheets[s]
+                            .point(q)
+                            .is_some_and(|w| w.dist(p) <= tol::LINEAR)
+                    {
+                        candidates.push((Sys::On(s, Con::Tau(t)), [q, q]));
+                    }
+                }
+            }
+        }
         // At a fixed point both end times describe one contact.
         // The two end cylinders can still cross along distinct
         // branches through it. Recover both lifts on the finite face.
@@ -349,7 +373,9 @@ impl Net<'_> {
                 continue;
             }
             let Some(z) = self.onto(sys, q, &[]).filter(|z| {
-                z.p.dist(p) <= SAME && !self.one_contact(sys, z) && self.charted(sys, z)
+                z.p.dist(p) <= SAME
+                    && (pole == Some(sys) || !self.one_contact(sys, z))
+                    && self.charted(sys, z)
             }) else {
                 continue;
             };
