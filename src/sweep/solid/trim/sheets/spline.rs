@@ -370,8 +370,8 @@ pub(crate) fn breaks(
             .collect();
         inner.dedup();
         inner.retain(|&t| match k == along {
-            true => own && parts(surface, k == 1, t, if steep { 3 } else { 2 }),
-            false => steep && parts(surface, k == 1, t, 2),
+            true => own && parts(surface, k == 1, t, if steep { 3 } else { 2 }, !steep),
+            false => steep && parts(surface, k == 1, t, 2, false),
         });
         inner
     };
@@ -385,7 +385,7 @@ pub(crate) fn breaks(
 /// be repeated as often as the degree and the pieces be one surface all the same, as a long thread's are.
 ///
 /// The jumps along the lines of the control net bound those on the surface, which are means of them.
-fn parts(surface: &NurbsSurface, along_v: bool, t: f64, order: usize) -> bool {
+fn parts(surface: &NurbsSurface, along_v: bool, t: f64, order: usize, whole: bool) -> bool {
     let ((p, q), (ku, kv), (n, m)) = (surface.degrees(), surface.knots(), surface.counts());
     let (degree, knots) = if along_v { (q, kv) } else { (p, ku) };
     let many = knots.iter().filter(|&&x| x == t).count();
@@ -404,6 +404,19 @@ fn parts(surface: &NurbsSurface, along_v: bool, t: f64, order: usize) -> bool {
     let wide = (t - a).max(b - t);
     let own = weighed(surface.control_points(), surface.weights());
     let lines = if along_v { n } else { m };
+    // For a straight extrusion the control lines are translates of
+    // one curve. At a smooth join a jump in tangential acceleration
+    // changes only its parametrisation. Cutting the grazing graph
+    // there gives two copies of any ruling that stays at the join.
+    let extrusion = whole && lines == 2 && {
+        let (stride, step, count) = if along_v { (1, m, m) } else { (m, 1, n) };
+        let d = own(step).0 - own(0).0;
+        (0..count).all(|i| {
+            let (a, w) = own(i * stride);
+            let (b, v) = own(i * stride + step);
+            b - a == d && v == w
+        })
+    };
     let off = (0..lines).map(|line| {
         let net: Vec<[f64; 4]> = (first..=last)
             .map(|k| {
@@ -434,6 +447,16 @@ fn parts(surface: &NurbsSurface, along_v: bool, t: f64, order: usize) -> bool {
                 .collect()
         };
         let (l, h) = (terms(&low, -wide / (t - a)), terms(&high, wide / (b - t)));
+        // The second term of the rational curve differs from the
+        // numerator's by a multiple of the first. Compare the normal
+        // components on each side, keeping the first-order test.
+        if extrusion
+            && l.len() == 2
+            && let (Some(u), Some(v)) = (l[0].unit(), h[0].unit())
+        {
+            let normal = |a: Vec3, t: Vec3| a - t * a.dot(t);
+            return (l[0] - h[0]).norm() + (normal(l[1], u) - normal(h[1], v)).norm();
+        }
         l.iter().zip(&h).map(|(l, h)| (*l - *h).norm()).sum::<f64>()
     });
     let off = off.fold(0.0, f64::max);
@@ -1258,6 +1281,32 @@ mod tests {
     use super::*;
     use crate::geom;
     include!("seam_test.rs");
+
+    #[test]
+    fn a_whole_graph_splits_at_a_change_in_curvature_along_an_extrusion() {
+        // The two quadratic arcs share the tangent X at their join.
+        // Changing the last abscissa changes only the speed derivative
+        // there. Changing the ordinate also changes the curvature.
+        for y in [1., 2.] {
+            let points = [(-2., 1.), (-1., 0.), (0., 0.), (1., 0.), (3., y)];
+            let net = points
+                .into_iter()
+                .flat_map(|(x, y)| [0., 1.].map(|z| Vec3::new(x, y, z)));
+            let s = NurbsSurface::new(
+                (2, 1),
+                (vec![0., 0., 0., 0.5, 0.5, 1., 1., 1.], vec![0., 0., 1., 1.]),
+                (5, 2),
+                net.collect(),
+                None,
+            )
+            .unwrap();
+            let uv = (Vec2::ZERO, Vec2::new(1., 1.));
+            let [u, v] = breaks(&s, 0, (true, false), uv);
+            assert!(v.is_empty());
+            assert_eq!(u, if y == 1. { vec![] } else { vec![0.5] });
+            assert_eq!(breaks(&s, 0, (true, true), uv)[0], [0.5]);
+        }
+    }
 
     #[test]
     fn a_periodic_extrusion_keeps_its_normal_across_lifts() {
