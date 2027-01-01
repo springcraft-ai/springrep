@@ -42,7 +42,7 @@ pub(crate) struct Witness {
     pub off_sheet: usize,
     /// Wall cells with no wall point: only their centers are asked.
     pub blind: usize,
-    /// Wall points the body turns out to hold at an instant their labels missed: none after all.
+    /// Apparent wall points proved interior by another pose or by two complementary half balls.
     pub misled: usize,
     /// Cells wholly inside or outside: off are those the solid's boundary enters or stands on the
     /// wrong side of.
@@ -111,6 +111,7 @@ enum Said {
 enum Point {
     On,
     Misled,
+    MissingInterior,
     OffWall,
     OffSheet,
 }
@@ -155,6 +156,22 @@ fn chunk(
                 point: None,
             });
         };
+        // Zero depth at each separate pose need not imply a wall
+        // on the turn axis. Check the whole guaranteed interior
+        // ball against the result, including the sign of its depth.
+        if let Some(depth) = net.axis_depth(p.p, r) {
+            let actual = body.nearest_within(p.p, depth).0;
+            let missing = (depth - actual).max(0.);
+            let verdict = if missing > tol::LINEAR {
+                Point::MissingInterior
+            } else {
+                Point::Misled
+            };
+            return Ok(Cell {
+                center,
+                point: Some((verdict, missing)),
+            });
+        }
         let (d, named) = body.wall_distance(p.p, r, tol::LINEAR);
 
         // The point is where the body's depth is nothing to within the tolerance. Beside a sharp edge of
@@ -240,7 +257,13 @@ fn chunk(
             continue;
         }
         w.points.worst = w.points.worst.max(d);
-        if point == Point::OffWall {
+        if point == Point::MissingInterior {
+            w.points.off += 1;
+            w.against(
+                p.p,
+                "the result fails to contain a ball swept around the turn axis",
+            );
+        } else if point == Point::OffWall {
             w.points.off += 1;
             w.against(p.p, "a wall point is not on its boundary");
         } else if point == Point::OffSheet {
