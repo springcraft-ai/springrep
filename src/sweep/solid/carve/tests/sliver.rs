@@ -256,17 +256,21 @@ fn a_body_with_no_sliver_is_carved_in_cells_of_its_narrowest_edge() {
 /// own, and its volume.
 #[test]
 fn a_box_a_millionth_thin_slid_any_way_has_the_volume_its_sides_sweep() {
-    use super::super::witness::hull::covers;
+    use super::super::witness::hull::Slide;
     let thin = 1e-6;
     let way = Vec3::new(1.5, 0.7, 0.9);
+    let side = thin / (2. * 3f64.sqrt());
+    let hull = |body: &Brep, d| Slide::new(&Ctx::NONE, body, &Motion::Slide(d), side);
+    assert!(hull(&stepped(thin), way).is_none());
     for (l, w, h) in [(thin, 1.2, 0.8), (1.2, thin, 0.8), (1.2, 0.8, thin)] {
         let body = block(&Frame::WORLD, Vec3::new(l, w, h), "box").unwrap();
         let (b, _) = swept(&body, &Motion::Slide(way));
-        assert!(covers(&body, way, &b));
-        assert!(!covers(&body, way, &body));
+        let covers = |d, result: &Brep| hull(&body, d).unwrap().covers(&Ctx::NONE, result);
+        assert!(covers(way, &b));
+        assert!(!covers(way, &body));
         for d in [Vec3::X, Vec3::Y, Vec3::Z] {
-            assert!(!covers(&body, way + d * thin, &b));
-            assert!(!covers(&body, way - d * thin, &b));
+            assert!(!covers(way + d * thin, &b));
+            assert!(!covers(way - d * thin, &b));
         }
         let want = l * w * h + w * h * way.x + l * h * way.y + l * w * way.z;
         let v = measure::volume(&b);
