@@ -141,6 +141,9 @@ struct SearchMesh {
 struct Groups {
     tree: Bvh,
     hints: Vec<(Option<FaceId>, Vec2, Vec2)>,
+    /// Index of the face or edge in `Runs::own`, which can include
+    /// several groups where a face crosses a period.
+    runs: Vec<usize>,
 }
 
 /// A solid, ready to say how deep it holds each point.
@@ -1158,7 +1161,12 @@ impl<'a> Body<'a> {
             let mut ids = HashMap::default();
             let mut hints = Vec::new();
             let mut boxes = Vec::new();
+            let mut runs = Vec::new();
+            let mut run = 0;
             for (k, piece) in mesh.pieces.iter().enumerate() {
+                if k > 0 && piece.part() != mesh.pieces[k - 1].part() {
+                    run += 1;
+                }
                 let (face, hint, u, v) = match piece {
                     Piece::Tri(g, _) => {
                         let t = &self.b.face(*g).surface;
@@ -1175,11 +1183,12 @@ impl<'a> Body<'a> {
                             quadrant(h.y, t.v_period()),
                         )
                     }
-                    Piece::Chord(e, _) => (None, Vec2::ZERO, e.index() as i64, 0),
+                    Piece::Chord(..) => (None, Vec2::ZERO, 0, 0),
                 };
-                let id = *ids.entry((face, u, v)).or_insert_with(|| {
+                let id = *ids.entry((run, u, v)).or_insert_with(|| {
                     boxes.push(Aabb::EMPTY);
                     hints.push((face, hint, hint));
+                    runs.push(run);
                     hints.len() - 1
                 });
                 boxes[id].union(&mesh.tree.boxes()[k]);
@@ -1189,6 +1198,7 @@ impl<'a> Body<'a> {
             Groups {
                 tree: Bvh::of_boxes(boxes),
                 hints,
+                runs,
             }
         });
         let mut lo = mesh.middles[j];
@@ -1196,7 +1206,16 @@ impl<'a> Body<'a> {
         if groups.tree.any_within_point(p, reach, |k| {
             let (face, a, b) = groups.hints[k];
             if face != Some(f) {
-                return true;
+                // A circular rim's box can cover the entire cap.
+                // Only a piece in reach can rule out a common image.
+                // Search the whole run: this also covers every other
+                // group on that face, all of which would rule it out.
+                let runs = mesh
+                    .runs
+                    .get_or_init(|| Runs::of(&mesh.pieces, mesh.tree.boxes()));
+                return runs.own[groups.runs[k]]
+                    .1
+                    .any_within_point(p, reach, |_| true);
             }
             lo = lo.min(a);
             hi = hi.max(b);
@@ -1372,6 +1391,21 @@ fn converging_depths_match_fresh_searches_across_rims_and_seams() {
             }
         }
     }
+}
+
+#[test]
+fn a_rim_box_over_the_cap_is_not_a_nearby_chord() {
+    let drum = crate::primitive::cylinder(&crate::math::Frame::WORLD, 1., 1., "drum").unwrap();
+    let body = Body::of(&drum).unwrap();
+    let p = Vec3::new(0., 0., 1.);
+    let bb = Aabb { min: p, max: p };
+    let reach = body.coarse(p) + 2. * body.deflection();
+    let mut found = Vec::new();
+    body.mesh.tree.within(&bb, reach, &mut found);
+    let cap = body.one_image(p, &found).unwrap();
+    assert_eq!(body.common_image(p, &bb, reach), Some(cap));
+    // At the radius of the cap its actual boundary also comes into reach.
+    assert!(body.common_image(p, &bb, 1.).is_none());
 }
 
 #[test]
