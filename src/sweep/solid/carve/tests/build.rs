@@ -2844,11 +2844,22 @@ mod event_tests {
         let mut middle = notch;
         middle.transform(&crate::math::Transform::translation(-V::Z));
         let mut split = crate::boolean::difference(&stock, &middle).unwrap();
+        // Moving the shorter tip out to the same radius changes
+        // which edges trace the arc, but leaves its extent unchanged.
+        let equal = block(
+            &Frame::WORLD.translated(V::new(0.3, 0.3, 1.6)),
+            V::new(1., 1., 0.95),
+            "equal",
+        )
+        .unwrap();
+        let mut shared = crate::boolean::difference(&stock, &equal).unwrap();
+        shared.transform(&t);
         let inclined = crate::math::Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., -1.13);
         split.transform(&inclined);
         for (input, axis, to, height, ledges) in [
             (&body, t.vector(V::Z), PI / 2., 0.4, 0.),
             (&body, t.vector(V::Z), -PI / 2., 0.4, 0.),
+            (&shared, t.vector(V::Z), PI / 2., 0.4, 0.),
             (&split, inclined.vector(V::Z), PI / 2., 0.95, 2.),
         ] {
             let volume = PI - height * missing;
