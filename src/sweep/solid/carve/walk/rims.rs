@@ -240,15 +240,34 @@ impl Net<'_> {
     // arm fills a disk. Its squared radius is arm² + r² − height².
     // Only the longer arm owns the outer sphere and the radial
     // seams on the two end disks. Break ties by source order.
+    fn inner_rim(&self, g: usize) -> Option<End> {
+        let [a, b] = self.opposite_rims(g)?;
+        Some(if a.arm.abs() < b.arm.abs() { a } else { b })
+    }
+
+    // The time cut on the inner rim touches the end disks at
+    // its poles but never bounds an exposed spherical patch.
+    // Decide this before trying to walk away from either pole.
+    pub(super) fn inner_time_cut(&self, sys: Sys) -> bool {
+        let Sys::On(s, Con::Tau(_)) = sys else {
+            return false;
+        };
+        self.full_cycle()
+            && self.edge_of(s).is_some()
+            && self
+                .zone_border(s)
+                .and_then(|(_, g)| self.inner_rim(g))
+                .is_some_and(|inner| inner.sheet == s)
+    }
+
     pub(super) fn overlapping_rims(&mut self) {
         if !self.full_cycle() {
             return;
         }
         for g in 0..self.faces.len() {
-            let Some([a, b]) = self.opposite_rims(g) else {
+            let Some(inner) = self.inner_rim(g) else {
                 continue;
             };
-            let inner = if a.arm.abs() < b.arm.abs() { a } else { b };
             let mut kept = Vec::new();
             for cv in std::mem::take(&mut self.curves) {
                 if cv.beside.contains(&inner.sheet) {
