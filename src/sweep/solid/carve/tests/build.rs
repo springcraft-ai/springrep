@@ -2645,6 +2645,46 @@ mod event_tests {
     }
 
     #[test]
+    #[ignore = "extended full turn with direct intersection checks"]
+    fn a_shortened_corner_shares_the_full_height_of_an_opposite_orbit() {
+        let stock = block(
+            &Frame::WORLD.translated(V::new(-0.5, -0.5, 0.)),
+            V::new(1., 1., 2.),
+            "stock",
+        )
+        .unwrap();
+        let notch = block(
+            &Frame::WORLD.translated(V::new(0.3, 0.28, 1.6)),
+            V::new(1., 1., 0.95),
+            "notch",
+        )
+        .unwrap();
+        let mut body = crate::boolean::difference(&stock, &notch).unwrap();
+        let t = crate::math::Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., 0.37);
+        body.transform(&t);
+        let motion = Motion::Turn {
+            origin: V::ZERO,
+            axis: t.vector(V::Z),
+            from: 0.,
+            to: TAU,
+        };
+        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&swept);
+        // The diagonal from the axis to the opposite corner
+        // remains at every height. Its orbit fills the entire disk.
+        let radius = 0.5_f64.hypot(0.5);
+        let area = TAU * radius * (radius + 2.);
+        assert!((measure::volume(&swept) / PI - 1.).abs() < tol::ANGULAR);
+        assert!((measure::area(&swept) / area - 1.).abs() < tol::ANGULAR);
+        assert_eq!(swept.face_ids().count(), 3);
+        assert!(swept.face_ids().all(|f| matches!(
+            swept.face(f).surface,
+            Surface::Plane(_) | Surface::Cylinder(_)
+        )));
+        check_intersections(&swept, &body, &motion, measure::volume(&body));
+    }
+
+    #[test]
     #[ignore = "extended transverse turn with direct intersection checks"]
     fn a_transverse_turn_fills_a_blind_hole_near_the_axis_of_the_rod() {
         let (r, h, travel) = (0.6, 1.5, 0.6);
