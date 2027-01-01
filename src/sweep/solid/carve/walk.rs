@@ -1905,6 +1905,7 @@ impl Net<'_> {
                 && home(a)==home(b) && self.extra.get(&a).is_some_and(|p|p.y==0.))
         });
         self.join_outer_strips()?;
+        self.merge_repeated_turns();
         self.overlapping_rims();
         self.folded_planes()?;
         self.merge_coplanar_caps();

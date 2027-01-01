@@ -2295,6 +2295,49 @@ mod event_tests {
     }
 
     #[test]
+    #[ignore = "extended occupancy check on short conical trims"]
+    fn a_notched_cone_has_one_orbit_at_the_split_rim() {
+        use crate::numeric::integrate;
+        let cone =
+            crate::primitive::cone(&Frame::WORLD.translated(V::X * 4.5), 0.6, 0.3, 1.5, "cone")
+                .unwrap();
+        let corner = Frame::new(V::new(4.8, 0.5, -1.), V::Z, V::X - V::Y).unwrap();
+        let tool = block(&corner, V::new(2., 2., 5.), "cut").unwrap();
+        let body = crate::boolean::difference(&cone, &tool).unwrap();
+        let motion = Motion::Turn {
+            origin: V::ZERO,
+            axis: V::Z,
+            from: 0.,
+            to: 2.,
+        };
+        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&swept);
+        // On each orbit the turn exceeds the angular width of the
+        // disk. A cut shortens the swept arc only where the leading
+        // rim lies inside both half planes x+y >= .8 and y-x <= .2
+        // in coordinates relative to the disk centre.
+        let mut missing = |r: f64| {
+            let span = (2. * r * r - 0.64).sqrt();
+            let lo = ((0.8 - span) / 2.).max(((2. * r * r - 0.04).sqrt() - 0.2) / 2.);
+            let hi = (0.8 + span) / 2.;
+            // R is the orbit radius at rim abscissa x, R dR = 4.5 dx.
+            let mut strip = |x: f64| {
+                let orbit = (4.5 * 4.5 + 9. * x + r * r).sqrt();
+                let tip = (r * r - x * x).sqrt().atan2(4.5 + x);
+                let cut = PI / 4. - (5.3 / (2_f64.sqrt() * orbit)).acos();
+                4.5 * (tip - cut)
+            };
+            integrate(&mut strip, lo, hi, tol::LINEAR)
+        };
+        // Split at the cutter corner, and use |dz/dr| = 5.
+        let deficit = 5.
+            * (integrate(&mut missing, 0.32_f64.sqrt(), 0.34_f64.sqrt(), tol::LINEAR)
+                + integrate(&mut missing, 0.34_f64.sqrt(), 0.6, tol::LINEAR));
+        let full = PI * 1.5 * (0.36 + 0.18 + 0.09) / 3. + 1.5 * 0.9 * 4.5 * 2.;
+        volume_within(&swept, full - deficit, tol::LINEAR);
+    }
+
+    #[test]
     fn a_turn_fills_the_corner_orbits_but_leaves_the_axial_drill() {
         let bar = block(
             &Frame::WORLD.translated(V::new(-0.5, -0.5, 0.)),
@@ -2320,6 +2363,42 @@ mod event_tests {
             let volume = 2. * (w + 1. - (w / 2.).tan()) - PI * 0.15_f64.powi(2) * 0.2;
             volume_within(&swept, volume, tol::LINEAR);
         }
+    }
+
+    #[test]
+    fn a_turn_joins_the_stem_and_foot_at_their_common_radius() {
+        let foot = block(
+            &Frame::WORLD.translated(V::new(2., 0., -0.5)),
+            V::new(1., 1., 0.6),
+            "foot",
+        )
+        .unwrap();
+        let stem = block(
+            &Frame::WORLD.translated(V::new(2.3, 0., 0.1)),
+            V::new(0.3, 1., 1.4),
+            "stem",
+        )
+        .unwrap();
+        let body = crate::boolean::union(&foot, &stem).unwrap();
+        let motion = Motion::Turn {
+            origin: V::ZERO,
+            axis: V::Y,
+            from: 0.,
+            to: 1.,
+        };
+        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&swept);
+        // In the xz section (2.6,1.5) and (3,0.1) share a radius.
+        // The gap between the stem and foot is widest there, less
+        // than one radian. Its area is the sector less two triangles.
+        // From radius 3 up to this same radius the foot itself has
+        // two arcs. The gap between them is the circular segment
+        // beyond x = 3. Every radius gains one radian as well.
+        let gap = 1.5_f64.atan2(2.6) - 0.1_f64.atan2(3.);
+        let filled = (9.01 * gap - 2.6 * 1.4 - 0.1 * 0.4) / 2.;
+        let segment = 9.01 * 0.1_f64.atan2(3.) - 0.3;
+        let volume = 0.6 + 0.3 * 1.4 + filled + segment + (9.25 - 4.) / 2.;
+        volume_within(&swept, volume, tol::LINEAR);
     }
 
     #[test]
