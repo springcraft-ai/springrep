@@ -899,69 +899,7 @@ pub(super) fn sweep(
                 .map_err(|err| explain(body, motion, stock.carve.span, err))
         });
     }
-    // Opposite turns translate the body on an arc. A plane's offset
-    // is a sinusoid plus a constant. Equal end offsets on less than
-    // one turn put its extremum midway, unless the plane is fixed.
-    // Separate the two monotone runs there so that coincident caps
-    // never supply two owners for the same stretch of boundary.
-    if let Some(runs) = returning_plane(body, motion) {
-        let part = |m: &Motion| construct(run, body, m, feature, &mut Report::default(), None);
-        let whole = super::joined::join(run, part(&runs[0])?, part(&runs[1])?)?;
-        let side = event_side(body)?;
-        moved(run, body, motion, &mut |stock| {
-            stock.hold(&whole, side, report)
-        })?;
-        return Ok(whole);
-    }
     construct(run, body, motion, feature, report, None)
-}
-
-fn returning_plane(body: &Brep, motion: &Motion) -> Option<[Motion; 2]> {
-    let Motion::Then(first, last) = motion else {
-        return None;
-    };
-    let turn = |m: &Motion| match *m {
-        Motion::Turn {
-            origin,
-            axis,
-            from,
-            to,
-        } => Some((origin, axis, from, to)),
-        _ => None,
-    };
-    let (a, k, u, v) = turn(first)?;
-    let (b, l, x, y) = turn(last)?;
-    if k != l || u != -x || v != -y || (v - u).abs() >= std::f64::consts::TAU {
-        return None;
-    }
-    let at = |t| motion.rate(t).0.point(V::ZERO);
-    let (start, middle, end) = (at(0.), at(0.5), at(1.));
-    if !body.face_ids().any(|f| {
-        let Surface::Plane(p) = &body.face(f).surface else {
-            return false;
-        };
-        let n = p.frame.z;
-        n.dot(end - start) == 0. && n.dot(middle - start).abs() > tol::LINEAR
-    }) {
-        return None;
-    }
-    let mid = u + (v - u) * 0.5;
-    Some([(u, mid), (mid, v)].map(|(from, to)| {
-        Motion::Then(
-            Box::new(Motion::Turn {
-                origin: a,
-                axis: k,
-                from,
-                to,
-            }),
-            Box::new(Motion::Turn {
-                origin: b,
-                axis: l,
-                from: -from,
-                to: -to,
-            }),
-        )
-    }))
 }
 
 // On each chord parallel to the slide the endpoints sweep two

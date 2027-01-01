@@ -3,6 +3,105 @@
 use super::*;
 
 impl Net<'_> {
+    // Opposite rotations translate every point along congruent arcs.
+    // A nonconstant plane offset returning to its initial value in
+    // less than one turn attains that value only at the two ends.
+    // Trace both finite caps, then give them a common chart.
+    pub(super) fn returning_caps(&mut self) {
+        use crate::sweep::solid::{Motion, grazing::FIT};
+        let Motion::Then(a, b) = self.carve.motion else {
+            return;
+        };
+        let turn = |m: &Motion| match *m {
+            Motion::Turn { axis, from, to, .. } => Some((axis, from, to)),
+            _ => None,
+        };
+        let Some(((k, u, v), (l, x, y))) = turn(a).zip(turn(b)) else {
+            return;
+        };
+        if k != l || u != -x || v != -y || (v - u).abs() >= std::f64::consts::TAU {
+            return;
+        }
+        let back = self.carve.pose(0.).inverse();
+        let shift = |t| back.point(self.carve.pose(t).point(Vec3::ZERO));
+        let d = shift(1.);
+        for (f, face) in self.faces.iter().enumerate() {
+            let Surface::Plane(p) = &face.surface else {
+                continue;
+            };
+            let frame = &p.frame;
+            if face.held
+                || frame.z.dot(d) != 0.
+                || frame.z.dot(shift(0.5)) * face.out >= -tol::LINEAR
+                || !face
+                    .edges
+                    .iter()
+                    .all(|&e| matches!(self.edges[e].curve, Curve::Line(_)))
+            {
+                continue;
+            }
+            let Some((a, b)) = self.cap_sheet(f, 0.).zip(self.cap_sheet(f, 1.)) else {
+                continue;
+            };
+            if self.charts[a].is_some() || self.charts[b].is_some() {
+                continue;
+            }
+            self.charts[b] = Some((a, Vec2::new(d.dot(frame.x), d.dot(frame.y)), 1.));
+            let mut seen = std::collections::BTreeSet::new();
+            let mut kept = Vec::new();
+            for c in std::mem::take(&mut self.curves) {
+                // A crossing of the cap with a strip from one of
+                // its own straight trims also has constant time,
+                // by the same offset argument.
+                let strip = match c.sys {
+                    Sys::On(s, Con::Tau(0. | 1.)) => Some(s),
+                    Sys::Cross(s, t) if s == a || s == b => Some(t),
+                    Sys::Cross(s, t) if t == a || t == b => Some(s),
+                    _ => None,
+                };
+                if (c.beside.contains(&a) || c.beside.contains(&b))
+                    && strip
+                        .and_then(|s| self.edge_of(s))
+                        .is_some_and(|e| face.edges.contains(&e))
+                    && c.ends[0] != c.ends[1]
+                {
+                    let mut sides: Vec<_> = c.beside.iter().map(|&s| self.home(s)).collect();
+                    sides.sort_unstable();
+                    let mut ends = c.ends;
+                    ends.sort_unstable();
+                    if !seen.insert((sides, ends)) {
+                        continue;
+                    }
+                    // The open segment cannot leave the midpoint's
+                    // region if it stays on one side of every trim
+                    // line. Allow either end to meet such a line.
+                    if [0., 1.].into_iter().any(|t| {
+                        let pose = self.carve.pose(t).inverse();
+                        let [p, q] = c.ends.map(|i| pose.point(self.corners[i].p));
+                        let mid = p.lerp(q, 0.5);
+                        self.on_face(f, mid)
+                            && face.edges.iter().all(|&e| {
+                                let ed = &self.edges[e];
+                                let (o, dir) = ed.curve.d1(ed.range.0);
+                                let Some(n) = dir.cross(frame.z).unit() else {
+                                    return false;
+                                };
+                                let h = (mid - o).dot(n);
+                                h.abs() > tol::LINEAR
+                                    && [p, q]
+                                        .into_iter()
+                                        .all(|r| (r - o).dot(n) * h.signum() >= -FIT)
+                            })
+                    }) {
+                        continue;
+                    }
+                }
+                kept.push(c);
+            }
+            self.curves = kept;
+        }
+    }
+
     // Pull a point of the end cap back through the turn. In the
     // transverse plane its coordinates start at x<0, z>0 and obey
     // dx/da=z, dz/da=-x. In less than pi the point can enter x>0
