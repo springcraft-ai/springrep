@@ -562,6 +562,27 @@ impl<'a> Carve<'a> {
         }
     }
 
+    // Only the depth walk can discount rotation along a parallel.
+    // Locating a material trim still needs the full point speed.
+    fn depth_speed(&self, c: Point3, span: (f64, f64)) -> f64 {
+        let speed = self.speed_over(c, span);
+        if let Shape::Revolved(section) = &self.shape
+            && let Motion::Turn {
+                origin,
+                axis,
+                from,
+                to,
+            } = *self.motion
+            && let Some(k) = axis.unit()
+        {
+            let drift = section.turn_speed(c, origin, k) * (to - from).abs() * RAISED;
+            if drift <= super::grazing::FIT {
+                return speed.min(drift);
+            }
+        }
+        speed
+    }
+
     /// The cell of center `c` and half diagonal `r`, searched over the instants of `within`, which
     /// hold every instant at which its depth reaches `−r`.
     ///
@@ -579,7 +600,7 @@ impl<'a> Carve<'a> {
         let eta = 0.5 * r;
         let mut runs: Vec<Run> = Vec::new();
         for &(a, b) in within {
-            let s = self.speed_over(c, (a, b));
+            let s = self.depth_speed(c, (a, b));
             let bend = (self.steady.is_none())
                 .then(|| self.path(c, (a, b)).map(|d| d[1]))
                 .flatten();
