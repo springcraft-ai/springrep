@@ -109,6 +109,26 @@ pub(in crate::sweep::solid) fn parallel_core(t: &Torus, k: Vec3) -> bool {
     gap <= tol::ANGULAR && t.major * gap <= tol::LINEAR
 }
 
+// The meridian's radial direction is the normalized cross product
+// of the core normal with the direction of the center velocity.
+// For the aligned normal this product has unit length. Changing
+// the normal by a chord h changes the product by at most h, and
+// normalizing it costs at most another h. The axial term costs
+// at most h times the tube radius.
+pub(in crate::sweep::solid) fn level_turn(t: &Torus, motion: &Motion) -> Option<Vec3> {
+    let Motion::Turn { axis, .. } = *motion else {
+        return None;
+    };
+    let mut k = axis.unit()?;
+    if k.dot(t.frame.z) < 0. {
+        k = -k;
+    }
+    let h = k.dist(t.frame.z);
+    (h <= tol::ANGULAR
+        && h * (2. * (t.major + t.minor) + t.minor) <= crate::sweep::solid::grazing::FIT)
+        .then_some(k)
+}
+
 // At fixed tube angle v the normal rate is
 // (W cos v − R m sin v)·e(u) + (W·z) sin v. Even where
 // a complete meridian grazes, this can have two distinct
