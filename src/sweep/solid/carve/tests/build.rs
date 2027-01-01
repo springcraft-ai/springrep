@@ -1656,6 +1656,13 @@ fn over_an_arc(low: f64, high: f64) {
     let above = under + w * r - w * r * low.cos() - 2.0 * r * high.sin() * r * high.cos();
     let want = d * (above + h * (w + r * (low.sin() + high.sin())));
     has_volume(&b, want);
+    if low == high {
+        // The bottom spans both end positions. Above it are two
+        // vertical ends, two circular arcs and the flat top.
+        let perimeter = 2. * (w + r * high.sin() + h + r * high);
+        let area = 2. * want / d + perimeter * d;
+        assert!((measure::area(&b) / area - 1.).abs() < 1e-9);
+    }
 }
 
 #[test]
@@ -1664,7 +1671,7 @@ fn a_block_over_the_top_of_an_arc_has_the_volume_under_it() {
 }
 
 /// The same with the arc's two ends as high as each other: the block's bottom ends in the plane it
-/// starts in, and the two places overlap. The motion is cut in two between.
+/// starts in, and the two places overlap on one planar face.
 #[test]
 fn a_block_over_an_arc_with_its_ends_as_high_as_each_other_has_the_volume_under_it() {
     over_an_arc(0.7, 0.7);
