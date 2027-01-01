@@ -2657,6 +2657,21 @@ mod event_tests {
     #[test]
     #[ignore = "extended sweep with direct intersection checks"]
     fn a_radial_drum_sweeps_one_spherical_zone_in_either_direction() {
+        // When the inner disk contains the axis, the two flat
+        // faces are disks and the inner cylindrical wall disappears.
+        let pivot = V::new(-1., 3., 0.5);
+        for (angle, to) in [(0., TAU), (-1.13, -TAU)] {
+            let t = crate::math::Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., angle);
+            let mut rod = cylinder(&Frame::WORLD.translated(pivot), 1., 2., "rod").unwrap();
+            rod.transform(&t);
+            let motion = Motion::Turn {
+                origin: t.point(pivot + 0.5 * V::X),
+                axis: t.vector(V::X),
+                from: 0.,
+                to,
+            };
+            check_zone(&rod, &motion, 0., 2., 1.);
+        }
         for (inner, length, r, from) in [(5., 0.5, 1., 0.3), (2., 1., 0.5, 0.)] {
             let outer = inner + length;
             for (base, normal) in [(inner, V::Y), (outer, -V::Y)] {
@@ -2695,7 +2710,7 @@ mod event_tests {
                     other => panic!("unexpected surface {other:?}"),
                 }
             }
-            assert_eq!(counts, [2, 1, 1]);
+            assert_eq!(counts, [2, usize::from(inner > 0.), 1]);
             // For |z| <= r the section spans radii inner to sqrt(radius²-z²).
             // Its walls are two annuli, an inner cylinder and a spherical zone.
             let gap = outer * outer - inner * inner;
