@@ -38,6 +38,9 @@ impl Net<'_> {
         from: bool,
         crew: &Crew,
     ) -> Result<(Vec<Node>, Stop)> {
+        if self.folded_contact(sys) {
+            return Ok((vec![start], Stop::None));
+        }
         if let Sys::On(s, Con::Part(f, ruling)) = sys
             && self.face_of(s) == Some(f)
             && self.factor(s) == Some(!ruling)
