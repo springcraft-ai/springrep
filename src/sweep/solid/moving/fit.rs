@@ -213,7 +213,8 @@ pub(in crate::sweep::solid) fn with_seam(
             let row = interpolate(&slopes, &xs)?;
             grid_with(&|q| known.get(q), &xs, &ys, Some(&row.ctrl))?
         } else {
-            grid(&|q| known.get(q), &xs, &ys)?
+            let grid = grid(&|q| known.get(q), &xs, &ys)?;
+            corner_folds(grid, &xs, &ys, folds)?
         };
         // The most a line's spans reach either way: what the map does there is what is read on it.
         let wide = |a: &[f64], i: usize| {
@@ -683,6 +684,54 @@ fn flat(pts: &[Point3], exact: f64) -> Option<Surface> {
     None
 }
 
+/// At a corner of a clamped grid the two derivatives are multiples of the
+/// first two control legs. A fold needs them parallel. Refining a short
+/// leg further can amplify rounding in its direction, so project it onto
+/// the longer one. The nonnegative basis sums to one: moving each control
+/// by at most the fit moves the surface by at most the fit, including at
+/// the interpolation sites. The midpoint and fold checks follow as usual.
+fn corner_folds(s: NurbsSurface, xs: &[f64], ys: &[f64], folds: &[Vec2]) -> Result<NurbsSurface> {
+    let (m, n) = s.counts();
+    // Each corner must have its own two neighbours.
+    if folds.is_empty() || m < 4 || n < 4 {
+        return Ok(s);
+    }
+    let end = |lines: &[f64], x: f64, count: usize| {
+        let near = spacing(lines);
+        if (x - lines[0]).abs() <= near {
+            Some((0, 1))
+        } else if (x - lines[lines.len() - 1]).abs() <= near {
+            Some((count - 1, count - 2))
+        } else {
+            None
+        }
+    };
+    let points = s.control_points();
+    let mut changed = None;
+    for &q in folds {
+        let (Some((i, a)), Some((j, b))) = (end(xs, q.x, m), end(ys, q.y, n)) else {
+            continue;
+        };
+        if fold(&s, q).is_none_or(|(_, off)| off <= SHEET_FIT) {
+            continue;
+        }
+        let p = points[i * n + j];
+        let (mut u, mut v) = (a * n + j, i * n + b);
+        if points[u].dist(p) < points[v].dist(p) {
+            std::mem::swap(&mut u, &mut v);
+        }
+        if let Some(dir) = (points[u] - p).unit() {
+            let at = p + dir * (points[v] - p).dot(dir);
+            if at.dist(points[v]) <= SHEET_FIT {
+                changed.get_or_insert_with(|| points.to_vec())[v] = at;
+            }
+        }
+    }
+    let Some(ctrl) = changed else { return Ok(s) };
+    let (u, v) = s.knots();
+    NurbsSurface::new(s.degrees(), (u.to_vec(), v.to_vec()), (m, n), ctrl, None)
+}
+
 /// The B-spline through `map` on the grid of lines `xs` by `ys`, at the grid's own parameters.
 fn grid(map: &dyn Fn(Vec2) -> Point3, xs: &[f64], ys: &[f64]) -> Result<NurbsSurface> {
     grid_with(map, xs, ys, None)
@@ -883,6 +932,27 @@ mod tests {
             }
             for y in [0., 1f64.next_down()] {
                 assert!(s.d1(x, y).2.dist(Vec3::Y * x) < crate::tol::ANGULAR);
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_control_leg_can_hold_a_corner_fold_within_the_fit() {
+        // (u + v, u², 0) folds at u = 0. A small linear drift in the
+        // second coordinate moves the fold to half the negative drift
+        // rate even when the entire surface is within the fit.
+        let xs = [0., 0.01, 0.02, 0.03];
+        let ys = [0., 1., 2., 3.];
+        let q = Vec2::ZERO;
+        let drift = SHEET_FIT / (2. * xs[3]);
+        let map = |p: Vec2| Point3::new(p.x + p.y, p.x * (p.x + drift), 0.);
+        let s = grid(&map, &xs, &ys).unwrap();
+        assert!(fold(&s, q).unwrap().1 > SHEET_FIT);
+        let held = corner_folds(s, &xs, &ys, &[q]).unwrap();
+        assert!(fold(&held, q).unwrap().1 <= SHEET_FIT);
+        for x in xs {
+            for y in ys {
+                assert!(held.eval(x, y).dist(map(Vec2::new(x, y))) <= SHEET_FIT);
             }
         }
     }
