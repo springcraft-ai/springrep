@@ -223,6 +223,11 @@ pub(in crate::sweep::solid) fn closed_uv(
             let c = Jet3::constant;
             let w = omega.cross(c(t.frame.origin)) + vel;
             let turn = if half { PI } else { 0.0 };
+            let w = if w.value() == Vec3::ZERO {
+                omega.cross(c(t.frame.z))
+            } else {
+                w
+            };
             let way = Jet::atan2(w.dot(c(t.frame.y)), w.dot(c(t.frame.x)));
             Some((way + FRAC_PI_2 + turn, xj))
         }

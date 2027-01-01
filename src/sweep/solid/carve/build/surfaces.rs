@@ -244,6 +244,49 @@ impl Net<'_> {
         over: Option<(Extent, Lean)>,
         hands: &threads::Budget,
     ) -> Result<(Surface, Chart)> {
+        if let SheetMap::Graze {
+            surface: Surface::Torus(t),
+            form: ClosedForm::Parallel { half },
+            ..
+        } = &sh.map
+            && let Motion::Turn { from, to, .. } = sh.motion
+            && let Some(k) = moving::diameter_turn(t, &sh.motion)
+        {
+            // Each half of a material equator goes from pole to
+            // pole. Its material angle changes latitude at unit
+            // speed. Take longitude zero inside this half, where
+            // the radial direction is defined.
+            let radius = t.major + if *half { -t.minor } else { t.minor };
+            let mut ys = r
+                .rings
+                .iter()
+                .flatten()
+                .flat_map(|&h| &halves[h].pts)
+                .map(|q| q.y);
+            let y = ys
+                .next()
+                .ok_or_else(|| unsupported("empty equator sector"))?;
+            let (lo, hi) = ys.fold((y, y), |(l, h), u| (l.min(u), h.max(u)));
+            let mid = (lo + hi) * 0.5;
+            let (p, _, dir) = sh
+                .d1(Vec2::new(0., mid))
+                .ok_or_else(|| unsupported("undefined equator"))?;
+            let origin = t.frame.origin;
+            let frame = Frame::new(origin, k, p - origin)?;
+            let slope = dir.dot(k).signum();
+            let lat = (p - origin).dot(k).atan2((p - origin).cross(k).norm());
+            if (lat.abs() + (hi - lo) * 0.5 - PI / 2.) * radius > FIT {
+                return Err(unsupported("an equator crosses its pole"));
+            }
+            return Ok((
+                Surface::Sphere(crate::geom::Sphere { frame, radius }),
+                Chart::Generator {
+                    origin: Vec2::new(0., lat - slope * mid),
+                    time: Vec2::new(to - from, 0.),
+                    across: Vec2::new(0., slope),
+                },
+            ));
+        }
         if let SheetMap::Cap { surface, tau, .. } = &sh.map {
             return Ok((
                 surface.transformed(&sh.motion.rate(*tau).0),

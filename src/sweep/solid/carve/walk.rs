@@ -73,7 +73,7 @@ use crate::{
     numeric::jet::{Jet, Jet3},
     sweep::solid::{
         motion::{ROUNDED, gauss5},
-        moving::{ClosedForm, level_slide, place, ruled},
+        moving::{ClosedForm, diameter_turn, level_slide, place, ruled},
         trim::{
             Meshed, Part, brent,
             sheets::{ExactSheet, Over, Owner, Room, SheetMap, min_norm_step, spline},
@@ -1741,6 +1741,13 @@ impl Net<'_> {
     ) -> Result<()> {
         let mut todo = vec![];
         self.orbit_seeds(&mut todo)?;
+        if let Some((center, k, outer, inner)) = self.ring_diameter() {
+            // The two equators meet the fixed axis at four poles.
+            for d in [outer, -outer, inner, -inner] {
+                let p = center + k * d;
+                self.corner(p, vec![Contact { tau: 0., y: p }], &mut todo);
+            }
+        }
         // A complete orbit can have no change of owner to seed it.
         // Start both rims of the representative finite strip.
         if self.full_cycle() {
