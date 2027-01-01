@@ -2380,6 +2380,80 @@ mod event_tests {
     }
 
     #[test]
+    fn a_held_rim_continues_across_overlapping_corner_orbits() {
+        let at = |x, y, z| Frame::WORLD.translated(V::new(x, y, z));
+        let bar = block(&at(-0.5, -0.5, 0.), V::new(1., 1., 2.), "bar").unwrap();
+        let check = |cut: Brep, to, missing| {
+            let body = crate::boolean::difference(&bar, &cut).unwrap();
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&swept);
+            // A quarter turn covers the disk of squared radius 1/2
+            // wherever the four corner rays survive.
+            volume_within(&swept, PI - missing, tol::LINEAR);
+        };
+
+        // The two end holes are disjoint. Both lie inside the
+        // inscribed disk, so the other end fills each one.
+        check(
+            cylinder(&at(0.25, 0.2, 1.8), 0.1, 1., "hole").unwrap(),
+            1.6,
+            0.,
+        );
+        // When the hole contains the axis, the part left empty is
+        // the intersection of the moving disks. Over the opposite
+        // sector its radius is r-d. Elsewhere integrate the squared
+        // radial reach of the farther end disk from h to pi:
+        // (d cos(t) + sqrt(r² - d² sin²(t)))².
+        let (d, r, h) = (0.1_f64.hypot(0.05), 0.15_f64, 1_f64);
+        let x = d * h.sin();
+        let empty = h * (r - d).powi(2) + r * r * (PI - h - (x / r).asin())
+            - x * (d * h.cos() + (r * r - x * x).sqrt());
+        check(
+            cylinder(&at(0.1, 0.05, 1.8), r, 1., "hole").unwrap(),
+            2. * h,
+            0.2 * empty,
+        );
+        // For the slot, intersect the strips of half-width a over
+        // the turn. In each half circle the limiting radius is a
+        // over the swept angle and a sec(t) in the remaining gap.
+        let w = 2_f64;
+        check(
+            block(&at(-0.1, -1., 1.8), V::new(0.2, 2., 1.), "slot").unwrap(),
+            w,
+            0.2 * 0.1_f64.powi(2) * (w + 2. / (w / 2.).tan()),
+        );
+        // The notch leaves a gap g between the adjacent surviving
+        // corner arcs. On either half the nearer end side reaches
+        // sec(pi/4 - t)/2, beyond either new notch vertex.
+        let g = PI - 3.;
+        check(
+            block(&at(0.3, 0.3, -1.), V::new(1., 1., 4.), "notch").unwrap(),
+            3.,
+            2. * (g / 4. - (1. - (PI / 4. - g / 2.).tan()) / 4.),
+        );
+        // Even above the step the two surviving corner rays cover
+        // every longitude once travel exceeds three quarters of a turn.
+        check(
+            block(&at(0.2, -1., 1.5), V::new(1., 2., 1.), "step").unwrap(),
+            5.,
+            0.,
+        );
+        // Each pocket wall grazes the inscribed cylinder. The
+        // intersection of all pocket positions is its disk.
+        check(
+            block(&at(-0.15, -0.15, 1.8), V::new(0.3, 0.3, 1.), "pocket").unwrap(),
+            5.,
+            PI * 0.15_f64.powi(2) * 0.2,
+        );
+    }
+
+    #[test]
     fn a_turn_joins_the_stem_and_foot_at_their_common_radius() {
         let foot = block(
             &Frame::WORLD.translated(V::new(2., 0., -0.5)),

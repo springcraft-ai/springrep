@@ -978,8 +978,14 @@ impl Net<'_> {
                 }
             }
             for (m, d) in self.copies(strip) {
-                let Some(e) = self.edge_of(m) else { continue };
-                if !self.edges[e].faces.contains(&f) {
+                // A plane also meets its own grazing cylinder along
+                // the finite end ruling. Another strip can trace the
+                // same line at an interior time.
+                let incident = self
+                    .edge_of(m)
+                    .is_some_and(|e| self.edges[e].faces.contains(&f))
+                    || self.orbit_strip(m) && self.face_of(m) == Some(f);
+                if !incident {
                     continue;
                 }
                 let at = self.in_home(strip, z.q[i]) - d;
