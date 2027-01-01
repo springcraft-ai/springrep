@@ -2793,7 +2793,7 @@ mod event_tests {
     }
 
     #[test]
-    #[ignore = "extended full turn with direct intersection checks"]
+    #[ignore = "extended full and partial turns with direct intersection checks"]
     fn a_shortened_corner_shares_the_full_height_of_an_opposite_orbit() {
         let stock = block(
             &Frame::WORLD.translated(V::new(-0.5, -0.5, 0.)),
@@ -2838,21 +2838,31 @@ mod event_tests {
         let q = 0.3_f64.hypot(0.5);
         let angle = 2. * 0.3_f64.atan2(0.5);
         let missing = PI * radius * radius / 4. - 0.25 - (q * q * angle - 0.3) / 2.;
-        let volume = PI - 0.4 * missing;
-        // The exposed step replaces the missing piece of the lid.
-        let skin = area + 0.4 * (0.4 + q * angle - PI * radius / 2.);
-        for to in [PI / 2., -PI / 2.] {
+        // A middle cut splits the corner into two intervals on one
+        // ruling. Both ledges add area. For a top cut the one ledge
+        // replaces the missing piece of the lid.
+        let mut middle = notch;
+        middle.transform(&crate::math::Transform::translation(-V::Z));
+        let mut split = crate::boolean::difference(&stock, &middle).unwrap();
+        split.transform(&t);
+        for (input, to, height, ledges) in [
+            (&body, PI / 2., 0.4, 0.),
+            (&body, -PI / 2., 0.4, 0.),
+            (&split, PI / 2., 0.95, 2.),
+        ] {
+            let volume = PI - height * missing;
+            let skin = area + height * (0.4 + q * angle - PI * radius / 2.) + ledges * missing;
             let turn = Motion::Turn {
                 origin: V::ZERO,
                 axis: t.vector(V::Z),
                 from: 0.,
                 to,
             };
-            let part = replay(&Ctx::NONE, &body, &turn).unwrap();
+            let part = replay(&Ctx::NONE, input, &turn).unwrap();
             sound(&part);
             assert!((measure::volume(&part) / volume - 1.).abs() < tol::ANGULAR);
             assert!((measure::area(&part) / skin - 1.).abs() < tol::ANGULAR);
-            check_intersections(&part, &body, &turn, measure::volume(&body));
+            check_intersections(&part, input, &turn, measure::volume(input));
         }
     }
 
