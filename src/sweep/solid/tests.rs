@@ -399,6 +399,12 @@ fn overlapping_corner_orbits_fill_the_same_section_after_rotation() {
             let b = solid(&body, &motion, "sw").unwrap();
             assert_eq!(check::check(&b), []);
             assert!(rel(measure::volume(&b), area * size.z) < 1e-10);
+            // The inner seam follows the planar characteristic;
+            // the outer seam follows a material edge.
+            assert!(b.edge_ids().all(|e| matches!(
+                b.edge(e).curve,
+                Some(crate::geom::Curve::Line(_) | crate::geom::Curve::Circle(_))
+            )));
             assert_eq!(
                 b.name_counts()
                     .keys()

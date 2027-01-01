@@ -1026,9 +1026,16 @@ impl Net<'_> {
                 surface: Surface::Cylinder(cylinder),
                 ..
             } => (q.x - p.x).abs() * cylinder.radius <= FIT,
-            // In a material strip the first coordinate is time.
+            // At fixed time both a material line and a plane's
+            // characteristic are affine in the second coordinate.
             SheetMap::Edge {
                 curve: Curve::Line(_),
+            }
+            | SheetMap::Graze {
+                surface: Surface::Plane(_),
+                form: ClosedForm::Line { .. },
+                still: None,
+                ..
             } => p.x == q.x,
             _ => false,
         };
