@@ -225,6 +225,17 @@ impl Net<'_> {
         map.iter().all(|&s| s != usize::MAX).then_some(map)
     }
 
+    // A folded ruling needs no partition when the tracer can
+    // resolve both arms on the same complete angular chart.
+    pub(in super::super) fn owns_fold(&self, face: FaceId) -> bool {
+        self.full_cycle()
+            && self
+                .faces
+                .iter()
+                .enumerate()
+                .any(|(g, f)| f.id == face && self.opposite_rims(g).is_some())
+    }
+
     // At each height along the axis, a complete turn of either
     // arm fills a disk. Its squared radius is arm² + r² − height².
     // Only the longer arm owns the outer sphere and the radial
