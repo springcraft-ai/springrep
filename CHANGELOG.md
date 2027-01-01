@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+A profile can have a cusp, a corner where an arc and a line, an ellipse and a line or two arcs are
+tangent and run back along each other, when its coordinates are rounded to a few decimals. Rounding
+turns the two by a hair, so that they can cross once more beside the corner. The profile was then
+refused as crossing itself, or cut there, which gave solids that did not mesh. Two that cross by no
+more than the tolerance now meet at the corner alone, and two holes whose cusps touch are joined the
+right way round. `Region::offset` and `Region::fillet` take such a corner the right way round too.
+
+`offset` grows a solid with the round about its edge at a cusp, and shrinks one with the round at the
+end of a gap that closes to a cusp, as `shell` does. Both were left out without a word. A solid also
+grows over such a gap, which was mostly refused. `convex_edges` gives the edge at a cusp, and no
+longer at times the one at the end of a gap.
+
+The edge at a cusp or at the end of a gap is filleted and chamfered, and so are the two rims that
+meet at a cusp, which were refused. The two that meet at the end of a gap are refused, also where
+rounding turns them so that each ended square at the corner.
+
+A fillet at the end of a gap whose ball is wider than the gap's mouth is refused where the ball does
+not come to rest on the mouth's rims. Between walls at a small angle it stood out of the mouth, past
+where the walls end, and `check` passed it.
+
+A face that narrows to a tip thinner than the tolerance is meshed. It was refused as a boundary that
+does not close.
+
 `sweep::solid` now traces contacts between moving faces, edges and vertices
 to build the boundary of a sweep. It checks the result independently against
 the body's motion and returns an error if that check fails.
@@ -32,6 +55,19 @@ A fillet or chamfer along a straight edge that ends on a cone is built wherever
 the cone's apex lies. It was refused as ending near the apex, however far off
 that was, where the cone narrows ahead of the edge, as along the uprights of a
 slot through a disc whose rim is chamfered, and at a shallow cone inside or out.
+
+A fillet or chamfer as large as a round it runs along is built where the round meets the next side at
+a slight kink, as a line and an arc do whose ends were rounded to a few decimals. It was refused as
+"a blend reaching its circular edge's axis", where a somewhat smaller one was built. The kink can be
+up to 4.4e-4 rad beside a round of 1 mm, and wider beside a smaller one.
+
+A fillet along a rim that meets an arc at a slight kink is built where the arc is barely larger than
+the ball, or far smaller with the ball rolling outside it. It was refused, as rounds that cross at a
+slight kink.
+
+A fillet whose ball is just as wide as the solid at its thickest, as one of radius 1 on the edge of
+half a rod of radius 2, or as wide as the pocket it fills, is built however its position rounds. It
+was refused as touching neither face where rounding had it miss one by a hair.
 
 Measured volume and area can change for solids with torus faces. When an
 edge lies slightly off a ring torus, measurement now accounts for the gap

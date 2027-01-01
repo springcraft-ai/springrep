@@ -158,7 +158,10 @@ that touches the outline, holes that touch each other, an outline that passes th
 twice. At each point where two segments meet off a vertex they share, the arms of every loop
 through it, each segment leaving the point or arriving at it, are taken counter-clockwise round
 it by the direction they leave in, and tangent arms by their curvature as they leave, the one
-turning further right first. The loops only touch there when arms that leave and arms that arrive
+turning further right first; so too arms a hair apart that their curvatures bring back over each
+other within the tolerance, and from there on farther apart than they overlapped
+(`tol::bend_decides`), as rounded coordinates leave the two at a cusp.
+The loops only touch there when arms that leave and arms that arrive
 come by turns; two of one kind side by side are a crossing, and two tangent arms of one curvature
 run along each other, and both are refused. Where a line touches a curve, the point found within
 the tolerance is first moved, by Newton's method, to where the curve runs exactly along the line,
@@ -348,9 +351,10 @@ Tangency is one decision too: two surfaces (or a ray and a surface) are tangent 
 the angle between them is at most `tol::TANGENT` = `LINEAR / RESOLVED`, the angle at which they stay
 within `LINEAR` of each other for `RESOLVED` (0.1 mm) along their meeting. In closed form a plane
 and a cylinder (or two circles) touch when they overlap by at most `LINEAR`; past that they cross,
-however thin the sliver between the crossings. A sliver thinner than twice `LINEAR` is cut along
-both its edges, so where a test at one of its points falls within `LINEAR` of an edge, the exact
-side of that edge (the winding number, or the sign of a ray's hit) decides it.
+however thin the sliver between the crossings. Two segments of a profile that share a corner and
+overlap by no more than that beside it meet at the corner alone. A sliver thinner than twice
+`LINEAR` is cut along both its edges, so where a test at one of its points falls within `LINEAR` of
+an edge, the exact side of that edge (the winding number, or the sign of a ray's hit) decides it.
 
 Two kinds of constant remain that are not tolerances: parameter-plane gaps between images of one
 vertex (`arrange.rs`, `sew.rs`), which only need to be far smaller than a period (or twice a
@@ -1506,7 +1510,7 @@ was run over, every sewn blend agrees to 3e-16, except the two whose ends are tr
 edge, where both ways intersect a cone or cylinder with a traced curve: 1.8e-12 in area and 5.3e-12
 in volume (a notch's chamfer) and 4.9e-11 and 1.4e-10 (the notch's round).
 
-Each piece ends where its edge does, in one of eleven ways:
+Each piece ends where its edge does, in one of twelve ways:
 
 - **On a neighbour's section.** Pieces whose edges continue each other tangentially share their end
   section exactly. Both faces can change at once, as at the foot of a chamfer passing from a flat
@@ -1536,6 +1540,15 @@ Each piece ends where its edge does, in one of eleven ways:
   between leaning walls. So slight a kink, up to 1e-3 rad for a blend 1 wide, lets the two blend
   surfaces run too close together to tell where they cross. Kinked toward their material between
   upright walls they are sewn on their crease all the same, both of whose ends are known outright.
+- **On the arc's own axis.** A ball as large as the arc it rolls along, or a chamfer that wide,
+  narrows to one point on the shared face, the arc's center, and the blend's face is a sector of a
+  sphere or a cone up to its pole. About that point no length is a turn, so nothing can run on past
+  the arc's end. An edge kinked there by θ from an arc of radius r has its contact rθ²/2 off the
+  center. Where that is within the tolerance, the two sections are one within it on the half plane
+  from the axis to where the edge between the walls comes to the contacts, and both pieces end
+  there: the ring exactly as it is swept, its section the crease, and the other where its contacts
+  pass the crease's ends. A wider kink parts the contacts, and is refused where the blend would have
+  to run on.
 - **On a cylindrical wall.** Where the walls are square to a flat face and one or both are
   cylinders, the two wall contacts meet on the upright one radius from the face. The contacts
   on the flat face are lines or circles. Their intersection gives the other end of the crease.
@@ -1554,6 +1567,9 @@ Each piece ends where its edge does, in one of eleven ways:
   upright and take or add the region between their end sections with a tool of its own. Its
   two blend faces continue the pieces' to the same crease. Chamfers of such walls take the
   same tool. Where neither construction works, refuse the miter.
+  A strip along an arc turns past its end as far as this corner needs where a length would take it
+  most of the way round: with a ball little smaller than the arc, its contact on the flat face runs
+  about a circle of next to no radius.
 - **Crossing at a corner** ([`blend/strip.rs`](../src/blend/strip.rs)). Two pieces, both convex
   or both concave, sharing one face at a vertex of three faces, across a sharp edge between two
   plane walls that no plane mirrors (a post off the middle of a ball, or longer than it is wide; a
@@ -2311,7 +2327,9 @@ nearest point, inside a face, on an edge or at a vertex; so the grown solid is t
 solid, each face's slab (the points the face sweeps moving out along its normal), a tube about each
 convex edge and a ball about each corner (Rossignac and Requicha 1986). A concave edge's foot never
 lies off its faces, so it needs no tube; a vertex where the convex edges only run on into each other
-tangentially needs no ball. Each piece is exact:
+tangentially needs no ball. Only at the end of a gap that closes to a cusp do the slabs of the two
+walls end on one plane, back to back, and there a tube half as wide joins them, as one does at a
+cusp of a solid that shrinks. Each piece is exact:
 
 - a plane face's slab is the face extruded along its normal;
 - a cylinder's, cone's, sphere's or torus's face, bounded by parallels about its axis and by

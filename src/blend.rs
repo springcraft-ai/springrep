@@ -1903,6 +1903,8 @@ fn none_left_sharp(body: &Brep, picked: &[Picked], out: Brep) -> Result<Brep> {
 /// touches the surface of a face where `body` has none, past the face's rim, and ends on a side of
 /// its own tool, a face with no name. Where all of the rim in the ball's reach turns more tightly
 /// than the ball, no ball rides it, and the round is left to run on past it ([`Fallback::Cut`]).
+/// Where such a side shows and nothing of the round, what a fill added is no round at all; a cut's
+/// may be all in another's.
 fn none_past_a_rim(
     body: &Brep,
     picked: &[Picked],
@@ -1927,12 +1929,27 @@ fn none_past_a_rim(
     for pk in picked {
         let rims = rims_beside(body, pk);
         let concave = run::convex(body, pk.coedges[0]) == Some(false);
+        let own = body.edge(pk.edge);
+        // Between walls at less than a quarter turn a ball touches them farther than its radius
+        // from their edge, so a rim nearer that edge can lie wholly behind it.
+        let set_back = |q: Point3| {
+            let near = |c: &Curve| Some(c.eval(rolling::nearest_param(c, q, own.range).ok()?));
+            let edge = own.curve.as_ref().and_then(near);
+            edge.map_or(radius, |p| p.dist(q).max(radius))
+        };
         let round = |f: FaceId| {
             let names = &out.face(f).names;
             pk.pairs
                 .iter()
                 .any(|&p| names.contains(&kind.face_name(feature, p)))
         };
+        if concave && !out.face_ids().any(round) {
+            return Err(Error::Unsupported(format!(
+                "a fillet of the edge between faces {} and {} that leaves no round there",
+                face_label(body, pk.faces[0]),
+                face_label(body, pk.faces[1])
+            )));
+        }
         for id in out.edge_ids() {
             let edge = out.edge(id);
             let (Some(curve), &[a, b]) = (&edge.curve, out.edge_uses(id)) else {
@@ -1964,7 +1981,7 @@ fn none_past_a_rim(
                 let nearest = rims
                     .iter()
                     .filter(|(own, _)| touches(*own))
-                    .filter_map(|(_, rim)| rides_rim(rim, q, radius))
+                    .filter_map(|(_, rim)| rides_rim(rim, q, radius, set_back(q)))
                     .min_by(|a, b| a.0.total_cmp(&b.0));
                 let on_body =
                     || crate::measure::face_at(body, q).is_some_and(|(_, off)| off <= tol::LINEAR);
@@ -2008,9 +2025,9 @@ fn rims_beside<'a>(body: &'a Brep, pk: &Picked) -> Vec<(FaceId, Vec<&'a Edge>)> 
 }
 
 /// How far `q` lies from the edges `rim`, and whether a ball of `radius` whose contact would be
-/// `q`, past them, comes to rest on one: some edge in its reach turns no more tightly about `q`
-/// than the ball does.
-fn rides_rim(rim: &[&Edge], q: Point3, radius: f64) -> Option<(f64, bool)> {
+/// `q`, past them, comes to rest on one: some edge nearer than `reach`, as far as the ball's edge
+/// lies behind `q` and its radius at least, turns no more tightly about `q` than the ball does.
+fn rides_rim(rim: &[&Edge], q: Point3, radius: f64, reach: f64) -> Option<(f64, bool)> {
     let near = rim.iter().filter_map(|edge| {
         let curve = edge.curve.as_ref()?;
         let t = rolling::nearest_param(curve, q, edge.range).ok()?;
@@ -2018,7 +2035,7 @@ fn rides_rim(rim: &[&Edge], q: Point3, radius: f64) -> Option<(f64, bool)> {
         let bend = d2 - d1 * (d2.dot(d1) / d1.dot(d1));
         let tight = bend.dot(q - p) > 0.0 && bend.norm() * (radius - tol::LINEAR) > d1.dot(d1);
         let away = p.dist(q);
-        Some((away, away < radius && !tight))
+        Some((away, away < reach && !tight))
     });
     near.reduce(|a, b| (a.0.min(b.0), a.1 || b.1))
 }
@@ -2876,6 +2893,28 @@ fn blend_settled(
                     };
                     closes[*i][ei] = cross(0, Some((origin, keep)));
                     closes[*j][ej] = cross(1, Some((origin, keep)));
+                    continue;
+                }
+                // A blend along a circle as large round as the blend is wide narrows to a point on
+                // the circle's axis, and nothing of it runs on past its end about that point. Where
+                // the other's section is one with its own there, both end on that section.
+                if let Some([ci, cj]) =
+                    ends_on_axis(body, &picked, (&sections, &outlines), (*i, *j), v)
+                {
+                    for ((k, end), (other, theirs), clip) in
+                        [((*i, ei), (*j, ej), ci), ((*j, ej), (*i, ei), cj)]
+                    {
+                        let Clip::Plane { origin, keep } = clip else {
+                            unreachable!("a section lies in a plane");
+                        };
+                        ends[k][end] = End::Trim(clip);
+                        closes[k][end] = Some(strip::Close::Miter {
+                            other,
+                            end: theirs,
+                            origin,
+                            normal: keep,
+                        });
+                    }
                     continue;
                 }
                 // At a convex corner each edge runs on past the vertex into air, so each piece runs
@@ -5090,7 +5129,7 @@ fn redo(ctx: &Ctx, out: &Brep, body: &Brep, earlier: &[Redo]) -> Result<Brep> {
 }
 
 /// A face's outward normal at a point on it.
-fn outward(body: &Brep, f: FaceId, p: Point3) -> Vec3 {
+pub(crate) fn outward(body: &Brep, f: FaceId, p: Point3) -> Vec3 {
     let face = body.face(f);
     let uv = crate::measure::face_params(body, f, p);
     let n = face.surface.normal(uv.x, uv.y);
@@ -5126,21 +5165,6 @@ fn circle_meridian(s: &Surface, origin: Point3, axis: Vec3) -> Option<(f64, Poin
         }
         _ => None,
     }
-}
-
-/// Whether faces that meet at `p` without a bend, their directions away from the edge `m` and
-/// outward normals `n`, close on one another there as a 0° edge does, the solid between them: a
-/// knife. They leave the edge the same way, facing apart, and the solid lies between where the
-/// trace of face 1 bends in from the line both touch, toward the solid, more than face 0's does:
-/// each trace lies off that line by half its curvature times the square of the distance along it.
-/// Faces that run on into each other, leaving the edge opposite ways, are no knife.
-fn knife(p: Vec2, m: [Vec2; 2], n: [Vec2; 2], trace: &[Trace; 2]) -> bool {
-    let inward = -n[0];
-    let bends = |t: &Trace| match *t {
-        Trace::Line => 0.0,
-        Trace::Circle { centre, radius } => (centre - p).dot(inward) / (radius * radius),
-    };
-    m[0].dot(m[1]) > 0.0 && n[0].dot(n[1]) < 0.0 && bends(&trace[1]) - bends(&trace[0]) > 0.0
 }
 
 fn section(body: &Brep, pk: &Picked) -> Result<Section> {
@@ -5238,12 +5262,7 @@ fn section(body: &Brep, pk: &Picked) -> Result<Section> {
             };
         }
     }
-    let bend = m[0].dot(n[1]);
-    let convex = if bend.abs() > tol::TANGENT {
-        bend < 0.0
-    } else if knife(p, m, n, &trace) {
-        true
-    } else {
+    let Some(convex) = run::convex(body, pk.coedges[0]) else {
         return invalid("a blend on an edge whose faces meet tangentially");
     };
     Ok(Section {
@@ -5599,12 +5618,14 @@ fn fillet_centre(s: &Section, radius: f64, sign: f64) -> Result<Vec2> {
         })
     };
     let line_circle = |n: Vec2, c: f64, o: Vec2, r: f64| -> Vec<Vec2> {
-        let foot = o + n * (c - n.dot(o));
-        let h2 = r * r - (c - n.dot(o)).powi(2);
-        if h2 < 0.0 {
+        let off = c - n.dot(o);
+        // Where the ball is just as wide as the solid at its thickest the two only touch, and
+        // rounding can have them miss each other by a hair.
+        if off.abs() - r > tol::LINEAR {
             return Vec::new();
         }
-        let h = h2.sqrt();
+        let foot = o + n * off;
+        let h = (r * r - off * off).max(0.0).sqrt();
         vec![foot + n.perp() * h, foot - n.perp() * h]
     };
     let cands = match (offset(0)?, offset(1)?) {
@@ -5617,11 +5638,13 @@ fn fillet_centre(s: &Section, radius: f64, sign: f64) -> Result<Vec2> {
         (Offset::Circle { o: o0, r: r0 }, Offset::Circle { o: o1, r: r1 }) => {
             let d = o1 - o0;
             let dd = d.norm();
-            if dd <= tol::LINEAR {
+            // How far one circle misses the other, beside it or inside it.
+            let gap = (dd - r0 - r1).max((r0 - r1).abs() - dd);
+            if dd <= tol::LINEAR || gap > tol::LINEAR {
                 Vec::new()
             } else {
                 let u = d * (1.0 / dd);
-                let a = (r0 * r0 - r1 * r1 + dd * dd) / (2.0 * dd);
+                let a = ((r0 * r0 - r1 * r1 + dd * dd) / (2.0 * dd)).clamp(-r0, r0);
                 line_circle(u, a + u.dot(o0), o0, r0)
             }
         }
@@ -7657,6 +7680,60 @@ fn crosses_past(
     plane(wa) && plane(wb) && bend_between(body, picked, (i, j), v).is_some()
 }
 
+/// The ends of blends `i` and `j`, sharing one face at a vertex of exactly three faces, where one
+/// of them, along an arc, narrows to a point on the arc's axis on that face: a ball as large as
+/// the round it rolls along, or a chamfer that wide. Both end on the half plane through that axis
+/// and where the edge between the walls comes to that one's contact on its wall, if their sections
+/// there are one within the tolerance. So they are across a slight kink, as a line and an arc have
+/// whose ends were rounded to a few decimals: the contact of a line kinked by θ from an arc of
+/// radius r passes the arc's axis rθ²/2 off.
+fn ends_on_axis(
+    body: &Brep,
+    picked: &[Picked],
+    (sections, outlines): (&[Section], &[Outline]),
+    (i, j): (usize, usize),
+    v: VertexId,
+) -> Option<[Clip; 2]> {
+    let (ci, cj) = shares_one(body, picked, sections, (i, j), v)?;
+    // The contact of piece `a` on its face `k`: how far it lies from its circle's axis, and along.
+    let contact = |a: usize, k: usize| {
+        let (dir, width) = outlines[a].reach[k];
+        sections[a].p + dir * width
+    };
+    let narrows = |a: usize, k: usize| match sections[a].path {
+        Path::Ring {
+            circle,
+            full: false,
+            ..
+        } if contact(a, k).x.abs() <= tol::LINEAR => Some(circle),
+        _ => None,
+    };
+    let (circle, (a, ca), (b, cb)) = match (narrows(i, ci), narrows(j, cj)) {
+        (Some(circle), None) => (circle, (i, ci), (j, cj)),
+        (None, Some(circle)) => (circle, (j, cj), (i, ci)),
+        _ => return None,
+    };
+    let pole = circle.origin + circle.z * contact(a, ca).y;
+    let q = contact(a, 1 - ca);
+    let at_end = end_index(body, picked[a].edge, v) == 1;
+    let wall = sections[a].path.place(q, at_end);
+    let near = on_upright(body, [&picked[a], &picked[b]], v, wall)?;
+    let l = circle.to_local(near);
+    let normal = circle.z.cross(near - pole).unit()?;
+    let end = end_index(body, picked[b].edge, v);
+    let on = |k: usize| contact_on_plane(&sections[b], &outlines[b], k, end, (near, normal));
+    if Vec2::new(l.x.hypot(l.y), l.z).dist(q) > tol::LINEAR
+        || !tol::within(on(cb)?.dist(pole), tol::LINEAR, pole)
+        || !tol::within(on(1 - cb)?.dist(near), tol::LINEAR, near)
+    {
+        return None;
+    }
+    Some([i, j].map(|k| Clip::Plane {
+        origin: near,
+        keep: corner::keeping(body, picked[k].edge, v, normal),
+    }))
+}
+
 /// The plane through `v` halfway between the edges of blends `i` and `j`, as a point of it and its
 /// normal, where their sections on it are one within the tolerance: both contacts of the one cross
 /// it where the other's do. So they are across a slight kink, whatever the walls: contacts a width
@@ -9580,20 +9657,23 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
             });
             // Ends on one plane through the axis a whole turn apart close the ring on itself,
             // unless its section reaches the axis.
-            let full = full
-                || (inner > tol::LINEAR
-                    && matches!(meridians, [Some(m0), Some(m1)]
-                        if (span + m0 + m1 - TAU).abs() <= tol::ANGULAR));
+            let on_axis = inner <= tol::LINEAR;
+            let closes = matches!(meridians, [Some(m0), Some(m1)]
+                if (span + m0 + m1 - TAU).abs() <= tol::ANGULAR);
+            let full = full || (closes && !on_axis);
             let (a0, total) = if full {
                 (t0, TAU)
             } else {
-                if inner <= tol::LINEAR && ext.iter().any(|&e| e > 0.0) {
+                // A length is no turn about a point on the axis, so of the ends that need the ring to
+                // run on, only a plane through the axis says how far.
+                let runs_on = (0..2).any(|k| ext[k] > 0.0 && meridians[k].is_none());
+                if on_axis && (closes || runs_on) {
                     return Err(Error::Unsupported(
                         "a blend reaching its circular edge's axis that ends on another face"
                             .into(),
                     ));
                 }
-                let mut turn = ext.map(|e| if e > 0.0 { e / inner } else { 0.0 });
+                let mut turn = ext.map(|e| if e > 0.0 && !on_axis { e / inner } else { 0.0 });
                 // An end on a plane through the axis stops exactly at that half plane.
                 for (k, m) in meridians.iter().enumerate() {
                     if let Some(m) = m {
