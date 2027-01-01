@@ -25,6 +25,12 @@ STEP export trims spline edges to their own ranges after splitting
 them at folds. A nearly edge-on circular extrusion can be written
 with the exact half circle its face occupies.
 
+Filleting a rim of many arcs that meet at slight corners, as round the grip of a
+knob, is 3 to 35 times faster from 16 arcs up: 72 arcs took about seven seconds and
+take 0.4. `check` searched each arc's round against every other's, and fitted the
+curves their whole tori meet in, where the rounds themselves lie far apart. Checking
+such a solid by itself is faster likewise.
+
 ## 2.7.0
 
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to
@@ -380,6 +386,15 @@ the curve where the patches cross at a shallow angle (#1021).
 
 Drawing outlines and evaluating surface derivatives on NURBS and other curved
 faces is faster (#1070).
+
+`draw::scene` and `draw::hidden_lines` draw the outline of a cylinder or cone
+that runs along the face's seam. A boolean can leave the seam a rounding away
+from where the face's angle starts, and an outline exactly there counted as off
+the face: a bolt seen from the front had one side of its shank missing.
+
+`draw::scene` and `draw::hidden_lines` draw the outlines of a torus whose tube
+reaches its axis or passes it, as they do a ring torus's. They drew none, so a
+dome turned from an arc centred just off its axis had no outline at all.
 
 Drawings find where lines, circles and ellipses cross from their equations,
 not from their chords. A short stretch of an edge that a curved edge just
