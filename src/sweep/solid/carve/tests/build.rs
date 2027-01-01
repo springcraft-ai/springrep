@@ -2012,6 +2012,57 @@ mod event_tests {
     }
 
     #[test]
+    #[ignore = "extended spherical trim and intersection checks"]
+    fn a_notch_meeting_the_outer_meridian_keeps_its_circular_orbits() {
+        use crate::numeric::integrate;
+        let (r, a) = (0.6_f64, 0.18_f64);
+        let offset = V::new(2., 0.7, -0.4);
+        let frame = Frame::WORLD;
+        let ball = crate::primitive::sphere(&frame, r, "ball").unwrap();
+        let tool = block(
+            &frame.translated(V::new(a, a, a)),
+            V::new(1., 1., 0.95),
+            "cut",
+        )
+        .unwrap();
+        let mut body = crate::boolean::difference(&ball, &tool).unwrap();
+        body.transform(&crate::math::Transform::translation(offset));
+        let motion = Motion::Turn {
+            origin: V::ZERO,
+            axis: V::Z,
+            from: 0.,
+            to: TAU,
+        };
+        let result = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&result);
+        // At height z above the centre, the farthest point of the
+        // disk lies in the notch from a to top. The surviving maximum
+        // is on y=a since the x offset exceeds the y offset.
+        let d = offset.x.hypot(offset.y);
+        let top = (r * r - (a * d / offset.y).powi(2)).sqrt();
+        let outer = |z: f64| d + (r * r - z * z).sqrt();
+        let x = |z: f64| (r * r - z * z - a * a).sqrt();
+        let rim = |z: f64| (offset.x + x(z)).hypot(offset.y + a);
+        let mut lost = |z: f64| PI * (outer(z).powi(2) - rim(z).powi(2));
+        let volume = TAU * d * PI * r * r - integrate(&mut lost, a, top, tol::LINEAR);
+        // Replace the outer strip by the swept rim and the flat
+        // annulus at the floor of the notch.
+        let mut change = |z: f64| {
+            let slope = -(offset.x + x(z)) * z / (x(z) * rim(z));
+            TAU * (rim(z) * slope.hypot(1.) - outer(z) * r / (outer(z) - d))
+        };
+        let area = TAU * d * TAU * r + lost(a) + integrate(&mut change, a, top, tol::LINEAR);
+        assert!((measure::volume(&result) / volume - 1.).abs() < 1e-7);
+        assert!((measure::area(&result) / area - 1.).abs() < 1e-7);
+        assert!(
+            result
+                .edge_ids()
+                .all(|e| matches!(result.edge(e).curve, Some(crate::geom::Curve::Circle(_))))
+        );
+        check_intersections(&result, &body, &motion, measure::volume(&body));
+    }
+
+    #[test]
     #[ignore = "extended turns of a blind-drilled cylinder"]
     fn a_turn_leaves_only_the_common_lens_of_the_blind_holes() {
         let (r, h, b, depth) = (0.6, 1.5, 0.1, 0.4);

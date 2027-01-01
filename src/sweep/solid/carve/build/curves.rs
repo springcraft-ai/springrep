@@ -169,6 +169,37 @@ impl Net<'_> {
             {
                 nodes.first()?.q[0].y
             }
+            Con::Rate(f) if matches!(curve, Some(Curve::Circle(_))) => {
+                // The sphere normal at p is parallel to p - o. Its
+                // rate vanishes where (p - o) · (axis × (o - origin))
+                // vanishes. Intersect that plane with the trim circle,
+                // keeping the isolated root on the trace's angle lift.
+                let (Curve::Circle(c), Surface::Sphere(ball)) = (curve?, &self.faces[f].surface)
+                else {
+                    return None;
+                };
+                let o = ball.frame.origin;
+                let n = axis.unit()?.cross(o - origin).unit()?;
+                let x = c.frame.x.dot(n) * c.radius;
+                let y = c.frame.y.dot(n) * c.radius;
+                let z = (o - c.frame.origin).dot(n);
+                let r = x.hypot(y);
+                if r <= z.abs() + SAME {
+                    return None;
+                }
+                let t = nodes.first()?.q[0].y;
+                let angle = (z / r).acos();
+                let base = y.atan2(x);
+                let period = 2. * PI;
+                let root = [base - angle, base + angle]
+                    .map(|a| a + period * ((t - a) / period).round())
+                    .into_iter()
+                    .min_by(|a, b| (t - a).abs().total_cmp(&(t - b).abs()))?;
+                if !(sh.lo.y..=sh.hi.y).contains(&root) {
+                    return None;
+                }
+                root
+            }
             Con::Rate(f) => {
                 // A turn has constant velocity in body coordinates.
                 // On a straight trim of a plane the normal rate is

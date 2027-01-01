@@ -294,16 +294,32 @@ impl Net<'_> {
                 && matches!(sh.motion, Motion::Slide(_) | Motion::Turn { .. })
                 && matches!(self.faces[f].surface, Surface::Plane(_))
                 && let Some(e) = self.edge_of(other)
-                && matches!(self.edges[e].curve, Curve::Line(_))
                 && let Some(q) = self.inverse(other, tau, y, None)
             {
                 let ed = &self.edges[e];
                 let t = q.y;
                 let (_, tangent) = ed.curve.d1(t);
-                let leaves = tangent.dot(self.normal(f, y)) * (ed.range.0 + ed.range.1 - 2. * t);
-                let d = left.dot(self.outward(other, q)?) * leaves;
-                if d != 0. {
-                    return Some(d > 0.);
+                let slope = tangent.dot(self.normal(f, y));
+                // A transverse circular trim has the same local side
+                // as its tangent. Require a unique end on the finite
+                // arc: the other lift can have the opposite departure.
+                let transverse = match &ed.curve {
+                    Curve::Line(_) => true,
+                    Curve::Circle(c) => {
+                        let at = |v: f64| {
+                            (t - v).abs() * c.radius <= FIT && ed.curve.eval(v).dist(y) <= FIT
+                        };
+                        at(ed.range.0) != at(ed.range.1)
+                            && slope.abs() > tol::TANGENT * tangent.norm()
+                    }
+                    _ => false,
+                };
+                if transverse {
+                    let leaves = slope * (ed.range.0 + ed.range.1 - 2. * t);
+                    let d = left.dot(self.outward(other, q)?) * leaves;
+                    if d != 0. {
+                        return Some(d > 0.);
+                    }
                 }
             }
             let f = self.covers(f, y).unwrap_or(f);
