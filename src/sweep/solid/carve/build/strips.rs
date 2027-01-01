@@ -68,7 +68,7 @@ impl Net<'_> {
             let lo = (c.radius - round).max(0.).to_bits();
             let hi = (c.radius + round).to_bits();
             for &h in homes.range(lo..=hi).flat_map(|(_, ids)| ids) {
-                if self.extra.contains_key(&h) && angle.abs() >= 2. * PI {
+                if rise != 0. && self.extra.contains_key(&h) && angle.abs() >= 2. * PI {
                     continue;
                 }
                 let other = &self.sheets[h];
@@ -83,7 +83,13 @@ impl Net<'_> {
                 // lie in one period, but a chain of overlapping
                 // strips can go all the way round. A strip shorter
                 // than one pitch owns at most one lift at a height.
-                let periodic = rise != 0.
+                let cycle = matches!(self.carve.motion, Motion::Turn { .. })
+                    && self.cycle.is_some()
+                    && angle.abs() <= 2. * PI
+                    && self.edge_of(s).is_some()
+                    && self.edge_of(h).is_some();
+                let periodic = cycle
+                    || rise != 0.
                     && angle.abs() < 2. * PI
                     && self.edge_of(s).is_some()
                     && self.edge_of(h).is_some()
@@ -106,6 +112,16 @@ impl Net<'_> {
                 let delta = l.origin - m.origin - c.frame.z * (phase * rise);
                 let shift = Vec2::new(phase, delta.dot(m.dir) / m.dir.dot(m.dir));
                 let scale = l.dir.dot(m.dir) / m.dir.dot(m.dir);
+                // At zero pitch both rims must agree as finite circles.
+                // Matching just the cylinder could lose a step in height.
+                if cycle {
+                    let ends = [sh.lo.y, sh.hi.y].map(|y| shift.y + scale * y);
+                    if (ends[0].min(ends[1]) - other.lo.y).abs() * m.dir.norm() > FIT
+                        || (ends[0].max(ends[1]) - other.hi.y).abs() * m.dir.norm() > FIT
+                    {
+                        continue;
+                    }
+                }
                 // At equal heights the two smooth ends can continue on
                 // the same grazing surface. Splitting only the cylinder
                 // there would start a crossing between tangent neighbours.
@@ -123,7 +139,7 @@ impl Net<'_> {
                 // At a fixed time the difference of the two maps is
                 // affine along the strip. Advancing both times applies
                 // the same isometry, so the two ends bound it throughout.
-                if (c.radius != d.radius || self.face_of(s).is_some())
+                if (cycle || c.radius != d.radius || self.face_of(s).is_some())
                     && ![sh.lo.y, sh.hi.y].into_iter().all(|y| {
                         let q = Vec2::new(0., y);
                         sh.point(q)
