@@ -92,8 +92,9 @@ impl Net<'_> {
                 let phase = c.frame.x.dot(d.frame.y).atan2(c.frame.x.dot(d.frame.x)) / angle;
                 // For travel shorter than a turn the start phases
                 // lie in one period, but a chain of overlapping
-                // strips can go all the way round. A strip shorter
-                // than one pitch owns at most one lift at a height.
+                // strips can go all the way round. Each member spans
+                // less than one period in time, even if its height
+                // exceeds the pitch. Its time interval selects the lift.
                 let cycle = matches!(self.carve.motion, Motion::Turn { .. })
                     && (self.cycle.is_some() || outer.is_some())
                     && angle.abs() <= 2. * PI
@@ -101,19 +102,9 @@ impl Net<'_> {
                     && self.edge_of(h).is_some();
                 let periodic = cycle
                     || rise != 0.
-                    && angle.abs() < 2. * PI
-                    && self.edge_of(s).is_some()
-                    && self.edge_of(h).is_some()
-                    // Never convert a group containing a longer
-                    // member: it may own several lifts at a height.
-                    && (self.extra.contains_key(&h)
-                        || !self.charts[..s].iter().flatten().any(|x| x.0 == h))
-                    && [(sh, l.dir), (other, m.dir)]
-                        .into_iter()
-                        .all(|(strip, dir)| {
-                            (strip.hi.y - strip.lo.y) * dir.norm() + SAME
-                                < rise.abs() * 2. * PI / angle.abs()
-                        });
+                        && angle.abs() < 2. * PI
+                        && self.edge_of(s).is_some()
+                        && self.edge_of(h).is_some();
                 if !periodic && (phase.abs() >= 1.0 || self.extra.contains_key(&h)) {
                     continue;
                 }

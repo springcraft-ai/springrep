@@ -117,7 +117,7 @@ fn along_slide(axis: Vec3, d: Vec3) -> bool {
 // The center moves by at most twice its offset. For the arm,
 // the relative rotation moves a unit vector by at most twice
 // the chord between the axes (the bound at a half turn).
-fn rim_drift(c: &crate::geom::Circle, origin: Point3, k: Vec3) -> f64 {
+pub(super) fn rim_drift(c: &crate::geom::Circle, origin: Point3, k: Vec3) -> f64 {
     let chord = (k - c.frame.z).norm().min((k + c.frame.z).norm());
     let offset = (c.frame.origin - origin).cross(k).norm();
     2. * (offset + c.radius * chord)

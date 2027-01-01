@@ -2295,6 +2295,56 @@ mod event_tests {
     }
 
     #[test]
+    fn a_turn_fills_the_corner_orbits_but_leaves_the_axial_drill() {
+        let bar = block(
+            &Frame::WORLD.translated(V::new(-0.5, -0.5, 0.)),
+            V::new(1., 1., 2.),
+            "bar",
+        )
+        .unwrap();
+        let drill = cylinder(&Frame::WORLD.translated(V::Z * 1.8), 0.15, 1., "drill").unwrap();
+        let body = crate::boolean::difference(&bar, &drill).unwrap();
+        for to in [1.5_f64, 1.6, 2., 3., 5., 6.2] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&swept);
+            // The four corner sectors contribute w. On either side of
+            // each remaining gap integrate (sec(t)/2)^2 / 2 from w/2
+            // to pi/4. The axial drill is invariant at every height.
+            let w = to.min(PI / 2.);
+            let volume = 2. * (w + 1. - (w / 2.).tan()) - PI * 0.15_f64.powi(2) * 0.2;
+            volume_within(&swept, volume, tol::LINEAR);
+        }
+    }
+
+    #[test]
+    fn a_screw_can_share_a_wall_taller_than_its_pitch() {
+        let bar = block(
+            &Frame::WORLD.translated(V::new(-0.5, -0.5, 0.)),
+            V::new(1., 1., 2.),
+            "bar",
+        )
+        .unwrap();
+        let rise = 0.2;
+        for travel in [2., 5.] {
+            let motion = rising_motion(0., travel, rise);
+            let swept = replay(&Ctx::NONE, &bar, &motion).unwrap();
+            sound(&swept);
+            // As in the drilled turn, a section spanning w radians has
+            // area w + 1 - tan(w/2) until w reaches pi/2. Integrate
+            // over both ends (dz = rise dw); the middle is a disk.
+            let end = PI * PI / 8. + PI / 2. - 2_f64.ln();
+            let middle = 2. + rise * (travel - PI);
+            volume_within(&swept, middle * PI / 2. + 2. * rise * end, tol::LINEAR);
+        }
+    }
+
+    #[test]
     fn the_outer_screw_wall_counts_each_overlap_once() {
         let body = block(
             &Frame::WORLD.translated(V::new(2., -1., 0.)),
