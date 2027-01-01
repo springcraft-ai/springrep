@@ -163,6 +163,10 @@ then have hundreds of knots where they could have thousands, and every later ope
 them is faster. Filleting the rim of a boss between two splines of 10 control points each
 took about 20 s and takes 4.
 
+Booleans are faster where an edge runs beside a wall extruded or revolved from a spline, as
+the edges of a fillet do. Each sample of the edge that rounding left nearest was searched
+about for a crossing. Stretches proved too far from the wall to meet it are now left out.
+
 ## 2.7.0
 
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to

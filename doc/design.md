@@ -873,6 +873,19 @@ crank and cam took 11 s and take 0.8 s; an imported assembly of 25,676 faces aga
 368 s, mostly in the edge-graze search over 64 samples of every edge pair. Below the threshold
 meshing costs more than it saves: always on, it made builds of small parts 40% slower.
 
+An edge is tested against a face's surface by sampling where no closed form meets the two, and where
+its distance from the surface is least among the samples the minimum is refined by some fifty
+projections. A blend's edge beside the wall it rounds keeps one distance from it, so rounding made
+about one sample in four such a minimum: 77,000 of them in one fillet, none a meeting. Against a
+surface swept from a spline, a circle or an ellipse along a line or about an axis,
+[`near_intervals`](../src/boolean/grid.rs) first leaves out the stretches proved clear. From a
+sample the edge strays no farther than its speed bound times the parameter run, and the whole sweep
+lies over its profile, which is covered by balls of its own speed bound's radius, halved where one
+reaches too near. A stretch is left out only where every ball stays farther off than the edge can
+stray, plus twice the tolerance. A nearest point is not searched for, as the search could return
+another. A spline's speed is bounded by the control vectors of its derivative. Where the edge or the
+profile has no such bound, as an intersection curve or a rational spline, every sample is read.
+
 A large input touched in one place pays per face for work that is only needed where it is touched.
 Three steps skip that work and decide everything as before:
 
