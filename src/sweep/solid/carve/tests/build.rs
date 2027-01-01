@@ -2454,6 +2454,28 @@ mod event_tests {
     }
 
     #[test]
+    fn projected_corner_heights_keep_both_rims_of_an_inclined_turn() {
+        let at = |x, y, z| Frame::WORLD.translated(V::new(x, y, z));
+        let bar = block(&at(-0.5, -0.5, 0.), V::new(1., 1., 2.), "bar").unwrap();
+        let hole = cylinder(&at(0.25, 0.2, 1.8), 0.1, 1., "hole").unwrap();
+        let mut body = crate::boolean::difference(&bar, &hole).unwrap();
+        let t = crate::math::Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., -1.13);
+        body.transform(&t);
+        let from = 0.31;
+        let motion = Motion::Turn {
+            origin: V::ZERO,
+            axis: t.vector(V::Z),
+            from,
+            to: from - 2.,
+        };
+        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&swept);
+        // The end holes are disjoint and inside the inscribed disk.
+        // Both rims of the outer cylinder have squared radius 1/2.
+        volume_within(&swept, PI, tol::LINEAR);
+    }
+
+    #[test]
     fn a_turn_joins_the_stem_and_foot_at_their_common_radius() {
         let foot = block(
             &Frame::WORLD.translated(V::new(2., 0., -0.5)),
