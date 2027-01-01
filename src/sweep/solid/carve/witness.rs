@@ -294,7 +294,14 @@ fn chunk(
 // convex slide can request just the background depth (see hull).
 struct Resolution {
     background: usize,
-    edges: Vec<(usize, Aabb, f64)>,
+    edges: Vec<TrimBounds>,
+}
+
+struct TrimBounds {
+    level: usize,
+    bounds: Aabb,
+    slack: f64,
+    pieces: Vec<Aabb>,
 }
 
 impl Resolution {
@@ -311,8 +318,42 @@ impl Resolution {
             .map(|(id, span)| {
                 let edge = body.edge(id);
                 let (a, b) = edge.range;
-                let bounds = edge.curve.as_ref().unwrap().bbox(a, b);
-                (level(span), bounds, body.edge_tolerance(id))
+                let curve = edge.curve.as_ref().unwrap();
+                let level = level(span);
+                let bounds = curve.bbox(a, b);
+                // A diagonal trim can occupy only a small part of its
+                // box. Enclose consecutive parameter intervals, including
+                // interior extrema. The target cell radius is between
+                // one eighth and one quarter of the span unless depth
+                // caps refinement, so this needs at most eight boxes.
+                let radius = carve.cell(level, [0; 3]).1;
+                let count = (span / radius).ceil() as usize;
+                let pieces = if matches!(
+                    curve,
+                    crate::geom::Curve::Line(_) | crate::geom::Curve::Circle(_)
+                ) {
+                    let mut start = a;
+                    (1..=count)
+                        .map(|i| {
+                            let end = if i == count {
+                                b
+                            } else {
+                                a + (b - a) * (i as f64 / count as f64)
+                            };
+                            let piece = curve.bbox(start, end);
+                            start = end;
+                            piece
+                        })
+                        .collect()
+                } else {
+                    vec![bounds]
+                };
+                TrimBounds {
+                    level,
+                    bounds,
+                    slack: body.edge_tolerance(id),
+                    pieces,
+                }
             })
             .collect();
         Self { background, edges }
@@ -343,17 +384,22 @@ impl Resolution {
                 let reach = r + speed * 0.5 * (t - prev).max(next - t);
                 prev = t;
                 let p = carve.pose(t).inverse().point(c);
-                for &(need, bb, slack) in &self.edges {
-                    if level >= need {
+                for edge in &self.edges {
+                    if level >= edge.level {
                         break;
                     }
-                    let d = reach + slack;
+                    let bb = &edge.bounds;
+                    let d = reach + edge.slack;
                     if !(p.x + d < bb.min.x
                         || p.x - d > bb.max.x
                         || p.y + d < bb.min.y
                         || p.y - d > bb.max.y
                         || p.z + d < bb.min.z
                         || p.z - d > bb.max.z)
+                        && edge
+                            .pieces
+                            .iter()
+                            .any(|piece| crate::mesh::bvh::point_gap(piece, p) <= d * super::RAISED)
                     {
                         return false;
                     }
