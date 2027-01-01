@@ -2329,6 +2329,13 @@ mod event_tests {
         for t in [
             Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., -1.13),
             Transform::translation(V::X * 4.5),
+            // With both shift and tilt the intermediate ring used
+            // to leave an open region on a planar face at t = 0.3.
+            Transform::translation(V::new(-2.5, -0.2, 0.25)).then(&Transform::rotation(
+                V::ZERO,
+                V::new(1., 2., 2.) / 3.,
+                0.37,
+            )),
         ] {
             let mut body = crate::primitive::torus(&Frame::WORLD, 1., 0.35, "ring").unwrap();
             body.transform(&t);
