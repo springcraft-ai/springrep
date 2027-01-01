@@ -2748,9 +2748,11 @@ The [builder](../src/sweep/solid/carve/build.rs) orders curve ends around each c
 closes rings in sheet parameters, keeping track of turns across periodic seams. Both sides
 of an edge share its space curve. Where possible the builder keeps planes, cylinders,
 cones, spheres, tori, extrusions and revolutions. Otherwise it fits the surface over the
-exposed region. Some motions determine a whole section directly. For example, a full turn
-of a circular tube about a parallel axis carries its core over an annulus. Where the offset
-stays clear of the axis, the result has two plane faces and two half-torus walls.
+exposed region. A full turn of a circular tube about a parallel axis carries its core
+over an annulus. The nearest and farthest core points trace its two boundary circles.
+Where the tube stays clear of the axis, each grazing parallel covers the same plane
+region on both sides of its folds. The tracer keeps one plane between those folds
+and joins it to the two half-torus walls along their circular orbits.
 
 ### Independent occupancy check
 

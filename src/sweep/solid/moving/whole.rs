@@ -104,7 +104,7 @@ pub(in crate::sweep::solid) fn level_slide(t: &Torus, d: Vec3) -> bool {
 // displaces each core point by at most the radius times the chord
 // between unit normals. Offsetting by a ball and taking the union
 // of rigid images preserve that bound.
-pub(in crate::sweep::solid) fn parallel_core(t: &Torus, k: Vec3) -> bool {
+fn parallel_core(t: &Torus, k: Vec3) -> bool {
     let gap = (k - t.frame.z).norm().min((k + t.frame.z).norm());
     gap <= tol::ANGULAR && t.major * gap <= tol::LINEAR
 }

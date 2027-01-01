@@ -983,48 +983,6 @@ fn event_side(body: &Brep) -> crate::Result<f64> {
     Ok(side)
 }
 
-// A tube is the union of equal balls on its core. A complete turn
-// about a parallel axis carries the connected core through every
-// radius between its two extrema, at one height. Offsetting that
-// annulus by the ball gives two planes and two half torus walls.
-// Keep the inner wall clear of the axis throughout.
-fn radial_tube(body: &Brep, motion: &Motion) -> Option<(crate::math::Frame, f64, f64, f64)> {
-    let Motion::Turn {
-        origin,
-        axis,
-        from,
-        to,
-    } = *motion
-    else {
-        return None;
-    };
-    if (to - from).abs() < std::f64::consts::TAU {
-        return None;
-    }
-    let mut faces = body.face_ids();
-    let face = body.face(faces.next()?);
-    let Surface::Torus(t) = &face.surface else {
-        return None;
-    };
-    let k = axis.unit()?;
-    if faces.next().is_some()
-        || face.reversed
-        || t.major <= t.minor
-        || !crate::sweep::solid::moving::parallel_core(t, k)
-    {
-        return None;
-    }
-    let hub = origin + k * (t.frame.origin - origin).dot(k);
-    let arm = t.frame.origin - hub;
-    let d = arm.norm();
-    let (lo, hi) = ((d - t.major).abs(), d + t.major);
-    if lo <= t.minor + tol::LINEAR || hi - lo <= tol::LINEAR {
-        return None;
-    }
-    let frame = crate::math::Frame::new(hub, arm.cross(k), arm).ok()?;
-    Some((frame, lo, hi, t.minor))
-}
-
 pub(super) fn mapped_ball<'a>(
     body: &'a Brep,
     motion: &Motion,
@@ -1052,13 +1010,16 @@ fn covered_turn(run: &Ctx, body: &Brep, motion: &Motion) -> crate::Result<Option
     };
     let travel = (to - from).abs();
     let end = from + TAU.copysign(to - from);
-    if travel >= TAU || (end - from).abs() != TAU || body.shell_ids().count() != 1 {
+    if travel == TAU || (end - from).abs() != TAU || body.shell_ids().count() != 1 {
         return Ok(None);
     }
     // If a half turn exchanges complete rims, every remaining
     // placement up to one revolution is a rigid image of a
     // placement already visited, with the same displacement bound.
-    let covered = if travel >= PI
+    let covered = if travel > TAU {
+        // Every additional pose repeats a pose of the first turn.
+        true
+    } else if travel >= PI
         && body.face_ids().count() == 3
         && body.face_ids().all(|f| {
             matches!(
@@ -1598,24 +1559,6 @@ fn construct(
             stock.hold(&whole, side, report)?;
             return Ok(whole);
         }
-        if let Some((frame, lo, hi, r)) = radial_tube(body, motion) {
-            use crate::{
-                math::Vec2,
-                profile::{NamedSegment as S, Profile},
-            };
-            use std::f64::consts::{FRAC_PI_2, PI, TAU};
-            let p = Vec2::new;
-            let section = Profile::outline(vec![
-                S::line(p(lo, -r), p(hi, -r), "side"),
-                S::arc(p(hi, 0.), r, -FRAC_PI_2, PI, "side"),
-                S::line(p(hi, r), p(lo, r), "side"),
-                S::arc(p(lo, 0.), r, FRAC_PI_2, PI, "side"),
-            ]);
-            let whole =
-                crate::sweep::revolve(&section, &frame, frame.origin, frame.y, TAU, feature)?;
-            stock.hold(&whole, side, report)?;
-            return Ok(whole);
-        }
         if let Motion::Slide(d) = motion
             && let Some((frame, r, h)) = bore(body, *d)
         {
@@ -2019,13 +1962,16 @@ mod event_tests {
         let want = TAU * 5. * (4. + PI / 4.);
         assert!((crate::measure::volume(&b) / want - 1.).abs() < tol::ANGULAR);
         let tilt = t.vector(V::Z + V::X * tol::LINEAR).unit().unwrap();
-        assert!(radial_tube(&ring, &turn(tilt)).is_none());
+        let Surface::Torus(core) = &ring.face(ring.face_ids().next().unwrap()).surface else {
+            unreachable!()
+        };
+        assert!(crate::sweep::solid::moving::level_turn(core, &turn(tilt)).is_none());
     }
 
     #[test]
     fn full_turn_offsets_the_radial_interval_of_a_circular_core() {
         use std::f64::consts::{PI, TAU};
-        for (d, travel) in [(7., TAU), (1., -TAU)] {
+        for (d, travel) in [(7., TAU), (1., -TAU), (1., TAU + PI)] {
             let frame = Frame::new(V::new(2., d, 0.), V::X, V::Z).unwrap();
             let ring = crate::primitive::torus(&frame, 4., 0.75, "ring").unwrap();
             let turn = |to| Motion::Turn {
@@ -2034,7 +1980,11 @@ mod event_tests {
                 from: 0.,
                 to,
             };
-            assert!(radial_tube(&ring, &turn(PI)).is_none());
+            moved(&Ctx::NONE, &ring, &turn(PI), &mut |stock| {
+                assert!(!stock.net(event_side(&ring)?)?.full_cycle());
+                Ok(())
+            })
+            .unwrap();
             let b = sweep(
                 &Ctx::NONE,
                 &ring,
@@ -2045,6 +1995,10 @@ mod event_tests {
             .unwrap();
             assert_eq!(check::check(&b), []);
             assert_eq!(b.name_counts(), [("turn.side".into(), 4)].into());
+            assert!(
+                b.edge_ids()
+                    .all(|e| matches!(b.edge(e).curve, Some(crate::geom::Curve::Circle(_))))
+            );
             // Pappus applied to the section and to its perimeter.
             let path = TAU * d.max(4.);
             let length = 2. * d.min(4.);
