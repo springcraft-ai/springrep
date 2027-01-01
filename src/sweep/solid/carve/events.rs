@@ -197,6 +197,24 @@ fn remote(run: &Ctx, body: &Brep, [a, b]: [Turn; 2]) -> crate::Result<Vec<[(f64,
         let acc = radius
             .mul(rate.sqr())
             .add(I::point(offset.mag()).scale(a.travel).scale(a.travel));
+        // In the source frame q(t,s)-y is the inner rotation's
+        // increment plus the outer increment brought back through
+        // the inner rotation at s. Differentiate with t-s fixed:
+        // the inner increment is constant. Both the displacement
+        // and this derivative then vanish exactly on the diagonal.
+        let shift = |t: I, s: I| {
+            let delta = t.sub(s);
+            let change = |k: W, z: I, x: W| {
+                let u = k.cross(x);
+                u.scale(z.sin())
+                    .add(k.cross(u).scale(z.scale(0.5).sin().sqr().scale(2.)))
+            };
+            let v = rotate(ka, angle(t), arm);
+            let outer = |x| rotate(ka, angle(s).neg(), change(kb, delta.scale(b.travel), x));
+            let w = outer(v.add(offset));
+            let along = outer(wa.cross(v)).sub(wa.cross(w));
+            (change(ka, delta.scale(a.travel), arm).add(w), along)
+        };
         let value = |t: I, s: I| {
             let v = rotate(ka, angle(t), arm);
             let z = t.sub(s).scale(b.travel);
@@ -496,13 +514,25 @@ fn remote(run: &Ctx, body: &Brep, [a, b]: [Turn; 2]) -> crate::Result<Vec<[(f64,
             let mut split = vec![];
             for id in ids {
                 let (x, d, k, incident) = edges[id];
+                // q(s,s)=y. Enclose q_t on the entire joining strip.
+                // Its average times t-s must take y onto the line.
+                let reach = I::point(h.mag().max(s.sub(m).mag())).add(I::point(g.mag()));
+                let avg = W(dt.0.map(|v| v.spread(acc.mul(reach).hi)));
                 if incident {
-                    // q(s,s)=y. A nontrivial contact requires the average
-                    // of q_t(u,s) from u=s to u=t to be parallel to d.
-                    // Bound that derivative over the entire joining strip.
-                    let reach = I::point(h.mag().max(s.sub(m).mag())).add(I::point(g.mag()));
-                    let avg = W(dt.0.map(|v| v.spread(acc.mul(reach).hi)));
                     if avg.cross(d).0.iter().any(|v| !v.holds_zero()) {
+                        continue;
+                    }
+                } else {
+                    let normal = x.sub(W::point(y)).cross(d);
+                    if !avg.dot(normal).holds_zero()
+                        || avg
+                            .cross(d)
+                            .scale(t.sub(s))
+                            .sub(normal)
+                            .0
+                            .iter()
+                            .any(|v| !v.holds_zero())
+                    {
                         continue;
                     }
                 }
@@ -517,13 +547,20 @@ fn remote(run: &Ctx, body: &Brep, [a, b]: [Turn; 2]) -> crate::Result<Vec<[(f64,
                 {
                     continue;
                 }
-                let [f, l] = [i, j].map(|i| q.sub(x).cross(d).0[i]);
-                let jac = |v: W| W(v.0.map(|x| x.spread(slope.hi))).cross(d).0;
-                let (r, w) = (jac(dt), jac(ds));
+                // Newton in (t-s,s) keeps the small second column
+                // when q_t and q_s almost cancel. Map the enclosure
+                // back to (t,s) before testing inclusion in the box.
+                let (off, _) = shift(m, n);
+                let residual = W::point(y).sub(x).add(off).cross(d);
+                let [f, l] = [i, j].map(|i| residual.0[i]);
+                let r = W(dt.0.map(|v| v.spread(slope.hi))).cross(d).0;
+                let w = shift(t, s).1.cross(d).0;
                 let det = r[i].mul(w[j]).sub(r[j].mul(w[i]));
                 if !det.holds_zero() && (!incident || t.meet(s).is_none()) {
-                    let nt = m.sub(f.mul(w[j]).sub(l.mul(w[i])).div(det).unwrap());
-                    let ns = n.sub(l.mul(r[i]).sub(f.mul(r[j])).div(det).unwrap());
+                    let change = f.mul(w[j]).sub(l.mul(w[i])).div(det).unwrap();
+                    let adjust = l.mul(r[i]).sub(f.mul(r[j])).div(det).unwrap();
+                    let nt = m.sub(change).sub(adjust);
+                    let ns = n.sub(adjust);
                     let (Some(t1), Some(s1)) = (nt.meet(t), ns.meet(s)) else {
                         if exists {
                             return Err(unresolved());
@@ -1455,7 +1492,7 @@ fn slide_seams(run: &Ctx, body: &Brep, d: V) -> crate::Result<Option<Brep>> {
     Ok(changed)
 }
 
-fn contacts(run: &Ctx, body: &Brep, motion: &Motion) -> crate::Result<ContactEvents> {
+pub(super) fn contacts(run: &Ctx, body: &Brep, motion: &Motion) -> crate::Result<ContactEvents> {
     let turns = matches!(motion,Motion::Then(a,b) if matches!(&**a,Motion::Turn{..}) && matches!(&**b,Motion::Turn{..}));
     if turns
         && body
