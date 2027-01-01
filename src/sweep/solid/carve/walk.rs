@@ -165,6 +165,9 @@ pub(super) struct FaceRec {
     /// families that cross. The rate and its slopes are zero where they do, and each factor, which
     /// [`Con::Part`] reads, is solved for alone.
     pub apart: bool,
+    /// The two extreme parallels and both slide meridians are
+    /// uncut even though the rest of the torus has trims.
+    clear_orbits: bool,
     /// Of such a face whose grazing circle is one at every instant and that lies on one side of it,
     /// on it at the most at its own end: which side that is, along the rulings. The circle's factor
     /// has that sign all over the face, and none of it grazes there: at the end it has, where the
@@ -999,6 +1002,7 @@ impl<'a> Net<'a> {
                 home: faces.len(),
                 flow: None,
                 apart,
+                clear_orbits: false,
                 beside,
                 folds: beside.is_some() && ruled::folds(carve.motion, &f.surface),
                 still: (sheets.iter().filter(|s| s.owner == Owner::Face(id))).find_map(|s| match s
@@ -1414,6 +1418,9 @@ impl<'a> Net<'a> {
             net.edges[e].on_circle = net.edges[e].faces.map(|f| net.on_circle(f, e));
         }
         net.turn_poles(body);
+        for f in 0..net.faces.len() {
+            net.faces[f].clear_orbits = net.clear_slide_orbits(body, f);
+        }
         net.latitude_charts()?;
         net.common_charts(None);
         net.outer = net.outer_strips();
@@ -2338,6 +2345,53 @@ fn second_contact(sh: &ExactSheet, q: Vec2, at: f64, n: Vec3) -> Option<(f64, Ve
 
 include!("discovery.rs");
 impl Net<'_> {
+    // For a level slide, the meridians meet both extreme parallels.
+    // This connected set lies on the face if one point belongs to it
+    // and no trim reaches it. Separate every trim from the two support
+    // planes and the meridian plane, including its edge tolerance.
+    fn clear_slide_orbits(&self, body: &Brep, f: usize) -> bool {
+        let face = &self.faces[f];
+        let (Surface::Torus(t), crate::sweep::Motion::Slide(d)) =
+            (&face.surface, self.carve.motion)
+        else {
+            return false;
+        };
+        if face.edges.is_empty() || face.out < 0. || !level_slide(t, *d) {
+            return false;
+        }
+        let k = t.frame.z;
+        let Some(n) = (*d - k * d.dot(k)).unit() else {
+            return false;
+        };
+        let o = t.frame.origin;
+        let pole = o + t.frame.x * t.major + k * t.minor;
+        self.on_face(f, pole)
+            && face.edges.iter().all(|&e| {
+                let ed = &self.edges[e];
+                let (a, b) = ed.range;
+                let margin = body.edge_tolerance(ed.id).max(tol::LINEAR) + tol::LINEAR;
+                let sign = (ed.curve.eval(a) - o).dot(n).signum();
+                let clear = |p: Point3| {
+                    let arm = p - o;
+                    arm.dot(n) * sign > margin && arm.dot(k).abs() < t.minor - margin
+                };
+                // Both conditions are intersections of half spaces.
+                // A spline stays in the convex hull of its controls.
+                if let Some(curve) = ed.curve.spline() {
+                    curve.control_points().iter().copied().all(clear)
+                } else {
+                    matches!(
+                        ed.curve,
+                        Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_)
+                    ) && [a, b]
+                        .into_iter()
+                        .chain(ed.curve.extremes(k, a, b))
+                        .chain(ed.curve.extremes(n, a, b))
+                        .all(|u| clear(ed.curve.eval(u)))
+                }
+            })
+    }
+
     fn flat_parallel(&self, s: usize) -> Option<usize> {
         let SheetMap::Graze {
             form: ClosedForm::Parallel { .. },
@@ -2443,7 +2497,9 @@ impl Net<'_> {
             let Surface::Torus(t) = &self.faces[f].surface else {
                 continue;
             };
-            if !bands && !self.faces[f].edges.is_empty() || self.faces[f].out < 0. {
+            if !bands && !self.faces[f].clear_orbits && !self.faces[f].edges.is_empty()
+                || self.faces[f].out < 0.
+            {
                 continue;
             }
             let o = t.frame.origin;
@@ -2666,7 +2722,9 @@ impl Net<'_> {
             let Some(f) = self.flat_parallel(s) else {
                 continue;
             };
-            if !self.faces[f].edges.is_empty() || self.faces[f].out < 0. {
+            if !self.faces[f].clear_orbits && !self.faces[f].edges.is_empty()
+                || self.faces[f].out < 0.
+            {
                 continue;
             }
             let Surface::Torus(t) = &self.faces[f].surface else {
