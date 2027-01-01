@@ -2,6 +2,27 @@
 
 use super::*;
 
+// A chord of a circular boundary can cut across a narrow annulus.
+// For complete circles on a plane, test the entire inner disk against
+// the outer radius. Leave room for both edge tolerances.
+fn circle_border(
+    ring: &[usize],
+    halves: &[Half],
+    pieces: &[PieceGeom],
+) -> Option<(Point3, f64, f64)> {
+    let &[h] = ring else { return None };
+    let piece = &pieces[halves[h].curve];
+    let Curve::Circle(c) = piece.curve.as_deref()? else {
+        return None;
+    };
+    let gap = ((piece.range.1 - piece.range.0).abs() - 2. * PI).abs();
+    (piece.v0 == piece.v1 && gap <= tol::ANGULAR && gap * c.radius <= FIT).then_some((
+        c.frame.origin,
+        c.radius,
+        piece.tol,
+    ))
+}
+
 impl Net<'_> {
     /// Chains the halves of each sheet into rings, and the rings into regions. Two rings that wind
     /// round a sheet's period with the wall between them are joined into one by a seam, a curve of
@@ -239,13 +260,30 @@ impl Net<'_> {
                 });
             }
             for (r, mut l) in holes {
+                let disk = matches!(
+                    self.sheets[s].map,
+                    SheetMap::Cap {
+                        surface: Surface::Plane(_),
+                        ..
+                    }
+                )
+                .then(|| circle_border(&r, halves, pieces))
+                .flatten();
                 // The place of the hole, by whole periods, that a region holds.
                 let Some((k, w)) = (base..out.len())
                     .flat_map(|k| {
                         let places = self.images(s, l[0], &out[k].lines[0]).into_iter();
                         places.map(move |q| (k, q))
                     })
-                    .filter(|&(k, q)| holds(&out[k].lines[0], q))
+                    .filter(|&(k, q)| {
+                        if let Some((p, radius, slack)) = disk
+                            && let Some((o, outer, margin)) =
+                                circle_border(&out[k].rings[0], halves, pieces)
+                        {
+                            return p.dist(o) + radius + slack + margin < outer;
+                        }
+                        holds(&out[k].lines[0], q)
+                    })
                     .min_by(|a, b| area(&out[a.0].lines[0]).total_cmp(&area(&out[b.0].lines[0])))
                     .map(|(k, q)| (k, q - l[0]))
                 else {

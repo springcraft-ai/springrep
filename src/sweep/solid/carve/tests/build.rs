@@ -2027,14 +2027,6 @@ mod event_tests {
         .unwrap();
         let mut body = crate::boolean::difference(&ball, &tool).unwrap();
         body.transform(&crate::math::Transform::translation(offset));
-        let motion = Motion::Turn {
-            origin: V::ZERO,
-            axis: V::Z,
-            from: 0.,
-            to: TAU,
-        };
-        let result = replay(&Ctx::NONE, &body, &motion).unwrap();
-        sound(&result);
         // At height z above the centre, the farthest point of the
         // disk lies in the notch from a to top. The surviving maximum
         // is on y=a since the x offset exceeds the y offset.
@@ -2052,14 +2044,26 @@ mod event_tests {
             TAU * (rim(z) * slope.hypot(1.) - outer(z) * r / (outer(z) - d))
         };
         let area = TAU * d * TAU * r + lost(a) + integrate(&mut change, a, top, tol::LINEAR);
-        assert!((measure::volume(&result) / volume - 1.).abs() < 1e-7);
-        assert!((measure::area(&result) / area - 1.).abs() < 1e-7);
-        assert!(
-            result
-                .edge_ids()
-                .all(|e| matches!(result.edge(e).curve, Some(crate::geom::Curve::Circle(_))))
-        );
-        check_intersections(&result, &body, &motion, measure::volume(&body));
+        // The same thin floor annulus starts at a different point
+        // relative to the outer circle's chords in the reverse turn.
+        for to in [TAU, -TAU] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to,
+            };
+            let result = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&result);
+            assert!((measure::volume(&result) / volume - 1.).abs() < 1e-7);
+            assert!((measure::area(&result) / area - 1.).abs() < 1e-7);
+            assert!(
+                result
+                    .edge_ids()
+                    .all(|e| matches!(result.edge(e).curve, Some(crate::geom::Curve::Circle(_))))
+            );
+            check_intersections(&result, &body, &motion, measure::volume(&body));
+        }
 
         // Every orbit meets the ball in an angle at most 2 asin(r/d).
         // Once the travel exceeds that width, gaps within the notch
