@@ -1168,6 +1168,34 @@ fn fold_cuts(b: &Brep, c: CoedgeId, form: &FaceForm) -> Vec<f64> {
     cuts
 }
 
+// The two incident faces choose their fold cuts independently. A gap
+// in parameter need not separate the resulting vertices in space.
+// Keep the original edge intact across any such pair. Its vertices
+// can differ from the curve ends by the edge tolerance, so check both.
+fn spaced_cuts(
+    curve: &Curve,
+    (lo, hi): (f64, f64),
+    vertices: [Point3; 2],
+    mut cuts: Vec<f64>,
+) -> Vec<f64> {
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|x, y| (*x - *y).abs() <= 1e-9 * (hi - lo));
+    if cuts.is_empty() {
+        return cuts;
+    }
+    let mut points = Vec::from(vertices);
+    points.extend([curve.eval(lo), curve.eval(hi)]);
+    cuts.retain(|&at| {
+        let p = curve.eval(at);
+        if points.iter().any(|q| p.dist(*q) <= tol::LINEAR) {
+            return false;
+        }
+        points.push(p);
+        true
+    });
+    cuts
+}
+
 /// A closed NURBS surface over one turn from `start` along each direction that has one, in its own
 /// parameters there. `None` where its rows' scales would move it by more than a tenth of the
 /// tolerance ([`scaled_rows_move`]); a surface the kernel finds closed meets at one scale but for
@@ -1745,13 +1773,12 @@ impl Writer {
             }
         }
         let (t0, t1) = edge.range;
-        let mut cuts: Vec<f64> = (uses.iter())
+        let cuts = (uses.iter())
             .flat_map(|&c| fold_cuts(b, c, &self.form(b, b.coedge_face(c))))
             .collect();
-        cuts.sort_by(f64::total_cmp);
-        cuts.dedup_by(|x, y| (*x - *y).abs() <= 1e-9 * (t1 - t0));
+        let vertices = [edge.start, edge.end].map(|v| b.vertex(v).point);
         let mut ends = vec![(s, t0)];
-        for at in cuts {
+        for at in spaced_cuts(curve, edge.range, vertices, cuts) {
             let p = self.point(curve.eval(at))?;
             ends.push((self.add(format!("VERTEX_POINT('',#{p})")), at));
         }
@@ -3069,6 +3096,18 @@ pub(super) fn step_cone(c: &Cone) -> Result<(Cone, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cuts_from_two_faces_must_leave_distinct_vertices() {
+        let curve = Curve::Line(crate::geom::Line {
+            origin: Vec3::ZERO,
+            dir: Vec3::X,
+        });
+        let d = tol::LINEAR / 2.;
+        let vertices = [curve.eval(d), curve.eval(1.)];
+        let cuts = vec![1. - d, 0.5 + d, 0.5, 2.5 * d, 0.75];
+        assert_eq!(spaced_cuts(&curve, (0., 1.), vertices, cuts), [0.5, 0.75]);
+    }
 
     #[test]
     fn a_knot_line_can_still_be_in_the_fold() {
