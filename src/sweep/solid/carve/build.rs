@@ -1695,7 +1695,7 @@ impl Chart {
                 still: None,
                 over: None,
                 ..
-            } if c.frame.z.dot(axis) == 0. => {
+            } if c.frame.z.dot(axis).abs() <= crate::sweep::solid::motion::ROUNDED => {
                 let a = c.frame.z;
                 let base = c.frame.origin;
                 (
@@ -1719,6 +1719,25 @@ impl Chart {
         let ray = sh.point(Vec2::ZERO)? - center;
         let start = ray.dot(frame.z).atan2(ray.dot(frame.x));
         let sense = normal.map_or(-travel.signum(), |a| a.dot(frame.x.cross(axis)).signum());
+        if let SheetMap::Graze {
+            surface: Surface::Cylinder(c),
+            ..
+        } = &sh.map
+        {
+            // The grazing circle is fixed in body coordinates. Bound
+            // its discrepancy from the proposed meridian by the centre
+            // error plus the errors in the two harmonic coefficients.
+            // The same rigid turn transports both circles at all times.
+            let actual = pose.point(c.frame.origin + c.frame.z * sh.face_uv(Vec2::ZERO)?.y);
+            let (sin, cos) = start.sin_cos();
+            let x = frame.x * cos + frame.z * sin;
+            let y = (frame.z * cos - frame.x * sin) * sense;
+            let error = actual.dist(frame.origin + frame.x * major)
+                + minor * (pose.vector(c.frame.x).dist(x) + pose.vector(c.frame.y).dist(y));
+            if !error.is_finite() || error > FIT {
+                return None;
+            }
+        }
         Some((
             Surface::Torus(crate::geom::Torus {
                 frame,
