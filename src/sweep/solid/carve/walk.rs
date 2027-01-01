@@ -1787,12 +1787,7 @@ impl Net<'_> {
         if !self.extra.is_empty() {
             for i in 0..self.verts.len() {
                 let v = &self.verts[i];
-                if !v
-                    .edges
-                    .iter()
-                    .filter_map(|&e| self.edge_sheet(e))
-                    .any(|s| self.orbit_strip(s) && self.home(s) == s)
-                {
+                if !v.edges.iter().any(|&e| self.wrapped_rim(e, i)) {
                     continue;
                 }
                 let y = v.p;
