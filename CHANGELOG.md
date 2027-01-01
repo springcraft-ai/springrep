@@ -167,6 +167,10 @@ Booleans are faster where an edge runs beside a wall extruded or revolved from a
 the edges of a fillet do. Each sample of the edge that rounding left nearest was searched
 about for a crossing. Stretches proved too far from the wall to meet it are now left out.
 
+Booleans no longer trace two faces along an edge where they only touch, as a fillet and the
+flat face it runs out into do. The trace followed rounding for thousands of steps and was
+dropped. With this the fillet of a boss between two splines takes about 1 s.
+
 ## 2.7.0
 
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to

@@ -1045,6 +1045,21 @@ are merged last, as pieces. What face–face takes from the steps below it:
   before. Seeds on the edge still start traces: where the two faces nearly coincide (a loft and its
   copy moved 1e-5 mm), an edge of one lies on the other's surface while their intersection crosses
   it, and only a seed there finds that curve.
+
+  A seed off the band of a tangent contact can still settle onto it, as both surfaces are nearest
+  there, and a walk from there follows rounding: a round along a curved rim and the plane it is
+  tangent to gave 16 branches of up to 34,000 points, all dropped after. A seed that settles within
+  `w = √(2·LINEAR / κ)` of such a contact, whichever surface is taken first, is left out where the
+  contact is shown to be alone ([`Along`](../src/boolean/contact.rs)): at 33 points from end to end
+  of the edge the gap across it, read from `2w` to `8w` off and at least a micrometre, is `κ·d²/2`
+  for one `κ` and to one side, and `κ` keeps its sign and at most doubles from each point to the
+  next. A branch that crosses the contact turns `κ`'s sign, and then every seed is kept: two thin
+  rounds that meet at a cusp are tangent round the circle between them, and the branch that leaves
+  it was found by the walk along it alone. A seed that settles on a branch off the band is always
+  kept. Past the edge's ends, off either face, the surfaces can go on touching, and seeds that
+  settle there are left out on the same showing: a walk from one came back along the whole edge, the
+  curve through its points did not fit, and the pair was then taken to meet in the edge alone
+  without a look at anything else the trace had found.
 - **Facts from the operation.** A caller may hand the boolean what its construction makes true
   ([`Facts`](../src/topo/facts.rs)): an edge of one input that lies on a face of the other. The
   boolean checks each at the edge's ends and quarter points against `LINEAR`, and an untrue fact is
