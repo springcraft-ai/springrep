@@ -130,7 +130,7 @@ impl Net<'_> {
             let y = self.in_home(a, Vec2::new(0.0, t)).y;
             for (b, d) in self.copies(a) {
                 let (lo, hi) = self.domain_of_strip(b);
-                if self.orbit_strip(a) || lo.y + d.y <= y && y <= hi.y + d.y {
+                if self.full_cycle() && self.orbit_strip(a) || lo.y + d.y <= y && y <= hi.y + d.y {
                     rims.push((a, b, y, d));
                 }
             }
@@ -227,10 +227,10 @@ impl Net<'_> {
                         let e = &self.edges[k];
                         for &g in e.faces.iter().filter(|_| !self.members.is_empty()) {
                             for a in self.grazes(g) {
-                                for b in self.mates(a) {
+                                for (b, d) in self.copies(a) {
                                     let start = self.domain_of_strip(a).0.x;
                                     let (lo, hi) = self.domain_of_strip(b);
-                                    for t in [lo.x - start, hi.x - start] {
+                                    for t in [lo.x + d.x - start, hi.x + d.x - start] {
                                         if t > 0. && t < 1. {
                                             out.push((0, Con::Tau(t), 0.));
                                         }
@@ -457,12 +457,7 @@ impl Net<'_> {
                 } => (axis.unit()?, origin, 0., to - from),
                 _ => return None,
             };
-            let SheetMap::Edge {
-                curve: Curve::Line(line),
-            } = &sh.map
-            else {
-                return None;
-            };
+            let (_, _, line) = Self::axial(sh)?;
             let t = q.x / angle;
             let v = (q.y - (line.origin - origin).dot(axis) - rise * t) / line.dir.dot(axis);
             let period = *self.extra.get(&h)?;
@@ -871,7 +866,23 @@ impl Net<'_> {
                         Some(h) => self.cap_sheet(h, 0.0)?,
                         None => s,
                     };
-                    out.extend([s, self.graze_at(f, tau, y, tol::LINEAR, None)?]);
+                    let a = self.graze_at(f, tau, y, tol::LINEAR, None)?;
+                    // Equal finite grazing lines have coincident end
+                    // orbits. The earlier strip owns their overlap,
+                    // including across the angular seam.
+                    if self.orbit_strip(a) {
+                        let start = self.domain_of_strip(a).0.x;
+                        for (b, d) in self.copies(a) {
+                            let (lo, hi) = self.domain_of_strip(b);
+                            if lo.x + d.x < start + tau
+                                && start + tau < hi.x + d.x
+                                && (lo.x + d.x, b) < (start, a)
+                            {
+                                return None;
+                            }
+                        }
+                    }
+                    out.extend([s, a]);
                 }
             }
             // Between two charts of one grazing set.

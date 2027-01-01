@@ -1781,9 +1781,10 @@ impl Net<'_> {
                 self.corner(p, vec![Contact { tau: 0., y: p }], &mut todo);
             }
         }
-        // A complete orbit can have no change of owner to seed it.
-        // Start both rims of the representative finite strip.
-        if self.full_cycle() {
+        // When strips jointly cover a circle, all their time cuts
+        // may be internal. Start both rims of the representative
+        // strip even if no single generator makes a complete turn.
+        if !self.extra.is_empty() {
             for i in 0..self.verts.len() {
                 let v = &self.verts[i];
                 if !v
@@ -1798,6 +1799,22 @@ impl Net<'_> {
                 let p = self.carve.pose(0.).point(y);
                 if self.event_exposed(p, y)? {
                     self.corner(p, vec![Contact { tau: 0., y }], &mut todo);
+                }
+            }
+        }
+        // A grazing line can end in the interior of a held trim.
+        // There is no body vertex at either end to start its orbit.
+        for s in 0..self.sheets.len() {
+            if !self.orbit_strip(s) || self.face_of(s).is_none() {
+                continue;
+            }
+            for q in [self.sheets[s].lo, self.sheets[s].hi] {
+                let (tau, y) = self.sheets[s]
+                    .generator(q)
+                    .ok_or_else(|| unsupported("missing grazing strip endpoint"))?;
+                let p = self.carve.pose(tau).point(y);
+                if self.event_exposed(p, y)? {
+                    self.corner(p, vec![Contact { tau, y }], &mut todo);
                 }
             }
         }
