@@ -2260,6 +2260,54 @@ mod event_tests {
         }
     }
 
+    #[test]
+    #[ignore = "extended turns with direct intersection checks"]
+    fn a_ring_turned_about_a_diameter_keeps_both_spherical_sectors() {
+        use crate::numeric::integrate;
+        let (major, r, travel) = (1., 0.35, 0.6_f64);
+        let body = crate::primitive::torus(&Frame::WORLD, major, r, "ring").unwrap();
+        // At fixed distance rho from the centre and ordinate y on
+        // the axis the two opposite arcs each have half-angle
+        // asin(c/sqrt(rho²-y²)). They join for |y| >= limit.
+        let (sin, cos) = (travel / 2.).sin_cos();
+        let section = |v: f64| {
+            let (b, c) = (major + r * v.cos(), r * v.sin());
+            let d = c * sin / cos;
+            let limit = (b * b - d * d).sqrt();
+            (b, c, b.hypot(c), limit, limit.atan2(d))
+        };
+        // Integrate arc length in y by parts, then use
+        // rho |d rho/dv| = major c for the spherical shells.
+        let mut shell = |v| {
+            let (_, c, rho, limit, angle) = section(v);
+            8. * major * c * (c * angle + rho * (rho * sin).atan2(limit * cos))
+        };
+        let mut caps = |v| {
+            let (b, _, _, _, angle) = section(v);
+            8. * r * b * angle
+        };
+        let volume = integrate(&mut shell, 0., PI, tol::LINEAR);
+        let area = integrate(&mut caps, 0., PI, tol::LINEAR)
+            + 4. * travel * ((major - r).powi(2) + (major + r).powi(2));
+        for to in [travel, -travel] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Y,
+                from: 0.,
+                to,
+            };
+            let result = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&result);
+            assert!(result.face_ids().all(|id| matches!(
+                result.face(id).surface,
+                Surface::Torus(_) | Surface::Sphere(_)
+            )));
+            assert!((measure::volume(&result) / volume - 1.).abs() < 1e-7);
+            assert!((measure::area(&result) / area - 1.).abs() < 1e-7);
+            check_intersections(&result, &body, &motion, TAU * major * PI * r * r);
+        }
+    }
+
     fn check_ring_slide(b: &Brep, body: &Brep, motion: &Motion, length: f64) {
         use crate::numeric::integrate;
         let Surface::Torus(t) = &body.face(body.face_ids().next().unwrap()).surface else {
