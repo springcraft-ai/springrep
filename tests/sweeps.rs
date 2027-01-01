@@ -6,8 +6,8 @@ use std::{
 };
 
 use springrep::{
-    Error, check,
-    geom::{Circle, Curve, Surface},
+    Error, boolean, check,
+    geom::{Circle, Curve, Line, Surface},
     math::{Frame, Vec2, Vec3},
     measure,
     mesh::{self, MeshOptions},
@@ -1935,6 +1935,52 @@ fn a_full_ellipse_is_a_closed_loop_either_way_round() {
 }
 
 #[test]
+fn a_twisted_wall_cut_along_its_axis_is_held_once() {
+    use springrep::{boolean, geom::BSpline, primitive};
+    use std::f64::consts::FRAC_PI_3;
+
+    let (turns, length) = (4, 10.0);
+    let ctrl = (0..4)
+        .map(|i| Vec3::new(0.0, 0.0, length * i as f64 / 3.0))
+        .collect();
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let path = Curve::BSpline(BSpline::new(3, knots, ctrl).unwrap());
+    let disc = Profile::circle(Vec2::new(1.5, 0.0), 1.0);
+    let twist = turns as f64 * TAU;
+    let coil = along_curve(&disc, &Frame::WORLD, &path, (0.0, 1.0), twist, "coil").unwrap();
+
+    // The half of it on one side of a plane along the path, which its wall crosses twice a turn.
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let corner = Vec3::new(0.0, 0.0, -1.0);
+    let x = Vec3::new(FRAC_PI_3.cos(), FRAC_PI_3.sin(), 0.0);
+    let frame = Frame::new(corner - z.cross(x) * 3.0, z, x).unwrap();
+    let block = primitive::block(&frame, Vec3::new(6.0, 6.0, 12.0), "block").unwrap();
+    let half = boolean::intersection(&coil, &block).unwrap();
+    let volume = 0.5 * length * PI * 0.25;
+    let v = measure::volume(&half);
+    assert!((v - volume).abs() <= 1e-6 * volume, "{v} vs {volume}");
+
+    // Every curve of the cut holds the wall it lies on, and all of them, and every piece of the
+    // wall, hold the same control points: with copies of their own, a wall of 128 turns took
+    // gigabytes to cut.
+    let net = |s: &Surface| match s {
+        Surface::Nurbs(s) => Some(s.control_points().as_ptr()),
+        _ => None,
+    };
+    let crossings: Vec<_> = half
+        .edge_ids()
+        .filter_map(|e| match &half.edge(e).curve {
+            Some(Curve::Intersection(c)) => c.surfaces.iter().find_map(net),
+            _ => None,
+        })
+        .collect();
+    assert!(crossings.len() >= 2 * turns, "{}", crossings.len());
+    let walls = half.face_ids().filter_map(|f| net(&half.face(f).surface));
+    let nets: BTreeSet<_> = crossings.iter().copied().chain(walls).collect();
+    assert_eq!(nets.len(), 1);
+}
+
+#[test]
 fn a_closely_twisted_disc_taken_in_common_with_a_block_round_it_is_itself() {
     use springrep::{boolean, geom::BSpline, primitive};
 
@@ -2012,4 +2058,43 @@ fn a_closely_twisted_disc_taken_in_common_with_a_block_round_it_is_itself() {
         / flat;
     let a = measure::section_area(&both, origin, normal).unwrap();
     assert!((a - area).abs() <= 1e-6 * area, "area {a} vs {area}");
+}
+
+// A disc of radius r, its centre d off z, is carried up z as it turns about it. A plane that holds
+// z cuts the tube once a half turn, in loops that run nearer those of the next turn than a quarter
+// of a step of the walk along them. Every second turn's were dropped as others traced again.
+#[test]
+fn a_plane_along_the_axis_of_a_closely_twisted_tube_cuts_every_turn() {
+    let (r, d, turns, pitch) = (0.5, 1.5, 3, 0.02);
+    let height = f64::from(turns) * pitch;
+    let path = Curve::Line(Line {
+        origin: Vec3::ZERO,
+        dir: Vec3::Z,
+    });
+    let disc = Profile::circle(Vec2::new(d, 0.0), 2.0 * r);
+    let twist = TAU * f64::from(turns);
+    let tube = along_curve(&disc, &Frame::WORLD, &path, (0.0, height), twist, "tube").unwrap();
+    let o = Vec3::Z * (0.5 * height);
+
+    // At the distance s from z each cut is as high as the disc's arc there is long, over s, times
+    // pitch/2π. Over all of them that is height/π times the integral of 1/s over the disc. Round a
+    // circle of radius t about the disc's centre the mean of 1/s is the sum of cₙ²·(t/d)²ⁿ/d, with
+    // cₙ = (2n − 1)!!/(2n)!!, from the binomial series of |1 − (t/d)·e^(iφ)|⁻¹.
+    let (mut sum, mut c) = (0.0, 1.0);
+    for n in 0..40 {
+        sum += c * c * (r / d).powi(2 * n) / f64::from(n + 1);
+        c *= f64::from(2 * n + 1) / f64::from(2 * n + 2);
+    }
+    let area = height * r * r / d * sum;
+    let got = measure::section_area(&tube, o, Vec3::X).unwrap();
+    assert!((got - area).abs() <= 1e-5 * area, "area {got} vs {area}");
+
+    let half = 0.5 * PI * r * r * height;
+    let (above, below) = boolean::split(&tube, o, Vec3::X).unwrap();
+    for part in [&above, &below] {
+        let issues = check::check(part);
+        assert!(issues.is_empty(), "{issues:?}");
+        let v = measure::volume(part);
+        assert!((v - half).abs() <= 1e-6 * half, "volume {v} vs {half}");
+    }
 }

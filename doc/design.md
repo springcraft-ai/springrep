@@ -339,9 +339,9 @@ are two exceptions. Geometry imported from another system that meets only to tha
 and cannot be healed to `LINEAR` (below, under STEP) may carry local tolerances on its edges and
 vertices (`Brep::edge_tolerance`, `Brep::vertex_tolerance`), as in tolerant modelling (Jackson
 1995). A vertex a boolean places where two solids graze carries the uncertainty of the graze
-(below, under booleans). And a face an imprint within a contact tolerance lays on its mate's
-surface keeps its edges where they are, each carrying its distance from that surface (below, under
-imprinting). A vertex's sphere holds the tube of every edge ending at it, a tolerance is
+(below, under booleans), and one an intersection curve stopped a rounding short of, that gap. And a
+face an imprint within a contact tolerance lays on its mate's surface keeps its edges where they
+are, each carrying its distance from that surface (below, under imprinting). A vertex's sphere holds the tube of every edge ending at it, a tolerance is
 the gap measured and never more than a quarter of an edge it holds, two entities coincide within the
 sum of their tolerances less the one `LINEAR` two exact entities share (`tol::between`), and
 geometry stays exact. Numerical routines (Newton steps, quadrature convergence) have their own
@@ -596,6 +596,16 @@ four steps, each in its own module:
    it; pieces outside either face are dropped, and pieces that run along each other become one edge,
    an input edge in preference to an intersection curve. So the two faces of every result edge use
    the same edge by construction, as sweeps do.
+   An intersection curve ends only on a face's boundary or on another such curve. Where the stretch
+   past its last vertex lies inside both faces, the end missed its vertex: it is joined to the one
+   vertex, or the one other loose end of the pair, within what rounding can part them by, which
+   takes the gap as its tolerance (`Work::join_loose_ends`). That reach is `√(16ε)` of the faces'
+   size, since the half chord between two branches is the square root of a difference of squares, and
+   at most 1e-5 mm. Where nothing is in reach, or two things are, the boolean is refused. The
+   stretch's middle is what is tested, as a piece's is. It is no miss where the faces only touch
+   there, or pass through each other by no more than the tolerance, since a trace along a contact
+   may end anywhere; nor where an edge or a kept cut runs along it within the band where the faces
+   place their meeting.
 3. **Face pieces.** Each face is cut by the intersection pieces inside it and by the boundary of any
    face of the other solid that lies on its surface ([`arrange.rs`](../src/boolean/arrange.rs)). The
    cuts and the boundary form a planar graph in the parameter plane; its regions, traced with the
@@ -977,6 +987,19 @@ the union of two half turns, gave 1e-7 to 4e-6 mm). Left as two pieces between o
 they bound a region no wider than that, whose sides the face split orders by rounding, so the result
 depended on the platform's floating point.
 
+Such a dip can also have a branch of the curve at each of its ends, or one closed branch at both. An
+upright round leaves its wall at a kink of −1e-5 rad and so first bulges past the plane of the wall
+by 5e-11 mm, crossing it where the round starts and again 2e-5 mm on for a radius of 1 mm. A
+cylinder tangent to the wall meets the round in two branches, one through each of those points, and
+the line it touches the wall along, an edge of its solid, meets the round once, between the two. The
+hit is placed on the nearer branch, or on either. So where the branches are taken to pass each other
+(`Work::apart`) and a curve crosses the edge farther from the hit than `LINEAR` over the sine between
+them, within which it is not known where it does, `place_hits` looks for a crossing as far to the
+hit's other side too, and each at which its curve is not split at a vertex already becomes one.
+Nearer, as where a blend's round leaves its wall at an edge and its curves run off along it, the
+crossing says nothing of a dip. Branches taken to cross meet the edge at the hit alone: with vertices
+at the ends of the dip as well, the faces round a corner of a steep rod's cut did not pair off.
+
 So the order differs from Jackson's in four places: edge–face meetings are found before edge–edge
 ones but placed after face–face (a grazing meeting is placed where the face pair's curve crosses the
 edge, which is better conditioned); vertex–edge incidence is read by distance when curves are split,
@@ -1152,10 +1175,13 @@ ends on the later of one is moved onto the first: a loft's side and its copy mov
 where they coincide for 2e-7 mm, and the cut down the side otherwise missed the vertex its top edge
 was cut at. A closed branch closes only across a gap no wider than its first step, so a curve that
 folds back within micrometres (a fillet's tube against a copy moved 1e-5 mm) is followed round the
-fold. The fit inserts each new point in the plane square to the curve and keeps it only where
-`n_a × n_b` runs the way its neighbours' do: where the surfaces are nearly tangent, the two branches
-bounding the thin lens between them run opposite ways, and a point off the curve by little is near
-both.
+fold. Where a loop closes across a sharp tip a seed there can trace it again. Two closed branches
+within a quarter of the longest step of each other are one loop only where over a quarter of the
+later's points lie on the earlier's curve: a plane along the axis of a tube of many turns cuts loops
+nearer each other than that, which share no point. The fit inserts each new point in the plane
+square to the curve and keeps it only where `n_a × n_b` runs the way its neighbours' do: where the
+surfaces are nearly tangent, the two branches bounding the thin lens between them run opposite ways,
+and a point off the curve by little is near both.
 
 ### Analytic contact
 
@@ -1245,6 +1271,22 @@ The pieces are cut where one would bend through more than a quarter turn or run 
 asymptote, and each is given the parameter in which it starts and ends at unit speed, so the
 parameter is close to arc length and the first derivative is continuous across the double knots.
 The fitted curve remains only where a middle weight would not be positive.
+
+A margin far within half `LINEAR` still parts the branches by far more than itself, as the gap
+between the surfaces grows as the square of the distance: two cylinders of radius r and R that touch
+but for a margin `m` have branches that pass `√(2rm)` or `√(2Rm)` to either side of the point between
+them. A round of 1 mm that leaves its wall at a kink of 1e-5 rad runs 5e-11 mm past a cylinder
+tangent to the wall, and their branches pass 2e-5 mm apart. Bent onto a node between them they are
+within the tolerance of both surfaces all the same, and most often that is the better answer, as no
+two edges then run closer together than the tolerance. But the edge where the wall and the round
+meet crosses one of the branches there, at a vertex the bent one can miss, and a curve not split at
+the vertex leaves the wall's new edge used by one face. No distance tells the two apart beforehand:
+cylinders that do touch, turned and moved off the origin, have margins as large by rounding. So the
+boolean takes the branches to cross, and where that is refused however else it is tried again (seams
+turned, grazing shapes snapped onto one surface) makes one more attempt with `Work::apart`: there a
+node stays only where the branches' nearest points are within half `LINEAR` of it (`ssi::passing`),
+two cylinders of one radius being then as any other two, not two ellipses. An attempt that parts no
+branches, and in which no edge dips between two, ends once the faces are intersected.
 
 A spline surface swept by a steady motion keeps, in a private field, the curve it was swept from
 and the motion ([`geom/steady.rs`](../src/geom/steady.rs)): a line and how fast a point turns about
@@ -1602,8 +1644,10 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   their own edges' ends, as at a slighter kink toward their material.
 - **On another face.** A piece whose edge runs into exactly one other face ends square on it when
   that face is a plane square to the edge; otherwise it runs past and is trimmed by that face's
-  plane, cylinder or cone, keeping the side its edge lies on. An inside round can taper out between
-  two cylinders if exactly one is tangent to a support. That cylinder trims the round.
+  plane, cylinder or cone, keeping the side its edge lies on. A cone trims it as far as its apex:
+  every point past that is outside the cone, whose other nappe is no part of the face's surface.
+  An inside round can taper out between two cylinders if exactly one is tangent to a support. That
+  cylinder trims the round.
   A straight convex piece whose edge
   runs into a corner of several other planes, every edge there convex (an octahedron's apex, or a
   corner earlier chamfers have cut), runs past it and is trimmed by each of those planes: the body
@@ -1676,6 +1720,19 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   face goes no further than they do. The tool is then only what the bevels leave past the plane,
   and a bevel that would run past the end of another one's edge stops at the plane through the
   corner and the line where the two cross.
+  Beside a cylinder the corner is defined the same, with a cone for a rim's bevel and a circle for
+  its contact line, the crossings those nearest the corner. At a convex corner of one outer cylinder
+  and two planes the tool is the rim's own solid, cut by the bevels and the plane. Other corners of
+  three edges ([`blend/flat_corner/beside_round.rs`](../src/blend/flat_corner/beside_round.rs)),
+  beside a hole's wall or between two round ones, or concave, and those where a bevel would take the
+  whole of another's edge or run past its end, as where a rim leaves a wall at a slight kink, or
+  take the crossing of the other two's contact lines, need no bevel past the plane: each stops short
+  of the vertex, on a plane along the line between the two crossings its face ends at. What the
+  corner's plane takes is then read off the body: of what the bevels leave of a box on the plane's
+  far side, the solid with the three crossings for corners. At a concave corner it is the same solid
+  of what they leave open, and is added. To a point the bevels run on until they meet, and one that
+  would run past the end of another's edge is refused, but for a convex corner of one outer cylinder
+  and two planes where every edge at that end is convex, so that nothing lies past it.
 
 - **Over a smaller round** ([`blend/corner.rs`](../src/blend/corner.rs)). A fillet larger than a
   round it runs over, bent the same way (a plate's rim over its rounded corner, a pocket's floor
@@ -3444,6 +3501,10 @@ everywhere, but its triangles must follow the turn, and the normal can turn away
 two ends that face the same way). A chord no longer than the linear deflection is never split for
 its turn alone, so a hair-wide circle keeps its samples well apart. A knot within 1e-9 of the edge's
 parameter range of either end is not a sample point, so rounding cannot crowd samples onto a vertex.
+Nor is a point within reach of a vertex at the edge's end that holds more than `LINEAR`: the edge is
+known no closer than that there, and two that leave the vertex less than a nanometre apart, as at
+the waist where two branches of an intersection pass each other, change sides within it by the
+wobble of their fits.
 Edges that join one pair of vertices with one chord each get a sample at their middle: four faces
 would otherwise use that one segment (two short arcs where two holes' circles cross on a face).
 Chords of one face that cross in its parameter plane, as two edges leaving a point at a hair's angle

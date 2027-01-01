@@ -532,6 +532,7 @@ fn angled(
         setback: [distance, others[g]],
         measure: Measure::Straight,
     };
+    let mut flats = Vec::new();
     if others.len() > 1 {
         // Cut alone, a bevel stops at the next one's wall unless their corner is convex.
         let mut concave = sections.iter().any(|s| !s.convex);
@@ -554,6 +555,27 @@ fn angled(
             .map(|(s, &g)| outline(s, kind(g)))
             .collect::<Result<Vec<_>>>()?;
         check_apart(body, &picked, &sections, &outlines)?;
+        // Cut alone, the bevels of a corner that groups share run on to a point: they must be ones
+        // that can, and the plane of their contact lines is cut last.
+        if pairs.3 == Corner::Flat {
+            let mut shared: Vec<_> = picked_at_vertices(body, &picked).into_iter().collect();
+            shared.retain(|(_, at)| at.len() > 2 && at.iter().any(|&i| group[i] != group[at[0]]));
+            shared.sort_unstable_by_key(|&(v, _)| v);
+            for (v, at) in shared {
+                for point in [true, false] {
+                    let flat =
+                        flat_corner::find(body, &picked, &sections, &outlines, &at, v, point)?;
+                    flats.extend(flat);
+                }
+            }
+            if flats.iter().any(|flat| flat.past_end) {
+                return Err(Error::Unsupported(
+                    "chamfers of unequal reaches closed flat at a corner where one runs past the \
+                     end of another's edge"
+                        .into(),
+                ));
+            }
+        }
     }
     // A cut can take another group's edge whole. Cut each group on the original
     // body, then keep what every cut leaves. This would lose a concave bevel's fill.
@@ -568,7 +590,7 @@ fn angled(
         });
     }
     match out {
-        Some(out) if out.solid_ids().next().is_some() => Ok(out),
+        Some(out) if out.solid_ids().next().is_some() => flat_corner::finish(out, &flats, feature),
         _ => invalid("the chamfers take the whole solid"),
     }
 }
@@ -1110,6 +1132,14 @@ enum End {
     Short(f64),
     /// Runs past the vertex and is trimmed by a surface through it.
     Trim(Clip),
+    /// Stops on a plane by a corner closed flat ([`flat_corner`]), which every corner of the section
+    /// meets between `run` past the vertex and `back` short of it, measured along the edge.
+    Corner {
+        origin: Point3,
+        keep: Vec3,
+        run: f64,
+        back: f64,
+    },
     /// Run a straight piece through the end wall and cut it on the wall's spline.
     Spline { face: FaceId, sign: f64, run: f64 },
 }
@@ -3130,6 +3160,10 @@ fn blend_settled(
                         flat_corner::find(body, &picked, &sections, &outlines, at, v, point)?;
                     for (k, &i) in at.iter().enumerate() {
                         let end = end_index(body, picked[i].edge, v);
+                        if let Some(&stop) = flat.as_ref().and_then(|flat| flat.stops.get(k)) {
+                            ends[i][end] = stop;
+                            continue;
+                        }
                         let miters = flat.as_ref().map_or(&[][..], |flat| &flat.miters[k]);
                         ends[i][end] = match corner_trims(
                             body,
@@ -8077,14 +8111,14 @@ const GLANCING: f64 = 0.05;
 /// itself, not its tangent plane at the vertex: where it meets the surface at a glancing angle the
 /// plane would send the piece on without bound, and where the surface bows away from the piece's
 /// side the plane sends it on past where the surface comes back, the run then cutting material
-/// beyond the face's far end. The run is the middle of the first stretch past the end over which
-/// every point of the end section lies on the side `clip` takes away, and with it how far back
-/// along the piece the surface reaches where it comes nearest the end, past which the piece is
-/// kept. Where no such stretch exists but the end section already lies on that side or on the
-/// surface at the vertex, as where the edge runs on tangentially into a rounded edge and the
-/// surface touches the section along one of its faces, the run is nil: the piece stops at the
-/// vertex and the surface, carried on past its face, cuts it back. None where the end is not of
-/// that kind, or neither holds.
+/// beyond the face's far end. The run ends in the first stretch past the end over which every point
+/// of the end section lies on the side `clip` takes away: in its middle, or in a longer one the
+/// section's reach into it. With it comes how far back along the piece the surface reaches where it
+/// comes nearest the end, past which the piece is kept. Where no such stretch exists but the end
+/// section already lies on that side or on the surface at the vertex, as where the edge runs on
+/// tangentially into a rounded edge and the surface touches the section along one of its faces, the
+/// run is nil: the piece stops at the vertex and the surface, carried on past its face, cuts it
+/// back. None where the end is not of that kind, or neither holds.
 fn surface_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64, f64)> {
     let Path::Prism { frame, .. } = s.path else {
         return None;
@@ -8100,60 +8134,85 @@ fn surface_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64, 
         return None;
     };
     let onward = if k == 1 { frame.z } else { -frame.z };
-    let cap = cap_points(o);
-    let quadratics: Vec<[f64; 4]> = cap
-        .iter()
-        .map(|&q| off_round(s.path.place(q, k == 1) - origin, onward, axis, r0, slope))
+    let mut cap = cap_points(o);
+    if inside {
+        // Between its corners a straight side may run through the surface farther on than they do.
+        const SIDE_SAMPLES: usize = 16;
+        for sg in o.profile.loops.iter().flat_map(|l| &l.segments) {
+            if let Segment::Line { a, b } = sg.segment {
+                let along = |i| a + (b - a) * (i as f64 / SIDE_SAMPLES as f64);
+                cap.extend((1..SIDE_SAMPLES).map(along));
+            }
+        }
+        // So may a cone within the section, as far as its apex along a line steeper than it.
+        let ah = onward.dot(axis);
+        if slope * ah < 0.0 && slope * slope * ah * ah > 1.0 - ah * ah {
+            let l = frame.to_local(origin - axis * (r0 / slope));
+            let apex = Vec2::new(l.x, l.y);
+            if (apex - s.p).norm() <= o.radius {
+                cap.push(apex);
+            }
+        }
+    }
+    let lines: Vec<(Point3, [f64; 4])> = cap
+        .into_iter()
+        .map(|q| {
+            let p = s.path.place(q, k == 1) - origin;
+            (p, off_round(p, onward, axis, r0, slope))
+        })
         .collect();
-    let gone = |t: f64| {
-        quadratics.iter().all(|&[a, b, c, _]| {
+    let past = |p: Point3, t: f64| past_apex(p + onward * t, axis, r0, slope);
+    // Whether every point `t` past the end lies on the side taken away, or `spare` of its slack
+    // short of it.
+    let gone = |t: f64, spare: f64| {
+        lines.iter().all(|&(p, [a, b, c, slack])| {
             let f = a * t * t + 2.0 * b * t + c;
-            if inside { f > 0.0 } else { f < 0.0 }
+            if inside {
+                f > -spare * slack || past(p, t)
+            } else {
+                f < spare * slack && !past(p, t)
+            }
         })
     };
     // The surface already takes the end section in at the vertex, every point of it on the side
     // the clip takes away or on the surface itself, where the surface touches one of the piece's
     // faces along its line through the vertex. The piece stops there and the surface trims it
     // back.
-    let at_end = quadratics.iter().all(
-        |&[_, _, c, slack]| {
-            if inside { c > -slack } else { c < slack }
-        },
-    );
-    let crossings: Vec<Vec<f64>> = quadratics
+    let at_end = gone(0.0, 1.0);
+    let crossings: Vec<Vec<f64>> = lines
         .iter()
-        .map(|&[a, b, c, _]| {
+        .map(|&(p, [a, b, c, _])| {
+            // A line steeper than the cone meets either nappe, or both at the apex; one along a
+            // ruling meets one of them, once.
             let disc = b * b - a * c;
-            if a.abs() <= f64::EPSILON || disc < 0.0 {
-                return Vec::new();
-            }
-            let sq = disc.sqrt();
-            vec![(-b - sq) / a, (-b + sq) / a]
+            let mut ts = if a.abs() <= tol::ANGULAR {
+                Vec::from_iter((b.abs() > tol::LINEAR).then(|| -c / (2.0 * b)))
+            } else if a > 0.0 && disc < 0.0 {
+                Vec::new()
+            } else {
+                let sq = disc.max(0.0).sqrt();
+                vec![(-b - sq) / a, (-b + sq) / a]
+            };
+            ts.retain(|&t| !past(p, t));
+            ts
         })
         .collect();
     // How far back a point's line meets the surface nearest the end: past that crossing it lies
     // on the side kept. A further crossing is the surface's far side, the far wall of a cylinder
     // the piece runs within, and bounds nothing this end takes off.
-    // A line steeper than the cone meets both nappes. Count a crossing at the vertex
-    // to tolerance, or rounding it just past zero can select the nappe beyond the apex.
-    let zero = if quadratics.first()?[0] < 0.0 {
-        tol::LINEAR
-    } else {
-        0.0
-    };
     // A point on the surface at the end, or one the surface keeps there and first takes ahead,
     // is taken nowhere behind short of the far side: the corner and flank of a section that
     // ends on the rim of its own body's cone. Rounding may put the corner's crossing just ahead.
     let far_side_behind = |q: &[f64; 4], ts: &[f64]| {
         let &[_, _, c, slack] = q;
         let kept = if inside { c < -slack } else { c > slack };
-        c.abs() <= slack || (kept && ts.iter().any(|&t| t > zero))
+        c.abs() <= slack || (kept && ts.iter().any(|&t| t > 0.0))
     };
-    let back = quadratics
+    let back = lines
         .iter()
         .zip(&crossings)
-        .filter(|(q, ts)| !far_side_behind(q, ts))
-        .filter_map(|(_, ts)| ts.iter().copied().filter(|&t| t <= zero).reduce(f64::max))
+        .filter(|((_, q), ts)| !far_side_behind(q, ts))
+        .filter_map(|(_, ts)| ts.iter().copied().filter(|&t| t <= 0.0).reduce(f64::max))
         .fold(0.0f64, |m, t| m.max(-t));
     let mut roots: Vec<f64> = crossings.into_iter().flatten().collect();
     roots.retain(|&t| t > 0.0);
@@ -8161,16 +8220,23 @@ fn surface_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64, 
     roots.sort_by(f64::total_cmp);
     roots.dedup_by(|a, b| (*a - *b).abs() <= tol::LINEAR);
     for w in roots.windows(2) {
-        let mid = 0.5 * (w[0] + w[1]);
-        if w[1] - w[0] > tol::LINEAR && gone(mid) {
-            return Some((mid, back));
+        let run = (0.5 * (w[0] + w[1])).min(w[0] + o.radius);
+        if w[1] - w[0] > tol::LINEAR && gone(run, 0.0) {
+            return Some((run, back));
         }
     }
     let last = *roots.last()?;
-    if gone(last + o.radius) {
+    if gone(last + o.radius, 0.0) {
         return Some((last + o.radius, back));
     }
     at_end.then_some((0.0, back))
+}
+
+/// Whether `p`, from a point of the axis, lies past the apex of the cone about it. There the
+/// quadratic of [`off_round`] is that of the double cone's other nappe, and every point is outside
+/// the nappe the face lies on.
+fn past_apex(p: Vec3, axis: Vec3, r0: f64, slope: f64) -> bool {
+    r0 + slope * p.dot(axis) < -tol::LINEAR
 }
 
 /// How far the points `p + along·t`, `p` from a point of the axis, lie off the cylinder or cone about
@@ -8273,6 +8339,7 @@ fn end_reach(s: &Section, o: &Outline, end: End, k: usize) -> Result<(Point3, f6
     let (ext, back) = match end {
         End::Exact => (0.0, 0.0),
         End::Short(d) => (-d, 0.0),
+        End::Corner { run, back, .. } => (run, back),
         End::Spline { run, .. } => (run, run),
         End::Trim(clip) => {
             match surface_run(s, o, &clip, k).or_else(|| ring_stop(s, o, &clip, k)) {
@@ -9035,7 +9102,13 @@ fn misses_round(s: &Section, o: &Outline, end: End, k: usize) -> bool {
     o.reach.iter().any(|&(dir, width)| {
         let p = s.path.place(s.p + dir * width, k == 1) - origin;
         let [a, b, c, slack] = off_round(p, frame.z, axis, r0, slope);
-        a > 0.0 && c - b * b / a > slack
+        // A line along a ruling meets the double cone once, others steeper than it on either nappe.
+        let off = |t: f64| past_apex(p + frame.z * t, axis, r0, slope);
+        if a.abs() <= tol::ANGULAR {
+            b.abs() > tol::LINEAR && off(-c / (2.0 * b))
+        } else {
+            a > 0.0 && (c - b * b / a > slack || off(-b / a))
+        }
     })
 }
 
@@ -9342,7 +9415,7 @@ fn spine(s: &Section, ends: [End; 2], radius: f64) -> Option<[Point3; 2]> {
         match end {
             End::Exact => {}
             End::Short(d) => z[k] += if k == 0 { d } else { -d },
-            End::Trim(_) | End::Spline { .. } => return None,
+            End::Trim(_) | End::Corner { .. } | End::Spline { .. } => return None,
         }
     }
     Some(z.map(|z| frame.to_world(Vec3::new(c.x, c.y, z))))
@@ -9433,7 +9506,8 @@ fn ring_turn(
                     slope,
                     inside,
                 } => {
-                    let r = r0 + slope * (at - origin).dot(axis);
+                    // Past a cone's apex every point is outside it.
+                    let r = (r0 + slope * (at - origin).dot(axis)).max(0.0);
                     let a = (q.x * q.x + m * m - r * r) / (2.0 * m);
                     (if inside { -a } else { a }, q.x)
                 }
@@ -9532,6 +9606,8 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                 for k in 0..2 {
                     if runs[k] > 0.0 {
                         turn[k] = runs[k] / s.p.x;
+                    } else if let End::Corner { run, .. } = ends[k] {
+                        turn[k] = run / s.p.x;
                     }
                 }
                 let wide = span + turn[0] + turn[1] >= TAU - 1e-3;
@@ -9591,6 +9667,28 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
         }
     };
     for k in 0..2 {
+        if let End::Corner {
+            origin,
+            keep,
+            run,
+            back,
+        } = ends[k]
+        {
+            tool = match s.path {
+                Path::Prism { .. } => {
+                    let reach = 1.25 * (run.max(back) + o.radius);
+                    let clip = Clip::Plane { origin, keep };
+                    clipped(&tool, &clip, ats[k], reach, feature)?
+                }
+                Path::Ring {
+                    circle, t0, span, ..
+                } => {
+                    let (ring, plane) = ((&circle, t0, span), (origin, keep));
+                    let end = ring_end((s, o), ring, k, plane, [run, back], feature)?;
+                    boolean::difference(&tool, &end)?
+                }
+            };
+        }
         if let End::Trim(clip) = ends[k] {
             if let (Path::Ring { circle, .. }, Clip::Plane { origin, keep }) = (s.path, clip)
                 && keep.dot(circle.z).abs() <= tol::ANGULAR
@@ -9664,6 +9762,46 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
         }
     }
     Ok(tool)
+}
+
+/// What a plane at `origin` that keeps the side `keep` takes from end `k` of a ring's piece, which
+/// its section's corners meet it between `run` past the vertex and `back` short of it: cut by
+/// itself, as the plane may cross the ring again further round.
+fn ring_end(
+    (s, o): (&Section, &Outline),
+    (circle, t0, span): (&Frame, f64, f64),
+    k: usize,
+    (origin, keep): (Point3, Vec3),
+    [run, back]: [f64; 2],
+    feature: &str,
+) -> Result<Brep> {
+    let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
+    let mut hi = -lo;
+    for q in cap_points(o) {
+        lo = Vec2::new(lo.x.min(q.x), lo.y.min(q.y));
+        hi = Vec2::new(hi.x.max(q.x), hi.y.max(q.y));
+    }
+    let pad = 0.25 * o.radius;
+    lo = Vec2::new((lo.x - pad).max(0.5 * lo.x), lo.y - pad);
+    hi = hi + Vec2::new(pad, pad);
+    let section = Profile::rect((lo + hi) * 0.5, hi.x - lo.x, hi.y - lo.y);
+    let [past, short] = [run, back].map(|x| (x + pad) / s.p.x);
+    let from = if k == 1 { t0 + span - short } else { t0 - past };
+    let frame = ring_frame(circle, from);
+    let ring = sweep::revolve(
+        &section,
+        &frame,
+        circle.origin,
+        circle.z,
+        past + short,
+        feature,
+    )?;
+    let taken = Clip::Plane {
+        origin,
+        keep: -keep,
+    };
+    let reach = 2.5 * (run.max(back) + o.radius);
+    clipped(&ring, &taken, s.path.place(s.p, k == 1), reach, feature)
 }
 
 /// The circle of a ring that ends at `end` on a plane parallel to its axis, with the plane's
@@ -9794,37 +9932,30 @@ fn clipped_past(
             inside,
         } => {
             let h = (at - origin).dot(axis);
-            // The cone runs past the box's ends, by less where its apex lies just past them.
-            let span = |k: f64, half: f64| {
-                let (h0, h1) = (h - k * half, h + k * half);
-                let (ra, rb) = (r0 + slope * h0, r0 + slope * h1);
-                (ra > tol::LINEAR && rb > tol::LINEAR).then_some((h0, h1, ra, rb))
+            // How far the box reaches one way along the axis, and the height and radius the cone
+            // ends at past it, by less where its apex lies just past the box. A cone that ends
+            // sooner does so at its apex, every point beyond which is outside it, and the box runs
+            // on well past there.
+            let end = |way: f64| {
+                [2.0, 1.25]
+                    .map(|k| h + way * k * reach)
+                    .into_iter()
+                    .find(|&end| r0 + slope * end > tol::LINEAR)
+                    .map_or((1.4 * reach, -r0 / slope, 0.0), |end| {
+                        (reach, end, r0 + slope * end)
+                    })
             };
-            let clear = |half: f64| span(2.0, half).or_else(|| span(1.25, half));
-            // Where the apex lies within that span, a box reaching along the axis just past the
-            // tool takes the same material.
-            let tight = || {
-                let c = at.dot(axis);
-                let (lo, hi) = crate::measure::extent(tool, axis);
-                let half = 1.25 * (c - lo).max(hi - c);
-                clear(half).map(|s| (half, s))
-            };
-            let Some((half, (h0, h1, ra, rb))) = clear(reach).map(|s| (reach, s)).or_else(tight)
-            else {
-                return Err(Error::Unsupported(
-                    "a blend ending on a cone near its apex".into(),
-                ));
-            };
+            let ((down, h0, ra), (up, h1, rb)) = (end(-1.0), end(1.0));
             let across = onward.map_or(reach, |(_, _, w)| w);
             let square = Profile::rect(Vec2::ZERO, 2.0 * across, 2.0 * across);
             let mut near = sweep::extrude(
                 &square,
-                &Frame::from_axis(at - axis * half, axis)?,
-                2.0 * half,
+                &Frame::from_axis(at - axis * down, axis)?,
+                down + up,
                 feature,
             )?;
             if let Some((d, b, _)) = onward {
-                // The box's part behind the plane, its corners within `√3·across` of `at`.
+                // The box's part behind the plane, its corners within `2·across` of `at`.
                 let wide = Profile::rect(Vec2::ZERO, 4.0 * across, 4.0 * across);
                 let behind = sweep::extrude(
                     &wide,
@@ -9834,22 +9965,8 @@ fn clipped_past(
                 )?;
                 near = boolean::difference(&near, &behind)?;
             }
-            let x = axis.any_perpendicular();
-            let frame = Frame::new(origin, x.cross(axis), x)?;
-            let pts = [
-                Vec2::new(0.0, h0),
-                Vec2::new(ra, h0),
-                Vec2::new(rb, h1),
-                Vec2::new(0.0, h1),
-            ];
-            let solid = sweep::revolve(
-                &Profile::polygon(&pts, &["a", "b", "c", "d"]),
-                &frame,
-                origin,
-                axis,
-                TAU,
-                feature,
-            )?;
+            let base = Frame::from_axis(origin + axis * h0, axis)?;
+            let solid = crate::primitive::cone(&base, ra, rb, h1 - h0, feature)?;
             let wrong = if inside {
                 boolean::difference(&near, &solid)?
             } else {
