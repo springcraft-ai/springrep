@@ -15,11 +15,57 @@ STEP export trims spline edges to their own ranges after splitting
 them at folds. A nearly edge-on circular extrusion can be written
 with the exact half circle its face occupies.
 
+Booleans of a torus and a sphere across its tube and tangent to it, so that the two cross
+in a figure of eight, no longer lose that cut. The two sides of each lobe could end just
+over the tolerance apart where the lobe turns back, and the cut was dropped: the
+intersection came back as the whole sphere and the union as the whole torus, without an
+error, or the boolean was refused.
+
+`offset_faces` widens a hole until it breaks out through a side or into another hole,
+which leaves a notch or one opening. It was refused as a face moved past the face it
+meets. The hole may be blind, and may be anywhere in the part, but all of the part must
+lie on one side of each plane it opens in: a hole widened under a boss is still refused.
+
+`draft` and `draft_faces` tilt a side into a hole beside it. The result is the part cut
+by the tilted plane: the hole's wall is trimmed, and the hole notches the side. It was
+refused as an invalid result. Several sides can cut holes together, and with `draft` a
+side can lean out below the neutral plane and into a hole above it.
+
+Booleans build solids that touch at a corner or a tip resting on a face: a ball less a box
+inside it with a corner on the ball, a ball and a box outside it that meets it at a corner, a
+cylinder less a cone whose apex is on its wall. They were refused with "share no edge but
+meet: the solid passes through itself", though the solids only touch there. The point is now
+held in the face it lies in, as where two balls touch.
+
+`revolve` builds a profile turned whole round a cavity on the axis that touches an end face at
+one point, as with the tip of a cone or a ball. It was refused with the same message. A cavity on
+the axis that the outline itself goes round is now a void shell of the solid; it was in the
+outer shell.
+
+STEP import gives back such a contact, which a file does not write: a solid whose corner or
+tip rests on one of its own faces is read as touching itself there, and `check` passes it. It
+was listed in `Import::crossed` as passing through itself.
+
 Filleting a rim of many arcs that meet at slight corners, as round the grip of a
 knob, is 3 to 35 times faster from 16 arcs up: 72 arcs took about seven seconds and
 take 0.4. `check` searched each arc's round against every other's, and fitted the
 curves their whole tori meet in, where the rounds themselves lie far apart. Checking
 such a solid by itself is faster likewise.
+
+An empty intersection or difference with many spline faces is faster, for example of
+a spring that is clear of its sleeve. The boolean examines each vertex of an empty
+result, and it projected each vertex onto each spline face. With this change, it does
+this only for a vertex that is in the box of the face or in the solid.
+
+A fillet or chamfer runs on where both of its edge's faces give way at one vertex
+to planes or cylinders tangent to them, as along the top of a block whose end has
+its edges rounded, down the crease between two of the rounds. A smaller fillet
+already did where each round touched two flat faces and nothing else. Where the
+rounds close with a ball at another corner of the end, or where the two faces
+fall away or rise along the edge, the blend was refused as ending where more than
+one other face meets it. Where the crease in turn runs on into another edge, as
+where one wall levels out before the other, the fillet stopped there, leaving a
+wrong solid that `check` passes.
 
 ## 2.7.0
 
