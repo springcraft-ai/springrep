@@ -708,6 +708,18 @@ impl<'a> Carve<'a> {
         }
     }
 
+    #[cfg(test)]
+    fn descend(
+        &self,
+        cells: Cells,
+        from: usize,
+        to: usize,
+        limit: (usize, &Room),
+        out: &mut Outcome,
+    ) -> Cells {
+        self.descend_until(cells, from, to, limit, out, |_, _, _, _| false)
+    }
+
     /// Walks `cells`, at level `from`, and their children down to the level before `to`, adding
     /// to `out`; the finest level is `depth`. The cells left to walk at level `to`.
     ///
@@ -718,13 +730,14 @@ impl<'a> Carve<'a> {
     /// own runs, found within them, are subsets of them.
     ///
     /// It stops where `room` has none left for a wall cell, and what it made is no carve then.
-    fn descend(
+    fn descend_until(
         &self,
         mut cells: Cells,
         from: usize,
         to: usize,
         (depth, room): (usize, &Room),
         out: &mut Outcome,
+        leaf: impl Fn(usize, Point3, f64, &[Run]) -> bool,
     ) -> Cells {
         for level in from..to.min(depth + 1) {
             let side = self.size / (1u64 << level) as f64;
@@ -745,7 +758,7 @@ impl<'a> Carve<'a> {
                         out.removed_volume += side.powi(3);
                     }
                     Class::Untouched => out.settled.push((level, ijk, false)),
-                    Class::Wall if last => {
+                    Class::Wall if last || leaf(level, c, r, &w.runs) => {
                         out.wall_volume += side.powi(3);
                         out.fine.push(Fine {
                             level,
