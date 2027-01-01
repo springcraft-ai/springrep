@@ -54,10 +54,21 @@ impl Net<'_> {
                 && net.local(s, (sh.lo + sh.hi) * 0.5)
         };
         let mut homes = std::collections::BTreeMap::<u64, Vec<usize>>::new();
-        for (s, sh) in self.sheets.iter().enumerate() {
-            let Some((c, angle, l)) = Self::axial(sh) else {
-                continue;
-            };
+        // A complete turn sweeps every longitude of each axial
+        // strip. Visit the longest generators first so a shorter
+        // one can use a chart that spans its entire height.
+        let mut strips: Vec<_> = self
+            .sheets
+            .iter()
+            .enumerate()
+            .filter_map(|(s, sh)| Some((s, sh, Self::axial(sh)?)))
+            .collect();
+        if self.full_cycle() {
+            strips.sort_by_cached_key(|(_, sh, (_, _, l))| {
+                std::cmp::Reverse(((sh.hi.y - sh.lo.y) * l.dir.norm()).to_bits())
+            });
+        }
+        for (s, sh, (c, angle, l)) in strips {
             if !strip(self, s) {
                 continue;
             }
@@ -112,12 +123,16 @@ impl Net<'_> {
                 let delta = l.origin - m.origin - c.frame.z * (phase * rise);
                 let shift = Vec2::new(phase, delta.dot(m.dir) / m.dir.dot(m.dir));
                 let scale = l.dir.dot(m.dir) / m.dir.dot(m.dir);
-                // At zero pitch both rims must agree as finite circles.
-                // Matching just the cylinder could lose a step in height.
+                // A full turn needs containment. For partial turns
+                // both rims must agree: the shorter strip could be
+                // the sole owner of some longitudes.
                 if cycle {
                     let ends = [sh.lo.y, sh.hi.y].map(|y| shift.y + scale * y);
-                    if (ends[0].min(ends[1]) - other.lo.y).abs() * m.dir.norm() > FIT
-                        || (ends[0].max(ends[1]) - other.hi.y).abs() * m.dir.norm() > FIT
+                    let low = (ends[0].min(ends[1]) - other.lo.y) * m.dir.norm();
+                    let high = (ends[0].max(ends[1]) - other.hi.y) * m.dir.norm();
+                    if low < -FIT
+                        || high > FIT
+                        || (!self.full_cycle() && (low > FIT || high < -FIT))
                     {
                         continue;
                     }
