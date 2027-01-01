@@ -895,6 +895,16 @@ pub(super) fn sweep(
     feature: &str,
     report: &mut Report,
 ) -> crate::Result<Brep> {
+    // Exercise the contact tracer alone on the ordinary solid tests:
+    // SPRINGREP_TRACE_ONLY=1 cargo test --release --lib sweep::solid::tests
+    #[cfg(test)]
+    if option_env!("SPRINGREP_TRACE_ONLY") == Some("1") {
+        let side = event_side(body)?;
+        let (events, pairs) = contacts(run, body, motion)?;
+        return moved(run, body, motion, &mut |stock| {
+            stock.build_from_events((stock, side), feature, &events, &pairs, side, report)
+        });
+    }
     // Opposite turns translate the body on an arc. A plane's offset
     // is a sinusoid plus a constant. Equal end offsets on less than
     // one turn put its extremum midway, unless the plane is fixed.
@@ -1660,6 +1670,28 @@ fn slide_seams(run: &Ctx, body: &Brep, d: V) -> crate::Result<Option<Brep>> {
     Ok(changed)
 }
 
+fn contacts(run: &Ctx, body: &Brep, motion: &Motion) -> crate::Result<ContactEvents> {
+    let turns = matches!(motion,Motion::Then(a,b) if matches!(&**a,Motion::Turn{..}) && matches!(&**b,Motion::Turn{..}));
+    if turns
+        && body
+            .edge_ids()
+            .all(|id| matches!(body.edge(id).curve, Some(crate::geom::Curve::Line(_))))
+        && body.face_ids().all(|id| {
+            let f = body.face(id);
+            let Surface::Plane(p) = &f.surface else {
+                return false;
+            };
+            let n = if f.reversed { -p.frame.z } else { p.frame.z };
+            body.vertex_ids()
+                .all(|v| n.dot(body.vertex(v).point - p.frame.origin) <= tol::LINEAR)
+        })
+    {
+        poly_events(run, body, motion)
+    } else {
+        Ok((vec![], vec![]))
+    }
+}
+
 fn construct(
     run: &Ctx,
     body: &Brep,
@@ -1692,31 +1724,7 @@ fn construct(
     } else {
         motion
     };
-    let turns = matches!(motion,Motion::Then(a,b) if matches!(&**a,Motion::Turn{..}) && matches!(&**b,Motion::Turn{..}));
-    let poly = turns
-        && body
-            .face_ids()
-            .all(|id| matches!(body.face(id).surface, Surface::Plane(_)))
-        && body.edge_ids().all(|id| {
-            matches!(
-                body.edge(id).curve.as_ref(),
-                Some(crate::geom::Curve::Line(_))
-            )
-        });
-    let (events, pairs) = if poly
-        && body.face_ids().all(|id| {
-            let f = body.face(id);
-            let Surface::Plane(p) = &f.surface else {
-                return false;
-            };
-            let n = if f.reversed { -p.frame.z } else { p.frame.z };
-            body.vertex_ids()
-                .all(|v| n.dot(body.vertex(v).point - p.frame.origin) <= tol::LINEAR)
-        }) {
-        poly_events(run, body, motion)?
-    } else {
-        (vec![], vec![])
-    };
+    let (events, pairs) = contacts(run, body, motion)?;
     let side = event_side(body)?;
     moved(run, body, motion, &mut |stock| {
         if fixed_boundary(stock.body, motion) {
