@@ -2426,7 +2426,11 @@ impl Net<'_> {
                             if travel != 0. || tangent {
                                 continue;
                             }
-                            let gap = (arm + direction).norm() - t.major;
+                            // Both end circles lie in this parallel's
+                            // plane. Measure from the other circle's
+                            // centre there: the offset from the core
+                            // plane is not part of the disk radius.
+                            let gap = (arm + direction).cross(t.frame.z).norm() - t.major;
                             if gap.abs() <= tol::LINEAR {
                                 return Err(unsupported("unresolved orbit limit"));
                             }
