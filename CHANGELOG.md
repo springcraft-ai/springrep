@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+Ray queries on solids with both analytic and spline faces now search the
+full spline patches. A ray could miss a fold beyond the triangles used to
+start the search.
+
+Spline bounds include corners at knots and both extrema of a cubic
+span. Boolean operations measure loop winding relative to a nearby
+point and keep distinct parameter charts on coincident surfaces of
+revolution when the angle between their generators varies.
+
+STEP export trims spline edges to their own ranges after splitting
+them at folds. A nearly edge-on circular extrusion can be written
+with the exact half circle its face occupies.
+
 Filleting a rim of many arcs that meet at slight corners, as round the grip of a
 knob, is 3 to 35 times faster from 16 arcs up: 72 arcs took about seven seconds and
 take 0.4. `check` searched each arc's round against every other's, and fitted the
