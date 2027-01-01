@@ -72,7 +72,7 @@ use crate::{
     numeric::jet::{Jet, Jet3},
     sweep::solid::{
         motion::{ROUNDED, gauss5},
-        moving::{ClosedForm, place, ruled},
+        moving::{ClosedForm, level_slide, place, ruled},
         trim::{
             Meshed, Part, brent,
             sheets::{ExactSheet, Over, Owner, Room, SheetMap, min_norm_step, spline},
@@ -2196,7 +2196,9 @@ impl Net<'_> {
         };
         let tw = self.carve.motion.steady()?;
         let z = t.frame.z;
-        (tw.omega.cross(z).norm() == 0. && tw.v.dot(z) == 0.).then(|| self.face_of(s))?
+        (tw.omega.cross(z).norm() == 0. && tw.v.dot(z) == 0.
+            || matches!(self.carve.motion, crate::sweep::Motion::Slide(d) if level_slide(t, *d)))
+        .then(|| self.face_of(s))?
     }
     fn plane_pair(&self, a: usize, b: usize) -> Option<(usize, usize, f64)> {
         let ss = [a, b];

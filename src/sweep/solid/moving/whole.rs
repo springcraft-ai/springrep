@@ -60,6 +60,18 @@ use crate::{
 
 type V3 = [D2; 3];
 
+// Projecting a slide onto the core plane moves every placement by
+// at most the discarded axial component. Require rounding scale as
+// well, and stay below the first change of topology: at every height
+// the end holes must still overlap, even at the inner equator.
+pub(in crate::sweep::solid) fn level_slide(t: &Torus, d: Vec3) -> bool {
+    let gap = d.dot(t.frame.z).abs();
+    let length = d.norm();
+    gap <= crate::sweep::solid::motion::ROUNDED * length
+        && gap <= crate::sweep::solid::grazing::FIT
+        && length + tol::LINEAR < 2. * (t.major - t.minor)
+}
+
 // Tilting the core plane onto the plane normal to the turn axis
 // displaces each core point by at most the radius times the chord
 // between unit normals. Offsetting by a ball and taking the union
@@ -223,7 +235,8 @@ pub(super) fn meridians(torus: &Torus, vs: (f64, f64), motion: &Motion) -> Optio
     if !clear {
         // Where `m` is nothing the parallels cover their planes twice.
         let turning = m.max(fast / torus.major);
-        let flat = matches!(motion, Motion::Turn {axis, ..} if axis.unit().is_some_and(|k| parallel_core(torus, k)))
+        let flat = matches!(motion, Motion::Slide(d) if level_slide(torus, *d))
+            || matches!(motion, Motion::Turn {axis, ..} if axis.unit().is_some_and(|k| parallel_core(torus, k)))
             || motion.steady().is_some_and(|tw| {
                 let z = torus.frame.z;
                 tw.omega.cross(z).norm() == 0. && tw.v.dot(z) == 0.

@@ -585,11 +585,12 @@ impl Net<'_> {
             && self.faces[0].edges.is_empty()
             && r.major > r.minor
             && delta.norm() > tol::LINEAR
-            && zero_products(&[
-                (r.frame.z.x, delta.x),
-                (r.frame.z.y, delta.y),
-                (r.frame.z.z, delta.z),
-            ])
+            && (level_slide(r, *delta)
+                || zero_products(&[
+                    (r.frame.z.x, delta.x),
+                    (r.frame.z.y, delta.y),
+                    (r.frame.z.z, delta.z),
+                ]))
         {
             let dv = qa.y - qb.y;
             let period = std::f64::consts::TAU;
