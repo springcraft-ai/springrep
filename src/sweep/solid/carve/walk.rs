@@ -1432,7 +1432,7 @@ impl<'a> Net<'a> {
             net.faces[f].clear_orbits = net.clear_ring_orbits(body, f);
         }
         if net.covered_cap.is_none() {
-            net.latitude_charts()?;
+            net.latitude_charts(body)?;
         }
         net.common_charts(None);
         net.outer = net.outer_strips();
@@ -1579,20 +1579,9 @@ impl<'a> Net<'a> {
                 ball.frame = frame;
                 continue;
             }
-            // At a pole the projected longitude is arbitrary and can
-            // miss the trim. A collapsed edge records the pole directly,
-            // even though it is omitted from the net's feature edges.
-            let pole = |q: Point3| {
-                body.face(self.faces[f].id).loops.iter().any(|&lp| {
-                    body.lp(lp).coedges.iter().any(|&co| {
-                        let e = body.edge(body.coedge(co).edge);
-                        e.curve.is_none() && body.vertex(e.start).point.dist(q) <= tol::LINEAR
-                    })
-                })
-            };
             let left = |p: Vec3| {
                 let q = o + p * r;
-                p.dot(w) >= 0.0 && (self.on_face(f, q) || pole(q))
+                p.dot(w) >= 0.0 && self.on_sphere(body, f, q)
             };
             if z.dot(w).abs() * r > tol::LINEAR && !left(z) && !left(-z) {
                 continue;
@@ -1628,10 +1617,7 @@ impl<'a> Net<'a> {
                 for p in [Some(a), (a + w).unit(), between].into_iter().flatten() {
                     let clear = (wide - p.dot(a).clamp(-1.0, 1.0).acos())
                         .min(p.dot(w).clamp(-1.0, 1.0).asin());
-                    if clear > best.map_or(0.0, |b| b.0)
-                        && !self.on_face(f, o + p * r)
-                        && !pole(o + p * r)
-                    {
+                    if clear > best.map_or(0.0, |b| b.0) && !self.on_sphere(body, f, o + p * r) {
                         best = Some((clear, p));
                     }
                 }
