@@ -2645,6 +2645,41 @@ mod event_tests {
     }
 
     #[test]
+    #[ignore = "extended transverse turn with direct intersection checks"]
+    fn a_transverse_turn_fills_a_blind_hole_near_the_axis_of_the_rod() {
+        let (r, h, travel) = (0.6, 1.5, 0.6);
+        let rod = cylinder(&Frame::WORLD, r, h, "rod").unwrap();
+        let tool = cylinder(
+            &Frame::WORLD.translated(V::new(0.08, 0.07, 1.1)),
+            0.1,
+            1.,
+            "drill",
+        )
+        .unwrap();
+        let mut body = crate::boolean::difference(&rod, &tool).unwrap();
+        // Every removed point has |x| <= .18, |y| <= .17 and z >= 1.1.
+        // On its orbit the two points with x = ±.2 and positive z
+        // lie lower, inside the rod and clear of the drill. They bracket
+        // it by less than the travel, so one reaches its place even
+        // when the removed point is at the first or last pose.
+        assert!(0.2_f64.hypot(0.17) < r && 2. * (0.2_f64 / 1.1).asin() < travel);
+        let t = crate::math::Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., 0.37);
+        body.transform(&t);
+        let motion = Motion::Turn {
+            origin: V::ZERO,
+            axis: t.vector(V::Y),
+            from: 0.,
+            to: travel,
+        };
+        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&swept);
+        let (volume, area) = transverse_cylinder(r, h, travel);
+        assert!((measure::volume(&swept) / volume - 1.).abs() < 1e-7);
+        assert!((measure::area(&swept) / area - 1.).abs() < 1e-7);
+        check_intersections(&swept, &body, &motion, measure::volume(&body));
+    }
+
+    #[test]
     #[ignore = "extended sweep with direct intersection checks"]
     fn a_notched_cylinder_keeps_only_the_exposed_part_of_a_vertex_orbit() {
         use crate::numeric::integrate;
