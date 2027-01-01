@@ -9,6 +9,7 @@
 //! surface, nor along the curve a surface is turned from, and there the rule's pieces are halved
 //! until the area settles. The boundary integral is adaptive.
 
+mod period_domain;
 mod sample;
 mod section;
 mod slice;
@@ -247,8 +248,6 @@ fn settled<const K: usize>(
     std::array::from_fn(|i| x[i] + y[i])
 }
 
-include!("period_domain.rs");
-
 /// `∬ F du dv` over the face's trimmed parameter domain, through Green's theorem, each value to
 /// its own tolerance in `tol`. `inner` is the integral along the inner parameter, from `lo` to
 /// `to` at `at`. Once `halted` says so, the coedges left are not integrated, and the sum means
@@ -265,7 +264,7 @@ fn face_sum<const K: usize>(
     halted: &dyn Fn() -> bool,
     hands: Option<&threads::Budget>,
 ) -> [f64; K] {
-    if let Some(result) = full_period(b, f, inner_v, inner, tol, rel, halted) {
+    if let Some(result) = period_domain::full_period(b, f, inner_v, inner, tol, rel, halted) {
         return result;
     }
     let mut total = [0.0; K];

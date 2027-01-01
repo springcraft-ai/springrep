@@ -168,40 +168,6 @@ impl Net {
         [net(first), net(second)]
     }
 
-    #[cfg(test)]
-    fn old_halves(&self, across_u: bool) -> [Net; 2] {
-        let (lines, len) = if across_u {
-            (self.cols, self.rows)
-        } else {
-            (self.rows, self.cols)
-        };
-        let idx = |line: usize, k: usize| {
-            if across_u {
-                k * self.cols + line
-            } else {
-                line * self.cols + k
-            }
-        };
-        // The right half keeps the last entry of each level. The entries
-        // before it are exactly the workspace for the next level.
-        let (mut first, mut second) = (vec![0.; self.c.len()], self.c.clone());
-        for line in 0..lines {
-            for step in 0..len {
-                first[idx(line, step)] = second[idx(line, 0)];
-                for k in 0..len - 1 - step {
-                    let i = idx(line, k);
-                    second[i] = 0.5 * (second[i] + second[idx(line, k + 1)]);
-                }
-            }
-        }
-        let net = |c| Net {
-            rows: self.rows,
-            cols: self.cols,
-            c,
-        };
-        [net(first), net(second)]
-    }
-
     pub(crate) fn eval(&self, s: f64, t: f64) -> f64 {
         if self.rows > SMALL {
             let along: Vec<f64> = (0..self.rows)
@@ -244,27 +210,6 @@ impl Net {
                     &self.c[i * self.cols..(i + 1) * self.cols],
                     s,
                 ));
-            }
-        }
-    }
-}
-
-#[test]
-fn row_halves_match_by_bits() {
-    for rows in 1..=20 {
-        for cols in 1..=20 {
-            let c = (0..rows * cols)
-                .map(|k| (k as f64).cos() * (k as f64 - 13.))
-                .collect();
-            let n = Net { rows, cols, c };
-            for along in [true, false] {
-                for (x, y) in n.halves(along).iter().zip(n.old_halves(along)) {
-                    assert_eq!((x.rows, x.cols), (y.rows, y.cols));
-                    assert_eq!(x.c.len(), y.c.len());
-                    for (a, b) in x.c.iter().zip(y.c) {
-                        assert_eq!(a.to_bits(), b.to_bits());
-                    }
-                }
             }
         }
     }

@@ -6949,6 +6949,34 @@ fn quadratic_splines_whose_kind_implies_their_knots_pass_through_their_closed_fo
     assert!(quasi.eval(0.5, 0.5).dist(Vec3::new(1.0, 1.0, 1.0)) < 1e-14);
 }
 
+#[test]
+fn a_tumbled_torus_round_trips_with_and_without_pcurves() {
+    use crate::sweep::{Motion, solid};
+    let roll = 75f64.to_radians();
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Vec3::new(2., 0., 0.),
+            axis: Vec3::Z,
+            from: -0.25 * roll,
+            to: 0.25 * roll,
+        }),
+        Box::new(Motion::Turn {
+            origin: Vec3::new(0., 0.5, 0.5),
+            axis: Vec3::X,
+            from: roll,
+            to: -roll,
+        }),
+    );
+    let ring = crate::primitive::torus(
+        &Frame::WORLD.translated(Vec3::new(3., 0., 2.)),
+        1.,
+        0.5,
+        "ring",
+    )
+    .unwrap();
+    round_trip(&solid(&ring, &motion, "tumble").unwrap());
+}
+
 /// Bow the seam of a loft out into the first knot span and back. Both
 /// coedges follow the same space curve, a period apart, so together they
 /// span more than one turn. The two rims and the solid remain unchanged.
