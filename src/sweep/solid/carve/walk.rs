@@ -692,6 +692,8 @@ enum Crossed {
 pub(super) struct Net<'a> {
     /// Face at time one occupying each initial face's position on a closed cycle.
     pub(super) cycle: Option<Vec<usize>>,
+    // A permutation of the outer boundary need not extend to the bore rims.
+    cycle_core: Option<(Point3, Vec3, f64)>,
     pub charts: Vec<Option<(usize, Vec2, f64)>>,
     members: HashMap<usize, Vec<usize>>,
     pub(super) extra: HashMap<usize, Vec2>,
@@ -1368,6 +1370,7 @@ impl<'a> Net<'a> {
         }
         let mut net = Net {
             cycle: None,
+            cycle_core: None,
             charts: vec![None; sheets.len()],
             members: HashMap::default(),
             extra: HashMap::default(),
@@ -1395,6 +1398,13 @@ impl<'a> Net<'a> {
         }
         net.index();
         net.cycle = net.closed_cycle();
+        if net.cycle.is_none()
+            && let Some(core) = net.inner_rims()
+            && let Some(map) = net.polygon_cycle(true)
+        {
+            net.cycle = Some(map);
+            net.cycle_core = Some(core);
+        }
         for e in 0..net.edges.len() {
             net.edges[e].on_circle = net.edges[e].faces.map(|f| net.on_circle(f, e));
         }
@@ -1780,6 +1790,7 @@ impl Net<'_> {
         }
         self.start_triples(&mut todo)?;
         self.rim_crossings(&mut todo)?;
+        self.bore_crossings(&mut todo)?;
         for &(tau, y) in events {
             let p = self.carve.pose(tau).point(y);
             if self.event_exposed(p, y)? {
@@ -2883,9 +2894,6 @@ impl Net<'_> {
     // Compare velocities at both ends: rigid velocity is affine so
     // this also bounds the mismatch everywhere on a matched segment.
     fn closed_cycle(&self) -> Option<Vec<usize>> {
-        use crate::sweep::Motion;
-        use crate::sweep::solid::grazing::FIT;
-        let m = self.carve.motion;
         if self.full_cycle() {
             return Some((0..self.faces.len()).collect());
         }
@@ -2901,6 +2909,19 @@ impl Net<'_> {
         {
             return None;
         }
+        self.polygon_cycle(false)
+    }
+
+    pub(super) fn cycles_at(&self, p: Point3) -> bool {
+        self.cycle.is_some()
+            && self
+                .cycle_core
+                .is_none_or(|(o, k, r)| (p - o).cross(k).norm() > r)
+    }
+
+    fn polygon_cycle(&self, outer_only: bool) -> Option<Vec<usize>> {
+        use crate::sweep::{Motion, solid::grazing::FIT};
+        let m = self.carve.motion;
         // For two fixed-axis turns A and B, if B has one full turn
         // then B(t+1)A(t+1)=B(t)A(t)S, with S the fixed travel of A.
         // The boundary permutation below must realize S on the body.
@@ -2916,6 +2937,10 @@ impl Net<'_> {
         let (a, b) = (self.carve.pose(0.), self.carve.pose(1.));
         let mut perm = vec![];
         for v in &self.verts {
+            if outer_only && v.edges.iter().all(|&e| self.edges[e].closed) {
+                perm.push(usize::MAX);
+                continue;
+            }
             let p = a.point(v.p);
             let mut matches = self
                 .verts
@@ -2936,6 +2961,9 @@ impl Net<'_> {
         let mut map = vec![usize::MAX; self.faces.len()];
         let mut edges = vec![];
         for e in &self.edges {
+            if outer_only && e.closed {
+                continue;
+            }
             let ends = e.verts.map(|v| perm[v]);
             let mut matches = self
                 .edges
@@ -2959,7 +2987,11 @@ impl Net<'_> {
                 map[f] = g
             }
         }
-        if (0..map.len()).any(|i| !map.contains(&i)) {
+        // Only faces incident on straight edges participate in the
+        // outer permutation. Every such face must have a unique mate.
+        if edges.is_empty()
+            || (0..map.len()).any(|i| (!outer_only || map[i] != usize::MAX) && !map.contains(&i))
+        {
             return None;
         }
         Some(map)
