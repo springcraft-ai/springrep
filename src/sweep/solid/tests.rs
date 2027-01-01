@@ -536,6 +536,30 @@ fn a_turned_box_joins_the_two_outer_arcs() {
     }
 }
 
+#[test]
+fn an_axis_through_a_box_end_is_shared_by_both_caps_in_inclined_frames() {
+    let corner = Frame::WORLD.translated(Vec3::new(-0.5, -0.5, 0.));
+    let body = block(&corner, Vec3::new(1., 1., 2.), "box").unwrap();
+    // The same section as the preceding test, with b = 2, c = 1/2.
+    let want = 1. + 4.25 * (0.3 + 0.25_f64.atan());
+    for angle in [0.37, -1.13] {
+        let t = crate::math::Transform::rotation(Vec3::ZERO, Vec3::new(1., 2., 2.) / 3., angle);
+        let mut placed = body.clone();
+        placed.transform(&t);
+        for to in [-0.6, 0.6] {
+            let turn = Motion::Turn {
+                origin: Vec3::ZERO,
+                axis: t.vector(Vec3::Y),
+                from: 0.,
+                to,
+            };
+            let swept = solid(&placed, &turn, "sw").unwrap();
+            assert_eq!(check::check(&swept), []);
+            assert!(rel(measure::volume(&swept), want) < 1e-9);
+        }
+    }
+}
+
 /// The right-hand screw about the z axis that rises `lead` a turn.
 fn screw_z(lead: f64) -> crate::sweep::Helix {
     crate::sweep::Helix {

@@ -1722,6 +1722,31 @@ impl Net<'_> {
         ((c.frame.origin - y).norm2() == c.radius * c.radius).then_some(y)
     }
 
+    // The zero-rate line of a plane is fixed in body coordinates
+    // throughout a turn. Its chart spans the face box. Distance to
+    // the turn axis is convex along the line, and the displacement
+    // of any point is at most twice its distance to that axis.
+    fn fixed_line(&self, s: usize) -> bool {
+        use crate::sweep::solid::grazing::FIT;
+        let sh = &self.sheets[s];
+        let crate::sweep::Motion::Turn { origin, axis, .. } = sh.motion else {
+            return false;
+        };
+        let Some(k) = axis.unit() else { return false };
+        matches!(
+            sh.map,
+            SheetMap::Graze {
+                surface: Surface::Plane(_),
+                form: ClosedForm::Line { .. },
+                still: None,
+                ..
+            }
+        ) && [sh.lo.y, sh.hi.y].into_iter().all(|v| {
+            sh.generator(Vec2::new(0., v))
+                .is_some_and(|(_, y)| 2. * (y - origin).cross(k).norm() <= FIT)
+        })
+    }
+
     // Intersect the axis with the finite trims of a coplanar face.
     // Leave coincidences, tangencies and shared vertices to the
     // existing border events: none is a simple crossing.
@@ -1731,7 +1756,9 @@ impl Net<'_> {
             return None;
         };
         let n = plane.frame.z;
-        if k.dot(n) != 0. || (plane.frame.origin - origin).dot(n) != 0. {
+        if (k.dot(n) != 0. || (plane.frame.origin - origin).dot(n) != 0.)
+            && !self.at.face_sheets[f].iter().any(|&s| self.fixed_line(s))
+        {
             return None;
         }
         let across = n.cross(k);
@@ -1755,7 +1782,11 @@ impl Net<'_> {
                     }
                     if u.signum() != v.signum() {
                         let t = a + (b - a) * u / (u - v);
-                        hits.push((k.dot(line.origin + line.dir * t - origin), e));
+                        let p = line.origin + line.dir * t - origin;
+                        if p.cross(k).norm() > crate::sweep::solid::grazing::FIT {
+                            return None;
+                        }
+                        hits.push((k.dot(p), e));
                     }
                 }
                 Curve::Circle(c) => {
