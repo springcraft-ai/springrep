@@ -2314,11 +2314,8 @@ mod event_tests {
         }
     }
 
-    #[test]
-    fn a_short_turn_of_a_cylinder_leaves_two_end_segments() {
+    fn transverse_cylinder(r: f64, h: f64, travel: f64) -> (f64, f64) {
         use crate::numeric::integrate;
-        let (r, h, travel) = (0.6_f64, 1.5_f64, 0.6_f64);
-        let body = cylinder(&Frame::WORLD, r, h, "rod").unwrap();
         // At y = r sin(t) the half-width of the rectangular section
         // is w. Beyond radius h the two corners leave an angular gap
         // of 2 atan(w/h) at the outer radius. The end planes meet at
@@ -2345,6 +2342,14 @@ mod event_tests {
                 let arc = travel + travel.min(2. * (w / h).atan());
                 w * (h.hypot(r) * arc + 2. * (w - d).max(0.))
             });
+        (volume, area)
+    }
+
+    #[test]
+    fn a_short_turn_of_a_cylinder_leaves_two_end_segments() {
+        let (r, h, travel) = (0.6, 1.5, 0.6);
+        let body = cylinder(&Frame::WORLD, r, h, "rod").unwrap();
+        let (volume, area) = transverse_cylinder(r, h, travel);
         for to in [travel, -travel] {
             let motion = Motion::Turn {
                 origin: V::ZERO,
@@ -2356,6 +2361,78 @@ mod event_tests {
             sound(&result);
             assert!((measure::volume(&result) / volume - 1.).abs() < 1e-7);
             assert!((measure::area(&result) / area - 1.).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    #[ignore = "extended sweep with direct intersection checks"]
+    fn a_notched_cylinder_keeps_only_the_exposed_part_of_a_vertex_orbit() {
+        use crate::numeric::integrate;
+        let (r, h, travel) = (0.6, 1.5, 0.6);
+        let (x, y, z) = (0.25_f64, 0.26, 1.1);
+        let rod = cylinder(&Frame::WORLD, r, h, "rod").unwrap();
+        let tool = crate::primitive::block(
+            &Frame::WORLD.translated(V::new(x, y, z)),
+            V::new(1., 1., 1.),
+            "notch",
+        )
+        .unwrap();
+        let body = crate::boolean::difference(&rod, &tool).unwrap();
+        let (volume, area) = transverse_cylinder(r, h, travel);
+        let d = h * (travel / 2.).tan();
+        let width = |u: f64| (r * r - u * u).sqrt();
+        let split = width(d);
+        let both = |mut f: &mut dyn FnMut(f64) -> f64| {
+            integrate(&mut f, y, split, tol::LINEAR)
+                + integrate(&mut f, split, width(x), tol::LINEAR)
+        };
+        // At ordinate u the last positive angle at radius p changes
+        // from asin(w/p) to asin(x/p) at lo. Above mid the positive
+        // arm is gone; the opposite arm reaches across the gap only
+        // as far as the chord. Integrate the lost angles against p dp.
+        let mid = x.hypot(h);
+        let mut loss = |u| {
+            let w = width(u);
+            let (lo, hi) = (w.hypot(z), w.hypot(h));
+            let f = |a: f64, p: f64| (p * p * (a / p).asin() + a * (p * p - a * a).sqrt()) / 2.;
+            let g = |p: f64| {
+                let a = (p * p - h * h).sqrt();
+                (p * p * (a / h).atan() - h * a) / 2.
+            };
+            let chord = hi.min(h.hypot(d));
+            f(w, hi) - f(w, lo) - f(x, mid) + f(x, lo) + 2. * g(chord) - g(mid) - g(hi)
+                + travel * (hi * hi - chord * chord) / 2.
+        };
+        let volume = volume - both(&mut loss);
+        // The notch floor contributes the lost section at y. The
+        // new arcs at lo and mid lie on a sphere and a cylinder.
+        let area = area
+            + loss(y)
+            + both(&mut |u| {
+                let w = width(u);
+                let lo = w.hypot(z);
+                let added = r.hypot(z) * ((w / lo).asin() - (x / lo).asin()) + h
+                    - (lo * lo - x * x).sqrt()
+                    + 2. * mid * (x / h).atan()
+                    + w
+                    - x;
+                let removed = (h - z) * r / w
+                    + r.hypot(h) * travel.min(2. * (w / h).atan())
+                    + 2. * (w - d).max(0.);
+                added - removed
+            });
+        for to in [travel, -travel] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Y,
+                from: 0.,
+                to,
+            };
+            let result = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&result);
+            assert!((measure::volume(&result) / volume - 1.).abs() < 1e-7);
+            assert!((measure::area(&result) / area - 1.).abs() < 1e-7);
+            check_intersections(&result, &body, &motion, measure::volume(&body));
         }
     }
 
