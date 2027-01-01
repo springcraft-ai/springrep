@@ -27,6 +27,7 @@ use crate::sweep::{Motion, solid::trim::Body};
 use crate::{
     Result,
     math::{Aabb, Point3},
+    numeric::iv::{Iv, Iv3},
     tol,
     topo::Brep,
 };
@@ -302,6 +303,27 @@ struct TrimBounds {
     bounds: Aabb,
     slack: f64,
     pieces: Vec<Aabb>,
+    orbits: Vec<Iv3>,
+}
+
+// Coordinates constant throughout the motion, evaluated on a whole
+// box with outward rounding. A slide preserves the cross product
+// with its direction. A turn preserves height and squared radius
+// (both scaled by the axis length, so normalization is unnecessary).
+fn orbit_bounds(motion: &Motion, bb: &Aabb, pad: f64) -> Option<Iv3> {
+    let p = Iv3(std::array::from_fn(|i| {
+        Iv::new(bb.min[i], bb.max[i]).add(Iv::new(-pad, pad))
+    }));
+    match *motion {
+        Motion::Slide(d) => Some(p.cross(Iv3::point(d))),
+        Motion::Turn { origin, axis, .. } => {
+            let arm = p.sub(Iv3::point(origin));
+            let k = Iv3::point(axis);
+            let [x, y, z] = arm.cross(k).0.map(Iv::sqr);
+            Some(Iv3([arm.dot(k), x.add(y).add(z), Iv::ZERO]))
+        }
+        _ => None,
+    }
 }
 
 impl Resolution {
@@ -328,7 +350,7 @@ impl Resolution {
                 // caps refinement, so this needs at most eight boxes.
                 let radius = carve.cell(level, [0; 3]).1;
                 let count = (span / radius).ceil() as usize;
-                let pieces = if matches!(
+                let pieces: Vec<_> = if matches!(
                     curve,
                     crate::geom::Curve::Line(_) | crate::geom::Curve::Circle(_)
                 ) {
@@ -348,11 +370,17 @@ impl Resolution {
                 } else {
                     vec![bounds]
                 };
+                let slack = body.edge_tolerance(id);
+                let orbits = pieces
+                    .iter()
+                    .filter_map(|b| orbit_bounds(carve.motion, b, slack + tol::LINEAR))
+                    .collect();
                 TrimBounds {
                     level,
                     bounds,
-                    slack: body.edge_tolerance(id),
+                    slack,
                     pieces,
+                    orbits,
                 }
             })
             .collect();
@@ -375,6 +403,31 @@ impl Resolution {
     ) -> bool {
         if level < self.background {
             return false;
+        }
+        if self.edges.first().is_none_or(|e| level >= e.level) {
+            return true;
+        }
+        // Use the cell itself, including its boundary. A trim entering
+        // it at any instant must overlap in every invariant coordinate.
+        // Overlap alone says nothing about the finite travel: keep the
+        // original run and speed test for every remaining candidate.
+        let half = (carve.size / (1u64 << level) as f64) * 0.5;
+        let cell = Aabb { min: c, max: c };
+        if let Some(zone) = orbit_bounds(carve.motion, &cell, half)
+            && !self
+                .edges
+                .iter()
+                .take_while(|e| level < e.level)
+                .any(|edge| {
+                    edge.orbits.iter().any(|b| {
+                        zone.0
+                            .iter()
+                            .zip(b.0)
+                            .all(|(x, y)| x.lo <= y.hi && y.lo <= x.hi)
+                    })
+                })
+        {
+            return true;
         }
         for run in runs {
             let speed = carve.speed_over(c, (run.a, run.b));
