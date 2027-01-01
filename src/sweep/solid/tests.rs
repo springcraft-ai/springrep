@@ -1484,13 +1484,15 @@ fn a_tumbled_cone_is_bounded_where_it_never_holds_a_point() {
 
 #[test]
 fn a_cone_turned_about_a_diameter_keeps_both_sides_of_its_rim() {
+    use crate::numeric::integrate;
     let (r0, r1, h) = (0.6, 0.3, 1.5);
+    let angle = 0.6;
     let body = crate::primitive::cone(&Frame::WORLD, r0, r1, h, "cone").unwrap();
     let motion = Motion::Turn {
         origin: Vec3::ZERO,
         axis: Vec3::Y,
         from: 0.,
-        to: 0.6,
+        to: angle,
     };
     let b = solid(&body, &motion, "sw").unwrap();
     let slope = (r0 - r1) / h;
@@ -1498,6 +1500,39 @@ fn a_cone_turned_about_a_diameter_keeps_both_sides_of_its_rim() {
         let side = (r0 - slope * p.z - p.x.hypot(p.y)) / slope.hypot(1.);
         side.min(p.z).min(h - p.z)
     });
+    // At fixed y every ray from the axis meets an interval starting
+    // at zero. Solve x² + y² = (r0 - slope*z)² along the ray.
+    let mut section = |y: f64| {
+        let base = r0 * r0 - y * y;
+        let radius2 = |a: f64| {
+            let (s, c) = a.sin_cos();
+            let side = base / (r0 * slope * s + (base * c * c + (slope * y * s).powi(2)).sqrt());
+            side.min(h / s).powi(2)
+        };
+        // On either half of the side, radius squared is convex in z.
+        // Its maximum over the turn is at an endpoint or where the
+        // halves meet the top disk (each other if y exceeds r1).
+        let rim = h.atan2((r1 * r1 - y * y).max(0.).sqrt());
+        let mut swept = |a: f64| {
+            let lo = (a - angle).max(0.);
+            let mut d = radius2(lo).max(radius2(a));
+            if lo <= rim && rim <= a {
+                d = d.max(radius2(rim));
+            }
+            d
+        };
+        // The two rim directions are less than `angle` apart,
+        // so the first covers the midline. Integrate half by symmetry;
+        // the other half cancels the factor 1/2 in polar area.
+        [0., angle, rim, (PI + angle) / 2.]
+            .windows(2)
+            .map(|w| integrate(&mut swept, w[0], w[1], 1e-12))
+            .sum::<f64>()
+    };
+    let want =
+        2. * (integrate(&mut section, 0., r1, 1e-10) + integrate(&mut section, r1, r0, 1e-10));
+    let got = measure::volume(&b);
+    assert!(rel(got, want) < 1e-7, "{got} {want}");
 }
 
 // The cone above as drawn, its seam along the line the tumble starts grazing along, which is
