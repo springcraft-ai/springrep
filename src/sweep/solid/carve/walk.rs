@@ -2971,6 +2971,10 @@ impl Net<'_> {
                 let edge = &self.edges[self.edge_of(s).unwrap()].curve;
                 let y = edge.eval(a);
                 let x = edge.eval(other.y);
+                let e = self.edge_of(s).unwrap();
+                if !self.edges[e].closed && !(self.on_edge(e, y) && self.on_edge(e, x)) {
+                    continue;
+                }
                 let p = self.carve.pose(0.).point(y);
                 if self.carve.pose(1.).point(x).dist(p) > FIT {
                     return Err(unsupported(
@@ -2987,6 +2991,81 @@ impl Net<'_> {
             }
         }
         Ok(())
+    }
+
+    // A vertex moves at fixed latitude. The other rim point at that
+    // latitude follows the same orbit with a constant shift in time.
+    // Only the part strictly within the other strip can disappear.
+    fn covered_vertex(&self, c: &WallCurve) -> bool {
+        use crate::sweep::solid::grazing::FIT;
+        let (s, v, i) = match c.sys {
+            Sys::On(s, Con::Par(v)) => (s, v, 0),
+            // The same orbit can also be traced as the crossing
+            // of a straight strip and the rim sphere. On the line
+            // the squared distance from the sphere centre is a
+            // quadratic independent of time. Each root therefore
+            // fixes one generator point for the whole crossing.
+            Sys::Cross(a, b) => {
+                let (s, i) = if self.partial_zone(b).is_some() {
+                    (a, 0)
+                } else if self.partial_zone(a).is_some() {
+                    (b, 1)
+                } else {
+                    return false;
+                };
+                let Some(e) = self.edge_of(s) else {
+                    return false;
+                };
+                let edge = &self.edges[e];
+                let Curve::Line(l) = &edge.curve else {
+                    return false;
+                };
+                let Some(v) = [edge.range.0, edge.range.1].into_iter().find(|v| {
+                    c.nodes
+                        .iter()
+                        .all(|n| (n.q[i].y - v).abs() * l.dir.norm() <= FIT)
+                }) else {
+                    return false;
+                };
+                (s, v, i)
+            }
+            _ => return false,
+        };
+        let Some(e) = self.edge_of(s) else {
+            return false;
+        };
+        let y = self.edges[e].curve.eval(v);
+        c.beside.iter().any(|&b| {
+            let Some(zone) = self.partial_zone(b) else {
+                return false;
+            };
+            let ed = &self.edges[self.edge_of(b).unwrap()];
+            if ed.closed {
+                return false;
+            }
+            let u = ed.curve.project(y, ed.range.0, ed.range.1);
+            if y.dist(ed.curve.eval(u)) > FIT {
+                return false;
+            }
+            let other = zone.reflect(Vec2::new(0., u));
+            let x = ed.curve.eval(other.y);
+            let w = ed.curve.project(x, ed.range.0, ed.range.1);
+            if x.dist(ed.curve.eval(w)) > FIT
+                || (w - ed.range.0).min(ed.range.1 - w) * zone.radius <= tol::LINEAR
+            {
+                return false;
+            }
+            let Some((_, mid)) = self.middle(c.sys, &c.nodes) else {
+                return false;
+            };
+            let t = mid.q[i].x + other.x;
+            t > 0.
+                && t < 1.
+                && c.nodes.iter().all(|n| {
+                    let t = n.q[i].x + other.x;
+                    self.carve.pose(t.clamp(0., 1.)).point(x).dist(n.p) <= FIT
+                })
+        })
     }
 
     // After splitting the rim at the chord and latitude extrema,
@@ -3021,7 +3100,19 @@ impl Net<'_> {
         let half = 0.5 * (d / zone.radius).asin();
         let sign = (mid.q[0].y - zone.base).sin().signum();
         let center = zone.base + sign * (std::f64::consts::FRAC_PI_2 + (2. * end - 1.) * half);
+        let ed = &self.edges[self.edge_of(s).unwrap()];
+        let reflected = zone.reflect(mid.q[0]).y;
+        let w = ed
+            .curve
+            .project(ed.curve.eval(reflected), ed.range.0, ed.range.1);
+        let shift = std::f64::consts::TAU * ((w - reflected) / std::f64::consts::TAU).round();
         c.nodes.iter().all(|n| {
+            if !ed.closed {
+                let u = zone.reflect(n.q[0]).y + shift;
+                if (u - u.clamp(ed.range.0, ed.range.1)).abs() * zone.radius > FIT {
+                    return false;
+                }
+            }
             let (sin, cos) = (n.q[0].y - center).sin_cos();
             (sin.atan2(cos).abs() - half) * zone.radius <= FIT
         })
@@ -3041,7 +3132,7 @@ impl Net<'_> {
         let Curve::Circle(c) = &edge.curve else {
             return None;
         };
-        if !edge.closed || !edge.convex || edge.side.is_some() {
+        if !edge.convex || edge.side.is_some() {
             return None;
         }
         let n = c.frame.z;
@@ -3063,6 +3154,12 @@ impl Net<'_> {
         // arcs overlap without wrapping if the turn and its complement
         // exceed the largest separation of the two longitudes.
         let travel = (to - from).abs();
+        if !edge.closed
+            && (travel >= std::f64::consts::PI
+                || !matches!(self.faces[g].surface, Surface::Cylinder(_)))
+        {
+            return None;
+        }
         if travel != std::f64::consts::TAU {
             let b = c.radius * k.dot(n).abs();
             let d = radial.norm();
