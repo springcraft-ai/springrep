@@ -15,6 +15,7 @@ mod seams;
 #[cfg(test)]
 mod tests;
 mod whole;
+pub(in crate::sweep::solid) use whole::parallel_core;
 
 use super::funnel;
 use super::motion::{Motion, STILL};
