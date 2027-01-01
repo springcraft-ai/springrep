@@ -2060,6 +2060,28 @@ mod event_tests {
                 .all(|e| matches!(result.edge(e).curve, Some(crate::geom::Curve::Circle(_))))
         );
         check_intersections(&result, &body, &motion, measure::volume(&body));
+
+        // Every orbit meets the ball in an angle at most 2 asin(r/d).
+        // Once the travel exceeds that width, gaps within the notch
+        // close. Until the ends meet, increasing travel adds a sector
+        // of the full sweep while leaving both end caps unchanged.
+        assert!(2. * (r / d).asin() < PI / 2.);
+        let partial = |to| {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from: 0.,
+                to,
+            };
+            let part = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&part);
+            check_intersections(&part, &body, &motion, measure::volume(&body));
+            (measure::volume(&part), measure::area(&part))
+        };
+        let (v1, a1) = partial(PI / 2.);
+        let (v2, a2) = partial(PI);
+        assert!(((v2 - v1) * 4. / volume - 1.).abs() < 1e-7);
+        assert!(((a2 - a1) * 4. / area - 1.).abs() < 1e-7);
     }
 
     #[test]
