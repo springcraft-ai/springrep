@@ -2682,6 +2682,14 @@ impl Net<'_> {
 }
 
 impl Net<'_> {
+    // In either motion one period restores every point and velocity.
+    pub(super) fn full_cycle(&self) -> bool {
+        use crate::sweep::Motion;
+        matches!(self.carve.motion,
+            Motion::Turn {from,to,..} | Motion::Translate {path:Curve::Circle(_), range:(from,to)}
+            if (to-from).abs() == std::f64::consts::TAU)
+    }
+
     // For a piecewise planar body, a bijection of straight edges
     // preserving oriented incident planes identifies the boundary.
     // Compare velocities at both ends: rigid velocity is affine so
@@ -2690,10 +2698,7 @@ impl Net<'_> {
         use crate::sweep::Motion;
         use crate::sweep::solid::grazing::FIT;
         let m = self.carve.motion;
-        // A complete turn carries each face back to itself, including curved faces.
-        if let Motion::Turn { from, to, .. } = m
-            && (to - from).abs() == std::f64::consts::TAU
-        {
+        if self.full_cycle() {
             return Some((0..self.faces.len()).collect());
         }
         if self.edges.is_empty()

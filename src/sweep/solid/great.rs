@@ -6,6 +6,11 @@ pub(super) fn great_frame(
     center: Point3,
     span: (f64, f64),
 ) -> Option<(Vec3, Vec3)> {
+    // The circle's axis is perpendicular to every velocity. With
+    // this pole the reflected basis turns uniformly along the path.
+    if let Motion::Translate { path: crate::geom::Curve::Circle(c), .. } = motion {
+        return Some((c.frame.z, c.frame.x));
+    }
     let axes = [Vec3::X, Vec3::Y, Vec3::Z];
     let mut todo = vec![span];
     let mut lower = [1.; 6];
