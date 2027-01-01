@@ -1326,14 +1326,21 @@ fn radial_prism(
         if !inside || signs == (true, true) {
             return None;
         }
+        // At exactly closing travel the two azimuths can round
+        // apart. Bound the distance to the swept radius by the
+        // radial shortfall plus the uncovered arc at the outer rim.
         let mut angles: Vec<_> = points
             .iter()
             .filter(|p| far - p.norm() + error <= tol::LINEAR)
-            .map(|p| p.y.atan2(p.x))
+            .map(|p| (p.y.atan2(p.x), far - p.norm()))
             .collect();
-        angles.sort_by(f64::total_cmp);
-        angles.push(*angles.first()? + TAU);
-        if angles.windows(2).any(|w| w[1] - w[0] > travel) {
+        angles.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let &(angle, miss) = angles.first()?;
+        angles.push((angle + TAU, miss));
+        if angles.windows(2).any(|w| {
+            let gap = (w[1].0 - w[0].0 - travel).max(0.);
+            error + w[0].1.max(w[1].1) + far * gap > tol::LINEAR
+        }) {
             return None;
         }
     }
