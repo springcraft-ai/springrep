@@ -5,7 +5,7 @@ use super::*;
 impl Net<'_> {
     /// Of a grazing sheet of a face whose rate is a product ([`FaceRec::apart`]) on both sides of where its
     /// curves cross, which factor is zero on it, as [`Con::Part`] says.
-    fn factor(&self, s: usize) -> Option<bool> {
+    pub(super) fn factor(&self, s: usize) -> Option<bool> {
         let SheetMap::Graze { form, .. } = &self.sheets[s].map else {
             return None;
         };
@@ -190,10 +190,15 @@ impl Net<'_> {
                             !matches!(c, Con::Par(_) | Con::Rate(_))
                         }
                         Con::Par(_) => !matches!(c, Con::Par(_)),
-                        // On a reflected rim the two adjacent rates
-                        // vanish together at a fixed rim parameter.
-                        // Its orbit cannot cross the other rate.
-                        Con::Rate(_) | Con::Part(..) if self.zone_axis(s).is_some() => {
+                        // In a steady twist the adjacent rates and
+                        // their factors depend only on the edge
+                        // parameter. Following a root in time cannot
+                        // cross another such root.
+                        Con::Rate(_) | Con::Part(..)
+                            if self.zone_axis(s).is_some()
+                                || self.edge_of(s).is_some()
+                                    && self.carve.motion.steady().is_some() =>
+                        {
                             !matches!(c, Con::Rate(_) | Con::Part(..))
                         }
                         _ => *c != on,

@@ -619,7 +619,34 @@ impl Net<'_> {
             let from = *a.pts.last().unwrap();
             let mut next = halves
                 .iter()
-                .filter(|h| h.sheet == s && self.ends(h)[0] == v);
+                .filter(|h| h.sheet == s && self.ends(h)[0] == v)
+                .filter(|h| {
+                    // A cylinder ruling through the pivot sweeps a
+                    // sector on each side. Pair the two radial edges
+                    // of the same sector across its collapsed orbit.
+                    if !matches!(
+                        sh.map,
+                        SheetMap::Graze {
+                            surface: Surface::Cylinder(_),
+                            form: ClosedForm::Ruling { .. },
+                            ..
+                        }
+                    ) {
+                        return true;
+                    }
+                    let incoming = a
+                        .pts
+                        .iter()
+                        .rev()
+                        .map(|q| q.y - from.y)
+                        .find(|d| d.abs() > FIT);
+                    let outgoing = h
+                        .pts
+                        .iter()
+                        .map(|q| q.y - h.pts[0].y)
+                        .find(|d| d.abs() > FIT);
+                    incoming.zip(outgoing).is_none_or(|(x, y)| x * y > 0.)
+                });
             let Some(b) = next.next() else { continue };
             if next.next().is_some() {
                 return Err(unsupported("several grazing sectors at a fixed point"));
