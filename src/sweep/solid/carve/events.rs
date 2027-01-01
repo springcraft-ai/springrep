@@ -1084,8 +1084,8 @@ fn covered_turn(run: &Ctx, body: &Brep, motion: &Motion) -> crate::Result<Option
 }
 
 // On an axial extrusion, coverage by the extreme vertex orbits
-// extends to every height. Require a complete radius behind each
-// such vertex so that no interior angular gap can survive.
+// extends to every height. In the common central disk the section
+// may change with height if its boundary is invariant under the turn.
 fn covered_radii(body: &Brep, origin: V, axis: V, travel: f64) -> Option<()> {
     use crate::{
         math::{Frame, Vec2},
@@ -1096,19 +1096,78 @@ fn covered_radii(body: &Brep, origin: V, axis: V, travel: f64) -> Option<()> {
     let frame = Frame::from_axis(origin, k).ok()?;
     let flat = |p: V| Vec2::new(p.dot(frame.x), p.dot(frame.y));
     let mut caps = vec![];
+    let mut core = 0_f64;
+    let mut panels = 0;
+    let mut lines = 0;
+    for e in body.edge_ids() {
+        if matches!(body.edge_uses(e), [a,b] if body.coedge_face(*a)==body.coedge_face(*b)) {
+            continue;
+        }
+        let edge = body.edge(e);
+        match edge.curve.as_ref()? {
+            crate::geom::Curve::Line(_) => lines += 1,
+            crate::geom::Curve::Circle(c)
+                if edge.start == edge.end
+                    && c.frame.z.cross(k).norm() <= tol::ANGULAR
+                    && ((edge.range.1 - edge.range.0).abs() - TAU).abs() * c.radius <= FIT
+                    && super::walk::rim_drift(c, origin, k) <= FIT =>
+            {
+                core = core.max(c.radius + FIT + body.edge_tolerance(e));
+            }
+            _ => return None,
+        }
+    }
     for f in body.face_ids() {
         let face = body.face(f);
+        if let Surface::Cylinder(c) = &face.surface {
+            // The finite wall is bounded by two complete parallels.
+            let rims = face
+                .loops
+                .iter()
+                .flat_map(|&l| &body.lp(l).coedges)
+                .filter(|&&co| body.partner(co).is_some_and(|p| body.coedge_face(p) != f))
+                .map(|&co| body.coedge(co).edge)
+                .collect::<Vec<_>>();
+            if rims.len() != 2
+                || c.frame.z.cross(k).norm() > tol::ANGULAR
+                || !rims
+                    .iter()
+                    .all(|&e| matches!(body.edge(e).curve, Some(crate::geom::Curve::Circle(_))))
+            {
+                return None;
+            }
+            continue;
+        }
         let Surface::Plane(p) = &face.surface else {
             return None;
         };
-        if face.loops.len() != 1 {
-            return None;
-        }
         if p.frame.z.cross(k).norm() <= tol::ANGULAR {
-            caps.push(face.loops[0]);
-        } else if p.frame.z.dot(k).abs() > tol::ANGULAR || body.lp(face.loops[0]).coedges.len() != 4
-        {
-            return None;
+            for &lp in &face.loops {
+                let edges = &body.lp(lp).coedges;
+                if edges.iter().all(|&co| {
+                    matches!(
+                        body.edge(body.coedge(co).edge).curve,
+                        Some(crate::geom::Curve::Line(_))
+                    )
+                }) {
+                    caps.push(lp);
+                } else if edges.len() != 1
+                    || !matches!(
+                        body.edge(body.coedge(edges[0]).edge).curve,
+                        Some(crate::geom::Curve::Circle(_))
+                    )
+                {
+                    return None;
+                }
+            }
+        } else {
+            if p.frame.z.dot(k).abs() > tol::ANGULAR
+                || face.loops.len() != 1
+                || body.lp(face.loops[0]).coedges.len() != 4
+            {
+                return None;
+            }
+            panels += 1;
         }
     }
     let [a, b] = caps[..] else { return None };
@@ -1121,14 +1180,7 @@ fn covered_radii(body: &Brep, origin: V, axis: V, travel: f64) -> Option<()> {
     };
     let (top, bottom) = (rim(a), rim(b));
     let n = top.len();
-    if n < 3
-        || bottom.len() != n
-        || body.vertex_ids().count() != 2 * n
-        || body.edge_ids().count() != 3 * n
-        || !body
-            .edge_ids()
-            .all(|e| matches!(body.edge(e).curve, Some(crate::geom::Curve::Line(_))))
-    {
+    if n < 3 || bottom.len() != n || panels != n || lines != 3 * n {
         return None;
     }
     let (u, v) = (top[0].dot(k), bottom[0].dot(k));
@@ -1168,7 +1220,7 @@ fn covered_radii(body: &Brep, origin: V, axis: V, travel: f64) -> Option<()> {
     for i in 0..n {
         let (a, b) = (points[i], points[(i + 1) % n]);
         let d = b - a;
-        if d.norm() <= tol::LINEAR || orientation * a.cross(b) <= tol::LINEAR * d.norm() {
+        if d.norm() <= tol::LINEAR || orientation * a.cross(b) <= (core + tol::LINEAR) * d.norm() {
             return None;
         }
     }
