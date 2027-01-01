@@ -2209,14 +2209,18 @@ mod event_tests {
     #[ignore = "extended sweep with direct intersection checks"]
     fn a_level_slide_keeps_the_inner_arcs_in_an_inclined_frame() {
         use crate::math::Transform;
-        let t = Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., -1.13);
-        let mut body = crate::primitive::torus(&Frame::WORLD, 1., 0.35, "ring").unwrap();
-        body.transform(&t);
-        let d = t.vector(V::new(0.6, 0.3, 0.));
-        let motion = Motion::Slide(d);
-        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
-        sound(&swept);
-        check_ring_slide(&swept, &body, &motion, d.norm());
+        for t in [
+            Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., -1.13),
+            Transform::translation(V::X * 4.5),
+        ] {
+            let mut body = crate::primitive::torus(&Frame::WORLD, 1., 0.35, "ring").unwrap();
+            body.transform(&t);
+            let d = t.vector(V::new(0.6, 0.3, 0.));
+            let motion = Motion::Slide(d);
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&swept);
+            check_ring_slide(&swept, &body, &motion, d.norm());
+        }
     }
 
     fn check_ring_slide(b: &Brep, body: &Brep, motion: &Motion, length: f64) {
