@@ -38,6 +38,20 @@ impl Net<'_> {
         from: bool,
         crew: &Crew,
     ) -> Result<(Vec<Node>, Stop)> {
+        if let Sys::On(s, Con::Part(f, ruling)) = sys
+            && self.face_of(s) == Some(f)
+            && self.factor(s) == Some(!ruling)
+            && matches!(self.faces[f].surface, Surface::Cylinder(_))
+            && let crate::sweep::Motion::Turn { origin, axis, .. } = *self.carve.motion
+            && let Some(k) = axis.unit()
+            && let Some((_, y)) = self.sheets[s].generator(start.q[0])
+            && 2. * (y - origin).cross(k).norm() <= crate::sweep::solid::grazing::FIT
+        {
+            // The circle and ruling of a steady twist intersect at
+            // a fixed body point. Its orbit fits in the pole, with
+            // diameter twice the distance to the turn axis.
+            return Ok((vec![start], Stop::None));
+        }
         if matches!(sys, Sys::On(s, Con::Part(..)) if self.edge_of(s).is_none()) {
             return Err(self.lost(
                 sys,
