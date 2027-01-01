@@ -2913,7 +2913,9 @@ enters a cell, the center comes within `r` of the body, so that instant is among
 intervals the cell kept. At each depth sample the check takes the center back into the
 body frame. It expands the test radius by the edge tolerance and the distance the
 center can travel to the midpoint between samples, bounded by the inverse speed.
-Only if all these balls miss the edge's box can the cell stop refining for that edge.
+For a line or circle the check divides the trim into consecutive parameter intervals
+and bounds each separately, including any interior extrema. Only if every ball
+misses every box can the cell stop refining for that edge.
 
 Zero depth at every placement can also occur inside the sweep. For example,
 when a turn axis lies in an end disk, the disk touches points on the axis
