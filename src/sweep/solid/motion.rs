@@ -477,9 +477,19 @@ impl Motion {
             Motion::Screw { screw, from, to } => {
                 let k = screw.axis.unit_or_zero();
                 let turn = tau * (to - from) + *from;
-                PoseJet::rotation(screw.origin, k, turn * screw.sign).then(&PoseJet::translation(
-                    Jet3::constant(k * screw.rise).scale(turn),
-                ))
+                let mut pose = PoseJet::rotation(screw.origin, k, turn * screw.sign);
+                // The translation leaves the rotation alone. Adding
+                // positive zero keeps the signed zeros of multiplication
+                // by the identity, whose sums start at positive zero.
+                let zero = Jet::constant(0.);
+                for row in &mut pose.r {
+                    for entry in row {
+                        *entry = *entry + zero;
+                    }
+                }
+                pose.t = (pose.t + Jet3::constant(Vec3::ZERO))
+                    + Jet3::constant(k * screw.rise).scale(turn);
+                pose
             }
             Motion::Along { path, range, up } => return riding::pose(path, *range, *up, tau),
             Motion::Translate { path, range } => {
