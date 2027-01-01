@@ -987,7 +987,9 @@ impl Net<'_> {
                 form: ClosedForm::Circle,
                 ..
             } => self.faces[f].beside.is_none(),
-            SheetMap::Graze { .. } => self.faces[f].trim_sign.is_none() && !self.plane_ruling(f, s),
+            SheetMap::Graze { .. } => {
+                self.faces[f].trim_sign.is_none() && !self.plane_ruling(f, s) && !self.fixed_line(s)
+            }
             _ => false,
         })
     }
