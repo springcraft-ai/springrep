@@ -196,6 +196,32 @@ fn ball() -> Brep {
     sphere(&Frame::WORLD, 1.0, "ball").unwrap()
 }
 
+#[test]
+fn a_coaxial_turn_keeps_depth_but_moves_material_points() {
+    let rod = cylinder(&Frame::WORLD, 1., 2., "rod").unwrap();
+    let p = Point3::new(1., 0., 1.);
+    let turn = |origin| Motion::Turn {
+        origin,
+        axis: -Vec3::Z,
+        from: 0.,
+        to: TAU,
+    };
+    let spin = turn(Point3::ZERO);
+    let carve = Carve::new(&rod, &spin).unwrap();
+    assert!(carve.speed(p) >= TAU);
+    let wall = carve.walk(p, 0.1, &[(0., 1.)]);
+    assert_eq!(wall.runs.len(), 1);
+    assert_eq!(wall.runs[0].reads.len(), 2);
+
+    // Both endpoints touch the wall, but halfway round the rod
+    // covers the whole cell. The displaced axis must keep the search.
+    let orbit = turn(Vec3::X * 0.5);
+    let carve = Carve::new(&rod, &orbit).unwrap();
+    let inside = carve.walk(p, 0.1, &[(0., 1.)]);
+    assert!(inside.class == Class::Removed);
+    assert!(carve.depth(p, inside.witness) > 0.1);
+}
+
 const SLIDE: Vec3 = Vec3 {
     x: 3.0,
     y: 1.0,
