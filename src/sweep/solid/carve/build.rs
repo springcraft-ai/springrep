@@ -1892,7 +1892,13 @@ impl Chart {
         };
         let tw = sh.motion.steady()?;
         let axis = t.frame.z;
-        if tw.omega.cross(axis) != Vec3::ZERO || tw.v.dot(axis) != 0. {
+        // Use the same level test as the traced meridians. The
+        // cylinder's time coordinate below projects out precisely
+        // the axial displacement bounded by level_slide.
+        if tw.omega.cross(axis) != Vec3::ZERO
+            || (tw.v.dot(axis) != 0.
+                && !matches!(sh.motion, Motion::Slide(d) if moving::level_slide(t, d)))
+        {
             return None;
         }
         let v = tw.at(t.frame.origin);
