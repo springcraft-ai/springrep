@@ -1819,6 +1819,21 @@ fn a_rod_across_the_axis_turned_partway() {
     let want = crate::numeric::integrate(&mut slice, -PI / 2.0, PI / 2.0, 1e-13);
     let got = measure::volume(&b);
     assert!(rel(got, want) < 1e-9, "{got} {want}");
+    // Each arm leaves two circular sectors at the poles. Between
+    // them the two barrel strips start at the angular bisector of
+    // the overlap. On the outer sphere the two rim arcs overlap,
+    // giving one arc wider than the turn by the corner separation.
+    let skin = |length: f64| {
+        let mut strip = |a: f64| {
+            let w = r * a.cos();
+            let cut = w / ((PI - angle) / 2.).tan();
+            2. * r * (length - cut) + length.hypot(r) * w * (angle + 2. * (w / length).atan())
+        };
+        angle * length * length + crate::numeric::integrate(&mut strip, -PI / 2., PI / 2., 1e-13)
+    };
+    let want = skin(m) + skin(l);
+    let got = measure::area(&b);
+    assert!(rel(got, want) < 1e-9, "{got} {want}");
 }
 
 // A V-wheel leaning 20°, its rim the triangle (7.5, ±2.5 tan 30°), (10, 0) about its axis, turned a
