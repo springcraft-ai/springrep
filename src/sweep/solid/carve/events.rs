@@ -1026,6 +1026,45 @@ fn event_side(body: &Brep) -> crate::Result<f64> {
     Ok(side)
 }
 
+// A closed boundary on surfaces of revolution about the turn axis
+// stays put: the velocity is tangent on each face and runs along
+// each circular rim. Seams between two uses of one face are only
+// chart cuts. Check the supports and the rims, not sampled speeds.
+pub(super) fn fixed_boundary(body: &Brep, motion: &Motion) -> bool {
+    let Motion::Turn { origin, axis, .. } = *motion else {
+        return false;
+    };
+    let Some(k) = axis.unit() else { return false };
+    let bounds = crate::measure::bbox(body);
+    // For rotations through the same angle, unit quaternions differ
+    // by at most the distance between the axes' unit vectors. Acting
+    // on a point costs at most twice that times its distance from
+    // the pivot. Moving the pivot costs at most twice its offset.
+    let aligned = |z: V, pivot: V| {
+        let gap = (k - z).norm().min((k + z).norm());
+        let reach = pivot.dist(bounds.center()) + bounds.diagonal() / 2.;
+        gap <= tol::ANGULAR && 2. * ((pivot - origin).cross(k).norm() + gap * reach) <= tol::LINEAR
+    };
+    let coaxial = |f: &crate::math::Frame| aligned(f.z, f.origin);
+    body.face_ids().all(|id| match &body.face(id).surface {
+        Surface::Plane(p) => aligned(p.frame.z, origin),
+        Surface::Sphere(s) => aligned(k, s.frame.origin),
+        Surface::Cylinder(c) => coaxial(&c.frame),
+        Surface::Cone(c) => coaxial(&c.frame),
+        Surface::Torus(t) => coaxial(&t.frame),
+        _ => false,
+    }) && body.edge_ids().all(|id| {
+        let edge = body.edge(id);
+        match &edge.curve {
+            None => aligned(k, body.vertex(edge.start).point),
+            Some(c) => {
+                matches!(body.edge_uses(id), [a,b] if body.coedge_face(*a) == body.coedge_face(*b))
+                    || matches!(c, crate::geom::Curve::Circle(c) if coaxial(&c.frame))
+            }
+        }
+    })
+}
+
 // A tube is the union of equal balls on its core. A complete turn
 // about a parallel axis carries the connected core through every
 // radius between its two extrema, at one height. Offsetting that
@@ -1053,7 +1092,7 @@ fn radial_tube(body: &Brep, motion: &Motion) -> Option<(crate::math::Frame, f64,
     if faces.next().is_some()
         || face.reversed
         || t.major <= t.minor
-        || (k != t.frame.z && k != -t.frame.z)
+        || !crate::sweep::solid::moving::parallel_core(t, k)
     {
         return None;
     }
@@ -1082,6 +1121,235 @@ pub(super) fn mapped_ball<'a>(
     body.arena_if_init()?.preimage.get()?.ball_slide(*d)
 }
 
+// A transverse slice of a radial cylinder is a rectangle. Its
+// nearest point is on the centre line, its farthest on a rim.
+// At height z the latter has squared radius h² + r² - z², so
+// the rim sweeps a sphere. If the axis crosses the rectangle
+// the inner radius is zero: splitting there would create a cap
+// whose interior touches the axis throughout the turn.
+fn radial_drum(
+    body: &Brep,
+    motion: &Motion,
+) -> Option<(crate::math::Frame, crate::profile::Profile)> {
+    use crate::{
+        math::{Frame, Vec2},
+        profile::{NamedSegment as S, Profile},
+        sweep::solid::grazing::FIT,
+    };
+    use std::f64::consts::{PI, TAU};
+    let Motion::Turn {
+        origin,
+        axis,
+        from,
+        to,
+    } = *motion
+    else {
+        return None;
+    };
+    let travel = (to - from).abs();
+    if travel < PI || body.face_ids().count() != 3 {
+        return None;
+    }
+    let k = axis.unit()?;
+    let mut barrel = None;
+    let mut ends = vec![];
+    for f in body.face_ids() {
+        let face = body.face(f);
+        match &face.surface {
+            Surface::Cylinder(c) if !face.reversed => barrel = Some(c),
+            Surface::Plane(p) if face.loops.len() == 1 => ends.push(p.frame),
+            _ => return None,
+        }
+    }
+    let [a, b] = ends[..] else { return None };
+    let c = barrel?;
+    let z = c.frame.z;
+    let r = c.radius;
+    let radial = (z - k * z.dot(k)).unit()?;
+    let o = c.frame.origin;
+    let hub = origin + k * (o - origin).dot(k);
+    let level = |end: Frame| {
+        let n = end.z;
+        let height = n.dot(end.origin - o) / n.dot(z);
+        let center = o + z * height;
+        let arm = (center - hub).dot(radial);
+        // Bound the offset of the end centre, the tilt of its
+        // cutting plane across the disk and the rotation of the
+        // disk into the ideal transverse frame.
+        let tilt = n.cross(z).norm();
+        let error = center.dist(hub + radial * arm) + r * (tilt / n.dot(z).abs() + z.dist(radial));
+        (tilt <= tol::ANGULAR && error <= FIT).then_some(arm)
+    };
+    let (x, y) = (level(a)?, level(b)?);
+    let far = x.abs().max(y.abs());
+    let near = if x * y <= 0. {
+        0.
+    } else {
+        x.abs().min(y.abs())
+    };
+    // With opposite equal arms each rectangle repeats after π.
+    if travel < TAU && (x + y).abs() > FIT
+        || far - near <= tol::LINEAR
+        || (near > 0. && near <= tol::LINEAR)
+    {
+        return None;
+    }
+    let angle = r.atan2(far);
+    let p = Vec2::new;
+    let outline = Profile::outline(vec![
+        S::line(p(near, -r), p(far, -r), "side"),
+        S::arc(Vec2::ZERO, far.hypot(r), -angle, 2. * angle, "side"),
+        S::line(p(far, r), p(near, r), "side"),
+        S::line(p(near, r), p(near, -r), "side"),
+    ]);
+    Some((Frame::new(hub, radial.cross(k), radial).ok()?, outline))
+}
+
+// For a straight extrusion along the turn axis the same radial
+// events occur at every height. A full turn fills the connected
+// interval from the closest point of the section to its farthest
+// corner. Even a partial turn fills a disk if complete radii from
+// the axis sweep through every direction.
+fn radial_prism(
+    body: &Brep,
+    motion: &Motion,
+) -> Option<(crate::math::Frame, crate::profile::Profile)> {
+    use crate::{
+        math::{Frame, Vec2},
+        profile::Profile,
+    };
+    use std::f64::consts::TAU;
+    let Motion::Turn {
+        origin,
+        axis,
+        from,
+        to,
+    } = *motion
+    else {
+        return None;
+    };
+    let k = axis.unit()?;
+    let frame = Frame::from_axis(origin, k).ok()?;
+    let flat = |p: V| Vec2::new(p.dot(frame.x), p.dot(frame.y));
+    let mut caps = vec![];
+    for f in body.face_ids() {
+        let face = body.face(f);
+        let Surface::Plane(p) = &face.surface else {
+            return None;
+        };
+        if face.loops.len() != 1 {
+            return None;
+        }
+        if p.frame.z.cross(k).norm() <= tol::ANGULAR {
+            caps.push(face.loops[0]);
+        } else if p.frame.z.dot(k).abs() > tol::ANGULAR || body.lp(face.loops[0]).coedges.len() != 4
+        {
+            return None;
+        }
+    }
+    let [a, b] = caps[..] else { return None };
+    let rim = |lp| {
+        body.lp(lp)
+            .coedges
+            .iter()
+            .map(|&c| body.vertex(body.coedge_start(c)).point - origin)
+            .collect::<Vec<_>>()
+    };
+    let (top, bottom) = (rim(a), rim(b));
+    let n = top.len();
+    if n < 3
+        || bottom.len() != n
+        || body.vertex_ids().count() != 2 * n
+        || body.edge_ids().count() != 3 * n
+        || !body
+            .edge_ids()
+            .all(|e| matches!(body.edge(e).curve, Some(crate::geom::Curve::Line(_))))
+    {
+        return None;
+    }
+    let (u, v) = (top[0].dot(k), bottom[0].dot(k));
+    let (lo, hi) = (u.min(v), u.max(v));
+    if hi - lo <= tol::LINEAR {
+        return None;
+    }
+    // Each generator joins matching corners. The largest endpoint
+    // displacement bounds the error throughout each planar panel.
+    let mut error = 0_f64;
+    for (&p, &c) in top.iter().zip(&body.lp(a).coedges) {
+        let side = body.partner(c)?;
+        let panel = &body.lp(body.face(body.coedge_face(side)).loops[0]).coedges;
+        let i = panel.iter().position(|&h| h == side)?;
+        if panel.len() != 4
+            || !body
+                .lp(b)
+                .coedges
+                .contains(&body.partner(panel[(i + 2) % 4])?)
+        {
+            return None;
+        }
+        let end = body.coedge_start(panel[(i + 2) % 4]);
+        let q = p + k * (u - p.dot(k));
+        let opposite = q + k * (v - u);
+        let dist = (body.vertex(end).point - origin).dist(opposite);
+        error = error.max(p.dist(q)).max(dist);
+    }
+    if error > tol::LINEAR {
+        return None;
+    }
+    let points: Vec<_> = top.into_iter().map(flat).collect();
+    let far = points.iter().map(|p| p.norm()).fold(0., f64::max);
+    let mut near = f64::INFINITY;
+    let mut inside = false;
+    let mut signs = (false, false);
+    for i in 0..n {
+        let (a, b) = (points[i], points[(i + 1) % n]);
+        let d = b - a;
+        if d.norm() <= tol::LINEAR {
+            return None;
+        }
+        let foot = (-a.dot(d) / d.dot(d)).clamp(0., 1.);
+        near = near.min((a + d * foot).norm());
+        if (a.y > 0.) != (b.y > 0.) && a.x > a.y * d.x / d.y {
+            inside = !inside;
+        }
+        signs.0 |= a.cross(b) > 0.;
+        signs.1 |= a.cross(b) < 0.;
+    }
+    if inside {
+        near = 0.;
+    }
+    let travel = (to - from).abs();
+    if travel < TAU {
+        // The axis is in the polygon's kernel iff all directed
+        // sides put it on the same side. Only then is each ray
+        // to a corner wholly in the section.
+        if !inside || signs == (true, true) {
+            return None;
+        }
+        let mut angles: Vec<_> = points
+            .iter()
+            .filter(|p| far - p.norm() + error <= tol::LINEAR)
+            .map(|p| p.y.atan2(p.x))
+            .collect();
+        angles.sort_by(f64::total_cmp);
+        angles.push(*angles.first()? + TAU);
+        if angles.windows(2).any(|w| w[1] - w[0] > travel) {
+            return None;
+        }
+    }
+    if far - near <= tol::LINEAR || (near > 0. && near <= tol::LINEAR) {
+        return None;
+    }
+    let p = Vec2::new;
+    Some((
+        Frame::new(origin, frame.x.cross(k), frame.x).ok()?,
+        Profile::polygon(
+            &[p(near, lo), p(far, lo), p(far, hi), p(near, hi)],
+            &["side"; 4],
+        ),
+    ))
+}
+
 // Between successive vertex heights a convex polyhedron's sections
 // have their corners on the same edges. When the two extreme tips
 // lie on the axis, every section contains it. Rotation therefore
@@ -1093,8 +1361,8 @@ fn radial_edges(
 ) -> Option<(crate::math::Frame, crate::profile::Profile)> {
     use crate::{
         math::{Frame, Vec2},
-        mesh::zero_products,
         profile::{NamedSegment as S, Profile, Segment},
+        sweep::solid::grazing::FIT,
     };
     let Motion::Turn {
         origin,
@@ -1116,37 +1384,14 @@ fn radial_edges(
     for id in body.vertex_ids() {
         let p = body.vertex(id).point;
         let d = p - origin;
-        if ![
-            (p.x, origin.x, d.x),
-            (p.y, origin.y, d.y),
-            (p.z, origin.z, d.z),
-        ]
-        .into_iter()
-        .all(|(x, y, z)| zero_products(&[(x, 1.), (-y, 1.), (-z, 1.)]))
-        {
+        if W::point(p).sub(W::point(origin)).sub(W::point(d)).mag() > FIT {
             return None;
         }
         points.push(d);
     }
-    let dot_eq = |a: V, b: V, c: V, d: V| {
-        zero_products(&[
-            (a.x, b.x),
-            (a.y, b.y),
-            (a.z, b.z),
-            (-c.x, d.x),
-            (-c.y, d.y),
-            (-c.z, d.z),
-        ])
-    };
-    let above = |a: V, b: V, c: V, d: V| {
-        let dot = |a: V, b: V| {
-            I::point(a.x)
-                .scale(b.x)
-                .add(I::point(a.y).scale(b.y))
-                .add(I::point(a.z).scale(b.z))
-        };
-        dot(a, b).lo > dot(c, d).hi || dot_eq(a, b, c, d)
-    };
+    // A face's own vertices share its supporting plane by incidence.
+    // Prove strict support for every other vertex, even when rounding
+    // a rigid transform has changed the last bits of the coordinates.
     for id in body.face_ids() {
         let f = body.face(id);
         let Surface::Plane(p) = &f.surface else {
@@ -1154,43 +1399,40 @@ fn radial_edges(
         };
         let n = if f.reversed { -p.frame.z } else { p.frame.z };
         let co = *body.lp(*f.loops.first()?).coedges.first()?;
-        let a = body.vertex(body.edge(body.coedge(co).edge).start).point - origin;
-        let on_support = |&co| {
-            let e = body.edge(body.coedge(co).edge);
-            [e.start, e.end]
-                .iter()
-                .all(|&v| dot_eq(a, n, body.vertex(v).point - origin, n))
-        };
-        if !f
-            .loops
-            .iter()
-            .all(|&lp| body.lp(lp).coedges.iter().all(on_support))
-            || !points.iter().all(|&b| above(a, n, b, n))
-        {
-            return None;
+        let a = W::point(body.vertex(body.coedge_start(co)).point);
+        for v in body.vertex_ids() {
+            let gap = W::point(body.vertex(v).point).sub(a).dot(W::point(n));
+            let incident = f.loops.iter().any(|&lp| {
+                body.lp(lp)
+                    .coedges
+                    .iter()
+                    .any(|&c| body.coedge_start(c) == v)
+            });
+            if (incident && gap.mag() > FIT) || (!incident && gap.hi >= 0.) {
+                return None;
+            }
         }
     }
     points.sort_by(|a, b| a.dot(k).total_cmp(&b.dot(k)));
-    points.dedup_by(|a, b| dot_eq(*a, k, *b, k));
-    // Sorting chooses a proposed order; prove each strict
-    // inequality before using that order to assign the edges.
-    if !points
+    // Move each vertex to its level by at most FIT. Linear
+    // interpolation bounds the displacement on every edge as well.
+    let height = |p| W::point(p).dot(W::point(k));
+    let same = |a: V, b: V| height(a).sub(I::point(b.dot(k))).mag() <= FIT;
+    points.dedup_by(|a, b| same(*a, *b));
+    if points
         .windows(2)
-        .all(|p| above(p[1], k, p[0], k) && !dot_eq(p[1], k, p[0], k))
+        .any(|p| height(p[1]).lo - height(p[0]).hi <= tol::LINEAR)
     {
         return None;
     }
-    let on_axis = |v: V| {
-        zero_products(&[(v.x, k.y), (-v.y, k.x)])
-            && zero_products(&[(v.x, k.z), (-v.z, k.x)])
-            && zero_products(&[(v.y, k.z), (-v.z, k.y)])
-    };
+    let on_axis = |v: V| W::point(v).cross(W::point(k)).mag() <= FIT;
     let first = *points.first()?;
     let last = *points.last()?;
     if !on_axis(first) || !on_axis(last) || points.len() < 3 {
         return None;
     }
     let mut slabs = vec![vec![]; points.len() - 1];
+    let mut radii = vec![0_f64; points.len()];
     for e in body.edge_ids() {
         let edge = body.edge(e);
         if !matches!(edge.curve, Some(crate::geom::Curve::Line(_))) {
@@ -1201,29 +1443,56 @@ fn radial_edges(
         if a.dot(k) > b.dot(k) {
             std::mem::swap(&mut a, &mut b);
         }
-        let level = |v| points.iter().position(|&p| dot_eq(p, k, v, k));
+        let level = |v| points.iter().position(|&p| same(v, p));
         let i = level(a)?;
         if level(b)? != i + 1 {
             return None;
         }
-        slabs.get_mut(i)?.push((a, b));
-    }
-    let mut outline = vec![];
-    for edges in slabs {
-        // Squared distances differ by a quadratic. Heights cancel;
-        // compare its three Bernstein coefficients before projection.
-        let &(a, b) = edges.iter().find(|&&(a, b)| {
-            edges
-                .iter()
-                .all(|&(c, d)| above(a, a, c, c) && above(a, b, c, d) && above(b, b, d, d))
-        })?;
-        let (u, v) = (a.dot(k), b.dot(k));
-        if v - u <= tol::LINEAR {
+        if (i == 0 && !on_axis(a)) || (i + 2 == points.len() && !on_axis(b)) {
             return None;
         }
         let radial = |p: V| if on_axis(p) { V::ZERO } else { p.cross(k) };
         let (x, y) = (radial(a), radial(b));
-        let (r, s) = (x.norm(), y.norm());
+        radii[i] = radii[i].max(x.norm());
+        radii[i + 1] = radii[i + 1].max(y.norm());
+        slabs.get_mut(i)?.push((x, y));
+    }
+    let mut outline = vec![];
+    for (i, edges) in slabs.into_iter().enumerate() {
+        // For candidate radial vector X(t), competitor Y(t) and a
+        // unit direction e, prove |Y|² <= |X|² + 2 FIT e·X. This
+        // implies |Y| <= |X| + FIT even at a tip. Compare the three
+        // Bernstein coefficients, so the bound holds on the slab.
+        let &(x, y) = edges.iter().find(|&&(a, b)| {
+            let Some(e) = (a.unit().unwrap_or(V::ZERO) + b.unit().unwrap_or(V::ZERO)).unit() else {
+                return false;
+            };
+            let dot = |p, q| W::point(p).dot(W::point(q));
+            let allowance = |p, q| dot(p, e).add(dot(q, e)).scale(FIT);
+            let covers = |p, q, r, s| {
+                (p == V::ZERO && r == V::ZERO)
+                    || (q == V::ZERO && s == V::ZERO)
+                    || dot(r, s).hi <= dot(p, q).add(allowance(p, q)).lo
+            };
+            edges
+                .iter()
+                .all(|&(c, d)| covers(a, a, c, c) && covers(a, b, c, d) && covers(b, b, d, d))
+        })?;
+        let (u, v) = (points[i].dot(k), points[i + 1].dot(k));
+        // Adjacent slabs share exactly one radius at each level.
+        // Raising either end to the maximum there moves its vector
+        // by at most FIT and hence every interpolated vector as well.
+        let (r, s) = (radii[i], radii[i + 1]);
+        let raised = |p: V, r: f64| {
+            if p.norm() == r {
+                Some(p)
+            } else if r - p.norm() <= FIT {
+                Some(p.unit()? * r)
+            } else {
+                None
+            }
+        };
+        let (x, y) = (raised(x, r)?, raised(y, s)?);
         let (p, q) = (Vec2::new(r, u), Vec2::new(s, v));
         if r == 0. || s == 0. || (x.cross(y) == V::ZERO && x.dot(y) > 0.) {
             outline.push(S::line(p, q, "side"));
@@ -1440,6 +1709,10 @@ fn construct(
     };
     let side = event_side(body)?;
     moved(run, body, motion, &mut |stock| {
+        if fixed_boundary(stock.body, motion) {
+            stock.hold(body, side, report)?;
+            return Ok(body.clone());
+        }
         if let Some((ball, q, map)) = mapped_ball(body, motion) {
             // Place the source equator on the silhouette. Its two
             // images then bound the caps along a rational knot line.
@@ -1498,8 +1771,13 @@ fn construct(
             stock.hold(&whole, side, report)?;
             return Ok(whole);
         }
-        if let Some((frame, section)) = radial_edges(body, motion) {
-            let whole = crate::sweep::revolve(
+        let prism = radial_prism(body, motion);
+        let has_caps = prism.is_some();
+        if let Some((frame, section)) = prism
+            .or_else(|| radial_edges(body, motion))
+            .or_else(|| radial_drum(body, motion))
+        {
+            let mut whole = crate::sweep::revolve(
                 &section,
                 &frame,
                 frame.origin,
@@ -1507,6 +1785,20 @@ fn construct(
                 std::f64::consts::TAU,
                 feature,
             )?;
+            if has_caps {
+                for id in whole.face_ids() {
+                    let Surface::Plane(end) = &whole.face(id).surface else {
+                        continue;
+                    };
+                    if let Some(source) = body.face_ids().find(|&f| {
+                        matches!(&body.face(f).surface, Surface::Plane(p)
+                            if p.frame.z.cross(frame.y).norm() <= tol::ANGULAR
+                            && (p.frame.origin-end.frame.origin).dot(frame.y).abs() <= tol::LINEAR)
+                    }) {
+                        whole.set_face_names(id, body.face(source).names.clone());
+                    }
+                }
+            }
             stock.hold(&whole, side, report)?;
             return Ok(whole);
         }
@@ -1736,6 +2028,31 @@ mod event_tests {
     }
 
     #[test]
+    fn a_diagonal_turn_keeps_its_height_levels_in_a_rotated_frame() {
+        use crate::math::Transform;
+        use std::f64::consts::{PI, TAU};
+        let corner = V::new(3., -2., 1.);
+        let diag = V::new(1., 1., 1.);
+        for angle in [0.37, -1.13] {
+            let t = Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., angle);
+            let mut body = block(&Frame::WORLD.translated(corner), 2. * diag, "cube").unwrap();
+            body.transform(&t);
+            let m = Motion::Turn {
+                origin: t.point(corner),
+                axis: t.vector(diag.unit().unwrap()),
+                from: 0.,
+                to: TAU,
+            };
+            let b = crate::sweep::solid(&body, &m, "spin").unwrap();
+            assert_eq!(check::check(&b), []);
+            // Two cones of height 2/√3 and squared radius 8/3,
+            // with r² = 2 + 2z² between z = ±1/√3.
+            let want = 8. * PI / 3f64.sqrt();
+            assert!((crate::measure::volume(&b) / want - 1.).abs() < tol::ANGULAR);
+        }
+    }
+
+    #[test]
     fn a_full_turn_takes_the_outer_edge_in_each_height_interval() {
         use std::f64::consts::{PI, TAU};
         // Three oblique edge vectors with equal rises. At the
@@ -1841,6 +2158,30 @@ mod event_tests {
             assert_eq!(check::check(&b), []);
             assert!((crate::measure::volume(&b) / volume - 1.).abs() < tol::LINEAR);
         }
+    }
+
+    #[test]
+    fn rotating_the_core_and_axis_together_preserves_the_annulus() {
+        use crate::math::Transform;
+        use std::f64::consts::{PI, TAU};
+        let t = Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., 0.37);
+        let mut ring =
+            crate::primitive::torus(&Frame::WORLD.translated(5. * V::X), 2., 0.5, "ring").unwrap();
+        ring.transform(&t);
+        let turn = |axis| Motion::Turn {
+            origin: V::ZERO,
+            axis,
+            from: 0.,
+            to: TAU,
+        };
+        let m = turn(t.vector(V::Z));
+        let b = crate::sweep::solid(&ring, &m, "turn").unwrap();
+        assert_eq!(check::check(&b), []);
+        // Stadium of length 4 between semicircles, centroid radius 5.
+        let want = TAU * 5. * (4. + PI / 4.);
+        assert!((crate::measure::volume(&b) / want - 1.).abs() < tol::ANGULAR);
+        let tilt = t.vector(V::Z + V::X * tol::LINEAR).unit().unwrap();
+        assert!(radial_tube(&ring, &turn(tilt)).is_none());
     }
 
     #[test]

@@ -127,6 +127,8 @@ pub(super) struct FaceRec {
     /// normal, and what it covers over the motion lies on one sheet, the surface as it stands at
     /// every instant ([`Net::cap_sheet`]).
     pub held: bool,
+    /// Interior sign when the plane grazes only along its trim.
+    trim_sign: Option<f64>,
     /// Of a held face, the first of those held in the same surface with the solid on the same
     /// side: what any of them covers lies on that one's sheet. Of any other, itself.
     pub home: usize,
@@ -885,6 +887,7 @@ impl<'a> Net<'a> {
         side: f64,
     ) -> Result<Net<'a>> {
         let mut sheets = sheets.into();
+        let fixed = super::events::fixed_boundary(body, carve.motion);
         let mut faces: Vec<FaceRec> = Vec::new();
         for id in body.face_ids() {
             let f = body.face(id);
@@ -933,6 +936,7 @@ impl<'a> Net<'a> {
                 ridge: None,
                 bend: Bend::of_face(body, id),
                 held: sheets.iter().filter(|s| s.owner == Owner::Face(id)).count() == 1,
+                trim_sign: None,
                 home: faces.len(),
                 flow: None,
                 apart,
@@ -1035,6 +1039,7 @@ impl<'a> Net<'a> {
                         })
                 };
                 if body.edge_uses(id).iter().all(ball)
+                    || fixed
                     || super::events::mapped_ball(body, carve.motion).is_some()
                 {
                     continue;
@@ -1150,7 +1155,7 @@ impl<'a> Net<'a> {
                     }
                 }
             }
-            if faces[fa].held && faces[fb].held && !flows {
+            if faces[fa].held && faces[fb].held && !flows && !fixed {
                 return Err(unsupported(
                     "an edge that slides along itself, between two faces held in their own surfaces",
                 ));
@@ -1307,6 +1312,9 @@ impl<'a> Net<'a> {
             at: Places::default(),
             slid: Vec::new(),
         };
+        for f in 0..net.faces.len() {
+            net.faces[f].trim_sign = net.plane_trim_sign(f);
+        }
         net.index();
         net.cycle = net.closed_cycle();
         for e in 0..net.edges.len() {
@@ -1858,9 +1866,63 @@ impl<'a> Net<'a> {
         self.level_at(f, b).1
     }
 
-    /// How fast face `f` moves along its outward normal at the body point `b` at `tau`; of a face
-    /// beside its grazing circle the sign alone ([`FaceRec::beside`]).
+    // On a plane under a steady twist the normal rate is affine,
+    // with gradient n × ω. Divide by its norm to get signed distance
+    // to the grazing line. If the line lies along a convex trim and
+    // all other vertices lie strictly to one side, the edge owns
+    // that sweep. There is no second sheet from the face interior.
+    fn plane_trim_sign(&self, f: usize) -> Option<f64> {
+        use super::super::grazing::FIT;
+        let face = &self.faces[f];
+        let Surface::Plane(p) = &face.surface else {
+            return None;
+        };
+        if face.held {
+            return None;
+        }
+        let twist = self.carve.motion.steady()?;
+        let n = p.frame.z * face.out;
+        let slope = n.cross(twist.omega).norm();
+        if slope <= tol::ANGULAR * twist.omega.norm() {
+            return None;
+        }
+        let mut trim = None;
+        let mut sign = None;
+        for &e in &face.edges {
+            let edge = &self.edges[e];
+            if !edge.convex || !matches!(edge.curve, Curve::Line(_)) {
+                return None;
+            }
+            let distance = edge.verts.map(|v| n.dot(twist.at(self.verts[v].p)) / slope);
+            if distance.iter().all(|x| x.abs() <= FIT) {
+                if trim.replace(edge.verts).is_some() {
+                    return None;
+                }
+            } else {
+                for d in distance {
+                    if d.abs() > FIT && sign.replace(d.signum()).is_some_and(|s| s != d.signum()) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let ends = trim?;
+        for &e in &face.edges {
+            for v in self.edges[e].verts {
+                if !ends.contains(&v) && n.dot(twist.at(self.verts[v].p)).abs() <= slope * FIT {
+                    return None;
+                }
+            }
+        }
+        sign
+    }
+
+    /// How fast face `f` moves along its outward normal at the body point `b` at `tau`; beside
+    /// a grazing circle or a grazing trim only the interior sign is needed.
     pub(super) fn rate(&self, f: usize, tau: f64, b: Point3) -> f64 {
+        if let Some(sign) = self.faces[f].trim_sign {
+            return sign;
+        }
         if let Some(side) = self.faces[f].beside
             && let Some(x) = self.part(f, true, Jet::constant(tau), Jet3::constant(b))
         {
@@ -2227,6 +2289,11 @@ impl<'a> Net<'a> {
 
     /// A condition's value on sheet `s` at `q`, and its slope there.
     pub(super) fn con(&self, s: usize, q: Vec2, c: Con) -> Option<(f64, Vec2)> {
+        if let Con::Rate(f) = c
+            && let Some(sign) = self.faces[f].trim_sign
+        {
+            return Some((sign, Vec2::ZERO));
+        }
         let sh = &self.sheets[s];
         let eased = |f: usize| self.edge_of(s).filter(|&e| self.eased(e) == Some(f));
         let j = match c {
@@ -4049,7 +4116,7 @@ impl<'a> Net<'a> {
                 form: ClosedForm::Circle,
                 ..
             } => self.faces[f].beside.is_none(),
-            SheetMap::Graze { .. } => !self.plane_ruling(f, s),
+            SheetMap::Graze { .. } => self.faces[f].trim_sign.is_none() && !self.plane_ruling(f, s),
             _ => false,
         })
     }
