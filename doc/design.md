@@ -2816,6 +2816,19 @@ contact equations (Allgower and Georg 1990). At a chart boundary or another cont
 extra equation fixes the end. The tracer tries the incident curves there and follows those
 on the exposed boundary.
 
+When the turn axis lies in a planar face, the two end caps meet along the axis.
+For a turn of less than half a revolution, a section normal to the axis at an
+interior point sweeps a sector of angle `π + |θ|`. Its two bounding rays belong
+to different caps. The tracer pairs simple crossings of the finite trims along
+the axis and checks each interval against the face, so a hole can interrupt the
+shared edge. At either end the same point can start two different rim curves.
+
+If tracing leaves every cap whole, the builder can keep the original loops.
+This requires the turn to preserve each supporting surface and its physical
+trims over the extent of the body. Chart seams and the poles used to draw a
+sphere can move even when the surface stays put. The resulting solid goes
+through the same occupancy check.
+
 ### Folds
 
 On a grazing sheet the velocity can run along the characteristic curve. The sheet then loses
