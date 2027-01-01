@@ -120,7 +120,7 @@ impl Net<'_> {
     // its angle from time so that neither a long arc nor a closing
     // arc loses its lift. On a circular rim the arc length bounds
     // the displacement from the prescribed endpoint at every time.
-    fn orbit_arc(
+    pub(in super::super) fn orbit_arc(
         &self,
         sys: Sys,
         nodes: &[Node],
@@ -174,11 +174,22 @@ impl Net<'_> {
                 // rate vanishes where (p - o) · (axis × (o - origin))
                 // vanishes. Intersect that plane with the trim circle,
                 // keeping the isolated root on the trace's angle lift.
-                let (Curve::Circle(c), Surface::Sphere(ball)) = (curve?, &self.faces[f].surface)
-                else {
+                // On a cone parallel to the turn axis the axial
+                // component of the normal does no work. Its radial
+                // component gives the same plane on each parallel.
+                let Curve::Circle(c) = curve? else {
                     return None;
                 };
-                let o = ball.frame.origin;
+                let o = match &self.faces[f].surface {
+                    Surface::Sphere(ball) => ball.frame.origin,
+                    Surface::Cone(cone)
+                        if cone.frame.z.cross(axis) == Vec3::ZERO
+                            && c.frame.z.cross(axis) == Vec3::ZERO =>
+                    {
+                        cone.frame.origin
+                    }
+                    _ => return None,
+                };
                 let n = axis.unit()?.cross(o - origin).unit()?;
                 let t = nodes.first()?.q[0].y;
                 let period = 2. * PI;

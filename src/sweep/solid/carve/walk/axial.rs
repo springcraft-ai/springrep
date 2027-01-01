@@ -11,6 +11,87 @@ pub(super) struct Outer {
 }
 
 impl Net<'_> {
+    // A contact may have two names: the two trims at a split rim, or
+    // two generators of one cylinder crossing a cap at different times.
+    // Compare only traces between the same corners on the same sheets.
+    pub(super) fn merge_repeated_turns(&mut self) {
+        let Motion::Turn { axis, .. } = *self.carve.motion else {
+            return;
+        };
+        let Some(k) = axis.unit() else { return };
+        let mut seen = HashMap::<_, Vec<usize>>::default();
+        let mut keep = Vec::with_capacity(self.curves.len());
+        for (i, cv) in self.curves.iter().enumerate() {
+            let mut ends = cv.ends;
+            ends.sort_unstable();
+            let &[a, b] = cv.beside.as_slice() else {
+                keep.push(true);
+                continue;
+            };
+            let mut sides = [self.home(a), self.home(b)];
+            sides.sort_unstable();
+            if ends[0] == ends[1] || sides[0] == sides[1] {
+                keep.push(true);
+                continue;
+            }
+            let group = seen.entry((ends, sides)).or_default();
+            let repeated = group.iter().any(|&j| {
+                let other = &self.curves[j];
+                match (cv.sys, other.sys) {
+                    (Sys::Cross(a, b), Sys::Cross(c, d)) => {
+                        // A plane parallel to the axis cuts a coaxial
+                        // cylinder in straight generators. Matching ends
+                        // select one generator and its finite interval.
+                        let pair = |a, b| {
+                            if self.edge_of(a).is_some() {
+                                (a, b)
+                            } else {
+                                (b, a)
+                            }
+                        };
+                        let (s, f) = pair(a, b);
+                        let (t, g) = pair(c, d);
+                        f == g
+                            && s != t
+                            && self.home(s) == self.home(t)
+                            && matches!(self.sheets[f].map, SheetMap::Cap { .. })
+                            && self.axial_segment(cv, k)
+                            && self.axial_segment(other, k)
+                    }
+                    (Sys::On(s, Con::Rate(f)), Sys::On(t, Con::Rate(g))) if f == g && s != t => {
+                        // Both arcs rotate around the motion axis.
+                        // The separation of their starts is preserved
+                        // by rotation; charge any extra travel as well.
+                        let orbit = |c: &WallCurve| {
+                            let points = c.ends.map(|i| self.corners[i].p);
+                            let (arc, _, span) = self.orbit_arc(c.sys, &c.nodes, points)?;
+                            let Curve::Circle(circle) = &arc else {
+                                return None;
+                            };
+                            let sign = circle.frame.z.dot(k).signum();
+                            if c.ends == ends {
+                                Some((arc.eval(0.), span * sign, circle.radius))
+                            } else {
+                                Some((arc.eval(span), -span * sign, circle.radius))
+                            }
+                        };
+                        let Some(((p, a, r), (q, b, u))) = orbit(cv).zip(orbit(other)) else {
+                            return false;
+                        };
+                        p.dist(q) + (a - b).abs() * r.max(u) <= FIT
+                    }
+                    _ => false,
+                }
+            });
+            keep.push(!repeated);
+            if !repeated {
+                group.push(i);
+            }
+        }
+        let mut keep = keep.into_iter();
+        self.curves.retain(|_| keep.next().unwrap());
+    }
+
     // On a planar boundary the greatest radius occurs at a vertex.
     // Require a closed sequence of equally spaced outer generators,
     // allowing several disjoint intervals on one generator. Check the
