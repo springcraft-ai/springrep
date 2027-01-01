@@ -58,6 +58,37 @@ fn swept(body: &Brep, motion: &Motion) -> (Brep, Report) {
     (b, rep)
 }
 
+#[test]
+fn a_short_trim_refines_its_track_and_rejects_a_filled_notch() {
+    let base = Frame::WORLD.translated(4.5 * Vec3::X);
+    let cone = crate::primitive::cone(&base, 0.6, 0.3, 1.5, "cone").unwrap();
+    let frame = Frame::new(Vec3::new(4.8, 0.5, -1.), Vec3::Z, Vec3::X - Vec3::Y).unwrap();
+    let tool = block(&frame, Vec3::new(2., 2., 5.), "tool").unwrap();
+    let body = crate::boolean::difference(&cone, &tool).unwrap();
+    let d = Vec3::new(0.6, 0.3, 0.);
+    let motion = Motion::Slide(d);
+    let (b, rep) = swept(&body, &motion);
+    // Both cutting half-planes remove only the leading end of
+    // each chord along d. Neither touches a silhouette generator.
+    // All chords thus grow by |d| over the original trapezoid.
+    let want = measure::volume(&body) + (0.6 + 0.3) * 1.5 * d.norm();
+    assert!((measure::volume(&b) - want).abs() < tol::LINEAR * measure::area(&b));
+    let short = super::super::tracks::spans(&body)
+        .map(|(_, s)| s)
+        .fold(f64::INFINITY, f64::min);
+    let side = short / (2. * 3f64.sqrt());
+    assert!(rep.side > side);
+    let filled = crate::sweep::solid(&cone, &motion, "sw").unwrap();
+    let err = moved(&Ctx::NONE, &body, &motion, &mut |stock| {
+        stock.hold(&filled, side, &mut Report::default())
+    })
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("disagrees with the carve"),
+        "{err}"
+    );
+}
+
 /// How far out of `b` the farthest of the corners of the pin's top comes, as `motion` carries them.
 fn out_of(b: &Brep, motion: &Motion, w: f64) -> f64 {
     let solid = Body::of(b).unwrap();

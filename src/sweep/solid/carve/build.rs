@@ -201,7 +201,7 @@ impl Chart {
 /// What a sweep by carving found on the way, for a test to check or print.
 #[derive(Default)]
 pub(super) struct Report {
-    /// The cells' side.
+    /// The largest wall cell's side.
     pub(super) side: f64,
     /// The wall cells left, and those proved inside or outside.
     pub(super) cells: (usize, usize),
