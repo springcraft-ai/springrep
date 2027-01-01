@@ -604,9 +604,13 @@ impl Net<'_> {
             ) = (&self.sheets[a].map, &self.sheets[b].map)
             && t != u
             && self.face_of(a) == self.face_of(b)
-            && self.faces.len() == 1
-            && self.faces[0].out > 0.
-            && self.faces[0].edges.is_empty()
+            // Even on a trimmed ring, a mixed inner/outer meeting
+            // cannot expose both caps. At an exposed outer contact
+            // the radius increases towards the other pose (squared
+            // radius is convex), so it cannot reach the inner circle.
+            && let Some(f) = self.face_of(a)
+            && self.faces[f].out > 0.
+            && (self.faces[f].clear_orbits || self.faces.len() == 1 && self.faces[f].edges.is_empty())
             && r.major > r.minor
             && delta.norm() > tol::LINEAR
             && (level_slide(r, *delta)
