@@ -1632,8 +1632,10 @@ impl<'a> Net<'a> {
                     let ed = &self.edges[e];
                     sum + (ed.curve.eval((ed.range.0 + ed.range.1) * 0.5) - o)
                 });
-                let p = sum.unit()?;
-                (p.dot(w) * r > tol::LINEAR && !left(p)).then_some(p)
+                let outside = |p: &Vec3| p.dot(w) * r > tol::LINEAR && !left(*p);
+                sum.unit()
+                    .filter(outside)
+                    .or_else(|| self.clipped_pole(f, o, w).filter(outside))
             };
             let Some(p) = best.map(|(_, p)| p).or_else(hole) else {
                 continue;
