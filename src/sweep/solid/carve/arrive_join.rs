@@ -255,6 +255,44 @@ impl Net<'_> {
     // same two trimmed faces. None means this parameterization does not apply.
     pub(super) fn join_mid(&self, sys: Sys, a: &Node, b: &Node) -> Option<Option<Node>> {
         let Sys::Cross(i, j) = sys else { return None };
+        if let Some(m @ Pinch::Across(end, f, k)) = self.pinch(sys) {
+            let s = [i, j][k];
+            let g = self.face_of(s)?;
+            let u = self.sheets[s].instant(a.q[k])?.0;
+            let v = self.sheets[s].instant(b.q[k])?.0;
+            let t = (u + v) * 0.5;
+            if (t - u) * (t - v) >= 0. {
+                return None;
+            }
+            let near = if (u - end).abs() < (v - end).abs() {
+                a
+            } else {
+                b
+            };
+            let w = self.pinched(sys, m, near.q)?;
+            if a.p.dist(w.p).max(b.p.dist(w.p)) > self.side
+                || !self.smooth_between(f, g).any(|e| {
+                    self.eased(e).is_none()
+                        && self.on_edge(e, self.carve.pose(end).inverse().point(w.p))
+                })
+            {
+                return None;
+            }
+            let q = std::array::from_fn(|l| a.q[l].lerp(b.q[l], 0.5));
+            let mid = self.across_mid(sys, [i, j], k, t, &w, q)?;
+            let cs = self.contacts(sys, &mid)?;
+            let chord = b.p - a.p;
+            if (cs[k].tau - u) * (cs[k].tau - v) < 0.
+                && (mid.p - a.p).dot(chord) > 0.
+                && (b.p - mid.p).dot(chord) > 0.
+                && self.charted(sys, &mid)
+                && self.on_face(f, cs[1 - k].y)
+                && self.on_face(g, cs[k].y)
+            {
+                return Some(Some(mid));
+            }
+            return None;
+        }
         if ![i, j]
             .iter()
             .all(|&s| matches!(self.sheets[s].map, SheetMap::Graze { .. }))
@@ -345,6 +383,61 @@ impl Net<'_> {
 }
 
 impl Net<'_> {
+    // At a tangent cap join the normal separation is quadratic in
+    // time. Subtracting world positions loses it. Integrate each
+    // sheet's differential from the common join instead, fixing time
+    // on the grazing sheet. Check the resulting points directly too.
+    fn across_mid(
+        &self,
+        sys: Sys,
+        sheets: [usize; 2],
+        k: usize,
+        t: f64,
+        w: &Node,
+        mut q: [Vec2; 2],
+    ) -> Option<Node> {
+        use crate::sweep::solid::grazing::FIT;
+        let cap = &self.sheets[sheets[1 - k]];
+        let graze = &self.sheets[sheets[k]];
+        for _ in 0..NEWTON {
+            let mut gap = Vec3::ZERO;
+            for (x, weight) in gauss5() {
+                let delta = |i: usize| {
+                    let d = q[i] - w.q[i];
+                    let (_, a, b) = self.sheets[sheets[i]].d1(w.q[i] + d * x)?;
+                    Some(a * d.x + b * d.y)
+                };
+                gap = gap + (delta(1 - k)? - delta(k)?) * weight;
+            }
+            let (p, a, b) = cap.d1(q[1 - k])?;
+            let (r, c, d) = graze.d1(q[k])?;
+            let (now, dt) = graze.instant(q[k])?;
+            let time = dt * ((t - now) / dt.dot(dt));
+            let shift = c * time.x + d * time.y;
+            let along = Vec2::new(-dt.y, dt.x);
+            let e = c * along.x + d * along.y;
+            let rhs = shift - gap;
+            let det = a.dot(b.cross(e));
+            if det == 0. {
+                return None;
+            }
+            let du = rhs.dot(b.cross(e)) / det;
+            let dv = rhs.dot(e.cross(a)) / det;
+            let dl = -rhs.dot(a.cross(b)) / det;
+            if (a * du + b * dv).norm() <= FIT
+                && (shift + e * dl).norm() <= FIT
+                && p.dist(r) <= FIT
+                && gap.norm() <= FIT
+                && shift.norm() <= FIT
+            {
+                return self.node(sys, q);
+            }
+            q[1 - k] = q[1 - k] + Vec2::new(du, dv);
+            q[k] = q[k] + time + along * dl;
+        }
+        None
+    }
+
     // The two levels, in half squared distance, differ by sigma²/2,
     // sigma the displacement along the ruling from the shared circle.
     // In particular sigma tends to zero quadratically in the time gap d.

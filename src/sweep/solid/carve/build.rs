@@ -1298,20 +1298,6 @@ impl<'a> Stock<'a> {
             .map(|v| ends[v])
             .min()
             .unwrap_or(0);
-        // Each curve's end on each of its sheets, against its corner.
-        for c in &net.curves {
-            for (v, z) in [
-                (c.ends[0], c.nodes[0]),
-                (c.ends[1], *c.nodes.last().unwrap()),
-            ] {
-                for (&s, q) in net.sheets_of(c.sys).iter().zip(z.q) {
-                    let p = net.sheets[s]
-                        .point(q)
-                        .map_or(f64::INFINITY, |p| p.dist(net.corners[v].p));
-                    rep.corners.apart = rep.corners.apart.max(p);
-                }
-            }
-        }
         let (curves, corners) = (&net.curves, &net.corners);
         let made = shared::each_of(
             1,
@@ -1367,6 +1353,23 @@ impl<'a> Stock<'a> {
                 curve = line;
             }
             pieces.push(c.drawn((curve, nodes, length)));
+        }
+        // Check the parameters used to draw each face. At a shared
+        // vertex `edge` can recover both feet of a tangent crossing.
+        // Evaluate the sheets themselves: the node's spatial point
+        // has already been set to the corner.
+        for c in &net.curves {
+            for (v, z) in [
+                (c.ends[0], c.nodes[0]),
+                (c.ends[1], *c.nodes.last().unwrap()),
+            ] {
+                for (&s, q) in net.sheets_of(c.sys).iter().zip(z.q) {
+                    let p = net.sheets[s]
+                        .point(q)
+                        .map_or(f64::INFINITY, |p| p.dist(net.corners[v].p));
+                    rep.corners.apart = rep.corners.apart.max(p);
+                }
+            }
         }
         let found = net.halves().and_then(|mut halves| {
             net.periodic_strips(&mut halves)?;
