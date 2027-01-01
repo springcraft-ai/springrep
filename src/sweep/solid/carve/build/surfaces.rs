@@ -355,12 +355,16 @@ impl Net<'_> {
                     ..
                 }
             ) && slope <= crate::sweep::solid::motion::ROUNDED
-                && (sh.hi.y - sh.lo.y) * slope <= FIT
-                && (axial + sh.lo.y >= -FIT || axial + sh.hi.y <= FIT);
+                && (sh.hi.y - sh.lo.y) * slope <= FIT;
             if fixed
                 || slope == 0. && (axial + sh.lo.y > tol::LINEAR || axial + sh.hi.y < -tol::LINEAR)
             {
-                let q = sh.lo.lerp(sh.hi, 0.5);
+                let mut q = sh.lo.lerp(sh.hi, 0.5);
+                // A ruling spanning the pivot can have zero speed
+                // at its midpoint. Use the farther end for the normal.
+                if fixed && axial + sh.lo.y < -FIT && axial + sh.hi.y > FIT {
+                    q.y = if axial + q.y > 0. { sh.hi.y } else { sh.lo.y };
+                }
                 let (p, u, v) = sh
                     .d1(q)
                     .ok_or_else(|| unsupported("undefined transverse ruling"))?;

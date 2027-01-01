@@ -303,7 +303,33 @@ impl Net<'_> {
         let mut out = Vec::new();
         let slack = SAME / self.carve.speed(p).max(f64::MIN_POSITIVE);
         let mut done: Vec<Sys> = Vec::new();
-        for (sys, q) in self.candidates(contacts, tol::LINEAR, slack) {
+        let mut candidates = self.candidates(contacts, tol::LINEAR, slack);
+        // At a fixed point both end times describe one contact.
+        // The two end cylinders can still cross along distinct
+        // branches through it. Recover both lifts on the finite face.
+        if let crate::sweep::Motion::Turn { origin, axis, .. } = *self.carve.motion
+            && let Some(k) = axis.unit()
+            && 2. * (p - origin).cross(k).norm() <= crate::sweep::solid::grazing::FIT
+        {
+            let (from, to) = self.carve.span;
+            for (f, face) in self.faces.iter().enumerate() {
+                if !matches!(face.surface, Surface::Cylinder(_)) || !self.on_face(f, p) {
+                    continue;
+                }
+                let Some((a, b)) = self.cap_sheet(f, from).zip(self.cap_sheet(f, to)) else {
+                    continue;
+                };
+                let sys = Sys::Cross(a, b);
+                if let Some((w, _)) = self
+                    .touches(sys)
+                    .into_iter()
+                    .find(|(w, _)| w.p.dist(p) <= SAME)
+                {
+                    candidates.push((sys, w.q));
+                }
+            }
+        }
+        for (sys, q) in candidates {
             if let Some((w, ways)) =
                 (self.touches(sys).into_iter()).find(|(w, _)| w.p.dist(p) <= SAME)
             {
