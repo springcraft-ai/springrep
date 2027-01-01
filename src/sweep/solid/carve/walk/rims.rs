@@ -226,14 +226,15 @@ impl Net<'_> {
     }
 
     // A folded ruling needs no partition when the tracer can
-    // resolve both arms on the same complete angular chart.
+    // resolve both arms on one chart, either over a complete
+    // turn or with the exposed gap between opposite rim arcs.
     pub(in super::super) fn owns_fold(&self, face: FaceId) -> bool {
-        self.full_cycle()
-            && self
-                .faces
-                .iter()
-                .enumerate()
-                .any(|(g, f)| f.id == face && self.opposite_rims(g).is_some())
+        self.faces.iter().enumerate().any(|(g, f)| {
+            f.id == face
+                && self
+                    .opposite_rims(g)
+                    .is_some_and(|[a, _]| self.full_cycle() || self.paired_zone(a.sheet).is_some())
+        })
     }
 
     // Opposite equal arms trace one sphere. At a fixed height the

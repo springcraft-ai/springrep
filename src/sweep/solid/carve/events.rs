@@ -1612,7 +1612,7 @@ fn construct(
         // be interior again. Verify the union against the whole.
         let interior = stock.interior_fold();
         if let Some((face, ..)) = interior
-            && matches!(motion, Motion::Turn { from, to, .. } if (to - from).abs() == std::f64::consts::TAU)
+            && matches!(motion, Motion::Turn { .. })
             && stock.net(side)?.owns_fold(face)
         {
             return stock.build_from_events((stock, side), feature, &events, &pairs, side, report);
