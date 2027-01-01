@@ -24,7 +24,12 @@
 use super::walk::{Net, SAME, unsupported};
 use super::{Label, Outcome, shared, tracks::Track};
 use crate::sweep::{Motion, solid::trim::Body};
-use crate::{Result, math::Point3, tol, topo::Brep};
+use crate::{
+    Result,
+    math::{Aabb, Point3},
+    tol,
+    topo::Brep,
+};
 
 /// What the witness found.
 #[derive(Clone, Copy, Debug, Default)]
@@ -257,12 +262,89 @@ fn chunk(
     }
     Ok(w)
 }
-// The depth, cell indices, inherited time intervals and all the witness
-// questions stay the same. Discard a subtree only after its verdict.
+// Use the lower median span for the background grid: splitting off
+// a short trim should refine its neighbourhood, not every wall.
+// Each shorter edge still requires two cell diagonals across its
+// span everywhere it travels. Construction uses the original step.
+struct Resolution {
+    background: usize,
+    edges: Vec<(usize, Aabb, f64)>,
+}
+
+impl Resolution {
+    fn new(body: &Brep, carve: &super::Carve, depth: usize) -> Self {
+        let mut spans: Vec<_> = super::tracks::spans(body).collect();
+        spans.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        let level = |span| depth.min(carve.depth_for(span / (2. * 3f64.sqrt())));
+        let background = spans
+            .get(spans.len().saturating_sub(1) / 2)
+            .map_or(depth, |e| level(e.1));
+        let edges = spans
+            .into_iter()
+            .take_while(|e| level(e.1) > background)
+            .map(|(id, span)| {
+                let edge = body.edge(id);
+                let (a, b) = edge.range;
+                let bounds = edge.curve.as_ref().unwrap().bbox(a, b);
+                (level(span), bounds, body.edge_tolerance(id))
+            })
+            .collect();
+        Self { background, edges }
+    }
+
+    // A moving edge meeting the cell puts its centre within r of
+    // the body at that instant, so the instant belongs to a kept
+    // run. Pull the centre back at each read. Until halfway to the
+    // next read it can move by at most speed times half the gap.
+    // Only omit children when every such ball misses every trim
+    // that still calls for finer cells.
+    fn leaf(
+        &self,
+        carve: &super::Carve,
+        level: usize,
+        c: Point3,
+        r: f64,
+        runs: &[super::Run],
+    ) -> bool {
+        if level < self.background {
+            return false;
+        }
+        for run in runs {
+            let speed = carve.speed_over(c, (run.a, run.b));
+            let mut prev = run.a;
+            for (i, &(t, _)) in run.reads.iter().enumerate() {
+                let next = run.reads.get(i + 1).map_or(run.b, |p| p.0);
+                let reach = r + speed * 0.5 * (t - prev).max(next - t);
+                prev = t;
+                let p = carve.pose(t).inverse().point(c);
+                for &(need, bb, slack) in &self.edges {
+                    if level >= need {
+                        break;
+                    }
+                    let d = reach + slack;
+                    if !(p.x + d < bb.min.x
+                        || p.x - d > bb.max.x
+                        || p.y + d < bb.min.y
+                        || p.y - d > bb.max.y
+                        || p.z + d < bb.min.z
+                        || p.z - d > bb.max.z)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+// Discard a subtree only after its verdict. Keep counts by level
+// so that the volume bracket is independent of worker order.
 #[derive(Default)]
 struct Checked {
     cells: Witness,
     removed: Vec<usize>,
+    walls: Vec<usize>,
 }
 impl Checked {
     fn add(&mut self, other: Self) {
@@ -287,6 +369,11 @@ impl Checked {
         for (n, k) in self.removed.iter_mut().zip(other.removed) {
             *n += k
         }
+        self.walls
+            .resize(self.walls.len().max(other.walls.len()), 0);
+        for (n, k) in self.walls.iter_mut().zip(other.walls) {
+            *n += k;
+        }
     }
     fn read(net: &Net, body: &Body, out: Outcome, tracks: &[Track]) -> Result<Self> {
         let mut removed = vec![0; out.levels.len()];
@@ -294,16 +381,23 @@ impl Checked {
             removed[level] += usize::from(yes)
         }
         let mut labels = Vec::with_capacity(out.fine.len());
+        let mut walls = vec![0; out.levels.len()];
         for f in &out.fine {
             net.run.poll()?;
-            labels.push(super::build::label(net.carve, f, out.radius));
+            walls[f.level] += 1;
+            let radius = out.radius * (1u64 << (out.levels.len() - 1 - f.level)) as f64;
+            labels.push(super::build::label(net.carve, f, radius));
         }
         let cells = chunk(net, body, &out, &labels, tracks)?;
         assert_eq!(cells.settled.all, out.settled.len());
         assert_eq!(cells.centers.all, out.fine.len());
         assert_eq!(cells.tracks.all, tracks.len());
         cells.verdict()?;
-        Ok(Self { cells, removed })
+        Ok(Self {
+            cells,
+            removed,
+            walls,
+        })
     }
     fn branch(
         net: &Net,
@@ -312,6 +406,7 @@ impl Checked {
         depth: usize,
         capacity: usize,
         cells: super::Cells,
+        resolution: &Resolution,
     ) -> Result<Self> {
         net.run.poll()?;
         let mut out = net.carve.empty(depth);
@@ -322,7 +417,14 @@ impl Checked {
             worst *= 8;
             to += 1;
         }
-        let rest = net.carve.descend(cells, from, to, (depth, &room), &mut out);
+        let rest = net.carve.descend_until(
+            cells,
+            from,
+            to,
+            (depth, &room),
+            &mut out,
+            |l, c, r, runs| resolution.leaf(net.carve, l, c, r, runs),
+        );
         if room.is_full() {
             return Err(super::build::too_many());
         }
@@ -335,6 +437,7 @@ impl Checked {
                 depth,
                 capacity,
                 group.to_vec(),
+                resolution,
             )?);
         }
         Ok(acc)
@@ -349,7 +452,8 @@ pub(super) fn streamed(
     let carve = net.carve;
     let depth = carve.depth_for(net.side);
     let mut out = carve.empty(depth);
-    let side = out.side;
+    let mut side = out.side;
+    let resolution = Resolution::new(of.0, carve, depth);
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let capacity = (super::MOST - 1) / workers;
     if capacity < super::SHARE {
@@ -360,7 +464,14 @@ pub(super) fn streamed(
     let mut level = 0;
     while level <= depth && !cells.is_empty() && cells.len() < super::SHARE * workers {
         net.run.poll()?;
-        cells = carve.descend(cells, level, level + 1, (depth, &room), &mut out);
+        cells = carve.descend_until(
+            cells,
+            level,
+            level + 1,
+            (depth, &room),
+            &mut out,
+            |l, c, r, runs| resolution.leaf(carve, l, c, r, runs),
+        );
         if room.is_full() {
             return Err(super::build::too_many());
         }
@@ -371,7 +482,15 @@ pub(super) fn streamed(
     let mut checked = Checked::read(net, &read().ok_or_else(lost)?, out, tracks)?;
 
     let parts = shared::each_of(1, net, of, cells.len(), &read, &|own, body, i| {
-        Checked::branch(own, body, level, depth, capacity, vec![cells[i].clone()])
+        Checked::branch(
+            own,
+            body,
+            level,
+            depth,
+            capacity,
+            vec![cells[i].clone()],
+            &resolution,
+        )
     })?;
     if parts.len() != cells.len() {
         return Err(unsupported("missing witness subtree"));
@@ -386,7 +505,14 @@ pub(super) fn streamed(
             removed += volume;
         }
     }
-    let wall = checked.cells.centers.all as f64 * side.powi(3);
+    let mut wall = 0.;
+    for (level, n) in checked.walls.into_iter().enumerate() {
+        if n != 0 {
+            let width = carve.size / (1u64 << level) as f64;
+            side = side.max(width);
+            wall += n as f64 * width.powi(3);
+        }
+    }
 
     Ok((checked.cells, side, removed, wall))
 }

@@ -38,23 +38,21 @@ pub(super) struct Track {
     pub shown: bool,
 }
 
-/// What each edge of `body` spans, the least first: of an edge between two vertices how far apart
+/// What each edge of `body` spans: of an edge between two vertices how far apart
 /// they are, of one that closes on itself its length over π, the diameter of a circle that long. A
 /// seam counts: it spans a face that has no other edge across it, as a disc's rim.
-pub(super) fn spans(body: &Brep) -> Vec<f64> {
-    let mut all: Vec<f64> = (body.edge_ids())
+pub(super) fn spans(body: &Brep) -> impl Iterator<Item = (crate::topo::EdgeId, f64)> + '_ {
+    body.edge_ids()
         .filter(|&e| body.edge(e).curve.is_some())
         .map(|e| {
             let edge = body.edge(e);
-            if edge.start == edge.end {
+            let span = if edge.start == edge.end {
                 measure::edge_length(body, e) / std::f64::consts::PI
             } else {
                 (body.vertex(edge.start).point).dist(body.vertex(edge.end).point)
-            }
+            };
+            (e, span)
         })
-        .collect();
-    all.sort_unstable_by(f64::total_cmp);
-    all
 }
 
 impl Stock<'_> {

@@ -1012,7 +1012,10 @@ fn bore(body: &Brep, d: V) -> Option<(crate::math::Frame, f64, f64)> {
 }
 
 fn event_side(body: &Brep) -> crate::Result<f64> {
-    let Some(&span) = super::tracks::spans(body).first() else {
+    let Some(span) = super::tracks::spans(body)
+        .map(|(_, s)| s)
+        .min_by(f64::total_cmp)
+    else {
         return Err(crate::Error::Unsupported(
             "a sweep with no edge span".into(),
         ));
