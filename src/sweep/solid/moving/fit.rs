@@ -192,6 +192,10 @@ pub(in crate::sweep::solid) fn with_seam(
     if !ruled {
         ys = through(ys, sites.iter().map(|q| q.y));
     }
+    // Keep the interpolating fit whenever it converges. Changing even
+    // one control beside a fold can disturb a ruling along the surface.
+    let mut initial = (!folds.is_empty() && seam.is_none()).then(|| (xs.clone(), ys.clone()));
+    let mut align = false;
     let mut known = Known {
         map: many,
         at: HashMap::default(),
@@ -214,7 +218,11 @@ pub(in crate::sweep::solid) fn with_seam(
             grid_with(&|q| known.get(q), &xs, &ys, Some(&row.ctrl))?
         } else {
             let grid = grid(&|q| known.get(q), &xs, &ys)?;
-            corner_folds(grid, &xs, &ys, folds)?
+            if align {
+                corner_folds(grid, &xs, &ys, folds)?
+            } else {
+                grid
+            }
         };
         // The most a line's spans reach either way: what the map does there is what is read on it.
         let wide = |a: &[f64], i: usize| {
@@ -299,6 +307,7 @@ pub(in crate::sweep::solid) fn with_seam(
             let x = inward(q.x, step.x, (lo.x, hi.x));
             Some((q, Vec2::new(x, inward(q.y, step.y, (lo.y, hi.y))), off))
         });
+        let mut missed_fold = false;
         for (q, w, off) in own.chain(folded) {
             // The spans beside the site each way: a drop the solve reaches outside them is
             // another's, the site no drop of the map's.
@@ -312,6 +321,7 @@ pub(in crate::sweep::solid) fn with_seam(
             if off <= SHEET_FIT || w.x < xa || w.x > xb || w.y < ya || w.y > yb {
                 continue;
             }
+            missed_fold = true;
             let beside = |lines: &[f64], x: f64, bad: &mut [f64]| {
                 let i = lines.partition_point(|&l| l < x);
                 for k in [i.wrapping_sub(1), i] {
@@ -332,10 +342,19 @@ pub(in crate::sweep::solid) fn with_seam(
         let before = (xs.len(), ys.len());
         xs = refine(&xs, &bad_x);
         ys = refine(&ys, &bad_y);
-        if before == (xs.len(), ys.len()) {
-            break;
-        }
-        if xs.len() > MOST || ys.len() > 1025 || xs.len() * ys.len() > 1 << 18 {
+        if before == (xs.len(), ys.len())
+            || xs.len() > MOST
+            || ys.len() > 1025
+            || xs.len() * ys.len() > 1 << 18
+        {
+            // At the spacing limit, derivatives from nearly coincident
+            // controls can already have lost their direction. Restart
+            // once on the original grid, reusing the same map samples.
+            if missed_fold && let Some(lines) = initial.take() {
+                (xs, ys) = lines;
+                align = true;
+                continue;
+            }
             break;
         }
     }
@@ -932,6 +951,48 @@ mod tests {
             }
             for y in [0., 1f64.next_down()] {
                 assert!(s.d1(x, y).2.dist(Vec3::Y * x) < crate::tol::ANGULAR);
+            }
+        }
+    }
+
+    #[test]
+    fn a_corner_fold_that_refines_keeps_its_interpolation_sites() {
+        // At the origin both tangents are X. The sixth power gives
+        // the initial quintic a small slope error. Both moving a
+        // control and refining can resolve it, but only refinement
+        // keeps every point of the original grid.
+        let map = |q: Vec2| {
+            let (u, v) = (q.x, q.y);
+            Point3::new(u + v, u * u + 1e-4 * u.powi(6), v * v)
+        };
+        let xs: Vec<_> = (0..=SPANS).map(|i| i as f64 / SPANS as f64).collect();
+        let ys = [0., 0.25, 0.5, 0.75, 1.];
+        let tip = Vec2::ZERO;
+        let first = grid(&map, &xs, &ys).unwrap();
+        assert!(fold(&first, tip).unwrap().1 > SHEET_FIT);
+        let held = corner_folds(first, &xs, &ys, &[tip]).unwrap();
+        assert!(fold(&held, tip).unwrap().1 <= SHEET_FIT);
+        let fit = surface_by(
+            &map,
+            &|qs| qs.iter().copied().map(map).collect(),
+            tip,
+            Vec2::new(1., 1.),
+            1.,
+            &|_, _| true,
+            &[tip],
+            &[],
+            &[tip],
+            &|_| None,
+        )
+        .unwrap();
+        let Surface::Nurbs(s) = fit else {
+            panic!("expected a curved sheet")
+        };
+        assert!(fold(&s, tip).unwrap().1 <= SHEET_FIT);
+        assert!(s.counts().0 > xs.len());
+        for x in xs {
+            for y in ys {
+                assert!(s.eval(x, y).dist(map(Vec2::new(x, y))) < 1e-13);
             }
         }
     }
