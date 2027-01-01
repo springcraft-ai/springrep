@@ -62,6 +62,24 @@ fn a_ball_slid_along_a_line_is_a_capsule() {
     );
 }
 
+#[test]
+fn a_notched_ball_slides_with_its_silhouette_through_the_original_poles() {
+    let radius = 0.6;
+    let ball = sphere(&Frame::WORLD, radius, "ball").unwrap();
+    let at = Frame::WORLD.translated(Vec3::new(0.18, 0.18, 0.18));
+    let cut = block(&at, Vec3::new(1., 1., 0.95), "cut").unwrap();
+    let mut body = crate::boolean::difference(&ball, &cut).unwrap();
+    let d = Vec3::new(0.6, 0.3, 0.);
+    // The cut removes only leading ends of chords parallel to d.
+    // Each surviving chord grows by |d| over the full circular shadow.
+    let want = measure::volume(&body) + PI * radius * radius * d.norm();
+    let turn = crate::math::Transform::rotation(Vec3::ZERO, Vec3::new(1., 2., 2.) / 3., -1.13);
+    body.transform(&crate::math::Transform::translation(Vec3::X * 4.5).then(&turn));
+    let swept = solid(&body, &Motion::Slide(turn.vector(d)), "sw").unwrap();
+    assert_eq!(check::check(&swept), []);
+    assert!(rel(measure::volume(&swept), want) < 1e-8);
+}
+
 // A convex body slid by `d` sweeps its own volume and the prism of its shadow along `d`: for the
 // unit cube the shadow along a unit `u` has area |u.x| + |u.y| + |u.z|, so the volume is
 // 1 + |d.x| + |d.y| + |d.z|.

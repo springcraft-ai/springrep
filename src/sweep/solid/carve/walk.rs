@@ -1448,12 +1448,25 @@ impl<'a> Net<'a> {
                 continue;
             };
             let Some(f) = self.face_of(s) else { continue };
-            // On a whole sphere there is no trim beyond which to
-            // place the pole. Make the grazing circle the equator:
-            // its entire exposed hemisphere then has one latitude
-            // range and the rim stays clear of both poles.
-            if self.faces.len() == 1
-                && self.faces[f].edges.is_empty()
+            // If no trim reaches the exposed hemisphere, draw its
+            // grazing circle on the equator. It can otherwise pass
+            // through both chart poles. Test the ends, knot corners
+            // and extrema of the trim's projection onto the cap axis.
+            let clear = self.faces[f].edges.iter().all(|&e| {
+                let ed = &self.edges[e];
+                let (a, b) = ed.range;
+                let slack = body.edge_tolerance(ed.id).max(tol::LINEAR);
+                let knots = match &ed.curve {
+                    Curve::Nurbs(c) => c.knots(),
+                    c => c.spline().map_or(&[][..], |s| s.knots()),
+                };
+                [a, b]
+                    .into_iter()
+                    .chain(knots.iter().copied().filter(|&q| a < q && q < b))
+                    .chain(ed.curve.extremes(w, a, b))
+                    .all(|q| (ed.curve.eval(q) - o).dot(w) < -slack)
+            });
+            if clear
                 && *out > 0.
                 && let Ok(frame) = Frame::from_axis(o, w)
                 && let SheetMap::Cap {
@@ -1479,7 +1492,7 @@ impl<'a> Net<'a> {
                 let q = o + p * r;
                 p.dot(w) >= 0.0 && (self.on_face(f, q) || pole(q))
             };
-            if !left(z) && !left(-z) {
+            if z.dot(w).abs() * r > tol::LINEAR && !left(z) && !left(-z) {
                 continue;
             }
             let mut best: Option<(f64, Vec3)> = None;
@@ -1521,7 +1534,20 @@ impl<'a> Net<'a> {
                     }
                 }
             }
-            let Some((_, p)) = best else { continue };
+            // Several arcs, or a spline trim, can bound a hole that
+            // no single circle describes. Try the mean direction of
+            // their midpoints, checking it against the trimmed face.
+            let hole = || {
+                let sum = self.faces[f].edges.iter().fold(Vec3::ZERO, |sum, &e| {
+                    let ed = &self.edges[e];
+                    sum + (ed.curve.eval((ed.range.0 + ed.range.1) * 0.5) - o)
+                });
+                let p = sum.unit()?;
+                (p.dot(w) * r > tol::LINEAR && !left(p)).then_some(p)
+            };
+            let Some(p) = best.map(|(_, p)| p).or_else(hole) else {
+                continue;
+            };
             // The seam away from `w`.
             let Ok(frame) = Frame::new(o, p, -w).or_else(|_| Frame::from_axis(o, p)) else {
                 continue;
