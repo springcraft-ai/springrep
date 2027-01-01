@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Filleting a rim of many arcs that meet at slight corners, as round the grip of a
+knob, is 3 to 35 times faster from 16 arcs up: 72 arcs took about seven seconds and
+take 0.4. `check` searched each arc's round against every other's, and fitted the
+curves their whole tori meet in, where the rounds themselves lie far apart. Checking
+such a solid by itself is faster likewise.
+
 A fillet or chamfer runs on where both of its edge's faces give way at one vertex
 to planes or cylinders tangent to them, as along the top of a block whose end has
 its edges rounded, down the crease between two of the rounds. A smaller fillet
