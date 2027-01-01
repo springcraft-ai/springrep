@@ -1198,6 +1198,27 @@ impl<'a> Net<'a> {
                     }
                 }
             }
+            if faces[fa].held
+                && faces[fb].held
+                && !flows
+                && !whole_caps
+                && let (crate::sweep::Motion::Turn { origin, axis, .. }, Curve::Circle(c)) =
+                    (carve.motion, curve)
+                && let Some(k) = axis.unit()
+            {
+                // Bound the displacement of the entire rim relative
+                // to rotation about its own normal, at every angle.
+                let chord = (k - c.frame.z).norm().min((k + c.frame.z).norm());
+                let offset = (c.frame.origin - *origin).cross(k).norm();
+                flows = [fa, fb]
+                    .into_iter()
+                    .any(|f| matches!(faces[f].surface, Surface::Plane(_)))
+                    && [fa, fb].into_iter().any(|f| {
+                        matches!(faces[f].surface, Surface::Cylinder(_) | Surface::Cone(_))
+                    })
+                    && chord <= tol::ANGULAR
+                    && 2. * (offset + c.radius * chord) <= crate::sweep::solid::grazing::FIT;
+            }
             if faces[fa].held && faces[fb].held && !flows && !whole_caps {
                 return Err(unsupported(
                     "an edge that slides along itself, between two faces held in their own surfaces",
@@ -1760,9 +1781,65 @@ impl Net<'_> {
         }
         self.spread(todo, crew)?;
 
+        self.circular_rims(crew)?;
         self.radial_starts(crew)?;
         self.discover_charts(crew)
     }
+    // An arc carried along its own circle can close without a
+    // vertex event. Only seed a complete orbit; the finite contact
+    // test still applies at every point followed from this seed.
+    fn circular_rims(&mut self, crew: &Crew) -> Result<()> {
+        let crate::sweep::Motion::Turn { from, to, .. } = *self.carve.motion else {
+            return Ok(());
+        };
+        for i in 0..self.slid.len() {
+            let e = self.slid[i][0];
+            let ed = &self.edges[e];
+            let Curve::Circle(c) = &ed.curve else {
+                continue;
+            };
+            if !ed.closed && (to - from).abs() + (ed.range.1 - ed.range.0) < std::f64::consts::TAU {
+                continue;
+            }
+            let Some(f) = ed.faces.into_iter().find(|&f| {
+                matches!(
+                    self.faces[f].surface,
+                    Surface::Cylinder(_) | Surface::Cone(_)
+                )
+            }) else {
+                continue;
+            };
+            let Some(s) = self.cap_sheet(f, 0.) else {
+                continue;
+            };
+            let sys = Sys::On(s, Con::Side(e));
+            if self.curves.iter().any(|c| c.sys == sys) {
+                continue;
+            }
+            let y = ed.curve.eval(0.5 * (ed.range.0 + ed.range.1));
+            // An interior contact of the same held face sweeps a
+            // neighbourhood across the entire latitude in one turn.
+            // A trim there cannot divide that face.
+            if self.full_cycle() {
+                let across = c.frame.origin * 2. - y;
+                let (faces, edges) = self.parts(across, SAME);
+                if edges.is_empty() && faces.contains(&f) && self.on_face(f, across) {
+                    continue;
+                }
+            }
+            let Some(q) = self.inverse(s, 0., y, None) else {
+                continue;
+            };
+            let Some(z) = self.node(sys, [q, q]) else {
+                continue;
+            };
+            if self.flanks(sys, &z).is_some() && self.hidden(sys, z.p)?.is_none() {
+                self.seed(sys, z, crew)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_events(&mut self, tracks: &[Track], crew: &Crew) -> Result<()> {
         self.follow_tracks(tracks, crew)?;
         self.axial_caps(crew)?;
