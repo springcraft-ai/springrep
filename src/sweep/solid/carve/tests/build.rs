@@ -2844,22 +2844,29 @@ mod event_tests {
         let mut middle = notch;
         middle.transform(&crate::math::Transform::translation(-V::Z));
         let mut split = crate::boolean::difference(&stock, &middle).unwrap();
-        split.transform(&t);
-        for (input, to, height, ledges) in [
-            (&body, PI / 2., 0.4, 0.),
-            (&body, -PI / 2., 0.4, 0.),
-            (&split, PI / 2., 0.95, 2.),
+        let inclined = crate::math::Transform::rotation(V::ZERO, V::new(1., 2., 2.) / 3., -1.13);
+        split.transform(&inclined);
+        for (input, axis, to, height, ledges) in [
+            (&body, t.vector(V::Z), PI / 2., 0.4, 0.),
+            (&body, t.vector(V::Z), -PI / 2., 0.4, 0.),
+            (&split, inclined.vector(V::Z), PI / 2., 0.95, 2.),
         ] {
             let volume = PI - height * missing;
             let skin = area + height * (0.4 + q * angle - PI * radius / 2.) + ledges * missing;
             let turn = Motion::Turn {
                 origin: V::ZERO,
-                axis: t.vector(V::Z),
+                axis,
                 from: 0.,
                 to,
             };
             let part = replay(&Ctx::NONE, input, &turn).unwrap();
             sound(&part);
+            assert_eq!(
+                part.face_ids()
+                    .filter(|&f| matches!(part.face(f).surface, Surface::Cylinder(_)))
+                    .count(),
+                2
+            );
             assert!((measure::volume(&part) / volume - 1.).abs() < tol::ANGULAR);
             assert!((measure::area(&part) / skin - 1.).abs() < tol::ANGULAR);
             check_intersections(&part, input, &turn, measure::volume(input));
