@@ -354,6 +354,21 @@ impl Net<'_> {
     /// so where it lies on them at both it does between them.
     fn rides(&self, p: Point3, (x, y): (f64, f64)) -> bool {
         self.slid.iter().any(|own| {
+            // Two endpoints on a circular trim may straddle its
+            // missing arc. Bound the unwrapped interval instead.
+            if let crate::sweep::Motion::Turn { from, to, .. } = *self.carve.motion
+                && matches!(self.edges[own[0]].curve, Curve::Circle(_))
+            {
+                let q = self.carve.pose((x + y) * 0.5).inverse().point(p);
+                let half = (y - x).abs() * (to - from).abs() / 2.;
+                return own.iter().any(|&e| {
+                    let ed = &self.edges[e];
+                    let (lo, hi) = ed.range;
+                    let t = ed.curve.project(q, lo, hi);
+                    (ed.closed || (t - half >= lo && t + half <= hi))
+                        && ed.curve.eval(t).dist(q) <= tol::LINEAR
+                });
+            }
             [x, y].into_iter().all(|t| {
                 let b = self.carve.pose(t).inverse().point(p);
                 own.iter().any(|&e| {
