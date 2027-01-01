@@ -1848,7 +1848,8 @@ C², but only at the second across a section where they are C¹: along a closed 
 whole, 4096 samples still missed it. The sections turn with the chain's tangent and the faces'
 normals, so lose a derivative more than the chain and the faces do. A segment whose fit, from 64
 sections on, falls too slowly for its last fall carried on to the last count to reach the tolerance
-is given up early and cut wherever they fall below C²: where a contact crosses a knot line of its
+is given up early, and one that has not reached it by 512 sections is given up there, and cut
+wherever they fall below C²: where a contact crosses a knot line of its
 face along which the surface is less than C³, found by bisection between even steps along the
 segment; and, where the blend's parameter is the chain's own, at each knot where an edge's own curve
 is less than C³ (a closed outline drawn as a periodic cubic, C² at every knot), and where an edge
@@ -1858,7 +1859,13 @@ path's, whatever the chain's tangent, and the chain's knots kink none. A wall ex
 and standing square to a flat top has its contact cross its knot lines where the rim does. With the
 sections square to the centres' path, which passes through the chain's point and does not turn with
 its tangent, an edge is cut only where it is less than C². A cut within a hundred tolerances of
-another gives way to it, so no face is a sliver. A segment whose fit falls fast enough stays whole,
+another gives way to it, so no face is a sliver. The pieces are joined into one face, each falling
+at the third order or better, and between two knots take 16 to 256 sections. Fitted whole at the
+second order the same segment can just make 4096, and the blend's edges then have as many knots,
+which every boolean after samples span by span: a 1 mm round along a boss between two cubics of 10
+control points each had 4,250 where it has about 430. A segment given up at 512 sections whose
+pieces do not fit, or do not join, is fitted whole after all, with as many as it takes. A segment
+whose fit falls fast enough stays whole,
 so a spline of many small jumps (an offset fitted to a tenth of the tolerance) does not make a face
 of each piece; nor is a blend that gives way to a known pipe cut, its fit only placing the contacts.
 A prism on a closed periodic cubic of ten pieces, its rim rounded 1, makes ten faces, each fitted in

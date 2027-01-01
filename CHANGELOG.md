@@ -157,6 +157,12 @@ as the other traced again, without an error: along the axis of a disc twisted 12
 path 10 mm long, `section_area` gave half the area and `split` two unequal halves. Booleans of
 other surfaces that meet in closed loops so near each other lost them likewise.
 
+A fillet or chamfer along a wall extruded from a spline is fitted in pieces between the
+spline's knots where it would need more than 512 sections fitted whole. Its faces and edges
+then have hundreds of knots where they could have thousands, and every later operation on
+them is faster. Filleting the rim of a boss between two splines of 10 control points each
+took about 20 s and takes 4.
+
 ## 2.7.0
 
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to
