@@ -134,6 +134,31 @@ impl Net<'_> {
         Some(out)
     }
 
+    // At a radial extremum of a circular core the parallel and the
+    // meridian both use the direction from the core centre to the
+    // extremum. At the near extremum this points *through* the turn
+    // axis when the axis lies inside the core circle. The annulus
+    // then extends away from the core centre, and the exposed half
+    // of the meridian faces back towards it. Reverse both sides.
+    fn reversed_fold(&self, s: usize, y: Point3) -> bool {
+        let SheetMap::Graze {
+            surface: Surface::Torus(t),
+            form: ClosedForm::Meridian { .. },
+            ..
+        } = &self.sheets[s].map
+        else {
+            return false;
+        };
+        let Motion::Turn { origin, .. } = *self.carve.motion else {
+            return false;
+        };
+        let Some(k) = moving::level_turn(t, self.carve.motion) else {
+            return false;
+        };
+        let arm = (t.frame.origin - origin).cross(k);
+        self.full_cycle() && arm.norm() < t.major && arm.dot((y - t.frame.origin).cross(k)) < 0.
+    }
+
     /// Whether the wall on the sheet at `side` of curve `c`, of the two in `flanks`, lies on the left of
     /// the curve as its points run, at the middle of its step `k`.
     fn wall_left(&self, c: usize, flanks: &[usize], side: usize, k: usize) -> Option<bool> {
@@ -162,6 +187,9 @@ impl Net<'_> {
                 .carve
                 .pose(tau)
                 .vector(t.frame.z * u.dot(t.frame.z) - u);
+            if self.reversed_fold(s, y) {
+                inward = -inward;
+            }
             if let Sys::On(_, Con::Tau(end)) = sys
                 && u.dot(self.carve.motion.steady()?.at(center)) * (2. * end - 1.) < 0.
             {
@@ -201,9 +229,10 @@ impl Net<'_> {
             return self.crease_left(sheet, other, y, t, r[0].x);
         }
         if self.plane_owner(other)
-            && let Sys::On(_, Con::Par(v)) = sys
+            && let Sys::On(s, Con::Par(v)) = sys
         {
-            return Some(-v.sin() * r[0].x > 0.);
+            let (_, y) = self.sheets[s].generator(z.q[0])?;
+            return Some((-v.sin() * r[0].x > 0.) != self.reversed_fold(s, y));
         }
         if let (Some(f), Sys::On(..)) = (self.held_face(sheet), sys) {
             // What the held face covers lies to the side its own border's inside does.
