@@ -13,6 +13,10 @@ edges are fitted with splines. The independent check refines cells near
 the paths of short edges. Some sweeps still take longer, particularly
 when a small feature travels a long way.
 
+Measured volume and area can change for solids with torus faces. When an
+edge lies slightly off a ring torus, measurement now accounts for the gap
+as it projects the edge onto the face. This addresses part of #1093.
+
 Ray queries on solids with both analytic and spline faces now search the
 full spline patches. A ray could miss a fold beyond the triangles used to
 start the search.

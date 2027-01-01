@@ -1,3 +1,7 @@
+//! Integration over a face that covers a doubly periodic surface once.
+
+use super::*;
+
 // If all edges are seams, the face has no boundary on the periodic
 // surface. Determine its signed covering number in the parameter plane.
 // Choose one lift per vertex, then collapse the vertices to the same
@@ -64,7 +68,7 @@ fn period_degree(b: &Brep, f: FaceId, u: f64, v: f64) -> Option<i64> {
     matches!(twice, -2 | 2).then_some(twice / 2)
 }
 
-fn full_period<const K: usize>(
+pub(super) fn full_period<const K: usize>(
     b: &Brep,
     f: FaceId,
     inner_v: bool,
@@ -170,7 +174,8 @@ fn a_closed_periodic_face_with_a_bowed_seam_keeps_its_flux() {
         assert!((face_area(&b, face) - area).abs() < 1e-12 * area);
         assert!(face_centroid(&b, face).norm() < 1e-12);
         assert!(
-            (face_moments_anew(&b, face, Vec3::ZERO, major, None)[0] - vol).abs() < 1e-12 * vol.abs()
+            (face_moments_anew(&b, face, Vec3::ZERO, major, None)[0] - vol).abs()
+                < 1e-12 * vol.abs()
         );
     }
 }
