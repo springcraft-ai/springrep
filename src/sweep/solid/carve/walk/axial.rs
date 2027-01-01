@@ -29,7 +29,6 @@ impl Net<'_> {
         let travel = (to - from).abs();
         if self.cycle.is_some()
             || travel >= std::f64::consts::PI
-            || self.charts.iter().any(Option::is_some)
             || !self
                 .edges
                 .iter()
@@ -85,10 +84,36 @@ impl Net<'_> {
         {
             return None;
         }
+        // A cut across the middle can leave two intervals on one
+        // ruling in an existing chart. Repartition only whole groups;
+        // no strip outside the cycle may depend on a changed lift.
+        for (s, chart) in self.charts.iter().enumerate() {
+            if let Some((h, _, _)) = chart
+                && strips.contains(&s) != strips.contains(h)
+            {
+                return None;
+            }
+        }
+        // Verify one cycle, including both ends of split generators.
+        // A mere count of longitudes would also admit two almost
+        // coincident starts pointing to the same successor.
+        let sense = (to - from).signum();
+        let first = starts[0];
+        let phase = |p: Vec3| {
+            (sense * k.dot(first.cross(p)))
+                .atan2(first.dot(p))
+                .rem_euclid(std::f64::consts::TAU)
+        };
+        starts.sort_by(|&a, &b| phase(a).total_cmp(&phase(b)));
         for &s in &strips {
             let sh = &self.sheets[s];
-            let end = arm(sh.point(sh.hi)?);
-            if starts.iter().filter(|p| p.dist(end) <= FIT).count() != 1 {
+            let start = arm(sh.point(sh.lo)?);
+            let i = starts.iter().position(|p| p.dist(start) <= FIT)?;
+            let next = starts[(i + 1) % starts.len()];
+            if arm(sh.point(Vec2::new(sh.lo.x, sh.hi.y))?).dist(starts[i]) > FIT
+                || arm(sh.point(Vec2::new(sh.hi.x, sh.lo.y))?).dist(next) > FIT
+                || arm(sh.point(sh.hi)?).dist(next) > FIT
+            {
                 return None;
             }
         }
@@ -393,6 +418,12 @@ impl Net<'_> {
         let Some(Outer { axis: k, strips }) = self.outer.take() else {
             return Ok(());
         };
+        // Tracing used the finite intervals. Choose the periodic
+        // chart afresh, with a generator spanning every member.
+        for &s in &strips {
+            self.charts[s] = None;
+            self.members.remove(&s);
+        }
         self.common_charts(Some(&strips));
         let home = self.home(strips[0]);
         if !strips.iter().all(|&s| self.home(s) == home) {
