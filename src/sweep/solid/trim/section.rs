@@ -375,16 +375,17 @@ impl<'a> Shape<'a> {
     /// The shape of `body`: a body of revolution, a convex polyhedron or a right prism of
     /// straight sides in closed form, any other solid by its mesh; `None` where it has none.
     pub(crate) fn of(body: &'a Brep) -> Option<Shape<'a>> {
+        Self::closed_form(body).or_else(|| Body::of(body).map(|b| Shape::Meshed(Box::new(b))))
+    }
+
+    pub(crate) fn closed_form(body: &'a Brep) -> Option<Shape<'a>> {
         if let Some(s) = Section::of(body) {
             return Some(Shape::Revolved(s));
         }
         if let Some(planes) = convex(body) {
             return Some(Shape::Convex(planes));
         }
-        if let Some(prism) = prism(body, None) {
-            return Some(Shape::Prism(prism));
-        }
-        Body::of(body).map(|b| Shape::Meshed(Box::new(b)))
+        prism(body, None).map(Shape::Prism)
     }
 
     /// How deep `p` lies in the body, positive inside. In closed form it is, inside, the distance

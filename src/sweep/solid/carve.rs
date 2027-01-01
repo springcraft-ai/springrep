@@ -381,6 +381,35 @@ impl<'a> Carve<'a> {
             Some(parts) => parts,
             None => Body::of(body)?,
         };
+        Self::from_parts(body, motion, shape, parts)
+    }
+
+    /// Build workers with the same input mesh, even for a closed-form depth
+    /// function: the search for which part holds a foot still needs the mesh.
+    fn workers(
+        &self,
+        body: &'a Brep,
+        motion: &'a Motion,
+    ) -> impl Fn() -> Option<Self> + Sync + use<'a> {
+        let read = self.parts.siblings(body);
+        move || {
+            let Some(parts) = read() else {
+                return Self::new(body, motion);
+            };
+            let shape = match Shape::closed_form(body) {
+                Some(shape) => shape,
+                None => Shape::Meshed(Box::new(read()?)),
+            };
+            Self::from_parts(body, motion, shape, parts)
+        }
+    }
+
+    fn from_parts(
+        body: &'a Brep,
+        motion: &'a Motion,
+        shape: Shape<'a>,
+        parts: Body<'a>,
+    ) -> Option<Self> {
         let steady = motion.steady().map(|tw| (tw, motion.rate(0.0).0.inverse()));
         let bounds = motion.back_bounds();
         if steady.is_none() && bounds.is_none() {
