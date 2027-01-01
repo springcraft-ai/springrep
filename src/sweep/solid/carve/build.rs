@@ -133,6 +133,25 @@ impl Chart {
         ))
     }
 
+    // A common rigid turn transports both circles. The sum of the
+    // centre and two harmonic coefficient errors bounds their point
+    // separation at every angle, including on a trimmed arc.
+    fn meridian_fits(
+        circle: Frame,
+        frame: Frame,
+        radii: (f64, f64),
+        start: f64,
+        sense: f64,
+    ) -> bool {
+        let (major, minor) = radii;
+        let (sin, cos) = start.sin_cos();
+        let x = frame.x * cos + frame.z * sin;
+        let y = (frame.z * cos - frame.x * sin) * sense;
+        circle.origin.dist(frame.origin + frame.x * major)
+            + minor * (circle.x.dist(x) + circle.y.dist(y))
+            <= FIT
+    }
+
     fn edge(sh: &ExactSheet) -> Option<(Surface, Self)> {
         let SheetMap::Edge { curve } = &sh.map else {
             return None;
@@ -153,8 +172,9 @@ impl Chart {
             (Steady::Turn { axis, .. }, Curve::Line(l)) => l.dir.cross(*axis) == Vec3::ZERO,
             (Steady::Turn { origin, axis, .. }, Curve::Circle(c)) => {
                 let arm = c.frame.origin - *origin;
-                c.frame.z.dot(*axis) == 0.
-                    && c.frame.z.dot(arm) == 0.
+                let rounded = crate::sweep::solid::motion::ROUNDED;
+                c.frame.z.dot(*axis).abs() <= rounded
+                    && c.frame.z.dot(arm).abs() <= rounded * arm.norm()
                     && arm.cross(*axis).norm2() >= c.radius * c.radius
             }
             (Steady::Screw { .. }, _) => true,
@@ -163,7 +183,17 @@ impl Chart {
         let curve = curve.transformed(&steady.pose0());
         if simple {
             let sheet = steady.sheet(&curve, range, range).ok()?;
-            if sheet.affine && !matches!(sheet.surface, Surface::Nurbs(_)) {
+            let fits = match (&curve, &sheet.surface) {
+                (Curve::Circle(c), Surface::Torus(t)) => Self::meridian_fits(
+                    c.frame,
+                    t.frame,
+                    (t.major, t.minor),
+                    sheet.origin.y,
+                    sheet.across.y,
+                ),
+                _ => true,
+            };
+            if fits && sheet.affine && !matches!(sheet.surface, Surface::Nurbs(_)) {
                 return Some((
                     sheet.surface,
                     Self::Generator {
@@ -1724,17 +1754,9 @@ impl Chart {
             ..
         } = &sh.map
         {
-            // The grazing circle is fixed in body coordinates. Bound
-            // its discrepancy from the proposed meridian by the centre
-            // error plus the errors in the two harmonic coefficients.
-            // The same rigid turn transports both circles at all times.
-            let actual = pose.point(c.frame.origin + c.frame.z * sh.face_uv(Vec2::ZERO)?.y);
-            let (sin, cos) = start.sin_cos();
-            let x = frame.x * cos + frame.z * sin;
-            let y = (frame.z * cos - frame.x * sin) * sense;
-            let error = actual.dist(frame.origin + frame.x * major)
-                + minor * (pose.vector(c.frame.x).dist(x) + pose.vector(c.frame.y).dist(y));
-            if !error.is_finite() || error > FIT {
+            let mut actual = c.frame.transformed(&pose);
+            actual.origin = pose.point(c.frame.origin + c.frame.z * sh.face_uv(Vec2::ZERO)?.y);
+            if !Self::meridian_fits(actual, frame, (major, minor), start, sense) {
                 return None;
             }
         }
