@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [solid, contacts, reach, hard, notches]
+        suite: [solid, contacts, reach, paths, threads, hard, notches]
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain || rustup toolchain install
@@ -44,10 +44,20 @@ jobs:
       - if: matrix.suite == 'reach'
         run: |
           cargo test --release --locked --lib -- --ignored --test-threads=1 \
-            sweep::solid::carve::tests::build:: sweep::solid::carve::tests::hard:: \
-            --skip '::event_tests::' --skip '::carved_hard_cases::' --skip '::hard::hard_case' \
+            sweep::solid::carve::tests::build:: --skip '::event_tests::' \
             --skip a_carved_tumbling_slotted_rod_holds_the_rod_halfway \
             --skip an_end_circles_sweep_meets_the_rods_side_halfway
+      - if: matrix.suite == 'paths'
+        run: |
+          cargo test --release --locked --lib -- --ignored --test-threads=1 \
+            sweep::solid::carve::tests::hard:: \
+            --skip '::carved_hard_cases::' --skip '::hard::hard_case' \
+            --skip '::hard::a_carved_spiroid_worm_' --skip '::hard::a_carved_tumbling_thread_'
+      - if: matrix.suite == 'threads'
+        run: |
+          cargo test --release --locked --lib -- --ignored --test-threads=1 \
+            sweep::solid::carve::tests::hard::a_carved_spiroid_worm_ \
+            sweep::solid::carve::tests::hard::a_carved_tumbling_thread_
       - if: matrix.suite == 'hard'
         run: |
           cargo test --release --locked --lib sweep::solid::carve::tests::hard::carved_hard_cases:: \
