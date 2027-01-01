@@ -15,7 +15,7 @@ mod seams;
 #[cfg(test)]
 mod tests;
 mod whole;
-pub(in crate::sweep::solid) use whole::{diameter_turn, level_slide, level_turn, parallel_core};
+pub(in crate::sweep::solid) use whole::{diameter_turn, level_slide, level_turn};
 
 use super::funnel;
 use super::motion::{Motion, STILL};
