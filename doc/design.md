@@ -2856,6 +2856,21 @@ trims over the extent of the body. Chart seams and the poles used to draw a
 sphere can move even when the surface stays put. The resulting solid goes
 through the same occupancy check.
 
+The tracer can use one complete angular chart when a shorter turn already
+sweeps the same region. For a cylinder turned about a transverse axis,
+a half turn must exchange both complete end disks. The displacement of a
+disk is bounded by the displacement of its center plus its radius times the
+chord between the matched normals. The side interpolates the two rims.
+
+For a polygon extruded along the turn axis, every directed side must put
+the axis on the interior side. Each radius to a corner then lies in the
+section. Sort the outer corners by azimuth. Between consecutive corners,
+charge the radial shortfall and the length of any uncovered arc at the
+outer radius. Projecting both ends onto a common section and back costs
+twice the largest corner displacement. The total must fit within `FIT`.
+In both cases the tracer follows the source sheets around the chart and
+the independent check uses the original travel.
+
 ### Folds
 
 On a grazing sheet the velocity can run along the characteristic curve. The sheet then loses
@@ -2869,9 +2884,11 @@ whole body.
 
 Two equal and opposite turns about parallel axes carry the body along a circular arc
 without rotating it. A plane's offset then varies as a sinusoid plus a constant. If the
-offset changes but returns to its starting value in less than one turn, its extremum is
-halfway along the arc. Splitting there separates the coincident end caps. The same event
-search constructs each part, and the occupancy check tests their union over the full arc.
+offset changes but returns to its starting value in less than one turn, only the two
+ends reach that plane. Where the motion goes inward, the tracer puts both finite
+polygonal caps in one chart. After splitting at corners, it keeps one copy of each
+shared straight edge. A segment whose midpoint lies inside either cap can be removed
+only if the open segment stays on the same side of every trim line.
 
 ### The swept surfaces
 
