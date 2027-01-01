@@ -6,12 +6,9 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use super::{
-    Carve,
-    walk::{Followed, Job, Net, Sys},
-};
+use super::walk::{Followed, Job, Net, Sys};
 #[cfg(test)]
-use super::{Cells, Fine, Label, Outcome, Room, SHARE};
+use super::{Carve, Cells, Fine, Label, Outcome, Room, SHARE};
 #[cfg(test)]
 use crate::ctx::Ctx as Run;
 use crate::{Error, Result, math::Point3, sweep::Motion, threads, topo::Brep};
@@ -57,8 +54,9 @@ pub(super) fn each_of<S, T: Send>(
     };
     let (sheets, side) = (&net.sheets, net.side);
     if n > share {
+        let worker = net.carve.workers(body, motion);
         threads::spread(n / share, || {
-            if let Some(carve) = Carve::new(body, motion)
+            if let Some(carve) = worker()
                 && let Ok(net) = Net::new(run, &carve, body, sheets.clone(), side)
             {
                 work(&net);
@@ -277,6 +275,7 @@ pub(super) fn crewed<T>(
         changed: Condvar::new(),
     };
     let (run, sheets, side) = (net.run, net.sheets.clone(), net.side);
+    let worker = net.carve.workers(body, motion);
     let help = || {
         let mut ends = Ends(&crew, true);
         {
@@ -288,7 +287,7 @@ pub(super) fn crewed<T>(
                 return;
             }
         }
-        if let Some(carve) = Carve::new(body, motion)
+        if let Some(carve) = worker()
             && let Ok(net) = Net::new(run, &carve, body, sheets.clone(), side)
         {
             while let (o, Some(work)) = crew.next(crew.orders(), true, |_| false) {

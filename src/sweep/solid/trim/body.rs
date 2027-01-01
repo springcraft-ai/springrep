@@ -369,10 +369,16 @@ impl<'a> Body<'a> {
     /// Another reader of the mesh of `b`, where this one reads `b`: with rays, trim searches and
     /// hints of its own, as [`Body::of`] would make it, but for the mesh, which is the same.
     pub(crate) fn sibling(&self, b: &'a Brep) -> Option<Body<'a>> {
-        if !std::ptr::eq(self.b, b) {
-            return None;
+        self.siblings(b)()
+    }
+
+    /// Send the immutable mesh to workers without sharing this reader's search state.
+    pub(crate) fn siblings(&self, b: &'a Brep) -> impl Fn() -> Option<Body<'a>> + Sync + use<'a> {
+        let mesh = std::ptr::eq(self.b, b).then(|| Arc::clone(&self.mesh));
+        move || {
+            let mesh = mesh.as_ref()?;
+            Some(Self::read(b, Rays::new(b).ok()?, Arc::clone(mesh)))
         }
-        Some(Self::read(b, Rays::new(b).ok()?, Arc::clone(&self.mesh)))
     }
 
     fn read(b: &'a Brep, rays: Rays<'a>, mesh: Arc<SearchMesh>) -> Self {
