@@ -463,6 +463,12 @@ pub(super) fn streamed(
     let mut cells = vec![([0, 0, 0], vec![carve.span])];
     let mut level = 0;
     while level <= depth && !cells.is_empty() && cells.len() < super::SHARE * workers {
+        // At the first possible leaf level a small grid can finish
+        // entirely on the calling thread. Share it now if there is
+        // already a subtree for every worker.
+        if level >= resolution.background && cells.len() >= workers && workers > 1 {
+            break;
+        }
         net.run.poll()?;
         cells = carve.descend_until(
             cells,
