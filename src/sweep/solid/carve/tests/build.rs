@@ -3800,13 +3800,22 @@ mod event_tests {
         let (body, motion) = super::super::hard::case("rounded block / crossed / turned 37°");
         let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
         sound(&swept);
+        let volume = measure::volume(&body);
+        let mut refused = Vec::new();
         for t in [0., 0.3, 0.5] {
             let mut placed = body.clone();
             placed.transform(&motion.rate(t).0);
-            let common = crate::boolean::intersection(&swept, &placed).unwrap();
+            let common = match crate::boolean::intersection(&swept, &placed) {
+                Ok(common) => common,
+                Err(e) => {
+                    refused.push((t, e));
+                    continue;
+                }
+            };
             sound(&common);
-            assert!((measure::volume(&common) / measure::volume(&body) - 1.).abs() < 1e-7);
+            assert!((measure::volume(&common) / volume - 1.).abs() < 1e-7, "{t}");
         }
+        assert!(refused.is_empty(), "{refused:?}");
     }
 
     #[test]
