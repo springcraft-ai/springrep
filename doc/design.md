@@ -1072,6 +1072,17 @@ are merged last, as pieces. What face–face takes from the steps below it:
   settle there are left out on the same showing: a walk from one came back along the whole edge, the
   curve through its points did not fit, and the pair was then taken to meet in the edge alone
   without a look at anything else the trace had found.
+
+  A trace can still walk along a contact and fit no curve to it: seeds are kept beside one the
+  surfaces leave more slowly than a parabola, or at whose end another branch meets it. The trace
+  tells the branches no curve fits apart from the rest (`Found` in
+  [`march.rs`](../src/boolean/march.rs)). One whose every point belongs to the contact, in the band
+  about it or with the surfaces within `LINEAR` of each other all the way across from the edge to
+  it, is the contact; it is left out, with any curve or crossing found in that noise alone, and the
+  rest of the trace stands (`beside_contacts`). One that leaves the contact is an error, since it
+  can be a crossing. The checker does not see a crossing that is missed: a loop inside both faces
+  meets no edge, and without it the plane tangent to a face along its side left the hump the face
+  raises through it, a sound solid of the wrong volume.
 - **Facts from the operation.** A caller may hand the boolean what its construction makes true
   ([`Facts`](../src/topo/facts.rs)): an edge of one input that lies on a face of the other. The
   boolean checks each at the edge's ends and quarter points against `LINEAR`, and an untrue fact is
