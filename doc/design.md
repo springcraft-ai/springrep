@@ -527,6 +527,16 @@ open. A ball turned one radian about a line through it was built as two hemisphe
 of torus, which pass through each other beyond the axis along an arc between the two points the axis
 pierces: the check refuses it, and the sweep is built in parts.
 
+A face on a spline is paired by a box of its own, not its whole surface's: a cut may leave many
+small faces on one large wall, as a plane along the axis of a tube twisted for many turns leaves one
+for each half turn, and each would be searched against every other. Each edge of the face is boxed
+over sixteen stretches, each box let out by ten times the edge's tolerance. Every boundary point
+lies on one of the surface's patches whose box meets one of those, so the parameters of the whole
+boundary, and of the face inside it, lie in the range of the patches so met, a periodic parameter
+taken whole; the face's box is that of the edges and of every patch in the range. No sampled outline
+enters the argument. Where the surface has a pole at an end, which a face can reach with no edge
+there, or an edge meets no patch, the face keeps the box of its whole surface.
+
 Faces that share an edge are searched before a ray is believed, in the same two ways: no edge of
 one that the other does not share may meet the other face, and no stretch of the surfaces' curves
 may lie inside both. Two flat faces with straight edges are told apart outright where every vertex
@@ -671,7 +681,11 @@ contact:
   makes one in a disk closed over the axis where the profile runs on from that point off the axis.
 - **Sheets and solids.** Faces joined through partners are a sheet; sheets joined through shared
   edges or vertices are one solid, whose first `Solid::outer` shells are outer sheets and the rest
-  voids.
+  voids. A sheet no thicker on average than ten times `LINEAR`, or whose every face is that narrow,
+  is left out. One with a spline face, dear to integrate, is first held to bounds that cost little
+  (`plainly_thick`): an area no less than each spline face's from its patches' control points, and
+  each face's vector area, which its area is no less than. Where they show it ten times too thick,
+  as they do each piece of a cut twisted tube, nothing is integrated.
 
 [`measure::betti`](../src/measure.rs) gives the point set's Betti numbers. Resolving each contact
 into the manifold boundary of the interior gives a surface `M`, so χ(X) = χ(B) − χ(M)/2, `B` the
@@ -1072,6 +1086,19 @@ are merged last, as pieces. What face–face takes from the steps below it:
   settle there are left out on the same showing: a walk from one came back along the whole edge, the
   curve through its points did not fit, and the pair was then taken to meet in the edge alone
   without a look at anything else the trace had found.
+
+  A trace can still walk along a contact and fit no curve to it: seeds are kept beside one the
+  surfaces leave more slowly than a parabola, or at whose end another branch meets it. The trace
+  tells the branches no curve fits apart from the rest (`Found` in
+  [`march.rs`](../src/boolean/march.rs)). A point belongs to the contact in the band about it, or
+  with the surfaces within `LINEAR` of each other all the way across from the edge to it. A branch
+  that has such a point, and whose other points are where the surfaces stand more than `LINEAR`
+  apart, is the contact, walked on to where the walk left both surfaces; it is left out, with any
+  curve or crossing found in that noise alone, and the rest of the trace stands
+  (`beside_contacts`). One that follows the surfaces' meeting out of the contact is an error, since
+  it can be a crossing. The checker does not see a crossing that is missed: a loop inside both faces
+  meets no edge, and without it the plane tangent to a face along its side left the hump the face
+  raises through it, a sound solid of the wrong volume.
 - **Facts from the operation.** A caller may hand the boolean what its construction makes true
   ([`Facts`](../src/topo/facts.rs)): an edge of one input that lies on a face of the other. The
   boolean checks each at the edge's ends and quarter points against `LINEAR`, and an untrue fact is

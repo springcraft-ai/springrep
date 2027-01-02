@@ -893,6 +893,65 @@ fn a_branch_is_traced_both_ways_from_a_seed_in_its_middle() {
     assert!(p.z * q.z < 0.0);
 }
 
+// The plane z = 0 and a contact along the y axis, whose noise reaches 1e-3 either side.
+#[test]
+fn a_branch_no_curve_fits_is_an_error_unless_it_is_the_contact() {
+    let noise = |p: Point3| p.x.abs() <= 1e-3;
+    // The surfaces meet where z = 0.
+    let met = |p: Point3| p.z == 0.0;
+    let curve = |x0: f64, x1: f64| ssi::SsiCurve {
+        curve: Curve::Line(crate::geom::Line {
+            origin: Vec3::new(x0, 0.0, 0.0),
+            dir: Vec3::new(x1 - x0, 1.0, 0.0).unit().unwrap(),
+        }),
+        range: (0.0, 1.0),
+        closed: false,
+        tangent: false,
+    };
+    let lost = |x1: f64| ssi::Lost {
+        points: vec![Vec3::new(1e-4, 0.0, 0.0), Vec3::new(x1, 1.0, 0.0)],
+        why: Error::Numerical(format!("to {x1}")),
+    };
+    // A curve along the contact, one that leaves it and one off it, and a point of each kind: on
+    // the contact alone, on it where the second curve starts, and off it.
+    let found = || Ssi::Curves {
+        curves: vec![curve(1e-4, -1e-4), curve(0.0, 1.0), curve(2.0, 2.0)],
+        points: vec![
+            Vec3::new(0.0, 0.5, 0.0),
+            Vec3::ZERO,
+            Vec3::new(3.0, 0.0, 0.0),
+        ],
+    };
+    let left = |lost: Vec<ssi::Lost>| {
+        beside_contacts(found(), lost, noise, met).map(|r| match r {
+            Ssi::Curves { curves, points } => (
+                curves
+                    .iter()
+                    .map(|c| c.curve.eval(0.0).x)
+                    .collect::<Vec<_>>(),
+                points.iter().map(|p| p.x).collect::<Vec<_>>(),
+            ),
+            Ssi::Coincident => unreachable!(),
+        })
+    };
+    // Nothing lost, all is kept as it was found.
+    let all = (vec![1e-4, 0.0, 2.0], vec![0.0, 0.0, 3.0]);
+    assert_eq!(left(vec![]), Ok(all));
+    // The contact lost: what else was found is kept, without the noise.
+    let rest = (vec![0.0, 2.0], vec![0.0, 3.0]);
+    assert_eq!(left(vec![lost(-5e-4), lost(1e-4)]), Ok(rest.clone()));
+    // A branch lost that leaves the contact is the error, though the contact was lost before it.
+    let why = Err(Error::Numerical("to 0.1".into()));
+    assert_eq!(left(vec![lost(1e-4), lost(0.1)]), why);
+    // A walk that leaves the contact off the surfaces follows no meeting of theirs out of it.
+    let mut adrift = lost(0.1);
+    adrift.points[1].z = 1e-3;
+    assert_eq!(left(vec![adrift.clone()]), Ok(rest.clone()));
+    // One that is nowhere of the contact is an error, on the surfaces or off them.
+    adrift.points[0] = Vec3::new(0.05, 0.0, 1e-3);
+    assert_eq!(left(vec![adrift]), Err(Error::Numerical("to 0.1".into())));
+}
+
 #[test]
 fn solids_apart_from_the_other_input_pass_through() {
     let a = block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
@@ -2088,6 +2147,69 @@ fn ruling_out_far_pairs_leaves_every_result_as_it_was() {
             let (with, without) = (run(true), run(false));
             assert_eq!(with.face_count(), without.face_count(), "{op:?}");
             assert_eq!(measure::volume(&with), measure::volume(&without), "{op:?}");
+        }
+    }
+}
+
+/// A tube twisted for many turns and cut along its axis falls into a sheet for each half turn, and
+/// none of their spline faces is integrated to tell that the sheet is not a sliver: bounds on its
+/// areas show it. Bounds show no more than the integrals do, so a slab as thin as a sliver is left
+/// to them, and the bounds hold what they bound.
+#[test]
+fn a_sheet_far_thicker_than_a_sliver_is_told_by_bounds_alone() {
+    let path = Curve::Line(Line {
+        origin: Vec3::ZERO,
+        dir: Vec3::Z,
+    });
+    let disc = Profile::circle(Vec2::new(1.5, 0.0), 1.0);
+    let (turns, pitch) = (3.0, 0.625);
+    let (len, twist) = (turns * pitch, turns * TAU);
+    let tube =
+        crate::sweep::along_curve(&disc, &Frame::WORLD, &path, (0.0, len), twist, "t").unwrap();
+    let (half, _) = split(&tube, Vec3::Z * (0.5 * len), Vec3::X).unwrap();
+    let splines = |b: &Brep| -> Vec<FaceId> {
+        (b.face_ids())
+            .filter(|&f| matches!(b.face(f).surface, Surface::Nurbs(_)))
+            .collect()
+    };
+    let walls = splines(&half);
+    assert!(walls.len() >= 3, "{} faces", walls.len());
+    for &f in &walls {
+        assert!(half.memo(f).integrals.lock().unwrap().is_none(), "{f:?}");
+    }
+    let shown = |b: &Brep, s: SolidId| {
+        sew::plainly_thick(
+            &Ctx::NONE,
+            b,
+            &b.solid_faces(s),
+            measure::solid_volume(b, s),
+        )
+        .unwrap()
+    };
+    for s in half.solid_ids() {
+        assert!(shown(&half, s));
+    }
+    let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let slab = |h: f64| {
+        let heights = vec![vec![h; 4]; 4];
+        crate::primitive::slab(&Frame::WORLD, [2.0, 3.0], (&knots, &knots), &heights, "s").unwrap()
+    };
+    let (thin, thick) = (slab(8e-7), slab(1e-2));
+    for (b, want) in [(&thin, false), (&thick, true)] {
+        assert_eq!(shown(b, b.solid_ids().next().unwrap()), want);
+    }
+    for b in [&half, &thin, &thick] {
+        for f in splines(b) {
+            let Surface::Nurbs(n) = &b.face(f).surface else {
+                unreachable!()
+            };
+            let (most, area) = (
+                measure::spline_area_bound(b, f, n).unwrap(),
+                measure::face_area(b, f),
+            );
+            assert!(area <= most && most <= 1e3 * area, "{area} {most}");
+            let flat = measure::face_vector_area_in(&Ctx::NONE, b, f).unwrap();
+            assert!(flat.norm() <= area * (1.0 + 1e-6), "{area} {flat:?}");
         }
     }
 }
