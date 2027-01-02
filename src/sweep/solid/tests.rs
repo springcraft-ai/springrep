@@ -889,21 +889,25 @@ fn tumble() -> Motion {
     )
 }
 
+fn ring_tumble(from: f64, to: f64) -> Motion {
+    let turn = |origin, axis, angle| {
+        Box::new(Motion::Turn {
+            origin,
+            axis,
+            from: from * angle,
+            to: to * angle,
+        })
+    };
+    Motion::Then(turn(Vec3::ZERO, Vec3::Z, 1.), turn(Vec3::Z, Vec3::X, 0.7))
+}
+
 #[test]
 #[ignore = "extended solid sweep regression"]
 fn a_ray_reaches_the_fold_of_a_tumbling_ring_beyond_its_mesh() {
     use crate::rays::{Rays, Side};
     let center = Vec3::new(3., 0., 1.5);
     let ring = crate::primitive::torus(&Frame::WORLD.translated(center), 1., 0.22, "ring").unwrap();
-    let turn = |origin, axis, to| {
-        Box::new(Motion::Turn {
-            origin,
-            axis,
-            from: 0.,
-            to,
-        })
-    };
-    let motion = Motion::Then(turn(Vec3::ZERO, Vec3::Z, 1.), turn(Vec3::Z, Vec3::X, 0.7));
+    let motion = ring_tumble(0., 1.);
     let swept = solid(&ring, &motion, "sw").unwrap();
     let rays = Rays::new(&swept).unwrap();
     // From each point the first ray enters through a patch beyond
@@ -933,6 +937,37 @@ fn a_ray_reaches_the_fold_of_a_tumbling_ring_beyond_its_mesh() {
                 Side::Outside
             }
         );
+    }
+}
+
+// At mid-turn a shallow cut of a folded sheet can double back
+// during fitting. The entire placed ring belongs to the sweep.
+#[test]
+#[ignore = "extended solid sweep regression"]
+fn a_tumbling_ring_intersects_its_sweep_in_the_whole_ring() {
+    let frame = Frame::WORLD.translated(Vec3::new(3., 0., 1.5));
+    let ring = crate::primitive::torus(&frame, 1., 0.22, "ring").unwrap();
+    // Rotating the seam changes the patch layout of the same ring.
+    let mut turned = ring.clone();
+    turned.transform(&crate::math::Transform::rotation(
+        frame.origin,
+        Vec3::Z,
+        37f64.to_radians(),
+    ));
+    for (ring, motion, times) in [
+        (&ring, ring_tumble(0., 0.5), &[0.5][..]),
+        (&ring, ring_tumble(0.5, 1.), &[0.3, 0.5][..]),
+        (&turned, ring_tumble(0., 1.), &[0.5][..]),
+    ] {
+        let swept = solid(ring, &motion, "sw").unwrap();
+        for &time in times {
+            let mut placed = ring.clone();
+            placed.transform(&motion.rate(time).0);
+            let common = crate::boolean::intersection(&swept, &placed).unwrap();
+            assert!(check::check(&common).is_empty());
+            assert!(rel(measure::volume(&common), 2. * PI * PI * 0.22_f64.powi(2)) < 1e-7);
+            assert!(rel(measure::area(&common), 4. * PI * PI * 0.22) < 1e-7);
+        }
     }
 }
 
