@@ -3,6 +3,59 @@
 use super::*;
 
 impl Net<'_> {
+    // A straight end trim tangent to a grazing cylinder leaves
+    // the circle towards larger radii in both directions. If a
+    // second wall sweeps this same rim at an interior time, the
+    // point of tangency is already continued on both sides. Its
+    // tangent trim lies on the material side of that wall.
+    fn tangent_inside_rim(&self, s: usize, t: f64, z: &Node) -> Option<bool> {
+        use crate::sweep::solid::grazing::FIT;
+        let e = self.edge_of(s)?;
+        let h = self.held_by(e)?;
+        let g = self.other(e, h);
+        let Curve::Line(line) = &self.edges[e].curve else {
+            return None;
+        };
+        if self.faces[h].turn_plane != TurnPlane::Transverse
+            || self.faces[g].turn_plane != TurnPlane::Axial
+        {
+            return None;
+        }
+        let (_, y) = self.sheets[s].generator(z.q[0])?;
+        let a = self.graze_at(g, t, y, FIT, None)?;
+        if !self.orbit_strip(a) {
+            return None;
+        }
+        let (c, angle, _) = self.axial(a)?;
+        if self.normal(g, y).dot(c.frame.x) >= 0.
+            || line.dir.dot(c.frame.z).abs() > ROUNDED * line.dir.norm()
+        {
+            return None;
+        }
+        let x = self.domain_of_strip(a).0.x + t;
+        Some(self.copies(a).any(|(b, d)| {
+            let (lo, _) = self.domain_of_strip(b);
+            let u = x - d.x - lo.x;
+            if u.min(1. - u) * angle.abs() * c.radius <= SAME {
+                return false;
+            }
+            // Require the other finite end to meet this held face.
+            [self.sheets[b].lo.y, self.sheets[b].hi.y]
+                .into_iter()
+                .any(|v| {
+                    let Some((_, q)) = self.sheets[b].generator(Vec2::new(u, v)) else {
+                        return false;
+                    };
+                    self.carve.pose(u).point(q).dist(z.p) <= FIT
+                        && self
+                            .parts(q, FIT)
+                            .0
+                            .into_iter()
+                            .any(|f| self.faces[f].held && self.faces[f].home == self.faces[h].home)
+                })
+        }))
+    }
+
     pub(super) fn lost(&self, sys: Sys, z: &Node, why: &str) -> Error {
         Error::Unsupported(format!(
             "a sweep by carving: a curve of {} lost at {:?}: {why}",
@@ -65,13 +118,21 @@ impl Net<'_> {
         // An interior disk in a held plane covers an open initial
         // segment of every incident trim lying in that plane.
         if from
-            && let Sys::On(s, Con::Tau(_)) = sys
+            && let Sys::On(s, Con::Tau(_) | Con::Par(_)) = sys
             && let Some(e) = self.edge_of(s)
             && let Some(h) = self.on_held(sys)
-            && self.held_by(e) == Some(h)
+            && (self.held_by(e) == Some(h)
+                || matches!(sys, Sys::On(_, Con::Par(_)))
+                    && self.faces[h].turn_plane == TurnPlane::Transverse)
             && matches!(self.faces[h].surface, Surface::Plane(_))
             && let Some((_, d)) = self.held_cover(h, start.p)?
             && d > tol::LINEAR
+        {
+            return Ok((vec![start], Stop::None));
+        }
+        if from
+            && let Sys::On(s, Con::Tau(t)) = sys
+            && self.tangent_inside_rim(s, t, &start) == Some(true)
         {
             return Ok((vec![start], Stop::None));
         }

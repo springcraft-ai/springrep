@@ -21,7 +21,7 @@ impl Net<'_> {
         let Surface::Plane(_) = self.faces[f].surface else {
             return None;
         };
-        let (c, _, l) = Self::axial(sh)?;
+        let (c, _, l) = self.axial(s)?;
         let mut ends = Vec::new();
         for &e in &self.faces[f].edges {
             let ed = &self.edges[e];
@@ -117,7 +117,7 @@ impl Net<'_> {
             .sheets
             .iter()
             .enumerate()
-            .filter_map(|(s, sh)| Some((s, sh, Self::axial(sh)?)))
+            .filter_map(|(s, sh)| Some((s, sh, self.axial(s)?)))
             .collect();
         if matches!(self.carve.motion, Motion::Turn { .. }) {
             strips.sort_by_cached_key(|(_, sh, (_, _, l))| {
@@ -139,7 +139,7 @@ impl Net<'_> {
                     continue;
                 }
                 let other = &self.sheets[h];
-                let Some((d, _, m)) = Self::axial(other) else {
+                let Some((d, _, m)) = self.axial(h) else {
                     continue;
                 };
                 if planar.contains(&s) != planar.contains(&h)

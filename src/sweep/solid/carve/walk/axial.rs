@@ -153,10 +153,7 @@ impl Net<'_> {
                 .edges
                 .iter()
                 .any(|e| !e.convex && e.faces.iter().any(|&f| self.faces[f].held))
-            || !self.faces.iter().all(|f| {
-                matches!(&f.surface,Surface::Plane(p)
-                if p.frame.z.dot(k).abs()<=ROUNDED || p.frame.z.cross(k).norm()<=ROUNDED)
-            })
+            || self.faces.iter().any(|f| f.turn_plane == TurnPlane::Other)
         {
             return None;
         }
@@ -245,9 +242,9 @@ impl Net<'_> {
     // inward derivatives give an open initial interval. On the held
     // plane this enters the face, or passes under a reentrant lip.
     pub(super) fn enters_rim(&self, sys: Sys, p: Point3, way: Vec3) -> bool {
-        let Some(outer) = &self.outer else {
+        if self.outer.is_none() {
             return false;
-        };
+        }
         let (h, t, cross) = match sys {
             Sys::On(s, Con::Tau(t)) if matches!(t, 0. | 1.) => {
                 let Some(e) = self.edge_of(s) else {
@@ -280,10 +277,7 @@ impl Net<'_> {
             }
             _ => return false,
         };
-        let Surface::Plane(held) = &self.faces[h].surface else {
-            return false;
-        };
-        if held.frame.z.cross(outer.axis).norm() > ROUNDED {
+        if self.faces[h].turn_plane != TurnPlane::Transverse {
             return false;
         }
         let pose = self.carve.pose(t);
@@ -349,9 +343,11 @@ impl Net<'_> {
     fn axial_support(&self, s: usize, k: Vec3) -> bool {
         match &self.sheets[s].map {
             SheetMap::Cap {
-                surface: Surface::Plane(p),
+                surface: Surface::Plane(_),
                 ..
-            } => p.frame.z.dot(k).abs() <= ROUNDED,
+            } => self
+                .face_of(s)
+                .is_some_and(|f| self.faces[f].turn_plane == TurnPlane::Axial),
             SheetMap::Edge {
                 curve: Curve::Line(l),
             } => l.dir.cross(k).norm() <= ROUNDED * l.dir.norm(),
@@ -382,17 +378,15 @@ impl Net<'_> {
     // can miss its finite segment even when the supports coincide.
     pub(super) fn past_segment(&self, sys: Sys, i: usize, e: usize, p: Point3, q: Point3) -> bool {
         let Sys::Cross(a, b) = sys else { return false };
-        if self.outer.is_none()
-            || ![a, b].into_iter().all(|s| {
-                matches!(
-                    self.sheets[s].map,
-                    SheetMap::Cap {
-                        surface: Surface::Plane(_),
-                        ..
-                    }
-                )
-            })
-        {
+        if ![a, b].into_iter().all(|s| {
+            matches!(
+                self.sheets[s].map,
+                SheetMap::Cap {
+                    surface: Surface::Plane(_),
+                    ..
+                }
+            )
+        }) {
             return false;
         }
         let SheetMap::Cap { tau, .. } = self.sheets[[a, b][i]].map else {
