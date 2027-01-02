@@ -325,6 +325,33 @@ fn lone_band(bend: f64) -> f64 {
     (2.0 * tol::LINEAR / bend.abs()).sqrt()
 }
 
+/// How far a second trace passes from a contact of the same two
+/// faces. Only split in its interior, where the contact stands alone
+/// across the trace and the gap stays on both surfaces as in
+/// `Work::same_meeting`. Use the measured miss, not the whole band.
+pub(super) fn split_reach(
+    a: &Surface,
+    b: &Surface,
+    p: Point3,
+    trace: &super::ssi::SsiCurve,
+) -> Option<f64> {
+    let (d, t) = csi::curve_distance(&trace.curve, trace.range, p);
+    if d <= tol::LINEAR || d > super::GRAZE_REACH || !(trace.range.0 < t && t < trace.range.1) {
+        return None;
+    }
+    let (q, dir) = trace.curve.d1(t);
+    if d > lone_band(alone(a, b, p, dir)?) {
+        return None;
+    }
+    (0..=8)
+        .all(|k| {
+            let x = p.lerp(q, k as f64 / 8.);
+            csi::signed_distance(a, x).abs() <= tol::LINEAR
+                && csi::signed_distance(b, x).abs() <= tol::LINEAR
+        })
+        .then_some(d + tol::rounding(p))
+}
+
 /// An edge of one face that lies on the other, where the two surfaces are tangent along it.
 pub(super) struct Along {
     pub curve: Rc<Curve>,
@@ -674,6 +701,27 @@ mod tests {
         Surface::Plane(Plane {
             frame: Frame::WORLD,
         })
+    }
+
+    #[test]
+    fn only_a_single_grazing_band_shares_an_interior_split() {
+        let d = 4. * tol::LINEAR;
+        let trace = super::super::ssi::SsiCurve {
+            curve: Curve::Line(crate::geom::Line {
+                origin: Vec3::X * d,
+                dir: Vec3::Y,
+            }),
+            range: (-1., 1.),
+            closed: false,
+            tangent: false,
+        };
+        let sheet = cubic([-1., 1.], [0., 0., 1.]);
+        let reach = split_reach(&sheet, &floor(), Vec3::ZERO, &trace).unwrap();
+        assert!(reach >= d && reach <= d + tol::rounding(Vec3::ZERO));
+        assert!(split_reach(&sheet, &floor(), Vec3::Y, &trace).is_none());
+        // Along y = 0 a second branch crosses the contact x = 0.
+        let crossing = cubic([-1., 1.], [0., 1., 0.]);
+        assert!(split_reach(&crossing, &floor(), Vec3::ZERO, &trace).is_none());
     }
 
     #[test]
