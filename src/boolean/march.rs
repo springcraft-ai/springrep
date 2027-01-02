@@ -1296,11 +1296,23 @@ impl<'a> Flanks<'a> {
             }
             // At a cusp the speed in space falls to nothing; the steps in the parameters do not
             // grow past that without end.
-            let t = (h.max(0.5 * d) / self.way(at.1).1.norm()).min(2.0 * last);
+            let step = h.max(0.5 * d);
+            let mut t = (step / self.way(at.1).1.norm()).min(2.0 * last);
             if !t.is_finite() {
                 return None;
             }
-            at = self.on(at.1, sign * t)?;
+            // At a sharp turn the speed can grow so fast that even the first step,
+            // taken at the speed at the tip, leaps past the whole flank.
+            at = loop {
+                let q = self.on(at.1, sign * t)?;
+                if at.0.dist(q.0) <= STEP_GROWTH * step {
+                    break q;
+                }
+                t *= 0.5;
+                if t == 0.0 {
+                    return None;
+                }
+            };
             last = t;
             pts.push(at);
         }
@@ -1340,6 +1352,12 @@ impl<'a> Flanks<'a> {
             }
         }
         (at.0.dist(p.0) <= 0.1 * reach).then_some(())?;
+        // At a regular turn the tangent is perpendicular to the axis. A reversal
+        // at a cusp can bracket a change of sign without ever turning across it.
+        let tangent = self.way(at.1).1.unit()?;
+        if tangent.dot(axis.unit_or_zero()).abs() > tol::ANGULAR {
+            return None;
+        }
         Some(Tip {
             at,
             flanks: ends(at)?,
@@ -2135,6 +2153,36 @@ mod tests {
         assert!(branch_match(&ring, &plane, p, uv, &inner, 2., true));
     }
 
+    // The plane z = 0 cuts (u², u³ + e u, u + v) at v = -u. A step h taken
+    // at the speed at the turn advances u by h/e and x by (h/e)².
+    #[test]
+    fn a_step_from_a_sharp_tip_stays_within_reach() {
+        let e = tol::TANGENT;
+        let net = [1., -1. / 3., -1. / 3., 1.]
+            .into_iter()
+            .zip([-1., 1., -1., 1.])
+            .zip([-1., -1. / 3., 1. / 3., 1.])
+            .flat_map(|((x, cube), u)| [-1., 1.].map(move |v| Vec3::new(x, cube + e * u, u + v)))
+            .collect();
+        let knots = ([[-1.; 4], [1.; 4]].concat(), vec![-1., -1., 1., 1.]);
+        let sheet = Surface::Nurbs(Box::new(
+            crate::geom::NurbsSurface::new((3, 1), knots, (4, 2), net, None).unwrap(),
+        ));
+        let plane = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        let uv = (Vec2::new(0., 0.), Vec2::new(0., 0.));
+        let flanks = Flanks::at(&sheet, &plane, uv).unwrap();
+        for sign in [-1., 1.] {
+            let side = flanks
+                .out((Vec3::ZERO, uv), sign, tol::LINEAR, 1e-3)
+                .unwrap();
+            assert!(side[0].0.norm() <= STEP_GROWTH * tol::LINEAR);
+            assert!(side.last().unwrap().0.norm() >= 1e-3);
+            assert!(side.iter().all(|x| x.0.y * sign > 0.));
+        }
+    }
+
     #[test]
     fn a_regular_step_cannot_span_two_turns_of_a_spline_section() {
         // A cubic x = u^3 - u/2, z = h u, extruded along y.
@@ -2688,7 +2736,13 @@ mod tests {
     // way to another, which a walk from it once took for the curve.
     #[test]
     fn a_loop_with_sharp_tips_is_traced_along_both_flanks_from_a_seed_at_one() {
-        let (turns, off, r, pitch) = (8, 1.5, 0.5, 0.004);
+        for pitch in [0.004, 0.001] {
+            check_sharp_tips(pitch);
+        }
+    }
+
+    fn check_sharp_tips(pitch: f64) {
+        let (turns, off, r) = (8, 1.5, 0.5);
         let path = Curve::Line(crate::geom::Line {
             origin: Vec3::ZERO,
             dir: Vec3::Z,
