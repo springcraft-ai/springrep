@@ -4,6 +4,7 @@
 use std::{
     cmp::{Ordering, Reverse},
     collections::BinaryHeap,
+    ops::ControlFlow,
 };
 
 use crate::math::{Aabb, Point3, Transform, Vec3};
@@ -230,9 +231,22 @@ impl Bvh {
         most: f64,
         mut dist: impl FnMut(usize) -> f64,
     ) -> f64 {
+        self.nearest_until(p, most, |i| ControlFlow::<(), _>::Continue(dist(i)))
+            .continue_value()
+            .unwrap()
+    }
+
+    /// As `nearest_to`, but the caller may stop once it can answer
+    /// its query from an upper bound on the nearest distance.
+    pub(crate) fn nearest_until<T>(
+        &self,
+        p: Point3,
+        most: f64,
+        mut dist: impl FnMut(usize) -> ControlFlow<T, f64>,
+    ) -> ControlFlow<T, f64> {
         let mut best = most;
         if self.nodes.is_empty() {
-            return best;
+            return ControlFlow::Continue(best);
         }
         let gap = |n: usize| (point_gap(&self.nodes[n].0, p), n);
         // Each median split leaves one sibling pending. After usize::BITS - 2
@@ -258,13 +272,13 @@ impl Bvh {
                 Node::Leaf(lo, hi) => {
                     for &i in &self.order[lo..hi] {
                         if point_gap(&self.boxes[i], p) <= best {
-                            best = best.min(dist(i));
+                            best = best.min(dist(i)?);
                         }
                     }
                 }
             }
         }
-        best
+        ControlFlow::Continue(best)
     }
 
     /// How far `p` lies from the nearest box.

@@ -171,11 +171,6 @@ impl Iv {
         })
     }
 
-    /// Whether `o` lies strictly inside.
-    pub(crate) fn holds_inside(self, o: Iv) -> bool {
-        self.lo < o.lo && o.hi < self.hi
-    }
-
     /// The smallest interval holding both.
     pub(crate) fn hull(self, o: Iv) -> Iv {
         Iv {
@@ -586,10 +581,6 @@ impl D3 {
 
     pub(crate) fn add(self, o: D3) -> D3 {
         D3(std::array::from_fn(|k| self.0[k].add(o.0[k])))
-    }
-
-    pub(crate) fn sub(self, o: D3) -> D3 {
-        D3(std::array::from_fn(|k| self.0[k].sub(o.0[k])))
     }
 
     pub(crate) fn cross(self, o: D3) -> D3 {

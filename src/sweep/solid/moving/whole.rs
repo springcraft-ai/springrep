@@ -60,6 +60,131 @@ use crate::{
 
 type V3 = [D2; 3];
 
+// Tilting the axis into the core plane moves a placement by at
+// most twice the outer radius times the chord of the tilt. The
+// two end caps meet on separate branches while every tube angle
+// has |r sin(v) tan(travel/2)| < R + r cos(v).
+pub(in crate::sweep::solid) fn diameter_turn(t: &Torus, motion: &Motion) -> Option<Vec3> {
+    use crate::sweep::solid::{grazing::FIT, motion::ROUNDED};
+    let Motion::Turn {
+        origin,
+        axis,
+        from,
+        to,
+    } = *motion
+    else {
+        return None;
+    };
+    let k = axis.unit()?;
+    let travel = (to - from).abs();
+    let tilt = k.dot(t.frame.z);
+    let flat = (k - t.frame.z * tilt).unit()?;
+    (origin == t.frame.origin
+        && tilt.abs() <= ROUNDED
+        && 2. * (t.major + t.minor) * (flat - k).norm() <= FIT
+        && travel < PI
+        && t.major * (travel / 2.).cos() > t.minor + tol::LINEAR
+        && motion.steady()?.at(origin) == Vec3::ZERO)
+        .then_some(k)
+}
+
+// Projecting a slide onto the core plane moves every placement by
+// at most the discarded axial component. Require rounding scale as
+// well, and stay below the first change of topology: at every height
+// the end holes must still overlap, even at the inner equator.
+pub(in crate::sweep::solid) fn level_slide(t: &Torus, d: Vec3) -> bool {
+    let gap = d.dot(t.frame.z).abs();
+    let length = d.norm();
+    gap <= crate::sweep::solid::motion::ROUNDED * length
+        && gap <= crate::sweep::solid::grazing::FIT
+        && length + tol::LINEAR < 2. * (t.major - t.minor)
+}
+
+// Tilting the core plane onto the plane normal to the turn axis
+// displaces each core point by at most the radius times the chord
+// between unit normals. Offsetting by a ball and taking the union
+// of rigid images preserve that bound.
+fn parallel_core(t: &Torus, k: Vec3) -> bool {
+    let gap = (k - t.frame.z).norm().min((k + t.frame.z).norm());
+    gap <= tol::ANGULAR && t.major * gap <= tol::LINEAR
+}
+
+// The meridian's radial direction is the normalized cross product
+// of the core normal with the direction of the center velocity.
+// For the aligned normal this product has unit length. Changing
+// the normal by a chord h changes the product by at most h, and
+// normalizing it costs at most another h. The axial term costs
+// at most h times the tube radius.
+pub(in crate::sweep::solid) fn level_turn(t: &Torus, motion: &Motion) -> Option<Vec3> {
+    let Motion::Turn { axis, .. } = *motion else {
+        return None;
+    };
+    let mut k = axis.unit()?;
+    if k.dot(t.frame.z) < 0. {
+        k = -k;
+    }
+    let h = k.dist(t.frame.z);
+    (h <= tol::ANGULAR
+        && h * (2. * (t.major + t.minor) + t.minor) <= crate::sweep::solid::grazing::FIT)
+        .then_some(k)
+}
+
+// At fixed tube angle v the normal rate is
+// (W cos v − R m sin v)·e(u) + (W·z) sin v. Even where
+// a complete meridian grazes, this can have two distinct
+// longitude roots throughout the finite face. Keep both;
+// the trims decide which stretches contribute.
+pub(super) fn across(t: &Torus, motion: &Motion, range: (f64, f64)) -> bool {
+    use crate::numeric::iv::Iv;
+    let Some(tw) = motion.steady() else {
+        return false;
+    };
+    let f = &t.frame;
+    let w = tw.at(f.origin);
+    let m = tw.omega.cross(f.z) * t.major;
+    let scale = tw.v.norm() + tw.omega.norm() * (f.origin.norm() + t.major + t.minor);
+    let margin = tol::ANGULAR * scale;
+    // Use this chart only near a possible common zero of a and b:
+    // the radial there is perpendicular to W in the core plane.
+    let Some(radial) = f.z.cross(w).unit() else {
+        return false;
+    };
+    if (w.dot(f.z).abs() - m.dot(radial).abs()).abs() > margin
+        || range.1 - range.0 >= TAU
+        || t.major <= t.minor
+    {
+        return false;
+    }
+    // The test above only selects candidates. Enclose even the
+    // coefficients of the harmonic with the funnel's twist bounds.
+    let Some((omega, vel)) = funnel::twist2(motion, D2::var(0., 1.)) else {
+        return false;
+    };
+    let turn = cross(&omega, &fixed(f.origin));
+    let w = std::array::from_fn(|i| turn[i].add(vel[i]));
+    let m = cross(&omega, &fixed(f.z));
+    let [x, y] = [f.x, f.y].map(|e| (dot(&w, &fixed(e)).v, dot(&m, &fixed(e)).v.scale(t.major)));
+    let z = dot(&w, &fixed(f.z)).v;
+    let mut todo = vec![Iv::new(range.0, range.1).spread(tol::LINEAR / t.minor)];
+    while let Some(v) = todo.pop() {
+        let (s, c) = (v.sin(), v.cos());
+        let coeff = |(a, b)| c.mul(a).sub(s.mul(b));
+        let r = coeff(x).sqr().add(coeff(y).sqr());
+        let constant = s.mul(z);
+        if r.lo > constant.spread(margin).sqr().hi {
+            continue;
+        }
+        if r.hi <= constant.sqr().lo
+            || v.rad() <= tol::ANGULAR
+            || !(v.lo < v.mid() && v.mid() < v.hi)
+        {
+            return false;
+        }
+        todo.extend([Iv::new(v.lo, v.mid()), Iv::new(v.mid(), v.hi)]);
+    }
+    true
+}
+
 fn dot(a: &V3, b: &V3) -> D2 {
     a[0].mul(b[0]).add(a[1].mul(b[1])).add(a[2].mul(b[2]))
 }
@@ -108,6 +233,14 @@ fn nothing(f: &dyn Fn(D2) -> Option<D2>, scale: f64) -> Option<bool> {
 /// see the module's words.
 /// `None` where that is not so, or not proved.
 pub(super) fn meridians(torus: &Torus, vs: (f64, f64), motion: &Motion) -> Option<Vec<ClosedForm>> {
+    if diameter_turn(torus, motion).is_some() && vs.1 - vs.0 >= TAU - tol::ANGULAR {
+        return Some(vec![
+            ClosedForm::Meridian { half: false },
+            ClosedForm::Meridian { half: true },
+            ClosedForm::Parallel { half: false },
+            ClosedForm::Parallel { half: true },
+        ]);
+    }
     let (o, z) = (fixed(torus.frame.origin), fixed(torus.frame.z));
     // `W` and `m`.
     let read = |tau: D2| -> Option<(V3, V3)> {
@@ -158,7 +291,15 @@ pub(super) fn meridians(torus: &Torus, vs: (f64, f64), motion: &Motion) -> Optio
     if !clear {
         // Where `m` is nothing the parallels cover their planes twice.
         let turning = m.max(fast / torus.major);
-        if nothing(&|t| read(t).map(|(_, m)| dot(&m, &m)), turning * turning) != Some(false) {
+        let flat = matches!(motion, Motion::Slide(d) if level_slide(torus, *d))
+            || matches!(motion, Motion::Turn {axis, ..} if axis.unit().is_some_and(|k| parallel_core(torus, k)))
+            || motion.steady().is_some_and(|tw| {
+                let z = torus.frame.z;
+                tw.omega.cross(z).norm() == 0. && tw.v.dot(z) == 0.
+            });
+        if !flat
+            && nothing(&|t| read(t).map(|(_, m)| dot(&m, &m)), turning * turning) != Some(false)
+        {
             return None;
         }
         out.extend([false, true].map(|half| ClosedForm::Parallel { half }));
@@ -172,6 +313,11 @@ pub(super) fn parallels(t: &Torus, (omega, vel): (Jet3, Jet3)) -> (Jet, Jet) {
     let k = Jet3::constant;
     let w = omega.cross(k(t.frame.origin)) + vel;
     let m = omega.cross(k(t.frame.z));
+    // With a fixed centre the rate is proportional to
+    // sin(v) times the radial direction dotted with m.
+    if w.value() == Vec3::ZERO && m.value() != Vec3::ZERO {
+        return (Jet::constant(0.), Jet::constant(1.));
+    }
     (w.dot(w), m.dot(w) * t.major)
 }
 
@@ -181,6 +327,11 @@ pub(super) fn parallels(t: &Torus, (omega, vel): (Jet3, Jet3)) -> (Jet, Jet) {
 pub(super) fn factors(t: &Torus, tw: (Jet3, Jet3), b: Jet3) -> (Jet, Jet) {
     let k = Jet3::constant;
     let w = tw.0.cross(k(t.frame.origin)) + tw.1;
+    let w = if w.value() == Vec3::ZERO {
+        tw.0.cross(k(t.frame.z))
+    } else {
+        w
+    };
     let (d, z) = (b - k(t.frame.origin), k(t.frame.z));
     let h = d.dot(z);
     let across = d - z.scale(h);

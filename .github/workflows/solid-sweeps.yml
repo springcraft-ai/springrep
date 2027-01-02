@@ -1,0 +1,70 @@
+name: Extended solid sweeps
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'src/sweep/solid.rs'
+      - 'src/sweep/solid/**'
+      - 'tests/sweep_seam_graze.rs'
+      - '.github/workflows/solid-sweeps.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: solid-sweeps-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  extended:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [solid, contacts, reach, paths, threads, hard, notches]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      # Keep the multi-worker geometry operations serial within a runner.
+      # The measurement drivers and the interactive catalogue have no
+      # fixed regression verdict. Two turns with slivers still exceed
+      # the tracing step limit.
+      - if: matrix.suite == 'solid'
+        run: |
+          cargo test --release --locked --lib -- --ignored --test-threads=1 \
+            sweep::solid::tests:: sweep::solid::trim::tests::
+      - if: matrix.suite == 'contacts'
+        run: |
+          cargo test --release --locked --lib -- --ignored --test-threads=1 \
+            sweep::solid::carve::events:: sweep::solid::carve::tests::build::event_tests:: \
+            sweep::solid::carve::tests::graze:: sweep::solid::carve::tests::eased::
+      - name: Run active solid regressions without shortcuts
+        if: matrix.suite == 'contacts'
+        env:
+          SPRINGREP_TRACE_ONLY: '1'
+        run: |
+          cargo test --release --locked --lib sweep::solid::tests:: -- --test-threads=1
+      - if: matrix.suite == 'reach'
+        run: |
+          cargo test --release --locked --lib -- --ignored --test-threads=1 \
+            sweep::solid::carve::tests::build:: --skip '::event_tests::'
+      - if: matrix.suite == 'paths'
+        run: |
+          cargo test --release --locked --lib -- --ignored --test-threads=1 \
+            sweep::solid::carve::tests::hard:: \
+            --skip '::carved_hard_cases::' --skip '::hard::hard_case' \
+            --skip '::hard::a_carved_spiroid_worm_' --skip '::hard::a_carved_tumbling_thread_'
+      - if: matrix.suite == 'threads'
+        run: |
+          cargo test --release --locked --lib -- --ignored --test-threads=1 \
+            sweep::solid::carve::tests::hard::a_carved_spiroid_worm_ \
+            sweep::solid::carve::tests::hard::a_carved_tumbling_thread_
+      - if: matrix.suite == 'hard'
+        run: |
+          cargo test --release --locked --lib sweep::solid::carve::tests::hard::carved_hard_cases:: \
+            -- --ignored --test-threads=1
+      - if: matrix.suite == 'notches'
+        run: cargo test --release --locked --test sweep_seam_graze -- --ignored --test-threads=1

@@ -1,18 +1,19 @@
-//! A carve and its labels on the machine's threads, each with a carve of its own of the same body
-//! and motion, so that none shares state. The cells come out in one order however many threads
-//! there are, so what is built from them does not depend on that.
+//! Trace contacts in parallel with independent search state. Consume results
+//! in the order requested so scheduling does not change the boundary.
 
 use std::sync::{
     Condvar, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicUsize, Ordering},
 };
 
-use super::{
-    Carve, Cells, Fine, Label, Outcome, Room, SHARE,
-    walk::{Followed, Job, Net, Sys},
-};
-use crate::{Error, Result, ctx::Ctx as Run, math::Point3, sweep::Motion, threads, topo::Brep};
+use super::walk::{Followed, Job, Net, Sys};
+#[cfg(test)]
+use super::{Carve, Cells, Fine, Label, Outcome, Room, SHARE};
+#[cfg(test)]
+use crate::ctx::Ctx as Run;
+use crate::{Error, Result, math::Point3, sweep::Motion, threads, topo::Brep};
 
+#[cfg(test)]
 /// `make` of each of `0..n`, in order, each thread with a carve and a net of its own of the same
 /// body and motion as `net`, which is the calling thread's, and what `own` gives it. No thread is
 /// put to work for fewer than [`SHARE`] of them.
@@ -53,8 +54,9 @@ pub(super) fn each_of<S, T: Send>(
     };
     let (sheets, side) = (&net.sheets, net.side);
     if n > share {
+        let worker = net.carve.workers(body, motion);
         threads::spread(n / share, || {
-            if let Some(carve) = Carve::new(body, motion)
+            if let Some(carve) = worker()
                 && let Ok(net) = Net::new(run, &carve, body, sheets.clone(), side)
             {
                 work(&net);
@@ -273,6 +275,7 @@ pub(super) fn crewed<T>(
         changed: Condvar::new(),
     };
     let (run, sheets, side) = (net.run, net.sheets.clone(), net.side);
+    let worker = net.carve.workers(body, motion);
     let help = || {
         let mut ends = Ends(&crew, true);
         {
@@ -284,7 +287,7 @@ pub(super) fn crewed<T>(
                 return;
             }
         }
-        if let Some(carve) = Carve::new(body, motion)
+        if let Some(carve) = worker()
             && let Ok(net) = Net::new(run, &carve, body, sheets.clone(), side)
         {
             while let (o, Some(work)) = crew.next(crew.orders(), true, |_| false) {
@@ -300,6 +303,7 @@ pub(super) fn crewed<T>(
     })
 }
 
+#[cfg(test)]
 /// Carves `body` moved by `motion` down to cells no larger than `resolution`, the stated resolution:
 /// nothing smaller than it is promised to be told apart. The finest wall cells are in the order of
 /// their places, with `label` of each; `carve` is that carve, for the calling thread's own part. `None`

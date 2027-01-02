@@ -596,18 +596,6 @@ impl Surface {
         }
     }
 
-    /// The point and [`Surface::normal`] there: a spline's from one evaluation, where the normal
-    /// is its two partial derivatives' cross product.
-    pub(crate) fn eval_with_normal(&self, u: f64, v: f64) -> (Point3, Vec3) {
-        if let Surface::Nurbs(s) = self {
-            let (p, su, sv) = s.d1(u, v);
-            if let Some(n) = across(su, sv) {
-                return (p, n);
-            }
-        }
-        (self.eval(u, v), self.normal(u, v))
-    }
-
     /// [`Surface::normal`] at `(u, v)` read for a face that `inside`, the parameters of a point of
     /// the face, lies in: at a pole where the circle of `u` is one point, the natural normal's limit
     /// from the side of the pole the face lies on, whichever side that is. Away from such a pole,
@@ -954,6 +942,30 @@ impl Surface {
         out
     }
 
+    /// A local perpendicular foot near a piece of a turned profile.
+    /// Another stretch of the profile may come closer to `p` but lie
+    /// outside the face. Work in the meridian through `p`, starting at
+    /// the piece's profile parameter, and check the resulting normal.
+    pub(crate) fn meridian_foot(&self, p: Point3, hint: Vec2) -> Option<Vec2> {
+        let Surface::Revolution(r) = self else {
+            return None;
+        };
+        let frame = Frame::from_axis(r.origin, r.axis).ok()?;
+        let local = frame.to_local(p);
+        let target = Vec2::new(local.x.hypot(local.y), local.z);
+        let range = if r.curve.period().is_some() {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            r.curve.domain()
+        };
+        let v = meridian_newton(r, &frame, target, hint.y, range);
+        let at = frame.to_local(r.curve.eval(v));
+        let uv = Vec2::new(angle_of(local) - angle_of(at), v);
+        let (q, x, y) = self.d1(uv.x, uv.y);
+        let n = x.cross(y).unit()?;
+        ((p - q).cross(n).norm() <= tol::LINEAR).then_some(uv)
+    }
+
     /// Whether a point of the surface may take two pairs of parameters that are not a period
     /// apart ([`Surface::project_all`]): on a surface of revolution, whose meridian may cross its
     /// axis, a cone, whose two sheets meet at its apex, and a spindle torus, whose two meet on its
@@ -1282,9 +1294,22 @@ impl Surface {
             .unwrap_or(uv)
     }
 
+    /// The part of `project_near` shared by all hints at `p`, where the
+    /// hint cannot select another sheet or seed a numerical search.
+    /// A ring torus has positive radial coordinate at every tube angle.
+    pub(crate) fn shared_projection(&self, p: Point3) -> Option<(Vec2, Vec3)> {
+        match self {
+            Surface::Plane(_) | Surface::Cylinder(_) | Surface::Sphere(_) => (),
+            Surface::Torus(t) if t.major > t.minor => (),
+            _ => return None,
+        }
+        let uv = self.project_near_raw(p, Vec2::ZERO);
+        Some((uv, self.d1(uv.x, uv.y).1))
+    }
+
     /// `uv` with each periodic parameter moved by whole periods to lie nearest `hint`, and `u` the
     /// hint's where the point is a pole: where the hint's `u` names the same point.
-    fn toward(&self, uv: Vec2, hint: Vec2, su: Vec3) -> Vec2 {
+    pub(crate) fn toward(&self, uv: Vec2, hint: Vec2, su: Vec3) -> Vec2 {
         let shift = |x: f64, h: f64, period: Option<f64>| match period {
             Some(t) => x + ((h - x) / t).round() * t,
             None => x,
@@ -1686,6 +1711,40 @@ mod tests {
 
     fn frame() -> Frame {
         Frame::new(Vec3::new(1.0, -2.0, 0.5), Vec3::new(0.2, 0.3, 1.0), Vec3::X).unwrap()
+    }
+
+    #[test]
+    fn a_shared_projection_keeps_each_hints_periods_and_pole_longitude() {
+        let frame = Frame::WORLD;
+        for s in [
+            Surface::Plane(Plane { frame }),
+            Surface::Cylinder(Cylinder { frame, radius: 1. }),
+            Surface::Sphere(Sphere { frame, radius: 1. }),
+            Surface::Torus(Torus {
+                frame,
+                major: 2.,
+                minor: 1.,
+            }),
+        ] {
+            for p in [Vec3::Z, -Vec3::Z, Vec3::X, -Vec3::Y, Vec3::new(3., -1., 2.)] {
+                let (uv, su) = s.shared_projection(p).unwrap();
+                for u in [-TAU, -0.7, 0., 1.3, TAU, 2. * TAU] {
+                    for v in [-TAU, 0., TAU] {
+                        let hint = Vec2::new(u, v);
+                        let bits = |q: Vec2| [q.x.to_bits(), q.y.to_bits()];
+                        assert_eq!(bits(s.toward(uv, hint, su)), bits(s.project_near(p, hint)));
+                    }
+                }
+            }
+        }
+        for major in [0.5, 1.] {
+            let s = Surface::Torus(Torus {
+                frame,
+                major,
+                minor: 1.,
+            });
+            assert!(s.shared_projection(Vec3::Z).is_none());
+        }
     }
 
     fn all() -> Vec<Surface> {
@@ -2189,6 +2248,27 @@ mod tests {
             Surface::Torus(t) => t.frame,
             _ => unreachable!("cones and tori"),
         }
+    }
+
+    #[test]
+    fn a_turned_line_has_a_second_foot_on_the_other_side_of_its_waist() {
+        let dir = Vec3::new(0.0, 1.0, 0.1).unit().unwrap();
+        let s = Surface::Revolution(Box::new(Revolution {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            curve: Curve::Line(crate::geom::Line {
+                origin: Vec3::X * 2.0,
+                dir,
+            }),
+        }));
+        // The meridian (sqrt(4+t²),t/10) at t=-1 is normal
+        // to the displacement (0.017 sqrt(5),0.17).
+        let p = Vec3::new(1.017 * 5f64.sqrt(), 0.0, 0.07);
+        let uv = s.meridian_foot(p, Vec2::new(0.0, -0.9)).unwrap();
+        let q = s.eval(uv.x, uv.y);
+        assert!(q.dist(Vec3::new(5f64.sqrt(), 0.0, -0.1)) <= tol::LINEAR);
+        let near = s.meridian_foot(p, Vec2::new(0.0, 1.0)).unwrap();
+        assert!(s.eval(near.x, near.y).dist(p) < q.dist(p));
     }
 
     #[test]

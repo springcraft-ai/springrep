@@ -15,13 +15,17 @@
 //! What may still go unseen of these is what shows for less than a cell's side along its track and
 //! hangs on no curve found. A seam is not read: the edges at its ends are, where they are narrow.
 
+#[cfg(test)]
+use super::{Kind, shared};
 use super::{
-    Kind, WallPoint,
+    WallPoint,
     build::Stock,
-    shared::{self, Crew},
+    shared::Crew,
     walk::{Contact, Found, Job, Near, Net, SAME},
 };
-use crate::{Error, Result, math::Point3, measure, sweep::solid::trim::Part, topo::Brep};
+#[cfg(test)]
+use crate::sweep::solid::trim::Part;
+use crate::{Error, Result, math::Point3, measure, topo::Brep};
 
 /// A point of a narrow edge at an instant.
 #[derive(Clone, Copy)]
@@ -34,26 +38,25 @@ pub(super) struct Track {
     pub shown: bool,
 }
 
-/// What each edge of `body` spans, the least first: of an edge between two vertices how far apart
+/// What each edge of `body` spans: of an edge between two vertices how far apart
 /// they are, of one that closes on itself its length over π, the diameter of a circle that long. A
 /// seam counts: it spans a face that has no other edge across it, as a disc's rim.
-pub(super) fn spans(body: &Brep) -> Vec<f64> {
-    let mut all: Vec<f64> = (body.edge_ids())
+pub(super) fn spans(body: &Brep) -> impl Iterator<Item = (crate::topo::EdgeId, f64)> + '_ {
+    body.edge_ids()
         .filter(|&e| body.edge(e).curve.is_some())
         .map(|e| {
             let edge = body.edge(e);
-            if edge.start == edge.end {
+            let span = if edge.start == edge.end {
                 measure::edge_length(body, e) / std::f64::consts::PI
             } else {
                 (body.vertex(edge.start).point).dist(body.vertex(edge.end).point)
-            }
+            };
+            (e, span)
         })
-        .collect();
-    all.sort_unstable_by(f64::total_cmp);
-    all
 }
 
 impl Stock<'_> {
+    #[cfg(test)]
     /// The points read of the edges that span less than `under`, at instants in which none moves
     /// farther than `step`.
     pub(super) fn read_tracks(&self, under: f64, step: f64) -> Result<Vec<Track>> {
@@ -115,13 +118,6 @@ impl Stock<'_> {
         }
         Ok(out)
     }
-
-    /// How many wall cells a carve that comes to `cells` in cells for the size `of` comes to, about, for
-    /// `size`: a surface's cells grow as the square of how much smaller they are.
-    pub(super) fn cells_at(&self, (cells, of): (usize, f64), size: f64) -> f64 {
-        let level = |size: f64| self.carve.depth_for(size) as f64;
-        cells as f64 * (2.0 * (level(size) - level(of))).exp2()
-    }
 }
 
 impl Net<'_> {
@@ -152,8 +148,8 @@ impl Net<'_> {
                 reach,
                 contacts: [own; 2],
             };
-            let job = Job::Near(near, Vec::new().into());
-            if let Found::Near(Some((sys, z)), _) = self.follow_one(job, crew)? {
+            let job = Job::Near(near);
+            if let Found::Near(Some((sys, z))) = self.follow_one(job, crew)? {
                 let before = (self.curves.clone(), self.corners.clone());
                 match self.seed(sys, z, crew) {
                     Err(Error::Canceled) => return Err(Error::Canceled),

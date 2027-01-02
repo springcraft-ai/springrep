@@ -325,6 +325,140 @@ fn lone_band(bend: f64) -> f64 {
     (2.0 * tol::LINEAR / bend.abs()).sqrt()
 }
 
+/// A sphere can graze a patch along a whole parameter line. The
+/// fitted patch can pass in and out of the sphere within tolerance,
+/// giving several thin loops in place of that one contact. Propose
+/// the line from the ends of the walks, then check every knot span.
+pub(super) fn sphere_contact(
+    a: &Surface,
+    b: &Surface,
+    traces: &[super::ssi::SsiCurve],
+) -> Option<super::ssi::SsiCurve> {
+    use crate::geom::{bernstein::Net, bezier_runs};
+    let (wall, patch, ball) = match (a, b) {
+        (Surface::Nurbs(n), Surface::Sphere(s)) => (a, n, s),
+        (Surface::Sphere(s), Surface::Nurbs(n)) => (b, n, s),
+        _ => return None,
+    };
+    if traces.is_empty()
+        || traces
+            .iter()
+            .any(|c| !matches!(c.curve, Curve::Intersection(_)))
+    {
+        return None;
+    }
+    let ends: Vec<_> = traces
+        .iter()
+        .flat_map(|c| [c.range.0, c.range.1].map(|t| wall.project(c.curve.eval(t))))
+        .collect();
+    for along_v in [true, false] {
+        let mut sites: Vec<_> = ends
+            .iter()
+            .map(|q| if along_v { q.x } else { q.y })
+            .collect();
+        sites.sort_by(f64::total_cmp);
+        let fixed = sites[sites.len() / 2];
+        let iso = patch.iso_curve(along_v, fixed);
+        let range = iso.domain();
+        let mut cuts = vec![range.0];
+        cuts.extend(iso.breakpoints(range.0, range.1));
+        cuts.push(range.1);
+        let Some((runs, _)) = bezier_runs(iso.degree(), iso.knots(), &iso.homogeneous(), &cuts)
+        else {
+            continue;
+        };
+        // Bound |P−centre|²−r² in homogeneous coordinates. Dividing
+        // by the sum of radii costs at most 1/r.
+        let r = ball.radius;
+        let o = ball.frame.origin;
+        if !runs.iter().all(|row| {
+            let [x, y, z, h] = [0, 1, 2, 3].map(|k| Net {
+                rows: 1,
+                cols: row.len(),
+                c: row
+                    .iter()
+                    .map(|p| if k == 3 { p[3] } else { p[k] - o[k] * p[3] })
+                    .collect(),
+            });
+            let d = x.times(&x).plus(&y.times(&y)).plus(&z.times(&z));
+            h.range().0 > 0.
+                && d.c
+                    .iter()
+                    .zip(h.times(&h).c)
+                    .all(|(v, w)| (v - r * r * w).abs() <= tol::LINEAR * r * w)
+        }) {
+            continue;
+        }
+        let curve = Rc::new(Curve::Nurbs(Box::new(iso)));
+        if !cuts.windows(2).all(|w| {
+            Along {
+                curve: curve.clone(),
+                range: (w[0], w[1]),
+            }
+            .alone_throughout(a, b)
+        }) {
+            continue;
+        }
+        // A separate crossing of the same pair must survive. Check
+        // each walk in its own knot intervals, in both projections.
+        let covered = traces.iter().all(|c| {
+            let mut from = c.range.0;
+            c.curve
+                .breakpoints(from, c.range.1)
+                .into_iter()
+                .chain([c.range.1])
+                .all(|to| {
+                    let ok = (0..=4).all(|k| {
+                        let p = c.curve.eval(from + (to - from) * k as f64 / 4.);
+                        let (d, t) = csi::curve_distance(&curve, range, p);
+                        let (q, dir) = curve.d1(t);
+                        alone(a, b, q, dir).is_some_and(|bend| d <= lone_band(bend))
+                            && shared(a, b, &curve, range, p)
+                            && shared(b, a, &curve, range, p)
+                    });
+                    from = to;
+                    ok
+                })
+        });
+        if covered {
+            return Some(super::ssi::SsiCurve {
+                closed: curve.eval(range.0).dist(curve.eval(range.1)) <= tol::LINEAR,
+                curve: Rc::unwrap_or_clone(curve),
+                range,
+                tangent: true,
+            });
+        }
+    }
+    None
+}
+
+/// How far a second trace passes from a contact of the same two
+/// faces. Only split in its interior, where the contact stands alone
+/// across the trace and the gap stays on both surfaces as in
+/// `Work::same_meeting`. Use the measured miss, not the whole band.
+pub(super) fn split_reach(
+    a: &Surface,
+    b: &Surface,
+    p: Point3,
+    trace: &super::ssi::SsiCurve,
+) -> Option<f64> {
+    let (d, t) = csi::curve_distance(&trace.curve, trace.range, p);
+    if d <= tol::LINEAR || d > super::GRAZE_REACH || !(trace.range.0 < t && t < trace.range.1) {
+        return None;
+    }
+    let (q, dir) = trace.curve.d1(t);
+    if d > lone_band(alone(a, b, p, dir)?) {
+        return None;
+    }
+    (0..=8)
+        .all(|k| {
+            let x = p.lerp(q, k as f64 / 8.);
+            csi::signed_distance(a, x).abs() <= tol::LINEAR
+                && csi::signed_distance(b, x).abs() <= tol::LINEAR
+        })
+        .then_some(d + tol::rounding(p))
+}
+
 /// An edge of one face that lies on the other, where the two surfaces are tangent along it.
 pub(super) struct Along {
     pub curve: Rc<Curve>,
@@ -674,6 +808,79 @@ mod tests {
         Surface::Plane(Plane {
             frame: Frame::WORLD,
         })
+    }
+
+    #[test]
+    fn a_ball_grazing_a_quarter_cylinder_keeps_the_whole_equator_arc() {
+        use crate::geom::{BSpline, IntersectionCurve, NurbsSurface};
+        let ball = Surface::Sphere(Sphere {
+            frame: Frame::WORLD,
+            radius: 1.,
+        });
+        let mut ctrl = Vec::new();
+        let mut weights = Vec::new();
+        for z in [-1., 1.] {
+            ctrl.extend([Vec3::X, Vec3::X + Vec3::Y, Vec3::Y].map(|p| p + Vec3::Z * z));
+            weights.extend([1., std::f64::consts::FRAC_1_SQRT_2, 1.]);
+        }
+        let wall = Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (1, 2),
+                (vec![0., 0., 1., 1.], vec![0., 0., 0., 1., 1., 1.]),
+                (2, 3),
+                ctrl,
+                Some(weights),
+            )
+            .unwrap(),
+        ));
+        // A short chord of the equator has sagitta below LINEAR.
+        // Raising its middle beyond the band must veto replacement.
+        let trace = |height| {
+            let at = |t| wall.eval(0.5, t);
+            let approx = BSpline::new(
+                1,
+                vec![0., 0., 0.5, 1., 1.],
+                vec![at(0.4999), at(0.5) + Vec3::Z * height, at(0.5001)],
+            )
+            .unwrap();
+            super::super::ssi::SsiCurve {
+                curve: Curve::Intersection(Box::new(IntersectionCurve {
+                    approx,
+                    surfaces: [wall.clone(), ball.clone()],
+                })),
+                range: (0., 1.),
+                closed: false,
+                tangent: false,
+            }
+        };
+        for (a, b) in [(&wall, &ball), (&ball, &wall)] {
+            let arc = sphere_contact(a, b, &[trace(0.)]).unwrap();
+            assert!(arc.tangent && !arc.closed);
+            assert!(arc.curve.eval(arc.range.0).dist(Vec3::X) <= tol::LINEAR);
+            assert!(arc.curve.eval(arc.range.1).dist(Vec3::Y) <= tol::LINEAR);
+            assert!(sphere_contact(a, b, &[trace(0.), trace(0.01)]).is_none());
+        }
+    }
+
+    #[test]
+    fn only_a_single_grazing_band_shares_an_interior_split() {
+        let d = 4. * tol::LINEAR;
+        let trace = super::super::ssi::SsiCurve {
+            curve: Curve::Line(crate::geom::Line {
+                origin: Vec3::X * d,
+                dir: Vec3::Y,
+            }),
+            range: (-1., 1.),
+            closed: false,
+            tangent: false,
+        };
+        let sheet = cubic([-1., 1.], [0., 0., 1.]);
+        let reach = split_reach(&sheet, &floor(), Vec3::ZERO, &trace).unwrap();
+        assert!(reach >= d && reach <= d + tol::rounding(Vec3::ZERO));
+        assert!(split_reach(&sheet, &floor(), Vec3::Y, &trace).is_none());
+        // Along y = 0 a second branch crosses the contact x = 0.
+        let crossing = cubic([-1., 1.], [0., 1., 0.]);
+        assert!(split_reach(&crossing, &floor(), Vec3::ZERO, &trace).is_none());
     }
 
     #[test]

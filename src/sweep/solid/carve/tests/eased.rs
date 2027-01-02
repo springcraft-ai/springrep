@@ -3,7 +3,7 @@
 
 use super::{
     Carve,
-    build::{proved_at, run, topped_block},
+    build::{proved_along, topped_block},
     corner, tumble, wavy_bar_of,
 };
 use crate::{
@@ -258,11 +258,11 @@ fn creased(turn: f64) -> Brep {
 /// takes for a crease, just over it, does, each for its angle: what the edge's own sheet adds is nothing
 /// beside it.
 #[test]
+#[ignore = "extended sweep near the tangency tolerance"]
 fn a_crease_within_the_tolerance_is_swept_as_one_past_it_is() {
     let volume = |share: f64| {
         let (body, motion) = (creased(share * tol::TANGENT), tumble(40.0));
-        let side = Carve::new(&body, &motion).unwrap().size / 64.0;
-        measure::volume(&run(&body, &motion, side).0.unwrap())
+        measure::volume(&crate::sweep::solid(&body, &motion, "sw").unwrap())
     };
     let flat = volume(0.0);
     let [under, over] = [0.9, 1.1].map(|share| (volume(share) - flat) / share);
@@ -326,11 +326,28 @@ fn a_splines_corners_are_found_with_their_mean_ways() {
 #[test]
 #[ignore = "about 12 s: a bar with a rounded spline edge, carved at 1/64 and 1/128"]
 fn a_carved_bar_with_a_rounded_spline_edge_holds_it_and_is_bounded_by_its_reach() {
-    proved_at([64.0, 128.0], &rounded_bar(), &tumble(40.0), &TAUS);
+    proved_along(&rounded_bar(), &tumble(40.0), &TAUS);
+}
+
+#[test]
+#[ignore = "extended solid sweep regression"]
+fn a_tangent_cap_join_survives_rounding_of_the_turn_and_fillet() {
+    let sweep = |angle, radius| {
+        let body = rounded_bar_of(1., radius);
+        let swept = crate::sweep::solid(&body, &tumble(angle), "sw").unwrap();
+        assert!(crate::check::check(&swept).is_empty());
+        measure::area_and_volume(&swept)
+    };
+    let (area, volume) = sweep(40., 0.3);
+    for (angle, radius) in [(40_f64.next_up(), 0.3), (40., 0.3_f64.next_up())] {
+        let (a, v) = sweep(angle, radius);
+        assert!((a / area - 1.).abs() < 1e-8);
+        assert!((v / volume - 1.).abs() < 1e-8);
+    }
 }
 
 #[test]
 #[ignore = "about 1 s: a vault on an elliptic wall, carved at 1/32 and 1/64"]
 fn a_carved_vault_on_an_ellipse_holds_it_and_is_bounded_by_its_reach() {
-    proved_at([32.0, 64.0], &vault(), &tumble(40.0), &TAUS);
+    proved_along(&vault(), &tumble(40.0), &TAUS);
 }

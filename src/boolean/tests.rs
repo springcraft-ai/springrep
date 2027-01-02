@@ -923,7 +923,7 @@ fn a_branch_no_curve_fits_is_an_error_unless_it_is_the_contact() {
         ],
     };
     let left = |lost: Vec<ssi::Lost>| {
-        beside_contacts(found(), lost, noise, met).map(|r| match r {
+        beside_contacts(found(), lost, noise, met, |_| false).map(|r| match r {
             Ssi::Curves { curves, points } => (
                 curves
                     .iter()
@@ -943,6 +943,19 @@ fn a_branch_no_curve_fits_is_an_error_unless_it_is_the_contact() {
     // A branch lost that leaves the contact is the error, though the contact was lost before it.
     let why = Err(Error::Numerical("to 0.1".into()));
     assert_eq!(left(vec![lost(1e-4), lost(0.1)]), why);
+    // A second walk from the contact follows the fitted diagonal.
+    // Neither the supporting line past the trim nor a detour between
+    // its endpoints counts as covered.
+    let along = |end, offset, on_edge| {
+        let mut walk = lost(end);
+        walk.points[1].y = end;
+        walk.points.insert(1, Vec3::new(0.25, 0.25 + offset, 0.));
+        beside_contacts(found(), vec![walk], noise, met, |_| on_edge)
+    };
+    assert!(matches!(along(0.5, 0., true), Ok(Ssi::Curves { curves, .. }) if curves.len() == 2));
+    assert!(along(0.5, 0., false).is_err());
+    assert!(along(1., 0., true).is_err());
+    assert!(along(0.5, 2. * tol::LINEAR, true).is_err());
     // A walk that leaves the contact off the surfaces follows no meeting of theirs out of it.
     let mut adrift = lost(0.1);
     adrift.points[1].z = 1e-3;
@@ -4768,5 +4781,15 @@ fn a_repeated_cut_must_agree_between_quarter_points() {
             0.75 * height <= tol::LINEAR,
             "height {height}"
         );
+        // A return can share both vertices and all quarter points
+        // without following the same path between them.
+        if 0.75 * height > tol::LINEAR {
+            w.apart = true;
+            w.pieces[0].range = (1., 2.);
+            w.pieces[0].v0 = 1;
+            w.pieces[0].v1 = 0;
+            w.dedup();
+            assert_ne!(w.canon[0], w.canon[1]);
+        }
     }
 }

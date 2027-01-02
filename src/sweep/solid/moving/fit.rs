@@ -52,6 +52,7 @@ impl Known<'_> {
     }
 }
 
+#[cfg(test)]
 /// The surface through `map` over the rectangle from `lo` to `hi`, whose points are `size` across,
 /// held to the map where `care` says it matters, asked of the box half as wide as its second argument
 /// either way about its first, and a spline one through it exactly at each of
@@ -123,6 +124,25 @@ pub(in crate::sweep::solid) fn surface_by(
     folds: &[Vec2],
     slides: &dyn Fn(Vec2) -> Option<(Vec3, f64)>,
 ) -> Result<Surface> {
+    with_seam(
+        map, many, lo, hi, size, care, sites, drops, folds, slides, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::sweep::solid) fn with_seam(
+    map: &dyn Fn(Vec2) -> Point3,
+    many: &dyn Fn(&[Vec2]) -> Vec<Point3>,
+    lo: Vec2,
+    hi: Vec2,
+    size: f64,
+    care: &dyn Fn(Vec2, Vec2) -> bool,
+    sites: &[Vec2],
+    drops: &[Vec2],
+    folds: &[Vec2],
+    slides: &dyn Fn(Vec2) -> Option<(Vec3, f64)>,
+    seam: Option<&dyn Fn(f64) -> Option<Vec3>>,
+) -> Result<Surface> {
     let at = |i: usize, j: usize, n: usize| {
         map(Vec2::new(
             lo.x + (hi.x - lo.x) * i as f64 / n as f64,
@@ -172,6 +192,10 @@ pub(in crate::sweep::solid) fn surface_by(
     if !ruled {
         ys = through(ys, sites.iter().map(|q| q.y));
     }
+    // Keep the interpolating fit whenever it converges. Changing even
+    // one control beside a fold can disturb a ruling along the surface.
+    let mut initial = (!folds.is_empty() && seam.is_none()).then(|| (xs.clone(), ys.clone()));
+    let mut align = false;
     let mut known = Known {
         map: many,
         at: HashMap::default(),
@@ -182,7 +206,24 @@ pub(in crate::sweep::solid) fn surface_by(
             ys.iter()
                 .flat_map(|&y| xs.iter().map(move |&x| Vec2::new(x, y))),
         );
-        let s = grid(&|q| known.get(q), &xs, &ys)?;
+        let s = if let Some(tangent) = seam
+            && ys.len() > DEGREE + 1
+        {
+            let slopes = xs
+                .iter()
+                .map(|&x| tangent(x))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| Error::Numerical("missing tangent at a swept seam".into()))?;
+            let row = interpolate(&slopes, &xs)?;
+            grid_with(&|q| known.get(q), &xs, &ys, Some(&row.ctrl))?
+        } else {
+            let grid = grid(&|q| known.get(q), &xs, &ys)?;
+            if align {
+                boundary_folds(grid, &xs, &ys, folds)?
+            } else {
+                grid
+            }
+        };
         // The most a line's spans reach either way: what the map does there is what is read on it.
         let wide = |a: &[f64], i: usize| {
             let span = |k: usize| a.get(k + 1).map_or(0.0, |b| b - a[k]);
@@ -266,6 +307,7 @@ pub(in crate::sweep::solid) fn surface_by(
             let x = inward(q.x, step.x, (lo.x, hi.x));
             Some((q, Vec2::new(x, inward(q.y, step.y, (lo.y, hi.y))), off))
         });
+        let mut missed_fold = false;
         for (q, w, off) in own.chain(folded) {
             // The spans beside the site each way: a drop the solve reaches outside them is
             // another's, the site no drop of the map's.
@@ -279,6 +321,7 @@ pub(in crate::sweep::solid) fn surface_by(
             if off <= SHEET_FIT || w.x < xa || w.x > xb || w.y < ya || w.y > yb {
                 continue;
             }
+            missed_fold = true;
             let beside = |lines: &[f64], x: f64, bad: &mut [f64]| {
                 let i = lines.partition_point(|&l| l < x);
                 for k in [i.wrapping_sub(1), i] {
@@ -296,9 +339,22 @@ pub(in crate::sweep::solid) fn surface_by(
         if worst <= SHEET_FIT {
             return Ok(Surface::Nurbs(Box::new(s)));
         }
+        let before = (xs.len(), ys.len());
         xs = refine(&xs, &bad_x);
         ys = refine(&ys, &bad_y);
-        if xs.len() > MOST || ys.len() > 1025 || xs.len() * ys.len() > 1 << 18 {
+        if before == (xs.len(), ys.len())
+            || xs.len() > MOST
+            || ys.len() > 1025
+            || xs.len() * ys.len() > 1 << 18
+        {
+            // At the spacing limit, derivatives from nearly coincident
+            // controls can already have lost their direction. Restart
+            // once on the original grid, reusing the same map samples.
+            if missed_fold && let Some(lines) = initial.take() {
+                (xs, ys) = lines;
+                align = true;
+                continue;
+            }
             break;
         }
     }
@@ -332,6 +388,26 @@ pub(in crate::sweep::solid) fn carried(
     }
     let Ok(piece) = curve.segment(lo.y.max(a), hi.y.min(b)) else {
         return Ok(None);
+    };
+    // A cut can snap inward to a nearby knot. Include the adjoining
+    // span in that case: it may be a different polynomial.
+    let (l, h) = piece.domain();
+    let piece = if l > lo.y.max(a) || h < hi.y.min(b) {
+        let start = curve
+            .knots()
+            .iter()
+            .copied()
+            .rfind(|&t| t <= lo.y.max(a))
+            .unwrap_or(a);
+        let end = curve
+            .knots()
+            .iter()
+            .copied()
+            .find(|&t| t >= hi.y.min(b))
+            .unwrap_or(b);
+        curve.segment(start, end)?
+    } else {
+        piece
     };
     let net = Net {
         degree: piece.degree(),
@@ -372,7 +448,7 @@ pub(in crate::sweep::solid) fn carried_rational(
         pts: piece.control_points(),
         weights: piece.weights(),
     };
-    let (lo, hi) = (Vec2::new(lo.x, a), Vec2::new(hi.x, b));
+    let (lo, hi) = (Vec2::new(lo.x, a.min(lo.y)), Vec2::new(hi.x, b.max(hi.y)));
     carried_net(&net, &|y| curve.eval(y), pose, lo, hi, sites, drops).map(Some)
 }
 
@@ -403,6 +479,8 @@ struct Net<'a> {
     weights: Option<&'a [f64]>,
 }
 
+include!("continued.rs");
+
 fn carried_net(
     net: &Net,
     curve: &dyn Fn(f64) -> Point3,
@@ -412,6 +490,20 @@ fn carried_net(
     sites: &[Vec2],
     drops: &[Vec2],
 ) -> Result<Surface> {
+    let extended;
+    let over;
+    let net = if lo.y < net.knots[net.degree] || hi.y > net.knots[net.pts.len()] {
+        extended = continued(net, (lo.y, hi.y))?;
+        over = Net {
+            degree: extended.degree(),
+            knots: extended.knots(),
+            pts: extended.control_points(),
+            weights: extended.weights(),
+        };
+        &over
+    } else {
+        net
+    };
     let pts = net.pts;
     let mut xs = through(
         (0..=SPANS)
@@ -485,8 +577,9 @@ fn carried_net(
                 return Ok(Surface::Nurbs(Box::new(s)));
             }
         }
+        let before = xs.len();
         xs = refine(&xs, &bad);
-        if xs.len() > MOST {
+        if xs.len() == before || xs.len() > MOST {
             break;
         }
     }
@@ -495,13 +588,17 @@ fn carried_net(
     ))
 }
 
+fn spacing(lines: &[f64]) -> f64 {
+    1e-9 * (lines[lines.len() - 1] - lines[0])
+}
+
 /// The increasing `lines` with a line at each of `sites` inside them: the nearest inner line moved
 /// there where it is within a quarter of a spacing, else one more line. A site within rounding of
 /// a line already there, one placed for another site or a bound, is taken to be on it: two lines
 /// that close would make a span of no width, over which the sheet's polynomials run wild.
 fn through(mut lines: Vec<f64>, sites: impl Iterator<Item = f64>) -> Vec<f64> {
     let (lo, hi) = (lines[0], lines[lines.len() - 1]);
-    let same = 1e-9 * (hi - lo);
+    let same = spacing(&lines);
     for x in sites {
         if x.is_nan()
             || x <= lo + same
@@ -529,6 +626,14 @@ fn through(mut lines: Vec<f64>, sites: impl Iterator<Item = f64>) -> Vec<f64> {
 /// `sites` with each interval whose middle strays more than [`SHEET_FIT`] halved, and then each
 /// interval more than twice as long as a neighbour halved, so the spacing changes gradually.
 fn refine(sites: &[f64], bad: &[f64]) -> Vec<f64> {
+    // A neighbour of a bad span may already be at the spacing limit of
+    // `through`. Check both rounded halves. The caller still checks the
+    // fit and refuses if neither direction can be refined any further.
+    let same = spacing(sites);
+    let split = |a: f64, b: f64| {
+        let mid = 0.5 * (a + b);
+        (mid - a > same && b - mid > same).then_some(mid)
+    };
     // An interpolant's error over an interval moves with the lines of the intervals beside it as
     // well: one halved alone can leave its neighbor, just within the fit, strayed past it, and
     // the stray creep along one interval a pass. Its neighbors are halved with it.
@@ -537,8 +642,10 @@ fn refine(sites: &[f64], bad: &[f64]) -> Vec<f64> {
         .collect();
     let mut out = vec![sites[0]];
     for i in 0..bad.len() {
-        if halve[i] {
-            out.push(0.5 * (sites[i] + sites[i + 1]));
+        if halve[i]
+            && let Some(mid) = split(sites[i], sites[i + 1])
+        {
+            out.push(mid);
         }
         out.push(sites[i + 1]);
     }
@@ -549,11 +656,14 @@ fn refine(sites: &[f64], bad: &[f64]) -> Vec<f64> {
                 (i > 0 && w[i] > 2.0 * w[i - 1]) || (i + 1 < w.len() && w[i] > 2.0 * w[i + 1])
             })
             .collect();
-        if long.is_empty() {
-            return out;
-        }
+        let before = out.len();
         for &i in long.iter().rev() {
-            out.insert(i + 1, 0.5 * (out[i] + out[i + 1]));
+            if let Some(mid) = split(out[i], out[i + 1]) {
+                out.insert(i + 1, mid);
+            }
+        }
+        if out.len() == before {
+            return out;
         }
     }
 }
@@ -593,8 +703,95 @@ fn flat(pts: &[Point3], exact: f64) -> Option<Surface> {
     None
 }
 
+/// At a corner of a clamped grid the two derivatives are multiples of the
+/// first two control legs. A fold needs them parallel. Refining a short
+/// leg further can amplify rounding in its direction, so project it onto
+/// the longer one. The nonnegative basis sums to one: moving each control
+/// by at most the fit moves the surface by at most the fit, including at
+/// the interpolation sites. The midpoint and fold checks follow as usual.
+fn boundary_folds(s: NurbsSurface, xs: &[f64], ys: &[f64], folds: &[Vec2]) -> Result<NurbsSurface> {
+    let (m, n) = s.counts();
+    // Each corner must have its own two neighbours.
+    if folds.is_empty() || m < 4 || n < 4 {
+        return Ok(s);
+    }
+    let end = |lines: &[f64], x: f64, count: usize| {
+        let near = spacing(lines);
+        if (x - lines[0]).abs() <= near {
+            Some((0, 1))
+        } else if (x - lines[lines.len() - 1]).abs() <= near {
+            Some((count - 1, count - 2))
+        } else {
+            None
+        }
+    };
+    let points = s.control_points();
+    let mut changed = None;
+    for &q in folds {
+        if fold(&s, q).is_none_or(|(_, off)| off <= SHEET_FIT) {
+            continue;
+        }
+        let ends = (end(xs, q.x, m), end(ys, q.y, n));
+        let (Some((i, a)), Some((j, b))) = ends else {
+            // Inside a clamped side the boundary tangent is fixed.
+            // Make the transverse derivative parallel to it by moving
+            // the next row. The active basis functions sum to one, so
+            // a common displacement changes that row by exactly as
+            // much at q and bounds the change everywhere on the sheet.
+            let (du, dv) = s.degrees();
+            let (u, v) = s.knots();
+            let (_, x, y) = s.d1(q.x, q.y);
+            let (i, a, d, knots, at, along, across, stride, step) = match ends {
+                (Some((i, a)), None) => (i, a, du, u, local_basis(dv, v, q.y), y, x, n, 1),
+                (None, Some((j, b))) => (j, b, dv, v, local_basis(du, u, q.x), x, y, 1, n),
+                _ => continue,
+            };
+            let Some(dir) = along.unit() else { continue };
+            let span = if i == 0 {
+                knots[d + 1] - knots[d]
+            } else {
+                knots[i] - knots[i + 1]
+            };
+            let shift = (dir * dir.dot(across) - across) * (span / d as f64);
+            if shift.norm() <= SHEET_FIT {
+                for j in at.0..at.0 + at.1.len() {
+                    let k = a * stride + j * step;
+                    let p = points[k] + shift;
+                    if p.dist(points[k]) <= SHEET_FIT {
+                        changed.get_or_insert_with(|| points.to_vec())[k] = p;
+                    }
+                }
+            }
+            continue;
+        };
+        let p = points[i * n + j];
+        let (mut u, mut v) = (a * n + j, i * n + b);
+        if points[u].dist(p) < points[v].dist(p) {
+            std::mem::swap(&mut u, &mut v);
+        }
+        if let Some(dir) = (points[u] - p).unit() {
+            let at = p + dir * (points[v] - p).dot(dir);
+            if at.dist(points[v]) <= SHEET_FIT {
+                changed.get_or_insert_with(|| points.to_vec())[v] = at;
+            }
+        }
+    }
+    let Some(ctrl) = changed else { return Ok(s) };
+    let (u, v) = s.knots();
+    NurbsSurface::new(s.degrees(), (u.to_vec(), v.to_vec()), (m, n), ctrl, None)
+}
+
 /// The B-spline through `map` on the grid of lines `xs` by `ys`, at the grid's own parameters.
 fn grid(map: &dyn Fn(Vec2) -> Point3, xs: &[f64], ys: &[f64]) -> Result<NurbsSurface> {
+    grid_with(map, xs, ys, None)
+}
+
+fn grid_with(
+    map: &dyn Fn(Vec2) -> Point3,
+    xs: &[f64],
+    ys: &[f64],
+    seam: Option<&[Vec3]>,
+) -> Result<NurbsSurface> {
     // Each row along x through its points, then each column of their control points along y.
     let mut rows: Vec<Spline> = Vec::with_capacity(ys.len());
     for &y in ys {
@@ -605,11 +802,22 @@ fn grid(map: &dyn Fn(Vec2) -> Point3, xs: &[f64], ys: &[f64]) -> Result<NurbsSur
     let mut cols: Vec<Spline> = Vec::with_capacity(cu);
     for i in 0..cu {
         let pts: Vec<Point3> = rows.iter().map(|r| r.ctrl[i]).collect();
-        cols.push(interpolate(&pts, ys)?);
+        cols.push(match seam {
+            Some(d) => joined(&pts, ys, d[i])?,
+            None => interpolate(&pts, ys)?,
+        });
     }
     let cv = cols[0].ctrl.len();
     let mut ctrl = Vec::with_capacity(cu * cv);
     for c in &cols {
+        if c.ctrl
+            .iter()
+            .any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite())
+        {
+            return Err(Error::Numerical(
+                "nonfinite swept surface control point".into(),
+            ));
+        }
         ctrl.extend_from_slice(&c.ctrl);
     }
     NurbsSurface::new(
@@ -624,7 +832,7 @@ fn grid(map: &dyn Fn(Vec2) -> Point3, xs: &[f64], ys: &[f64]) -> Result<NurbsSur
 /// Degree of the splines the grid is interpolated with where it has points enough: a quintic's
 /// error falls with the sixth power of the spacing, so a sheet that winds several turns needs far
 /// fewer spans than a cubic's.
-const DEGREE: usize = 5;
+pub(in crate::sweep::solid) const DEGREE: usize = 5;
 
 /// A B-spline's degree, knots and control points.
 struct Spline {
@@ -655,6 +863,39 @@ fn interpolate(pts: &[Point3], params: &[f64]) -> Result<Spline> {
     let rhs: Vec<f64> = pts.iter().flat_map(|q| [q.x, q.y, q.z]).collect();
     let x = crate::numeric::solve_banded(rows, rhs, 3)?;
     let ctrl = x.chunks(3).map(|c| Point3::new(c[0], c[1], c[2])).collect();
+    Ok(Spline {
+        degree: p,
+        knots,
+        ctrl,
+    })
+}
+
+// Retain one more knot at each end for the two prescribed
+// derivatives. On a clamped spline the derivative is the first
+// control difference times degree divided by first span length,
+// and likewise at the last end (de Boor, A Practical Guide to Splines).
+fn joined(pts: &[Point3], params: &[f64], slope: Vec3) -> Result<Spline> {
+    let n = pts.len();
+    let p = DEGREE;
+    let skip = p.div_ceil(2) - 1;
+    let mut knots = vec![params[0]; p + 1];
+    knots.extend_from_slice(&params[skip..n - skip]);
+    knots.extend(std::iter::repeat_n(params[n - 1], p + 1));
+    let mut rows: Vec<_> = params.iter().map(|&t| local_basis(p, &knots, t)).collect();
+    let mut rhs = pts.to_vec();
+    rhs[n - 1] = pts[0];
+    rows.push((1, vec![1.]));
+    rows.push((n, vec![1.]));
+    rhs.push(pts[0] + slope * ((params[skip] - params[0]) / p as f64));
+    rhs.push(pts[0] - slope * ((params[n - 1] - params[n - 1 - skip]) / p as f64));
+    let xyz =
+        crate::numeric::solve_banded(rows, rhs.iter().flat_map(|q| [q.x, q.y, q.z]).collect(), 3)?;
+    let ctrl = xyz
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&[x, y, z]| Point3::new(x, y, z))
+        .collect();
     Ok(Spline {
         degree: p,
         knots,
@@ -723,6 +964,134 @@ pub(in crate::sweep::solid) fn fit_curve(
 mod tests {
     use super::*;
     use crate::math::Vec3;
+
+    #[test]
+    fn a_closed_grid_keeps_the_seam_slope_on_unequal_spans() {
+        let xs = [1., 1.5, 2., 3.];
+        let ys = [0., 0.05, 0.1, 0.3, 0.5, 0.7, 0.8, 1.];
+        let point = |q: Vec2| {
+            let w = q.y * (1. - q.y);
+            Vec3::new(q.x, q.x * w * (1. - 2. * q.y), w * w)
+        };
+        let row = interpolate(&xs.map(|x| Vec3::Y * x), &xs).unwrap();
+        let s = grid_with(&point, &xs, &ys, Some(&row.ctrl)).unwrap();
+        for x in [1., 1.25, 2., 2.5, 3.] {
+            for y in ys.into_iter().chain([0.025, 0.35, 0.95]) {
+                assert!(s.eval(x, y).dist(point(Vec2::new(x, y))) < crate::tol::LINEAR);
+            }
+            for y in [0., 1f64.next_down()] {
+                assert!(s.d1(x, y).2.dist(Vec3::Y * x) < crate::tol::ANGULAR);
+            }
+        }
+    }
+
+    #[test]
+    fn a_corner_fold_that_refines_keeps_its_interpolation_sites() {
+        // At the origin both tangents are X. The sixth power gives
+        // the initial quintic a small slope error. Both moving a
+        // control and refining can resolve it, but only refinement
+        // keeps every point of the original grid.
+        let map = |q: Vec2| {
+            let (u, v) = (q.x, q.y);
+            Point3::new(u + v, u * u + 1e-4 * u.powi(6), v * v)
+        };
+        let xs: Vec<_> = (0..=SPANS).map(|i| i as f64 / SPANS as f64).collect();
+        let ys = [0., 0.25, 0.5, 0.75, 1.];
+        let tip = Vec2::ZERO;
+        let first = grid(&map, &xs, &ys).unwrap();
+        assert!(fold(&first, tip).unwrap().1 > SHEET_FIT);
+        let held = boundary_folds(first, &xs, &ys, &[tip]).unwrap();
+        assert!(fold(&held, tip).unwrap().1 <= SHEET_FIT);
+        let fit = surface_by(
+            &map,
+            &|qs| qs.iter().copied().map(map).collect(),
+            tip,
+            Vec2::new(1., 1.),
+            1.,
+            &|_, _| true,
+            &[tip],
+            &[],
+            &[tip],
+            &|_| None,
+        )
+        .unwrap();
+        let Surface::Nurbs(s) = fit else {
+            panic!("expected a curved sheet")
+        };
+        assert!(fold(&s, tip).unwrap().1 <= SHEET_FIT);
+        assert!(s.counts().0 > xs.len());
+        for x in xs {
+            for y in ys {
+                assert!(s.eval(x, y).dist(map(Vec2::new(x, y))) < 1e-13);
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_control_leg_can_hold_a_corner_fold_within_the_fit() {
+        // (u + v, u², 0) folds at u = 0. A small linear drift in the
+        // second coordinate moves the fold to half the negative drift
+        // rate even when the entire surface is within the fit.
+        let xs = [0., 0.01, 0.02, 0.03];
+        let ys = [0., 1., 2., 3.];
+        let q = Vec2::ZERO;
+        let drift = SHEET_FIT / (2. * xs[3]);
+        let map = |p: Vec2| Point3::new(p.x + p.y, p.x * (p.x + drift), 0.);
+        let s = grid(&map, &xs, &ys).unwrap();
+        assert!(fold(&s, q).unwrap().1 > SHEET_FIT);
+        let held = boundary_folds(s, &xs, &ys, &[q]).unwrap();
+        assert!(fold(&held, q).unwrap().1 <= SHEET_FIT);
+        for x in xs {
+            for y in ys {
+                assert!(held.eval(x, y).dist(map(Vec2::new(x, y))) <= SHEET_FIT);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fold_inside_a_clamped_side_keeps_the_boundary_curve() {
+        let short = [0., 0.01, 0.02, 0.03];
+        let long = [0., 1., 2., 3., 4., 5., 6.];
+        let drift = SHEET_FIT / (2. * short[3]);
+        for swap in [false, true] {
+            let xy = |x, y| {
+                if swap {
+                    Vec2::new(y, x)
+                } else {
+                    Vec2::new(x, y)
+                }
+            };
+            let (xs, ys) = if swap {
+                (&long[..], &short[..])
+            } else {
+                (&short[..], &long[..])
+            };
+            for x in [short[0], short[3]] {
+                let map = |p: Vec2| {
+                    let q = xy(p.x, p.y);
+                    let u = q.x - x;
+                    Point3::new(u + q.y, u * (u + drift), 0.)
+                };
+                let q = xy(x, 2.5);
+                let s = grid(&map, xs, ys).unwrap();
+                assert!(fold(&s, q).unwrap().1 > SHEET_FIT);
+                let held = boundary_folds(s.clone(), xs, ys, &[q]).unwrap();
+                assert!(fold(&held, q).unwrap().1 <= SHEET_FIT);
+                for y in long {
+                    let at = xy(x, y);
+                    assert_eq!(s.eval(at.x, at.y), held.eval(at.x, at.y));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refining_beside_a_close_site_keeps_the_grids_minimum_spacing() {
+        let lines = through(vec![0., 0.5, 1.], [1. - 1.5e-9].into_iter());
+        let finer = refine(&lines, &[0., 2. * SHEET_FIT, 0.]);
+        assert!(finer.contains(&((lines[1] + lines[2]) / 2.)));
+        assert!(finer.windows(2).all(|w| w[1] - w[0] > spacing(&lines)));
+    }
 
     // Two values of one place, found apart and a rounding from each other, are one site: the grid
     // has one line there, not two with a span of no width between.

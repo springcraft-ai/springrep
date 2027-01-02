@@ -24,6 +24,18 @@ where the walls end, and `check` passed it.
 
 A face that narrows to a tip thinner than the tolerance is meshed. It was refused as a boundary that
 does not close.
+
+`sweep::solid` now traces contacts between moving faces, edges and vertices
+to build the boundary of a sweep. It checks the result independently against
+the body's motion and returns an error if that check fails.
+
+The same motion can now produce a different split into faces and edges.
+For example, a turned cylinder can keep spherical zones and a sliding
+ellipsoid can keep rational surfaces. Some previously analytic faces and
+edges are fitted with splines. The independent check refines cells near
+the paths of short edges. Some sweeps still take longer, particularly
+when a small feature travels a long way.
+
 Chamfers on all three edges of a corner beside a cylinder are closed flat where one's
 bevel, run on past the corner, would take the whole of another's edge, as on a disc less
 a thin slice, or run past its end, as where a wall leaves an arc at a slight kink, or

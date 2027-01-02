@@ -158,6 +158,16 @@ pub(crate) struct Section {
 const SAMPLES: usize = 512;
 
 impl Section {
+    /// A turn about the section axis leaves both meridian coordinates
+    /// unchanged. Subtract that rotation from a unit angular velocity
+    /// about `axis` through `pivot`. The remaining speed is bounded by
+    /// the axis chord times the greatest distance to the pivot in the
+    /// ball, plus the pivot's distance to the section axis.
+    pub(crate) fn turn_speed(&self, p: Point3, radius: f64, pivot: Point3, axis: Vec3) -> f64 {
+        let chord = (axis - self.axis).norm().min((axis + self.axis).norm());
+        chord * (p.dist(pivot) + radius) + (pivot - self.origin).cross(self.axis).norm()
+    }
+
     /// The section of `body` where every face is a plane square to one axis, or a cylinder, cone,
     /// sphere or torus about it; else `None`.
     pub(crate) fn of(body: &Brep) -> Option<Section> {
@@ -365,16 +375,17 @@ impl<'a> Shape<'a> {
     /// The shape of `body`: a body of revolution, a convex polyhedron or a right prism of
     /// straight sides in closed form, any other solid by its mesh; `None` where it has none.
     pub(crate) fn of(body: &'a Brep) -> Option<Shape<'a>> {
+        Self::closed_form(body).or_else(|| Body::of(body).map(|b| Shape::Meshed(Box::new(b))))
+    }
+
+    pub(crate) fn closed_form(body: &'a Brep) -> Option<Shape<'a>> {
         if let Some(s) = Section::of(body) {
             return Some(Shape::Revolved(s));
         }
         if let Some(planes) = convex(body) {
             return Some(Shape::Convex(planes));
         }
-        if let Some(prism) = prism(body, None) {
-            return Some(Shape::Prism(prism));
-        }
-        Body::of(body).map(|b| Shape::Meshed(Box::new(b)))
+        prism(body, None).map(Shape::Prism)
     }
 
     /// How deep `p` lies in the body, positive inside. In closed form it is, inside, the distance

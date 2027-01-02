@@ -86,7 +86,7 @@ fn corner() -> Frame {
     Frame::WORLD.translated(Vec3::new(2.4, -0.6, 1.4))
 }
 
-fn cube() -> Brep {
+pub(super) fn cube() -> Brep {
     block(&corner(), Vec3::new(1.2, 1.2, 1.2), "cube").unwrap()
 }
 
@@ -194,6 +194,34 @@ fn screw(pitch: f64) -> Motion {
 /// A ball of radius 1 at the origin, and its slide.
 fn ball() -> Brep {
     sphere(&Frame::WORLD, 1.0, "ball").unwrap()
+}
+
+#[test]
+fn a_coaxial_turn_keeps_depth_but_moves_material_points() {
+    let rod = cylinder(&Frame::WORLD, 1., 2., "rod").unwrap();
+    let p = Point3::new(1., 0., 1.);
+    let turn = |origin| Motion::Turn {
+        origin,
+        axis: -Vec3::Z,
+        from: 0.,
+        to: TAU,
+    };
+    let spin = turn(Point3::ZERO);
+    let carve = Carve::new(&rod, &spin).unwrap();
+    assert!(carve.speed(p) >= TAU);
+    let wall = carve.walk(p, 0.1, &[(0., 1.)]);
+    assert_eq!(wall.runs.len(), 1);
+    assert!(wall.runs[0].reads.len() > 2);
+    assert_eq!(carve.peaks(p, &wall.runs[0], 0.3).1.len(), 2);
+
+    // Both endpoints touch the wall, but halfway round the rod
+    // covers the whole cell. The displaced axis must keep the search.
+    let orbit = turn(Vec3::X * 0.5);
+    let carve = Carve::new(&rod, &orbit).unwrap();
+    assert!(!carve.level_turn(p, 0.3));
+    let inside = carve.walk(p, 0.1, &[(0., 1.)]);
+    assert!(inside.class == Class::Removed);
+    assert!(carve.depth(p, inside.witness) > 0.1);
 }
 
 const SLIDE: Vec3 = Vec3 {
@@ -323,6 +351,53 @@ fn sampled(carve: &Carve, p: Point3, n: usize) -> f64 {
         .fold(f64::NEG_INFINITY, f64::max)
 }
 
+#[test]
+fn climbing_from_the_centers_reads_finds_the_same_contacts_with_fewer_reads() {
+    let (body, motion) = (cube(), tumble(75.0));
+    let carve = Carve::new(&body, &motion).unwrap();
+    let out = carve.carve(carve.size / 8.0);
+    let radius = 3.0 * out.radius;
+    let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+    let contact = |x: super::climb::At| {
+        (
+            x.t.to_bits(),
+            x.f.to_bits(),
+            x.slope.map(f64::to_bits),
+            x.tie,
+            x.up.map(bits),
+            x.foot.map(|f| (f.part, bits(f.at), f.up.map(bits))),
+        )
+    };
+    let mut saved = 0;
+    for cell in &out.fine {
+        let p = cell.center;
+        for run in &cell.runs {
+            let (peaks, samples) = carve.peaks(p, run, radius);
+            let s = carve.pace(p).over(run.a, run.b);
+            for peak in peaks {
+                let climb = |prior: &[super::climb::At]| {
+                    let before = carve.reads();
+                    let top = carve.climb(
+                        p,
+                        s,
+                        (peak.from, prior),
+                        peak.bracket,
+                        (run.a, run.b),
+                        radius,
+                    );
+                    (contact(top), carve.reads() - before)
+                };
+                let (fresh, all) = climb(&[]);
+                let (reused, more) = climb(&samples);
+                assert_eq!(fresh, reused);
+                assert!(more < all);
+                saved += all - more;
+            }
+        }
+    }
+    assert!(saved > 0);
+}
+
 // Golden section asks the depth alone, no slope: no top it finds in a cell's runs stands higher
 // than the one climbed to, and a wall point stands where its label's body point is carried to, and
 // is held deeper than the tolerance at no instant golden section finds. A top between two reads
@@ -345,7 +420,7 @@ fn climbed_labels_reach_the_tops_golden_section_finds_and_stand_on_the_wall() {
             let s = carve.speed(p);
             (cell.runs.iter())
                 .flat_map(|run| {
-                    let tops = carve.peaks(cell.center, run, 3.0 * out.radius);
+                    let (tops, _) = carve.peaks(cell.center, run, 3.0 * out.radius);
                     tops.into_iter().map(move |x| (run, x.bracket))
                 })
                 .map(|(run, x)| carve.search(p, s, x, (run.a, run.b), 3.0 * out.radius).f)
