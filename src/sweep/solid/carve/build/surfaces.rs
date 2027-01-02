@@ -203,9 +203,7 @@ impl Net<'_> {
                 still: None,
                 over: None,
                 ..
-            } if self.faces[self.face_of(s)?].turn_plane
-                == super::super::walk::TurnPlane::Axial =>
-            {
+            } if self.faces[self.face_of(s)?].turn_plane == TurnPlane::Axial => {
                 // The zero of the normal rate is a fixed line parallel
                 // to the axis. Read its parameter in the body frame.
                 let origin = sh.generator(Vec2::ZERO)?.1;
@@ -252,7 +250,7 @@ impl Net<'_> {
     /// sheet's: `own` as the region needs, or squared to its border. With `over` it is fitted over those
     /// of its parameters too, which lean as said there. It is fitted on the threads of `hands`.
     pub(super) fn surface(
-        (sh, title, partial_zone): (&ExactSheet, &str, bool),
+        (sh, title, partial_zone, plane): (&ExactSheet, &str, bool, TurnPlane),
         r: &Region,
         halves: &[Half],
         size: f64,
@@ -487,7 +485,7 @@ impl Net<'_> {
         let pts = (r.rings.iter().flatten()).flat_map(|&h| &halves[h].pts);
         let seed = r.lines.first().and_then(|line| line.first());
         let (lo, hi) = span(pts.chain(seed));
-        if let Some(made) = Chart::axial_ruling(sh, lo.y, hi.y) {
+        if let Some(made) = Chart::axial_ruling(sh, lo.y, hi.y, plane) {
             return Ok(made);
         }
         if let Some(made) = Chart::screw_line(sh, lo, hi) {

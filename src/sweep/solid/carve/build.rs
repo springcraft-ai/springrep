@@ -23,7 +23,7 @@ use super::{
     thin::Built,
     tracks::Track,
     turn,
-    walk::{Con, Contact, Net, Node, SAME, Sys, WallCurve, lengths, unsupported},
+    walk::{Con, Contact, Net, Node, SAME, Sys, TurnPlane, WallCurve, lengths, unsupported},
     witness::Witness,
 };
 use crate::{
@@ -163,7 +163,7 @@ impl Chart {
         // Normalising the motion axis can spoil exact parallelism
         // with the source line. Check the whole finite ruling before
         // selecting a cylinder in that case.
-        if !simple && let Some(made) = Self::axial_ruling(sh, range.0, range.1) {
+        if !simple && let Some(made) = Self::axial_ruling(sh, range.0, range.1, TurnPlane::Other) {
             return Some(made);
         }
         let curve = curve.transformed(&steady.pose0());
@@ -562,8 +562,18 @@ impl Net<'_> {
             .map(|s| self.sheet_title(s))
             .collect();
         let (sheets, run) = (&self.sheets, self.run);
-        let zones: Vec<_> = (0..sheets.len())
-            .map(|s| self.partial_zone(s).is_some())
+        let named: Vec<_> = (0..sheets.len())
+            .map(|s| {
+                let plane = self
+                    .face_of(s)
+                    .map_or(TurnPlane::Other, |f| self.faces[f].turn_plane);
+                (
+                    &sheets[s],
+                    titles[s].as_str(),
+                    self.partial_zone(s).is_some(),
+                    plane,
+                )
+            })
             .collect();
         // The machine's threads, shared by the faces' fits and the places each reads, for this
         // solid alone: a fit takes those free at each of its rounds, so the fits started together
@@ -574,15 +584,7 @@ impl Net<'_> {
         let made = threads::map_within(&hands, regions.len(), |k| {
             run.poll()?;
             let r = &regions[k];
-            Net::surface(
-                (&sheets[r.sheet], &titles[r.sheet], zones[r.sheet]),
-                r,
-                halves,
-                size,
-                leans[k],
-                None,
-                &hands,
-            )
+            Net::surface(named[r.sheet], r, halves, size, leans[k], None, &hands)
         });
         for (k, (r, made)) in regions.iter().zip(made).enumerate() {
             // Each face carries its region's number as its name until it is assembled, which may
@@ -590,8 +592,15 @@ impl Net<'_> {
             let names: BTreeSet<FaceName> = [FaceName::new(name, k.to_string())].into();
             let sh = &self.sheets[r.sheet];
             let (surface, lean, drawn) = self.drawn_in(r, halves, pieces, made?, |over| {
-                let named = (&sheets[r.sheet], &titles[r.sheet][..], zones[r.sheet]);
-                Net::surface(named, r, halves, size, leans[k], Some(over), &hands)
+                Net::surface(
+                    named[r.sheet],
+                    r,
+                    halves,
+                    size,
+                    leans[k],
+                    Some(over),
+                    &hands,
+                )
             })?;
             let mut drawn = drawn.into_iter();
             let fitted = matches!(surface, Surface::Nurbs(_));
@@ -1892,7 +1901,12 @@ impl Chart {
     // velocity are constant along a ruling, so each angular root is
     // independent of height. In both cases the ruling sweeps a cylinder.
     // Screw rise is tangent to the ruling, changing only its height.
-    fn axial_ruling(sh: &ExactSheet, lo: f64, hi: f64) -> Option<(Surface, Self)> {
+    fn axial_ruling(
+        sh: &ExactSheet,
+        lo: f64,
+        hi: f64,
+        plane: TurnPlane,
+    ) -> Option<(Surface, Self)> {
         let (origin, axis, time) = match sh.motion {
             Motion::Turn {
                 origin,
@@ -1923,7 +1937,11 @@ impl Chart {
                 surface: Surface::Plane(p),
                 still: None,
                 ..
-            } if p.frame.z.dot(axis).abs() <= if screw { tol::ANGULAR } else { 0. } => screw,
+            } if plane == TurnPlane::Axial
+                || screw && p.frame.z.dot(axis).abs() <= tol::ANGULAR =>
+            {
+                true
+            }
             SheetMap::Graze {
                 form: ClosedForm::Across { .. },
                 surface: Surface::Cylinder(c),
@@ -2358,7 +2376,7 @@ mod tests {
                 continue;
             }
             let (surface, chart) = Net::surface(
-                (&sh, "ring", false),
+                (&sh, "ring", false, TurnPlane::Other),
                 &r,
                 &halves,
                 8.,
@@ -2440,7 +2458,9 @@ mod tests {
             };
             let mut count = 0;
             for sh in moving::all_sheets(&body, &motion).unwrap().unwrap() {
-                let Some((surface, chart)) = Chart::axial_ruling(&sh, sh.lo.y, sh.hi.y) else {
+                let Some((surface, chart)) =
+                    Chart::axial_ruling(&sh, sh.lo.y, sh.hi.y, TurnPlane::Other)
+                else {
                     continue;
                 };
                 for q in [sh.lo, sh.hi, (sh.lo + sh.hi) * 0.5] {
@@ -2475,10 +2495,10 @@ mod tests {
                 ..
             } = &sh.map
                 && p.frame.z.x.abs() > 0.5
-                && Chart::axial_ruling(&sh, -1., 1.).is_some()
+                && Chart::axial_ruling(&sh, -1., 1., TurnPlane::Other).is_some()
             {
                 let far = 2. * FIT / slope;
-                assert!(Chart::axial_ruling(&sh, -far, far).is_none());
+                assert!(Chart::axial_ruling(&sh, -far, far, TurnPlane::Other).is_none());
                 checked += 1;
             }
         }
