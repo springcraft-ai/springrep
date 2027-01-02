@@ -184,17 +184,21 @@ pub(in crate::sweep::solid) fn closed_uv(
             Some((xj, v))
         }
         ClosedForm::Line { center } => {
-            // The rate is affine on a plane. Differentiate it along
-            // the two basis vectors before adding the translation:
-            // differencing placed points loses the line's direction.
-            let Surface::Plane(plane) = surface else {
-                return None;
-            };
-            let f = &plane.frame;
-            let grad = Jet3::constant(f.z).cross(omega);
             let c = rate(k(0.0), k(0.0))?;
-            let a = grad.dot(Jet3::constant(f.x)) * out;
-            let b = grad.dot(Jet3::constant(f.y)) * out;
+            // For a steady twist the grazing line is fixed. Compute
+            // its direction before adding the translation: differencing
+            // placed points can lose alignment with the turn axis.
+            // For a changing twist keep the full rate jets used by
+            // the moving contact equations, including near tangency.
+            let (a, b) = if let Surface::Plane(p) = surface
+                && omega == Jet3::constant(omega.value())
+                && vel == Jet3::constant(vel.value())
+            {
+                let grad = p.frame.z.cross(omega.value());
+                (k(grad.dot(p.frame.x) * out), k(grad.dot(p.frame.y) * out))
+            } else {
+                (rate(k(1.), k(0.))? - c, rate(k(0.), k(1.))? - c)
+            };
             let l = (a * a + b * b).sqrt();
             let g = a * center.x + b * center.y + c;
             let (mx, my) = (a / l, b / l);
