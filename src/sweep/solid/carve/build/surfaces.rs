@@ -178,7 +178,8 @@ impl Net<'_> {
 
     /// Compare radii and phase differences in the body frame. Applying
     /// the same initial rotation to both can round equal radii apart.
-    pub(in super::super) fn axial(sh: &ExactSheet) -> Option<(Cylinder, f64, crate::geom::Line)> {
+    pub(in super::super) fn axial(&self, s: usize) -> Option<(Cylinder, f64, crate::geom::Line)> {
+        let sh = &self.sheets[s];
         let (origin, axis, angle) = match sh.motion {
             Motion::Turn {
                 origin,
@@ -197,12 +198,14 @@ impl Net<'_> {
                 curve: Curve::Line(line),
             } => line.clone(),
             SheetMap::Graze {
-                surface: Surface::Plane(plane),
+                surface: Surface::Plane(_),
                 form: ClosedForm::Line { .. },
                 still: None,
                 over: None,
                 ..
-            } if matches!(sh.motion, Motion::Turn { .. }) && plane.frame.z.dot(axis) == 0. => {
+            } if self.faces[self.face_of(s)?].turn_plane
+                == super::super::walk::TurnPlane::Axial =>
+            {
                 // The zero of the normal rate is a fixed line parallel
                 // to the axis. Read its parameter in the body frame.
                 let origin = sh.generator(Vec2::ZERO)?.1;
