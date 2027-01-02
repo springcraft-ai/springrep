@@ -863,7 +863,7 @@ struct Work<'a> {
     /// Vertices a hit made where it was found, on no intersection curve: anywhere in the band
     /// where its edge grazes the face, as far from where they stand as the meeting fixes them.
     unplaced: HashMap<usize, f64>,
-    /// Each vertex an edge of one face met another face at: the two faces, and how far along the
+    /// Each vertex where two faces meet: the two faces, and how far along the
     /// graze the meeting may lie from where their intersection curve runs.
     meetings: HashMap<usize, Vec<(usize, usize, f64)>>,
     /// Which faces and edges of the two inputs come near each other; every pair where unknown.
@@ -872,7 +872,7 @@ struct Work<'a> {
     /// taken where they are, passing each other ([`ssi::passing`]).
     apart: bool,
     /// Whether `apart` changes anything: there are such branches, or an edge that crosses a curve
-    /// at the ends of a dip.
+    /// at the ends of a dip, or a contact split across traces.
     parted: bool,
 }
 
@@ -1708,7 +1708,7 @@ impl<'a> Work<'a> {
         self.meet()?;
         if self.apart && !self.parted {
             return Err(Error::Numerical(
-                "no two branches pass each other, and no edge dips".into(),
+                "no branches pass each other, no edge dips and no contact needs splitting".into(),
             ));
         }
         self.ctx.poll()?;
@@ -3068,6 +3068,22 @@ impl<'a> Work<'a> {
                         .same_meeting(p, fa, fb)
                         .unwrap_or_else(|| self.vertex(p));
                     self.touch_points.push(v);
+                    // A walk can stop at a tangency another walk passes
+                    // inside the same contact band. On retry give both
+                    // traces the split, so dedup compares like stretches.
+                    if self.apart {
+                        let (sa, sb) = (&self.faces[fa].dom.surface, &self.faces[fb].dom.surface);
+                        for c in &curves {
+                            if let Some(reach) = contact::split_reach(sa, sb, self.pool[v], c) {
+                                self.meetings.entry(v).or_default().push((
+                                    fa.min(fb),
+                                    fa.max(fb),
+                                    reach,
+                                ));
+                                self.parted = true;
+                            }
+                        }
+                    }
                 }
             }
             for c in curves {
