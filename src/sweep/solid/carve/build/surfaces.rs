@@ -206,9 +206,13 @@ impl Net<'_> {
             } if self.faces[self.face_of(s)?].turn_plane == TurnPlane::Axial => {
                 // The zero of the normal rate is a fixed line parallel
                 // to the axis. Read its parameter in the body frame.
-                let origin = sh.generator(Vec2::ZERO)?.1;
-                let dir = sh.generator(Vec2::new(0., 1.))?.1 - origin;
-                crate::geom::Line { origin, dir }
+                // Differentiate in the body frame. Subtracting two
+                // placed points loses the direction at large offsets.
+                let line = sh.generator_jet(Vec2::ZERO)?.1;
+                crate::geom::Line {
+                    origin: line.value(),
+                    dir: line.d1(1),
+                }
             }
             SheetMap::Graze {
                 surface: Surface::Cylinder(c),
@@ -363,7 +367,7 @@ impl Net<'_> {
             if radial.dot(n) != 0.
                 && (exact
                     || (partial_zone || k.dot(n).abs() <= crate::sweep::solid::motion::ROUNDED)
-                        && super::super::walk::rounded_pivot(arm, k, n))
+                        && super::super::walk::rounded_pivot(c.frame.origin, origin, k, n))
                 && radial.norm() > c.radius * k.dot(n).abs()
             {
                 let distance = radial.norm();

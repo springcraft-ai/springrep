@@ -163,7 +163,10 @@ impl Net<'_> {
             .iter()
             .map(|v| arm(v.p).norm())
             .fold(0., f64::max);
-        if radius <= SAME || self.carve.size * ROUNDED > FIT {
+        if radius <= SAME
+            || self.carve.size * ROUNDED > FIT
+            || self.verts.iter().any(|v| arm_rounding(v.p, origin) > FIT)
+        {
             return None;
         }
         let mut strips = Vec::new();
@@ -375,7 +378,7 @@ impl Net<'_> {
     }
 
     // At a reentrant corner the cap can continue past its shared
-    // edge with a ledge. A second ledge can reach the same point
+    // edge with a ledge. The same or another ledge can reach it
     // from the other side of the perpendicular to the cap. Start
     // that crossing in the direction away from the shared edge.
     pub(super) fn reflected_ledge(
@@ -424,10 +427,8 @@ impl Net<'_> {
         if !(0. < t && t < 1.)
             || self.carve.pose(t).point(y).dist(p) > FIT
             || !self.faces[g].edges.iter().any(|&j| {
-                j != e
-                    && self
-                        .held_by(j)
-                        .is_some_and(|f| self.faces[f].home == self.faces[h].home)
+                self.held_by(j)
+                    .is_some_and(|f| self.faces[f].home == self.faces[h].home)
                     && self.on_edge(j, y)
             })
         {
@@ -435,11 +436,16 @@ impl Net<'_> {
         }
         let a = self.cap_sheet(h, 0.)?;
         let b = self.cap_sheet(g, c.tau)?;
-        let sys = Sys::Cross(a, b);
-        let q = [
+        // Use the same sheet order as a crossing found from its
+        // other end, so both walks claim the same slot.
+        let sys = Sys::Cross(a.min(b), a.max(b));
+        let mut q = [
             self.inverse(a, t, y, None)?,
             self.inverse(b, c.tau, c.y, None)?,
         ];
+        if a > b {
+            q.swap(0, 1);
+        }
         let z = self.onto(sys, q, &[])?;
         let [u, v] = edge.verts.map(|i| self.verts[i].p);
         if z.p.dist(p) > FIT || u.dist(c.y).min(v.dist(c.y)) > FIT || u.dist(v) <= SAME {
@@ -448,6 +454,109 @@ impl Net<'_> {
         let (_, tangent) = self.tangent(sys, &z)?;
         let away = pose.vector(c.y - u.lerp(v, 0.5));
         Some((sys, z, tangent * tangent.dot(away).signum()))
+    }
+
+    // A transverse face cuts an axial strip on a circle. The strip's
+    // time interval can extend past the last point the finite face
+    // reaches. In the body frame let y be the generator and n the
+    // outward normal of a supporting plane containing it. The open
+    // arc from y to its reflection across n is outside that plane.
+    // If the entire polygon is also strictly on the reflection side
+    // of the ray through y, the opposite arc cannot reach it either
+    // in less than half a turn. The reflected trim is then the first
+    // possible contact, giving a time cut on the strip.
+    pub(super) fn ledge_limit(&self, sys: Sys, z: &Node) -> Option<(usize, f64, f64, Contact)> {
+        let Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = *self.carve.motion
+        else {
+            return None;
+        };
+        let travel = to - from;
+        let Sys::Cross(a, b) = sys else { return None };
+        let (h, s, i) = if let Some(h) = self.held_face(a) {
+            (h, b, 1)
+        } else {
+            (self.held_face(b)?, a, 0)
+        };
+        if travel == 0.
+            || travel.abs() >= std::f64::consts::PI
+            || self.faces[h].turn_plane != TurnPlane::Transverse
+        {
+            return None;
+        }
+        let edge = &self.edges[self.edge_of(s)?];
+        let Curve::Line(l) = &edge.curve else {
+            return None;
+        };
+        let k = axis.unit()?;
+        let drift = l.dir.cross(k).norm();
+        if drift > ROUNDED * l.dir.norm() || drift * (edge.range.1 - edge.range.0).abs() > FIT {
+            return None;
+        }
+        let y = l.origin + l.dir * z.q[i].y;
+        if arm_rounding(y, origin) > FIT {
+            return None;
+        }
+        let ray = k.cross(y - origin).unit()?;
+        for g in edge.faces {
+            if self.faces[g].turn_plane != TurnPlane::Axial {
+                continue;
+            }
+            let d = k.cross(self.normal(g, y)).unit()?;
+            let n = d.cross(k);
+            let x = d.dot(y - origin);
+            let r = n.dot(y - origin);
+            if r <= SAME || x.abs() <= SAME {
+                continue;
+            }
+            let reflected = y - d * (2. * x);
+            let same = |f: usize| self.faces[f].held && self.faces[f].home == self.faces[h].home;
+            if !self.faces[g].edges.iter().any(|&j| {
+                let trim = &self.edges[j];
+                let t = trim.curve.project(reflected, trim.range.0, trim.range.1);
+                self.held_by(j).is_some_and(same) && trim.curve.eval(t).dist(reflected) <= FIT
+            }) {
+                continue;
+            }
+            let fits = self
+                .faces
+                .iter()
+                .enumerate()
+                .filter(|(f, _)| same(*f))
+                .all(|(_, f)| {
+                    f.edges.iter().all(|&j| {
+                        let e = &self.edges[j];
+                        matches!(e.curve, Curve::Line(_))
+                            && [e.range.0, e.range.1].into_iter().all(|t| {
+                                let v = e.curve.eval(t);
+                                (v - y).dot(n) <= arm_rounding(v, y).min(FIT)
+                                    && (v - origin).dot(ray) * x.signum() < -SAME
+                            })
+                    })
+                });
+            if !fits {
+                continue;
+            }
+            let delay = 2. * x.atan2(r) / travel;
+            let tau = if delay > 0. { 1. } else { 0. };
+            let at = tau - delay;
+            if at > 0.
+                && at < 1.
+                && self
+                    .carve
+                    .pose(at)
+                    .point(y)
+                    .dist(self.carve.pose(tau).point(reflected))
+                    <= FIT
+            {
+                return Some((i, at, -delay.signum(), Contact { tau, y: reflected }));
+            }
+        }
+        None
     }
 
     // A plane-plane step is straight. It can either miss the finite

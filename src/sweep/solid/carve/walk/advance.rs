@@ -144,6 +144,11 @@ impl Net<'_> {
         };
         let mut borders = self.borders_of(sys);
         self.axial_borders(sys, way, &mut borders);
+        let ledge = self.ledge_limit(sys, &start).map(|(i, t, sign, contact)| {
+            let index = borders.len();
+            borders.push((i, Con::Tau(t), sign));
+            (index, contact)
+        });
         let vals = (self.values(sys, &borders, &start))
             .ok_or_else(|| self.lost(sys, &start, "no value of a border"))?;
         let mut at = Walked {
@@ -152,6 +157,7 @@ impl Net<'_> {
             from,
             sense,
             borders,
+            ledge,
             z: start,
             vals,
             h: self.side,
@@ -270,9 +276,19 @@ impl Net<'_> {
             return Ok((at.nodes, Stop::At(w, cs)));
         }
         at.nodes.push(w);
-        let cs = self
+        let mut cs = self
             .contacts(sys, &w)
             .ok_or_else(|| self.lost(sys, &w, "no contact"))?;
+        if let Some((index, contact)) = at.ledge
+            && k == index
+            && self.carve.pose(contact.tau).point(contact.y).dist(w.p)
+                <= crate::sweep::solid::grazing::FIT
+        {
+            // The held chart uses a fixed time to parameterize the
+            // entire plane. Its point at that time need not be on
+            // the finite face. Only the reflected trim touches here.
+            cs[1 - at.borders[k].0] = contact;
+        }
         Ok((at.nodes, Stop::At(w, cs)))
     }
 

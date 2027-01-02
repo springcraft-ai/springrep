@@ -38,10 +38,11 @@ impl Net<'_> {
             }
             self.held_by(e)?;
             let arm = a + (b - a) * (x / (x - y));
-            let t = arm.dot(l.dir) / l.dir.norm2();
-            if !(sh.lo.y..=sh.hi.y).contains(&t)
-                || sh.generator(Vec2::new(0., t))?.1.dist(l.origin + arm) > FIT
-            {
+            // The box and the trim use independent projections.
+            // Keep the parameter inside the box and verify the
+            // resulting point against the finite trim in space.
+            let t = (arm.dot(l.dir) / l.dir.norm2()).clamp(sh.lo.y, sh.hi.y);
+            if sh.generator(Vec2::new(0., t))?.1.dist(l.origin + arm) > FIT {
                 return None;
             }
             ends.push(t);
@@ -129,9 +130,11 @@ impl Net<'_> {
                 continue;
             }
             // Equal radii can round apart in an inclined frame. Search
-            // positive radii in bit order, allowing for the subtraction,
-            // cross product and norm on each of the two arms.
-            let round = (16. * f64::EPSILON * (l.origin - c.frame.origin).norm()).min(FIT);
+            // positive radii in bit order. The two placed origins have
+            // already rounded before subtraction, even for a short arm.
+            // The cross product and norm then round on the arm's scale.
+            // Still check the maps at both finite ends below.
+            let round = super::super::walk::arm_rounding(l.origin, c.frame.origin).min(FIT);
             let lo = (c.radius - round).max(0.).to_bits();
             let hi = (c.radius + round).to_bits();
             for &h in homes.range(lo..=hi).flat_map(|(_, ids)| ids) {
