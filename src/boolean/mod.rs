@@ -2995,6 +2995,13 @@ impl<'a> Work<'a> {
                 self.coincident.push((fa, fb));
                 continue;
             };
+            if self.apart
+                && given_touch.is_empty()
+                && let Some(contact) = contact::sphere_contact(sa, sb, &curves)
+            {
+                curves = vec![contact];
+                self.parted = true;
+            }
             // A trace along a given contact is that contact found again, less well: the contact
             // stands for it.
             if !given_touch.is_empty() {
