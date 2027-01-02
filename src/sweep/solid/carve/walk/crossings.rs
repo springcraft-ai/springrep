@@ -111,9 +111,32 @@ impl Net<'_> {
                 let Some((i, at)) = self.on_nodes(c.sys, &c.nodes, v.p) else {
                     continue;
                 };
-                // By the same points of the body.
+                // A held plane's chart is fixed at one instant, even
+                // where the finite face arrives at another. Accept
+                // that material contact on the same held face while
+                // still requiring the moving cap's own contact.
                 let same = self.contacts(c.sys, &at).is_some_and(|own| {
-                    (own.iter()).all(|o| v.contacts.iter().any(|c| self.same(v.p, c, o)))
+                    own.iter().enumerate().all(|(i, o)| {
+                        if v.contacts.iter().any(|c| self.same(v.p, c, o)) {
+                            return true;
+                        }
+                        let Sys::Cross(a, b) = c.sys else {
+                            return false;
+                        };
+                        let Some(h) = self.held_face([a, b][i]) else {
+                            return false;
+                        };
+                        self.faces[h].turn_plane == TurnPlane::Transverse
+                            && matches!(self.sheets[[b, a][i]].map, SheetMap::Cap { .. })
+                            && self
+                                .face_of([b, a][i])
+                                .is_some_and(|f| self.faces[f].turn_plane == TurnPlane::Axial)
+                            && v.contacts.iter().any(|c| {
+                                self.carve.pose(c.tau).point(c.y).dist(v.p)
+                                    <= crate::sweep::solid::grazing::FIT
+                                    && self.covers(h, c.y).is_some()
+                            })
+                    })
                 });
                 if same {
                     cuts.push((i, at.p.dist(c.nodes[i].p), at, k));

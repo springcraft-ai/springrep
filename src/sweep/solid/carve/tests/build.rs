@@ -2530,6 +2530,108 @@ mod event_tests {
     }
 
     #[test]
+    fn moving_the_axis_with_the_part_preserves_the_turn_volume() {
+        use crate::math::Transform;
+        let at = |x, y, z| Frame::WORLD.translated(V::new(x, y, z));
+        let bar = block(&at(-0.5, -0.5, 0.), V::new(1., 1., 2.), "bar").unwrap();
+        let cut = |x, width, depth: f64| {
+            let tool = block(&at(x, -depth / 2., 1.8), V::new(width, depth, 1.), "cut").unwrap();
+            crate::boolean::difference(&bar, &tool).unwrap()
+        };
+        let slot = cut(-0.1, 0.2, 2.);
+        let pocket = cut(-0.15, 0.3, 0.3);
+        let offset = Transform::translation(V::new(8.3, -66.1, 46.7));
+        let tilt = Transform::rotation(
+            V::new(50., -30., 20.),
+            V::new(-0.7, 0.2, 0.4).unit().unwrap(),
+            2.1,
+        );
+        // All four corner rays together cover the outer cylinder.
+        // Above the cut floor, intersect the moving slot or square
+        // as in the upright turn. The slot becomes a disk at pi.
+        for (part, t, to, missing) in [
+            (&bar, offset, 1.6, 0.),
+            (&slot, offset, 5., 0.2 * PI * 0.1_f64.powi(2)),
+            (
+                &slot,
+                tilt,
+                3.,
+                0.2 * 0.1_f64.powi(2) * (3. + 2. / 1.5_f64.tan()),
+            ),
+            (&pocket, tilt, 1.6, 0.2 * PI * 0.15_f64.powi(2)),
+        ] {
+            let mut body = part.clone();
+            body.transform(&t);
+            let motion = Motion::Turn {
+                origin: t.point(V::ZERO),
+                axis: t.vector(V::Z),
+                from: 0.,
+                to,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&swept);
+            volume_within(&swept, PI - missing, tol::LINEAR);
+        }
+    }
+
+    #[test]
+    fn a_turn_across_the_stem_uses_both_sections_of_a_tee() {
+        for (a, width, y, depth, z, foot, l, span, base, stem, to) in [
+            (
+                1.35_f64, 1.37, -0.6, 1.04, -0.26_f64, 0.32, -0.29, 0.31, 0.06, 0.73, 0.79_f64,
+            ),
+            (
+                2.66, 0.96, -0.9, 1.32, -0.27, 0.2, -0.5, 0.4, -0.07, 0.47, 2.52,
+            ),
+            // The farthest corner now belongs to the foot in both
+            // sections. Opposite walks must share the cap segment.
+            (3., 1., -0.5, 1., -0.6, 0.4, -0.25, 0.5, -0.2, 0.6, 1.2),
+        ] {
+            let slab = |y, z, d, h, name| {
+                block(
+                    &Frame::WORLD.translated(V::new(a, y, z)),
+                    V::new(width, d, h),
+                    name,
+                )
+                .unwrap()
+            };
+            let body = crate::boolean::union(
+                &slab(y, z, depth, foot, "foot"),
+                &slab(l, base, span, stem, "stem"),
+            )
+            .unwrap();
+            // At fixed y the section is one rectangle. Every radius
+            // gains the turn angle. When the rectangle straddles z=0
+            // its outer side also sweeps over a circular segment.
+            let area = |h: f64| {
+                let b = a + width;
+                let high = z + h;
+                let far = (-z).max(high);
+                let near = (-high).max(0.);
+                let m = (-z).min(high).max(0.);
+                let angle = (m / b).atan();
+                assert!(2. * angle < to && to + high.atan2(a) - z.atan2(a) < TAU);
+                width * h
+                    + to * (b * b + far * far - a * a - near * near) / 2.
+                    + (b * b + m * m) * angle
+                    - b * m
+            };
+            let volume = (depth - span) * area(foot) + span * area(foot + stem);
+            for (from, to) in [(0., to), (to, 0.)] {
+                let motion = Motion::Turn {
+                    origin: V::ZERO,
+                    axis: V::Y,
+                    from,
+                    to,
+                };
+                let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+                sound(&swept);
+                volume_within(&swept, volume, tol::LINEAR);
+            }
+        }
+    }
+
+    #[test]
     fn separate_ledges_bound_a_turn_of_an_upright_tee() {
         let (a, width, w) = (2.401366_f64, 0.669774, 1.551513);
         let b = a + width;

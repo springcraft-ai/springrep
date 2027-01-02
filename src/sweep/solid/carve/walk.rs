@@ -573,6 +573,12 @@ fn inner_touch(d: Vec3, k: Vec3, r: f64, t: f64) -> bool {
         ])
 }
 
+// Include rounding of the two positions as well as operations on
+// their difference. Callers separately bound the physical displacement.
+pub(super) fn arm_rounding(p: Point3, origin: Point3) -> f64 {
+    ROUNDED * (p.norm() + origin.norm() + p.dist(origin))
+}
+
 // For intersecting axes, arm = axial*n + height*k. Taking the
 // dot product with the transverse arm eliminates height. Reconstruct
 // the entire vector: a small scalar triple product alone says little
@@ -581,8 +587,9 @@ fn inner_touch(d: Vec3, k: Vec3, r: f64, t: f64) -> bool {
 // Allow only rounding in this identity. Translating the generator
 // onto the common plane moves every point by the residual. Comparing
 // two rotated copies costs at most twice that displacement.
-pub(super) fn rounded_pivot(arm: Vec3, k: Vec3, n: Vec3) -> bool {
+pub(super) fn rounded_pivot(p: Point3, origin: Point3, k: Vec3, n: Vec3) -> bool {
     use crate::sweep::solid::grazing::FIT;
+    let arm = p - origin;
     let radial = arm - k * k.dot(arm);
     let projection = radial.dot(n);
     if projection == 0. {
@@ -591,7 +598,7 @@ pub(super) fn rounded_pivot(arm: Vec3, k: Vec3, n: Vec3) -> bool {
     }
     let axial = radial.norm2() / projection;
     let gap = (radial - (n - k * k.dot(n)) * axial).norm();
-    gap <= ROUNDED * arm.norm() && 2. * gap <= FIT
+    gap <= arm_rounding(p, origin) && 2. * gap <= FIT
 }
 
 #[test]
@@ -688,6 +695,8 @@ struct Walked {
     sense: f64,
     /// [`Net::borders_of`] its sheets.
     borders: Vec<(usize, Con, f64)>,
+    /// Border at which the held plane ends on a particular material trim.
+    ledge: Option<(usize, Contact)>,
     /// Its last point, the borders' values there, and the next step's length.
     z: Node,
     vals: Vec<f64>,
@@ -3576,8 +3585,8 @@ impl Net<'_> {
             Surface::Cylinder(b)
                 if (k.dot(n).abs() <= ROUNDED
                     && b.frame.z.cross(n) == Vec3::ZERO
-                    && rounded_pivot(arm, k, n)
-                    && rounded_pivot(b.frame.origin - origin, k, n)
+                    && rounded_pivot(c.frame.origin, origin, k, n)
+                    && rounded_pivot(b.frame.origin, origin, k, n)
                     && 2. * self.carve.size * k.dot(n).abs()
                         <= crate::sweep::solid::grazing::FIT)
                     || radial.cross(n) == Vec3::ZERO
@@ -3591,8 +3600,8 @@ impl Net<'_> {
                         .into_iter()
                         .all(in_plane)
                         || (travel != std::f64::consts::TAU
-                            && rounded_pivot(arm, k, n)
-                            && rounded_pivot(b.frame.origin - origin, k, n))) => {}
+                            && rounded_pivot(c.frame.origin, origin, k, n)
+                            && rounded_pivot(b.frame.origin, origin, k, n))) => {}
             _ => return None,
         }
         // Choose the half facing the rim center's velocity. At offset u
