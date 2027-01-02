@@ -418,7 +418,7 @@ impl Net<'_> {
                     continue;
                 }
                 if let Con::Side(e) = c
-                    && self.past_segment(sys, i, e, z.p, n.p)
+                    && self.misses_crossing(sys, i, e, z.p, n.p)
                 {
                     continue;
                 }

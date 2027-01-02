@@ -374,9 +374,92 @@ impl Net<'_> {
         }
     }
 
-    // A plane-plane step is straight. Projection onto a trim line
-    // can miss its finite segment even when the supports coincide.
-    pub(super) fn past_segment(&self, sys: Sys, i: usize, e: usize, p: Point3, q: Point3) -> bool {
+    // At a reentrant corner the cap can continue past its shared
+    // edge with a ledge. A second ledge can reach the same point
+    // from the other side of the perpendicular to the cap. Start
+    // that crossing in the direction away from the shared edge.
+    pub(super) fn reflected_ledge(
+        &self,
+        c: &Contact,
+        e: usize,
+        es: &[usize],
+    ) -> Option<(Sys, Node, Vec3)> {
+        let Motion::Turn {
+            origin,
+            axis,
+            from,
+            to,
+        } = *self.carve.motion
+        else {
+            return None;
+        };
+        let edge = &self.edges[e];
+        if !matches!(c.tau, 0. | 1.) || !edge.convex || !matches!(edge.curve, Curve::Line(_)) {
+            return None;
+        }
+        let h = self.held_by(e)?;
+        let g = self.other(e, h);
+        if self.faces[h].turn_plane != TurnPlane::Transverse
+            || self.faces[g].turn_plane != TurnPlane::Axial
+            || !es
+                .iter()
+                .any(|&j| !self.edges[j].convex && self.edges[j].faces.contains(&h))
+        {
+            return None;
+        }
+        let k = axis.unit()?;
+        let dir = k.cross(self.normal(g, c.y)).unit()?;
+        let x = dir.dot(c.y - origin);
+        let r = dir.cross(k).dot(c.y - origin);
+        // The reflected point differs in azimuth by twice the
+        // angle from the perpendicular. Check the finite trim and
+        // the actual two placements before proposing the walk.
+        if r <= SAME || x * (1. - 2. * c.tau) * (to - from) <= 0. {
+            return None;
+        }
+        let t = c.tau + 2. * x.atan2(r) / (to - from);
+        let y = c.y - dir * (2. * x);
+        let pose = self.carve.pose(c.tau);
+        let p = pose.point(c.y);
+        if !(0. < t && t < 1.)
+            || self.carve.pose(t).point(y).dist(p) > FIT
+            || !self.faces[g].edges.iter().any(|&j| {
+                j != e
+                    && self
+                        .held_by(j)
+                        .is_some_and(|f| self.faces[f].home == self.faces[h].home)
+                    && self.on_edge(j, y)
+            })
+        {
+            return None;
+        }
+        let a = self.cap_sheet(h, 0.)?;
+        let b = self.cap_sheet(g, c.tau)?;
+        let sys = Sys::Cross(a, b);
+        let q = [
+            self.inverse(a, t, y, None)?,
+            self.inverse(b, c.tau, c.y, None)?,
+        ];
+        let z = self.onto(sys, q, &[])?;
+        let [u, v] = edge.verts.map(|i| self.verts[i].p);
+        if z.p.dist(p) > FIT || u.dist(c.y).min(v.dist(c.y)) > FIT || u.dist(v) <= SAME {
+            return None;
+        }
+        let (_, tangent) = self.tangent(sys, &z)?;
+        let away = pose.vector(c.y - u.lerp(v, 0.5));
+        Some((sys, z, tangent * tangent.dot(away).signum()))
+    }
+
+    // A plane-plane step is straight. It can either miss the finite
+    // segment or follow its line without an isolated crossing.
+    pub(super) fn misses_crossing(
+        &self,
+        sys: Sys,
+        i: usize,
+        e: usize,
+        p: Point3,
+        q: Point3,
+    ) -> bool {
         let Sys::Cross(a, b) = sys else { return false };
         if ![a, b].into_iter().all(|s| {
             matches!(
@@ -398,6 +481,15 @@ impl Net<'_> {
         };
         let Some(d) = l.dir.unit() else { return false };
         let pose = self.carve.pose(tau).inverse();
+        if self.held_face([b, a][i]).is_some_and(|h| {
+            self.held_by(e)
+                .is_some_and(|f| self.faces[f].home == self.faces[h].home)
+        }) && [p, q]
+            .into_iter()
+            .all(|p| (pose.point(p) - l.origin).cross(d).norm() <= FIT)
+        {
+            return true;
+        }
         let [x, y] = [p, q].map(|p| (pose.point(p) - l.origin).dot(d));
         x.max(y) < ed.range.0 * l.dir.norm() - SAME || x.min(y) > ed.range.1 * l.dir.norm() + SAME
     }
