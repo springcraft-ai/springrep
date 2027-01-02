@@ -86,6 +86,12 @@ from the end of the next such curve, the two are joined there, and the vertex ta
 most 1e-5 mm, as its tolerance. Where the curve ends inside both faces with nothing that near, or
 with two vertices that near, the boolean is refused.
 
+Booleans no longer lose a cut between two faces that also touch along an edge lying on both, where
+the search for their meetings runs along that edge and comes out as no curve. All else it had found
+was dropped with it. Where that was a loop inside both faces, as round a hump that stands through the
+other face, the result kept the hump, or came back empty, and `check` passed it. The loop is now cut.
+Where the search fails on what may be another cut, the boolean is refused.
+
 `offset_faces` widens a hole until it breaks out through a side or into another hole,
 which leaves a notch or one opening. It was refused as a face moved past the face it
 meets. The hole may be blind, and may be anywhere in the part, but all of the part must
@@ -185,6 +191,12 @@ turns. For a disc twisted 128 times about a path 10 mm long, the first volume to
 short piece repeated along a screw, so its volume, area and moments come from that piece, a point
 is projected onto the turn beside it, and a point is placed by a ray that leaves the side at once
 and does not cross every turn.
+
+A plane along the axis of a closely twisted sweep cuts it in time in proportion to its turns. For
+a disc twisted 64 times about a path 10 mm long, `section_area` took 120 s and takes 9, and
+`boolean::split` took 254 s and takes 17. `check` tested each edge of each piece against every
+other piece's face, as all lie on one side surface, and a boolean measured each piece to the last
+digit to tell that it is no sliver, which bounds on its areas now show.
 
 Rays on a solid with faces on spline surfaces are ready sooner: those faces are searched by the
 boxes of their patches, and no longer meshed as well.
