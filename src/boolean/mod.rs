@@ -2985,7 +2985,10 @@ impl<'a> Work<'a> {
                     csi::signed_distance(sb, sa.eval(u.x, u.y)).abs() <= tol::LINEAR
                         || csi::signed_distance(sa, sb.eval(v.x, v.y)).abs() <= tol::LINEAR
                 };
-                match found.and_then(|(found, lost)| beside_contacts(found, lost, noise, met)) {
+                let boundary = |p| da.on_boundary(p) || db.on_boundary(p);
+                match found
+                    .and_then(|(found, lost)| beside_contacts(found, lost, noise, met, boundary))
+                {
                     Ok(r) => r,
                     Err(Error::Canceled) => return Err(Error::Canceled),
                     // The carriers can meet beyond the trims. Check the
@@ -5224,7 +5227,9 @@ fn undecided(what: &str, u: fold::Undecided) -> Error {
 /// Then the curves and crossings found in the noise beside it go too, but a crossing another curve
 /// runs through.
 ///
-/// A lost branch that follows the surfaces' meeting out of the contact is an error, and so is one
+/// A walk can also follow a boundary out of the contact along a branch another seed already
+/// fitted. Each such point has to be on a retained finite curve as well as on the boundary.
+/// An uncovered branch that follows the surfaces' meeting out of the contact is an error, as is one
 /// that is nowhere near a contact. It can be a crossing, and nothing later sees
 /// one that is missed: where it is a loop inside both faces, they pass through each other there in
 /// a solid the checker takes for sound, since it is one of the inputs unchanged.
@@ -5233,28 +5238,17 @@ fn beside_contacts(
     mut lost: Vec<ssi::Lost>,
     noise: impl Fn(Point3) -> bool,
     met: impl Fn(Point3) -> bool,
+    boundary: impl Fn(Point3) -> bool,
 ) -> Result<Ssi> {
     if lost.is_empty() {
         return Ok(found);
-    }
-    lost.retain(|l| {
-        let mut of_contact = false;
-        let stays = l.points.iter().all(|&p| {
-            let n = noise(p);
-            of_contact |= n;
-            n || !met(p)
-        });
-        !(stays && of_contact)
-    });
-    if !lost.is_empty() {
-        return Err(lost.swap_remove(0).why);
     }
     let Ssi::Curves {
         mut curves,
         mut points,
     } = found
     else {
-        return Ok(found);
+        return Err(lost.swap_remove(0).why);
     };
     curves.retain(|c| {
         !(0..=8).all(|k| {
@@ -5262,12 +5256,23 @@ fn beside_contacts(
             noise(c.curve.eval(t))
         })
     });
-    points.retain(|&p| {
-        !noise(p)
-            || curves
-                .iter()
-                .any(|c| csi::curve_distance(&c.curve, c.range, p).0 <= tol::LINEAR)
-    });
+    let covered = |p| {
+        curves
+            .iter()
+            .any(|c| csi::curve_distance(&c.curve, c.range, p).0 <= tol::LINEAR)
+    };
+    for l in lost {
+        let mut of_contact = false;
+        let stays = l.points.iter().all(|&p| {
+            let n = noise(p);
+            of_contact |= n;
+            n || !met(p) || (boundary(p) && covered(p))
+        });
+        if !stays || !of_contact {
+            return Err(l.why);
+        }
+    }
+    points.retain(|&p| !noise(p) || covered(p));
     Ok(Ssi::Curves { curves, points })
 }
 
