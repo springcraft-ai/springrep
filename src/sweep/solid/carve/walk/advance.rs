@@ -207,6 +207,24 @@ impl Net<'_> {
                 if n == 1 && from && w.p.dist(start.p) <= SAME {
                     return Ok((at.nodes, Stop::None));
                 }
+                // At shallow incidence the first detectable depth can
+                // be several samples past the actual crossing. A fixed
+                // vertex follows its orbit in time order. Keeping a
+                // sample past the solved end would retrace the arc.
+                if let Sys::On(s, Con::Par(_)) = sys
+                    && self.edge_of(s).is_some()
+                    && matches!(self.carve.motion, crate::sweep::Motion::Turn { .. })
+                {
+                    let t = w.q[0].x;
+                    let dir = (bad.q[0].x - good.q[0].x).signum();
+                    if (t - start.q[0].x) * dir > 0. {
+                        while at.nodes.len() > 1
+                            && (at.nodes.last().unwrap().q[0].x - t) * dir >= 0.
+                        {
+                            at.nodes.pop();
+                        }
+                    }
+                }
                 at.nodes.push(w);
                 let mut cs =
                     (self.contacts(sys, &w)).ok_or_else(|| self.lost(sys, &w, "no contact"))?;

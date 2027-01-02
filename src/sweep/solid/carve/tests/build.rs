@@ -2586,6 +2586,21 @@ mod event_tests {
             // The farthest corner now belongs to the foot in both
             // sections. Opposite walks must share the cap segment.
             (3., 1., -0.5, 1., -0.6, 0.4, -0.25, 0.5, -0.2, 0.6, 1.2),
+            // A shallow crossing falls just before a trace sample.
+            // The short outer arc must end without doubling back.
+            (
+                2.124973,
+                0.631123,
+                -0.320437,
+                0.648575,
+                -1.335437,
+                0.389863,
+                -0.223151,
+                0.25943,
+                -1.335437 + 0.389863,
+                1.057879,
+                1.456777,
+            ),
         ] {
             let slab = |y, z, d, h, name| {
                 block(
