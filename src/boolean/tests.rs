@@ -4768,5 +4768,15 @@ fn a_repeated_cut_must_agree_between_quarter_points() {
             0.75 * height <= tol::LINEAR,
             "height {height}"
         );
+        // A return can share both vertices and all quarter points
+        // without following the same path between them.
+        if 0.75 * height > tol::LINEAR {
+            w.apart = true;
+            w.pieces[0].range = (1., 2.);
+            w.pieces[0].v0 = 1;
+            w.pieces[0].v1 = 0;
+            w.dedup();
+            assert_ne!(w.canon[0], w.canon[1]);
+        }
     }
 }
