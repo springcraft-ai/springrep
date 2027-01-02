@@ -2583,6 +2583,31 @@ mod event_tests {
     }
 
     #[test]
+    fn a_reflected_ledge_continues_past_the_end_of_a_shared_trim() {
+        let at = |y, z| Frame::WORLD.translated(V::new(3., y, z));
+        let foot = block(&at(-0.6, 0.), V::new(1., 1.1, 0.5), "foot").unwrap();
+        let stem = block(&at(0.1, 0.5), V::new(1., 0.2, 1.), "stem").unwrap();
+        let body = crate::boolean::union(&foot, &stem).unwrap();
+        // At x=4 the point y=0.3 is reached again from y=-0.3
+        // on the opposite ledge. As above, the foot fills the
+        // segment with half chord 0.5. The stem has no such gap.
+        let gap = (16. + 0.25) * 0.125_f64.atan() - 4. * 0.5;
+        let foot_area = 1.1 + (16. + 0.36 - 9.) + gap;
+        let stem_area = 0.2 + (16. + 0.09 - 9. - 0.01);
+        for (from, to) in [(0., 2.), (2., 0.)] {
+            let motion = Motion::Turn {
+                origin: V::ZERO,
+                axis: V::Z,
+                from,
+                to,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&swept);
+            volume_within(&swept, 0.5 * foot_area + stem_area, tol::LINEAR);
+        }
+    }
+
+    #[test]
     fn a_turn_joins_the_stem_and_foot_at_their_common_radius() {
         let foot = block(
             &Frame::WORLD.translated(V::new(2., 0., -0.5)),

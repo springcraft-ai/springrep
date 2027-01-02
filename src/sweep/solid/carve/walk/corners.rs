@@ -415,6 +415,10 @@ impl Net<'_> {
         for c in contacts {
             let (fs, es) = self.parts(c.y, tol::LINEAR);
             for &e in &es {
+                if let Some((sys, z, way)) = self.reflected_ledge(c, e, &es) {
+                    let by = self.contacts(sys, &z).unwrap_or_default();
+                    out.push((Slot { sys, way, by }, Job::Walk(sys, z, way)));
+                }
                 self.join_jobs(p, c, e, &mut out);
             }
             let mut pairs: Vec<Sys> = Vec::new();
