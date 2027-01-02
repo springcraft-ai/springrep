@@ -1011,7 +1011,14 @@ pub(super) fn merge_same_domain(
             return same;
         }
         let (sf, sg) = (&faces[f].surface, &faces[g].surface);
-        let planes = matches!((sf, sg), (Surface::Plane(_), Surface::Plane(_)));
+        // A plane has one direction at all its points. If the angle between two planes is more than
+        // the tangency tolerance, `same_domain_faces` is false for all their faces.
+        let planes = match (sf, sg) {
+            (Surface::Plane(p), Surface::Plane(q)) => {
+                p.frame.z.cross(q.frame.z).norm() <= tol::TANGENT
+            }
+            _ => false,
+        };
         // `same_domain_faces` asks `same_domain` itself, which takes long of two that are not closed
         // forms.
         let same = if closed(sf) && closed(sg) {
@@ -1100,6 +1107,27 @@ pub(super) fn merge_same_domain(
         }
     }
     Ok(out)
+}
+
+#[test]
+fn planes_that_meet_at_an_angle_need_no_domains_to_stay_apart() {
+    use super::{Op, Work};
+    use crate::{math::Frame, primitive::block};
+    let at = |x: f64| Frame::WORLD.translated(Vec3::X * x);
+    let plate = block(&at(0.), Vec3::new(4., 2., 1.), "plate").unwrap();
+    let tool = block(&at(3.), Vec3::new(2., 1., 2.), "tool").unwrap();
+    let mut w = Work::new([&plate, &tool]);
+    w.meet().unwrap();
+    w.split_curves().unwrap();
+    w.dedup();
+    let (frags, _, intact) = w.split_faces().unwrap();
+    let faces = w.select(frags, &intact, Op::Difference).unwrap();
+    let (n, pieces, sampler) = (faces.len(), w.piece_geoms(), Sampler::default());
+    let partners = pair_uses(&faces, &pieces).unwrap();
+    let merged =
+        merge_same_domain(&Ctx::NONE, faces, &pieces, &w.vtol, &partners, &sampler).unwrap();
+    assert_eq!(merged.len(), n);
+    assert!(sampler.is_unused());
 }
 
 /// Whether two faces on one surface use a piece at different parameters of it: where the surface
