@@ -2978,7 +2978,14 @@ impl<'a> Work<'a> {
                             .iter()
                             .any(|c| contact::shared(sa, sb, &c.curve, c.range, p))
                 };
-                match found.and_then(|(found, lost)| beside_contacts(found, lost, noise)) {
+                // A walk no curve fits can leave the curve it was on: where the surfaces stand
+                // apart by more than the tolerance, a point of it is none of their meeting.
+                let met = |p: Point3| {
+                    let (u, v) = (sa.project(p), sb.project(p));
+                    csi::signed_distance(sb, sa.eval(u.x, u.y)).abs() <= tol::LINEAR
+                        || csi::signed_distance(sa, sb.eval(v.x, v.y)).abs() <= tol::LINEAR
+                };
+                match found.and_then(|(found, lost)| beside_contacts(found, lost, noise, met)) {
                     Ok(r) => r,
                     Err(Error::Canceled) => return Err(Error::Canceled),
                     // The carriers can meet beyond the trims. Check the
@@ -5211,22 +5218,34 @@ fn undecided(what: &str, u: fold::Undecided) -> Error {
 }
 
 /// What a trace `found` beside the faces' contacts, where no curve fits the branches `lost`.
-/// `noise` tells the points that belong to a contact. A lost branch all of such points is the
-/// contact walked along, and nothing is missed without it. Then the curves and crossings found in
-/// the noise beside it go too, but a crossing another curve runs through.
+/// `noise` tells the points that belong to a contact, and `met` those where the surfaces meet. A
+/// lost branch that has a point of a contact, and meets the surfaces nowhere but in such points, is
+/// the contact walked along, on to where the walk left both surfaces; nothing is missed without it.
+/// Then the curves and crossings found in the noise beside it go too, but a crossing another curve
+/// runs through.
 ///
-/// A lost branch that leaves the contact is an error. It can be a crossing, and nothing later sees
+/// A lost branch that follows the surfaces' meeting out of the contact is an error, and so is one
+/// that is nowhere near a contact. It can be a crossing, and nothing later sees
 /// one that is missed: where it is a loop inside both faces, they pass through each other there in
 /// a solid the checker takes for sound, since it is one of the inputs unchanged.
 fn beside_contacts(
     found: Ssi,
     mut lost: Vec<ssi::Lost>,
     noise: impl Fn(Point3) -> bool,
+    met: impl Fn(Point3) -> bool,
 ) -> Result<Ssi> {
     if lost.is_empty() {
         return Ok(found);
     }
-    lost.retain(|l| !l.points.iter().all(|&p| noise(p)));
+    lost.retain(|l| {
+        let mut of_contact = false;
+        let stays = l.points.iter().all(|&p| {
+            let n = noise(p);
+            of_contact |= n;
+            n || !met(p)
+        });
+        !(stays && of_contact)
+    });
     if !lost.is_empty() {
         return Err(lost.swap_remove(0).why);
     }
