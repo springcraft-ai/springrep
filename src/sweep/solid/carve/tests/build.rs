@@ -2555,15 +2555,31 @@ mod event_tests {
         let d = 0.239305;
         let gap = (b * b + d * d) * (d / b).atan() - b * d;
         let volume = (area(-d, 1.087196) + gap) * 0.554280 + area(0.086854, 0.326159) * 1.293321;
-        let motion = Motion::Turn {
-            origin: V::ZERO,
-            axis: V::Z,
-            from: 0.,
-            to: w,
+        let check = |body: &Brep, origin, axis| {
+            let motion = Motion::Turn {
+                origin,
+                axis,
+                from: 0.,
+                to: w,
+            };
+            let swept = replay(&Ctx::NONE, body, &motion).unwrap();
+            sound(&swept);
+            volume_within(&swept, volume, tol::LINEAR);
+            // Each axial ruling has constant radius in either frame.
+            assert!(swept.face_ids().all(|f| matches!(
+                swept.face(f).surface,
+                Surface::Plane(_) | Surface::Cylinder(_)
+            )));
         };
-        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
-        sound(&swept);
-        volume_within(&swept, volume, tol::LINEAR);
+        check(&body, V::ZERO, V::Z);
+        let t = crate::math::Transform::rotation(
+            V::new(1., 2., 0.),
+            V::new(0.3, -0.5, 0.8).unit().unwrap(),
+            0.9,
+        );
+        let mut tilted = body;
+        tilted.transform(&t);
+        check(&tilted, t.point(V::ZERO), t.vector(V::Z));
     }
 
     #[test]
