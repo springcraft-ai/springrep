@@ -135,10 +135,45 @@ pub(super) fn unsupported(what: &str) -> Error {
     Error::Unsupported(format!("a sweep by carving: {what}"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TurnPlane {
+    Axial,
+    Transverse,
+    Other,
+}
+
+impl TurnPlane {
+    // Along an axial plane the normal changes by at most twice
+    // its axial component when projected perpendicular to the axis
+    // and renormalized. The same bound uses the transverse component
+    // for a transverse plane. Bound the resulting change of signed
+    // distance throughout the swept cube, including the turn axis
+    // at the heights of the body. Keep the original plane for solves.
+    fn of(carve: &Carve, surface: &Surface) -> Self {
+        use crate::sweep::{Motion, solid::grazing::FIT};
+        let (Motion::Turn { origin, axis, .. }, Surface::Plane(p)) = (carve.motion, surface) else {
+            return Self::Other;
+        };
+        let Some(k) = axis.unit() else {
+            return Self::Other;
+        };
+        let reach = origin.dist(p.frame.origin) + origin.dist(carve.lo) + 3_f64.sqrt() * carve.size;
+        let fits = |gap: f64| gap <= ROUNDED && 2. * gap * reach <= FIT;
+        if fits(p.frame.z.dot(k).abs()) {
+            Self::Axial
+        } else if fits(p.frame.z.cross(k).norm()) {
+            Self::Transverse
+        } else {
+            Self::Other
+        }
+    }
+}
+
 /// A face of the body: its surface, its outward side, and its edges (seams left out).
 pub(super) struct FaceRec {
     pub id: FaceId,
     pub surface: Surface,
+    pub turn_plane: TurnPlane,
     /// Of a spline face that is smooth, how much its pieces bend.
     pub bend: Option<Arc<Bend>>,
     pub out: f64,
@@ -928,6 +963,34 @@ type Eqs = (Vec<(usize, usize)>, Vec<(usize, Con)>);
 pub(super) type Place = (usize, Vec2);
 
 #[test]
+fn a_rounding_angle_must_still_fit_at_the_farthest_point() {
+    use crate::sweep::{Motion, solid::grazing::FIT};
+    let body = super::tests::cube();
+    let axis = Vec3::Z + Vec3::X * (ROUNDED / 2.);
+    let turn = |origin| Motion::Turn {
+        origin,
+        axis,
+        from: 0.,
+        to: 1.,
+    };
+    let near = turn(Vec3::ZERO);
+    let far = turn(Vec3::X * (4. * FIT / ROUNDED));
+    let near = Carve::new(&body, &near).unwrap();
+    let far = Carve::new(&body, &far).unwrap();
+    let mut checked = 0;
+    for id in body.face_ids() {
+        let surface = &body.face(id).surface;
+        let Surface::Plane(p) = surface else { continue };
+        if p.frame.z.dot(Vec3::Y) == 0. {
+            assert!(TurnPlane::of(&near, surface) != TurnPlane::Other);
+            assert!(TurnPlane::of(&far, surface) == TurnPlane::Other);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 4);
+}
+
+#[test]
 fn workers_share_the_sheets_until_assembly_changes_them() {
     use crate::sweep::solid::{Motion, moving::all_sheets};
     let body = super::tests::cube();
@@ -995,6 +1058,7 @@ impl<'a> Net<'a> {
             faces.push(FaceRec {
                 id,
                 surface: f.surface.clone(),
+                turn_plane: TurnPlane::of(carve, &f.surface),
                 out: if f.reversed { -1.0 } else { 1.0 },
                 edges: Vec::new(),
                 apex: None,

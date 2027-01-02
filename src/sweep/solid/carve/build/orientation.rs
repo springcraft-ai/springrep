@@ -657,7 +657,7 @@ impl Net<'_> {
                 continue;
             }
             let mut sh = self.sheets[h].clone();
-            let Some((c, angle, line)) = Self::axial(&sh) else {
+            let Some((c, angle, line)) = self.axial(h) else {
                 return Err(unsupported("missing axial strip"));
             };
             let rise = match sh.motion {

@@ -2476,6 +2476,97 @@ mod event_tests {
     }
 
     #[test]
+    fn tilted_turns_keep_the_finite_rims_of_the_cut() {
+        use crate::math::Transform;
+        let at = |x, y, z| Frame::WORLD.translated(V::new(x, y, z));
+        let bar = block(&at(-0.5, -0.5, 0.), V::new(1., 1., 2.), "bar").unwrap();
+        let check = |cut: Brep, t: Transform, to, missing| {
+            let mut body = crate::boolean::difference(&bar, &cut).unwrap();
+            body.transform(&t);
+            let motion = Motion::Turn {
+                origin: t.point(V::ZERO),
+                axis: t.vector(V::Z),
+                from: 0.,
+                to,
+            };
+            let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+            sound(&swept);
+            volume_within(&swept, PI - missing, tol::LINEAR);
+        };
+        let tilt = Transform::rotation(V::ZERO, V::X, PI / 6.);
+        // Over five radians the surviving corner rays cover every
+        // longitude at each height. Only the inscribed pocket remains.
+        check(
+            block(&at(0.3, 0.3, -1.), V::new(1., 1., 4.), "notch").unwrap(),
+            tilt,
+            5.,
+            0.,
+        );
+        check(
+            block(&at(0.2, -1., 1.5), V::new(1., 2., 1.), "step").unwrap(),
+            tilt,
+            5.,
+            0.,
+        );
+        check(
+            block(&at(-0.15, -0.15, 1.8), V::new(0.3, 0.3, 1.), "pocket").unwrap(),
+            tilt,
+            5.,
+            PI * 0.15_f64.powi(2) * 0.2,
+        );
+        let offset = Transform::rotation(
+            V::new(1., 2., 0.),
+            V::new(0.3, -0.5, 0.8).unit().unwrap(),
+            0.9,
+        );
+        // Integrate the squared limiting slot radius as above.
+        let w = 1.6_f64;
+        check(
+            block(&at(-0.1, -1., 1.8), V::new(0.2, 2., 1.), "slot").unwrap(),
+            offset,
+            w,
+            0.2 * 0.1_f64.powi(2) * (w + 2. / (w / 2.).tan()),
+        );
+    }
+
+    #[test]
+    fn separate_ledges_bound_a_turn_of_an_upright_tee() {
+        let (a, width, w) = (2.401366_f64, 0.669774, 1.551513);
+        let b = a + width;
+        let slab = |y, z, depth, height, name| {
+            block(
+                &Frame::WORLD.translated(V::new(a, y, z)),
+                V::new(width, depth, height),
+                name,
+            )
+            .unwrap()
+        };
+        let foot = slab(-0.239305, -0.429310, 1.087196, 0.554280, "foot");
+        let stem = slab(0.086854, 0.124970, 0.326159, 1.293321, "stem");
+        let body = crate::boolean::union(&foot, &stem).unwrap();
+        // Each radius gains w radians. The foot also fills the
+        // circular segment beyond x=b between y=±0.239305: the
+        // widest gap, twice atan(0.239305/b), is smaller than w.
+        let area = |y: f64, depth: f64| {
+            let inner = a * a + y.max(0.).powi(2);
+            let outer = b * b + (y + depth).powi(2);
+            width * depth + w * (outer - inner) / 2.
+        };
+        let d = 0.239305;
+        let gap = (b * b + d * d) * (d / b).atan() - b * d;
+        let volume = (area(-d, 1.087196) + gap) * 0.554280 + area(0.086854, 0.326159) * 1.293321;
+        let motion = Motion::Turn {
+            origin: V::ZERO,
+            axis: V::Z,
+            from: 0.,
+            to: w,
+        };
+        let swept = replay(&Ctx::NONE, &body, &motion).unwrap();
+        sound(&swept);
+        volume_within(&swept, volume, tol::LINEAR);
+    }
+
+    #[test]
     fn a_turn_joins_the_stem_and_foot_at_their_common_radius() {
         let foot = block(
             &Frame::WORLD.translated(V::new(2., 0., -0.5)),

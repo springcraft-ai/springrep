@@ -457,7 +457,7 @@ impl Net<'_> {
                 } => (axis.unit()?, origin, 0., to - from),
                 _ => return None,
             };
-            let (_, _, line) = Self::axial(sh)?;
+            let (_, _, line) = self.axial(h)?;
             let t = q.x / angle;
             let v = (q.y - (line.origin - origin).dot(axis) - rise * t) / line.dir.dot(axis);
             let period = *self.extra.get(&h)?;

@@ -37,7 +37,7 @@ impl Net<'_> {
                     let h = (center - f.frame.origin).dot(n);
                     let scale = center.norm() + origin.norm() + f.frame.origin.norm();
                     if h.abs() <= FIT.min(ROUNDED * scale)
-                        && n.dot(k).abs() <= ROUNDED
+                        && face.turn_plane == TurnPlane::Axial
                         && self.on_face(i, center)
                     {
                         if plane.is_some() {
@@ -196,13 +196,10 @@ impl Net<'_> {
         };
         let Some(k) = axis.unit() else { return false };
         let travel = (to - from).abs();
-        let Surface::Plane(held) = &self.faces[h].surface else {
-            return false;
-        };
         if !matches!(*tau, 0. | 1.)
             || self.held_face(s).is_some()
             || travel >= std::f64::consts::PI
-            || held.frame.z.cross(k).norm() > ROUNDED
+            || self.faces[h].turn_plane != TurnPlane::Transverse
         {
             return false;
         }
@@ -218,31 +215,81 @@ impl Net<'_> {
         // is allowed without discarding a resolved interval.
         let [a, b] = c.ends.map(|i| self.corners[i].p);
         let length = a.dist(b);
-        if length <= 2. * FIT
-            || ![a, b].into_iter().all(|q| {
-                let v = end.point(q) - origin;
-                v.dot(x) < -tol::LINEAR && v.dot(z) > tol::LINEAR
+        if length <= 2. * FIT {
+            return false;
+        }
+        // Separate each finite polygon independently. A face on one
+        // side of a gap may be too near the axis, while the other
+        // lies beyond the angular reach of this segment. Over less
+        // than pi a ray stays in a half-plane through the axis if
+        // both end rays are strictly in it. The segment is straight,
+        // so testing its two ends suffices at each pose.
+        let arm = |q: Point3| (q - origin).cross(k);
+        let ends = [a.lerp(b, FIT / length), b.lerp(a, FIT / length)];
+        let [u, v] = ends.map(arm);
+        let delta = v - u;
+        let round = ROUNDED * (a.norm() + b.norm() + origin.norm() + self.carve.size);
+        // A supporting direction gives a lower bound even if the
+        // projection onto this short segment is poorly conditioned.
+        let Some(n) = (u + delta * (-u.dot(delta) / delta.norm2()).clamp(0., 1.)).unit() else {
+            return false;
+        };
+        let radius = n.dot(u).min(n.dot(v));
+        // Try separators halfway through each endpoint allowance.
+        let poses = |q: Point3| [end.point(q), other.point(q)];
+        let cuts: Vec<_> = [a, b]
+            .into_iter()
+            .zip(ends)
+            .flat_map(|(p, q)| poses(p.lerp(q, 0.5)))
+            .filter_map(|p| arm(p).unit())
+            .flat_map(|n| [n, -n])
+            .filter(|&n| {
+                ends.into_iter()
+                    .flat_map(poses)
+                    .all(|q| (q - origin).dot(n) > round)
             })
-        {
+            .collect();
+        let polygons = || {
+            self.faces
+                .iter()
+                .filter(|f| f.held && f.home == self.faces[h].home)
+        };
+        if polygons().all(|face| {
+            let all = |test: &dyn Fn(Point3) -> bool| {
+                !face.edges.is_empty()
+                    && face.edges.iter().all(|&i| {
+                        let e = &self.edges[i];
+                        matches!(e.curve, Curve::Line(_))
+                            && [e.range.0, e.range.1]
+                                .into_iter()
+                                .all(|t| test(e.curve.eval(t)))
+                    })
+            };
+            all(&|q| arm(q).norm() + round < radius)
+                || cuts.iter().any(|&n| all(&|q| (q - origin).dot(n) < -round))
+        }) {
+            return true;
+        }
+        if ![a, b].into_iter().all(|q| {
+            let v = end.point(q) - origin;
+            v.dot(x) < -tol::LINEAR && v.dot(z) > tol::LINEAR
+        }) {
             return false;
         }
         let top = |a: Point3, b| (other.point(a.lerp(b, FIT / length)) - origin).dot(z);
         let limit = top(a, b).min(top(b, a))
             - ROUNDED * (a.norm() + b.norm() + origin.norm() + self.carve.size);
-        self.faces
-            .iter()
-            .filter(|f| f.held && f.home == self.faces[h].home)
-            .all(|f| {
-                !f.edges.is_empty()
-                    && f.edges.iter().all(|&j| {
-                        let ed = &self.edges[j];
-                        matches!(ed.curve, Curve::Line(_))
-                            && [ed.range.0, ed.range.1].into_iter().all(|t| {
-                                let v = ed.curve.eval(t) - origin;
-                                v.dot(x) > tol::LINEAR && v.dot(z) < limit
-                            })
-                    })
-            })
+        polygons().all(|f| {
+            !f.edges.is_empty()
+                && f.edges.iter().all(|&j| {
+                    let ed = &self.edges[j];
+                    matches!(ed.curve, Curve::Line(_))
+                        && [ed.range.0, ed.range.1].into_iter().all(|t| {
+                            let v = ed.curve.eval(t) - origin;
+                            v.dot(x) > tol::LINEAR && v.dot(z) < limit
+                        })
+                })
+        })
     }
 
     // Distance to any point of the axis is invariant under a turn.
@@ -360,8 +407,8 @@ impl Net<'_> {
                     return false;
                 };
                 let n = pl.frame.z;
-                n.cross(k) == Vec3::ZERO
-                    || n.dot(k) == 0.
+                f.turn_plane == TurnPlane::Transverse
+                    || f.turn_plane == TurnPlane::Axial
                         && n.dot(center - pl.frame.origin).abs()
                             >= r - crate::sweep::solid::grazing::FIT
             })
@@ -704,10 +751,12 @@ impl Net<'_> {
         if let crate::sweep::Motion::Turn { origin, axis, .. } = *self.carve.motion
             && let Surface::Plane(pl) = &self.faces[h].surface
             && let Some(k) = axis.unit()
-            && pl.frame.z.cross(k) == Vec3::ZERO
+            && self.faces[h].turn_plane == TurnPlane::Transverse
         {
             let center = origin + k * (p - origin).dot(k);
-            if (center - pl.frame.origin).dot(k).abs() <= crate::sweep::solid::grazing::FIT
+            if (center - pl.frame.origin).dot(pl.frame.z).abs()
+                + p.dist(center) * pl.frame.z.cross(k).norm()
+                <= crate::sweep::solid::grazing::FIT
                 && self.within(h, center, a) + p.dist(center) <= crate::sweep::solid::grazing::FIT
             {
                 return Ok(None);
